@@ -15,6 +15,7 @@
 #include "server-cb.h"
 #include "server-draft-cap.h"
 #include "server-park.h"
+#include "server-idle-save.h"
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
 #include "server-common.h"
@@ -2038,6 +2039,23 @@ struct server_slot {
         } else if (t_kv_nonempty_us == 0) {
             t_kv_nonempty_us = now_us > 0 ? now_us : ggml_time_us();
         }
+    }
+
+    // background save (server-idle-save.h): content_key() of the content that is in the pool already or cannot go there, the
+    // pool entry that holds it, and how often a copy of it was started
+    uint64_t idle_saved_key = 0;
+    uint64_t idle_saved_uid = 0;
+    uint64_t idle_tried_key = 0;
+    int32_t  idle_tries     = 0;
+
+    // changes with every finished request, clear and restore; never 0
+    uint64_t content_key() const {
+        uint64_t h = 14695981039346656037ull;
+        for (const uint64_t v : { (uint64_t) t_last_used, prompt_state, (uint64_t) prompt.tokens.size() }) {
+            h = (h ^ v) * 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h | 1;
     }
 
     void bump_prompt_state() {
@@ -4580,6 +4598,10 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
     std::unique_ptr<server_park_pool>    park_pool; // [PARK] MEGAK3-PARK (LLAMA_SERVER_PARK_MIB), null = off
 
+    server_idle_save                               idle_save;           // background save of idle chats (LLAMA_SERVER_SAVE_IDLE)
+    size_t                                         park_pool_cap = 0;   // most the pool may take when it is allocated at first use
+    std::future<std::unique_ptr<server_park_pool>> park_pool_next;      // that allocation (page-locking takes a second or two)
+
     // LLAMA_SERVER_WARM_STAGGER (default off): staggered warm prefill, see server-warm-stagger.h
     struct warm_parked_task {
         server_task task;
@@ -5091,6 +5113,11 @@ private:
         mmproj_dynamic_saved_bytes      = 0;
         mmproj_dynamic_flash_attn       = LLAMA_FLASH_ATTN_TYPE_AUTO;
 
+        idle_save_drop("the model is unloaded");
+        if (park_pool_next.valid()) {
+            park_pool_next.wait();
+            park_pool_next = {};
+        }
         park_pool.reset(); // [PARK] parked states belong to these contexts
 
         llama_init.reset();
@@ -6549,6 +6576,18 @@ private:
             } else if (park_mib > 0) {
                 SRV_WRN("%s", "park pool: off, it needs the RAM prompt cache (--cache-ram is 0)\n");
             }
+            idle_save = {};
+            idle_save.read_env();
+            park_pool_cap = 0;
+            if (!params_base.cache_idle_slots || params_base.cache_ram_mib == 0) {
+                idle_save.mode = 0;
+            }
+            if (idle_save.mode > 0 && params_base.park_mib < 0 && getenv("LLAMA_SERVER_PARK_MIB") == nullptr) {
+                uint64_t total = 0, avail = 0;
+                common_host_memory(total, avail);
+                avail -= std::min<uint64_t>(avail, llama_model_moe_unpinned_size(model_tgt));
+                park_pool_cap = (size_t) server_idle_save::pool_auto_mib(total, avail) << 20;
+            }
         }
         const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
         const uint64_t kv_tier_deferred_init = llama_kv_tier_planned_host_bytes(ctx_tgt);
@@ -6577,6 +6616,10 @@ private:
                 if (auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
                     ggml_backend_dev_memory(cpu_dev, &explicit_free, &explicit_total);
                 }
+            }
+            if (park_pool_cap > 0 && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
+                avail_host -= std::min<uint64_t>(avail_host, park_pool_cap);
+                unpinned_why += ", " + std::to_string(park_pool_cap >> 20) + " MiB kept for the background save of idle chats";
             }
             const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
             std::string why;
@@ -6608,6 +6651,14 @@ private:
         if (park_pool && !prompt_cache) {
             SRV_WRN("%s", "park pool: off, the RAM prompt cache was sized to 0 (it holds what the pool evicts)\n");
             park_pool.reset();
+        }
+        if (!prompt_cache) {
+            idle_save.mode = 0;
+            park_pool_cap  = 0;
+        }
+        if (idle_save.mode > 0) {
+            SRV_INF("idle chats are saved in the background (LLAMA_SERVER_SAVE_IDLE=%d), pool %s %zu MiB\n", idle_save.mode,
+                    park_pool ? "of" : park_pool_cap > 0 ? "at first use, up to" : "off,", (park_pool ? park_pool->capacity() : park_pool_cap) >> 20);
         }
         if (prompt_cache && params_base.cache_evict_value) {
             prompt_cache->evict_value = true;
@@ -6849,6 +6900,9 @@ private:
             stall_watch_update();
             update_slots();
             stall_watch_update();
+        });
+        queue_tasks.on_idle_work([this]() {
+            return idle_save_step(/*busy =*/ false);
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -7266,6 +7320,7 @@ private:
                 uint64_t parked_uid = 0;
                 bool     park_covered = false;
                 if (park_pool) {
+                    idle_save_finish(*ret);
                     parked_uid = ret->park_save(*park_pool, prompt_cache.get(), "slot taken by a new request", &park_covered);
                 }
                 const server_prompt_cache_state * saved = nullptr;
@@ -8167,6 +8222,373 @@ private:
         return cb.on && params_base.kv_unified && params_base.slot_ctx.empty();
     }
 
+    // --- background save of idle chats, see server-idle-save.h ---
+
+    void idle_save_drop(const char * why) {
+        auto & j = idle_save;
+        if (j.id_slot >= 0) {
+            if (park_pool) {
+                park_pool->arena.release(j.off, j.n_all());
+            }
+            SRV_INF("background save of slot %d stopped at %.1f of %.1f MiB: %s\n", j.id_slot, j.done / 1048576.0, j.n_all() / 1048576.0, why);
+        }
+        j.id_slot = -1;
+        j.spec.clear();
+    }
+
+    server_slot * idle_save_slot() {
+        for (auto & s : slots) {
+            if (s.id == idle_save.id_slot) {
+                return !s.is_processing() && s.content_key() == idle_save.key ? &s : nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    // the pool, allocated by a thread when the first chat is there; false = not now
+    bool idle_save_pool(const server_slot & s, size_t state) {
+        if (park_pool) {
+            return true;
+        }
+        if (park_pool_next.valid()) {
+            if (park_pool_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                return false;
+            }
+            park_pool = park_pool_next.get();
+            if (!park_pool) {
+                park_pool_cap = 0;
+                SRV_WRN("%s", "background save: no host memory for the pool, idle chats are saved when their room is needed\n");
+                return false;
+            }
+            SRV_INF("background save: pool of %zu MiB of %s host memory (%s), %zu MiB for checkpoints\n", park_pool->capacity() >> 20,
+                    park_pool->pinned ? "pinned" : "pageable", park_pool->buft_name.c_str(), park_pool->ckpt_cap >> 20);
+            return true;
+        }
+        if (park_pool_cap == 0) {
+            return false;
+        }
+        uint64_t total = 0, avail = 0;
+        common_host_memory(total, avail);
+        const uint64_t keep  = 6ull << 30; // other programs may have taken RAM since the start
+        const size_t   bytes = (size_t) std::min<uint64_t>(server_idle_save::pool_bytes(park_pool_cap, state, s.prompt.tokens.size(), llama_n_ctx(ctx_tgt)),
+                avail > keep ? avail - keep : 0);
+        if (bytes < (256ull << 20)) {
+            SRV_WRN("background save: only %zu MiB of host memory are free, no pool\n", (size_t) (avail >> 20));
+            park_pool_cap = 0;
+            return false;
+        }
+        const size_t ckpt_cap = (size_t) server_park_ckpt_env_mib((int32_t) (bytes >> 20)) << 20;
+        park_pool_next = std::async(std::launch::async, [bytes, ckpt_cap]() {
+            auto pool = std::make_unique<server_park_pool>();
+            pool->ckpt_cap = ckpt_cap;
+            if (!pool->init(bytes)) {
+                pool.reset();
+            }
+            return pool;
+        });
+        return false;
+    }
+
+    // one short step towards room in the pool: the longest unused entry goes. Its chat is still in a slot: it is just dropped.
+    // Otherwise it moves to the RAM prompt cache piece by piece. false = the pool is empty
+    bool idle_save_evict(size_t piece) {
+        auto & j    = idle_save;
+        auto & pool = *park_pool;
+        if (pool.entries.empty()) {
+            return false;
+        }
+        auto it = pool.entries.begin();
+        for (const auto & s : slots) {
+            if ((size_t) it->prompt.tokens.get_common_prefix(s.prompt.tokens) == it->prompt.tokens.size() && it->prompt.loop_passes == s.loop_passes) {
+                pool.erase(it);
+                return true;
+            }
+        }
+        if (j.out_uid != it->uid) {
+            j.out_uid = it->uid;
+            j.out_tgt = {};
+            j.out_dft = {};
+            const bool fits = prompt_cache->limit_size == 0 || it->n_span() + it->n_ckpt <= prompt_cache->limit_size;
+            bool ok = fits && prompt_cache->reserve_ram(it->n_span());
+            try {
+                if (ok) {
+                    j.out_tgt.reserve(it->n_tgt);
+                    j.out_dft.reserve(it->n_dft);
+                }
+            } catch (const std::bad_alloc &) {
+                ok = false;
+            }
+            if (!ok) {
+                pool.evict(prompt_cache.get(), it); // the RAM cache refuses it, or it goes straight to the disk tier
+                j.out_uid = 0;
+                return true;
+            }
+        }
+        const uint8_t * src = pool.at(it->off);
+        if (j.out_tgt.size() < it->n_tgt) {
+            const size_t n = std::min(piece, it->n_tgt - j.out_tgt.size());
+            j.out_tgt.insert(j.out_tgt.end(), src + j.out_tgt.size(), src + j.out_tgt.size() + n);
+            return true;
+        }
+        if (j.out_dft.size() < it->n_dft) {
+            const size_t n = std::min(piece, it->n_dft - j.out_dft.size());
+            src += it->n_tgt + j.out_dft.size();
+            j.out_dft.insert(j.out_dft.end(), src, src + n);
+            return true;
+        }
+        std::vector<uint8_t> filled[2] = { std::move(j.out_tgt), std::move(j.out_dft) };
+        j.out_uid = 0;
+        auto * cur = prompt_cache->alloc(it->prompt, it->n_tgt, it->n_dft, &it->prompt.checkpoints, std::move(it->spec), filled);
+        if (cur != nullptr) {
+            cur->t_kv_nonempty_us = it->t_kv_nonempty_us;
+            cur->n_prompt_prev    = it->n_prompt_prev;
+            if (cur == &prompt_cache->staging) {
+                // staging sizes its own buffers: fill them
+                memcpy(cur->data.main.data(), src, it->n_tgt);
+                if (it->n_dft > 0) {
+                    memcpy(cur->data.drft.data(), src + it->n_tgt, it->n_dft);
+                }
+                prompt_cache->update();
+            }
+            pool.n_demote++;
+        } else {
+            pool.n_drop++;
+        }
+        SRV_INF("background save: %s a chat of %d tokens (%.1f MiB)\n", cur ? "moved to the RAM prompt cache" : "the RAM prompt cache did not take",
+                it->prompt.n_tokens(), it->n_span() / 1048576.0);
+        pool.erase(it);
+        return true;
+    }
+
+    // the next idle chat without a copy, longest unused first
+    server_slot * idle_save_next() {
+        if (!park_pool && !park_pool_next.valid() && park_pool_cap == 0) {
+            return nullptr;
+        }
+        server_slot * s = nullptr;
+        const bool compress = params_base.sj_kvarn_bits_k > 0 && params_base.sj_kvarn_tail_max > 0; // idle compression goes first
+        for (auto & o : slots) {
+            if (o.is_processing() || o.prompt.n_tokens() < 64 || o.state_save_unsupported || o.spec_media ||
+                    (compress && o.sj_kvarn_idle_pending) || o.idle_saved_key == o.content_key()) {
+                continue;
+            }
+            if (s == nullptr || o.t_last_used < s->t_last_used) {
+                s = &o;
+            }
+        }
+        return s;
+    }
+
+    // 0 = nothing to do (or not now), 1 = did some work, call again, 2 = a copy began
+    int idle_save_start(server_slot * s, size_t piece) {
+        auto & j = idle_save;
+        const uint64_t key = s->content_key();
+        const auto settle = [&](uint64_t uid) {
+            s->idle_saved_key = key;
+            s->idle_saved_uid = uid;
+            return 1;
+        };
+        if (s->idle_tried_key != key) {
+            s->idle_tried_key = key;
+            s->idle_tries     = 0;
+        }
+        if (s->idle_tries >= 3) {
+            SLT_WRN(*s, "%s", "background save: the state keeps changing, given up for this reply\n");
+            return settle(0);
+        }
+        const size_t n_tgt      = llama_state_seq_get_size_ext(ctx_tgt, s->id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft      = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, s->id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        const size_t spec_bytes = common_speculative_get_state_size(spec.get(), s->id);
+        if (n_tgt == 0 || n_tgt > SIZE_MAX - n_dft || spec_bytes == SIZE_MAX) {
+            return settle(0);
+        }
+        if (!idle_save_pool(*s, n_tgt + n_dft)) {
+            return 0;
+        }
+        auto & pool = *park_pool;
+        if (n_tgt + n_dft > pool.capacity()) {
+            SLT_INF(*s, "background save: %.1f MiB do not fit the pool of %zu MiB, saved when its room is needed\n", (n_tgt + n_dft) / 1048576.0, pool.capacity() >> 20);
+            return settle(0);
+        }
+        if (prompt_cache->admit && prompt_cache->admit(s->prompt, n_tgt, n_dft, spec_bytes > 0, s->id, spec.get()) != pc_admit::reason::ok) {
+            return settle(0);
+        }
+        for (auto it = pool.entries.begin(); it != pool.entries.end();) {
+            const size_t lcp = it->prompt.tokens.get_common_prefix(s->prompt.tokens);
+            const bool same_passes = it->prompt.loop_passes == s->loop_passes;
+            if (same_passes && lcp == s->prompt.tokens.size()) {
+                return settle(it->uid); // it is there already
+            }
+            // an older turn of this chat, which the slot itself still holds
+            it = same_passes && lcp == it->prompt.tokens.size() ? pool.erase(it) : std::next(it);
+        }
+        size_t n_ckpt = 0;
+        for (const auto & ckpt : s->prompt.checkpoints) {
+            n_ckpt += ckpt.size();
+        }
+        if ((pool.ckpt_bytes + n_ckpt > pool.ckpt_cap && !pool.entries.empty()) || !pool.take(n_tgt + n_dft, j.off)) {
+            return idle_save_evict(piece / 8) ? 1 : settle(0);
+        }
+        s->idle_tries++;
+        j.id_slot = s->id;
+        j.key     = key;
+        j.n_tgt   = n_tgt;
+        j.n_dft   = n_dft;
+        j.done    = 0;
+        j.t_start = ggml_time_us();
+        j.us_copy = j.us_max = 0;
+        j.n_piece = 0;
+        common_speculative_get_state(spec.get(), s->id, j.spec);
+        return 2;
+    }
+
+    // the next piece of the running copy; the last one makes the entry
+    void idle_save_copy(server_slot & s, size_t piece) {
+        auto & j    = idle_save;
+        auto & pool = *park_pool;
+        const int64_t t0    = ggml_time_us();
+        const bool    dft   = j.done >= j.n_tgt;
+        const size_t  size  = dft ? j.n_dft : j.n_tgt;
+        const size_t  lo    = j.done - (dft ? j.n_tgt : 0);
+        const size_t  hi    = size - lo > piece ? lo + piece : size;
+        if (llama_state_seq_get_data_part(dft ? ctx_dft : ctx_tgt, pool.at(j.off + (dft ? j.n_tgt : 0)), size, s.id, lo, hi) != size) {
+            idle_save_drop("the state changed");
+            return;
+        }
+        j.done += hi - lo;
+        j.n_piece++;
+        const int64_t us = ggml_time_us() - t0;
+        j.us_copy += us;
+        j.us_max   = std::max(j.us_max, us);
+        if (j.done < j.n_all()) {
+            return;
+        }
+        if (j.check) {
+            std::vector<uint8_t> one(std::max(j.n_tgt, j.n_dft));
+            for (const bool d : { false, true }) {
+                const size_t n = d ? j.n_dft : j.n_tgt;
+                const uint8_t * got = pool.at(j.off + (d ? j.n_tgt : 0));
+                if (n == 0) {
+                    continue;
+                }
+                const size_t w = llama_state_seq_get_data_ext(d ? ctx_dft : ctx_tgt, one.data(), n, s.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+                const size_t at = std::mismatch(one.begin(), one.begin() + n, got).first - one.begin();
+                SLT_WRN(s, "background save check (%s): %s, %zu bytes, first difference at %zu\n", d ? "draft" : "target",
+                        w == n && at == n ? "IDENTICAL" : "DIFFERENT", n, at);
+            }
+        }
+        const int64_t t_rows = ggml_time_us();
+        s.ckpt_rows_keep(-1); // checkpoints that still point into the slot's rows become complete
+        const int64_t us_rows = ggml_time_us() - t_rows;
+        server_park_entry e;
+        e.prompt.tokens      = s.prompt.tokens.clone_placeholders();
+        e.prompt.checkpoints = s.prompt.checkpoints; // the payloads are shared, not copied
+        for (const auto & la : s.lora) {
+            e.prompt.lora_scales.push_back(la.scale);
+        }
+        e.prompt.loop_passes = s.loop_passes;
+        e.spec               = std::move(j.spec);
+        e.off                = j.off;
+        e.n_tgt              = j.n_tgt;
+        e.n_dft              = j.n_dft;
+        e.t_kv_nonempty_us   = s.t_kv_nonempty_us;
+        e.n_prompt_prev      = s.n_prompt_prev;
+        e.t_parked_us        = ggml_time_us();
+        e.uid                = ++pool.next_uid;
+        for (const auto & ckpt : e.prompt.checkpoints) {
+            e.n_ckpt += ckpt.size();
+        }
+        s.idle_saved_key = j.key;
+        s.idle_saved_uid = e.uid;
+        pool.push(std::move(e));
+        pool.n_park++;
+        pool.ms_park_total += j.us_copy / 1000.0;
+        SLT_INF(s, "background save: %d tokens (%.1f MiB, draft %.1f) in %d pieces, copy %.1f ms, longest piece %.1f ms, checkpoint rows %.1f ms, %.1f ms after the start, pool %.0f / %.0f MiB in %zu entries\n",
+                s.prompt.n_tokens(), j.n_all() / 1048576.0, j.n_dft / 1048576.0, j.n_piece, j.us_copy / 1000.0, j.us_max / 1000.0, us_rows / 1000.0,
+                (ggml_time_us() - j.t_start) / 1000.0, pool.arena.used() / 1048576.0, pool.capacity() / 1048576.0, pool.entries.size());
+        j.id_slot = -1;
+        if (s.callback_on_save) {
+            s.callback_on_save(pool.entries.back().prompt.tokens.get_text_tokens());
+        }
+    }
+
+    // called between rounds and while the server has nothing to do; true = there is more
+    bool idle_save_step(bool busy) {
+        auto & j = idle_save;
+        if (j.mode == 0 || !prompt_cache || ctx_tgt == nullptr) {
+            return false;
+        }
+        const size_t piece = busy ? j.piece_busy : j.piece_idle;
+        server_slot * s = nullptr;
+        if (j.id_slot >= 0 && (s = idle_save_slot()) == nullptr) {
+            idle_save_drop("its chat goes on");
+        }
+        if (s == nullptr) {
+            server_slot * next = idle_save_next();
+            if (next == nullptr) {
+                j.out_uid = 0;
+                j.out_tgt = {};
+                j.out_dft = {};
+                if (j.warm_off && !busy) {
+                    keep_warm_start();
+                }
+                j.warm_off = false;
+                return false;
+            }
+            if (!busy) {
+                keep_warm_stop(); // no warm kernel beside the copies
+                j.warm_off = true;
+            }
+            const int res = idle_save_start(next, piece);
+            if (res != 2) {
+                if (!busy && park_pool_next.valid()) {
+                    park_pool_next.wait_for(std::chrono::milliseconds(20)); // the pool is on its way, nothing else would wake the loop
+                    return true;
+                }
+                return res == 1 || !busy; // while idle: look once more, for the next chat or to start the warm kernel again
+            }
+            s = idle_save_slot();
+            GGML_ASSERT(s != nullptr);
+        } else if (!busy) {
+            keep_warm_stop(); // a copy that began between rounds goes on while idle
+            j.warm_off = true;
+        }
+        idle_save_copy(*s, piece);
+        if (j.pause_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(j.pause_ms));
+        }
+        return true;
+    }
+
+    // the slot is about to lose its content: copy what is missing now
+    void idle_save_finish(server_slot & s) {
+        if (idle_save.id_slot != s.id || idle_save_slot() != &s) {
+            return;
+        }
+        const size_t  left = idle_save.n_all() - idle_save.done;
+        const int64_t t0   = ggml_time_us();
+        while (idle_save.id_slot == s.id) {
+            idle_save_copy(s, SIZE_MAX);
+        }
+        SLT_INF(s, "background save: its room is needed, the last %.1f MiB took %.1f ms\n", left / 1048576.0, (ggml_time_us() - t0) / 1000.0);
+    }
+
+    // a request was just given the slot `ret`: idle slots are cleared only as far as it needs their cells
+    void idle_save_make_room(server_slot & ret) {
+        if (idle_save.mode == 2 && park_pool && params_base.kv_unified && params_base.slot_ctx.empty()) {
+            for (auto & s : slots) {
+                if (!s.is_processing() && s.prompt.n_tokens() > 0 && s.idle_saved_key == s.content_key() &&
+                        std::any_of(park_pool->entries.begin(), park_pool->entries.end(), [&](const server_park_entry & e) { return e.uid == s.idle_saved_uid; })) {
+                    SLT_INF(s, "cleared, its %d tokens are saved\n", s.prompt.n_tokens());
+                    s.prompt_clear();
+                }
+            }
+        }
+        const int32_t n_pred = ret.task ? ret.task->params.n_predict : -1;
+        const size_t  need   = std::max<size_t>(ret.task ? ret.task->n_tokens() : 0, ret.prompt.n_tokens()) + (n_pred >= 0 ? std::min(n_pred, 2048) : 2048);
+        make_kv_room(&ret, need, park_pool != nullptr);
+    }
+
     // free cells of a unified KV pool for a restore of `need` tokens into `ret`: the least recently used idle slots (not
     // `ret`) are saved, into the park pool when `park` (the RAM prompt cache when it does not take them) else the RAM
     // prompt cache, and cleared, until the other slots fit next to `need`. A slot is cleared only once a copy exists.
@@ -8214,6 +8636,7 @@ private:
             bool covered = false;
             bool parked  = false;
             if (park) {
+                idle_save_finish(*pick);
                 parked = pick->park_save(*park_pool, prompt_cache.get(), "idle slot, to make room for a restore", &covered) != 0 || covered;
             }
             if (!parked) {
@@ -8331,6 +8754,7 @@ private:
             }
             if (pick != nullptr) {
                 bool covered = false;
+                idle_save_finish(*pick);
                 const uint64_t uid = pick->park_save(*park_pool, prompt_cache.get(), "idle slot under KV pool pressure", &covered);
                 if (uid != 0 || covered) {
                     park_pool->n_idle_park++;
@@ -8353,6 +8777,9 @@ private:
                     SRV_WRN("--slot-ctx: KV pool full, NOT purging reserved slot %d (cap %d, %zu tokens)\n",
                             slot.id, slot.n_ctx, slot.prompt.tokens.size());
                     continue;
+                }
+                if (idle_save.mode > 0 && prompt_cache && slot.prompt_save(*prompt_cache, true) != nullptr) {
+                    prompt_cache->update(); // it was not saved when the running requests started
                 }
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
@@ -11333,7 +11760,9 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots && prompt_cache) {
+                    if (idle_save.mode > 0) {
+                        idle_save_make_room(*slot);
+                    } else if (params_base.cache_idle_slots && prompt_cache) {
                         for (auto & slot : slots) {
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
@@ -12283,6 +12712,11 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        if (idle_save.mode > 0 && std::all_of(slots.begin(), slots.end(), [](const server_slot & s) {
+                return !s.is_processing() || s.state == SLOT_STATE_GENERATING; })) {
+            idle_save_step(/*busy =*/ true); // a small piece between two rounds; none while a prompt is read
         }
 
         const int64_t chunkstall_t0 = chunkstall.on ? ggml_time_us() : 0;

@@ -1339,6 +1339,18 @@ extern "C" {
                     llama_seq_id   seq_id,
            llama_state_seq_flags   flags);
 
+    // Copy the state of an idle sequence in pieces, between decodes of other sequences. `dst` ends up with the bytes
+    // llama_state_seq_get_data_ext(ctx, dst, size, seq_id, 0) would write; `size` is llama_state_seq_get_size_ext(ctx, seq_id, 0).
+    // Call with [lo, hi) = [0, a), [a, b), ... up to size. The first call writes all headers and cell positions, every later
+    // one compares them. Returns size, or 0 when the sequence changed since the first call (start again from 0).
+    LLAMA_API size_t llama_state_seq_get_data_part(
+            struct llama_context * ctx,
+                         uint8_t * dst,
+                          size_t   size,
+                    llama_seq_id   seq_id,
+                          size_t   lo,
+                          size_t   hi);
+
     LLAMA_API size_t llama_state_seq_set_data_ext(
             struct llama_context * ctx,
                    const uint8_t * src,

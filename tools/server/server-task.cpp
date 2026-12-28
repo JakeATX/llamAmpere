@@ -1899,7 +1899,7 @@ size_t server_prompt_cache::disk_read_budget() const {
     return std::min(limit_size > used ? limit_size - used : 0, live_ram_budget());
 }
 
-bool server_prompt_cache::reserve_ram(size_t extra) {
+bool server_prompt_cache::reserve_ram(size_t extra, size_t held) {
     if (!fit_ram) {
         return true;
     }
@@ -1910,7 +1910,7 @@ bool server_prompt_cache::reserve_ram(size_t extra) {
     while (!states.empty() && size() > limit_size - extra) {
         evict_front();
     }
-    return extra <= disk_read_budget();
+    return extra - std::min(extra, held) <= disk_read_budget();
 }
 
 size_t server_prompt_cache::size() const {
@@ -1966,7 +1966,7 @@ bool server_prompt_cache::holds(const server_prompt_cache_state * state) const {
 }
 
 server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft,
-        std::list<common_prompt_checkpoint> * hand_over, std::vector<uint8_t> state_data_spec) {
+        std::list<common_prompt_checkpoint> * hand_over, std::vector<uint8_t> state_data_spec, std::vector<uint8_t> * filled) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -2012,7 +2012,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             }
             state_size_new += part;
         }
-        if (!reserve_ram(state_size_new)) {
+        if (!reserve_ram(state_size_new, filled ? state_size_tgt + state_size_dft : 0)) {
             SRV_WRN("%s", "prompt cache save skipped to keep its RAM budget and leave 5 GiB free\n");
             return nullptr;
         }
@@ -2092,8 +2092,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 checkpoints_ram.push_back(*ckpt);
             }
         }
-        state_data_tgt = take_buffer(state_size_tgt);
-        state_data_dft = take_buffer(state_size_dft);
+        state_data_tgt = filled ? std::move(filled[0]) : take_buffer(state_size_tgt);
+        state_data_dft = filled ? std::move(filled[1]) : take_buffer(state_size_dft);
         trim_spare(state_size_new);
     } catch (const std::bad_alloc & e) {
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());

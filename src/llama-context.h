@@ -418,6 +418,7 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+    size_t state_seq_get_data_part(llama_seq_id seq_id, uint8_t * dst, size_t size, size_t lo, size_t hi);
     // [CKPTASYNC] LLAMA_CKPT_ASYNC=1: a PARTIAL_ONLY checkpoint whose state is all in device buffers is copied with async
     // D2H copies on the compute stream into pinned staging; the bytes land in dst at the next synchronize() (or state
     // call). 0: not taken (caller falls back to the synchronous copy).

@@ -853,7 +853,7 @@ struct server_prompt_cache {
             int32_t id_slot, common_speculative * spec)> admit;
     size_t n_admit_refused = 0;
     std::unordered_set<std::string> admit_refused_disk; // disk entry files refused once
-    bool reserve_ram(size_t extra);
+    bool reserve_ram(size_t extra, size_t held = 0); // held: bytes of `extra` that are allocated already
     size_t disk_read_budget() const;
     size_t live_ram_budget() const;
 
@@ -924,7 +924,8 @@ struct server_prompt_cache {
     // [#187] hand_over: the entry takes these checkpoints by move instead of copying them (the caller is about to
     // replace or cut its prompt); see server_slot::prompt_reclaim_checkpoints for the way back
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft,
-            std::list<common_prompt_checkpoint> * hand_over = nullptr, std::vector<uint8_t> state_data_spec = {});
+            std::list<common_prompt_checkpoint> * hand_over = nullptr, std::vector<uint8_t> state_data_spec = {},
+            std::vector<uint8_t> * filled = nullptr); // filled: the target and draft bytes, already written (taken by move)
 
     // [#187] true while `state` is a RAM entry of this cache (not loaded, evicted or staged)
     bool holds(const server_prompt_cache_state * state) const;

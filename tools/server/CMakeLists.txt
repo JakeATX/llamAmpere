@@ -17,6 +17,7 @@ add_library(${TARGET} STATIC
     server-prefix-radix.h
     server-park.cpp
     server-park.h
+    server-idle-save.h
     server-park-arena.h
     server-numerics-probe.cpp
     server-numerics-probe.h
