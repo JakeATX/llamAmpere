@@ -1,5 +1,5 @@
 // Keys and values on their way into an SJ-KVaRN 4/4 cache (or a plain one that is rotated as well) of 256-wide heads, see amp-sjp.cuh: norm, rotation by position, rotation of the cache and the F16 or
-// Q8_0 row. A warp holds a head, eight values per lane: v[0] has values 4*lane .., v[1] values 128 + 4*lane ..
+// Q8_0 row; the queries of these tokens as well, with an F32 result. A warp holds a head, eight values per lane: v[0] has values 4*lane .., v[1] values 128 + 4*lane ..
 #include "amp-sjp.cuh"
 #include "amp-head-norm.cuh"
 #include "amp-qkp.cuh"
@@ -24,14 +24,15 @@ struct amp_sjpw_part {
     size_t          cache_nb;
     const int64_t * idx;
     bool            q8;
+    bool            query;    // cache, cache_nb: the F32 result, tokens apart
+    bool            rot;      // the rotation of the cache
     int             H;
 };
 
 struct amp_sjpw_args {
-    amp_sjpw_part          p[2];
-    ggml_cuda_amp_qkp_rows rope; // of the part that has one
-    int                    n0;   // warps' worth of the first part
-    int                    n1;   // of both
+    amp_sjpw_part          p[3];
+    ggml_cuda_amp_qkp_rows rope;   // of the parts that have one
+    int                    end[3]; // warps' worth of the parts up to and with this one
     int                    T;
 };
 
@@ -42,11 +43,12 @@ __launch_bounds__(32*AMP_SJPW_WARPS)
 static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
     const int lane = threadIdx.x;
     int       item = (int) blockIdx.x*AMP_SJPW_WARPS + threadIdx.y;
-    if (item >= a.n1) {
+    if (item >= a.end[2]) {
         return;
     }
-    const amp_sjpw_part & p = a.p[item >= a.n0];
-    item -= item >= a.n0 ? a.n0 : 0;
+    const int part = (item >= a.end[0]) + (item >= a.end[1]);
+    const amp_sjpw_part & p = a.p[part];
+    item -= part > 0 ? a.end[part - 1] : 0;
     const int g   = (p.H + HEADS - 1)/HEADS;
     const int tok = item/g;
     const int h0  = (item - tok*g)*HEADS;
@@ -67,7 +69,7 @@ static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
             amp_qkp_angle(a.rope, tok, p.apart ? 4*(lane - (second ? across : 0)) + i : 64*(i >> 1) + 2*lane + (i & 1), c[i], s[i]);
         }
     }
-    char * row = p.cache + (size_t) p.idx[tok]*p.cache_nb;
+    char * row = p.cache + (size_t) (p.query ? tok : p.idx[tok])*p.cache_nb;
     const int part_bytes = p.q8 ? 4*(2 + 32) : 256; // 128 values
     for (int h = h0; h < min(p.H, h0 + HEADS); ++h) {
         const float4 * x = (const float4 *) (p.x + tok*p.sx2 + h*p.sx1);
@@ -100,7 +102,15 @@ static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
                 }
             }
         }
-        amp_rotate256(v, lane);
+        if (p.rot) {
+            amp_rotate256(v, lane);
+        }
+        if (p.query) {
+            float4 * y = (float4 *) row + 64*h;
+            y[lane]      = v[0];
+            y[32 + lane] = v[1];
+            continue;
+        }
         amp_sjp_store<false>(v[0], p.q8, row + (size_t) (2*h)*part_bytes,     lane);
         amp_sjp_store<false>(v[1], p.q8, row + (size_t) (2*h + 1)*part_bytes, lane);
     }
@@ -109,9 +119,17 @@ static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
 bool ggml_cuda_amp_sjp_wide_on(const int device) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_WIDE"); // off until measured
-        return e && atoi(e) != 0;
+        return e && (atoi(e) & 1) != 0;
     }();
     return on && ggml_cuda_amp_sjp_on(device);
+}
+
+bool ggml_cuda_amp_sjp_wide_query() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_SJP_WIDE");
+        return e && (atoi(e) & 2) != 0;
+    }();
+    return on;
 }
 
 // pairs 0 .. half - 1 of a head of 256
@@ -152,7 +170,7 @@ static bool amp_sjpw_rope(const ggml_tensor * t, const int T, amp_sjpw_part & p,
     return true;
 }
 
-bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, const int n) {
+bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, const int n, const ggml_cuda_amp_sjp_rows * query) {
     if (!ggml_cuda_amp_sjp_wide_on(ctx.device) || n < 1 || n > 2) {
         return false;
     }
@@ -160,29 +178,33 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
     a.T = run[0].T;
     const int HEADS = a.T <= 8 ? 1 : 4;
     int64_t items = 0;
-    bool roped = false;
-    for (int i = 0; i < n; ++i) {
-        const ggml_cuda_amp_sjp_rows & r = run[i];
+    const ggml_tensor * roped = nullptr;
+    for (int i = 0; i < n + (query != nullptr); ++i) {
+        const bool asks = i == n;
+        const ggml_cuda_amp_sjp_rows & r = asks ? *query : run[i];
         const ggml_tensor * s = r.store, * x = r.x, * g = r.gamma;
         amp_sjpw_part & p = a.p[i];
-        if (r.D != 256 || r.T != a.T || r.bias != nullptr || (s->type != GGML_TYPE_F16 && s->type != GGML_TYPE_Q8_0) || s->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(s->src[1]) ||
-                ggml_nelements(s->src[1]) != r.T || s->nb[0] != ggml_type_size(s->type) || s->ne[0] != (int64_t) 256*r.H || s->ne[2]*s->ne[3] != 1 ||
+        const bool keeps = asks ? s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && ggml_nelements(s) == (int64_t) 256*r.H*r.T && (uintptr_t) s->data % 16 == 0 :
+            (s->type == GGML_TYPE_F16 || s->type == GGML_TYPE_Q8_0) && s->src[1]->type == GGML_TYPE_I64 && ggml_is_contiguous(s->src[1]) && ggml_nelements(s->src[1]) == r.T &&
+            s->nb[0] == ggml_type_size(s->type) && s->ne[0] == (int64_t) 256*r.H && s->ne[2]*s->ne[3] == 1 && ((uintptr_t) s->data | s->nb[1]) % (s->type == GGML_TYPE_F16 ? 8 : 2) == 0;
+        if (r.D != 256 || r.T != a.T || r.bias != nullptr || !keeps ||
                 x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_nelements(x) != (int64_t) 256*r.H*r.T ||
                 (g && (g->type != GGML_TYPE_F32 || !ggml_is_contiguous(g) || ggml_nelements(g) != 256))) {
             return false;
         }
-        if (((uintptr_t) x->data | (uintptr_t) (g ? g->data : nullptr)) % 16 != 0 || ((uintptr_t) s->data | s->nb[1]) % (s->type == GGML_TYPE_F16 ? 8 : 2) != 0) {
+        if (((uintptr_t) x->data | (uintptr_t) (g ? g->data : nullptr)) % 16 != 0) {
             return false;
         }
-        for (const ggml_tensor * t : { x, g, r.rope ? (const ggml_tensor *) r.rope->src[1] : nullptr, r.rope ? (const ggml_tensor *) r.rope->src[2] : nullptr, s, (const ggml_tensor *) s->src[1] }) {
+        for (const ggml_tensor * t : { x, g, r.rope ? (const ggml_tensor *) r.rope->src[1] : nullptr, r.rope ? (const ggml_tensor *) r.rope->src[2] : nullptr, s, asks ? nullptr : (const ggml_tensor *) s->src[1] }) {
             if (t != nullptr && ggml_cuda_q8p_buffer_device((t->view_src ? t->view_src : t)->buffer) != ctx.device) {
                 return false;
             }
         }
-        if (r.rope && (roped || !amp_sjpw_rope(r.rope, r.T, p, a.rope))) {
-            return false;
+        if (r.rope && ((roped && (memcmp(roped->op_params, r.rope->op_params, sizeof(roped->op_params)) != 0 || roped->src[1]->data != r.rope->src[1]->data ||
+                (roped->src[2] ? roped->src[2]->data : nullptr) != (r.rope->src[2] ? r.rope->src[2]->data : nullptr))) || !amp_sjpw_rope(r.rope, r.T, p, a.rope))) {
+            return false; // one table of angles
         }
-        roped     |= r.rope != nullptr;
+        roped      = r.rope ? r.rope : roped;
         p.x        = (const float *) x->data;
         p.sx1      = 256;
         p.sx2      = (int64_t) 256*r.H;
@@ -190,17 +212,20 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
         p.normed   = r.normed;
         p.eps      = r.eps;
         p.cache    = (char *) s->data;
-        p.cache_nb = s->nb[1];
-        p.idx      = (const int64_t *) s->src[1]->data;
+        p.cache_nb = asks ? (size_t) 256*r.H*sizeof(float) : s->nb[1];
+        p.idx      = asks ? nullptr : (const int64_t *) s->src[1]->data;
         p.q8       = s->type == GGML_TYPE_Q8_0;
+        p.query    = asks;
+        p.rot      = !asks || s->op == GGML_OP_TURBO_WHT;
         p.H        = r.H;
         items     += (int64_t) r.T*((r.H + HEADS - 1)/HEADS);
         if (items > INT_MAX/2) {
             return false;
         }
-        (i == 0 ? a.n0 : a.n1) = (int) items;
+        for (int k = i; k < 3; ++k) {
+            a.end[k] = (int) items;
+        }
     }
-    a.n1 = (int) items;
     const ggml_cuda_kernel_launch_params lp(dim3((uint32_t) ((items + AMP_SJPW_WARPS - 1)/AMP_SJPW_WARPS), 1, 1), dim3(32, AMP_SJPW_WARPS, 1), 0, ctx.stream());
     if (HEADS == 1) {
         ggml_cuda_kernel_launch(amp_sjpw_kernel<1>, lp, a);
@@ -208,10 +233,10 @@ bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda
         ggml_cuda_kernel_launch(amp_sjpw_kernel<4>, lp, a);
     }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
-    if (!logged[a.T >= 128].test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_SJP_WIDE] %s into a rotated cache of 256-wide heads in one launch (first: %d heads, %d tokens, norm %d, %d values rotated by position, %s rows); "
-                "GGML_CUDA_AMP_SJP_WIDE=0 turns it off\n", n == 2 ? "keys and values" : "keys or values", run[0].H, a.T, run[0].normed || run[n - 1].normed,
+    static std::atomic_flag logged[2][2] = {};
+    if (!logged[a.T >= 128][query != nullptr].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_SJP_WIDE] %s%s into a rotated cache of 256-wide heads in one launch (first: %d heads, %d tokens, norm %d, %d values rotated by position, %s rows); "
+                "GGML_CUDA_AMP_SJP_WIDE=0 turns it off\n", query ? "queries turned, " : "", n == 2 ? "keys and values" : "keys or values", run[0].H, a.T, run[0].normed || run[n - 1].normed,
                 2*std::max(a.p[0].half, a.p[1].half), ggml_type_name(run[0].store->type));
     }
     return true;
