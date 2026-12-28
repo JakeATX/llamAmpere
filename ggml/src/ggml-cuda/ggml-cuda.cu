@@ -22659,10 +22659,11 @@ static int ggml_cuda_try_fuse_amp_mt_group(ggml_backend_cuda_context & ctx, cons
 }
 
 // gate + up + GLU of 2 to 8 rows in one launch of amp-mt or amp-mq8: the generic fusion of several rows is off by default. GGML_CUDA_AMP_MT_GLU=0: two
-// mat-muls and the GLU node. Returns the nodes to skip after i.
+// mat-muls and the GLU node; 1 (default): not where the result lies on the activation, as in every feed-forward part that is no wider than the model; 3: there too (off until
+// measured). Returns the nodes to skip after i.
 static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GLU"); return !e || !e[0] || atoi(e) != 0; }();
-    if (!enabled || i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 2]->op != GGML_OP_GLU ||
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_AMP_MT_GLU"); return !e || !e[0] ? 1 : atoi(e); }();
+    if (mode == 0 || i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 2]->op != GGML_OP_GLU ||
             !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
@@ -22671,8 +22672,12 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
     ggml_tensor * glu = cgraph->nodes[i + 2];
     const ggml_tensor * gate = glu->src[0];
     const ggml_tensor * up   = glu->src[1];
-    if (a->src[1]->ne[1] < 2 || !((gate == a && up == b) || (gate == b && up == a)) || !ggml_cuda_should_fuse_mul_mat(up, gate, glu) ||
-            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
+    if (a->src[1]->ne[1] < 2 || !((gate == a && up == b) || (gate == b && up == a)) || !ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+        return 0;
+    }
+    const bool on_x = (mode & 2) && ink_overlap(glu, up->src[1]); // the launch reads its own copy of the activation, made before it
+    if (on_x ? ink_overlap(glu, up->src[0]) || ink_overlap(glu, gate->src[0]) || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 }) :
+               !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
         return 0;
     }
     for (const ggml_tensor * mm : { gate, up }) {
@@ -22684,7 +22689,6 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
             return 0;
         }
     }
-    // glu may lie on the bytes of the activation: the launch reads the quantized copy, made before it
     ggml_cuda_mm_fusion_args_host fusion{};
     fusion.gate      = gate->src[0];
     fusion.glu_op    = ggml_get_glu_op(glu);
@@ -22693,6 +22697,11 @@ static int ggml_cuda_try_fuse_amp_mt_glu(ggml_backend_cuda_context & ctx, const 
         return 0;
     }
     ctx.fusion_stats.mul_mat_glu++;
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (on_x && !logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MT_GLU] gate, up and GLU of several rows in one launch although the result lies on the activation (first: %s, K %lld, %lld rows, %lld columns); GGML_CUDA_AMP_MT_GLU=1 turns it off\n",
+                ggml_type_name(up->src[0]->type), (long long) up->src[0]->ne[0], (long long) up->ne[0], (long long) up->ne[1]);
+    }
     return 2;
 }
 
