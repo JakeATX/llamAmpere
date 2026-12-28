@@ -21,6 +21,7 @@
 #include "../ggml/src/ggml-cuda/win-vram.h"
 #include "test-kv-writer.h"
 #include "ggml-cuda/kv-tier-meta-plan.h"
+#include "ggml-cuda/kv-tier-policy.h"
 #include "llama.h"
 #include "gguf.h"
 #include "ggml-sjkvarn.h"
@@ -136,6 +137,43 @@ static void test_meta_plan_matches_reserve() {
         const auto p = ggml_kv_tier_meta_plan_layer(H, 0, R, true, 0, 256, 300);
         CHECK(p.final_cap == 0 && p.new_bytes == 0 && p.peak_bytes == 0);
     }
+}
+
+static void test_compact_stage_ladder_and_demand_stats() {
+    printf("[A1b] Compact stage ladder, LLAMA_KV_TIER_COMPACT_CUTOVER switch, strip bytes and demand counters\n");
+    CHECK(llama_kv_tier_compact_cutover_on(nullptr));
+    CHECK(llama_kv_tier_compact_cutover_on(""));
+    CHECK(llama_kv_tier_compact_cutover_on("1"));
+    CHECK(llama_kv_tier_compact_cutover_on("on"));
+    CHECK(!llama_kv_tier_compact_cutover_on("0"));
+    CHECK(!llama_kv_tier_compact_cutover_on("off"));
+
+    std::vector<uint32_t> tried;
+    CHECK(llama_kv_tier_compact_stage(5000, [&](uint32_t u) { tried.push_back(u); return false; }) == 0);
+    CHECK((tried == std::vector<uint32_t>{ 4096, 2048, 1024, 512, 256, 128 }));
+    // the planned size was refused already, so the search starts below it and stops at the first size that fits
+    tried.clear();
+    CHECK(llama_kv_tier_compact_stage(4096, [&](uint32_t u) { tried.push_back(u); return u <= 1024; }) == 1024);
+    CHECK((tried == std::vector<uint32_t>{ 2048, 1024 }));
+    CHECK(llama_kv_tier_compact_stage(3000, [](uint32_t) { return true; }) == 2048);
+    CHECK(llama_kv_tier_compact_stage(4096, [](uint32_t u) { return u <= 200; }) == 128);
+    CHECK(llama_kv_tier_compact_stage(128, [](uint32_t) { return true; }) == 0);
+
+    const size_t head_rec = 35328; // one 4/4 SJ-KVaRN record of a 256-wide head
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_lsa_strip(1, head_rec)) == 4192);
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_lsa_strip(4, 4 * head_rec)) == 16768);
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_qsa(2, 2 * head_rec)) == 2096);
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_lsa_page(2, 2 * head_rec)) == 2 * head_rec);
+
+    // three rows select the same unit of a full stage in epoch 7, one more in epoch 8: two host reads
+    uint32_t last = 0, n_overflow = 0;
+    for (uint32_t epoch : { 7u, 7u, 7u, 8u }) {
+        n_overflow += ggml_kv_tier_overflow_is_new(last, epoch) ? 1 : 0;
+        last = epoch;
+    }
+    CHECK(n_overflow == 2);
+    CHECK(ggml_kv_tier_demand_misses(5, 7, 2) == 14);
+    CHECK(ggml_kv_tier_demand_misses(0, 0, 0) == 0);
 }
 
 static void test_vram_band_and_hard_caps() {
@@ -1502,6 +1540,18 @@ static void test_cuda_importance_clock_2hit_and_protect(const cuda_tier_procs & 
         CHECK(n_hot >= 1 && n_hot <= 4);
         CHECK(n_stage == 4);
         CHECK(n_host >= 2);
+
+        // every unit twice in one resolve: a unit left on the host is one overflow, not two
+        int32_t twice[20], ttbl[20] = {};
+        for (int i = 0; i < 20; ++i) twice[i] = i % 10;
+        llama_kv_tier_stats st0{}, st1{};
+        CHECK(p.get_stats(buf, &st0));
+        CHECK(p.test_resolve(buf, t, twice, nullptr, 20, ttbl, nullptr, 0));
+        CHECK(p.get_stats(buf, &st1));
+        const int left = int(std::count(ttbl, ttbl + 10, -1));
+        CHECK(left > 0);
+        CHECK(st1.stage_overflow - st0.stage_overflow == uint64_t(left));
+        CHECK(st1.demand_misses - st0.demand_misses >= uint64_t(left));
     }
 
     ggml_backend_buffer_free(buf);
@@ -5067,6 +5117,7 @@ static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs &
 
 int main() {
     test_meta_plan_matches_reserve();
+    test_compact_stage_ladder_and_demand_stats();
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
     test_host_ram_5gib_floor_veto();

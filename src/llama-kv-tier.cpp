@@ -544,8 +544,8 @@ bool llama_kv_tier_runtime::attach(
     }
 
     LLAMA_LOG_INFO("%s: [KV-TIER] attached Stage 1 VMM buffer (%u layers, %u/%u initial groups mapped, "
-            "unit=%u cells, heads=%u, floor=%lld cells, 0 MiB pinned RAM, free=%.0f/%.0f MiB)\n",
-            __func__, n_layers, e.mapped_groups, total_records, spec.unit_cells, spec.heads_local,
+            "unit=%u cells, heads=%u, strip_bytes=%zu, floor=%lld cells, 0 MiB pinned RAM, free=%.0f/%.0f MiB)\n",
+            __func__, n_layers, e.mapped_groups, total_records, spec.unit_cells, spec.heads_local, llama_kv_tier_strip_bytes(spec),
             (long long) (e.floor_cells > 0 ? e.floor_cells : llama_kv_tier_cfg().floor_cells),
             double(dfree) / (1024.0 * 1024.0), double(dtotal) / (1024.0 * 1024.0));
     entries.push_back(e);
@@ -1161,21 +1161,12 @@ bool llama_kv_tier_runtime::evaluate(
                         const int64_t peak_borrow = late_cutover_on() || e.tight_cutover ? llama_kv_tier_cutover_peak_borrow(dec.eff_reserve_bytes) : 0;
                         const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - (dec.eff_reserve_bytes - peak_borrow));
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
-                            const char * compact_env = std::getenv("LLAMA_KV_TIER_COMPACT_CUTOVER");
-                            const bool compact_on = compact_env != nullptr && compact_env[0] != '\0' && std::atoi(compact_env) != 0;
+                            const bool compact_on = llama_kv_tier_compact_cutover_on(std::getenv("LLAMA_KV_TIER_COMPACT_CUTOVER"));
                             const uint32_t orig_stage = dec.stage_units;
-                            uint32_t kept_stage = 0u;
-                            if (compact_on) {
-                                constexpr uint32_t k_compact_stages[] = { 256u, 128u };
-                                for (uint32_t cs : k_compact_stages) {
-                                    if (cs < orig_stage &&
-                                        est_fn(e.buf, dec.target_hot_units, cs, clamped_need, &plan_est) &&
-                                        int64_t(plan_est.cutover_peak_extra_bytes) <= raw_free_headroom) {
-                                        kept_stage = cs;
-                                        break;
-                                    }
-                                }
-                            }
+                            const uint32_t kept_stage = !compact_on ? 0u : llama_kv_tier_compact_stage(orig_stage, [&](uint32_t units) {
+                                return est_fn(e.buf, dec.target_hot_units, units, clamped_need, &plan_est) &&
+                                       int64_t(plan_est.cutover_peak_extra_bytes) <= raw_free_headroom;
+                            });
                             dec.stage_units = kept_stage;
                             if (kept_stage == 0u) {
                                 dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer

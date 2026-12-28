@@ -59,9 +59,9 @@ struct ggml_cuda_tiered_map {
     uint32_t              * stage_hit;         // [stage_n] R5-H4: 1 if ahead stage slot was selected and stayed in stage this resolve
     int32_t               * ahead_ctl_dev;     // [4] mapped pinned host control: [0]=armed, [1]=reset_done, [2]=assign_done, [3]=pad
     uint32_t              * pf_slot_epoch;     // [slots] target own-epoch tag for units prefetched by GGML_OP_LSA_PREFETCH
-    uint32_t              * prev_unit;         // [total_units] last own-resolve epoch that selected each unit (GGML_LSA_PREFETCH_PREV)
-    uint64_t              * pf_stats;          // [4] device counters: [0]=calls, [1]=assigned, [2]=hits, [3]=own_resolves
-    uint64_t              * pf_stats_host;     // [4] mapped pinned host mirror updated at end of prefetch/own assign (0-sync readback)
+    uint32_t              * overflow_epoch;    // [total_units] last own-resolve epoch in which the unit was read from host in place (counted once)
+    uint64_t              * pf_stats;          // [KV_TIER_PF_STAT_WORDS] device counters, see kv-tier-buf.cu
+    uint64_t              * pf_stats_host;     // mapped pinned host mirror updated at end of prefetch/own assign (0-sync readback)
 };
 
 static_assert(offsetof(ggml_cuda_tiered_map, base) == 0,
@@ -98,6 +98,9 @@ struct ggml_kv_tier_stats {
     uint64_t own_resolves      = 0;
     bool     use_device_map    = false;
     bool     chunked_pin       = false;
+    uint64_t demand_misses     = 0; // units the resolves read from the host master (hot copy, stage copy or in place)
+    uint64_t promoted_hits     = 0; // prefetched units promoted from the stage to a hot slot
+    uint64_t stage_overflow    = 0; // units read from the host master in place because the stage was full or absent
 };
 
 struct ggml_kv_tier_budget_est {

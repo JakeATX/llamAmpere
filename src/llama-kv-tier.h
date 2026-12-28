@@ -85,6 +85,9 @@ struct llama_kv_tier_stats {
     uint64_t own_resolves      = 0;
     bool     use_device_map    = false;
     bool     chunked_pin       = false;
+    uint64_t demand_misses     = 0; // units the resolves read from the host master (hot copy, stage copy or in place)
+    uint64_t promoted_hits     = 0; // prefetched units promoted from the stage to a hot slot
+    uint64_t stage_overflow    = 0; // units read from the host master in place because the stage was full or absent
 };
 
 // ABI-compatible with ggml_kv_tier_budget_est in ggml/src/ggml-cuda/kv-tier-buf.cuh.
@@ -149,6 +152,32 @@ static inline llama_kv_tier_spec llama_kv_tier_spec_plain(uint32_t heads_local, 
     s.ptr_tag         = 2;
     s.allow_stage     = true;
     return s;
+}
+
+// Bytes of one unit (strip) across the KV heads of this device: what one demand miss reads from the host master.
+static inline size_t llama_kv_tier_strip_bytes(const llama_kv_tier_spec & spec) {
+    return size_t(spec.heads_local) * spec.unit_head_bytes;
+}
+
+// LLAMA_KV_TIER_COMPACT_CUTOVER: on unless set to 0 or off. A cutover whose peak does not fit then keeps a smaller stage instead of none.
+static inline bool llama_kv_tier_compact_cutover_on(const char * env) {
+    if (env == nullptr || std::strcmp(env, "off") == 0) {
+        return env == nullptr;
+    }
+    char * end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    return end == env || v != 0;
+}
+
+// Largest stage below `planned` for which fits(units) holds, 0 if none.
+template <typename FitsFn>
+static inline uint32_t llama_kv_tier_compact_stage(uint32_t planned, FitsFn && fits) {
+    for (uint32_t units : { 4096u, 2048u, 1024u, 512u, 256u, 128u }) {
+        if (units < planned && fits(units)) {
+            return units;
+        }
+    }
+    return 0;
 }
 
 // Calibrated VRAM headroom band matching llama_lsa_adapt_vram_band() (feat/v09-lsa-adapt-floor):
