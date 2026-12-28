@@ -47,6 +47,11 @@ int main() {
     using gate = common_forced_gate;
     {
         gate g;
+        CHECK(g.width(0) == 0 && g.width(1) == 7 && g.width(2) == 0 && g.width(3) == 0 && !g.begin(2) && !g.worth(2, 100.0));
+        g.gate = false;
+        CHECK(!g.begin(2)); // the limit holds without the gate
+        g.gate  = true;
+        g.users = 2;
         CHECK(g.width(0) == 0 && g.width(1) == 7 && g.width(2) == 3 && g.width(3) == 0 && g.width(16) == 0);
         CHECK(!g.begin(0) && !g.begin(3) && !g.worth(3, 100.0) && !g.observe(gate::FORCED, 3, 1000, 9, 9));
         g.rows = 0;
@@ -70,11 +75,13 @@ int main() {
     }
     {   // the promise is not kept: seen from the tokens that came out
         gate g;
+        g.users = 2;
         const auto r = run(g, 2, 7000, 12000, 6.0, 2.5, 20000, 0.0, 0.1);
         CHECK(r.forced < 120 && r.saved(2, 7000) > -0.01 && g.last_window.expected > 0.2 && g.last_window.measured < 0.0);
     }
     {   // pays by itself, but the round after it costs more than that
         gate g;
+        g.users = 2;
         const auto r = run(g, 2, 7000, 10000, 4.0, 4.0, 20000, 6000.0, 0.1);
         CHECK(r.forced < 120 && r.saved(2, 7000) > -0.01);
         // and it comes back when that changes
@@ -82,11 +89,13 @@ int main() {
     }
     {   // breaking even is not enough; the other number of users is judged by itself
         gate g;
+        g.users = 2;
         CHECK(run(g, 2, 7000, 14000, 4.0, 4.0, 20000).forced < 120);
         CHECK(run(g, 1, 6500, 8500, 4.0, 4.0, 300).forced > 80);
     }
     {   // loses even with every token right: rounds that would refuse it are plain ones, not only without forced text
         gate g;
+        g.users = 2;
         const auto r = run(g, 2, 5300, 22000, 8.0, 8.0, 20000, 0.0, 0.1);
         CHECK(r.forced <= 6*(gate::N_WINDOW + 1) && r.plain > 19000 && r.saved(2, 5300) > -0.01);
         // timed anew after them: comes back when a forced round has become fast enough
@@ -103,10 +112,16 @@ int main() {
         gate g;
         run(g, 1, 6500, 8500, 4.0, 4.0, 100);
         const auto n = g.st[1].plain.n;
-        CHECK(!g.begin(3));
-        g.skip();
+        const auto s = g.st[1];
+        for (int i = 0; i < 500; i++) {
+            CHECK(!g.begin(2));
+            g.skip();
+        }
+        // alone again: goes on where it stopped, without learning anew
+        CHECK(g.st[1].left == s.left && g.st[1].n == s.n && g.begin(1) == (s.left == 0));
         g.observe(gate::PLAIN, 1, 90000, 1, 0);
         CHECK(g.st[1].plain.n == n);
+        CHECK(run(g, 1, 6500, 8500, 4.0, 4.0, 60).forced >= 19);
     }
     // share of right tokens: starts at 3 of 4, follows the reply
     CHECK(gate::share(0, 0) == 0.75 && gate::share(0, 40) < 0.1 && gate::share(40, 40) > 0.95);

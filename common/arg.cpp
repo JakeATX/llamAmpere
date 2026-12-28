@@ -6758,7 +6758,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-grammar-forced"},
         "with a grammar (JSON schema, tool calls): cut each speculative draft after the first token the grammar rejects, "
-        "and fill the draft up to its maximum length with the tokens the grammar forces (default: off)",
+        "and fill the draft up to its maximum length with the tokens the grammar forces; without a draft model these tokens are the "
+        "whole draft, and only while one user is active (default: off)",
         [](common_params & params) {
             params.speculative.grammar_forced = true;
         }

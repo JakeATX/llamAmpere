@@ -2,8 +2,10 @@
 
 // Forced text without a draft model (--spec-grammar-forced): how many tokens a round drafts, and whether it pays.
 //
-// Users. Only one or two. A target with one KV stream per user runs one pass over the weights for every different number of
-// rows in the batch, and with three or more users even right guesses do not pay for the wider rounds.
+// Users. Only while one user is active. As soon as a second one reads or writes, all rounds are plain ones, and forced text goes
+// on when he has left, also in the middle of a reply. With two users the wider passes do not pay on every model, and the rounds
+// that look for forced text and then take none cost time too. LLAMA_SPEC_FORCED_USERS=2 allows two. With three or more even
+// right guesses do not pay.
 //
 // Width. The kernels for few rows take 8 rows, one more row makes a pass about twice as slow, so the users share 8 rows: 7
 // tokens for one user, 3 for each of two. Short drafts are filled up when there are two. LLAMA_SPEC_FORCED_ROWS sets another
@@ -23,7 +25,7 @@
 
 struct common_forced_gate {
     static constexpr int N_MAX     = 7;    // forced tokens of a round, one user
-    static constexpr int N_USERS   = 2;
+    static constexpr int N_USERS   = 2;    // most that LLAMA_SPEC_FORCED_USERS can allow
     static constexpr int N_LEARN   = 12;   // plain rounds before the first forced one, and at a refresh
     static constexpr int N_WINDOW  = 8;    // forced rounds that are judged together
     static constexpr int N_REFRESH = 512;  // rounds until the plain ones are timed again
@@ -67,8 +69,9 @@ struct common_forced_gate {
         double us = 0.0, us_plain_equal = 0.0, us_plain_expected = 0.0, us_expected = 0.0;
     };
 
-    int  rows = 8;
-    bool gate = true;
+    int  users = 1;
+    int  rows  = 8;
+    bool gate  = true;
     std::array<state, N_USERS + 1> st;
     int    last_users = 0; // the round before, 0 = none that counts
     kind   last_kind  = PLAIN;
@@ -77,6 +80,9 @@ struct common_forced_gate {
 
     static common_forced_gate from_env() {
         common_forced_gate g;
+        if (const char * e = std::getenv("LLAMA_SPEC_FORCED_USERS"); e && *e) {
+            g.users = std::min(N_USERS, std::max(1, std::atoi(e)));
+        }
         if (const char * e = std::getenv("LLAMA_SPEC_FORCED_ROWS"); e && *e) {
             g.rows = std::max(0, std::atoi(e));
         }
@@ -88,7 +94,7 @@ struct common_forced_gate {
 
     // drafted tokens of every user in a round of n users
     int width(int n) const {
-        if (n < 1 || n > N_USERS) {
+        if (n < 1 || n > users) {
             return 0;
         }
         return n == 1 || rows == 0 ? N_MAX : std::min(N_MAX, std::max(0, rows/n - 1));
