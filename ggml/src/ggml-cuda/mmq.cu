@@ -107,7 +107,7 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q3_K: {
             static const bool q8_layout = [] {
                 const char * e = getenv("GGML_CUDA_MMQ_Q3K_Q8");
-                return e == nullptr || atoi(e) != 0;
+                return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
             }();
             if (q8_layout) {
                 mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
