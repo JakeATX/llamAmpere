@@ -487,6 +487,10 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
 
+    // Streaming state copied from task_result_state: the blocks that earlier chunks opened
+    bool thinking_block_started = false;
+    bool text_block_started     = false;
+
     // for OpenAI Responses API
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
@@ -502,6 +506,9 @@ struct server_task_result_cmpl_final : server_task_result {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
         keepthink_attach(); // [KEEPTHINK]
+
+        thinking_block_started = state.thinking_block_started;
+        text_block_started     = state.text_block_started;
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
