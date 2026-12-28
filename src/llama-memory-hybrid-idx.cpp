@@ -1130,7 +1130,7 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
 }
 
 // fork (Q4ARCH-G4): keep attention and indexer sink counts identical so apply_ubatch and state save/restore stay in lockstep;
-// enable dryrun_keep when mirrored by a windowed indexer cache so prepare() cannot drop cells on mem_attn while mem_idx keeps them.
+// a windowed indexer cache mirrors mem_attn: both then keep the whole dry run of prepare(), also under the first-fit placement.
 void llama_memory_hybrid_idx::set_swa_sink(uint32_t n) {
     get_mem_attn()->set_swa_sink(n);
     if (mem_idx) {
