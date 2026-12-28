@@ -75,12 +75,14 @@
 // in the 256-pt Hadamard basis with identity slots and no sealed body, so its attention is a plain FA node over the
 // first n_kv rows (the mask width) with Q rotated before it and the output un-rotated after it (V is rotated too);
 // that node takes the ordinary dead-tile-skipping FA kernels instead of the SJ stream kernel, which walks every slot.
-static bool llm_sj_swa_plain_enabled() {
-    static const bool on = [] {
+// LLAMA_SJ_SWA_PLAIN=2: only for two tokens and more; one token then goes through the SJ launch, which rotates the output
+// itself and walks the strips with visible cells ([SWA_ARC])
+static bool llm_sj_swa_plain_enabled(const uint32_t n_tokens) {
+    static const int from = [] {
         const char * e = std::getenv("LLAMA_SJ_SWA_PLAIN");
-        return !(e && e[0] == '0' && e[1] == '\0');
+        return e && *e ? atoi(e) : 1;
     }();
-    return on;
+    return from > 0 && n_tokens >= (uint32_t) from;
 }
 
 // SJSWAPLAIN4: the plain node is limited to q8_0 SWA staging. With tq6_0 staging (fused write rotation) the plain arm
@@ -7378,7 +7380,7 @@ ggml_tensor * llm_graph_context::build_attn_read(
     const bool sj_swa_plain = is_sj_kvarn && sj_wush == nullptr && mctx_cur->is_sj_kvarn_swa() &&
         mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && inp->sj_kvarn_n_kv_streams.size() <= 1 &&
         inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() && inp->lsa_kq_mask == nullptr &&
-        !cparams.training && cparams.flash_attn && llm_sj_swa_plain_enabled() &&
+        !cparams.training && cparams.flash_attn && llm_sj_swa_plain_enabled(ubatch.n_tokens) &&
         llm_sj_swa_plain_type_ok(mctx_cur->type_k(), mctx_cur->type_v());
     const bool sj_kvarn_fused_rot = is_sj_kvarn && !sj_swa_plain && sj_wush == nullptr &&
         mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && ggml_sj_kvarn_fused_rot_enabled();
@@ -10738,7 +10740,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const bool sj_swa_plain = is_sj_kvarn && sj_wush == nullptr && mctx_cur->is_sj_kvarn_swa() &&
         mctx_cur->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 && inp->sj_kvarn_n_kv_streams.size() <= 1 &&
         inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty() && inp->lsa_kq_mask == nullptr &&
-        !cparams.training && cparams.flash_attn && kq_b == nullptr && llm_sj_swa_plain_enabled() &&
+        !cparams.training && cparams.flash_attn && kq_b == nullptr && llm_sj_swa_plain_enabled(ubatch.n_tokens) &&
         llm_sj_swa_plain_type_ok(mctx_cur->type_k(), mctx_cur->type_v());
     // SJKV128: head pairs rotate each 128-wide half on its own (block-diagonal 128-point transform, ggml_turbo_wht group
     // 128): a 256-point Hadamard would mix the two heads' channels before the 4-bit codec, and Q keeps its zero half in
@@ -11494,7 +11496,7 @@ static ggml_tensor * build_attn_iswa_impl(
         GGML_ASSERT(desc != nullptr && (q_cur->ne[0] == 256 || q_cur->ne[0] == 512));
         // SJSWAPLAIN: the sliding-window half reads the main SWA rows as a plain FA node too (same rule as the main model)
         const bool swa_plain = is_swa && sj_src->is_sj_kvarn_swa() && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
-                kq_mask && kq_mask->type == GGML_TYPE_F16 && gctx.cparams.flash_attn && llm_sj_swa_plain_enabled() &&
+                kq_mask && kq_mask->type == GGML_TYPE_F16 && gctx.cparams.flash_attn && llm_sj_swa_plain_enabled(UINT32_MAX) && /* no arc for the drafter */
                 llm_sj_swa_plain_type_ok(sj_src->type_k(), sj_src->type_v());
         const bool fused_rot = !swa_plain && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
                 ggml_sj_kvarn_fused_rot_enabled();
