@@ -629,15 +629,17 @@ void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const * tensors, const size_t n
         }
     }
 
-    const int prev_dev = ggml_cuda_get_device();
-    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
-        if (dev_touched[d]) {
-            ggml_cuda_set_device(d);
-            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (n_repacked > 0) { // without a card the device query below aborts
+        const int prev_dev = ggml_cuda_get_device();
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            if (dev_touched[d]) {
+                ggml_cuda_set_device(d);
+                CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+            }
         }
-    }
-    if (prev_dev >= 0 && prev_dev < ggml_cuda_info().device_count) {
-        ggml_cuda_set_device(prev_dev);
+        if (prev_dev >= 0 && prev_dev < ggml_cuda_info().device_count) {
+            ggml_cuda_set_device(prev_dev);
+        }
     }
 
     GGML_LOG_INFO("[Q8P] planar Q8_0: %d matrices, %.2f MiB, +0 MiB\n",
