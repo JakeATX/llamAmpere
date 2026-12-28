@@ -3,6 +3,7 @@
 // one free range, and the LRU make-room loop the server runs (evict oldest until the new state fits) always ends
 // with the state placed when it is no larger than the pool.
 
+#include "server-idle-save.h"
 #include "server-park-arena.h"
 
 #include <cstdio>
@@ -94,7 +95,35 @@ static int test_random(uint32_t seed) {
     return 0;
 }
 
+// when the background save of idle chats takes a pool, how large, and what may leave it for a new copy
+static int test_idle_save() {
+    typedef server_idle_save S;
+    const uint64_t G = 1ull << 30, M = 1ull << 20;
+    CHECK(S::pool_auto_mib(64 * G, 46 * G) == 8192); // an eighth of the RAM
+    CHECK(S::pool_auto_mib(64 * G, 12 * G) == 3072); // a quarter of what is free
+    CHECK(S::pool_auto_mib(64 * G,  7 * G) == 1024); // the last 6 GiB stay
+    CHECK(S::pool_auto_mib(64 * G,  6 * G + 511 * M) == 0);
+    CHECK(S::pool_auto_mib(16 * G, 6 * G) == 0);
+    CHECK(S::pool_auto_mib(0, 0) == 0);
+    // a chat that fills a slot of 262,144 tokens, from one of 100,000: only the cells grow
+    const size_t full = S::full_chat_bytes(828 * M, 88 * M, 100000, 262144);
+    CHECK(full / M >= 2027 && full / M <= 2028);
+    CHECK(S::full_chat_bytes(828 * M, 0, 100000, 262144) > 2 * G);
+    CHECK(S::full_chat_bytes(828 * M, 88 * M, 100000, 32768) == 828 * M); // never less than the chat itself
+    CHECK(S::full_chat_bytes(10 * M, 20 * M, 0, 4096) == 10 * M);
+    // a chat without a slot goes only into the RAM cache; a copy goes unless its slot is taken before the new one's
+    CHECK(S::may_leave(false, false, false, false) == S::room::move);
+    CHECK(S::may_leave(true, false, false, false) == S::room::drop);
+    CHECK(S::may_leave(true, true, true, false) == S::room::drop);
+    CHECK(S::may_leave(true, true, false, true) == S::room::drop);
+    CHECK(S::may_leave(true, true, false, false) == S::room::keep);
+    return 0;
+}
+
 int main() {
+    if (test_idle_save()) {
+        return 1;
+    }
     if (test_basic()) {
         return 1;
     }

@@ -4626,6 +4626,7 @@ private:
 
     server_idle_save                               idle_save;           // background save of idle chats (LLAMA_SERVER_SAVE_IDLE)
     size_t                                         park_pool_cap = 0;   // most the pool may take when it is allocated at first use
+    size_t                                         park_pool_cache = 0; // limit of the RAM prompt cache when that pool is given up
     std::future<std::unique_ptr<server_park_pool>> park_pool_next;      // that allocation (page-locking takes a second or two)
 
     // LLAMA_SERVER_WARM_STAGGER (default off): staggered warm prefill, see server-warm-stagger.h
@@ -6605,14 +6606,20 @@ private:
             idle_save = {};
             idle_save.read_env();
             park_pool_cap = 0;
+            park_pool_cache = 0;
             if (!params_base.cache_idle_slots || params_base.cache_ram_mib == 0) {
-                idle_save.mode = 0;
-            }
-            if (idle_save.mode > 0 && params_base.park_mib < 0 && getenv("LLAMA_SERVER_PARK_MIB") == nullptr) {
-                uint64_t total = 0, avail = 0;
-                common_host_memory(total, avail);
-                avail -= std::min<uint64_t>(avail, llama_model_moe_unpinned_size(model_tgt));
-                park_pool_cap = (size_t) server_idle_save::pool_auto_mib(total, avail) << 20;
+                idle_save_off("it needs the RAM prompt cache and --cache-idle-slots");
+            } else if (idle_save.mode > 0 && !park_pool) {
+                if (params_base.park_mib >= 0 || getenv("LLAMA_SERVER_PARK_MIB") != nullptr) {
+                    idle_save_off("there is no park pool");
+                } else {
+                    uint64_t total = 0;
+                    const uint64_t avail = idle_save_ram(total);
+                    park_pool_cap = (size_t) server_idle_save::pool_auto_mib(total, avail) << 20;
+                    if (park_pool_cap == 0) {
+                        idle_save_off(string_format("%zu of %zu MiB of host memory are free, too little for a pool", (size_t) (avail >> 20), (size_t) (total >> 20)));
+                    }
+                }
             }
         }
         const uint64_t unpinned_host = llama_model_moe_unpinned_size(model_tgt);
@@ -6643,28 +6650,42 @@ private:
                     ggml_backend_dev_memory(cpu_dev, &explicit_free, &explicit_total);
                 }
             }
-            if (park_pool_cap > 0 && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
-                avail_host -= std::min<uint64_t>(avail_host, park_pool_cap);
-                unpinned_why += ", " + std::to_string(park_pool_cap >> 20) + " MiB kept for the background save of idle chats";
-            }
             const bool fit_ram = params_base.fit_params || params_base.fit_ram_only;
             std::string why;
-            if (have_avail_host && avail_host == 0 && !fit_ram && cache_ram_mib == COMMON_CACHE_RAM_AUTO) {
-                // Never pass 0 as "unknown" to common_prompt_cache_ram_auto_mib() (which would skip the
-                // half-of-available clamp and jump to the full 8-12 GiB tier!).
-                cache_ram_mib = 0;
-                why = "no free host RAM left after reserving expert/KV budgets";
-            } else {
-                cache_ram_mib = common_fit_prompt_cache_ram_mib(total_host, avail_host,
-                        cache_ram_mib, fit_ram, why, explicit_free);
+            const auto size_cache = [&](uint64_t avail) {
+                int32_t mib = params_base.cache_ram_mib;
+                if (have_avail_host && avail == 0 && !fit_ram && mib == COMMON_CACHE_RAM_AUTO) {
+                    // Never pass 0 as "unknown" to common_prompt_cache_ram_auto_mib() (which would skip the
+                    // half-of-available clamp and jump to the full 8-12 GiB tier!).
+                    mib = 0;
+                    why = "no free host RAM left after reserving expert/KV budgets";
+                } else {
+                    mib = common_fit_prompt_cache_ram_mib(total_host, avail,
+                            mib, fit_ram, why, explicit_free);
+                }
+                if (!fit_ram && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO &&
+                        (llama_model_moe_arena_size(model_tgt) > 0 || llama_model_moe_unpinned_size(model_tgt) > 0)) {
+                    const uint64_t reserve = 11ull << 30;
+                    const uint64_t spare = avail > reserve ? avail - reserve : 0;
+                    mib = (int32_t) std::min<uint64_t>(mib, spare >> 20);
+                    why += ", expert arena keeps 11 GiB host headroom";
+                }
+                return mib;
+            };
+            if (park_pool_cap > 0) {
+                // the pool for the background save of idle chats comes out of the RAM that an auto-sized cache would get
+                const int32_t alone = size_cache(avail_host);
+                const int32_t with  = params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO ? size_cache(avail_host - std::min<uint64_t>(avail_host, park_pool_cap)) : alone;
+                if (with <= 0 && alone > 0) {
+                    park_pool_cap = 0;
+                    idle_save_off("the free host memory is not enough for its pool beside the RAM prompt cache");
+                } else {
+                    park_pool_cache = (size_t) std::max(0, alone) << 20;
+                    unpinned_why += ", " + std::to_string(park_pool_cap >> 20) + " MiB kept for the background save of idle chats";
+                }
             }
-            if (!fit_ram && params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO &&
-                    (llama_model_moe_arena_size(model_tgt) > 0 || llama_model_moe_unpinned_size(model_tgt) > 0)) {
-                const uint64_t reserve = 11ull << 30;
-                const uint64_t spare = avail_host > reserve ? avail_host - reserve : 0;
-                cache_ram_mib = (int32_t) std::min<uint64_t>(cache_ram_mib, spare >> 20);
-                why += ", expert arena keeps 11 GiB host headroom";
-            }
+            why.clear();
+            cache_ram_mib = size_cache(avail_host - std::min<uint64_t>(avail_host, params_base.cache_ram_mib == COMMON_CACHE_RAM_AUTO ? park_pool_cap : 0));
             why += unpinned_why;
             SRV_INF("prompt cache RAM tier: %d MiB (%s; set --cache-ram N to override, 0 disables it)\n",
                     cache_ram_mib, why.c_str());
@@ -6679,12 +6700,11 @@ private:
             park_pool.reset();
         }
         if (!prompt_cache) {
-            idle_save.mode = 0;
-            park_pool_cap  = 0;
+            idle_save_off("the RAM prompt cache was sized to 0");
         }
         if (idle_save.mode > 0) {
             SRV_INF("idle chats are saved in the background (LLAMA_SERVER_SAVE_IDLE=%d), pool %s %zu MiB\n", idle_save.mode,
-                    park_pool ? "of" : park_pool_cap > 0 ? "at first use, up to" : "off,", (park_pool ? park_pool->capacity() : park_pool_cap) >> 20);
+                    park_pool ? "of" : "at first use, up to", (park_pool ? park_pool->capacity() : park_pool_cap) >> 20);
         }
         if (prompt_cache && params_base.cache_evict_value) {
             prompt_cache->evict_value = true;
@@ -8250,6 +8270,27 @@ private:
 
     // --- background save of idle chats, see server-idle-save.h ---
 
+    // The server then does what it does without the switch: idle chats are saved when their slot is needed.
+    void idle_save_off(const std::string & why) {
+        if (idle_save.mode > 0) {
+            SRV_INF("background save of idle chats: off, %s\n", why.c_str());
+        }
+        idle_save.mode = 0;
+        park_pool_cap  = 0;
+        if (prompt_cache && prompt_cache->limit_size > 0 && park_pool_cache > prompt_cache->limit_size) {
+            prompt_cache->limit_size = park_pool_cache; // what was held back for the pool
+        }
+        park_pool_cache = 0;
+    }
+
+    // host memory that is free for a pool: not what experts in the file cache and the host part of the KV tier will need
+    uint64_t idle_save_ram(uint64_t & total) const {
+        uint64_t avail = 0;
+        common_host_memory(total, avail);
+        const uint64_t due = llama_model_moe_unpinned_size(model_tgt) + (ctx_tgt ? llama_kv_tier_planned_host_bytes(ctx_tgt) : 0);
+        return avail - std::min(avail, due);
+    }
+
     void idle_save_drop(const char * why) {
         auto & j = idle_save;
         if (j.id_slot >= 0) {
@@ -8282,8 +8323,7 @@ private:
             }
             park_pool = park_pool_next.get();
             if (!park_pool) {
-                park_pool_cap = 0;
-                SRV_WRN("%s", "background save: no host memory for the pool, idle chats are saved when their room is needed\n");
+                idle_save_off("the pool could not be allocated");
                 return false;
             }
             SRV_INF("background save: pool of %zu MiB of %s host memory (%s), %zu MiB for checkpoints\n", park_pool->capacity() >> 20,
@@ -8293,14 +8333,22 @@ private:
         if (park_pool_cap == 0) {
             return false;
         }
-        uint64_t total = 0, avail = 0;
-        common_host_memory(total, avail);
-        const uint64_t keep  = 6ull << 30; // other programs may have taken RAM since the start
-        const size_t   bytes = (size_t) std::min<uint64_t>(server_idle_save::pool_bytes(park_pool_cap, state, s.prompt.tokens.size(), llama_n_ctx(ctx_tgt)),
+        uint64_t total = 0;
+        const uint64_t avail    = idle_save_ram(total);
+        const uint64_t keep     = 6ull << 30; // other programs may have taken RAM since the start
+        const size_t   n_tokens = s.prompt.tokens.size();
+        const size_t   bytes    = (size_t) std::min<uint64_t>(server_idle_save::pool_bytes(park_pool_cap, state, n_tokens, llama_n_ctx(ctx_tgt)),
                 avail > keep ? avail - keep : 0);
-        if (bytes < (256ull << 20)) {
-            SRV_WRN("background save: only %zu MiB of host memory are free, no pool\n", (size_t) (avail >> 20));
-            park_pool_cap = 0;
+        // a pool that cannot hold one long chat only costs its RAM: that chat, the one worth keeping, would be read again
+        const size_t fixed = std::min(state, llama_state_seq_get_size_ext(ctx_tgt, s.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) +
+                (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, s.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0));
+        const size_t full  = server_idle_save::full_chat_bytes(state, fixed, n_tokens, s.n_ctx);
+        if (bytes < full && n_tokens < server_idle_save::n_tokens_judge && bytes >= state) {
+            return false; // too short to judge by, a longer chat decides
+        }
+        if (bytes < full) {
+            idle_save_off(string_format("a chat of %d tokens needs %zu MiB, the pool could have %zu MiB (%zu of %zu MiB of host memory are free)",
+                    s.n_ctx, full >> 20, bytes >> 20, (size_t) (avail >> 20), (size_t) (total >> 20)));
             return false;
         }
         const size_t ckpt_cap = (size_t) server_park_ckpt_env_mib((int32_t) (bytes >> 20)) << 20;
@@ -8315,26 +8363,39 @@ private:
         return false;
     }
 
-    // one short step towards room in the pool: the longest unused entry goes. Its chat is still in a slot: it is just dropped.
-    // Otherwise it moves to the RAM prompt cache piece by piece. false = the pool is empty
-    bool idle_save_evict(size_t piece) {
+    // one short step towards room in the pool for a copy of `next`, see server_idle_save::room: a copy that is not needed is
+    // dropped, else the longest unused chat without a slot moves to the RAM prompt cache piece by piece. false = nothing may leave
+    bool idle_save_evict(const server_slot & next, size_t piece) {
         auto & j    = idle_save;
         auto & pool = *park_pool;
-        if (pool.entries.empty()) {
-            return false;
-        }
-        auto it = pool.entries.begin();
-        for (const auto & s : slots) {
-            if ((size_t) it->prompt.tokens.get_common_prefix(s.prompt.tokens) == it->prompt.tokens.size() && it->prompt.loop_passes == s.loop_passes) {
-                pool.erase(it);
+        auto   it   = pool.entries.end();
+        for (auto e = pool.entries.begin(); e != pool.entries.end(); ++e) {
+            auto what = server_idle_save::room::move;
+            for (const auto & s : slots) {
+                if ((size_t) e->prompt.tokens.get_common_prefix(s.prompt.tokens) == e->prompt.tokens.size() && e->prompt.loop_passes == s.loop_passes) {
+                    what = server_idle_save::may_leave(true, !s.is_processing(), s.prompt.tokens.size() > e->prompt.tokens.size(), s.t_last_used > next.t_last_used);
+                    if (what == server_idle_save::room::drop) {
+                        break;
+                    }
+                }
+            }
+            if (what == server_idle_save::room::drop) {
+                pool.erase(e);
                 return true;
             }
+            if (what == server_idle_save::room::move && it == pool.entries.end()) {
+                it = e;
+            }
+        }
+        if (it == pool.entries.end()) {
+            return false;
         }
         if (j.out_uid != it->uid) {
             j.out_uid = it->uid;
             j.out_tgt = {};
             j.out_dft = {};
-            const bool fits = prompt_cache->limit_size == 0 || it->n_span() + it->n_ckpt <= prompt_cache->limit_size;
+            const size_t held = prompt_cache->disk_enabled() ? 0 : prompt_cache->size(); // without a disk tier older chats there would be lost
+            const bool fits = prompt_cache->limit_size == 0 || held + it->n_span() + it->n_ckpt <= prompt_cache->limit_size;
             bool ok = fits && prompt_cache->reserve_ram(it->n_span());
             try {
                 if (ok) {
@@ -8345,8 +8406,11 @@ private:
                 ok = false;
             }
             if (!ok) {
-                pool.evict(prompt_cache.get(), it); // the RAM cache refuses it, or it goes straight to the disk tier
                 j.out_uid = 0;
+                if (!prompt_cache->disk_enabled()) {
+                    return false; // it would be lost
+                }
+                pool.evict(prompt_cache.get(), it); // straight to the disk tier
                 return true;
             }
         }
@@ -8364,7 +8428,7 @@ private:
         }
         std::vector<uint8_t> filled[2] = { std::move(j.out_tgt), std::move(j.out_dft) };
         j.out_uid = 0;
-        auto * cur = prompt_cache->alloc(it->prompt, it->n_tgt, it->n_dft, &it->prompt.checkpoints, std::move(it->spec), filled);
+        auto * cur = prompt_cache->alloc(it->prompt, it->n_tgt, it->n_dft, &it->prompt.checkpoints, it->spec, filled);
         if (cur != nullptr) {
             cur->t_kv_nonempty_us = it->t_kv_nonempty_us;
             cur->n_prompt_prev    = it->n_prompt_prev;
@@ -8377,11 +8441,10 @@ private:
                 prompt_cache->update();
             }
             pool.n_demote++;
-        } else {
-            pool.n_drop++;
+        } else if (!ram_covers(it->prompt)) {
+            return false; // refused after all, it stays
         }
-        SRV_INF("background save: %s a chat of %d tokens (%.1f MiB)\n", cur ? "moved to the RAM prompt cache" : "the RAM prompt cache did not take",
-                it->prompt.n_tokens(), it->n_span() / 1048576.0);
+        SRV_INF("background save: moved to the RAM prompt cache a chat of %d tokens (%.1f MiB)\n", it->prompt.n_tokens(), it->n_span() / 1048576.0);
         pool.erase(it);
         return true;
     }
@@ -8429,6 +8492,9 @@ private:
             return settle(0);
         }
         if (!idle_save_pool(*s, n_tgt + n_dft)) {
+            if (!park_pool_next.valid()) {
+                return settle(0);
+            }
             return 0;
         }
         auto & pool = *park_pool;
@@ -8453,7 +8519,11 @@ private:
             n_ckpt += ckpt.size();
         }
         if ((pool.ckpt_bytes + n_ckpt > pool.ckpt_cap && !pool.entries.empty()) || !pool.take(n_tgt + n_dft, j.off)) {
-            return idle_save_evict(piece / 8) ? 1 : settle(0);
+            if (idle_save_evict(*s, piece / 8)) {
+                return 1;
+            }
+            SLT_INF(*s, "background save: no copy ahead of time (%.1f MiB), the pool is full of chats that are kept nowhere else\n", (n_tgt + n_dft) / 1048576.0);
+            return settle(0);
         }
         s->idle_tries++;
         j.id_slot = s->id;
