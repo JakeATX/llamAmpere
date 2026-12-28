@@ -3804,9 +3804,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     if (w_s) {
         const int64_t n_expert = w_s->ne[0];
         const int64_t n_tokens = cur->ne[2];
-        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-        s = ggml_get_rows(ctx0, s, ids);
+        // LLAMA_MOE_SCALE_IDS=1 (off until measured): the scales are read with a flat list of ids, no copy of the table for each token. The same values
+        static const bool flat = [] { const char * e = getenv("LLAMA_MOE_SCALE_IDS"); return e != nullptr && atoi(e) != 0; }();
+        ggml_tensor * s;
+        if (flat && ggml_is_contiguous(ids) && ids->ne[2] == 1 && ids->ne[3] == 1) {
+            s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, w_s, 1, n_expert), ggml_reshape_1d(ctx0, ids, ggml_nelements(ids)));
+            s = ggml_reshape_3d(ctx0, s, 1, ids->ne[0], ids->ne[1]);
+        } else {
+            s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            s = ggml_get_rows(ctx0, s, ids);
+        }
         res = ggml_mul(ctx0, res, s);
     }
     // [UPSYNC] auto scales of an upstream file: per tensor [1], per expert [n_expert] or per channel and expert [n_out, n_expert]
