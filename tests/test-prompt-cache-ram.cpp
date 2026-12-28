@@ -119,6 +119,13 @@ int main() {
             h.spare = 0;
             h.pc.ram_give_back(later());
             CHECK(h.pc.states.empty() && on_disk() == 4);
+            // under the floor between two looks: a drop for the limit is written, too
+            h.spare = 100*MiB;
+            for (int i = 0; i < 2; ++i) { CHECK(h.save(6)); }
+            h.spare = 0;
+            h.pc.t_ram_check = INT64_MAX;
+            h.pc.update();
+            CHECK(h.pc.states.size() == 1 && on_disk() == 5);
         }
         std::error_code ec;
         fs::remove_all(dir, ec);

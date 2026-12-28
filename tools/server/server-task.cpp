@@ -2916,7 +2916,11 @@ void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iter
     }
 
     if (disk_enabled()) {
+        // free RAM can be under its floor at a drop for the limit, too
+        const bool ram_short_before = ram_short;
+        ram_short = ram_short || (ram_follow && ram_available() < ram_floor);
         disk_spill_evicted(*it);
+        ram_short = ram_short_before;
     }
 
     states.erase(it);
