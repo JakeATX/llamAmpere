@@ -10,6 +10,7 @@
 #include "sampling.h"
 
 #include <deque>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -33,6 +34,10 @@ struct server_realtime_deps {
 // a realtime conversation over websocket, for models that answer after the audio (e.g. LFM3-Audio):
 // the audio is prefilled as it arrives, responses follow output_modalities or the model's own switching
 void server_realtime_conversation(const server_realtime_deps & deps, server_http_context::ws_conn & conn);
+
+// Sets the status of every item of a finished response and returns the status of the response. call_items: tool call -> item.
+// The calls from cut_call on were cut off (npos: none), only they are incomplete
+std::string server_realtime_set_status(json & output, const std::map<size_t, int> & call_items, size_t cut_call, bool cancelled);
 
 // one control of a realtime conversation
 struct server_realtime_op {

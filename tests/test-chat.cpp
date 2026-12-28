@@ -8,6 +8,7 @@
 #include "../src/llama-grammar.h"
 #include "../src/unicode.h"
 #include "../tools/server/server-chat.h"
+#include "../tools/server/server-realtime.h"
 #include "../tools/server/server-task.h"
 #include "chat-auto-parser.h"
 #include "chat.h"
@@ -11021,6 +11022,24 @@ static void test_refused_output() {
               << " for their nesting; in 3 formats " << n_cut << " times after a call was streamed in part, " << n_after << " times text came after a call" << '\n';
 }
 
+// Only the cut calls of a realtime response are incomplete, a whole call beside them is completed
+static void test_realtime_status() {
+    LOG_DBG("%s\n", __func__);
+
+    const auto check = [](size_t cut_call, bool cancelled, const std::vector<std::string> & items, const std::string & status) {
+        json output = json::array({ json{{"type", "message"}}, json{{"type", "function_call"}}, json{{"type", "function_call"}} });
+        assert_equals(status, server_realtime_set_status(output, { { 0, 1 }, { 1, 2 } }, cut_call, cancelled));
+        for (size_t i = 0; i < items.size(); ++i) {
+            assert_equals(items[i], output.at(i).at("status").get<std::string>());
+        }
+    };
+    check(std::string::npos, false, { "completed", "completed", "completed" }, "completed");
+    check(1, false, { "completed", "completed", "incomplete" }, "incomplete");
+    check(0, false, { "completed", "incomplete", "incomplete" }, "incomplete");
+    check(1, true, { "cancelled", "cancelled", "cancelled" }, "cancelled");
+    check(std::string::npos, true, { "cancelled", "cancelled", "cancelled" }, "cancelled");
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -11119,6 +11138,7 @@ int main(int argc, char ** argv) {
         test_template_output_peg_parsers(detailed_debug);
         test_incremental_stream_fuzz();
         test_refused_output();
+        test_realtime_status();
         std::cout << "\n[chat] incremental sessions: " << g_stream_deltas << " of " << g_stream_chunks << " chunks extended an open node" << '\n';
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
