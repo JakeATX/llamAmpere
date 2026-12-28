@@ -1,6 +1,7 @@
 // Layers without a cache of their own (Gemma 4 E-series) take the output rows of a batch only. Two checks:
 //  masks: every token of a prompt batch is an output, one-bit prompt masks against F16 masks (LLAMA_KQ_MASK_PROMPT_BITS=0)
-//  rows:  some tokens are outputs, against the same batch with every token an output, where these layers take every row
+//  rows:  some tokens are outputs, against the same batch with every token an output, where these layers take every row; 1 to 4 sequences with
+//         different numbers of outputs (none at all, too), streams apart and unified
 // LLAMA_TEST_PRUNE_IDS=<file of int32 token ids>: text for a trained model, judged by the KL of each position instead of the logits
 #include "arg.h"
 #include "common.h"
@@ -20,6 +21,7 @@
 #include <vector>
 
 static std::atomic<int> g_bits{0};
+static std::atomic<int> g_pruned{0};
 
 struct row { llama_token token; llama_pos pos; int seq; bool out; };
 
@@ -82,13 +84,17 @@ struct comparison {
 };
 
 int main(int argc, char ** argv) {
+    if (getenv("LLAMA_PRUNE_SHARED") == nullptr) {
+        set_env("LLAMA_PRUNE_SHARED", "2");
+    }
     common_params params;
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
         return 1;
     }
     llama_log_set([](ggml_log_level, const char * text, void *) {
-        g_bits += strstr(text, "[KQ_MASK_BITS]") != nullptr;
+        g_bits   += strstr(text, "[KQ_MASK_BITS]") != nullptr;
+        g_pruned += strstr(text, "[PRUNE_SHARED]") != nullptr;
         fputs(text, stderr);
     }, nullptr);
 
@@ -157,9 +163,10 @@ int main(int argc, char ** argv) {
         ++bad;
     }
 
-    for (const int n_seq : { 1 }) {
+    for (const int kind : { 1, 2, 3, 4, -2, -4 }) { // below zero: one stream for all sequences
+        const int n_seq = std::abs(kind);
         for (const uint32_t n_ubatch : { 512u, 96u }) {
-            auto ctx = make_ctx(n_seq, false, n_ubatch);
+            auto ctx = make_ctx(n_seq, kind < 0, n_ubatch);
             comparison c;
             bool ok = ctx != nullptr;
             for (int round = 0; ok && round < 6; ++round) {
@@ -189,8 +196,12 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
-            report(std::to_string(n_seq) + " sequences, n_ubatch " + std::to_string(n_ubatch) + ", some rows against all", ok, c);
+            report(std::to_string(n_seq) + " sequences" + (kind < 0 ? " in one stream" : "") + ", n_ubatch " + std::to_string(n_ubatch) + ", some rows against all", ok, c);
         }
+    }
+    if (g_pruned < 2) { // a line for one stream and one for several
+        printf("FAIL: no batch took the output rows only\n");
+        ++bad;
     }
     printf("%s\n", bad ? "FAILED" : "all checks passed");
     return bad ? 1 : 0;

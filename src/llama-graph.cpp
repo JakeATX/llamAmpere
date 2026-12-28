@@ -6341,8 +6341,13 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
 }
 
 llm_graph_input_out_rows * llm_graph_context::build_inp_out_rows(const llm_graph_input_attn_kv_iswa * inp_attn) const {
+    // LLAMA_PRUNE_SHARED: 0 = every layer takes every row, 1 = one user (the default until several are measured), 2 = several users too
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_PRUNE_SHARED");
+        return e && *e ? atoi(e) : 1;
+    }();
     const uint32_t from = hparams.n_layer_kv_from_start;
-    if (cparams.n_seq_max != 1 || from == 0 || from >= (uint32_t) n_layer || cparams.embeddings ||
+    if (mode < (cparams.n_seq_max > 1 ? 2 : 1) || from == 0 || from >= (uint32_t) n_layer || cparams.embeddings ||
             (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked)) {
         return nullptr;
     }
@@ -6387,6 +6392,11 @@ llm_graph_input_out_rows * llm_graph_context::build_inp_out_rows(const llm_graph
     inp->self_attn_mask     = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), sub, cparams, /*allow_packed=*/cparams.kq_mask_packed_prompt == 2);
     inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(),  sub, cparams);
 
+    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!is_reserve && !logged[n_slices > 1].test_and_set(std::memory_order_relaxed)) {
+        LLAMA_LOG_WARN("[PRUNE_SHARED] the %d layers without a cache of their own take the output rows only (first: %u of %d rows, %u streams); LLAMA_PRUNE_SHARED=0 = all rows\n",
+                n_layer - (int) from, inp->n_rows, (int) n_tokens, n_slices);
+    }
     return (llm_graph_input_out_rows *) res->add_input(std::move(inp));
 }
 
