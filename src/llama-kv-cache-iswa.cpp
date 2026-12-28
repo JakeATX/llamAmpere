@@ -107,10 +107,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      size_t kv_stream_maximum_pool_bytes,
        llama_sj_kvarn_config sj_kvarn,
                      uint32_t base_window,
-                     uint32_t base_sink) :
+                     uint32_t base_sink,
+                     uint32_t n_draft_rows) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
             kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share,
-            kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes, sj_kvarn, base_window, base_sink) {
+            kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes, sj_kvarn, base_window, base_sink, n_draft_rows) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -135,7 +136,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      size_t kv_stream_maximum_pool_bytes,
        llama_sj_kvarn_config sj_kvarn,
                      uint32_t base_window,
-                     uint32_t base_sink) : unified(unified) {
+                     uint32_t base_sink,
+                     uint32_t n_draft_rows) : unified(unified) {
     if (mem_other) {
         // fork: a cache that reads another context's cells (Gemma 4 assistant drafter). SJMTP: over an SJ-KVaRN main
         // cache the drafter's halves are plain caches whose shared layers are read through the SJ-KVaRN attention path
@@ -350,9 +352,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // decode-size rows; the context grows it for a prompt (SWA-GROW resize) and gives the cells back after
     const uint32_t n_ub_swa = sj_kvarn.enabled() && llama_ubloan_kv_ok(sj_kvarn, unified ? 1 : n_seq_max) && !swa_full &&
             (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) ? std::min(n_ubatch, sj_kvarn.ring_ubatch) : n_ubatch;
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ub_swa), 256);
+    // in one pool a sequence keeps its window behind its drafts until they are accepted (llama_kv_cache::prepare): room for these rows
+    // beside the windows and one ubatch, else such batches need smaller ubatches. LLAMA_SWA_DRAFT_ROOM=0 = no room
+    const uint32_t n_room = n_seq_max > 1 && !(getenv("LLAMA_SWA_DRAFT_ROOM") && atoi(getenv("LLAMA_SWA_DRAFT_ROOM")) == 0) ? std::min(n_draft_rows, n_ubatch) : 0;
+    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ub_swa + (unified ? n_room : 0)), 256);
     uint32_t size_swa_mid = has_swa_mid
-        ? GGML_PAD(std::min(size_base, hparams.n_swa_mid*(unified ? n_seq_max : 1) + n_ubatch), 256)
+        ? GGML_PAD(std::min(size_base, hparams.n_swa_mid*(unified ? n_seq_max : 1) + n_ubatch + (unified ? n_room : 0)), 256)
         : 0;
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
@@ -495,7 +500,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         const char * e = getenv("LLAMA_INKKV_SWA_SHARED");
         if (e && *e && atoi(e) != 0) {
             swa_unified = true;
-            size_swa = GGML_PAD(std::min<uint32_t>(size_base*n_seq_max, hparams.n_swa*n_seq_max + n_ubatch), 256);
+            size_swa = GGML_PAD(std::min<uint32_t>(size_base*n_seq_max, hparams.n_swa*n_seq_max + n_ubatch + n_room), 256);
             LLAMA_LOG_INFO("%s: INKKV shared SWA staging: one SWA cell pool for %u sequences (LLAMA_INKKV_SWA_SHARED=1; unset = "
                     "per-stream)\n", __func__, n_seq_max);
         }
@@ -705,8 +710,7 @@ size_t llama_kv_cache_iswa::shared_mirror_bytes() const {
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // first try simple split
-    uint32_t no_room = 0; // for so many drafts of one sequence in front of the prompts of others, see llama_kv_cache::prepare
-    const auto simple = [&](const uint32_t n_ub, const llama_kv_cache::drafts mode) -> llama_memory_context_ptr {
+    const auto simple = [&](const uint32_t n_ub, const llama_kv_cache::drafts mode, uint32_t & no_room) -> llama_memory_context_ptr {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
@@ -755,19 +759,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
     };
 
     if (unified) { // else: requires equal splits, so we skip the simple split
-        auto res = simple(n_ubatch, llama_kv_cache::drafts::hold);
-        // a full pool has the cells of one ubatch: a smaller ubatch leaves some for the drafts. (So many rows that an ubatch is full of them are no drafts)
-        const uint32_t n_less = GGML_PAD(no_room, 32);
-        for (const uint32_t n_ub : { n_less < n_ubatch/2 ? n_ubatch - n_less : 0, no_room < n_ubatch ? n_ubatch/2 : 0 }) {
-            if (!res && no_room > 0 && n_ub > 0) {
-                res = simple(n_ub, llama_kv_cache::drafts::hold);
-                LLAMA_LOG_DEBUG("%s: %u drafts beside prompts in a full window cache: ubatches of %u instead of %u rows%s\n", __func__, no_room, n_ub, n_ubatch,
-                        res ? "" : " do not fit either");
-            }
-        }
-        if (!res && no_room > 0) {
-            res = simple(n_ubatch, llama_kv_cache::drafts::hold_if_room);
-        }
+        auto res = draft_split.run(balloc.get_batch(), n_ubatch, simple);
         if (res) {
             return res;
         }

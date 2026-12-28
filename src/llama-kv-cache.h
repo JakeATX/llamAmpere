@@ -1492,6 +1492,48 @@ struct llama_kv_reserve_bound {
     uint32_t prev_cells;
 };
 
+// The ubatches of a batch in which some sequences have drafts and others prompts, over a window cache with one stream (llama_kv_cache::prepare).
+// A full pool has the cells of the windows and of one ubatch: a smaller ubatch leaves some for the drafts; if none does, the drafts count.
+struct llama_kv_draft_split {
+    uint32_t n_ub = 0; // what fitted when a batch had to be cut (0: none had to), tried first for the next 64 batches with drafts
+    uint32_t used = 0;
+
+    // split(n_ubatch, mode, no_room): the context of the batch, or nullptr with no_room = drafts_no_room() if the window cache has no cells for it
+    template <typename F>
+    llama_memory_context_ptr run(const llama_batch & batch, const uint32_t n_ubatch, const F & split) {
+        uint32_t   no_room = 0;
+        const bool cut     = n_ub > 0 && n_ub < n_ubatch && has_drafts(batch);
+        llama_memory_context_ptr res;
+        if (cut && used++ < 64) {
+            res = split(n_ub, llama_kv_cache::drafts::hold, no_room);
+        }
+        if (!res) {
+            no_room = 0;
+            res     = split(n_ubatch, llama_kv_cache::drafts::hold, no_room);
+            if (cut) {
+                n_ub = used = 0;
+            }
+        }
+        // (so many rows that an ubatch is full of them are no drafts)
+        const uint32_t n_rows = no_room, n_less = GGML_PAD(n_rows, 32);
+        for (const uint32_t n : { n_less < n_ubatch/2 ? n_ubatch - n_less : 0, n_rows < n_ubatch ? n_ubatch/2 : 0 }) {
+            if (!res && n_rows > 0 && n > 0) {
+                res  = split(n, llama_kv_cache::drafts::hold, no_room);
+                n_ub = res ? n : 0;
+                log(n_rows, n, n_ubatch, res != nullptr);
+            }
+        }
+        if (!res && n_rows > 0) {
+            res = split(n_ubatch, llama_kv_cache::drafts::hold_if_room, no_room);
+        }
+        return res;
+    }
+
+private:
+    static bool has_drafts(const llama_batch & batch);
+    static void log(uint32_t n_rows, uint32_t n_ub, uint32_t n_ubatch, bool fits);
+};
+
 class llama_kv_cache_context : public llama_memory_context_i {
 public:
     // some shorthands

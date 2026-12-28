@@ -38,7 +38,8 @@ public:
                           size_t kv_stream_maximum_pool_bytes = 0,
                    llama_sj_kvarn_config sj_kvarn = llama_sj_kvarn_config(), // fork (INKKV): see below
                           uint32_t base_window = 0,  // fork (DSPARKWIN): see below
-                          uint32_t base_sink   = 0);
+                          uint32_t base_sink   = 0,
+                          uint32_t n_draft_rows = 0); // see below
 
     llama_kv_cache_iswa(
             const llama_model & model,
@@ -65,7 +66,9 @@ public:
         // fork (DSPARKWIN): base_window > 0 makes the non-SWA half a sliding-window ring of the last base_window
         // positions plus base_sink sink positions (the DSpark drafter's --spec-dspark-window); needs a plain cache
                           uint32_t base_window = 0,
-                          uint32_t base_sink   = 0);
+                          uint32_t base_sink   = 0,
+        // several sequences in one pool: room for so many drafts of a batch behind the windows, see llama_kv_cache::prepare
+                          uint32_t n_draft_rows = 0);
 
     ~llama_kv_cache_iswa() = default;
 
@@ -161,6 +164,8 @@ private:
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
     std::unique_ptr<llama_kv_cache> kv_swa_mid;
+
+    llama_kv_draft_split draft_split;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {

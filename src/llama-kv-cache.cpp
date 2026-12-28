@@ -5970,9 +5970,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     if (!success) {
         swa_no_room = no_slot ? n_drafts : 0;
         if (swa_no_room > 0 && mode == drafts::hold_if_room) { // a rejected draft may cost cells of the window
-            static std::atomic<bool> logged { false };
-            if (!logged.exchange(true)) {
-                LLAMA_LOG_WARN("%s: no room to keep the window in front of the drafts of a batch in %u cells\n", __func__, get_size());
+            static std::atomic<uint64_t> n_times { 0 };
+            if (const uint64_t n = ++n_times; (n & (n - 1)) == 0) { // the 1st, 2nd, 4th, 8th, .. time
+                LLAMA_LOG_WARN("%s: no room to keep the window in front of the drafts of a batch in %u cells (batch %llu of this kind)\n", __func__, get_size(),
+                        (unsigned long long) n);
             }
             return prepare(ubatches, drafts::ignore);
         }
@@ -5998,6 +5999,29 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
 
     return res;
+}
+
+// a sequence with several output rows: drafts behind its last token
+bool llama_kv_draft_split::has_drafts(const llama_batch & batch) {
+    std::vector<bool> seen;
+    for (int32_t i = 0; batch.logits && i < batch.n_tokens; ++i) {
+        for (int32_t k = 0; batch.logits[i] && k < batch.n_seq_id[i]; ++k) {
+            const size_t s = (size_t) batch.seq_id[i][k];
+            if (s >= seen.size()) {
+                seen.resize(s + 1, false);
+            }
+            if (seen[s]) {
+                return true;
+            }
+            seen[s] = true;
+        }
+    }
+    return false;
+}
+
+void llama_kv_draft_split::log(uint32_t n_rows, uint32_t n_ub, uint32_t n_ubatch, bool fits) {
+    LLAMA_LOG_DEBUG("%s: %u drafts beside prompts in a full window cache: ubatches of %u instead of %u rows%s\n", __func__, n_rows, n_ub, n_ubatch,
+            fits ? "" : " do not fit either");
 }
 
 bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info, bool * ok_out) {
