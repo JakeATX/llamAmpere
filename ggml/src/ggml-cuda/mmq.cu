@@ -82,7 +82,11 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_Q3_K, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q4_K:
-            mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
+            if (args.planar_q8) {
+                ggml_cuda_mul_mat_q_q4u(ctx, args, stream);
+            } else {
+                mul_mat_q_case<GGML_TYPE_Q4_K, GGML_PREC_Q8>(ctx, args, stream);
+            }
             break;
         case GGML_TYPE_Q5_K:
             mul_mat_q_case<GGML_TYPE_Q5_K, GGML_PREC_Q8>(ctx, args, stream);
@@ -412,6 +416,11 @@ static void ggml_cuda_mul_mat_q_impl(
     if (gate && q8p_planar_x != q8p_planar_gate) {
         GGML_ABORT("q8p: mixed planar/block gate fusion in MMQ ('%s' vs '%s')", src0->name, gate->name);
     }
+    const bool q4u_packed_x    = g15_q4u_s4_active() && src0->type == GGML_TYPE_Q4_K && g15_q4u_s4_is_packed(src0);
+    const bool q4u_packed_gate = g15_q4u_s4_active() && gate && gate->type == GGML_TYPE_Q4_K && g15_q4u_s4_is_packed(gate);
+    if (gate && q4u_packed_x != q4u_packed_gate) {
+        GGML_ABORT("q4u: mixed packed/stock gate fusion in MMQ ('%s' vs '%s')", src0->name, gate->name);
+    }
 
     // Preserve each original call's weight-padding contract.
     const auto clear_padding = [&](const ggml_tensor * weight) {
@@ -489,7 +498,8 @@ static void ggml_cuda_mul_mat_q_impl(
             paired_args.nrows_dst          = paired_dst->nb[1] / sizeof(float);
             paired_args.stride_channel_dst = paired_dst->nb[2] / sizeof(float);
             paired_args.stride_sample_dst  = paired_dst->nb[3] / sizeof(float);
-            paired_args.planar_q8          = ggml_cuda_q8p_is_planar(paired_src0);
+            paired_args.planar_q8          = ggml_cuda_q8p_is_planar(paired_src0) ||
+                                             (g15_q4u_s4_active() && paired_src0->type == GGML_TYPE_Q4_K && g15_q4u_s4_is_packed(paired_src0));
             ggml_cuda_mul_mat_q_switch_type(ctx, paired_args, stream, prec_src1);
         }
     };
@@ -514,15 +524,16 @@ static void ggml_cuda_mul_mat_q_impl(
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
         args.ncols_max = ne1;
-        args.planar_q8 = q8p_planar_x;
+        args.planar_q8 = q8p_planar_x || q4u_packed_x;
         // fork: prefill can consume a swizzled producer buffer without quantizing it again.
         // fork: a paired product (paired_src0) reads the same q8_1 buffer in the default layout, so it keeps the default path.
         const bool use_mmq_prefill = !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !use_mxfp4_k128 && !paired_src0 && !gate && ggml_cuda_should_use_mmq_prefill(args);
         const char * prequantized = use_mmq_prefill ? ggml_cuda_mmq_prefill_q8_lookup(ctx, src1, dst, ne10_padded) : nullptr;
         // [PREFILL-GLUE] an opt-in fused GLU / RMS_NORM producer wrote this exact q8_1 layout (same bytes as quantize_mmq_q8_1_cuda)
-        if (prequantized == nullptr && !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !use_mxfp4_k128 && !paired_src0 && !gate && ne12 == 1 && ne13 == 1) {
-            ggml_cuda_prefill_mmq_take(ctx, src1, ne11, ne10, ne10_padded, (int) mmq_get_q8_1_ds_layout(src0->type),
-                                       use_mmq_prefill, prequantized);
+        const bool allow_gate_pf_q4u = gate != nullptr && q4u_packed_x && !use_mmq_prefill;
+        if (prequantized == nullptr && !convrot && !use_native_fp4 && !use_bf16 && !use_nvfp4_k128 && !use_mxfp4_k128 && !paired_src0 && (!gate || allow_gate_pf_q4u) && ne12 == 1 && ne13 == 1) {
+            ggml_cuda_prefill_mmq_take_n(ctx, src1, ne11, ne10, ne10_padded, (int) mmq_get_q8_1_ds_layout(src0->type),
+                                         use_mmq_prefill, prequantized, gate ? 2 : 1);
         }
         // [PF-WAVE1] Per-tensor dense prefill q8_1 reuse cache across shared projections (Q/K/V, qkv/beta, shexp gate/up).
         char * pf_q8_dst = nullptr;
@@ -562,6 +573,7 @@ static void ggml_cuda_mul_mat_q_impl(
         if (prequantized != nullptr) {
             args.y = (const int *) prequantized;
         } else {
+            ggml_cuda_prefill_assert_not_skipped(ctx, src1);
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -787,7 +799,7 @@ static void ggml_cuda_mul_mat_q_impl(
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
         tiles_v063 ? ne02*ntx_v063 : ntj, J_best, fusion_device, /*ncols_max =*/ ne12, /*tiles_v063 =*/ tiles_v063,
-        /*planar_q8 =*/ q8p_planar_x};
+        /*planar_q8 =*/ q8p_planar_x || q4u_packed_x};
 
     if (use_mxfp4_k128) {
         ggml_cuda_mul_mat_q_mxfp4_k128(ctx, args, stream);
@@ -806,11 +818,21 @@ static void ggml_cuda_mul_mat_q_impl(
     }
 }
 
+static bool q4u_mmq_supported(const ggml_tensor * w, const ggml_tensor * ids) {
+    return ids == nullptr && w != nullptr && w->type == GGML_TYPE_Q4_K &&
+           w->ne[2] == 1 && w->ne[3] == 1 && g15_q4u_s4_is_packed(w);
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
-    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(src0) || (fusion && fusion->gate && g15_q4u_s4_touches(fusion->gate)))) {
-        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq (%s)", __func__, src0->name);
+    if (g15_q4u_s4_active()) {
+        const bool t_x = g15_q4u_s4_touches(src0);
+        const bool t_g = fusion && fusion->gate && g15_q4u_s4_touches(fusion->gate);
+        if ((t_x && !q4u_mmq_supported(src0, ids)) || (t_g && !q4u_mmq_supported(fusion->gate, ids)) ||
+                (fusion && fusion->gate && t_x != t_g)) {
+            GGML_ABORT("%s: unsupported Q4U-packed tensor reached mmq (%s)", __func__, src0->name);
+        }
     }
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, false, nullptr, fusion);
 }
@@ -818,8 +840,8 @@ void ggml_cuda_mul_mat_q(
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids, ggml_tensor * dst, bool convrot) {
-    if (g15_q4u_s4_active() && g15_q4u_s4_touches(src0)) {
-        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq (%s)", __func__, src0->name);
+    if (g15_q4u_s4_active() && g15_q4u_s4_touches(src0) && !q4u_mmq_supported(src0, ids)) {
+        GGML_ABORT("%s: unsupported Q4U-packed tensor reached mmq (%s)", __func__, src0->name);
     }
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, convrot, nullptr, nullptr);
 }
@@ -872,11 +894,14 @@ bool ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * fir
     }
     const ggml_tensor * a = first->src[0];
     const ggml_tensor * b = second->src[0];
-    if (g15_q4u_s4_active() && (g15_q4u_s4_touches(a) || g15_q4u_s4_touches(b))) {
-        GGML_ABORT("%s: Q4U-packed tensor reached unhooked mmq_pair (%s / %s)", __func__, a->name, b->name);
-    }
     const ggml_tensor * input = first->src[1];
     const ggml_tensor * ids = first->op == GGML_OP_MUL_MAT_ID ? first->src[2] : nullptr;
+    if (g15_q4u_s4_active()) {
+        if ((g15_q4u_s4_touches(a) && !q4u_mmq_supported(a, ids)) ||
+                (g15_q4u_s4_touches(b) && !q4u_mmq_supported(b, ids))) {
+            GGML_ABORT("%s: unsupported Q4U-packed tensor reached mmq_pair (%s / %s)", __func__, a->name, b->name);
+        }
+    }
     const int64_t tokens = ids ? input->ne[2] : input->ne[1];
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     // quantize_mmq_q8_1[_scatter] depends on weight type ONLY through this

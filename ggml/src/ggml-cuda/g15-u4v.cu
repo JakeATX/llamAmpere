@@ -13,7 +13,7 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 static_assert(U4V_TILE_ROWS == G15_Q4U_TILE_ROWS && U4V_UNIT_K == G15_Q4U_GROUP_K && U4V_TILE_BYTES == G15_Q4U_TILE_BYTES &&
-              U4V_DM_OFF == G15_Q4U_DM_OFFSET && U4V_M_OFF == G15_Q4U_M_OFFSET, "u4v and q4u tile layouts differ");
+              U4V_DM_OFF == G15_Q4U_DM_OFFSET && U4V_SM_OFF == G15_Q4U_SM_OFFSET, "u4v and q4u tile layouts differ");
 
 namespace {
 
@@ -54,6 +54,7 @@ std::mutex                                                 g_u4v_mu;
 std::map<const ggml_backend_cuda_context *, u4v_ctx_state> g_u4v_state;
 std::atomic_flag                                           g_u4v_logged     = ATOMIC_FLAG_INIT;
 std::atomic_flag                                           g_u4v_glu_logged = ATOMIC_FLAG_INIT;
+std::atomic_flag                                           g_u4v_grp_logged = ATOMIC_FLAG_INIT;
 
 static bool u4v_capturing(cudaStream_t s) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
@@ -280,10 +281,130 @@ static bool u4v_glu_enabled() {
     return on;
 }
 
+// Match standalone u4v_launch effective (NKW, ks) so grouped launches preserve K-reduction order bit-identically.
+static void u4v_effective_reduce(int ncg, int n_rows, int n_units, int curr_stream_no, int & nkw, int & eff_ks) {
+    const u4v_shape s = u4v_pick(ncg, n_rows, n_units, false);
+    const int n_rt    = n_rows / U4V_TILE_ROWS;
+    const int groups  = (n_rt + s.nt * s.nrw - 1) / (s.nt * s.nrw);
+    nkw    = s.nkw;
+    eff_ks = (s.ks > 1 && groups <= U4V_ARRIVE_CAP && curr_stream_no == 0) ? std::max(1, std::min(s.ks, n_units)) : 1;
+}
+
+template <int P, int NCG, int NT, int NKW, int NRW>
+static void u4v_launch_group(ggml_backend_cuda_context & ctx, const u4v_group_desc & desc,
+                             const void * packs, int n_units, int ncols, int ncg_all, int ks) {
+    constexpr int NA = NT*NCG*4;
+    const int groups = desc.grp_end[desc.n_mem - 1];
+    cudaStream_t stream = ctx.stream();
+    unsigned int * arrive = nullptr;
+    if (ks > 1 && groups <= U4V_ARRIVE_CAP && ctx.curr_stream_no == 0) {
+        arrive = u4v_arrive(ctx);
+    }
+    if (arrive == nullptr) {
+        ks = 1;
+    }
+    ks = std::max(1, std::min(ks, n_units));
+    ggml_cuda_pool_alloc<float> part(ctx.pool());
+    if (ks > 1) {
+        part.alloc((size_t) groups*ks*NRW*NA*32);
+    }
+    k_u4v_gemm_group<P, NCG, NT, NKW, NRW><<<dim3(groups, ks), dim3(32, NKW, NRW), 0, stream>>>(
+        desc, (const u4v_pack<P> *) packs, ks > 1 ? part.get() : nullptr, arrive,
+        n_units, ncols, ncg_all, 0);
+}
+
+template <int P>
+static bool u4v_run_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n_mem, int nkw, int ks) {
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    const int n_cols = (int) dsts[0]->src[0]->ne[0];
+    const int t_cols = (int) src1->ne[1];
+    const int x_ld   = (int) (src1->nb[1]/sizeof(float));
+    if (t_cols < 1 || t_cols > U4V_MAX_COLS || (n_cols % U4V_UNIT_K) != 0 ||
+            src1->ne[0] != n_cols || src1->nb[0] != sizeof(float) || (src1->nb[1] % 16) != 0 ||
+            (((uintptr_t) src1->data) % 16) != 0) {
+        return false;
+    }
+    const int n_units = n_cols/U4V_UNIT_K;
+    const int ncg     = (t_cols + 7)/8;
+    if (nkw == 2 && ncg == 1) {
+        return false;
+    }
+    const int nt  = 2;
+    const int nrw = (nkw == 2 && ncg >= 3) ? 2 : 1;
+
+    u4v_group_desc desc = {};
+    desc.n_mem = n_mem;
+    int grp_acc = 0;
+    for (int k = 0; k < n_mem; ++k) {
+        const ggml_tensor * w   = dsts[k]->src[0];
+        const ggml_tensor * out = dsts[k];
+        const int n_rows = (int) w->ne[1];
+        if (n_rows < U4V_TILE_ROWS || (n_rows % U4V_TILE_ROWS) != 0 ||
+                out->ne[0] != n_rows || out->ne[1] != t_cols || out->nb[0] != sizeof(float)) {
+            return false;
+        }
+        const int n_rt = n_rows / U4V_TILE_ROWS;
+        grp_acc += (n_rt + nt*nrw - 1) / (nt*nrw);
+        desc.w[k]       = (const uint8_t *) w->data;
+        desc.y[k]       = (float *) out->data;
+        desc.n_rt[k]    = n_rt;
+        desc.y_ld[k]    = (int) (out->nb[1]/sizeof(float));
+        desc.grp_end[k] = grp_acc;
+    }
+    // Decline rather than degrading ks if combined groups exceed the arrival-counter capacity.
+    if (ks > 1 && (grp_acc > U4V_ARRIVE_CAP || ctx.curr_stream_no != 0)) {
+        return false;
+    }
+
+    const size_t need = (size_t) n_units*ncg*sizeof(u4v_pack<P>);
+    cudaStream_t stream = ctx.stream();
+    bool fresh = true;
+    char * packs = u4v_pack_slot(ctx, src1, n_cols, t_cols, x_ld, P, need, fresh);
+    ggml_cuda_pool_alloc<char> pool_packs(ctx.pool());
+    if (packs == nullptr) {
+        packs = pool_packs.alloc(need);
+    }
+    if (fresh) {
+        k_u4v_quant<P><<<dim3(n_units, ncg), dim3(32, 8), 0, stream>>>(
+            (const float *) src1->data, (u4v_pack<P> *) packs, t_cols, x_ld, ncg);
+    }
+
+    if (nkw == 4) {
+        switch (ncg) {
+            case 1:  u4v_launch_group<P, 1, 2, 4, 1>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+            case 2:  u4v_launch_group<P, 2, 2, 4, 1>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+            case 3:  u4v_launch_group<P, 3, 2, 4, 1>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+            default: u4v_launch_group<P, 4, 2, 4, 1>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+        }
+    } else {
+        switch (ncg) {
+            case 2:  u4v_launch_group<P, 2, 2, 2, 1>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+            case 3:  u4v_launch_group<P, 3, 2, 2, 2>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+            default: u4v_launch_group<P, 4, 2, 2, 2>(ctx, desc, packs, n_units, t_cols, ncg, ks); break;
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+static bool u4v_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data, a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data, b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
 } // namespace
 
 bool g15_u4v_enabled() {
     static const bool on = u4v_env("GGML_CUDA_U4V", 1) != 0;
+    return on;
+}
+
+bool g15_u4v_group_enabled() {
+    static const bool on = u4v_env("GGML_CUDA_U4V_GROUP", 1) != 0;
     return on;
 }
 
@@ -349,11 +470,111 @@ int g15_u4v_try_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i
     return 2;
 }
 
+int g15_u4v_try_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    if (!g15_u4v_enabled() || !g15_u4v_group_enabled() || !g15_q4u_s4_active() ||
+            ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    ggml_tensor * a = cgraph->nodes[i];
+    if (!a || a->op != GGML_OP_MUL_MAT || !a->src[0] || !a->src[1] ||
+            a->src[0]->type != GGML_TYPE_Q4_K || a->src[1]->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 ||
+            ggml_get_op_params_i32(a, 1) != 0 || (a->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    const ggml_tensor * src1 = a->src[1];
+    if (src1->ne[1] < 1 || src1->ne[1] > U4V_MAX_COLS || src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return 0;
+    }
+    const auto buft = ggml_backend_cuda_buffer_type(ctx.device);
+    auto member_ok = [&](const ggml_tensor * n) -> bool {
+        if (!n || n->op != GGML_OP_MUL_MAT || !n->src[0] || !n->src[1] ||
+                n->src[1] != src1 || n->type != GGML_TYPE_F32 ||
+                ggml_get_op_params_i32(n, 1) != 0 || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                n->ne[2] != 1 || n->ne[3] != 1) {
+            return false;
+        }
+        const ggml_tensor * w = n->src[0];
+        return w->type == GGML_TYPE_Q4_K && w->ne[0] == a->src[0]->ne[0] &&
+               w->ne[2] == 1 && w->ne[3] == 1 &&
+               w->buffer && ggml_backend_buffer_get_type(w->buffer) == buft &&
+               g15_q4u_s4_is_packed(w);
+    };
+    if (!member_ok(a)) {
+        return 0;
+    }
+    const int64_t n_cols64 = a->src[0]->ne[0];
+    if (n_cols64 <= 0 || (n_cols64 % U4V_UNIT_K) != 0 || n_cols64 > INT_MAX ||
+            a->src[0]->ne[1] < U4V_TILE_ROWS || (a->src[0]->ne[1] % U4V_TILE_ROWS) != 0 ||
+            a->src[0]->ne[1] > INT_MAX) {
+        return 0;
+    }
+    const int ncg     = (int) ((src1->ne[1] + 7) / 8);
+    const int n_units = (int) (n_cols64 / U4V_UNIT_K);
+    int nkw0 = 0, ks0 = 0;
+    u4v_effective_reduce(ncg, (int) a->src[0]->ne[1], n_units, ctx.curr_stream_no, nkw0, ks0);
+
+    ggml_tensor * dsts[U4V_GRP_MAX] = { a };
+    int n = 1;
+    while (i + n < cgraph->n_nodes && n < U4V_GRP_MAX && member_ok(cgraph->nodes[i + n])) {
+        const ggml_tensor * wk = cgraph->nodes[i + n]->src[0];
+        if (wk->ne[1] < U4V_TILE_ROWS || (wk->ne[1] % U4V_TILE_ROWS) != 0 || wk->ne[1] > INT_MAX) {
+            break;
+        }
+        int nkw_k = 0, ks_k = 0;
+        u4v_effective_reduce(ncg, (int) wk->ne[1], n_units, ctx.curr_stream_no, nkw_k, ks_k);
+        if (nkw_k != nkw0 || ks_k != ks0) {
+            break;
+        }
+        dsts[n] = cgraph->nodes[i + n];
+        ++n;
+    }
+    // Never steal a trailing {gate, up} pair from a following GLU node (at any group size or boundary).
+    if (n >= 2 && i + n < cgraph->n_nodes && cgraph->nodes[i + n]->op == GGML_OP_GLU) {
+        const ggml_tensor * g = cgraph->nodes[i + n];
+        if ((g->src[0] == dsts[n - 2] && g->src[1] == dsts[n - 1]) ||
+                (g->src[1] == dsts[n - 2] && g->src[0] == dsts[n - 1])) {
+            n -= 2;
+        }
+    } else if (n >= 2 && i + n + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i + n]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + n + 1]->op == GGML_OP_GLU) {
+        const ggml_tensor * g = cgraph->nodes[i + n + 1];
+        if ((g->src[0] == dsts[n - 1] && g->src[1] == cgraph->nodes[i + n]) ||
+                (g->src[1] == dsts[n - 1] && g->src[0] == cgraph->nodes[i + n])) {
+            n -= 1;
+        }
+    }
+    if (n < 2) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (u4v_overlap(dsts[k], src1)) {
+            return 0;
+        }
+        for (int l = k + 1; l < n; ++l) {
+            if (u4v_overlap(dsts[k], dsts[l])) {
+                return 0;
+            }
+        }
+    }
+    const int planes = g15_u4v_planes();
+    const bool ok = (planes == 3) ? u4v_run_group<3>(ctx, dsts, n, nkw0, ks0) : u4v_run_group<4>(ctx, dsts, n, nkw0, ks0);
+    if (!ok) {
+        return 0;
+    }
+    if (!g_u4v_grp_logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_INFO("g15-u4v: ENGAGED segmented Q4U verify group (first: %d matmuls, K=%lld, %lld cols; GGML_CUDA_U4V_GROUP=0 disables)\n",
+                n, (long long) a->src[0]->ne[0], (long long) src1->ne[1]);
+    }
+    return n - 1;
+}
+
 #else
 
 bool g15_u4v_enabled() { return false; }
+bool g15_u4v_group_enabled() { return false; }
 int  g15_u4v_planes() { return 4; }
 bool g15_u4v_mul_mat(ggml_backend_cuda_context &, const void *, int, int, const ggml_tensor *, ggml_tensor *) { return false; }
 int  g15_u4v_try_glu(ggml_backend_cuda_context &, ggml_cgraph *, int) { return 0; }
+int  g15_u4v_try_group(ggml_backend_cuda_context &, ggml_cgraph *, int) { return 0; }
 
 #endif

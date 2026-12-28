@@ -1778,3 +1778,16 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_include_directories(test-linattn-fuse6-overlap PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-linattn-fuse6-overlap PRIVATE cxx_std_17)
 endif()
+
+# [G15-Q4U-S4] 134 B compact Q4U pack/unpack round-trip and native Q4U MMQ parity tests
+add_executable(test-g15-q4u test-g15-q4u.cpp)
+target_compile_features(test-g15-q4u PRIVATE cxx_std_17)
+if (GGML_CUDA AND GGML_CPU AND NOT GGML_BACKEND_DL AND NOT (WIN32 AND BUILD_SHARED_LIBS))
+    find_package(CUDAToolkit QUIET)
+    if (CUDAToolkit_FOUND)
+        target_include_directories(test-g15-q4u PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+        target_compile_definitions(test-g15-q4u PRIVATE GGML_USE_CUDA)
+        target_link_libraries(test-g15-q4u PRIVATE ggml ggml-cpu ggml-cuda CUDA::cudart)
+    endif()
+endif()
+llama_test(test-g15-q4u LABEL "main;cpu")

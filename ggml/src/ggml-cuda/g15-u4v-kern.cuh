@@ -1,7 +1,7 @@
 #pragma once
 // Device code of the Q4U few-column verify path (1..32 columns), self-contained (CUDA headers only) so that a standalone
-// microbenchmark can include it. Weights: the packed uniform-G256 Q4_K tile of g15-q4u-s4 (16 rows x 256 K per 2,128 B tile:
-// 4 x 512 B of m16n8k64 s4 A fragments, 16 half2 (d*s0, dmin), 16 u8 m0). Activations: integers of 4*P bits (P = 3 or 4) with
+// microbenchmark can include it. Weights: the packed uniform-G256 Q4_K tile of g15-q4u-s4 (16 rows x 256 K per 2,144 B tile:
+// 4 x 512 B of m16n8k64 s4 A fragments, 16 half2 (d, dmin), 16 uchar2 (s0, m0)). Activations: integers of 4*P bits (P = 3 or 4) with
 // one scale per 256 values, split into P nibble planes that are the B fragments of the MMA; the int32 sums are exact.
 //
 // u4v_pack layout, one per (unit of 256 K, group of 8 columns): plane p, half h (K 0..127 / 128..255), fragment lane l:
@@ -14,10 +14,20 @@
 
 static constexpr int U4V_TILE_ROWS  = 16;
 static constexpr int U4V_UNIT_K     = 256;
-static constexpr int U4V_TILE_BYTES = 2128;
+static constexpr int U4V_TILE_BYTES = 2144;
 static constexpr int U4V_DM_OFF     = 2048;
-static constexpr int U4V_M_OFF      = 2112;
+static constexpr int U4V_SM_OFF     = 2112;
 static constexpr int U4V_MAX_NCG    = 4;
+static constexpr int U4V_GRP_MAX    = 12;
+
+struct u4v_group_desc {
+    const uint8_t * w[U4V_GRP_MAX];
+    float         * y[U4V_GRP_MAX];
+    int             n_rt[U4V_GRP_MAX];
+    int             y_ld[U4V_GRP_MAX];
+    int             grp_end[U4V_GRP_MAX];
+    int             n_mem;
+};
 
 template <int P>
 struct __align__(16) u4v_pack {
@@ -158,8 +168,10 @@ static __global__ void __launch_bounds__(32*NKW*NRW, 1) k_u4v_gemm(
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(tile + U4V_DM_OFF + 4*(g + 8*r)));
-                dd[m][r] = dm.x;
-                zz[m][r] = fmaf(8.0f, dm.x, -dm.y*float(tile[U4V_M_OFF + g + 8*r]));
+                const uchar2 sm = *reinterpret_cast<const uchar2 *>(tile + U4V_SM_OFF + 2*(g + 8*r));
+                const float d_eff = dm.x*float(sm.x);
+                dd[m][r] = d_eff;
+                zz[m][r] = fmaf(8.0f, d_eff, -dm.y*float(sm.y));
             }
         }
         const u4v_pack<P> * pk = packs + (int64_t) u*ncg_all + cg0;
@@ -280,6 +292,188 @@ static __global__ void __launch_bounds__(32*NKW*NRW, 1) k_u4v_gemm(
                         f = f/(1.0f + expf(-f))*acc[m + NR][c][i];
                     }
                     y[(int64_t) col*y_ld + rt*U4V_TILE_ROWS + g + 8*(i >> 1)] = f;
+                }
+            }
+        }
+    }
+}
+
+// Segmented grouped few-column GEMM: 2..U4V_GRP_MAX packed Q4U matmuls sharing one activation pack in one launch.
+// Each block maps blockIdx.x to its member mi via desc.grp_end and executes the exact same inner loop as k_u4v_gemm.
+template <int P, int NCG, int NT, int NKW, int NRW>
+static __global__ void __launch_bounds__(32*NKW*NRW, 1) k_u4v_gemm_group(
+        const u4v_group_desc desc, const u4v_pack<P> * __restrict__ packs,
+        float * __restrict__ part, unsigned int * __restrict__ arrive,
+        const int n_units, const int ncols, const int ncg_all, const int cg0) {
+    constexpr int NA = NT*NCG*4;
+    int mi = 0;
+    while (mi + 1 < desc.n_mem && (int) blockIdx.x >= desc.grp_end[mi]) {
+        ++mi;
+    }
+    const int loc_bx     = (int) blockIdx.x - (mi > 0 ? desc.grp_end[mi - 1] : 0);
+    const uint8_t * w0   = desc.w[mi];
+    float         * y    = desc.y[mi];
+    const int       n_rt = desc.n_rt[mi];
+    const int       y_ld = desc.y_ld[mi];
+
+    const int lane = threadIdx.x, wk = threadIdx.y, wr = threadIdx.z;
+    const int g = lane >> 2, t = lane & 3;
+    const int rt0 = (loc_bx*NRW + wr)*NT;
+    const int nks = gridDim.y, ks = blockIdx.y;
+    const int u_beg = (int) (((int64_t) n_units*ks)/nks), u_end = (int) (((int64_t) n_units*(ks + 1))/nks);
+
+    const uint8_t * tp[NT];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        const int rt = min(rt0 + m, n_rt - 1);
+        tp[m] = w0 + (int64_t) rt*n_units*U4V_TILE_BYTES;
+    }
+
+    float acc[NT][NCG][4];
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+#pragma unroll
+        for (int c = 0; c < NCG; ++c) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                acc[m][c][i] = 0.0f;
+            }
+        }
+    }
+
+    for (int u = u_beg + wk; u < u_end; u += NKW) {
+        uint4 a[NT][4];
+#pragma unroll
+        for (int m = 0; m < NT; ++m) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a[m][j] = u4v_ld_stream(tp[m] + (int64_t) u*U4V_TILE_BYTES + j*512 + lane*16);
+            }
+        }
+        float dd[NT][2], zz[NT][2];
+#pragma unroll
+        for (int m = 0; m < NT; ++m) {
+            const uint8_t * tile = tp[m] + (int64_t) u*U4V_TILE_BYTES;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float2 dm = __half22float2(*reinterpret_cast<const half2 *>(tile + U4V_DM_OFF + 4*(g + 8*r)));
+                const uchar2 sm = *reinterpret_cast<const uchar2 *>(tile + U4V_SM_OFF + 2*(g + 8*r));
+                const float d_eff = dm.x*float(sm.x);
+                dd[m][r] = d_eff;
+                zz[m][r] = fmaf(8.0f, d_eff, -dm.y*float(sm.y));
+            }
+        }
+        const u4v_pack<P> * pk = packs + (int64_t) u*ncg_all + cg0;
+#pragma unroll
+        for (int c = 0; c < NCG; ++c) {
+            uint4 b[P][2];
+#pragma unroll
+            for (int p = 0; p < P; ++p) {
+                b[p][0] = __ldg(&pk[c].b[p][0][lane]);
+                b[p][1] = __ldg(&pk[c].b[p][1][lane]);
+            }
+            const float4 mt = __ldg(&pk[c].meta[t]);
+#pragma unroll
+            for (int m = 0; m < NT; ++m) {
+                int q[4] = {0, 0, 0, 0};
+#pragma unroll
+                for (int p = P - 1; p >= 0; --p) {
+                    if (p < P - 1) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            q[i] *= 16;
+                        }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint4 & bh = b[p][j >> 1];
+                        u4v_mma(q, a[m][j], (j & 1) ? bh.z : bh.x, (j & 1) ? bh.w : bh.y, p == P - 1);
+                    }
+                }
+                acc[m][c][0] = fmaf(dd[m][0], mt.x*float(q[0]), fmaf(zz[m][0], mt.z, acc[m][c][0]));
+                acc[m][c][1] = fmaf(dd[m][0], mt.y*float(q[1]), fmaf(zz[m][0], mt.w, acc[m][c][1]));
+                acc[m][c][2] = fmaf(dd[m][1], mt.x*float(q[2]), fmaf(zz[m][1], mt.z, acc[m][c][2]));
+                acc[m][c][3] = fmaf(dd[m][1], mt.y*float(q[3]), fmaf(zz[m][1], mt.w, acc[m][c][3]));
+            }
+        }
+    }
+
+    float * fa = &acc[0][0][0];
+    if constexpr (NKW > 1) {
+        __shared__ float s_red[NRW][NKW - 1][NA][32];
+        if (wk > 0) {
+#pragma unroll
+            for (int i = 0; i < NA; ++i) {
+                s_red[wr][wk - 1][i][lane] = fa[i];
+            }
+        }
+        __syncthreads();
+        if (wk > 0) {
+            return;
+        }
+#pragma unroll
+        for (int w = 0; w < NKW - 1; ++w) {
+#pragma unroll
+            for (int i = 0; i < NA; ++i) {
+                fa[i] += s_red[wr][w][i][lane];
+            }
+        }
+    }
+
+    if (nks > 1) {
+        const int64_t grp = blockIdx.x;
+        float * mine = part + ((grp*nks + ks)*NRW + wr)*NA*32;
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            mine[i*32 + lane] = fa[i];
+        }
+        __threadfence();
+        __shared__ unsigned int s_last;
+        if constexpr (NRW > 1) {
+            asm volatile("bar.sync 1, %0;\n" :: "r"(32*NRW));
+        }
+        if (wr == 0 && lane == 0) {
+            const unsigned int prev = atomicAdd(&arrive[grp], 1u);
+            s_last = (prev == (unsigned int) nks - 1) ? 1u : 0u;
+            if (s_last) {
+                arrive[grp] = 0u;
+            }
+        }
+        if constexpr (NRW > 1) {
+            asm volatile("bar.sync 1, %0;\n" :: "r"(32*NRW));
+        } else {
+            __syncwarp();
+        }
+        if (!s_last) {
+            return;
+        }
+        __threadfence();
+#pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            fa[i] = 0.0f;
+        }
+        for (int k = 0; k < nks; ++k) {
+            const float * pp = part + ((grp*nks + k)*NRW + wr)*NA*32;
+#pragma unroll
+            for (int i = 0; i < NA; ++i) {
+                fa[i] += __ldcg(pp + i*32 + lane);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int m = 0; m < NT; ++m) {
+        const int rt = rt0 + m;
+        if (rt >= n_rt) {
+            break;
+        }
+#pragma unroll
+        for (int c = 0; c < NCG; ++c) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int col = (cg0 + c)*8 + 2*t + (i & 1);
+                if (col < ncols) {
+                    y[(int64_t) col*y_ld + rt*U4V_TILE_ROWS + g + 8*(i >> 1)] = acc[m][c][i];
                 }
             }
         }

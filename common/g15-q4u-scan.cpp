@@ -15,8 +15,8 @@
 static constexpr size_t Q4K_BLOCK = 144;
 static constexpr size_t Q4K_SC    = 4;
 
-// The packed tile stores half(d * s0): the block is only taken if that product is exact in f16, so the packed weights equal
-// the Q4_K weights bit for bit (s0 == 1 on the Meta INT4 file; other s0 pass when d * s0 needs no extra mantissa bits).
+// The 134 B packed tile stores raw (d, dmin) and uchar2(s0, m0), so any 256 block with uniform sub-block (scale, min)
+// reconstructs the Q4_K weights bit for bit regardless of s0.
 static bool q4k_block_uniform(const uint8_t * blk) {
     const uint8_t * sc = blk + Q4K_SC;
     uint8_t s[8];
@@ -32,10 +32,7 @@ static bool q4k_block_uniform(const uint8_t * blk) {
             return false;
         }
     }
-    uint16_t dh;
-    memcpy(&dh, blk, sizeof(dh));
-    const float dsc = ggml_fp16_to_fp32(dh) * float(s[0]);
-    return ggml_fp16_to_fp32(ggml_fp32_to_fp16(dsc)) == dsc;
+    return true;
 }
 
 static int file_seek(FILE * f, uint64_t off) {
@@ -146,7 +143,7 @@ int common_g15_q4k_uniform_scan(const std::string & path, int n_threads, std::st
         return -1;
     }
     if (failed) {
-        say(bad_name + " has a 256 block with differing sub-block scales (or d * s0 not exact in f16)");
+        say(bad_name + " has a 256 block with differing sub-block scales");
         return 0;
     }
     say(std::to_string(spans.size()) + " Q4_K weights uniform per 256");
