@@ -17,7 +17,8 @@ struct ggml_cuda_amp_mx_sum {
     int                 nodes   = 0;
 };
 bool ggml_cuda_amp_mx_sum_on();
-int64_t ggml_cuda_amp_mx_launches(int device, ggml_type type); // for tests: launches with weights of this type so far, -1: not a card it runs on
+// for tests: launches so far with weights of this type whose rows end within a step of 128 values, -1: not a card it runs on
+int64_t ggml_cuda_amp_mx_launches(int device, ggml_type type);
 
 // true if the experts of a batch get too few rows each for the prompt kernels, whose tiles cost their full width of 64 or 128: the general product is faster.
 // GGML_CUDA_MOE_PF_ROWS: least rows per expert on average, default 18; 0 = prompt kernels from 64 tokens on, as before

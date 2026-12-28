@@ -137,7 +137,9 @@ int64_t ggml_cuda_amp_mx_launches(const int device, const ggml_type type) {
 
 template <typename E>
 static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const E & e, const ggml_cuda_moe_route & r, cudaStream_t stream, const int from = 0) {
-    g_amp_mx_launches[type].fetch_add(1, std::memory_order_relaxed);
+    if (a.K % 128 != 0) {
+        g_amp_mx_launches[type].fetch_add(1, std::memory_order_relaxed);
+    }
     if constexpr (E::biased) {
         GGML_ASSERT(type == GGML_TYPE_MXFP4); // amp_mx_biases
         amp_mx_launch<amp_mm2::mxfp4>(a, e, r, stream, from);

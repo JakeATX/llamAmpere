@@ -7879,7 +7879,12 @@ static bool ggml_backend_cuda_cpy_tensor_peer_src_async(
         return false;
     }
     if (ggml_is_quantized(dst->type) && ggml_backend_buffer_get_usage(buf_dst) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-        return false; // the copy of a weight: its padding has to be cleared on the other card's stream, which the caller's other copy does
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("%s: %s (%s) is the copy of a weight, the two cards do not overlap for it\n", __func__, dst->name,
+                    ggml_type_name(dst->type));
+        }
+        return false; // its padding has to be cleared on the other card's stream, which the caller's other copy does
     }
     ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
     ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
@@ -34947,7 +34952,7 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
-    if (strcmp(name, "ggml_backend_cuda_amp_mx_launches") == 0) { // (backend, type) -> launches of the prompt kernel of experts so far, -1: not a card it runs on
+    if (strcmp(name, "ggml_backend_cuda_amp_mx_launches") == 0) { // (backend, type) -> count, see amp-mx.cuh
         return (void *) +[](ggml_backend_t backend, ggml_type type) -> int64_t {
             return ggml_cuda_amp_mx_launches(((ggml_backend_cuda_context *) backend->context)->device, type);
         };

@@ -8,8 +8,9 @@
 // as a byte), and has to give the same bits. All formats the CPU quantizer makes, row lengths that end within a step, and token counts on both sides
 // of the switches between kernels: single mat-muls, mat-muls by experts, and whole expert nets with and without biases. The last expert is always used.
 //
-// Before that, the copies themselves: a buffer full of 0xFF, a weight brought into it by every function there is, also split over the cards (one card
-// stands in for two), and then the padding has to read zero, with the weight in place and the tensor behind it untouched.
+// Before that, the copies themselves: a buffer full of 0xFF, a weight brought into it by every function of the
+// backend interface, also split over the cards (one card stands in for two), and then the padding has to read zero, with the weight in place and the
+// tensor behind it untouched. Not covered: the copies of the expert cache (moe-cache.cu) and the pipeline of two cards, which leaves weights alone.
 //
 // test-weight-tail [levers] [copies] [type]: "levers" turns on the expert kernels that are off by default, and each of them has to have run;
 // "copies" checks the copies only
@@ -355,7 +356,8 @@ static ggml_backend_meta_split_state split_of(const ggml_tensor * t, void * user
     return res;
 }
 
-// tensor split: every card holds its part of the weight and has padding of its own behind it
+// tensor split: every card has padding of its own behind the part it holds. The copy of a host weight in a compute buffer lies whole on every card;
+// a weight that is split lies in a weight buffer, which clears the padding when the tensor is placed
 static void check_split(copy_count & count, std::vector<ggml_backend_dev_t> devs, const char * where) {
     static split_over over; // read again for every tensor
     over = { GGML_BACKEND_SPLIT_AXIS_MIRRORED, (int) devs.size() };
@@ -373,15 +375,25 @@ static void check_split(copy_count & count, std::vector<ggml_backend_dev_t> devs
                 continue;
             }
             over.axis = axis;
+            const bool whole = axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
             for (const bool async : { false, true }) {
                 const ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
                 ggml_context * ctx = ggml_init(params);
                 ggml_tensor * w    = ggml_new_tensor_3d(ctx, s.type, s.ne[0], s.ne[1], s.ne[2]);
                 ggml_set_name(w, "weight");
                 ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
-                if (buf) {
-                    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                if (buf && !whole) { // once more on memory that was written to
                     ggml_backend_buffer_clear(buf, 0xFF);
+                    ggml_backend_buffer_free(buf);
+                    w->buffer = nullptr;
+                    w->data   = nullptr;
+                    buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                }
+                if (buf) {
+                    ggml_backend_buffer_set_usage(buf, whole ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    if (whole) {
+                        ggml_backend_buffer_clear(buf, 0xFF);
+                    }
                     const std::vector<uint8_t> bytes = weight_bytes(w);
                     if (async) {
                         ggml_backend_tensor_set_async(backend, w, bytes.data(), 0, bytes.size());
@@ -391,7 +403,7 @@ static void check_split(copy_count & count, std::vector<ggml_backend_dev_t> devs
                     ggml_backend_synchronize(backend);
                     std::vector<uint8_t> got(bytes.size());
                     ggml_backend_tensor_get(w, got.data(), 0, got.size());
-                    const std::string what = std::string("a weight split along ") + (axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ? "nothing (whole on each)" :
+                    const std::string what = std::string("a weight split along ") + (whole ? "nothing (whole on each)" :
                             "axis " + std::to_string((int) axis)) + (async ? ", async" : "");
                     if (got != bytes) {
                         ++count.n_bad;
@@ -419,6 +431,7 @@ static void check_split(copy_count & count, std::vector<ggml_backend_dev_t> devs
 }
 
 int main(int argc, char ** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, BUFSIZ); // an abort keeps the lines before it
     std::string only;
     bool levers = false, only_copies = false;
     for (int i = 1; i < argc; ++i) {
@@ -439,6 +452,10 @@ int main(int argc, char ** argv) {
         printf("no GPU, skipped\n");
         return 0;
     }
+    typedef int64_t (*launches_t)(ggml_backend_t, ggml_type);
+    ggml_backend_reg_t reg      = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const bool         cuda     = strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    const launches_t   launches = (launches_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_amp_mx_launches");
 
     copy_count count;
     {
@@ -463,7 +480,9 @@ int main(int argc, char ** argv) {
             check_split(count, { devs[0], devs[1] }, "two cards");
         }
         printf("copies on %d card(s): %d checked, %d with padding, %d failed\n", (int) devs.size(), count.n, count.n_pad, count.n_bad);
-        if (count.n_pad == 0) {
+        if (count.n_pad == 0 && !cuda) {
+            printf("copies: SKIPPED, a backend without padding\n");
+        } else if (count.n_pad == 0) {
             printf("FAIL no copy had padding behind it, nothing was tested\n");
             ++count.n_bad;
         }
@@ -472,9 +491,6 @@ int main(int argc, char ** argv) {
         ggml_backend_free(backend);
         return count.n_bad == 0 ? 0 : 1;
     }
-
-    typedef int64_t (*launches_t)(ggml_backend_t, ggml_type);
-    const launches_t launches = (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), "ggml_backend_cuda_amp_mx_launches");
 
     const ggml_type types[] = {
         GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL,
@@ -532,14 +548,14 @@ int main(int argc, char ** argv) {
             if (!only.empty() && only != ggml_type_name(type)) {
                 continue;
             }
-            const int64_t n = launches ? launches(backend, type) : 0;
+            const int64_t n = launches ? launches(backend, type) : cuda ? 0 : -1;
             if (n < 0) {
                 printf("prompt kernel of experts: SKIPPED, it does not run on this card\n");
                 break;
             }
-            printf("prompt kernel of experts, %s: %lld launches\n", ggml_type_name(type), (long long) n);
+            printf("prompt kernel of experts, %s: %lld launches on rows with a tail\n", ggml_type_name(type), (long long) n);
             if (n == 0) {
-                printf("FAIL the kernel did not run for %s\n", ggml_type_name(type));
+                printf("FAIL the kernel did not run on such rows of %s\n", ggml_type_name(type));
                 ++n_bad;
             }
         }
