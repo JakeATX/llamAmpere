@@ -526,9 +526,8 @@ static void test_rbudget_supported(llama_model * model, bool on) {
 }
 
 int main(int argc, char ** argv) {
-    const bool on = (argc > 1 && strcmp(argv[1], "on") == 0);
-    const bool explicit_off = (argc > 1 && strcmp(argv[1], "off") == 0);
-    set_env("LLAMA_SPEC_PQ_GRAMMAR", on ? "1" : (explicit_off ? "0" : nullptr));
+    const bool on = !(argc > 1 && strcmp(argv[1], "off") == 0);
+    set_env("LLAMA_SPEC_PQ_GRAMMAR", on ? nullptr : "0");
     set_env("LLAMA_Q4S_DQ", nullptr);
 
     llama_model * model = make_model();
