@@ -17,7 +17,8 @@
 
 // most blocks per KV head of a user (with two KV heads of 256 or four of 512 that is still a block per SM), and how many the last one reads in one go
 template <int SIDES> struct amp_sjw_blocks    { static constexpr int MOST = 40, ROUND = 20; };
-template <>          struct amp_sjw_blocks<4> { static constexpr int MOST = 24, ROUND = 8;  };
+template <>          struct amp_sjw_blocks<4> { static constexpr int MOST = 40, ROUND = 8;  };
+static constexpr int AMP_SJW_BLOCKS_512 = 24; // heads of 512 get no more unless GGML_CUDA_AMP_SJ_BLOCKS asks for it
 
 template <int SIDES, int fmt, bool MS, bool MAP = false>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
@@ -337,7 +338,7 @@ void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     static const int ring     = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_RING");   return e && *e ? std::max(atoi(e), 1) : 0;  }();
     const int heads = a.hkv*users;
     const int per_card = blocks ? blocks : deep || D == 512 ? 80 : 64;
-    a.blocks    = std::min(std::max((per_card + heads/2)/heads, 2), D == 512 ? amp_sjw_blocks<4>::MOST : amp_sjw_blocks<2>::MOST);
+    a.blocks    = std::min(std::max((per_card + heads/2)/heads, 2), D != 512 ? amp_sjw_blocks<2>::MOST : blocks ? amp_sjw_blocks<4>::MOST : AMP_SJW_BLOCKS_512);
     a.ring_cost = ring ? ring : deep ? 5 : 3;
     a.act        = act;
     a.act_stride = act_stride;
