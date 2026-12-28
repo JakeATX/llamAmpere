@@ -1290,6 +1290,7 @@ private:
     bool prompt_host_primed = false;
     void prime_prompt_host_buffer(ggml_backend_buffer_type_t buft, size_t boot_bytes, uint32_t boot_rows);
     uint32_t ub_memo_want = 0, ub_memo_rows = 0, ub_memo_bound = 0; // last exact fit that stepped down (want -> rows)
+    bool ub_memo_alone = false; // no other sequence had cells then: the KV tail could be borrowed
     uint64_t ub_memo_pp_direct_sig = 0; // [PP-DIRECT] cold<->warm signature invalidating stale 60s ub memo
     int64_t ub_memo_us = 0;
     std::vector<ggml_backend_dev_t> ub_kv_tier_protect_full_devs; // physical GPUs where current promoted ub protects full Stage 1 KV

@@ -13189,8 +13189,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         seq = current;
     }
-    // [UB_MIXED] prompts of several users in one batch get the rows of a prompt alone (512 before): a card reads 512 rows at a time 1.2 (dense) to
-    // 1.6 times slower than 4096, and both reserves cover every sequence. LLAMA_UB_MIXED=1 turns it on, until its KL row against 512 rows is read
+    // [UB_MIXED] prompts of several users in one batch get the rows of a prompt alone (512 before): four prompts at once are read 1.12 to 1.3 times
+    // faster, and both reserves cover every sequence. Only where the reserve stays through the reply (ub_keep below): elsewhere each prompt
+    // beside a writing user would grow and shrink it. LLAMA_UB_MIXED=1 turns it on; off until its KL against 512 rows is accepted
     static const bool ub_mixed = [] {
         const char * e = getenv("LLAMA_UB_MIXED");
         return e && *e && atoi(e) != 0;
@@ -13810,7 +13811,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (g_pp_overlap_active.load(std::memory_order_acquire) > 0) {
             rows = std::min(rows, pp_overlap_rows()); // PP-1: the refill owns the rest of the card
         }
-    } else if (ubdefault && (single_seq_batch || shared_batch) && dynamic_ubatch && sched_cache_mode == 0 &&
+    } else if (ubdefault && (single_seq_batch || (shared_batch && ub_keep)) && dynamic_ubatch && sched_cache_mode == 0 &&
             (!moe_cache || (moe_boot_rows_cap && !ink_rows_cap)) && n_tokens > 512 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
         // fork UBDEFAULT: without an expert cache any single-sequence prompt above 512 rows runs at its own size
@@ -14401,6 +14402,50 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         return ink_cache_refill();
     }
+    const uint32_t want = rows;
+    // A rung that did not fit (or failed in the loan) is not measured again for 60 s: free memory only moves when
+    // other processes allocate, and a failed attempt costs a full reserve on every ubatch.
+    // A rung above the fit rows is sized over the used cells plus this call and the loan guard's later calls of the
+    // same prompt (8 batches), so one reserve covers several calls; the whole cache only when that bound reaches it.
+    // Not with a helper sharing the compute or another KV scratch user (the same conditions as the loan).
+    ub_bound_next_cache = nullptr;
+    ub_bound_next = 0;
+    if (exact_fit && rows > fit_floor && llama_ub_bound_enabled() && compute_peer == nullptr &&
+            mtp_scratch_clients.empty() && !mtp_scratch_active && b1_kv_backend == nullptr && !b1) {
+        if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
+            const uint64_t guard = (uint64_t) n_tokens + 8ull * std::max(cparams.n_ubatch, cparams.n_batch);
+            const uint32_t cells = kv->reserve_cells((uint32_t) std::min<uint64_t>(guard, UINT32_MAX - 1024));
+            if (cells < kv->get_size()) {
+                ub_bound_next_cache = kv;
+                ub_bound_next = cells;
+            }
+        }
+    }
+    // A memo taken over a smaller used-cells bound does not cover a larger one (the masks grow with it).
+    // fork (VISROT): not while a reclaimable projector is resident: the memo was measured without it (or before an
+    // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
+    // Dynamic Tiered KV: whenever a promoted memo (ub_memo_rows > fit_floor) would change the current reserve
+    // (e.g. stepping back up from floor) or live free VRAM is under KV-tier pressure, remeasure in ub_fit_rows().
+    const uint64_t pp_direct_sig_cur = (moe_cache != nullptr && (int64_t) want > moe_cache->get_max_batch())
+            ? moe_cache->pp_direct_sig((int64_t) want, (int64_t) model.hparams.n_expert_used_max())
+            : 0;
+    // One taken beside other users does not cover a prompt alone, which may borrow the KV tail.
+    bool memo_hit = exact_fit && want == ub_memo_want && (ub_memo_alone || !alone) && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
+            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) &&
+            pp_direct_sig_cur == ub_memo_pp_direct_sig && !vram_reclaim_held() && !kv_tier_reval;
+    if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
+                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
+        memo_hit = false;
+    }
+    if (memo_hit && ubdefault && ub_memo_rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve && !kv_tier_reval) {
+        // the reserve that did fit stays, and so do its graphs: no wait for the card before every batch of the prompt
+        if (ub_memo_rows <= fit_floor) {
+            ub_kv_tier_protect_full_devs.clear();
+        }
+        ub_bound_next_cache = ub_bound_cache;
+        ub_bound_next = ub_bound_cells;
+        return true;
+    }
     synchronize();
     for (ggml_backend_t backend : backend_ptrs) {
         auto dev = ggml_backend_get_device(backend);
@@ -14441,40 +14486,6 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         LLAMA_LOG_INFO("%s: dynamic ub ceiling %u: %s (expert cache mode %d)\n", __func__, cparams.n_ubatch,
                 exact_fit ? "exact fit per rung (free memory, then KV-tail loan, then next rung)" : "expert-cache trim heuristic",
                 sched_cache_mode);
-    }
-    const uint32_t want = rows;
-    // A rung that did not fit (or failed in the loan) is not measured again for 60 s: free memory only moves when
-    // other processes allocate, and a failed attempt costs a full reserve on every ubatch.
-    // A rung above the fit rows is sized over the used cells plus this call and the loan guard's later calls of the
-    // same prompt (8 batches), so one reserve covers several calls; the whole cache only when that bound reaches it.
-    // Not with a helper sharing the compute or another KV scratch user (the same conditions as the loan).
-    ub_bound_next_cache = nullptr;
-    ub_bound_next = 0;
-    if (exact_fit && rows > fit_floor && llama_ub_bound_enabled() && compute_peer == nullptr &&
-            mtp_scratch_clients.empty() && !mtp_scratch_active && b1_kv_backend == nullptr && !b1) {
-        if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
-            const uint64_t guard = (uint64_t) n_tokens + 8ull * std::max(cparams.n_ubatch, cparams.n_batch);
-            const uint32_t cells = kv->reserve_cells((uint32_t) std::min<uint64_t>(guard, UINT32_MAX - 1024));
-            if (cells < kv->get_size()) {
-                ub_bound_next_cache = kv;
-                ub_bound_next = cells;
-            }
-        }
-    }
-    // A memo taken over a smaller used-cells bound does not cover a larger one (the masks grow with it).
-    // fork (VISROT): not while a reclaimable projector is resident: the memo was measured without it (or before an
-    // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
-    // Dynamic Tiered KV: whenever a promoted memo (ub_memo_rows > fit_floor) would change the current reserve
-    // (e.g. stepping back up from floor) or live free VRAM is under KV-tier pressure, remeasure in ub_fit_rows().
-    const uint64_t pp_direct_sig_cur = (moe_cache != nullptr && (int64_t) want > moe_cache->get_max_batch())
-            ? moe_cache->pp_direct_sig((int64_t) want, (int64_t) model.hparams.n_expert_used_max())
-            : 0;
-    bool memo_hit = exact_fit && want == ub_memo_want && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
-            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) &&
-            pp_direct_sig_cur == ub_memo_pp_direct_sig && !vram_reclaim_held() && !kv_tier_reval;
-    if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
-                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
-        memo_hit = false;
     }
     if (memo_hit) {
         rows = ub_memo_rows;
@@ -14617,6 +14628,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (rows < want) {
             ub_memo_want = want;
             ub_memo_rows = rows;
+            ub_memo_alone = alone;
             ub_memo_bound = ub_bound_next;
             ub_memo_pp_direct_sig = pp_direct_sig_cur;
             ub_memo_us = ggml_time_us();
