@@ -38,13 +38,13 @@ static inline int env_int(const char * name, int defval) {
 }
 
 static inline int igemm_mode() {
-    // -1 = auto (default ON on >= 20 GiB Ampere GPUs), 0 = OFF, 1 = force ON
+    // 0 = OFF (default: opt-in only via GGML_CUDA_Q4U_IGEMM=1), -1 = auto (>= 20 GiB Ampere), 1 = force ON
     static const int m = []() {
         const char * e = std::getenv("GGML_CUDA_Q4U_IGEMM");
         if (e && *e) {
             return std::atoi(e);
         }
-        return ggml_defaults_legacy() ? 0 : -1;
+        return 0;
     }();
     return m;
 }
