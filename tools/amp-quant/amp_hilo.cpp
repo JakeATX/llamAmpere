@@ -103,6 +103,7 @@ const char * amp_hilo_rank_source_name(AmpHiloRankSource s) {
     switch (s) {
         case AMP_HILO_RANK_MEASURED: return "measured";
         case AMP_HILO_RANK_HESSIAN:  return "hessian";
+        case AMP_HILO_RANK_CURVATURE: return "curvature";
         default:                     return "row-norm";
     }
 }
@@ -125,6 +126,25 @@ static void amp_hilo_parallel_rows(int64_t M, int n_threads, const std::function
     for (auto & t : th) {
         t.join();
     }
+}
+
+std::vector<double> amp_hilo_rank_rows_curvature(const float * W, int64_t K, int64_t M, const double * h_diag, const double * a_diag,
+        AmpHiloRankSource * src_out) {
+    std::vector<double> s((size_t) std::max<int64_t>(0, M), 0.0);
+    for (int64_t r = 0; r < M; ++r) {
+        const float * w = W + (size_t) r * (size_t) K;
+        double acc = 0.0;
+        for (int64_t j = 0; j < K; ++j) {
+            const double v = (double) w[j] * (double) w[j];
+            acc += (h_diag != nullptr && std::isfinite(h_diag[j])) ? std::max(0.0, h_diag[j]) * v : v;
+        }
+        if (a_diag != nullptr) acc *= std::isfinite(a_diag[r]) ? std::max(0.0, a_diag[r]) : 0.0;
+        s[(size_t) r] = std::isfinite(acc) ? acc : 0.0;
+    }
+    if (src_out) {
+        *src_out = a_diag != nullptr ? AMP_HILO_RANK_CURVATURE : (h_diag != nullptr ? AMP_HILO_RANK_HESSIAN : AMP_HILO_RANK_ROW_NORM);
+    }
+    return s;
 }
 
 std::vector<double> amp_hilo_rank_rows_2d(const float * W, int64_t K, int64_t M, const double * row_sens,
@@ -266,6 +286,74 @@ void amp_hilo_pack_row_values(const AmpHiloPartition & p, int64_t e, const float
         const int32_t r = perm[i];
         (i < p.m_hi ? v_hi[i] : v_lo[i - p.m_hi]) = r < 0 ? pad_value : v[r];
     }
+}
+
+bool amp_hilo_slice_output_full(const AmpHiloPartition & p, const std::vector<double> & A, std::vector<double> & A_hi, std::vector<double> & A_lo) {
+    const size_t M = (size_t) p.M_logical;
+    if (p.E != 1 || p.M_logical <= 0 || A.size() != M * M) {
+        return false;
+    }
+    const int32_t * perm = amp_hilo_perm_of(p, 0);
+    for (int tier = 0; tier < 2; ++tier) {
+        const int32_t * rows = tier == 0 ? perm : perm + p.m_hi;
+        const size_t m = (size_t) (tier == 0 ? p.m_hi : p.m_lo);
+        std::vector<double> & out = tier == 0 ? A_hi : A_lo;
+        out.assign(m * m, 0.0);
+        double tr = 0.0;
+        size_t n_real = 0;
+        for (size_t i = 0; i < m; ++i) {
+            if (rows[i] < 0) {
+                continue;
+            }
+            const double * src = A.data() + (size_t) rows[i] * M;
+            for (size_t j = 0; j < m; ++j) {
+                if (rows[j] >= 0) {
+                    out[i * m + j] = src[rows[j]];
+                }
+            }
+            tr += src[rows[i]];
+            ++n_real;
+        }
+        for (size_t i = 0; i < m; ++i) {
+            if (rows[i] < 0) {
+                out[i * m + i] = n_real > 0 ? tr / (double) n_real : 0.0;
+            }
+        }
+    }
+    return true;
+}
+
+bool amp_hilo_slice_output_diag(const AmpHiloPartition & p, const std::vector<float> & a, int64_t n_slices, std::vector<float> & a_hi, std::vector<float> & a_lo) {
+    const size_t M = (size_t) p.M_logical;
+    if (n_slices <= 0 || n_slices > p.E || p.M_logical <= 0 || a.size() != (size_t) n_slices * M) {
+        return false;
+    }
+    a_hi.assign((size_t) (n_slices * p.m_hi), 0.0f);
+    a_lo.assign((size_t) (n_slices * p.m_lo), 0.0f);
+    for (int64_t e = 0; e < n_slices; ++e) {
+        const float * src = a.data() + (size_t) e * M;
+        const int32_t * perm = amp_hilo_perm_of(p, e);
+        for (int tier = 0; tier < 2; ++tier) {
+            const int32_t * rows = tier == 0 ? perm : perm + p.m_hi;
+            const int64_t m = tier == 0 ? p.m_hi : p.m_lo;
+            float * dst = (tier == 0 ? a_hi.data() : a_lo.data()) + (size_t) (e * m);
+            double sum = 0.0;
+            int64_t n_real = 0;
+            for (int64_t i = 0; i < m; ++i) {
+                if (rows[i] >= 0) {
+                    dst[i] = src[rows[i]];
+                    sum += dst[i];
+                    ++n_real;
+                }
+            }
+            for (int64_t i = 0; i < m; ++i) {
+                if (rows[i] < 0) {
+                    dst[i] = n_real > 0 ? (float) (sum / (double) n_real) : 0.0f;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 double amp_hilo_partition_share(const AmpHiloPartition & p, const std::vector<double> & scores) {

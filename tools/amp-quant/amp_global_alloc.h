@@ -26,7 +26,10 @@ struct AmpGlobalRung {
 };
 
 // Default Ampere-native qualified ladder (strictly increasing bpw, strictly decreasing rel_mse).
-std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v = true, bool allow_sub4 = true, bool allow_ai8h = true, bool allow_ait4v = false);
+std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v = true, bool allow_sub4 = true, bool allow_ai8h = true, bool allow_ait4v = true, bool allow_fp16 = false);
+
+// Formats the CUDA HiLo kernels run (ampint-hilo.cu hilo_fmt). A split into any other type falls back to the CPU.
+bool amp_hilo_gpu_supported(ggml_type t);
 
 // Single allocatable dense unit (e.g. attn_q, ffn_down, output.weight) or one routed expert inside a MoE layer.
 struct AmpGlobalUnit {
@@ -48,6 +51,15 @@ struct AmpGlobalUnit {
     // ([e * M + r], whole-3D unit). Empty or any other length: uniform rows.
     std::vector<double>        row_sens;
     bool                       allow_hilo = true;
+    // Units sharing a non-empty tie_key take the same rung index (e.g. a SwiGLU gate/up pair that must match); their
+    // allowed_rungs must be index-aligned. A HiLo split is shared too (same rung pair and m_hi, one row map each).
+    std::string                tie_key;
+    // Per-expert units (expert_idx >= 0) sharing a non-empty bucket_key form one runtime hot/cold layer split when
+    // max_expert_codes_per_layer == 2: one expert order and one hot count for every tensor of the layer, each tensor
+    // with its own (cold, hot) rung pair. All units of one tensor share K, M and allowed_rungs.
+    std::string                bucket_key;
+    // Bytes the split adds once per layer (expert map tensor and alignment); counted on split choices only.
+    uint64_t                   bucket_overhead_bytes = 0;
 };
 
 struct AmpGlobalAllocOptions {
@@ -60,14 +72,15 @@ struct AmpGlobalAllocOptions {
     bool     allow_ait5v                = true;  // Include GGML_TYPE_AIT5V_U2_512 (5.03125 bpw) rung
     bool     allow_sub4                 = true;  // Allow <4-bit rungs (AIT2/AIF25/AIT3/AIF35)
     bool     allow_ai8h                 = true;  // Allow AI8H (8.25 bpw) top rung
+    bool     allow_fp16                 = false; // Allow 16-bit F16 literal top rung above AI8H for standalone callers
     // Within-tensor HiLo row splits (<base>.hi / <base>.lo / <base>.row_perm): top rows in the higher rung, the rest in the
     // lower one, so any fractional rate between two rungs is reachable.
-    bool     enable_hilo                = false;
+    bool     enable_hilo                = true;
     int32_t  hilo_grid_steps            = 8;     // split fractions s / steps; <= 0: every 16-row boundary
     int32_t  hilo_min_rows              = 32;    // smallest M eligible for a split
     bool     hilo_per_expert_perm       = false; // 3D tensors: one row map per expert instead of one shared map
     bool     hilo_non_adjacent_pairs    = false; // also pair rungs that are not neighbours in the ladder
-    bool     allow_ait4v                = false; // Add GGML_TYPE_AIT4V_U2_512 (4.03125 bpw); wins over AIT4_U2_512 at equal bytes
+    bool     allow_ait4v                = true;  // Add GGML_TYPE_AIT4V_U2_512 (4.03125 bpw); wins over AIT4_U2_512 at equal bytes
 };
 
 struct AmpGlobalDomainAudit {
@@ -103,6 +116,13 @@ struct AmpGlobalChoice {
     int64_t     m_lo            = 0;     // packed rows of .lo (padding rows included)
     bool        per_expert_perm = false;
     double      hi_sens_share   = 0.0;   // S_hi: row-sensitivity share of the .hi rows
+    // Layer split of a bucket_key group: n_hot experts of every tensor in the layer are hot. type is this expert's own
+    // bank type; bucket_t_hot / bucket_t_cold are the two bank types of its tensor.
+    bool        bucket_split    = false;
+    bool        bucket_is_hot   = false;
+    int64_t     bucket_n_hot    = 0;
+    ggml_type   bucket_t_hot    = GGML_TYPE_COUNT;
+    ggml_type   bucket_t_cold   = GGML_TYPE_COUNT;
 };
 
 struct AmpGlobalAllocResult {

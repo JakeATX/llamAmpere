@@ -273,7 +273,8 @@ public:
             int64_t expert_idx,
             double shrink_alpha,
             std::vector<double> & H_full_out,
-            std::vector<double> & h_diag_out);
+            std::vector<double> & h_diag_out,
+            double ridge_rel = 0.0);
 
 private:
     uint32_t                                  version_ = 0;
@@ -310,11 +311,44 @@ uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t
 // True only for tensors whose NAME explicitly marks them structural (hc_*, indexers, routers, ssm alpha/beta/conv, etc.),
 // excluding size-derived (<2M elem) structural classification so bottleneck role toggling can clear/restore size-derived flags cleanly.
 bool     amp_is_named_structural_tensor(const std::string & name);
+bool     amp_is_small_tensor(int64_t ne0, int64_t ne1, int64_t ne2);
+bool     amp_is_attention_projection(const std::string & name);
+bool     amp_is_host_table(const std::string & name, bool host_embd);
 int32_t  amp_parse_layer_idx(const std::string & name);
 
 double   amp_initial_damp(const std::vector<double> & h_diag);
 // Adaptive initial Tikhonov damping for under-sampled MoE experts (returns base_init_d when disabled or well-sampled).
 double   amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp);
+
+// Undamped spectral participation ratio PR(H) = tr(H)^2 / ||H||_F^2 for a symmetric D x D matrix H.
+// Returns D for identity, 1 for rank-1, 0 if empty/zero/non-finite.
+double   amp_matrix_participation_ratio(const double * H, int64_t D);
+
+// Per-expert full-Hessian eligibility gate based on Kish effective sample count n_eff, input width K,
+// undamped spectral participation ratio PR(H)/K, and document diversity.
+enum AmpExpertHessAction : uint8_t {
+    AMP_EXPERT_HESS_PRIOR           = 0, // zero observations -> pooled (aligned) or isotropic (unaligned) prior
+    AMP_EXPERT_HESS_RANK_DEFICIENT  = 1, // 0 < n_eff < K -> reject individual full H
+    AMP_EXPERT_HESS_SHRUNK_OR_POOL  = 2, // K <= n_eff < 4K -> shrunk diagonal or validated shared pooled H
+    AMP_EXPERT_HESS_ELIGIBLE_FULL   = 3, // n_eff >= 4K and PR/K >= 0.10 and doc diversity passes
+    AMP_EXPERT_HESS_LOW_PR          = 4, // PR(H)/K < 0.10 -> retain cheaper estimator unless validated
+    AMP_EXPERT_HESS_LOW_DOC_DIV     = 5, // < 32 docs or single doc > 10% weight -> reject automatic promotion
+};
+
+struct AmpExpertHessEligibility {
+    AmpExpertHessAction action                = AMP_EXPERT_HESS_PRIOR;
+    bool                allow_individual_full = false;
+    double              offdiag_shrink_w      = 0.0; // n_eff / (n_eff + K)
+    std::string         reason;
+};
+
+AmpExpertHessEligibility amp_check_expert_full_h_eligibility(
+        uint64_t n_eff,
+        int64_t K,
+        double pr_ratio = -1.0,
+        uint32_t n_docs = 0,
+        double max_doc_share = 0.0,
+        bool is_aligned = false);
 
 // Shared degraded-calibration acceptance policy for encoder, planner, HESSDOWN overlay, ranker, and slice bench.
 // Returns true if acceptable (not degraded, or allow_degraded is true with a warning banner); false with *err otherwise.

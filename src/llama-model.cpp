@@ -8384,6 +8384,18 @@ int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
 }
 
+ggml_tensor * llama_model_get_weight_tensor(const llama_model * model, const char * name) {
+    if (model == nullptr || name == nullptr) {
+        return nullptr;
+    }
+    for (const auto & entry : model->tensors_by_name) {
+        if (entry.first == name) {
+            return entry.second;
+        }
+    }
+    return nullptr;
+}
+
 size_t llama_model_get_moe_tensor_info(
         const llama_model * model,
         llama_moe_tensor_info * info,

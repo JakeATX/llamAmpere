@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace amp {
@@ -43,6 +44,28 @@ struct AmpSelfGenPrompt {
 // Zero external files or network downloads required for out-of-the-box quantization.
 std::string build_default_calibration_corpus(size_t min_bytes = 512u * 1024u);
 
+// General-domain text (the knowledge and RAG seeds, in order) for the KL-polish rollback guard when no --guard-text is given.
+std::string build_default_guard_text(size_t min_bytes = 64u * 1024u);
+
+// KL polish splits the underlying examples before repetition or synthetic section headers.
+std::vector<std::string> amp_polish_default_docs(bool validation);
+
+// Only explicit boundaries are safe for a holdout. Discard a partial last document at the read cap. Without an explicit
+// marker the most frequent blank-line separator splits the text, and neighbouring pieces are regrouped contiguously so
+// the parts of one file or article stay on one side of the split.
+std::vector<std::string> amp_polish_plain_docs(const std::string & text, bool truncated = false);
+
+// Hashes of every n-token span of toks, used to spot text copied between corpora.
+void amp_polish_add_token_spans(const std::vector<int32_t> & toks, size_t n, std::unordered_set<uint64_t> & spans);
+// Fraction of the n-token spans of toks present in spans (0 when toks is shorter than n).
+double amp_polish_token_span_overlap(const std::vector<int32_t> & toks, size_t n, const std::unordered_set<uint64_t> & spans);
+
+// Partition unique tokenized documents, reserving deep-capable sessions on both sides when requested.
+bool amp_polish_partition_docs(
+        const std::vector<std::vector<int32_t>> & docs,
+        const std::vector<uint8_t> & deep_eligible,
+        std::vector<size_t> & train,
+        std::vector<size_t> & val);
 // Builds structured short/medium (2K-16K) and genuine 100K-depth continuous calibration documents
 // following `recipe` (with approximate byte targets ~4.2 bytes/token).
 std::vector<AmpCalibSegment> build_calibration_segments(

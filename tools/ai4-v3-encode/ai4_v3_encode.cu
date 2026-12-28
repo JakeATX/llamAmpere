@@ -422,25 +422,9 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
             A[(size_t) i * (size_t) K + (size_t) j] = pi * hij * pj;
         }
     }
-    // Compute pre-rotation H_diag max/med ratio (matching CPU plan builder)
-    double h_diag_ratio = 1.0;
-    {
-        std::vector<double> pos;
-        pos.reserve((size_t) K);
-        double mx = 0.0;
-        for (int64_t i = 0; i < K; ++i) {
-            const double v = A[(size_t) i * (size_t) K + (size_t) i];
-            if (std::isfinite(v) && v > 0.0) {
-                pos.push_back(v);
-                if (v > mx) mx = v;
-            }
-        }
-        if (!pos.empty()) {
-            std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
-            const double med = pos[pos.size() / 2];
-            if (med > 1e-30) h_diag_ratio = mx / med;
-        }
-    }
+    double h_diag_ratio;
+    const double mean_diag = ai4_v3_input_damp_reference(A.data(), K, K + 1, ggml_is_aitv(type), &h_diag_ratio);
+    if (mean_diag < 0.0 || !std::isfinite(damp) || damp < 0.0) return false;
     // Rotate columns & rows in FP64
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -482,10 +466,10 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
 
     const int64_t nch = K / 128;
 
-    // Damping
-    double mean_diag = 0.0;
-    for (int64_t i = 0; i < K; ++i) mean_diag += std::max(0.0, A[(size_t) i * (size_t) K + (size_t) i]);
-    mean_diag /= (double) K;
+    if (ggml_is_aitv(type)) {
+        if (rb != 256 || K % AIT5V_BLOCK_K != 0) return false;
+        plan_out.S_512.resize((size_t) K * AIT5V_BLOCK_K);
+    }
     const double lambda = std::max(1e-12, damp * std::max(mean_diag, 1e-12));
     for (int64_t i = 0; i < K; ++i) {
         const double d_i = std::max(0.0, A[(size_t) i * (size_t) K + (size_t) i]);
@@ -559,6 +543,13 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
 
     for (int64_t bk = nch - 1; bk >= 0 && ok; --bk) {
         const int64_t k0 = bk * 128;
+        if (!plan_out.S_512.empty() && (k0 + 128) % AIT5V_BLOCK_K == 0) {
+            const int width = AIT5V_BLOCK_K;
+            const int64_t c0 = k0 + 128 - width;
+            double * metric = plan_out.S_512.data() + c0 * width;
+            if (cudaMemcpy2D(metric, width * sizeof(double), d_A + c0 * (K + 1), K * sizeof(double),
+                             width * sizeof(double), width, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        }
         // Copy 128 rows [k0..k0+127, 0..k0+127] from d_A
         if (cudaMemcpy2D(strip.data(), (size_t) (k0 + 128) * sizeof(double),
                          d_A + (size_t) k0 * (size_t) K, (size_t) K * sizeof(double),
@@ -572,9 +563,15 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
                            strip[(size_t) c * (size_t) (k0 + 128) + (size_t) (k0 + r)]);
             }
         }
+        auto retry_ridge = [&]() {
+            for (int r = 0; r < 128; ++r) {
+                Sk[r * 128 + r] += lambda;
+                if (!plan_out.S_512.empty()) plan_out.S_512[(k0 + r) * AIT5V_BLOCK_K + (k0 + r) % AIT5V_BLOCK_K] += lambda;
+            }
+        };
         if (k0 == 0) {
             if (!cholesky_solve_128_f64_host(Sk.data(), nullptr, 0)) {
-                for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
+                retry_ridge();
                 if (!cholesky_solve_128_f64_host(Sk.data(), nullptr, 0)) { ok = false; break; }
             }
             if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) { ok = false; break; }
@@ -588,7 +585,7 @@ bool ai4_v3_build_hess_plan_gpu_fp64(
         }
         // Complete any Cholesky regularization retry BEFORE deriving dependent intra-block factors or cross-block feedback.
         if (!cholesky_solve_128_f64_host(Sk.data(), RHS.data(), k0)) {
-            for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
+            retry_ridge();
             if (!cholesky_solve_128_f64_host(Sk.data(), RHS.data(), k0)) { ok = false; break; }
         }
         if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) { ok = false; break; }
@@ -4195,7 +4192,10 @@ static int gpu_encode_impl(
         const int span  = units * 128;
         const int G     = 1 << (16 - kbits);
         const int tw    = 4 * kbits;
-        const int cta_cap = (kbits == 5) ? 328 : ((kbits == 4) ? 256 : (kbits == 3 ? 164 : 96));
+        int aitk_dev = 0, aitk_sms = 0;
+        V3_CU_CHECK(cudaGetDevice(&aitk_dev));
+        V3_CU_CHECK(cudaDeviceGetAttribute(&aitk_sms, cudaDevAttrMultiProcessorCount, aitk_dev));
+        const int cta_cap = ai4_v3_aitk_cta_cap(kbits, aitk_sms, opts.aitk_cta_cap);
         aitk_max_ctas = (int) std::min<int64_t>(cta_cap, M_chunk);
         V3_CU_CHECK(gpu_scope.alloc(WS_ARG, &d_arg, (size_t) aitk_max_ctas * 128u * (size_t) G));
         if (kbits == 2) {
@@ -5369,15 +5369,19 @@ int ai4_v3_cuda_encode_tensor_ex(
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
     if (type == GGML_TYPE_AIT5V_U2_512) {
-        int keep   = 1024;
-        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        const bool is_ultra = (opts.ldlq_mode == AI4_V3_LDLQ_BLK8);
+        const bool is_fast  = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = is_ultra ? 1024 : (is_fast ? 256 : 384);
+        int starts = is_ultra ? 2 : 1;
         if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
         if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait5v_cuda_encode_tensor_ex(W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
     }
     if (type == GGML_TYPE_AIT4V_U2_512) {
-        int keep   = 1024;
-        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        const bool is_ultra = (opts.ldlq_mode == AI4_V3_LDLQ_BLK8);
+        const bool is_fast  = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = is_ultra ? 1024 : (is_fast ? 256 : 384);
+        int starts = is_ultra ? 2 : 1;
         if (const char * ek = std::getenv("AMP_AIT4V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
         if (const char * es = std::getenv("AMP_AIT4V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait4v_cuda_encode_tensor_ex(W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
@@ -5385,9 +5389,19 @@ int ai4_v3_cuda_encode_tensor_ex(
     return gpu_encode_impl(type, W_host, M, K, plan, nullptr, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
 }
 
-// AIT5V_U2_512 two-sided wavefront (see the CPU twin ait5v_cpu_encode_twosided): row block b is encoded one-sided
-// from X_b = W_b + sum_{a<b} U_O[a, b]^T (W_a - Q_a) in the pis-scaled basis; the downward update runs on cuBLAS.
-static int ait5v_cuda_encode_twosided(
+// A different summation order can change the next row block's entire beam. Match the CPU recurrence, including the initial X.
+static __global__ void k_ait5v_row_feedback(float * X, const float * U, const float * E, int64_t M, int64_t K, int64_t nr, int64_t remaining) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= K) return;
+    for (int64_t r = blockIdx.y; r < remaining; r += gridDim.y) {
+        float x = X[r * K + c];
+        for (int64_t i = 0; i < nr; ++i) x = fmaf(U[i * M + r], E[i * K + c], x);
+        X[r * K + c] = x;
+    }
+}
+
+static int aitv_cuda_encode_twosided(
+        ggml_type type,
         const float * W_host, int64_t M, int64_t K,
         const ai4_v3_hess_plan * col_plan,
         const ai4_v3_row_hess_plan * row_plan,
@@ -5396,16 +5410,17 @@ static int ait5v_cuda_encode_twosided(
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
     if (!W_host || !dst_host || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) return 1;
-    const size_t slab_b = ggml_ait5v_slab_nbytes(K);
+    const bool is_4v    = (type == GGML_TYPE_AIT4V_U2_512);
+    const size_t slab_b = is_4v ? ggml_ait4v_slab_nbytes(K) : ggml_ait5v_slab_nbytes(K);
     if (slab_b == 0 || dst_nbytes != (size_t) (M / AIT5V_SLAB_ROWS) * slab_b) return 2;
-    int keep   = 1024;
-    int starts = (opts.refine_passes >= 2) ? 2 : 1;
-    if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
-    if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
-
-    V3ThreadDeviceCache & tcache = v3_get_thread_device_cache();
-    cublasHandle_t cublas = tcache.cublas;
-    if (!cublas) return 11;
+    const bool is_ultra = (opts.ldlq_mode == AI4_V3_LDLQ_BLK8);
+    const bool is_fast  = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+    int keep   = is_ultra ? 1024 : (is_fast ? 256 : 384);
+    int starts = is_ultra ? 2 : 1;
+    const char * ek = std::getenv(is_4v ? "AMP_AIT4V_KEEP" : "AMP_AIT5V_KEEP");
+    const char * es = std::getenv(is_4v ? "AMP_AIT4V_STARTS" : "AMP_AIT5V_STARTS");
+    if (ek) { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+    if (es) { const int v = std::atoi(es); if (v > 0) starts = v; }
 
     std::vector<float> W_s((size_t) M * (size_t) K);
     for (int64_t r = 0; r < M; ++r) {
@@ -5423,7 +5438,6 @@ static int ait5v_cuda_encode_twosided(
     float * d_X = nullptr, * d_Uo = nullptr, * d_E = nullptr;
     int rc = 0;
     float total_ms = 0.0f;
-    const float one = 1.0f;
     std::vector<float> X_blk, Q;
     if (cudaMalloc(&d_X, (size_t) M * (size_t) K * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)) != cudaSuccess ||
@@ -5442,13 +5456,19 @@ static int ait5v_cuda_encode_twosided(
             break;
         }
         float blk_ms = 0.0f;
-        rc = ait5v_cuda_encode_tensor_ex(X_blk.data(), nr, K, col_plan, nullptr, opts,
-                                         dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, &blk_ms, keep, starts, pp);
+        rc = is_4v
+            ? ait4v_cuda_encode_tensor_ex(X_blk.data(), nr, K, col_plan, nullptr, opts,
+                                          dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, &blk_ms, keep, starts, pp)
+            : ait5v_cuda_encode_tensor_ex(X_blk.data(), nr, K, col_plan, nullptr, opts,
+                                          dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, &blk_ms, keep, starts, pp);
         total_ms += blk_ms;
         if (rc != 0 || r_next >= M) break;
         Q.resize((size_t) nr * (size_t) K);
         for (int64_t g = 0; g < nr / AIT5V_SLAB_ROWS; ++g) {
-            if (!ggml_ait5v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K)) { rc = 12; break; }
+            const bool dq = is_4v
+                ? ggml_ait4v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K)
+                : ggml_ait5v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K);
+            if (!dq) { rc = 12; break; }
         }
         if (rc != 0) break;
         const float * ws_blk = W_s.data() + (size_t) r0 * (size_t) K;
@@ -5457,13 +5477,9 @@ static int ait5v_cuda_encode_twosided(
             rc = 10;
             break;
         }
-        // X[r_next:, :] += U_O[r0:r0+nr, r_next:]^T E  (column-major view: X^T += E^T U_O[r0:r0+nr, r_next:])
-        const int64_t M_rem = M - r_next;
-        if (cublasSgemm(cublas, CUBLAS_OP_N, CUBLAS_OP_T,
-                        (int) K, (int) M_rem, (int) nr,
-                        &one, d_E, (int) K,
-                        d_Uo + (size_t) r0 * (size_t) M + (size_t) r_next, (int) M,
-                        &one, d_X + (size_t) r_next * (size_t) K, (int) K) != CUBLAS_STATUS_SUCCESS) {
+        const dim3 grid((K + 255) / 256, std::min<int64_t>(M - r_next, 65535));
+        k_ait5v_row_feedback<<<grid, 256>>>(d_X + r_next * K, d_Uo + r0 * M + r_next, d_E, M, K, nr, M - r_next);
+        if (cudaGetLastError() != cudaSuccess) {
             rc = 11;
             break;
         }
@@ -5484,11 +5500,11 @@ int ai4_v3_cuda_encode_tensor_twosided(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type) || type == GGML_TYPE_AIT4V_U2_512) {
+    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
         return ai4_v3_cuda_encode_tensor_ex(type, W_host, M, K, col_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
     }
-    if (type == GGML_TYPE_AIT5V_U2_512) {
-        return ait5v_cuda_encode_twosided(W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    if (type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512) {
+        return aitv_cuda_encode_twosided(type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
     }
     if (!W_host || !dst_host || M <= 0 || K <= 0 || (M % 16) != 0) return 1;
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);

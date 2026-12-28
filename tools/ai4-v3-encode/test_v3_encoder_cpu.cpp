@@ -1,5 +1,6 @@
 #include "ai4_v3_encode.h"
 #include "aif25-survivor.h"
+#include "ait5v_encode.h"
 
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
@@ -2234,7 +2235,244 @@ static void test_ait5v_twosided_and_row_plan_s_o() {
            err_os, err_ts, rel16, rel128);
 }
 
+static void test_ait5v_conditional_metric() {
+    constexpr int B = AIT5V_BLOCK_K;
+    constexpr int K = 2 * B;
+    constexpr ggml_type type = GGML_TYPE_AIT5V_U2_512;
+    std::vector<double> h(K, 1.0);
+    h[2] = 0;
+    h[3] = 2;
+    CHECK(ai4_v3_input_damp_reference(h.data(), K, 1, true) == 1.0, "ordinary trace unchanged");
+    h[0] = 1e4;
+    CHECK(ai4_v3_input_damp_reference(h.data(), K, 1, true) == 2.0, "positive median bounds outlier ridge");
+    h[0] = 1e6;
+    CHECK(ai4_v3_input_damp_reference(h.data(), K, 1, true) == 1001023.0 / K / 16, "outlier bound lowers the trace ridge at most 16x");
+    h[0] = NAN;
+    ai4_v3_hess_plan plan;
+    CHECK(!ai4_v3_build_hess_plan_diag_fp64(h.data(), K, 256, type, 0.1, nullptr, plan), "reject NaN diagonal");
+
+    // The inverse and conditional metrics of a rank-one update have a closed form in any orthogonal basis.
+    std::vector<float> x(K), z(K);
+    x[1] = 64;
+    x[B + 3] = 4;
+    x[K - 1] = -2;
+    ai4_v3_rotate_matrix_cpu(x.data(), z.data(), 1, K, 256, nullptr);
+    std::vector<double> H(K * K);
+    for (int i = 0; i < K; ++i) {
+        for (int j = 0; j < K; ++j) H[i * K + j] = (i == j) + x[i] * x[j];
+    }
+    const bool built = ai4_v3_build_hess_plan_fp64(H.data(), K, 256, type, 0.10, nullptr, plan);
+    CHECK(built && plan.S_512.size() == K * B, "full conditional metric available");
+    if (!built || plan.S_512.size() != K * B) return;
+    std::vector<float> panel;
+    CHECK(ait5v_build_u512_panel(&plan, 1, K, panel), "build 512-column panel");
+    if (panel.size() != B * B) return;
+    const double ridge = 1.2;
+    const double denom = ridge + 20.0;
+    double worst_metric = 0.0, worst_panel = 0.0;
+    for (int i = 0; i < B; ++i) {
+        for (int j = 0; j < B; ++j) {
+            const double m0 = (i == j ? ridge : 0.0) + z[i] * z[j] * ridge / denom;
+            const double m1 = (i == j ? ridge : 0.0) + z[B + i] * z[B + j];
+            worst_metric = std::max(worst_metric, std::abs(plan.S_512[i * B + j] - m0));
+            worst_metric = std::max(worst_metric, std::abs(plan.S_512[(B + i) * B + j] - m1));
+            worst_panel = std::max(worst_panel, std::abs(panel[i * B + j] - z[i] * z[B + j] / denom));
+        }
+    }
+    CHECK(worst_metric < 1e-10 && worst_panel < 1e-6, "conditional metric %.3g, panel %.3g", worst_metric, worst_panel);
+
+    // Three updates to the same entry must not lose the small term between cancelling large terms.
+    ai4_v3_hess_plan cancellation;
+    cancellation.K = K;
+    cancellation.U_rot.resize(K * K);
+    float * first = cancellation.U_rot.data() + B;
+    first[0] = first[1] = first[2] = 1.0f;
+    first[B * K + 128] = 1e8f;
+    first[(B + 1) * K + 128] = 1.0f;
+    first[(B + 2) * K + 128] = -1e8f;
+    CHECK(ait5v_build_u512_panel(&cancellation, 1, K, panel) && panel[128] == -1.0f, "single-rounding panel substitution");
+
+    std::vector<double> flat(B, 1.0);
+    std::vector<float> pis(B, 1.0f);
+    pis[0] = 64.0f;
+    CHECK(ai4_v3_build_hess_plan_diag_fp64(flat.data(), B, 256, type, 0.1, pis.data(), plan), "folded curvature");
+    CHECK(std::abs(plan.S_512[0] - (1.2 + 4095.0 / 256)) < 1e-10, "bound damping after applying PIS");
+    CHECK(ai4_v3_build_hess_plan_diag_fp64(flat.data(), B, 256, type, 0.1, nullptr, plan), "isotropic curvature");
+    float proxy[B];
+    CHECK(ait5v_compute_block_col_weights(&plan, 0, proxy), "isotropic beam proxy");
+    CHECK(std::all_of(proxy, proxy + B, [](float x) { return x == 1.0f; }), "uniform search weights unchanged");
+    plan.S_512[0] = 1e-9;
+    CHECK(ait5v_compute_block_col_weights(&plan, 0, proxy) && proxy[0] > 0 && proxy[0] < 1e-8, "small positive curvature survives normalization");
+    float targets[B] = {};
+    CHECK(ait5v_initial_scale(targets, nullptr) == 0.0f, "zero scale");
+    std::fill_n(targets, B, 1e-9f);
+    CHECK(ait5v_initial_scale(targets, nullptr) == ggml_fp16_to_fp32(1), "positive half subnormal");
+    std::fill_n(targets, B, 1e10f);
+    CHECK(ait5v_initial_scale(targets, nullptr) < 0.0f, "reject half overflow");
+
+    // A hot input direction is invisible to the diagonal of a Walsh-rotated block.
+    std::fill(h.begin(), h.end(), 1.0);
+    h[7] = 16385.0;
+    CHECK(ai4_v3_build_hess_plan_diag_fp64(h.data(), K, 256, type, 0.1, nullptr, plan), "diagonal metric");
+    float w[B];
+    CHECK(ait5v_compute_block_col_weights(&plan, 0, w), "column weights");
+    for (int i = 1; i < 256; ++i) CHECK(w[0] == w[i], "uniform diagonal within rotation");
+    const double * m = plan.S_512.data();
+    CHECK(std::abs(m[0] - (65 + 0.1 * 65 / 16)) < 1e-10 && std::abs(m[1]) == 64.0 && m[256] == 0, "two independent Walsh halves");
+    std::mt19937 rng(1977);
+    std::normal_distribution<float> nd(0, 0.04f);
+    double old_loss = 0, new_loss = 0, worst_ratio = 0;
+    std::vector<double> identity(B * B);
+    for (int i = 0; i < B; ++i) identity[i * (B + 1)] = 1.0;
+    for (int trial = 0; trial < 16; ++trial) {
+        float y[B], raw[B], q[B], err[B];
+        for (int i = 0; i < B; ++i) {
+            y[i] = nd(rng);
+            raw[i] = nd(rng);
+        }
+        uint32_t coarse[AIT5V_COARSE_ROW_WORDS], fine[AIT5V_FINE_ROW_WORDS];
+        const float d0 = ait5v_initial_scale(y, w);
+        ggml_ait5v_encode_ring512_rotated_w(y, w, d0, 4, 1, coarse, fine, q);
+        double num = 0, den = 0;
+        for (int i = 0; i < B; ++i) {
+            num += (double) w[i] * q[i] * y[i];
+            den += (double) w[i] * q[i] * q[i];
+        }
+        auto loss = [&](uint16_t bits) {
+            const double d = ggml_fp16_to_fp32(bits);
+            double sum = 0.0;
+            for (int i = 0; i < B; ++i) {
+                double v = 0.0;
+                for (int j = 0; j < B; ++j) v += m[i * B + j] * (y[j] - d * q[j]);
+                sum += v * (y[i] - d * q[i]);
+            }
+            return sum;
+        };
+        if (trial == 0) {
+            const float d = ait5v_initial_scale(y, nullptr);
+            uint16_t l2_bits, id_bits;
+            float l2[B], id[B];
+            CHECK(ait5v_finish_row(y, nullptr, d, coarse, fine, l2_bits, y, l2) &&
+                  ait5v_finish_row(y, identity.data(), d, coarse, fine, id_bits, y, id), "isotropic fit");
+            double diff = 0.0;
+            for (int i = 0; i < B; ++i) diff += (double) id[i] * id[i] - (double) l2[i] * l2[i];
+            CHECK(diff <= 1e-10, "isotropic fit does not regress L2 (delta %.3g)", diff);
+        }
+        auto squared_error = [&](uint16_t bits) {
+            const double d = ggml_fp16_to_fp32(bits);
+            double sum = 0.0;
+            for (int i = 0; i < B; ++i) {
+                const double diff = y[i] - d * q[i];
+                sum += diff * diff;
+            }
+            return sum;
+        };
+        const uint16_t old_bits = ggml_fp32_to_fp16((float) (num / den));
+        const double before = loss(old_bits);
+        const double unweighted = squared_error(old_bits);
+        uint16_t scale;
+        CHECK(ait5v_finish_row(y, m, d0, coarse, fine, scale, raw, err), "full metric refit");
+        for (int s = 0; s < AIT5V_STEPS_PER_BLOCK; ++s) {
+            const uint32_t c = ait5v_coarse_u32(ait5v_get_state(coarse, s), s & 3);
+            const uint32_t f = ait5v_unpack_fine_sh3(fine + 3 * (s / 8), s & 7);
+            const uint32_t packed = AIT5V_SC * c + f;
+            for (int j = 0; j < 4; ++j) {
+                const int i = s * 4 + j;
+                q[i] = (float) ((packed >> (8 * j)) & 255) - AIT5V_CENTRE;
+                CHECK(err[i] == raw[i] - ggml_fp16_to_fp32(scale) * q[i], "feedback uses stored code and scale");
+            }
+        }
+        const double after = loss(scale);
+        worst_ratio = std::max(worst_ratio, squared_error(scale) / unweighted);
+        CHECK(after <= before && after <= loss(scale - 1) && after <= loss(scale + 1), "objective descent and adjacent FP16 optima");
+        old_loss += before;
+        new_loss += after;
+    }
+    CHECK(new_loss < old_loss, "strict improvement on outlier directions");
+    CHECK(worst_ratio < 1.25, "unweighted row error amplification %.3g", worst_ratio);
+    printf("[test-v3-encoder-cpu] 512-column metric max error %.3g, panel %.3g, quadratic loss %.7g -> %.7g\n",
+           worst_metric, worst_panel, old_loss, new_loss);
+}
+
+// Most input channels nearly dead, so the positive median sits among them. The ridge must still keep the error out of those directions, which may carry signal on other inputs.
+static void test_ait5v_dead_majority_ridge() {
+    constexpr int K = 2 * AIT5V_BLOCK_K;
+    constexpr int M = AIT5V_SLAB_ROWS;
+    constexpr int R = 8;
+    std::mt19937 rng(4242);
+    std::normal_distribution<double> nd;
+    std::vector<double> live_scale(K), z((size_t) K * R);
+    std::vector<int> dead(K);
+    for (int j = 0; j < K; ++j) {
+        live_scale[j] = std::exp(0.7 * nd(rng));
+        dead[j] = (j % 8) != 0;
+    }
+    for (double & v : z) v = 0.3 * nd(rng);
+    auto curvature = [&](double dead_scale) {
+        std::vector<double> H((size_t) K * K);
+        for (int i = 0; i < K; ++i) {
+            const double si = live_scale[i] * (dead[i] ? dead_scale : 1.0);
+            for (int j = 0; j < K; ++j) {
+                const double sj = live_scale[j] * (dead[j] ? dead_scale : 1.0);
+                double c = (i == j);
+                for (int r = 0; r < R; ++r) c += z[(size_t) i * R + r] * z[(size_t) j * R + r];
+                H[(size_t) i * K + j] = si * c * sj;
+            }
+        }
+        return H;
+    };
+    const std::vector<double> H = curvature(1e-2), H_live = curvature(1.0);
+    std::vector<double> diag(K);
+    double mean = 0.0;
+    for (int i = 0; i < K; ++i) {
+        diag[i] = H[(size_t) i * (K + 1)];
+        mean += diag[i];
+    }
+    mean /= K;
+    CHECK(std::abs(ai4_v3_input_damp_reference(diag.data(), K, 1, true) - mean / 16) <= 1e-12 * mean, "dead-majority ridge floor");
+
+    std::vector<float> W((size_t) M * K);
+    std::normal_distribution<float> nw(0.0f, 0.02f);
+    for (float & v : W) v = nw(rng);
+    auto quad = [&](const std::vector<double> & E, const std::vector<double> & A) {
+        double sum = 0.0;
+        for (int r = 0; r < M; ++r) {
+            const double * e = E.data() + (size_t) r * K;
+            for (int i = 0; i < K; ++i) {
+                double v = 0.0;
+                for (int j = 0; j < K; ++j) v += A[(size_t) i * K + j] * e[j];
+                sum += e[i] * v;
+            }
+        }
+        return sum;
+    };
+    const size_t nb = ggml_ait5v_slab_nbytes(K);
+    std::vector<uint8_t> dst(nb);
+    std::vector<float> Q((size_t) M * K);
+    std::vector<double> E((size_t) M * K);
+    ai4_v3_encode_opts opts;
+    auto encode = [&](const ai4_v3_hess_plan * plan, double & loss, double & loss_live) {
+        if (!ait5v_cpu_encode_tensor_ex(W.data(), M, K, plan, nullptr, opts, dst.data(), nb, 8, 1, nullptr) ||
+            !ggml_ait5v_dequantize_slab(dst.data(), K, 0, Q.data())) return false;
+        for (size_t i = 0; i < E.size(); ++i) E[i] = (double) Q[i] - W[i];
+        loss = quad(E, H);
+        loss_live = quad(E, H_live);
+        return true;
+    };
+    ai4_v3_hess_plan plan;
+    double plain = 0, plain_live = 0, fit = 0, fit_live = 0;
+    CHECK(ai4_v3_build_hess_plan_fp64(H.data(), K, 256, GGML_TYPE_AIT5V_U2_512, 0.05, nullptr, plan), "dead-majority plan");
+    CHECK(encode(nullptr, plain, plain_live) && encode(&plan, fit, fit_live), "dead-majority encode");
+    CHECK(fit < 0.5 * plain, "curvature still guides the fit (%.4g vs %.4g)", fit, plain);
+    // 1.5x with the trace ridge, 7x with the floor, 16x with the median bound alone
+    CHECK(fit_live < 10.0 * plain_live, "error in revived channels %.3gx the unweighted fit", fit_live / plain_live);
+    printf("[test-v3-encoder-cpu] dead-majority ridge: calibration loss %.3gx, revived-channel loss %.3gx of the unweighted fit\n",
+           fit / plain, fit_live / plain_live);
+}
+
 int main() {
+    test_ait5v_conditional_metric();
+    test_ait5v_dead_majority_ridge();
     test_aif25_survivors();
     test_all_4_formats_roundtrip();
     test_diag_imatrix_intra_block_ldlq();

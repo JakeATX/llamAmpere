@@ -1,4 +1,8 @@
 #include "amp_cal_engine.h"
+#include "amp_cal_preset.h"
+#include "amp_floor_meter.h"
+#include "amp_log_filter.h"
+#include "amp_yaqa.h"
 
 #include <cctype>
 #include <cerrno>
@@ -9,6 +13,9 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+
+#include "gguf.h"
 
 static bool cal_parse_i64(const char * s, int64_t & out) {
     if (!s || !s[0] || std::isspace((unsigned char) s[0])) return false;
@@ -37,6 +44,44 @@ static bool cal_parse_f64(const char * s, double & out) {
     return true;
 }
 
+// Stage 1 handoff: measured probes of the written .ampcal -> per-weight sensitivity file for the floor meter
+// (llama-amp-floor-meter --sens / llama-amp-quantize --floor-sens) plus the per-group / per-depth sensitivity map.
+static bool write_probe_sens(const amp::AmpCalOptions & opts, const std::string & sens_path, std::string * err) {
+    amp::AmpCalReader rd;
+    if (!rd.open(opts.out_path, err)) return false;
+    amp::AmpModelSource src;
+    if (!amp::amp_inspect_model_sources(opts.model_path, opts.ple_path, src, err)) return false;
+    std::unordered_map<std::string, double> params;
+    for (const auto & sp : src.split_paths) {
+        struct ggml_context * mc = nullptr;
+        gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ &mc };
+        gguf_context * g = gguf_init_from_file(sp.c_str(), gp);
+        if (!g) { if (err) *err = "cannot read GGUF header '" + sp + "'"; return false; }
+        for (ggml_tensor * t = ggml_get_first_tensor(mc); t; t = ggml_get_next_tensor(mc, t)) {
+            params[ggml_get_name(t)] = (double) ggml_nelements(t);
+        }
+        gguf_free(g);
+        ggml_free(mc);
+    }
+    std::vector<amp::AmpFloorProbe> pr;
+    size_t n_skip = 0;
+    for (const auto & p : rd.meta().probes) {
+        if (!p.is_measured_ok()) { ++n_skip; continue; }
+        pr.push_back(amp::amp_floor_probe(p));
+    }
+    std::vector<amp::AmpFloorProbeSens> sens;
+    if (!amp::amp_floor_sens_from_probes(pr, params, sens, err)) return false;
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "stage-1 sensitivities from %s\nmodel %s, %llu calibration tokens, %zu probes used, %zu not measured",
+             opts.out_path.c_str(), opts.model_path.c_str(), (unsigned long long) rd.meta().n_tokens_cal, sens.size(), n_skip);
+    if (!amp::amp_floor_write_sens(sens_path, sens, hdr, err)) return false;
+    amp::amp_floor_print_sens_map(sens, (int32_t) rd.meta().n_layers, 8, stdout);
+    printf("[llama-amp-cal] SENS %zu tensors -> %s (feed to llama-amp-floor-meter --sens / llama-amp-quantize --floor-sens)\n",
+           sens.size(), sens_path.c_str());
+    if (n_skip) printf("[llama-amp-cal] SENS %zu probe record(s) not measured (skipped / failed): those tensors keep the group prior\n", n_skip);
+    return true;
+}
+
 static void print_usage(const char * prog) {
     printf("Usage:\n"
            "  %s -m <model.gguf> -o <model.ampcal> [options]\n\n"
@@ -51,8 +96,17 @@ static void print_usage(const char * prog) {
            "  --merge-cal <a.ampcal> <b.ampcal> [more...]  Merge disjoint --cal-layer-range .ampcal files into -o\n"
            "  --reuse-hess <in.ampcal>   Reuse Pass-1 Hessians/topology from an existing .ampcal and re-run Pass-2 probe only\n"
            "  -f, --file <path>          Calibration text file; strongly recommended for release builds (default: built-in procedural 40/25/20/15 + 100K smoke-test corpus)\n"
+           "  --cal-preset <lang>-1m|4m  Select a multilingual primary-language calibration pack (zh-hans, yue, es, ru, ja, ko, fr, de, it, ar x 1m|4m)\n"
+           "  --cal-pack-dir <dir>       Directory containing calibration packs for --cal-preset (default: AMP_CAL_PACK_DIR or ~/ampint_cal_packs)\n"
+           "  --list-cal-presets         Print all supported --cal-preset names, token sizes, and relative paths and exit\n"
            "  --probe-file <path>        Optional dedicated multi-domain text file for Pass-2 sensitivity probe\n"
-           "  --cal-tier <t>             Calibration token preset: standard (1M, default) | moe4m (4M) | flagship (4M)\n"
+           "  --cal-tier <t>             Calibration token preset: standard (1M, default) | moe4m (4M) | flagship (4M) |\n"
+           "                             coarse (Stage 1: 64K tokens, diagonal-only, no deep-context slice, probes on, writes <out>.sens.txt)\n"
+           "  --coarse-cal               Same as --cal-tier coarse. Stage 1 of the default encode workflow: a minutes-scale\n"
+           "                             per-channel importance + per-tensor sensitivity map (< 50 MB) for recipe exploration\n"
+           "                             with --scalar-sketch; the full 1M calibration is only needed for the final trellis encode\n"
+           "  --sens-out <path>          Write per-weight sensitivities from the measured probes ('<tensor> <s>' lines for\n"
+           "                             llama-amp-floor-meter --sens / llama-amp-quantize --floor-sens) and print the map\n"
            "  --tokens <N>               Total calibration tokens (default: 1048576)\n"
            "  --chunk, --ub <N>          Dynamic ubatch ceiling (auto-steps 4096->2048->1024->512; default: 4096)\n"
            "  --calib-mix <v2|legacy>    v2: 40/25/20/15 + 10%% @ 100K (default); legacy: 25/25/25/25 short chunks\n"
@@ -80,7 +134,19 @@ static void print_usage(const char * prog) {
            "  --sampler-top-p <float>    Runtime sampler top-p (default: 0.95)\n"
            "  --sampler-min-p <float>    Runtime sampler min-p (default: 0.0)\n"
            "  --probe-tokens <N>         Tokens used for sensitivity probing (default: 4096)\n"
+           "  --probe-max-pos <N>        Max scored probe positions (default: 512; liftable up to RAM budget, max 16384)\n"
            "  --probe-max <N>            Max tensors to directly probe (0 = all, default: 0)\n"
+           "  --probe-long-ctx <N>       Continuous document window (default 2048, 0 disables)\n"
+           "  --probe-long-frac <f>      Fraction of scored positions at long context (coarse default 0.25, otherwise 0)\n"
+           "  --probe-diff-mult <M>      Differenced probe: probe each tensor at rel_mse and M x rel_mse and keep the slope,\n"
+           "                             which cancels the forward-pass rounding floor (0 = off; --coarse-cal default 10)\n"
+           "  --probe-stratified         Stratified probe panel covering all depth bands x projection roles (up/gate/down/attn/router/shared/ssm/output)\n"
+           "  --probe-bands <N>          Number of depth bands for --probe-stratified (default: 4)\n"
+           "  --fisher-trace-sens <path> Stage-1 scalable trace-only Fisher downstream sensitivity pass -> <path> (bypasses coupled-ALS & dense A/B)\n"
+           "  --fisher-only              Run ONLY trace-only Fisher sensitivity (no Pass-1 Hessians / no .ampcal required; needs --fisher-trace-sens)\n"
+           "  --fisher-tokens <N>        Tokens for --fisher-trace-sens (default: 8192)\n"
+           "  --fisher-draws <1..8>      Independent full-vocab softmax draws per token for --fisher-trace-sens (default: 2)\n"
+           "  --fisher-seq-len <N>       Sequence length for --fisher-trace-sens (default: 256)\n"
            "  --tmask                    -f / --probe-file are masked agent sessions (tmask_build.py): the Pass-2 probe scores\n"
            "                             only model-written (assistant) positions; Pass-1 Hessians still use every token (default: off)\n"
            "  --agentic-weight           Enable 4x structural/tool/code/<think> token weighting + 3x high-entropy probe weighting\n"
@@ -88,6 +154,8 @@ static void print_usage(const char * prog) {
            "  --entropy-weight <W>       Weight multiplier [1..16] for high-entropy branching tokens in probe (default: 1.0)\n"
            "  --entropy-nats <H>         Entropy threshold in nats for --entropy-weight (default: 1.5)\n"
            "  --compact-cal              Diagonal-only compact calibration (small disk footprint)\n"
+           "  --moe-pool-aligned         Layer-pool aligned MoE input Hessians (ffn_up/ffn_gate -> shared H + per-expert diag; default: ON)\n"
+           "  --no-moe-pool-aligned      Disable layer-pooled MoE input Hessians (legacy per-expert full H when K <= --moe-small-k)\n"
            "  --max-full-k <K>           Max K for full dense Hessian (default: 32768)\n"
            "  --moe-small-k <K>          Max K for per-expert full Hessian in MoE (default: 1024, max: 4096)\n"
            "  --max-acc-ram <GiB>        Max host RAM budget for Pass 1 accumulators (default: auto 50%% avail)\n"
@@ -103,7 +171,7 @@ static void print_usage(const char * prog) {
            "                             Hessians weighted by tokens (per expert by counts), counts and gate sums added. Exact for unweighted runs; see README\n"
            "  --no-ckpt                  Disable Pass-1 checkpointing (not recommended for long runs)\n"
            "  --allow-degraded-cal       Accept repeated corpus text, a missing deep-context slice or short --self-gen (loud line; default: error)\n"
-           "  --cal-all-outputs          Request an output row for every calibration token (automatic for qwen4exp)\n"
+           "  --cal-all-outputs          Request an output row for every calibration token (automatic for models with routed experts)\n"
            "  --allow-incomplete-routed-cal  Write the .ampcal even if a routed layer has no group, zero route mass or no gate mass (loud line)\n"
            "  --hessdown-select <sel>    HESSDOWN targeted pass: accumulate ONLY full per-expert X^T X (fp32) for the ffn_down_exps (layer, expert)\n"
            "                             pairs of a llama-hessdown-rank selection; needs --no-probe; -o gets MOE_SUBSET_FULL groups only (encoder overlay)\n"
@@ -120,12 +188,25 @@ static void print_usage(const char * prog) {
 }
 
 int main(int argc, char ** argv) {
+    amp::amp_install_log_filter(argc, argv);
     amp::AmpCalOptions opts;
     std::vector<std::string> merge_inputs;
     std::vector<std::string> slice_inputs;
     std::string cal_tier = "standard";
+    bool has_cal_tier = false;
+    std::string cal_preset;
+    std::string cal_pack_dir;
     bool has_tokens = false;
+    bool has_deep_frac = false;
+    bool has_long_frac = false;
+    bool has_diff_mult = false;
+    std::string sens_out;
     bool has_hessdown_option = false;
+    std::string fisher_sens_out;
+    bool fisher_only = false;
+    int64_t fisher_tokens = 8192;
+    int32_t fisher_draws = 2;
+    int32_t fisher_seq_len = 256;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -171,14 +252,27 @@ int main(int argc, char ** argv) {
             opts.reuse_hess_path = argv[++i];
         } else if ((a == "-f" || a == "--file") && i + 1 < argc) {
             opts.calib_text_path = argv[++i];
+        } else if (a == "--cal-preset" && i + 1 < argc) {
+            cal_preset = argv[++i];
+        } else if (a == "--cal-pack-dir" && i + 1 < argc) {
+            cal_pack_dir = argv[++i];
+        } else if (a == "--list-cal-presets") {
+            amp::amp_print_cal_presets(stdout);
+            return 0;
         } else if (a == "--probe-file" && i + 1 < argc) {
             opts.probe_text_path = argv[++i];
         } else if (a == "--cal-tier" && i + 1 < argc) {
             cal_tier = argv[++i];
-            if (cal_tier != "standard" && cal_tier != "moe4m" && cal_tier != "flagship") {
-                fprintf(stderr, "ERROR: --cal-tier must be 'standard', 'moe4m', or 'flagship' (got '%s')\n", cal_tier.c_str());
+            has_cal_tier = true;
+            if (cal_tier != "standard" && cal_tier != "moe4m" && cal_tier != "flagship" && cal_tier != "coarse") {
+                fprintf(stderr, "ERROR: --cal-tier must be 'standard', 'moe4m', 'flagship' or 'coarse' (got '%s')\n", cal_tier.c_str());
                 return 1;
             }
+        } else if (a == "--coarse-cal") {
+            cal_tier = "coarse";
+            has_cal_tier = true;
+        } else if (a == "--sens-out" && i + 1 < argc) {
+            sens_out = argv[++i];
         } else if (a == "--tokens" && i + 1 < argc) {
             if (!cal_parse_i64(argv[++i], opts.n_tokens) || opts.n_tokens <= 0) {
                 fprintf(stderr, "ERROR: --tokens expects a positive integer (got '%s')\n", argv[i]);
@@ -199,6 +293,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         } else if (a == "--deep-frac" && i + 1 < argc) {
+            has_deep_frac = true;
             if (!cal_parse_f64(argv[++i], opts.deep_frac) || opts.deep_frac < 0.0 || opts.deep_frac > 1.0) {
                 fprintf(stderr, "ERROR: --deep-frac expects a finite number in [0, 1] (got '%s')\n", argv[i]);
                 return 2;
@@ -357,6 +452,24 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "ERROR: --probe-tokens expects a non-negative integer (got '%s')\n", argv[i]);
                 return 2;
             }
+        } else if (a == "--probe-long-ctx" && i + 1 < argc) {
+            if (!cal_parse_i32(argv[++i], opts.probe_long_ctx) || opts.probe_long_ctx < 0) {
+                fprintf(stderr, "ERROR: --probe-long-ctx expects a non-negative integer\n");
+                return 2;
+            }
+        } else if (a == "--probe-long-frac" && i + 1 < argc) {
+            has_long_frac = true;
+            if (!cal_parse_f64(argv[++i], opts.probe_long_frac) || opts.probe_long_frac < 0.0 || opts.probe_long_frac > 1.0) {
+                fprintf(stderr, "ERROR: --probe-long-frac expects a finite number in [0, 1]\n");
+                return 2;
+            }
+        } else if (a == "--probe-diff-mult" && i + 1 < argc) {
+            opts.probe_diff_mult = std::atof(argv[++i]);
+            has_diff_mult = true;
+            if (!(opts.probe_diff_mult == 0.0 || (opts.probe_diff_mult > 1.0 && opts.probe_diff_mult <= 64.0))) {
+                fprintf(stderr, "ERROR: --probe-diff-mult expects 0 (off) or a value in (1, 64] (got '%s')\n", argv[i]);
+                return 2;
+            }
         } else if (a == "--probe-max" && i + 1 < argc) {
             if (!cal_parse_i32(argv[++i], opts.probe_max_count) || opts.probe_max_count < 0) {
                 fprintf(stderr, "ERROR: --probe-max expects a non-negative integer (got '%s')\n", argv[i]);
@@ -399,6 +512,41 @@ int main(int argc, char ** argv) {
             opts.high_entropy_nats = v;
         } else if (a == "--compact-cal") {
             opts.compact_cal = true;
+        } else if (a == "--moe-pool-aligned") {
+            opts.moe_pool_aligned = true;
+        } else if (a == "--no-moe-pool-aligned") {
+            opts.moe_pool_aligned = false;
+        } else if (a == "--probe-max-pos" && i + 1 < argc) {
+            if (!cal_parse_i64(argv[++i], opts.probe_max_positions) || opts.probe_max_positions <= 0 || opts.probe_max_positions > 16384) {
+                fprintf(stderr, "ERROR: --probe-max-pos expects an integer in [1, 16384] (got '%s')\n", argv[i]);
+                return 2;
+            }
+        } else if (a == "--probe-stratified") {
+            opts.probe_stratified = true;
+        } else if (a == "--probe-bands" && i + 1 < argc) {
+            if (!cal_parse_i32(argv[++i], opts.probe_bands) || opts.probe_bands < 1 || opts.probe_bands > 64) {
+                fprintf(stderr, "ERROR: --probe-bands expects an integer in [1, 64] (got '%s')\n", argv[i]);
+                return 2;
+            }
+        } else if (a == "--fisher-trace-sens" && i + 1 < argc) {
+            fisher_sens_out = argv[++i];
+        } else if (a == "--fisher-only") {
+            fisher_only = true;
+        } else if (a == "--fisher-tokens" && i + 1 < argc) {
+            if (!cal_parse_i64(argv[++i], fisher_tokens) || fisher_tokens <= 0) {
+                fprintf(stderr, "ERROR: --fisher-tokens expects a positive integer (got '%s')\n", argv[i]);
+                return 2;
+            }
+        } else if (a == "--fisher-draws" && i + 1 < argc) {
+            if (!cal_parse_i32(argv[++i], fisher_draws) || fisher_draws < 1 || fisher_draws > 8) {
+                fprintf(stderr, "ERROR: --fisher-draws expects an integer in [1, 8] (got '%s')\n", argv[i]);
+                return 2;
+            }
+        } else if (a == "--fisher-seq-len" && i + 1 < argc) {
+            if (!cal_parse_i32(argv[++i], fisher_seq_len) || fisher_seq_len < 16 || fisher_seq_len > 8192) {
+                fprintf(stderr, "ERROR: --fisher-seq-len expects an integer in [16, 8192] (got '%s')\n", argv[i]);
+                return 2;
+            }
         } else if (a == "--max-full-k" && i + 1 < argc) {
             if (!cal_parse_i64(argv[++i], opts.max_full_k) || opts.max_full_k < 0) {
                 fprintf(stderr, "ERROR: --max-full-k expects a non-negative integer (got '%s')\n", argv[i]);
@@ -425,12 +573,78 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (!cal_pack_dir.empty() && cal_preset.empty()) {
+        fprintf(stderr, "ERROR: --cal-pack-dir requires --cal-preset <lang>-1m|4m\n");
+        return 2;
+    }
+    if (!cal_preset.empty()) {
+        if (!opts.calib_text_path.empty()) {
+            fprintf(stderr, "ERROR: --cal-preset '%s' cannot be combined with -f/--file '%s' (choose one)\n",
+                    cal_preset.c_str(), opts.calib_text_path.c_str());
+            return 2;
+        }
+        amp::AmpCalPresetInfo pinfo;
+        std::string resolved;
+        std::string perr;
+        if (!amp::amp_resolve_cal_preset_path(cal_preset, cal_pack_dir, pinfo, resolved, &perr)) {
+            fprintf(stderr, "ERROR: %s\n", perr.c_str());
+            return 2;
+        }
+        opts.calib_text_path = resolved;
+        if (!has_cal_tier) cal_tier = pinfo.cal_tier;
+        if (!has_tokens && cal_tier != "coarse") {
+            opts.n_tokens = pinfo.target_tokens;
+            has_tokens = true;
+        }
+        printf("[llama-amp-cal] Calibration preset '%s' (%s): file='%s' tokens=%lld tier=%s\n",
+               pinfo.name.c_str(), pinfo.lang_display.c_str(), resolved.c_str(),
+               (long long) opts.n_tokens, cal_tier.c_str());
+    }
+
+    const bool coarse = cal_tier == "coarse";
     if (!has_tokens) {
         if (cal_tier == "moe4m" || cal_tier == "flagship") {
             opts.n_tokens = 4194304;
+        } else if (coarse) {
+            opts.n_tokens = 65536;
         } else {
             opts.n_tokens = 1048576;
         }
+    }
+
+    if (coarse) {
+        // Stage 1: diagonal statistics + measured per-tensor probes only. No 100K deep slice (it alone would be larger than
+        // the whole 64K budget); the probe still runs on every eligible tensor.
+        opts.compact_cal = true;
+        if (!has_deep_frac) opts.deep_frac = 0.0;
+        if (!has_long_frac) opts.probe_long_frac = 0.25;
+        // Stage 1 probes are differenced by default: a single-strength probe carries a KLD floor from rounding in the forward
+        // pass (bf16/q8 activation rounding re-rolls under any perturbation) that is the same size for every tensor and
+        // swamps the small ones. rel_mse and 10x rel_mse share one noise direction; the difference is the tensor's own slope.
+        if (!has_diff_mult) opts.probe_diff_mult = 10.0;
+        if (!opts.run_probe) {
+            fprintf(stderr, "ERROR: --coarse-cal needs the sensitivity probe (drop --no-probe)\n");
+            return 1;
+        }
+        if (opts.n_tokens < 32768 || opts.n_tokens > 65536) {
+            fprintf(stderr, "[llama-amp-cal] WARNING: --coarse-cal with --tokens %lld (Stage 1 is specified for 32768..65536)\n",
+                    (long long) opts.n_tokens);
+        }
+        if (opts.calib_text_path.empty()) {
+            fprintf(stderr, "[llama-amp-cal] WARNING: --coarse-cal without -f: the built-in corpus has no Japanese/Chinese/math; "
+                            "use the balanced Stage 1 corpus (tools/amp-quant/stage1_corpus.py)\n");
+        }
+        if (sens_out.empty() && !opts.out_path.empty()) sens_out = opts.out_path + ".sens.txt";
+        if (const char * e = std::getenv("AMP_CAL_PROBE_REL_MSE")) {   // diagnostic: probe strength (linearity checks)
+            const double v = std::atof(e);
+            if (v > 0.0 && v < 1.0) { opts.probe_rel_mse = v; printf("[llama-amp-cal] probe rel_mse overridden to %.6g (AMP_CAL_PROBE_REL_MSE)\n", v); }
+        }
+        printf("[llama-amp-cal] STAGE1 coarse: tokens=%lld compact(diag)=1 deep_frac=%.2f probe_tokens=%lld probe_rel_mse=%.6g diff_mult=%.6g sens=%s\n",
+               (long long) opts.n_tokens, opts.deep_frac, (long long) opts.probe_tokens, opts.probe_rel_mse, opts.probe_diff_mult, sens_out.c_str());
+    }
+    if (!sens_out.empty() && !opts.run_probe) {
+        fprintf(stderr, "ERROR: --sens-out needs the sensitivity probe (drop --no-probe)\n");
+        return 1;
     }
 
     if (has_hessdown_option && (opts.hessdown_select_path.empty() || !merge_inputs.empty() || !slice_inputs.empty())) {
@@ -460,6 +674,46 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    auto run_fisher_trace_pass = [&](const std::string & cal_path_opt) -> int {
+        amp::AmpYaqaOptions yopts;
+        yopts.model_path          = opts.model_path;
+        yopts.ple_path            = opts.ple_path;
+        yopts.cal_path            = cal_path_opt;
+        yopts.calib_text_path     = !opts.probe_text_path.empty() ? opts.probe_text_path : opts.calib_text_path;
+        yopts.trace_only          = true;
+        yopts.include_output_head = true;
+        yopts.sens_out_path       = fisher_sens_out;
+        yopts.n_tokens            = fisher_tokens;
+        yopts.yaqa_draws          = fisher_draws;
+        yopts.seq_len             = fisher_seq_len;
+        yopts.n_gpu_layers        = opts.n_gpu_layers;
+        yopts.vram_budget_gib     = opts.vram_budget_gib;
+        yopts.n_threads           = opts.n_threads;
+        yopts.cpu_only            = opts.cpu_only;
+        yopts.tmask               = opts.tmask;
+        yopts.verbose             = opts.verbose;
+        const amp::AmpYaqaSummary yres = amp::amp_run_yaqa_collection(yopts);
+        if (!yres.ok) {
+            fprintf(stderr, "[llama-amp-cal] FISHER TRACE ERROR: %s\n", yres.error_msg.c_str());
+            return 2;
+        }
+        printf("[llama-amp-cal] FISHER-TRACE DONE in %.2f s | tensors=%u | tokens=%lld | draws=%d -> %s\n",
+               yres.elapsed_sec, yres.n_tensors, (long long) fisher_tokens, fisher_draws,
+               fisher_sens_out.empty() ? "(stdout only)" : fisher_sens_out.c_str());
+        return 0;
+    };
+
+    if (fisher_only) {
+        if (opts.model_path.empty()) {
+            fprintf(stderr, "ERROR: --fisher-only requires -m/--model\n");
+            return 1;
+        }
+        if (fisher_sens_out.empty() && !opts.out_path.empty()) {
+            fisher_sens_out = opts.out_path;
+        }
+        return run_fisher_trace_pass(opts.reuse_hess_path);
+    }
+
     if (opts.model_path.empty() || opts.out_path.empty()) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out are required\n");
         print_usage(argv[0]);
@@ -473,6 +727,10 @@ int main(int argc, char ** argv) {
     if (!res.ok) {
         fprintf(stderr, "[llama-amp-cal] ERROR: %s\n", res.error_msg.c_str());
         return 2;
+    }
+    if (!fisher_sens_out.empty()) {
+        const int frc = run_fisher_trace_pass(opts.out_path);
+        if (frc != 0) return frc;
     }
     if (opts.depth_sched.enabled) {
         printf("[llama-amp-cal] DEPTH-SAMPLE band=%s docs=%u sampled=%llu prefill=%llu probe_positions=%llu\n",
@@ -498,5 +756,12 @@ int main(int argc, char ** argv) {
            res.n_head_folds,
            res.n_probes,
            opts.out_path.c_str());
+    if (!sens_out.empty()) {
+        std::string serr;
+        if (!write_probe_sens(opts, sens_out, &serr)) {
+            fprintf(stderr, "[llama-amp-cal] ERROR: --sens-out: %s\n", serr.c_str());
+            return 2;
+        }
+    }
     return 0;
 }

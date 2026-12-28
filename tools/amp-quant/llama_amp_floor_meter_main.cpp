@@ -2,14 +2,17 @@
 // (reads the GGUF header only). See amp_floor_meter.h for the error model.
 //
 //   llama-amp-floor-meter --model file.gguf [--plan plan.txt] [--swap from=to ...] [--swap-re REGEX=type ...]
-//                         [--sens file] [--measured-kld X] [--per-tensor] [--sketch]
+//                         [--sens file | --cal file] [--measured-kld X] [--per-tensor] [--sketch]
 
 #include "amp_floor_meter.h"
+#include "amp_global_alloc.h"
+#include "amp_hilo.h"
 #include "amp_mckp_alloc.h"
 #include "ai4_v3_encode.h"
 #include "gguf.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,11 +35,12 @@ static ggml_type parse_type(const std::string & s) {
 
 static void usage(const char * p) {
     printf("usage: %s --model <gguf> [--plan <name type file>] [--swap <from>=<to>]... [--swap-re <regex>=<type>]...\n"
-           "          [--sens <file>] [--measured-kld <x>] [--per-tensor] [--sketch]\n"
+           "          [--sens <file> | --cal <file>] [--measured-kld <x>] [--per-tensor] [--sketch]\n"
            "  --model         GGUF to read names, shapes and (without --plan) the stored types from\n"
-           "  --plan          llama-amp-quantize --dump-plan / --plan-file style '<tensor> <type>' lines (overrides types)\n"
+           "  --plan          llama-amp-quantize --dump-plan / --plan-file style '<tensor> <type>' lines, type or HiLo spec (overrides types)\n"
            "  --swap          hypothetical: replace every tensor of type <from> by <to> (e.g. ait4_u2_512=ait5_u)\n"
            "  --swap-re       hypothetical: tensors whose name matches <regex> get <to> (applied after --swap, in order)\n"
+           "  --cal           use measured probes from a matching .ampcal, including below-floor status\n"
            "  --sens          per-weight sensitivity overrides ('<tensor-or-group> <s>' lines)\n"
            "  --measured-kld  measured KLD of the metered plan: prints absolute per-group projections\n"
            "  --per-tensor    per-tensor table\n"
@@ -44,7 +48,7 @@ static void usage(const char * p) {
 }
 
 int main(int argc, char ** argv) {
-    std::string model, plan, sens;
+    std::string model, plan, sens, cal;
     std::vector<std::pair<ggml_type, ggml_type>> swaps;
     std::vector<std::pair<std::string, ggml_type>> swaps_re;
     bool per_tensor = false, sketch = false;
@@ -54,6 +58,7 @@ int main(int argc, char ** argv) {
         auto next = [&]() -> std::string { if (i + 1 >= argc) { usage(argv[0]); exit(2); } return argv[++i]; };
         if (a == "--model") model = next();
         else if (a == "--plan") plan = next();
+        else if (a == "--cal") cal = next();
         else if (a == "--sens") sens = next();
         else if (a == "--per-tensor") per_tensor = true;
         else if (a == "--sketch") sketch = true;
@@ -75,7 +80,7 @@ int main(int argc, char ** argv) {
         else if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else { fprintf(stderr, "ERROR: unknown argument '%s'\n", a.c_str()); usage(argv[0]); return 2; }
     }
-    if (model.empty()) { usage(argv[0]); return 2; }
+    if (model.empty() || (!sens.empty() && !cal.empty())) { usage(argv[0]); return 2; }
     if (!sens.empty()) {
         std::string err;
         if (!amp::amp_floor_load_sens(sens, opts.sens_override, &err)) { fprintf(stderr, "ERROR: --sens: %s\n", err.c_str()); return 2; }
@@ -87,6 +92,7 @@ int main(int argc, char ** argv) {
     if (!gf) { fprintf(stderr, "ERROR: cannot read '%s'\n", model.c_str()); return 2; }
 
     std::unordered_map<std::string, ggml_type> plan_types;
+    std::unordered_map<std::string, amp::AmpHiloSpec> plan_hilo;
     if (!plan.empty()) {
         std::ifstream f(plan);
         if (!f) { fprintf(stderr, "ERROR: cannot open --plan '%s'\n", plan.c_str()); return 2; }
@@ -98,8 +104,10 @@ int main(int argc, char ** argv) {
             std::string n, t;
             if (!(ss >> n >> t)) continue;
             const ggml_type tt = parse_type(t);
-            if (tt == GGML_TYPE_COUNT) { fprintf(stderr, "ERROR: --plan: unknown type '%s'\n", t.c_str()); return 2; }
-            plan_types[n] = tt;
+            if (tt != GGML_TYPE_COUNT) { plan_types[n] = tt; continue; }
+            amp::AmpHiloSpec hs;
+            if (!amp::amp_hilo_parse_spec(t, hs)) { fprintf(stderr, "ERROR: --plan: unknown type '%s'\n", t.c_str()); return 2; }
+            plan_hilo[n] = hs;
         }
     }
 
@@ -122,12 +130,51 @@ int main(int argc, char ** argv) {
         if (pit != plan_types.end()) ft.type = pit->second;
         for (const auto & sw : swaps) if (ft.type == sw.first) ft.type = sw.second;
         for (const auto & sr : swaps_re) if (std::regex_search(ft.name, std::regex(sr.first))) ft.type = sr.second;
+        if (const auto hit = plan_hilo.find(ft.name); hit != plan_hilo.end()) {   // a HiLo row split from the plan
+            const int64_t m_hi = amp::amp_hilo_spec_rows(hit->second, t->ne[1]);
+            const uint64_t nb = m_hi > 0 ? amp::amp_hilo_exact_bytes(hit->second.type_hi, hit->second.type_lo, t->ne[0], t->ne[1], m_hi,
+                                                                     t->ne[2] * t->ne[3], false) : 0u;
+            if (nb == 0) { fprintf(stderr, "ERROR: --plan: HiLo split of '%s' does not fit its shape\n", name); return 2; }
+            ft.type    = hit->second.type_hi;
+            ft.type_lo = hit->second.type_lo;
+            ft.hi_frac = (double) m_hi / (double) amp::amp_hilo_packed_rows(t->ne[1]);
+            ft.bytes   = (double) nb;
+        }
         if (ft.bytes <= 0.0) {
             const size_t nb = amp::amp_exact_tensor_nbytes(ft.type, t->ne[0], t->ne[1], t->ne[2] * t->ne[3]);
             ft.bytes = nb > 0 ? (double) nb : 0.0;
         }
         ts.push_back(ft);
         Ks.push_back(t->ne[0]);
+    }
+    if (!cal.empty()) {
+        amp::AmpCalReader reader;
+        std::string err;
+        if (!reader.open(cal, &err)) { fprintf(stderr, "ERROR: --cal: %s\n", err.c_str()); return 2; }
+        const auto & md = reader.meta();
+        const int64_t arch = gguf_find_key(gf, "general.architecture");
+        if (arch < 0 || gguf_get_kv_type(gf, arch) != GGUF_TYPE_STRING || md.arch != gguf_get_val_str(gf, arch)) {
+            fprintf(stderr, "ERROR: --cal: architecture mismatch\n");
+            return 2;
+        }
+        std::unordered_map<std::string, double> params;
+        for (const auto & tr : md.topology.tensors) {
+            const ggml_tensor * t = ggml_get_tensor(meta, tr.name.c_str());
+            if (!t || !std::equal(tr.ne, tr.ne + 4, t->ne)) {
+                fprintf(stderr, "ERROR: --cal: model is missing '%s' or its shape differs\n", tr.name.c_str());
+                return 2;
+            }
+            params[tr.name] = (double) ggml_nelements(t);
+        }
+        std::vector<amp::AmpFloorProbe> probes;
+        for (const auto & p : md.probes) if (p.is_measured_ok()) probes.push_back(amp::amp_floor_probe(p));
+        std::vector<amp::AmpFloorProbeSens> measured;
+        if (!amp::amp_floor_sens_from_probes(probes, params, measured, &err)) {
+            fprintf(stderr, "ERROR: --cal: %s\n", err.c_str());
+            return 2;
+        }
+        for (const auto & s : measured) opts.sens_override[s.name] = s.sens;
+        printf("[floor-meter] %zu sensitivities from measured --cal probes\n", measured.size());
     }
     // --measured-kld is the KLD of the FILE as stored. With --plan/--swap the hypothetical plan is projected from that
     // measurement through the model's error ratio, not re-labelled with it.

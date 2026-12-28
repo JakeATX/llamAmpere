@@ -56,22 +56,24 @@ enum AmpLatentFormat : uint8_t {
 
 struct AmpAllocOptions {
     double      target_bpw         = 4.0;  // Used when target_total_bytes == 0
-    uint64_t    target_total_bytes = 0;    // Exact GGUF payload budget (set directly or via --target-vram)
+    uint64_t    target_total_bytes = 0;    // Explicit GGUF file budget, including host tables and header reserve
     uint64_t    vram_target_mib    = 0;    // >0: auto-compute safe budget for this GPU VRAM cap (e.g. 24576, 12288, 8192)
     uint32_t    target_ctx         = 262144;
     bool        headed             = true; // Small cards: headed (-1024 MiB) vs headless (-500 MiB)
+    bool        host_embd          = false; // token_embd.weight is a host lookup table
+    bool        embd_bf16          = false; // require a BF16 token embedding, kept verbatim
     bool        embd_q8            = true; // Default Q8_0 for token_embd.weight (never slab16!)
     bool        embd_q6k           = false; // Optional Q6_K for token_embd.weight (--embd-q6k / --embd-fmt q6_k; falls back to Q8_0/KEEP if K%256!=0)
     bool        pair_swiglu        = true; // Enforce ffn_gate == ffn_up bit-width (guardrail)
     bool        unpair_swiglu_hi   = false; // Allow independent ffn_gate/ffn_up bit-widths when est_target_bpw >= 4.0 (--unpair-swiglu-hi)
-    bool        protect_early      = true; // Enforce >= 4-bit on layers 0..min(7, n_layers_trunk-1) when bpw >= 3.2 (exempts blk.0..7 routed 3D MoE experts at <= 3.7 bpw unless protect_early_moe=true)
+    bool        protect_early      = true; // Dense early layers follow the attention floor. MoE uses separate routed and shared floors.
     bool        protect_early_moe  = false; // Override (--protect-early-moe): enforce protect_early >= 4-bit floor on blk.0..7 3D routed MoE experts even at <= 3.7 bpw
     bool        protect_final      = true; // Protect final 2 trunk layers (blk.N_trunk-2..N_trunk-1): >= 4-bit at >=3.2 bpw; >= 5-bit (>= AI65NL on down/out) at >=5.2 bpw
     bool        protect_head       = true; // Enforce >= 5-bit on output.weight & MTP head (>= 6.5 bpw AI65NL/Q6_K with --embd-q6k/--always-on-ai8h at >=5.0 bpw)
     bool        allow_aif25        = true; // Allow 2.56 bpw AIF25_V3 on low-budget (<3.5 bpw) allocations
     bool        allow_aif35        = true; // Allow 3.56 bpw AIF35_V3 to bridge the 3.0 -> 4.0 bpw cliff
     bool        allow_ait3         = true; // Allow <4-bit rungs (AIT3_U/AIT2_U2/AIF25_V3) on the MCKP ladder (--no-ait3 sets false)
-    bool        allow_ait4v        = false; // Add AIT4V_U2_512 (4.03125 bpw) to the MCKP ladder (--allow-ait4v)
+    bool        allow_ait4v        = true;  // AIT4V_U2_512 (4.03125 bpw) on the MCKP ladder (--no-ait4v removes it)
     bool        preserve_native_fp4 = false; // Keep native NVFP4/MXFP4 source tensors verbatim when true
     bool        mckp_allow_passthrough_fp4 = false; // Score native NVFP4/MXFP4 pass-through at 0.0 quantization error on the MCKP ladder
     double      expert_kld_weight  = 1000.0; // with always_on_ai8h (and !experts_ai8h): routed-expert sensitivity multiplier so always-on tensors trim AI8H->AI65NL before calibrated experts drop below AI65NL
@@ -81,10 +83,9 @@ struct AmpAllocOptions {
     bool        protect_agentic    = false; // Umbrella compounding-drift protection: implies keep_routers_f32, keep_indexers_bf16, keep_hc_shexp_q8, and protects recurrent/GDN projections >= 6.5 bpw (at >= 4.0 bpw)
     bool        keep_routers_f32   = false; // Keep MoE routers (ffn_gate_inp) in unquantized source precision (F32/BF16) instead of Q8_0
     bool        keep_indexers_bf16 = false; // Keep sparse/Lightning indexers (index_*/indexer.*) in unquantized source precision (BF16/F16/F32)
-    bool        m5_nemochonk       = false; // [M5] NemoChonk file: linear-attention mixer attn_* count as GDN projections; mixer, router, latent and output-head matrices (no 8-bit scales in the source) form their own YAQA sensitivity group
+    bool        m5_ssm_attn_mixer  = false; // [M5] layers that own ssm_* tensors carry their linear-attention mixer as attn_*: those count as GDN projections; mixer, router, latent and output-head matrices (no 8-bit scales in the source) form their own YAQA sensitivity group
     bool        keep_structural_full = false; // [M5] every STRUCTURAL / router tensor (hc_*, ssm alpha/beta/conv, indexers, <2M-element) stays in source precision (never Q8_0/AI8H)
     bool        keep_hc_shexp_q8   = false; // Under --always-on-ai8h, keep hc_* and _shexp in Q8_0 to preserve Qwen 4 dense Q8 fast paths
-    double      power_law_alpha    = 1.74; // KLD(b) ~ S * 2^(-alpha * b)
     uint32_t    n_layers_total     = 0;
     uint32_t    n_layers_trunk     = 0;    // >0: trunk block_count excluding appended MTP/NextN layers (for final-layer protection)
     uint32_t    n_layers_kv        = 0;    // Attention layers holding KV cache (for VRAM budgeting)
@@ -102,6 +103,9 @@ struct AmpAllocOptions {
     bool        allow_aif35_experts    = false; // Override: allow AIF35_V3/_128 on routed experts even with expert caching
     bool        require_measured_probes = false; // Fail closed when observed allocatable tensors have missing probe records
     bool        allow_flat_sens        = false; // Explicit opt-in (--allow-flat-sens) to bypass require_measured_probes
+    // Optional external per-weight sensitivity map (exact tensor name or projection group name -> s_i >= 0),
+    // e.g. from Stage-1 trace-only Fisher or forward perturbation probes (--sens-file). Reaches the actual MCKP optimizer!
+    std::unordered_map<std::string, double> sens_override;
 };
 
 // [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.
@@ -118,10 +122,24 @@ struct AmpMoeBucketPlan {
     std::string           order_source;   // what ordered the buckets: "routed-count scores", "pick file" or "POSITIONAL (expert-ID order)"
 };
 
+// One allocatable MCKP item as the floors, guards, shape checks and source caps left it: its tensors (one, or a matched
+// SwiGLU pair) and every candidate, for a downstream allocator that must keep the same constraints.
+struct AmpAllocItem {
+    std::vector<std::string>            names;
+    std::vector<double>                 base_sens; // per tensor: predicted KLD per unit relative MSE
+    std::vector<std::vector<ggml_type>> types;     // [choice][tensor], ascending bytes
+    std::vector<std::vector<double>>    kld;       // [choice][tensor]
+    std::vector<uint64_t>               bytes;     // [choice], 32-byte aligned per tensor
+    size_t                              chosen       = 0;
+    uint64_t                            chosen_bytes = 0;     // budget bytes of the chosen candidate (bucket items too)
+    bool                                bucket_split = false; // a --moe-bucket-auto layer item: no candidates exported
+};
+
 struct AmpAllocResult {
     bool                                        ok = false;
     std::unordered_map<std::string, ggml_type>  target_types;
     std::unordered_map<int32_t, AmpMoeBucketPlan> auto_bucket_plans; // Populated for layers split by --moe-bucket-auto
+    uint64_t                                    host_bytes      = 0; // included in fixed_bytes only for explicit file budgets
     uint64_t                                    fixed_bytes     = 0;
     uint64_t                                    alloc_bytes     = 0;
     uint64_t                                    total_bytes     = 0;
@@ -136,29 +154,32 @@ struct AmpAllocResult {
     std::unordered_map<std::string, uint32_t>   format_counts;
     std::unordered_map<std::string, double>     min_bpw_floors;
     std::unordered_set<std::string>             fixed_tensors;
+    std::vector<AmpAllocItem>                   items;
+    uint64_t                                    alloc_budget_bytes = 0; // bytes the allocatable items may use
+    std::unordered_set<int32_t>                 bucket_layers; // MoE layers whose routed experts can be split into hot/cold banks
     std::string                                 error_msg;
 };
 
 // Exact byte size of a tensor in a target ggml_type (handles all AmpInt+ v1 slab16 & standard ggml types).
 size_t amp_exact_tensor_nbytes(ggml_type type, int64_t K, int64_t M, int64_t E);
 
-// Role-specific rate exponent (gamma) for MCKP empirical distortion curves.
-double amp_mckp_role_gamma(const AmpAllocTensorInfo & ti);
-
-// Effective bits-per-weight for format ranking and MCKP power-law evaluation.
+// Effective bits per weight for format ranking.
 double amp_format_eff_bpw(ggml_type type);
 
 // Centralized format policy table (single source of truth across all encoder gates and post-redirect checks).
 enum AmpFmtPolicy : uint8_t {
     AMP_FMT_QUALIFIED    = 0, // Qualified production format on sm_86 for this (arch, K)
     AMP_FMT_EXPERIMENTAL = 1, // Experimental / restricted format (opt-in via --allow-exp-formats)
-    AMP_FMT_DEAD         = 2, // Retired / dead format (113..121 on non-Inkling, or unaligned U2_512)
+    AMP_FMT_DEAD         = 2, // Retired / dead format (legacy types on non-Inkling, or unaligned U2_512)
 };
 
 AmpFmtPolicy amp_fmt_policy(ggml_type type, const std::string & arch = "", int64_t K = 0);
 
 // Returns true iff `type` is permitted for `(arch, K)` under `allow_exp_formats`.
 // When false, populates `reason_out` with an actionable diagnostic.
+// Sparse-attention indexer tensors (index_*, indexer_*, indexer.*).
+bool amp_is_indexer_name(const std::string & name);
+
 bool amp_fmt_is_allowed(ggml_type type, const std::string & arch, int64_t K, bool allow_exp_formats,
                         std::string * reason_out = nullptr);
 

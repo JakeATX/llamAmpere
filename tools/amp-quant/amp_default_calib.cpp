@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace amp {
@@ -440,9 +443,41 @@ static const AgenticTurnSpec kTraceCompileAndPathRecovery[] = {
     { "assistant", "Fixed the off-by-one loop bound (`b <= n_blocks` -> `b < n_blocks`) inside `pack_kv_block_table` in `src/llama-kv-cache.cpp:418`. Rebuilt `test-kv-cache` and confirmed all 24 tests pass." },
 };
 
+// Synthetic software-engineering agent traces featuring full JSON tool schemas, XML parameter tags,
+// structured observations, and multi-step edit/test recovery (zero eval text, targets positions 64-256).
+static const AgenticTurnSpec kTraceSchemaAndXmlShell[] = {
+    { "system", R"(You are a software engineering assistant with access to the following tools.
+Tools JSON schema:
+[{"type":"function","function":{"name":"execute_bash","description":"Execute a shell command in the workspace and return stdout, stderr, and exit_code.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Bash command to execute."},"timeout_sec":{"type":"integer","description":"Optional timeout in seconds.","default":60}},"required":["command"]}}},{"type":"function","function":{"name":"str_replace_editor","description":"View, create, or replace exact unique text inside a file.","parameters":{"type":"object","properties":{"command":{"type":"string","enum":["view","create","str_replace","insert"]},"path":{"type":"string","description":"Absolute file path."},"view_range":{"type":"array","items":{"type":"integer"}},"old_str":{"type":"string"},"new_str":{"type":"string"},"file_text":{"type":"string"}},"required":["command","path"]}}},{"type":"function","function":{"name":"finish","description":"Complete the task and present a concise summary.","parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}}]
+When calling a tool, emit XML tags: <function=NAME><parameter=KEY>VALUE</parameter></function>.)" },
+    { "user", "Investigate why parse_duration rejects '15m30s' in /workspace/pkg/timing.py and fix it with a regression test." },
+    { "assistant", "<think>\nLet's view /workspace/pkg/timing.py and check existing tests using str_replace_editor and execute_bash.\n</think>\n<function=str_replace_editor><parameter=command>view</parameter><parameter=path>/workspace/pkg/timing.py</parameter><parameter=view_range>[1, 120]</parameter></function>" },
+    { "user", "<observation>1\timport re\n2\t_UNIT = {'s': 1, 'm': 60, 'h': 3600}\n3\tdef parse_duration(text: str) -> int:\n4\t    m = re.fullmatch(r'(\\d+)([smh])', text.strip())\n5\t    if not m:\n6\t        raise ValueError(f'bad duration: {text}')\n7\t    return int(m.group(1)) * _UNIT[m.group(2)]\n</observation>" },
+    { "assistant", "<think>\n`re.fullmatch(r'(\\d+)([smh])', ...)` accepts only a single unit component, so compound strings like '15m30s' raise ValueError. Replace with a compound parser that validates the entire string is consumed by non-empty (value, unit) pairs in descending unit order or arbitrary sum.\n</think>\n<function=str_replace_editor><parameter=command>str_replace</parameter><parameter=path>/workspace/pkg/timing.py</parameter><parameter=old_str>def parse_duration(text: str) -> int:\n    m = re.fullmatch(r'(\\d+)([smh])', text.strip())\n    if not m:\n        raise ValueError(f'bad duration: {text}')\n    return int(m.group(1)) * _UNIT[m.group(2)]</parameter><parameter=new_str>def parse_duration(text: str) -> int:\n    s = text.strip()\n    if not s or not re.fullmatch(r'(?:\\d+[smh])+', s):\n        raise ValueError(f'bad duration: {text}')\n    return sum(int(n) * _UNIT[u] for n, u in re.findall(r'(\\d+)([smh])', s))</parameter></function>" },
+    { "user", "<observation>The file /workspace/pkg/timing.py has been edited successfully.</observation>" },
+    { "assistant", "<think>\nNow run pytest to verify existing tests and exercise '15m30s' plus invalid inputs.\n</think>\n<function=execute_bash><parameter=command>python3 -m pytest -q tests/test_timing.py && python3 -c \"from pkg.timing import parse_duration; assert parse_duration('15m30s') == 930; print('ok')\"</parameter><parameter=timeout_sec>30</parameter></function>" },
+    { "user", "<observation>6 passed in 0.14s\nok\n[Command finished with exit code 0]</observation>" },
+    { "assistant", "<function=finish><parameter=message>Updated parse_duration in /workspace/pkg/timing.py to accept compound duration strings such as '15m30s' (930 s) while rejecting empty or malformed inputs. All 6 timing tests and assertion checks pass.</parameter></function>" },
+};
+
+static const AgenticTurnSpec kTraceJsonToolsSchemaPatch[] = {
+    { "system", R"(Available functions (strict JSON Schema draft-07):
+{"tools":[{"type":"function","function":{"name":"search_code","description":"Regex search over repository files.","parameters":{"type":"object","properties":{"query":{"type":"string"},"glob":{"type":"string"},"max_results":{"type":"integer","minimum":1,"maximum":100}},"required":["query"]}}},{"type":"function","function":{"name":"apply_patch","description":"Apply a unified diff patch to repository files.","parameters":{"type":"object","properties":{"patch":{"type":"string"},"dry_run":{"type":"boolean","default":false}},"required":["patch"]}}},{"type":"function","function":{"name":"run_tests","description":"Execute a targeted test suite.","parameters":{"type":"object","properties":{"target":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}}},"required":["target"]}}}]})" },
+    { "user", "Fix the retry backoff overflow in client/http_retry.py when attempt >= 40 and verify run_tests passes." },
+    { "assistant", "<think>\nLet's locate the backoff formula in client/http_retry.py.\n</think>\n<tool_call>{\"name\":\"search_code\",\"arguments\":{\"query\":\"def compute_backoff\",\"glob\":\"client/*.py\",\"max_results\":10}}</tool_call>" },
+    { "user", "<tool_response>{\"results\":[{\"path\":\"client/http_retry.py\",\"line\":28,\"text\":\"def compute_backoff(attempt: int, base: float = 0.25, cap: float = 30.0) -> float:\\n    return min(cap, base * (2 ** attempt))\"}]}</tool_response>" },
+    { "assistant", "<think>\nRaising `2 ** attempt` when `attempt` is huge wastes work or overflows float conversion (`OverflowError: int too large to convert to float` when attempt >= 1024). Cap the exponent before exponentiating.\n</think>\n<tool_call>{\"name\":\"apply_patch\",\"arguments\":{\"patch\":\"--- a/client/http_retry.py\\n+++ b/client/http_retry.py\\n@@ -27,2 +27,4 @@\\n def compute_backoff(attempt: int, base: float = 0.25, cap: float = 30.0) -> float:\\n-    return min(cap, base * (2 ** attempt))\\n+    if attempt <= 0:\\n+        return min(cap, base)\\n+    return min(cap, base * (2 ** min(attempt, 30)))\\n\",\"dry_run\":false}}</tool_call>" },
+    { "user", "<tool_response>{\"applied\":true,\"hunks\":1,\"files\":[\"client/http_retry.py\"]}</tool_response>" },
+    { "assistant", "<think>\nExecute the retry test target and confirm zero failures.\n</think>\n<tool_call>{\"name\":\"run_tests\",\"arguments\":{\"target\":\"tests/test_http_retry.py\",\"env\":{\"PYTHONHASHSEED\":\"0\"}}}</tool_call>" },
+    { "user", "<tool_response>{\"exit_code\":0,\"passed\":12,\"failed\":0,\"duration_ms\":184}</tool_response>" },
+    { "assistant", "Clamped the exponent in `compute_backoff` (`client/http_retry.py:28`) to `min(attempt, 30)` and guarded `attempt <= 0`. `tests/test_http_retry.py` passed (12/12, 0 failed)." },
+};
+
 static const AgenticTraceSpec kAgenticMultiTurnTraces[] = {
     { kTraceToolSchemaRecovery,    sizeof(kTraceToolSchemaRecovery)    / sizeof(kTraceToolSchemaRecovery[0])    },
     { kTraceCompileAndPathRecovery, sizeof(kTraceCompileAndPathRecovery) / sizeof(kTraceCompileAndPathRecovery[0]) },
+    { kTraceSchemaAndXmlShell,     sizeof(kTraceSchemaAndXmlShell)     / sizeof(kTraceSchemaAndXmlShell[0])     },
+    { kTraceJsonToolsSchemaPatch,  sizeof(kTraceJsonToolsSchemaPatch)  / sizeof(kTraceJsonToolsSchemaPatch[0])  },
 };
 
 // =================================================================================================
@@ -628,10 +663,20 @@ static void populate_domain_segment(
             if (pick_mt) {
                 const auto & tr = kAgenticMultiTurnTraces[(section_id + (size_t) (xorshift64(rng) % n_mt)) % n_mt];
                 seg_out.text += "\n### " + topic_hdr + "\n\n";
+                bool hdr_done = false;
                 for (size_t ti = 0; ti < tr.n_turns; ++ti) {
                     std::string body = tr.turns[ti].content;
-                    if (ti == 0 && std::string(tr.turns[ti].role) == "user") {
+                    if (std::string(tr.turns[ti].role) == "system") {
+                        // A trace's own system turn (its tool schema) joins the segment's leading system prompt:
+                        // a system message in the middle of the conversation breaks user/assistant alternation
+                        // and is rejected by many chat templates.
+                        seg_out.chat_turns.front().content += "\n\n" + body;
+                        seg_out.text += body + "\n";
+                        continue;
+                    }
+                    if (!hdr_done && std::string(tr.turns[ti].role) == "user") {
                         body = "[" + topic_hdr + "]\n" + body;
+                        hdr_done = true;
                     }
                     // Strictly alternate user / assistant turns
                     if (!seg_out.chat_turns.empty() && seg_out.chat_turns.back().role == tr.turns[ti].role) {
@@ -712,6 +757,131 @@ static void populate_domain_segment(
 
 } // namespace
 
+std::vector<std::string> amp_polish_default_docs(bool validation) {
+    const char * const * domains[] = { kCodeSeeds, kAgenticSeeds, kKnowledgeSeeds, kRagSeeds };
+    const size_t counts[] = { std::size(kCodeSeeds), std::size(kAgenticSeeds), std::size(kKnowledgeSeeds), std::size(kRagSeeds) };
+    const size_t held_out[] = { 2, 1, 1, 1 };
+    std::vector<std::string> out;
+    for (size_t i = 0; i < *std::max_element(std::begin(counts), std::end(counts)); ++i) {
+        for (size_t d = 0; d < std::size(domains); ++d) {
+            if (i < counts[d] && (i < held_out[d]) == validation) {
+                out.emplace_back(domains[d][i]);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> amp_polish_plain_docs(const std::string & text, bool truncated) {
+    // Session boundaries take precedence over embedded end-of-turn markers and blank lines.
+    std::string sep;
+    for (const char * marker : { "<|amp_doc|>", "<|endoftext|>" }) {
+        if (text.find(marker) != std::string::npos) {
+            sep = marker;
+            break;
+        }
+    }
+    const bool explicit_sep = !sep.empty();
+    if (!explicit_sep) {
+        // A single markdown rule or stray blank run must not override the separator the corpus actually uses.
+        size_t best = 0;
+        sep = "\n\n\n";
+        for (const char * marker : { "\n\n---\n\n", "\r\n\r\n\r\n", "\n\n\n" }) {
+            const size_t len = std::char_traits<char>::length(marker);
+            size_t count = 0;
+            for (size_t pos = text.find(marker); pos != std::string::npos; pos = text.find(marker, pos + len)) ++count;
+            if (count > best) {
+                best = count;
+                sep = marker;
+            }
+        }
+    }
+    std::vector<std::string> out;
+    std::set<std::string_view> seen;
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = text.find(sep, start);
+        if (end == std::string::npos && truncated) break;
+        const std::string_view piece = std::string_view(text).substr(start, end - start);
+        const size_t first = piece.find_first_not_of(" \r\n\t");
+        if (first != std::string_view::npos && seen.insert(piece.substr(first, piece.find_last_not_of(" \r\n\t") + 1 - first)).second) {
+            out.emplace_back(piece);
+            if (end != std::string::npos && sep == "<|endoftext|>") out.back() += sep;
+        }
+        if (end == std::string::npos) break;
+        start = end + sep.size();
+    }
+    if (explicit_sep || out.size() < 2) return out;
+
+    // Blank-line pieces of one source file are not independent. Keep runs of neighbours together, aiming for at
+    // least 16 groups and at most 16 KiB per group.
+    size_t total = 0;
+    for (const auto & piece : out) total += piece.size();
+    const size_t target = std::min<size_t>(16384, total / 16);
+    std::vector<std::string> grouped;
+    for (auto & piece : out) {
+        if (!grouped.empty() && grouped.back().size() < target) {
+            grouped.back() += sep;
+            grouped.back() += piece;
+        } else {
+            grouped.push_back(std::move(piece));
+        }
+    }
+    return grouped;
+}
+
+static uint64_t amp_token_span_hash(const int32_t * toks, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint32_t) toks[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+void amp_polish_add_token_spans(const std::vector<int32_t> & toks, size_t n, std::unordered_set<uint64_t> & spans) {
+    if (n == 0 || toks.size() < n) return;
+    for (size_t i = 0; i + n <= toks.size(); ++i) spans.insert(amp_token_span_hash(toks.data() + i, n));
+}
+
+double amp_polish_token_span_overlap(const std::vector<int32_t> & toks, size_t n, const std::unordered_set<uint64_t> & spans) {
+    if (n == 0 || toks.size() < n || spans.empty()) return 0.0;
+    size_t hits = 0;
+    for (size_t i = 0; i + n <= toks.size(); ++i) hits += spans.count(amp_token_span_hash(toks.data() + i, n));
+    return (double) hits / (double) (toks.size() - n + 1);
+}
+
+bool amp_polish_partition_docs(
+        const std::vector<std::vector<int32_t>> & docs,
+        const std::vector<uint8_t> & deep_eligible,
+        std::vector<size_t> & train,
+        std::vector<size_t> & val) {
+    train.clear();
+    val.clear();
+    if (!deep_eligible.empty() && deep_eligible.size() != docs.size()) return false;
+
+    // Compare the actual token sequences, ignoring target flags and avoiding a second copy of the corpus.
+    auto less = [&](size_t a, size_t b) { return docs[a] < docs[b]; };
+    std::set<size_t, decltype(less)> seen(less);
+    std::vector<size_t> eligible, other;
+    for (size_t i = 0; i < docs.size(); ++i) {
+        if (docs[i].empty() || !seen.insert(i).second) continue;
+        (deep_eligible.empty() || deep_eligible[i] ? eligible : other).push_back(i);
+    }
+    if (eligible.size() < 2) return false;
+
+    // Shuffle before reserving one eighth to avoid aliasing a periodic domain schedule.
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    for (auto * group : { &eligible, &other }) {
+        for (size_t i = group->size(); i > 1; --i) {
+            std::swap((*group)[i - 1], (*group)[xorshift64(rng) % i]);
+        }
+        const size_t n_val = std::max<size_t>(group == &eligible ? 1 : 0, group->size() / 8);
+        val.insert(val.end(), group->begin(), group->begin() + n_val);
+        train.insert(train.end(), group->begin() + n_val, group->end());
+    }
+    return true;
+}
+
 std::string build_default_calibration_corpus(size_t min_bytes) {
     // Deterministic 40% Coding / 25% Agentic / 20% Knowledge / 15% RAG interleaved stream.
     // Every 20-slot cycle emits: 8 Coding, 5 Agentic, 4 Knowledge, 3 RAG (exact 40/25/20/15 ratio!).
@@ -764,6 +934,17 @@ std::string build_default_calibration_corpus(size_t min_bytes) {
         ++slot;
     }
 
+    return out;
+}
+
+std::string build_default_guard_text(size_t min_bytes) {
+    constexpr size_t n_know = sizeof(kKnowledgeSeeds) / sizeof(kKnowledgeSeeds[0]);
+    constexpr size_t n_rag  = sizeof(kRagSeeds) / sizeof(kRagSeeds[0]);
+    std::string out;
+    for (size_t round = 0; out.size() < min_bytes && round < 64; ++round) {
+        for (size_t i = 0; i < n_know; ++i) { out += kKnowledgeSeeds[i]; out += "\n\n"; }
+        for (size_t i = 0; i < n_rag;  ++i) { out += kRagSeeds[i];       out += "\n\n"; }
+    }
     return out;
 }
 

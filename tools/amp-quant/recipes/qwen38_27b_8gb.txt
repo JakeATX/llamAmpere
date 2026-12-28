@@ -1,0 +1,22 @@
+# Qwen 3.8-27B (arch=qwen35) — 8 GB Headed Small-Card Trellis Recipe (7,168 MiB cap; 7,692 MiB headless)
+# Exact byte budget (verified against Qwen3.8-27B GGUF headers, all 2D trunk K in {5120,6144,10240,17408} % 512 == 0):
+#   - Trunk (2.002 bpw): 5,913.3 MiB (5.775 GiB)
+#   - Output head (AIF175_U2): 270.0 MiB (or tiered AIT4_U2_512:65536,AIF175_U2 ~366 MiB for headless)
+#   - 1D norms/conv/ssm_alpha/beta: ~2.7 MiB
+#   - Host RAM token_embd (Q8_0, --embd-host): 1,288.3 MiB (0 MiB VRAM)
+#   - Total weights VRAM: 6,186.0 MiB (6.04 GiB) -> fits 8 GB headed (7,168 MiB) with 200K SJ-KVaRN 4/4 KV (~600 MiB)!
+
+(_norm\.weight|ssm_a|ssm_dt\.bias|ssm_conv1d\.weight)$                       f32
+ssm_(alpha|beta)\.weight$                                                    q8_0
+^token_embd\.weight$                                                         q8_0
+^output\.weight$                                                             aif175_u2
+nextn\.eh_proj\.weight$                                                      ait2_u2_512
+
+# Full-attention K/V protected at AI8H; Q/O at AIF25_V3
+attn_[kv]\.weight$                                                           ai8h
+attn_(q|output)\.weight$                                                     aif25_v3
+
+# GDN projections + ffn_down at AIT2_U2_512 (2.03 bpw); bulk ffn_gate/up at AIF175_U2 (1.78 bpw)
+(attn_qkv|attn_gate|ssm_out)\.weight$                                        ait2_u2_512
+ffn_down\.weight$                                                            ait2_u2_512
+ffn_(gate|up)\.weight$                                                       aif175_u2

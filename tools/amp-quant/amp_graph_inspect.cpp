@@ -2,6 +2,8 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <unordered_set>
@@ -275,6 +277,17 @@ AmpTopology GraphInspector::finalize() {
     for (const auto & ns : nodes_) {
         if (ns.op != GGML_OP_MUL_MAT && ns.op != GGML_OP_MUL_MAT_ID) continue;
         const ggml_tensor * w = unwrap_weight(ns.src[0]);
+        if (ns.op == GGML_OP_MUL_MAT_ID && std::getenv("AMP_CAL_DEBUG_MMID")) {
+            // diagnostic: why a routed matmul's weight is (not) admitted
+            const ggml_tensor * s0 = ns.src[0];
+            std::fprintf(stderr, "[amp-inspect] MUL_MAT_ID src0='%s' op=%s view_src=%p ne=%lld,%lld,%lld | leaf='%s' op=%s view_src=%p buf=%d usage_w=%d allowed=%d\n",
+                         s0 ? s0->name : "-", s0 ? ggml_op_name(s0->op) : "-", s0 ? (const void *) s0->view_src : nullptr,
+                         s0 ? (long long) s0->ne[0] : 0LL, s0 ? (long long) s0->ne[1] : 0LL, s0 ? (long long) s0->ne[2] : 0LL,
+                         w ? w->name : "-", w ? ggml_op_name(w->op) : "-", w ? (const void *) w->view_src : nullptr,
+                         w && w->buffer ? 1 : 0,
+                         w && w->buffer && ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ? 1 : 0,
+                         w && (allowed_weight_names_.empty() || allowed_weight_names_.count(canonical_tensor_name(w->name))) ? 1 : 0);
+        }
         if (!w || !is_2d_or_3d_weight_shape(w) || !is_admitted_weight_leaf(w)) continue;
         const std::string wname = canonical_tensor_name(w->name);
         if (wname.empty()) continue;

@@ -1,0 +1,22 @@
+# Qwen 3.8-27B (arch=qwen35) — 10 GB Headed Small-Card Trellis Recipe (9,216 MiB cap; 9,740 MiB headless)
+# Exact byte budget (verified against Qwen3.8-27B GGUF headers):
+#   - Trunk (2.429 bpw): 7,173.6 MiB (7.005 GiB)
+#   - Output head (AIF25_V3): 388.4 MiB
+#   - 1D norms/conv/ssm_alpha/beta: ~2.7 MiB
+#   - Host RAM token_embd (Q8_0, --embd-host): 1,288.3 MiB (0 MiB VRAM)
+#   - Total weights VRAM: 7,564.7 MiB (7.39 GiB) -> +951 MiB headroom at 256K SJ-KVaRN 4/4 KV under 9,216 MiB cap!
+
+(_norm\.weight|ssm_a|ssm_dt\.bias|ssm_conv1d\.weight)$                       f32
+ssm_(alpha|beta)\.weight$                                                    q8_0
+^token_embd\.weight$                                                         q8_0
+^output\.weight$                                                             aif25_v3
+nextn\.eh_proj\.weight$                                                      ait3_u2_512
+
+# Full-attention K/V at AI8H; Q/O at AIF35_V3
+attn_[kv]\.weight$                                                           ai8h
+attn_(q|output)\.weight$                                                     aif35_v3
+
+# GDN projections + ffn_down at AIF25_V3 (2.56 bpw); bulk ffn_gate/up at AIT2_U2_512 (2.03 bpw)
+(attn_qkv|attn_gate|ssm_out)\.weight$                                        aif25_v3
+ffn_down\.weight$                                                            aif25_v3
+ffn_(gate|up)\.weight$                                                       ait2_u2_512

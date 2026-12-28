@@ -50,6 +50,7 @@ struct ai4_v3_encode_opts {
     bool              hess_scale      = true;   // Exact Hessian-weighted optimal scale & full-row polish
     int               refine_passes   = 2;      // Scale + Viterbi refinement passes per span (1 or 2)
     bool              use_psp         = true;   // Full-tile Per-Survivor Processing (per-survivor intra-8 causal prefix carry in AITk Viterbi)
+    int               aitk_cta_cap    = 0;      // AITk GPU Viterbi CTAs in flight (0 = auto, see ai4_v3_aitk_cta_cap); output does not depend on it
     bool              use_pis         = false;  // driver policy (see above)
     bool              verify_cpu      = true;   // driver policy (see above)
     bool              verify_all_slabs = true;  // driver policy: audit all slabs by default (unified across tools)
@@ -72,6 +73,14 @@ struct ai4_v3_verify_stats {
     double  w_rel_rmse           = 0.0;
     double  w_min_cos            = 1.0;
     bool    used_weighted_verify = false;
+    // Diagnostics for a failed verify (V3 slab path): the row with the lowest unweighted / weighted cosine, its cosine,
+    // its norm relative to the median non-tiny row norm, and the first check that failed (static string, never null).
+    int64_t     worst_row          = -1;
+    double      worst_row_cos      = 1.0;
+    int64_t     worst_wrow         = -1;
+    double      worst_wrow_cos     = 1.0;
+    double      worst_row_rel_norm = 0.0;
+    const char * fail_reason       = "none";
 };
 
 // Precomputed FP64 Hessian-LDLQ plan (supports BOTH full H = X^T X and zero-storage diagonal imatrix h_I).
@@ -93,6 +102,7 @@ struct ai4_v3_hess_plan {
 
     // Per-128-chunk exact Schur complements S_ch [(K/128) * 128 * 128] in rotated column order
     std::vector<float> S_ch;
+    std::vector<double> S_512; // Conditional metrics before eliminating each group of four chunks (AIT5V only).
     std::vector<float> S_lam_max;          // [K/128] max eigenvalue of S_ch (for guaranteed MM-Viterbi descent)
     std::vector<float> intra_gain_db;      // [K/128] exact theoretical intra-128 sub-blk16 gain (dB)
     std::vector<float> intra_gain_blk8_db; // [K/128] exact theoretical intra-128 blk8 tile-LDLQ gain (dB)
@@ -165,6 +175,10 @@ inline bool ai4_v3_is_slab16_decode_type(ggml_type type) {
 int       ai4_v3_aitk_k(ggml_type type);
 int       ai4_v3_aitk_units(ggml_type type);
 uint32_t  ai4_v3_aitk_mul(ggml_type type);
+// CTAs in flight for the AITk GPU Viterbi. requested > 0 wins; else AI4_V3_AITK_CTA_CAP, else AI4_V3_AIT2_CTA_CAP (k=2 only),
+// else a per-k default: 256 for k=2, 164 for k=3, one CTA per SM for k=4/5 (AIT4 on RTX 3090: 82 CTAs 39.7 s vs 41 73.4 s
+// vs 256 48.0 s per 133M-param tensor, same output). Clamped to [1, 1024].
+int       ai4_v3_aitk_cta_cap(int kbits, int sm_count, int requested);
 int       ai4_v3_rot_size(ggml_type type, int64_t K);
 size_t    ai4_v3_tensor_nbytes(ggml_type type, int64_t M, int64_t K);
 
@@ -177,6 +191,9 @@ bool ai4_v3_compute_pis(
         const float * W, int64_t M, int64_t K,
         const float * h_I_diag, const float * h_O_diag,
         float * pis_out);
+
+// Reference for input damping in the folded, pre-Walsh basis. Returns a negative value on invalid input.
+double ai4_v3_input_damp_reference(const double * diag, int64_t n, int64_t stride, bool bound, double * max_over_med = nullptr);
 
 // Legacy compatibility wrapper: exact FP64 Block Reverse Cholesky U_rot [K, K].
 bool ai4_v3_compute_ldlq_u_fp64(

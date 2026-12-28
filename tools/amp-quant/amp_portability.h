@@ -288,6 +288,15 @@ public:
         return ((double) (next_u64() >> 11) + 0.5) * (1.0 / 9007199254740992.0);
     }
 
+    // Advance the state exactly as n calls to next_normal_f32() would, without the Box-Muller math for the
+    // pairs that are skipped whole: lets a caller snapshot the stream at row starts and draw rows in parallel.
+    void skip_normals(uint64_t n) {
+        if (n == 0) return;
+        if (has_spare_) { has_spare_ = false; --n; }
+        for (uint64_t i = 0; i < n / 2; ++i) { (void) next_u64(); (void) next_u64(); }
+        if (n & 1) (void) next_normal_f32();
+    }
+
     float next_normal_f32() {
         if (has_spare_) {
             has_spare_ = false;
@@ -450,6 +459,13 @@ inline bool atomic_replace_file(const std::filesystem::path & src, const std::fi
 }
 
 // Query currently available host RAM in bytes, honoring Linux cgroup v2/v1 memory limits (0 if unavailable).
+// cgroup memory headroom: limit minus usage, where reclaimable (inactive file) pages do not count as used.
+// Never 0 when a limit exists (0 means "no cgroup limit" to the caller), so a full cgroup reports 1 byte.
+inline uint64_t cg_headroom_bytes(uint64_t limit, uint64_t usage, uint64_t reclaimable) {
+    const uint64_t used = (usage > reclaimable) ? usage - reclaimable : 0;
+    return (limit > used) ? limit - used : 1ULL;
+}
+
 inline uint64_t get_available_host_ram_bytes() {
 #if defined(_WIN32)
     MEMORYSTATUSEX st{};
@@ -473,7 +489,19 @@ inline uint64_t get_available_host_ram_bytes() {
             }
         }
     }
-    auto read_cg_headroom = [](const std::string & lim_path, const std::string & cur_path) -> uint64_t {
+    // The cgroup usage counter includes page cache. Inactive file pages are reclaimed before the limit bites, so they
+    // count as free here (the usual "working set" = usage - inactive_file); without this, a box that has just written
+    // or read a large file reports ~0 headroom and memory-gated work (calibration probes) is skipped for no reason.
+    auto read_cg_reclaimable = [](const std::string & stat_path, const char * key) -> uint64_t {
+        std::ifstream fs_(stat_path);
+        std::string k; unsigned long long v = 0;
+        while (fs_ >> k >> v) {
+            if (k == key) return (uint64_t) v;
+        }
+        return 0;
+    };
+    auto read_cg_headroom = [&](const std::string & lim_path, const std::string & cur_path,
+                                const std::string & stat_path, const char * stat_key) -> uint64_t {
         std::ifstream fl(lim_path), fc(cur_path);
         if (!fl || !fc) return 0;
         std::string ls, cs;
@@ -483,10 +511,10 @@ inline uint64_t get_available_host_ram_bytes() {
         const unsigned long long lim = std::strtoull(ls.c_str(), &e1, 10);
         const unsigned long long cur = std::strtoull(cs.c_str(), &e2, 10);
         if (!e1 || *e1 != '\0' || !e2 || *e2 != '\0' || lim == 0 || lim >= (1ULL << 60)) return 0;
-        return (lim > cur) ? (uint64_t) (lim - cur) : 1ULL;
+        return cg_headroom_bytes(lim, cur, read_cg_reclaimable(stat_path, stat_key));
     };
     auto walk_cg_headroom = [&](const std::string & mount_root, const std::string & rel_path,
-                                const char * lim_name, const char * cur_name) -> uint64_t {
+                                const char * lim_name, const char * cur_name, const char * stat_key) -> uint64_t {
         if (rel_path.find("..") != std::string::npos) return 0;
         std::string cur = rel_path;
         while (!cur.empty() && cur.back() == '/') cur.pop_back();
@@ -494,7 +522,7 @@ inline uint64_t get_available_host_ram_bytes() {
         uint64_t best = 0;
         for (;;) {
             const std::string dir = mount_root + cur;
-            const uint64_t h = read_cg_headroom(dir + "/" + lim_name, dir + "/" + cur_name);
+            const uint64_t h = read_cg_headroom(dir + "/" + lim_name, dir + "/" + cur_name, dir + "/memory.stat", stat_key);
             if (h > 0) best = (best == 0) ? h : std::min(best, h);
             if (cur.empty()) break;
             const size_t slash = cur.rfind('/');
@@ -528,8 +556,8 @@ inline uint64_t get_available_host_ram_bytes() {
             }
         }
     }
-    const uint64_t cg2 = walk_cg_headroom("/sys/fs/cgroup", cg2_rel, "memory.max", "memory.current");
-    const uint64_t cg1 = (cg2 == 0) ? walk_cg_headroom("/sys/fs/cgroup/memory", cg1_rel, "memory.limit_in_bytes", "memory.usage_in_bytes") : 0;
+    const uint64_t cg2 = walk_cg_headroom("/sys/fs/cgroup", cg2_rel, "memory.max", "memory.current", "inactive_file");
+    const uint64_t cg1 = (cg2 == 0) ? walk_cg_headroom("/sys/fs/cgroup/memory", cg1_rel, "memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file") : 0;
     const uint64_t cg = (cg2 > 0) ? cg2 : cg1;
     if (cg > 0) {
         avail = (avail > 0) ? std::min(avail, cg) : cg;

@@ -14,6 +14,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 
 #include <algorithm>
 #include <chrono>
@@ -23,7 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -32,6 +35,15 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+static bool amp_model_has_routed_experts(const llama_model * model) {
+    char arch[128] = {0};
+    if (!model || llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) <= 0) return false;
+    char buf[64] = {0};
+    const std::string key = std::string(arch) + ".expert_count";
+    if (llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) <= 0) return false;
+    return std::atoll(buf) > 1;
+}
 
 namespace amp {
 
@@ -1376,7 +1388,9 @@ static bool perturb_tensor_bytes(
         const std::vector<uint8_t> & clean_bytes,
         const std::vector<double> * h_diag_opt,
         double rel_mse,
-        std::vector<uint8_t> & noisy_out) {
+        std::vector<uint8_t> & noisy_out,
+        int n_threads,
+        double & realized) {
     if (!w) return false;
     return amp_cal_perturb_raw_tensor(
         (int32_t) w->type,
@@ -1388,7 +1402,8 @@ static bool perturb_tensor_bytes(
         clean_bytes,
         h_diag_opt,
         rel_mse,
-        noisy_out);
+        noisy_out,
+        n_threads, &realized);
 }
 
 struct HostDataSwapGuard {
@@ -1422,8 +1437,27 @@ struct DevDataRestoreGuard {
 struct ProbeResolveCtx {
     bool                                                  active = false;
     const std::unordered_set<std::string> *               allowed_names = nullptr;
+    const llama_model *                                   model = nullptr;   // resolves scheduler copies of host weights
     std::unordered_map<std::string, const ggml_tensor *>  live_weights;
+    size_t                                                n_via_copy = 0;    // weights reached through a copy (op offload)
 };
+
+// A GPU that runs the op of a CPU-resident weight (op offload, partial -ngl) reads a scheduler copy named
+// "<backend>#<weight>#<copy>" that is refilled from the host weight on every evaluation. The probe must perturb
+// the host weight itself, so map the copy back to it by name. Returns nullptr when <t> is not such a copy.
+static const ggml_tensor * probe_host_weight_of_copy(const ProbeResolveCtx * ctx, const ggml_tensor * t) {
+    if (!ctx || !ctx->model || !t) return nullptr;
+    const char * nm = t->name;
+    const char * a  = std::strchr(nm, '#');
+    const char * b  = a ? std::strrchr(nm, '#') : nullptr;
+    if (!a || !b || b <= a + 1) return nullptr;
+    const std::string inner(a + 1, (size_t) (b - a - 1));
+    const ggml_tensor * w = llama_model_get_weight_tensor(ctx->model, inner.c_str());
+    if (!w || !w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return nullptr;
+    if (!ggml_backend_buffer_is_host(w->buffer)) return nullptr;   // only host weights are copied per evaluation
+    if (w->type != t->type || !ggml_are_same_shape(w, t)) return nullptr;
+    return w;
+}
 
 static bool probe_resolve_callback(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * ctx = reinterpret_cast<ProbeResolveCtx *>(user_data);
@@ -1434,6 +1468,11 @@ static bool probe_resolve_callback(struct ggml_tensor * t, bool ask, void * user
     while (w && (w->view_src != nullptr || w->op == GGML_OP_VIEW || w->op == GGML_OP_RESHAPE || w->op == GGML_OP_CONT)) {
         w = w->view_src ? w->view_src : w->src[0];
     }
+    bool via_copy = false;
+    if (w && w->buffer && ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        const ggml_tensor * hw = probe_host_weight_of_copy(ctx, w);
+        if (hw) { w = hw; via_copy = true; }
+    }
     if (!w || !w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return false;
     }
@@ -1442,7 +1481,9 @@ static bool probe_resolve_callback(struct ggml_tensor * t, bool ask, void * user
     if (ctx->allowed_names && !ctx->allowed_names->empty() && !ctx->allowed_names->count(wname)) {
         return false;
     }
-    ctx->live_weights[wname] = w;
+    auto ins = ctx->live_weights.emplace(wname, w);
+    if (!ins.second) ins.first->second = w;
+    else if (via_copy) ++ctx->n_via_copy;
     return false; // Zero mid-graph syncs!
 }
 
@@ -1507,11 +1548,14 @@ bool amp_cal_perturb_raw_tensor(
         const std::vector<uint8_t> & clean_bytes,
         const std::vector<double> * h_diag_opt,
         double rel_mse,
-        std::vector<uint8_t> & noisy_out) {
+        std::vector<uint8_t> & noisy_out,
+        int n_threads,
+        double * realized_rel_mse) {
+    if (realized_rel_mse) *realized_rel_mse = 0.0;
     if (!amp_type_is_calibratable_weight(ggml_type_id)) return false;
     const ggml_type tt = (ggml_type) ggml_type_id;
+    if (K <= 0 || M <= 0 || E <= 0 || D3 <= 0 || M > INT64_MAX / E || M * E > INT64_MAX / D3) return false;
     const int64_t M_tot = M * E * D3;
-    if (K <= 0 || M <= 0 || E <= 0 || D3 <= 0 || M_tot <= 0) return false;
     const int64_t blck = ggml_blck_size(tt);
     if (blck <= 0 || (K % blck) != 0) return false;
 
@@ -1521,14 +1565,15 @@ bool amp_cal_perturb_raw_tensor(
     const bool is_bf16 = (tt == GGML_TYPE_BF16);
 
     const size_t row_bytes = ggml_row_size(tt, K);
-    if (clean_bytes.size() != (size_t) M_tot * row_bytes) return false;
+    if (!row_bytes || (size_t) M_tot > SIZE_MAX / row_bytes || clean_bytes.size() != (size_t) M_tot * row_bytes) return false;
     noisy_out.resize(clean_bytes.size());
 
     const bool has_per_expert_diag = (h_diag_opt && E > 1 && (int64_t) h_diag_opt->size() == E * K);
     const bool has_shared_diag     = (h_diag_opt && (int64_t) h_diag_opt->size() >= K);
 
     std::vector<float> col_tilt((size_t) K, 1.0f);
-    if (!has_per_expert_diag && has_shared_diag) {
+    static const bool no_tilt = std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr;   // diagnostic: plain block-RMS noise, no H-diagonal shaping
+    if (!has_per_expert_diag && has_shared_diag && !no_tilt) {
         build_col_tilt_slice(h_diag_opt->data(), K, col_tilt);
     }
 
@@ -1537,72 +1582,134 @@ bool amp_cal_perturb_raw_tensor(
     const std::string cname = tensor_name ? GraphInspector::canonical_tensor_name(tensor_name) : std::string("anon");
     PortableRng rng(fnv1a_64_str(cname) ^ 0xA5A55A5A12345678ULL);
 
-    std::vector<float> row_f32((size_t) K);
     // realized perturbation of a quantized tensor: the requantizer can swallow or inflate the requested noise (block scales, rounding
     // boundaries), so measure what actually changed in decoded weight space and reject a degenerate probe instead of recording it as if it had the requested strength.
-    const bool measure_realized = !(is_f32 || is_f16 || is_bf16);
-    std::vector<float> clean_f32, back_f32;
-    if (measure_realized) { clean_f32.resize((size_t) K); back_f32.resize((size_t) K); }
+    const bool measure_realized = realized_rel_mse || !(is_f32 || is_f16 || is_bf16);
+    const int64_t n_blk = (K + blk - 1) / blk;
+
+    // Rows run in chunks, three phases each: (1) parallel decode + per-block amplitude, (2) a sequential pass that snapshots the noise
+    // stream at each row start (skip_normals, no Box-Muller), (3) parallel noise + requantize. Every element gets the same normal draw as
+    // a single sequential loop, so the output bytes do not depend on the thread count.
+    const int hw = std::max(1, (int) std::thread::hardware_concurrency());
+    int nt = std::max(1, std::min(n_threads, hw));
+    if ((int64_t) M_tot * K < (int64_t) 1 << 16) nt = 1;
+    const int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(M, ((int64_t) 8 << 20) / K));
+
+    std::vector<float> buf((size_t) chunk_rows * (size_t) K);
+    std::vector<float> clean_buf(measure_realized ? (size_t) chunk_rows * (size_t) K : 0);
+    std::vector<float> amps((size_t) chunk_rows * (size_t) n_blk);
+    std::vector<uint64_t> n_draw((size_t) chunk_rows);
+    std::vector<PortableRng> row_rng((size_t) chunk_rows, rng);
+    std::vector<double> row_num((size_t) chunk_rows), row_den((size_t) chunk_rows);
+    std::vector<std::vector<float>> back_tls(measure_realized ? (size_t) nt : 0, std::vector<float>((size_t) K));
+
+    auto run_rows = [&](int64_t n_rows, const std::function<void(int, int64_t)> & fn) {
+        const int use = (int) std::min<int64_t>(nt, n_rows);
+        if (use <= 1) { for (int64_t i = 0; i < n_rows; ++i) fn(0, i); return; }
+        std::vector<std::thread> th;
+        th.reserve((size_t) use);
+        for (int t = 0; t < use; ++t) {
+            th.emplace_back([&, t]() {
+                const int64_t i0 = n_rows * t / use, i1 = n_rows * (t + 1) / use;
+                for (int64_t i = i0; i < i1; ++i) fn(t, i);
+            });
+        }
+        for (auto & x : th) x.join();
+    };
+
+    // The realized-MSE sums are added per row and then in row order: the same for any thread count, including the differenced slope.
     double real_num = 0.0, real_den = 0.0;
     for (int64_t d3 = 0; d3 < D3; ++d3) {
         for (int64_t e = 0; e < E; ++e) {
-            if (has_per_expert_diag) {
+            if (has_per_expert_diag && !no_tilt) {
                 build_col_tilt_slice(h_diag_opt->data() + (size_t) e * (size_t) K, K, col_tilt);
             }
-            for (int64_t r0 = 0; r0 < M; ++r0) {
-                const int64_t r = (d3 * E + e) * M + r0;
-                const uint8_t * src_r = clean_bytes.data() + (size_t) r * row_bytes;
-                uint8_t * dst_r       = noisy_out.data() + (size_t) r * row_bytes;
+            for (int64_t c0 = 0; c0 < M; c0 += chunk_rows) {
+                const int64_t n_rows = std::min(chunk_rows, M - c0);
+                const int64_t rbase  = (d3 * E + e) * M + c0;
 
-                if (is_f32) {
-                    std::memcpy(row_f32.data(), src_r, (size_t) K * sizeof(float));
-                } else if (is_f16) {
-                    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src_r), row_f32.data(), K);
-                } else if (is_bf16) {
-                    ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src_r), row_f32.data(), K);
-                } else {
-                    traits->to_float(src_r, row_f32.data(), K);
+                run_rows(n_rows, [&](int, int64_t i) {
+                    const uint8_t * src_r = clean_bytes.data() + (size_t) (rbase + i) * row_bytes;
+                    float * row_f32 = buf.data() + (size_t) i * (size_t) K;
+                    if (is_f32) {
+                        std::memcpy(row_f32, src_r, (size_t) K * sizeof(float));
+                    } else if (is_f16) {
+                        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(src_r), row_f32, K);
+                    } else if (is_bf16) {
+                        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(src_r), row_f32, K);
+                    } else {
+                        traits->to_float(src_r, row_f32, K);
+                    }
+                    if (measure_realized) std::memcpy(clean_buf.data() + (size_t) i * (size_t) K, row_f32, (size_t) K * sizeof(float));
+                    uint64_t nd = 0;
+                    for (int64_t b = 0; b < n_blk; ++b) {
+                        const int64_t b0 = b * blk, b1 = std::min(K, b0 + blk);
+                        double sum2 = 0.0;
+                        for (int64_t c = b0; c < b1; ++c) {
+                            const double v = std::isfinite(row_f32[c]) ? (double) row_f32[c] : 0.0;
+                            sum2 += v * v;
+                        }
+                        const float rms = (float) std::sqrt(sum2 / (double) (b1 - b0));
+                        const float amp = sigma_scale * rms;
+                        amps[(size_t) (i * n_blk + b)] = amp;
+                        if (amp > 0.0f) nd += (uint64_t) (b1 - b0);
+                    }
+                    n_draw[(size_t) i] = nd;
+                });
+
+                for (int64_t i = 0; i < n_rows; ++i) {
+                    row_rng[(size_t) i] = rng;
+                    rng.skip_normals(n_draw[(size_t) i]);
                 }
 
-                if (measure_realized) std::memcpy(clean_f32.data(), row_f32.data(), (size_t) K * sizeof(float));
-                for (int64_t b0 = 0; b0 < K; b0 += blk) {
-                    const int64_t b1 = std::min(K, b0 + blk);
-                    double sum2 = 0.0;
-                    for (int64_t c = b0; c < b1; ++c) {
-                        const double v = std::isfinite(row_f32[(size_t) c]) ? (double) row_f32[(size_t) c] : 0.0;
-                        sum2 += v * v;
-                    }
-                    const float rms = (float) std::sqrt(sum2 / (double) (b1 - b0));
-                    const float amp = sigma_scale * rms;
-                    if (amp > 0.0f) {
+                run_rows(n_rows, [&](int t, int64_t i) {
+                    float * row_f32 = buf.data() + (size_t) i * (size_t) K;
+                    PortableRng lr = row_rng[(size_t) i];
+                    for (int64_t b = 0; b < n_blk; ++b) {
+                        const float amp = amps[(size_t) (i * n_blk + b)];
+                        if (!(amp > 0.0f)) continue;
+                        const int64_t b0 = b * blk, b1 = std::min(K, b0 + blk);
                         for (int64_t c = b0; c < b1; ++c) {
-                            const float nv = row_f32[(size_t) c] + amp * col_tilt[(size_t) c] * rng.next_normal_f32();
-                            row_f32[(size_t) c] = std::isfinite(nv) ? nv : 0.0f;
+                            const float nv = row_f32[c] + amp * col_tilt[(size_t) c] * lr.next_normal_f32();
+                            row_f32[c] = std::isfinite(nv) ? nv : 0.0f;
                         }
                     }
-                }
-
-                if (is_f32) {
-                    std::memcpy(dst_r, row_f32.data(), (size_t) K * sizeof(float));
-                } else if (is_f16) {
-                    ggml_fp32_to_fp16_row(row_f32.data(), reinterpret_cast<ggml_fp16_t *>(dst_r), K);
-                } else if (is_bf16) {
-                    ggml_fp32_to_bf16_row_ref(row_f32.data(), reinterpret_cast<ggml_bf16_t *>(dst_r), K);
-                } else {
-                    traits->from_float_ref(row_f32.data(), dst_r, K);
-                    traits->to_float(dst_r, back_f32.data(), K);
-                    for (int64_t c = 0; c < K; ++c) {
-                        const double cv = std::isfinite(clean_f32[(size_t) c]) ? (double) clean_f32[(size_t) c] : 0.0;
-                        const double dv = (double) back_f32[(size_t) c] - cv;
-                        real_num += dv * dv;
-                        real_den += cv * cv;
+                    uint8_t * dst_r = noisy_out.data() + (size_t) (rbase + i) * row_bytes;
+                    if (is_f32) {
+                        std::memcpy(dst_r, row_f32, (size_t) K * sizeof(float));
+                    } else if (is_f16) {
+                        ggml_fp32_to_fp16_row(row_f32, reinterpret_cast<ggml_fp16_t *>(dst_r), K);
+                    } else if (is_bf16) {
+                        ggml_fp32_to_bf16_row_ref(row_f32, reinterpret_cast<ggml_bf16_t *>(dst_r), K);
+                    } else {
+                        traits->from_float_ref(row_f32, dst_r, K);
                     }
+                    if (measure_realized) {
+                        float * back_f32 = is_f32 ? row_f32 : back_tls[(size_t) t].data();
+                        const float * clean_f32 = clean_buf.data() + (size_t) i * (size_t) K;
+                        if (is_f16) ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(dst_r), back_f32, K);
+                        else if (is_bf16) ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(dst_r), back_f32, K);
+                        else if (!is_f32) traits->to_float(dst_r, back_f32, K);
+                        double num = 0.0, den = 0.0;
+                        for (int64_t c = 0; c < K; ++c) {
+                            const double cv = std::isfinite(clean_f32[c]) ? (double) clean_f32[c] : 0.0;
+                            const double dv = (double) back_f32[c] - cv;
+                            num += dv * dv;
+                            den += cv * cv;
+                        }
+                        row_num[(size_t) i] = num;
+                        row_den[(size_t) i] = den;
+                    }
+                });
+                if (measure_realized) {
+                    for (int64_t i = 0; i < n_rows; ++i) { real_num += row_num[(size_t) i]; real_den += row_den[(size_t) i]; }
                 }
             }
         }
     }
     if (measure_realized && real_den > 0.0 && rel_mse > 0.0) {
         const double realized = real_num / real_den;
+        if (realized_rel_mse) *realized_rel_mse = realized;
         if (!(realized >= 0.1 * rel_mse && realized <= 10.0 * rel_mse)) {
             fprintf(stderr, "[llama-amp-cal] probe on %s rejected: the requantized weights changed by rel_mse %.3g, requested %.3g (outside 0.1x..10x): the probe strength is not what was asked for\n",
                     tensor_name ? tensor_name : "?", realized, rel_mse);
@@ -1610,6 +1717,21 @@ bool amp_cal_perturb_raw_tensor(
         }
     }
     return true;
+}
+
+double amp_probe_slope(double delta_lo, double delta_hi, double realized_lo, double realized_hi, double reference) {
+    if (!(realized_hi > realized_lo)) return 0.0;
+    return (delta_hi - delta_lo) / (realized_hi - realized_lo) * reference;
+}
+
+double amp_probe_slope_floor(double noise_floor, double lever) {
+    if (!(lever > 0.0) || !std::isfinite(lever)) return std::numeric_limits<double>::infinity();
+    return std::max(1e-9, noise_floor / lever);
+}
+
+double amp_probe_retry_strength(double slope, double noise_floor, double high_strength) {
+    if (slope > std::max(noise_floor, 1e-9) || high_strength >= 0.5) return 0.0;
+    return std::min(0.5, 3.0 * high_strength);
 }
 
 int32_t amp_estimate_auto_ngl(
@@ -2239,7 +2361,7 @@ static bool is_control_delim_marker(const std::string & d) {
     return d.size() >= 4u && d.compare(0, 2, "<|") == 0 && d.compare(d.size() - 2u, 2, "|>") == 0;
 }
 
-std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::string & text) {
+std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::string & text, bool split_paragraphs) {
     auto split_on_delims = [&](const std::string & src, const std::vector<std::string> & delims) {
         std::vector<AmpCalibDocSplit> out;
         size_t start = 0;
@@ -2274,7 +2396,7 @@ std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::s
     };
 
     std::vector<AmpCalibDocSplit> docs = split_on_delims(text, { "<|endoftext|>", "\n\n\n" });
-    if (docs.size() < 8u && text.size() >= 8192u) {
+    if (split_paragraphs && docs.size() < 8u && text.size() >= 8192u) {
         std::vector<AmpCalibDocSplit> dash_docs = split_on_delims(text, { "<|endoftext|>", "\n\n---\n\n", "\n\n\n" });
         if (dash_docs.size() > docs.size()) {
             docs = std::move(dash_docs);
@@ -2405,12 +2527,14 @@ AmpProbeSchedule amp_plan_probe_schedule(
         int32_t chunk_len,
         size_t pool_end_off,
         int32_t min_stride,
-        int64_t max_pos_budget) {
+        int64_t max_pos_budget,
+        int32_t long_ctx,
+        double long_frac) {
     AmpProbeSchedule sched;
     if (candidate_chunk_starts.empty() || chunk_len < 4 || max_pos_budget <= 0) {
         return sched;
     }
-    const int64_t hard_budget = std::min<int64_t>(512LL, max_pos_budget);
+    int64_t hard_budget = std::min<int64_t>(16384LL, max_pos_budget);
     const int32_t stride_eff  = std::max<int32_t>(1, min_stride);
 
     std::vector<std::pair<size_t, int32_t>> valid_chunks;
@@ -2422,6 +2546,20 @@ AmpProbeSchedule amp_plan_probe_schedule(
         }
     }
     if (valid_chunks.empty()) return sched;
+
+    if (long_ctx > chunk_len && long_frac > 0.0 && long_frac <= 1.0) {
+        int64_t available = 0;
+        for (const auto & c : valid_chunks) available += ((int64_t) c.second + stride_eff - 1) / stride_eff;
+        const int32_t first = std::max(chunk_len, long_ctx / 2);
+        const int64_t capacity = 1 + (long_ctx - 1 - first) / stride_eff;
+        const int64_t count = std::min<int64_t>(capacity, std::llround(long_frac * std::min(available, hard_budget)));
+        for (int64_t i = 0; i < count; ++i) {
+            sched.long_positions.push_back(long_ctx - 1 - (int32_t) ((count - 1 - i) * (long_ctx - first) / count));
+        }
+        sched.total_positions = count;
+        hard_budget = std::min(available, hard_budget) - count;
+        if (hard_budget == 0) return sched;
+    }
 
     std::vector<std::pair<size_t, int32_t>> chosen;
     if ((int64_t) valid_chunks.size() > hard_budget) {
@@ -2470,6 +2608,93 @@ AmpProbeSchedule amp_plan_probe_schedule(
     return sched;
 }
 
+static std::string probe_stratified_role(const AmpTensorRecord & tr) {
+    const std::string & n = tr.name;
+    if (tr.role_flags & AMP_ROLE_OUTPUT)     return "output";
+    if (tr.role_flags & AMP_ROLE_MOE_ROUTER) return "router";
+    if (tr.role_flags & AMP_ROLE_SHARED_EXP) return "shared_exp";
+    if (tr.role_flags & AMP_ROLE_SSM_GDN)    return "ssm_gdn";
+    if (n.find("ffn_down") != std::string::npos) return "ffn_down";
+    if (n.find("ffn_gate_up") != std::string::npos) return "ffn_gate_up";
+    if (n.find("ffn_gate") != std::string::npos) return "ffn_gate";
+    if (n.find("ffn_up")   != std::string::npos) return "ffn_up";
+    if (n.find("attn_output") != std::string::npos) return "attn_output";
+    if (n.find("attn_gate")   != std::string::npos) return "attn_gate";
+    if (n.find("attn_qkv")    != std::string::npos) return "attn_qkv";
+    if (n.find("attn_q")      != std::string::npos) return "attn_q";
+    if (n.find("attn_k")      != std::string::npos) return "attn_k";
+    if (n.find("attn_v")      != std::string::npos) return "attn_v";
+    if (tr.role_flags & AMP_ROLE_ATTN) return "attn";
+    if (tr.role_flags & AMP_ROLE_FFN)  return "ffn";
+    return "other";
+}
+
+std::vector<size_t> amp_select_stratified_probe_indices(
+        const std::vector<AmpTensorRecord> & tensors,
+        const std::vector<size_t> & cand_indices,
+        int32_t n_bands,
+        int32_t max_count) {
+    if (cand_indices.empty()) return {};
+    if (max_count <= 0 || (size_t) max_count >= cand_indices.size()) return cand_indices;
+    int32_t max_layer = -1;
+    for (size_t ci : cand_indices) {
+        if (ci < tensors.size()) max_layer = std::max(max_layer, tensors[ci].layer_idx);
+    }
+    const int32_t n_layers = std::max(1, max_layer + 1);
+    const int32_t eff_bands = std::clamp(n_bands, 1, n_layers);
+
+    // Group candidate indices into deterministic (band, role) buckets (-1 = non-layer such as output head).
+    std::map<std::pair<int32_t, std::string>, std::vector<size_t>> buckets;
+    for (size_t ci : cand_indices) {
+        if (ci >= tensors.size()) continue;
+        const auto & tr = tensors[ci];
+        const int32_t band = (tr.layer_idx >= 0)
+            ? std::min(eff_bands - 1, (int32_t) (((int64_t) tr.layer_idx * eff_bands) / n_layers))
+            : -1;
+        buckets[{ band, probe_stratified_role(tr) }].push_back(ci);
+    }
+    // Round-robin across buckets picking evenly-spaced representatives within each bucket.
+    struct BucketCursor {
+        std::vector<size_t> items;
+        size_t              picked = 0;
+    };
+    std::vector<BucketCursor> order;
+    order.reserve(buckets.size());
+    for (auto & kv : buckets) {
+        order.push_back({ std::move(kv.second), 0u });
+    }
+    std::vector<size_t> selected;
+    selected.reserve((size_t) max_count);
+    std::unordered_set<size_t> used;
+    used.reserve((size_t) max_count * 2u);
+    size_t round = 0;
+    while ((int32_t) selected.size() < max_count) {
+        bool any = false;
+        for (auto & bc : order) {
+            if ((int32_t) selected.size() >= max_count) break;
+            if (bc.picked >= bc.items.size()) continue;
+            // Pick middle item first on round 0, then spread across remaining items.
+            const size_t n = bc.items.size();
+            size_t pick_pos = (round == 0) ? (n / 2u) : ((bc.picked * n) / std::min<size_t>(n, (size_t) max_count));
+            // Advance linearly if already taken
+            for (size_t tries = 0; tries < n; ++tries) {
+                const size_t cand_i = bc.items[(pick_pos + tries) % n];
+                if (!used.count(cand_i)) {
+                    used.insert(cand_i);
+                    selected.push_back(cand_i);
+                    ++bc.picked;
+                    any = true;
+                    break;
+                }
+            }
+        }
+        if (!any) break;
+        ++round;
+    }
+    std::sort(selected.begin(), selected.end());
+    return selected;
+}
+
 static bool read_text_file_bounded(const std::string & path, size_t max_bytes, std::string & out, std::string * err = nullptr) {
     out.clear();
     std::ifstream tf(std::filesystem::path(path), std::ios::binary | std::ios::ate);
@@ -2505,7 +2730,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v9"); // v9: Winsorized probe (v7) + A guard overrides / gate mass / routed coverage (v8): older cached calibrations are not reused
+    s.update_str("amp-autocal-v10");
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");
@@ -2554,7 +2779,10 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(opts.probe_tokens);
     s.update_pod(opts.probe_chunk);
     s.update_pod(opts.probe_stride);
+    s.update_pod(opts.probe_long_ctx);
+    s.update_pod(opts.probe_long_frac);
     s.update_pod(opts.probe_rel_mse);
+    if (opts.probe_diff_mult > 1.0) s.update_pod(opts.probe_diff_mult);
     s.update_pod(opts.probe_max_count);
     if (opts.probe_metric != AMP_PROBE_KLD) {
         s.update_pod(opts.sampler_top_k);
@@ -2581,6 +2809,17 @@ std::string amp_compute_cal_cache_hex(
         s.update_pod(opts.depth_probe_span);
         s.update_pod(opts.depth_probe_docs);
     }
+    if (opts.moe_pool_aligned) {
+        s.update_str("moe-pool-aligned-v1");
+    }
+    if (opts.probe_max_positions != 512) {
+        s.update_str("probe-max-pos-v1:");
+        s.update_pod(opts.probe_max_positions);
+    }
+    if (opts.probe_stratified) {
+        s.update_str("probe-strat-v1:");
+        s.update_pod(opts.probe_bands);
+    }
     if (opts.tmask) {
         s.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
     }
@@ -2595,7 +2834,7 @@ namespace {
 // The header is a SHA-256 over everything that determines what is measured (model, plan, Pass 1 evidence incl. every Hessian diagonal, probe settings and the
 // actual probe tokens/positions, candidate list, --reuse-hess source): a journal for any other evidence is moved aside (.stale), never reused.
 struct ProbeJournal {
-    struct Rec { double delta = 0.0, trim1 = 0.0, flip = 0.0; bool has_p90 = false; int32_t layer = -1; uint64_t ntok = 0; };
+    struct Rec { double delta = 0.0, trim1 = 0.0, flip = 0.0, lever = 0.0; bool has_p90 = false; int32_t layer = -1; uint64_t ntok = 0; };
     std::string path, err;
     std::unordered_map<std::string, Rec> done;
     bool have_baseline = false; double base_unpert = 0.0;
@@ -2667,11 +2906,13 @@ struct ProbeJournal {
                 const auto t = split(payload);
                 long long a1 = 0, a2 = 0; double d0 = 0, d1 = 0, d2 = 0;
                 if (t.size() == 3 && t[0] == "B" && num(t[1], d0) && d0 >= 0.0 && inum(t[2], a1) && (uint64_t) a1 == expect_ntok && !have_baseline) { have_baseline = true; base_unpert = d0; }
-                else if (t.size() == 8 && t[0] == "R" && have_baseline && num(t[2], d0) && d0 >= 0.0 && inum(t[3], a1) && inum(t[4], a2) && (uint64_t) a2 == expect_ntok &&
+                else if ((t.size() == 8 || t.size() == 9) && t[0] == "R" && have_baseline && num(t[2], d0) && d0 >= 0.0 && inum(t[3], a1) && inum(t[4], a2) && (uint64_t) a2 == expect_ntok &&
                          num(t[5], d1) && d1 >= 0.0 && num(t[6], d2) && d2 >= 0.0 && d2 <= 1.0 && (t[7] == "0" || t[7] == "1") && !done.count(t[1])) {
                     const auto cit = candidates.find(t[1]);
                     if (cit == candidates.end() || (long long) cit->second != a1) break;   // not a candidate of this run / another layer
-                    Rec r; r.delta = d0; r.layer = (int32_t) a1; r.ntok = (uint64_t) a2; r.trim1 = d1; r.flip = d2; r.has_p90 = (t[7] == "1");
+                    double lever = 0.0;
+                    if (t.size() == 9 && (!num(t[8], lever) || lever < 0.0)) break;
+                    Rec r; r.delta = d0; r.layer = (int32_t) a1; r.ntok = (uint64_t) a2; r.trim1 = d1; r.flip = d2; r.has_p90 = (t[7] == "1"); r.lever = lever;
                     done[t[1]] = r;
                 } else break;
                 pos = e + 1; valid_end = pos;
@@ -2733,8 +2974,9 @@ struct ProbeJournal {
         if (!write_line(b)) return false;
         have_baseline = true; base_unpert = unpert; return true;
     }
-    bool add(const std::string & name, double delta, int32_t layer, uint64_t ntok, double trim1, double flip, bool has_p90) {
-        char b[512]; std::snprintf(b, sizeof(b), "R\t%s\t%.17g\t%d\t%llu\t%.17g\t%.17g\t%d", name.c_str(), delta, (int) layer, (unsigned long long) ntok, trim1, flip, has_p90 ? 1 : 0);
+    // lever: realized strength gap of a differenced probe over the reference strength (0 = not differenced or unknown)
+    bool add(const std::string & name, double delta, int32_t layer, uint64_t ntok, double trim1, double flip, bool has_p90, double lever) {
+        char b[512]; std::snprintf(b, sizeof(b), "R\t%s\t%.17g\t%d\t%llu\t%.17g\t%.17g\t%d\t%.17g", name.c_str(), delta, (int) layer, (unsigned long long) ntok, trim1, flip, has_p90 ? 1 : 0, lever);
         return write_line(b);
     }
     ~ProbeJournal() { if (f) std::fclose(f); }
@@ -3276,10 +3518,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         sum.error_msg = "checkpoint '" + resume_src + "' was made for architecture '" + ck_in.arch + "', this model is '" + meta.arch + "'; refusing to resume";
         return sum;
     }
-    // Item 7: Qwen4 crops its final FFN to the rows that produce an output, so with strided outputs the last MoE layer sees ~1/16 of the
-    // calibration tokens (routing counts, gate mass, Hessians). Such archs get an output row for every token; any arch with --cal-all-outputs.
-    const bool cal_all_out = opts.cal_all_outputs || (meta.arch == "qwen4exp");
-    if (cal_all_out) { printf("[llama-amp-cal] output rows requested for EVERY calibration token (final-FFN output cropping would otherwise starve the last MoE layer)\n"); }
+    // Most llama.cpp graphs crop the last layer's FFN to the output rows (inp_out_ids), so with strided outputs the last MoE layer sees
+    // only a fraction of the calibration tokens (routing counts, gate mass, Hessians) and the routed-coverage check below aborts the run.
+    // Any model with routed experts gets an output row for every token; any other with --cal-all-outputs.
+    const bool has_routed = amp_model_has_routed_experts(model);
+    const bool cal_all_out = opts.cal_all_outputs || has_routed;
+    if (cal_all_out) {
+        printf("[llama-amp-cal] output rows requested for EVERY calibration token (%s; final-FFN output cropping would otherwise starve the last MoE layer)\n",
+               opts.cal_all_outputs ? "--cal-all-outputs" : "automatic for models with routed experts");
+    }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int32_t n_threads_eff = (opts.n_threads > 0) ? opts.n_threads : (opts.legacy_resources ? std::max(1, (int) std::thread::hardware_concurrency() / 2) : amp_default_threads("llama-amp-cal"));
@@ -3295,6 +3542,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     }
 
     // Tokenize calibration documents into short/medium sequences + deep continuous sequences + disjoint probe pool.
+    const bool mixed_probe = opts.run_probe && !opts.tmask && !(depth_on && opts.depth_probe) &&
+        opts.probe_long_frac > 0.0 && opts.probe_long_ctx > opts.probe_chunk;
     std::vector<std::vector<llama_token>> short_docs;
     std::vector<std::vector<llama_token>> deep_docs;
     std::vector<std::vector<uint8_t>>     deep_docs_tgt; // EXTREV-LONGCAL x MTOKLOSS: token flags of deep_docs (depth + tmask only)
@@ -3334,7 +3583,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             file_flat_toks = std::move(tc.flat);
             tokens_tgt = std::move(tc.flat_tgt);
         } else {
-            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text);
+            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text, !(mixed_probe && opts.probe_text_path.empty()));
             amp_tokenize_calib_docs_preserving_controls(vocab, doc_splits, split_toks, file_flat_toks);
         }
         tokens.insert(tokens.end(), file_flat_toks.begin(), file_flat_toks.end());
@@ -3364,6 +3613,49 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         if (short_docs.empty() && !deep_docs.empty()) {
             short_docs = deep_docs;
             pools_share_source = true;
+        }
+        // Default balanced 80/20 calibration mix: when using an external raw-text corpus on a chat-templated model,
+        // interleave ~20% generic model-native chat/tool-calling turns rendered via the model's OWN chat_template
+        // (zero benchmark prompts; AMP_CAL_NO_CHAT_MIX=1 disables).
+        const char * no_chat_env = std::getenv("AMP_CAL_NO_CHAT_MIX");
+        const bool want_builtin_chat = !opts.tmask && !opts.legacy_mix && opts.n_tokens >= 16384 &&
+                                       chat_tmpl && chat_tmpl[0] &&
+                                       !(no_chat_env && std::strcmp(no_chat_env, "1") == 0);
+        if (want_builtin_chat && !short_docs.empty()) {
+            const int64_t chat_tok_budget = std::min<int64_t>(std::max<int64_t>(4096, opts.n_tokens / 5), 65536);
+            AmpCalibMixRecipe chat_rec;
+            chat_rec.frac_deep_100k = 0.0;
+            const auto chat_segs = build_calibration_segments((size_t) chat_tok_budget * 5u, chat_rec);
+            std::vector<std::vector<llama_token>> native_chat_docs;
+            int64_t chat_toks_added = 0;
+            for (const auto & seg : chat_segs) {
+                if (chat_toks_added >= chat_tok_budget) break;
+                bool used_tmpl = false;
+                auto ct = amp_tokenize_calib_segment(vocab, chat_tmpl, seg, &used_tmpl);
+                if (used_tmpl && ct.size() >= 64u) {
+                    chat_toks_added += (int64_t) ct.size();
+                    tokens.insert(tokens.end(), ct.begin(), ct.end());
+                    native_chat_docs.push_back(std::move(ct));
+                }
+            }
+            if (!native_chat_docs.empty()) {
+                std::vector<std::vector<llama_token>> interleaved;
+                interleaved.reserve(short_docs.size() + native_chat_docs.size());
+                size_t ci = 0;
+                for (size_t si = 0; si < short_docs.size(); ++si) {
+                    interleaved.push_back(std::move(short_docs[si]));
+                    if ((si % 4u) == 3u && ci < native_chat_docs.size()) {
+                        interleaved.push_back(std::move(native_chat_docs[ci++]));
+                    }
+                }
+                while (ci < native_chat_docs.size()) {
+                    interleaved.push_back(std::move(native_chat_docs[ci++]));
+                }
+                short_docs = std::move(interleaved);
+                printf("[llama-amp-cal] Built-in native-chat mix: +%zu templated docs (+%lld tokens, ~20%% chat/tool format; AMP_CAL_NO_CHAT_MIX=1 disables)\n",
+                       ci, (long long) chat_toks_added);
+                fflush(stdout);
+            }
         }
         if ((int64_t) tokens.size() < 64) {
             llama_model_free(model);
@@ -3414,7 +3706,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         return sum;
     }
     std::vector<llama_token> probe_file_tokens;
-    std::vector<std::vector<llama_token>> probe_file_docs;     // EXTREV-LONGCAL deep probe only
+    std::vector<std::vector<llama_token>> probe_file_docs;
     std::vector<std::vector<uint8_t>>     probe_file_docs_tgt; // their token flags (deep probe + tmask only)
     std::vector<uint8_t> probe_file_tgt; // EXTREV-MTOKLOSS (only when opts.tmask)
     if (opts.run_probe && !opts.probe_text_path.empty() && opts.tmask) {
@@ -3435,10 +3727,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         probe_text.clear();
         probe_text.shrink_to_fit();
     } else if (opts.run_probe && !opts.probe_text_path.empty()) {
-        if (depth_on && opts.depth_probe) {
+        if ((depth_on && opts.depth_probe) || mixed_probe) {
             std::vector<llama_token> pflat_unused;
             amp_tokenize_calib_docs_preserving_controls(
-                vocab, amp_split_calib_text_docs_with_delims(probe_text), probe_file_docs, pflat_unused);
+                vocab, amp_split_calib_text_docs_with_delims(probe_text, !mixed_probe), probe_file_docs, pflat_unused);
         }
         probe_file_tokens = common_tokenize(vocab, probe_text, /*add_special=*/false, /*parse_special=*/true);
         probe_text.clear();
@@ -3510,7 +3802,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         char b[384];
         std::snprintf(b, sizeof(b), "cuda=%d;gram=%s;cublas_math=%s;cpu_only=%d;cpu_moe=%d;cal_all_out=%d;arch=%s;ub_policy=%s",
                       (int) cb_ctx.use_cuda, (sy && std::strcmp(sy, "syrk") == 0) ? "syrk" : "gemm", (cm && std::strcmp(cm, "default") == 0) ? "default" : "pedantic",
-                      (int) opts.cpu_only, (int) opts.cpu_moe, (int) (opts.cal_all_outputs || meta.arch == "qwen4exp"), meta.arch.c_str(), dyn_ub ? "dynamic" : "fixed");
+                      (int) opts.cpu_only, (int) opts.cpu_moe, (int) cal_all_out, meta.arch.c_str(), dyn_ub ? "dynamic" : "fixed");
         std::string r(b);
         // execution switches that change Nano's graph (indexer cache type, expert cache / onegraph paths) and the real device layout
         for (const char * ev : { "LLAMA_NC_IDX_TYPE", "LLAMA_MOE_ONEGRAPH", "LLAMA_MOE_CACHE_MODE", "LLAMA_UBDEFAULT", "LLAMA_DEEPCTX_LADDER",
@@ -3635,7 +3927,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         meta.n_layers     = reuse_reader.meta().n_layers;
         total_toks        = meta.n_tokens_cal;
         uint32_t max_gid = 0;
-        for (const auto & tr : meta.topology.tensors) {
+        for (auto & tr : meta.topology.tensors) {
+            if (tr.ne[0] > 1 && tr.ne[1] > 1 && amp_is_small_tensor(tr.ne[0], tr.ne[1], tr.ne[2]) && amp_is_attention_projection(tr.name)) {
+                tr.role_flags &= ~AMP_ROLE_STRUCTURAL;
+            }
             if (tr.hess_group_id != UINT32_MAX && tr.hess_group_id >= max_gid) max_gid = tr.hess_group_id + 1u;
         }
         cb_ctx.groups.resize(max_gid);
@@ -3816,7 +4111,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             }
             continue;
         }
-        if (opts.compact_cal || g.K > opts.max_full_k) {
+        if (opts.moe_pool_aligned && is_moe_group && g.n_experts > 1) {
+            if (is_unaligned || g.K > opts.max_full_k) {
+                // Private intermediate expert inputs (ffn_down_exps) MUST stay strictly separate (never pooled off-diagonals).
+                g.kind = AMP_HESS_DIAG_ONLY;
+            } else {
+                // Aligned pre-FFN LayerNorm inputs (ffn_up_exps / ffn_gate_exps): layer-pooled shared covariance + per-expert diag!
+                g.kind = AMP_HESS_MOE_SHARED_PLUS_DIAG;
+            }
+        } else if (opts.compact_cal || g.K > opts.max_full_k) {
             g.kind = AMP_HESS_DIAG_ONLY;
         } else if (!is_moe_group) {
             g.kind = AMP_HESS_FULL_TRIU;
@@ -3830,6 +4133,24 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         total_acc_bytes += group_acc_bytes(g);
         cb_ctx.rep_name_to_group[g.rep_name] = gid;
+    }
+
+    if (opts.moe_pool_aligned && !hessdown) {
+        size_t n_pooled = 0, n_priv_diag = 0;
+        double saved_gib = 0.0;
+        for (const auto & g : cb_ctx.groups) {
+            if (g.n_experts <= 1) continue;
+            if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+                ++n_pooled;
+                const double tri_b = (double) g.K * (double) (g.K + 1) * 0.5 * 4.0;
+                saved_gib += tri_b * (double) (g.n_experts - 1) / 1073741824.0;
+            } else if (g.kind == AMP_HESS_DIAG_ONLY && amp_is_unaligned_moe_name(g.rep_name)) {
+                ++n_priv_diag;
+            }
+        }
+        printf("[llama-amp-cal] MOE-POOL-ALIGNED: %zu aligned MoE group(s) use layer-pooled shared H + per-expert diag "
+               "(saving ~%.2f GiB vs per-expert full H); %zu private ffn_down_exps group(s) kept strictly separate (DIAG_ONLY)\n",
+               n_pooled, saved_gib, n_priv_diag);
     }
 
     if (hessdown) {
@@ -5059,10 +5380,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 ? ((uint64_t) std::max(1, n_vocab) * (uint64_t) (sizeof(int32_t) + sizeof(float)))
                 : 0ULL);
         const uint64_t per_pos_bytes = (uint64_t) sizeof(ProbePosExact) + payload_per_pos + 1024ULL;
+        const int64_t req_pos_cap = std::clamp<int64_t>(opts.probe_max_positions, 1LL, 16384LL);
         const int64_t ram_pos_cap = (avail_probe_ram > 0)
             ? (int64_t) ((avail_probe_ram / 4u) / per_pos_bytes)
-            : 512LL;
-        const int64_t max_probe_pos = std::min<int64_t>(512LL, ram_pos_cap);
+            : req_pos_cap;
+        const int64_t max_probe_pos = std::min<int64_t>(req_pos_cap, ram_pos_cap);
 
         // Sample p_chunks evenly across the entire probe pool with rotating intra-bucket offsets to prevent periodic domain aliasing.
         std::vector<size_t> candidate_starts;
@@ -5083,6 +5405,16 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         const size_t ppool_end = probe_pool_off + probe_pool_len;
         const bool deep_probe_on = depth_on && opts.depth_probe;
+        const std::vector<llama_token> * long_doc = nullptr;
+        if (mixed_probe && opts.probe_long_ctx <= llama_model_n_ctx_train(model)) {
+            const auto & docs = probe_file_tokens.empty() ? short_docs : probe_file_docs;
+            for (const auto & doc : docs) {
+                if (doc.size() >= (size_t) opts.probe_long_ctx) {
+                    long_doc = &doc;
+                    break;
+                }
+            }
+        }
         AmpProbeSchedule probe_sched;
         if (opts.tmask) {
             // With --tmask: only chunks that hold model-written positions, and only those positions are scored.
@@ -5096,14 +5428,21 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             fflush(stdout);
         } else {
             probe_sched = amp_plan_probe_schedule(
-                candidate_starts, p_chunk, ppool_end, std::max<int32_t>(1, opts.probe_stride), max_probe_pos);
+                candidate_starts, p_chunk, ppool_end, std::max<int32_t>(1, opts.probe_stride), max_probe_pos,
+                long_doc ? opts.probe_long_ctx : 0, opts.probe_long_frac);
+        }
+        const int32_t long_len = probe_sched.long_positions.empty() ? 0 : opts.probe_long_ctx;
+        if (mixed_probe) {
+            printf("[llama-amp-cal] probe context: %zu/%lld positions at T=%d, short T=%d%s\n",
+                   probe_sched.long_positions.size(), (long long) probe_sched.total_positions, long_len, p_chunk,
+                   long_len ? "" : " (short only)");
         }
         if (opts.tmask && !deep_probe_on && max_probe_pos >= 1 && probe_sched.total_positions <= 0) {
             llama_model_free(model);
             sum.error_msg = "--tmask: the probe pool has no model-written positions in any probe chunk";
             return sum;
         }
-        if (!deep_probe_on && (max_probe_pos < 1 || probe_sched.total_positions <= 0 || probe_sched.chunk_starts.empty())) {
+        if (!deep_probe_on && (max_probe_pos < 1 || probe_sched.total_positions <= 0)) {
             llama_model_free(model);
             sum.error_msg = "Pass-2 probe schedule is empty (RAM-derived position budget=" +
                             std::to_string((long long) max_probe_pos) + "; pass --no-probe to calibrate without probes)";
@@ -5112,6 +5451,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 
         ProbeResolveCtx probe_res;
         probe_res.allowed_names = &gguf_tensor_names;
+        probe_res.model         = model;
 
         // Deep probe: contiguous scored spans placed inside the depth band of long docs. Each doc is
         // prefilled once with clean weights and its state is snapshotted; every probe pass restores the snapshot and
@@ -5172,9 +5512,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         int32_t probe_pack = 1;
         if (!deep_probe_on && !opts.cpu_only) {
             const char * env_pack = std::getenv("AMP_CAL_PROBE_PACK");
-            if (!env_pack || std::strcmp(env_pack, "1") != 0) {
+            // Recurrent/hybrid models (delta-net/SSM layers) evaluate a 16-sequence pack far slower than 16 single
+            // sequences (27B hybrid: one packed baseline evaluation > 7 min, unpacked ~10 s), so they stay unpacked.
+            const bool recurrent = llama_model_is_recurrent(model) || llama_model_is_hybrid(model);
+            if ((!env_pack || std::strcmp(env_pack, "1") != 0) && (!recurrent || (env_pack && std::strcmp(env_pack, "force") == 0))) {
                 const int32_t max_by_ub = std::max<int32_t>(1, 4096 / std::max<int32_t>(1, p_chunk));
-                probe_pack = std::min<int32_t>(16, std::min<int32_t>((int32_t) probe_sched.chunk_starts.size(), max_by_ub));
+                probe_pack = std::clamp<int32_t>((int32_t) probe_sched.chunk_starts.size(), 1, std::min(16, max_by_ub));
             }
         }
         const bool probe_op_offload = !deep_probe_on && !opts.cpu_only && (std::getenv("AMP_CAL_PROBE_NO_OP_OFFLOAD") == nullptr);
@@ -5182,6 +5525,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             llama_context_params pparams = llama_context_default_params();
             pparams.n_seq_max         = (uint32_t) std::max<int32_t>(1, pack);
             pparams.n_ctx             = (uint32_t) (deep_probe_on ? dprobe_ctx : (p_chunk * std::max<int32_t>(1, pack)));
+            if (long_len > 0) {
+                pparams.kv_unified = pack > 1;
+                pparams.n_ctx = std::max(pparams.n_ctx, (uint32_t) long_len);
+            }
             pparams.n_batch           = (uint32_t) (p_chunk * std::max<int32_t>(1, pack));
             pparams.n_ubatch          = (uint32_t) (p_chunk * std::max<int32_t>(1, pack));
             pparams.n_threads         = cb_ctx.n_threads;
@@ -5239,8 +5586,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 }
                 size_t ref_idx = 0;
                 size_t ci = 0;
-                while (ci < probe_sched.chunk_starts.size()) {
-                    llama_memory_clear(llama_get_memory(lctx_probe), true);
+                int32_t long_off = 0;
+                size_t next_long = 0;
+                while (ci < probe_sched.chunk_starts.size() || long_off < long_len) {
+                    const bool continuous = ci == probe_sched.chunk_starts.size();
+                    if (!continuous || long_off == 0) llama_memory_clear(llama_get_memory(lctx_probe), true);
                     pbatch.clear();
                     std::vector<std::pair<int32_t, llama_token>> scored_pos;
                     int32_t seq_in_pack = 0;
@@ -5270,7 +5620,20 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         }
                         ++seq_in_pack;
                     }
-                    if (scored_pos.empty()) continue;
+                    if (continuous) {
+                        // Replay the prefix with the perturbed weights so cached keys and values also carry the perturbation.
+                        const int32_t end = long_off + std::min(p_chunk, long_len - long_off);
+                        const size_t start = long_doc->size() - long_len;
+                        for (int32_t k = long_off; k < end; ++k) {
+                            const bool score = next_long < probe_sched.long_positions.size() && probe_sched.long_positions[next_long] == k;
+                            pbatch.add(apply_sink_if_needed(k, (*long_doc)[start + k]), k, 0, score);
+                            if (score) {
+                                scored_pos.push_back({ k - long_off, k + 1 < long_len ? (*long_doc)[start + k + 1] : -1 });
+                                ++next_long;
+                            }
+                        }
+                        long_off = end;
+                    } else if (scored_pos.empty()) continue;
                     if (llama_process(lctx_probe, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()) != 0) return false;
                     const bool need_ent = (probe_ent_w > 1.0 + 1e-6);
                     for (const auto & sp_entry : scored_pos) {
@@ -5521,14 +5884,33 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     cand_indices.push_back(ti);
                 }
                 const size_t total_cands = cand_indices.size();
-                const size_t step = (opts.probe_max_count > 0 && total_cands > (size_t) opts.probe_max_count)
-                    ? std::max<size_t>(1, (total_cands + (size_t) opts.probe_max_count - 1) / (size_t) opts.probe_max_count) // ceiling: 100 candidates, max 60 -> stride 2, never above the cap
-                    : 1;
+                std::unordered_set<size_t> stratified_keep;
+                size_t step = 1;
+                size_t n_planned_probes = total_cands;
+                if (opts.probe_stratified && opts.probe_max_count > 0 && total_cands > (size_t) opts.probe_max_count) {
+                    const std::vector<size_t> picked = amp_select_stratified_probe_indices(
+                        meta.topology.tensors, cand_indices, opts.probe_bands, opts.probe_max_count);
+                    stratified_keep.insert(picked.begin(), picked.end());
+                    n_planned_probes = stratified_keep.size();
+                } else {
+                    step = (opts.probe_max_count > 0 && total_cands > (size_t) opts.probe_max_count)
+                        ? std::max<size_t>(1, (total_cands + (size_t) opts.probe_max_count - 1) / (size_t) opts.probe_max_count) // ceiling: 100 candidates, max 60 -> stride 2, never above the cap
+                        : 1;
+                    n_planned_probes = (total_cands + step - 1) / step;
+                }
+                auto cand_is_selected = [&](size_t idx) -> bool {
+                    if (!stratified_keep.empty()) return stratified_keep.count(cand_indices[idx]) != 0u;
+                    return (idx % step) == 0;
+                };
 
-                printf("[llama-amp-cal] Probing sensitivity (metric=%s) on %zu/%zu tensors (%zu positions, %llu p90, "
+                if (probe_res.n_via_copy > 0) {
+                    printf("[llama-amp-cal] probe: %zu host-resident weight(s) run on the GPU through per-evaluation copies; they are probed on the host weight\n", probe_res.n_via_copy);
+                }
+                printf("[llama-amp-cal] Probing sensitivity (metric=%s%s) on %zu/%zu tensors (%zu positions, %llu p90, "
                        "rel_mse=%.4f, noise_floor=%.2e, base_trim1=%.2e)...\n",
                        probe_metric_name(opts.probe_metric),
-                       (total_cands + step - 1) / step, total_cands, base_refs.size(),
+                       !stratified_keep.empty() ? ", stratified" : "",
+                       n_planned_probes, total_cands, base_refs.size(),
                        (unsigned long long) base_diag.n_p90,
                        opts.probe_rel_mse, noise_floor, base_diag.trim1_kld);
 
@@ -5539,12 +5921,19 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 if (opts.ckpt_enable && repeat_ok) {
                     // identity of everything that determines what is measured (see ProbeJournal): streamed SHA-256
                     Sha256 jk;
-                    jk.update_str("probe-journal-v4"); jk.update(meta.model_sha256.data(), 32); jk.update(meta.ple_sha256.data(), 32);
+                    jk.update_str("probe-journal-v5"); jk.update(meta.model_sha256.data(), 32); jk.update(meta.ple_sha256.data(), 32);
                     {   // the plan minus the free-VRAM split fractions (they move with other jobs; the actual layer placement stays in the plan)
                         std::string pj_plan = plan_cached; const size_t ts = pj_plan.find(";tsplit="); if (ts != std::string::npos) pj_plan.erase(ts);
                         jk.update_str(pj_plan);
                     }
                     jk.update_str(cfg_string());
+                    jk.update_pod(opts.probe_long_ctx);
+                    jk.update_pod(opts.probe_long_frac);
+                    jk.update_pod(long_len);
+                    if (long_len > 0) {
+                        jk.update(long_doc->data() + long_doc->size() - long_len, long_len * sizeof(llama_token));
+                        jk.update(probe_sched.long_positions.data(), probe_sched.long_positions.size() * sizeof(int32_t));
+                    }
                     jk.update(corpus_sha.data(), 32);
                     {   // every setting that changes what a probe measures (strength, metric, mean mode, sampler, weights, schedule size), length-prefixed text
                         char kb[640];
@@ -5553,6 +5942,10 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                                       (int) opts.sampler_top_k, opts.sampler_temp, opts.sampler_top_p, opts.sampler_min_p, opts.structural_token_weight, opts.high_entropy_weight, opts.high_entropy_nats,
                                       (long long) probe_sched.total_positions, base_refs.size(), (int) !opts.probe_text_path.empty(), n_vocab, (int) mparams.use_extra_bufts);
                         const uint64_t kl = std::strlen(kb); jk.update(&kl, sizeof(kl)); jk.update_str(kb);
+                        if (opts.probe_diff_mult > 1.0) {
+                            char db[64]; std::snprintf(db, sizeof(db), "diff_mult=%.17g", opts.probe_diff_mult);
+                            const uint64_t dl = std::strlen(db); jk.update(&dl, sizeof(dl)); jk.update_str(db);
+                        }
                     }
                     for (size_t ci = 0; ci < probe_sched.chunk_starts.size(); ++ci) {   // the actual probe tokens and scored positions of every chunk
                         const size_t st = probe_sched.chunk_starts[ci];
@@ -5589,10 +5982,14 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         }
                     }
                     if (reuse_hess) jk.update(reuse_reader.meta_toc_sha256().data(), 32);   // the source calibration
-                    for (size_t ci = 0; ci < cand_indices.size(); ci += step) jk.update_str(meta.topology.tensors[cand_indices[ci]].name + "\n");
+                    for (size_t ci = 0; ci < cand_indices.size(); ++ci) {
+                        if (cand_is_selected(ci)) jk.update_str(meta.topology.tensors[cand_indices[ci]].name + "\n");
+                    }
                     const std::string key = Sha256::to_hex(jk.finish());
                     std::unordered_map<std::string, int32_t> cand_layers;
-                    for (size_t ci = 0; ci < cand_indices.size(); ci += step) cand_layers[meta.topology.tensors[cand_indices[ci]].name] = meta.topology.tensors[cand_indices[ci]].layer_idx;
+                    for (size_t ci = 0; ci < cand_indices.size(); ++ci) {
+                        if (cand_is_selected(ci)) cand_layers[meta.topology.tensors[cand_indices[ci]].name] = meta.topology.tensors[cand_indices[ci]].layer_idx;
+                    }
                     if (!pj.open(opts.out_path + ".probes", key, (uint64_t) base_refs.size(), cand_layers)) {
                         printf("[llama-amp-cal] WARNING *** probe journal unavailable (%s): this probe is NOT resumable ***\n", pj.err.c_str());
                         if (opts.ckpt_strict) { probe_io_fatal = true; probe_fatal_msg = "--ckpt-strict: probe journal unavailable (" + pj.err + ")"; }
@@ -5632,12 +6029,19 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     meta.probes.push_back(std::move(pr));
                 };
 
+                // A differenced slope is extrapolated to the reference strength, so its noise is the floor divided by the strength gap.
+                // Records without a gap (older journals) use the nominal one.
+                auto below_floor = [&](double dk, double lever) {
+                    if (!(opts.probe_diff_mult > 1.0)) return dk <= noise_floor;
+                    return dk - unpert_kld <= amp_probe_slope_floor(noise_floor, lever > 0.0 ? lever : opts.probe_diff_mult - 1.0);
+                };
+
                 // Write one reason-coded record per candidate tensor so downstream allocators distinguish
                 // below_floor / skipped_stride / skipped_ram / perturb_fail from completely missing probes.
                 for (size_t idx = 0; idx < cand_indices.size(); ++idx) {
                     if (probe_io_fatal) break;
                     const auto & tr = meta.topology.tensors[cand_indices[idx]];
-                    if ((idx % step) != 0) {
+                    if (!cand_is_selected(idx)) {
                         ++skipped_stride;
                         push_probe_status(tr, AMP_PROBE_SKIPPED_STRIDE, 0.0);
                         continue;
@@ -5654,10 +6058,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         if (jit != pj.done.end()) {
                             ++resumed_probes;
                             const double dk = jit->second.delta;
-                            if (noise_floor > 0.0 && dk <= noise_floor) {
+                            if (below_floor(dk, jit->second.lever)) {
                                 ++skipped_floor;
-                                const double below_val = std::max(1e-9, 0.5 * std::max(0.0, noise_floor - unpert_kld));
-                                push_probe_status(tr, AMP_PROBE_BELOW_FLOOR, below_val);
+                                push_probe_status(tr, AMP_PROBE_BELOW_FLOOR, std::max(1e-9, dk - unpert_kld));
                                 continue;
                             }
                             max_probe_trim1 = std::max(max_probe_trim1, jit->second.trim1);
@@ -5709,7 +6112,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         else if (tr.hess_group_id < cb_ctx.groups.size() && !cb_ctx.groups[tr.hess_group_id].diag_f64.empty()) h_diag_ptr = &cb_ctx.groups[tr.hess_group_id].diag_f64;
                     }
 
-                    if (!perturb_tensor_bytes(w, clean_bytes, h_diag_ptr, opts.probe_rel_mse, noisy_bytes)) {
+                    double realized_lo = 0.0;
+                    if (!perturb_tensor_bytes(w, clean_bytes, h_diag_ptr, opts.probe_rel_mse, noisy_bytes, cb_ctx.n_threads, realized_lo)) {
                         ++n_failed;
                         push_probe_status(tr, AMP_PROBE_PERTURB_FAIL, 0.0);
                         continue;
@@ -5719,29 +6123,59 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     AmpProbeDiagMetrics pdiag;
                     bool probe_ok = false;
                     const bool is_host = ggml_backend_buffer_is_host(w->buffer);
-                    if (!is_host) {
-                        // GPU-resident tensor: RAII guard guarantees exact restoration even on failure!
-                        DevDataRestoreGuard restore_guard(w, clean_bytes.data(), nb);
-                        ggml_backend_tensor_set(w, noisy_bytes.data(), 0, nb);
-                        probe_ok = run_probe_dispatch(nullptr, &base_refs, &delta_kld, &pdiag);
-                    } else {
+                    auto run_noisy = [&](double * dk, AmpProbeDiagMetrics * dg) -> bool {
+                        if (!is_host) {
+                            // GPU-resident tensor: RAII guard guarantees exact restoration even on failure!
+                            DevDataRestoreGuard restore_guard(w, clean_bytes.data(), nb);
+                            ggml_backend_tensor_set(w, noisy_bytes.data(), 0, nb);
+                            return run_probe_dispatch(nullptr, &base_refs, dk, dg);
+                        }
                         // Host tensor (potentially read-only mmap): RAII guard guarantees pointer restoration!
                         HostDataSwapGuard swap_guard(w, noisy_bytes.data());
-                        probe_ok = run_probe_dispatch(nullptr, &base_refs, &delta_kld, &pdiag);
+                        return run_probe_dispatch(nullptr, &base_refs, dk, dg);
+                    };
+                    probe_ok = run_noisy(&delta_kld, &pdiag);
+                    double lever = 0.0;
+                    if (probe_ok && std::isfinite(delta_kld) && opts.probe_diff_mult > 1.0) {
+                        const double delta_lo = delta_kld;
+                        auto measure_slope = [&](double strength) {
+                            double delta_hi = 0.0, realized_hi = 0.0;
+                            if (!perturb_tensor_bytes(w, clean_bytes, h_diag_ptr, strength, noisy_bytes, cb_ctx.n_threads, realized_hi) ||
+                                !run_noisy(&delta_hi, nullptr) || !std::isfinite(delta_hi)) return false;
+                            const double slope = amp_probe_slope(delta_lo, delta_hi, realized_lo, realized_hi, opts.probe_rel_mse);
+                            if (!std::isfinite(slope)) return false;
+                            if (opts.verbose) {
+                                printf("[llama-amp-cal]   diff probe %-38s realized=(%.6g,%.6g) delta=(%.6g,%.6g) slope=%.6g\n",
+                                       tr.name.c_str(), realized_lo, realized_hi, delta_lo, delta_hi, slope);
+                            }
+                            delta_kld = unpert_kld + std::max(0.0, slope);
+                            lever = std::max(0.0, realized_hi - realized_lo) / opts.probe_rel_mse;
+                            return true;
+                        };
+                        const double high = opts.probe_rel_mse * opts.probe_diff_mult;
+                        probe_ok = measure_slope(high);
+                        const double retry = probe_ok ? amp_probe_retry_strength(delta_kld - unpert_kld, amp_probe_slope_floor(noise_floor, lever), high) : 0.0;
+                        if (retry > 0.0) {
+                            // a failed retry keeps the first slope
+                            const double first_delta = delta_kld, first_lever = lever;
+                            if (!measure_slope(retry)) {
+                                delta_kld = first_delta;
+                                lever = first_lever;
+                            }
+                        }
                     }
 
                     if (!(probe_ok && std::isfinite(delta_kld))) {
                         ++n_failed;
                         push_probe_status(tr, AMP_PROBE_PERTURB_FAIL, 0.0);
                     } else {
-                        if (pj.f && !pj.add(tr.name, delta_kld, tr.layer_idx, (uint64_t) base_refs.size(), pdiag.trim1_kld, pdiag.flip_p90_rate, pdiag.n_p90 > 0)) {
+                        if (pj.f && !pj.add(tr.name, delta_kld, tr.layer_idx, (uint64_t) base_refs.size(), pdiag.trim1_kld, pdiag.flip_p90_rate, pdiag.n_p90 > 0, lever)) {
                             printf("[llama-amp-cal] WARNING *** probe journal write failed (%s) ***\n", pj.err.c_str());
                             if (opts.ckpt_strict) { probe_io_fatal = true; probe_fatal_msg = "--ckpt-strict: probe journal write failed (" + pj.err + ")"; }
                         }
-                        if (noise_floor > 0.0 && delta_kld <= noise_floor) {
+                        if (below_floor(delta_kld, lever)) {
                             ++skipped_floor;
-                            const double below_val = std::max(1e-9, 0.5 * std::max(0.0, noise_floor - unpert_kld));
-                            push_probe_status(tr, AMP_PROBE_BELOW_FLOOR, below_val);
+                            push_probe_status(tr, AMP_PROBE_BELOW_FLOOR, std::max(1e-9, delta_kld - unpert_kld));
                             continue;
                         }
                         const double eff_kld = std::max(1e-9, delta_kld - unpert_kld);
@@ -5773,7 +6207,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 }
                 sum.probes_reused = (uint32_t) resumed_probes;
                 sum.probes_measured = (uint32_t) (done_probes + skipped_floor - std::min<size_t>(resumed_probes, done_probes + skipped_floor));
-                if (resumed_probes > 0) printf("[llama-amp-cal] probe journal: %zu of %zu tensor measurements were reused, not re-measured\n", resumed_probes, (total_cands + step - 1) / step);
+                if (resumed_probes > 0) printf("[llama-amp-cal] probe journal: %zu of %zu tensor measurements were reused, not re-measured\n", resumed_probes, n_planned_probes);
+                printf("[llama-amp-cal] Probe status breakdown: measured=%zu below_floor=%zu skipped_stride=%zu skipped_ram=%zu failed=%zu (total_cands=%zu)\n",
+                       done_probes, skipped_floor, skipped_stride, skipped_ram, n_failed, total_cands);
                 if (repeat_ok && n_sched == 0) { probe_incomplete = true; probe_incomplete_why = "no probe candidates at all (zero scheduled)"; }
                 if (repeat_ok && cand_indices.size() < expected_cands) {   // eligible by topology but not resolvable as a live weight: not silently dropped
                     std::string miss; size_t shown = 0;

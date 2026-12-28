@@ -123,7 +123,21 @@ struct AmpBackwardHooks {
     // Only differentiable GGML_OP_ADD paths fire this hook (never faked through hard top-k/argsort).
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * grad_b, int64_t K)> on_bias;
+
+    // Replaces on_norm_weight for a 1D norm broadcast. Rows are in token-major, then head-major order.
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * x, const float * grad_out, int64_t n_rows, int64_t K)> on_norm_rows;
 };
+
+// Elementwise op between the lm_head MUL_MAT and the returned logits (logit scale, tanh softcap).
+struct AmpLogitPostOp {
+    bool  is_tanh = false; // true: y = tanh(x); false: y = scale * x + bias
+    float scale   = 1.0f;
+    float bias    = 0.0f;
+};
+
+// g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order), using only the final logits.
+void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n);
 
 // Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
 // `amp_tape_attach_context`), seeding final logit gradients via `logit_grad_fn(t, logits, n_vocab, g_z_out)`.
@@ -169,10 +183,15 @@ public:
     void clear_weight_cache();
 
     // Optional GPU-fused logit loss+grad + lm_head backward callback (skips host G_z_all & CPU vocab loops).
+    // Teacher bucket floor inside log(q / p) for reverse KL, shared by the CPU loss and the CUDA kernels.
+    static constexpr double REV_KL_P_FLOOR = 1e-12;
+
     struct CudaLogitTargets {
         int32_t              n_tok      = 0;
         int32_t              n_vocab    = 0;
-        int32_t              mode         = 0;  // 0 = tail-lumped KL, 1 = tail-lumped smooth Charbonnier EAR, 2 = hybrid KL-p999 + w * EAR100
+        int32_t              mode         = 0;  // 0 = tail-lumped KL, 1 = tail-lumped smooth Charbonnier EAR, 2 = hybrid KL-p999 + w * EAR100,
+                                                 // 3 = (1 - rev_kl_w) * KL(p || q) + rev_kl_w * KL(q || p) on the mode-0 buckets
+        double               rev_kl_w     = 0.0; // Reverse-KL weight in [0, 1] when mode == 3
         double               inv_temp     = 1.0;
         double               smooth_eps   = 1e-4;
         double               hybrid_ear_w = 1.0; // Weight on EAR100 term when mode == 2
@@ -189,6 +208,10 @@ public:
 
     // ggml cb_eval hook to attach to llama_context_params before llama_init_from_model.
     static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
+    // Keep the same scheduler graph boundaries for teacher, validation, FD and every capture profile.
+    static bool unfused_callback(struct ggml_tensor * t, bool ask, void * user_data);
+    // Enable fixed graph boundaries, LayerNorm and left padding in the polishing context.
+    void set_polish_mode(bool enable);
 
     // Run forward pass + exact backward sweep calling `hooks`.
     // Optional `prefix_toks` (length `n_prefix`) are prefilled without recording to populate long-context KV/SSM state
@@ -306,6 +329,25 @@ struct AmpYaqaOptions {
     AmpProgressCb progress_cb;
     bool          tmask           = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); output
                                            // Fisher seeded only at model-written positions, normalized per target token
+    // Stage-1 scalable trace-only Fisher downstream sensitivity mode (bypasses coupled-ALS & dense A/B allocation):
+    // accumulates scalar R_i = (1/(D*T)) sum ||g||^2 ||x||^2 and per-weight sensitivity s_i = R_i * mean(W_i^2) / (2 * N_i)
+    // across all layers in a single pass with O(n_tensors) accumulator memory.
+    bool          trace_only      = false;
+    bool          include_output_head = false; // Also include output.weight (always on when trace_only == true)
+};
+
+struct AmpFisherTraceEntry {
+    std::string name;
+    std::string group;
+    int32_t     layer           = -1;
+    int64_t     M               = 0;
+    int64_t     K               = 0;
+    int64_t     E               = 1;
+    uint64_t    hits            = 0;
+    double      raw_trace       = 0.0; // R_i / N_i = (1 / (D * T * N_i)) * sum ||g||^2 ||x||^2
+    double      mean_w2         = 0.0; // mean(W_i^2)
+    double      total_sens      = 0.0; // 0.5 * R_i * mean(W_i^2) (first-order isotropic dKL at unit relative MSE)
+    double      per_weight_sens = 0.0; // normalized per-weight sensitivity (ffn_gate/ffn_up param-weighted mean = 1.0)
 };
 
 // Score estimator for the sampled output Fisher E[s s^T] = diag(p) - p p^T.
@@ -349,6 +391,7 @@ struct AmpYaqaSummary {
     double      max_rel_change  = 0.0;
     double      elapsed_sec     = 0.0;
     std::string error_msg;
+    std::vector<AmpFisherTraceEntry> trace_entries; // populated in trace_only mode (and whenever raw_trace is measured)
 };
 
 // Per-tensor microbatch gradient-energy spike cap (default 25x running median after 4 warmup samples).
@@ -629,7 +672,8 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         float * G_embd_host,          // [T, K_embd] row-major
         double * loss_sum_out);
 
-// Exact on-GPU causal FLASH_ATTN_EXT backward (supports arbitrary kv_len, optional kq_mask, and pos_off).
+// A supplied mask defines visibility in physical KV order. Without one, use causal visibility through pos_off + qi.
+// Keys and values before pos_off are constant. For wrapped caches pass 0 and gather writable slots via SET_ROWS.
 bool amp_yaqa_cuda_flash_attn_bwd(
         const float * Q_host,         // [n_h, T, d]
         const float * K_host,         // [n_h_kv, kv_len, d]
@@ -643,7 +687,9 @@ bool amp_yaqa_cuda_flash_attn_bwd(
         int64_t pos_off,
         float * gq_host,
         float * gk_host,
-        float * gv_host);
+        float * gv_host,
+        float softcap = 0.0f,
+        float max_bias = 0.0f);
 
 // GPU Pass-A teacher top-K extraction: computes exact FP64 max/lse + collects <= max_cand top-logit candidates per token.
 // Returns false on CUDA error; sets overflow_out[t]=1 on rare pathological flat distributions for exact CPU fallback.

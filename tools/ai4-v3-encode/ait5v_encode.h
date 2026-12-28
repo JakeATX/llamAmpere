@@ -26,7 +26,7 @@ bool ait5v_build_all_u512_panels(
         std::vector<std::vector<float>> & panels_out);
 
 // Compute normalized per-column diagonal curvature weights diag(S_512, bi) for block bi (mean 1.0).
-// Returns true if non-uniform weights were computed from plan->S_ch (works for both full-H and diag-only plans).
+// The diagonal is a separable search proxy. The final fit uses the entire conditional metric.
 bool ait5v_compute_block_col_weights(
         const ai4_v3_hess_plan * plan,
         int64_t bi,
@@ -39,6 +39,13 @@ void ait5v_apply_ldlq_feedback_cpu(
         const float * E_all,
         float * Y_blk,
         const std::vector<float> * U_panel_opt = nullptr);
+
+float ait5v_initial_scale(const float * y, const float * col_w, float default_unit = AIT5V_DEFAULT_UNIT);
+
+// Shared finalization for both beam implementations (f_bits = 3 -> AIT5V_U2_512, f_bits = 2 -> AIT4V_U2_512).
+// The coarse ring is fixed, the fine planes and scale are refit together.
+bool ait5v_finish_row(const float * y, const double * metric, float scale, const uint32_t * coarse,
+                      uint32_t * fine, uint16_t & scale_bits, const float * raw, float * error, int f_bits = 3);
 
 bool ait5v_cpu_encode_tensor_ex(
         const float * W, int64_t M, int64_t K,
@@ -55,7 +62,8 @@ bool ait4v_cpu_encode_tensor_ex(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes,
-        int keep = 1024, int starts = 1);
+        int keep = 1024, int starts = 1,
+        const std::vector<std::vector<float>> * u512_panels = nullptr);
 
 #ifdef GGML_USE_CUDA
 int ait5v_cuda_encode_tensor_ex(
@@ -75,5 +83,6 @@ int ait4v_cuda_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms = nullptr,
-        int keep = 1024, int starts = 1);
+        int keep = 1024, int starts = 1,
+        const std::vector<std::vector<float>> * u512_panels = nullptr);
 #endif
