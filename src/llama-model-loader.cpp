@@ -718,7 +718,13 @@ namespace GGUFMeta {
         const bool found = get_key(kid, tmp, required);
         if (found) {
             if (tmp > LLAMA_POOLING_TYPE_RANK) {
-                throw std::runtime_error(format("invalid pooling type %u for key %s", tmp, llm_kv(kid).c_str()));
+                // older versions of llama_model_save_to_file (llama-finetune) wrote -1 for "not set"
+                static std::atomic<bool> warned{false};
+                if (!warned.exchange(true)) {
+                    LLAMA_LOG_WARN("%s: %s = %d is not a pooling type, taken as not set\n", __func__, llm_kv(kid).c_str(), (int32_t) tmp);
+                }
+                result = LLAMA_POOLING_TYPE_UNSPECIFIED;
+                return false;
             }
             result = (enum llama_pooling_type) tmp;
         } else {

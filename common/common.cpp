@@ -1390,7 +1390,8 @@ std::string common_sjkvarn_unfit_reason(const std::string & fname) {
             return "this architecture has its own KV cache";
         }
     }
-    if (key("pooling_type") >= 0 || (key("attention.causal") >= 0 && !gguf_get_val_bool(ctx, key("attention.causal")))) {
+    const std::vector<uint64_t> pooling = get("pooling_type"); // a value that does not exist (-1 in older files) = not set
+    if ((!pooling.empty() && pooling[0] <= LLAMA_POOLING_TYPE_RANK) || (key("attention.causal") >= 0 && !gguf_get_val_bool(ctx, key("attention.causal")))) {
         return "not a text generation model";
     }
     if (first("attention.key_length_mla", 0) != 0) {
