@@ -236,6 +236,36 @@ def test_systemone_prompt_cache_child_slots(tmp_path):
         assert f.read().count("__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__") == n_restored + len(states)
 
 
+def test_systemone_prompt_cache_reads_less():
+    global server
+    server = ServerPreset.tinyopenjev()
+    server.n_slots = 1
+    server.cache_ram = 100
+    server.server_metrics = True
+    server.start()
+
+    def n_read():
+        res = server.make_request("GET", "/metrics")
+        assert res.status_code == 200
+        return int(re.search(r"^llamacpp:prompt_tokens_total (\d+)", res.body, re.M).group(1))
+
+    def decide(state, questions):
+        n = n_read()
+        res = server.make_request("POST", "/v1/systemone", data={"state": state, "questions": questions})
+        assert res.status_code == 200
+        return res.body["answers"], n_read() - n
+
+    for questions in [{"angry": TEST_QUESTIONS["angry"]}, TEST_QUESTIONS]:
+        first, n_first = decide("Ticket A: " + TEST_STATE * 3, questions)
+        decide("Ticket B: " + TEST_STATE * 2, questions)
+        again, n_again = decide("Ticket A: " + TEST_STATE * 3, questions)
+
+        # the state comes back from the prompt cache: only the question is read, and the answers stay
+        assert n_again < n_first
+        assert again["angry"]["noul"] == pytest.approx(first["angry"]["noul"], abs=1e-3)
+        assert list(again.keys()) == list(first.keys())
+
+
 def test_systemone_images():
     global server
     server = ServerPreset.tinyopenjev()

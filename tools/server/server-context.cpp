@@ -7141,10 +7141,11 @@ private:
             }
             {
                 const bool is_hybrid_or_recr = llama_model_is_hybrid(model_tgt) || llama_model_is_recurrent(model_tgt);
-                prompt_cache->require_ckpt_on_cut =
+                // a context without a memory (an encoder) holds nothing that a checkpoint could bring back
+                prompt_cache->require_ckpt_on_cut = llama_get_memory(ctx_tgt) != nullptr && (
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                    n_swa > 0;
+                    n_swa > 0);
                 if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa > 0 && !is_hybrid_or_recr) {
                     prompt_cache->live_cut_max = 1;
                     prompt_cache->n_swa_window = n_swa;
@@ -15288,6 +15289,25 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // a decision prompt that comes back is read again from its first output on. A memory that cannot be cut
+                    // needs a checkpoint for that, else the prompt cache holds states that no request can use. One per
+                    // prompt: at the end of the prefix shared with the children, else at the first output, which is the last
+                    // token for a head that reads label logits. Only with the prompt cache, which is opt-in for decision
+                    // models. Not for pooled outputs, they need the whole prompt
+                    int64_t n_decision_ckpt = -1;
+                    if (slot.task->type == SERVER_TASK_TYPE_DECISION && prompt_cache && prompt_cache->require_ckpt_on_cut &&
+                            params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt && !slot.task->is_child() &&
+                            slot.task->decision.order.empty() && !slot.task->decision.pooled && slot.can_split()) {
+                        n_decision_ckpt = slot.task->n_tokens_shared > 0 ? slot.task->n_tokens_shared :
+                                n_decision_first >= 0 ? n_decision_first : slot.task->n_tokens() - 1;
+                        for (const auto & cp : slot.prompt.checkpoints) {
+                            if (cp.n_tokens == n_decision_ckpt && !cp.empty()) {
+                                n_decision_ckpt = -1;
+                                break;
+                            }
+                        }
+                    }
+
                     // SJ-KVaRN: prompt checkpoints go on group boundaries only, at the boundary below each usual
                     // spot (last user message, 4 + n_ubatch and 4 tokens before the end), so an edit that reaches
                     // sealed rows restores the recurrent state where seq_rm can cut the sealed body
@@ -15894,6 +15914,11 @@ private:
                             break;
                         }
 
+                        // end the batch where the checkpoint of a decision prompt goes
+                        if (slot.prompt.n_tokens() == n_decision_ckpt && batch.size() > n_tokens_prev) {
+                            break;
+                        }
+
                         // the outputs of a decision are read from one batch, do not split them
                         if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
                             break;
@@ -16230,6 +16255,11 @@ private:
                         ckpt_exact          = true;
                         ckpt_force_sj_exact = sj_align;
                         ckpt_msg_branch     = true;
+                    }
+                    if (n_decision_ckpt > 0 && n_tokens_start == n_decision_ckpt && pos_min >= 0 && !has_mtmd) {
+                        do_checkpoint       = true;
+                        ckpt_exact          = true;
+                        ckpt_force_sj_exact = sj_align;
                     }
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
