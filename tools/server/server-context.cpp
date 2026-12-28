@@ -16403,16 +16403,18 @@ private:
             batch.ckpt_back_slot = -1;
             if (cslot && cslot->task && off == 0 && batch.view.size() == batch.size() && !ckpt_armed && !ingraph_on && !handoff_on &&
                     !spec_processed_early && back > 0 && end > 0 && back <= llama_state_seq_back_max(ctx_tgt, cslot->id)) {
-                if (spec) {
+                if (spec && !spec_lost) {
                     bool ok = false;
                     queue_tasks.yield_to_queue([&]() {
-                        ok = common_speculative_process_range(spec.get(), batch.view, 0, end);
+                        ok = spec_try("checkpoint range", [&]() { return common_speculative_process_range(spec.get(), batch.view, 0, end); });
                     });
-                    if (!ok) {
-                        throw std::runtime_error("failed to process speculative checkpoint range");
+                    if (ok) {
+                        spec_processed = end;
+                        spec_ranges    = true;
+                    } else {
+                        spec_lost = true;
+                        spec_drop_view(batch.view);
                     }
-                    spec_processed = end;
-                    spec_ranges    = true;
                 }
                 // (a window holds rows from further back, a recurrent state is its last position alone)
                 const llama_pos pos_min = std::min(llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), cslot->id), (llama_pos) spot - 1);
