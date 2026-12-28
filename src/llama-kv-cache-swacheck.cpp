@@ -12,6 +12,8 @@
 // ", cannot check K" behind it when K rows had a mask in a form this check cannot read (they are never counted as bad).
 // A mask sent as a position descriptor (LLAMA_KQ_POSMASK, the default) is expanded on the host and that copy is checked:
 // this covers the descriptor, not its expansion on the card.
+// A context that reads the cache of another one and writes no cells (an MTP drafter) asks for positions the cache does
+// not hold yet: only what the sequence has is expected there, and such rows are counted as "ahead of the cache".
 
 #include "llama-kv-cache.h"
 
@@ -37,7 +39,7 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
         return; // causal windows only
     }
 
-    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0}, n_last{0}, n_unread{0};
+    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0}, n_last{0}, n_unread{0}, n_ahead{0};
     static std::atomic<int>     n_skipped{0};
 
     const bool    packed   = dst->type == GGML_TYPE_I32;
@@ -151,8 +153,10 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
                 q_miss = q_miss < 0 ? q : q_miss;
             }
         }
+        const llama_pos p_max = cells.seq_pos_max(seq);
+        n_ahead += p > p_max;
         for (size_t k = 0; k < seen.size(); ++k) {
-            if (!seen[k]) {
+            if (!seen[k] && lo + (llama_pos) k <= p_max) {
                 ++missing;
                 q_miss = q_miss < 0 ? lo + (llama_pos) k : q_miss;
             }
@@ -190,7 +194,8 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
     if (l == 0 || n - l >= 4096) {
         n_last = n;
         const int64_t u = n_unread.load();
-        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld%s\n", __func__, (long long) n, (long long) n_bad.load(),
-                u > 0 ? (", cannot check " + std::to_string(u)).c_str() : "");
+        const int64_t a = n_ahead.load();
+        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld%s%s\n", __func__, (long long) n, (long long) n_bad.load(),
+                u > 0 ? (", cannot check " + std::to_string(u)).c_str() : "", a > 0 ? (", ahead of the cache " + std::to_string(a)).c_str() : "");
     }
 }
