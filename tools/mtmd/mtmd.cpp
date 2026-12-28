@@ -3906,6 +3906,7 @@ const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap) {
 }
 
 void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
+    bitmap->id_is_content = false; // see mtmd_bitmap_set_content_id()
     if (id) {
         bitmap->id = std::string(id);
     } else {
