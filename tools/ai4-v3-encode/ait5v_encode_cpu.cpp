@@ -341,9 +341,12 @@ bool aitv_cpu_encode_tensor_impl(
         const bool use_col_w = plan && opts.hess_scale;
         if (use_col_w && !ait5v_compute_block_col_weights(plan, bi, col_w)) return false;
         const double * metric = use_col_w ? plan->S_512.data() + bi * AIT5V_BLOCK_K * AIT5V_BLOCK_K : nullptr;
+        const bool do_sink = (opts.dead_col_mask != nullptr && opts.sink_cap > 0.0f && opts.sink_n_obs >= opts.sink_min_obs);
+        const float * row_w = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
+        uint64_t local_sink_cols = 0u;
         int failed = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:failed)
+#pragma omp parallel for schedule(static) reduction(|:failed) reduction(+:local_sink_cols)
 #endif
         for (int64_t r = 0; r < M; ++r) {
             const int64_t slab = r / AIT5V_SLAB_ROWS;
@@ -353,18 +356,80 @@ bool aitv_cpu_encode_tensor_impl(
             uint32_t * cw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES) + (size_t) sr * AIT5V_COARSE_ROW_WORDS;
             uint32_t * fw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES) + (size_t) sr * (size_t) fmt.fine_row_words;
 
+            const size_t off = (size_t) r * K + bi * AIT5V_BLOCK_K;
             const float * yr = Y_blk.data() + (size_t) r * AIT5V_BLOCK_K;
-            const float scale = ait5v_initial_scale(yr, use_col_w ? col_w : nullptr, fmt.default_unit);
+            const bool dead_row = (row_w != nullptr && row_w[(size_t) r] >= 0.0f && row_w[(size_t) r] <= opts.dead_row_eps);
+            float scale = ait5v_initial_scale(yr, use_col_w ? col_w : nullptr, fmt.default_unit);
             if (scale < 0.0f) {
                 failed = 1;
                 continue;
             }
             if (scale > 0.0f) {
-                fmt.encode_ring_w(yr, use_col_w ? col_w : nullptr, scale, keep, starts, cw, fw, nullptr);
+                if (dead_row) {
+                    // Mechanism A: dead ReLU^2 row skips beam/scale refit overhead; clean fast quantization only.
+                    fmt.encode_ring_w(yr, nullptr, scale, std::min(keep, 16), 1, cw, fw, nullptr);
+                } else {
+                    fmt.encode_ring_w(yr, use_col_w ? col_w : nullptr, scale, keep, starts, cw, fw, nullptr);
+                }
             }
-            const size_t off = (size_t) r * K + bi * AIT5V_BLOCK_K;
-            if (!ait5v_finish_row(yr, metric, scale, cw, fw, dh[sr], W_rot.data() + off, do_ldlq ? E_all.data() + off : nullptr, fmt.f_bits)) failed = 1;
+            float y_sink_buf[AIT5V_BLOCK_K];
+            const float * yr_fit = yr;
+            if (do_sink && scale > 0.0f && !dead_row) {
+                const uint8_t * dc_blk = opts.dead_col_mask + (size_t) bi * AIT5V_BLOCK_K;
+                bool any_dead = false;
+                for (int c = 0; c < AIT5V_BLOCK_K; ++c) {
+                    if (dc_blk[c]) { any_dead = true; break; }
+                }
+                if (any_dead) {
+                    double e2 = 0.0;
+                    for (int c = 0; c < AIT5V_BLOCK_K; ++c) e2 += (double) yr[c] * (double) yr[c];
+                    const float abs_cap = opts.sink_cap * (float) std::sqrt(e2 / (double) AIT5V_BLOCK_K);
+                    if (abs_cap > 0.0f && std::isfinite(abs_cap)) {
+                        std::memcpy(y_sink_buf, yr, sizeof(y_sink_buf));
+                        uint16_t tmp_dh = 0u;
+                        const int f_bits = fmt.f_bits;
+                        const int n_fine = (f_bits == 2) ? 4 : 8;
+                        const int step_delta = (f_bits == 2) ? AIT4V_DELTA : AIT5V_DELTA;
+                        const int centre_i = (f_bits == 2) ? (int) AIT4V_CENTRE : (int) AIT5V_CENTRE;
+                        for (int sit = 0; sit < 2; ++sit) {
+                            if (!ait5v_finish_row(y_sink_buf, metric, scale, cw, fw, tmp_dh, W_rot.data() + off, nullptr, f_bits)) {
+                                failed = 1;
+                                break;
+                            }
+                            const float sc_cur = ai4_fp16_to_fp32(tmp_dh);
+                            float q_cur[AIT5V_BLOCK_K];
+                            for (int s = 0; s < AIT5V_STEPS_PER_BLOCK; ++s) {
+                                const uint32_t cword = ait5v_coarse_u32(ait5v_get_state(cw, s), s & 3);
+                                for (int e = 0; e < 4; ++e) {
+                                    const int idx = 4 * s + e;
+                                    const int base = AIT5V_SC * (int) ((cword >> (8 * e)) & 255) - centre_i;
+                                    int best_j = 0;
+                                    double best_d = INFINITY;
+                                    for (int j = 0; j < n_fine; ++j) {
+                                        const double d = (double) y_sink_buf[idx] - (double) (base + j * step_delta) * (double) sc_cur;
+                                        if (d * d < best_d) { best_d = d * d; best_j = j; }
+                                    }
+                                    q_cur[idx] = (float) (base + best_j * step_delta) * sc_cur;
+                                }
+                            }
+                            for (int sub = 0; sub < 2; ++sub) {
+                                ai4_v3_nullspace_sink_step_cpu(
+                                    yr + sub * 256, q_cur + sub * 256, 256,
+                                    dc_blk + sub * 256, abs_cap, y_sink_buf + sub * 256, nullptr);
+                            }
+                        }
+                        if (!failed) {
+                            yr_fit = y_sink_buf;
+                            for (int c = 0; c < AIT5V_BLOCK_K; ++c) {
+                                if (dc_blk[c]) ++local_sink_cols;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!failed && !ait5v_finish_row(yr_fit, metric, scale, cw, fw, dh[sr], W_rot.data() + off, do_ldlq ? E_all.data() + off : nullptr, fmt.f_bits)) failed = 1;
         }
+        if (opts.sink_count_out) *opts.sink_count_out += local_sink_cols;
         if (failed) return false;
     }
     return true;

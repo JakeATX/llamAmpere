@@ -4017,7 +4017,7 @@ static int gpu_encode_impl(
     V3_CU_CHECK(gpu_scope.alloc(WS_DST, &d_dst, chunk_nbytes));
 
     const bool use_row_w = (opts.row_w != nullptr && opts.row_w_len >= M);
-    if (use_row_w && ai4_v3_is_aitk_type(type)) {
+    if (use_row_w) {
         V3_CU_CHECK(gpu_scope.alloc(WS_ROW_W, &d_row_w, (size_t) M_chunk * sizeof(float)));
     }
     if (!up) {

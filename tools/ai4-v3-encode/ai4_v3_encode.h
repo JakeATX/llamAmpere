@@ -57,6 +57,11 @@ struct ai4_v3_encode_opts {
     double            min_cos         = 0.93;   // driver policy (see above)
     bool              live_only_ridge = false;  // plan-build policy: apply damping ridge on live columns only (requires dead_col_mask)
     const uint8_t *   dead_col_mask   = nullptr;// optional [K] mask (1 = verified exact-zero reference column)
+    float             sink_cap        = 0.0f;   // optional bounded nullspace error-sinking cap |Delta_{r,c}| <= sink_cap * rms(W_r) (0 = off)
+    int64_t           sink_n_obs      = 0;      // observed calibration token count for this expert/slice
+    int64_t           sink_min_obs    = 256;    // minimum observations before dead-column error sinking is allowed
+    float             dead_row_eps    = 1e-6f;  // dead-row threshold for non-AITk row_w masking
+    uint64_t *        sink_count_out  = nullptr;// optional telemetry counter for sunk dead columns
     int               n_threads       = 0;
     const float *     row_w           = nullptr; // Optional [M] per-row output importance weights (diag(H_out) for MoE / 2D diag-A)
     int64_t           row_w_len       = 0;       // Safety length check (must equal M when row_w != nullptr)
@@ -189,6 +194,30 @@ uint32_t  ai4_v3_aitk_mul(ggml_type type);
 int       ai4_v3_aitk_cta_cap(int kbits, int sm_count, int requested);
 int       ai4_v3_rot_size(ggml_type type, int64_t K);
 size_t    ai4_v3_tensor_nbytes(ggml_type type, int64_t M, int64_t K);
+
+// Clean-room conservative dead-neuron mask builder for ReLU^2 MoE experts.
+// Never masks any column unless n_obs >= min_obs AND H_down_diag[c] == 0.0 (strictly dead on calibration).
+// If W_up is provided, optionally requires ||W_up[c,:]||_2 < tau_w * median(||W_up||_2) when tau_w > 0.
+size_t ai4_v3_build_dead_neuron_mask(
+        const float * W_up, int64_t M_up, int64_t K_up,
+        const double * H_down_diag, int64_t K_down,
+        int64_t n_obs, int64_t min_obs,
+        std::vector<uint8_t> & mask_out,
+        double tau_w = 0.0);
+
+// Clean-room single orthogonal projection step for bounded dead-column nullspace error sinking:
+// Given rotated target y_orig [rb], current quantized rotated vector q_cur [rb], and dead pre-rotation
+// column mask dead_col [rb], projects residual (q_cur - y_orig) back via R^T onto dead columns ONLY,
+// clamps each Delta_j to [-abs_cap, +abs_cap], and returns y_new = y_orig + Delta_D * R_D^T.
+// Guarantees zero change on active columns and exact 0.0 calibration output drift when x_D == 0.
+bool ai4_v3_nullspace_sink_step_cpu(
+        const float * y_orig,
+        const float * q_cur,
+        int rb,
+        const uint8_t * dead_col,
+        float abs_cap,
+        float * y_new_out,
+        float * delta_out = nullptr);
 
 // Exact Hadamard rotation (sign-flip + normalized FWHT, rb = 128 or 256) on [M, K] row-major FP32.
 void ai4_v3_rotate_matrix_cpu(const float * W, float * Y, int64_t M, int64_t K, int rb, const float * pis_inv = nullptr);

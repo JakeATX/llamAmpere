@@ -858,9 +858,12 @@ static int aitv_cuda_encode_tensor_impl(
                 return -5;
             }
 
+            const bool do_sink = (opts.dead_col_mask != nullptr && opts.sink_cap > 0.0f && opts.sink_n_obs >= opts.sink_min_obs);
+            const float * row_w_gpu = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
+            uint64_t local_sink_cols = 0u;
             int failed = 0;
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) reduction(|:failed)
+#pragma omp parallel for schedule(static) reduction(|:failed) reduction(+:local_sink_cols)
 #endif
             for (int i = 0; i < bc; ++i) {
                 const int64_t r = r0 + i;
@@ -875,8 +878,64 @@ static int aitv_cuda_encode_tensor_impl(
                 if (do_ldlq && bi + 1 < n_blk) {
                     error = gpu_ldlq_resident ? errors.data() + (size_t) i * AIT5V_BLOCK_K : E_all.data() + (size_t) r * K + (size_t) bi * AIT5V_BLOCK_K;
                 }
-                if (!ait5v_finish_row(y, metric, scales[i], cw, fw, dh[sr], W_blk.data() + (size_t) r * AIT5V_BLOCK_K, error, F_BITS)) failed = 1;
+                const bool dead_row = (row_w_gpu != nullptr && row_w_gpu[(size_t) r] >= 0.0f && row_w_gpu[(size_t) r] <= opts.dead_row_eps);
+                const float * y_fit = y;
+                float y_sink_buf[AIT5V_BLOCK_K];
+                if (do_sink && scales[i] > 0.0f && !dead_row) {
+                    const uint8_t * dc_blk = opts.dead_col_mask + (size_t) bi * AIT5V_BLOCK_K;
+                    bool any_dead = false;
+                    for (int c = 0; c < AIT5V_BLOCK_K; ++c) {
+                        if (dc_blk[c]) { any_dead = true; break; }
+                    }
+                    if (any_dead) {
+                        double e2 = 0.0;
+                        for (int c = 0; c < AIT5V_BLOCK_K; ++c) e2 += (double) y[c] * (double) y[c];
+                        const float abs_cap = opts.sink_cap * (float) std::sqrt(e2 / (double) AIT5V_BLOCK_K);
+                        if (abs_cap > 0.0f && std::isfinite(abs_cap)) {
+                            std::memcpy(y_sink_buf, y, sizeof(y_sink_buf));
+                            uint16_t tmp_dh = 0u;
+                            const int n_fine = (F_BITS == 2) ? 4 : 8;
+                            const int step_delta = (F_BITS == 2) ? AIT4V_DELTA : AIT5V_DELTA;
+                            const int centre_i = (F_BITS == 2) ? (int) AIT4V_CENTRE : (int) AIT5V_CENTRE;
+                            for (int sit = 0; sit < 2; ++sit) {
+                                if (!ait5v_finish_row(y_sink_buf, metric, scales[i], cw, fw, tmp_dh, W_blk.data() + (size_t) r * AIT5V_BLOCK_K, nullptr, F_BITS)) {
+                                    failed = 1;
+                                    break;
+                                }
+                                const float sc_cur = ai4_fp16_to_fp32(tmp_dh);
+                                float q_cur[AIT5V_BLOCK_K];
+                                for (int s = 0; s < AIT5V_STEPS_PER_BLOCK; ++s) {
+                                    const uint32_t cword = ait5v_coarse_u32(ait5v_get_state(cw, s), s & 3);
+                                    for (int e = 0; e < 4; ++e) {
+                                        const int idx = 4 * s + e;
+                                        const int base = AIT5V_SC * (int) ((cword >> (8 * e)) & 255) - centre_i;
+                                        int best_j = 0;
+                                        double best_d = INFINITY;
+                                        for (int j = 0; j < n_fine; ++j) {
+                                            const double d = (double) y_sink_buf[idx] - (double) (base + j * step_delta) * (double) sc_cur;
+                                            if (d * d < best_d) { best_d = d * d; best_j = j; }
+                                        }
+                                        q_cur[idx] = (float) (base + best_j * step_delta) * sc_cur;
+                                    }
+                                }
+                                for (int sub = 0; sub < 2; ++sub) {
+                                    ai4_v3_nullspace_sink_step_cpu(
+                                        y + sub * 256, q_cur + sub * 256, 256,
+                                        dc_blk + sub * 256, abs_cap, y_sink_buf + sub * 256, nullptr);
+                                }
+                            }
+                            if (!failed) {
+                                y_fit = y_sink_buf;
+                                for (int c = 0; c < AIT5V_BLOCK_K; ++c) {
+                                    if (dc_blk[c]) ++local_sink_cols;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!failed && !ait5v_finish_row(y_fit, metric, scales[i], cw, fw, dh[sr], W_blk.data() + (size_t) r * AIT5V_BLOCK_K, error, F_BITS)) failed = 1;
             }
+            if (opts.sink_count_out) *opts.sink_count_out += local_sink_cols;
             if (failed) {
                 cleanup();
                 return -1;

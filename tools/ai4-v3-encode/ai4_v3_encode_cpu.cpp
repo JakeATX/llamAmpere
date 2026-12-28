@@ -170,6 +170,85 @@ void ai4_v3_unrotate_matrix_cpu(const float * Y, float * W, int64_t M, int64_t K
     }
 }
 
+size_t ai4_v3_build_dead_neuron_mask(
+        const float * W_up, int64_t M_up, int64_t K_up,
+        const double * H_down_diag, int64_t K_down,
+        int64_t n_obs, int64_t min_obs,
+        std::vector<uint8_t> & mask_out,
+        double tau_w) {
+    mask_out.assign((size_t) std::max<int64_t>(0, K_down), 0u);
+    if (!H_down_diag || K_down <= 0 || n_obs < std::max<int64_t>(1, min_obs)) {
+        return 0u;
+    }
+    double med_w_norm = 0.0;
+    const bool check_w = (W_up != nullptr && M_up == K_down && K_up > 0 && tau_w > 0.0);
+    std::vector<double> w_norms;
+    if (check_w) {
+        w_norms.resize((size_t) M_up, 0.0);
+        for (int64_t r = 0; r < M_up; ++r) {
+            const float * wr = W_up + (size_t) r * (size_t) K_up;
+            double s2 = 0.0;
+            for (int64_t c = 0; c < K_up; ++c) s2 += (double) wr[c] * (double) wr[c];
+            w_norms[(size_t) r] = std::sqrt(s2);
+        }
+        std::vector<double> sorted = w_norms;
+        std::sort(sorted.begin(), sorted.end());
+        med_w_norm = sorted[sorted.size() / 2];
+    }
+    size_t n_dead = 0u;
+    for (int64_t c = 0; c < K_down; ++c) {
+        if (!std::isfinite(H_down_diag[(size_t) c]) || H_down_diag[(size_t) c] != 0.0) continue;
+        if (check_w && med_w_norm > 0.0 && w_norms[(size_t) c] >= tau_w * med_w_norm) continue;
+        mask_out[(size_t) c] = 1u;
+        ++n_dead;
+    }
+    return n_dead;
+}
+
+bool ai4_v3_nullspace_sink_step_cpu(
+        const float * y_orig,
+        const float * q_cur,
+        int rb,
+        const uint8_t * dead_col,
+        float abs_cap,
+        float * y_new_out,
+        float * delta_out) {
+    if (!y_orig || !q_cur || !dead_col || !y_new_out || rb <= 0 || !(abs_cap > 0.0f) || !std::isfinite(abs_cap)) {
+        return false;
+    }
+    bool any_dead = false;
+    for (int j = 0; j < rb; ++j) {
+        if (dead_col[j]) { any_dead = true; break; }
+    }
+    if (!any_dead) {
+        std::memcpy(y_new_out, y_orig, (size_t) rb * sizeof(float));
+        if (delta_out) std::memset(delta_out, 0, (size_t) rb * sizeof(float));
+        return false;
+    }
+    std::vector<float> res((size_t) rb), delta((size_t) rb), delta_rot((size_t) rb);
+    for (int j = 0; j < rb; ++j) {
+        const float d = q_cur[j] - y_orig[j];
+        res[(size_t) j] = std::isfinite(d) ? d : 0.0f;
+    }
+    ai4_v3_unrotate_matrix_cpu(res.data(), delta.data(), 1, rb, rb);
+    for (int j = 0; j < rb; ++j) {
+        if (!dead_col[j]) {
+            delta[(size_t) j] = 0.0f;
+        } else {
+            delta[(size_t) j] = std::max(-abs_cap, std::min(abs_cap, delta[(size_t) j]));
+        }
+    }
+    ai4_v3_rotate_matrix_cpu(delta.data(), delta_rot.data(), 1, rb, rb, nullptr);
+    for (int j = 0; j < rb; ++j) {
+        const float yn = y_orig[j] + delta_rot[(size_t) j];
+        y_new_out[j] = std::isfinite(yn) ? yn : y_orig[j];
+    }
+    if (delta_out) {
+        std::memcpy(delta_out, delta.data(), (size_t) rb * sizeof(float));
+    }
+    return true;
+}
+
 bool ai4_v3_compute_pis(
         const float * W, int64_t M, int64_t K,
         const float * h_I_diag, const float * h_O_diag,
@@ -2512,6 +2591,7 @@ static bool cpu_encode_rotated_ex(
         const int sc_n = span / 128; // 2 for AIF25_V3, 1 for AIF25_V3_128
         const size_t blk_b = (span == 256) ? (size_t) AIF25_V3_SPAN256_BYTES : (size_t) AIF25_V3_SPAN128_BYTES;
         const int64_t n_span = K / span;
+        const float * row_w_aif25 = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
 
         cpu_aif25_ws ws;
         std::vector<float>    q_all((size_t) M * (size_t) K, 0.0f);
@@ -2604,10 +2684,13 @@ static bool cpu_encode_rotated_ex(
                     ? (plan->S_ch.data() + (size_t) (sp * sc_n) * 128u * 128u) : nullptr;
 
                 for (int64_t r = 0; r < M; ++r) {
-                    if (d_row[(size_t) r] <= 0.0f) {
-                        d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
-                        d_du_row[(size_t) r] = 0u;
-                        best_du_row[(size_t) r] = 0u;
+                    const bool dead_rw = (row_w_aif25 != nullptr && row_w_aif25[(size_t) r] >= 0.0f && row_w_aif25[(size_t) r] <= opts.dead_row_eps);
+                    if (d_row[(size_t) r] <= 0.0f || (pass > 0 && dead_rw)) {
+                        if (d_row[(size_t) r] <= 0.0f) {
+                            d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
+                            d_du_row[(size_t) r] = 0u;
+                            best_du_row[(size_t) r] = 0u;
+                        }
                         continue;
                     }
                     double cur_j = 0.0;
@@ -2680,6 +2763,7 @@ static bool cpu_encode_rotated_ex(
         const int sc_n = span / 128; // 2 for AIF35_V3, 1 for AIF35_V3_128
         const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
         const int64_t n_span = K / span;
+        const float * row_w_aif35 = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
 
         cpu_aif35_ws ws;
         std::vector<float>    q_all((size_t) M * (size_t) K, 0.0f);
@@ -2770,10 +2854,13 @@ static bool cpu_encode_rotated_ex(
                     ? (plan->S_ch.data() + (size_t) (sp * sc_n) * 128u * 128u) : nullptr;
 
                 for (int64_t r = 0; r < M; ++r) {
-                    if (d_row[(size_t) r] <= 0.0f) {
-                        d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
-                        d_du_row[(size_t) r] = 0u;
-                        best_du_row[(size_t) r] = 0u;
+                    const bool dead_rw = (row_w_aif35 != nullptr && row_w_aif35[(size_t) r] >= 0.0f && row_w_aif35[(size_t) r] <= opts.dead_row_eps);
+                    if (d_row[(size_t) r] <= 0.0f || (pass > 0 && dead_rw)) {
+                        if (d_row[(size_t) r] <= 0.0f) {
+                            d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
+                            d_du_row[(size_t) r] = 0u;
+                            best_du_row[(size_t) r] = 0u;
+                        }
                         continue;
                     }
                     double cur_j = 0.0;

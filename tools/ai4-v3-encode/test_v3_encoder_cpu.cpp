@@ -2470,7 +2470,86 @@ static void test_ait5v_dead_majority_ridge() {
            fit / plain, fit_live / plain_live);
 }
 
+static void test_dead_neuron_sinking_and_non_aitk_row_w() {
+    // 1. Conservative dead-neuron mask: NEVER mask when n_obs < min_obs (256), and only mask strictly H_cc == 0.
+    const int64_t K = 512, M = 16;
+    std::vector<double> H_diag((size_t) K, 1.0);
+    for (int64_t c = 0; c < 64; ++c) H_diag[(size_t) c] = 0.0;
+    H_diag[64] = 1e-12; // tiny non-zero -> MUST NOT be masked
+
+    std::vector<uint8_t> mask_rare;
+    CHECK(ai4_v3_build_dead_neuron_mask(nullptr, 0, 0, H_diag.data(), K, 100, 256, mask_rare) == 0u,
+          "dead-neuron mask refuses rare expert with n_obs < 256");
+
+    std::vector<uint8_t> mask;
+    const size_t n_dead = ai4_v3_build_dead_neuron_mask(nullptr, 0, 0, H_diag.data(), K, 512, 256, mask);
+    CHECK(n_dead == 64u, "dead-neuron mask identifies exact 64 strictly-zero columns (got %zu)", n_dead);
+    CHECK(mask[64] == 0u, "dead-neuron mask leaves tiny non-zero H_cc=1e-12 unmasked");
+
+    // 2. Single orthogonal projection step: exact 0 calibration drift (x_D == 0), |Delta| <= abs_cap, residual reduction
+    std::mt19937 rng(98765u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> w_orig(256), y_orig(256), q_cur(256), y_new(256), delta(256);
+    for (int i = 0; i < 256; ++i) w_orig[(size_t) i] = nd(rng);
+    ai4_v3_rotate_matrix_cpu(w_orig.data(), y_orig.data(), 1, 256, 256, nullptr);
+    for (int i = 0; i < 256; ++i) q_cur[(size_t) i] = std::round(y_orig[(size_t) i] * 4.0f) * 0.25f;
+    const float abs_cap = 0.25f;
+    CHECK(ai4_v3_nullspace_sink_step_cpu(y_orig.data(), q_cur.data(), 256, mask.data(), abs_cap, y_new.data(), delta.data()),
+          "nullspace sink step succeeds");
+    double max_active_drift = 0.0, max_dead_delta = 0.0;
+    double err_before = 0.0, err_after = 0.0;
+    for (int i = 0; i < 256; ++i) {
+        if (!mask[(size_t) i]) max_active_drift = std::max(max_active_drift, (double) std::fabs(delta[(size_t) i]));
+        max_dead_delta = std::max(max_dead_delta, (double) std::fabs(delta[(size_t) i]));
+        const double d0 = (double) q_cur[(size_t) i] - (double) y_orig[(size_t) i];
+        const double d1 = (double) q_cur[(size_t) i] - (double) y_new[(size_t) i];
+        err_before += d0 * d0;
+        err_after  += d1 * d1;
+    }
+    CHECK(max_active_drift == 0.0, "nullspace sink step has EXACT 0 active-column drift");
+    CHECK(max_dead_delta <= (double) abs_cap + 1e-6, "nullspace sink step respects abs_cap (got %.6f)", max_dead_delta);
+    CHECK(err_after < err_before, "nullspace sink step strictly reduces rotated residual (%.6f < %.6f)", err_after, err_before);
+
+    // 3. AIT4V_U2_512 & AIF25_V3: sink_cap==0 bit-identical; sink_cap>0 + dead_row row_w clean & finite
+    std::vector<float> W((size_t) M * (size_t) K);
+    for (float & v : W) v = nd(rng) * 0.2f;
+    const size_t nb4 = ggml_ait4v_slab_nbytes(K);
+    std::vector<uint8_t> d_base(nb4), d_base2(nb4), d_sink(nb4);
+    ai4_v3_encode_opts o_base;
+    CHECK(ait4v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, o_base, d_base.data(), nb4, 8, 1, nullptr), "AIT4V base ok");
+    CHECK(ait4v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, o_base, d_base2.data(), nb4, 8, 1, nullptr), "AIT4V base2 ok");
+    CHECK(std::memcmp(d_base.data(), d_base2.data(), nb4) == 0, "AIT4V sink_cap=0 deterministic bit-identical");
+
+    std::vector<float> rw((size_t) M, 1.0f);
+    rw[0] = 0.0f; // strictly dead row
+    uint64_t sink_cnt = 0;
+    ai4_v3_encode_opts o_sink = o_base;
+    o_sink.dead_col_mask = mask.data();
+    o_sink.sink_cap = 0.5f;
+    o_sink.sink_n_obs = 512;
+    o_sink.sink_min_obs = 256;
+    o_sink.row_w = rw.data();
+    o_sink.row_w_len = M;
+    o_sink.sink_count_out = &sink_cnt;
+    CHECK(ait4v_cpu_encode_tensor_ex(W.data(), M, K, nullptr, nullptr, o_sink, d_sink.data(), nb4, 8, 1, nullptr), "AIT4V sink+row_w ok");
+    CHECK(sink_cnt > 0u, "AIT4V reported sunk dead columns (got %llu)", (unsigned long long) sink_cnt);
+    std::vector<float> dq_sink((size_t) M * (size_t) K);
+    CHECK(ggml_ait4v_dequantize_slab(d_sink.data(), K, 0, dq_sink.data()), "AIT4V sink dequant ok");
+    for (float v : dq_sink) CHECK(std::isfinite(v), "AIT4V sink dequant finite");
+
+    const size_t nbf = ai4_v3_tensor_nbytes(GGML_TYPE_AIF25_V3, M, K);
+    std::vector<uint8_t> df(nbf);
+    ai4_v3_encode_opts o_f;
+    o_f.row_w = rw.data();
+    o_f.row_w_len = M;
+    CHECK(ai4_v3_cpu_encode_tensor_ex(GGML_TYPE_AIF25_V3, W.data(), M, K, nullptr, nullptr, o_f, df.data(), nbf), "AIF25_V3 dead_row row_w ok");
+
+    printf("[test-v3-encoder-cpu] dead-neuron sinking + non-AITk row_w PASS (n_dead=%zu, sink_cols=%llu, err %.4f->%.4f)\n",
+           n_dead, (unsigned long long) sink_cnt, err_before, err_after);
+}
+
 int main() {
+    test_dead_neuron_sinking_and_non_aitk_row_w();
     test_ait5v_conditional_metric();
     test_ait5v_dead_majority_ridge();
     test_aif25_survivors();
