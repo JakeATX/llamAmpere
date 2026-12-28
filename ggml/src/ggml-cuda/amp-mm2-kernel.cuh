@@ -277,11 +277,122 @@ struct iq4_nl {
     }
 };
 
+// The same for MXFP4: magnitudes 0 1 2 3 4 6 8 12, twice what they are, and a sign bit; every byte holds a positive or a negative value, the other one is 0
+AMP_MM_FN void fp4_values(uint32_t & lo, uint32_t & hi, const uint32_t w) {
+    const uint32_t n  = w ^ 0x88888888u;
+    const uint32_t r0 = ((prmt(0x03020100u, 0x0C080604u, w)       | 0x80808080u) - prmt(0x03020100u, 0x0C080604u, n)) ^ 0x80808080u;
+    const uint32_t r1 = ((prmt(0x03020100u, 0x0C080604u, w >> 16) | 0x80808080u) - prmt(0x03020100u, 0x0C080604u, n >> 16)) ^ 0x80808080u;
+    lo = prmt(r0, r1, 0x6420u);
+    hi = prmt(r0, r1, 0x7531u);
+}
+
+// Q4_0, Q4_1, Q5_0, Q5_1 and MXFP4: blocks of 32 values behind their scale (B bytes, 17 = MXFP4: an exponent), any number of blocks a row. MIN: values d*q + m become v*d' with 8-bit v and
+// d' = max |d*q + m|/127, off by at most d'/2, an eighth of the step d of Q5_1 and a seventeenth of the one of Q4_1 where the range lies even around zero.
+// FIVE: the fifth bits lie in a word in front of the nibbles. A row that ends within a step reads on: the activation is zero there
+template <int B, bool FIVE, bool MIN> struct n32 {
+    static constexpr bool conv  = true;
+    static constexpr int  block = 8*B; // 256 values
+    static constexpr int  hdr   = 0;
+    static constexpr int  HDR   = B - 16; // bytes in front of the nibbles
+    static constexpr bool FP4   = B == 17;
+    static_assert(FP4 ? !MIN && !FIVE : HDR == (MIN ? 4 : 2) + (FIVE ? 4 : 0), "block");
+    struct state {};
+    AMP_MM_FN uint32_t start(const int kc) { return 4*B*(uint32_t) kc; }
+    template <bool P> AMP_MM_FN void copy(const uint32_t raw, const char * wx, const uint64_t dx, const int m0, const uint32_t nbx, const int kc, const int gt) {
+        const uint64_t b = (uint64_t) wx + start(kc);
+        const int      r = gt >> 2, q = gt & 3;
+        const uint64_t p = (mad(m0 + r, nbx, b) & ~(uint64_t) 15) + 16*q;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            amp_mm_copy16_at<0>(raw + (r + 32*i)*RAW + 16*q, (const char *) down<P>(32*i, nbx, p, dx));
+        }
+        const int      r2 = gt >> 1, q2 = gt & 1;
+        const uint64_t s  = mad(m0 + r2, nbx, b);
+        if ((int) (s & 15) + 4*B > 64 + 16*q2) { // else the word is not needed and may lie behind the weights
+            const uint64_t p2 = (s & ~(uint64_t) 15) + 64 + 16*q2;
+            const uint32_t d2 = raw + r2*RAW + 64 + 16*q2;
+            amp_mm_copy16(d2, (const char *) p2);
+            amp_mm_copy16(d2 + 64*RAW, (const char *) down<P>(64, nbx, p2, dx));
+        }
+        if constexpr (4*B > 80) { // a seventh word
+            const uint64_t t = P && gt >= 64 ? mad(m0 + gt - 64, nbx, b + dx) : mad(m0 + gt, nbx, b);
+            if ((int) (t & 15) + 4*B > 96) {
+                amp_mm_copy16(raw + gt*RAW + 96, (const char *) ((t & ~(uint64_t) 15) + 96));
+            }
+        }
+    }
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane) {
+        const int    c = lane & 3; // a block per lane
+        const char * p = raw + m + B*c;
+        float        d;
+        if constexpr (FP4) { // half of 2^(e - 127): the values are twice what they are
+            const uint32_t e = *(const uint8_t *) p;
+            d = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        } else {
+            d = amp_mm_half0(*(const uint16_t *) p);
+        }
+        uint32_t     mul = 0, add = 0, flip = 0;
+        if constexpr (MIN) {
+            constexpr int TOP = FIVE ? 31 : 15;
+            float lo = amp_mm_half0(*(const uint16_t *) (p + 2));
+            if (d < 0.0f) { // the same values from the other end
+                lo  += TOP*d;
+                d    = -d;
+                flip = TOP*0x01010101u;
+            }
+            const float most = fmaxf(fabsf(lo), fabsf(lo + TOP*d));
+            const float id   = most > 0.0f ? 127.0f/most : 0.0f;
+            mul = (uint32_t) __float2int_rn(256.0f*d*id);
+            add = (uint32_t) (__float2int_rn(256.0f*lo*id) + 32768 + 128)*0x10001u; // v + 128 in the upper byte of 16 bits, the half for rounding below
+            d   = most*(1.0f/127.0f);
+        }
+        ((float *) x)[c] = d;
+        const char *     n = p + HDR;
+        const uint32_t   a = (uint32_t) (uint64_t) n & 3;
+        const uint32_t * w = (const uint32_t *) (n - a);
+        uint32_t v[5], lo[4], hi[4];
+#pragma unroll
+        for (int i = 0; i < 5; ++i) {
+            v[i] = w[i];
+        }
+        const uint32_t five = FIVE ? word_at(n - 4) : 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t t = __funnelshift_r(v[i], v[i + 1], 8*a);
+            if constexpr (FP4) {
+                fp4_values(lo[i], hi[i], t);
+                continue;
+            }
+            lo[i] = value(t & 0x0F0F0F0Fu,        five >> 4*i,        mul, add, flip);
+            hi[i] = value((t >> 4) & 0x0F0F0F0Fu, five >> (4*i + 16), mul, add, flip);
+        }
+        *(uint4 *) (x + 16 + 32*c)      = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+        *(uint4 *) (x + 16 + 32*c + 16) = make_uint4(hi[0], hi[1], hi[2], hi[3]);
+    }
+    AMP_MM_FN uint32_t value(uint32_t q, const uint32_t bits, const uint32_t mul, const uint32_t add, const uint32_t flip) { // four indices to four signed bytes
+        if constexpr (FIVE) {
+            q |= ((bits & 15u)*0x02040810u) & 0x10101010u;
+        }
+        if constexpr (MIN) {
+            q ^= flip;
+            const uint32_t e = (q & 0x00FF00FFu)*mul + add, o = ((q >> 8) & 0x00FF00FFu)*mul + add;
+            return (((e >> 8) & 0x00FF00FFu) | (o & 0xFF00FF00u)) ^ 0x80808080u;
+        } else {
+            return ((q | 0x80808080u) - (FIVE ? 0x10101010u : 0x08080808u)) ^ 0x80808080u;
+        }
+    }
+};
+typedef n32<18, false, false> q4_0;
+typedef n32<20, false, true>  q4_1;
+typedef n32<22, true,  false> q5_0;
+typedef n32<24, true,  true>  q5_1;
+typedef n32<17, false, false> mxfp4;
+
 // The end of a tile of 64 gate rows (warps 0 and 1 of a group) and the same 64 up rows (2 and 3): act(gate)*up as the 8-bit activation of the next
 // product, the bytes of the activation launch (prefill-glue.cu). Warps w and w + 2 hold the two factors of 32 rows x 64 columns; each hands over half
 // of the columns and finishes the other half. y0, y1: the shared memory of the group's columns, free after its last product
 struct pair_args {
-    static constexpr bool ids = false, f16 = false, chunks = false, pair = true;
+    static constexpr bool ids = false, f16 = false, chunks = false, pair = true, biased = false;
     static constexpr int  glu = 0;
     const char * x2;  // the up weights, a.x: the gate weights
     char *       act; // [K/128][n] chunks
@@ -299,15 +410,6 @@ struct pair_experts : pair_args { // the same for the columns of an expert, see 
     int64_t     nb2;
     int         n_act;
 };
-AMP_MM_FN float pair_act(const int op, const float g) {
-    if (op == 2) {
-        return g/(1.0f + expf(-g));
-    }
-    if (op == 1) {
-        return 0.5f*g*(1.0f + tanhf(0.79788456080286535587989211986876f*g*(1.0f + 0.044715f*g*g)));
-    }
-    return fmaxf(g, 0.0f);
-}
 template <typename E>
 AMP_MM_FN void pair_out(const float (&sum)[2][8][4], const amp_mm_args & a, const E & e, char * const y0, char * const y1, const int bar, const int w,
                         const int c0, const int m0, const int n0, const int * const co, const int nc) {
@@ -361,7 +463,7 @@ AMP_MM_FN void pair_out(const float (&sum)[2][8][4], const amp_mm_args & a, cons
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float m = o[j][i >> 1][2*(i & 1) + l1];
-                v[i] = pair_act(e.op, up ? p[i] : m)*(up ? m : p[i]);
+                v[i] = amp_mm_act(e.op, up ? p[i] : m)*(up ? m : p[i]);
                 am = fmaxf(am, fabsf(v[i]));
             }
             am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 16));
@@ -392,6 +494,14 @@ AMP_MM_FN void pair_out(const float (&sum)[2][8][4], const amp_mm_args & a, cons
         *(uint4 *) (at(p >> 1) + 16 + 32*part + 16*(p & 1)) = *(const uint4 *) (buf + 16*p);
     }
 }
+template <typename E> AMP_MM_FN float bias_add(const float v, const float b) {
+    if constexpr (E::ids) {
+        if constexpr (E::biased && E::glu == 0) {
+            return v + b;
+        }
+    }
+    return v;
+}
 template <typename T, typename E>
 __launch_bounds__(NT, 1)
 static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, a.n >= COLS or E::ids
@@ -404,6 +514,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
     const int mt   = (a.m + RT - 1)/RT;
     int m0, n0 = 0;
     int nc = COLS;           // E::ids: columns of the tile, the others repeat the last one
+    int expert = 0;
     const char * wx = a.x;
     if constexpr (E::ids) {
         const int ti = blockIdx.x/mt;
@@ -414,7 +525,8 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         const int o  = e.off[ex] + e.tiles[2*ti + 1];
         m0  = min((int) (blockIdx.x % mt)*RT, a.m - RT);
         nc  = min(e.off[ex + 1] - o, COLS);
-        wx += (size_t) e.exps[ex]*e.nb2;
+        expert = e.exps[ex];
+        wx += (size_t) expert*e.nb2;
         if (threadIdx.x < COLS) {
             const int i = o + min((int) threadIdx.x, nc - 1);
             I.ro[threadIdx.x] = (uint32_t) e.rows[i]*AMP_MM_YCHUNK;
@@ -777,7 +889,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
         if constexpr (E::glu != 0) {
             if (turn == 1) {
                 __syncthreads();
-                amp_mx_glu(sum, a, e, I.co, nc, 64*grp, m0, w, S.y[0][0]);
+                amp_mx_glu(sum, a, e, I.co, nc, 64*grp, m0, ROWS, w, S.y[0][0], expert);
                 if constexpr (E::chunks) {
                     __syncthreads();
                     amp_mx_chunks<NT>(e, I.co, nc, m0, S.y[0][0]);
@@ -790,6 +902,15 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
             return;
         }
         const auto put = [&](const int t) { // twice by hand: as a loop the compiler moves the sums to local memory
+            float b[2] = {};
+            if constexpr (E::ids) {
+                if constexpr (E::biased && E::glu == 0) { // the bias of a gate comes in when its product is read
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        b[i] = *(const float *) ((const char *) e.bias + expert*e.nbb + sizeof(float)*(m0 + w*32 + 16*t + g + 8*i));
+                    }
+                }
+            }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
 #pragma unroll
@@ -797,7 +918,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
                     const int r = w*32 + 16*t + g + 8*(l >> 1);
                     const int cc = 64*grp + 8*j + 2*q + (l & 1);
                     if (!E::ids || cc < nc) {
-                        amp_mm_store(e, a, (size_t) (E::ids ? I.co[cc] : n0 + cc)*a.ld + m0 + r, sum[t][j][l]);
+                        amp_mm_store(e, a, (size_t) (E::ids ? I.co[cc] : n0 + cc)*a.ld + m0 + r, bias_add<E>(sum[t][j][l], b[l >> 1]));
                     }
                 }
             }

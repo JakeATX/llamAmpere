@@ -669,7 +669,7 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
     if (is_id && K % MATRIX_ROW_PADDING == 0 && pf_amp_mx_on() &&
             ggml_cuda_amp_mx_reads_q8(ctx, mm, [](const ggml_backend_cuda_context & c, const ggml_tensor * t) { return pf_cuda_buf(t, c.device); })) {
         r.kind  = ggml_backend_cuda_context::PREFILL_ACT_MMQ;
-        r.param = (int) mmq_get_q8_1_ds_layout(src0->type);
+        r.param = (int) (ggml_cuda_amp_mx_d4(src0->type) ? MMQ_Q8_1_DS_LAYOUT_D4 : mmq_get_q8_1_ds_layout(src0->type));
         r.valid = true;
         return r;
     }

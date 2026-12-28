@@ -43,7 +43,11 @@ bool              ggml_cuda_amp_mv_on(int device);
 ggml_cuda_amp_fmt ggml_cuda_amp_mv_fmt(ggml_type type, int64_t K);
 size_t            ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K);
 int64_t           ggml_cuda_amp_mv_unit(ggml_type type); // the row lengths of this weight type are a multiple of
-bool              ggml_cuda_amp_n32_on(); // Q4_1, Q5_0, Q5_1, and Q4_0 and Q8_0 rows of any number of 32 values (amp-n32-types.cuh): GGML_CUDA_AMP_N32=1, default 0
+// Q4_1, Q5_0, Q5_1, and Q4_0 and Q8_0 rows of any number of 32 values. GGML_CUDA_AMP_N32: 1 one-token kernels (amp-n32-types.cuh), 2 prompts of experts
+// (amp-mm2-kernel.cuh), 4 prompts of MXFP4 experts, with their biases if they have any, 7 all, default 0
+bool              ggml_cuda_amp_n32_on(int part = 1);
+// one matrix with the rows of gate and up. GGML_CUDA_AMP_HALVES: 1 one-token kernels, 2 prompts of experts, 3 both, default 0
+bool              ggml_cuda_amp_halves_on(int part);
 void              ggml_cuda_amp_n32_log(ggml_type type, int64_t K, const char * what); // once
 
 // amp-act.cu: quantize n consecutive F32 rows, one activation of amp_act_bytes(fmt, K) per row; with norm: dst = x * rsqrt(mean(x^2) + eps) * mul

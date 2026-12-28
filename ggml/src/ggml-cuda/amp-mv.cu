@@ -20,17 +20,24 @@ bool ggml_cuda_amp_mv_on(int device) {
     return mode > 0 || (cc >= 800 && cc < 890);
 }
 
-bool ggml_cuda_amp_n32_on() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_N32"); // off until measured
-        return e && *e ? atoi(e) != 0 && !ggml_defaults_legacy() : false;
-    }();
-    return on;
+static int amp_bits(const char * name) {
+    const char * e = getenv(name); // off until measured
+    return e && *e && !ggml_defaults_legacy() ? atoi(e) : 0;
+}
+
+bool ggml_cuda_amp_n32_on(const int part) {
+    static const int bits = amp_bits("GGML_CUDA_AMP_N32");
+    return (bits & part) != 0;
+}
+
+bool ggml_cuda_amp_halves_on(const int part) {
+    static const int bits = amp_bits("GGML_CUDA_AMP_HALVES");
+    return (bits & part) != 0;
 }
 
 void ggml_cuda_amp_n32_log(const ggml_type type, const int64_t K, const char * what) {
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (ggml_cuda_amp_n32_on() && (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || (type == GGML_TYPE_Q4_0 && K % 256 != 0)) &&
+    if ((type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1 || (type == GGML_TYPE_Q4_0 && K % 256 != 0)) &&
             !logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_N32] one-launch %s of blocks of 32 values (first: %s, K %lld); GGML_CUDA_AMP_N32=0 turns them off\n", what, ggml_type_name(type), (long long) K);
     }

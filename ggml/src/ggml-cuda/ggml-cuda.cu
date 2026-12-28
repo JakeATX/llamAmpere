@@ -22685,16 +22685,15 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
 }
 
 // One matrix with the gate's rows in front of the up rows (merged experts, some dense layers), then the GLU of the two halves of its product: the launch of a
-// gate and an up matrix, on the halves. GGML_CUDA_AMP_HALVES=1, default 0. Returns the nodes to skip after i.
-static int ggml_cuda_try_fuse_amp_halves(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_HALVES"); // off until measured
-        return e && atoi(e) != 0 && !ggml_defaults_legacy();
-    }();
+// gate and an up matrix, on the halves (GGML_CUDA_AMP_HALVES, see amp-mv.cuh). is_local: the experts of a prompt (amp-mx.cu), whose next product may come along;
+// nullptr: up to 8 tokens of experts or one of a dense layer. Returns the nodes to skip after i.
+static int ggml_cuda_try_fuse_amp_halves(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, amp_mx_is_local_fn is_local = nullptr) {
+    const bool prompt = is_local != nullptr;
+    const bool on     = ggml_cuda_amp_halves_on(prompt ? 2 : 1);
     const ggml_tensor * mm = cgraph->nodes[i];
     const bool experts = mm->op == GGML_OP_MUL_MAT_ID;
     if (!on || (!experts && mm->op != GGML_OP_MUL_MAT) || !ctx.stream_context().concurrent_events.empty() || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
-            mm->view_src || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || mm->ne[3] != 1 || (experts ? mm->ne[2] > GGML_CUDA_AMP_ME_TOKENS : mm->ne[1] != 1 || mm->ne[2] != 1) ||
+            mm->view_src || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) || mm->ne[3] != 1 || (prompt ? !experts : experts ? mm->ne[2] > GGML_CUDA_AMP_ME_TOKENS : mm->ne[1] != 1 || mm->ne[2] != 1) ||
             (!experts && (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE))) {
         return 0;
     }
@@ -22742,20 +22741,27 @@ static int ggml_cuda_try_fuse_amp_halves(ggml_backend_cuda_context & ctx, const 
             h[k].nb[2] = h[k].nb[3] = F*w->nb[1];
         }
     }
+    int more = 0; // nodes run behind the GLU
+    if (prompt) {
+        more = ggml_cuda_amp_mx_halves(ctx, cgraph, j, &h[0], &h[1], mm, mm->src[1], mm->src[2], ggml_cuda_amp_mx_sum(), is_local);
+        if (more < 0) {
+            return 0;
+        }
+    }
     ggml_cuda_mm_fusion_args_host fusion{};
     fusion.gate      = &h[0];
     fusion.glu_op    = ggml_get_glu_op(glu);
     fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
-    if (!(experts ? ggml_cuda_amp_me_try(ctx, &h[1], mm->src[1], mm->src[2], glu, &fusion) : ggml_cuda_amp_mv_try(ctx, &h[1], mm->src[1], glu, &fusion))) {
+    if (!prompt && !(experts ? ggml_cuda_amp_me_try(ctx, &h[1], mm->src[1], mm->src[2], glu, &fusion) : ggml_cuda_amp_mv_try(ctx, &h[1], mm->src[1], glu, &fusion))) {
         return 0;
     }
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_HALVES] gate, up and GLU of one matrix in one launch (first: %s, %s, K %lld, 2 x %lld rows); GGML_CUDA_AMP_HALVES=0 turns it off\n", w->name, ggml_type_name(w->type),
-                (long long) w->ne[0], (long long) F);
+    static std::atomic_flag logged[2] = {};
+    if (!logged[prompt].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_HALVES] %sgate, up and GLU of one matrix in one launch%s (first: %s, %s, K %lld, 2 x %lld rows); GGML_CUDA_AMP_HALVES=0 turns it off\n", prompt ? "prompt: " : "",
+                more ? ", with the activation of the next product" : "", w->name, ggml_type_name(w->type), (long long) w->ne[0], (long long) F);
     }
     ctx.fusion_stats.mul_mat_glu++;
-    return j - i;
+    return j - i + more;
 }
 
 // The amp-mv or amp-mt product among the next nodes that reads what node i leaves, with nothing but reshapes in between: x is its activation, fmt the
@@ -24728,6 +24734,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_cuda_amp_count(GGML_CUDA_AMP_ROUTE_EXPERTS_MX);
             }
             return n_mx;
+        }
+        const int n_half = ggml_cuda_try_fuse_amp_halves(*cuda_ctx, cgraph, i, is_local);
+        if (n_half > 0) {
+            if (node->src[2]->ne[1] >= 9) {
+                ggml_cuda_amp_count(GGML_CUDA_AMP_ROUTE_EXPERTS_MX);
+            }
+            return n_half;
         }
         const int n_mpv = ggml_cuda_try_fuse_moe_prefill_var_gu(cuda_ctx, cgraph, i, is_local);
         if (n_mpv > 0) {

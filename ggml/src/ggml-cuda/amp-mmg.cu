@@ -32,6 +32,7 @@ static void amp_mm_pair_run(const ggml_type type, const amp_mm_args & a, const E
         case GGML_TYPE_Q8_0: amp_mm_pair_launch<amp_mm2::q8_0>(a, e, blocks, stream); break;
         case GGML_TYPE_IQ4_XS: amp_mm_pair_launch<amp_mm2::iq4_xs>(a, e, blocks, stream); break;
         case GGML_TYPE_IQ4_NL: amp_mm_pair_launch<amp_mm2::iq4_nl>(a, e, blocks, stream); break;
+        case GGML_TYPE_Q4_0: amp_mm_pair_launch<amp_mm2::q4_0>(a, e, blocks, stream); break; // experts only
         default: GGML_ABORT("amp-mmg: weight type"); // the callers have checked it
     }
 }
