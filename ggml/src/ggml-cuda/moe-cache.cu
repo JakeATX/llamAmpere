@@ -9751,7 +9751,7 @@ static void moe_cache_swap_apply_decision(moe_cache_session & session, const std
     session.swap_issue_time = std::chrono::steady_clock::now();
     session.swap_total += session.swap_inflight.size();
     static std::atomic<int> logged{-1};
-    if (!session.swap_inflight.empty() && ggml_log_once(logged)) {
+    if (ok && !session.swap_inflight.empty() && ggml_log_once(logged)) {
         GGML_LOG_WARN("[MOE_CACHE_SWAP] cached experts are swapped by their use (first: %zu experts); GGML_MOE_CACHE_SWAP=0 turns it off\n", session.swap_inflight.size());
     }
     session.swap_bytes_total += bytes;
