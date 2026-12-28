@@ -1,5 +1,6 @@
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 from utils import *
 
@@ -12,7 +13,7 @@ LONG = [3 + (i * i + 5 * i) % N_VOCAB for i in range(160)]
 SHORT = [3 + (7 * i) % N_VOCAB for i in range(40)]
 
 
-def make_server(monkeypatch, tmp_path, fail: str | None, n_slots: int = 2, **env) -> ServerProcess:
+def make_server(monkeypatch, tmp_path, fail: str | None, n_slots: int = 2, ctx: int = 1024, **env) -> ServerProcess:
     model = os.environ.get("LLAMA_TEST_MTP_MODEL_FILE")
     if not model:
         pytest.skip("LLAMA_TEST_MTP_MODEL_FILE (a model with an MTP head) not set")
@@ -26,7 +27,7 @@ def make_server(monkeypatch, tmp_path, fail: str | None, n_slots: int = 2, **env
     s.model_hf_file = None
     s.model_file = model
     s.offline = True
-    s.n_ctx = 1024 * n_slots
+    s.n_ctx = ctx * n_slots
     s.n_batch = 64
     s.n_ubatch = 64
     s.n_slots = n_slots
@@ -185,3 +186,99 @@ def test_loaded_chat_keeps_its_draft_state(monkeypatch, tmp_path):
         finally:
             s.stop()
     pytest.fail("no failure inside chat B")
+
+
+@pytest.mark.parametrize("step", ["draft", "batch"])
+@pytest.mark.parametrize("copies", ["0", "1"])
+def test_slot_used_again_after_a_failure(monkeypatch, tmp_path, step, copies):
+    # The drafter fails while slot 0 writes the last tokens of its reply. Slot 1 writes on and drafts, then slot 0 gets
+    # another request: it must not find drafts that were made for it in the rounds of slot 1.
+    other = [4, 9] + SHORT[::-1]
+
+    def run(s: ServerProcess):
+        with ThreadPoolExecutor(1) as pool:
+            long = pool.submit(complete, s, LONG, 400, 1)
+            while s.make_request("GET", "/slots").body[1]["is_processing"] is False:
+                time.sleep(0.002)
+            out = [check(complete(s, SHORT, 9, 0), 9)]
+            time.sleep(0.05)  # some rounds of slot 1 alone
+            busy = not long.done()
+            res = complete(s, other, 24, 0)
+            out.append(check(res, 24))
+            return out + [check(long.result(), 400)], busy, res.body["timings"].get("draft_n", 0)
+
+    s = make_server(monkeypatch, tmp_path, None, LLAMA_SPEC_HYBRID_NGRAM=copies)
+    ref = [check(complete(s, SHORT, 9, 0), 9), check(complete(s, other, 24, 0), 24), check(complete(s, LONG, 400, 1), 400)]
+    s.stop()
+
+    n_hit = 0
+    for n in range(1, 17):
+        s = make_server(monkeypatch, tmp_path, f"{step}:{n}:throw", LLAMA_SPEC_HYBRID_NGRAM=copies)
+        try:
+            got, busy, n_draft = run(s)
+            assert got == ref, f"{step}:{n}: other text"
+            assert busy, "slot 1 was done too early for this test"
+            text = log(s)
+            if 0 <= text.find("failed in step") < text.find("release: id  0"):
+                n_hit += 1
+            assert n_draft > 0, f"{step}:{n}: no drafts for the next request"
+        finally:
+            s.stop()
+    if step == "batch" and n_hit == 0:
+        pytest.skip("this model feeds its drafter in the draft step only")
+    assert n_hit >= 3
+
+
+@pytest.mark.parametrize("n_fail", [1, 2, 5])
+def test_long_chat_gets_its_drafts_back(monkeypatch, tmp_path, n_fail):
+    # three turns of a chat with more than 4,096 cached tokens, the drafter fails in the first reply
+    chat = [3 + (i * i * 3 + 7 * i) % N_VOCAB for i in range(4500)]
+
+    def turns(s: ServerProcess):
+        text, out = list(chat), []
+        for turn in range(3):
+            res = complete(s, text, 32, 0)
+            new = check(res, 32)
+            out.append((new, res.body["timings"]))
+            text = text + new + SHORT[turn * 8:turn * 8 + 8]
+        return out
+
+    s = make_server(monkeypatch, tmp_path, None, 1, ctx=6144)
+    ref = turns(s)
+    s.stop()
+
+    s = make_server(monkeypatch, tmp_path, f"draft:{n_fail}:throw", 1, ctx=6144)
+    try:
+        got = turns(s)
+        assert "failed in step" in log(s)
+        assert [g[0] for g in got] == [r[0] for r in ref], "other text"
+        for turn in (1, 2):
+            assert got[turn][1]["cache_n"] == ref[turn][1]["cache_n"], f"turn {turn}: the chat was read again"
+            assert got[turn][1]["draft_n"] > 0, f"turn {turn}: no drafts"
+    finally:
+        s.stop()
+
+
+@pytest.mark.parametrize("n_slots", [2, 4])
+def test_waiting_rows_of_all_slots(monkeypatch, tmp_path, n_slots):
+    # LLAMA_SPEC_DEFER_CATCHUP=1: accepted tokens of all slots wait for the next draft decode. When that fails, every slot
+    # whose tokens were in it has lost them.
+    jobs = [(LONG[i:], 24 + 17 * i) for i in range(n_slots)]
+    s = make_server(monkeypatch, tmp_path, None, n_slots, LLAMA_SPEC_DEFER_CATCHUP="1")
+    ref = [check(complete(s, p, n, i), n) for i, (p, n) in enumerate(jobs)]
+    waits = "catch-up rows ride along" in log(s)
+    s.stop()
+    if not waits:
+        pytest.skip("this model's drafter keeps no rows back")
+    n_hit = 0
+    for n in list(range(2, 12)) + [17, 23, 31]:
+        for how in ("", ":throw"):
+            s = make_server(monkeypatch, tmp_path, f"draft:{n}{how}", n_slots, LLAMA_SPEC_DEFER_CATCHUP="1")
+            try:
+                out = parallel_function_calls([(complete, (s, p, k, i)) for i, (p, k) in enumerate(jobs)])
+                assert [check(r, k) for r, (_, k) in zip(out, jobs)] == ref, f"draft:{n}{how}: other text"
+                n_hit += "failed in step" in log(s)
+                assert "process() hook may not have run" not in log(s).split("failed in step")[-1]
+            finally:
+                s.stop()
+    assert n_hit >= 6
