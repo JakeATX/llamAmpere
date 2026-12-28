@@ -8769,7 +8769,7 @@ private:
         server_slot * s = nullptr;
         const bool compress = params_base.sj_kvarn_bits_k > 0 && params_base.sj_kvarn_tail_max > 0; // idle compression goes first
         for (auto & o : slots) {
-            if (o.is_processing() || o.prompt.n_tokens() < 64 || o.state_save_unsupported || o.spec_media ||
+            if (o.is_processing() || o.prompt.n_tokens() < 64 || o.state_save_unsupported || o.spec_media || o.prompt.draft_lost ||
                     (compress && o.sj_kvarn_idle_pending) || o.idle_saved_key == o.content_key()) {
                 continue;
             }
