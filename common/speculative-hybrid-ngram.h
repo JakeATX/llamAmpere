@@ -51,7 +51,9 @@ struct common_spec_hybrid_ngram_params {
     int32_t rs_step_streak   = 2;  // LLAMA_SPEC_HYBRID_NGRAM_STREAK:   min full-accept rounds before crossing rs_cap
     int32_t rs_wide_min_toks = 21;    // LLAMA_SPEC_HYBRID_NGRAM_WIDE_MIN_TOKS: consecutive accepted tokens before crossing rs_cap
     int32_t rs_wide_max_ctx_w8 = 32768; // LLAMA_SPEC_HYBRID_NGRAM_WIDE_MAX_CTX_W8: max depth for crossing rs_cap when rs_cap >= 7 (0 = no limit)
+    int32_t rs_wide_entry    = 15;    // LLAMA_SPEC_HYBRID_NGRAM_WIDE_ENTRY: first width past rs_cap (31 = no steps in between, each new width costs a graph)
     int32_t wide_cool_base   = 8;     // LLAMA_SPEC_HYBRID_NGRAM_WIDE_COOL: base cooldown rounds after a wide-RS partial accept
+    int32_t edit_run         = 0;  // LLAMA_SPEC_HYBRID_NGRAM_EDIT_RUN: a reject after this many copied tokens in a row is an edit in a copied text, not a wrong source: no pause (0 = off)
     int32_t cool_base        = 4;  // LLAMA_SPEC_HYBRID_NGRAM_COOL:     base cooldown rounds after <50% acceptance
     int32_t scan_max         = 0;  // LLAMA_SPEC_HYBRID_NGRAM_SCAN:     max trailing tokens searched (0 = all)
     bool    rs_wide          = true; // LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE: allow wide streak past n_rs_seq on 1u RS targets
@@ -129,7 +131,9 @@ struct common_spec_hybrid_ngram_params {
         p.rs_step_streak   = env_int("LLAMA_SPEC_HYBRID_NGRAM_STREAK",        p.rs_step_streak,   1, 16);
         p.rs_wide_min_toks   = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_MIN_TOKS",   p.rs_wide_min_toks,   1, 128);
         p.rs_wide_max_ctx_w8 = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_MAX_CTX_W8", p.rs_wide_max_ctx_w8, 0, INT32_MAX);
+        p.rs_wide_entry      = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_ENTRY",      p.rs_wide_entry,      1, SPAN_MAX);
         p.wide_cool_base     = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_COOL",       p.wide_cool_base,     0, COOL_MAX);
+        p.edit_run         = env_int("LLAMA_SPEC_HYBRID_NGRAM_EDIT_RUN",      p.edit_run,         0, 4096);
         p.cool_base        = env_int("LLAMA_SPEC_HYBRID_NGRAM_COOL",          p.cool_base,        0, COOL_MAX);
         p.scan_max       = env_int("LLAMA_SPEC_HYBRID_NGRAM_SCAN",     p.scan_max,       0, INT32_MAX);
         p.rs_wide        = rs_wide_enabled();
@@ -560,8 +564,8 @@ struct common_spec_hybrid_ngram_state {
             if (!crossing_rs) {
                 k_cur = std::min(cfg.k_max, cur + cfg.k_step);
             } else if (cfg.rs_wide && depth_ok && wide_cool == 0 && streak >= cfg.rs_step_streak && streak_toks >= cfg.rs_wide_min_toks) {
-                // Amortize the RS checkpoint save over at least 15 tokens (T=16) on entry into wide mode
-                const int32_t wide_entry = std::max<int32_t>(15, cur + cfg.k_step);
+                // Amortize the RS checkpoint save over at least rs_wide_entry tokens (15: T=16) on entry into wide mode
+                const int32_t wide_entry = std::max<int32_t>(cfg.rs_wide_entry, cur + cfg.k_step);
                 k_cur = std::min(cfg.k_max, wide_entry);
             } else {
                 k_cur = std::min(cfg.k_max, last_rs_cap);
@@ -570,6 +574,7 @@ struct common_spec_hybrid_ngram_state {
         }
 
         // Partial acceptance: immediate multiplicative drop back to base width
+        const bool edit = cfg.edit_run > 0 && streak_toks + acc >= cfg.edit_run;
         streak      = 0;
         streak_toks = 0;
         k_cur       = k0;
@@ -580,7 +585,12 @@ struct common_spec_hybrid_ngram_state {
             wide_cool--;
         }
 
-        if (acc * 2 < n) {
+        if (edit) {
+            // the text was copied up to here: look for the place after the edit at once, with the short match
+            n_fail  = 0;
+            hot     = true;
+            hot_ttl = HOT_TTL_INIT;
+        } else if (acc * 2 < n) {
             // Poor acceptance (< 50%): drop hot mode and apply exponential cooldown
             n_poor++;
             hot     = false;

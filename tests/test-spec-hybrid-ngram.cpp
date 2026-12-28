@@ -359,6 +359,41 @@ static void test_aimd_cooldown_and_hot_decay(void) {
         assert(st.k_cur == 15);
     }
 
+    // rs_wide_entry = 31: from the in-place width straight to 31, on the same evidence as before
+    {
+        common_spec_hybrid_ngram_params cfg_e = cfg;
+        cfg_e.rs_wide_entry = 31;
+        common_spec_hybrid_ngram_state se;
+        se.reset();
+        for (int r = 0; r < 3; ++r) {
+            toks d = se.propose(cfg_e, h6.data(), (int32_t) h6.size(), 1005, 31, /*rs_cap=*/ 7);
+            assert(d.size() == 7);
+            se.on_draft(7);
+            se.on_accept(cfg_e, 7);
+        }
+        assert(se.k_cur == 31);
+        assert(se.propose(cfg_e, h6.data(), (int32_t) h6.size(), 1005, 31, /*rs_cap=*/ 7).size() == 31);
+        assert(se.propose(cfg_e, h6.data(), (int32_t) h6.size(), 1005, 20, /*rs_cap=*/ 7).size() == 20); // the caller's cap holds
+    }
+
+    // edit_run = 16: a reject behind 16 copied tokens neither pauses nor drops hot mode; behind fewer it does, as before
+    for (const int32_t n_full : { 0, 1, 2 }) {
+        common_spec_hybrid_ngram_params cfg_r = cfg;
+        cfg_r.edit_run = 16;
+        common_spec_hybrid_ngram_state sr;
+        sr.reset();
+        for (int32_t r = 0; r <= n_full; ++r) {
+            toks d = sr.propose(cfg_r, h6.data(), (int32_t) h6.size(), 1005, 31, /*rs_cap=*/ 7);
+            assert(d.size() == 7);
+            sr.on_draft(7);
+            sr.on_accept(cfg_r, r < n_full ? 7 : 2);
+        }
+        const bool edit = n_full * 7 + 2 >= 16;
+        assert(sr.k_cur == 7 && sr.streak_toks == 0);
+        assert(sr.cool == (edit ? 0 : 4) && sr.hot == edit && sr.n_fail == (edit ? 0 : 1));
+        assert(sr.propose(cfg_r, h6.data(), (int32_t) h6.size(), 1005, 31, /*rs_cap=*/ 7).empty() == !edit);
+    }
+
     // 6. Hot TTL decay: after HOT_TTL_INIT consecutive miss rounds, hot decays to false
     assert(st.hot);
     toks h_miss = prompt;
