@@ -1881,10 +1881,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             int64_t pick_idx   = -1;
             double  pick_score = 0.0;
             auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room);
-            SRV_WRN(" - making room for prompt cache entry, removing %s (size = %.3f MiB)\n",
-                    evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
-
-            evict_entry(it, pick_idx, pick_score);
+            evict_entry(it, pick_idx, pick_score, "to make room for another chat");
         }
     }
 
@@ -2667,9 +2664,7 @@ void server_prompt_cache::update() {
             int64_t pick_idx   = -1;
             double  pick_score = 0.0;
             auto it = pick_evict(&pick_idx, &pick_score);
-            SRV_WRN(" - cache size limit reached, removing %s (size = %.3f MiB)\n", evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
-
-            evict_entry(it, pick_idx, pick_score);
+            evict_entry(it, pick_idx, pick_score, "size limit");
         }
     }
 
@@ -2684,10 +2679,7 @@ void server_prompt_cache::update() {
             int64_t pick_idx   = -1;
             double  pick_score = 0.0;
             auto it = pick_evict(&pick_idx, &pick_score);
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing %s (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, evict_label(pick_idx), it->size() / (1024.0 * 1024.0));
-
-            evict_entry(it, pick_idx, pick_score);
+            evict_entry(it, pick_idx, pick_score, "token limit");
         }
     }
 
@@ -2854,7 +2846,9 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
     return it;
 }
 
-void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score) {
+void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score, const char * reason) {
+    SRV_WRN(" - prompt cache drops the %s from RAM: %d tokens, %.3f MiB (%s, limit %.1f MiB)\n",
+            evict_label(pick_idx), (int) it->prompt.n_tokens(), it->size() / (1024.0 * 1024.0), reason, limit_size / (1024.0 * 1024.0));
     if (pick_idx >= 0) {
         n_evict_value++;
         SRV_INF(" - cache evict by value ENGAGED: entry %lld of %zu, %d tokens, %.3f MiB, %.3g tokens saved per MiB (%zu by value so far)\n",
@@ -2877,7 +2871,7 @@ void server_prompt_cache::evict_front() {
     int64_t pick_idx   = -1;
     double  pick_score = 0.0;
     auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room); // reserve_ram(): making room, as alloc()
-    evict_entry(it, pick_idx, pick_score);
+    evict_entry(it, pick_idx, pick_score, "to make room for another chat");
 }
 
 bool server_prompt_cache::disk_spill_ok(const server_prompt_cache_state & state, size_t & ram_budget) {

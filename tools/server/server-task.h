@@ -876,7 +876,7 @@ struct server_prompt_cache {
     // LLAMA_SERVER_CACHE_EVICT_PROTECT_BACK=0 (only with evict_value): no protection there, so the previous save
     // competes on value; update() always protects the entry a save just pushed.
     bool evict_protect_back_room = true;
-    // text for the "removing ..." log lines: unchanged with lru; in value mode "entry picked by value" only when at
+    // which entry the "prompt cache drops" log line names: in value mode "entry picked by value" only when at
     // least two unprotected entries competed (pick_idx >= 0), else the pick was forced
     const char * evict_label(int64_t pick_idx) const {
         if (!evict_value || states.size() <= 1) {
@@ -1016,7 +1016,7 @@ private:
                                                               bool protect_back = true);
 
     // drop a picked RAM entry, spilling it to disk first when the disk tier is enabled
-    void evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score);
+    void evict_entry(std::list<server_prompt_cache_state>::iterator it, int64_t pick_idx, double pick_score, const char * reason);
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
     // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
