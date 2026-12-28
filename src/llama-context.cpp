@@ -2289,6 +2289,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         if (const char * env = getenv("LLAMA_PRUNE_SHARED"); env && *env) {
             cparams.prune_shared = atoi(env);
+        } else if (ggml_defaults_legacy()) {
+            cparams.prune_shared = 1;
         }
 
         // [#175] one-bit packed KQ mask (opt-in LLAMA_KQ_MASK_PACKED=1): the CUDA and CPU flash-attention kernels read
