@@ -53,6 +53,7 @@ struct common_spec_hybrid_ngram_params {
     int32_t rs_wide_max_ctx_w8 = 32768; // LLAMA_SPEC_HYBRID_NGRAM_WIDE_MAX_CTX_W8: max depth for crossing rs_cap when rs_cap >= 7 (0 = no limit)
     int32_t rs_wide_entry    = 15;    // LLAMA_SPEC_HYBRID_NGRAM_WIDE_ENTRY: first width past rs_cap (31 = no steps in between, each new width costs a graph)
     int32_t wide_cool_base   = 8;     // LLAMA_SPEC_HYBRID_NGRAM_WIDE_COOL: base cooldown rounds after a wide-RS partial accept
+    int32_t edit_run         = 0;  // LLAMA_SPEC_HYBRID_NGRAM_EDIT_RUN: a reject after this many copied tokens in a row is an edit in a copied text, not a wrong source: no pause (0 = off)
     int32_t cool_base        = 4;  // LLAMA_SPEC_HYBRID_NGRAM_COOL:     base cooldown rounds after <50% acceptance
     int32_t scan_max         = 0;  // LLAMA_SPEC_HYBRID_NGRAM_SCAN:     max trailing tokens searched (0 = all)
     bool    rs_wide          = true; // LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE: allow wide streak past n_rs_seq on 1u RS targets
@@ -132,6 +133,7 @@ struct common_spec_hybrid_ngram_params {
         p.rs_wide_max_ctx_w8 = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_MAX_CTX_W8", p.rs_wide_max_ctx_w8, 0, INT32_MAX);
         p.rs_wide_entry      = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_ENTRY",      p.rs_wide_entry,      1, SPAN_MAX);
         p.wide_cool_base     = env_int("LLAMA_SPEC_HYBRID_NGRAM_WIDE_COOL",       p.wide_cool_base,     0, COOL_MAX);
+        p.edit_run         = env_int("LLAMA_SPEC_HYBRID_NGRAM_EDIT_RUN",      p.edit_run,         0, 4096);
         p.cool_base        = env_int("LLAMA_SPEC_HYBRID_NGRAM_COOL",          p.cool_base,        0, COOL_MAX);
         p.scan_max       = env_int("LLAMA_SPEC_HYBRID_NGRAM_SCAN",     p.scan_max,       0, INT32_MAX);
         p.rs_wide        = rs_wide_enabled();
@@ -572,6 +574,7 @@ struct common_spec_hybrid_ngram_state {
         }
 
         // Partial acceptance: immediate multiplicative drop back to base width
+        const bool edit = cfg.edit_run > 0 && streak_toks + acc >= cfg.edit_run;
         streak      = 0;
         streak_toks = 0;
         k_cur       = k0;
@@ -582,7 +585,12 @@ struct common_spec_hybrid_ngram_state {
             wide_cool--;
         }
 
-        if (acc * 2 < n) {
+        if (edit) {
+            // the text was copied up to here: look for the place after the edit at once, with the short match
+            n_fail  = 0;
+            hot     = true;
+            hot_ttl = HOT_TTL_INIT;
+        } else if (acc * 2 < n) {
             // Poor acceptance (< 50%): drop hot mode and apply exponential cooldown
             n_poor++;
             hot     = false;
