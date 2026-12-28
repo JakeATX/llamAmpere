@@ -38,20 +38,29 @@ ggml_tensor * llama_adapter_cvec::tensor_t_for(int il) const {
     return tensors_t[il];
 }
 
+ggml_tensor * llama_adapter_cvec::tensor_bias_for(int il) const {
+    if (tensor_for(il) == nullptr || (size_t) il >= tensors_bias.size()) {
+        return nullptr;
+    }
+
+    return tensors_bias[il];
+}
+
 uint32_t llama_adapter_cvec::get_n_nodes() const {
     if (layer_start < 0 || layer_end < layer_start || tensors.empty()) {
         return 0;
     }
     uint32_t n_active = 0;
-    for (size_t il = 1; il < tensors.size(); ++il) {
+    for (size_t il = 0; il < tensors.size(); ++il) {
         if ((int32_t) il >= layer_start && (int32_t) il <= layer_end &&
                 tensors[il] != nullptr &&
                 (il >= layer_active.size() || layer_active[il])) {
             n_active++;
         }
     }
-    // ADD uses 1-8 nodes/layer (up to 8 with stream-first permute); PROJECT/PROJECT_POS up to 16 nodes/layer
-    return n_active * (mode == LLAMA_CVEC_MODE_ADD ? 8u : 16u);
+    // ADD uses 1-8 nodes/layer (up to 8 with stream-first permute); PROJECT/PROJECT_POS up to 24 nodes/layer
+    // (stream reduction, bias, stream-first permute)
+    return n_active * (mode == LLAMA_CVEC_MODE_ADD ? 8u : 24u);
 }
 
 ggml_tensor * llama_adapter_cvec::build_project_graph(
@@ -60,7 +69,25 @@ ggml_tensor * llama_adapter_cvec::build_project_graph(
         ggml_tensor * layer_dir,
         ggml_tensor * layer_dir_t,
         enum llama_cvec_mode mode) {
+    return build_project_graph(ctx, cur, layer_dir, layer_dir_t, mode, nullptr, LLAMA_CVEC_STREAM_PER_STREAM, 1);
+}
+
+ggml_tensor * llama_adapter_cvec::build_project_graph(
+        ggml_context * ctx,
+        ggml_tensor * cur,
+        ggml_tensor * layer_dir,
+        ggml_tensor * layer_dir_t,
+        enum llama_cvec_mode mode,
+        ggml_tensor * layer_bias,
+        enum llama_cvec_stream_convention stream_convention,
+        int32_t n_streams) {
     GGML_ASSERT(layer_dir != nullptr && layer_dir_t != nullptr);
+
+    // the projection runs in f32, a residual of another type is converted back at the end
+    const ggml_type type_cur = cur->type;
+    if (type_cur != GGML_TYPE_F32) {
+        cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
+    }
 
     const int64_t ne0 = cur->ne[0];
     const int64_t ne1 = cur->ne[1];
@@ -68,22 +95,84 @@ ggml_tensor * llama_adapter_cvec::build_project_graph(
     const int64_t ne3 = cur->ne[3];
 
     ggml_tensor * cur_c = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
-    const bool flatten = (ne2 > 1 || ne3 > 1);
-    ggml_tensor * x2d = flatten
-        ? ggml_reshape_2d(ctx, cur_c, ne0, ne1 * ne2 * ne3)
-        : cur_c;
 
-    ggml_tensor * dots = ggml_mul_mat(ctx, layer_dir, x2d);
-    if (mode == LLAMA_CVEC_MODE_PROJECT_POS) {
-        dots = ggml_relu(ctx, dots);
+    // [width, n] -> [width, n]
+    auto project = [&](ggml_tensor * x) {
+        ggml_tensor * dots = ggml_mul_mat(ctx, layer_dir, x);
+        if (layer_bias != nullptr) {
+            dots = ggml_sub(ctx, dots, layer_bias);
+        }
+        if (mode == LLAMA_CVEC_MODE_PROJECT_POS) {
+            dots = ggml_relu(ctx, dots);
+        }
+        return ggml_mul_mat(ctx, layer_dir_t, dots);
+    };
+
+    ggml_tensor * out = nullptr;
+
+    if (n_streams <= 1 || stream_convention == LLAMA_CVEC_STREAM_PER_STREAM) {
+        const bool flatten = (ne2 > 1 || ne3 > 1);
+        ggml_tensor * x2d = flatten
+            ? ggml_reshape_2d(ctx, cur_c, ne0, ne1 * ne2 * ne3)
+            : cur_c;
+
+        ggml_tensor * proj = project(x2d);
+        if (flatten) {
+            proj = ggml_reshape_4d(ctx, proj, ne0, ne1, ne2, ne3);
+        }
+
+        out = ggml_sub(ctx, cur, proj);
+    } else {
+        GGML_ASSERT(ne1 == n_streams && ne3 == 1 && "the residual must be [n_embd, n_streams, n_tokens]");
+
+        switch (stream_convention) {
+            case LLAMA_CVEC_STREAM_CONCAT:
+                {
+                    ggml_tensor * proj = project(ggml_reshape_2d(ctx, cur_c, ne0 * ne1, ne2));
+
+                    out = ggml_sub(ctx, cur, ggml_reshape_3d(ctx, proj, ne0, ne1, ne2));
+                } break;
+            case LLAMA_CVEC_STREAM_MEAN:
+                {
+                    ggml_tensor * mean = ggml_cont(ctx, ggml_permute(ctx, cur_c, 1, 0, 2, 3)); // [n_streams, n_embd, n_tokens]
+                    mean = ggml_scale(ctx, ggml_sum_rows(ctx, mean), 1.0f / (float) n_streams);
+
+                    ggml_tensor * proj = project(ggml_reshape_2d(ctx, mean, ne0, ne2));
+                    proj = ggml_reshape_3d(ctx, proj, ne0, 1, ne2);
+
+                    // explicit repeat: not every backend can broadcast this shape inside the subtraction
+                    out = ggml_sub(ctx, cur, ggml_repeat(ctx, proj, cur));
+                } break;
+            case LLAMA_CVEC_STREAM_SINGLE:
+                {
+                    ggml_tensor * s0 = ggml_cont(ctx, ggml_view_3d(ctx, cur_c, ne0, 1, ne2, cur_c->nb[1], cur_c->nb[2], 0));
+
+                    ggml_tensor * proj = project(ggml_reshape_2d(ctx, s0, ne0, ne2));
+                    s0 = ggml_sub(ctx, s0, ggml_reshape_3d(ctx, proj, ne0, 1, ne2));
+
+                    ggml_tensor * rest = ggml_cont(ctx, ggml_view_3d(ctx, cur_c, ne0, ne1 - 1, ne2, cur_c->nb[1], cur_c->nb[2], cur_c->nb[1]));
+
+                    out = ggml_concat(ctx, s0, rest, 1);
+                } break;
+            default:
+                GGML_ABORT("unknown control vector stream convention");
+        }
     }
 
-    ggml_tensor * proj = ggml_mul_mat(ctx, layer_dir_t, dots);
-    if (flatten) {
-        proj = ggml_reshape_4d(ctx, proj, ne0, ne1, ne2, ne3);
-    }
+    return type_cur == GGML_TYPE_F32 ? out : ggml_cast(ctx, out, type_cur);
+}
 
-    return ggml_sub(ctx, cur, proj);
+void llama_adapter_cvec::scaled_transpose(
+        const float * directions,
+        const float * alphas,
+        int32_t width,
+        int32_t n_dir,
+        float * out_t) {
+    for (int32_t i = 0; i < width; ++i) {
+        for (int32_t j = 0; j < n_dir; ++j) {
+            out_t[(size_t) i * n_dir + j] = alphas[j] * directions[(size_t) j * width + i];
+        }
+    }
 }
 
 int32_t llama_adapter_cvec::orthonormalize_layer(
@@ -149,23 +238,34 @@ ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur
     }
 
     if (mode == LLAMA_CVEC_MODE_ADD) {
+        if (n_streams > 1 && stream_convention == LLAMA_CVEC_STREAM_CONCAT) {
+            GGML_ASSERT(cur->ne[1] == n_streams);
+            layer_dir = ggml_reshape_3d(ctx, layer_dir, cur->ne[0], n_streams, 1);
+        }
         return ggml_add(ctx, cur, layer_dir);
     }
 
-    return build_project_graph(ctx, cur, layer_dir, tensor_t_for(il), mode);
+    return build_project_graph(ctx, cur, layer_dir, tensor_t_for(il), mode, tensor_bias_for(il), stream_convention, n_streams);
 }
 
-bool llama_adapter_cvec::init(const llama_model & model, int32_t new_n_dir, enum llama_cvec_mode new_mode) {
+bool llama_adapter_cvec::init(
+        const llama_model & model,
+        int32_t width,
+        int32_t new_n_dir,
+        enum llama_cvec_mode new_mode,
+        const uint8_t * layer_mask,
+        bool with_bias) {
     const auto & hparams = model.hparams;
 
     tensors.clear();
     tensors_t.clear();
+    tensors_bias.clear();
     layer_active.clear();
     bufs.clear();
     ctxs.clear();
 
     const bool need_transpose = (new_mode != LLAMA_CVEC_MODE_ADD);
-    const size_t tensors_per_layer = need_transpose ? 2u : 1u;
+    const size_t tensors_per_layer = (need_transpose ? 2u : 1u) + (with_bias ? 1u : 0u);
 
     // create a context for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
@@ -193,15 +293,20 @@ bool llama_adapter_cvec::init(const llama_model & model, int32_t new_n_dir, enum
     };
 
     // make tensors
-    tensors.reserve(hparams.n_layer());
-    tensors.push_back(nullptr); // there's never a tensor for layer 0
+    tensors.assign(hparams.n_layer(), nullptr);
     if (need_transpose) {
-        tensors_t.reserve(hparams.n_layer());
-        tensors_t.push_back(nullptr);
+        tensors_t.assign(hparams.n_layer(), nullptr);
+    }
+    if (with_bias) {
+        tensors_bias.assign(hparams.n_layer(), nullptr);
     }
     layer_active.assign(hparams.n_layer(), 0);
 
-    for (size_t il = 1; il < hparams.n_layer(); il++) {
+    for (size_t il = 0; il < hparams.n_layer(); il++) {
+        // without a mask there's never a tensor for layer 0
+        if (layer_mask ? !layer_mask[il] : il == 0) {
+            continue;
+        }
         ggml_backend_buffer_type_t buft = model.select_buft(il);
         ggml_context * ctx = ctx_for_buft(buft);
         if (!ctx) {
@@ -209,13 +314,13 @@ bool llama_adapter_cvec::init(const llama_model & model, int32_t new_n_dir, enum
             return false;
         }
         if (need_transpose) {
-            ggml_tensor * t_dir   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, new_n_dir);
-            ggml_tensor * t_dir_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, new_n_dir, hparams.n_embd);
-            tensors.push_back(t_dir);
-            tensors_t.push_back(t_dir_t);
+            tensors[il]   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, new_n_dir);
+            tensors_t[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, new_n_dir, width);
         } else {
-            ggml_tensor * tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hparams.n_embd);
-            tensors.push_back(tensor);
+            tensors[il] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        }
+        if (with_bias) {
+            tensors_bias[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, new_n_dir, 1);
         }
     }
 
@@ -237,6 +342,13 @@ bool llama_adapter_cvec::init(const llama_model & model, int32_t new_n_dir, enum
     mode  = new_mode;
 
     return true;
+}
+
+void llama_adapter_cvec::deactivate() {
+    layer_start = -1;
+    layer_end   = -1;
+    std::fill(layer_active.begin(), layer_active.end(), 0);
+    version++;
 }
 
 bool llama_adapter_cvec::apply(
@@ -263,10 +375,7 @@ bool llama_adapter_cvec::apply_ex(
 
     if (data == nullptr) {
         // disable the current control vector (but leave allocated for later)
-        layer_start = -1;
-        layer_end   = -1;
-        std::fill(layer_active.begin(), layer_active.end(), 0);
-        version++;
+        deactivate();
         return true;
     }
 
@@ -292,11 +401,14 @@ bool llama_adapter_cvec::apply_ex(
         return false;
     }
 
-    const bool need_reinit = tensors.empty() || n_dir != new_n_dir || mode != new_mode;
+    const bool need_reinit = tensors.empty() || is_glp || n_dir != new_n_dir || mode != new_mode;
     if (need_reinit) {
-        if (!init(model, new_n_dir, new_mode)) {
+        if (!init(model, n_embd, new_n_dir, new_mode, nullptr, false)) {
             return false;
         }
+        is_glp            = false;
+        n_streams         = 1;
+        stream_convention = LLAMA_CVEC_STREAM_PER_STREAM;
     }
 
     layer_start = il_start;
@@ -349,6 +461,147 @@ bool llama_adapter_cvec::apply_ex(
     }
 
     version++;
+    return true;
+}
+
+bool llama_adapter_cvec::apply_glp(const llama_model & model, const llama_cvec_glp_params * params) {
+    if (params == nullptr) {
+        deactivate();
+        return true;
+    }
+
+    const auto & hparams = model.hparams;
+    const auto & p       = *params;
+
+    const int32_t n_embd  = (int32_t) hparams.n_embd;
+    const int32_t n_layer = (int32_t) hparams.n_layer();
+    const int32_t n_copy  = (int32_t) std::max(1u, hparams.dsv4_hc_mult);
+
+    if (p.directions == nullptr || p.alphas == nullptr || p.layer_mask == nullptr) {
+        LLAMA_LOG_ERROR("%s: directions, alphas and layer_mask are required\n", __func__);
+        return false;
+    }
+    if (p.n_dir <= 0 || p.n_layer <= 0 || p.n_layer > n_layer) {
+        LLAMA_LOG_ERROR("%s: invalid shape (n_dir = %d, n_layer = %d, the model has %d layers)\n", __func__, p.n_dir, p.n_layer, n_layer);
+        return false;
+    }
+    if (p.il_start < 0 || p.il_end < p.il_start) {
+        LLAMA_LOG_ERROR("%s: invalid layer range [%d, %d]\n", __func__, p.il_start, p.il_end);
+        return false;
+    }
+    if (p.mode != LLAMA_CVEC_MODE_ADD && p.mode != LLAMA_CVEC_MODE_PROJECT && p.mode != LLAMA_CVEC_MODE_PROJECT_POS) {
+        LLAMA_LOG_ERROR("%s: unknown control vector mode %d\n", __func__, (int) p.mode);
+        return false;
+    }
+    if (p.mode == LLAMA_CVEC_MODE_ADD && (p.probes != nullptr || p.biases != nullptr)) {
+        LLAMA_LOG_ERROR("%s: probes and biases need a projection mode\n", __func__);
+        return false;
+    }
+
+    int64_t width_expected = n_embd;
+    switch (p.stream_convention) {
+        case LLAMA_CVEC_STREAM_PER_STREAM:
+        case LLAMA_CVEC_STREAM_SINGLE:
+        case LLAMA_CVEC_STREAM_MEAN:
+            break;
+        case LLAMA_CVEC_STREAM_CONCAT:
+            width_expected *= n_copy;
+            break;
+        default:
+            LLAMA_LOG_ERROR("%s: unknown stream convention %d\n", __func__, (int) p.stream_convention);
+            return false;
+    }
+    if (p.width != width_expected) {
+        LLAMA_LOG_ERROR("%s: control vector width %d does not match the model (expected %d: n_embd = %d, streams = %d)\n",
+                __func__, p.width, (int) width_expected, n_embd, n_copy);
+        return false;
+    }
+
+    std::vector<uint8_t> active(n_layer, 0);
+    bool any_active = false;
+    bool any_bias   = false;
+    for (int32_t il = p.il_start; il <= std::min(p.il_end, p.n_layer - 1); ++il) {
+        if (!p.layer_mask[il]) {
+            continue;
+        }
+        for (int32_t j = 0; j < p.n_dir; ++j) {
+            const size_t idx = (size_t) il * p.n_dir + j;
+            if (!std::isfinite(p.alphas[idx]) || (p.biases != nullptr && !std::isfinite(p.biases[idx]))) {
+                LLAMA_LOG_ERROR("%s: non-finite alpha or bias at layer %d, direction %d\n", __func__, il, j);
+                return false;
+            }
+            if (p.alphas[idx] != 0.0f) {
+                active[il] = 1;
+                any_active = true;
+            }
+        }
+        if (active[il] && p.biases != nullptr) {
+            for (int32_t j = 0; j < p.n_dir; ++j) {
+                any_bias = any_bias || p.biases[(size_t) il * p.n_dir + j] != 0.0f;
+            }
+        }
+    }
+
+    deactivate();
+
+    if (!any_active) {
+        return true;
+    }
+
+    // additive vectors are summed into one direction per layer. SINGLE is stored as a CONCAT vector that is zero outside stream 0
+    const bool is_add     = p.mode == LLAMA_CVEC_MODE_ADD;
+    const bool add_single = is_add && n_copy > 1 && p.stream_convention == LLAMA_CVEC_STREAM_SINGLE;
+
+    const int32_t new_n_dir = is_add ? 1 : p.n_dir;
+    const int32_t new_width = add_single ? n_copy * p.width : p.width;
+
+    is_glp = true;
+    if (!init(model, new_width, new_n_dir, p.mode, active.data(), any_bias)) {
+        return false;
+    }
+
+    n_streams         = n_copy;
+    stream_convention = add_single ? LLAMA_CVEC_STREAM_CONCAT : p.stream_convention;
+    scale             = 1.0f;
+
+    const size_t layer_stride = (size_t) p.width * (size_t) p.n_dir;
+    std::vector<float> buf;
+
+    for (int32_t il = 0; il < n_layer; ++il) {
+        if (!active[il]) {
+            continue;
+        }
+
+        const float * dirs   = p.directions + (size_t) il * layer_stride;
+        const float * alphas = p.alphas     + (size_t) il * p.n_dir;
+
+        if (is_add) {
+            buf.assign(new_width, 0.0f);
+            for (int32_t j = 0; j < p.n_dir; ++j) {
+                for (int32_t i = 0; i < p.width; ++i) {
+                    buf[i] += alphas[j] * dirs[(size_t) j * p.width + i];
+                }
+            }
+            ggml_backend_tensor_set(tensors[il], buf.data(), 0, buf.size() * sizeof(float));
+            continue;
+        }
+
+        const float * read = p.probes ? p.probes + (size_t) il * layer_stride : dirs;
+        ggml_backend_tensor_set(tensors[il], read, 0, layer_stride * sizeof(float));
+
+        buf.resize(layer_stride);
+        scaled_transpose(dirs, alphas, p.width, p.n_dir, buf.data());
+        ggml_backend_tensor_set(tensors_t[il], buf.data(), 0, layer_stride * sizeof(float));
+
+        if (any_bias) {
+            ggml_backend_tensor_set(tensors_bias[il], p.biases + (size_t) il * p.n_dir, 0, (size_t) p.n_dir * sizeof(float));
+        }
+    }
+
+    layer_active = std::move(active);
+    layer_start  = p.il_start;
+    layer_end    = p.il_end;
+
     return true;
 }
 

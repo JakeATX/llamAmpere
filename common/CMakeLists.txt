@@ -65,6 +65,8 @@ add_library(${TARGET}
     g15-q4u-scan.h
     decensor.cpp
     decensor.h
+    glp.cpp
+    glp.h
     feature-status.cpp
     feature-status.h
     base64.hpp

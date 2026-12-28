@@ -6,6 +6,7 @@
 #include "common.h"
 #include "ggml-defaults.h"
 #include "decensor.h"
+#include "glp.h"
 #include "arch-defaults.h"
 #include "feature-status.h"
 
@@ -4355,7 +4356,37 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
         params.ctx_shift = false;
     }
 
-    if (!params.control_vectors.empty()) {
+    const bool cvec_has_glp = std::any_of(params.control_vectors.begin(), params.control_vectors.end(),
+            [](const common_control_vector_load_info & info) { return common_glp_is_glp_file(info.fname); });
+
+    if (cvec_has_glp) {
+        common_glp_load_params glp_params;
+        glp_params.n_layer     = llama_model_n_layer(model);
+        glp_params.n_embd      = llama_model_n_embd(model);
+        glp_params.n_streams   = llama_model_n_residual_streams(model);
+        glp_params.layer_start = params.control_vector_layer_start;
+        glp_params.layer_end   = params.control_vector_layer_end;
+
+        if (params.control_vectors.size() == 1 && params.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+            COM_WRN("%s", "--control-vector-mode is ignored: a GLP file defines its own mode\n");
+        }
+
+        common_glp_data glp;
+        std::string err;
+        if (!common_glp_load_set(params.control_vectors, params.control_vector_mode, glp_params, glp, err)) {
+            // never continue without the requested edit
+            throw std::runtime_error(err);
+        }
+        if (!common_glp_apply(lctx, glp)) {
+            throw std::runtime_error("failed to apply the GLP control vector");
+        }
+        if (glp.n_active > 0) {
+            res->cvec_cache_salt = glp.cache_salt;
+        }
+        if (!params.decensor_spec.empty()) {
+            COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
+        }
+    } else if (!params.control_vectors.empty()) {
         if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
         if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
 
@@ -4380,7 +4411,7 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
         if (!params.decensor_spec.empty()) {
             COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
         }
-    } else if (!params.decensor_spec.empty()) {
+    } else if (!params.decensor_spec.empty() && !common_decensor_spec_is_off(params.decensor_spec)) {
         common_decensor_params dp;
         dp.spec          = params.decensor_spec;
         dp.cache_dir     = params.decensor_dir;
@@ -4388,6 +4419,7 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
         dp.hf_token      = params.hf_token;
         dp.chat_template = params.chat_template;
         dp.strength      = params.decensor_strength;
+        dp.strength_explicit = params.decensor_strength_explicit;
         dp.layer_start   = params.control_vector_layer_start;
         dp.layer_end     = params.control_vector_layer_end;
         dp.offline       = params.offline;
@@ -4397,10 +4429,8 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
         std::string dp_id;
         const bool dp_ok = common_decensor_apply(model, lctx, params.model.path, dp, &dp_id);
         const std::string & spec = params.decensor_spec;
-        const bool is_explicit_file = spec != "auto" && spec != "on" && spec != "1" && spec != "true" &&
-                spec != "pull" && spec.rfind("pull:", 0) != 0 && spec.rfind("hf:", 0) != 0;
         if (!dp_ok) {
-            if (is_explicit_file) {
+            if (common_decensor_spec_is_local_file(spec)) {
                 throw std::runtime_error("decensor: failed to load explicit decensor map '" + spec + "'");
             }
             COM_WRN("%s", "decensor: failed to apply runtime decensoring map; continuing without it\n");

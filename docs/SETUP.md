@@ -237,6 +237,12 @@ in a different order, so outputs can differ at rounding level only; `=0` turns i
 why others are off, plus the one-line warnings for feature env vars that cannot fire in this config; log only, default on), and `--keep-warm SECONDS` (`LLAMA_ARG_KEEP_WARM`; keep the GPU clocks up for that long
 after the last request; default 0 = off), `--kv-tier auto|on|off` (`auto` default keeps standard all-VRAM KV whenever the full context fits and engages tiered VRAM+host spillover when needed), `--decensor [auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]` (along with `--decensor-dir`, `--decensor-repo`, `--decensor-strength`), `--moe-ram-mib off|auto|N` (`--moe-ram-headroom-mib`, `--moe-ram-reserve-mib` for bounded hot-expert RAM tiering when host MoE experts exceed RAM), and `--loop-effort-map SPEC` (maps OpenAI `reasoning_effort` levels to loop-adapter pass counts). Card-to-card P2P (`GGML_CUDA_AR_P2P=1`) defaults to auto-verify on Linux setups with explicit platform confirmation and full-VRAM ReBAR (`GGML_CUDA_AR_P2P=0` or `GGML_CUDA_P2P=0` disables); see [p2p-unlock.md](p2p-unlock.md).
 
+### GLP control vectors
+
+`--control-vector FILE.gguf` and `--decensor FILE.gguf` (or `hf:REPO:FILE`) also load [GLP](https://weightle.ss/spec/) files, versions 1 to 4: `project` and `add` mode, rank-k directions, `relu` clamping, probes, layer biases and all stream conventions, at the `residual_stream_post_layer` hook. The strength is the file's `glp.alpha_default` unless `--control-vector-scaled` or `--decensor-strength` sets one. A file that breaks a rule of the format, or that was made for another hook point, stops the model load with a message that names the rule. A GLP projection cannot be combined with another control vector.
+
+In router mode, `decensor` and `decensor-strength` can be set per model in the `--models-preset` file. A bare `--decensor` on the router command line turns the feature on for all models without a `decensor` line of their own; `--decensor off` or `--decensor FILE.gguf` on the command line replaces the per-model setting.
+
 ## Docker (Linux)
 
 From v0.8 on, each release also ships a Linux image at `ghcr.io/jakeatx/llamampere`, tagged `server-cuda12-<release>`

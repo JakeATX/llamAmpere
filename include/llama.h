@@ -805,6 +805,9 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
 
+    // Residual stream copies carried per token between layers (hyper-connection models), 1 for all other models
+    LLAMA_API int32_t llama_model_n_residual_streams(const struct llama_model * model);
+
     // Dynamic loop-adapter pass count bounds for this model (1 when no scalable loop adapter is loaded)
     LLAMA_API int32_t llama_model_loop_passes_min    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_loop_passes_default(const struct llama_model * model);
@@ -1024,6 +1027,42 @@ extern "C" {
                          int32_t   il_end,
             enum llama_cvec_mode   mode,
                            float   scale);
+
+    // How a control vector reads a residual with several stream copies [n_embd, n_streams, n_tokens].
+    // All conventions are the same operation on models with one residual stream.
+    enum llama_cvec_stream_convention {
+        LLAMA_CVEC_STREAM_PER_STREAM = 0, // every stream is edited independently
+        LLAMA_CVEC_STREAM_SINGLE     = 1, // only stream 0 is edited
+        LLAMA_CVEC_STREAM_MEAN       = 2, // the mean over the streams is read once, the same delta is subtracted from every stream
+        LLAMA_CVEC_STREAM_CONCAT     = 3, // the streams are read as one vector of n_streams * n_embd values
+    };
+
+    // Per-layer, per-direction control vector (GLP files). Every array starts at layer 0.
+    // For each active layer: x <- x - sum_j alpha_j * phi(w_j . x - b_j) * v_j
+    // phi is the identity (PROJECT) or max(0, .) (PROJECT_POS). ADD mode: x <- x + sum_j alpha_j * v_j
+    // The directions are used exactly as given, they are not orthonormalized.
+    struct llama_cvec_glp_params {
+        const float   * directions; // v: [n_layer][n_dir][width]
+        const float   * probes;     // w: [n_layer][n_dir][width], NULL = same as directions
+        const float   * alphas;     // [n_layer][n_dir], a layer with only zeros is not edited
+        const float   * biases;     // b: [n_layer][n_dir], NULL = 0
+        const uint8_t * layer_mask; // [n_layer], 1 = the arrays hold data for this layer
+
+        int32_t width;    // n_embd, or n_streams * n_embd for LLAMA_CVEC_STREAM_CONCAT
+        int32_t n_dir;
+        int32_t n_layer;
+        int32_t il_start; // first layer to edit, 0-based, inclusive
+        int32_t il_end;   // last layer to edit, inclusive
+
+        enum llama_cvec_mode              mode;
+        enum llama_cvec_stream_convention stream_convention;
+    };
+
+    // Replaces the current control vector. params == NULL clears it.
+    // Returns 0 on success. On invalid parameters the current control vector is kept.
+    LLAMA_API int32_t llama_set_adapter_cvec_glp(
+            struct llama_context * ctx,
+            const struct llama_cvec_glp_params * params);
 
     // Dynamically set or clear the graph evaluation callback on an existing context.
     LLAMA_API void llama_set_eval_callback(

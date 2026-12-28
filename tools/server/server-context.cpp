@@ -4713,6 +4713,9 @@ private:
         if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
             add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
         }
+        if (llama_init && !llama_init->cvec_cache_salt.empty()) {
+            add("cvec_glp", llama_init->cvec_cache_salt);
+        }
         if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
             const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
             add("decensor", id + string_format("@%g", params_base.decensor_strength));

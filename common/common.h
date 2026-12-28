@@ -882,6 +882,7 @@ struct common_params {
     std::string decensor_dir;                   // optional cache directory override for --decensor
     std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
     float       decensor_strength      = 1.0f;  // linear projection strength for --decensor
+    bool        decensor_strength_explicit = false; // --decensor-strength was given, it replaces the default strength of a GLP file
     bool    offline                    = false;
 
     int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -1496,6 +1497,7 @@ struct common_init_result {
     bool nano_anon_no_cache = false; // fork (NANODEF): the Nano model was loaded anonymously but its context has no ONEGRAPH cache: init stopped right after the context, the caller reloads with mmap
     bool decensor_applied = false;
     std::string decensor_id; // resolved decensor map identity and layer range for prompt-cache keys
+    std::string cvec_cache_salt; // set when --control-vector applied a GLP file, for prompt-cache keys
     ~common_init_result();
 
     llama_model * model();
@@ -1864,6 +1866,8 @@ struct common_control_vector_load_info {
     float strength;
 
     std::string fname;
+
+    bool scale_explicit = false; // strength was given by the user, it replaces the default strength of a GLP file
 };
 
 // Load control vectors. In ADD mode, scales each by strength and adds them together.

@@ -7808,6 +7808,10 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+int32_t llama_model_n_residual_streams(const llama_model * model) {
+    return (int32_t) std::max(1u, model->hparams.dsv4_hc_mult);
+}
+
 int32_t llama_model_loop_passes_min(const llama_model * model) {
     return model ? (int32_t) model->loop_passes_min() : 1;
 }

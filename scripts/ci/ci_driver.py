@@ -113,7 +113,7 @@ FEATURES = [
     ('KV tiering --kv-tier', r'kv[-_]tier', ['test-kv-tier']),
     ('RAM tier / cache for experts', r'moe[-_](ram|cache)', ['test-moe-ram-tier', 'test-moe-cache', 'test-moe-cache-fit', 'test-moe-cache-policy']),
     ('EXL3 + .safetensors loading', r'exl3|safetensors', ['test-exl3-cpu', 'test-exl3-buun-cpu', 'test-exl3-decode', 'test-exl3-tensor-split', 'test-safetensors-registry']),
-    ('--decensor / --cvec-mode', r'cvec|decensor', ['test-cvec-project']),
+    ('--decensor / --cvec-mode / GLP', r'cvec|decensor|glp', ['test-cvec-project', 'test-glp-interop']),
     ('hot/cold expert files', r'moe[-_](bucket|bank)', ['test-moe-bucket', 'test-moe-bank']),
     # v0.9.3 Nano stack: the CPU suites from Gemini's int/v093-stack run (v093_stack_integration.md section 2)
     ('Nano draft + spec stack', r'nemochonk|spec(ulative)?-cohort|hybrid-ngram|mtp-(vocab|draft|gpu-verify)|nano-draft',
