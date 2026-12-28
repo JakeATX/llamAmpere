@@ -609,6 +609,8 @@ static void common_ink_kv44_default(common_params & params) {
             why = "the KV cache is not on a CUDA GPU";
         } else if (params.ctx_shift) {
             why = "--context-shift";
+        } else if (params.kv_stream_arena_mib != 0) {
+            why = "--kv-stream-arena-mib";
         }
     }
     if (why.empty() && !inkling) {

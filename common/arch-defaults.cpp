@@ -426,11 +426,12 @@ R"ARCHJSON(
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 2048,
              "why": "G15 lane E HP1 12-25 (HOME 3090 Ti 350 W, 95.6K plain prefill, ABBA, 2 reps per arm): ladder ceiling 2048 vs 4096: 5bpw trellis f16 1,723 -> 1,841 tok/s (+6.8%, 4/4 reps above), SJ 4/4 1,684 -> 1,785 (+6.0%), INT4-Q4_K f16 1,434 -> 1,499 (+4.5%), 3072 in between (1,807); at the same 347 W the 4096 rows run at ~1,385 MHz vs ~1,565, peak VRAM -1.2 GiB. Ladder still steps down when 2048 does not fit; LLAMA_UB_CEILING=4096 restores the old ceiling"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
-      "kv": {"type_k": "f16", "type_v": "f16", "why": "engine default; Glimmer SJ-KVaRN 4/4 is opt-in again (24 GB f16 fits 110K with the drafter)"},
+      "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "LLAMA_INK_KV44 engine default: SJ-KVaRN 4/4 on the 13 global layers, F16 SWA cache (kv_sj44 entries below); -ctk f16 -ctv f16 = F16 on every layer"},
       "spec": null,
       "spec_note": "no auto drafter: the DFlash 2 drafter is passed with -md; with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The built-in 64K draft vocab shortlist (auto:glim64h, 8,192 live hot slots, same-type compact draft head; draft 4.21 -> 3.09 ms/round) is default ON with it; LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head. Strict mode-biased accept (kappa 3.0) is default ON with the DFlash 2 drafter (64K list: 84.17 -> 90.78 tok/s 6-seed ABBA at 95.6K, 3090 Ti 350 W); --no-spec-mb-mtp keeps exact acceptance",
       "parallel": 1,
       "env_on": [
+        {"env": "LLAMA_INK_KV44",            "off": "0", "legacy_off": true, "why": "SJ-KVaRN 4/4 KV cache default for Muse Glimmer (=0 or LLAMA_DEFAULTS=legacy = F16)"},
         {"env": "GGML_CUDA_S4G64_ACT_SHARE", "off": "0", "why": "one D*H64 + A8 writer per shared activation (ffn gate/up), bit-exact (greedy 256/256 tokens identical)"},
         {"env": "GGML_CUDA_AI8H_ACT_SHARE",  "off": "0", "why": "attn_k + attn_v share one rot-quant, bit-exact (whole-model KLD 0.000000 at N=8)"},
         {"env": "LLAMA_DRAFT_HOT_RAW",       "off": "0", "why": "adaptive hot slots stay live on a same-type compact draft head (draft only; out-of-list target tokens 5.70% -> 0.77% with the 64K list)"},

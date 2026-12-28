@@ -462,6 +462,16 @@ struct common_params_speculative_draft {
     std::string dflash2_cost_prior;     // optional "rows:ms,..." prior overriding Qwen4's default table when dflash2_tune is active
     float   dflash2_draft_ms_prior = -1.0f; // optional draft_ms prior (>= 0) overriding Qwen4's default when dflash2_tune is active
 
+    // Compact partial MoE drafter (10-12 GB cards, LLAMA_COMPACT_MOE_DRAFTER=auto|1|0):
+    // keeps non-expert drafter weights + hot drafter experts inside ~0.35-0.45 GiB VRAM
+    // (either 100% in-VRAM Q2_K when all experts fit, or hot-GPU cache + cold pinned host RAM).
+    bool     compact_moe             = false;
+    uint8_t  compact_moe_load_mode   = 0;
+    uint32_t compact_moe_cache_mib   = 0;
+    uint32_t compact_moe_reserve_mib = 0;
+    uint32_t compact_moe_non_exp_mib = 0;
+    uint32_t compact_moe_exp_mib     = 0;
+
 };
 
 struct common_params_speculative_ngram_mod {

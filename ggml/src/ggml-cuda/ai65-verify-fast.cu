@@ -2181,7 +2181,16 @@ bool ggml_cuda_ai65nl_verify_fast_try(
         const char * e = std::getenv("GGML_CUDA_AI65NL_VF_CG2");
         return !e || !*e || std::atoi(e) != 0;
     }();
-    if (T64 < 1 || T64 > (cg2_on ? 16 : 8)) {
+    static const bool v32_on = [] {
+        const char * d = std::getenv("LLAMA_DEFAULTS");
+        if (d && std::strcmp(d, "legacy") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("GGML_CUDA_AI65NL_V32");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    const int64_t t_max = cg2_on ? (v32_on ? 32 : 16) : 8;
+    if (T64 < 1 || T64 > t_max) {
         return false;
     }
     const int T = (int) T64;
@@ -2247,21 +2256,28 @@ bool ggml_cuda_ai65nl_verify_fast_try(
     auto dispatch_imma = [&](const int8_t * qp, const float * sp, bool s256) {
         const bool use3 = ((nk % 4) != 0 && (nk % 3) == 0);
         if (T > 8) {
-            if (use_max_shm) {
-                if (s256) {
-                    if (use3) ai65vf::launch_imma_impl<3, true,  false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
-                    else      ai65vf::launch_imma_impl<4, true,  false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+            const int64_t xs_stride = s256 ? (K >> 8) : (K >> 7);
+            for (int t0 = 0; t0 < T; t0 += 16) {
+                const int nt = std::min(16, T - t0);
+                const int8_t * qpt = qp + (int64_t) t0 * K;
+                const float  * spt = sp + (int64_t) t0 * xs_stride;
+                float        * Yt  = Y  + (int64_t) t0 * M;
+                if (use_max_shm) {
+                    if (s256) {
+                        if (use3) ai65vf::launch_imma_impl<3, true,  false, true,  2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                        else      ai65vf::launch_imma_impl<4, true,  false, true,  2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                    } else {
+                        if (use3) ai65vf::launch_imma_impl<3, false, false, true,  2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                        else      ai65vf::launch_imma_impl<4, false, false, true,  2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                    }
                 } else {
-                    if (use3) ai65vf::launch_imma_impl<3, false, false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
-                    else      ai65vf::launch_imma_impl<4, false, false, true,  2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
-                }
-            } else {
-                if (s256) {
-                    if (use3) ai65vf::launch_imma_impl<3, true,  false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
-                    else      ai65vf::launch_imma_impl<4, true,  false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
-                } else {
-                    if (use3) ai65vf::launch_imma_impl<3, false, false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
-                    else      ai65vf::launch_imma_impl<4, false, false, false, 2>(W, qp, sp, Y, nullptr, nullptr, M, T, K, device, stream);
+                    if (s256) {
+                        if (use3) ai65vf::launch_imma_impl<3, true,  false, false, 2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                        else      ai65vf::launch_imma_impl<4, true,  false, false, 2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                    } else {
+                        if (use3) ai65vf::launch_imma_impl<3, false, false, false, 2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                        else      ai65vf::launch_imma_impl<4, false, false, false, 2>(W, qpt, spt, Yt, nullptr, nullptr, M, nt, K, device, stream);
+                    }
                 }
             }
             return;
@@ -2387,7 +2403,16 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
         const char * e = std::getenv("GGML_CUDA_AI65NL_VF_CG2");
         return !e || !*e || std::atoi(e) != 0;
     }();
-    if (T64 < 1 || T64 > (cg2_on ? 16 : 8)) {
+    static const bool v32_on = [] {
+        const char * d = std::getenv("LLAMA_DEFAULTS");
+        if (d && std::strcmp(d, "legacy") == 0) {
+            return false;
+        }
+        const char * e = std::getenv("GGML_CUDA_AI65NL_V32");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    const int64_t t_max = cg2_on ? (v32_on ? 32 : 16) : 8;
+    if (T64 < 1 || T64 > t_max) {
         return false;
     }
     const int T = (int) T64;
@@ -2450,12 +2475,24 @@ bool ggml_cuda_ai65nl_verify_fast_group_try(
     }
 
     if (T > 8) {
-        if (is_s256) {
-            if (use3) ai65vf::launch_imma_group_impl<3, true,  2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
-            else      ai65vf::launch_imma_group_impl<4, true,  2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
-        } else {
-            if (use3) ai65vf::launch_imma_group_impl<3, false, 2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
-            else      ai65vf::launch_imma_group_impl<4, false, 2>(desc, total_slabs, q_ptr, s_ptr, T, K, device, stream);
+        const int64_t xs_stride = is_s256 ? (K >> 8) : (K >> 7);
+        for (int t0 = 0; t0 < T; t0 += 16) {
+            const int nt = std::min(16, T - t0);
+            ai65vf::GrpDesc desc_t = desc;
+            if (t0 > 0) {
+                for (int j = 0; j < n; ++j) {
+                    desc_t.Y[j] = desc.Y[j] + (int64_t) t0 * desc.M_out[j];
+                }
+            }
+            const int8_t * qpt = q_ptr + (int64_t) t0 * K;
+            const float  * spt = s_ptr + (int64_t) t0 * xs_stride;
+            if (is_s256) {
+                if (use3) ai65vf::launch_imma_group_impl<3, true,  2>(desc_t, total_slabs, qpt, spt, nt, K, device, stream);
+                else      ai65vf::launch_imma_group_impl<4, true,  2>(desc_t, total_slabs, qpt, spt, nt, K, device, stream);
+            } else {
+                if (use3) ai65vf::launch_imma_group_impl<3, false, 2>(desc_t, total_slabs, qpt, spt, nt, K, device, stream);
+                else      ai65vf::launch_imma_group_impl<4, false, 2>(desc_t, total_slabs, qpt, spt, nt, K, device, stream);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
         return true;

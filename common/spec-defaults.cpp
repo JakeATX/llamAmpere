@@ -1,6 +1,7 @@
 #include "spec-defaults.h"
 #include "spec-pipestop.h"
 #include "speculative-copy.h"
+#include "../src/llama-compact-draft-moe.h"
 #include "speculative-copy-snap.h"
 #include "speculative-chain.h"
 #include "speculative-lookconf.h"
@@ -91,7 +92,17 @@ bool common_speculative_family_default_skip_small_gpu(
                          COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE)) {
         return false;
     }
-    return min_gpu_mib > 0 && min_gpu_mib <= k_nemochonk_mtp_small_gpu_mib;
+    if (min_gpu_mib == 0 || min_gpu_mib > k_nemochonk_mtp_small_gpu_mib) {
+        return false;
+    }
+    // On 10-12 GB cards, Compact Partial MoE Drafter keeps MTP drafting ON in ~0.35-0.40 GiB VRAM
+    // instead of stealing ~1.98 GiB from the trunk MoE cache. 8 GB cards (< 9,000 MiB) still skip MTP,
+    // and LLAMA_COMPACT_MOE_DRAFTER=0 restores the <= 12 GB skip.
+    if (llama_compact_draft_moe_gpu_eligible(min_gpu_mib) &&
+            llama_compact_draft_moe_env_mode() != llama_compact_draft_moe_mode::OFF) {
+        return false;
+    }
+    return true;
 }
 
 const common_speculative_family_default * common_speculative_apply_family_default(
@@ -1065,6 +1076,11 @@ bool common_speculative_should_skip_low_coverage(
     if (!spec.auto_coverage_rule && (env_pct == nullptr || env_pct[0] == '\0')) {
         return false;
     }
+    // Compact partial MoE drafter keeps total drafter VRAM to ~0.35-0.40 GiB on 10-12 GB cards instead of
+    // starving the trunk expert cache; let it run unless the caller set an explicit LLAMA_SPEC_MIN_EXPERT_COV_PCT.
+    if (spec.draft.compact_moe && (env_pct == nullptr || env_pct[0] == '\0')) {
+        return false;
+    }
     if (spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_TYPE |
                          COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX |
                          COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE)) {
@@ -1180,8 +1196,8 @@ bool common_speculative_apply_model_default(common_params & params) {
                 // and picks the compiled-in Glimmer 64K draft list (auto:glim64h) unless a map was given.
                 spec.draft.dflash2_tune         = true;
                 spec.draft.dflash2_glimmer_tune = true;
-                spec.draft.dflash2_cost_prior   = "1:24.6,2:32.0,8:36.3,12:38.0,16:40.0";
-                spec.draft.dflash2_draft_ms_prior = 4.9f;
+                spec.draft.dflash2_cost_prior   = "1:22.0,2:24.0,8:24.8,12:27.4,16:29.0,24:38.5,32:48.5";
+                spec.draft.dflash2_draft_ms_prior = 2.8f;
                 if (!spec_env_is_off("LLAMA_SPEC_COST_EMA")) {
                     spec.draft.cost_ema = true;
                 }
@@ -1284,5 +1300,242 @@ bool common_speculative_apply_model_default(common_params & params) {
             (double) spec.draft.p_min,
             spec.draft.vocab_map.c_str());
 
+    return true;
+}
+
+static bool spec_is_routed_expert_weight_name(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    const size_t len = std::strlen(name);
+    if (len < 13 || std::strcmp(name + len - 7, ".weight") != 0) {
+        return false;
+    }
+    return std::strstr(name, "ffn_up_exps") != nullptr ||
+           std::strstr(name, "ffn_down_exps") != nullptr ||
+           std::strstr(name, "ffn_gate_exps") != nullptr ||
+           std::strstr(name, "ffn_gate_up_exps") != nullptr;
+}
+
+bool common_speculative_plan_compact_moe(common_params & params) {
+    auto & d = params.speculative.draft;
+    d.compact_moe             = false;
+    d.compact_moe_load_mode   = LLAMA_COMPACT_DRAFT_MOE_LOAD_OFF;
+    d.compact_moe_cache_mib   = 0;
+    d.compact_moe_reserve_mib = 0;
+    d.compact_moe_non_exp_mib = 0;
+    d.compact_moe_exp_mib     = 0;
+
+    if (params.n_gpu_layers == 0 || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+
+    const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp =
+            std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
+            std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
+    if (!has_draft && !spec_mtp) {
+        return false;
+    }
+
+    const auto mode = llama_compact_draft_moe_env_mode();
+    if (mode == llama_compact_draft_moe_mode::OFF) {
+        return false;
+    }
+
+    const size_t min_gpu_mib = common_arch_min_gpu_total_mib(params);
+    if (mode == llama_compact_draft_moe_mode::AUTO && !llama_compact_draft_moe_gpu_eligible(min_gpu_mib)) {
+        return false;
+    }
+
+    const std::string & path = has_draft ? d.mparams.path : params.model.path;
+    if (path.empty()) {
+        return false;
+    }
+
+    gguf_context_ptr ctx(llama_model_load_metadata(path.c_str()));
+    if (!ctx) {
+        return false;
+    }
+    const int64_t arch_id = gguf_find_key(ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return false;
+    }
+    const std::string arch = gguf_get_val_str(ctx.get(), arch_id);
+    const uint32_t n_block       = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
+    const uint32_t n_nextn       = spec_gguf_get_uint(ctx.get(), arch + ".nextn_predict_layers");
+    const uint32_t n_expert      = spec_gguf_get_uint(ctx.get(), arch + ".expert_count");
+    const uint32_t n_expert_used = spec_gguf_get_uint(ctx.get(), arch + ".expert_used_count");
+    if (n_expert == 0 || n_block == 0) {
+        return false;
+    }
+    if (!has_draft && (n_nextn == 0 || n_nextn > n_block)) {
+        return false;
+    }
+
+    const int32_t draft_il_lo = has_draft ? 0 : (int32_t) (n_block - n_nextn);
+    const int32_t draft_il_hi = (int32_t) n_block;
+
+    size_t draft_expert_bytes     = 0;
+    size_t draft_expert_q2_bytes  = 0;
+    bool   all_q2_eligible        = true;
+    size_t draft_non_expert_bytes = 0;
+    int32_t first_exp_layer       = -1;
+    size_t single_expert_bytes    = 0;
+    size_t single_expert_q2_bytes = 0;
+
+    auto scan_gguf = [&](const gguf_context * g) {
+        const int64_t nt = gguf_get_n_tensors(g);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * tname = gguf_get_tensor_name(g, i);
+            if (tname == nullptr) {
+                continue;
+            }
+            const size_t tsz = gguf_get_tensor_size(g, i);
+            int bid = -1;
+            if (std::sscanf(tname, "blk.%d.", &bid) == 1) {
+                if (bid < draft_il_lo || bid >= draft_il_hi) {
+                    continue;
+                }
+                if (spec_is_routed_expert_weight_name(tname)) {
+                    draft_expert_bytes += tsz;
+                    const int64_t * ne   = gguf_get_tensor_ne(g, i);
+                    const ggml_type ttype = gguf_get_tensor_type(g, i);
+                    const int64_t ne0    = ne != nullptr && ne[0] > 0 ? ne[0] : 0;
+                    const int64_t ne1    = ne != nullptr && ne[1] > 0 ? ne[1] : 1;
+                    const int64_t ne_exp = ne != nullptr && ne[2] > 0 ? ne[2] : (int64_t) n_expert;
+
+                    // Check Q2_K re-quantization eligibility (plain non-rotated types, K % 256 == 0, smaller than native).
+                    const auto * tt = ggml_get_type_traits(ttype);
+                    const bool q2_ok = ne0 > 0 && (ne0 % ggml_blck_size(GGML_TYPE_Q2_K) == 0) &&
+                            !ggml_ai4_is_unit(ttype) && ggml_exl3_bits(ttype) == 0 &&
+                            tt != nullptr && tt->to_float != nullptr &&
+                            ggml_row_size(GGML_TYPE_Q2_K, ne0) < ggml_row_size(ttype, ne0);
+                    const size_t tsz_q2 = q2_ok
+                            ? (ggml_row_size(GGML_TYPE_Q2_K, ne0) * (size_t) ne1 * (size_t) ne_exp)
+                            : tsz;
+                    if (!q2_ok) {
+                        all_q2_eligible = false;
+                    }
+                    draft_expert_q2_bytes += tsz_q2;
+
+                    if (first_exp_layer < 0) {
+                        first_exp_layer = bid;
+                    }
+                    if (bid == first_exp_layer && ne_exp > 0) {
+                        single_expert_bytes    += tsz / (size_t) ne_exp;
+                        single_expert_q2_bytes += tsz_q2 / (size_t) ne_exp;
+                    }
+                } else {
+                    draft_non_expert_bytes += tsz;
+                }
+            } else if (has_draft) {
+                // External -md MoE drafter: include non-block weights if not borrowed from target.
+                if (std::strcmp(tname, "token_embd.weight") != 0 && std::strcmp(tname, "output.weight") != 0) {
+                    draft_non_expert_bytes += tsz;
+                }
+            }
+        }
+    };
+
+    scan_gguf(ctx.get());
+    const uint32_t n_split = spec_gguf_get_uint(ctx.get(), "split.count");
+    if (n_split > 1) {
+        gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+        std::vector<char> prefix(path.size() + 64);
+        if (llama_split_prefix(prefix.data(), prefix.size(), path.c_str(), 0, (int32_t) n_split) > 0) {
+            std::vector<char> split_path(path.size() + 64);
+            for (uint32_t s = 1; s < n_split; ++s) {
+                if (llama_split_path(split_path.data(), split_path.size(), prefix.data(), (int32_t) s, (int32_t) n_split) <= 0) {
+                    break;
+                }
+                gguf_context_ptr sctx(gguf_init_from_file(split_path.data(), gp));
+                if (sctx) {
+                    scan_gguf(sctx.get());
+                }
+            }
+        }
+    }
+
+    if (draft_expert_bytes == 0) {
+        return false;
+    }
+
+    // Estimate draft KV + indexer cache footprint (MiB) at the effective draft attention window.
+    const bool small_card = min_gpu_mib > 0 && min_gpu_mib < 16384;
+    const uint32_t eff_window = d.attn_window > 0
+            ? (uint32_t) d.attn_window
+            : (uint32_t) common_default_draft_window_cap(params.n_parallel, small_card);
+    const uint32_t n_draft_layers = (uint32_t) std::max<int32_t>(1, draft_il_hi - draft_il_lo);
+    const uint32_t head_k = spec_gguf_get_uint(ctx.get(), arch + ".attention.key_length");
+    const uint32_t head_v = spec_gguf_get_uint(ctx.get(), arch + ".attention.value_length");
+    const uint32_t idx_h  = spec_gguf_get_uint(ctx.get(), arch + ".attention.indexer.head_count");
+    const uint32_t idx_d  = spec_gguf_get_uint(ctx.get(), arch + ".attention.indexer.key_length");
+    // Approximate Q8_0/compressed draft KV (~1.1 B/elem) across draft layers; floor at 32 MiB.
+    const uint64_t kv_elems = (uint64_t) eff_window * (uint64_t) std::max(1, params.n_parallel) *
+            (uint64_t) n_draft_layers *
+            ((uint64_t) std::max<uint32_t>(128u, head_k) + (uint64_t) std::max<uint32_t>(128u, head_v > 0 ? head_v : head_k) +
+             (uint64_t) idx_h * (uint64_t) idx_d);
+    const size_t draft_kv_est_mib = std::max<size_t>(32u, (size_t) ((kv_elems * 11ULL / 10ULL + (1ULL << 20) - 1ULL) >> 20));
+
+    const bool sj_kvarn_4bit = params.sj_kvarn_bits_k > 0 && params.sj_kvarn_bits_k <= 4 &&
+                               params.sj_kvarn_bits_v > 0 && params.sj_kvarn_bits_v <= 4;
+
+    llama_compact_draft_moe_plan_in in;
+    in.mode                   = mode;
+    in.q2_mode                = llama_compact_draft_moe_env_q2_mode();
+    in.gpu_total_mib          = min_gpu_mib;
+    in.draft_expert_bytes     = draft_expert_bytes;
+    in.draft_expert_q2_bytes  = all_q2_eligible ? draft_expert_q2_bytes : 0;
+    in.draft_non_expert_bytes = draft_non_expert_bytes;
+    in.single_expert_bytes    = single_expert_bytes;
+    in.single_expert_q2_bytes = all_q2_eligible ? single_expert_q2_bytes : 0;
+    in.n_expert_used          = n_expert_used > 0 ? n_expert_used : 8u;
+    in.draft_kv_est_mib       = draft_kv_est_mib;
+    in.is_external_draft      = has_draft;
+    in.sj_kvarn_4bit          = sj_kvarn_4bit;
+    in.n_ctx                  = (uint32_t) std::max(0, params.n_ctx);
+    in.override_cache_mib     = llama_compact_draft_moe_env_mib();
+
+    const llama_compact_draft_moe_plan plan = llama_compact_draft_moe_plan_compute(in);
+    if (!plan.enabled) {
+        return false;
+    }
+
+    d.compact_moe             = true;
+    d.compact_moe_load_mode   = plan.load_mode;
+    d.compact_moe_cache_mib   = (uint32_t) plan.cache_budget_mib;
+    d.compact_moe_reserve_mib = (uint32_t) plan.auto_reserve_mib;
+    d.compact_moe_non_exp_mib = (uint32_t) plan.non_expert_mib;
+    d.compact_moe_exp_mib     = (uint32_t) plan.expert_mib;
+
+    if (plan.in_vram_q2) {
+        LOG_WRN("speculative: [COMPACT-MOE-DRAFTER] enabled IN-VRAM Q2_K (%s, GPU %zu MiB, 4-bit KV=%s): "
+                "non-expert weights %.1f MiB + ALL drafter experts compressed in VRAM %.1f -> %.1f MiB (ZERO PCIe stalls) "
+                "+ KV est ~%zu MiB (~%.2f GiB total VRAM; LLAMA_COMPACT_MOE_DRAFTER=0 disables)\n",
+                has_draft ? "external -md" : "built-in MTP",
+                min_gpu_mib, sj_kvarn_4bit ? "on" : "off",
+                draft_non_expert_bytes / 1048576.0,
+                draft_expert_bytes / 1048576.0,
+                draft_expert_q2_bytes / 1048576.0,
+                draft_kv_est_mib,
+                plan.est_total_mib / 1024.0);
+    } else {
+        LOG_WRN("speculative: [COMPACT-MOE-DRAFTER] enabled TIERED%s (%s, GPU %zu MiB, 4-bit KV=%s): "
+                "non-expert weights %.1f MiB + hot-expert GPU cache %zu MiB + KV est ~%zu MiB (~%.2f GiB total VRAM); "
+                "cold drafter experts %.1f MiB in host RAM, trunk auto-reserve %zu MiB "
+                "(LLAMA_COMPACT_MOE_DRAFTER=0 disables, LLAMA_COMPACT_MOE_DRAFTER_MIB=N overrides)\n",
+                plan.tiered_q2 ? " Q2_K" : "",
+                has_draft ? "external -md" : "built-in MTP",
+                min_gpu_mib, sj_kvarn_4bit ? "on" : "off",
+                draft_non_expert_bytes / 1048576.0,
+                plan.cache_budget_mib,
+                draft_kv_est_mib,
+                plan.est_total_mib / 1024.0,
+                (plan.tiered_q2 ? draft_expert_q2_bytes : draft_expert_bytes) / 1048576.0,
+                plan.auto_reserve_mib);
+    }
     return true;
 }

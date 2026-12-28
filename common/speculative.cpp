@@ -454,6 +454,7 @@ struct common_speculative_impl {
     virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
     // (optional) XTREE: tokens committed by the round that just ended and its wall time (draft + verify + sampling)
     virtual void observe_round_tokens(llama_seq_id /*seq_id*/, int32_t /*n_tokens*/, float /*round_ms*/) {}
+    virtual void observe_round_tokens_mu(int32_t /*n_seq*/, int32_t /*n_tokens_sum*/, float /*round_ms*/) {}
 
     // [MUPLAN] verify latency of a uniform multi-sequence pass (no-op unless the impl plans multi-sequence widths)
     virtual void observe_round_mu(int32_t /*n_seq*/, int32_t /*rows_per_seq*/, float /*verify_ms*/, float /*draft_ms*/) {}
@@ -1330,6 +1331,21 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         s.n[m]  += 1;
     }
 
+    void observe_round_tokens_mu(int32_t n_seq_obs, int32_t n_tokens_sum, float round_ms) override {
+        if (!xtree_on || n_seq_obs < 2 || n_seq_obs >= (int32_t) xtree_sel_mu.size() || n_tokens_sum <= 0 || !(round_ms > 0.0f)) {
+            return;
+        }
+        auto & s = xtree_sel_mu[(size_t) n_seq_obs];
+        if (s.last < 0) {
+            return;
+        }
+        const int m = s.last;
+        s.tok[m] = s.tok[m] * 0.995 + (double) n_tokens_sum;
+        s.ms[m]  = s.ms[m]  * 0.995 + (double) round_ms;
+        s.tpm[m] = s.tok[m] / s.ms[m];
+        s.n[m]  += 1;
+    }
+
     void observe_round_ms(llama_seq_id seq_id, int32_t verify_rows, float verify_ms, float draft_ms) override {
         if (xtree_on) {
             xtree_cost.observe(verify_rows, verify_ms, draft_ms);
@@ -1469,6 +1485,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         uint64_t n_mode[2] = { 0, 0 };
     };
     std::vector<xtree_sel_t> xtree_sel;
+    std::vector<xtree_sel_t> xtree_sel_mu;
     bool xtree_select = true;
 
     // [DSPINE-V07] verify-length planner over the lattice (LLAMA_SPEC_LATTICE_PLAN=1, default off): cost model
@@ -1725,6 +1742,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             xtree_cal.assign(n_seq, common_spec_xtree_calib{});
             xtree_sfx.assign(n_seq, common_spec_xtree_suffix{});
             xtree_sel.assign(n_seq, xtree_sel_t{});
+            xtree_sel_mu.assign(n_seq + 1, xtree_sel_t{});
             {
                 const char * e = getenv("LLAMA_SPEC_XTREE_SELECT");
                 xtree_select = !(e != nullptr && atoi(e) == 0);
@@ -3202,9 +3220,51 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // [XTREE-MU] Multi-user lockstep tree-vs-chain decision for 2..n_seq concurrent sampled sequences.
+        // All eligible sequences share one mode (all uniform mu_tree_rows trees OR all MUPLAN uniform chains) so
+        // multi-stream target verify runs in a single uniform batch with zero desynchronized splits.
+        int32_t n_xtree_elig = 0;
+        if (xtree_on && is_dflash2) {
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (i_block_beg[s] < 0) {
+                    continue;
+                }
+                const auto & dps = dparams[s];
+                const bool smp = params.probabilistic && dps.result_q && dps.temp > 0.0f;
+                if (smp && dps.result && dps.result->empty() && s < (llama_seq_id) xtrees.size()) {
+                    n_xtree_elig++;
+                }
+            }
+        }
+        int32_t mu_xtree_mode = -1; // -1 = solo/inactive, 0 = multi-user chain round, 1 = multi-user tree round
+        const int32_t mu_xtree_rows = common_spec_xtree_mu_rows(n_xtree_elig);
+        if (n_xtree_elig >= 2) {
+            if (!common_spec_xtree_mu_on() || n_xtree_elig > common_spec_xtree_mu_max_users()) {
+                mu_xtree_mode = 0;
+            } else {
+                auto & smu = xtree_sel_mu[(size_t) n_xtree_elig];
+                int mode = 1;
+                if (xtree_select) {
+                    smu.rounds += 1;
+                    if (smu.n[0] < 16 || smu.n[1] < 16) {
+                        mode = (int) (smu.rounds & 1);
+                    } else {
+                        mode = smu.tpm[1] > 1.01 * smu.tpm[0] ? 1 : 0;
+                        if (smu.rounds % 64 == 0) {
+                            mode ^= 1;
+                        }
+                    }
+                }
+                smu.last = (int8_t) mode;
+                smu.n_mode[mode] += 1;
+                mu_xtree_mode = mode;
+            }
+        }
+
         // [MUPLAN] one shared draft length for a multi-sequence round, picked before any walk (see mu_plan_pick)
+        // Skip clamping when this multi-user round runs uniform XTREE trees (each tree uses full lattice depth within mu_xtree_rows).
         int32_t mu_len = -1;
-        if (mu_plan && is_dflash2 && lattice_plan && !has_rnn_context && !aw_on && !common_spec_tree_any()) {
+        if (mu_plan && is_dflash2 && lattice_plan && !has_rnn_context && !aw_on && !common_spec_tree_any() && mu_xtree_mode != 1) {
             const float * lat = llama_get_embeddings_nextn(ctx_dft);
             std::vector<int32_t>            nps;
             std::vector<std::vector<float>> fcs;
@@ -3380,22 +3440,26 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 bool xtree_round = xtree_on && sample && n_res0 == 0 && !wp.viterbi && seq_id < (llama_seq_id) xtrees.size();
                 if (xtree_round) {
-                    auto & s = xtree_sel[seq_id];
-                    int mode = 1;
-                    if (xtree_select) {
-                        s.rounds += 1;
-                        if (s.n[0] < 32 || s.n[1] < 32) {
-                            mode = (int) (s.rounds & 1);
-                        } else {
-                            mode = s.tpm[1] > 1.03 * s.tpm[0] ? 1 : 0;
-                            if (s.rounds % 32 == 0) {
-                                mode ^= 1;
+                    if (mu_xtree_mode >= 0) {
+                        xtree_round = mu_xtree_mode == 1;
+                    } else {
+                        auto & s = xtree_sel[seq_id];
+                        int mode = 1;
+                        if (xtree_select) {
+                            s.rounds += 1;
+                            if (s.n[0] < 32 || s.n[1] < 32) {
+                                mode = (int) (s.rounds & 1);
+                            } else {
+                                mode = s.tpm[1] > 1.03 * s.tpm[0] ? 1 : 0;
+                                if (s.rounds % 32 == 0) {
+                                    mode ^= 1;
+                                }
                             }
                         }
+                        s.last = (int8_t) mode;
+                        s.n_mode[mode] += 1;
+                        xtree_round = mode == 1;
                     }
-                    s.last = (int8_t) mode;
-                    s.n_mode[mode] += 1;
-                    xtree_round = mode == 1;
                 }
                 if (xtree_round) {
                     // XTREE: the drawn chain of the exact tree is this round's draft (its q rows are the chain's
@@ -3420,12 +3484,17 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (xc.depth_cap > 0) {
                         depth = std::min(depth, xc.depth_cap);
                     }
-                    xp.max_depth = std::min<int32_t>(depth, 8); // GGML_TREE1SEQ_MAX_DEPTH
+                    const int32_t tree_max_d = has_rnn_context ? 8 : 15; // GGML_TREE1SEQ_MAX_DEPTH : GGML_TREE1SEQ_MAX_DEPTH_KV
+                    xp.max_depth = std::min<int32_t>(depth, tree_max_d);
                     xp.n_past    = dp.pos0;
                     xp.cost      = &xtree_cost;
                     xp.calib     = xc.cal ? &xtree_cal[seq_id] : nullptr;
                     xp.ent_ema   = (float) xtree_cal[seq_id].ent_ema;
-                    xp.round     = xtree_sel[seq_id].n_mode[1];
+                    xp.round     = mu_xtree_mode == 1 ? xtree_sel_mu[(size_t) n_xtree_elig].n_mode[1] : xtree_sel[seq_id].n_mode[1];
+                    if (mu_xtree_mode == 1) {
+                        xp.min_rows_override = mu_xtree_rows;
+                        xp.max_rows_override = mu_xtree_rows;
+                    }
                     if (!xc.cal) {
                         xp.ts_fixed   = dflash2_tscale;
                         xp.trim_fixed = xc.trim0;
@@ -3452,7 +3521,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         continue;
                     }
                     // no tree (no lattice rows): the plain walk below
-                    xtree_sel[seq_id].last = 0;
+                    if (mu_xtree_mode < 0) {
+                        xtree_sel[seq_id].last = 0;
+                    }
                 }
                 if (wp.viterbi && ++g15_select_n == 1) {
                     LOG_INF("%s: GLIM15-F best-path walk ENGAGED (first greedy round, n_pos %d)\n", __func__, n_pos);
@@ -3949,6 +4020,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const auto & x = xtree_sel[s];
             if (x.n_mode[0] + x.n_mode[1] > 0) {
                 LOG_INF("[XTREE] select seq %zu: %llu tree / %llu chain rounds, tokens/ms tree %.4f chain %.4f\n", s,
+                        (unsigned long long) x.n_mode[1], (unsigned long long) x.n_mode[0], x.tpm[1], x.tpm[0]);
+            }
+        }
+        for (size_t ns = 2; xtree_on && ns < xtree_sel_mu.size(); ++ns) {
+            const auto & x = xtree_sel_mu[ns];
+            if (x.n_mode[0] + x.n_mode[1] > 0) {
+                LOG_INF("[XTREE] select mu %zuu: %llu tree / %llu chain rounds, aggregate tokens/ms tree %.4f chain %.4f\n", ns,
                         (unsigned long long) x.n_mode[1], (unsigned long long) x.n_mode[0], x.tpm[1], x.tpm[0]);
             }
         }
@@ -9104,6 +9182,19 @@ void common_speculative_observe_round_tokens(common_speculative * spec, llama_se
     }
     spec->impl_last[seq_id]->observe_round_tokens(seq_id, n_tokens, round_ms);
 }
+
+void common_speculative_observe_round_tokens_mu(common_speculative * spec, int32_t n_seq, int32_t n_tokens_sum, float round_ms) {
+    if (spec == nullptr || n_seq < 2 || n_tokens_sum <= 0 || !(round_ms > 0.0f)) {
+        return;
+    }
+    std::vector<common_speculative_impl *> seen;
+    for (common_speculative_impl * impl : spec->impl_last) {
+        if (impl != nullptr && std::find(seen.begin(), seen.end(), impl) == seen.end()) {
+            seen.push_back(impl);
+            impl->observe_round_tokens_mu(n_seq, n_tokens_sum, round_ms);
+        }
+    }
+}
 // copy-first controller: the round that just ended was verified with n_accepted accepted of n_drafted
 static void common_speculative_rtb_accept(common_speculative * spec, llama_seq_id seq_id, int32_t n_accepted, int32_t n_drafted) {
     if (seq_id < 0 || seq_id >= (llama_seq_id) spec->rtb_seq.size()) {
@@ -10110,6 +10201,9 @@ common_speculative_init_result::common_speculative_init_result(
     }
 
     auto mparams = common_model_params_to_llama(params);
+    if (params.speculative.draft.compact_moe && has_draft) {
+        mparams.compact_draft_moe_mode = params.speculative.draft.compact_moe_load_mode;
+    }
     // fork (SJKVG4): the Gemma 4 assistant reads the main model's SJ-KVaRN cache in place (SJMTP), so under -sm tensor its
     // attention must be laid out like the main model's: replicated when the main attention is replicated, split by the
     // same KV heads when it is head-split. Before this its Q was split by heads over a replicated cache, so each card
@@ -10126,6 +10220,10 @@ common_speculative_init_result::common_speculative_init_result(
         mparams.sjkv_heads_veto = true;
     }
     auto cparams = common_context_params_to_llama(params);
+    if (params.speculative.draft.compact_moe) {
+        cparams.compact_draft_moe_cache_bytes = (size_t) params.speculative.draft.compact_moe_cache_mib << 20;
+        cparams.compact_draft_moe_mtp_only    = !has_draft;
+    }
     if (params.speculative.draft.dflash2_tune && std::getenv("LLAMA_DSPINE_PIPE") == nullptr) {
         cparams.dspine_pipe_mode = 1;
     }

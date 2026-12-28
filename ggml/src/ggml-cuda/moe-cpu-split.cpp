@@ -1591,6 +1591,16 @@ bool moe_cs_start(moe_cs_job * job, const float * x, size_t x_stride, float * ou
 #endif
     int hw_free = !avail.empty() ? (int) avail.size() : (int) std::max(1u, std::thread::hardware_concurrency() / 2 - 1);
     if (allowed_only && avail.empty() && !cores.empty()) { hw_free = std::max(1, (int) cores.size() - 1); }
+    // LLAMA_MOE_CPU_THREADS_CAP=1 (default 0): default threads <= clamp(physical cores / 2, 1, 16), cores counted before the skips above
+    if (env_int("LLAMA_MOE_CPU_THREADS_CAP", 0, 0, 1) != 0) {
+        const int n_phys = !cores.empty() ? (int) cores.size() : (int) std::thread::hardware_concurrency() / 2;
+        const int cap = std::max(1, std::min(n_phys / 2, 16));
+        const char * thr_env = getenv("GGML_MOE_CPU_SPLIT_THREADS");
+        if (cap < hw_free && !(thr_env && *thr_env)) {
+            fprintf(stderr, "[moe-cpu-split] LLAMA_MOE_CPU_THREADS_CAP=1: %d -> %d worker threads (%d physical cores)\n", std::min(hw_free, 64), cap, n_phys);
+        }
+        hw_free = std::min(hw_free, cap);
+    }
     s.threads = env_int("GGML_MOE_CPU_SPLIT_THREADS", hw_free, 1, 64);
     s.own_xq = s.item_barrier && env_int("GGML_MOE_CPU_SPLIT_OWN_XQ", 0, 0, 1) != 0;
     s.flow = s.item_barrier && env_int("GGML_MOE_CPU_SPLIT_FLOW", 0, 0, 1) != 0;

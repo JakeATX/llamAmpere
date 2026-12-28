@@ -26,8 +26,9 @@ enum ggml_cuda_ait5v_glu_op {
 bool ggml_cuda_ait5v_glu_enabled();
 bool ggml_cuda_ait5v_group_enabled();
 bool ggml_cuda_ait5v_ef_enabled();
+int64_t ggml_cuda_ait5v_small_max_n();
 
-// Y[i][n*ldy[i] + m] = W[i] x for n members (n <= GGML_CUDA_AIT5V_GRP_MAX) at 1 <= N <= 16, all with row length K
+// Y[i][n*ldy[i] + m] = W[i] x for n members (n <= GGML_CUDA_AIT5V_GRP_MAX) at 1 <= N <= small_max_n(), all with row length K
 void ggml_cuda_ait5v_mm_small(
         const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
         int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, cudaStream_t stream);

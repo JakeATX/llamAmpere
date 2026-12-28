@@ -7,6 +7,7 @@
 #include "llama-lsa.h"
 #include "llama-moe-arena.h"
 #include "llama-moe-ram-tier.h"
+#include "llama-compact-draft-moe.h"
 #include "llama-sampler.h"
 
 // minimum number of output rows reserved at context creation (covers MTP verification widths)
@@ -1890,6 +1891,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.moe_cache_auto      = llama_moe_cache_auto_allowed(params.moe_cache_size, cparams.moe_cache_mode);
     cparams.moe_cache_size      = params.moe_cache_size == SIZE_MAX ? 0 : params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.compact_draft_moe_cache_bytes = params.compact_draft_moe_cache_bytes;
+    cparams.compact_draft_moe_mtp_only    = params.compact_draft_moe_mtp_only;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -2997,11 +3000,15 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const bool ink_tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on();
         const bool dsv41_ep2  = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on();
         const bool tsplit_cache = ink_tsplit || dsv41_ep2;
+        const llama_moe_cache_layer_scope tgt_moe_scope =
+                (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.hparams.n_layer_nextn > 0)
+                ? LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY
+                : LLAMA_MOE_CACHE_SCOPE_ALL;
         std::vector<std::pair<ggml_backend_dev_t, size_t>> moe_cache_dev_budgets;
         if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() &&
                 (model.split_mode() != LLAMA_SPLIT_MODE_TENSOR || tsplit_cache)) {
             const char * auto_env = getenv("LLAMA_MOE_CACHE_AUTO");
-            const size_t host_bytes = (auto_env && strcmp(auto_env, "0") == 0) ? 0 : llama_moe_cache_host_expert_bytes(model);
+            const size_t host_bytes = (auto_env && strcmp(auto_env, "0") == 0) ? 0 : llama_moe_cache_host_expert_bytes(model, tgt_moe_scope);
             int n_gpu = 0;
             ggml_backend_dev_t gpu = nullptr;
             for (const auto & d : model.devices) {
@@ -3193,6 +3200,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     const size_t nd_m = model.devices.size();
                     std::vector<size_t> layer_dev_idx(model.layers.size(), nd_m);
                     for (size_t il = 0; il < model.layers.size(); ++il) {
+                        if (tgt_moe_scope == LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY && il >= model.hparams.n_layer()) {
+                            continue;
+                        }
                         ggml_backend_dev_t ldev = model.dev_layer(il);
                         size_t di = nd_m;
                         for (size_t i = 0; i < nd_m; ++i) {
@@ -3315,7 +3325,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             if (dm && dm[0] && !dm_ok) {
                 LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_DEV_MIB='%s' does not parse: ignored for the env-only cache\n", __func__, dm);
             }
-            if ((dm_ok || (sl && atoi(sl) > 0)) && llama_moe_cache_host_expert_bytes(model) > 0) {
+            if ((dm_ok || (sl && atoi(sl) > 0)) && llama_moe_cache_host_expert_bytes(model, tgt_moe_scope) > 0) {
                 cparams.moe_cache_size = 1024*1024; // the cache reads the env vars for the actual sizes
             }
         }
@@ -3506,12 +3516,89 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 kv_lend_banks = body_has_tail || idx_has_tail;
             }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size,
-                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets, kv_lend_banks);
+                    cparams.moe_cache_cpu_share, ploan, cparams.moe_prefetch, moe_cache_dev_budgets, kv_lend_banks,
+                    tgt_moe_scope, /*compact_drafter=*/false);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {
                 moe_cache->set_op_offload(cparams.op_offload); // read only by LLAMA_MOE_CACHE_FEWROW_CPU
                 moe_cache->calibrate(cparams.n_threads, cparams.n_threads_batch); // no-op unless SPLITCAL flags are set
+            }
+        }
+        // Compact Partial MoE Drafter: give the draft context its own bounded hot-expert GPU cache
+        // while cold drafter experts remain in pinned host RAM (zero interference with trunk MoE cache,
+        // hard-clamped against headed/fit VRAM margins so it never OOMs).
+        if (!moe_cache && !model.no_alloc() && cparams.compact_draft_moe_cache_bytes > 0 &&
+                model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+            const llama_moe_cache_layer_scope dft_scope = cparams.compact_draft_moe_mtp_only
+                    ? LLAMA_MOE_CACHE_SCOPE_MTP_ONLY
+                    : LLAMA_MOE_CACHE_SCOPE_ALL;
+            const size_t dft_host_bytes = llama_moe_cache_host_expert_bytes(model, dft_scope);
+            const size_t dft_one_bytes  = llama_moe_cache_single_expert_bytes(model, dft_scope);
+            ggml_backend_dev_t dft_gpu = nullptr;
+            for (ggml_backend_t backend : backend_ptrs) {
+                if (backend == backend_tsplit_sampler) { continue; }
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+                if (dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                    dft_gpu = dev;
+                    break;
+                }
+            }
+            if (dft_host_bytes > 0 && dft_gpu != nullptr) {
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(dft_gpu, &free_b, &total_b);
+                const uint32_t eff_fit_margin = cparams.fit_margin_free_mib > 0
+                        ? cparams.fit_margin_free_mib
+                        : (compute_peer != nullptr
+                            ? compute_peer->cparams.fit_margin_free_mib
+                            : (params.ctx_other != nullptr ? params.ctx_other->cparams.fit_margin_free_mib : 0u));
+                const llama_smallfit_cfg sf = llama_smallfit_get();
+                const double keep_mib = std::max({
+                    256.0,
+                    eff_fit_margin > 0 ? (double) eff_fit_margin + 128.0 : 0.0,
+                    sf.on ? llama_smallfit_keep_mib(sf) : 0.0,
+                });
+                const size_t keep_free_b = (size_t) (keep_mib * 1024.0 * 1024.0);
+                const size_t want_bytes = llama_compact_draft_moe_clamp_runtime_bytes(
+                        cparams.compact_draft_moe_cache_bytes,
+                        dft_host_bytes,
+                        dft_one_bytes,
+                        model.hparams.n_expert_used_max(),
+                        free_b,
+                        keep_free_b);
+                if (want_bytes > 0) {
+                    moe_cache = std::make_unique<llama_moe_cache>(
+                            model, /*no_alloc=*/false, backend_ptrs, backend_buft,
+                            want_bytes, /*cpu_share=*/0.0f, /*ploan=*/false, /*moe_prefetch=*/0,
+                            /*dev_budgets=*/std::vector<std::pair<ggml_backend_dev_t, size_t>>{},
+                            /*kv_lend_banks=*/false, dft_scope, /*compact_drafter=*/true);
+                    if (moe_cache->size() == 0) {
+                        moe_cache.reset();
+                    } else {
+                        moe_cache->set_op_offload(cparams.op_offload);
+                        size_t free_after = 0, total_after = 0;
+                        ggml_backend_dev_memory(dft_gpu, &free_after, &total_after);
+                        LLAMA_LOG_WARN("%s: [COMPACT-MOE-DRAFTER] active: hot-expert GPU cache %.1f MiB "
+                                "(%zu/%zu hot experts in VRAM, %.1f MiB cold in host RAM, "
+                                "free VRAM %.0f -> %.0f MiB, keep-free %.0f MiB, scope=%s; "
+                                "LLAMA_COMPACT_MOE_DRAFTER=0 disables)\n",
+                                __func__,
+                                moe_cache->allocated_bytes() / 1048576.0,
+                                moe_cache->total_slots(),
+                                moe_cache->total_host_experts(),
+                                dft_host_bytes / 1048576.0,
+                                free_b / 1048576.0,
+                                free_after / 1048576.0,
+                                keep_mib,
+                                dft_scope == LLAMA_MOE_CACHE_SCOPE_MTP_ONLY ? "mtp" : "external-draft");
+                    }
+                } else {
+                    LLAMA_LOG_WARN("%s: [COMPACT-MOE-DRAFTER] insufficient VRAM headroom for hot-expert GPU cache "
+                            "(free %.0f MiB, keep-free %.0f MiB, req %.0f MiB); drafter experts stay on host RAM\n",
+                            __func__, free_b / 1048576.0, keep_mib,
+                            cparams.compact_draft_moe_cache_bytes / 1048576.0);
+                }
             }
         }
         // [PEERX] GGML_PEER_EXPERTS=1 (default off): the target context's host expert layers on a second card
@@ -6197,8 +6284,14 @@ void llama_context::sched_reserve_boot() {
         moe_cache.reset();
         cparams.moe_cache_size = bytes;
         if (bytes > 0) {
+            const llama_moe_cache_layer_scope boot_scope =
+                    (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.hparams.n_layer_nextn > 0)
+                    ? LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY
+                    : LLAMA_MOE_CACHE_SCOPE_ALL;
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, bytes,
-                    cparams.moe_cache_cpu_share, moe_boot.ploan, cparams.moe_prefetch);
+                    cparams.moe_cache_cpu_share, moe_boot.ploan, cparams.moe_prefetch,
+                    /*dev_budgets=*/std::vector<std::pair<ggml_backend_dev_t, size_t>>{},
+                    /*kv_lend_banks=*/false, boot_scope, /*compact_drafter=*/false);
             if (moe_cache->size() == 0) {
                 moe_cache.reset();
             } else {
@@ -7347,7 +7440,8 @@ int32_t llama_sj_kvarn_ckpt_sealed_end(const uint8_t * data, size_t size, llama_
         }
     }
     memcpy(t, data + size - sizeof(t), sizeof(t));
-    if (t[2] != LLAMA_SJ_KVARN_CKPT_END_MAGIC || t[0] > t[1]) {
+    // Before the sink is full, state_write_sj_ckpt writes B = S > n (matched by state_read_sj_ckpt).
+    if (t[2] != LLAMA_SJ_KVARN_CKPT_END_MAGIC || t[0] > (uint32_t) INT32_MAX) {
         return -1;
     }
     if (pos_end) {
@@ -10587,6 +10681,10 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
         LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: GGML_MOE_CACHE_MTP_SHARED=1 shares the target expert cache\n", __func__);
         return false;
     }
+    if (moe_cache != nullptr) {
+        LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled: compact partial MoE drafter cache is active\n", __func__);
+        return false;
+    }
 
     ggml_backend_buffer_type_t dev_buft  = ggml_backend_get_default_buffer_type(be_dft);
     ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev_dft);
@@ -13410,7 +13508,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                  compute_peer->decode_phase == LLAMA_DECODE_PHASE_PROMPT);
         if (ink_loan && sched_reserve_tokens == ink_loan_rows && !defer_peer_loan) {
             pp_overlap_pending_loan = false;
-            const size_t cap  = llama_moe_cache_host_expert_bytes(model) + (size_t(64) << 20);
+            const llama_moe_cache_layer_scope loan_scope =
+                    (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.hparams.n_layer_nextn > 0)
+                    ? LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY
+                    : LLAMA_MOE_CACHE_SCOPE_ALL;
+            const size_t cap  = llama_moe_cache_host_expert_bytes(model, loan_scope) + (size_t(64) << 20);
             if (ink_swa_kv && !ink_swa_small && ink_loan_stays(false)) {
                 // fork (SWA-GROW): the cells past n_swa + the loan rows go to the cache, when the loan grows with them,
                 // the cache is short of its cap without them, and this call stays on the loan (no shrink-then-regrow)
@@ -16176,9 +16278,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     decode_call_phase = tagged;
-    // [CACHE-PRIOR] the router prior is for a call the caller tagged GENERATION only (one-shot like the tag)
+    // [CACHE-PRIOR] the router prior is for a call the caller tagged GENERATION only (one-shot like the tag;
+    // compact drafter contexts also activate on small non-PROMPT draft calls after hot-cache warm-up)
     if (moe_cache) {
-        moe_cache->cache_prior_set_decode(tagged == LLAMA_DECODE_PHASE_GENERATION);
+        const bool prior_gen_tag = (tagged == LLAMA_DECODE_PHASE_GENERATION) ||
+                (moe_cache->is_compact_drafter() &&
+                 tagged != LLAMA_DECODE_PHASE_PROMPT &&
+                 decode_phase != LLAMA_DECODE_PHASE_PROMPT);
+        moe_cache->cache_prior_set_decode(prior_gen_tag);
     }
     struct moe_keep_reset {
         llama_context * ctx;
@@ -16277,7 +16384,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_outputs_all = balloc->get_n_outputs();
     // [CACHE-PRIOR] the 1..LLAMA_MOE_CACHE_PRIOR_MAX_TOKENS row limit is a property of the whole call, not of its microbatches
     if (moe_cache) {
-        moe_cache->cache_prior_set_decode(llama_moe_cache_prior_call_ok(tagged == LLAMA_DECODE_PHASE_GENERATION, (int64_t) n_tokens_all));
+        const bool prior_gen_tag = (tagged == LLAMA_DECODE_PHASE_GENERATION) ||
+                (moe_cache->is_compact_drafter() &&
+                 tagged != LLAMA_DECODE_PHASE_PROMPT &&
+                 decode_phase != LLAMA_DECODE_PHASE_PROMPT &&
+                 n_tokens_all <= 8);
+        moe_cache->cache_prior_set_decode(llama_moe_cache_prior_call_ok(prior_gen_tag, (int64_t) n_tokens_all));
     }
 
     // [PLEPF] start reading the PLE pages of a prompt call; stopped when the call returns
@@ -24173,6 +24285,8 @@ llama_context_params llama_context_default_params() {
         /*.kv_tier_mode                =*/ -1,
         /*.kv_gpu_tokens_explicit      =*/ false,
         /*.no_lsa                      =*/ false,
+        /*.compact_draft_moe_cache_bytes =*/ 0,
+        /*.compact_draft_moe_mtp_only    =*/ false,
     };
 
     return result;

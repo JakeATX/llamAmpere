@@ -21,6 +21,7 @@
 #include "llama-moe-cache-lru.h"
 #include "llama-moe-cache-code-det.h"
 #include "llama-moe-idle-prefetch.h"
+#include "llama-compact-draft-moe.h"
 #include "llama-batch.h"
 #include "ggml-h2d-budget.h"
 #include "ggml-defaults.h"
@@ -140,13 +141,21 @@ static bool llama_moe_cache_backend_supports_layer(
 
 // fork (INKSMALL2): bytes of host-resident experts the cache could hold, each looped (shared) layer counted once.
 // Used by the context to size the cache when --moe-cache-mib is not given. 0 = no layer keeps all experts on the host.
-size_t llama_moe_cache_host_expert_bytes(const llama_model & model) {
+size_t llama_moe_cache_host_expert_bytes(const llama_model & model, llama_moe_cache_layer_scope scope) {
     if (model.hparams.n_expert == 0) {
         return 0;
     }
+    const size_t n_trunk = model.hparams.n_layer();
     size_t total = 0;
     std::vector<std::vector<ggml_tensor *>> seen;
-    for (const auto & layer : model.layers) {
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        if (scope == LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY && il >= n_trunk) {
+            continue;
+        }
+        if (scope == LLAMA_MOE_CACHE_SCOPE_MTP_ONLY && il < n_trunk) {
+            continue;
+        }
+        const auto & layer = model.layers[il];
         for (int b = 0; b < (layer.has_moe_bucket_split() ? 2 : 1); ++b) {
             auto experts = llama_moe_cache_layer_experts_bucket(layer, b == 1);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight) ||
@@ -160,6 +169,36 @@ size_t llama_moe_cache_host_expert_bytes(const llama_model & model) {
         }
     }
     return total;
+}
+
+size_t llama_moe_cache_single_expert_bytes(const llama_model & model, llama_moe_cache_layer_scope scope) {
+    if (model.hparams.n_expert == 0) {
+        return 0;
+    }
+    const size_t n_trunk = model.hparams.n_layer();
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        if (scope == LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY && il >= n_trunk) {
+            continue;
+        }
+        if (scope == LLAMA_MOE_CACHE_SCOPE_MTP_ONLY && il < n_trunk) {
+            continue;
+        }
+        const auto & layer = model.layers[il];
+        for (int b = 0; b < (layer.has_moe_bucket_split() ? 2 : 1); ++b) {
+            auto experts = llama_moe_cache_layer_experts_bucket(layer, b == 1);
+            if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                continue;
+            }
+            size_t one = 0;
+            for (const ggml_tensor * t : experts) {
+                one += t->nb[1] * t->ne[1];
+            }
+            if (one > 0) {
+                return one;
+            }
+        }
+    }
+    return 0;
 }
 
 static bool llama_moe_cache_is_host_weight_with_data(const ggml_tensor * t) {
@@ -1207,6 +1246,9 @@ struct llama_moe_cache::impl {
     mutable bool            prior_code_dyn_logged = false;
     bool     prior_on         = false;
     bool     prior_engaged_logged = false;
+    bool     prior_compact_warmup_gate = false;
+    int32_t  prior_compact_warmup_pct  = 100;
+    bool     prior_compact_warm_logged = false;
     bool     prior_dirty_all  = false;
     int32_t  prior_n_expert   = 0;
     uint64_t prior_last_ram_gen = 0;
@@ -1813,16 +1855,19 @@ struct llama_moe_cache::impl {
     impl() : n_expert_used(1) {}
 #endif
 
+    bool    compact_drafter = false;
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
-         const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks) :
+         const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks,
+         llama_moe_cache_layer_scope scope, bool compact_drafter_in) :
             n_expert_used(model.hparams.n_expert_used_max()),
             n_model_layers(model.layers.size()),
             n_target_layers(model.hparams.n_layer()),
             layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
             cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
-            kv_lend_on(kv_lend_banks),
-            kvtail_blocks_og(kvtail_on && !kv_lend_banks),
-            ssd_b2_state(model.has_moe_bucket_splits ? model.layers.size() : 0) {
+            kv_lend_on(!compact_drafter_in && kv_lend_banks),
+            kvtail_blocks_og(!compact_drafter_in && kvtail_on && !kv_lend_banks),
+            ssd_b2_state(model.has_moe_bucket_splits ? model.layers.size() : 0),
+            compact_drafter(compact_drafter_in) {
         auto cache_layer_experts = [&](size_t cil) {
             return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], cil >= n_model_layers);
         };
@@ -1856,7 +1901,9 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("MoE cache requires a MoE model");
         }
 
-        ux.from_env((int32_t) n_model_layers); // fork (INKCACHEUX) GS1
+        if (!compact_drafter) {
+            ux.from_env((int32_t) n_model_layers); // fork (INKCACHEUX) GS1
+        }
         const char * loop_share_env = getenv("LLAMA_MOE_CACHE_LOOP_SHARE");
         const bool loop_share = loop_share_env == nullptr || strcmp(loop_share_env, "0") != 0;
         canon.resize(layers.size());
@@ -1889,6 +1936,12 @@ struct llama_moe_cache::impl {
         const bool native_cpu_exl3 = cpu_exl3 && strcmp(cpu_exl3, "1") == 0;
         for (size_t il = 0; il < layers.size(); ++il) {
             const size_t model_il = il % n_model_layers;
+            if (scope == LLAMA_MOE_CACHE_SCOPE_TRUNK_ONLY && model_il >= n_target_layers) {
+                continue;
+            }
+            if (scope == LLAMA_MOE_CACHE_SCOPE_MTP_ONLY && model_il < n_target_layers) {
+                continue;
+            }
             auto experts = cache_layer_experts(il);
             if (experts.empty() ||
                 (native_cpu_exl3 && std::any_of(experts.begin(), experts.end(), [](const ggml_tensor * t) { return ggml_exl3_bits(t->type) != 0; })) ||
@@ -2013,6 +2066,25 @@ struct llama_moe_cache::impl {
         cpu_tier_on = !tsplit && ((cpu_share > 0.0f && !det_on) || round_on || fewrow_r > 0);
         n_zero = (cpu_tier_on || (!tsplit && ssd_skip_budget > 0.0f && !og_skip_on)) // og_skip_on: the device skip needs no zero slots (they would switch ONEGRAPH off)
             ? std::min<int32_t>(n_expert_used, 64) : 0; // merge: cache + prompt + ssd-skip zero-slot users
+        if (compact_drafter) {
+            // Compact MoE drafter uses its own dedicated routing policy (never inherits trunk LLAMA_MOE_CACHE_PRIOR_*).
+            // Default: dynamic warm-up (100% unbiased until hot GPU slots populate) -> zero-PCIe-miss resident-only
+            // draft routing (100% lossless for verified target output because verification uses exact target p/q).
+            const auto routing = llama_compact_draft_moe_routing_from_env();
+            prior_vram_bonus = routing.bonus;
+            prior_ram_bonus  = 0.0f;
+            prior_protect_top = 0;
+            prior_margin_tau  = 0.0f;
+            prior_compact_warmup_gate = routing.wait_until_warm;
+            prior_compact_warmup_pct  = routing.warmup_pct;
+            prior_n_expert = (int32_t) model.hparams.n_expert;
+            prior_on       = (prior_vram_bonus > 0.0f) && prior_n_expert > 0 && (!tsplit || ep2);
+            if (prior_on && !no_alloc) {
+                LLAMA_LOG_WARN("%s: [COMPACT-MOE-DRAFTER] draft router policy=%s (vram_bonus=%.1f, warmup_pct=%d%%; "
+                        "prompt/warm-up unbiased, steady-state drafting zero-PCIe-miss)\n",
+                        __func__, routing.mode_name, prior_vram_bonus, prior_compact_warmup_pct);
+            }
+        } else {
         prior_vram_bonus = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_BONUS");
         prior_ram_bonus  = parse_prior_env("LLAMA_MOE_CACHE_PRIOR_RAM_BONUS");
         prior_protect_top = 0;
@@ -2160,6 +2232,7 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        }
         if (ssd_skip_budget > 0.0f && og_skip_on && !no_alloc) {
             LLAMA_LOG_WARN("%s: [OG-SKIP] low-weight cold-route skipping on the DEVICE inside ONEGRAPH (decode only, lossy): rank_floor=%d budget=%.2f, unscaled weights\n",
                     __func__, ssd_skip_rank_floor, ssd_skip_budget);
@@ -2184,15 +2257,15 @@ struct llama_moe_cache::impl {
         const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
         // fork: exact Nano lookups use the demand bank itself, with capacity checked for the entire ubatch.
         const char * spec = getenv("LLAMA_NANO_SPEC_CACHE");
-        og_verify = model.arch == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0;
+        og_verify = !compact_drafter && model.arch == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0;
         arc_on = llama_moe_cache_arc_enabled();
         belady_cfg = llama_moe_belady_config::from_env();
-        const bool want_idle_pf = llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
-        if (llama_moe_idle_prefetch_enabled() && !want_idle_pf) {
+        const bool want_idle_pf = !compact_drafter && llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
+        if (!compact_drafter && llama_moe_idle_prefetch_enabled() && !want_idle_pf) {
             LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 ignored: this architecture submits ONEGRAPH prefetch only with --moe-prefetch\n", __func__);
         }
-        const bool exact_placement = llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
-        const bool exact_pf_active_cfg = (model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement);
+        const bool exact_placement = !compact_drafter && llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
+        const bool exact_pf_active_cfg = (!compact_drafter && model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement);
         if (want_idle_pf && exact_pf_active_cfg) {
             LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 deferred while LLAMA_NANO_EXACT_PF=1 is active "
                     "(exact-PF uses its own router-first copy stream; idle-PF currently hooks the ONEGRAPH staging ring)\n", __func__);
@@ -2216,7 +2289,7 @@ struct llama_moe_cache::impl {
         if (early_explicit && early_req && !has_parallel_moe_shortcut && !no_alloc) {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] LLAMA_MOE_OG_EARLY_DEMAND=1 ignored: model has no pre-attention parallel MoE shortcut (hc_moe_read)\n", __func__);
         }
-        og_early = early_eligible && early_req && has_parallel_moe_shortcut;
+        og_early = !compact_drafter && early_eligible && early_req && has_parallel_moe_shortcut;
         if (og_early && moe_prefetch != 0 && !no_alloc) {
             LLAMA_LOG_WARN("%s: [ONEGRAPH] exact early demand active and supersedes predictive ONEGRAPH-PF (--moe-prefetch %d); set LLAMA_MOE_OG_EARLY_DEMAND=0 to use predictive prefetch\n",
                     __func__, moe_prefetch);
@@ -2224,7 +2297,7 @@ struct llama_moe_cache::impl {
         if (og_early || og_verify) {
             og_id_limit = GGML_MOE_OG_RECORD_IDS;
         }
-        if (!og_early && (moe_prefetch != 0 || want_idle_pf) && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+        if (!compact_drafter && !og_early && (moe_prefetch != 0 || want_idle_pf) && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 ram_tier == nullptr &&
                 !exact_pf_active_cfg &&
@@ -2244,7 +2317,7 @@ struct llama_moe_cache::impl {
             }
             n_pf = GGML_MOE_OG_PF_SETS * og_pf_budget;
         }
-        if (og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
+        if (!compact_drafter && og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
                 model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && exact_placement &&
                 llama_moe_og::mode(model.nano_og_auto) == 1) {
@@ -2859,7 +2932,7 @@ struct llama_moe_cache::impl {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
         const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
-        const bool want_exact_pf = model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
+        const bool want_exact_pf = !compact_drafter && model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
                 llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
         const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !(kvtail_ok && kvtail_blocks_og)) || nano_auto);
         if (want_og == 0) {
@@ -3023,7 +3096,7 @@ struct llama_moe_cache::impl {
             const int32_t id = active_ids[0];
             auto merged = collect_merged_pins(-1);
             const bool exact_pf_arg = want_exact_pf && want_og == 1;
-            const bool want_cs = llama_moe_og_cpu_pool::enabled() && want_og == 1 && !exact_pf_arg &&
+            const bool want_cs = !compact_drafter && llama_moe_og_cpu_pool::enabled() && want_og == 1 && !exact_pf_arg &&
                     ram_tier == nullptr && model.arch == LLM_ARCH_NEMOCHONK;
             og_devs[id].reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
@@ -8691,8 +8764,29 @@ bool llama_moe_cache::test_rejected_resize() {
 #endif
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, bool ploan, int32_t moe_prefetch,
-                                 const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ploan, moe_prefetch, dev_budgets, kv_lend_banks)) {
+                                 const std::vector<std::pair<ggml_backend_dev_t, size_t>> & dev_budgets, bool kv_lend_banks,
+                                 llama_moe_cache_layer_scope scope, bool compact_drafter) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ploan, moe_prefetch, dev_budgets, kv_lend_banks, scope, compact_drafter)) {
+}
+
+size_t llama_moe_cache::total_slots() const {
+    size_t n = 0;
+    for (const auto & g : pimpl->groups) {
+        if (g.n_slots > 0) {
+            n += (size_t) g.n_slots;
+        }
+    }
+    return n;
+}
+
+size_t llama_moe_cache::total_host_experts() const {
+    size_t n = 0;
+    for (const auto & g : pimpl->groups) {
+        if (g.n_slots > 0 && !g.ref.empty() && g.ref[0] != nullptr) {
+            n += (size_t) g.n_canon * (size_t) g.ref[0]->ne[2];
+        }
+    }
+    return n;
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -9260,6 +9354,10 @@ bool llama_moe_cache::cache_prior_enabled() const {
     return pimpl->prior_on;
 }
 
+bool llama_moe_cache::is_compact_drafter() const {
+    return pimpl->compact_drafter;
+}
+
 int32_t llama_moe_cache::cache_prior_protect_top() const {
     return pimpl->prior_code_cfg.enabled ? pimpl->prior_code_cfg.protect_low : pimpl->prior_protect_top;
 }
@@ -9348,15 +9446,56 @@ float llama_moe_cache::cache_prior_exec_begin_ex(
     {
         // Quiesce and hold active ONEGRAPH workers while reading slot_map & updating prior_res_snap (zero-cost when ONEGRAPH is off).
         const impl::og_guard og_lock = on ? m.og_hold(false) : impl::og_guard{};
-        if (on) {
+        if (on && m.prior_compact_warmup_gate) {
+            int64_t total_slots  = 0;
+            int64_t filled_slots = 0;
+            bool    all_layers_ready = true;
+            for (const impl::group & g : m.groups) {
+                if (g.n_slots <= 0) {
+                    continue;
+                }
+                total_slots += g.n_slots;
+                for (int32_t cil : g.layers) {
+                    if (m.canon[(size_t) cil] != cil) {
+                        continue;
+                    }
+                    const int32_t * sm = g.lru.slot_map[(size_t) cil];
+                    int64_t layer_filled = 0;
+                    if (sm != nullptr) {
+                        for (int32_t e = 0; e < g.lru.n_expert; ++e) {
+                            if (sm[e] >= 0 && sm[e] < g.n_slots) {
+                                layer_filled++;
+                            }
+                        }
+                    }
+                    filled_slots += layer_filled;
+                    if (layer_filled < m.n_expert_used) {
+                        all_layers_ready = false;
+                    }
+                }
+            }
+            const int64_t need_slots = std::max<int64_t>(
+                    m.n_expert_used,
+                    (total_slots * std::clamp<int64_t>(m.prior_compact_warmup_pct, 10, 100) + 99) / 100);
+            if (total_slots <= 0 || !all_layers_ready || filled_slots < need_slots) {
+                eff_scale = 0.0f;
+            } else if (!m.prior_compact_warm_logged) {
+                m.prior_compact_warm_logged = true;
+                LLAMA_LOG_WARN("%s: [COMPACT-MOE-DRAFTER] hot cache warm (%lld/%lld slots populated) -> "
+                        "resident-only zero-PCIe-miss draft routing ACTIVE\n",
+                        __func__, (long long) filled_slots, (long long) total_slots);
+            }
+        }
+        const bool apply_prior = on && eff_scale > 0.0f;
+        if (apply_prior) {
             m.cache_prior_prepare_pending(to_upload);
             m.cache_prior_snapshot();
         }
         {
             std::lock_guard<std::mutex> plk(m.prior_og_mu);
-            m.prior_exec_on = on;
+            m.prior_exec_on = apply_prior;
             std::fill(m.prior_layer_on.begin(), m.prior_layer_on.end(), 0u);
-            if (on) {
+            if (apply_prior) {
                 for (int32_t il : layers) {
                     if (il >= 0 && (size_t) il < m.prior_layer_on.size()) {
                         m.prior_layer_on[(size_t) il] = 1u;

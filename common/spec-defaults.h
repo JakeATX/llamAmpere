@@ -97,3 +97,6 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params);
 // Shared copy-tail / copy-first / copy-snap resolution used at load time and on DFlash 2 -> MTP fallback.
 void common_speculative_resolve_copy(common_params & params, bool log = true);
 
+// Plan Compact Partial MoE Drafter placement & VRAM cache budget from GGUF header metadata (no tensor allocation).
+// Works generically for both built-in MoE MTP drafters and external -md MoE drafters on 10-12 GB cards.
+bool common_speculative_plan_compact_moe(common_params & params);

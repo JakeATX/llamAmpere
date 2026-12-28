@@ -1521,6 +1521,7 @@ struct ggml_cuda_graph {
     bool warmup_complete = false;
     uint64_t uid = 0;
     uint64_t moe_cache_generation = 0;
+    uint64_t pool_leg_generation = 0; // legacy (non-VMM) pool frees seen when this graph was last looked up
     uint64_t lsa_j3_generation = 0; // GGML_CUDA_LSA_J3_GRAPHS: see ggml_cuda_lsa_j3_generation
     std::vector<int> chunk_cut_node; // GGML_CUDA_LSA_AHEAD_GRAPHS: first node of each tail chunk (empty unless the flag is on)
     int64_t last_used_time = 0;

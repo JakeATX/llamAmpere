@@ -2014,6 +2014,9 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
         s.params_dft.tensor_buft_overrides.push_back({nullptr, nullptr});
     }
     s.mparams_dft = common_model_params_to_llama(s.params_dft);
+    if (params.speculative.draft.compact_moe && has_draft) {
+        s.mparams_dft.compact_draft_moe_mode = params.speculative.draft.compact_moe_load_mode;
+    }
     // fork (SJKVG4): the Gemma 4 assistant reads the main model's SJ-KVaRN cache in place (SJMTP), so under -sm tensor its
     // attention must be laid out like the main model's: replicated when the main attention is replicated, split by the
     // same KV heads when it is head-split. Before this its Q was split by heads over a replicated cache, so each card
@@ -2046,6 +2049,10 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
     }
     if (force_single_parallel_dft || !spec_mtp) {
         s.cparams_dft.n_parallel = 1;
+    }
+    if (params.speculative.draft.compact_moe) {
+        s.cparams_dft.compact_draft_moe_cache_bytes = (size_t) params.speculative.draft.compact_moe_cache_mib << 20;
+        s.cparams_dft.compact_draft_moe_mtp_only    = !has_draft;
     }
 
     const char * shared_compute_env = std::getenv("LLAMA_SHARED_COMPUTE");
@@ -3180,8 +3187,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 cparams.moe_cache_size == 0 && params.moe_cache_size == 0 && common_moe_cache_auto_reserve_is_default()) {
             // fork (DFIT): the drafter/MTP loads after the target context; leave the fit's measurement of its weights + KV +
             // compute growth at the fitted ctx out of the auto-sized expert cache instead of only the fixed floor.
-            const size_t min_mib = has_draft ? 1400 : 256;
-            const size_t pad_mib = has_draft ? 64 : 0;
+            const bool compact_moe = params.speculative.draft.compact_moe;
+            const size_t min_mib = compact_moe
+                    ? (size_t) params.speculative.draft.compact_moe_reserve_mib
+                    : (size_t) (has_draft ? 1400 : 256);
+            const size_t pad_mib = compact_moe
+                    ? (size_t) params.speculative.draft.compact_moe_cache_mib + (has_draft ? 64u : 32u)
+                    : (size_t) (has_draft ? 64 : 0);
             const size_t mib = std::max<size_t>((extra_device_bytes + (1u << 20) - 1) / (1u << 20) + pad_mib, min_mib);
             params.moe_cache.auto_reserve_mib = (uint32_t) mib;
             common_moe_cache_auto_reserve_set(std::to_string(mib));
@@ -3661,6 +3673,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
                 "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
     }
+    // Plan Compact Partial MoE Drafter placement (10-12 GB cards, general across built-in MoE MTP & -md MoE drafters)
+    // before fit & model load so both --fit dry-run and real allocation keep drafter routed experts in host RAM.
+    common_speculative_plan_compact_moe(params);
+
     // Protect fit env mutations (LLAMA_MOE_ARENA, LLAMA_MOEPLACE, LLAMA_ELASTIC_KV_*) across the fit probe +
     // model load window so concurrent common_init_from_params() calls in the same process cannot race.
     std::unique_lock<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
@@ -3979,6 +3995,12 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     spec.types               = { COMMON_SPECULATIVE_TYPE_NONE };
                     spec.draft.mparams       = {};
                     spec.draft.dflash        = false;
+                    spec.draft.compact_moe             = false;
+                    spec.draft.compact_moe_load_mode   = 0;
+                    spec.draft.compact_moe_cache_mib   = 0;
+                    spec.draft.compact_moe_reserve_mib = 0;
+                    spec.draft.compact_moe_non_exp_mib = 0;
+                    spec.draft.compact_moe_exp_mib     = 0;
                     spec.auto_family_default = false;
                     spec.auto_file_default   = false;
                     spec.auto_qwen4_dflash2  = false;
@@ -5071,6 +5093,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.fit_ram         = params.fit_params || params.fit_ram_only;
     mparams.fit_ram_full_arena = params.fit_ram_only;
     mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
+    if (params.speculative.draft.compact_moe && !params.speculative.has_dft()) {
+        mparams.compact_draft_moe_mode = params.speculative.draft.compact_moe_load_mode;
+    }
     if (const std::string why = common_sjkv_heads_veto(params); !why.empty()) {
         mparams.sjkv_heads_veto = true;
         static bool logged = false;
@@ -5334,11 +5359,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     }
     if (params.moe_cache_size == 0 && !params.speculative.has_dft() && has_mtp && common_moe_cache_auto_reserve_is_default()) {
         // Built-in GPU MTP weights reside on the model before context creation; reserve at least 256 MiB for
-        // post-target MTP KV/idx/scratch, or any larger footprint measured by fit.
+        // post-target MTP KV/idx/scratch, or the compact MoE drafter hot-expert cache reserve, or fit's measurement.
         if (params.moe_cache.auto_reserve_mib == 0) {
             common_moe_cache_auto_reserve_dev_set("");
         }
-        const size_t mib = std::max<size_t>(256, params.moe_cache.auto_reserve_mib);
+        const size_t floor_mib = params.speculative.draft.compact_moe
+                ? (size_t) params.speculative.draft.compact_moe_reserve_mib
+                : 256u;
+        const size_t mib = std::max<size_t>(floor_mib, params.moe_cache.auto_reserve_mib);
         common_moe_cache_auto_reserve_set(std::to_string(mib));
     }
     if (params.moe_cache_size == 0 && params.speculative.has_dft() && common_moe_cache_auto_reserve_is_default()) {
@@ -5349,7 +5377,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
         if (params.moe_cache.auto_reserve_mib == 0) {
             common_moe_cache_auto_reserve_dev_set("");
         }
-        const size_t mib = std::max<size_t>(1400, params.moe_cache.auto_reserve_mib);
+        const size_t floor_mib = params.speculative.draft.compact_moe
+                ? (size_t) params.speculative.draft.compact_moe_reserve_mib
+                : 1400u;
+        const size_t mib = std::max<size_t>(floor_mib, params.moe_cache.auto_reserve_mib);
         common_moe_cache_auto_reserve_set(std::to_string(mib));
     }
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;

@@ -1,5 +1,6 @@
 #include "spec-xtree.h"
 
+#include "ggml-defaults.h"
 #include "spec-lattice.h"
 
 #include <algorithm>
@@ -33,6 +34,47 @@ bool common_spec_xtree_on() {
         return e && std::atoi(e) != 0;
     }();
     return env || g_xtree_force.load() != 0;
+}
+
+bool common_spec_xtree_mu_on() {
+    static const bool on = [] {
+        if (ggml_defaults_legacy()) {
+            return false;
+        }
+        const char * e = std::getenv("LLAMA_SPEC_XTREE_MU");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0; // opt-in for v0.9.4.1 (=1)
+    }();
+    return on;
+}
+
+int32_t common_spec_xtree_mu_max_users() {
+    static const int32_t max_u = [] {
+        if (const char * em = std::getenv("LLAMA_SPEC_XTREE_MU_MAX_USERS"); em && *em) {
+            return std::max(1, std::atoi(em));
+        }
+        if (const char * e = std::getenv("LLAMA_SPEC_XTREE_MU"); e && *e && std::atoi(e) > 0) {
+            return INT32_MAX; // explicit opt-in enables 4+ users too
+        }
+        return 3; // 4+ users held opt-in pending 4u ABBA vs v0.9.4
+    }();
+    return max_u;
+}
+
+int32_t common_spec_xtree_mu_rows(int32_t n_users) {
+    const auto & cfg = common_spec_xtree_get_cfg();
+    static const int32_t env_r = [] {
+        const char * e = std::getenv("LLAMA_SPEC_XTREE_MU_ROWS");
+        if (e == nullptr || *e == '\0') {
+            return 0;
+        }
+        return std::atoi(e);
+    }();
+    if (env_r > 0) {
+        return std::max(4, std::min(cfg.max_rows, env_r));
+    }
+    const int32_t u = std::max(2, n_users);
+    const int32_t r = std::max(4, std::min(8, 16 / u));
+    return std::min(cfg.max_rows, r);
 }
 
 static float xtree_env_f(const char * name, float def, float lo, float hi) {
@@ -80,7 +122,18 @@ const common_spec_xtree_cfg & common_spec_xtree_get_cfg() {
         c.log       = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_LOG", 1.0f, 0.0f, 2.0f);
         c.fit       = xtree_env_f("LLAMA_SPEC_XTREE_FIT", 1.0f, 0.0f, 1.0f) != 0.0f;
         c.fix_n     = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_FIX_N", 8.0f, 0.0f, 32.0f);
-        c.explore   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_EXPLORE", 64.0f, 0.0f, 100000.0f);
+        c.explore   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_EXPLORE", 256.0f, 0.0f, 100000.0f);
+        {
+            const char * md = std::getenv("LLAMA_SPEC_XTREE_MULTIDRAWN");
+            if (md == nullptr || *md == '\0') {
+                c.max_drawn = 0; // opt-in (=4); default v5 deterministic top-residual siblings win on 4K+ replies
+            } else {
+                const int v = std::atoi(md);
+                c.max_drawn = (v <= 0) ? 0 : (v == 1 ? 4 : std::min(8, v));
+            }
+        }
+        c.ts_extra   = xtree_env_f("LLAMA_SPEC_XTREE_TS_EXTRA", 0.90f, 0.2f, 2.0f);
+        c.trim_extra = xtree_env_f("LLAMA_SPEC_XTREE_TRIM_EXTRA", 0.01f, 0.0f, 0.5f);
         if (const char * rc = std::getenv("LLAMA_SPEC_XTREE_ROWCOST"); rc && *rc) {
             float lo = c.rowcost_lo, hi = c.rowcost_hi;
             const int n = std::sscanf(rc, "%f,%f", &lo, &hi);
@@ -321,41 +374,74 @@ static void xtree_row_scores(const float * row, int32_t k, int32_t pred, float t
     }
 }
 
-void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
-        int32_t f_top_k, float f_top_p, float f_min_p, std::vector<llama_token_data> & q, std::vector<float> * p_hat) {
+void common_spec_xtree_proposal_excl(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
+        int32_t f_top_k, float f_top_p, float f_min_p, const std::vector<llama_token> & excl,
+        std::vector<llama_token_data> & q, std::vector<float> * p_hat) {
     q.clear();
     std::vector<float> sc;
     xtree_row_scores(row, k, pred, temp, sc);
     const float * scores = sc.data();
     const float t_p = (std::isfinite(temp) && temp > 0.0f) ? temp : 1.0f;
     const float t_q = t_p * ((std::isfinite(ts) && ts > 0.0f) ? ts : 1.0f);
+    auto is_excl = [&](llama_token tok) {
+        for (const llama_token ex : excl) {
+            if (ex == tok) {
+                return true;
+            }
+        }
+        return false;
+    };
     float smax = -INFINITY;
     for (int32_t c = 0; c < k; ++c) {
-        smax = std::max(smax, scores[c]);
+        if (!is_excl((llama_token) row[c])) {
+            smax = std::max(smax, scores[c]);
+        }
+    }
+    if (!std::isfinite(smax)) {
+        if (p_hat) {
+            p_hat->assign((size_t) k, 0.0f);
+        }
+        return;
     }
     // the drafter's own law at the request temperature, and its nucleus (the request's cut, ranked by probability,
-    // ties: lower slot first; the top candidate always stays)
-    std::vector<float> ph((size_t) k);
+    // ties: lower slot first; the top non-excluded candidate always stays)
+    std::vector<float> ph((size_t) k, 0.0f);
     double z = 0.0;
     for (int32_t c = 0; c < k; ++c) {
-        ph[c] = std::exp((scores[c] - smax) / t_p);
-        z += ph[c];
+        if (!is_excl((llama_token) row[c])) {
+            ph[c] = std::exp((scores[c] - smax) / t_p);
+            z += ph[c];
+        }
+    }
+    if (!(z > 0.0)) {
+        if (p_hat) {
+            p_hat->assign((size_t) k, 0.0f);
+        }
+        return;
     }
     for (int32_t c = 0; c < k; ++c) {
         ph[c] = (float) (ph[c] / z);
     }
-    std::vector<uint8_t> keep((size_t) k, 1);
+    std::vector<uint8_t> keep((size_t) k, 0);
+    for (int32_t c = 0; c < k; ++c) {
+        if (!is_excl((llama_token) row[c])) {
+            keep[c] = 1;
+        }
+    }
     if (f_top_k > 0 || f_top_p < 1.0f || f_min_p > 0.0f) {
-        std::vector<int32_t> idx((size_t) k);
+        std::vector<int32_t> idx;
+        idx.reserve((size_t) k);
         for (int32_t c = 0; c < k; ++c) {
-            idx[c] = c;
+            if (keep[c]) {
+                idx.push_back(c);
+            }
         }
         std::stable_sort(idx.begin(), idx.end(), [&ph](int32_t a, int32_t b) { return ph[a] > ph[b]; });
         const float pmax = ph[idx[0]];
         float before = 0.0f;
-        for (int32_t r = 0; r < k; ++r) {
+        for (size_t r = 0; r < idx.size(); ++r) {
             const int32_t c = idx[r];
-            keep[c] = r == 0 || ((f_top_k <= 0 || r < f_top_k) && before <= f_top_p && ph[c] >= f_min_p * pmax);
+            keep[c] = r == 0 || ((f_top_k <= 0 || (int32_t) r < f_top_k) && before <= f_top_p && ph[c] >= f_min_p * pmax);
             before += ph[c];
         }
     }
@@ -366,7 +452,7 @@ void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, floa
             zk += keep[c] ? ph[c] : 0.0f;
         }
         for (int32_t c = 0; c < k; ++c) {
-            (*p_hat)[c] = keep[c] ? (float) (ph[c] / zk) : 0.0f;
+            (*p_hat)[c] = (keep[c] && zk > 0.0) ? (float) (ph[c] / zk) : 0.0f;
         }
     }
     // q: sharpened law over the nucleus, tail trimmed, renormalized
@@ -385,6 +471,9 @@ void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, floa
         }
         zq += e[c];
     }
+    if (!(zq > 0.0)) {
+        return;
+    }
     // ids ascending: the draw walks q in this order, so a seed's draft does not depend on the lattice slot order
     std::vector<int32_t> ord;
     ord.reserve((size_t) k);
@@ -398,6 +487,12 @@ void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, floa
     for (const int32_t c : ord) {
         q.push_back({ (llama_token) row[c], scores[c], (float) (e[c] / zq) });
     }
+}
+
+void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
+        int32_t f_top_k, float f_top_p, float f_min_p, std::vector<llama_token_data> & q, std::vector<float> * p_hat) {
+    static const std::vector<llama_token> empty_excl;
+    common_spec_xtree_proposal_excl(row, k, pred, temp, ts, trim, f_top_k, f_top_p, f_min_p, empty_excl, q, p_hat);
 }
 
 //
@@ -507,6 +602,14 @@ struct xnode {
     float       west = 0.0f;               // fitted take chance given the parent is reached (before the adapters)
     std::vector<xopt_fx> fx;               // ranked fixed candidates after the draw, opened in order
     size_t      fx_next = 0;
+    // exact sequential without-replacement multi-drawn children (m = 0..max_drawn-1)
+    std::vector<int32_t>                         drawn_nodes;
+    std::vector<llama_token>                     drawn_toks;
+    std::vector<std::vector<llama_token_data>>   drawn_qs;
+    float                                        rem_prob = 1.0f;
+    std::vector<llama_token_data>                next_q;
+    float                                        next_acc = 0.0f;
+    bool                                         sfx_pushed = false;
 };
 
 struct xopt {
@@ -541,6 +644,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
     // v5 fitted model (off: the online grid calibration and drafter-law estimates of v4)
     const common_spec_xtree_fit * fitm = cfg.fit ? &common_spec_xtree_get_fit() : nullptr;
     const float ent = prm.ent_ema >= 0.0f ? prm.ent_ema : 1.0f;
+    const int32_t eff_max_drawn = prm.max_drawn_override >= 0 ? std::min(8, prm.max_drawn_override) : cfg.max_drawn;
 
     std::vector<xnode> nodes;
     nodes.reserve(64);
@@ -719,9 +823,76 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         }
     };
 
-    auto draw = [&](int32_t v) {
+    // Multi-drawn: queue the next exact without-replacement drawn child of v (decided strictly before drawing)
+    auto queue_next_drawn = [&](int32_t v) -> bool {
+        if (eff_max_drawn < 2 || nodes[v].depth >= max_depth || !nodes[v].has_prop) {
+            return false;
+        }
+        auto & nv = nodes[v];
+        if ((int32_t) nv.drawn_nodes.size() >= eff_max_drawn) {
+            return false;
+        }
+        const int32_t crow = nv.depth + 1;
+        const float ts_e   = prm.ts_fixed > 0.0f ? prm.ts_fixed : cfg.ts_extra;
+        const float trim_e = prm.trim_fixed >= 0.0f ? prm.trim_fixed : cfg.trim_extra;
+        std::vector<float> ph_rem;
+        common_spec_xtree_proposal_excl(row_of(crow), K, nv.slot, prm.temp, ts_e, trim_e,
+                prm.f_top_k, prm.f_top_p, prm.f_min_p, nv.drawn_toks, nv.next_q, &ph_rem);
+        if (nv.next_q.empty()) {
+            return false;
+        }
+        const float * r = row_of(crow);
+        double a_raw = 0.0;
+        for (const auto & e : nv.next_q) {
+            for (int32_t s = 0; s < K; ++s) {
+                if ((llama_token) r[s] == e.id) {
+                    a_raw += std::min(ph_rem[s], e.p);
+                    break;
+                }
+            }
+        }
+        const float beta = prm.calib ? prm.calib->beta(crow) : 1.0f;
+        const float acc_next = std::max(0.02f, std::min(0.95f, (float) (a_raw * beta * 0.65)));
+        float w_step = nv.rem_prob * acc_next;
+        if (fitm) {
+            // Cap extra-drawn sibling priority by the v5 fitted take chance of the next un-opened fixed sibling
+            // so multi-drawn never steals rows from deeper chain extensions.
+            float fx_cap = -1.0f;
+            for (const auto & f : nv.fx) {
+                if (f.kind == XTREE_FIXED && find_kid(v, f.tok) < 0) {
+                    fx_cap = f.w;
+                    break;
+                }
+            }
+            if (fx_cap >= 0.0f) {
+                w_step = std::min(w_step, fx_cap);
+            }
+        }
+        nv.next_acc = nv.rem_prob > 1e-6f ? std::min(0.95f, w_step / nv.rem_prob) : acc_next;
+        if (w_step > 0.0f) {
+            heap.push({ nv.reach * w_step, seq++, v, XTREE_DRAWN, LLAMA_TOKEN_NULL, -1, w_step });
+            return true;
+        }
+        return false;
+    };
+
+    // Push only the prompt-match (SUFFIX) entry from v.fx when multi-drawn handles lattice siblings.
+    auto push_sfx_only = [&](int32_t v) {
+        auto & nv = nodes[v];
+        if (nv.sfx_pushed) {
+            return;
+        }
+        nv.sfx_pushed = true;
+        for (const auto & f : nv.fx) {
+            if (f.kind == XTREE_SUFFIX && find_kid(v, f.tok) < 0) {
+                heap.push({ nv.reach * f.w, seq++, v, f.kind, f.tok, f.slot, f.w });
+                return;
+            }
+        }
+    };
+
+    auto draw_from = [&](const std::vector<llama_token_data> & q) {
         // one uniform, q walked in its stored (id-ascending) order; a round-off overshoot keeps the last entry
-        const auto & q = nodes[v].q;
         double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
         size_t pick = q.size() - 1;
         for (size_t j = 0; j < q.size(); ++j) {
@@ -732,6 +903,10 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             }
         }
         return pick;
+    };
+
+    auto draw = [&](int32_t v) {
+        return draw_from(nodes[v].q);
     };
 
     auto take_drawn = [&](int32_t v) {
@@ -814,6 +989,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             nodes[v].fx_next = 0;
         }
         const int32_t old = find_kid(v, d);
+        int32_t kid_id = old;
         bool added = false;
         if (old >= 0) {
             nodes[v].drawn = old;
@@ -823,9 +999,63 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             const int32_t id = make(v, d, s_d, nodes[v].reach * acc, XTREE_DRAWN);
             nodes[v].drawn = id;
             nodes[id].west = a_fit;
+            kid_id = id;
             added = true;
         }
-        if (fitm) {
+        nodes[v].drawn_nodes.push_back(kid_id);
+        nodes[v].drawn_toks.push_back(d);
+        nodes[v].drawn_qs.push_back(nodes[v].q);
+        nodes[v].rem_prob = std::max(0.0f, 1.0f - acc);
+        if (eff_max_drawn >= 2) {
+            const bool queued = queue_next_drawn(v);
+            if (fitm) {
+                if (queued) {
+                    push_sfx_only(v);
+                } else {
+                    push_fx(v);
+                }
+            }
+        } else if (fitm) {
+            push_fx(v);
+        }
+        return added;
+    };
+
+    auto take_drawn_next = [&](int32_t v) {
+        if (nodes[v].next_q.empty() || nodes[v].depth >= max_depth) {
+            return false;
+        }
+        const std::vector<llama_token_data> q_cur = std::move(nodes[v].next_q);
+        nodes[v].next_q.clear();
+        const float acc_m = nodes[v].next_acc;
+        const size_t j = draw_from(q_cur);
+        const llama_token d = q_cur[j].id;
+        const int32_t crow = nodes[v].depth + 1;
+        int32_t s_d = -1;
+        const float * r = row_of(crow);
+        for (int32_t s = 0; s < K; ++s) {
+            if ((llama_token) r[s] == d) {
+                s_d = s;
+                break;
+            }
+        }
+        const float step_reach = nodes[v].reach * nodes[v].rem_prob * acc_m;
+        nodes[v].rem_prob *= std::max(0.0f, 1.0f - acc_m);
+        const int32_t old = find_kid(v, d);
+        int32_t kid_id = old;
+        bool added = false;
+        if (old >= 0) {
+            nodes[old].reach = std::max(nodes[old].reach, step_reach);
+        } else {
+            const int32_t id = make(v, d, s_d, step_reach, XTREE_DRAWN);
+            nodes[id].west = nodes[v].rem_prob > 0.0f ? acc_m : 0.0f;
+            kid_id = id;
+            added = true;
+        }
+        nodes[v].drawn_nodes.push_back(kid_id);
+        nodes[v].drawn_toks.push_back(d);
+        nodes[v].drawn_qs.push_back(std::move(q_cur));
+        if (!queue_next_drawn(v) && fitm) {
             push_fx(v);
         }
         return added;
@@ -836,8 +1066,10 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
     if (!nodes[0].has_prop) {
         return xt;
     }
+    const int32_t eff_max_rows = prm.max_rows_override > 0 ? std::min(cfg.max_rows, std::max(4, prm.max_rows_override)) : cfg.max_rows;
+    const int32_t eff_min_rows = prm.min_rows_override > 0 ? std::min(eff_max_rows, std::max(4, prm.min_rows_override)) : std::min(cfg.min_rows, eff_max_rows);
     int32_t rows = 1;
-    int32_t S = std::min(cfg.min_rows, cfg.max_rows);
+    int32_t S = eff_min_rows;
     {
         // consume the root's drawn option now
         std::vector<xopt> keep;
@@ -873,7 +1105,7 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         return false;
     };
     auto want_grow = [&](int32_t s_now) {
-        if (s_now + cfg.row_step > cfg.max_rows || heap.empty()) {
+        if (s_now + cfg.row_step > eff_max_rows || heap.empty()) {
             return false;
         }
         if (cfg.grow_fixed || prm.cost == nullptr) {
@@ -929,11 +1161,13 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         if (o.type == XTREE_DRAWN) {
             if (nodes[v].drawn < 0) {
                 rows += take_drawn(v) ? 1 : 0;
+            } else if (eff_max_drawn >= 2) {
+                rows += take_drawn_next(v) ? 1 : 0;
             }
             continue;
         }
         if (find_kid(v, o.tok) >= 0 || nodes[v].depth >= max_depth) {
-            if (fitm) {
+            if (fitm && (eff_max_drawn < 2 || (int32_t) nodes[v].drawn_nodes.size() >= eff_max_drawn || nodes[v].next_q.empty())) {
                 push_fx(v);
             }
             continue;
@@ -943,7 +1177,9 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
         if (fitm) {
             const float g = prm.calib ? prm.calib->gamma(o.type == XTREE_SUFFIX ? 1 : 0) : 1.0f;
             nodes[id].west = g > 0.0f ? std::min(1.0f, o.w / g) : o.w;
-            push_fx(v);
+            if (eff_max_drawn < 2 || (int32_t) nodes[v].drawn_nodes.size() >= eff_max_drawn || nodes[v].next_q.empty()) {
+                push_fx(v);
+            }
         }
     }
     xt.exp_tokens    = (float) est_tokens();
@@ -995,6 +1231,8 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
     t.path_k.resize(n);
     xt.drawn.assign(n, -1);
     xt.q.assign(n, {});
+    xt.drawn_cols.assign(n, {});
+    xt.drawn_q.assign(n, {});
     xt.kind.assign(n, 0);
     xt.reach.assign(n, 0.0f);
     xt.ahat.assign(n, 0.0f);
@@ -1033,6 +1271,13 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             xt.drawn[c] = col_of[v.drawn];
             xt.q[c]     = v.q;
             xt.ahat[c]  = fitm ? nodes[v.drawn].west : v.alpha_raw;
+        }
+        if (!v.drawn_nodes.empty()) {
+            xt.drawn_cols[c].reserve(v.drawn_nodes.size());
+            for (const int32_t dn : v.drawn_nodes) {
+                xt.drawn_cols[c].push_back(col_of[dn]);
+            }
+            xt.drawn_q[c] = v.drawn_qs;
         }
         if (v.has_prop) {
             const int32_t crow = v.depth + 1;
@@ -1078,10 +1323,24 @@ common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & x
             break;
         }
         if (c != dc) {
-            switch (xt.kind[c]) {
-                case XTREE_SUFFIX: r.n_suffix_hit++; break;
-                case XTREE_PAD:    r.n_pad_hit++;    break;
-                default:           r.n_fixed_hit++;  break;
+            bool is_extra_drawn = false;
+            if ((size_t) col < xt.drawn_cols.size()) {
+                for (size_t m = 1; m < xt.drawn_cols[col].size(); ++m) {
+                    if (xt.drawn_cols[col][m] == c) {
+                        is_extra_drawn = true;
+                        break;
+                    }
+                }
+            }
+            if (is_extra_drawn) {
+                r.n_drawn_extra_hit++;
+                r.n_fixed_hit++;
+            } else {
+                switch (xt.kind[c]) {
+                    case XTREE_SUFFIX: r.n_suffix_hit++; break;
+                    case XTREE_PAD:    r.n_pad_hit++;    break;
+                    default:           r.n_fixed_hit++;  break;
+                }
             }
         }
         r.cols.push_back(c);
