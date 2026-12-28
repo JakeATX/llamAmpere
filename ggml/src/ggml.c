@@ -17,6 +17,7 @@
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
+#include "ggml-aitvl.h"
 #include "ggml-ai65nl.h"
 
 #ifdef GGML_USE_CPU_HBM
@@ -941,6 +942,38 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 258,
         .is_quantized             = true,
         .to_float                 = NULL, // 16-row blocks, not row-addressable
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIT2V] = {
+        .type_name                = "ait2v",
+        .blck_size                = 256,
+        .type_size                = 64,   // payload/256; exact row_size = K/4 + 6 B via ggml_aitvl_row_size
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIT25V] = {
+        .type_name                = "ait25v",
+        .blck_size                = 256,
+        .type_size                = 80,   // payload/256; exact row_size = 5K/16 + ceil(K/2048)*2 B via ggml_aitvl_row_size
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIT3V] = {
+        .type_name                = "ait3v",
+        .blck_size                = 256,
+        .type_size                = 96,   // payload/256; exact row_size = 3K/8 + 2 B via ggml_aitvl_row_size
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIT35V] = {
+        .type_name                = "ait35v",
+        .blck_size                = 256,
+        .type_size                = 112,  // payload/256; exact row_size = 7K/16 + 4 B via ggml_aitvl_row_size
+        .is_quantized             = true,
+        .to_float                 = NULL,
         .from_float_ref           = NULL,
     },
     [GGML_TYPE_AIT4_U2] = {
@@ -2102,6 +2135,9 @@ size_t ggml_row_size(enum ggml_type type, int64_t ne) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
     assert(ne % ggml_blck_size(type) == 0);
+    if (ggml_is_aitvl(type)) {
+        return ggml_aitvl_row_size(type, ne);
+    }
     return ggml_type_size(type)*ne/ggml_blck_size(type);
 }
 
@@ -2432,6 +2468,10 @@ bool ggml_is_contiguous_to_3(const struct ggml_tensor * tensor) {
 }
 
 bool ggml_is_contiguously_allocated(const struct ggml_tensor * tensor) {
+    if (ggml_is_aitvl(tensor->type)) {
+        return tensor->ne[0] == 0 ? (ggml_nbytes(tensor) == 0)
+            : (ggml_nbytes(tensor) == (size_t) (ggml_nelements(tensor) / tensor->ne[0]) * ggml_aitvl_row_size(tensor->type, tensor->ne[0]));
+    }
     return ggml_nbytes(tensor) == ggml_nelements(tensor) * ggml_type_size(tensor->type)/ggml_blck_size(tensor->type);
 }
 
@@ -11622,6 +11662,10 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_AIF35_V3_128: result = quantize_aif35_v3_128(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT5V_U2_512: result = quantize_ait5v_u2_512(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT4V_U2_512: result = quantize_ait4v_u2_512(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT2V:        result = quantize_ait2v (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT25V:       result = quantize_ait25v(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT3V:        result = quantize_ait3v (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT35V:       result = quantize_ait35v(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);

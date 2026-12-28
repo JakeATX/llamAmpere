@@ -330,6 +330,11 @@ extern "C" {
         // AIT4V_U2_512 (4.0-bit coarse+fine vernier trellis, same coarse ring as AIT5V_U2_512 with 2-bit planar fine, sc=3, delta=16):
         // 16 rows x 512 K blocks = [fp16 d[16]][2048 B coarse][2048 B fine] = 4,128 bytes (258 B/row, 4.03125 bpw), K % 512 == 0, H256.
         GGML_TYPE_AIT4V_U2_512 = 133,
+        // Next-gen Vernier low-bit formats (ggml-aitvl.h, K % 256 == 0, M % 16 == 0, H256, per-16-row slab):
+        GGML_TYPE_AIT2V  = 134, // 2.002 bpw linear row-stream IH4_ROT_0C (row_size = K/4 + 6 B)
+        GGML_TYPE_AIT25V = 135, // 2.508 bpw tail-biting V=2,k=5 IH4 trellis, R=512/256, L=16 (row_size = 5K/16 + ceil(K/2048)*2 B)
+        GGML_TYPE_AIT3V  = 136, // 3.001 bpw 2+1 Vernier IH4 + 1b planar fine, R=512/256 (row_size = 3K/8 + 2 B)
+        GGML_TYPE_AIT35V = 137, // 3.502 bpw exact V=2,k=7 IH4_4b trellis, R=512/256, L=18 (row_size = 7K/16 + 4 B)
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;

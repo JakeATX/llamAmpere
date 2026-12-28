@@ -1,5 +1,6 @@
 #include "ai4_v3_encode.h"
 #include "ait5v_encode.h"
+#include "aitvl_encode.h"
 #include "aif25-survivor.h"
 
 #include "ggml-ai4-decode.h"
@@ -5386,6 +5387,9 @@ int ai4_v3_cuda_encode_tensor_ex(
         if (const char * es = std::getenv("AMP_AIT4V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait4v_cuda_encode_tensor_ex(W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, keep, starts);
     }
+    if (ggml_is_aitvl(type)) {
+        return aitvl_cuda_encode_tensor_ex(type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    }
     return gpu_encode_impl(type, W_host, M, K, plan, nullptr, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
 }
 
@@ -5505,6 +5509,9 @@ int ai4_v3_cuda_encode_tensor_twosided(
     }
     if (type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512) {
         return aitv_cuda_encode_twosided(type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    }
+    if (ggml_is_aitvl(type)) {
+        return aitvl_cuda_encode_twosided(type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
     }
     if (!W_host || !dst_host || M <= 0 || K <= 0 || (M % 16) != 0) return 1;
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);
