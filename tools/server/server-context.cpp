@@ -13971,6 +13971,20 @@ private:
                                     n_replaced, llama_draft_vocab_n_hot(ctx_dft),
                                     llama_draft_vocab_n_candidates(ctx_dft), (ggml_time_us() - t_hot) / 1e3);
                         }
+
+                        // Several users in one sliding-window cache: what this prompt does not keep leaves the cache now, not when the
+                        // slot gets its turn. Until then the old end counts as the newest position, the farthest position the next
+                        // token needs looks expired, and another slot may take its cell. A refused cut is dealt with below.
+                        // (SJ-KVaRN keeps a window per sequence; a recurrent state goes back only at the slot's turn.)
+                        // LLAMA_SWA_EARLY_CUT=0 = as before
+                        static const bool early_cut = [] {
+                            const char * e = getenv("LLAMA_SWA_EARLY_CUT");
+                            return e != nullptr && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
+                        }();
+                        if (early_cut && n_swa > 0 && slots.size() > 1 && params_base.kv_unified && params_base.sj_kvarn_bits_k == 0 &&
+                                !params_base.speculative.draft.sj_kvarn && !llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt)) {
+                            slot.mem.try_seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                        }
                     } // end of SLOT_STATE_STARTED
 
                     if (!slot.can_split()) {
