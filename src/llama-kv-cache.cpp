@@ -5914,7 +5914,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             auto & head  = v_heads[sinfo.strm[s]];
 
             cells.set(it->idxs_saved.empty() ? sinfo.idxs[s] : it->idxs_saved[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+            head = it->v_heads_old[sinfo.strm[s]];
         }
     }
 
