@@ -23354,7 +23354,7 @@ static int ggml_cuda_amp_sj_wide_match(const ggml_cgraph * cgraph, const int i, 
     if (!attends(cgraph->nodes[i])) {
         return 0;
     }
-    int users = 1, at = -1; // at: an attention not joined yet
+    int at[GGML_CUDA_AMP_SJ_USERS] = { i }, seen = 1, users = 1; // the attentions; all of them may stand in front of the first join, or each in front of its own
     fa[0] = cgraph->nodes[i];
     last  = i;
     for (int k = i + 1; k < cgraph->n_nodes; ++k) {
@@ -23365,18 +23365,19 @@ static int ggml_cuda_amp_sj_wide_match(const ggml_cgraph * cgraph, const int i, 
         if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             break;
         }
-        if (at < 0 && attends(t) && users < GGML_CUDA_AMP_SJ_USERS) {
-            at = k;
-        } else if (at >= 0 && t->op == GGML_OP_CONCAT && ggml_get_op_params_i32(t, 0) == 3 && t->src[0] == cgraph->nodes[last] && t->src[1] == cgraph->nodes[at] &&
-                t->type == GGML_TYPE_F32 && alone(last) && alone(at)) {
-            fa[users++] = cgraph->nodes[at];
+        if (attends(t) && seen < GGML_CUDA_AMP_SJ_USERS) {
+            at[seen++] = k;
+        } else if (users < seen && t->op == GGML_OP_CONCAT && ggml_get_op_params_i32(t, 0) == 3 && t->src[0] == cgraph->nodes[last] && t->src[1] == cgraph->nodes[at[users]] &&
+                t->type == GGML_TYPE_F32 && alone(last) && alone(at[users])) {
+            fa[users] = cgraph->nodes[at[users]];
+            ++users;
             last = k;
-            at   = -1;
         } else {
             break;
         }
     }
-    return users > 1 ? users : 0;
+    static const bool many = [] { const char * e = getenv("GGML_CUDA_AMP_SJ_WIDE_JOIN"); return e == nullptr || atoi(e) != 0; }(); // 0: two users at most
+    return users > 1 && (users == 2 || many) && (users == seen || at[users] > last) ? users : 0; // no other attention in between
 }
 
 // Before allocation: the one launch of such users writes the joined results while it still reads what each attention reads
@@ -23409,6 +23410,20 @@ static int ggml_cuda_try_amp_sj_wide_users(ggml_backend_cuda_context & ctx, cons
     int last;
     const int users = ggml_cuda_amp_sj_wide_match(cgraph, i, fa, last);
     if (users == 0 || !ggml_cuda_amp_sj_wide_fits(ctx, fa, users)) {
+        static std::atomic<bool> logged{false};
+        const ggml_tensor * one = cgraph->nodes[i];
+        if (one->op == GGML_OP_FLASH_ATTN_EXT && one->src[6] != nullptr && !logged.load(std::memory_order_relaxed)) { // a graph that changed its shape would cost speed unseen
+            for (int k = i + 1; k < std::min(i + 16*GGML_CUDA_AMP_SJ_USERS, cgraph->n_nodes); ++k) {
+                const ggml_tensor * t = cgraph->nodes[k];
+                if (t->op == GGML_OP_CONCAT && t->src[0] == one && ggml_get_op_params_i32(t, 0) == 3) {
+                    if (ggml_cuda_amp_sj_wide_fits(ctx, &one, 1) && !logged.exchange(true, std::memory_order_relaxed)) {
+                        GGML_LOG_WARN("[AMP_SJ_WIDE] several users on an SJ-KVaRN cache are read one after the other: %s (first: %s, heads of %d)\n",
+                                users == 0 ? "the order of the nodes is not known" : "their nodes do not fit one launch", one->name, (int) one->ne[0]);
+                    }
+                    break;
+                }
+            }
+        }
         return 0;
     }
     ggml_tensor * out = cgraph->nodes[last];

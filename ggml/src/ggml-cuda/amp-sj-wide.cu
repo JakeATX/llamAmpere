@@ -353,8 +353,8 @@ void ggml_cuda_amp_sj_wide(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         users > 1 ? amp_sj_wide_launch<2, true>(a, lp) : amp_sj_wide_launch<2, false>(a, lp);
     }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged[2][3] = {};
-    if (!logged[D == 512][tokens > 1 ? 2 : users > 1].test_and_set(std::memory_order_relaxed)) {
+    static std::atomic_flag logged[2][GGML_CUDA_AMP_SJ_USERS + 1] = {}; // a line for every number of users: that they were joined shows nowhere else
+    if (!logged[D == 512][tokens > 1 ? 0 : users].test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_SJ_WIDE] one-launch decode attention on an SJ-KVaRN 4/4 cache of %d-wide heads (%d KV heads x %d, %d user(s), %d token(s), %d cells); "
                 "GGML_CUDA_AMP_SJ_WIDE=0 turns it off\n", D, a.hkv, a.r, n_fa, tokens, a.user[0].n_kv);
     }

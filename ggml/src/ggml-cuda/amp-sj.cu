@@ -340,8 +340,8 @@ void ggml_cuda_amp_sj(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sj_ru
         amp_sj_launch<amp_cache_f16>(a, run.T > 1, run.users > 1, lp);
     }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) {
+    static std::atomic_flag logged[GGML_CUDA_AMP_SJ_USERS + 1] = {}; // a line for every number of users
+    if (!logged[run.users].test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_SJ] one-launch decode attention on an SJ-KVaRN 4/4 cache of 128-wide head pairs (%d KV heads x %d, %d user(s), %d token(s), %d cells, %s in "
                 "front of the records); GGML_CUDA_AMP_SJ=0 turns it off\n", a.hkv, a.gqa, (int) run.users, (int) run.T, a.user[0].n_kv, ggml_type_name(k->type));
     }
