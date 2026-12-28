@@ -372,7 +372,7 @@ int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl);
 //   1. cuts the draft at the first token the grammar rejects (keeping at least one token, so the round still verifies)
 //   2. while the draft is shorter than n_max, appends the longest vocabulary token that is a prefix of the text the
 //      grammar forces next (the text is forced when exactly one character, and no end-of-generation, can follow)
-// draft_q (if not empty) is kept one entry per draft token; an appended token gets a one-hot entry.
+// draft_q is cleared whenever the grammar applies so verification falls back to exact id-match (no p/q on grammar-edited drafts).
 // Verification is unchanged: every draft token is still checked against the target.
 struct common_sampler_grammar_draft_stats {
     int32_t n_cut    = 0; // draft tokens removed because the grammar rejects them

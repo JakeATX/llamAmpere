@@ -12748,6 +12748,12 @@ private:
                     s->stats.n_grammar_cut    += gs.n_cut;
                     s->stats.n_grammar_forced += gs.n_forced;
                     s->stats.t_grammar_us     += gs.t_us;
+                    if (gs.t_us > 0) {
+                        // grammar was active under --spec-grammar-forced: common_sampler_grammar_draft cleared
+                        // spec_draft_q for exact id-match; drop tree-verify structures so p/q cannot bypass it
+                        s->spec_xtree = nullptr;
+                        s->spec_q4s_tree = {};
+                    }
                     if (gs.n_cut > 0 || gs.n_forced > 0) {
                         common_speculative_discard_log(spec.get(), s->id); // the drafter's (q, token) rows no longer describe this draft
                     }

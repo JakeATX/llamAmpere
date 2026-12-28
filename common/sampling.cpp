@@ -2461,6 +2461,10 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     if (!gsmpl || draft.empty() || !grammar_should_apply(gsmpl)) {
         return stats;
     }
+    // --spec-grammar-forced cuts/fills the draft against the grammar, which conditions the surviving draft on later
+    // tokens and breaks p/q independence. Clear draft_q so verification takes the exact v0.9.4 id-match path while
+    // leaving the default path (--spec-grammar-forced off) untouched.
+    draft_q.clear();
     const int64_t t_start = ggml_time_us();
     const auto &  gv      = grammar_draft_vocab_get(vocab, vocab_cache);
 
@@ -2487,9 +2491,6 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
         if (keep < draft.size()) {
             stats.n_cut = (int32_t) (draft.size() - keep);
             draft.resize(keep);
-            if (!draft_q.empty()) {
-                draft_q.resize(keep);
-            }
         }
 
         // 2. fill up with forced text: the longest vocabulary token that is a prefix of it, repeatedly
@@ -2515,9 +2516,6 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
             }
             llama_sampler_accept(grmr, tok);
             draft.push_back(tok);
-            if (!draft_q.empty()) {
-                draft_q.push_back({ { tok, 0.0f, 1.0f } });
-            }
             forced.erase(0, len);
             stats.n_forced++;
         }
