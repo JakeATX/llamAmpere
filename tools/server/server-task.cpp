@@ -676,6 +676,50 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
     return res;
 }
 
+// the events of a piece of answer text in a Responses stream, started: the message item is open
+static void push_oaicompat_resp_text(std::vector<json> & events, const std::string & message_id, size_t output_index, const std::string & delta, bool & started) {
+    if (!started) {
+        events.push_back(json {
+            {"event", "response.output_item.added"},
+            {"data", json {
+                {"type", "response.output_item.added"},
+                {"output_index", output_index},
+                {"item", json {
+                    {"content", json::array()},
+                    {"id",      message_id},
+                    {"role",    "assistant"},
+                    {"status",  "in_progress"},
+                    {"type",    "message"},
+                }},
+            }},
+        });
+        events.push_back(json {
+            {"event", "response.content_part.added"},
+            {"data", json {
+                {"type",    "response.content_part.added"},
+                {"item_id", message_id},
+                {"output_index", output_index},
+                {"content_index", 0},
+                {"part", json {
+                    {"type", "output_text"},
+                    {"text", ""},
+                }},
+            }},
+        });
+        started = true;
+    }
+    events.push_back(json {
+        {"event", "response.output_text.delta"},
+        {"data", json {
+            {"type",    "response.output_text.delta"},
+            {"item_id", message_id},
+            {"output_index", output_index},
+            {"content_index", 0},
+            {"delta",   delta},
+        }},
+    });
+}
+
 json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     std::vector<json> server_sent_events;
     std::vector<json> output;
@@ -707,6 +751,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
 
     if (oaicompat_msg.content != "") {
         const size_t item_output_index = output_index++;
+        for (const auto & diff : oaicompat_msg_diffs) {
+            if (!diff.content_delta.empty()) {
+                push_oaicompat_resp_text(server_sent_events, oai_resp_message_id, item_output_index, diff.content_delta, text_block_started);
+            }
+        }
         server_sent_events.push_back(json {
             {"event", "response.output_text.done"},
             {"data", json {
@@ -901,8 +950,9 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
     size_t thinking_block_index = 0;
     size_t text_block_index     = has_thinking ? 1 : 0;
 
-    bool thinking_block_started = false;
-    bool text_block_started     = false;
+    // the blocks that earlier chunks opened are not opened again
+    bool thinking_block_started = this->thinking_block_started;
+    bool text_block_started     = this->text_block_started;
     std::unordered_set<size_t> tool_calls_started;
 
     for (const auto & diff : oaicompat_msg_diffs) {
@@ -1333,46 +1383,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
         }
 
         if (!diff.content_delta.empty()) {
-            if (!text_block_started) {
-                events.push_back(json {
-                    {"event", "response.output_item.added"},
-                    {"data", json {
-                        {"type", "response.output_item.added"},
-                        {"output_index", anthropic_has_reasoning ? 1 : 0},
-                        {"item", json {
-                            {"content", json::array()},
-                            {"id",      oai_resp_message_id},
-                            {"role",    "assistant"},
-                            {"status",  "in_progress"},
-                            {"type",    "message"},
-                        }},
-                    }},
-                });
-                events.push_back(json {
-                    {"event", "response.content_part.added"},
-                    {"data", json {
-                        {"type",    "response.content_part.added"},
-                        {"item_id", oai_resp_message_id},
-                        {"output_index", anthropic_has_reasoning ? 1 : 0},
-                        {"content_index", 0},
-                        {"part", json {
-                            {"type", "output_text"},
-                            {"text", ""},
-                        }},
-                    }},
-                });
-                text_block_started = true;
-            }
-            events.push_back(json {
-                {"event", "response.output_text.delta"},
-                {"data", json {
-                    {"type",    "response.output_text.delta"},
-                    {"item_id", oai_resp_message_id},
-                    {"output_index", anthropic_has_reasoning ? 1 : 0},
-                    {"content_index", 0},
-                    {"delta",   diff.content_delta},
-                }},
-            });
+            push_oaicompat_resp_text(events, oai_resp_message_id, anthropic_has_reasoning ? 1 : 0, diff.content_delta, text_block_started);
         }
 
         if (!diff.tool_call_delta.name.empty()) {
