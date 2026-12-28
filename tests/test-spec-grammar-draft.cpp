@@ -16,6 +16,8 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -65,7 +67,21 @@ int main(int argc, char ** argv) {
 
     common_params_sampling sparams;
     sparams.temp    = 0.0f;
-    sparams.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, json_schema_to_grammar(common_json::parse(k_schema)));
+    // -v <schema file> <file with one reply>...: replies of a real model instead of the built-in ones
+    const auto read_file = [](const char * path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    std::string              schema = k_schema;
+    std::vector<std::string> refs(std::begin(k_refs), std::end(k_refs));
+    if (verbose && argc > 4) {
+        schema = read_file(argv[3]);
+        refs.clear();
+        for (int i = 4; i < argc; i++) {
+            refs.push_back(read_file(argv[i]));
+        }
+    }
+    sparams.grammar = common_grammar(COMMON_GRAMMAR_TYPE_USER, json_schema_to_grammar(common_json::parse(schema)));
 
     const llama_token tok_bad = common_tokenize(vocab, "@", false, false).at(0);
     const int32_t     n_max   = 4;
@@ -77,7 +93,8 @@ int main(int argc, char ** argv) {
     long n_pos = 0, n_forced = 0, n_forced_match = 0, n_rounds_forced = 0, n_bad_cut = 0, n_calls = 0;
     double t_total_us = 0, t_max_us = 0;
 
-    for (const char * ref_text : k_refs) {
+    for (const std::string & ref_str : refs) {
+        const char * ref_text = ref_str.c_str();
         const llama_tokens ref = common_tokenize(vocab, ref_text, false, false);
         common_sampler * smpl = common_sampler_init(model, sparams);
         CHECK(smpl != nullptr, "sampler init failed");
