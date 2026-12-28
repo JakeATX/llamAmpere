@@ -232,6 +232,40 @@ def test_slot_used_again_after_a_failure(monkeypatch, tmp_path, step, copies):
     assert n_hit >= 3
 
 
+@pytest.mark.parametrize("how", ["", ":throw"])
+def test_prompt_starts_in_the_round_of_a_failure(monkeypatch, tmp_path, how):
+    # Three prompts for two slots. The second ends early on a stop word, the third takes its slot in the next round, and the
+    # tokens the second left behind ride along in the other slot's draft decode of that round. When that decode fails, the new
+    # prompt gets its drafts back in the same round and must keep them.
+    other = [4, 9] + SHORT[::-1]
+    s = make_server(monkeypatch, tmp_path, None, LLAMA_SPEC_DEFER_CATCHUP="1")
+    res = complete(s, SHORT, 48, 0)
+    check(res, 48)
+    word = res.body["content"][:12]
+    ref = [check(complete(s, p, 48, i), 48) for i, p in enumerate([LONG, other])]
+    waits = "catch-up rows ride along" in log(s)
+    s.stop()
+    if not waits:
+        pytest.skip("this model's drafter keeps no rows back")
+
+    n_hit = 0
+    for n in range(2, 34):
+        s = make_server(monkeypatch, tmp_path, f"draft:{n}{how}", LLAMA_SPEC_DEFER_CATCHUP="1")
+        try:
+            res = complete(s, [LONG, SHORT, other], 48, stop=[word])  # one request: the same rounds every time
+            assert res is not None and res.status_code == 200, res and res.body
+            long, short, new = res.body
+            assert short["stopping_word"] == word and new["id_slot"] == short["id_slot"] != long["id_slot"]
+            assert [long["tokens"], new["tokens"]] == ref, f"draft:{n}{how}: other text"
+            behind = log(s).split("failed in step", 1)[-1]
+            if any(f"id  {new['id_slot']}" in line and "back on" in line for line in behind.splitlines()):
+                n_hit += 1
+                assert new["timings"].get("draft_n", 0) > 0, f"draft:{n}{how}: the drafts were back on and went off again"
+        finally:
+            s.stop()
+    assert n_hit >= 1
+
+
 @pytest.mark.parametrize("n_fail", [1, 2, 5])
 def test_long_chat_gets_its_drafts_back(monkeypatch, tmp_path, n_fail):
     # three turns of a chat with more than 4,096 cached tokens, the drafter fails in the first reply

@@ -10016,8 +10016,10 @@ private:
             }
             f = g;
         }
-        if (!settled && ctx_dft && !dft_windowed() && common_speculative_prompt_skip_enabled(spec.get())) {
-            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid from prompt skip can fail to converge in 4 rounds;
+        if (!settled && ctx_dft && !dft_windowed() &&
+                (common_speculative_prompt_skip_enabled(spec.get()) || common_speculative_start_late_ok(spec.get()))) {
+            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid (prompt skip, or a drafter that started late after a failure)
+            // can fail to converge in 4 rounds;
             // cutting at or below the draft sequence's non-zero start resets the draft cleanly to empty
             const llama_pos p0_dft = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
             if (p0_dft > 0) {
@@ -13637,6 +13639,7 @@ private:
                                         media ? "off" : "back on, caches rebuilt");
                             }
                             slot.spec_media = media;
+                            slot.spec_drop  = false; // a failure in this round was the old text's: it is settled above
                             common_speculative_set_seq_muted(slot.spec, slot.id, media);
                         }
 
