@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../ggml/src/ggml-host-ram.h"
 #include <string>
 #include "ggml-cpp.h"
 #include "../include/llama.h"
@@ -82,15 +83,7 @@ struct llama_moe_arena {
     // Windows only: makes sure `bytes` more can be committed, so that a system-managed page file grows now and not
     // during the next driver call. Waits up to timeout_ms; false = no room. Other systems: always true.
     static bool commit_room(size_t bytes, int timeout_ms);
-    struct ram_view {
-        uint64_t meminfo   = 0;          // MemAvailable
-        uint64_t cgroup    = UINT64_MAX; // tightest group headroom; UINT64_MAX = no limit found
-        uint64_t available = 0;          // min of the two
-        std::string group;               // the group directory that binds, when one does
-        uint64_t memtotal  = 0;          // MemTotal (0 when not found)
-        uint64_t limit     = UINT64_MAX; // tightest min(memory.max, memory.high) on the path; UINT64_MAX = none
-        uint64_t total     = 0;          // min(memtotal, limit): host RAM this process may use; 0 when unknown
-    };
+    typedef ggml_host_ram_view ram_view;
     // Pure reader behind available_memory(): meminfo_path is a /proc/meminfo, cgroup_root a /sys/fs/cgroup and
     // cgroup_rel the "0::" path of /proc/self/cgroup ("" skips the group check). cgroup_v1_rel is the path of the v1
     // memory controller, whose files lie under cgroup_root/memory. Tests pass fake files.

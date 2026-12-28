@@ -17,6 +17,7 @@
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP   // the IQ grids, for the AVX-512 dot loops below
 #include "../ggml-common.h"
+#include "../ggml-host-ram.h"
 #include "moe-ai-rows.h"
 #include "moe-cpu-split-dispatch.h"
 #include "../ggml-cpu/quants.h"
@@ -466,14 +467,12 @@ static void r8_touch(pool_state::r8_state & c, int sl) {   // move slot sl to th
     if (c.tail < 0) { c.tail = sl; }
 }
 
-static double r8_mem_avail() {   // MemAvailable in bytes (0 if unreadable)
-    long long kib = -1;
-    if (FILE * fp = fopen("/proc/meminfo", "r")) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp)) { if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) { break; } }
-        fclose(fp);
-    }
-    return kib > 0 ? kib * 1024.0 : 0.0;
+static double r8_mem_avail() {   // usable RAM in bytes (0 if unreadable)
+#if defined(__linux__)
+    return (double) ggml_host_ram_available();
+#else
+    return 0.0;
+#endif
 }
 
 static bool r8_init(pool_state & s) {
@@ -2035,15 +2034,13 @@ struct host_alt_store {
     double budget = -1.0;                                     // bytes left for kept copies (-1 = not set yet)
     bool warmed = false;
 };
-// MemAvailable in bytes (0 if unreadable)
+// usable RAM in bytes (0 if unreadable)
 double host_alt_mem_avail() {
-    long long avail_kib = -1;
-    if (FILE * fp = fopen("/proc/meminfo", "r")) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp)) { if (sscanf(line, "MemAvailable: %lld kB", &avail_kib) == 1) { break; } }
-        fclose(fp);
-    }
-    return avail_kib > 0 ? avail_kib * 1024.0 : 0.0;
+#if defined(__linux__)
+    return (double) ggml_host_ram_available();
+#else
+    return 0.0;
+#endif
 }
 double host_alt_floor_gib() {
     const char * fe = getenv("GGML_MOE_CPU_SPLIT_HOST_WARM_FLOOR_GIB");
