@@ -3470,8 +3470,14 @@ static void test(void) {
         const std::string glim_k256 = write_glimmer("glim_k256.gguf", 256, 256, 4);
         const std::string glim_kv   = write_glimmer("glim_kv.gguf",   128, 64,  4);
 
+        // the default needs a CUDA GPU, LLAMA_INK_KV44=1 does not
+        bool cuda = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            cuda = cuda || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_dev_get(i)))) == "CUDA";
+        }
+
         // default: 4/4 with all six companions
-        check(glim, {}, {}, true, true);
+        check(glim, {}, {}, cuda, cuda);
 
         // opt-outs back to F16 leave every companion unset
         check(glim, {}, {"-ctk", "f16", "-ctv", "f16"}, false, false);
@@ -3486,12 +3492,17 @@ static void test(void) {
         check(glim, {{"LLAMA_INK_KV44", "1"}}, {}, true, true);
         check(glim, {{"LLAMA_DEFAULTS", "legacy"}, {"LLAMA_INK_KV44", "1"}}, {}, true, false);
         check(glim, {{"LLAMA_INK_KV44", "1"}}, {"-ctk", "f16", "-ctv", "f16"}, false, false);
-        check(glim, {{"LLAMA_ARCH_DEFAULTS", "0"}}, {}, true, false);
+        check(glim, {{"LLAMA_ARCH_DEFAULTS", "0"}}, {}, cuda, false);
 
-        // shapes the paired 128-wide cache cannot hold stay F16, also with LLAMA_INK_KV44=1
-        for (const auto & model : {glim_odd, glim_nokv, glim_k256, glim_kv}) {
+        // shapes the cache cannot hold stay F16, also with LLAMA_INK_KV44=1
+        for (const auto & model : {glim_odd, glim_kv}) {
             check(model, {}, {}, false, false);
             check(model, {{"LLAMA_INK_KV44", "1"}}, {}, false, false);
+        }
+        // 256-wide heads need no pairs; without a KV head count the model has as many as heads
+        for (const auto & model : {glim_nokv, glim_k256}) {
+            check(model, {}, {}, cuda, cuda);
+            check(model, {{"LLAMA_INK_KV44", "1"}}, {}, true, true);
         }
 
         // a companion the user set is kept
@@ -3503,7 +3514,7 @@ static void test(void) {
             assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_COMMON));
             common_arch_defaults_apply(p);
             assert(common_get_env("LLAMA_SJKV_GLIM_GLOBAL_ONLY") == "0");
-            assert(common_get_env("GGML_SJKVARN_GQA16H") == "1");
+            assert(common_get_env("GGML_SJKVARN_GQA16H") == (cuda ? "1" : ""));
         }
 
         clear_env();
