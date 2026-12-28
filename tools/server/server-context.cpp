@@ -12077,6 +12077,15 @@ private:
         return false;
     }
 
+    // rows that waited for the next decode of the drafter and failed with it, whoever's they are
+    void spec_drop_seqs(const std::vector<llama_seq_id> & seqs) {
+        for (const llama_seq_id seq_id : seqs) {
+            if (seq_id >= 0 && seq_id < (llama_seq_id) slots.size()) {
+                slots[seq_id].draft_state_drop();
+            }
+        }
+    }
+
     // the drafter does not have all tokens of these slots: they go on without drafts, their requests do not end
     void spec_drop_view(const common_batch & view) {
         for (const auto & t : view.tokens) {
@@ -12084,6 +12093,7 @@ private:
                 slots[t.seq_id].draft_state_drop();
             }
         }
+        spec_drop_seqs(common_speculative_rows_lost(spec.get()));
         spec_drop_apply(false);
     }
 
@@ -13263,13 +13273,17 @@ private:
             const int64_t t_draft_start = ggml_time_us();
             LLAMA_HOSTPROF_SCOPE("srv.draft");
             bool drafted = false;
+            std::vector<llama_seq_id> rows_lost;
             queue_tasks.yield_to_queue([&]() {
                 drafted = spec_try("draft", [&]() {
                     common_speculative_draft(spec.get());
-                    return !common_speculative_rows_lost(spec.get()) || !server_spec_fail_soft();
+                    rows_lost = common_speculative_rows_lost(spec.get());
+                    return rows_lost.empty() || !server_spec_fail_soft();
                 });
             });
             if (!drafted) {
+                spec_drop_seqs(rows_lost);
+                spec_drop_seqs(common_speculative_rows_lost(spec.get())); // it threw
                 for (server_slot * s : drafting) {
                     if (!s->spec_is_replay) {
                         s->spec_draft.clear();

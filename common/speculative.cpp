@@ -478,8 +478,11 @@ struct common_speculative_impl {
     // set back what the step may have left switched on in the draft context
     virtual void forget(llama_seq_id /*seq_id*/) {}
 
-    // whether the last draft() lost rows of the text for good (read once)
-    virtual bool rows_lost() { return false; }
+    // the draft model keeps no cache of its own text
+    virtual bool reads_target_cache() const { return false; }
+
+    // adds the sequences whose text rows went down with a failed decode (read once)
+    virtual void rows_lost(std::vector<llama_seq_id> & /*seqs*/) {}
 
     // process() finds the target's rows by their index in the batch and skips those of other sequences (id -1)
     virtual bool skips_rows() const { return true; }
@@ -4448,14 +4451,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return dev_carry_base + seq_id;
     }
 
-    // rows that wait for the next draft ride along with its first decode. If that fails they are gone, and the draft
-    // context has a gap that nothing would report
-    bool rows_riding = false;
-    bool rows_gone   = false;
-    bool rows_lost() override {
-        const bool res = rows_gone;
-        rows_gone = false;
-        return res;
+    bool reads_target_cache() const override { return is_mem_shared; }
+
+    // rows that wait for the next draft ride along with its first decode, those of sequences that do not draft in this
+    // round too. If that fails they are gone, and the draft context has a gap that nothing else would report. Set
+    // before the rows leave their list, empty again once a decode has stored them
+    std::vector<llama_seq_id> rows_riding;
+    void rows_lost(std::vector<llama_seq_id> & seqs) override {
+        seqs.insert(seqs.end(), rows_riding.begin(), rows_riding.end());
+        rows_riding.clear();
     }
 
     void clear_defer() {
@@ -4997,6 +5001,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // the trim below on shared memory would delete target KV.
         GGML_ASSERT(!is_mem_shared);
 
+        rows_riding = defer.seq;
+
         auto * ctx_dft = this->params.ctx_dft;
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
@@ -5060,6 +5066,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         clear_defer();
+        rows_riding.clear();
         return true;
     }
 
@@ -5530,6 +5537,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             ahead_fallback.clear();
             return true;
         }
+        rows_riding.assign(ahead_fallback.seq.begin(), ahead_fallback.seq.begin() + n_keep);
         llama_pos pos_min = ahead_fallback.pos[0];
         for (size_t k = 1; k < n_keep; ++k) {
             pos_min = std::min(pos_min, ahead_fallback.pos[k]);
@@ -5555,6 +5563,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         ahead_fallback.clear();
+        rows_riding.clear();
         return true;
     }
 
@@ -6311,7 +6320,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
-        rows_riding = false;
+        rows_riding.clear();
         if (!xbyte || !xb[0].pend || !dparams[0].drafting) {
             return draft_mtp(dparams);
         }
@@ -6491,7 +6500,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
                         batch_chain.set_embd_state_row(idx, defer_state_row[k]);
                     }
-                    rows_riding = !defer.tok.empty();
+                    rows_riding = defer.seq;
                     clear_defer();
                     ensure_dev_carry(seq_one);
                     const int32_t carry_row = dev_carry_row(seq_one);
@@ -6512,7 +6521,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                         std::memcpy(batch.embd + (size_t) k * n_embd, defer.embd.data() + (size_t) k * n_embd, row_bytes);
                     }
-                    rows_riding = !defer.tok.empty();
+                    rows_riding = defer.seq;
                     clear_defer();
 
                     for (int j = 0; j < n_chain; ++j) {
@@ -6607,9 +6616,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 if (ret != 0) {
                     SPC_ERR("llama_decode(chain) returned %d\n", ret);
-                    rows_gone = rows_riding;
                     return;
                 }
+                rows_riding.clear();
 
                 // the chain samples greedily in-graph and emits [token id, top prob]
                 // pairs as 2-float rows, packed from the start of the logits buffer;
@@ -7209,7 +7218,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
                 }
-                rows_riding = !defer.tok.empty();
+                rows_riding = defer.seq;
                 clear_defer();
             }
         }
@@ -7285,7 +7294,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
                     batch_chain.set_embd_state_row(idx, defer_state_row[k]);
                 }
-                rows_riding = !defer.tok.empty();
+                rows_riding = defer.seq;
                 clear_defer();
                 ensure_dev_carry(seq_id);
                 const int32_t idx = batch_chain.add(dp.id_last, dp.pos0, seq_id, true);
@@ -7384,6 +7393,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (is_nemochonk && single_slot && n_keep_fb > 0 && n_keep_fb + 1 <= cap) {
                     auto * mem_dft = llama_get_memory(ctx_dft);
                     const llama_pos pos_min = ahead_fallback.pos[0];
+                    rows_riding.assign(ahead_fallback.seq.begin(), ahead_fallback.seq.begin() + n_keep_fb);
                     if (llama_memory_seq_pos_max(mem_dft, s0) >= pos_min) {
                         if (!llama_memory_seq_rm(mem_dft, s0, pos_min, -1)) {
                             ahead_fallback.clear();
@@ -7593,7 +7603,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (ret != 0) {
                 SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
-                rows_gone = rows_gone || (rows_riding && i == 0);
                 if (pipe_queued) {
                     if (pipestop_round) {
                         ps_req[pipe_seq].wasted_preq++;
@@ -7604,6 +7613,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
                 break;
             }
+            rows_riding.clear();
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
             // new token (the KV already holds the prefix), while chained heads re-add the
@@ -9098,12 +9108,23 @@ void common_speculative_forget(common_speculative * spec, llama_seq_id seq_id) {
     }
 }
 
-bool common_speculative_rows_lost(common_speculative * spec) {
-    bool res = false;
+std::vector<llama_seq_id> common_speculative_rows_lost(common_speculative * spec) {
+    std::vector<llama_seq_id> res;
     for (size_t i = 0; spec != nullptr && i < spec->impls.size(); ++i) {
-        res = spec->impls[i]->rows_lost() || res;
+        spec->impls[i]->rows_lost(res);
     }
+    std::sort(res.begin(), res.end());
+    res.erase(std::unique(res.begin(), res.end()), res.end());
     return res;
+}
+
+bool common_speculative_reads_target_cache(const common_speculative * spec) {
+    return spec != nullptr && std::any_of(spec->impls.begin(), spec->impls.end(),
+            [](const auto & impl) { return impl->reads_target_cache(); });
+}
+
+bool common_speculative_start_late_ok(const common_speculative * spec) {
+    return spec != nullptr && !spec->impls.empty() && common_speculative_media_jump_ok(spec);
 }
 
 bool common_speculative_media_jump_ok(const common_speculative * spec) {
