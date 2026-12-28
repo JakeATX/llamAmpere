@@ -9931,6 +9931,17 @@ private:
         return llama_sj_kvarn_ckpt_rm_floor(ctx_tgt, seq_id, p + 1) == p + 1 ? p + 1 : p;
     }
 
+    // The token before the end needs one position more than a sliding-window checkpoint holds: read again, it misses the
+    // farthest position of its window. With tokens to read behind the checkpoint the slot continues at the end instead,
+    // where the window is complete. Asked after the state is loaded; p: ckpt_resume_pos()
+    llama_pos ckpt_window_pos(llama_seq_id seq_id, const common_prompt_checkpoint & cur, llama_pos p) const {
+        if (p != cur.pos_max || cur.pos_min <= 0 || cur.pos_min >= cur.pos_max || cur.n_tokens != (int64_t) cur.pos_max + 1 ||
+                ggml_defaults_legacy()) {
+            return p;
+        }
+        return sj_kvarn_rm_floor(seq_id, p + 1) == p + 1 ? p + 1 : p;
+    }
+
     // a prompt checkpoint restores the state at max(pos_min + 1, pos_max); it is usable only if seq_rm can reach it
     // own: the slot itself goes back to it, at ckpt_resume_pos()
     bool sj_kvarn_ckpt_reachable(llama_seq_id seq_id, const common_prompt_checkpoint & cur, bool own = false) const {
@@ -13771,7 +13782,9 @@ private:
                                                     throw std::runtime_error("Invalid context checkpoint");
                                                 }
 
-                                                pos_next = std::min(pos_next, ckpt_resume_pos(slot.id, *it));
+                                                const llama_pos p_resume = ckpt_resume_pos(slot.id, *it);
+                                                pos_next = std::min(pos_next, pos_next > it->pos_max && it->n_tokens < slot.task->n_tokens() ?
+                                                        ckpt_window_pos(slot.id, *it, p_resume) : p_resume);
                                                 n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
                                                 slot.prompt_checkpoint_restored = true;
                                                 slot.loop_guard = {};
@@ -15780,8 +15793,8 @@ private:
                                 if (!sj_kvarn_ckpt_reachable(slot.id, *it, /*own =*/ true)) {
                                     continue;
                                 }
-                                const llama_pos p_restore = ckpt_resume_pos(slot.id, *it);
-                                const size_t    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
+                                llama_pos p_restore = ckpt_resume_pos(slot.id, *it);
+                                size_t    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
                                 if (p_restore > batch_pos0 || n_restore == 0) {
                                     continue;
                                 }
@@ -15803,6 +15816,8 @@ private:
                                     if (sj_kvarn_rm_floor(slot.id, p_restore) != p_restore) {
                                         break;
                                     }
+                                    p_restore = ckpt_window_pos(slot.id, *it, p_restore); // it->pos_max < batch_pos0
+                                    n_restore = std::min(slot.prompt.tokens.size_up_to_pos(p_restore), (size_t) it->n_tokens);
                                     llama_sj_kvarn_prefill_cut(ctx_tgt, slot.id, p_restore);
                                     if (ctx_dft) {
                                         llama_sj_kvarn_prefill_cut(ctx_dft, slot.id, p_restore);
