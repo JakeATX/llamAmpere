@@ -36,6 +36,7 @@ static void moe_cache_register_stub(const void * owner) {
 #else
 
 #include "common.cuh"
+#include "weight-copy.cuh"
 #include "moe-sparse-down.cuh"
 #include "path-log.cuh"
 #include "mmvq.cuh"
@@ -2542,6 +2543,7 @@ static int moe_resident_copy(void * opaque, ggml_tensor * dst, size_t offset, co
                         ggml_cuda_set_device(ctx->device);
                         if (cudaMemcpyAsync((char *)dst->data + offset, pool->slab + (size_t)found->second * pool->expert_size + source_offset,
                                     size, cudaMemcpyDeviceToDevice, ctx->stream()) != cudaSuccess) { GGML_ABORT("prompt resident copy failed"); }
+                        ggml_cuda_weight_copy_tail(dst, offset + size, ctx->stream());
                         return 1;
                     }
                 }
@@ -2579,6 +2581,7 @@ static int moe_resident_copy(void * opaque, ggml_tensor * dst, size_t offset, co
             if (cursor < end) {
                 backend->iface.set_tensor_async(backend, dst, (const void *) cursor, offset + (cursor - begin), end - cursor);
             }
+            ggml_cuda_weight_copy_tail(dst, offset + size, ctx->stream());
             return 1;
         }
     }
@@ -2623,6 +2626,7 @@ static int moe_resident_copy(void * opaque, ggml_tensor * dst, size_t offset, co
         if (cursor < end) {
             backend->iface.set_tensor_async(backend, dst, (const void *)cursor, offset + (cursor - begin), end - cursor);
         }
+        ggml_cuda_weight_copy_tail(dst, offset + size, ctx->stream());
         return 1;
     }
     const void * source = moe_resident_lookup(host, size, ggml_backend_get_device(backend));
@@ -2632,6 +2636,7 @@ static int moe_resident_copy(void * opaque, ggml_tensor * dst, size_t offset, co
     if (cudaMemcpyAsync((char *)dst->data + offset, source, size, cudaMemcpyDeviceToDevice, ctx->stream()) != cudaSuccess) {
         GGML_ABORT("permanent expert device copy failed");
     }
+    ggml_cuda_weight_copy_tail(dst, offset + size, ctx->stream());
     return 1;
 }
 
@@ -10728,6 +10733,7 @@ static int moe_cache_device_copy(void * opaque, void * backend, ggml_tensor * ds
                 CUDA_CHECK(cudaMemsetAsync(target, 0, std::min(expert_bytes, (size_t) 512), stream));
             }
         }
+        ggml_cuda_weight_copy_tail(dst, ggml_nbytes(dst), stream);
         return 1;
     }
     for (int64_t e = 0; e < n_expert; ++e) {
@@ -10761,6 +10767,7 @@ static int moe_cache_device_copy(void * opaque, void * backend, ggml_tensor * ds
         }
         e = last + 1;
     }
+    ggml_cuda_weight_copy_tail(dst, ggml_nbytes(dst), stream);
     return 1;
 }
 

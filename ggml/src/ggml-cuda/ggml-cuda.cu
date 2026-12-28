@@ -36,6 +36,7 @@
 #include "ggml-cuda/allreduce-p2p.cuh"
 #include "ggml-cuda/whole-graph.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/weight-copy.cuh"
 #include "ggml-cuda/mmvq-q8dense.cuh"
 #include "ggml-cuda/q4p-mu.cuh"
 #include "ggml-cuda/q4p-round.cuh"
@@ -2248,6 +2249,18 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+void ggml_cuda_weight_copy_tail(const ggml_tensor * t, const size_t end, cudaStream_t stream) {
+    const ggml_tensor * w = t->view_src ? t->view_src : t;
+    if (!ggml_is_quantized(w->type) || !w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            (t->view_src ? t->view_offs : 0) + end != ggml_nbytes(w)) {
+        return;
+    }
+    const size_t alloc = ggml_backend_buffer_get_alloc_size(w->buffer, w);
+    if (alloc > ggml_nbytes(w)) {
+        CUDA_CHECK(cudaMemsetAsync((char *) w->data + ggml_nbytes(w), 0, alloc - ggml_nbytes(w), stream));
+    }
+}
+
 static void ggml_backend_cuda_prepare_write(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
         size_t offset, size_t size, size_t count = 1, size_t stride = 0) {
     if (size > 0) {
@@ -2336,6 +2349,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 
     CUDA_CHECK(ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cudaStreamPerThread));
+    ggml_cuda_weight_copy_tail(tensor, offset + size, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -7684,6 +7698,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         return;
     }
     CUDA_CHECK(ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cuda_ctx->stream()));
+    ggml_cuda_weight_copy_tail(tensor, offset + size, cuda_ctx->stream());
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -7820,6 +7835,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         // src and dst are on the same backend
         CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
     }
+    ggml_cuda_set_device(cuda_ctx_dst->device);
+    ggml_cuda_weight_copy_tail(dst, ggml_nbytes(dst), cuda_ctx_dst->stream());
     return true;
 }
 
