@@ -34,7 +34,8 @@
 // same child.
 // PLAN lines: ggml_backend_buft_get_alloc_size for the ATX FLASH_ATTN_EXT shape (24 query heads, 4 KV heads, D 256,
 // n_q 1,024, tq5_0 K / turbo4 V) at n_kv 100,352 / 131,072 / 245,760 / 262,144. For bounded arms the size must equal
-// pad128(nbytes(dst)) + max(heads * (2 * kv_per_head + out_per_head), budget).
+// pad128(nbytes(dst)) + max(heads * (2 * kv_per_head + out_per_head), budget, 2 * kv_per_head + out_per_head * users), and
+// one user who brings the rows of all users must fit in it.
 // Graph arms (CUDA graphs on): the same 8,192 / 128 q8_0 graph computed 4 times. With the env 0 (off), and unset (the
 // 256 MiB default, which the 32 MiB f16 copies fit), the output must equal arm "off" (eager) byte for byte; with
 // budget 1 (bounded) the comparison is reported.
@@ -545,27 +546,34 @@ static size_t first_tolerance_case() {
 
 static void plan_lines(ggml_backend_dev_t dev, const arm_def & arm, int & n_fail) {
     ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
-    for (int64_t n_kv : { 100352, 131072, 245760, 262144 }) for (int64_t streams : { 1, 4 }) {
-        ggml_init_params pi = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, true };
-        ggml_context * ctx = ggml_init(pi);
-        ggml_tensor * qb  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 24, 1024, streams);
+    const auto fattn = [](ggml_context * ctx, int64_t n_kv, int64_t n_q, int64_t streams) {
+        ggml_tensor * qb  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, 24, n_q, streams);
         ggml_tensor * kb  = ggml_new_tensor_4d(ctx, GGML_TYPE_TQ5_0, 256, 4, n_kv, streams);
         ggml_tensor * vb  = ggml_new_tensor_4d(ctx, GGML_TYPE_TURBO4_0, 256, 4, n_kv, streams);
-        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 1024, 1, streams);
+        ggml_tensor * m   = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, n_q, 1, streams);
         ggml_tensor * out = ggml_flash_attn_ext(ctx, ggml_permute(ctx, qb, 0, 2, 1, 3), ggml_permute(ctx, kb, 0, 2, 1, 3),
                                                 ggml_permute(ctx, vb, 0, 2, 1, 3), m, 1.0f/16.0f, 0.0f, 0.0f);
         ggml_prec_set_acc(out, GGML_PREC_F32);
+        return out;
+    };
+    for (int64_t n_kv : { 100352, 131072, 245760, 262144 }) for (int64_t streams : { 1, 4 }) {
+        ggml_init_params pi = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(pi);
+        ggml_tensor * out = fattn(ctx, n_kv, 1024, streams);
         const size_t size = ggml_backend_buft_get_alloc_size(buft, out);
         const size_t nb   = ggml_nbytes(out);
+        // the same rows, all from one user
+        const size_t size_one = ggml_backend_buft_get_alloc_size(buft, fattn(ctx, n_kv, 1024 * streams, 1));
         const case_def c  = { KIND_TOLERANCE, GGML_TYPE_TQ5_0, GGML_TYPE_TURBO4_0, 256, n_kv, 1024, 24, 4, false, 0.0f, "plan", streams };
         const int h = expected_heads(c, arm.mib);
         std::string verdict = "";
         if (h > 0) {
             const size_t kv   = size_t(n_kv) * 256 * 2;
             const size_t outb = size_t(1024) * 6 * 256 * 4;
-            const size_t want = ((nb + 127) / 128) * 128 + std::max(size_t(h) * (2*kv + outb), arm.mib << 20);
-            verdict = size == want ? " OK" : " FAIL:size!=plan";
-            n_fail += size != want;
+            const size_t want = ((nb + 127) / 128) * 128 + std::max({ size_t(h) * (2*kv + outb), arm.mib << 20, 2*kv + outb * size_t(streams) });
+            verdict = std::string(size != want ? " FAIL:size!=plan" : "") + (size_one > size ? " FAIL:one_user_all_rows>reserve" : "");
+            verdict = verdict.empty() ? " OK" : verdict;
+            n_fail += size != want || size_one > size;
         }
         printf("PLAN arm=%s n_kv=%lld users=%lld n_q=1024 K=tq5_0 V=turbo4 heads/group=%d reserve_behind_dst=%.1f MiB full_f16_copies=%.1f MiB%s\n",
                arm.name, (long long) n_kv, (long long) streams, h, (size - nb) / 1048576.0, 2.0 * n_kv * 256 * 2 * 4 * streams / 1048576.0, verdict.c_str());
