@@ -632,7 +632,7 @@ set_tests_properties(test-kv-swa-drafts PROPERTIES FIXTURES_REQUIRED generate-mo
 llama_build(test-ckpt-land.cpp)
 add_dependencies(test-ckpt-land test-llama-archs) # the generate-models fixture runs it
 llama_test(test-ckpt-land LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
-set_tests_properties(test-ckpt-land PROPERTIES FIXTURES_REQUIRED generate-models)
+set_tests_properties(test-ckpt-land PROPERTIES FIXTURES_REQUIRED generate-models SKIP_RETURN_CODE 77) # 77: no card
 
 # tree rounds on the same model: a purge of old window positions must not drop the armed tree
 llama_build(test-tree1seq-window.cpp)

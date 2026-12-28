@@ -10758,7 +10758,7 @@ private:
             }
             gone[most->id] += " " + std::to_string(ckpt_msg_evict_one(*most, most == &slot ? n_tokens_new : -1));
             if (most != &slot) { // its buffer serves the new checkpoint instead of waiting in a slot that may stay idle
-                if (most->ckpt_spare.size() > slot.ckpt_spare.size()) {
+                if (common_ckpt_land() & 2 ? most->ckpt_spare.capacity() > slot.ckpt_spare.capacity() : most->ckpt_spare.size() > slot.ckpt_spare.size()) {
                     slot.ckpt_spare = std::move(most->ckpt_spare);
                 }
                 most->ckpt_spare     = {};

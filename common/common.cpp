@@ -6227,8 +6227,8 @@ void common_buf_free(std::vector<uint8_t> && buf) {
     }
     try {
         std::thread([](std::vector<uint8_t>) {}, std::move(old)).detach();
-    } catch (const std::system_error &) {
-        // no thread to be had: freed here
+    } catch (const std::exception &) {
+        // no thread or no memory to be had: freed here
     }
 }
 

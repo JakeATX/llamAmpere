@@ -22762,14 +22762,18 @@ static struct {
 } g_ckpt_landings;
 
 static uint64_t ckpt_landing_start(ggml_backend_event_t ev, uint8_t * dst, const void * src, size_t size) {
+    static const int delay_ms = [] { const char * e = getenv("LLAMA_CKPT_LAND_DELAY_MS"); return e ? atoi(e) : 0; }(); // for tests: a slow copy
     std::shared_future<void> done;
     try {
         done = std::async(std::launch::async, [=] {
             ggml_backend_event_synchronize(ev);
+            if (delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
             memcpy(dst, src, size);
         }).share();
-    } catch (const std::system_error &) {
-        return 0; // no thread to be had: the copy lands at the next synchronize()
+    } catch (const std::exception &) {
+        return 0; // no thread or no memory to be had: the copy lands at the next synchronize()
     }
     std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
     g_ckpt_landings.open.emplace(++g_ckpt_landings.last, std::move(done));
