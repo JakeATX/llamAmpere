@@ -1091,6 +1091,7 @@ int main(int argc, char ** argv) {
         const std::string p_on  = base + ".on";
         const std::string p_spl = base + ".split";
         const std::string p_grd = base + ".guard"; // lanes on, LLAMA_GDN_REPLAY_MOVE=0: no ubatch spans the cell of another seq
+        setenv("LLAMA_GDN_REPLAY_ONE", "0", 1); // the runs with one state per sequence come last
         const char *      sh    = getenv("LLAMA_GDN_REPLAY_SHORT");
         const bool        short_on = sh != nullptr && strcmp(sh, "1") == 0;
         // with SHORT=1: lanes on runs joined (SHORT_JOIN=1) and split (SHORT_JOIN=0); without it the env is left alone
@@ -1169,7 +1170,7 @@ int main(int argc, char ** argv) {
             std::vector<float> one;
             setenv("LLAMA_GDN_REPLAY_ONE", "1", 1);
             const bool ran = spawn(argv, lanes, p_one) && load(p_one, j_one, b_one, one) && one.size() == off.size();
-            unsetenv("LLAMA_GDN_REPLAY_ONE");
+            setenv("LLAMA_GDN_REPLAY_ONE", "0", 1);
             remove(p_one.c_str());
             const diff_stats d1 = ran ? compare(lanes[0] == '0' ? off : on, one) : diff_stats();
             printf("one state per sequence, lanes %s: %s, %zu differ, max diff %.3e; joint ubatches %llu\n", lanes, ran ? "ran" : "FAIL: did not run",

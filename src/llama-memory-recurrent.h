@@ -179,7 +179,7 @@ public:
     // [TAG_GDN_REPLAY_MOVE] LLAMA_GDN_REPLAY_MOVE=0: a ubatch never spans the cell of a seq outside it (more ubatches)
     bool gdn_replay_move = false;
 
-    // [GDNONE] LLAMA_GDN_REPLAY_ONE=1 (default off, archs of gdn_replay_lanes): one state per cell instead of two. s_l and
+    // [GDNONE] LLAMA_GDN_REPLAY_ONE (archs of gdn_replay_lanes; default on with gdn_replay on qwen35): one state per cell instead of two. s_l and
     // s_ckpt_l are the same rows and hold the checkpoint; the logical state is always checkpoint + ring[0, ckpt_span -
     // replay_len), so a decode folds the accepted slots in its own launch also when every draft was accepted, and the
     // state after the ubatch is not kept. Every width takes the static graph (replay_static_width), one token included.
@@ -245,8 +245,8 @@ public:
     // replay_short_join(): LLAMA_GDN_REPLAY_SHORT=1 and LLAMA_GDN_REPLAY_SHORT_JOIN not 0 (default on with SHORT).
     // With SHORT off (or JOIN=0) replay_join_width(n) is exactly the old n >= n_rs_seq && replay_static_width(n).
     static bool replay_short_join(bool one = false);
-    // [GDNONE] one state per sequence is asked for (LLAMA_GDN_REPLAY_ONE) and nothing that needs two is on
-    static bool replay_one_wanted(llm_arch arch);
+    // [GDNONE] one state per sequence is wanted (LLAMA_GDN_REPLAY_ONE; default: replay, i.e. where two would be kept) and nothing that needs two is on
+    static bool replay_one_wanted(llm_arch arch, bool replay);
     static bool replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one = false);
 
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 (default off): between a verify and the next one the accepted prefix of

@@ -138,9 +138,9 @@ llama_memory_recurrent::llama_memory_recurrent(
             return e == nullptr || atoi(e) != 0;
         }();
         this->gdn_replay_move = this->gdn_replay && move_on && (arch_ok || model.arch == LLM_ARCH_QWEN4EXP);
-        this->gdn_replay_one = this->gdn_replay && replay_one_wanted(model.arch);
+        this->gdn_replay_one = this->gdn_replay && replay_one_wanted(model.arch, true);
         if (this->gdn_replay_one) {
-            LLAMA_LOG_INFO("%s: [GDNONE] gdn_replay keeps one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE=1)\n", __func__);
+            LLAMA_LOG_INFO("%s: [GDNONE] gdn_replay keeps one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE=0 = two)\n", __func__);
         }
         const char * env_rows = getenv("LLAMA_RS_RING_ROWS");
         this->rs_ring_rows_all = this->rs_ring && env_rows != nullptr && strcmp(env_rows, "1") == 0;
@@ -1360,9 +1360,13 @@ static bool replay_short_on() {
 }
 
 // [GDNONE] not beside the tree drafts, whose commit writes both rows, nor the lazily mapped states
-bool llama_memory_recurrent::replay_one_wanted(llm_arch arch) {
+// Default on where --gdn-replay is on already (one state then takes the place of two), for the arch it was measured on; a context without it keeps its
+// copies unless LLAMA_GDN_REPLAY_ONE=1
+bool llama_memory_recurrent::replay_one_wanted(llm_arch arch, bool replay) {
     const auto on = [](const char * name) { const char * e = getenv(name); return e != nullptr && atoi(e) != 0; };
-    return on("LLAMA_GDN_REPLAY_ONE") && replay_static_on() &&
+    const char * e = getenv("LLAMA_GDN_REPLAY_ONE");
+    const bool wanted = e != nullptr && e[0] != '\0' ? atoi(e) != 0 : replay && arch == LLM_ARCH_QWEN35 && !ggml_defaults_legacy();
+    return wanted && replay_static_on() &&
         (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN4EXP) &&
         !on("LLAMA_Q4S_TREE") && !on("LLAMA_NANO_HYBRID_TREE") && !on("LLAMA_TREE1SEQ") && !llama_slot_state_lazy_enabled();
 }
