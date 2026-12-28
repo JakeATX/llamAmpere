@@ -2414,7 +2414,7 @@ static void common_fit_apply_default_margin(
         common_fit_detect_targets(params, cparams.n_seq_max, &vram_floor);
         keep_bytes = cparams.n_parallel > 1
             ? std::max<size_t>(vram_floor, size_t(1024) << 20)
-            : vram_floor;
+            : common_fit_vram_margin_auto(vram_floor);
     }
     const size_t keep_mib = keep_bytes == 0 ? 0 : (keep_bytes + (size_t(1) << 20) - 1) >> 20;
     cparams.fit_margin_free_mib = (uint32_t) std::min<size_t>(UINT32_MAX, keep_mib);

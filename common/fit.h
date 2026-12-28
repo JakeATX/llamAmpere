@@ -36,7 +36,8 @@ struct common_fit_ram_result {
 common_fit_ram_result common_fit_ram_plan(uint64_t available,
         const std::array<common_fit_ram_request, COMMON_FIT_RAM_COUNT> & requests);
 
-size_t common_fit_vram_floor(bool display_attached);
+size_t common_fit_vram_floor(bool display_attached); // least that must stay free (300 / 800 MiB), e.g. for compact verification
+size_t common_fit_vram_margin_auto(size_t floor);    // what the fit keeps free without --fit-target: that floor, but 500 MiB or more
 size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session);
 struct common_params;
 std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);

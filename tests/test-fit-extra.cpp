@@ -1427,22 +1427,24 @@ static void test_vram_fit_floor() {
             expect((status == COMMON_PARAMS_FIT_STATUS_SUCCESS) == fits, "zero-layer buffers must leave the requested margin before fit succeeds");
             expect(common_fit_verify_compact_safe(status == COMMON_PARAMS_FIT_STATUS_SUCCESS, {int64_t(headroom)}, {int64_t(floor)}, int64_t(floor)) == fits, "compact verify must reject actual positive headroom below its requested floor");
         }
+        const size_t margin = std::max(floor, 500 * MiB);
+        expect(common_fit_vram_margin_auto(floor) == margin, "automatic margin is the floor, but 500 MiB or more");
         common_params params;
         const auto automatic = common_fit_vram_targets(params, floor);
         expect(std::all_of(automatic.begin(), automatic.end(),
-            [floor](size_t margin) { return margin == floor; }), "automatic fit uses detected floor on every device");
+            [margin](size_t target) { return target == margin; }), "automatic fit keeps the automatic margin on every device");
         expect(params.fit_params_target[0] == 1024 * MiB, "automatic resolution does not overwrite the request reused by a later model load");
         params.fit_params_target = {0, 128 * MiB, 1024 * MiB};
         params.fit_params_target_explicit = true;
         const auto explicit_targets = params.fit_params_target;
         expect(common_fit_vram_targets(params, floor) == explicit_targets, "explicit zero, small and stock-size margins all win");
         params.fit_params_target_explicit = false;
-        expect(common_fit_vram_targets(params, floor) == std::vector<size_t>({0, 128 * MiB, floor}), "programmatic nondefault margins stay unchanged");
+        expect(common_fit_vram_targets(params, floor) == std::vector<size_t>({0, 128 * MiB, margin}), "programmatic nondefault margins stay unchanged");
         params.fit_params_target = {1024 * MiB};
         params.fit_params = false;
         expect(common_fit_vram_targets(params, floor)[0] == 1024 * MiB, "fit off keeps prior margins");
         params.n_cpu_moe_auto = true;
-        expect(common_fit_vram_targets(params, floor)[0] == floor, "explicit automatic expert placement still uses memory fit");
+        expect(common_fit_vram_targets(params, floor)[0] == margin, "explicit automatic expert placement still uses memory fit");
         expect(common_fit_verify_compact_safe(true, {int64_t(floor)}, {int64_t(floor)}, int64_t(floor)), "compact verify accepts fitted floor");
         expect(!common_fit_verify_compact_safe(true, {int64_t(floor), int64_t(floor) - 1}, {int64_t(floor), int64_t(floor)}, int64_t(floor)), "compact verify rejects one device below its floor");
         expect(!common_fit_verify_compact_safe(false, {int64_t(floor)}, {int64_t(floor)}, int64_t(floor)), "failed fit cannot enable compact verify");

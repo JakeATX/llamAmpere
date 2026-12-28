@@ -126,6 +126,10 @@ size_t common_fit_vram_floor(bool display_attached) {
     return (display_attached ? 800u : 300u) * size_t(1024 * 1024);
 }
 
+size_t common_fit_vram_margin_auto(size_t floor) {
+    return std::max(floor, size_t(500) << 20);
+}
+
 size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session) {
     const size_t safe = common_fit_vram_floor(true);
     if (display_session) {
@@ -201,18 +205,21 @@ std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t
             common_gemma4_one_slot_default(params)) {
         row_target = (size_t) common_arch_fit_target_mib("gemma4") << 20;
     }
+    // What the server takes while it works (temporary pool, kernels, CUDA context) is not in the fit's sum. With 300 MiB kept
+    // on a card without a display, Gemma 31B at 221,184 tokens had 182 MiB left at its lowest point (3090 Ti).
+    const size_t margin = common_fit_vram_margin_auto(floor);
     // fork: retain programmatic overrides that differ from the stock margin.
     for (size_t & target : targets) {
         if (target == stock_margin) {
-            target = std::max(floor, row_target);
+            target = std::max(margin, row_target);
         }
     }
-    if (row_target > floor) {
+    if (row_target > margin) {
         static bool logged = false;
         if (!logged) {
             logged = true;
             LOG_INF("%s: Gemma 4 31B default: fit target %zu MiB free per GPU (headed line, arch-defaults fit_target_mib; "
-                    "--fit-target or -c overrides, was the %zu MiB floor)\n", __func__, row_target >> 20, floor >> 20);
+                    "--fit-target or -c overrides, was the %zu MiB floor)\n", __func__, row_target >> 20, margin >> 20);
         }
     }
     return targets;
