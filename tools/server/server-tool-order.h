@@ -1,6 +1,6 @@
 #pragma once
 
-// Argument order of tool calls (LLAMA_SERVER_TOOL_ORDER=1, off by default).
+// Argument order of tool calls (on by default, LLAMA_SERVER_TOOL_ORDER=0 = calls go into the prompt as the client sent them).
 //
 // Some clients send a tool call back with its arguments in another order than the model wrote them. The prompt then
 // differs from the tokens in the cache from the first moved argument on, and everything after it is read again.
@@ -11,6 +11,8 @@
 // 128-bit hash that does not depend on the order. A changed, added or missing argument, a key that occurs twice, text that is
 // not strict JSON, or two calls with equal contents and different orders that the id cannot tell apart: the call stays as it
 // was sent. Members are moved as pieces of the client's own text, so no value, number format or escape ever changes.
+
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <cmath>
@@ -281,7 +283,7 @@ inline std::string arrange(const std::string & t, const node & n, const std::vec
 inline bool enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SERVER_TOOL_ORDER");
-        return e != nullptr && *e != '\0' && atoi(e) != 0;
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }
