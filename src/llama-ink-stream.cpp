@@ -1015,7 +1015,9 @@ void llama_ink_stream::worker(int w) {
     uint64_t seen = 0;
     // fork (NVMETIER / MOE-RAM-TIER): pieces are read through the bounded RAM tier / model file; nullptr = memcpy
     llama_moe_nvme_tier * nvme = llama_moe_nvme_global();
-    llama_moe_ram_tier  * ram_tier = llama_moe_ram_tier_global();
+    // The reference keeps the tier alive when a second model with a tier of its own replaces the global one.
+    const std::shared_ptr<llama_moe_ram_tier> ram_tier_ref = llama_moe_ram_tier_global_shared();
+    llama_moe_ram_tier * ram_tier = ram_tier_ref.get();
     for (;;) {
         size_t n;
         int s;
