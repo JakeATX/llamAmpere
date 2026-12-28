@@ -15,9 +15,10 @@ static int router_f32_max_rows(const int64_t n_expert) {
 // Grid = n_experts blocks of (32, 8) threads (linear id = mul_mat_vec_f's tid for its block of 256). Block `row` computes
 // expert row `row` against every column as mul_mat_vec_f<float, float, ncols, 256> does (its float2 branch: thread tid
 // adds col2 = tid, tid + 256, ... in that order, x then y halves; then warp, block and warp reductions per column).
-// niter > 0: ncols2 == niter*256, so every thread issues its niter weight loads before the first add (the adds keep
-// their order; only the loads move up). The last block to finish selects: warp r takes row r.
-template <int n_experts, bool has_bias, int ncols, int niter, bool redux>
+// niter > 0: ncols2 <= niter*256, and every thread issues its niter weight loads before the first add (the adds keep
+// their order; only the loads move up). all: ncols2 == niter*256, no thread runs short; without it the loads of the rows go
+// ahead too, and the columns share their two barriers. The last block to finish selects: warp r takes row r.
+template <int n_experts, bool has_bias, int ncols, int niter, bool all, bool redux>
 static __global__ void __launch_bounds__(ROUTER_F32_BLOCK)
 k_router_f32(const float * w_ptr, const float * y_ptr, float * logits, float * weights, int32_t * ids,
              const float * bias, const int ncols2, const int64_t stride_row, const int64_t stride_col_y2,
@@ -36,10 +37,11 @@ k_router_f32(const float * w_ptr, const float * y_ptr, float * logits, float * w
     const float2 * x2 = (const float2 *) (w + row*stride_row);
     const float2 * y2 = (const float2 *) y;
 
-    __shared__ float        buf_iw[warp_size];
+    constexpr bool ahead = niter > 0 && !all;
+    __shared__ float        buf_iw[ahead ? ncols : 1][warp_size];
     __shared__ unsigned int s_last;
-    if (tid < warp_size) {
-        buf_iw[tid] = 0.0f;
+    if (ahead ? tid < ncols*warp_size : tid < warp_size) {
+        buf_iw[ahead ? threadIdx.y : 0][threadIdx.x] = 0.0f;
     }
     __syncthreads();
 
@@ -48,7 +50,27 @@ k_router_f32(const float * w_ptr, const float * y_ptr, float * logits, float * w
     for (int j = 0; j < ncols; ++j) {
         sumf[j] = 0.0f;
     }
-    if constexpr (niter > 0) {
+    if constexpr (ahead) {
+        float2 tx[niter], ty[niter][ncols];
+#pragma unroll
+        for (int it = 0; it < niter; ++it) {
+            const int  i  = tid + it*block_size;
+            const bool ok = i < ncols2;
+            tx[it] = ok ? x2[i] : make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                ty[it][j] = ok ? y2[j*stride_col_y2 + i] : make_float2(0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int it = 0; it < niter; ++it) {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                ggml_cuda_mad(sumf[j], tx[it].x, ty[it][j].x);
+                ggml_cuda_mad(sumf[j], tx[it].y, ty[it][j].y);
+            }
+        }
+    } else if constexpr (niter > 0) {
         float2 tx[niter];
 #pragma unroll
         for (int it = 0; it < niter; ++it) {
@@ -74,24 +96,44 @@ k_router_f32(const float * w_ptr, const float * y_ptr, float * logits, float * w
             }
         }
     }
+    if constexpr (ahead) { // warp j ends column j: the same values in the same lanes
 #pragma unroll
-    for (int j = 0; j < ncols; ++j) {
-        sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
-        if (threadIdx.x == 0) {
-            buf_iw[threadIdx.y] = sumf[j];
-        }
-        __syncthreads();
-        if (tid < warp_size) {
-            sumf[j] = buf_iw[tid];
+        for (int j = 0; j < ncols; ++j) {
             sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+            if (threadIdx.x == 0) {
+                buf_iw[j][threadIdx.y] = sumf[j];
+            }
         }
         __syncthreads();
+        if (threadIdx.y < ncols) {
+            const float t = warp_reduce_sum<warp_size>(buf_iw[threadIdx.y][threadIdx.x]);
+            if (threadIdx.x == 0) {
+                logits[threadIdx.y*n_experts + row] = t;
+            }
+        }
+        __syncthreads();
+    } else {
+#pragma unroll
+        for (int j = 0; j < ncols; ++j) {
+            sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+            if (threadIdx.x == 0) {
+                buf_iw[0][threadIdx.y] = sumf[j];
+            }
+            __syncthreads();
+            if (tid < warp_size) {
+                sumf[j] = buf_iw[0][tid];
+                sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
+            }
+            __syncthreads();
+        }
     }
 
     if (tid == 0) {
+        if constexpr (!ahead) {
 #pragma unroll
-        for (int j = 0; j < ncols; ++j) {
-            logits[j*n_experts + row] = sumf[j];
+            for (int j = 0; j < ncols; ++j) {
+                logits[j*n_experts + row] = sumf[j];
+            }
         }
         __threadfence();
         // The last ticket wraps to zero for the next launch on this stream.
@@ -163,29 +205,50 @@ struct router_f32_args {
     topk_moe_config config; unsigned int * done;
 };
 
-template <int n_experts, int ncols, int niter, bool redux>
+template <int n_experts, int ncols, int niter, bool all, bool redux>
 static void router_f32_launch(const ggml_cuda_kernel_launch_params & lp, const router_f32_args & a) {
     if (a.bias) {
-        ggml_cuda_kernel_launch(k_router_f32<n_experts, true, ncols, niter, redux>, lp, a.w, a.y, a.logits, a.weights,
+        ggml_cuda_kernel_launch(k_router_f32<n_experts, true, ncols, niter, all, redux>, lp, a.w, a.y, a.logits, a.weights,
             a.ids, a.bias, a.ncols2, a.stride_row, a.stride_col_y2, a.n_expert_used, a.clamp_val, a.scale_val, a.config,
             a.done);
     } else {
-        ggml_cuda_kernel_launch(k_router_f32<n_experts, false, ncols, niter, redux>, lp, a.w, a.y, a.logits, a.weights,
+        ggml_cuda_kernel_launch(k_router_f32<n_experts, false, ncols, niter, all, redux>, lp, a.w, a.y, a.logits, a.weights,
             a.ids, a.bias, a.ncols2, a.stride_row, a.stride_col_y2, a.n_expert_used, a.clamp_val, a.scale_val, a.config,
             a.done);
     }
 }
 
+// GGML_CUDA_ROUTER_AHEAD=1: weights and rows of up to 3,072 values are asked for before the first of them is needed, same bits. Off until measured
+static bool router_f32_ahead() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_ROUTER_AHEAD");
+        const bool r = e && atoi(e) != 0;
+        if (r) {
+            GGML_LOG_WARN("[ROUTER_AHEAD] the router asks for a whole row of weights before it adds; GGML_CUDA_ROUTER_AHEAD=0 turns it off\n");
+        }
+        return r;
+    }();
+    return on;
+}
+
 // niter 6 = K 3072, 0 = the general loop
 template <int n_experts, int ncols, bool redux>
 static void router_f32_launch_k(const ggml_cuda_kernel_launch_params & lp, const router_f32_args & a) {
+    if (a.ncols2 > 2*ROUTER_F32_BLOCK && a.ncols2 <= 6*ROUTER_F32_BLOCK && router_f32_ahead()) {
+        if (a.ncols2 <= 4*ROUTER_F32_BLOCK) {
+            router_f32_launch<n_experts, ncols, 4, false, redux>(lp, a);
+        } else {
+            router_f32_launch<n_experts, ncols, 6, false, redux>(lp, a);
+        }
+        return;
+    }
     if constexpr (n_experts >= 256) {
         if (a.ncols2 == 6*ROUTER_F32_BLOCK) {
-            router_f32_launch<n_experts, ncols, 6, redux>(lp, a);
+            router_f32_launch<n_experts, ncols, 6, true, redux>(lp, a);
             return;
         }
     }
-    router_f32_launch<n_experts, ncols, 0, redux>(lp, a);
+    router_f32_launch<n_experts, ncols, 0, false, redux>(lp, a);
 }
 
 template <int n_experts, bool redux>

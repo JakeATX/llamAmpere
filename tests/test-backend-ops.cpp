@@ -56646,6 +56646,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // K=2176 ties at 224 and 256 threads. K=2304 needs 256 with a partial last iteration.
     test_cases.emplace_back(new test_router_f32(256, 2176, 1, 8, 1, true, 2.5f, 0));
     test_cases.emplace_back(new test_router_f32(256, 2304, 3, 8, 1, true, 2.5f, 0));
+    for (int64_t T : { 1, 4 }) {
+        test_cases.emplace_back(new test_router_f32(128, 2816, T, 8, 1, false, 0.0f, 0));
+        test_cases.emplace_back(new test_router_f32(256, 2048, T, 8, 1, false, 0.0f, 0));
+    }
     for (int64_t T = 1; T <= 8; ++T) {
         for (int nm : {1, 2}) {
             test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, nm, true, 3.16f, 0));
@@ -58973,6 +58977,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t T = 1; T <= 8; ++T) {
         test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, 1, true, 3.16f, 0));
+        if (T == 1 || T == 4) {
+            test_cases.emplace_back(new test_router_f32(128, 2816, T, 8, 1, false, 0.0f, 0));
+        }
         for (bool two_banks : {false, true}) {
             test_cases.emplace_back(new test_moe_reduce_par(768, 10, T, two_banks));
         }
