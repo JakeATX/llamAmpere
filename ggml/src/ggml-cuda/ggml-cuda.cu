@@ -17,6 +17,7 @@
 #include "poison-smem.cuh"
 #include "amp-gated.cuh"
 #include "amp-norm.cuh"
+#include "amp-ple.cuh"
 #include "amp-fa.cuh"
 #include "amp-fa-act.cuh"
 #include "amp-sjp.cuh"
@@ -24141,6 +24142,80 @@ static int ggml_cuda_try_amp_norm_post(ggml_backend_cuda_context & ctx, ggml_cgr
     return done > 0 ? at + done : 0;
 }
 
+// The gate of a per-layer embedding (amp-ple.cuh): MUL_MAT(W, h), GELU, MUL(v). Node i is the MUL_MAT, or the RMS_NORM of RMS_NORM, MUL(weight), ADD(residual) = h.
+// Returns the number of nodes after i that are done, 0 if nothing was launched
+static int ggml_cuda_try_amp_ple(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph, const int look_skip_begin, const int look_skip_end) {
+    const bool norm = cgraph->nodes[i]->op == GGML_OP_RMS_NORM;
+    const int  m    = norm ? i + 3 : i; // the MUL_MAT
+    if (!(ggml_cuda_amp_ple_mode(ctx.device) & (norm ? 2 : 1)) || m + 2 >= cgraph->n_nodes || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[m];
+    const ggml_tensor * act = cgraph->nodes[m + 1];
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32 || mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || act->op != GGML_OP_UNARY ||
+            ggml_get_unary_op(act) != GGML_UNARY_OP_GELU || act->src[0] != mm) {
+        return 0;
+    }
+    int e = m + 2; // the product with the embedding, behind the view of its layer
+    while (e < cgraph->n_nodes && e < m + 6 && ggml_cuda_is_view_or_noop(cgraph->nodes[e])) {
+        ++e;
+    }
+    if (e == cgraph->n_nodes || cgraph->nodes[e]->op != GGML_OP_MUL || (cgraph->nodes[e]->src[0] != act && cgraph->nodes[e]->src[1] != act)) {
+        return 0;
+    }
+    const auto other = [](const ggml_tensor * t, const ggml_tensor * a) -> const ggml_tensor * { return t->src[0] == a ? t->src[1] : t->src[1] == a ? t->src[0] : nullptr; };
+    const ggml_tensor * out = cgraph->nodes[e];
+    const ggml_tensor * v   = other(out, act);
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * h   = mm->src[1];
+    const int64_t       T   = mm->ne[1];
+    const auto here = [&](const ggml_tensor * t) {
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        return base->buffer != nullptr && ggml_backend_buffer_is_cuda(base->buffer) && static_cast<const ggml_backend_cuda_buffer_context *>(base->buffer->context)->device == ctx.device;
+    };
+    const auto rows = [&](const ggml_tensor * t, const int64_t n) { // T rows of n values
+        return t->type == GGML_TYPE_F32 && t->ne[0] == n && ggml_nrows(t) == T && ggml_is_contiguous(t) && here(t);
+    };
+    const int64_t K = w->ne[0], R = w->ne[1];
+    if (!ggml_cuda_amp_ple_fits(w, T) || !here(w) || !ggml_cuda_amp_plain_weight(w) || !ggml_cuda_amp_keeps_q8a16(w) || v == nullptr || v == act || !rows(h, K) || (uintptr_t) h->data % sizeof(float4) != 0 ||
+            !rows(out, R) || v->type != GGML_TYPE_F32 || v->ne[0] != R || v->ne[1] != T || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) || v->nb[1] % sizeof(float) != 0 || !here(v)) {
+        return 0;
+    }
+    for (int j = i; j <= e; ++j) { // all but h and the result have one reader
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (!ggml_cuda_is_view_or_noop(t) && ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (t != h && t != out && !ggml_cuda_amp_one_use(cgraph, j)))) {
+            return 0;
+        }
+    }
+    ggml_cuda_amp_ple_norm n = {};
+    bool late = false; // an output on an input
+    if (norm) {
+        const ggml_tensor * rms = cgraph->nodes[i], * mul = cgraph->nodes[i + 1];
+        const ggml_tensor * o   = rms->src[0];
+        const ggml_tensor * g   = mul->op == GGML_OP_MUL ? other(mul, rms) : nullptr;
+        const ggml_tensor * r   = cgraph->nodes[i + 2] == h && h->op == GGML_OP_ADD ? other(h, mul) : nullptr;
+        if (g == nullptr || g == rms || r == nullptr || r == mul || !rows(o, K) || !rows(r, K) || g->type != GGML_TYPE_F32 || g->ne[0] != K || ggml_nrows(g) != 1 || !ggml_is_contiguous(g) || !here(g) ||
+                ((uintptr_t) o->data | (uintptr_t) g->data | (uintptr_t) r->data) % sizeof(float4) != 0 || ink_overlap(h, g) || ink_overlap(h, w) || ink_overlap(h, out)) {
+            return 0;
+        }
+        n = { (const float *) o->data, (const float *) g->data, (const float *) r->data, ggml_get_op_params_f32(rms, 0) };
+        for (const ggml_tensor * t : { (const ggml_tensor *) o, r, v }) {
+            late |= ink_overlap(h, t) || ink_overlap(out, t);
+        }
+        if (ink_overlap(out, g)) {
+            return 0;
+        }
+    } else {
+        late = ink_overlap(out, h) || ink_overlap(out, v);
+    }
+    if (ink_overlap(out, w)) {
+        return 0;
+    }
+    ggml_cuda_amp_pf_set(ggml_cuda_amp_next_read(ctx, look_graph ? look_graph : cgraph, e + 1, look_skip_begin, look_skip_end));
+    ggml_cuda_amp_ple(ctx, n, (float *) h->data, w, (const float *) v->data, v->nb[1]/sizeof(float), (float *) out->data, T, late);
+    return e - i;
+}
+
 // [AMP_ME] MUL_MAT_ID (experts' down projection) whose only reader is the weighted sum behind it. Returns how many nodes after i were run.
 static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * mm   = cgraph->nodes[i];
@@ -26152,6 +26227,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    if ((node->op == GGML_OP_RMS_NORM && node->ne[0] >= 1024 && ggml_nrows(node) <= 8) || (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 && node->ne[1] <= 8)) {
+        const int n_ple = ggml_cuda_try_amp_ple(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
+        if (n_ple > 0) {
+            return n_ple;
+        }
     }
 
     if (node->op == GGML_OP_RMS_NORM && node->ne[0] >= 1024 && ggml_nrows(node) <= 8) {
