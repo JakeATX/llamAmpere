@@ -122,7 +122,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
     data->seq_id_data.reserve(n_tokens);
     data->seq_id_unq.assign(ubatch.seq_id_unq, ubatch.seq_id_unq + ubatch.n_seqs_unq);
     data->seq_idx.assign(LLAMA_MAX_SEQ, -1);
-    data->output.assign(n_tokens, 0);
+    data->output.reserve(n_tokens);
     if (ubatch.token) {
         data->token.reserve(n_tokens);
     }
@@ -147,6 +147,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
             }
             data->n_seq_id.push_back(1);
             data->seq_id_data.push_back(seq_id);
+            data->output.push_back(ubatch.output ? ubatch.output[i] : 0); // several outputs of a sequence are drafts, see llama_kv_cache::prepare
         }
     }
 
@@ -1568,7 +1569,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     const bool comp_per_seq = csa_state->get_n_stream() > 1;
     const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
-    const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
+    const auto make_context = [&](std::vector<llama_ubatch> ubatches, const llama_kv_cache::drafts mode, uint32_t & no_room) -> llama_memory_context_ptr {
         auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
 
         auto sinfos_raw_base_write = kv_raw->get_base()->prepare(ubatches_raw);
@@ -1576,8 +1577,9 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
             return nullptr;
         }
 
-        auto sinfos_raw_swa_write = kv_raw->get_swa()->prepare(ubatches_raw);
+        auto sinfos_raw_swa_write = kv_raw->get_swa()->prepare(ubatches_raw, mode);
         if (sinfos_raw_swa_write.empty()) {
+            no_room = kv_raw->get_swa()->drafts_no_room();
             return nullptr;
         }
 
@@ -1595,18 +1597,18 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     // Independent sequences can share an equal-length ubatch.
     // Coupled sequence sets still serialize until
     // DSV4 has explicit shared-state handling for compressed streams.
-    do {
+    const auto split = [&](const uint32_t n_ub, const llama_kv_cache::drafts mode, uint32_t & no_room) -> llama_memory_context_ptr {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
             llama_ubatch ubatch;
             if (has_coupled) {
-                ubatch = balloc.split_seq(n_ubatch);
+                ubatch = balloc.split_seq(n_ub);
             } else {
                 // [TAG_RECURRENT_ROLLBACK_SPLITS]
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
-                ubatch = balloc.split_equal(n_ubatch, raw_per_seq || comp_per_seq, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ub, raw_per_seq || comp_per_seq, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -1616,13 +1618,15 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
         }
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
-            break;
+            return nullptr;
         }
 
-        if (auto ctx = make_context(std::move(ubatches))) {
-            return ctx;
-        }
-    } while (false);
+        return make_context(std::move(ubatches), mode, no_room);
+    };
+
+    if (auto res = draft_split.run(balloc.get_batch(), n_ubatch, split)) {
+        return res;
+    }
 
     return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }

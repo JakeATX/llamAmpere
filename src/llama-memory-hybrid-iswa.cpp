@@ -79,8 +79,10 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
     )),
     ragged_arch((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !v_trans) {} // the loop graph = the inkling2 graph per visit; -fa off (v_trans) has no ragged attention
 
-llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
+llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch_max, bool embd_all) {
+    const auto failed = [] { return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE); };
+    // nullptr: the window cache has no cells for the drafts of the batch (llama_kv_draft_split)
+    const auto split = [&](const uint32_t n_ubatch, const llama_kv_cache::drafts mode, uint32_t & no_room) -> llama_memory_context_ptr {
         balloc.split_reset();
         balloc.set_split_pos_grid(mem_attn->get_base()->get_sj_kvarn_split_grid()); // [#197] full grid mode only (INKKV)
 
@@ -140,7 +142,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
-            break;
+            return failed();
         }
 
         // prepare the recurrent batches first
@@ -157,16 +159,24 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
-        auto sinfos_swa = mem_attn->get_swa()->prepare(ubatches);
+        auto sinfos_swa = mem_attn->get_swa()->prepare(ubatches, mode);
         if (sinfos_swa.empty()) {
+            no_room = mem_attn->get_swa()->drafts_no_room();
+            if (no_room > 0) {
+                return nullptr;
+            }
             LLAMA_LOG_ERROR("%s: failed to prepare attention swa ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
         llama_kv_cache::slot_info_vec_t sinfos_swa_mid;
         if (auto * swa_mid = mem_attn->get_swa_mid()) {
-            sinfos_swa_mid = swa_mid->prepare(ubatches);
+            sinfos_swa_mid = swa_mid->prepare(ubatches, mode);
             if (sinfos_swa_mid.empty()) {
+                no_room = swa_mid->drafts_no_room();
+                if (no_room > 0) {
+                    return nullptr;
+                }
                 LLAMA_LOG_ERROR("%s: failed to prepare attention swa_mid ubatches\n", __func__);
                 return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
             }
@@ -174,9 +184,10 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
 
         return std::make_unique<llama_memory_hybrid_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
-    } while(false);
+    };
 
-    return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+    auto res = draft_split.run(balloc.get_batch(), n_ubatch_max, split);
+    return res ? std::move(res) : failed();
 }
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_full() {
