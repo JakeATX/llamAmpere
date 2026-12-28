@@ -624,6 +624,24 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
     uint32_t cell_count;
     std::memcpy(&cell_count, partial.data() + count_offset, sizeof(cell_count));
     require(cell_count >= 2 && count_offset + (2 + (size_t) cell_count)*sizeof(uint32_t) <= partial.size(), "mixed SWA saved layout present");
+    // [CKPTWIN] a context checkpoint holds the window, not the masked cells behind it; the kept cells go back to their places, so the
+    // continuation has the same bits, one token at a time and in a batch that wraps around the ring
+    if (getenv("LLAMA_CKPT_SJ_WINDOW") == nullptr) {
+        require(memory->get_swa()->seq_pos_min(0) < 1152 - (llama_pos) model->hparams.n_swa, "mixed ring holds cells behind the window");
+        require(cell_count == model->hparams.n_swa, "mixed checkpoint holds one window");
+        std::vector<float> logits[2][3];
+        for (int window : { 0, 1 }) {
+            require(llama_state_seq_set_data(dst.get(), before.data(), before.size(), 0) == before.size(), "mixed restore before the checkpoint");
+            require(!window || llama_state_seq_set_data_ext(dst.get(), partial.data(), partial.size(), 0,
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == partial.size(), "mixed checkpoint restore");
+            logits[window][0] = decode(dst.get(), 1152, 1153, 1, 9);
+            require(llama_memory_seq_rm(llama_get_memory(dst.get()), 0, 1152, -1), "mixed rollback to the checkpoint");
+            logits[window][1] = decode(dst.get(), 1152, 1280, 128, 11);
+            logits[window][2] = decode(dst.get(), 1280, 1536, 128, 13);
+        }
+        for (int i = 0; i < 3; ++i) { require(same_logits(logits[0][i], logits[1][i]), "mixed continuation from the window alone"); }
+        printf("OK: mixed checkpoint holds the %u cells of the window and continues with the same bits\n", cell_count);
+    }
     for (int field : { 0, 1, 2 }) {
         auto invalid = partial;
         uint32_t value = memory->get_swa()->get_size() + (field == 0 ? 1 : 0);

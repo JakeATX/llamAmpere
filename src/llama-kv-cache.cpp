@@ -12224,7 +12224,8 @@ void llama_kv_cache::state_write_stream_loop(
         const std::function<void(const cell_ranges_t &)> & write_meta_fn,
         const std::function<void(const cell_ranges_t &)> & write_data_fn,
         std::vector<std::vector<uint32_t>> * saved_cells_out,
-        uint32_t back) {
+        uint32_t back,
+        bool drop_masked) {
     io.write(&n_stream, sizeof(n_stream));
     if (saved_cells_out) {
         saved_cells_out->assign(n_stream, {});
@@ -12240,9 +12241,9 @@ void llama_kv_cache::state_write_stream_loop(
         for (uint32_t i = 0; i < cells.size(); ++i) {
             bool add_cell = !cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id));
 
-            if (add_cell && seq_id != -1 && (!keep_layout || back > 0)) {
+            if (add_cell && seq_id != -1 && (!keep_layout || drop_masked || back > 0)) {
                 const llama_pos p_max = cells.seq_pos_max(seq_id) - (llama_pos) back;
-                const bool is_masked = !keep_layout && cells.pos_get(i) >= (llama_pos) n_swa_sink &&
+                const bool is_masked = (!keep_layout || drop_masked) && cells.pos_get(i) >= (llama_pos) n_swa_sink &&
                     llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), p_max);
                 add_cell = !is_masked && cells.pos_get(i) <= p_max;
             }
@@ -12396,11 +12397,19 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
     // stream head follow the cell count, so the load puts every cell back where it was and attention sums over the
     // cells in the same order as before the save
     const bool keep_layout = sj_kvarn_swa || ((flags & LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT) && seq_id != -1);
+    // [CKPTWIN] a context checkpoint of an SJ-KVaRN window cache leaves the masked cells out, as one of a plain window cache does: after a
+    // long prompt the cache holds five windows (n_ubatch 4096) and the checkpoint was as large. The saved cells keep their index, so
+    // attention sums in the same order. A slot file (no PARTIAL_ONLY) still takes every cell. LLAMA_CKPT_SJ_WINDOW=0 = every cell
+    static const bool ckpt_window = [] {
+        const char * e = getenv("LLAMA_CKPT_SJ_WINDOW");
+        return e != nullptr && *e != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
+    }();
+    const bool drop_masked = sj_kvarn_swa && ckpt_window && seq_id != -1 && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
     const auto write_meta_fn = [&](const cell_ranges_t & cr) { state_write_meta(io, cr, seq_id); };
     const auto write_data_fn = [&](const cell_ranges_t & cr) { state_write_data(io, cr); };
     state_write_stream_loop(
             io, n_stream, v_cells, v_heads, n_swa, swa_type, n_swa_sink, keep_layout, seq_id,
-            write_meta_fn, write_data_fn, nullptr, seq_id < 0 ? 0 : flags >> 24);
+            write_meta_fn, write_data_fn, nullptr, seq_id < 0 ? 0 : flags >> 24, drop_masked);
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {

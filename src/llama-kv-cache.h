@@ -1418,7 +1418,8 @@ private:
             const std::function<void(const cell_ranges_t &)> & write_meta_fn,
             const std::function<void(const cell_ranges_t &)> & write_data_fn,
             std::vector<std::vector<uint32_t>> * saved_cells_out,
-            uint32_t back = 0); // without the newest positions of seq_id
+            uint32_t back = 0,         // without the newest positions of seq_id
+            bool drop_masked = false); // with keep_layout: without the cells the window masks
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     // dropped, when set: a KEEP_LAYOUT save whose layout does not fit leaves out its masked SWA cells (marked here)
