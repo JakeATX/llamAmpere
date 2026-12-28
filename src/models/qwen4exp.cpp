@@ -5072,7 +5072,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     auto it = rs_rows.find(conv_states_all);
     const bool first_use = it == rs_rows.end();
+    std::vector<ggml_tensor *> older;
     if (first_use) {
+        // the older rollback slots, read before build_rs writes the extra and the cleared cells: one of those can be the
+        // cell a seq of this ubatch comes from. plane0 follows build_conv_state (the pending replay in replay mode,
+        // s_copy_shift carries rs_idx otherwise)
+        snapshot_shift_gather(ctx0, gf, inp, conv_states_all, row_total, mctx_cur->get_replay_len(), mctx_cur->get_size(), older);
+
         // replay mode keeps rs_idx at 0 and records the pending rollback as replay_len, so the history
         // group is picked here, as build_conv_state does: group 0 would still hold the rejected draft tokens.
         ggml_tensor * conv_src = conv_states_all;
@@ -5123,12 +5129,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     // ([TAG_RECURRENT_ROLLBACK_SHIFT], no-op for n >= K). Writing every slot with the window clamped to
     // the pre-ubatch one filled the slots past n with it while rs_valid counted them as older history.
     // The shift runs once per state tensor and graph, on the call that also builds its rows (rs_rows):
-    // a second shift of the same tensor would move the history back twice. plane0 follows
-    // build_conv_state (the pending replay in replay mode, s_copy_shift carries rs_idx otherwise).
-    std::vector<ggml_tensor *> older;
-    if (first_use) {
-        snapshot_shift_gather(ctx0, gf, inp, conv_states_all, row_total, mctx_cur->get_replay_len(), mem_size, older);
-    }
+    // a second shift of the same tensor would move the history back twice.
 
     for (int64_t slot = 0; slot < n_written; ++slot) {
         const int64_t s_idx = conv_input->ne[chan_major ? 1 : 0] - state_cols - slot; // = n_seq_tokens - slot >= 1

@@ -1165,7 +1165,7 @@ bool llm_graph_input_rs::replay_reusable(const llama_memory_recurrent_context * 
     const uint32_t S = m->get_ckpt_span();
     const bool     z = m->get_s_stale();
     if (replay_w == nullptr) {
-        return replay_len == r && ckpt_span == S && s_stale == z;
+        return replay_len == r && ckpt_span == S && s_stale == z && cells_moved == m->get_cells_moved();
     }
     // same graph for every pending rollback; set_input() hands the new span back to the memory
     const uint32_t n = ubatch.n_seqs > 0 ? ubatch.n_tokens / ubatch.n_seqs : 0;
@@ -12029,6 +12029,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->replay_len = mctx_cur->get_replay_len();
     inp->ckpt_span  = mctx_cur->get_ckpt_span();
     inp->s_stale    = mctx_cur->get_s_stale();
+    inp->cells_moved = mctx_cur->get_cells_moved();
     inp->snap_shift = mctx_cur->get_snap_shift();
 
     // TREE1SEQ (N1/N2): live tree verify ubatch; keep committed cache untouched until tree1seq_commit

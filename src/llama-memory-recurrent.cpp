@@ -982,6 +982,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
             if (p0 <= cell.pos && cell.pos < p1) {
                 tree1.erase(seq_id);
                 tail_id = -1;
+                drop_rollback(seq_id);
                 if ((size_t) seq_id < fast_verify.size()) {
                     fast_verify[seq_id] = {};
                 }
@@ -1124,6 +1125,26 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
     }
 }
 
+void llama_memory_recurrent::drop_rollback(llama_seq_id seq_id) {
+    if (seq_id < 0 || (size_t) seq_id >= rs_idx.size()) {
+        return;
+    }
+    rs_idx[seq_id]     = 0;
+    rs_valid[seq_id]   = 0;
+    rs_keep_n[seq_id]  = 0;
+    replay_len[seq_id] = 0;
+    ckpt_span[seq_id]  = 0;
+    s_stale[seq_id]    = 0;
+}
+
+void llama_memory_recurrent::consume_rs_idx(uint32_t cell) {
+    for (const llama_seq_id seq : cells[cell].seq_id) { // more than one after seq_cp
+        if (seq >= 0 && (size_t) seq < rs_idx.size()) {
+            rs_idx[seq] = 0;
+        }
+    }
+}
+
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (auto it = tree1.begin(); it != tree1.end(); ) {
         if (it->first != seq_id) {
@@ -1137,6 +1158,7 @@ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     for (uint32_t i = 0; i < size; ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
+            drop_rollback((llama_seq_id) i);
             if ((size_t) i < fast_verify.size()) {
                 fast_verify[i] = {};
             }
@@ -1561,8 +1583,14 @@ void llama_memory_recurrent::replay_split::advance(const llama_ubatch & ubatch, 
                     (unsigned long long) stats->n_width, (unsigned long long) stats->n_tail, (unsigned long long) stats->n_bystand);
         }
     }
-    // [TAG_GDN_REPLAY_LANES] the cells after find_slot's gather (members move to [min, min + n_seqs))
-    if (lanes && !tail.empty()) {
+    for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+        const llama_seq_id seq = ubatch.seq_id_unq[i];
+        if (seq >= 0 && (size_t) seq < has_cell.size()) {
+            has_cell[seq] = 1;
+        }
+    }
+    // the cells after find_slot's gather (members move to [min, min + n_seqs))
+    if (!tail.empty()) {
         int32_t cmin = -1;
         for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
             const uint32_t i = s*n_seq_tokens;
@@ -1615,18 +1643,11 @@ void llama_memory_recurrent::replay_split::advance(const llama_ubatch & ubatch, 
     }
 }
 
-bool llama_memory_recurrent::replay_split::pending(llama_seq_id s) const {
-    return s >= 0 && (size_t) s < replay_len.size() && (replay_len[s] > 0 || s_stale[s] != 0);
-}
-
 bool llama_memory_recurrent::replay_split::set_ok(const std::vector<llama_seq_id> & seqs) const {
-    if (!lanes) {
-        return true;
-    }
     auto member = [&](llama_seq_id q) {
         return std::find(seqs.begin(), seqs.end(), q) != seqs.end();
     };
-    // the cell range find_slot will use; unknown cells: any pending seq outside the ubatch blocks it
+    // the cell range find_slot will use; unknown cells: any seq with a state outside the ubatch blocks it
     bool known = !tail.empty();
     int32_t cmin = -1;
     int32_t cmax = -1;
@@ -1638,8 +1659,8 @@ bool llama_memory_recurrent::replay_split::set_ok(const std::vector<llama_seq_id
         cmin = cmin < 0 ? tail[seq] : std::min(cmin, tail[seq]);
         cmax = std::max(cmax, tail[seq]);
     }
-    for (llama_seq_id q = 0; (size_t) q < replay_len.size(); ++q) {
-        if (!pending(q) || member(q)) {
+    for (llama_seq_id q = 0; (size_t) q < has_cell.size(); ++q) {
+        if (!has_cell[q] || member(q)) {
             continue;
         }
         if (!known || (size_t) q >= tail.size() || tail[q] < 0 || (tail[q] >= cmin && tail[q] <= cmax)) {
@@ -1650,7 +1671,7 @@ bool llama_memory_recurrent::replay_split::set_ok(const std::vector<llama_seq_id
 }
 
 llama_batch_allocr::seq_set_fn llama_memory_recurrent::replay_split::set_fn() const {
-    if (!active || !lanes) {
+    if (!active) {
         return nullptr;
     }
     return [this](const std::vector<llama_seq_id> & seqs) { return set_ok(seqs); };
@@ -1686,20 +1707,22 @@ llama_memory_recurrent::replay_split llama_memory_recurrent::make_replay_split(c
     if (rs.lanes) {
         rs.count_tokens(batch);
         rs.stats = &lstats;
-        rs.owner.assign(size, -1);
-        for (uint32_t i = 0; i < size; ++i) {
-            if (cells[i].seq_id.size() == 1) {
-                rs.owner[i] = *cells[i].seq_id.begin();
-            } else if (cells[i].seq_id.size() > 1) {
-                rs.owner[i] = -2;
-            }
+    }
+    rs.owner.assign(size, -1);
+    for (uint32_t i = 0; i < size; ++i) {
+        if (cells[i].seq_id.size() == 1) {
+            rs.owner[i] = *cells[i].seq_id.begin();
+        } else if (cells[i].seq_id.size() > 1) {
+            rs.owner[i] = -2;
         }
-        rs.tail.assign(size, -1);
-        for (uint32_t q = 0; q < size; ++q) {
-            const int32_t t = cells[q].tail;
-            if (t >= 0 && rs.owner[t] == (int32_t) q) {
-                rs.tail[q] = t;
-            }
+    }
+    rs.tail.assign(size, -1);
+    rs.has_cell.assign(size, 0);
+    for (uint32_t q = 0; q < size; ++q) {
+        const int32_t t = cells[q].tail;
+        rs.has_cell[q] = t >= 0;
+        if (t >= 0 && rs.owner[t] == (int32_t) q) {
+            rs.tail[q] = t;
         }
     }
 
@@ -2203,7 +2226,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
-                cells[i].src  = i;
+                // with replay an empty cell between the used ones gets its zero conv state in the plane this ubatch reads
+                // (plane r), not in plane 0: it has to be cleared again when a sequence starts in it
+                cells[i].src  = gdn_replay && cells[i].is_empty() ? -1 : i;
             } else {
                 // Stage the source ids for all used cells to allow correct seq_* behavior
                 // and still make these values available when setting the inputs
@@ -3605,6 +3630,19 @@ uint32_t llama_memory_recurrent_context::get_ckpt_span() const {
     return span;
 }
 
+bool llama_memory_recurrent_context::get_cells_moved() const {
+    if (!mem->gdn_replay || is_full) {
+        return mem->gdn_replay;
+    }
+    const uint32_t n_seqs = get_ubatch().n_seqs;
+    for (uint32_t cell = mem->head; cell < mem->head + n_seqs; ++cell) {
+        if (mem->cells[cell].src0 != (int32_t) cell) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_memory_recurrent_context::get_s_stale() const {
     if (!mem->gdn_replay || is_full) {
         return false;
@@ -3834,7 +3872,7 @@ void llama_memory_recurrent_context::fill_rs_ring(int32_t * copy, int32_t * wr, 
             const llama_seq_id seq = *mem->cells[cell].seq_id.begin();
             if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
                 r = mem->rs_idx[seq];
-                mem->rs_idx[seq] = 0; // consumed, like s_copy()
+                mem->consume_rs_idx(cell); // like s_copy()
             }
         }
         const uint32_t b = base_before[src0];
@@ -3985,7 +4023,7 @@ int32_t llama_memory_recurrent_context::s_copy(int i) const {
         if (seq >= 0 && (size_t) seq < mem->rs_idx.size()) {
             idx = mem->rs_idx[seq];
             // reset rollback idx
-            mem->rs_idx[seq] = 0;
+            mem->consume_rs_idx(cell_idx);
         }
     }
     return (int32_t)(idx * mem->size) + src0;

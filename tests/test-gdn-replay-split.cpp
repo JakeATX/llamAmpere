@@ -7,6 +7,8 @@
 //   - with the constraint off (fn() == nullptr) the split is the old one.
 // [TAG_GDN_REPLAY_LANES] with lanes on, seqs that differ share a ubatch only at >= n_rs_seq tokens per seq (B1), or, with
 // LLAMA_GDN_REPLAY_SHORT=1 (and LLAMA_GDN_REPLAY_SHORT_JOIN not 0), at any short static width >= 2.
+// With cells: no ubatch spans the cell of a seq outside it, whatever is pending (find_slot would move that cell, and only its
+// newest conv snapshot moves along).
 // Run it with SHORT unset, SHORT=1 and SHORT=1 SHORT_JOIN=0: the expectations follow replay_short_join().
 #include "../src/llama-batch.h"
 #include "../src/llama-memory-recurrent.h"
@@ -36,6 +38,7 @@ struct split_result {
 
 // runs the init_batch loop; fails the process on any broken invariant
 // cells: optional cell of each seq (a seq with 0 tokens is a bystander outside the batch); turns on the bystander guard
+//   (a full permutation: every seq has a cell of its own)
 static split_result run_split(const std::vector<lane> & lanes, uint32_t n_ubatch, uint32_t n_rs_seq, bool constrain, bool lanes_on = false,
         const std::vector<int32_t> & cells = {}) {
     const uint32_t n_seq = lanes.size();
@@ -82,9 +85,10 @@ static split_result run_split(const std::vector<lane> & lanes, uint32_t n_ubatch
     }
     rs.count_tokens(balloc.get_batch());
     llama_memory_recurrent::lanes_stats stats;
-    rs.stats = rs.lanes ? &stats : nullptr;
-    if (rs.lanes && !cells.empty()) {
+    rs.stats = &stats;
+    if (!cells.empty()) {
         rs.tail = cells;
+        rs.has_cell.assign(cells.size(), 1);
         rs.owner.assign(cells.size(), -1);
         for (size_t q = 0; q < cells.size(); ++q) {
             rs.owner[cells[q]] = (int32_t) q;
@@ -102,7 +106,7 @@ static split_result run_split(const std::vector<lane> & lanes, uint32_t n_ubatch
     balloc.split_reset();
     while (true) {
         llama_ubatch ub = balloc.split_equal(n_ubatch, true, n_keep_tail, rs.fn(), rs.strict_fn(), rs.n_mixed_min(),
-                cells.empty() ? nullptr : rs.set_fn());
+                cells.empty() || !constrain ? nullptr : rs.set_fn());
         if (ub.n_tokens == 0) {
             break;
         }
@@ -119,8 +123,18 @@ static split_result run_split(const std::vector<lane> & lanes, uint32_t n_ubatch
             }
             GGML_ASSERT(!mixed || (rs.lanes && llama_memory_recurrent::replay_join_width(ub.n_seq_tokens, n_rs_seq)));
             GGML_ASSERT(!mixed || ub.n_seq_tokens >= n_rs_seq || llama_memory_recurrent::replay_short_join());
-            // a mixed ubatch never spans the cell of a bystander with a pending replay
-            GGML_ASSERT(!mixed || cells.empty() || rs.set_ok(ids));
+            // no ubatch spans the cell of a seq outside it (checked on the cells here, not with set_ok)
+            if (!cells.empty()) {
+                int32_t cmin = rs.tail[ids[0]];
+                int32_t cmax = cmin;
+                for (llama_seq_id s : ids) {
+                    cmin = std::min(cmin, rs.tail[s]);
+                    cmax = std::max(cmax, rs.tail[s]);
+                }
+                for (llama_seq_id q = 0; q < (llama_seq_id) cells.size(); ++q) {
+                    GGML_ASSERT(std::find(ids.begin(), ids.end(), q) != ids.end() || rs.tail[q] < cmin || rs.tail[q] > cmax);
+                }
+            }
             res.n_mixed += mixed;
         }
         const size_t k = res.seqs.size();
@@ -252,7 +266,7 @@ int main() {
         printf("short join (%s): mixed r at n = 2..4, uneven widths, bystander guard\n", join ? "on" : "off");
     }
     // bystander: seq 3 is not in the batch and sits in cell 1, between the cells of seqs 0 (0) and 1, 2 (2, 3).
-    // With a pending replay it must not be spanned by a mixed ubatch: seq 0 goes alone, then {1, 2} (cells 2..3).
+    // It must not be spanned by a ubatch, whatever it has pending: seq 0 goes alone, then {1, 2} (cells 2..3).
     {
         const std::vector<int32_t> cells = { 0, 2, 3, 1 };
         auto r = run_split({ { 4, 1, 3, 0 }, { 4, 2, 3, 0 }, { 4, 3, 3, 0 }, { 0, 2, 3, 0 } }, 512, n_rs_seq, true, true, cells);
@@ -260,15 +274,20 @@ int main() {
         // s_stale counts as pending too
         r = run_split({ { 4, 1, 3, 0 }, { 4, 2, 3, 0 }, { 4, 3, 3, 0 }, { 0, 0, 3, 1 } }, 512, n_rs_seq, true, true, cells);
         GGML_ASSERT(r.seqs.size() == 2 && r.n_bystand == 1);
-        // nothing pending: one joint ubatch
+        // nothing pending: the same (a later rollback needs its older conv snapshots)
         r = run_split({ { 4, 1, 3, 0 }, { 4, 2, 3, 0 }, { 4, 3, 3, 0 }, { 0, 0, 3, 0 } }, 512, n_rs_seq, true, true, cells);
-        GGML_ASSERT(r.seqs.size() == 1 && r.seqs[0].size() == 3 && r.n_bystand == 0);
+        GGML_ASSERT(r.seqs.size() == 2 && r.seqs[0].size() == 1 && r.seqs[1].size() == 2 && r.n_bystand == 1);
         // pending bystander outside the range [0, 2]: one joint ubatch
         r = run_split({ { 4, 1, 3, 0 }, { 4, 2, 3, 0 }, { 4, 3, 3, 0 }, { 0, 2, 3, 0 } }, 512, n_rs_seq, true, true, { 0, 2, 1, 3 });
         GGML_ASSERT(r.seqs.size() == 1 && r.seqs[0].size() == 3 && r.n_bystand == 0);
-        // agreeing lanes keep today's rule (strict ubatch, bystander not checked)
-        r = run_split({ { 4, 1, 3, 0 }, { 4, 1, 3, 0 }, { 4, 1, 3, 0 }, { 0, 2, 3, 0 } }, 512, n_rs_seq, true, true, cells);
-        GGML_ASSERT(r.seqs.size() == 1 && r.n_bystand == 0);
+        // agreeing seqs too, with lanes on or off
+        for (bool lanes_on : { true, false }) {
+            r = run_split({ { 4, 1, 3, 0 }, { 4, 1, 3, 0 }, { 4, 1, 3, 0 }, { 0, 2, 3, 0 } }, 512, n_rs_seq, true, lanes_on, cells);
+            GGML_ASSERT(r.seqs.size() == 2 && r.seqs[0].size() == 1 && r.seqs[1].size() == 2 && r.n_bystand == 1);
+        }
+        // the longest prefix that spans no other seq stays together: {0, 1} (cells 0, 1), then {2} (cell 3)
+        r = run_split({ { 4, 1, 3, 0 }, { 4, 2, 3, 0 }, { 4, 3, 3, 0 }, { 0, 2, 3, 0 } }, 512, n_rs_seq, true, true, { 0, 1, 3, 2 });
+        GGML_ASSERT(r.seqs.size() == 2 && r.seqs[0].size() == 2 && r.seqs[1].size() == 1 && r.n_bystand == 1);
         // keep-tail defers a member (seq 2: 4 tokens, 1 left < n_keep_tail 4) that sits in cell 1 between seqs 0 and 1
         // (cells 0, 2) with a pending replay: the kept {0, 1} must not go out mixed
         r = run_split({ { 3, 1, 3, 0 }, { 3, 2, 3, 0 }, { 4, 3, 3, 0 } }, 512, n_rs_seq, true, true, { 0, 2, 1 });
@@ -325,6 +344,7 @@ int main() {
             cells[q] = (int32_t) q;
         }
         std::shuffle(cells.begin(), cells.end(), rng);
+        run_split(lanes, n_ubatch, n_rs_seq, true, false, cells);
         auto rc = run_split(lanes, n_ubatch, n_rs_seq, true, true, cells);
         n_mixed_cells += rc.n_mixed;
         n_bystand     += rc.n_bystand;
