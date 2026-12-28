@@ -2993,12 +2993,15 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             uint32_t cpu_moe_limit = UINT32_MAX;
             bool need_arena_off = false;
             bool checked_old_window = false;
+            // without experts there is no placement to compare: the two extra fits only delay the start
+            const bool dense_model = !kvgpu_info.arch.empty() && kvgpu_info.n_expert == 0 &&
+                !moe_placement.has_moe_experts && moe_placement.n_cpu_moe == 0 && !params.moe_cache.fit_selected;
             for (size_t i = 0; i <= ladder.size(); i++) {
                 if (fit_status == COMMON_PARAMS_FIT_STATUS_ERROR) {
                     break;
                 }
                 const int32_t w = params.speculative.draft.attn_window;
-                if (!checked_old_window && i < ladder.size() && fits() &&
+                if (!checked_old_window && i < ladder.size() && fits() && !dense_model &&
                         (moe_placement.n_cpu_moe > 0 || params.moe_cache.fit_selected ||
                          (arena_env_before.empty() && common_get_env("LLAMA_MOE_ARENA") != "off"))) {
                     checked_old_window = true;
