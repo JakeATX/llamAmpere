@@ -453,6 +453,7 @@ public:
     uint32_t replay_len = 0;
     uint32_t ckpt_span  = 0;
     bool     s_stale    = false;
+    bool     cells_moved = false; // get_cells_moved(): a short round then writes the checkpoint rows too
     uint32_t span_new   = 0;
     uint32_t snap_shift = 0; // [TAG_RECURRENT_ROLLBACK_SHIFT] see llama_memory_recurrent_context::get_snap_shift
 

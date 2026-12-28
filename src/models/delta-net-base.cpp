@@ -536,6 +536,11 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
                 (size_t) conv_rollback * mem_size * conv_states_all->nb[1]);
     }
 
+    // the older groups are read before build_rs writes the extra and the cleared cells: one of those can be the cell a seq
+    // of this ubatch comes from (written back below; no groups when n_seq_tokens >= K, in a ring or in a tree pass)
+    std::vector<ggml_tensor *> older;
+    snapshot_shift_gather(ctx0, gf, inp, conv_states_all, hparams.n_embd_r(il), conv_rollback, mem_size, older);
+
     // short batches of two or more sequences, each in its own cell: the fused convolution kernel of the CUDA backend reads and updates the rows
     // of the cache. The only write to them depends on the concat below, so the unfused graph is right as well.
     const bool conv_in_place = qkv_mixed->ne[1] <= 8 && inp->s_copy_conv == nullptr && conv_src == conv_states_all;
@@ -636,10 +641,6 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
             return conv_input;
         }
 
-        // ... and the older groups move back by n_seq_tokens (no-op when n_seq_tokens >= K)
-        std::vector<ggml_tensor *> older;
-        snapshot_shift_gather(ctx0, gf, inp, conv_states_all, row_count, conv_rollback, mem_size, older);
-
         for (int64_t t = K - n_written + 1; t <= K; ++t) {
             const int64_t s_idx  = n_seq_tokens - K + t; // >= 0 by construction
             const int64_t s_slot = K - t;
@@ -659,6 +660,7 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_state_last, conv_state_update));
         }
 
+        // ... and the older groups move back by n_seq_tokens (no-op when n_seq_tokens >= K)
         snapshot_shift_write(ctx0, gf, inp, conv_states_all, row_count, n_seq_tokens, kv_head, mem_size, older);
     }
 
@@ -1081,6 +1083,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     } else if (m + n <= K) {
         if (need_base) {
             base_state = m == 0 ? s_ckpt : replay_from(s_ckpt, 0, m);
+        }
+        if (inp->cells_moved) {
+            ckpt_new = s_ckpt; // the same checkpoint, in the cell the seq has now (find_slot)
         }
         keep_first = 0;
         keep_count = m;

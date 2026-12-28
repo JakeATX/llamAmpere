@@ -130,6 +130,12 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // the seq gives up its cell: nothing pending and no snapshot may be left for the text that takes the seq id next
+    void drop_rollback(llama_seq_id seq_id);
+
+    // the pending rollback of a cell is applied by the ubatch that writes or moves it, for every seq that shares the cell
+    void consume_rs_idx(uint32_t cell);
+
     // [TAG_RECURRENT_ROLLBACK_RING] ring-indexed snapshot groups. When true, rollback group g of
     // the data in cell c lives in plane (rs_base[c] + g) mod K (K = n_rs_seq + 1) of the widened
     // r_l/s_l tensors instead of plane g. A ubatch of n < K tokens then writes its newest n groups
@@ -267,8 +273,8 @@ public:
     // batch (relaxed), and split_equal's strict guard (strict_fn, n_mixed_min) keeps the real ubatch at that width.
     // Short static rounds (LLAMA_GDN_REPLAY_SHORT, n < n_rs_seq) join too with replay_short_join() (n_mixed_min 2;
     // set_input_shift moves K - max(n, r_s) conv groups per lane); with LLAMA_GDN_REPLAY_SHORT_JOIN=0 they stay strict.
-    // A mixed ubatch also must not span the cell of a seq outside it that has a pending replay (set_fn): find_slot
-    // can move that cell, and only its plane-0 conv row moves with it (stale conv planes for its replay).
+    // No ubatch, mixed or not, may span the cell of a seq outside it (set_fn): find_slot moves such a cell, and only its
+    // plane-0 conv row moves with it, so a rollback of tokens decoded before the move would read another seq's conv planes.
     struct replay_split {
         bool     active   = false;
         bool     lanes    = false;
@@ -279,11 +285,13 @@ public:
         std::vector<uint8_t>  s_stale;
         std::vector<uint32_t> n_tokens; // per seq, tokens in the batch (lanes only)
 
-        // (lanes only) per seq: its cell as find_slot will see it, -1 = none or shared (cell unknown).
+        // per seq: its cell as find_slot will see it, -1 = none or shared (cell unknown).
         // advance() applies the find_slot gather to it.
         std::vector<int32_t> tail;
-        // (lanes only) per cell: the seq that owns it, -1 = empty, -2 = shared
+        // per cell: the seq that owns it, -1 = empty, -2 = shared
         std::vector<int32_t> owner;
+        // per seq: it has a state in some cell
+        std::vector<uint8_t> has_cell;
 
         lanes_stats * stats = nullptr;
 
@@ -291,7 +299,6 @@ public:
 
         bool strict(llama_seq_id a, llama_seq_id b) const;
         bool compat(llama_seq_id a, llama_seq_id b) const;
-        bool pending(llama_seq_id s) const;
         bool set_ok(const std::vector<llama_seq_id> & seqs) const;
         void advance(const llama_ubatch & ubatch, uint32_t split_cut = 0);
 
@@ -300,7 +307,7 @@ public:
         // the split_equal width guard (strict, n_mixed_min), or nullptr / 0 without lanes
         llama_batch_allocr::seq_compat_fn strict_fn() const;
         uint32_t n_mixed_min() const { return !lanes ? 0 : replay_short_join() && n_rs_seq > 2 ? 2u : n_rs_seq; }
-        // the split_equal bystander guard, or nullptr without lanes
+        // the split_equal bystander guard
         llama_batch_allocr::seq_set_fn set_fn() const;
     };
 
@@ -595,6 +602,7 @@ public:
     // one gets through anyway -- the replay subtree has one shape per graph.
     uint32_t get_ckpt_span() const;
     bool     get_s_stale()   const;
+    bool     get_cells_moved() const; // replay mode: a seq of the ubatch writes another cell than the one it reads
     uint32_t get_n_rs_seq()  const;
 
     // [TAG_GDN_REPLAY_LANES] mem->gdn_replay_lanes and not a full-state context

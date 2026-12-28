@@ -635,6 +635,21 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
         ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1"
     )
+    # random rounds of 2 to 4 seqs whose cells move: replay without lanes, and 1 + n_rs_seq states per seq
+    foreach(model qwen35-dense qwen4exp-moe)
+        foreach(layout replay copies)
+            llama_test(
+                test-gdn-replay-lanes
+                NAME test-recurrent-cells-${model}-${layout}
+                LABEL main
+                ARGS -m "${MODEL_DIR}/${model}.gguf"
+            )
+            set_tests_properties(test-recurrent-cells-${model}-${layout} PROPERTIES
+                FIXTURES_REQUIRED generate-models
+                ENVIRONMENT "LLAMA_TEST_LANES_RANDOM=${layout};LLAMA_GDN_REPLAY_LANES=0"
+            )
+        endforeach()
+    endforeach()
 
     # [DSPINE-V07] 16-row verify rounds rolled back to every depth, ring and gdn_replay layouts
     llama_test(
