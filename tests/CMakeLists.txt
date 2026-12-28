@@ -612,6 +612,9 @@ llama_build(test-kv-swa-split.cpp)
 add_dependencies(test-kv-swa-split test-llama-archs) # the generate-models fixture runs it
 llama_test(test-kv-swa-split LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-kv-swa-split PROPERTIES FIXTURES_REQUIRED generate-models)
+# the dry run as it was: the same program passes when its cases show the fault, so that a case that cannot see it does not go unnoticed
+llama_test(test-kv-swa-split NAME test-kv-swa-split-fault LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-kv-swa-split-fault PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "LLAMA_INKKV_SWA_DRYRUN_KEEP=0")
 
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
 # against the single-call path (LLAMA_INKREL=0, the test re-runs itself for it)

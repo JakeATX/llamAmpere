@@ -1,6 +1,7 @@
 // Several sequences in one stream of a sliding-window cache, new tokens for all of them in one batch that is split into several ubatches: every token must see
 // its whole window. Logits against each sequence alone in a context of its own. (A later ubatch takes cells an earlier one still needs; the dry run of
 // llama_kv_cache::prepare() has to put them back. LLAMA_INKKV_SWA_DRYRUN_KEEP=0 must fail here.) Windows of 32, 48 and 64 positions, 2 to 4 sequences.
+// With LLAMA_INKKV_SWA_DRYRUN_KEEP=0 set, only cases that can see the fault run (3 sequences, n_ubatch 64), and the test passes when each of them shows it.
 #include "arg.h"
 #include "common.h"
 #include "llama-cpp.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 int main(int argc, char ** argv) {
@@ -20,7 +22,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     uint32_t rng = 7;
     const auto next = [&](const uint32_t n) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % n; };
-    int bad = 0;
+    const char * keep = getenv("LLAMA_INKKV_SWA_DRYRUN_KEEP");
+    const bool   want_fault = keep && atoi(keep) == 0;
+    int bad = 0, unseen = 0;
     for (const int window : { 32, 48, 64 }) {
         llama_model_kv_override window_kv[2] = {};
         snprintf(window_kv[0].key, sizeof(window_kv[0].key), "gemma4.attention.sliding_window");
@@ -63,6 +67,9 @@ int main(int argc, char ** argv) {
 
         for (const int n_seq : { 2, 3, 4 }) {
             for (const uint32_t n_ubatch : { 64u, 96u, 128u, 512u }) {
+                if (want_fault && (n_seq != 3 || n_ubatch != 64)) {
+                    continue;
+                }
                 const int n = 2*(3*window + 4); // two messages
                 std::vector<tokens> text(n_seq, tokens(n));
                 std::vector<int> all;
@@ -98,9 +105,14 @@ int main(int argc, char ** argv) {
                 printf("%s: window %d, %d sequences in one stream, n_ubatch %u: %d of %d rows wrong, largest relative logit difference %.6f\n",
                         ok && wrong == 0 ? "ok  " : "FAIL", window, n_seq, n_ubatch, wrong, n_seq*n, largest);
                 fflush(stdout);
-                bad += !ok || wrong > 0;
+                bad    += !ok || wrong > 0;
+                unseen += !ok || wrong == 0;
             }
         }
+    }
+    if (want_fault) {
+        printf("%s\n", unseen ? "FAILED: the fault does not show" : "the fault shows in every case, as it must");
+        return unseen ? 1 : 0;
     }
     printf("%s\n", bad ? "FAILED" : "all checks passed");
     return bad ? 1 : 0;
