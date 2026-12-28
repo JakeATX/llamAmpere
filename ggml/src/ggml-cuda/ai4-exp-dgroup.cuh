@@ -22,3 +22,18 @@ void ggml_cuda_ai4_exp_dgroup_dispatch(
         int n_tok,
         const ai4k::idmap & idm,
         cudaStream_t stream);
+
+bool ggml_cuda_ai4_exp_dgroup_nosplit_try(
+        ggml_type t,
+        int xsh,
+        int direct_cfg,
+        const uint8_t * W,
+        const int8_t * xq,
+        const float * xs,
+        float * Y,
+        int M,
+        int K,
+        int n_used,
+        int n_tok,
+        const ai4k::idmap & idm,
+        cudaStream_t stream);

@@ -843,7 +843,7 @@ bool ggml_cuda_ai4_exp_turbo_try(
         return false;
     }
     const ggml_type t = src0->type;
-    if (t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT3_U && t != GGML_TYPE_AIT2_U) {
+    if (t != GGML_TYPE_AIT5_U && t != GGML_TYPE_AIT4_U && t != GGML_TYPE_AIT3_U && t != GGML_TYPE_AIT2_U) {
         return false;
     }
     if (M <= 0 || M % 16 != 0 || K <= 0 || K % 128 != 0 || n_used <= 0 || n_expert <= 0) {
@@ -860,6 +860,25 @@ bool ggml_cuda_ai4_exp_turbo_try(
 
     // Regime 1: M = 2..8 AND n_pairs <= 64 -> ZERO ids_helper direct-grouped Split-K!
     const int group_small = ai4_exp_turbo::turbo_group_small();
+    if (t == GGML_TYPE_AIT5_U) {
+        const bool small_ok = (n_tok >= 5 && n_tok <= 8 && n_pairs <= 64);
+        const bool wide_ok  = (ai4_exp_turbo::q4_mu_wide_enabled() && n_tok > 8 && n_tok <= 32 &&
+                               n_pairs <= 256 && ggml_cuda_mu_group_count(n_tok) == 0);
+        if (group_small != 2 || K != 512 || (!small_ok && !wide_ok)) {
+            return false;
+        }
+        ai4k::idmap idm{};
+        idm.nb02            = src0->nb[2];
+        idm.direct_ids      = (const char *) ids->data;
+        idm.direct_nb0      = ids->nb[0];
+        idm.direct_nb1      = ids->nb[1];
+        idm.direct_n_used   = n_used;
+        idm.direct_ne11     = ne11;
+        idm.direct_n_expert = n_expert;
+        idm.direct_zero     = !has_y_into;
+        return ggml_cuda_ai4_exp_dgroup_nosplit_try(
+                t, xsh, ai4_exp_turbo::turbo_direct_cfg(), W, xq, xs, y_out, M, K, n_used, n_tok, idm, stream);
+    }
     // rows [r0, r0 + rows) of the batch: x rows, ids columns and output columns of those tokens only
     const auto launch_direct_rows = [&](const int r0, const int rows) {
         const int8_t * xq_r = xq + (int64_t) r0 * ne11 * K;
