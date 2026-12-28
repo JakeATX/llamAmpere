@@ -7,12 +7,13 @@
 // advances all sequences by the shortest remaining row count per ubatch, so every distinct verify width in the batch
 // costs one more ubatch: one more full pass over the weights and one more expert-load union. The MTP drafter already
 // drafts every sequence to the round's deepest cap ([PARW] equal depth), but the widths that reach the verify batch can
-// still differ: a slot near its n_predict / context end, a grammar cut, a confidence stop, a slot that reuses a partial
-// draft or does not draft this round.
+// still differ: a slot near its n_predict / context end, a slot that reuses a partial draft or does not draft this round.
 //
 // The cohort step picks one shared width W for the round and truncates every fresh draft to min(own, W), so the round
-// runs as few ubatches as it should. Truncating a draft is exact (the drafted tokens past W are simply not verified;
-// the sampled output law is unchanged), and the depth controller is fed the verified width, as for a grammar cut.
+// runs as few ubatches as it should. Truncating is exact only if W does not depend on the drafted tokens: the p/q test
+// needs every token drawn from its q. The length that came out does depend on them (an end token, a token the grammar
+// refuses, a confidence stop), so a fresh draft enters with the depth asked for before drafting (planned_width) and the
+// widths that differ by such a stop are not evened out. The depth controller is fed the verified width.
 //
 // W maximises expected committed tokens per unit of verify cost:
 //     E(W)    = sum_i (1 + sum_{k < w_i(W)} prod_{j <= k} p_i[j])          w_i(W) = cut_i ? max(1, min(own_i, W)) : own_i
@@ -62,7 +63,7 @@ struct cfg {
 };
 
 struct member {
-    int32_t             width = 0;     // draft rows this slot would verify now (the sampled row is not counted)
+    int32_t             width = 0;     // draft rows of this slot (the sampled row is not counted); a fresh draft: planned_width()
     bool                cut   = false; // the draft may be truncated this round (a fresh, plain chain draft)
     std::vector<double> p;             // conditional acceptance per draft position (EWMA); missing entries = p_default
 };
@@ -75,6 +76,11 @@ struct plan {
     double  score   = 0.0;   // tokens per cost, with W
     bool    changed = false; // at least one draft gets shorter
 };
+
+// width of a fresh draft for choose(): the depth asked for before drafting, never the length that came out
+static inline int32_t planned_width(int32_t n_drafted, int32_t n_requested, int32_t n_max) {
+    return n_drafted > 0 ? std::max<int32_t>(1, std::min(n_requested, n_max)) : 0;
+}
 
 // a cut draft keeps at least one row: the drafter ran for it this round and expects its accept() (a draft emptied after
 // draft() would skip that call), so the cohort never turns a drafting slot into a plain step

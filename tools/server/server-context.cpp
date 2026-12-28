@@ -18010,6 +18010,9 @@ private:
             const bool fresh = std::find(drafting.begin(), drafting.end(), s) != drafting.end() && !s->spec_is_replay;
             spec_cohort::member m;
             m.width = (int32_t) s->spec_draft.size();
+            if (fresh) {
+                m.width = spec_cohort::planned_width(m.width, s->spec_n_draft_req, n_spec_max);
+            }
             m.cut   = fresh && m.width > 0;
             if (s->spec_adapt.active()) {
                 m.p = s->spec_adapt.p;
