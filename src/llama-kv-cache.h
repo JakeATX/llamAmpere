@@ -789,6 +789,7 @@ public:
     bool               kv_tier_on() const     { return kv_tier.active(); }
     ggml_backend_dev_t kv_tier_device() const { return kv_tier.active() ? kv_tier.get_entries()[0].dev : nullptr; }
     void               kv_tier_bind_backend(ggml_backend_dev_t dev, ggml_backend_t be) { kv_tier.bind_backend(dev, be); }
+    void               kv_tier_set_draft_room(std::function<int64_t(ggml_backend_dev_t)> fn) { kv_tier.set_draft_room(std::move(fn)); }
     double             kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double moe_margin_mib = 0.0) const;
     size_t             kv_tier_planned_host_bytes() const { return kv_tier.planned_deferred_host_bytes(); }
     int32_t            kv_tier_last_reject_code() const { return int32_t(kv_tier.last_reject_code()); }

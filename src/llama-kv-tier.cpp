@@ -1030,10 +1030,15 @@ bool llama_kv_tier_runtime::evaluate(
         if (dtotal > 0) {
             e.total_vram = int64_t(dtotal);
         }
+        // Memory the draft model's prompt buffer takes after this call: the move to host memory and the size of the hot part
+        // are planned without it, or the next prompt finds no room for that buffer.
+        const int64_t dfree_all = int64_t(dfree);
+        const int64_t draft_room = e.draft_room_off || !draft_room_fn ? 0 : std::max<int64_t>(0, std::min(draft_room_fn(e.dev), dfree_all));
         const int64_t kv_cap_now = kv_size_cells > 0
                 ? kv_size_cells
                 : (int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)));
         kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), e.total_vram, kv_cap_now);
+        dfree -= size_t(draft_room);
 
         const uint32_t u_per_rec    = std::max<uint32_t>(1u, e.spec.record_cells / std::max<uint32_t>(1u, e.spec.unit_cells));
         const int64_t rec_bytes_total  = int64_t(e.spec.record_stride) * int64_t(e.n_layers);
@@ -1256,7 +1261,15 @@ bool llama_kv_tier_runtime::evaluate(
         // R2-H1 + R5-H1 + M1-R3 + GH #233: Strict hard-cap headroom + explicit ceiling helper gating Stage 1 fallback.
         // When Stage 2 host-RAM spill is vetoed/unavailable and the ceiling came only from an auto/default soft cap
         // (hot_ceiling_explicit == false), relax the soft ceiling so Stage 1 grows within hard VRAM cap headroom!
-        const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
+        // Growth on the card may use the room kept for the draft model: a prompt that fits comes before drafts.
+        const int64_t headroom = std::max<int64_t>(0, dfree_all - dec.eff_reserve_bytes);
+        if (draft_room > 0 && dec.budget_infeasible && (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || next_growth_bytes > headroom)) {
+            LLAMA_LOG_WARN("%s: [KV-TIER] the card is too small to keep %.0f MiB for the prompt buffer of the draft model\n",
+                    __func__, double(draft_room) / (1024.0 * 1024.0));
+            e.draft_room_off = true;
+            return evaluate(kv_size_cells, n_kv_cells, n_sealed_records, groups_needed, n_active_streams,
+                    keep_cur_cells, sinks_cells, tail_window_cells, fallback_be, lsa_window_cells);
+        }
         // Stage 1 cannot take its next step and a cutover was refused, so the prompt would fail. First let the cutover's own
         // memory borrow from the reserve; if the card holds fewer cells than the default floor, plan again with a smaller one:
         // without LSA the floor only keeps replies fast. A floor from the environment is kept; caches with a hot ceiling and
@@ -1478,6 +1491,10 @@ bool llama_kv_tier_runtime::evaluate(
                 LLAMA_LOG_WARN("%s: [KV-TIER] %s (pinned %.1f MiB, chunked=%d)\n",
                         __func__, dec.why.c_str(),
                         double(e.pinned_committed) / (1024.0 * 1024.0), st2.chunked_pin ? 1 : 0);
+                if (draft_room > 0) {
+                    LLAMA_LOG_INFO("%s: [KV-TIER] %.0f MiB more are free and kept for the prompt buffer of the draft model\n",
+                            __func__, double(draft_room) / (1024.0 * 1024.0));
+                }
                 if (step_fn) {
                     // R3-H1 + R4-H5: If n_sealed_records == 0 (e.g. fresh restore cutover), commit directly to Stage 3
                     // with 0 D2H traffic instead of extending Stage 2 VMM!

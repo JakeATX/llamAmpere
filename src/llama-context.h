@@ -1321,6 +1321,13 @@ private:
     uint32_t ub_peer_rows = 0;     // the helper's prompt rows while the loan is out (= the rows it was measured at)
     int      ub_peer_tries = 0;    // failed measurements (3 = give up for this context)
     bool ub_peer_need_measure(uint32_t rows);
+    // draft context: bytes per backend its prompt graph needs, by rows
+    std::map<uint32_t, std::vector<size_t>> draft_pp_bytes;
+    // target context: what the draft context's prompt graph needs on the device and what both hold there now (one shared
+    // buffer); false = no draft context, or its memory comes from the expert cache
+    bool draft_buffer(ggml_backend_dev_t dev, size_t & need, size_t & held) const;
+    int64_t draft_room(ggml_backend_dev_t dev) const; // bytes still missing for it
+    bool draft_keeps_buffer() const;                  // the draft context needs all of the shared buffer
     uint32_t dynamic_ubatch_rows = 0;
     int64_t dynamic_ubatch_pp_check_us = 0;
     // per-backend compute buffer bytes and rows of the last prompt-sized reserve (LLAMA_UB_LADDER_HOLD)

@@ -4261,6 +4261,32 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.reset(128));
     }
 
+    // Case (c): 576 MiB above the reserve are free, of which the draft model still needs 450: planned like 126 MiB, so
+    // Stage 1 ends here. The baseline is what is really free. The reserve depends on the card's size (1024 or 559 MiB).
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::auto_soft));
+        int64_t room = 0;
+        rt.set_draft_room([&](ggml_backend_device * dev) { return dev == p.dev ? room : 0; });
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
+        CHECK(rt.ensure_groups(192));
+        const int64_t reserve = reserve_of(rt);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        room = 450 * MiB;
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(!rt.get_entries()[0].draft_room_off);
+        CHECK(rt.reset(128));
+    }
+
     // Case (b) with LLAMA_KV_TIER_LATE_CUTOVER: the same freeze, and at 126 MiB above the reserve (the
     // whole 320-record cache fits above it, no growth step can fail) the late policy keeps Stage 1
     // and never ratchet downward during further Stage 1 growth or VRAM pressure.
