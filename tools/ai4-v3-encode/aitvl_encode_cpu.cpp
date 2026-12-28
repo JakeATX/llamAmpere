@@ -113,14 +113,10 @@ bool aitvl_cpu_encode_tensor_ex(
             for (int64_t b = 0; b < K / 256; ++b) {
                 aitvl_enc_rot256(row_s.data() + b * 256, x_rot.data() + b * 256);
             }
-            // Fold opts.row_w into column weights for this row (strictly positive scaling of the row objective).
-            const float rw = (opts.row_w && opts.row_w_len > gr && opts.row_w[gr] > 0.0f && std::isfinite(opts.row_w[gr]))
-                ? opts.row_w[gr] : 1.0f;
+            // NOTE: All 4 Vernier formats use independent per-row scales, so multiplying a single row's objective
+            // by a positive scalar opts.row_w[gr] cancels identically inside rms/refit and leaves the argmin unchanged.
+            // Cross-row weighting enters strictly through two-sided row_plan->U_O feedback (see aitvl_cpu_encode_twosided).
             const float * cw = cw_base;
-            if (rw != 1.0f && cw_base) {
-                for (int64_t c = 0; c < K; ++c) cw_eff[c] = cw_base[c] * rw;
-                cw = cw_eff.data();
-            }
 
             bool ok = false;
             if (type == GGML_TYPE_AIT2V) {

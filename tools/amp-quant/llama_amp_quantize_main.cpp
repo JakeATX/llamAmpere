@@ -6912,7 +6912,7 @@ int main(int argc, char ** argv) {
             // Kill switch: AMP_ROW_PLAN_W=0.
             static const bool row_plan_w_on = [] { const char * v = getenv("AMP_ROW_PLAN_W"); return !(v && v[0] == '0'); }();
             std::vector<float> row_plan_w;
-            if (cur_row_ptr && row_plan_w_on && (ai4_v3_is_aitk_type(slice_dst_type) || ggml_is_aitvl(slice_dst_type))) {
+            if (cur_row_ptr && row_plan_w_on && ai4_v3_is_aitk_type(slice_dst_type)) {
                 const float * rmp = (row_mul_p && row_mul_p->size() >= (size_t) M_dim && E_total == 1) ? row_mul_p->data() : nullptr;
                 if (rw_shrink_cfg.on && (int64_t) cur_row_ptr->S_O_diag.size() == M_dim) {
                     std::vector<double> fis((size_t) M_dim);
@@ -6930,8 +6930,9 @@ int main(int argc, char ** argv) {
             else if (!fold_row_w.empty())  o.row_w = fold_row_w.data();
             else                           o.row_w = nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
-            // Count YAQA row weights as applied for AITk and Vernier low-bit types (row_w is consumed cleanly by both).
-            const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && (ai4_v3_is_aitk_type(slice_dst_type) || ggml_is_aitvl(slice_dst_type));
+            // Count YAQA row weights as applied only for AITk types (row_w is a mathematical no-op on per-row-scale formats incl. Vernier);
+            // two-sided row plans (U_O feedback) count through cur_row_ptr.
+            const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_is_aitk_type(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
 
             const auto te0 = std::chrono::steady_clock::now();
@@ -6995,7 +6996,7 @@ int main(int argc, char ** argv) {
         }
 
         const bool rp_dropped = slice_ok && yaqa_row_ptr != nullptr && !rung_used_row_ptr;
-        const bool rw_dropped = slice_ok && have_rw && (ai4_v3_is_aitk_type(slice_dst_type) || ggml_is_aitvl(slice_dst_type)) && !rung_used_eff_rw;
+        const bool rw_dropped = slice_ok && have_rw && ai4_v3_is_aitk_type(slice_dst_type) && !rung_used_eff_rw;
         if (rp_dropped || rw_dropped) {
             const char * what_drop = rp_dropped ? "YAQA A-factor row Hessian plan" : "YAQA diagonal row-weight vector";
             if (!allow_yaqa_a_drop) {
@@ -7012,7 +7013,7 @@ int main(int argc, char ** argv) {
         }
         if (have_yf && slice_is_v3) {
             ++yaqa_slices_eligible;
-            if (slice_ok && !rung_yaqa && have_rw && !ai4_v3_is_aitk_type(slice_dst_type) && !ggml_is_aitvl(slice_dst_type) && yaqa_row_ptr == nullptr && !yaqa_b_used) {
+            if (slice_ok && !rung_yaqa && have_rw && !ai4_v3_is_aitk_type(slice_dst_type) && yaqa_row_ptr == nullptr && !yaqa_b_used) {
                 ++yaqa_slices_diag_noop;
             }
         }
