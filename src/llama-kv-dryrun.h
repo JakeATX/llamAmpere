@@ -5,9 +5,9 @@
 // llama_kv_cache::prepare() places every ubatch of a batch on the cells (find_slot + apply_ubatch) and then puts the
 // cells back. It saves and restores only the cells a ubatch writes. apply_ubatch() also purges, for every sequence that
 // lost a cell at position P to the ubatch, all of its cells at positions <= P (above the attention sinks), so that
-// [pos_min, pos_max] stays without gaps. In a ring those cells are the ones just written. With first-fit placement in a
-// pool shared by several sequences they can sit anywhere, the dry run does not put them back, and an EARLIER ubatch of
-// the same batch then runs without positions that are still inside its window (mask holes).
+// [pos_min, pos_max] stays without gaps. In a ring of one sequence those cells are the ones just written. In a pool shared
+// by several sequences they can sit anywhere, the dry run does not put them back, and an EARLIER ubatch of the same batch
+// then runs without positions that are still inside its window (mask holes).
 //
 // llama_kv_cells_purge_extra() lists those cells before the ubatch is applied, so the dry run can save and restore
 // them as well.

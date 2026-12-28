@@ -596,6 +596,12 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# several sequences in one stream of a sliding-window cache, a batch of several ubatches: every token sees its whole window
+llama_build(test-kv-swa-split.cpp)
+add_dependencies(test-kv-swa-split test-llama-archs) # the generate-models fixture runs it
+llama_test(test-kv-swa-split LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-kv-swa-split PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
 # against the single-call path (LLAMA_INKREL=0, the test re-runs itself for it)
 llama_build(test-inkrel-dummy.cpp)
