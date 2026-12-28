@@ -1011,10 +1011,19 @@ inline static void ggml_vec_gelu_bf16(const int n, ggml_bf16_t * y, const ggml_b
     }
 }
 
+// 1.0f + erff(x) cancels below about -5.54 and the result collapses to 0.
+// erfcf(-x) has no subtraction but costs more, so it is only taken there.
+inline static float ggml_gelu_erf_f32(float x) {
+    if (x < -5.5f) {
+        return 0.5f*x*erfcf(-x*SQRT_2_INV);
+    }
+    return 0.5f*x*(1.0f + erff(x*SQRT_2_INV));
+}
+
 inline static void ggml_vec_gelu_erf_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         float xi = GGML_CPU_FP16_TO_FP32(x[i]);
-        float res = 0.5f*xi*(1.0f + erff(xi*SQRT_2_INV));
+        float res = ggml_gelu_erf_f32(xi);
         y[i] = GGML_CPU_FP32_TO_FP16(res);
     }
 }
@@ -1022,7 +1031,7 @@ inline static void ggml_vec_gelu_erf_f16(const int n, ggml_fp16_t * y, const ggm
 inline static void ggml_vec_gelu_erf_bf16(const int n, ggml_bf16_t * y, const ggml_bf16_t * x) {
     for (int i = 0; i < n; ++i) {
         float xi = GGML_BF16_TO_FP32(x[i]);
-        y[i] = GGML_FP32_TO_BF16(0.5f*xi*(1.0f + erff(xi*SQRT_2_INV)));
+        y[i] = GGML_FP32_TO_BF16(ggml_gelu_erf_f32(xi));
     }
 }
 
@@ -1052,7 +1061,7 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
 inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
     for (int i = 0; i < n; ++i) {
         float xi = x[i];
-        y[i] = 0.5f*xi*(1.0f + erff(xi*SQRT_2_INV));
+        y[i] = ggml_gelu_erf_f32(xi);
     }
 }
 
@@ -1637,7 +1646,7 @@ inline static void ggml_vec_swiglu_bf16(const int n, ggml_bf16_t * y, const ggml
 inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
     for (int i = 0; i < n; ++i) {
         float xi = x[i];
-        y[i] = 0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * g[i];
+        y[i] = ggml_gelu_erf_f32(xi) * g[i];
     }
 }
 
@@ -1645,7 +1654,7 @@ inline static void ggml_vec_geglu_erf_f16(const int n, ggml_fp16_t * y, const gg
     for (int i = 0; i < n; ++i) {
         float xi = GGML_CPU_FP16_TO_FP32(x[i]);
         float gi = GGML_CPU_FP16_TO_FP32(g[i]);
-        y[i] = GGML_CPU_FP32_TO_FP16(0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * gi);
+        y[i] = GGML_CPU_FP32_TO_FP16(ggml_gelu_erf_f32(xi) * gi);
     }
 }
 
@@ -1653,7 +1662,7 @@ inline static void ggml_vec_geglu_erf_bf16(const int n, ggml_bf16_t * y, const g
     for (int i = 0; i < n; ++i) {
         float xi = GGML_BF16_TO_FP32(x[i]);
         float gi = GGML_BF16_TO_FP32(g[i]);
-        y[i] = GGML_FP32_TO_BF16(0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * gi);
+        y[i] = GGML_FP32_TO_BF16(ggml_gelu_erf_f32(xi) * gi);
     }
 }
 

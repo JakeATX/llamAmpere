@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-moe-arena.h"
 
 #include <atomic>
 #include <cctype>
@@ -233,19 +234,13 @@ int64_t llama_kv_tier_host_mem_available() {
     return (cap >= 0 && real >= 0) ? std::min(real, cap) : real;
 }
 
+// Linux: the shared reader of usable RAM. In a container or a systemd unit with a memory limit /proc/meminfo shows the
+// whole host, and a cold tier sized by it gets the server killed at the limit. Without a limit it is /proc/meminfo.
 static int64_t llama_kv_tier_host_mem_total_real() {
 #if defined(__linux__)
-    std::ifstream f("/proc/meminfo");
-    if (!f.is_open()) {
-        return -1;
-    }
-    std::string key;
-    int64_t kb = -1;
-    std::string unit;
-    while (f >> key >> kb >> unit) {
-        if (key == "MemTotal:") {
-            return kb * 1024ll;
-        }
+    const size_t total = llama_moe_arena::total_memory();
+    if (total > 0) {
+        return int64_t(total);
     }
 #elif defined(_WIN32)
     MEMORYSTATUSEX ms{};
@@ -259,17 +254,9 @@ static int64_t llama_kv_tier_host_mem_total_real() {
 
 static int64_t llama_kv_tier_host_mem_available_real() {
 #if defined(__linux__)
-    std::ifstream f("/proc/meminfo");
-    if (!f.is_open()) {
-        return -1;
-    }
-    std::string key;
-    int64_t kb = -1;
-    std::string unit;
-    while (f >> key >> kb >> unit) {
-        if (key == "MemAvailable:") {
-            return kb * 1024ll;
-        }
+    const size_t avail = llama_moe_arena::available_memory(); // 0 = unknown, 1 = a limit is reached
+    if (avail > 0) {
+        return int64_t(avail);
     }
 #elif defined(_WIN32)
     MEMORYSTATUSEX ms{};
