@@ -437,7 +437,10 @@ static bool log_mel_spectrogram(
 
     const int64_t effective_n_len = n_samples_in / frame_step;
     if (params.norm_per_feature) {
-        GGML_ASSERT(effective_n_len > 1);
+        if (effective_n_len <= 1) {
+            LOG_ERR("%s: audio too short for per-feature normalization (n=%lld)\n", __func__, (long long) effective_n_len);
+            return false;
+        }
         for (int64_t i = 0; i < out.n_mel; i++) {
             double mean = 0;
             for (int64_t j = 0; j < effective_n_len; ++j) {
@@ -899,6 +902,12 @@ bool mtmd_audio_preprocessor_qwen3tts_spk::process(const float *                
     mtmd_audio_mel out;
     bool ok = log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, out);
     if (!ok) {
+        return false;
+    }
+
+    // the dilated convs of the encoder reflect pad up to 4 frames, the clip must be longer than that
+    if (out.n_len <= 4) {
+        LOG_ERR("%s: audio too short (%d frames, need at least 5)\n", __func__, (int) out.n_len);
         return false;
     }
 
