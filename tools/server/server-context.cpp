@@ -9931,9 +9931,11 @@ private:
         return llama_sj_kvarn_ckpt_rm_floor(ctx_tgt, seq_id, p + 1) == p + 1 ? p + 1 : p;
     }
 
-    // The token before the end needs one position more than a sliding-window checkpoint holds: read again, it misses the
-    // farthest position of its window. With tokens to read behind the checkpoint the slot continues at the end instead,
-    // where the window is complete. Asked after the state is loaded; p: ckpt_resume_pos()
+    // A sliding-window checkpoint holds what its last token needs (state_write_stream_loop), but in a pool of several
+    // sequences the farthest of these positions may be gone already: another sequence takes cells that the token behind the
+    // end no longer needs (cell_swa_reusable). Read again, the last token would miss that position. With tokens to read behind
+    // the checkpoint the slot continues at the end instead, where the window is complete. Asked after the state is loaded;
+    // p: ckpt_resume_pos()
     llama_pos ckpt_window_pos(llama_seq_id seq_id, const common_prompt_checkpoint & cur, llama_pos p) const {
         if (p != cur.pos_max || cur.pos_min <= 0 || cur.pos_min >= cur.pos_max || cur.n_tokens != (int64_t) cur.pos_max + 1 ||
                 ggml_defaults_legacy()) {
