@@ -11865,7 +11865,16 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
 // pointer checks of the match (see the list above ggml_cuda_conv_ring_enabled)
 static bool ggml_cuda_conv_ring_check(const ggml_cgraph * cgraph, int conv_idx, ggml_cuda_conv_ring_match & m) {
     const ggml_tensor * conv = cgraph->nodes[conv_idx];
-    std::vector<const ggml_tensor *> reads  = { m.concat->src[0], m.concat->src[1], conv->src[1] };
+    const ggml_tensor * keep = m.concat->src[0];
+    // The state of two or more sequences read from its own cells (LLAMA_RS_IN_PLACE) with one window that lies exactly on it: every thread reads its channel before
+    // it writes it, and the write covers the same bytes, so the checks against the writes below cover the state too
+    static const bool in_place_on = [] { const char * e = getenv("GGML_CUDA_CONV_RING_IN_PLACE"); return e && *e && atoi(e) != 0; }(); // off until measured
+    const bool in_place = in_place_on && conv->ne[1] <= GGML_CUDA_CONV_RING_MAX_T && m.n_win == 1 && !m.keep_concat && m.win[0].rows == nullptr && !m.win[0].is_span &&
+        m.win[0].dst->data == keep->data && keep->nb[1] == 3*sizeof(float) && keep->nb[2] == m.win[0].dst->nb[1];
+    std::vector<const ggml_tensor *> reads  = { m.concat->src[1], conv->src[1] };
+    if (!in_place) {
+        reads.push_back(keep);
+    }
     std::vector<const ggml_tensor *> writes;
     if (m.last_idx == conv_idx + 2) {
         const ggml_tensor * add = cgraph->nodes[conv_idx + 1];
@@ -11947,6 +11956,12 @@ static bool ggml_cuda_conv_ring_check(const ggml_cgraph * cgraph, int conv_idx, 
                 m.why = "a node in between reads the windows";
                 return false;
             }
+        }
+    }
+    if (in_place) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[CONV_RING_IN_PLACE] convolution state of %d sequences read and written in its cells by one launch; GGML_CUDA_CONV_RING_IN_PLACE=0 turns it off\n", (int) conv->ne[2]);
         }
     }
     return true;
