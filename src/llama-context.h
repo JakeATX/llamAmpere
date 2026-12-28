@@ -10,6 +10,7 @@
 #include "llama-memory.h"
 #include "llama-mtp-vocab.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-ram-tier.h"
 #include "llama-kv-moe-lend.h"
 #include "llama-moe-og-exact.h"
 #include "llama-peer-experts.h"
@@ -1371,7 +1372,7 @@ private:
     };
 
     copy_experts_info copy_experts;
-    ggml_backend_t    last_ram_stream_backend = nullptr; // persists across ubatches for ram_tier stream_base hazard guard
+    llama_moe_ram_tier_upload ram_upload; // persists across ubatches: the RAM tier and the backend of the expert copies still queued
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

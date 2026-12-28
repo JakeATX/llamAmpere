@@ -4044,6 +4044,7 @@ llama_context::~llama_context() {
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
     for (auto & c : ckpt_async) { if (c.pending && c.landing) { llama_state_seq_landing_wait(c.landing); } } // [CKPT_LAND]
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
+    ram_upload.drop(); // no expert copy may still read the RAM tier when its last reference goes
     pf_upload.free_all(sched.get()); // [PF-WAVE1] drain & free pinned upload staging before backends go away
     if (ink_stream) {
         ink_stream->disarm(); // its copy stream and events go before the backends
@@ -6142,10 +6143,7 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
-    if (last_ram_stream_backend != nullptr) {
-        ggml_backend_synchronize(last_ram_stream_backend);
-        last_ram_stream_backend = nullptr;
-    }
+    ram_upload.sync();
 
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
@@ -21838,10 +21836,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 }
                 // Wait for any prior layer/tensor async DMAs (including across ubatches or different backends)
                 // before reclaiming/reusing ram_tier's shared streaming scratch buffer.
-                if (lctx->last_ram_stream_backend != nullptr && lctx->last_ram_stream_backend != backend) {
-                    ggml_backend_synchronize(lctx->last_ram_stream_backend);
-                    lctx->last_ram_stream_backend = nullptr;
-                }
+                lctx->ram_upload.use(ram_tier, backend);
                 ggml_backend_synchronize(backend);
                 ram_tier->epoch();
                 const size_t chunk = 32; // up to 64 total experts per chunk across both cards (~230 MiB pinned scratch)
@@ -21864,7 +21859,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         }
                     }
                     const auto ptrs = ram_tier->stream_batch(want, &hints, region_cap);
-                    lctx->last_ram_stream_backend = backend;
                     size_t pi = 0;
                     for (int d = 0; d < 2; ++d) {
                         const size_t end = std::min(miss_d[d].size(), off + chunk);
@@ -21881,6 +21875,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             } else if (ram_tier != nullptr) {
                 // Ensure any prior split's async H2D DMAs from ram_tier's pinned staging slots have finished
                 // before reclaiming pool slots for this layer.
+                lctx->ram_upload.use(ram_tier, backend);
                 ggml_backend_synchronize(backend);
                 ram_tier->epoch();
                 const size_t chunk = std::max<size_t>(1, std::min<size_t>(64, ram_tier->min_pool_slots() / 4));
@@ -21974,8 +21969,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // [MOE-RAM-TIER] When bounded hot-RAM tier covers this host expert tensor (e.g. -sm layer on 169 GiB DSV4.1),
     // stream misses via O_DIRECT + CUDA-pinned ram_tier instead of page-cache mmap faults (~8x faster prefill).
-    if (const std::shared_ptr<llama_moe_ram_tier> ram_tier = llama_moe_ram_tier_global_shared();
-            ram_tier != nullptr && !ink_tsplit && ram_tier->contains(src->data, expert_size)) {
+    const std::shared_ptr<llama_moe_ram_tier> ram_tier = llama_moe_ram_tier_global_shared();
+    if (lctx->ram_upload.tier != nullptr && lctx->ram_upload.tier != ram_tier) {
+        lctx->ram_upload.drop(); // another model replaced the tier: this context cannot use the old one again
+    }
+    if (ram_tier != nullptr && !ink_tsplit && ram_tier->contains(src->data, expert_size)) {
         std::vector<int64_t> miss;
         miss.reserve((size_t) n_expert);
         for (int64_t e = 0; e < n_expert; ) {
@@ -21997,11 +21995,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             miss.push_back(e);
             e++;
         }
-        if (lctx->last_ram_stream_backend != nullptr && lctx->last_ram_stream_backend != backend) {
-            // In multi-GPU -sm layer (and across ubatches), sync prior GPU's async DMAs before ram_tier epoch / scratch overwrite.
-            ggml_backend_synchronize(lctx->last_ram_stream_backend);
-            lctx->last_ram_stream_backend = nullptr;
-        }
+        // In multi-GPU -sm layer (and across ubatches), sync prior GPU's async DMAs before ram_tier epoch / scratch overwrite.
+        lctx->ram_upload.use(ram_tier, backend);
         ggml_backend_synchronize(backend);
         ram_tier->epoch();
         if (ram_tier->prefill_bypass_enabled()) {
@@ -22052,7 +22047,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     hints.push_back(admit_e[(size_t) e]);
                 }
                 const auto ptrs = ram_tier->stream_batch(want, &hints, region_cap);
-                lctx->last_ram_stream_backend = backend;
                 for (size_t k = off, pi = 0; k < end; ++k, ++pi) {
                     const int64_t e = miss[k];
                     const void * p = (pi < ptrs.size() && ptrs[pi] != nullptr)

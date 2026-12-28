@@ -8,6 +8,7 @@
 //   6. Ranked (layer, expert) STRP warm-seeding without evictions.
 //   7. Multi-thread safety under concurrent ensure / ensure_many / read / epoch stress.
 #include "llama-moe-ram-tier.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <atomic>
 #include <cstdio>
@@ -614,6 +615,89 @@ int main() {
 
         unlink(mname.data());
         unlink(bname.data());
+    }
+
+    // -------------------------------------------------------------------------
+    // Queued uploads of context A while model B sets its own global tier: A's tier must live until A's backend was waited for
+    // -------------------------------------------------------------------------
+    {
+        struct queued_copy { const void * src; void * dst; size_t n; };
+        struct stub_ctx {
+            std::vector<queued_copy>          queue;
+            std::weak_ptr<llama_moe_ram_tier> tier;
+            int                               n_late = 0; // copies that ran after their tier was gone
+        };
+        struct stub {
+            static void synchronize(ggml_backend_t b) {
+                auto * c = (stub_ctx *) b->context;
+                for (const auto & q : c->queue) {
+                    if (c->tier.expired()) {
+                        c->n_late++;
+                    } else {
+                        memcpy(q.dst, q.src, q.n);
+                    }
+                }
+                c->queue.clear();
+            }
+        };
+        int owner_a = 0;
+        int owner_b = 0;
+        auto make = [&](const void * owner) {
+            auto t = std::make_unique<llama_moe_ram_tier>((size_t) 10u << 20, 2);
+            CHECK(t->add(host_a, fd, head_a, stride_a, n_exp, 0, owner));
+            CHECK(t->finalize(false));
+            return t;
+        };
+        for (int way = 0; way < 4; ++way) { // what follows the replacement: 0 context ends, 1 next copy uses the new tier, 2 other card first, 3 model B goes too
+            stub_ctx ctx_0, ctx_1;
+            ggml_backend be_0 = {};
+            ggml_backend be_1 = {};
+            be_0.iface.synchronize = stub::synchronize;
+            be_1.iface.synchronize = stub::synchronize;
+            be_0.context = &ctx_0;
+            be_1.context = &ctx_1;
+            std::vector<char> out(stride_a);
+
+            llama_moe_ram_tier_global_set(make(&owner_a));
+            llama_moe_ram_tier_upload up; // member of context A
+            auto copy = [&](ggml_backend & be, stub_ctx & c) { // as the expert copy of the scheduler: the local reference ends with it
+                const std::shared_ptr<llama_moe_ram_tier> t = llama_moe_ram_tier_global_shared();
+                CHECK(t != nullptr);
+                up.use(t, &be);
+                ggml_backend_synchronize(&be);
+                t->epoch();
+                const void * p = t->ensure(host_a + 5 * stride_a, stride_a);
+                CHECK(p != nullptr);
+                c.tier = t;
+                c.queue.push_back({ p, out.data(), stride_a });
+            };
+            copy(be_0, ctx_0);
+            if (way == 2) {
+                copy(be_1, ctx_1);
+                CHECK(ctx_0.queue.empty()); // the first card was waited for before the second one uploads
+            }
+            const std::weak_ptr<llama_moe_ram_tier> tier_a = ctx_0.tier;
+            llama_moe_ram_tier_global_set(make(&owner_b));
+            CHECK(!tier_a.expired());
+            if (way == 3) {
+                llama_moe_ram_tier_global_release(&owner_b);
+                CHECK(!tier_a.expired());
+            }
+            if (way == 1) {
+                copy(be_0, ctx_0);
+                CHECK(tier_a.expired()); // replaced and waited for: its memory is free again
+                CHECK(memcmp(out.data(), file_a(5 * stride_a), stride_a) == 0);
+                std::fill(out.begin(), out.end(), 0);
+            }
+            up.drop();
+            CHECK(tier_a.expired());
+            CHECK(ctx_0.queue.empty() && ctx_1.queue.empty());
+            CHECK(ctx_0.n_late == 0 && ctx_1.n_late == 0);
+            CHECK(memcmp(out.data(), file_a(5 * stride_a), stride_a) == 0);
+            llama_moe_ram_tier_global_release(&owner_a);
+            llama_moe_ram_tier_global_release(&owner_b);
+            CHECK(llama_moe_ram_tier_global_shared() == nullptr);
+        }
     }
 
     munmap(map, size);

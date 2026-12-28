@@ -31,6 +31,8 @@
 //   LLAMA_MOE_RAM_PREFILL=0|1         warm-seed from --moe-profile STRP if present (default 1)
 //   LLAMA_MOE_RAM_STATS=0|1           print tier stats at MoE cache stats prints
 
+#include "ggml-backend.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -201,6 +203,33 @@ llama_moe_ram_tier * llama_moe_ram_tier_global();
 std::shared_ptr<llama_moe_ram_tier> llama_moe_ram_tier_global_shared();
 void llama_moe_ram_tier_global_set(std::unique_ptr<llama_moe_ram_tier> tier);
 void llama_moe_ram_tier_global_release(const void * owner);
+
+// The tier a context uploads from. ggml_backend_tensor_set_async only queues a copy out of the tier's pinned memory, and another
+// model of the process can replace the global tier before that copy has run. So the context keeps the tier until its backend has
+// been waited for. No destructor waits: the owner calls drop() while its backends still exist.
+struct llama_moe_ram_tier_upload {
+    std::shared_ptr<llama_moe_ram_tier> tier;
+    ggml_backend_t                      backend = nullptr; // may still have copies queued, nullptr = none
+
+    void sync() {
+        if (backend != nullptr) {
+            ggml_backend_synchronize(backend);
+            backend = nullptr;
+        }
+    }
+    void drop() {
+        sync();
+        tier.reset();
+    }
+    // before the first upload from t to b: another card or tier is waited for first
+    void use(const std::shared_ptr<llama_moe_ram_tier> & t, ggml_backend_t b) {
+        if (tier != t || backend != b) {
+            sync();
+        }
+        tier    = t;
+        backend = b;
+    }
+};
 
 // Model-loader integration (lives in llama-moe-ram-tier-setup.cpp so unit tests link without llama-model).
 struct llama_model;
