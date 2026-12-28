@@ -8,16 +8,21 @@
 //   future   a visible cell is ahead of the row
 //   outside  a visible cell is behind the window
 //   dup      two visible cells hold the same position
-// Log lines: "SWA CHECK FAIL ..." per bad row (the first 50), "SWA CHECK rows N bad M" as a running total.
+// Log lines: "SWA CHECK FAIL ..." per bad row (the first 50), "SWA CHECK rows N bad M" as a running total, with
+// ", cannot check K" behind it when K rows had a mask in a form this check cannot read (they are never counted as bad).
+// A mask sent as a position descriptor (LLAMA_KQ_POSMASK, the default) is expanded on the host and that copy is checked:
+// this covers the descriptor, not its expansion on the card.
 
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
 #include "llama-hparams.h"
+#include "llama-pos-mask.h"
 
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch * ubatch) const {
@@ -32,7 +37,7 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
         return; // causal windows only
     }
 
-    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0}, n_last{0};
+    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0}, n_last{0}, n_unread{0};
     static std::atomic<int>     n_skipped{0};
 
     const bool    packed   = dst->type == GGML_TYPE_I32;
@@ -41,6 +46,7 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
     const int64_t n_tokens = ubatch->n_tokens;
     if (n_strm < 1 || dst->ne[2] != 1 || dst->ne[1]*n_strm != n_tokens ||
             (!packed && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_F32)) {
+        n_unread += n_tokens;
         if (n_skipped.fetch_add(1) < 3) {
             LLAMA_LOG_WARN("%s: SWA CHECK: mask [%lld, %lld, %lld, %lld] for %lld tokens is not covered\n", __func__,
                     (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3], (long long) n_tokens);
@@ -56,7 +62,27 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
     const bool deferred    = !deferred_gm && llama_kq_mask_deferred_get(dst, n_visible, &n_kv_deferred);
     if ((deferred_gm && (int64_t) gm_rows.size() != n_tokens) ||
             (deferred && (int64_t) n_visible.size() != n_tokens)) {
+        n_unread += n_tokens;
         return;
+    }
+
+    // a position descriptor leaves the host tensor unfilled: expand it into a copy, the record stays for the device
+    const char * mask_data = (const char *) dst->data;
+    std::vector<char> expanded;
+    std::vector<int32_t> pm_desc;
+    ggml_pos_mask_params pm = {};
+    if (llama_pos_mask_deferred_get(dst, pm, pm_desc)) {
+        if (n_strm != 1 || pm.n_rows != n_tokens || pm.n_kv != n_kv) {
+            n_unread += n_tokens;
+            if (n_skipped.fetch_add(1) < 3) {
+                LLAMA_LOG_WARN("%s: SWA CHECK: cannot check a position descriptor of %d rows x %d cells for %lld tokens x %lld cells\n", __func__,
+                        (int) pm.n_rows, (int) pm.n_kv, (long long) n_tokens, (long long) n_kv);
+            }
+            return;
+        }
+        expanded.resize(ggml_nbytes(dst));
+        ggml_pos_mask_fill_host(pm, pm_desc.data(), expanded.data(), (int) ggml_type_size(dst->type), packed);
+        mask_data = expanded.data();
     }
 
     const llama_pos sink = (llama_pos) n_swa_sink;
@@ -71,7 +97,7 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
         }
         // the cells behind this row's columns: its sequence's stream (one stream when the cache is unified)
         const auto & cells = v_cells[seq_to_stream[seq]];
-        const char * row   = (const char *) dst->data + r*dst->nb[1];
+        const char * row   = mask_data + r*dst->nb[1];
 
         auto visible = [&](int64_t j) -> bool {
             if (deferred_gm) {
@@ -163,6 +189,8 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
     const int64_t l = n_last.load();
     if (l == 0 || n - l >= 4096) {
         n_last = n;
-        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld\n", __func__, (long long) n, (long long) n_bad.load());
+        const int64_t u = n_unread.load();
+        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld%s\n", __func__, (long long) n, (long long) n_bad.load(),
+                u > 0 ? (", cannot check " + std::to_string(u)).c_str() : "");
     }
 }
