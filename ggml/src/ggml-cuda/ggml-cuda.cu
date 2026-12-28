@@ -2249,15 +2249,25 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
-void ggml_cuda_weight_copy_tail(const ggml_tensor * t, const size_t end, cudaStream_t stream) {
+bool ggml_cuda_weight_copy_tail(const ggml_tensor * t, const size_t end, cudaStream_t stream) {
     const ggml_tensor * w = t->view_src ? t->view_src : t;
     if (!ggml_is_quantized(w->type) || !w->buffer || ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
             (t->view_src ? t->view_offs : 0) + end != ggml_nbytes(w)) {
-        return;
+        return false;
     }
     const size_t alloc = ggml_backend_buffer_get_alloc_size(w->buffer, w);
-    if (alloc > ggml_nbytes(w)) {
-        CUDA_CHECK(cudaMemsetAsync((char *) w->data + ggml_nbytes(w), 0, alloc - ggml_nbytes(w), stream));
+    if (alloc <= ggml_nbytes(w)) {
+        return false;
+    }
+    CUDA_CHECK(cudaMemsetAsync((char *) w->data + ggml_nbytes(w), 0, alloc - ggml_nbytes(w), stream));
+    return true;
+}
+
+// behind a finished copy into t, on the card it lies on
+static void ggml_cuda_weight_copy_tail_sync(const ggml_tensor * t, const int device) {
+    ggml_cuda_set_device(device);
+    if (ggml_cuda_weight_copy_tail(t, ggml_nbytes(t), cudaStreamPerThread)) {
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     }
 }
 
@@ -2428,6 +2438,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
             sizes[i],
             cudaMemcpyHostToDevice,
             cudaStreamPerThread));
+        ggml_cuda_weight_copy_tail(tensors[i], offsets[i] + sizes[i], cudaStreamPerThread);
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2513,6 +2524,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 #endif
         }
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        ggml_cuda_weight_copy_tail_sync(dst, dst_ctx->device);
         return true;
     }
     return false;
@@ -2588,6 +2600,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    for (size_t i = 0; i < n_tensors; i++) {
+        const ggml_backend_buffer_t buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+        ggml_cuda_weight_copy_tail_sync(dsts[i], ((const ggml_backend_cuda_buffer_context *) buf->context)->device);
+    }
     return true;
 }
 
@@ -7861,6 +7877,9 @@ static bool ggml_backend_cuda_cpy_tensor_peer_src_async(
             !ggml_backend_buffer_is_cuda(buf_src) || !ggml_backend_buffer_is_cuda(buf_dst) ||
             backend_src == backend_dst) {
         return false;
+    }
+    if (ggml_is_quantized(dst->type) && ggml_backend_buffer_get_usage(buf_dst) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false; // the copy of a weight: its padding has to be cleared on the other card's stream, which the caller's other copy does
     }
     ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
     ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
@@ -34927,6 +34946,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_amp_mx_launches") == 0) { // (backend, type) -> launches of the prompt kernel of experts so far, -1: not a card it runs on
+        return (void *) +[](ggml_backend_t backend, ggml_type type) -> int64_t {
+            return ggml_cuda_amp_mx_launches(((ggml_backend_cuda_context *) backend->context)->device, type);
+        };
     }
     if (strcmp(name, "ggml_backend_cuda_fusion_count") == 0) {
         return (void *)ggml_backend_cuda_fusion_count;

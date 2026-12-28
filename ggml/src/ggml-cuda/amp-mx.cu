@@ -129,8 +129,15 @@ static void amp_mx_launch(const amp_mm_args & a, E e, const ggml_cuda_moe_route 
     }
 }
 
+static std::atomic<int64_t> g_amp_mx_launches[GGML_TYPE_COUNT];
+
+int64_t ggml_cuda_amp_mx_launches(const int device, const ggml_type type) {
+    return amp_mx_on(ggml_cuda_info().devices[device].cc) && type >= 0 && type < GGML_TYPE_COUNT ? g_amp_mx_launches[type].load(std::memory_order_relaxed) : -1;
+}
+
 template <typename E>
 static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const E & e, const ggml_cuda_moe_route & r, cudaStream_t stream, const int from = 0) {
+    g_amp_mx_launches[type].fetch_add(1, std::memory_order_relaxed);
     if constexpr (E::biased) {
         GGML_ASSERT(type == GGML_TYPE_MXFP4); // amp_mx_biases
         amp_mx_launch<amp_mm2::mxfp4>(a, e, r, stream, from);

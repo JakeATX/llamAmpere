@@ -8,7 +8,11 @@
 // as a byte), and has to give the same bits. All formats the CPU quantizer makes, row lengths that end within a step, and token counts on both sides
 // of the switches between kernels: single mat-muls, mat-muls by experts, and whole expert nets with and without biases. The last expert is always used.
 //
-// test-weight-tail [levers] [type]: "levers" turns on the expert kernels that are off by default
+// Before that, the copies themselves: a buffer full of 0xFF, a weight brought into it by every function there is, also split over the cards (one card
+// stands in for two), and then the padding has to read zero, with the weight in place and the tensor behind it untouched.
+//
+// test-weight-tail [levers] [copies] [type]: "levers" turns on the expert kernels that are off by default, and each of them has to have run;
+// "copies" checks the copies only
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -105,6 +109,16 @@ struct graph_builder {
     }
 };
 
+static void set_lever(const char * name, const char * value) { // keeps what is set already
+    if (getenv(name) == nullptr) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 0);
+#endif
+    }
+}
+
 enum net_kind { MUL, MUL_ID, NET, NET_BIASED };
 
 struct shape {
@@ -114,12 +128,9 @@ struct shape {
     const char * name;
 };
 
-// the tensor's padding in its buffer
-static void fill_padding(ggml_backend_t backend, const ggml_tensor * w, const uint8_t value) {
+// the tensor's padding in its buffer, as a tensor of bytes; ne[0] = 0: none
+static ggml_tensor padding_of(const ggml_tensor * w) {
     const size_t size = ggml_backend_buffer_get_alloc_size(w->buffer, w) - ggml_nbytes(w);
-    if (size == 0) {
-        return;
-    }
     ggml_tensor t = *w;
     t.type  = GGML_TYPE_I8;
     t.ne[0] = (int64_t) size;
@@ -127,6 +138,15 @@ static void fill_padding(ggml_backend_t backend, const ggml_tensor * w, const ui
     t.nb[0] = 1;
     t.nb[1] = t.nb[2] = t.nb[3] = size;
     t.data  = (char *) w->data + ggml_nbytes(w);
+    return t;
+}
+
+static void fill_padding(ggml_backend_t backend, const ggml_tensor * w, const uint8_t value) {
+    ggml_tensor t = padding_of(w);
+    const size_t size = (size_t) t.ne[0];
+    if (size == 0) {
+        return;
+    }
     const std::vector<uint8_t> bytes(size, value);
     ggml_backend_tensor_set_async(backend, &t, bytes.data(), 0, size);
     ggml_backend_synchronize(backend);
@@ -208,15 +228,207 @@ static verdict run(ggml_backend_t backend, const shape & s, const ggml_type type
     return res;
 }
 
+enum copy_way { SET, SET_PARTS, SET_ASYNC, SET_ASYNC_PARTS, SET_2D, SET_2D_ASYNC, SET_N, COPY, COPY_N, COPY_ASYNC, N_WAYS };
+
+static const char * const way_names[N_WAYS] = {
+    "tensor_set", "tensor_set in two parts", "tensor_set_async", "tensor_set_async in two parts", "tensor_set_2d", "tensor_set_2d_async", "tensor_set_n",
+    "tensor_copy", "tensor_copy_n", "tensor_copy_async",
+};
+
+struct copy_count {
+    int n     = 0;
+    int n_bad = 0;
+    int n_pad = 0; // of n: with padding behind the weight
+};
+
+// what a copy left: the weight, its padding, and the 64 bytes of the tensor behind it, which held 0xFF
+static void check_copy(copy_count & count, const ggml_tensor * w, const std::vector<uint8_t> * bytes, const ggml_tensor * behind, const char * what, const char * where) {
+    std::string wrong;
+    if (bytes) {
+        std::vector<uint8_t> got(ggml_nbytes(w));
+        ggml_backend_tensor_get(w, got.data(), 0, got.size());
+        wrong = got == *bytes ? "" : " the weight is not in place;";
+    }
+    const ggml_tensor pad = padding_of(w);
+    if (pad.ne[0] > 0) {
+        std::vector<uint8_t> got(pad.ne[0]);
+        ggml_backend_tensor_get(&pad, got.data(), 0, got.size());
+        const size_t left = got.size() - std::count(got.begin(), got.end(), 0);
+        if (left > 0) {
+            wrong += " " + std::to_string(left) + " of " + std::to_string(got.size()) + " bytes of the padding are not cleared;";
+        }
+        ++count.n_pad;
+    }
+    if (behind) {
+        std::vector<uint8_t> got(ggml_nbytes(behind));
+        ggml_backend_tensor_get(behind, got.data(), 0, got.size());
+        wrong += std::count(got.begin(), got.end(), 0xFF) == (ptrdiff_t) got.size() ? "" : " the tensor behind was written to;";
+    }
+    ++count.n;
+    if (!wrong.empty()) {
+        ++count.n_bad;
+        printf("FAIL %s, %s x %lld x %lld x %lld, %s:%s\n", what, ggml_type_name(w->type), (long long) w->ne[0], (long long) w->ne[1], (long long) w->ne[2], where, wrong.c_str());
+    }
+}
+
+struct weight_shape {
+    ggml_type type;
+    int64_t   ne[3];
+};
+
+static const weight_shape copy_shapes[] = {
+    { GGML_TYPE_Q8_0,  { 2880, 64, 4 } }, { GGML_TYPE_MXFP4, { 2880, 64, 4 } }, { GGML_TYPE_Q4_0,   { 704, 64, 4 } }, { GGML_TYPE_Q5_1, { 1056, 64, 4 } },
+    { GGML_TYPE_Q4_K,  {  768, 64, 4 } }, { GGML_TYPE_IQ4_XS, { 2816, 64, 1 } }, { GGML_TYPE_Q8_0, { 1024, 64, 4 } }, // the last one has no padding
+};
+
+static std::vector<uint8_t> weight_bytes(const ggml_tensor * w) {
+    const std::vector<uint8_t> & rows = quantized_rows(w->type, w->ne[0]);
+    std::vector<uint8_t> bytes(ggml_nbytes(w));
+    for (size_t at = 0; at < bytes.size(); at += rows.size()) {
+        memcpy(bytes.data() + at, rows.data(), std::min(rows.size(), bytes.size() - at));
+    }
+    return bytes;
+}
+
+// from: the card a copy between buffers starts on
+static void check_copies(copy_count & count, ggml_backend_t backend, ggml_backend_t from) {
+    const std::string where = std::string(ggml_backend_name(from)) + " to " + ggml_backend_name(backend);
+    for (const weight_shape & s : copy_shapes) {
+        for (int way = 0; way < N_WAYS; ++way) {
+            const ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+            ggml_context * ctx = ggml_init(params), * ctx_src = ggml_init(params);
+            ggml_tensor * w      = ggml_new_tensor_3d(ctx, s.type, s.ne[0], s.ne[1], s.ne[2]);
+            ggml_tensor * behind = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, 64);
+            ggml_tensor * src    = ggml_new_tensor_3d(ctx_src, s.type, s.ne[0], s.ne[1], s.ne[2]);
+            ggml_backend_buffer_t buf     = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            ggml_backend_buffer_t buf_src = ggml_backend_alloc_ctx_tensors(ctx_src, from);
+            if (buf && buf_src) {
+                ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                ggml_backend_buffer_set_usage(buf_src, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_buffer_clear(buf, 0xFF);
+                const std::vector<uint8_t> bytes = weight_bytes(w);
+                const size_t size = bytes.size(), row = w->nb[1], part = row*(size_t) (s.ne[1]*s.ne[2]/2), offset = 0;
+                ggml_backend_tensor_set(src, bytes.data(), 0, size);
+                switch (way) {
+                    case SET:             ggml_backend_tensor_set(w, bytes.data(), 0, size); break;
+                    case SET_PARTS:       ggml_backend_tensor_set(w, bytes.data(), 0, part); ggml_backend_tensor_set(w, bytes.data() + part, part, size - part); break;
+                    case SET_ASYNC:       ggml_backend_tensor_set_async(backend, w, bytes.data(), 0, size); break;
+                    case SET_ASYNC_PARTS: ggml_backend_tensor_set_async(backend, w, bytes.data(), 0, part); ggml_backend_tensor_set_async(backend, w, bytes.data() + part, part, size - part); break;
+                    case SET_2D:          ggml_backend_tensor_set_2d(w, bytes.data(), 0, row, size/row, row, row); break;
+                    case SET_2D_ASYNC:    ggml_backend_tensor_set_2d_async(backend, w, bytes.data(), 0, row, size/row, row, row); break;
+                    case SET_N:           ggml_backend_tensor_set_n(&w, bytes.data(), &offset, &size, &offset, 1); break;
+                    case COPY:            ggml_backend_tensor_copy(src, w); break;
+                    case COPY_N:          ggml_backend_tensor_copy_n(&src, &w, 1); break;
+                    case COPY_ASYNC:      ggml_backend_tensor_copy_async(from, backend, src, w); break;
+                }
+                ggml_backend_synchronize(from);
+                ggml_backend_synchronize(backend);
+                check_copy(count, w, &bytes, behind, way_names[way], where.c_str());
+            } else {
+                ++count.n_bad;
+                printf("FAIL no memory for a weight\n");
+            }
+            ggml_backend_buffer_free(buf);
+            ggml_backend_buffer_free(buf_src);
+            ggml_free(ctx);
+            ggml_free(ctx_src);
+        }
+    }
+}
+
+struct split_over {
+    ggml_backend_meta_split_axis axis;
+    int                          n;
+};
+
+static ggml_backend_meta_split_state split_of(const ggml_tensor * t, void * userdata) {
+    const split_over & over = *(const split_over *) userdata;
+    ggml_backend_meta_split_state res{};
+    res.axis       = over.axis;
+    res.n_segments = 1;
+    res.nr[0]      = 1;
+    if (over.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        for (int i = 0; i < over.n; ++i) {
+            res.ne[i] = t->ne[over.axis]/over.n;
+        }
+    }
+    return res;
+}
+
+// tensor split: every card holds its part of the weight and has padding of its own behind it
+static void check_split(copy_count & count, std::vector<ggml_backend_dev_t> devs, const char * where) {
+    static split_over over; // read again for every tensor
+    over = { GGML_BACKEND_SPLIT_AXIS_MIRRORED, (int) devs.size() };
+    ggml_backend_dev_t meta = ggml_backend_meta_device(devs.data(), devs.size(), split_of, &over);
+    ggml_backend_t backend  = ggml_backend_dev_init(meta, nullptr);
+    if (!backend) {
+        ++count.n_bad;
+        printf("FAIL no backend for a split over %s\n", where);
+        return;
+    }
+    for (const weight_shape & s : copy_shapes) {
+        for (const ggml_backend_meta_split_axis axis : { GGML_BACKEND_SPLIT_AXIS_0, GGML_BACKEND_SPLIT_AXIS_1, GGML_BACKEND_SPLIT_AXIS_2, GGML_BACKEND_SPLIT_AXIS_MIRRORED }) {
+            if (axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED && (s.ne[axis] % (int64_t) devs.size() != 0 ||
+                    (axis == GGML_BACKEND_SPLIT_AXIS_0 && s.ne[0]/(int64_t) devs.size() % ggml_blck_size(s.type) != 0))) {
+                continue;
+            }
+            over.axis = axis;
+            for (const bool async : { false, true }) {
+                const ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
+                ggml_context * ctx = ggml_init(params);
+                ggml_tensor * w    = ggml_new_tensor_3d(ctx, s.type, s.ne[0], s.ne[1], s.ne[2]);
+                ggml_set_name(w, "weight");
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+                if (buf) {
+                    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                    ggml_backend_buffer_clear(buf, 0xFF);
+                    const std::vector<uint8_t> bytes = weight_bytes(w);
+                    if (async) {
+                        ggml_backend_tensor_set_async(backend, w, bytes.data(), 0, bytes.size());
+                    } else {
+                        ggml_backend_tensor_set(w, bytes.data(), 0, bytes.size());
+                    }
+                    ggml_backend_synchronize(backend);
+                    std::vector<uint8_t> got(bytes.size());
+                    ggml_backend_tensor_get(w, got.data(), 0, got.size());
+                    const std::string what = std::string("a weight split along ") + (axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ? "nothing (whole on each)" :
+                            "axis " + std::to_string((int) axis)) + (async ? ", async" : "");
+                    if (got != bytes) {
+                        ++count.n_bad;
+                        printf("FAIL %s, %s: the weight is not in place\n", what.c_str(), ggml_type_name(s.type));
+                    }
+                    for (size_t i = 0; i < devs.size(); ++i) {
+                        const ggml_tensor * mine = ggml_backend_meta_buffer_get_simple_tensor(w, i, false);
+                        if (mine) {
+                            check_copy(count, mine, nullptr, nullptr, what.c_str(), (std::string(where) + ", part " + std::to_string(i)).c_str());
+                        } else {
+                            ++count.n_bad;
+                            printf("FAIL %s: no part %d\n", what.c_str(), (int) i);
+                        }
+                    }
+                } else {
+                    ++count.n_bad;
+                    printf("FAIL no memory for a split weight\n");
+                }
+                ggml_backend_buffer_free(buf);
+                ggml_free(ctx);
+            }
+        }
+    }
+    ggml_backend_free(backend);
+}
+
 int main(int argc, char ** argv) {
     std::string only;
+    bool levers = false, only_copies = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "levers") == 0) {
-#ifndef _WIN32
-            setenv("GGML_CUDA_AMP_N32", "7", 0);
-            setenv("GGML_CUDA_AMP_MX_IQ", "1", 0);
-            setenv("GGML_CUDA_AMP_ME_IQ", "1", 0);
-#endif
+            levers = true;
+            set_lever("GGML_CUDA_AMP_N32", "7");
+            set_lever("GGML_CUDA_AMP_MX_IQ", "1");
+            set_lever("GGML_CUDA_AMP_ME_IQ", "1");
+        } else if (strcmp(argv[i], "copies") == 0) {
+            only_copies = true;
         } else {
             only = argv[i];
         }
@@ -227,6 +439,42 @@ int main(int argc, char ** argv) {
         printf("no GPU, skipped\n");
         return 0;
     }
+
+    copy_count count;
+    {
+        std::vector<ggml_backend_dev_t> devs;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                devs.push_back(ggml_backend_dev_get(i));
+            }
+        }
+        for (ggml_backend_dev_t to : devs) {
+            for (ggml_backend_dev_t from : devs) {
+                ggml_backend_t a = ggml_backend_dev_init(to, nullptr), b = ggml_backend_dev_init(from, nullptr);
+                if (a && b) {
+                    check_copies(count, a, b);
+                }
+                ggml_backend_free(a);
+                ggml_backend_free(b);
+            }
+        }
+        check_split(count, { devs[0], devs[0] }, "one card as two");
+        if (devs.size() > 1) {
+            check_split(count, { devs[0], devs[1] }, "two cards");
+        }
+        printf("copies on %d card(s): %d checked, %d with padding, %d failed\n", (int) devs.size(), count.n, count.n_pad, count.n_bad);
+        if (count.n_pad == 0) {
+            printf("FAIL no copy had padding behind it, nothing was tested\n");
+            ++count.n_bad;
+        }
+    }
+    if (only_copies) {
+        ggml_backend_free(backend);
+        return count.n_bad == 0 ? 0 : 1;
+    }
+
+    typedef int64_t (*launches_t)(ggml_backend_t, ggml_type);
+    const launches_t launches = (launches_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)), "ggml_backend_cuda_amp_mx_launches");
 
     const ggml_type types[] = {
         GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL,
@@ -279,7 +527,24 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    if (levers) { // the graphs prove nothing about a kernel that did not run
+        for (const ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_MXFP4 }) {
+            if (!only.empty() && only != ggml_type_name(type)) {
+                continue;
+            }
+            const int64_t n = launches ? launches(backend, type) : 0;
+            if (n < 0) {
+                printf("prompt kernel of experts: SKIPPED, it does not run on this card\n");
+                break;
+            }
+            printf("prompt kernel of experts, %s: %lld launches\n", ggml_type_name(type), (long long) n);
+            if (n == 0) {
+                printf("FAIL the kernel did not run for %s\n", ggml_type_name(type));
+                ++n_bad;
+            }
+        }
+    }
     printf("%d graphs, %d failed\n", n_run, n_bad);
     ggml_backend_free(backend);
-    return n_bad == 0 && n_run > 0 ? 0 : 1;
+    return n_bad == 0 && count.n_bad == 0 && n_run > 0 ? 0 : 1;
 }
