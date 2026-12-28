@@ -10788,6 +10788,116 @@ static void test_refused_output() {
         }
     }
 
+    if (g_template_filter.empty()) {
+        common_chat_templates_inputs inputs;
+        inputs.messages         = { message_user };
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+        inputs.tools            = { special_function_tool };
+
+        // the exact events of a reply with text on both sides of a call, repeats of one event are left out
+        const auto event_names = [](task_response_type type, const std::vector<json> & events) {
+            std::vector<std::string> out;
+            for (const auto & event : events) {
+                std::string name;
+                if (type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+                    const json choice = event.at("choices").at(0);
+                    for (const auto & [key, value] : choice.at("delta").items()) {
+                        name += (name.empty() ? "" : " ") + key;
+                    }
+                    if (choice.at("finish_reason").is_string()) {
+                        name = choice.at("finish_reason").get<std::string>();
+                    }
+                } else {
+                    name            = event.at("event").get<std::string>();
+                    const json data = event.at("data");
+                    for (const char * key : { "index", "output_index" }) {
+                        if (data.contains(key)) {
+                            name += " " + std::to_string(data.at(key).get<int>());
+                        }
+                    }
+                }
+                if (out.empty() || out.back() != name) {
+                    out.push_back(name);
+                }
+            }
+            return out;
+        };
+        const std::string hermes_call = "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n</tool_call>";
+        const std::map<task_response_type, std::vector<std::string>> expected_events = {
+            { TASK_RESPONSE_TYPE_OAI_CHAT, { "role content", "content", "tool_calls", "content", "tool_calls" } },
+            { TASK_RESPONSE_TYPE_OAI_RESP, {
+                "response.created", "response.in_progress",
+                "response.output_item.added 0", "response.content_part.added 0", "response.output_text.delta 0",
+                "response.output_item.added 1", "response.function_call_arguments.delta 1", "response.output_text.delta 0",
+                "response.output_text.done 0", "response.content_part.done 0", "response.output_item.done 0", "response.output_item.done 1",
+                "response.completed" } },
+            { TASK_RESPONSE_TYPE_ANTHROPIC, {
+                "message_start", "content_block_start 0", "content_block_delta 0", "content_block_start 1", "content_block_delta 1",
+                "content_block_delta 0", "content_block_stop 0", "content_block_stop 1", "message_delta", "message_stop" } },
+        };
+        auto granite = read_templates("models/templates/ibm-granite-granite-4.1.jinja");
+        auto coder   = read_templates("models/templates/Qwen3-Coder.jinja");
+        auto qwen    = read_templates("models/templates/Qwen-Qwen3-0.6B.jinja");
+        for (const auto type : types) {
+            wire_request request(type, make_session(granite.get(), inputs, {}), true);
+            for (const auto & chunk : stream_chunks({}, "Hello there.\n" + hermes_call + "\nand more", { 1 })) {
+                request.feed(chunk);
+            }
+            const auto got = request.finish({});
+            assert_equals(std::string(end_calls(type)), got.end);
+            const auto names = event_names(type, request.events);
+            if (names != expected_events.at(type)) {
+                throw std::runtime_error("other events: " + string_join(names, ", "));
+            }
+
+            for (const size_t n : chunk_sizes) {
+                // what closes a call is not text
+                assert_equals(std::string("and more"), string_strip(reply(type, granite.get(), inputs, {}, hermes_call + "\nand more", n).msg.content));
+
+                // a loop stop is no reason to run a call, the reply ends as text does
+                assert_equals(std::string(end_text(type)), reply(type, granite.get(), inputs, {}, hermes_call, n, STOP_TYPE_LOOP).end);
+
+                // the name of the second call is out when its text breaks: the first call stays whole, the second one is cut
+                auto two                = inputs;
+                two.parallel_tool_calls = true;
+                const std::string open  = "<tool_call>\n<function=special_function>\n<parameter=arg1>\n";
+                const auto        broken = reply(type, coder.get(), two, {}, open + "1\n</parameter>\n</function>\n</tool_call>\n" + open + "2\n</parameter>\n</oops>\n", n);
+                wire_check(!broken.msg.tool_calls.empty() && renormalize_json(broken.msg.tool_calls[0].arguments) == renormalize_json("{\"arg1\": 1}"), "the first call is lost");
+                wire_check(n != 1 || broken.msg.tool_calls.size() == 2, "the second call was not streamed, the case tests nothing");
+                assert_equals(std::string(broken.msg.tool_calls.size() > 1 ? end_cut(type) : end_calls(type)), broken.end);
+
+                // a call that the limit cut: no body offers it with other arguments than the model wrote
+                const auto cut = reply(type, granite.get(), inputs, {}, "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": ", n, STOP_TYPE_LIMIT);
+                if (type == TASK_RESPONSE_TYPE_ANTHROPIC && n == 0) {
+                    assert_equals((size_t) 0, cut.msg.tool_calls.size());
+                }
+            }
+
+            // the reply goes on behind thinking and text that came with the request: the thinking keeps its place in front
+            common_chat_msg prefill;
+            prefill.role                = "assistant";
+            prefill.reasoning_content   = "I'm\nthinking";
+            prefill.content             = "Hello, ";
+            auto continued              = inputs;
+            continued.tools             = {};
+            continued.messages          = { message_user, prefill };
+            continued.add_generation_prompt  = false;
+            continued.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+            wire_request more(type, make_session(qwen.get(), continued, {}), true);
+            more.feed(common_chat_input("wor"));
+            more.feed(common_chat_input("ld!"));
+            const auto end = more.finish({});
+            assert_equals(std::string("world!"), end.msg.content);
+            assert_equals(std::string(end_text(type)), end.end);
+            if (type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                const json output = more.events.back().at("data").at("response").at("output");
+                assert_equals((size_t) 2, output.size());
+                assert_equals(std::string("I'm\nthinking"), string_strip(output.at(0).at("content").at(0).at("text").get<std::string>()));
+                assert_equals(std::string("Hello, world!"), output.at(1).at("content").at(0).at("text").get<std::string>());
+            }
+        }
+    }
+
     // every template: no output is an error, streamed and not streamed agree, and what the parser accepts is as the parser gives it
     static const common_chat_tool any_tool{ "special_function", "I'm special", R"({"type": "object", "properties": {"arg1": {}}, "required": ["arg1"]})" };
     const std::string              deep = std::string(100, '[') + std::string(100, ']');

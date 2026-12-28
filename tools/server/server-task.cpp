@@ -162,9 +162,9 @@ json task_params::to_json(bool only_metrics) const {
 //
 // server_stream_blocks
 //
-void server_stream_blocks::add(const std::vector<common_chat_msg_diff> & diffs, const common_chat_msg & msg) {
+void server_stream_blocks::add(const std::vector<common_chat_msg_diff> & diffs, const common_chat_msg & msg, bool with_prefill) {
     for (const auto & diff : diffs) {
-        if (!diff.reasoning_content_delta.empty() && reasoning == NONE) {
+        if (reasoning == NONE && (!diff.reasoning_content_delta.empty() || (with_prefill && count == 0 && !msg.reasoning_content.empty()))) {
             reasoning = count++;
         }
         if (!diff.content_delta.empty() && content == NONE) {
@@ -714,6 +714,20 @@ static void push_event(std::vector<json> & events, const std::string & type, con
     events.push_back(json {{"event", type}, {"data", std::move(data)}});
 }
 
+static void push_resp_reasoning_start(std::vector<json> & events, size_t index, const std::string & reasoning_id) {
+    push_event(events, "response.output_item.added", {
+        {"output_index", index},
+        {"item", json {
+            {"id",                reasoning_id},
+            {"summary",           json::array()},
+            {"type",              "reasoning"},
+            {"content",           json::array()},
+            {"encrypted_content", ""},
+            {"status",            "in_progress"},
+        }},
+    });
+}
+
 static void push_resp_content_start(std::vector<json> & events, size_t index, const std::string & message_id) {
     push_event(events, "response.output_item.added", {
         {"output_index", index},
@@ -740,21 +754,11 @@ static void push_resp_content_start(std::vector<json> & events, size_t index, co
 static void push_resp_diffs(std::vector<json> & events, const std::vector<common_chat_msg_diff> & diffs, const server_stream_blocks & blocks,
                             size_t n_open, const std::string & reasoning_id, const std::string & message_id) {
     for (const auto & diff : diffs) {
+        if (blocks.reasoning == n_open) {
+            n_open++;
+            push_resp_reasoning_start(events, blocks.reasoning, reasoning_id);
+        }
         if (!diff.reasoning_content_delta.empty()) {
-            if (blocks.reasoning == n_open) {
-                n_open++;
-                push_event(events, "response.output_item.added", {
-                    {"output_index", blocks.reasoning},
-                    {"item", json {
-                        {"id",                reasoning_id},
-                        {"summary",           json::array()},
-                        {"type",              "reasoning"},
-                        {"content",           json::array()},
-                        {"encrypted_content", ""},
-                        {"status",            "in_progress"},
-                    }},
-                });
-            }
             push_event(events, "response.reasoning_text.delta", {
                 {"output_index",  blocks.reasoning},
                 {"content_index", 0},
@@ -814,7 +818,11 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
     const auto             number  = [&](size_t index) { return index == server_stream_blocks::NONE ? n_items++ : index; };
 
     if (!oaicompat_msg.reasoning_content.empty() || blocks.reasoning != server_stream_blocks::NONE) {
-        output[number(blocks.reasoning)] = json {
+        const size_t index = number(blocks.reasoning);
+        if (blocks.reasoning == server_stream_blocks::NONE) {
+            push_resp_reasoning_start(events, index, oai_resp_reasoning_id);
+        }
+        output[index] = json {
             {"id",      oai_resp_reasoning_id},
             {"summary", json::array()},
             {"type",    "reasoning"},
@@ -954,7 +962,8 @@ json server_task_result_cmpl_final::to_json_anthropic() {
         });
     }
 
-    for (const auto & tool_call : msg.tool_calls) {
+    for (size_t i = 0; i < msg.tool_calls.size() && i < first_cut_call; ++i) { // no client may run a call that was cut off
+        const auto & tool_call = msg.tool_calls[i];
         json tool_use_block = {
             {"type", "tool_use"},
             {"id", tool_call.id},
@@ -1110,7 +1119,7 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
     state.update_chat_msg(content, true, oaicompat_msg_diffs);
 
     n_blocks_open = state.blocks.count;
-    state.blocks.add(oaicompat_msg_diffs, state.chat_msg);
+    state.blocks.add(oaicompat_msg_diffs, state.chat_msg, res_type == TASK_RESPONSE_TYPE_OAI_RESP);
     blocks = state.blocks;
 
     // Copy current state for use in to_json_*() (reflects state BEFORE this chunk)

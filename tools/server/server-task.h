@@ -185,8 +185,8 @@ struct server_stream_blocks {
     size_t            content   = NONE;
     std::vector<call> calls;
 
-    // opens what the diffs need, msg is the message after them
-    void add(const std::vector<common_chat_msg_diff> & diffs, const common_chat_msg & msg);
+    // Opens what the diffs need, msg is the message after them. with_prefill: thinking that came with the request gets a block too
+    void add(const std::vector<common_chat_msg_diff> & diffs, const common_chat_msg & msg, bool with_prefill);
 };
 
 // struct for tracking the state of a task (e.g., for streaming)
@@ -530,7 +530,7 @@ struct server_task_result_cmpl_final : server_task_result {
         first_cut_call = state.chat_session.first_cut_call();
 
         n_blocks_open = state.blocks.count;
-        state.blocks.add(oaicompat_msg_diffs, oaicompat_msg);
+        state.blocks.add(oaicompat_msg_diffs, oaicompat_msg, res_type == TASK_RESPONSE_TYPE_OAI_RESP);
         blocks = state.blocks;
 
         oai_resp_id = state.oai_resp_id;
