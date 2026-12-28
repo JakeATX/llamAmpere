@@ -457,7 +457,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token) {
+    if (ubatch->token && tokens->buffer) { // no buffer: the rows came in as stored (build_host_rows) and nothing else reads the ids
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
@@ -5842,6 +5842,166 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
 }
 
 // input embeddings with optional lora
+bool llama_host_rows_ok(const ggml_tensor * table, int64_t packed_ne0) {
+    if (!table || !table->data || !table->buffer || !ggml_backend_buffer_is_host(table->buffer)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(table) || table->ne[2] != 1 || table->ne[3] != 1 || packed_ne0 <= 0) {
+        return false;
+    }
+    const ggml_type tp = table->type;
+    const int64_t bs = ggml_blck_size(tp);
+    if (bs <= 0 || packed_ne0 % bs != 0) {
+        return false;
+    }
+    switch (tp) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return true;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+            return packed_ne0 % 2 == 0;
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+            return packed_ne0 % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+ggml_backend_t llama_sched_backend_for_dev(ggml_backend_sched_t sched, ggml_backend_dev_t dev) {
+    if (!sched || !dev) {
+        return nullptr;
+    }
+    for (int b = 0; b < ggml_backend_sched_get_n_backends(sched); ++b) {
+        ggml_backend_t be = ggml_backend_sched_get_backend(sched, b);
+        if (ggml_backend_get_device(be) == dev) {
+            return be;
+        }
+    }
+    return nullptr;
+}
+
+void llm_graph_input_host_rows::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ubatch && ubatch->token && !ubatch->is_mixed() && (int64_t) ubatch->n_tokens == n_tok);
+    GGML_ASSERT(table && table->data && raw && raw->buffer && raw_ids && raw_ids->buffer);
+
+    const size_t row_bytes = table->nb[1];
+    GGML_ASSERT(raw->nb[1] == row_bytes && raw->ne[1] == n_tok);
+    const int64_t n_vocab = table->ne[1];
+    const uint8_t * src_base = (const uint8_t *) table->data;
+    const size_t raw_bytes = (size_t) n_tok * row_bytes;
+    const size_t ids_bytes = (size_t) n_tok * sizeof(int32_t);
+    if (pages_of != nullptr && pages_of->can_prefetch.count(table) != 0) {
+        llama_prefetch_rows(table, ubatch->token, (size_t) n_tok, pages_of->ram_fit_enabled() ? &pages_of->prefetch_remaining : nullptr);
+    }
+
+    const bool raw_on_gpu = !ggml_backend_buffer_is_host(raw->buffer);
+    const bool ids_on_gpu = !ggml_backend_buffer_is_host(raw_ids->buffer);
+    if (pf_upload != nullptr && gpu_be != nullptr && raw_on_gpu && ids_on_gpu) {
+        const size_t ids_off = (raw_bytes + 255) & ~size_t(255);
+        uint8_t * stage = nullptr;
+        const int slot = pf_upload->acquire(gpu_be, ids_off + ids_bytes, stage);
+        if (slot >= 0) {
+            for (int64_t i = 0; i < n_tok; ++i) {
+                const int64_t r = ubatch->token[i];
+                GGML_ASSERT(r >= 0 && r < n_vocab);
+                std::memcpy(stage + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
+            }
+            int32_t * stage_ids = (int32_t *) (stage + ids_off);
+            for (int64_t i = 0; i < n_tok; ++i) {
+                stage_ids[i] = (int32_t) i;
+            }
+            pf_upload->commit_async2(slot, gpu_be, raw, raw_bytes, raw_ids, ids_off, ids_bytes);
+            return;
+        }
+        // Pinned staging fallback: sync compute stream before cudaStreamPerThread set_tensor.
+        ggml_backend_synchronize(gpu_be);
+    }
+
+    if (!raw_on_gpu) {
+        uint8_t * dst_base = (uint8_t *) raw->data;
+        for (int64_t i = 0; i < n_tok; ++i) {
+            const int64_t r = ubatch->token[i];
+            GGML_ASSERT(r >= 0 && r < n_vocab);
+            std::memcpy(dst_base + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
+        }
+    } else {
+        raw_buf.resize(raw_bytes);
+        for (int64_t i = 0; i < n_tok; ++i) {
+            const int64_t r = ubatch->token[i];
+            GGML_ASSERT(r >= 0 && r < n_vocab);
+            std::memcpy(raw_buf.data() + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
+        }
+        ggml_backend_tensor_set(raw, raw_buf.data(), 0, raw_buf.size());
+    }
+
+    if (!ids_on_gpu) {
+        int32_t * dst_ids = (int32_t *) raw_ids->data;
+        for (int64_t i = 0; i < n_tok; ++i) {
+            dst_ids[i] = (int32_t) i;
+        }
+    } else {
+        raw_iota.resize((size_t) n_tok);
+        for (int64_t i = 0; i < n_tok; ++i) {
+            raw_iota[i] = (int32_t) i;
+        }
+        ggml_backend_tensor_set(raw_ids, raw_iota.data(), 0, raw_iota.size() * sizeof(int32_t));
+    }
+}
+
+ggml_tensor * llm_graph_context::build_host_rows(const ggml_tensor * table) const {
+    // Expanding the rows of a table on the host and sending them as F32 takes time in which the card waits.
+    // The rows as stored are 4 to 8 times smaller, go through the pinned ring without a wait, and the card expands them. LLAMA_HOST_ROWS=1 turns it on
+    static const bool on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' && atoi(e) != 0; }();
+    if (!on || n_tokens < 64 || !ubatch.token || ubatch.is_mixed() || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || !llama_host_rows_ok(table, table != nullptr ? table->ne[0] : 0)) {
+        return nullptr;
+    }
+    const ggml_backend_dev_t dev = llama_model_dev_layer(&model, 0);
+    ggml_backend_t be = dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU ? llama_sched_backend_for_dev(sched, dev) : nullptr;
+    if (be == nullptr) {
+        return nullptr;
+    }
+    auto inp = std::make_unique<llm_graph_input_host_rows>(table, n_tokens, pf_upload, be, &model);
+    inp->raw = ggml_new_tensor_2d(ctx0, table->type, table->ne[0], n_tokens);
+    inp->raw_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_tensor * cur = ggml_get_rows(ctx0, inp->raw, inp->raw_ids);
+    if (!ggml_backend_dev_supports_op(dev, cur)) {
+        return nullptr;
+    }
+    ggml_set_input(inp->raw);
+    ggml_set_input(inp->raw_ids);
+    ggml_format_name(inp->raw, "%s (rows as stored)", table->name);
+    ggml_backend_sched_set_tensor_backend(sched, inp->raw, be);
+    ggml_backend_sched_set_tensor_backend(sched, inp->raw_ids, be);
+    ggml_backend_sched_set_tensor_backend(sched, cur, be);
+    static std::atomic<uint32_t> told{0};
+    if (n_tokens >= 1024 && told.fetch_add(1) < 2) {
+        LLAMA_LOG_WARN("[HOST_ROWS] prompt batches: the rows of %s go to the card as stored (%s, %.1f instead of %.1f MiB for %d tokens); LLAMA_HOST_ROWS=0 turns it off\n",
+            table->name, ggml_type_name(table->type), ggml_nbytes(inp->raw)/1048576.0, ggml_nbytes(cur)/1048576.0, (int) n_tokens);
+    }
+    res->add_input(std::move(inp));
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
@@ -5891,8 +6051,9 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // the embeddings placeholders for the 3 paths
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
+    ggml_tensor * host_rows = !has_mixed && loras->empty() ? build_host_rows(tok_embd) : nullptr;
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+        embd0 = host_rows != nullptr ? host_rows : ggml_get_rows(ctx0, tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
 
         embd1 = inp->embd;
@@ -5978,7 +6139,8 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
     const int idx = ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;
 
-    ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx);
+    // a graph with rows as stored is for tokens only, its input refuses any other batch
+    ggml_tensor * cur = host_rows != nullptr ? inps[0] : ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx);
 
     if (n_embd_inp != n_embd) {
         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);

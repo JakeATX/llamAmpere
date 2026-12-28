@@ -320,7 +320,11 @@ ggml_tensor * llama_model_gemma3n::graph::build_inp_per_layer() {
     ggml_tensor * inp_per_layer;
     float tok_embd_scale = sqrtf((float) n_embd_altup);
     // mixed ubatch: embd rows have token id 0, same padding row as below
-    if (ubatch.token) {
+    if (ggml_tensor * rows = build_host_rows(model.per_layer_tok_embd)) {
+        inp_per_layer = ggml_reshape_3d(ctx0, rows, n_embd_altup, n_layer, n_tokens);
+        inp_per_layer = ggml_scale     (ctx0, inp_per_layer, tok_embd_scale);
+        cb(inp_per_layer, "inp_per_layer_selected", -1);
+    } else if (ubatch.token) {
         inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, ubatch.n_tokens);
         ggml_set_input(inp->tokens);
         res->t_inp_tokens = inp->tokens;

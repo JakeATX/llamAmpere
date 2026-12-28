@@ -506,6 +506,11 @@ public:
 ggml_tensor * llama_model_gemma4::graph::build_inp_per_layer() {
     auto inp = std::make_unique<llm_graph_input_gemma4_ple>(model);
 
+    if (ggml_tensor * rows = build_host_rows(model.per_layer_tok_embd)) {
+        cb(rows, "inp_per_layer_selected", -1);
+        return rows;
+    }
+
     ggml_tensor * inp_per_layer;
     // mixed ubatch: embd rows have token id 0, same padding row as below
     // TODO: use ggml_build_forward_select

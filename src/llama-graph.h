@@ -1465,6 +1465,12 @@ struct llama_pinned_upload_ring {
     }
 };
 
+// [Q4S-WIN] Check whether a host-resident 2D embedding table can be staged as raw quantized rows
+// and dequantized on CUDA via ggml_get_rows (eliminating the CPU split on decode/verify windows).
+bool llama_host_rows_ok(const ggml_tensor * table, int64_t packed_ne0);
+
+ggml_backend_t llama_sched_backend_for_dev(ggml_backend_sched_t sched, ggml_backend_dev_t dev);
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -1813,6 +1819,46 @@ struct llm_graph_params {
             loras == other.loras &&
             cross == other.cross;
     }
+};
+
+// the rows of a table in host memory that belong to a batch's tokens, sent to the card as they are stored; a GET_ROWS there with the ids 0..n-1 expands them
+class llm_graph_input_host_rows : public llm_graph_input_i {
+public:
+    // pages_of: a model whose lazily mapped tables want their pages asked for before they are read
+    llm_graph_input_host_rows(const ggml_tensor * table, int64_t n_tok,
+                              llama_pinned_upload_ring * pf_upload = nullptr,
+                              ggml_backend_t gpu_be = nullptr,
+                              const llama_model * pages_of = nullptr)
+        : table(table), n_tok(n_tok), pf_upload(pf_upload), gpu_be(gpu_be), pages_of(pages_of) {}
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return (int64_t) params.ubatch.n_tokens == n_tok &&
+                params.ubatch.token != nullptr &&
+                !params.ubatch.is_mixed() &&
+                !params.mtp_tok_row &&
+                !params.cparams.mtp_chain;
+    }
+
+    bool sync_before_set_inputs() const override {
+        const bool raw_on_gpu = raw && raw->buffer && !ggml_backend_buffer_is_host(raw->buffer);
+        const bool ids_on_gpu = raw_ids && raw_ids->buffer && !ggml_backend_buffer_is_host(raw_ids->buffer);
+        if (pf_upload != nullptr && gpu_be != nullptr && raw_on_gpu && ids_on_gpu) {
+            return false; // stream-ordered async H2D via pf_upload
+        }
+        return raw_on_gpu || ids_on_gpu;
+    }
+
+    const ggml_tensor * table   = nullptr;
+    ggml_tensor       * raw     = nullptr; // [ne0, n_tok] in table->type
+    ggml_tensor       * raw_ids = nullptr; // I32 [n_tok] = {0..n_tok-1}
+    int64_t             n_tok   = 0;
+    llama_pinned_upload_ring * pf_upload = nullptr;
+    ggml_backend_t      gpu_be  = nullptr;
+    const llama_model * pages_of = nullptr;
+    std::vector<uint8_t> raw_buf;
+    std::vector<int32_t> raw_iota;
 };
 
 
@@ -2416,6 +2462,8 @@ struct llm_graph_context {
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+    // the rows of a table in host memory for the tokens of a prompt batch, sent as stored and expanded on the card; nullptr: use ggml_get_rows
+    ggml_tensor * build_host_rows(const ggml_tensor * table) const;
     ggml_tensor * build_hadamard_inverse(ggml_tensor * table, ggml_tensor * cur) const;
 
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
