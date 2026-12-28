@@ -488,7 +488,8 @@ static ggml_backend_reg_t arena_cuda_reg() {
 bool llama_moe_arena::pin_supported() {
 #ifndef _WIN32
     auto * reg = arena_cuda_reg();
-    return reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
+    // the backend is registered on a machine without a card too, but CUDA cannot pin memory there
+    return reg && ggml_backend_reg_dev_count(reg) > 0 && ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_pin");
 #else
     return false;
 #endif

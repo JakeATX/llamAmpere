@@ -342,6 +342,13 @@ int main(int argc, char ** argv) {
     ggml_tensor * weights[2][3], * outputs[2][3];
     size_t bank_offset = 0, role_offset = 0;
     bool ok = test_reclaimable_output();
+    // without a card nothing can be pinned, and a model with experts must load without the arena
+    ggml_backend_reg_t cuda = ggml_backend_reg_by_name("CUDA");
+    if (!cuda || ggml_backend_reg_dev_count(cuda) == 0) {
+        const bool refused = !llama_moe_arena::pin_supported();
+        printf("no card, no pinned memory: %s\n", refused ? "OK" : "FAIL");
+        ok = ok && refused;
+    }
     // Loading MTP layers is allowed for a trunk model. MTP-only expert banks
     // must not enter the trunk arena or make --moe-arena on reject the draft.
     ok &= llama_moe_arena::is_trunk_expert("blk.0.ffn_gate_exps.weight", 48);

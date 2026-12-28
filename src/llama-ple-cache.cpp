@@ -335,7 +335,8 @@ std::unique_ptr<llama_ple_cache> llama_ple_cache::load(const ggml_tensor * tenso
             }
 #else
             if (mlock(cache->storage->data, bytes) != 0) {
-                throw std::runtime_error("cannot lock PLE row cache in RAM");
+                // as with VirtualLock above: the limit for locked memory is often small, and the rows work without it
+                LLAMA_LOG_WARN("%s: mlock of the PLE row cache failed (%s); rows stay in pageable RAM\n", __func__, strerror(errno));
             }
 #endif
         }
