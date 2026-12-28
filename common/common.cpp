@@ -4955,6 +4955,7 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
             // do not pay the lazy loading of their kernels. LLAMA_WARMUP_PROMPT: unset/0 = off, else a list of row counts, one
             // batch each ("7,45,512"; 1 = one n_ubatch)
             const char * pw_env = getenv("LLAMA_WARMUP_PROMPT");
+            int n_pw_last = 0; // rows the memory holds after the last of them
             for (const auto & item : string_split<std::string>(pw_env ? pw_env : "", ',')) {
                 const int pw_req = atoi(item.c_str());
                 int n_pw = pw_req == 1 ? (int) llama_n_ubatch(lctx) : pw_req;
@@ -4971,6 +4972,12 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
                 warmup_ok = check_warmup(llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()), "prompt decode");
                 llama_synchronize(lctx);
                 COM_INF("warmup: batch of %d rows, %.0f ms\n", n_pw, (ggml_time_us() - t_pw)/1000.0);
+                n_pw_last = n_pw;
+            }
+            // a full sliding window is as large as in any later checkpoint: page-lock the buffer the copies go through now
+            const int n_swa = llama_model_n_swa(model);
+            if (warmup_ok && params.warmup_ckpt && n_swa > 0 && n_pw_last >= n_swa) {
+                llama_state_seq_async_reserve(lctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             }
         }
         if (!warmup_ok) {
