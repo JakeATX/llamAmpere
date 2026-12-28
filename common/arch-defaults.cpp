@@ -492,7 +492,7 @@ R"ARCHJSON(
              "why": "generic 24 GB ceiling (same as with no row; no Gemma ub sweep yet); REL083 105.4 tok/s screen ran it"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4",
-             "why": "GEMDEF engine default at one slot, 31B file (arg.cpp common_ink_kv44_default, LLAMA_INK_KV44=0 = F16; q8_0 SJ tail = LLAMA_SJKVARN_GEMMA_Q8TAIL): plain run F16 x 4 slots spilled 19/61 layers, 14.1 tok/s; -np 1 SJ 4/4 105.4 tok/s, accept 0.74 (REL083 screen, HOME 3090 Ti 350 W, IQ4_XS, 32K, chat temp 1, 1 run, 512 tok)"},
+             "why": "engine default, q8_0 with the MTP draft model at several slots (arg.cpp common_ink_kv44_default, LLAMA_INK_KV44=0 = F16; q8_0 SJ tail = LLAMA_SJKVARN_GEMMA_Q8TAIL): plain run F16 x 4 slots spilled 19/61 layers, 14.1 tok/s; -np 1 SJ 4/4 105.4 tok/s, accept 0.74 (REL083 screen, HOME 3090 Ti 350 W, IQ4_XS, 32K, chat temp 1, 1 run, 512 tok)"},
       "spec": {"type": "draft-mtp", "model": "mtp-gemma-4-31B-it.gguf",
                "model_alt": ["mtp-gemma-4-31B-it-Q8_0.gguf", "mtp-gemma-4-31B-it-BF16.gguf", "mtp-gemma-4-31B-it-Q4_0.gguf"],
                "min_gpu_mib": 23552, "single_slot": true, "same_shape": true, "kill_env": "LLAMA_GEMMA4_MTP",
@@ -681,6 +681,12 @@ bool common_gemma4_one_slot_default(const common_params & params) {
     std::string v = common_get_env("LLAMA_GEMMA4_ONE_SLOT");
     std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
     return !(v == "0" || v == "off" || v == "false" || v == "no");
+}
+
+bool common_drafter_shares_kv_of_slots(const common_params & params) {
+    return params.speculative.has_dft() && common_server_default_slots(params, ggml_defaults_legacy()) > 1 &&
+            common_arch_of_model(params.speculative.draft.mparams.path) == "gemma4-assistant" &&
+            common_arch_of_model(params.model.path) == "gemma4";
 }
 
 int32_t common_arch_fit_target_mib(const std::string & arch) {
