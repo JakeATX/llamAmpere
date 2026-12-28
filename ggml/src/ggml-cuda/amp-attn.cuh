@@ -13,6 +13,7 @@ bool ggml_cuda_amp_attn_wide_try(ggml_backend_cuda_context & ctx, ggml_tensor * 
 bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst);
 // and for the F16 cache of a multi-head latent attention, one KV head for all query heads (GGML_CUDA_AMP_ATTN_MLA; off by default)
 bool ggml_cuda_amp_attn_mla_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_amp_attn_mla_run(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * out); // where _fits says yes; the result goes to `out`
 bool ggml_cuda_amp_attn_mla_fits(const int device, const ggml_tensor * dst);
 // before dst is computed on this thread: next_x is the view of dst that a mat-vec with activation layout fmt reads, so the launch writes that activation, too
 void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt);

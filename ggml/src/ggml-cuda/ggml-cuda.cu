@@ -10,6 +10,7 @@
 #include "moe-devsort.cuh"
 #include "amp-count.cuh"
 #include "amp-hold.cuh"
+#include "amp-mla-front.cuh"
 #include "amp-mm.cuh"
 #include "amp-mtn.cuh"
 #include "amp-q8s.cuh"
@@ -24549,6 +24550,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
     if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0]->ne[1] == 1) {
+        const int n_back = ggml_cuda_amp_mla_back_try(*cuda_ctx, cgraph, i);
+        if (n_back > 0) {
+            return n_back;
+        }
         if (node->src[6] != nullptr && ggml_cuda_amp_sj_wide_on(cuda_ctx->device)) {
             const int n_sjw = ggml_cuda_try_amp_sj_wide_users(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
             if (n_sjw > 0) {
@@ -25550,6 +25555,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_half = ggml_cuda_try_fuse_amp_halves(*cuda_ctx, cgraph, i);
         if (n_half > 0) {
             return n_half;
+        }
+        const int n_mla = ggml_cuda_amp_mla_front_try(*cuda_ctx, cgraph, i);
+        if (n_mla > 0) {
+            return n_mla;
         }
         const int n_mt_glu = ggml_cuda_try_fuse_amp_mt_glu(*cuda_ctx, cgraph, i);
         if (n_mt_glu > 0) {

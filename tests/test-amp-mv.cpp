@@ -84,7 +84,7 @@ static std::vector<std::string> only;
 static bool wanted(const test_def & c) {
     bool kind = true, type = true, has_kind = false, has_type = false;
     for (const std::string & o : only) {
-        if (o == "mv" || o == "glu" || o == "layer" || o == "attn" || o == "moe" || o == "heads" || o == "sj" || o == "sjw" || o == "kvq" || o == "mlp" || o == "rows" || o == "gated" || o == "post" || o == "ple" || o == "eqkv" || o == "mla") {
+        if (o == "mv" || o == "glu" || o == "layer" || o == "attn" || o == "moe" || o == "heads" || o == "sj" || o == "sjw" || o == "kvq" || o == "mlp" || o == "rows" || o == "gated" || o == "post" || o == "ple" || o == "eqkv" || o == "mla" || o == "mlaf" || o == "mlab") {
             has_kind = has_kind || o == c.kind;
             kind = false;
         } else {
@@ -651,8 +651,8 @@ static std::vector<test_def> all_cases() {
     }
     // F16 caches of 256- and 512-wide heads (GGML_CUDA_AMP_ATTN_WIDE): head size, KV heads, query heads per KV head, users, cells, of them visible (0: no window), product behind it
     for (const auto & s : { std::array<int, 7>{ 256, 2, 4, 1, 4608, 512, 1 }, { 256, 2, 4, 4, 4608, 512, 0 }, { 256, 1, 8, 1, 4608, 512, 1 }, { 256, 8, 2, 1, 5120, 1024, 0 }, { 256, 8, 2, 3, 2304, 1024, 1 }, { 256, 4, 5, 2, 800, 512, 0 },
-            { 256, 2, 4, 1, 256, 0, 1 }, { 256, 2, 4, 1, 2048, 0, 0 }, { 256, 1, 16, 1, 1040, 0, 1 }, { 256, 2, 4, 1, 700, 1024, 0 }, { 512, 2, 4, 1, 7008, 0, 1 }, { 512, 2, 4, 4, 1504, 0, 1 }, { 512, 1, 16, 1, 9008, 0, 0 },
-            { 512, 4, 4, 1, 4608, 512, 0 }, { 512, 1, 8, 2, 272, 0, 1 } }) {
+            { 256, 2, 4, 1, 256, 0, 1 }, { 256, 2, 4, 1, 2048, 0, 0 }, { 256, 1, 16, 1, 1040, 0, 1 }, { 256, 2, 4, 1, 700, 1024, 0 }, { 512, 2, 4, 1, 7168, 0, 1 }, { 512, 2, 4, 4, 1536, 0, 1 }, { 512, 1, 16, 1, 9216, 0, 0 },
+            { 512, 4, 4, 1, 4608, 512, 0 }, { 512, 1, 8, 2, 256, 0, 1 } }) {
         for (int loud : { 0, 1 }) {
             const int64_t cells = s[4]/16*16;
             test_def t = { "attn", GGML_TYPE_F16, s[0], cells, 0, false, s[6] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m++ % 4), 1, s[3], 0, GGML_TYPE_COUNT, loud };
@@ -676,10 +676,18 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "eqkv", (ggml_type) t[0], t[2], 512, GGML_ROPE_TYPE_NEOX, false, (ggml_type) t[1], t[4], t[5], t[6], 1, 1, t[3] });
     }
     // the F16 cache of a latent attention, 512 + 64 channels of K, 512 of V: query heads, cells, users, query tokens; V its own or a view of K
-    for (const auto & t : { std::array<int, 4>{ 20, 256, 1, 1 }, { 20, 4096, 1, 1 }, { 20, 7168, 4, 1 }, { 16, 1024, 1, 1 }, { 16, 2304, 3, 1 }, { 32, 2048, 2, 1 }, { 17, 272, 1, 1 }, { 2, 512, 1, 1 }, { 20, 24576, 1, 1 }, { 20, 512, 1, 3 } }) {
+    for (const auto & t : { std::array<int, 4>{ 20, 256, 1, 1 }, { 20, 4096, 1, 1 }, { 20, 7168, 4, 1 }, { 16, 1024, 1, 1 }, { 16, 2304, 3, 1 }, { 32, 2048, 2, 1 }, { 17, 512, 1, 1 }, { 2, 512, 1, 1 }, { 20, 24576, 1, 1 }, { 20, 512, 1, 3 } }) {
         for (int loud : { 0, 1 }) {
             out.push_back({ "mla", GGML_TYPE_F16, 576, t[1], 0, false, GGML_TYPE_COUNT, 1, t[0], (int) (m++ % 4), t[3], t[2], (int) (m % 3 != 0), GGML_TYPE_COUNT, loud });
         }
+    }
+    // what comes before that attention: K, query heads, channels of a head that K_B takes, rows of x
+    for (const auto & t : { std::array<int, 4>{ 2048, 20, 192, 1 }, { 2048, 20, 192, 2 }, { 2048, 20, 192, 3 }, { 2048, 20, 192, 4 }, { 2048, 20, 192, 8 }, { 1536, 16, 128, 1 }, { 1536, 12, 128, 5 }, { 2560, 40, 192, 1 }, { 2016, 7, 256, 1 }, { 5120, 33, 128, 2 } }) {
+        out.push_back({ "mlaf", GGML_TYPE_Q8_0, t[0], 512, GGML_ROPE_TYPE_NORMAL, false, GGML_TYPE_COUNT, 1, t[1], 0, t[3], 1, t[2] });
+    }
+    // and what comes behind it: query heads, cells, users, channels of a head that V_B gives
+    for (const auto & t : { std::array<int, 4>{ 20, 7168, 1, 256 }, { 20, 1024, 4, 256 }, { 20, 512, 2, 256 }, { 16, 2048, 1, 128 }, { 32, 1024, 3, 256 }, { 20, 512, 8, 256 } }) {
+        out.push_back({ "mlab", GGML_TYPE_Q8_0, 576, t[1], 0, false, GGML_TYPE_Q4_K, 1, t[0], 0, 1, t[2], t[3] });
     }
     return out;
 }
@@ -922,6 +930,71 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_prec_set_acc(y, GGML_PREC_F32);
         ggml_build_forward_expand(gf, y);
         outs = { y };
+    } else if (c.kind == "mlaf") { // as the deepseek2 family: K_B is multiplied into Q, the cache keeps 512 latent channels behind a norm and 64 rotated ones
+        const int64_t NO = c.head, L = 512, R = 64, H = c.r, n = c.cols, cells = c.rows;
+        ggml_tensor * x = ggml_mul_mat(cg, weight("w1", 1024, c.K), vec("x", 1024, 1.0f, 0.0f, n));
+        x = ggml_mul(cg, ggml_rms_norm(cg, x, 1e-5f), vec("g1", c.K, 0.2f, 1.0f));
+        ggml_tensor * pos = ggml_new_tensor_1d(cw, GGML_TYPE_I32, n);
+        ggml_tensor * idx = ggml_new_tensor_1d(cw, GGML_TYPE_I64, n);
+        std::vector<int32_t> pv(n);
+        std::vector<int64_t> iv(n);
+        for (int64_t i = 0; i < n; ++i) {
+            pv[i] = (int32_t) (1234 + 11*i);
+            iv[i] = 5 + 3*i;
+        }
+        inits.push_back({ pos, std::vector<char>((const char *) pv.data(), (const char *) (pv.data() + n)) });
+        inits.push_back({ idx, std::vector<char>((const char *) iv.data(), (const char *) (iv.data() + n)) });
+        const auto rot = [&](ggml_tensor * t) { return ggml_rope_ext(cg, t, pos, nullptr, R, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f); };
+        ggml_tensor * q = ggml_reshape_3d(cg, ggml_mul_mat(cg, weight("wq", c.K, (NO + R)*H), x), NO + R, H, n);
+        ggml_tensor * a = ggml_mul_mat(cg, weight("wa", c.K, L + R), x);
+        ggml_tensor * k = ggml_mul(cg, ggml_rms_norm(cg, ggml_view_2d(cg, a, L, n, a->nb[1], 0), 1e-5f), vec("gk", L, 0.2f, 1.0f));
+        ggml_tensor * kp = rot(ggml_view_3d(cg, a, R, 1, n, a->nb[1], a->nb[1], L*sizeof(float)));
+        ggml_tensor * qo = ggml_view_3d(cg, q, NO, H, n, q->nb[1], q->nb[2], 0);
+        ggml_tensor * qp = rot(ggml_view_3d(cg, q, R, H, n, q->nb[1], q->nb[2], NO*sizeof(float)));
+        qo = ggml_permute(cg, ggml_mul_mat(cg, weight("wb", NO, L, H), ggml_permute(cg, qo, 0, 2, 1, 3)), 0, 2, 1, 3);
+        ggml_tensor * qc = ggml_concat(cg, qo, qp, 0);
+        ggml_tensor * kc = ggml_concat(cg, ggml_reshape_3d(cg, k, L, 1, n), kp, 0);
+        ggml_build_forward_expand(gf, qc);
+        ggml_build_forward_expand(gf, kc);
+        ggml_tensor * cache = ggml_new_tensor_2d(cw, GGML_TYPE_F16, L + R, cells);
+        std::vector<char> init(ggml_nbytes(cache), 0);
+        const auto & v = gen(l, "ck", (L + R)*cells, ++seed, 1.0f);
+        ggml_fp32_to_fp16_row(v.data(), (ggml_fp16_t *) init.data(), v.size());
+        inits.push_back({ cache, std::move(init) });
+        kv.push_back(cache);
+        ggml_build_forward_expand(gf, ggml_set_rows(cg, cache, ggml_reshape_2d(cg, kc, L + R, n), idx));
+        std::vector<ggml_fp16_t> mh(cells*n, ggml_fp32_to_fp16(0.0f));
+        ggml_tensor * m = ggml_new_tensor_2d(cw, GGML_TYPE_F16, cells, n);
+        inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + mh.size())) });
+        ggml_tensor * ck = ggml_permute(cg, ggml_reshape_3d(cg, cache, L + R, 1, cells), 0, 2, 1, 3);
+        ggml_tensor * cv = ggml_permute(cg, ggml_view_3d(cg, cache, L, 1, cells, cache->nb[1], cache->nb[1], 0), 0, 2, 1, 3);
+        ggml_tensor * y = ggml_flash_attn_ext(cg, ggml_permute(cg, qc, 0, 2, 1, 3), ck, cv, m, 0.1f/sqrtf((float) (NO + R)), 0.0f, 0.0f);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
+        ggml_build_forward_expand(gf, y);
+        outs = { y };
+    } else if (c.kind == "mlab") {
+        const int64_t NO = c.head, L = 512, H = c.r, n = c.rows, S = c.streams;
+        const auto & v = gen(l, "ck", c.K*n*S, ++seed, 1.0f);
+        std::vector<char> h(c.K*n*S*sizeof(ggml_fp16_t));
+        ggml_fp32_to_fp16_row(v.data(), (ggml_fp16_t *) h.data(), v.size());
+        ggml_tensor * t = ggml_new_tensor_4d(cw, GGML_TYPE_F16, c.K, 1, n, S);
+        inits.push_back({ t, std::move(h) });
+        ggml_tensor * q = ggml_new_tensor_4d(cw, GGML_TYPE_F32, c.K, 1, H, S);
+        const auto & qv = gen(l, "q", c.K*H*S, ++seed, 1.5f);
+        inits.push_back({ q, std::vector<char>((const char *) qv.data(), (const char *) (qv.data() + c.K*H*S)) });
+        std::vector<ggml_fp16_t> mh(n*S);
+        for (int64_t i = 0; i < n*S; ++i) {
+            mh[i] = ggml_fp32_to_fp16((i + 3*(i/n)) % 4 == 1 ? -INFINITY : 0.0f);
+        }
+        ggml_tensor * m = ggml_new_tensor_4d(cw, GGML_TYPE_F16, n, 1, 1, S);
+        inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + mh.size())) });
+        ggml_tensor * y = ggml_flash_attn_ext(cg, q, ggml_permute(cg, t, 0, 2, 1, 3), ggml_permute(cg, ggml_view_4d(cg, t, L, 1, n, S, t->nb[1], t->nb[2], t->nb[3], 0), 0, 2, 1, 3), m,
+                1.0f/sqrtf((float) c.K), 0.0f, 0.0f);
+        ggml_prec_set_acc(y, GGML_PREC_F32);
+        y = ggml_cont(cg, ggml_permute(cg, ggml_mul_mat(cg, weight("wb", L, NO, H), ggml_permute(cg, y, 0, 2, 1, 3)), 0, 2, 1, 3));
+        ggml_tensor * o = ggml_mul_mat(cg, weight("gate", NO*H, 1024), ggml_reshape_2d(cg, y, NO*H, S));
+        ggml_build_forward_expand(gf, o);
+        outs = { y, o };
     } else if (c.kind == "ple") {
         ggml_tensor * x = vec("x", 1024, c.loud ? 30.0f : 1.0f, 0.0f, c.cols);
         ggml_tensor * r = ggml_mul_mat(cg, weight("w1", 1024, c.K), x);
@@ -1474,7 +1547,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912, SEEN_SJ_TIER = 1073741824, SEEN_SJ_USERS = 2147483648, SEEN_ATTN16 = 4294967296, SEEN_HALVES = 8589934592, SEEN_HALVES_PROMPT = 17179869184, SEEN_WINDOW = 34359738368,
     SEEN_USERS = 68719476736, SEEN_SJ_ROWS_WIDE_Q = SEEN_USERS << 18, SEEN_PLE = SEEN_USERS << 10, SEEN_QKV_F32 = SEEN_USERS << 19 }; // this and the 26 bits behind it: 9 for the launches of each family that joins users, one per number of users
 using seen_t = unsigned __int128;
-static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen_t) 1 << 65;
+static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen_t) 1 << 65, SEEN_MLA_FRONT = (seen_t) 1 << 66, SEEN_MLA_BACK = (seen_t) 1 << 67;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1489,7 +1562,7 @@ static seen_t  g_seen    = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
-        g_seen |= (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+        g_seen |= (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
@@ -1533,6 +1606,11 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJ", amp, 1);
             setenv("GGML_CUDA_AMP_MTN", "0", 1);
             setenv("GGML_CUDA_FATTN_Q8_TC", amp, 1);
+            // off by default, but the caller may have set them for the other child
+            for (const char * e : { "GGML_CUDA_AMP_ATTN_MLA", "GGML_CUDA_AMP_ATTN_WIDE", "GGML_CUDA_AMP_MLA_BACK", "GGML_CUDA_AMP_MLA_FRONT", "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_PLE", "GGML_CUDA_AMP_QKV_F32",
+                    "GGML_CUDA_FATTN_WINDOW" }) {
+                setenv(e, amp, 1);
+            }
         } else {
             setenv("GGML_CUDA_AMP_MM_PAIR", "3", 0); // not on by default
             setenv("GGML_CUDA_AMP_MX_F16", "3", 0);
@@ -1563,6 +1641,8 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_FATTN_WINDOW", "1", 0);
             setenv("GGML_CUDA_AMP_ATTN_WIDE", "3", 0);
             setenv("GGML_CUDA_AMP_ATTN_MLA", "1", 0);
+            setenv("GGML_CUDA_AMP_MLA_FRONT", "1", 0);
+            setenv("GGML_CUDA_AMP_MLA_BACK", "1", 0);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
@@ -1738,7 +1818,7 @@ int main(int argc, char ** argv) {
                 en += (w[j] - r)*(w[j] - r);
             }
             const double ec = err[i];
-            const bool layer = c.kind == "layer" || c.kind == "moe" || c.kind == "mlp" || c.kind == "gated" || c.kind == "post" || c.kind == "ple" || c.kind == "eqkv" || (attention && i == 1) || prompt_act(c);
+            const bool layer = c.kind == "layer" || c.kind == "moe" || c.kind == "mlp" || c.kind == "gated" || c.kind == "post" || c.kind == "ple" || c.kind == "eqkv" || c.kind == "mlaf" || c.kind == "mlab" || (attention && i == 1) || prompt_act(c);
             // several rows of Q8_0 weights: the old path reads the activation as F32, the new one as F16 (the CPU's 8-bit rows give about 1e-5)
             // attention on a Q8_0 cache holds V in F16: where one cell alone is seen, the exact result is that cell, and what is left is its rounding, 4e-8
             // prompts on Q6_K weights: one scale per 32 values instead of 16 (amp-mm2-kernel.cuh) adds up to 1.5e-5, not with GGML_CUDA_AMP_MM8=0 or 1
@@ -1845,7 +1925,9 @@ int main(int argc, char ** argv) {
     must(SEEN_FA_FEW, "the attention of a few tokens did not run with several heads in a tile", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.r > 1 && c.cols > 16 && c.cols <= 64; });
     must(SEEN_FA_FEW_SJ, "the attention of a few tokens on an SJ-KVaRN cache did not run as a prompt", [](const test_def & c) { return c.kind == "sj" && c.streams == 1 && c.r*c.cols > 128 && c.cols < 128; });
     must(SEEN_WINDOW, "no attention on the ring of a sliding window looked for the visible cells first", [](const test_def & c) { return c.arc != 0 && (c.kind == "attn" || c.kind == "kvq"); });
-    must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return c.kind == "mla" && c.cols == 1; });
+    must(SEEN_MLA_FRONT, "Q and the cache row of a latent KV head did not come from one launch", [](const test_def & c) { return c.kind == "mlaf"; });
+    must(SEEN_MLA_BACK, "the product behind the attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab"; });
+    must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return (c.kind == "mla" || c.kind == "mlab") && c.cols == 1; });
     must(SEEN_ATTN_WIDE, "a decode step on an F16 cache of 256- or 512-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.K >= 256 && c.cols == 1; });
     must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
     must(SEEN_FA_ACT, "no attention of a prompt wrote the 8-bit rows of its output projection", prompt_act);

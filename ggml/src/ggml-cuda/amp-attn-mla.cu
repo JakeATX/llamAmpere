@@ -381,10 +381,7 @@ bool ggml_cuda_amp_attn_mla_fits(const int device, const ggml_tensor * dst) {
     return al % 16 == 0 && ((uintptr_t) M->data | (S > 1 ? M->nb[3] : 0)) % 4 == 0;
 }
 
-bool ggml_cuda_amp_attn_mla_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_cuda_amp_attn_mla_fits(ctx.device, dst)) {
-        return false;
-    }
+void ggml_cuda_amp_attn_mla_run(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * out) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -403,7 +400,7 @@ bool ggml_cuda_amp_attn_mla_try(ggml_backend_cuda_context & ctx, ggml_tensor * d
     a.nbvs = V->nb[3];
     a.mask = (const half *) M->data;
     a.mask_stride = M->nb[3]/sizeof(half);
-    a.dst  = (float *) dst->data;
+    a.dst  = out;
     a.H    = (int) H;
     a.strips = (int) (n_kv/16);
     memcpy(&a.scale, dst->op_params, sizeof(float));
@@ -427,5 +424,12 @@ bool ggml_cuda_amp_attn_mla_try(ggml_backend_cuda_context & ctx, ggml_tensor * d
         GGML_LOG_WARN("[AMP_ATTN_MLA] one-launch decode attention of a latent KV head (%d query heads, %d cells, %d stream(s), %d block(s) each); GGML_CUDA_AMP_ATTN_MLA=0 turns it off\n",
                 (int) H, (int) n_kv, (int) S, a.blocks);
     }
+}
+
+bool ggml_cuda_amp_attn_mla_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!ggml_cuda_amp_attn_mla_fits(ctx.device, dst)) {
+        return false;
+    }
+    ggml_cuda_amp_attn_mla_run(ctx, dst, (float *) dst->data);
     return true;
 }
