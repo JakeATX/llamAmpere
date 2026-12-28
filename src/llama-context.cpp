@@ -13177,6 +13177,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         seq = current;
     }
+    // [UB_MIXED] prompts of several users in one batch get the rows of a prompt alone (512 before): a card reads 512 rows at a time 1.2 (dense) to
+    // 1.6 times slower than 4096, and both reserves cover every sequence. LLAMA_UB_MIXED=1 turns it on, until its KL row against 512 rows is read
+    static const bool ub_mixed = [] {
+        const char * e = getenv("LLAMA_UB_MIXED");
+        return e && *e && atoi(e) != 0;
+    }();
+    const bool shared_batch = ub_mixed && batch != nullptr && !single_seq_batch &&
+        std::all_of(tokens.begin(), tokens.end(), [](const llama_batch_ext::token & t) { return t.seq_ids.size() == 1; });
     bool alone = single_seq_batch;
     for (llama_seq_id s = 0; s < (llama_seq_id) n_seq_max() && alone; ++s) {
         alone = s == seq || memory->seq_pos_max(s) < 0;
@@ -13790,7 +13798,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (g_pp_overlap_active.load(std::memory_order_acquire) > 0) {
             rows = std::min(rows, pp_overlap_rows()); // PP-1: the refill owns the rest of the card
         }
-    } else if (ubdefault && single_seq_batch && dynamic_ubatch && sched_cache_mode == 0 &&
+    } else if (ubdefault && (single_seq_batch || shared_batch) && dynamic_ubatch && sched_cache_mode == 0 &&
             (!moe_cache || (moe_boot_rows_cap && !ink_rows_cap)) && n_tokens > 512 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
         // fork UBDEFAULT: without an expert cache any single-sequence prompt above 512 rows runs at its own size
@@ -13800,6 +13808,11 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // reply: each new size cost a full re-reserve (0.35-0.7 s; P76 cold 1,023 / 1,165 / 2,044-token reads 1151 /
         // 1016 / 1139 tok/s vs 1903 / 1773 / 1895 in v0.7.5.2). The exact fit still steps down near full context.
         rows = std::min(cparams.n_ubatch, std::max(ub_keep ? cparams.n_ubatch : GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
+        static std::atomic<int> mixed_logged{-1};
+        if (shared_batch && llama_log_once(mixed_logged)) {
+            LLAMA_LOG_INFO("%s: [UB_MIXED] prompts of several users in one batch run at up to %u rows (first: %u tokens); LLAMA_UB_MIXED=0 = 512\n",
+                    __func__, rows, n_tokens);
+        }
     } else if (alone && n_tokens > 3072) {
         rows = n_tokens < 16384 ? std::min(2048u, n_tokens) : std::min(cparams.n_ubatch, n_tokens);
         // fork INKPF3: an Inkling 2 server batch of 4096 (-b/-ub 4096) ran as 2048-row ubatches under the rule above
@@ -14331,8 +14344,8 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // Default (Q418 UBKEEP, ub_keep above): on for a model without experts in host memory (not speed-gated on Inkling).
     if (ub_keep && ubdefault && dynamic_ubatch && sched_cache_mode == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
             !b1_ffn_scratch_active && !b1_layer_scratch_active && !ub_loan_active && !sched_need_reserve &&
-            rows < sched_reserve_tokens && (alone || n_tokens <= std::max(decode_rows, cparams.n_seq_max))) {
-        // shared-slot prompt batches keep their own split (512 rows), so it does not depend on the previous request
+            rows < sched_reserve_tokens && (alone || n_tokens <= std::max({decode_rows, cparams.n_seq_max, ub_mixed ? rows : 0u}))) {
+        // without LLAMA_UB_MIXED shared-slot batches of more than 512 rows keep their own split, so it does not depend on the previous request
         static std::atomic<int> keep_logged{-1};
         if (llama_log_once(keep_logged)) {
             LLAMA_LOG_INFO("%s: dynamic ub keeps the owned %u-row prompt reserve through decode (no expert cache; "
