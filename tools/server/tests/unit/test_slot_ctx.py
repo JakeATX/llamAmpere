@@ -76,6 +76,16 @@ def test_pinned_short_slot_errors_long_slot_fits():
     assert res.body["id_slot"] == 0
 
 
+def test_unknown_id_slot_gets_the_size_filter():
+    # an id_slot that names no slot takes any free slot, but never one that is too short while a longer one is free
+    server.start()
+    res = complete(prompt_of(200), id_slot=0)  # slot 0 is now the most recently used one
+    assert res.status_code == 200
+    res = complete(prompt_of(700, seed=5), id_slot=len(CAPS))
+    assert res.status_code == 200
+    assert res.body["id_slot"] == 0
+
+
 def test_long_prompt_routes_to_long_slot_despite_lcp():
     server.start()
     base = prompt_of(300)

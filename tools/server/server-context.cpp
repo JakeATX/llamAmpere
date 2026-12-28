@@ -7519,8 +7519,10 @@ private:
 
         slot_ctx_cap_grow_for(task);
 
-        // --slot-ctx: one size filter for both the LCP and the LRU pick (a pinned id_slot is not filtered)
-        const std::vector<char> allowed = task.id_slot == -1 ? slot_ctx_allowed(task) : std::vector<char>();
+        // --slot-ctx: one size filter for both the LCP and the LRU pick (a pinned id_slot is not filtered; one that names
+        // no slot of this server takes any free slot, so it gets the filter too)
+        const bool pinned = task.id_slot != -1 && get_slot_by_id(task.id_slot) != nullptr;
+        const std::vector<char> allowed = pinned ? std::vector<char>() : slot_ctx_allowed(task);
 
         // if a specific slot is requested, use it (still goes through cache update logic below)
         if (task.id_slot != -1) {
@@ -14148,8 +14150,8 @@ private:
                     }
                     s->stats.t_grammar_us     += gs.t_us;
                     if (gs.t_us > 0) {
-                        // grammar was active under --spec-grammar-forced: common_sampler_grammar_draft cleared
-                        // spec_draft_q for exact id-match; drop tree-verify structures so p/q cannot bypass it
+                        // the grammar check may have cut or filled the draft: a tree built from the old draft no longer fits.
+                        // spec_draft_q stays as long as the draft (a refused token keeps its q), so exact p/q still applies
                         s->spec_xtree = nullptr;
                         s->spec_q4s_tree = {};
                     }
