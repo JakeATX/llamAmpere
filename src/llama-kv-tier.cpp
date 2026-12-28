@@ -60,12 +60,14 @@ static std::atomic<int64_t> g_host_pinned_committed{0};
 // from the reserve for its peak, so this shows whether it came back)
 static void kv_tier_log_cutover_complete(ggml_backend_dev_t dev, int64_t eff_reserve, bool late_cutover) {
     if (!late_cutover) {
-        LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 -> Stage 3 hybrid cutover complete\n", "evaluate");
+        LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 -> Stage 3 hybrid cutover complete: the oldest cells of the KV cache are in host "
+                "memory now, replies get slower (a smaller --ctx-size keeps all on the GPU)\n", "evaluate");
         return;
     }
     size_t f_after = 0, t_after = 0;
     ggml_backend_dev_memory(dev, &f_after, &t_after);
-    LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 -> Stage 3 hybrid cutover complete (free %.0f MiB vs reserve %.0f MiB%s)\n",
+    LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 -> Stage 3 hybrid cutover complete (free %.0f MiB vs reserve %.0f MiB%s): the oldest cells of the "
+            "KV cache are in host memory now, replies get slower (a smaller --ctx-size keeps all on the GPU)\n",
             "evaluate", double(f_after) / (1024.0 * 1024.0), double(eff_reserve) / (1024.0 * 1024.0),
             int64_t(f_after) >= eff_reserve ? "" : ", BELOW the reserve");
 }
