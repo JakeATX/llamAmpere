@@ -86,6 +86,34 @@ def test_unknown_id_slot_gets_the_size_filter():
     assert res.body["id_slot"] == 0
 
 
+def test_unknown_id_slot_waits_when_all_slots_are_busy():
+    server.start()
+    calls  = [(complete, (prompt_of(700, seed=s), len(CAPS), 200)) for s in range(2)]
+    calls += [(complete, (prompt_of(200, seed=s), len(CAPS), 200)) for s in range(2, 5)]
+    results = parallel_function_calls(calls)
+    for i, res in enumerate(results):
+        assert res.status_code == 200
+        assert res.body["id_slot"] in ((0,) if i < 2 else (1, 2))
+
+
+def test_unknown_id_slot_too_long_for_every_slot():
+    server.start()
+    res = complete(prompt_of(1100), id_slot=len(CAPS))
+    assert res.status_code == 400
+    assert "exceeds the available context size" in res.body["error"]["message"]
+
+
+def test_unknown_id_slot_finds_its_chat():
+    # the slot that holds the prompt is taken again, not the least recently used one
+    server.start()
+    a = complete(prompt_of(200), id_slot=len(CAPS))
+    b = complete(prompt_of(200, seed=5), id_slot=len(CAPS))
+    c = complete(prompt_of(200, seed=5), id_slot=len(CAPS))
+    assert [r.status_code for r in (a, b, c)] == [200, 200, 200]
+    assert a.body["id_slot"] != b.body["id_slot"]
+    assert c.body["id_slot"] == b.body["id_slot"]
+
+
 def test_long_prompt_routes_to_long_slot_despite_lcp():
     server.start()
     base = prompt_of(300)

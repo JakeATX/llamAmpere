@@ -7510,7 +7510,12 @@ private:
         }
     }
 
-    server_slot * get_available_slot(const server_task & task) {
+    server_slot * get_available_slot(server_task & task) {
+        // an id_slot that names no slot of this server counts as not set
+        if (task.id_slot != -1 && get_slot_by_id(task.id_slot) == nullptr) {
+            task.id_slot = -1;
+        }
+
         server_slot * ret = nullptr;
 
         bool update_cache = false;
@@ -7519,10 +7524,8 @@ private:
 
         slot_ctx_cap_grow_for(task);
 
-        // --slot-ctx: one size filter for both the LCP and the LRU pick (a pinned id_slot is not filtered; one that names
-        // no slot of this server takes any free slot, so it gets the filter too)
-        const bool pinned = task.id_slot != -1 && get_slot_by_id(task.id_slot) != nullptr;
-        const std::vector<char> allowed = pinned ? std::vector<char>() : slot_ctx_allowed(task);
+        // --slot-ctx: one size filter for both the LCP and the LRU pick (a pinned id_slot is not filtered)
+        const std::vector<char> allowed = task.id_slot == -1 ? slot_ctx_allowed(task) : std::vector<char>();
 
         // if a specific slot is requested, use it (still goes through cache update logic below)
         if (task.id_slot != -1) {
