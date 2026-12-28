@@ -6056,8 +6056,8 @@ void llm_graph_input_host_rows::set_input(const llama_ubatch * ubatch) {
 
 ggml_tensor * llm_graph_context::build_host_rows(const ggml_tensor * table) const {
     // Expanding the rows of a table on the host and sending them as F32 takes time in which the card waits.
-    // The rows as stored are 4 to 8 times smaller, go through the pinned ring without a wait, and the card expands them. LLAMA_HOST_ROWS=1 turns it on
-    static const bool on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' && atoi(e) != 0; }();
+    // The rows as stored are 4 to 8 times smaller, go through the pinned ring without a wait, and the card expands them to the same values. LLAMA_HOST_ROWS=0 turns it off
+    static const bool on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     if (!on || n_tokens < 64 || !ubatch.token || ubatch.is_mixed() || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || !llama_host_rows_ok(table, table != nullptr ? table->ne[0] : 0)) {
         return nullptr;
