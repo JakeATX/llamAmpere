@@ -339,6 +339,22 @@ static void process_logits(int n_vocab, const float * logits, const int * tokens
     }
 }
 
+// LLAMA_PPL_TOKENS=<file>: the text as token ids (int32), for a text that a tokenizer would not give back the same: chats with a model's own replies
+static std::vector<llama_token> ppl_tokens(llama_context * ctx, const common_params & params) {
+    std::vector<llama_token> tokens;
+    if (const char * path = getenv("LLAMA_PPL_TOKENS")) {
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (f) {
+            tokens.resize((size_t) f.tellg()/sizeof(llama_token));
+            f.seekg(0);
+            f.read(reinterpret_cast<char *>(tokens.data()), (std::streamsize) (tokens.size()*sizeof(llama_token)));
+        }
+        LOG_INF("%s: %zu token ids from %s\n", __func__, tokens.size(), path);
+        return tokens;
+    }
+    return common_tokenize(ctx, params.prompt, true, params.parse_special);
+}
+
 static results_perplexity perplexity_v2(llama_context * ctx, const common_params & params) {
     // Download: https://huggingface.co/datasets/ggml-org/ci/resolve/main/wikitext-2-raw-v1.zip
     // Run `./perplexity -m models/7B/ggml-model-q4_0.bin -f wiki.test.raw`
@@ -353,7 +369,7 @@ static results_perplexity perplexity_v2(llama_context * ctx, const common_params
 
     LOG_INF("%s: tokenizing the input ..\n", __func__);
 
-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true, params.parse_special);
+    std::vector<llama_token> tokens = ppl_tokens(ctx, params);
 
     const int n_ctx = llama_n_ctx(ctx);
 
@@ -516,7 +532,7 @@ static results_perplexity perplexity(llama_context * ctx, const common_params & 
     auto tim1 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenizing the input ..\n", __func__);
 
-    std::vector<llama_token> tokens = common_tokenize(ctx, params.prompt, true, params.parse_special);
+    std::vector<llama_token> tokens = ppl_tokens(ctx, params);
 
     auto tim2 = std::chrono::high_resolution_clock::now();
     LOG_INF("%s: tokenization took %g ms\n",__func__,1e-3*std::chrono::duration_cast<std::chrono::microseconds>(tim2-tim1).count());
