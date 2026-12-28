@@ -625,7 +625,7 @@ set_tests_properties(test-kv-swa-split-fault PROPERTIES FIXTURES_REQUIRED genera
 # tree rounds on the same model: a purge of old window positions must not drop the armed tree
 llama_build(test-tree1seq-window.cpp)
 add_dependencies(test-tree1seq-window test-llama-archs) # the generate-models fixture runs it
-llama_test(test-tree1seq-window LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+llama_test(test-tree1seq-window LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf" -ngl 0) # rounding on a card is as large as the fault
 set_tests_properties(test-tree1seq-window PROPERTIES FIXTURES_REQUIRED generate-models)
 
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
