@@ -886,6 +886,10 @@ private:
     // the two never compute at the same time, each synchronizes the other before computing
     llama_context * compute_peer = nullptr;
 
+    // LLAMA_MTP_STRICT_SYNC=1: the other context of a target/MTP pair on any number of devices, nullptr = off
+    llama_context * mtp_strict_peer = nullptr;
+    void mtp_strict_sync();
+
     // [Q4P_ROUND] device-side shared-compute peer ordering, clean-sync elision, and lazy chain h_nextn staging
     ggml_backend_event_ptr ev_peer_compute;
     ggml_backend_t         ev_peer_backend = nullptr;

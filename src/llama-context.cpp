@@ -110,6 +110,15 @@ static bool llama_q4p_round_enabled() {
     return e != nullptr && std::atoi(e) != 0;
 }
 
+// LLAMA_MTP_STRICT_SYNC=1 (diagnostic, default off): target and MTP work never overlaps, see mtp_strict_sync()
+static bool llama_mtp_strict_sync_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_MTP_STRICT_SYNC");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 static bool llama_nano_hybrid_tree_enabled() {
     const char * e = std::getenv("LLAMA_NANO_HYBRID_TREE");
     return e != nullptr && std::atoi(e) != 0;
@@ -2039,21 +2048,24 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (!hparams.vocab_only) {
         // [FOLDAHEAD] LLAMA_SPEC_DRAFT_PRIO=high (default off): a drafter context (MTP head context, DSpine / EAGLE3
         // drafter) creates its GPU main streams at the highest stream priority, so its kernels go ahead of the
-        // LLAMA_GDN_FOLD_AHEAD=1 fold (lowest priority) and of the default-priority streams. Unset: nullptr params.
+        // LLAMA_GDN_FOLD_AHEAD=1 fold (lowest priority) and of the default-priority streams. Unset: default priority.
         static const bool draft_prio_high = [] {
             const char * e = getenv("LLAMA_SPEC_DRAFT_PRIO");
             return e != nullptr && strcmp(e, "high") == 0;
         }();
         const bool is_drafter = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ||
                 model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3;
-        const char * gpu_params = draft_prio_high && is_drafter ? "stream_priority=high" : nullptr;
-        if (gpu_params) {
+        // names this context in the CUDA crash flight recorder
+        const std::string ctx_label = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "context=mtp" :
+                params.ctx_other != nullptr ? "context=draft" : "context=target";
+        const std::string gpu_params = ctx_label + (draft_prio_high && is_drafter ? ",stream_priority=high" : "");
+        if (draft_prio_high && is_drafter) {
             LLAMA_LOG_WARN("%s: LLAMA_SPEC_DRAFT_PRIO=high: drafter context GPU streams at the highest priority\n", __func__);
         }
         // GPU backends
         if (draft_one_card_dev != nullptr) {
             ggml_backend_t backend = ggml_backend_dev_init(draft_one_card_dev,
-                    ggml_backend_dev_type(draft_one_card_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params : nullptr);
+                    ggml_backend_dev_type(draft_one_card_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params.c_str() : ctx_label.c_str());
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(draft_one_card_dev)));
             }
@@ -2061,7 +2073,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         } else {
             for (const auto & dev : model.devices) {
                 ggml_backend_t backend = ggml_backend_dev_init(dev.dev,
-                        ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params : nullptr);
+                        ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? gpu_params.c_str() : ctx_label.c_str());
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
                 }
@@ -2118,7 +2130,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     if (found) {
                         continue;
                     }
-                    ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
+                    ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, ctx_label.c_str());
                     if (backend == nullptr) {
                         throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
                     }
@@ -3689,6 +3701,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             vram_ledger_attach_peer(compute_peer);
         }
     }
+    if (llama_mtp_strict_sync_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !model.no_alloc() &&
+            params.ctx_other != nullptr && params.ctx_other->mtp_strict_peer == nullptr) {
+        mtp_strict_peer = params.ctx_other;
+        mtp_strict_peer->mtp_strict_peer = this;
+        static std::atomic<int> logged{-1};
+        if (llama_log_once(logged)) {
+            LLAMA_LOG_WARN("%s: LLAMA_MTP_STRICT_SYNC=1: target and MTP contexts wait for each other before every decode, "
+                    "draft-ahead and pipelined MTP steps off (slow, for debugging)\n", __func__);
+        }
+    }
     if (ink_headloan) {
         model.output_loaned = true; // one owner per model: a second context keeps the head where it is
     }
@@ -3985,6 +4007,10 @@ llama_context::~llama_context() {
             compute_peer->compute_peer = nullptr;
         }
         compute_peer = nullptr;
+    }
+    if (mtp_strict_peer != nullptr) {
+        mtp_strict_peer->mtp_strict_peer = nullptr;
+        mtp_strict_peer = nullptr;
     }
     vram_ledger.reset();
     // wait for any pending asynchronous copies into the output buffers before they are freed
@@ -7012,6 +7038,7 @@ bool llama_context::maintain_sj_kvarn() {
     auto * kv = llama_sj_kvarn_cache(memory.get());
     if (!kv || !kv->is_sj_kvarn() || !kv->has_sj_kvarn_maintenance()) { return true; }
     if (compute_is_shared() && compute_peer->sched) { ggml_backend_sched_synchronize(compute_peer->sched.get()); }
+    mtp_strict_sync();
     const bool ok = kv->maintain_sj_kvarn(this);
     // Queued async SJ-KVaRN seal kernels run on the compute stream; ensure subsequent synchronize() drains them.
     sched_sync_pending = true;
@@ -7032,6 +7059,7 @@ int32_t llama_context::compress_sj_kvarn_idle(llama_seq_id seq_id, llama_pos acc
     auto * kv = llama_sj_kvarn_cache(memory.get());
     if (!kv || !kv->is_sj_kvarn()) { return -1; }
     if (compute_is_shared() && compute_peer->sched) { ggml_backend_sched_synchronize(compute_peer->sched.get()); }
+    mtp_strict_sync();
     const int32_t res = kv->compress_sj_kvarn_idle(this, seq_id, accepted_end, keep_from);
     if (res > 0) {
         // Queued async idle seal kernels run on the compute stream; ensure state save/restore synchronize() drains them.
@@ -8890,6 +8918,17 @@ bool llama_context::compute_is_shared() const {
     return compute_peer && !mtp_scratch_active && !compute_peer->mtp_scratch_active;
 }
 
+void llama_context::mtp_strict_sync() {
+    if (mtp_strict_peer == nullptr || !mtp_strict_peer->sched) {
+        return;
+    }
+    mtp_strict_peer->gdn_fold_wait();
+    ggml_backend_sched_synchronize(mtp_strict_peer->sched.get());
+    mtp_strict_peer->sched_sync_pending = false;
+    mtp_strict_peer->ev_peer_compute_recorded = false;
+    mtp_strict_peer->ev_peer_h_nextn_only = false;
+}
+
 static bool mtp_reset_backend_scratch(ggml_backend_t backend) {
     auto * dev = ggml_backend_get_device(backend);
     if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -10095,8 +10134,9 @@ bool llama_context::mtp_pipe_init() {
         return true;
     }
     const char * value = getenv("LLAMA_MTP_PIPELINE");
-    const bool enabled = (value && strcmp(value, "1") == 0) ||
-                         (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0));
+    const bool enabled = !llama_mtp_strict_sync_enabled() &&
+                         ((value && strcmp(value, "1") == 0) ||
+                          (llama_q4s_pipestop_enabled() && (!value || strcmp(value, "0") != 0)));
     // the step's small host inputs must reach the card in stream order (POSTFIX c1): a plain input copy waits for
     // the stream, which here holds a kernel waiting for the host. The upload kernel is on by default in
     // ggml-backend (unset = on), so only an explicit GGML_SCHED_UPLOAD_KERNEL=0 blocks the pipeline.
@@ -10286,7 +10326,7 @@ bool llama_mtp_pipe_stats(llama_context * draft, uint64_t * n_steps, uint64_t * 
 
 // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1, default OFF).
 bool llama_context::mtp_ahead_init(llama_context & target) {
-    if (!ggml_mtp_draft_ahead_enabled()) {
+    if (!ggml_mtp_draft_ahead_enabled() || llama_mtp_strict_sync_enabled()) {
         return false;
     }
     auto & ah = mtp_ahead;
@@ -12469,6 +12509,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         mtp_ahead_src.dft_peer->mtp_ahead_discard(GGML_MTP_AHEAD_MISS_PREFILL_INT);
     }
     const llama_ple_warm_activity_guard ple_warm_guard;
+    mtp_strict_sync();
     gdn_fold_wait(); // [FOLDAHEAD]
     if (!prompt_warm_join()) {
         return -2;
@@ -15851,6 +15892,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     } ahead_arm_guard{this};
     const llama_ple_warm_activity_guard ple_warm_guard;
+    mtp_strict_sync();
     h_nextn_dev_last_written = false;
     gdn_fold_wait(); // [FOLDAHEAD] the fold writes the checkpoint rows this decode reads
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.decode" : "tgt.decode");

@@ -251,6 +251,9 @@ target_include_directories(test-server-park PRIVATE ${PROJECT_SOURCE_DIR}/tools/
 # LLAMA_CUDA_SPIN host-wait policy parsing (pure, no GPU)
 llama_build_and_test(test-cuda-host-wait-policy.cpp LABEL "turbo")
 target_include_directories(test-cuda-host-wait-policy PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+# CUDA crash flight recorder ring and dump format (pure, no GPU)
+llama_build_and_test(test-cuda-flight-recorder.cpp LABEL "turbo")
+target_include_directories(test-cuda-flight-recorder PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 # LLAMA_LSA_RESIDENT=auto slot sizing (pure function, no model)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
     llama_build_and_test(test-lsa-resident-fit.cpp LABEL "turbo")

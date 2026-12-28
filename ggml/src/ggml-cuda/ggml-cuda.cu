@@ -1,4 +1,5 @@
 #include "ggml-cuda.h"
+#include "flight-recorder.h"
 #include "host-wait-policy.h"
 #include "win-vram.h"
 
@@ -294,6 +295,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <set>
 #include <unordered_set>
 #include <vector>
@@ -508,6 +510,32 @@ static cudaError_t ggml_cuda_memcpy_h2d_2d_async(void * dst, size_t dst_pitch, c
 #define GGML_LOG_WARN_ONCE(str) \
     { static std::once_flag warn_flag; std::call_once(warn_flag, []() { GGML_LOG_WARN(str); }); }
 
+static ggml_cuda_flight_recorder g_cuda_flight;
+
+static void ggml_cuda_flight_dump_once() {
+    static std::atomic<int> state{0}; // 0: not started, 1: printing, 2: done
+    int expected = 0;
+    if (state.compare_exchange_strong(expected, 1)) {
+        g_cuda_flight.dump(stderr);
+        state.store(2);
+        return;
+    }
+    // another thread is printing: do not abort under it (bounded, so an error raised by the dump itself cannot hang)
+    for (int i = 0; i < 100 && state.load() != 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
+// GGML_CUDA_DEBUG_SYNC_NODES=1 (diagnostic, default off): no CUDA graphs, and every node is waited for and checked before
+// the next one is dispatched, so an error names the node that caused it
+static bool ggml_cuda_debug_sync_nodes() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_DEBUG_SYNC_NODES");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 [[noreturn]]
 void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
     int id = -1; // in case cudaGetDevice fails
@@ -516,6 +544,7 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
     GGML_LOG_ERROR(GGML_CUDA_NAME " error: %s\n", msg);
     GGML_LOG_ERROR("  current device: %d, in function %s at %s:%d\n", id, func, file, line);
     GGML_LOG_ERROR("  %s\n", stmt);
+    ggml_cuda_flight_dump_once();
     // abort with GGML_ABORT to get a stack trace
     GGML_ABORT(GGML_CUDA_NAME " error");
 }
@@ -2029,6 +2058,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
 #endif
     }
+    g_cuda_flight.release(this);
 }
 
 
@@ -25557,6 +25587,38 @@ static bool ggml_cuda_try_routergate(
     return false;
 }
 
+// node = the node just dispatched, nullptr = before the first node of a graph
+static void ggml_cuda_debug_sync(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    cudaError_t err = cudaSuccess;
+    for (int i = 0; i < GGML_CUDA_MAX_STREAMS && err == cudaSuccess; ++i) {
+        if (cuda_ctx->streams[cuda_ctx->device][i] != nullptr) {
+            err = cudaStreamSynchronize(cuda_ctx->streams[cuda_ctx->device][i]);
+        }
+    }
+    if (err == cudaSuccess) {
+        err = cudaGetLastError();
+    }
+    if (err != cudaSuccess) {
+        if (node != nullptr) {
+            GGML_LOG_ERROR("%s: device %d: failed at node %s (%s)\n", __func__, cuda_ctx->device, node->name, ggml_op_name(node->op));
+        } else {
+            GGML_LOG_ERROR("%s: device %d: failed before the first node of a graph (input copy or other earlier work)\n", __func__, cuda_ctx->device);
+        }
+        CUDA_CHECK(err);
+    }
+}
+
+// syncs on every way out of a node's iteration in the dispatch loop
+struct ggml_cuda_debug_sync_scope {
+    ggml_backend_cuda_context * cuda_ctx; // nullptr = off
+    const ggml_tensor *         node;
+    ~ggml_cuda_debug_sync_scope() {
+        if (cuda_ctx != nullptr) {
+            ggml_cuda_debug_sync(cuda_ctx, node);
+        }
+    }
+};
+
 static bool ggml_cuda_graph_evaluate_and_capture(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph * cgraph,
@@ -25566,7 +25628,18 @@ static bool ggml_cuda_graph_evaluate_and_capture(
         const std::vector<ggml_cuda_shexp_side_run> * preplanned_aux_runs = nullptr) {
     bool graph_evaluated_or_captured = false;
     bool graph_failed = false;
+    ggml_cuda_flight_ring * flight = g_cuda_flight.find(cuda_ctx);
+    int64_t flight_rows = -1;
+    const ggml_cuda_flight_mode flight_mode = (use_cuda_graph && cuda_graph_update_required) ||
+        ggml_cuda_whole_graph_is_capturing(cuda_ctx->device) ? GGML_CUDA_FLIGHT_CAPTURE : GGML_CUDA_FLIGHT_EAGER;
+    const bool debug_sync = ggml_cuda_debug_sync_nodes();
+    if (debug_sync) {
+        ggml_cuda_debug_sync(cuda_ctx, nullptr);
+    }
 #ifdef USE_CUDA_GRAPH
+    if (flight) {
+        flight_rows = ggml_cuda_graph_batch_rows(cgraph);
+    }
     // [GLCHUNK] / [Q4S-FCHUNK] chunked capture state: chunk_next = node index of the next cut (INT_MAX = no cuts this capture)
     // (V08-C2, GGML_CUDA_LSA_AHEAD_GRAPHS: also cuts at record-page decode attentions, with or without GGML_CUDA_GRAPH_CHUNK)
     const bool fchunk_on = ggml_cuda_q4s_fchunk_enabled();
@@ -26175,6 +26248,11 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     continue;
                 }
 
+                if (flight) {
+                    flight->record(node, flight_mode, i, cgraph->n_nodes, flight_rows);
+                }
+                const ggml_cuda_debug_sync_scope debug_sync_scope{debug_sync ? cuda_ctx : nullptr, node};
+
                 if (ew_conv_plan.active) {
                     const int ew_idx = ew_conv_plan.launch_at[i];
                     if (ew_idx >= 0) {
@@ -26317,6 +26395,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                     }
                 }
                 if (nodes_to_skip != 0) {
+                    if (flight) {
+                        flight->fused(nodes_to_skip + 1);
+                    }
                     if (pf_on) {
                         // every node of the fused run wrote (or may have written) its memory: drop older entries over it
                         for (int j = i + 1; j <= i + nodes_to_skip && j < cgraph->n_nodes; ++j) {
@@ -26468,6 +26549,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 host_block.end("node", node);
                 const int fused_skip = std::max(aop_skip, qgf_skip);
                 if (fused_skip > 0) {
+                    if (flight) {
+                        flight->fused(fused_skip + 1);
+                    }
                     if (pf_on) {
                         for (int j = i + 1; j <= i + fused_skip && j < cgraph->n_nodes; ++j) {
                             ggml_cuda_prefill_invalidate_ptr(*cuda_ctx, cgraph->nodes[j]->data, ggml_nbytes(cgraph->nodes[j]), pf_tick);
@@ -26722,6 +26806,9 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 ggml_cuda_lsa_ahead_replay_cut(*cuda_ctx, cgraph, lsa_cuts, n_lsa_cuts, -1);
             }
             ggml_cuda_kv_tier_on_graph_launch(*cuda_ctx, graph, 0);
+            if (flight && cgraph->n_nodes > 0) {
+                flight->record(cgraph->nodes[cgraph->n_nodes - 1], GGML_CUDA_FLIGHT_REPLAY, cgraph->n_nodes - 1, cgraph->n_nodes, flight_rows);
+            }
             CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
             for (size_t k = 0; k < graph->chunk_tail.size(); ++k) {
                 if (n_lsa_cuts > 0) {
@@ -28597,6 +28684,14 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
 static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     ggml_backend_t backend = ggml_backend_cuda_init(ctx->device);
+    // "context=<label>": names the new instance in the crash flight recorder (llama: target, mtp or draft)
+    const char * label = params != nullptr ? strstr(params, "context=") : nullptr;
+    if (backend != nullptr && label != nullptr) {
+        label += strlen("context=");
+        if (ggml_cuda_flight_ring * flight = g_cuda_flight.find(backend->context)) {
+            flight->set_label(label, strcspn(label, ","));
+        }
+    }
     // "stream_priority=low": the new instance's main stream is created at the lowest stream priority (llama: the
     // LLAMA_GDN_FOLD_AHEAD=1 fold backend). On current drivers that equals the default priority, so the stream only
     // yields to streams created above it (e.g. the MoE prefetch main stream). Any other params: unchanged behaviour.
@@ -31378,7 +31473,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         return (void *) ggml_backend_cuda_dspark_head_run;
     }
     if (strcmp(name, "ggml_backend_cuda_mtp_row_wait") == 0) {
-        return (void *) ggml_backend_cuda_mtp_row_wait;
+        // its kernel waits for a token the host publishes later: a sync after each node would deadlock on it
+        return ggml_cuda_debug_sync_nodes() ? nullptr : (void *) ggml_backend_cuda_mtp_row_wait;
     }
     // GGML_PEER_EXPERTS transport (peer-experts.cuh); inert unless a caller asks for it
     if (strcmp(name, "ggml_backend_cuda_peer_mbox_new") == 0) {
@@ -31717,6 +31813,15 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
         if (!initialized) {
+            if (ggml_cuda_debug_sync_nodes()) {
+                // set before anything reads it, so the whole-graph and stage-ahead paths see graphs off too
+#ifdef _WIN32
+                _putenv_s("GGML_CUDA_DISABLE_GRAPHS", "1");
+#else
+                setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
+#endif
+                GGML_LOG_WARN("%s: GGML_CUDA_DEBUG_SYNC_NODES=1: CUDA graphs off, sync and error check after every node (slow, for debugging)\n", __func__);
+            }
             ggml_backend_cuda_reg_context * ctx = new ggml_backend_cuda_reg_context;
             const int min_batch_size = ggml_cuda_op_offload_min_batch();
 
@@ -31880,6 +31985,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
     }
+    g_cuda_flight.claim(ctx, device);
     ggml_cuda_apply_stack_limit(device);
     ggml_cuda_dense_tc_detect(device);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
