@@ -4,6 +4,7 @@
 #include "../tools/server/server-common.h"
 #include "../tools/server/server-decision.h"
 #include "../tools/server/server-schema.h"
+#include "../tools/server/server-task.h"
 
 #include <algorithm>
 #include <cmath>
@@ -216,6 +217,13 @@ static void test_sse(testing & t) {
         json ev = {{"event", "message_start"}, {"data", {{"type", "message_start"}}}};
         t.assert_equal("with event", std::string("event: message_start\ndata: {\"type\":\"message_start\"}\n\n"), format_anthropic_sse(ev));
         t.assert_equal("data only",  std::string("data: {\"type\":\"ping\"}\n\n"), format_anthropic_sse(json{{"type", "ping"}}));
+    });
+
+    t.test("ping", [](testing & t) {
+        t.assert_equal("messages", std::string("event: ping\ndata: {\"type\":\"ping\"}\n\n"), server_sse_ping(TASK_RESPONSE_TYPE_ANTHROPIC));
+        for (auto type : { TASK_RESPONSE_TYPE_NONE, TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_CMPL, TASK_RESPONSE_TYPE_OAI_RESP }) {
+            t.assert_equal("comment", std::string(":\n\n"), server_sse_ping(type));
+        }
     });
 }
 

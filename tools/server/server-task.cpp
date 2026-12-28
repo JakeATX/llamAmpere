@@ -21,6 +21,13 @@
 #include <fstream>
 
 
+std::string server_sse_ping(task_response_type res_type) {
+    if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+        return format_anthropic_sse(json{{"event", "ping"}, {"data", {{"type", "ping"}}}});
+    }
+    return ":\n\n";
+}
+
 //
 // task_params
 //

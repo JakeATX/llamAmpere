@@ -20308,7 +20308,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         if (first_timeout) {
             SRV_DBG("%s", "no first result within the SSE ping interval, starting the stream with a ping\n");
-            res->data = ":\n\n";
+            res->data = server_sse_ping(res_type);
         } else {
             if (first_result == nullptr) {
                 res->release_replica();
@@ -20412,7 +20412,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (timeout) {
                     // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
                     SRV_DBG("%s", "sending SSE ping\n");
-                    output = ":\n\n";
+                    output = server_sse_ping(res_type);
                     return true;
                 }
 

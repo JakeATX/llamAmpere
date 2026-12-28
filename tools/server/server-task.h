@@ -52,6 +52,10 @@ enum task_response_type {
     TASK_RESPONSE_TYPE_ANTHROPIC,
 };
 
+// what a silent stream sends to keep the connection alive. The Messages API has an event for it, which a client counts as life;
+// a comment, as the other formats get, is dropped by many SSE readers before the client sees it
+std::string server_sse_ping(task_response_type res_type);
+
 enum stop_type {
     STOP_TYPE_NONE,
     STOP_TYPE_EOS,

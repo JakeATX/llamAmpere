@@ -155,6 +155,35 @@ def test_queued_stream_ping_queued_keepalive():
     assert data[-1].get("tokens_predicted", 0) > 0
 
 
+def test_queued_stream_ping_messages_api():
+    """a silent stream of the Messages API gets ping events, not comments, and then its message as always"""
+    global server
+    server.sse_ping_queued = True
+    server.start()
+    busy = BusyRequest()
+    busy.start()
+
+    conn, resp, _ = _open_stream("/v1/messages", {
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_tokens": 8,
+        "stream": True,
+    })
+    assert resp.status == 200
+    assert busy.running()
+    raw = resp.read().decode("utf-8")
+    conn.close()
+    busy.thread.join(timeout=600)
+
+    blocks = [b.split("\n") for b in raw.split("\n\n") if b]
+    assert all(b[0].startswith("event: ") and b[1].startswith("data: ") for b in blocks), raw
+    names = [b[0][7:] for b in blocks]
+    assert all(json.loads(b[1][6:])["type"] == name for b, name in zip(blocks, names))
+    assert names[0] == "ping"
+    rest = [n for n in names if n != "ping"]
+    assert rest[0] == "message_start" and rest[-1] == "message_stop"
+    assert "error" not in rest
+
+
 def test_queued_stream_ping_queued_oai_done():
     """--sse-ping-queued on the OAI endpoint: pings, chunks, then [DONE], and no 'data: null'"""
     global server
