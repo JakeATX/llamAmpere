@@ -825,9 +825,10 @@ static void exact_sink_case(llama_model * model) {
 
 // [SJLAZY] an exact checkpoint that leaves its open rows in the ring: joined with them it is the ordinary one byte for byte,
 // and loaded while the ring has them, after the caller put back those it lost, or into another cache, it restores the same
-static void lazy_rows_case(llama_model * model) {
+// window: a cache with a sliding-window half, checkpoints as the server takes them (the window, then the open rows)
+static void lazy_rows_case(llama_model * model, bool window = false) {
     const sj_cfg cfg = { "4/4 lazy rows", 4, 4, GGML_TYPE_F32 };
-    const auto exact = LLAMA_STATE_SEQ_FLAGS_SJ_EXACT, lazy = exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY;
+    const auto exact = LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | (window ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY : 0), lazy = exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY;
     struct rows_buf { int32_t from, to; std::vector<uint8_t> data; };
     for (uint32_t n : { 100u, 700u, 1337u }) {
         llama_context_ptr ctx(make_ctx(model, cfg)), other(make_ctx(model, cfg));
@@ -883,6 +884,9 @@ static void lazy_rows_case(llama_model * model) {
         size_t spare_lost = 0;
         auto same_state = [&](llama_context * c, const std::string & where) {
             require(seq_state(c, exact) == full, "checkpoint taken again is the same, " + where);
+            if (window) {
+                return; // the whole state also has the cells behind the window, which a checkpoint leaves out
+            }
             const auto now = seq_state(c);
             if (now.size() == before.size()) {
                 require(now == before, "restored cache bytes, " + where);
@@ -2563,7 +2567,11 @@ int main(int argc, char ** argv) {
     if (window_ckpt) {
         setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1);
     }
-    llama_model * model = window_ckpt ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model(resident, mixed_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
+    const bool lazy_swa = argc > 1 && strcmp(argv[1], "--lazy-rows-swa") == 0;
+    if (lazy_swa) {
+        setenv("LLAMA_CKPT_SJ_LAZY_SWA", "1", 1);
+    }
+    llama_model * model = window_ckpt ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model(resident, mixed_swa || lazy_swa ? LLM_ARCH_GEMMA4 : LLM_ARCH_LLAMA);
     if (!model) {
         fprintf(stderr, "model init failed\n");
         return 1;
@@ -2598,10 +2606,10 @@ int main(int argc, char ** argv) {
         llama_backend_free();
         return result;
     }
-    if (argc > 1 && strcmp(argv[1], "--lazy-rows") == 0) {
+    if (lazy_swa || (argc > 1 && strcmp(argv[1], "--lazy-rows") == 0)) {
         int result = 0;
         try {
-            lazy_rows_case(model);
+            lazy_rows_case(model, lazy_swa);
         } catch (const std::exception & e) {
             fprintf(stderr, "lazy rows: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
             result = 1;

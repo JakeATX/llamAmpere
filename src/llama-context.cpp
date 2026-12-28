@@ -27479,12 +27479,21 @@ static size_t sj_kvarn_ckpt_tail_bytes(const uint8_t * data, size_t size) { // [
 static llama_kv_cache * sj_kvarn_rows_cache(llama_context * ctx) {
     auto * memory = ctx ? ctx->get_memory() : nullptr;
     auto * kv     = llama_sj_kvarn_cache(memory);
-    // a sliding-window half with a ring of its own: the caller keeps track of one ring only, so no lazy checkpoints there
+    // The caller keeps track of one ring only. A sliding-window half never seals: a checkpoint copies its cells, whatever the
+    // flags, so only the ring of the full-attention half counts. LLAMA_CKPT_SJ_LAZY_SWA=1 (default 0): lazy checkpoints for
+    // such caches too, 0 = every checkpoint copies the open rows of the full-attention half as well
+    static const bool swa_lazy = [] {
+        const char * e = getenv("LLAMA_CKPT_SJ_LAZY_SWA");
+        return e != nullptr && *e != '\0' && atoi(e) != 0;
+    }();
+    const auto own_ring = [](const llama_kv_cache * half) {
+        return half != nullptr && half->is_sj_kvarn() && !(swa_lazy && half->is_sj_kvarn_swa());
+    };
     const llama_kv_cache_iswa * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory);
     if (auto * hy = dynamic_cast<llama_memory_hybrid_iswa *>(memory)) {
         iswa = hy->get_mem_attn();
     }
-    if (iswa && ((iswa->get_swa() && iswa->get_swa()->is_sj_kvarn()) || (iswa->get_swa_mid() && iswa->get_swa_mid()->is_sj_kvarn()))) {
+    if (iswa && (own_ring(iswa->get_swa()) || own_ring(iswa->get_swa_mid()))) {
         return nullptr;
     }
     return kv && kv->is_sj_kvarn() ? kv : nullptr;
