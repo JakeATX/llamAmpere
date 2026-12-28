@@ -240,7 +240,7 @@ struct prod_cache_harness {
         ggml_backend_buffer_clear(buf_banks, 0);
 
         auto serve_cb = [this](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
-                               std::vector<std::pair<int32_t, int32_t>> & upd) -> int {
+                               std::vector<std::pair<int32_t, int32_t>> & upd, ggml_moe_og_cs_slot *) -> int {
             std::vector<moe_cache_lru::fill> fills, cpu;
             size_t n_hit = 0;
             auto no_cpu = [](size_t) { return (size_t) 0; };
