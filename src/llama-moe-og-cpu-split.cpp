@@ -1241,18 +1241,32 @@ std::vector<int> llama_moe_og_cpu_pool::discover_pool_cpus_for_test(bool smt) {
     return discover_pool_cpus(smt, all_cores);
 }
 
-int llama_moe_og_cpu_pool::default_pool_threads(size_t n_cpus) {
+static int pool_threads_uncapped(size_t n_cpus) {
     int raw_def = (int) n_cpus;
     if (raw_def <= 0) {
         // no core list (unknown topology): approximate physical cores and keep the same host reserve
         raw_def = std::max(1, (int) std::thread::hardware_concurrency() / 2);
         raw_def = std::max(1, raw_def - (int) reserved_leaders((size_t) raw_def, reserve_cores_env()));
     }
-    const bool legacy_cap = legacy_defaults() || env_int("GGML_MOE_CPU_SPLIT_ALL_CORES", 1, 0, 1) == 0;
+    const bool legacy_cap = llama_moe_og_cpu_pool::legacy_defaults() || env_int("GGML_MOE_CPU_SPLIT_ALL_CORES", 1, 0, 1) == 0;
     if (legacy_cap) {
         return std::max(1, std::min(raw_def, 8));
     }
     return std::max(1, std::min(raw_def, 64));
+}
+
+int llama_moe_og_cpu_pool::default_pool_threads(size_t n_cpus, size_t n_phys) {
+    const int def = pool_threads_uncapped(n_cpus);
+    if (env_int("LLAMA_MOE_CPU_THREADS_CAP", 0, 0, 1) == 0) {
+        return def;
+    }
+    // n_cpus is counted after reserved_leaders() took the host cores out (and includes SMT siblings under
+    // GGML_MOE_CPU_SPLIT_SMT=1), so half of it is not half the machine: 16 cores - 2 reserved = 14 -> 7, not 8.
+    // The cap is half of the physical cores before the reserve; min() keeps it within the cpus the pool may use.
+    if (n_phys == 0) {
+        n_phys = n_cpus > 0 ? n_cpus : std::max(1u, std::thread::hardware_concurrency() / 2);
+    }
+    return std::min(def, std::max(1, std::min((int) (n_phys / 2), 16)));
 }
 
 llama_moe_og_cpu_pool::llama_moe_og_cpu_pool() : pimpl(new impl()) {}
@@ -1424,8 +1438,14 @@ bool llama_moe_og_cpu_pool::start_and_probe(bool early_demand) {
     const int  reserve_c = reserve_cores_env();
     std::vector<int> cpus = discover_pool_cpus(smt, all_cores, reserve_c);
     const int max_cpus    = !cpus.empty() ? (int) cpus.size() : std::max(1, (int) std::thread::hardware_concurrency());
-    const int def_threads = llama_moe_og_cpu_pool::default_pool_threads(cpus.size());
+    const size_t n_phys   = discover_pool_cpus(/*smt=*/false, all_cores, /*reserve_cores=*/0).size();
+    const int def_threads = llama_moe_og_cpu_pool::default_pool_threads(cpus.size(), n_phys);
+    const char * thr_env  = std::getenv("GGML_MOE_CPU_SPLIT_THREADS");
     pimpl->threads        = std::min(max_cpus, env_int("GGML_MOE_CPU_SPLIT_THREADS", def_threads, 1, 64));
+    const int uncapped    = pool_threads_uncapped(cpus.size());
+    if (def_threads < uncapped && !(thr_env && *thr_env)) {
+        LLAMA_LOG_WARN("llama_moe_og_cpu_split: LLAMA_MOE_CPU_THREADS_CAP=1: %d -> %d worker threads (%zu physical cores)\n", uncapped, def_threads, n_phys);
+    }
     pimpl->spin_us        = env_int("GGML_MOE_CPU_SPLIT_SPIN_US", 50000, 0, 60000000);
 
     // GGML_MOE_CPU_SPLIT_AUTO=1: no fixed per-layer caps, plan_split's cost model (probed + adapted CPU us per expert against the

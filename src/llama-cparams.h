@@ -96,6 +96,8 @@ struct llama_cparams {
     size_t moe_cache_size;
     bool   moe_cache_auto; // fork (INKSMALL2): moe_cache_size 0 was passed (not SIZE_MAX = off), the context may size the cache
     float  moe_cache_cpu_share;
+    size_t compact_draft_moe_cache_bytes = 0; // compact partial MoE drafter hot-expert GPU cache budget (0 = off)
+    bool   compact_draft_moe_mtp_only    = false;
 
     // expert keep policy (#215/#217): keep_default for layers past the table, -1 = keep every expert
     int32_t              moe_keep_default = -1;

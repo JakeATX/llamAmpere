@@ -5,6 +5,7 @@
 
 #ifndef M5_MOE_HOST_EMU
 #include "common.cuh"
+#include "spin-guard.cuh"
 #include "vecdotq.cuh"
 #endif
 
@@ -107,6 +108,21 @@ static __device__ __forceinline__ void m5_pause() {
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     __nanosleep(40);
 #endif
+}
+
+static __device__ __forceinline__ void m5_wait_ge(const int * p, const int target) {
+    if (m5_ld_acquire(p) >= target) {
+        return;
+    }
+#if !defined(M5_MOE_HOST_EMU)
+    const uint32_t t0 = ggml_cuda_spin_start();
+#endif
+    do {
+        m5_pause();
+#if !defined(M5_MOE_HOST_EMU)
+        ggml_cuda_spin_check(t0);
+#endif
+    } while (m5_ld_acquire(p) < target);
 }
 
 static __device__ __forceinline__ float m5_warp_sum(float v) {
@@ -308,9 +324,7 @@ static __device__ void m5_down_item(const m5_params & P, const m5_grp & G, const
     const int warp = tid >> 5;
     if (wait) {
         if (tid == 0) {
-            while (m5_ld_acquire(&P.done[q_lead]) < P.nU) {       // acquire, device scope
-                m5_pause();
-            }
+            m5_wait_ge(&P.done[q_lead], P.nU);                     // acquire, device scope
         }
         __syncthreads();
         __threadfence();

@@ -341,7 +341,8 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
     g_llama_model_last_load_error.clear();
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, tensor_source, fname, splits, file, params.load_mode,
-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides,
+            params.compact_draft_moe_mode);
 
         ml.lazy.mode = params.lazy_mode;
 

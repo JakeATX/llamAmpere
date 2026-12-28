@@ -285,6 +285,7 @@ llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped
 llama_build_and_test(test-ctx-slots.cpp) # slots of static per-context device counters go back with the context (pure, no model)
 target_include_directories(test-ctx-slots PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
+llama_build_and_test(test-compact-draft-moe.cpp) # Compact Partial MoE Drafter planner & headroom clamp (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
 llama_build_and_test(test-kv-dryrun-purge.cpp) # INKKV shared SWA staging: the prepare() dry run restores purged cells (pure, no model)
 llama_build_and_test(test-moe-host-pin-plan.cpp ../src/llama-moe-host-pin-plan.cpp) # [PINHOST-PARTIAL] RAM floor, WDDM guard, layer planner, rollback (pure, no model)
@@ -1629,6 +1630,12 @@ endif()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
     llama_build_and_test(test-mtp-draft-ahead-pq.cpp LABEL "main")
 endif()
+
+# GRAMPQ: p/q draft verification under a grammar follows the plain grammar sampling law (CPU, no model file)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Windows DLL does not export
+    llama_build_and_test(test-sampler-grammar-pq.cpp LABEL "main")
+    llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-off LABEL "main" ARGS off)
+endif()
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)
@@ -1801,4 +1808,10 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_link_libraries(test-nano-sparse-attn-gpu PRIVATE ggml ggml-cuda)
     target_include_directories(test-nano-sparse-attn-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-nano-sparse-attn-gpu PRIVATE cxx_std_17)
+
+    # Fused 6-way linear-attention input projection + shortcut-MoE full-mixer overlap GPU tests
+    add_executable(test-linattn-fuse6-overlap test-linattn-fuse6-overlap.cpp)
+    target_link_libraries(test-linattn-fuse6-overlap PRIVATE ggml ggml-cuda)
+    target_include_directories(test-linattn-fuse6-overlap PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_compile_features(test-linattn-fuse6-overlap PRIVATE cxx_std_17)
 endif()

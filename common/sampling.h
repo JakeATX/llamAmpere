@@ -200,6 +200,8 @@ struct common_sampler_pq_stats {
     size_t n_mb_weighted  = 0; // draft positions verified with the weighted mb-MTP rule (--spec-mb-kappa / --spec-mb-alpha)
     size_t n_mb_no_consec = 0; // draft positions forced exact by --spec-mb-no-consec right after a rescue
     size_t n_rbudget_pos  = 0; // draft positions verified with p/q under rbudget (LLAMA_Q4S_DQ)
+    size_t n_grammar_pos  = 0; // draft positions verified with p/q under a grammar (always exact, no mode bias)
+    size_t n_grammar_full = 0; // of those, positions that needed the full-vocab grammar pass
     double sum_p_d        = 0; // sum of p(draft[i]): the id-match acceptance probability
     double sum_min        = 0; // sum of sum_x min(p(x), q(x)): the p/q acceptance probability
 };
@@ -232,7 +234,15 @@ common_sampler_pq_result common_sampler_verify_pq(const llama_token_data_array &
         const llama_vocab * vocab = nullptr, const std::function<bool(llama_token)> & is_stop = {},
         const common_sampler_mb_params & mb = {});
 
-// true when the chain samples on the CPU at temperature > 0 without grammar, reasoning budget or mirostat
+// Exact sequential without-replacement multi-draft verification against target distribution p (100% exact law p):
+// tests (qs[m], drafts[m]) in order, updating residual r <- norm(max(0, r - qs[m])) on each rejection,
+// and draws fallback from the final residual if all drafts reject.
+common_sampler_pq_result common_sampler_verify_pq_multi(const llama_token_data_array & p,
+        const std::vector<std::vector<llama_token_data>> & qs, const std::vector<llama_token> & drafts,
+        llama_token target, std::mt19937 & rng, common_sampler_pq_stats & stats);
+
+// true when the chain samples on the CPU at temperature > 0 without mirostat. A grammar or an active reasoning budget is
+// supported too, unless LLAMA_SPEC_PQ_GRAMMAR=0
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl);
 
 // Peek the next n_draws sequential uniform_real_distribution<double>(0.0, 1.0) draws from pq_rng
@@ -246,11 +256,21 @@ bool common_sampler_q4s_dq_enabled();
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
 // XTREE (common/spec-xtree.h): one tree column. x ~ p at logits row idx; with a drafted child d and its proposal q
 // (sorted by id, as the draft walk drew it) the exact p/q rule (common_sampler_verify_pq) picks the emitted token, else
-// x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row.
+// x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row (under a grammar:
+// before the grammar check, unless the row needed the full-vocab grammar pass).
 // Opt-in LLAMA_SPEC_XTREE_MB_STRICT (default 0 = exact): when mb_strict >= 1, applies strict mode-biased rescue
 // (p_candidate >= p_replacement, never EOG/stop; mode 1 = drawn + verified tree children in alt_children, mode 2 = drawn only).
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
         const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
+        const llama_token_data_array ** p_out = nullptr,
+        const std::vector<llama_token> * alt_children = nullptr,
+        int mb_strict = 0);
+
+// Multi-drawn XTREE variant of common_sampler_sample_verify_col: verifies ordered sequential without-replacement
+// drawn children (qs[m], drafts[m]) via exact residual updates (100% exact when mb_strict == 0).
+llama_token common_sampler_sample_verify_col_multi(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
+        const std::vector<std::vector<llama_token_data>> * qs, const std::vector<llama_token> * drafts,
+        const std::function<bool(llama_token)> & is_stop,
         const llama_token_data_array ** p_out = nullptr,
         const std::vector<llama_token> * alt_children = nullptr,
         int mb_strict = 0);
@@ -356,7 +376,7 @@ int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl);
 //   1. cuts the draft at the first token the grammar rejects (keeping at least one token, so the round still verifies)
 //   2. while the draft is shorter than n_max, appends the longest vocabulary token that is a prefix of the text the
 //      grammar forces next (the text is forced when exactly one character, and no end-of-generation, can follow)
-// draft_q (if not empty) is kept one entry per draft token; an appended token gets a one-hot entry.
+// draft_q is cleared whenever the grammar applies so verification falls back to exact id-match (no p/q on grammar-edited drafts).
 // Verification is unchanged: every draft token is still checked against the target.
 struct common_sampler_grammar_draft_stats {
     int32_t n_cut    = 0; // draft tokens removed because the grammar rejects them

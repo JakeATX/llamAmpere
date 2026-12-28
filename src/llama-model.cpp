@@ -3545,12 +3545,16 @@ static ink_host_load prepare_ink_host_load(const llama_model & model, llama_mode
         }
     }
 
-    // Respect n_trunk (skip MTP layers) and skip hot-bank layers and strided interleaved experts.
+    // Respect n_trunk (skip MTP layers unless compact partial MoE drafter placed MTP routed experts on host)
+    // and skip hot-bank layers and strided interleaved experts.
     const int n_trunk = std::min((int) model.layers.size(), (int) model.hparams.n_layer());
+    const bool compact_mtp_host = ml.load_mtp && (ml.compact_draft_moe_mode == 1 || ml.compact_draft_moe_mode == 5);
+    const bool compact_ext_host = ml.compact_draft_moe_mode == 2 || ml.compact_draft_moe_mode == 6;
+    const int n_pin_layers = (compact_mtp_host || compact_ext_host) ? (int) model.layers.size() : n_trunk;
     std::vector<std::vector<ggml_tensor *>> groups;
     std::vector<int> group_layer; // first layer of each group
     std::vector<int> group_visits; // looped layers share the group's tensors
-    for (int il = 0; il < n_trunk; ++il) {
+    for (int il = 0; il < n_pin_layers; ++il) {
         const auto & layer = model.layers[il];
         if (layer.ffn_exps_hot_map != nullptr) {
             continue;
@@ -3869,7 +3873,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 const bool has_bid = sscanf(kv.first.c_str(), "blk.%d.", &bid) == 1;
                 const bool is_mtp = has_bid && n_main_layers > 0 && bid >= n_main_layers;
                 if (is_mtp && !ml.load_mtp) { continue; } // TENSOR_SKIP: the loader discards the MTP block, it is neither host nor GPU memory
-                const bool mtp_gpu = llama_mtp_kept_on_gpu(ml.load_mtp, is_mtp, /*layer_has_gpu=*/ true); // full offload here: the MTP layer is on a GPU
+                const bool compact_mtp_exp_host = (params.compact_draft_moe_mode == 1 || params.compact_draft_moe_mode == 5) &&
+                        ml.load_mtp && is_mtp && is_exp;
+                const bool mtp_gpu = !compact_mtp_exp_host && llama_mtp_kept_on_gpu(ml.load_mtp, is_mtp, /*layer_has_gpu=*/ true); // full offload here: the MTP layer is on a GPU
                 // S1: the loader puts a .scale / .input_scale beside its weight before it looks at the overrides: follow the weight
                 std::string place_name = kv.first;
                 for (const char * suf : { ".input_scale", ".scale" }) {
@@ -3879,7 +3885,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                         break;
                     }
                 }
-                const bool host = host_of(place_name, mtp_gpu, bid);
+                const bool host = compact_mtp_exp_host || host_of(place_name, mtp_gpu, bid);
                 if (is_exp) { add(exp_all, nb); }
                 if (host) { add(is_exp ? exp_bytes : host_other, nb); }
             }
@@ -4648,9 +4654,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
-        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
+        // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing;
+        // compact drafter host experts use a dedicated non-mmap host buffer so ONEGRAPH pin ranges
+        // never overlap the trunk's mmap pages on a shared 4 KiB boundary.
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
-        const bool mapped_context = ml.tensor_source ? ctx_key.source_mapped : (ml.use_mmap || is_lazy_mapped);
+        const bool mapped_context = ctx_key.compact_draft_private
+                ? false
+                : (ml.tensor_source ? ctx_key.source_mapped : (ml.use_mmap || is_lazy_mapped));
 
         if (!allocated && !ml.files.empty() && mapped_context && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
@@ -7767,6 +7777,7 @@ llama_model_params llama_model_default_params() {
         /*.sj_kvarn                    =*/ false,
         /*.sjkv_heads_veto             =*/ false,
         /*.moe_cache_expected          =*/ false,
+        /*.compact_draft_moe_mode      =*/ 0,
     };
 
     return result;

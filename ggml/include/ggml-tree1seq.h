@@ -15,6 +15,7 @@ extern "C" {
 
 #define GGML_TREE1SEQ_MAX_COLS        64
 #define GGML_TREE1SEQ_MAX_DEPTH       8
+#define GGML_TREE1SEQ_MAX_DEPTH_KV    15
 #define GGML_TREE1SEQ_MAX_LIVE        10
 
 // GATED_DELTA_NET tree recurrence attachment (N1):

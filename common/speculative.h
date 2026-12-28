@@ -271,6 +271,8 @@ void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_se
 
 // XTREE tree-or-chain selector: tokens committed by the round that just ended and its wall time
 void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_tokens, float round_ms);
+// XTREE multi-user lockstep selector: aggregate tokens committed across n_seq concurrent slots and round wall time
+void common_speculative_observe_round_tokens_mu(common_speculative * spec, int32_t n_seq, int32_t n_tokens_sum, float round_ms);
 // target top-1 probabilities (request-matched) of the tokens one verify round committed; feeds the CDEPTH history.
 // Call once per verify round, not for the re-decode after a checkpoint restore. Unknown entries are negative.
 void common_speculative_note_target_conf(common_speculative * spec, llama_seq_id seq_id, const float * p, size_t n);

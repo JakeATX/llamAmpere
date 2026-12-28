@@ -2244,7 +2244,7 @@ bool ggml_cuda_ai65nl_coop_group_try(
     if (K <= 0 || (K % 128) != 0) {
         return false;
     }
-    if (!outlier_split && T <= 16 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
+    if (!outlier_split && T <= 32 && n <= 6 && ggml_cuda_ai65nl_verify_fast_group_try(ctx, dsts, n)) {
         g_ai65_coop_fires[3].fetch_add(1, std::memory_order_relaxed);
         return true;
     }

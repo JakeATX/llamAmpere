@@ -1,8 +1,8 @@
 // TREE1SEQ N3: SJ-KVaRN 4/4 tree verify + compaction tests (CPU default, SJ_TEST_GPU=1 for CUDA).
 //
 // Builds a tiny 4-layer Llama model (head_dim=256, 2 KV heads, no external GGUF needed) and verifies:
-//   1. tree1seq_unsupported() lifts ONLY single-stream SJ-KVaRN 4/4 scalar and keeps non-4/4, trellis,
-//      tiered edge, multi-stream, INKREL (n_relative > 0), M-RoPE, and LSA (--check-lsa) refused.
+//   1. tree1seq_unsupported() lifts single- and multi-stream SJ-KVaRN 4/4 scalar and keeps non-4/4, trellis,
+//      tiered edge, INKREL (n_relative > 0), M-RoPE, and LSA (--check-lsa) refused.
 //   2. Exact bit-for-bit compaction on every layer's K/V staging rows, F16 sink mirror rows (when inside
 //      sink), untouched pre-tree sink/ring/body bytes, async CUDA sync before state serialization, and
 //      exact SJ-KVaRN record bookkeeping (B, B_prev, N, draining, descriptor) vs independent chain verify.
@@ -129,13 +129,14 @@ struct sj_cfg {
 static llama_context * make_ctx(
         llama_model  * model,
         const sj_cfg & c,
-        uint32_t       n_seq    = 1,
-        uint32_t       n_ubatch = 128,
-        uint32_t       n_batch  = 128,
-        uint32_t       n_ctx    = 4096) {
+        uint32_t       n_seq      = 1,
+        uint32_t       n_ubatch   = 128,
+        uint32_t       n_batch    = 128,
+        uint32_t       n_ctx      = 4096,
+        bool           kv_unified = false) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx                = n_ctx * n_seq;
-    cp.kv_unified           = false;
+    cp.kv_unified           = kv_unified;
     cp.n_batch              = n_batch;
     cp.n_ubatch             = n_ubatch;
     cp.n_threads            = 4;
@@ -404,12 +405,19 @@ static void test_unsupported_matrix(llama_model * model) {
         llama_free(ctx);
     }
 
-    // 3. Multi-stream SJ-KVaRN 4/4 must stay refused
-    {
-        llama_context * ctx = make_ctx(model, ok_cfgs[0], /*n_seq=*/ 2);
-        require(llama_tree1seq_unsupported(ctx) != nullptr, "multi-stream SJ-KVaRN must be refused");
-        require(!llama_tree1seq_set(ctx, 0, tiny_par, 3), "multi-stream arm must fail");
-        llama_free(ctx);
+    // 3. Multi-stream SJ-KVaRN 4/4 (2u & 4u, separate & unified pool) must be supported
+    for (uint32_t ns : { 2u, 4u }) {
+        for (bool uni : { false, true }) {
+            llama_context * ctx = make_ctx(model, ok_cfgs[0], ns, 128, 128, 2048, uni);
+            const char * why = llama_tree1seq_unsupported(ctx);
+            require(why == nullptr, std::string("multi-stream SJ-KVaRN expected supported (n_seq=") +
+                    std::to_string(ns) + ", unified=" + std::to_string(uni) + "), got: " + (why ? why : ""));
+            for (llama_seq_id s = 0; s < (llama_seq_id) ns; ++s) {
+                require(llama_tree1seq_set(ctx, s, tiny_par, 3), "multi-stream arm failed");
+                require(!llama_tree1seq_set(ctx, s, nullptr, 0), "multi-stream disarm should return false");
+            }
+            llama_free(ctx);
+        }
     }
 
     // 4. INKREL (n_relative > 0) must stay refused
@@ -423,17 +431,18 @@ static void test_unsupported_matrix(llama_model * model) {
         llama_model_free(m_rel);
     }
 
-    // 5. M-RoPE model must stay refused on SJ-KVaRN
+    // 5. M-RoPE model (text-only, no projector) is allowed on SJ-KVaRN (server refuses projector; find_slot refuses image cols)
     {
         llama_model * m_vl = make_model(LLM_ARCH_QWEN2VL, 256, 0);
         llama_context * ctx = make_ctx(m_vl, ok_cfgs[0]);
-        require(llama_tree1seq_unsupported(ctx) != nullptr, "M-RoPE SJ-KVaRN must be refused");
-        require(!llama_tree1seq_set(ctx, 0, tiny_par, 3), "M-RoPE SJ-KVaRN arm must fail");
+        require(llama_tree1seq_unsupported(ctx) == nullptr, "M-RoPE text-only SJ-KVaRN should be allowed");
+        require(llama_tree1seq_set(ctx, 0, tiny_par, 3), "M-RoPE text-only SJ-KVaRN arm must succeed");
+        llama_tree1seq_set(ctx, 0, nullptr, 0);
         llama_free(ctx);
         llama_model_free(m_vl);
     }
 
-    printf("  [PASS] unsupported matrix (4 allowed, 7 refused)\n");
+    printf("  [PASS] unsupported matrix (multi-stream + M-RoPE text-only allowed; non-4/4, trellis, tiered, INKREL refused)\n");
 }
 
 static void test_flag_off_unarmed(llama_model * model) {
@@ -992,6 +1001,258 @@ static void test_ahead_stage_and_seq_rm(llama_model * model) {
     printf("  [PASS] Regime H: SJ-KVaRN ahead_can_stage + suffix seq_rm st.N sync (fixed + adaptive tail)\n");
 }
 
+// Multi-user (2u and 4u) concurrent 8-row SJ-KVaRN 4/4 tree verify + compaction + mixed batch + mid-stream cancellation.
+// Verifies bit-exact / zero cross-user leakage vs independent 1-user solo contexts for every user.
+static void test_multiuser_sjkvarn(llama_model * model) {
+    const sj_cfg cfg = { "4/4 TQ6+F16 MU", 4, 4, GGML_TYPE_F32, GGML_TYPE_TQ6_0, GGML_TYPE_F16, 256, 512, 0, 0 };
+    const float tol = use_gpu() ? 3e-3f : 2e-4f;
+
+    // 4 distinct 8-column tree topologies (DFS pre-order, parent[0]=-1, chain first)
+    const int32_t pars[4][8] = {
+        { -1, 0, 1, 2, 1, 4, 0, 6 }, // depth 3 chain + depth 3 branch + depth 2 root branch
+        { -1, 0, 1, 2, 3, 2, 0, 1 }, // depth 4 chain + branches at depths 2, 0, 1
+        { -1, 0, 1, 0, 3, 4, 3, 0 }, // short chain + deep root branch
+        { -1, 0, 1, 2, 3, 4, 5, 6 }, // full 8-col chain
+    };
+    const int32_t deps[4][8] = {
+        { 0, 1, 2, 3, 2, 3, 1, 2 },
+        { 0, 1, 2, 3, 4, 3, 1, 2 },
+        { 0, 1, 2, 1, 2, 3, 2, 1 },
+        { 0, 1, 2, 3, 4, 5, 6, 7 },
+    };
+    // Distinct commit paths in the same batch: 0-accept, branch commit, deep branch, full accept
+    const std::vector<int32_t> commits[4] = {
+        { 0 },                         // 0-accept (anchor only)
+        { 0, 1, 2, 5 },                // branch off depth 2
+        { 0, 3, 4, 5 },                // root branch depth 3
+        { 0, 1, 2, 3, 4, 5, 6, 7 },    // full accept (all 8 cols)
+    };
+    // Distinct starting prefix lengths across sink + sealed + tail boundaries
+    const llama_pos pfx_len[4] = { 100, 390, 520, 636 };
+
+    for (uint32_t n_users : { 2u, 4u }) {
+        for (bool unified : { false, true }) {
+            llama_context * ctx_mu = make_ctx(model, cfg, n_users, 128, 256, 2048, unified);
+            std::vector<llama_context *> ctx_solo(n_users, nullptr);
+            for (uint32_t u = 0; u < n_users; ++u) {
+                ctx_solo[u] = make_ctx(model, cfg, 1, 128, 256, 2048, false);
+            }
+
+            // Prefill each user with distinct tokens and lengths
+            for (uint32_t u = 0; u < n_users; ++u) {
+                // Solo
+                decode_range(ctx_solo[u], 0, pfx_len[u], 64, (int) (u + 1) * 17);
+                // Multi-user (prefill per seq)
+                for (llama_pos p = 0; p < pfx_len[u]; p += 64) {
+                    const llama_pos end = std::min(pfx_len[u], p + 64);
+                    const int32_t nt = (int32_t) (end - p);
+                    llama_batch b = llama_batch_init(nt, 0, 1);
+                    for (int32_t i = 0; i < nt; ++i) {
+                        b.token[i]    = token_at(p + i, (int) (u + 1) * 17);
+                        b.pos[i]      = p + i;
+                        b.n_seq_id[i] = 1;
+                        b.seq_id[i][0] = (llama_seq_id) u;
+                        b.logits[i]   = (p + i + 1 == pfx_len[u]) ? 1 : 0;
+                    }
+                    b.n_tokens = nt;
+                    require(llama_decode(ctx_mu, b) == 0, "MU prefill failed");
+                    llama_batch_free(b);
+                }
+            }
+
+            std::vector<llama_pos> pos_cur(n_users);
+            for (uint32_t u = 0; u < n_users; ++u) {
+                pos_cur[u] = pfx_len[u];
+            }
+
+            // Run 3 consecutive multi-user 8-row tree rounds (crossing seals!)
+            for (int round = 0; round < 3; ++round) {
+                // Arm all users in MU context
+                llama_batch bmu = llama_batch_init((int32_t) (n_users * 8), 0, 1);
+                int32_t bi = 0;
+                std::vector<std::vector<std::vector<float>>> solo_logits(n_users);
+                for (uint32_t u = 0; u < n_users; ++u) {
+                    const uint32_t t_idx = (u + (uint32_t) round) % 4u;
+                    require(llama_tree1seq_set(ctx_mu, (llama_seq_id) u, pars[t_idx], 8), "MU arm failed");
+                    require(llama_tree1seq_set(ctx_solo[u], 0, pars[t_idx], 8), "solo arm failed");
+
+                    llama_batch bs = llama_batch_init(8, 0, 1);
+                    for (int c = 0; c < 8; ++c) {
+                        const llama_token tok = token_at(pos_cur[u] + c + round * 31, (int) (u + 5) * 11 + c);
+                        const llama_pos   pos = pos_cur[u] + deps[t_idx][c];
+                        bs.token[c]     = tok;
+                        bs.pos[c]       = pos;
+                        bs.n_seq_id[c]  = 1;
+                        bs.seq_id[c][0] = 0;
+                        bs.logits[c]    = 1;
+
+                        bmu.token[bi]     = tok;
+                        bmu.pos[bi]       = pos;
+                        bmu.n_seq_id[bi]  = 1;
+                        bmu.seq_id[bi][0] = (llama_seq_id) u;
+                        bmu.logits[bi]    = 1;
+                        bi++;
+                    }
+                    bs.n_tokens = 8;
+                    require(llama_decode(ctx_solo[u], bs) == 0, "solo tree decode failed");
+                    require(llama_tree1seq_declined(ctx_solo[u], 0) == nullptr, "solo tree unexpectedly declined");
+                    solo_logits[u].resize(8);
+                    for (int c = 0; c < 8; ++c) {
+                        const float * lg = llama_get_logits_ith(ctx_solo[u], c);
+                        solo_logits[u][c].assign(lg, lg + N_VOCAB);
+                    }
+                    llama_batch_free(bs);
+                }
+                bmu.n_tokens = bi;
+                require(llama_decode(ctx_mu, bmu) == 0, "MU tree decode failed");
+                llama_batch_free(bmu);
+
+                // Verify zero declines and exact logits parity (zero cross-user leakage!)
+                for (uint32_t u = 0; u < n_users; ++u) {
+                    const char * dec = llama_tree1seq_declined(ctx_mu, (llama_seq_id) u);
+                    require(dec == nullptr, std::string("MU tree declined for user ") + std::to_string(u) + ": " + (dec ? dec : ""));
+                    for (int c = 0; c < 8; ++c) {
+                        const float * lg = llama_get_logits_ith(ctx_mu, (int32_t) (u * 8 + c));
+                        float dmax = 0.0f;
+                        for (uint32_t v = 0; v < N_VOCAB; ++v) {
+                            dmax = std::max(dmax, std::fabs(lg[v] - solo_logits[u][c][v]));
+                        }
+                        require(dmax <= tol, "MU vs solo tree verify logit mismatch (u=" + std::to_string(u) +
+                                ", r=" + std::to_string(round) + ", c=" + std::to_string(c) + ", dmax=" + std::to_string(dmax) + ")");
+                    }
+                }
+
+                // Commit different path lengths independently per user
+                for (uint32_t u = 0; u < n_users; ++u) {
+                    const uint32_t t_idx = (u + (uint32_t) round) % 4u;
+                    const auto & path = commits[t_idx];
+                    require(llama_tree1seq_commit(ctx_mu, (llama_seq_id) u, path.data(), (int32_t) path.size()), "MU commit failed");
+                    require(llama_tree1seq_commit(ctx_solo[u], 0, path.data(), (int32_t) path.size()), "solo commit failed");
+                    pos_cur[u] += (llama_pos) path.size();
+                }
+
+                // Post-commit continuation decode (all users in one batch) + parity check vs solo
+                llama_batch bc = llama_batch_init((int32_t) n_users, 0, 1);
+                std::vector<std::vector<float>> solo_cont(n_users);
+                for (uint32_t u = 0; u < n_users; ++u) {
+                    const llama_token tok = token_at(pos_cur[u], (int) (u + 9) * 23);
+                    bc.token[u]     = tok;
+                    bc.pos[u]       = pos_cur[u];
+                    bc.n_seq_id[u]  = 1;
+                    bc.seq_id[u][0] = (llama_seq_id) u;
+                    bc.logits[u]    = 1;
+
+                    llama_batch bsc = llama_batch_init(1, 0, 1);
+                    bsc.token[0] = tok; bsc.pos[0] = pos_cur[u]; bsc.n_seq_id[0] = 1; bsc.seq_id[0][0] = 0; bsc.logits[0] = 1; bsc.n_tokens = 1;
+                    require(llama_decode(ctx_solo[u], bsc) == 0, "solo cont decode failed");
+                    const float * lg = llama_get_logits_ith(ctx_solo[u], 0);
+                    solo_cont[u].assign(lg, lg + N_VOCAB);
+                    llama_batch_free(bsc);
+                }
+                bc.n_tokens = (int32_t) n_users;
+                require(llama_decode(ctx_mu, bc) == 0, "MU cont decode failed");
+                llama_batch_free(bc);
+                for (uint32_t u = 0; u < n_users; ++u) {
+                    const float * lg = llama_get_logits_ith(ctx_mu, (int32_t) u);
+                    float dmax = 0.0f;
+                    for (uint32_t v = 0; v < N_VOCAB; ++v) {
+                        dmax = std::max(dmax, std::fabs(lg[v] - solo_cont[u][v]));
+                    }
+                    require(dmax <= tol, "MU vs solo post-commit logit mismatch (u=" + std::to_string(u) +
+                            ", r=" + std::to_string(round) + ", dmax=" + std::to_string(dmax) + ")");
+                    pos_cur[u] += 1;
+                }
+            }
+
+            // Mixed batch test: user 0 = 8-row tree, user 1 = 1-token plain decode (no tree!)
+            {
+                require(llama_tree1seq_set(ctx_mu, 0, pars[0], 8), "MU mixed arm failed");
+                require(llama_tree1seq_set(ctx_solo[0], 0, pars[0], 8), "solo mixed arm failed");
+                llama_batch bmix = llama_batch_init(9, 0, 1);
+                llama_batch bs0  = llama_batch_init(8, 0, 1);
+                for (int c = 0; c < 8; ++c) {
+                    const llama_token tok = token_at(pos_cur[0] + c, 77 + c);
+                    const llama_pos   pos = pos_cur[0] + deps[0][c];
+                    bmix.token[c] = tok; bmix.pos[c] = pos; bmix.n_seq_id[c] = 1; bmix.seq_id[c][0] = 0; bmix.logits[c] = 1;
+                    bs0.token[c]  = tok; bs0.pos[c]  = pos; bs0.n_seq_id[c]  = 1; bs0.seq_id[c][0]  = 0; bs0.logits[c]  = 1;
+                }
+                const llama_token t1 = token_at(pos_cur[1], 88);
+                bmix.token[8] = t1; bmix.pos[8] = pos_cur[1]; bmix.n_seq_id[8] = 1; bmix.seq_id[8][0] = 1; bmix.logits[8] = 1;
+                bmix.n_tokens = 9;
+                bs0.n_tokens  = 8;
+                require(llama_decode(ctx_mu, bmix) == 0, "MU mixed decode failed");
+                require(llama_tree1seq_declined(ctx_mu, 0) == nullptr, "MU mixed batch unexpectedly declined seq 0 tree");
+                require(llama_decode(ctx_solo[0], bs0) == 0, "solo mixed seq0 decode failed");
+
+                llama_batch bs1 = llama_batch_init(1, 0, 1);
+                bs1.token[0] = t1; bs1.pos[0] = pos_cur[1]; bs1.n_seq_id[0] = 1; bs1.seq_id[0][0] = 0; bs1.logits[0] = 1; bs1.n_tokens = 1;
+                require(llama_decode(ctx_solo[1], bs1) == 0, "solo mixed seq1 decode failed");
+
+                for (int c = 0; c < 8; ++c) {
+                    const float * lmu = llama_get_logits_ith(ctx_mu, c);
+                    const float * lso = llama_get_logits_ith(ctx_solo[0], c);
+                    float dmax = 0.0f;
+                    for (uint32_t v = 0; v < N_VOCAB; ++v) dmax = std::max(dmax, std::fabs(lmu[v] - lso[v]));
+                    require(dmax <= tol, "MU mixed seq0 tree logit mismatch");
+                }
+                {
+                    const float * lmu = llama_get_logits_ith(ctx_mu, 8);
+                    const float * lso = llama_get_logits_ith(ctx_solo[1], 0);
+                    float dmax = 0.0f;
+                    for (uint32_t v = 0; v < N_VOCAB; ++v) dmax = std::max(dmax, std::fabs(lmu[v] - lso[v]));
+                    require(dmax <= tol, "MU mixed seq1 plain decode logit mismatch");
+                }
+                const int32_t keep_mix[3] = { 0, 1, 4 };
+                require(llama_tree1seq_commit(ctx_mu, 0, keep_mix, 3), "MU mixed commit failed");
+                require(llama_tree1seq_commit(ctx_solo[0], 0, keep_mix, 3), "solo mixed commit failed");
+                pos_cur[0] += 3;
+                pos_cur[1] += 1;
+                llama_batch_free(bmix);
+                llama_batch_free(bs0);
+                llama_batch_free(bs1);
+            }
+
+            // Mid-stream slot cancellation test: arm seq 1, cancel it via disarm + seq_rm, verify seq 0 continues cleanly
+            {
+                require(llama_tree1seq_set(ctx_mu, 1, pars[1], 8), "MU cancel-victim arm failed");
+                require(!llama_tree1seq_set(ctx_mu, 1, nullptr, 0), "MU cancel-victim disarm");
+                require(llama_memory_seq_rm(llama_get_memory(ctx_mu), 1, -1, -1), "MU cancel-victim seq_rm failed");
+
+                require(llama_tree1seq_set(ctx_mu, 0, pars[2], 8), "MU post-cancel seq0 arm failed");
+                require(llama_tree1seq_set(ctx_solo[0], 0, pars[2], 8), "solo post-cancel seq0 arm failed");
+                llama_batch b0 = llama_batch_init(8, 0, 1);
+                for (int c = 0; c < 8; ++c) {
+                    b0.token[c] = token_at(pos_cur[0] + c, 123 + c);
+                    b0.pos[c]   = pos_cur[0] + deps[2][c];
+                    b0.n_seq_id[c] = 1; b0.seq_id[c][0] = 0; b0.logits[c] = 1;
+                }
+                b0.n_tokens = 8;
+                require(llama_decode(ctx_mu, b0) == 0, "MU post-cancel seq0 decode failed");
+                require(llama_tree1seq_declined(ctx_mu, 0) == nullptr, "MU post-cancel seq0 declined");
+                require(llama_decode(ctx_solo[0], b0) == 0, "solo post-cancel seq0 decode failed");
+                for (int c = 0; c < 8; ++c) {
+                    const float * lmu = llama_get_logits_ith(ctx_mu, c);
+                    const float * lso = llama_get_logits_ith(ctx_solo[0], c);
+                    float dmax = 0.0f;
+                    for (uint32_t v = 0; v < N_VOCAB; ++v) dmax = std::max(dmax, std::fabs(lmu[v] - lso[v]));
+                    require(dmax <= tol, "MU post-cancel seq0 logit mismatch");
+                }
+                const int32_t k0[2] = { 0, 3 };
+                require(llama_tree1seq_commit(ctx_mu, 0, k0, 2), "MU post-cancel seq0 commit failed");
+                require(llama_tree1seq_commit(ctx_solo[0], 0, k0, 2), "solo post-cancel seq0 commit failed");
+                llama_batch_free(b0);
+            }
+
+            llama_free(ctx_mu);
+            for (llama_context * c : ctx_solo) {
+                llama_free(c);
+            }
+        }
+    }
+
+    printf("  [PASS] Regime I: Multi-user SJ-KVaRN 4/4 (2u/4u, separate+unified, mixed, cancel, zero cross-user leakage)\n");
+}
+
 int main(int argc, char ** argv) {
     bool check_lsa   = false;
     bool check_ahead = false;
@@ -1036,6 +1297,7 @@ int main(int argc, char ** argv) {
         test_declined_split_ubatch(model);
         test_multi_round(model);
         test_ahead_stage_and_seq_rm(model);
+        test_multiuser_sjkvarn(model);
         llama_model_free(model);
     } catch (const std::exception & err) {
         fprintf(stderr, "FAIL: %s\n", err.what());
