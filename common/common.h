@@ -1027,6 +1027,9 @@ struct common_params {
     // weights stay in pinned host RAM and the compute buffers are released after every encode; otherwise the
     // server loads the projector on the GPU only for an encode and frees it right after (VISDYN, never kept)
     bool mmproj_on_demand = false;
+    // --mmproj-stream: projector weights stay in pinned host RAM and go through a small staging buffer on the GPU, layer
+    // by layer, during each image encode; 0 B between encodes. Replaces mmproj_dynamic, mmproj_rotate and mmproj_on_demand
+    bool mmproj_stream = false;
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"
     int image_min_tokens = -1;
@@ -1405,6 +1408,8 @@ bool common_fit_probe_single_gpu_replica(const common_params & params_in);
 bool common_mmproj_dynamic_effective(const common_params & params);
 // true when --mmproj-on-demand is set and both the projector and the model run on the GPU
 bool common_mmproj_on_demand_effective(const common_params & params);
+// true when --mmproj-stream is set and the projector runs on the GPU
+bool common_mmproj_stream_effective(const common_params & params);
 
 //
 // Filesystem utils

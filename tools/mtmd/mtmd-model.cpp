@@ -3612,6 +3612,9 @@ struct mtmd_model_loader {
                     LOG_INF("%s: --mmproj-host-weights: projector weights in host memory, buffer \"%s\", device %s\n",
                             __func__, ggml_backend_buft_name(host_weights_buft),
                             ggml_backend_dev_name(ggml_backend_buft_get_device(host_weights_buft)));
+                } else if (model_params.host_weights_fallback_buft) {
+                    buft = model_params.host_weights_fallback_buft;
+                    LOG_WRN("%s: failed to pin host memory, projector weights in buffer \"%s\"\n", __func__, ggml_backend_buft_name(buft));
                 } else if (model_params.host_weights_strict) {
                     // the memory fit counted these weights as host memory, so device memory may not have room for them
                     throw std::runtime_error(mtmd_format("%s: --mmproj-host-weights: failed to pin host memory after the memory fit; free host RAM, or use --fit off or --no-mmproj-host-weights\n", __func__));

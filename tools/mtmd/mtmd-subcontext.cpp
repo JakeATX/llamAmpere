@@ -117,6 +117,21 @@ void mtmd_backends::reset_sched() {
     }
 }
 
+void mtmd_backends::reset_device() {
+    if (backend != backend_cpu) {
+        ggml_backend_t fresh = ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr);
+        if (fresh) {
+            sched.reset();
+            ggml_backend_free(backend);
+            backend = fresh;
+            ptrs[0] = fresh;
+        } else {
+            LOG_WRN("%s: failed to initialize the backend again, keeping its scratch memory\n", __func__);
+        }
+    }
+    reset_sched();
+}
+
 mtmd_backends::~mtmd_backends() {
     // before the backends it uses
     sched.reset();
@@ -271,7 +286,8 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
     auto builder = mtmd_get_graph_builder(this, batch);
     ggml_cgraph * gf = builder->build();
 
-    if (!no_alloc) {
+    // a streamed graph is allocated by each encode, with the weights in the staging buffer
+    if (!no_alloc && !use_stream()) {
         if (!ggml_backend_sched_reserve(backends.sched.get(), gf)) {
             throw std::runtime_error(mtmd_format("%s: failed to reserve compute buffers on \"%s\"\n",
                     __func__, ggml_backend_name(backends.backend)));
@@ -644,14 +660,36 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     }
 
     // build the inference graph
-    ggml_backend_sched_reset(backends.sched.get());
-    ggml_cgraph * gf = mtmd_get_graph_builder(this, imgs, params)->build();
+    ggml_cgraph * gf         = nullptr;
+    ggml_tensor * embeddings = nullptr;
+    auto build_graph = [&]() {
+        ggml_backend_sched_reset(backends.sched.get());
+        gf = mtmd_get_graph_builder(this, imgs, params)->build();
 
-    // the last node is the embedding tensor, code2wav has no out_embd
-    // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
-    ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
+        // the last node is the embedding tensor, code2wav has no out_embd
+        // read it before scheduling: backends may reorder the nodes of graphs with several outputs (Metal)
+        embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
+    };
+    build_graph();
 
-    if (!ggml_backend_sched_alloc_graph(backends.sched.get(), gf)) {
+    std::unique_ptr<mtmd_weight_stream> stream;
+    if (use_stream()) {
+        stream = std::make_unique<mtmd_weight_stream>(backends.backend, backends.sched.get(), model.ctx_data.get(),
+                                                      backends.cb_eval, backends.cb_eval_user_data);
+        auto status = stream->begin(gf, !mtmd_stream_force_single());
+        if (status == mtmd_weight_stream::STATUS_RETRY_SINGLE) {
+            build_graph();
+            status = stream->begin(gf, false);
+        }
+        if (status != mtmd_weight_stream::STATUS_OK) {
+            LOG_WRN("%s: cannot stream the weights (%s), the scheduler copies them instead\n", __func__,
+                    status == mtmd_weight_stream::STATUS_UNSUPPORTED ? "graph not supported by the device" : "out of device memory");
+            stream.reset();
+            build_graph();
+        }
+    }
+
+    if (!stream && !ggml_backend_sched_alloc_graph(backends.sched.get(), gf)) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
     }
@@ -2384,10 +2422,23 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
-    auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
+    auto status = stream ? stream->compute(gf) : ggml_backend_sched_graph_compute(backends.sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
+    }
+
+    if (stream) {
+        const int64_t n_encodes  = backends.stream_stats.n_encodes;
+        const bool    was_double = backends.stream_stats.double_buffer;
+        auto & stats = backends.stream_stats;
+        stats = stream->get_stats();
+        stats.n_encodes = n_encodes + 1;
+        if (n_encodes == 0 || was_double != stats.double_buffer) {
+            LOG_INF("%s: streamed %.2f MiB of weights in %d chunks (%d uploaded ahead) through a %.2f MiB staging buffer (%s)\n", __func__,
+                    stats.uploaded_bytes / 1024.0 / 1024.0, stats.n_chunks, stats.n_prefetched, stats.staging_bytes / 1024.0 / 1024.0,
+                    stats.double_buffer ? "two slots" : "one slot");
+        }
     }
 
     if (embeddings != nullptr) {

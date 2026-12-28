@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mtmd.h"
+#include "mtmd-stream.h"
 
 #include <cstdint>
 #include <string>
@@ -50,6 +51,13 @@ MTMD_API mtmd_media_cache_stats mtmd_get_media_cache_stats(const mtmd_context * 
 MTMD_API bool mtmd_batch_load_cached(mtmd_batch * batch);
 // keep the output of an encoded batch
 MTMD_API void mtmd_batch_store_cached(mtmd_batch * batch);
+
+// about the last streamed encode, n_encodes is 0 if there was none
+MTMD_API mtmd_stream_stats mtmd_get_stream_stats(mtmd_context * ctx);
+
+// preprocess and encode an image without a text model, all output rows of all slices go to out_embd
+// returns the size of a row, 0 on error
+MTMD_API int32_t mtmd_encode_bitmap(mtmd_context * ctx, const mtmd_bitmap * bitmap, std::vector<float> & out_embd);
 
 struct mtmd_image_preprocessor;
 

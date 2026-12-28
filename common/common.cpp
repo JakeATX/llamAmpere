@@ -1890,7 +1890,14 @@ bool common_mmproj_on_demand_effective(const common_params & params) {
            params.mmproj_use_gpu && params.n_gpu_layers != 0;
 }
 
+bool common_mmproj_stream_effective(const common_params & params) {
+    return params.mmproj_stream && !params.no_mmproj && !params.mmproj.path.empty() && params.mmproj_use_gpu;
+}
+
 bool common_mmproj_dynamic_effective(const common_params & params) {
+    if (common_mmproj_stream_effective(params)) {
+        return false;
+    }
     const bool on_demand = common_mmproj_on_demand_effective(params);
     if (params.mmproj.path.empty() || !(params.mmproj_dynamic || on_demand) || !params.mmproj_use_gpu ||
             params.mmproj_host_weights || params.n_gpu_layers == 0) {
@@ -1908,8 +1915,9 @@ static bool common_fit_apply_mmproj_reserve(
         std::vector<size_t> & fit_targets,
         size_t min_floor) {
     // on-demand holds no projector weights on the device: either they live in host RAM, or the server loads
-    // them only for an encode, borrowing VRAM from the LLM
-    const bool mmproj_no_resident = common_mmproj_dynamic_effective(params) || common_mmproj_on_demand_effective(params);
+    // them only for an encode, borrowing VRAM from the LLM; a streamed projector is always in host RAM
+    const bool mmproj_no_resident = common_mmproj_dynamic_effective(params) || common_mmproj_on_demand_effective(params) ||
+                                    common_mmproj_stream_effective(params);
     size_t mmproj_reserve = 0;
     if (!params.mmproj.path.empty() && params.mmproj_use_gpu && !mmproj_no_resident) {
         std::error_code ec;

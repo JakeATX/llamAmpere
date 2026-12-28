@@ -5,6 +5,7 @@
 #include "ggml-cpp.h"
 #include "mtmd-impl.h"
 #include "mtmd-model.h"
+#include "mtmd-stream.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -54,6 +55,10 @@ struct mtmd_backends {
     ggml_backend_sched_eval_callback cb_eval           = nullptr;
     void *                           cb_eval_user_data = nullptr;
 
+    // compute vision graphs with mtmd_weight_stream
+    bool              stream_weights = false;
+    mtmd_stream_stats stream_stats;
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
@@ -64,6 +69,9 @@ struct mtmd_backends {
     // replaces sched with a fresh one that holds no compute buffers; the next graph allocates what it needs
     // callers must refresh any copy of sched.get() they keep
     void reset_sched();
+
+    // same, and replaces the device backend to free its scratch memory too
+    void reset_device();
 
     mtmd_backends(const mtmd_backends &) = delete;
     mtmd_backends & operator=(const mtmd_backends &) = delete;
@@ -213,6 +221,8 @@ private:
 
         std::vector<support_info_op> ops;
     };
+
+    bool use_stream() const { return backends.stream_weights && model.modality == MTMD_MODALITY_VISION; }
 
     mtmd_image_f32_batch get_dummy_batch() const;
 
