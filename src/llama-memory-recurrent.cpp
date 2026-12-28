@@ -2021,7 +2021,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
                     if (cell.seq_id.empty()) {
                         cell.pos = -1;
                         cell.src = -1;
-                        if ((size_t) old_tail < fast_s_plane.size()) {
+                        if (!dry_run && (size_t) old_tail < fast_s_plane.size()) {
                             fast_s_plane[old_tail] = 0;
                         }
                         used -= 1;
@@ -2215,8 +2215,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch, bool dry_run
         }
 
         // [TAG_RECURRENT_ROLLBACK_RING] the zeroed state is plane 0 of row rs_z (build_rs scales
-        // that row in place); nothing references the cell, so its ring base can be pinned to 0
-        if (rs_z >= 0 && (size_t) rs_z < rs_base.size()) {
+        // that row in place); nothing references the cell, so its ring base can be pinned to 0. Not in the trial run of
+        // prepare(): there the cell may be one that an earlier ubatch of the batch leaves, and it still holds a sequence
+        if (!dry_run && rs_z >= 0 && (size_t) rs_z < rs_base.size()) {
             rs_base[rs_z] = 0;
         }
         if (!dry_run && rs_z >= 0 && (size_t) rs_z < fast_s_plane.size()) {
