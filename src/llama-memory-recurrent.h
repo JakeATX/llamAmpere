@@ -176,6 +176,15 @@ public:
     // set_rs_idx. Only meaningful for GDN/KDA-style recurrent layers.
     bool gdn_replay = false;
 
+    // [TAG_GDN_REPLAY_MOVE] LLAMA_GDN_REPLAY_MOVE=0: a ubatch never spans the cell of a seq outside it (more ubatches)
+    bool gdn_replay_move = false;
+
+    // [GDNONE] LLAMA_GDN_REPLAY_ONE=1 (default off, archs of gdn_replay_lanes): one state per cell instead of two. s_l and
+    // s_ckpt_l are the same rows and hold the checkpoint; the logical state is always checkpoint + ring[0, ckpt_span -
+    // replay_len), so a decode folds the accepted slots in its own launch also when every draft was accepted, and the
+    // state after the ubatch is not kept. Every width takes the static graph (replay_static_width), one token included.
+    bool gdn_replay_one = false;
+
     // [TAG_GDN_REPLAY_LANES] LLAMA_GDN_REPLAY_LANES (default on, =0/off/false/no off): seqs with different pending
     // replays may share a ubatch of n >= n_rs_seq tokens per seq (the static verify graph). replay_w is then
     // [n_rs_seq, n_seqs] and s_copy_pair / s_copy_conv / the shift planes are set per lane (lane_seq), so 4 users
@@ -223,20 +232,22 @@ public:
     // at the ring capacity. The graph input and replay_split::advance() both use it. A short ubatch
     // on the static graph (replay_static_width, n < n_rs_seq) re-bases the checkpoint to its start,
     // so the ring then holds just its n_seq_tokens tokens.
-    static uint32_t replay_span_new(uint32_t ckpt_span, uint32_t replay_len, uint32_t n_seq_tokens, uint32_t n_rs_seq);
+    static uint32_t replay_span_new(uint32_t ckpt_span, uint32_t replay_len, uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one = false);
 
     // gdn_replay: whether a ubatch of n_seq_tokens tokens per seq takes the rollback-independent verify
     // graph (llm_graph_input_rs::replay_w): n >= n_rs_seq (LLAMA_GDN_REPLAY_STATIC=0 turns it off), and,
     // opt-in with LLAMA_GDN_REPLAY_SHORT=1, the short verify rounds 2 <= n < n_rs_seq of a drafter that
     // stopped early. Graph and bookkeeping must agree, so both ask here.
-    static bool replay_static_width(uint32_t n_seq_tokens, uint32_t n_rs_seq);
+    static bool replay_static_width(uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one = false);
 
     // [TAG_GDN_REPLAY_LANES] whether lanes with different pending replays may share a ubatch of n_seq_tokens per seq:
     // a static width of n >= n_rs_seq, or, with replay_short_join(), any short static width too.
     // replay_short_join(): LLAMA_GDN_REPLAY_SHORT=1 and LLAMA_GDN_REPLAY_SHORT_JOIN not 0 (default on with SHORT).
     // With SHORT off (or JOIN=0) replay_join_width(n) is exactly the old n >= n_rs_seq && replay_static_width(n).
-    static bool replay_short_join();
-    static bool replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq);
+    static bool replay_short_join(bool one = false);
+    // [GDNONE] one state per sequence is asked for (LLAMA_GDN_REPLAY_ONE) and nothing that needs two is on
+    static bool replay_one_wanted(llm_arch arch);
+    static bool replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one = false);
 
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1 (default off): between a verify and the next one the accepted prefix of
     // every pending replay is folded into the checkpoint row on a separate backend stream while the drafter runs
@@ -275,9 +286,12 @@ public:
     // set_input_shift moves K - max(n, r_s) conv groups per lane); with LLAMA_GDN_REPLAY_SHORT_JOIN=0 they stay strict.
     // No ubatch, mixed or not, may span the cell of a seq outside it (set_fn): find_slot moves such a cell, and only its
     // plane-0 conv row moves with it, so a rollback of tokens decoded before the move would read another seq's conv planes.
+    // Not needed with gdn_replay_move: the graph then takes all its conv planes along (get_replay_move()).
     struct replay_split {
         bool     active   = false;
         bool     lanes    = false;
+        bool     move     = false; // gdn_replay_move
+        bool     one      = false; // gdn_replay_one
         uint32_t n_rs_seq = 0;
 
         std::vector<uint32_t> replay_len;
@@ -306,8 +320,8 @@ public:
         llama_batch_allocr::seq_compat_fn fn() const;
         // the split_equal width guard (strict, n_mixed_min), or nullptr / 0 without lanes
         llama_batch_allocr::seq_compat_fn strict_fn() const;
-        uint32_t n_mixed_min() const { return !lanes ? 0 : replay_short_join() && n_rs_seq > 2 ? 2u : n_rs_seq; }
-        // the split_equal bystander guard
+        uint32_t n_mixed_min() const { return !lanes ? 0 : one && replay_short_join(one) ? 1u : replay_short_join(one) && n_rs_seq > 2 ? 2u : n_rs_seq; }
+        // the split_equal bystander guard, or nullptr when a moved cell keeps its rows
         llama_batch_allocr::seq_set_fn set_fn() const;
     };
 
@@ -601,8 +615,9 @@ public:
     // that disagree in separate ubatches ([TAG_GDN_REPLAY_SPLIT]), get_ckpt_span() logs once if
     // one gets through anyway -- the replay subtree has one shape per graph.
     uint32_t get_ckpt_span() const;
-    bool     get_s_stale()   const;
+    bool     get_s_stale()   const; // always true with gdn_replay_one: s_l is the checkpoint
     bool     get_cells_moved() const; // replay mode: a seq of the ubatch writes another cell than the one it reads
+    bool     get_replay_one() const;
     uint32_t get_n_rs_seq()  const;
 
     // [TAG_GDN_REPLAY_LANES] mem->gdn_replay_lanes and not a full-state context
@@ -632,6 +647,13 @@ public:
     // build_rs moves only the logical plane of an extra cell, so the older groups of all these cells then go through the older-group copy below.
     // That copy reads them before build_rs writes, the snapshot shift would read them after.
     bool get_shift_extra() const;
+
+    // [TAG_GDN_REPLAY_MOVE] the same for gdn_replay (gdn_replay_move): the conv rows of all planes of the extra cells, and the older
+    // groups of the ubatch's own seqs, go through one gather and one scatter in build_rs_conv. The other rows of a cell (state,
+    // checkpoint, ring) have no planes and move with build_rs's extra-state copy, and the pending rollback stays with the seq.
+    bool     get_replay_move() const;
+    uint32_t get_n_moved()     const; // rows of that copy, 0 = no extra cells
+    void     fill_replay_move(const int32_t * copy, int32_t * src, int32_t * dst) const;
 
     // [TAG_RECURRENT_ROLLBACK_RING] ring mode accessors (all 0/false when rs_ring is off)
     bool     get_rs_ring()   const;

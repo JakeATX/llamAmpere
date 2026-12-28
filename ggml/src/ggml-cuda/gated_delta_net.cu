@@ -361,10 +361,12 @@ gated_delta_net_cuda(const float * q,
         // fixed, once-per-call cost (not scaled by K): the true final state, for use as the next
         // decode's optimistic base state / this decode's own checkpoint update.
         float * final_slot = (fin_dst ? fin_dst : state_f + ingr_region) + (sequence * H + h_idx) * S_v * S_v;
+        if (!state_src.no_final) {
 #pragma unroll
-        for (int r = 0; r < rows_per_lane; r++) {
-            const int i = r * warp_size + lane;
-            final_slot[col * S_v + i] = s_shard[r];
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * warp_size + lane;
+                final_slot[col * S_v + i] = s_shard[r];
+            }
         }
     }
 
@@ -690,11 +692,13 @@ gated_delta_net_cuda_ilp(const float * q,
 
     if constexpr (emit_ingredients_t) {
         float * fin = (fin_dst ? fin_dst : (float *) state + ingr_region) + (sequence * H + h_idx) * S_v * S_v;
+        if (!state_src.no_final) {
 #pragma unroll
-        for (int c = 0; c < NC; c++) {
+            for (int c = 0; c < NC; c++) {
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                fin[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                for (int r = 0; r < rows_per_lane; r++) {
+                    fin[(col0 + c) * S_v + r * warp_size + lane] = s_shard[c][r];
+                }
             }
         }
     } else if constexpr (!keep_rs_t) {
@@ -2214,6 +2218,7 @@ static bool ggml_cuda_op_gated_delta_net_impl(
                 state_src.final_dst = e.final_dst;
                 state_src.ckpt_dst  = e.ckpt_dst;
                 state_src.ingr_dst  = e.ingr_dst;
+                state_src.no_final  = e.final_dst == nullptr; // [GDNONE] the plan found no reader
                 e.used              = true;
                 break;
             }

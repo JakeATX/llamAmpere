@@ -43,6 +43,8 @@ struct ggml_cuda_gated_delta_net_state_src {
     // row can be another sequence's output row (find_slot cell swaps). Each block checks the rows first; on any
     // such overlap every block stores in the op output instead and gdn_direct_fallback copies the blocks over.
     int             guard_in_place = 0;
+    // [GDNONE] nothing reads the final-state block (one recurrent state per sequence): it is not stored
+    int             no_final       = 0;
 };
 
 struct ggml_cuda_q4p_gdn_norm_epilogue;

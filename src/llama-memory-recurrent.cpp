@@ -132,6 +132,16 @@ llama_memory_recurrent::llama_memory_recurrent(
                     !lanes_req ? "off (LLAMA_GDN_REPLAY_LANES=0)" :
                     arch_ok    ? "on (default; LLAMA_GDN_REPLAY_LANES=0 turns it off)" : "off (arch not supported)");
         }
+        // the archs whose conv rows go through build_rs_conv
+        static const bool move_on = [] {
+            const char * e = getenv("LLAMA_GDN_REPLAY_MOVE");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        this->gdn_replay_move = this->gdn_replay && move_on && (arch_ok || model.arch == LLM_ARCH_QWEN4EXP);
+        this->gdn_replay_one = this->gdn_replay && replay_one_wanted(model.arch);
+        if (this->gdn_replay_one) {
+            LLAMA_LOG_INFO("%s: [GDNONE] gdn_replay keeps one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE=1)\n", __func__);
+        }
         const char * env_rows = getenv("LLAMA_RS_RING_ROWS");
         this->rs_ring_rows_all = this->rs_ring && env_rows != nullptr && strcmp(env_rows, "1") == 0;
         const char * env_skip = getenv("LLAMA_RS_SHIFT_SKIP");
@@ -383,7 +393,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             // with gdn_replay the state rows and the checkpoint rows share one tensor (s_l = plane 0,
             // s_ckpt_l = plane 1, same bytes as two tensors): one gather can then pick either row by
             // index, which the rollback-independent verify graph uses as its replay base
-            ggml_tensor * s_pair = gdn_replay ? ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), 2 * (int64_t) mem_size) : nullptr;
+            // [GDNONE] one row per cell: both views are the checkpoint rows
+            ggml_tensor * s_pair = gdn_replay ? ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), (gdn_replay_one ? 1 : 2) * (int64_t) mem_size) : nullptr;
             ggml_tensor * s = s_pair ? ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], 0)
                                      : ggml_new_tensor_2d(ctx, type_s, hparams.n_embd_s(i), n_rows_s);
             if (s_pair) {
@@ -394,7 +405,8 @@ llama_memory_recurrent::llama_memory_recurrent(
 
             if (gdn_replay) {
                 // oldest-edge-of-window checkpoint to replay from -- see the field comment in the header.
-                ggml_tensor * ckpt = ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1], (size_t) mem_size * s_pair->nb[1]);
+                ggml_tensor * ckpt = ggml_view_2d(ctx, s_pair, hparams.n_embd_s(i), mem_size, s_pair->nb[1],
+                        gdn_replay_one ? 0 : (size_t) mem_size * s_pair->nb[1]);
                 ggml_format_name(ckpt, "cache_s_ckpt_l%d", i);
                 s_ckpt_l[i] = ckpt;
             }
@@ -1347,8 +1359,16 @@ static bool replay_short_on() {
     return short_on;
 }
 
-bool llama_memory_recurrent::replay_static_width(uint32_t n_seq_tokens, uint32_t n_rs_seq) {
-    return replay_static_on() && n_rs_seq > 0 && (n_seq_tokens >= n_rs_seq || (replay_short_on() && n_seq_tokens >= 2));
+// [GDNONE] not beside the tree drafts, whose commit writes both rows, nor the lazily mapped states
+bool llama_memory_recurrent::replay_one_wanted(llm_arch arch) {
+    const auto on = [](const char * name) { const char * e = getenv(name); return e != nullptr && atoi(e) != 0; };
+    return on("LLAMA_GDN_REPLAY_ONE") && replay_static_on() &&
+        (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN4EXP) &&
+        !on("LLAMA_Q4S_TREE") && !on("LLAMA_NANO_HYBRID_TREE") && !on("LLAMA_TREE1SEQ") && !llama_slot_state_lazy_enabled();
+}
+
+bool llama_memory_recurrent::replay_static_width(uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one) {
+    return replay_static_on() && n_rs_seq > 0 && (n_seq_tokens >= n_rs_seq || one || (replay_short_on() && n_seq_tokens >= 2));
 }
 
 bool llama_memory_recurrent::fold_ahead_enabled() {
@@ -1375,7 +1395,7 @@ std::vector<llama_seq_id> llama_memory_recurrent::fold_ahead_build(ggml_context 
         }
         const uint32_t r = replay_len[seq];
         const uint32_t S = ckpt_span[seq];
-        if (!(r > 0 || s_stale[seq] != 0) || S <= r) {
+        if (!(r > 0 || s_stale[seq] != 0 || gdn_replay_one) || S <= r) {
             continue; // nothing pending, or the checkpoint already is the logical state
         }
         const int32_t c = cells[seq].tail;
@@ -1499,20 +1519,20 @@ void llama_memory_recurrent::fold_ahead_commit(const std::vector<llama_seq_id> &
     }
 }
 
-bool llama_memory_recurrent::replay_short_join() {
+bool llama_memory_recurrent::replay_short_join(bool one) {
     static const bool join = [] {
         const char * e = getenv("LLAMA_GDN_REPLAY_SHORT_JOIN"); // =0: short rounds stay strict (split, A/B)
         return e == nullptr || strcmp(e, "0") != 0;
     }();
-    return join && replay_static_on() && replay_short_on();
+    return join && replay_static_on() && (one || replay_short_on());
 }
 
-bool llama_memory_recurrent::replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq) {
-    return replay_static_width(n_seq_tokens, n_rs_seq) && (n_seq_tokens >= n_rs_seq || replay_short_join());
+bool llama_memory_recurrent::replay_join_width(uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one) {
+    return replay_static_width(n_seq_tokens, n_rs_seq, one) && (n_seq_tokens >= n_rs_seq || replay_short_join(one));
 }
 
-uint32_t llama_memory_recurrent::replay_span_new(uint32_t ckpt_span, uint32_t replay_len, uint32_t n_seq_tokens, uint32_t n_rs_seq) {
-    if (n_seq_tokens < n_rs_seq && replay_static_width(n_seq_tokens, n_rs_seq)) {
+uint32_t llama_memory_recurrent::replay_span_new(uint32_t ckpt_span, uint32_t replay_len, uint32_t n_seq_tokens, uint32_t n_rs_seq, bool one) {
+    if (n_seq_tokens < n_rs_seq && replay_static_width(n_seq_tokens, n_rs_seq, one)) {
         return n_seq_tokens;
     }
     const uint32_t m = ckpt_span - std::min(ckpt_span, replay_len);
@@ -1546,7 +1566,7 @@ bool llama_memory_recurrent::replay_split::compat(llama_seq_id a, llama_seq_id b
     if (lanes && (size_t) a < n_tokens.size() && (size_t) b < n_tokens.size()) {
         const uint32_t na = n_tokens[a];
         const uint32_t nb = n_tokens[b];
-        return replay_join_width(na, n_rs_seq) && replay_join_width(nb, n_rs_seq);
+        return replay_join_width(na, n_rs_seq, one) && replay_join_width(nb, n_rs_seq, one);
     }
     return false;
 }
@@ -1563,7 +1583,7 @@ void llama_memory_recurrent::replay_split::advance(const llama_ubatch & ubatch, 
         mixed = !strict(ubatch.seq_id_unq[0], ubatch.seq_id_unq[i]);
     }
     if (mixed) {
-        GGML_ASSERT(replay_join_width(n_seq_tokens, n_rs_seq));
+        GGML_ASSERT(replay_join_width(n_seq_tokens, n_rs_seq, one));
     }
     if (stats != nullptr) {
         stats->n_ubatch++;
@@ -1633,7 +1653,7 @@ void llama_memory_recurrent::replay_split::advance(const llama_ubatch & ubatch, 
             span = std::max(span, ckpt_span[seq]);
         }
     }
-    const uint32_t span_new = replay_span_new(span, r, n_seq_tokens, n_rs_seq);
+    const uint32_t span_new = replay_span_new(span, r, n_seq_tokens, n_rs_seq, one);
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
         const llama_seq_id seq = ubatch.seq_id_unq[i];
         if (seq >= 0 && (size_t) seq < replay_len.size()) {
@@ -1672,7 +1692,7 @@ bool llama_memory_recurrent::replay_split::set_ok(const std::vector<llama_seq_id
 }
 
 llama_batch_allocr::seq_set_fn llama_memory_recurrent::replay_split::set_fn() const {
-    if (!active) {
+    if (!active || move) {
         return nullptr;
     }
     return [this](const std::vector<llama_seq_id> & seqs) { return set_ok(seqs); };
@@ -1699,6 +1719,8 @@ llama_memory_recurrent::replay_split llama_memory_recurrent::make_replay_split(c
     }
     rs.active     = true;
     rs.lanes      = gdn_replay_lanes;
+    rs.move       = gdn_replay_move;
+    rs.one        = gdn_replay_one;
     rs.n_rs_seq   = n_rs_seq;
     rs.replay_len = replay_len;
     rs.ckpt_span  = ckpt_span;
@@ -2391,7 +2413,7 @@ size_t llama_memory_recurrent::size_s_bytes() const {
     }
 
     for (const auto & ckpt : s_ckpt_l) {
-        if (ckpt != nullptr) {
+        if (ckpt != nullptr && !gdn_replay_one) { // else the rows of s_l
             size_s_bytes += ggml_nbytes(ckpt);
         }
     }
@@ -2425,8 +2447,16 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 
 uint32_t llama_memory_recurrent::state_back_max(llama_seq_id seq_id) const {
     // the layouts with one plane rebuild an older state instead of keeping it
-    if (n_rs_seq == 0 || gdn_replay || gdp_tapefold || conv_span || hydra_active) {
+    if (n_rs_seq == 0 || gdp_tapefold || conv_span || hydra_active) {
         return 0;
+    }
+    if (gdn_replay) {
+        // the reader rebuilds the older state from the checkpoint and the ring: the bits of the state itself only in F32
+        for (const ggml_tensor * t : s_l) {
+            if (t != nullptr && t->type != GGML_TYPE_F32) {
+                return 0;
+            }
+        }
     }
     if (seq_id < 0) {
         return n_rs_seq;
@@ -2443,7 +2473,13 @@ uint32_t llama_memory_recurrent::state_back_max(llama_seq_id seq_id) const {
             }
         }
     }
-    return n_cells == 1 && rs_idx[seq_id] < n_rs_seq ? std::min(rs_valid[seq_id], n_rs_seq - rs_idx[seq_id]) : 0;
+    if (n_cells != 1) {
+        return 0;
+    }
+    if (gdn_replay) {
+        return std::min(rs_valid[seq_id], ckpt_span[seq_id] - std::min(ckpt_span[seq_id], replay_len[seq_id])); // as in seq_rm
+    }
+    return rs_idx[seq_id] < n_rs_seq ? std::min(rs_valid[seq_id], n_rs_seq - rs_idx[seq_id]) : 0;
 }
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -2528,8 +2564,8 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
                         GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < group_of.size());
                         rs_idx_cur = group_of[seq_id] + back;
                         if (gdn_replay) {
-                            span_cur = ckpt_span[seq_id] - std::min(ckpt_span[seq_id], replay_len[seq_id]);
-                            s_exact  = replay_len[seq_id] == 0 && !s_stale[seq_id];
+                            span_cur = ckpt_span[seq_id] - std::min(ckpt_span[seq_id], replay_len[seq_id] + back);
+                            s_exact  = replay_len[seq_id] + back == 0 && !s_stale[seq_id] && !gdn_replay_one;
                         }
                     } else {
                         bool has_rs_idx = false;
@@ -2538,7 +2574,7 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
                             const uint32_t seq_rs_idx = group_of[cell_seq_id];
                             const uint32_t seq_span   = gdn_replay ? ckpt_span[cell_seq_id] - std::min(ckpt_span[cell_seq_id], replay_len[cell_seq_id]) : 0;
-                            s_exact = s_exact && gdn_replay && replay_len[cell_seq_id] == 0 && !s_stale[cell_seq_id];
+                            s_exact = s_exact && gdn_replay && replay_len[cell_seq_id] == 0 && !s_stale[cell_seq_id] && !gdn_replay_one;
                             if (!has_rs_idx) {
                                 rs_idx_cur = seq_rs_idx;
                                 span_cur   = seq_span;
@@ -2726,7 +2762,12 @@ bool llama_memory_recurrent::state_read_replay(llama_io_read_i & io, uint32_t ce
     io.read(&marker,       sizeof(marker));
     io.read(&n_rs_seq_ref, sizeof(n_rs_seq_ref));
     const bool has_exact_bit = marker == 0x52504C32; // 'RPL2'
-    if (marker != 0x52504C59 && !has_exact_bit) {
+    const bool one           = marker == 0x52504C33; // 'RPL3': written with one state per cell
+    if (one && !gdn_replay_one) {
+        LLAMA_LOG_ERROR("%s: state blob holds one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE), this context keeps two\n", __func__);
+        return false;
+    }
+    if (marker != 0x52504C59 && !has_exact_bit && !one) {
         LLAMA_LOG_ERROR("%s: state blob has no gdn_replay section (written without --gdn-replay?)\n", __func__);
         return false;
     }
@@ -2768,14 +2809,16 @@ bool llama_memory_recurrent::state_read_replay(llama_io_read_i & io, uint32_t ce
         uint64_t ingr_size_row_ref;
         io.read(&ckpt_size_row_ref, sizeof(ckpt_size_row_ref));
         io.read(&ingr_size_row_ref, sizeof(ingr_size_row_ref));
-        const size_t ckpt_size_row = ggml_row_size(s_ckpt_l[il]->type, hparams.n_embd_s(il));
+        const size_t ckpt_size_row = one ? 0 : ggml_row_size(s_ckpt_l[il]->type, hparams.n_embd_s(il));
         const size_t ingr_size_row = ggml_row_size(ingr_l[il]->type, (int64_t) hparams.n_embd_s_ingredient(il) * n_rs_seq);
         if (ckpt_size_row != ckpt_size_row_ref || ingr_size_row != ingr_size_row_ref) {
             LLAMA_LOG_ERROR("%s: mismatched replay row sizes (layer %d)\n", __func__, il);
             return false;
         }
         if (cell_count) {
-            io.read_tensor(s_ckpt_l[il], head * ckpt_size_row, cell_count * ckpt_size_row);
+            if (!one) { // with gdn_replay_one this lands on the s_l rows read before: the checkpoint replaces them
+                io.read_tensor(s_ckpt_l[il], head * ckpt_size_row, cell_count * ckpt_size_row);
+            }
             io.read_tensor(ingr_l[il],   head * ingr_size_row, cell_count * ingr_size_row);
         }
     }
@@ -2955,7 +2998,8 @@ void llama_memory_recurrent::state_write_replay(llama_io_write_i & io, const std
     // checkpoint (s_ckpt + ring[0, span) == the state the blob represents).
     // 'RPL2': the span's top bit (REPLAY_SPAN_S_EXACT) says the s_l row is the logical state.
     // 'RPLY' (older writers) had no such bit, so its reader always rebuilt.
-    const uint32_t marker = 0x52504C32; // 'RPL2'
+    // 'RPL3' ([GDNONE]): the s_l rows are the checkpoint, so its rows are not written again (row size 0 here).
+    const uint32_t marker = gdn_replay_one ? 0x52504C33 : 0x52504C32; // 'RPL3' : 'RPL2'
     io.write(&marker,   sizeof(marker));
     io.write(&n_rs_seq, sizeof(n_rs_seq));
     for (const uint32_t span : cell_spans) {
@@ -2966,12 +3010,15 @@ void llama_memory_recurrent::state_write_replay(llama_io_write_i & io, const std
     for (uint32_t il = 0; il < n_layer; ++il) {
         if (s_ckpt_l[il] == nullptr) continue;
 
-        const uint64_t ckpt_size_row = ggml_row_size(s_ckpt_l[il]->type, hparams.n_embd_s(il));
+        const uint64_t ckpt_size_row = gdn_replay_one ? 0 : ggml_row_size(s_ckpt_l[il]->type, hparams.n_embd_s(il));
         const uint64_t ingr_size_row = ggml_row_size(ingr_l[il]->type, (int64_t) hparams.n_embd_s_ingredient(il) * n_rs_seq);
         io.write(&ckpt_size_row, sizeof(ckpt_size_row));
         io.write(&ingr_size_row, sizeof(ingr_size_row));
 
         for (const auto & range : cell_ranges_s) {
+            if (gdn_replay_one) {
+                break;
+            }
             const size_t range_size = range.second - range.first;
             io.write_tensor(s_ckpt_l[il], range.first * ckpt_size_row, range_size * ckpt_size_row);
         }
@@ -3457,7 +3504,7 @@ void llama_memory_recurrent_context::b1_save() {
                 }
             }
             const uint32_t n_seq_tokens = ub.n_seqs > 0 ? ub.n_tokens / ub.n_seqs : 0;
-            const uint32_t span_new     = llama_memory_recurrent::replay_span_new(span, r, n_seq_tokens, mem->n_rs_seq);
+            const uint32_t span_new     = llama_memory_recurrent::replay_span_new(span, r, n_seq_tokens, mem->n_rs_seq, mem->gdn_replay_one);
             for (uint32_t i = 0; i < ub.n_seqs_unq; ++i) {
                 const llama_seq_id seq = ub.seq_id_unq[i];
                 if (seq >= 0 && (size_t) seq < v.replay_len.size()) {
@@ -3661,7 +3708,7 @@ uint32_t llama_memory_recurrent_context::get_ckpt_span() const {
     }
     // [TAG_GDN_REPLAY_LANES] a static-width lanes ubatch reads the per-lane values (lane_seq), not this maximum
     if (disagree && mem->gdn_replay_lanes &&
-            llama_memory_recurrent::replay_join_width(ubatch.n_seq_tokens, mem->n_rs_seq)) {
+            llama_memory_recurrent::replay_join_width(ubatch.n_seq_tokens, mem->n_rs_seq, mem->gdn_replay_one)) {
         disagree = false;
     }
     if (disagree) {
@@ -3673,6 +3720,10 @@ uint32_t llama_memory_recurrent_context::get_ckpt_span() const {
         }
     }
     return span;
+}
+
+bool llama_memory_recurrent_context::get_replay_one() const {
+    return mem->gdn_replay_one && !is_full; // the reserve graph is the rollback-shaped one, as with get_gdn_replay()
 }
 
 bool llama_memory_recurrent_context::get_cells_moved() const {
@@ -3691,6 +3742,9 @@ bool llama_memory_recurrent_context::get_cells_moved() const {
 bool llama_memory_recurrent_context::get_s_stale() const {
     if (!mem->gdn_replay || is_full) {
         return false;
+    }
+    if (mem->gdn_replay_one) {
+        return true;
     }
     const llama_ubatch & ubatch = get_ubatch();
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
@@ -3722,7 +3776,7 @@ bool llama_memory_recurrent_context::get_replay_no_prefix() const {
         }
         const uint32_t r = mem->replay_len[seq];
         const uint32_t S = mem->ckpt_span[seq];
-        const bool need_base = r > 0 || mem->s_stale[seq] != 0;
+        const bool need_base = r > 0 || mem->s_stale[seq] != 0 || mem->gdn_replay_one;
         // the same rule as the mask fill (llm_graph_input_rs::fill_s_copy / fill_replay_lanes): slot j is
         // replayed when need_base && j < S - r
         if (need_base && S > r) {
@@ -3746,7 +3800,7 @@ uint32_t llama_memory_recurrent_context::ckpt_span_seq(llama_seq_id seq) const {
 }
 
 bool llama_memory_recurrent_context::s_stale_seq(llama_seq_id seq) const {
-    return seq >= 0 && (size_t) seq < mem->s_stale.size() && mem->s_stale[seq] != 0;
+    return mem->gdn_replay_one || (seq >= 0 && (size_t) seq < mem->s_stale.size() && mem->s_stale[seq] != 0);
 }
 
 // [TAG_RECURRENT_ROLLBACK_SHIFT]
@@ -3758,8 +3812,49 @@ bool llama_memory_recurrent_context::get_shift_extra() const {
     return !tree1seq_live(&ubatch) && get_n_rs() > ubatch.n_seqs;
 }
 
+bool llama_memory_recurrent_context::get_replay_move() const {
+    if (mem->n_rs_seq == 0 || is_full || !mem->gdn_replay_move) {
+        return false;
+    }
+    const llama_ubatch & ubatch = get_ubatch();
+    return !tree1seq_live(&ubatch) && get_n_rs() > ubatch.n_seqs;
+}
+
+uint32_t llama_memory_recurrent_context::get_n_moved() const {
+    if (!get_replay_move()) {
+        return 0;
+    }
+    const llama_ubatch & ubatch = get_ubatch();
+    const uint32_t K = mem->n_rs_seq + 1;
+    return (get_n_rs() - ubatch.n_seqs) * (K - 1) + ubatch.n_seqs * (K - std::min<uint32_t>(ubatch.n_seq_tokens, K));
+}
+
+void llama_memory_recurrent_context::fill_replay_move(const int32_t * copy, int32_t * src, int32_t * dst) const {
+    const llama_ubatch & ubatch = get_ubatch();
+    const uint32_t K    = mem->n_rs_seq + 1;
+    const uint32_t size = mem->size;
+
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < get_n_rs(); ++i) {
+        const bool     own  = i < ubatch.n_seqs;
+        const uint32_t cell = mem->head + i;
+        const uint32_t src0 = copy[i] % size;
+        // group g of an own seq is plane r + g - n of its source cell; an extra cell moves plane for plane, its own
+        // pending rollback included
+        const uint32_t r    = own ? replay_len_seq(lane_seq((int) i)) : 0;
+        const uint32_t n    = own ? ubatch.n_seq_tokens : 0;
+        for (uint32_t g = std::max<uint32_t>(n, 1); g < K; ++g) {
+            const uint32_t plane = r + g - n;
+            dst[k] = (int32_t) (g * size + cell);
+            src[k] = plane < K ? (int32_t) (plane * size + src0) : dst[k]; // rs_valid credits no group past the last plane
+            ++k;
+        }
+    }
+    GGML_ASSERT(k == get_n_moved());
+}
+
 uint32_t llama_memory_recurrent_context::get_snap_shift() const {
-    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->rs_shift_skip || mem->conv_span || get_shift_extra()) {
+    if (mem->n_rs_seq == 0 || is_full || mem->rs_ring || mem->rs_shift_skip || mem->conv_span || get_shift_extra() || get_replay_move()) {
         return 0;
     }
     const llama_ubatch & ubatch = get_ubatch();
@@ -4802,6 +4897,9 @@ const char * llama_memory_recurrent::tree1seq_unsupported() const {
     }
     if (is_empty()) {
         return nullptr;
+    }
+    if (gdn_replay_one) {
+        return "one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE) not supported by TREE1SEQ";
     }
     if (!tree1seq_arch_ok) {
         return "recurrent architecture not supported by TREE1SEQ (only Qwen3.5 / Qwen3-Next GDN)";

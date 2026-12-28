@@ -446,7 +446,9 @@ gated_delta_net_cuda_v16(const float * q,
     }
 
     if constexpr (emit_ingredients_t) {
-        store_state_block(fin_dst ? fin_dst : state_f + ingr_region);
+        if (!state_src.no_final) {
+            store_state_block(fin_dst ? fin_dst : state_f + ingr_region);
+        }
     } else if constexpr (!keep_rs_t) {
         store_state_block(state_f);
     }
@@ -768,14 +770,18 @@ bool ggml_cuda_gated_delta_net_v16_try(
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K, const int32_t * slot_rows,
         int ingr_w, int64_t ingr_region,
-        const ggml_cuda_gated_delta_net_state_src & state_src, ggml_cuda_pool * pool, cudaStream_t stream,
+        const ggml_cuda_gated_delta_net_state_src & state_src_in, ggml_cuda_pool * pool, cudaStream_t stream,
         bool record_ingr) {
     using namespace gdn_v16;
+    ggml_cuda_gated_delta_net_state_src state_src = state_src_in;
     const int raw_mode = v16_mode();
     if (raw_mode == 0) {
         return false;
     }
     const int mode = (raw_mode < 0) ? (emit_ingr ? 1 : 0) : raw_mode;
+    if (mode != 1) {
+        state_src.no_final = 0; // the check compares that block too
+    }
     if (mode <= 0 || S_v != 128 || n_tokens < 1 || (emit_ingr && !keep_rs)) {
         return false;
     }

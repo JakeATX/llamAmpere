@@ -871,6 +871,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: gdn_replay is not supported with tensor split yet, using snapshot rollback\n", __func__);
             cparams.gdn_replay = false;
         }
+    } else if (!cparams.gdn_replay && cparams.n_rs_seq > 0 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            llama_memory_recurrent::replay_one_wanted(model.arch)) {
+        cparams.gdn_replay = true; // one state and the inputs of the last n_rs_seq tokens in place of 1 + n_rs_seq states
     }
 
     cparams.n_threads            = params.n_threads;

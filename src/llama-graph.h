@@ -480,6 +480,10 @@ public:
     std::vector<int32_t *>     rs_wr_conv_host; // fill_s_copy scratch: host data of rs_wr_conv[j]
     ggml_tensor * rs_old_src = nullptr; // I32 [n_older]: older-group rows to carry for seqs whose data moves cells
     ggml_tensor * rs_old_dst = nullptr; // I32 [n_older]
+    // [TAG_GDN_REPLAY_MOVE] conv rows only (build_rs_conv), nullptr when no extra cell moves; their number follows from n_rs, n_seqs and
+    // the ubatch width, which can_reuse checks
+    ggml_tensor * rs_mv_src  = nullptr; // I32 [n_moved]
+    ggml_tensor * rs_mv_dst  = nullptr; // I32 [n_moved]
 
     // --gdn-replay, ubatches of n >= n_rs_seq tokens (every speculative verify): the pending rollback
     // is data, not topology, so one graph serves every round. s_copy_conv = s_copy + replay_len *

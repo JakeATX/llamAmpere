@@ -23,11 +23,14 @@
 //      one decode per seq. LLAMA_TEST_LANES_ROUNDS=N sets the rounds per configuration (default 60), _SEED the first seed.
 //      LLAMA_TEST_LANES_LAYERS=N compares only the rows of the first N recurrent layers and no logits: for a real model on
 //      a card, where the width of a batch changes the rounding and the difference grows with the depth.
-//      LLAMA_TEST_LANES_RANDOM=replay runs only E, F, G and I (also for models without replay lanes), =copies only G and I with
+//      LLAMA_TEST_LANES_RANDOM=replay runs only E to I (also for models without replay lanes), =copies only G, H and I with
 //      gdn_replay off (1 + n_rs_seq states per seq).
+//   H. a state saved some tokens back (LLAMA_STATE_SEQ_FLAGS_BACK) is that of a text that ends there.
 //   I. the ubatches of one batch are tried in order before the first one runs. In that trial a seq leaves its cell, and a copied
 //      seq of the next ubatch gets it: the cell still holds the first seq and must not be marked as cleared.
 //      Here and before every joint batch of G the trial alone is also run: it must leave the whole cell table as it was.
+// Then the same two runs with one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE=1): the logits must be those of the
+// runs with two.
 // With LLAMA_GDN_REPLAY_SHORT=1 in the environment the test also runs a third child, lanes on with
 // LLAMA_GDN_REPLAY_SHORT_JOIN=0 (short rounds split), and needs: off == split == joined (logits) and more joint
 // ubatches when joined than split.
@@ -38,6 +41,7 @@
 
 #include "../src/llama-batch.h"
 #include "../src/llama-context.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model.h"
@@ -246,7 +250,7 @@ static double seq_diff(const llama_memory_recurrent & mj, const llama_memory_rec
             const ggml_tensor * tj = mj.s_ckpt_l[il];
             const ggml_tensor * ta = ma.s_ckpt_l[il];
             const size_t row = tj->nb[1];
-            if (!mj.s_stale[q]) {
+            if (!mj.s_stale[q] && !mj.gdn_replay_one) {
                 check("state", mj.s_l[il], ma.s_l[il], cj * row, ca * row, row);
             }
             check("checkpoint", tj, ta, cj * row, ca * row, row);
@@ -679,7 +683,65 @@ static bool run_random(const common_params & params, llama_model * model, int n_
     return true;
 }
 
-// scenarios E, F, G
+// scenario H: LLAMA_STATE_SEQ_FLAGS_BACK(n) saves the state of n tokens ago. The text goes on from it after other tokens; the
+// other side has only read the text up to there
+static bool run_back(const common_params & params, llama_model * model, int n_vocab) {
+    const int n_text = 23;
+    bool ok_all = true;
+    for (const uint32_t n_pend : { 0u, 1u }) {
+        for (uint32_t back = 1; back + n_pend <= K; ++back) {
+            llama_context_ptr ctx[2] = { llama_context_ptr(make_ctx(params, model, 64, true)), llama_context_ptr(make_ctx(params, model, 64, true)) };
+            if (!ctx[0] || !ctx[1]) {
+                return false;
+            }
+            auto read = [&](llama_context * c, int s, uint32_t seed, int p0, int p1) {
+                llama_batch batch = llama_batch_init(64, 0, 1);
+                for (int p = p0; p < p1; ++p) {
+                    common_batch_add(batch, (llama_token) (((seed + (uint32_t) p) * 2654435761u >> 9) % (uint32_t) n_vocab), p, { s }, true);
+                }
+                const bool ok = llama_decode(c, batch) == 0;
+                llama_batch_free(batch);
+                return ok;
+            };
+            const int n_keep = n_text - (int) (back + n_pend);
+            llama_context * a = ctx[0].get();
+            llama_context * b = ctx[1].get();
+            bool ok = read(a, 0, 5, 0, 9) && read(b, 0, 5, 0, 9) && read(a, 1, 77, 0, n_text) && read(b, 1, 77, 0, n_keep) &&
+                (n_pend == 0 || llama_memory_seq_rm(llama_get_memory(a), 1, n_text - (int) n_pend, -1));
+            if (ok && llama_state_seq_back_max(a, 1) < (int32_t) back) {
+                fprintf(stderr, "scenario H: %u back (%u pending): not kept, at most %d\n", back, n_pend, llama_state_seq_back_max(a, 1));
+                ok_all = ok_all && llama_state_seq_back_max(a, -1) == 0; // a layout without it says so from the start
+                continue;
+            }
+            const llama_state_seq_flags fl = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+            std::vector<uint8_t> data(ok ? llama_state_seq_get_size_ext(a, 1, fl | LLAMA_STATE_SEQ_FLAGS_BACK(back)) : 0);
+            ok = ok && llama_state_seq_get_data_ext(a, data.data(), data.size(), 1, fl | LLAMA_STATE_SEQ_FLAGS_BACK(back)) == data.size() &&
+                read(a, 1, 1234, n_text - (int) n_pend, n_text + 9) && llama_state_seq_set_data_ext(a, data.data(), data.size(), 1, fl) == data.size() &&
+                llama_memory_seq_rm(llama_get_memory(a), 1, n_keep, -1);
+            for (const int n : { 2, 9 }) {
+                const int p0 = n_keep + (n == 2 ? 0 : 2);
+                ok = ok && read(a, 1, 99, p0, p0 + n) && read(b, 1, 99, p0, p0 + n);
+                std::string  what;
+                // right after the restore the kept history is shorter on this side (fewer tokens can be taken back), so only the
+                // logits are compared there; 7 tokens later all rows are
+                double d = INFINITY;
+                if (ok && n == 2) {
+                    what = "logits";
+                    d = logits_diff(llama_get_logits_ith(a, -1), llama_get_logits_ith(b, -1), (size_t) n_vocab);
+                } else if (ok) {
+                    d = seq_diff(*get_recr(a), *get_recr(b), 1, moved_tol(), what);
+                }
+                if (d > moved_tol()) {
+                    ok_all = false;
+                    fprintf(stderr, "FAIL: scenario H: %u back (%u pending), then %d tokens: %s%s, relative difference %.1e\n", back, n_pend, n, ok ? "wrong " : "a call failed", what.c_str(), d);
+                }
+            }
+        }
+    }
+    fprintf(stderr, "scenario H: a state some tokens back: %s\n", ok_all ? "right" : "WRONG");
+    return ok_all;
+}
+
 // scenario I: seqs 2, 1, 3 and 0 start in this order and decode short rounds, then seq 1 becomes a copy of seq 0 and shares its
 // cell. One batch with seqs 2 and 3 and then seq 0 is two ubatches with one cache per seq (a ubatch takes the seqs in rising
 // order): in the first one seq 3 moves next to seq 2, in the second one seq 0 leaves the shared cell for the one seq 3 had
@@ -753,20 +815,23 @@ static bool run_trial(const common_params & params, llama_model * model, int n_v
     return ok;
 }
 
+// scenarios E to I
 static bool run_cells(const common_params & params, llama_model * model, int n_vocab) {
-    bool cells_ok = run_trial(params, model, n_vocab);
     // E, F: cells that move
+    bool cells_ok = run_trial(params, model, n_vocab);
+    cells_ok = run_back(params, model, n_vocab) && cells_ok;
     for (const between_case & bc : between_cases) {
         if (test_copies()) {
             break;
         }
-        if (bc.n_later > 0 && bc.n_tokens < K && llama_memory_recurrent::replay_static_width(bc.n_tokens, K)) {
-            // LLAMA_GDN_REPLAY_SHORT=1: such a round moves the checkpoint, so nothing before it can be taken back
+        between_run joint { llama_context_ptr(make_ctx(params, model, 64, true)), n_vocab, false };
+        between_run alone { llama_context_ptr(make_ctx(params, model, 64, true)), n_vocab, true  };
+        if (bc.n_later > 0 && bc.n_tokens < K && joint.ctx &&
+                llama_memory_recurrent::replay_static_width(bc.n_tokens, K, get_recr(joint.ctx.get())->gdn_replay_one)) {
+            // LLAMA_GDN_REPLAY_SHORT=1, LLAMA_GDN_REPLAY_ONE=1: such a round moves the checkpoint, so nothing before it can be taken back
             fprintf(stderr, "scenario %s: no such rollback behind a short static round\n", bc.name);
             continue;
         }
-        between_run joint { llama_context_ptr(make_ctx(params, model, 64, true)), n_vocab, false };
-        between_run alone { llama_context_ptr(make_ctx(params, model, 64, true)), n_vocab, true  };
         std::vector<uint32_t> last;
         if (!joint.ctx || !alone.ctx || !joint.prepare(bc, last) || !alone.prepare(bc, last)) {
             fprintf(stderr, "FAIL: scenario %s did not run\n", bc.name);
@@ -977,12 +1042,15 @@ static int run_child(const common_params & params, llama_model * model, const ch
 }
 
 #ifndef _WIN32
-static bool spawn(char ** argv, const char * lanes, const std::string & path, const char * join = nullptr) {
+static bool spawn(char ** argv, const char * lanes, const std::string & path, const char * join = nullptr, const char * move = nullptr) {
     const pid_t pid = fork();
     if (pid == 0) {
         setenv("LLAMA_GDN_REPLAY_LANES", lanes, 1);
         if (join != nullptr) {
             setenv("LLAMA_GDN_REPLAY_SHORT_JOIN", join, 1);
+        }
+        if (move != nullptr) {
+            setenv("LLAMA_GDN_REPLAY_MOVE", move, 1);
         }
         setenv("LLAMA_TEST_LANES_DUMP", path.c_str(), 1);
         execv("/proc/self/exe", argv);
@@ -1022,10 +1090,12 @@ int main(int argc, char ** argv) {
         const std::string p_off = base + ".off";
         const std::string p_on  = base + ".on";
         const std::string p_spl = base + ".split";
+        const std::string p_grd = base + ".guard"; // lanes on, LLAMA_GDN_REPLAY_MOVE=0: no ubatch spans the cell of another seq
         const char *      sh    = getenv("LLAMA_GDN_REPLAY_SHORT");
         const bool        short_on = sh != nullptr && strcmp(sh, "1") == 0;
         // with SHORT=1: lanes on runs joined (SHORT_JOIN=1) and split (SHORT_JOIN=0); without it the env is left alone
         if (!spawn(argv, "0", p_off) || !spawn(argv, "1", p_on, short_on ? "1" : nullptr) ||
+                !spawn(argv, "1", p_grd, short_on ? "1" : nullptr, "0") ||
                 (short_on && !spawn(argv, "1", p_spl, "0"))) {
             fprintf(stderr, "FAIL: a child run failed\n");
             return 1;
@@ -1039,12 +1109,16 @@ int main(int argc, char ** argv) {
         uint64_t j_spl = 0;
         uint64_t b_spl = 0;
         std::vector<float> spl;
-        const bool ok_load = load(p_off, j_off, b_off, off) && load(p_on, j_on, b_on, on) &&
+        uint64_t j_grd = 0;
+        uint64_t b_grd = 0;
+        std::vector<float> grd;
+        const bool ok_load = load(p_off, j_off, b_off, off) && load(p_on, j_on, b_on, on) && load(p_grd, j_grd, b_grd, grd) &&
                              (!short_on || load(p_spl, j_spl, b_spl, spl));
         remove(p_off.c_str());
         remove(p_on.c_str());
         remove(p_spl.c_str());
-        if (!ok_load || off.size() != on.size() || off.empty() || (short_on && spl.size() != off.size())) {
+        remove(p_grd.c_str());
+        if (!ok_load || off.size() != on.size() || grd.size() != off.size() || off.empty() || (short_on && spl.size() != off.size())) {
             fprintf(stderr, "FAIL: dumps missing or of different size\n");
             return 1;
         }
@@ -1073,8 +1147,11 @@ int main(int argc, char ** argv) {
         // LLAMA_TEST_LANES_TOL (absolute)
         const char *  tol_env = getenv("LLAMA_TEST_LANES_TOL");
         const double  tol     = tol_env ? atof(tol_env) : 0.0;
-        // scenario C (unified, seq 1 with a pending replay) must hit the bystander cut with lanes on
-        bool ok = j_off == 0 && j_on > 0 && b_off == 0 && b_on > 0 && d.max_diff <= tol;
+        // scenario C (unified, seq 1 idle) must hit the bystander cut with LLAMA_GDN_REPLAY_MOVE=0, and only then
+        const diff_stats dg = compare(off, grd);
+        printf("LLAMA_GDN_REPLAY_MOVE=0: %zu differ, max diff %.3e; joint ubatches %llu, bystander cuts %llu\n",
+                dg.n_diff, dg.max_diff, (unsigned long long) j_grd, (unsigned long long) b_grd);
+        bool ok = j_off == 0 && j_on > 0 && b_off == 0 && b_on == 0 && d.max_diff <= tol && dg.max_diff <= tol && b_grd > 0 && j_grd <= j_on;
         if (short_on) {
             // short join: same logits as the split runs, and the short rounds of D (and C) add joint ubatches
             const diff_stats ds = compare(off, spl);
@@ -1083,7 +1160,22 @@ int main(int argc, char ** argv) {
                    "joint ubatches: split %llu, joined %llu; bystander cuts: split %llu\n",
                     ds.n_diff, ds.max_diff, dj.n_diff, dj.max_diff, (unsigned long long) j_spl, (unsigned long long) j_on,
                     (unsigned long long) b_spl);
-            ok = ok && j_spl > 0 && j_on > j_spl && b_spl > 0 && ds.max_diff <= tol && dj.max_diff <= tol;
+            ok = ok && j_spl > 0 && j_on > j_spl && b_spl == 0 && ds.max_diff <= tol && dj.max_diff <= tol;
+        }
+        for (const char * lanes : { "0", "1" }) {
+            const std::string p_one = base + ".one";
+            uint64_t j_one = 0;
+            uint64_t b_one = 0;
+            std::vector<float> one;
+            setenv("LLAMA_GDN_REPLAY_ONE", "1", 1);
+            const bool ran = spawn(argv, lanes, p_one) && load(p_one, j_one, b_one, one) && one.size() == off.size();
+            unsetenv("LLAMA_GDN_REPLAY_ONE");
+            remove(p_one.c_str());
+            const diff_stats d1 = ran ? compare(lanes[0] == '0' ? off : on, one) : diff_stats();
+            printf("one state per sequence, lanes %s: %s, %zu differ, max diff %.3e; joint ubatches %llu\n", lanes, ran ? "ran" : "FAIL: did not run",
+                    d1.n_diff, d1.max_diff, (unsigned long long) j_one);
+            // one state joins the short rounds too, so with lanes only SHORT=1 gives the same ubatches to compare with
+            ok = ok && ran && ((lanes[0] == '1' && !short_on) || d1.max_diff <= tol);
         }
         printf("%s\n", ok ? "OK" : "FAIL");
         return ok ? 0 : 1;

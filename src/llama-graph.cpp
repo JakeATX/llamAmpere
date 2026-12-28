@@ -1014,6 +1014,11 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
         m->fill_rs_shift(data, (int32_t *) rs_old_src->data, (int32_t *) rs_old_dst->data);
     }
 
+    if (rs_mv_src != nullptr && rs_mv_src->buffer) { // [TAG_GDN_REPLAY_MOVE]
+        GGML_ASSERT(ggml_backend_buffer_is_host(rs_mv_src->buffer) && ggml_backend_buffer_is_host(rs_mv_dst->buffer));
+        m->fill_replay_move(data, (int32_t *) rs_mv_src->data, (int32_t *) rs_mv_dst->data);
+    }
+
     // [TAG_GDN_REPLAY_LANES] per-lane replay: lane i reads its own (r, S, stale) through lane_seq(i).
     // With replay_noprefix and the separate-replay form (LLAMA_GDN_REPLAY_FOLD=0) the graph drops replay_w (replay_w->buffer ==
     // nullptr) while still reading s_copy_conv and s_copy_pair. The folded form keeps it: the fill below writes all zeros
@@ -1029,8 +1034,9 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy_conv->buffer));
         int32_t *     conv = (int32_t *) s_copy_conv->data;
         const int64_t off  = (int64_t) m->get_replay_len() * m->get_size();
+        const int64_t n_main = s_copy_conv_main->ne[0];
         for (int64_t i = 0; i < n_rs; ++i) {
-            conv[i] = (int32_t) (data[i] + off);
+            conv[i] = (int32_t) (data[i] + (i < n_main ? off : 0)); // an extra cell moves plane 0 to plane 0
         }
     }
     if (replay_w != nullptr && (replay_w->buffer || (s_copy_pair != nullptr && s_copy_pair->buffer))) {
@@ -1146,7 +1152,7 @@ void llm_graph_input_rs::set_input_shift(const llama_memory_recurrent_context * 
         const int64_t plane0 = !m->get_gdn_replay() ? 0 :
             (int64_t) (lanes ? m->replay_len_seq(m->lane_seq((int) s)) : m->get_replay_len()) * mem_size;
         uint32_t n_move = snap_shift;
-        if (lanes && m->get_gdn_replay() && llama_memory_recurrent::replay_short_join()) {
+        if (lanes && m->get_gdn_replay() && llama_memory_recurrent::replay_short_join(m->get_replay_one())) {
             // a joined short static round: lanes differ in r, so lane s has K - max(n, r_s) older groups
             // (plane r_s + j <= K - 1); the surplus groups are self-copies, as in the non-replay form below
             const uint32_t r_s = m->replay_len_seq(m->lane_seq((int) s));
@@ -1202,8 +1208,8 @@ bool llm_graph_input_rs::replay_reusable(const llama_memory_recurrent_context * 
     replay_len = r;
     ckpt_span  = S;
     s_stale    = z;
-    span_new   = llama_memory_recurrent::replay_span_new(S, r, n, m->get_n_rs_seq());
-    return llama_memory_recurrent::replay_static_width(n, m->get_n_rs_seq());
+    span_new   = llama_memory_recurrent::replay_span_new(S, r, n, m->get_n_rs_seq(), m->get_replay_one());
+    return llama_memory_recurrent::replay_static_width(n, m->get_n_rs_seq(), m->get_replay_one());
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
@@ -12087,7 +12093,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     // Must agree with llm_build_delta_net_base::build_recurrent_attn's bookkeeping.
     {
         const uint32_t n_seq_tokens = n_seqs > 0 ? (uint32_t) (ubatch.n_tokens / n_seqs) : 0;
-        inp->span_new = llama_memory_recurrent::replay_span_new(inp->ckpt_span, inp->replay_len, n_seq_tokens, mctx_cur->get_n_rs_seq());
+        inp->span_new = llama_memory_recurrent::replay_span_new(inp->ckpt_span, inp->replay_len, n_seq_tokens, mctx_cur->get_n_rs_seq(), mctx_cur->get_replay_one());
     }
 
     if (inp->snap_shift > 0) {
@@ -12098,7 +12104,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     // --gdn-replay: a ubatch that fills the ring (or, opt-in, a short verify round) takes the
     // rollback-independent graph (see replay_w)
     if (mctx_cur->get_gdn_replay() && n_seqs > 0 &&
-            llama_memory_recurrent::replay_static_width(ubatch.n_tokens / n_seqs, mctx_cur->get_n_rs_seq())) {
+            llama_memory_recurrent::replay_static_width(ubatch.n_tokens / n_seqs, mctx_cur->get_n_rs_seq(), mctx_cur->get_replay_one())) {
         inp->s_copy_conv = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
         ggml_set_input(inp->s_copy_conv);
         ggml_set_name(inp->s_copy_conv, "rs_s_copy_conv");
@@ -12128,6 +12134,20 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
             inp->fast_s_wr = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
             ggml_set_input(inp->fast_s_wr);
             ggml_set_name(inp->fast_s_wr, "rs_fast_s_wr");
+        }
+    }
+
+    // [TAG_GDN_REPLAY_MOVE] the conv rows are then read by index, also outside the static graph
+    if (const uint32_t n_moved = mctx_cur->get_n_moved(); n_moved > 0) {
+        inp->rs_mv_src = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_moved);
+        inp->rs_mv_dst = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_moved);
+        ggml_set_input(inp->rs_mv_src);
+        ggml_set_input(inp->rs_mv_dst);
+        if (inp->s_copy_conv == nullptr) {
+            inp->s_copy_conv = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs);
+            ggml_set_input(inp->s_copy_conv);
+            ggml_set_name(inp->s_copy_conv, "rs_s_copy_conv");
+            inp->s_copy_conv_main = ggml_view_1d(ctx0, inp->s_copy_conv, n_seqs, 0);
         }
     }
 
@@ -12317,6 +12337,21 @@ ggml_tensor * llm_graph_context::build_rs_conv(
         return build_rs(inp, s, state_size, n_seqs);
     }
     const auto * kv_state = inp->mctx;
+    // [TAG_GDN_REPLAY_MOVE] read the rows that move before build_rs writes any, store them after its extra-state copy
+    ggml_tensor * states = nullptr;
+    ggml_tensor * moved  = nullptr;
+    auto gather_moved = [&]() {
+        if (inp->rs_mv_src != nullptr) {
+            states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+            moved  = ggml_get_rows(ctx0, states, inp->rs_mv_src);
+            ggml_build_forward_expand(gf, moved);
+        }
+    };
+    auto store_moved = [&]() {
+        if (moved != nullptr) {
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, states, moved, inp->rs_mv_dst));
+        }
+    };
     if (inp->hydra_full != nullptr) {
         const std::pair<const ggml_tensor *, size_t> gather_key = {
             s->view_src != nullptr ? s->view_src : s,
@@ -12324,13 +12359,18 @@ ggml_tensor * llm_graph_context::build_rs_conv(
         };
         ggml_tensor *& all = inp->hydra_full->gathered_conv[gather_key];
         if (all == nullptr) {
+            gather_moved();
             all = build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, (int32_t) inp->hydra_full->n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z());
+            store_moved();
         }
         return ggml_view_2d(ctx0, all, state_size, n_seqs, all->nb[1], inp->hydra_s0 * all->nb[1]);
     }
-    return build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, n_seqs,
+    gather_moved();
+    ggml_tensor * out = build_rs(s, inp->s_copy_conv, inp->s_copy_conv_main, state_size, n_seqs,
                     inp->n_rs_eff(), inp->head_eff(), kv_state->get_size(), kv_state->get_rs_z());
+    store_moved();
+    return out;
 }
 
 void llm_graph_context::build_conv_state_store(

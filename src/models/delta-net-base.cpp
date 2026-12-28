@@ -978,6 +978,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     // the rollback-independent verify graph (see below) has the checkpoint rows gathered into `s`
     // already, through the state/checkpoint pair, and never reads s_ckpt
     const bool replay_static = inp->replay_w != nullptr; // n >= K, or a short round under LLAMA_GDN_REPLAY_SHORT=1
+    // [GDNONE] the state rows are the checkpoint rows: every width is static, the state after the ubatch is not kept
+    const bool one = mctx_cur->get_replay_one();
+    GGML_ASSERT(!one || replay_static);
     ggml_tensor * s_ckpt = nullptr;
     if (!replay_static) {
         s_ckpt = build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs);
@@ -1046,7 +1049,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // [#87] single-consumer state read still plan it, and n <= K still takes the checkpoint block from the op.
         // Dropping the prefix here cost those two paths on every GDN layer. Only the separate-replay form
         // (LLAMA_GDN_REPLAY_FOLD=0) still skips its masked replay call below.
-        replay_fold = fold_env && n <= 2 * K;
+        // [GDNONE] every follow-up has a pending replay: below 64 tokens the main call takes the token-by-token kernels
+        // anyway (the chunked one starts at 64), so the slots go into it and save the launch in front of it
+        replay_fold = fold_env && (n <= 2 * K || (one && n < 64));
         if (inp->replay_noprefix && !replay_fold) {
             // [FOLDAHEAD] every lane's mask is all zero (the accepted prefix was folded into the checkpoint ahead of
             // this round, or nothing is pending): the masked replay would return `s` bit-exact, so it is skipped and
@@ -1071,8 +1076,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
                 ggml_gated_delta_net(ctx0, k_b, k_b, v_b, g_b, b_b, s, /*K=*/1, /*emit_mode=*/0), (int64_t) K);
         }
         // the checkpoint rows' own bookkeeping (cleared row, extra states of moved cells), without
-        // gathering the ubatch's rows: the getter hands back an empty view
-        ggml_build_forward_expand(gf, build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs,
+        // gathering the ubatch's rows: the getter hands back an empty view. [GDNONE] `s` came from these rows, done there
+        if (!one) ggml_build_forward_expand(gf, build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs,
             [](ggml_context * ctx, ggml_tensor * states, ggml_tensor *) {
                 return ggml_view_2d(ctx, states, states->ne[0], 0, states->nb[1], 0);
             }));
@@ -1190,7 +1195,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const bool cache_on_gpu = cparams.offload_kqv && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
         ssm_states_all->buffer != nullptr && !ggml_backend_buffer_is_host(ssm_states_all->buffer) &&
         ckpt_all->buffer != nullptr && !ggml_backend_buffer_is_host(ckpt_all->buffer);
-    const bool state_dst = state_dst_on && reorder_reason == nullptr && cache_on_gpu &&
+    const bool state_dst = state_dst_on && !one && reorder_reason == nullptr && cache_on_gpu &&
         ssm_states_all->type == GGML_TYPE_F32 && ckpt_all->type == GGML_TYPE_F32 &&
         ggml_row_size(ssm_states_all->type, hparams.n_embd_s(il)) == ssm_states_all->nb[1] &&
         ssm_states_all->nb[1] == ckpt_all->nb[1] && hparams.n_embd_s(il) == S_v * S_v * H_v;
@@ -1198,7 +1203,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     // the trailing final-state block -> s_l (single row, no widening).
     ggml_tensor * final_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(il), n_seqs,
         ssm_states_all->nb[1], (size_t) kv_head * state_row_bytes);
-    if (state_dst) {
+    if (one) {
+        // nothing: ckpt_new below is all there is to store
+    } else if (state_dst) {
         ggml_tensor * ckpt_dst = ckpt_from_op ? ggml_view_2d(ctx0, ckpt_all, hparams.n_embd_s(il), n_seqs,
             ckpt_all->nb[1], (size_t) kv_head * state_row_bytes) : nullptr;
         // gdn_out can already be in gf here (the ingredient-ring copy above reads a view of it). Expanding it again after

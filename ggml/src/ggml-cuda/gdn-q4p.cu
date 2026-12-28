@@ -520,11 +520,13 @@ q4p_gdnr_kernel(
         float * final_slot = slot_rows != nullptr
             ? state_f + (int64_t) slot_rows[sequence] * (H * S_v * S_v) + (int64_t) h_idx * S_v * S_v
             : (fin_dst ? fin_dst : state_f + ingr_region) + ((int64_t) sequence * H + h_idx) * S_v * S_v;
+        if (!state_src.no_final) {
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
+            for (int c = 0; c < NC; ++c) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                q4p_gdnr_stcs(final_slot + (int64_t) (col0 + c) * S_v + r * 32 + lane, s_shard[c][r]);
+                for (int r = 0; r < 4; ++r) {
+                    q4p_gdnr_stcs(final_slot + (int64_t) (col0 + c) * S_v + r * 32 + lane, s_shard[c][r]);
+                }
             }
         }
     } else if constexpr (!keep_rs_t) {
@@ -834,10 +836,14 @@ bool ggml_cuda_q4p_gdnr_try(
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K, const int32_t * slot_rows,
         int ingr_w, int64_t ingr_region,
-        const ggml_cuda_gated_delta_net_state_src & state_src,
+        const ggml_cuda_gated_delta_net_state_src & state_src_in,
         const ggml_cuda_q4p_gdn_norm_epilogue * norm_epi,
         ggml_cuda_pool * pool, cudaStream_t stream) {
     const int mode = ggml_cuda_q4p_gdnr_mode();
+    ggml_cuda_gated_delta_net_state_src state_src = state_src_in;
+    if (mode == 2) {
+        state_src.no_final = 0; // the check compares that block too
+    }
     if (mode == 0 || S_v != 128 || n_tokens < 1 || n_tokens > Q4P_GDNR_MAX_T || H < 1 || n_seqs < 1) {
         return false;
     }

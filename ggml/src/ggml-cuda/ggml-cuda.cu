@@ -11030,6 +11030,27 @@ static int ggml_cuda_gdn_replay_direct_cpy(const ggml_cgraph * cgraph, int gi, s
     return ci;
 }
 
+// [GDNONE] no node reads bytes [off, off + size) of gdn's output
+static bool ggml_cuda_gdn_block_unread(const ggml_cgraph * cgraph, int gi, size_t off, size_t size) {
+    const ggml_tensor * gdn = cgraph->nodes[gi];
+    for (int k = gi + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        for (int si = 0; si < GGML_MAX_SRC; ++si) {
+            const ggml_tensor * src = n->src[si];
+            if (src == nullptr || (src != gdn && src->view_src != gdn)) {
+                continue;
+            }
+            const bool is_view = (n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE) && n->view_src == gdn;
+            const ggml_tensor * r = is_view ? n : src;
+            const size_t s0 = r == gdn ? 0 : r->view_offs;
+            if (s0 < off + size && off < s0 + ggml_nbytes(r)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // fills cuda_ctx->gdn_replay_directs and marks the cpy nodes the evaluation skips (in `skip`, sized like the graph)
 static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
                                              std::vector<uint8_t> & skip) {
@@ -11117,7 +11138,8 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
             }
         }
         const int fi = sd_fin ? INT_MAX : ggml_cuda_gdn_replay_direct_cpy(cgraph, gi, fin_off, D * n_seqs);
-        if (fi < 0 || (multi && !sd_fin && !srcs_clear(cgraph->nodes[fi]->src[1]))) {
+        const bool no_final = fi < 0 && ggml_cuda_gdn_block_unread(cgraph, gi, fin_off, D * n_seqs * sizeof(float));
+        if ((fi < 0 && !no_final) || (multi && !sd_fin && fi >= 0 && !srcs_clear(cgraph->nodes[fi]->src[1]))) {
             if (dbg) {
                 if (ggml_cuda_gdn_direct_debug(gdn, fi < 0 ? "skip, final cpy not matched" : "skip, final dst overlaps a src") && fi < 0) {
                     for (int k = gi + 1; k < cgraph->n_nodes && k < gi + 40; ++k) {
@@ -11161,8 +11183,10 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
             e.final_dst = (float *) sd_fin->data;
             e.ckpt_dst  = sd_ckpt ? (float *) sd_ckpt->data : nullptr;
         } else {
-            e.final_dst = (float *) cgraph->nodes[fi]->src[1]->data;
-            skip[fi]    = 1;
+            if (fi >= 0) { // else final_dst stays nullptr: no node reads the block, the kernel does not store it
+                e.final_dst = (float *) cgraph->nodes[fi]->src[1]->data;
+                skip[fi]    = 1;
+            }
             if (ci >= 0) {
                 e.ckpt_dst = (float *) cgraph->nodes[ci]->src[1]->data;
                 skip[ci]   = 1;
@@ -11177,8 +11201,8 @@ static void ggml_cuda_gdn_replay_direct_plan(ggml_backend_cuda_context * cuda_ct
     static bool logged = false;
     if (!logged && !cuda_ctx->gdn_replay_directs.empty()) {
         logged = true;
-        GGML_LOG_INFO("[GDNDIRECT] %zu gated_delta_net calls store final state%s%s in the cache\n",
-            cuda_ctx->gdn_replay_directs.size(), cuda_ctx->gdn_replay_directs[0].ckpt_dst ? " and checkpoint" : "",
+        GGML_LOG_INFO("[GDNDIRECT] %zu gated_delta_net calls store %s%s%s in the cache\n",
+            cuda_ctx->gdn_replay_directs.size(), cuda_ctx->gdn_replay_directs[0].final_dst == nullptr ? "no final state" : "final state", cuda_ctx->gdn_replay_directs[0].ckpt_dst ? " and checkpoint" : "",
             cuda_ctx->gdn_replay_directs[0].ingr_dst ? " and ingredient slots" : "");
     }
     static bool logged_multi = false;
