@@ -32,7 +32,8 @@ static void amp_q8v_launch(amp_mv_args & m, const char * x, const int K, const s
     CUDA_CHECK(cudaGetLastError());
 }
 
-// The rows that run at once with P warps and R rows per block: 32 warps fit on an SM. Rows that all start together or fill several rounds are fastest
+// Which block is fastest, 14 shapes measured in alternating order (RTX 3090, 300 W): four warps, one row for K from 3072 on, two for shorter rows (up to 15% apart). Only a
+// matrix that needs more than half and at most all warps of the card (32 per SM) is better off with two warps and two rows, 2816 x 2048: 11.7 instead of 12.3 us
 template <bool grouped>
 static void amp_q8v_products(ggml_backend_cuda_context & ctx, amp_mv_args & m, const char * x, const int K, const size_t row_bytes) {
     const uint32_t warps = 32u*ggml_cuda_info().devices[ctx.device].nsm;
@@ -40,12 +41,12 @@ static void amp_q8v_products(ggml_backend_cuda_context & ctx, amp_mv_args & m, c
     for (int k = 0; k < m.n; ++k) {
         rows += m.m[k].nrows;
     }
-    if (rows <= warps/2) {
-        amp_q8v_launch<4, 2, 0, grouped>(m, x, K, row_bytes, GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
-    } else if (rows > warps && rows <= warps/2*3) {
-        amp_q8v_launch<2, 3, 0, grouped>(m, x, K, row_bytes, GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
-    } else {
+    if (rows > warps/2 && rows <= warps) {
         amp_q8v_launch<2, 2, 0, grouped>(m, x, K, row_bytes, GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
+    } else if (K < 3072) {
+        amp_q8v_launch<4, 2, 0, grouped>(m, x, K, row_bytes, GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
+    } else {
+        amp_q8v_launch<4, 1, 0, grouped>(m, x, K, row_bytes, GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream());
     }
 }
 
@@ -102,12 +103,7 @@ bool ggml_cuda_amp_q8v_glu(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if ((const char *) glu->data < act + ggml_nbytes(x) && act < (const char *) glu->data + ggml_nbytes(glu)) {
         act = ggml_cuda_amp_act(ctx, x, GGML_CUDA_AMP_FMT_F32, local, ggml_cuda_amp_pf_rows(ctx.device, up, gate));
     }
-    const int K = (int) up->ne[0];
-    if (up->ne[1] > 4096) {
-        amp_q8v_launch<2, 1, 2, false>(m, act, K, up->nb[1], op, limit, ctx.stream());
-    } else {
-        amp_q8v_launch<4, 1, 2, false>(m, act, K, up->nb[1], op, limit, ctx.stream());
-    }
+    amp_q8v_launch<4, 1, 2, false>(m, act, (int) up->ne[0], up->nb[1], op, limit, ctx.stream());
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_Q8V] Q8_0 gate, up and GLU of one token on F32 values in one launch (first: %s, K %lld, %lld rows); GGML_CUDA_AMP_Q8V=0 turns it off\n",
