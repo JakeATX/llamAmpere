@@ -34,6 +34,7 @@
 // GGML_CUDA_AIT4_BOUNDS=1 sets the plain decode thread bound to 384 for a larger register budget.
 #include "ait.cuh"
 #include "allreduce-l2pf.cuh"
+#include "spin-guard.cuh"
 #include "wstable.cuh"
 #include "path-log.cuh"
 #include <atomic>
@@ -566,7 +567,9 @@ static __global__ void __launch_bounds__(CAP ? 256 : LOW || BOUNDS ? 384 : 512, 
                 __threadfence();
                 ait_st_rel(&ait_bar_gen, gen + 1);
             } else {
+                const uint32_t t0 = ggml_cuda_spin_start();
                 while (ait_ld_acq(&ait_bar_gen) == gen) {
+                    ggml_cuda_spin_check(t0);
                 }
             }
             __threadfence();
@@ -940,6 +943,14 @@ static void ait_mmv_vk(const dim3 grid, const dim3 block, cudaStream_t stream, c
     }
 }
 
+// ait_bar_cnt / ait_bar_gen exist once per card, so launches from two streams could overlap on them: the first stream
+// owns the barrier, any other stream takes the launch with the separate activation prep.
+static bool ait_barrier_claim(const int device, const cudaStream_t stream) {
+    static std::atomic<cudaStream_t> owner[GGML_CUDA_MAX_DEVICES] = {};
+    cudaStream_t cur = nullptr;
+    return owner[device].compare_exchange_strong(cur, stream) || cur == stream;
+}
+
 static int ait_plds() {
     static const int v = ait_env_int("GGML_CUDA_AIT_PLDS", 1) == 2 ? 2 : 1;
     return v;
@@ -1183,7 +1194,7 @@ static void ait_fast_nt(ggml_backend_cuda_context & ctx, const uint8_t * W, cons
     };
     if constexpr (NT == 1 || NT == 4 || NT == 5 || NT == 8) {
         if (vexp != 0 && (code != 1 || ait_plds() == 1)) {
-            if (vexp & 2) {
+            if ((vexp & 2) && ait_barrier_claim(id, stream)) {
                 ait_mmv_vk<NT, 3>(grid, block, stream, w, xq.get(), sa.get(), Y, M, K, X, l2pf, k, code, partial);
             } else {
                 k_ait_actq<NT><<<NT * S, 64, 0, stream>>>(X, W, xq.get(), sa.get(), actq_zero, M, K, k);

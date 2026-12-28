@@ -16,6 +16,7 @@
 // its wider strips stream through a ring of the routed experts' per-warp weight buffers.
 
 #include "exl3-gemv-int8.cuh"
+#include "spin-guard.cuh"
 #include "unary.cuh"
 
 namespace exl3_moe_fused {
@@ -69,8 +70,16 @@ __device__ __forceinline__ int ld_acquire(const int * p) {
     asm volatile("ld.acquire.gpu.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
+// not inlined: the start time must not cost the kernels at their register cap (moe_mix) a spill
+__device__ __noinline__ void wait_ge_slow(const int * p, int target) {
+    const uint32_t t0 = ggml_cuda_spin_start();
+    do {
+        __nanosleep(64);
+        ggml_cuda_spin_check(t0);
+    } while (ld_acquire(p) < target);
+}
 __device__ __forceinline__ void wait_ge(const int * p, int target) {
-    while (ld_acquire(p) < target) __nanosleep(64);
+    if (ld_acquire(p) < target) wait_ge_slow(p, target);
 }
 
 // 2-bit window extraction for 8 consecutive trellis positions (all 8 from two words)

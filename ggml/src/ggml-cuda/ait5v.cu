@@ -719,6 +719,7 @@ static __global__ void __launch_bounds__(256, 2) k_ait5v_prefill_imma(
                 }
             }
         }
+        __syncthreads(); // the next block overwrites s_D, which the epilogue above reads
     }
 
 #pragma unroll

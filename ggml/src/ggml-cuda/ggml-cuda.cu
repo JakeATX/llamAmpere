@@ -1187,6 +1187,12 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+// number of CUDA graph captures in progress (see ggml_cuda_lock)
+static std::atomic<int> ggml_cuda_lock_counter;
+
+// bumped when a legacy pool returns memory to the driver: a CUDA graph captured before that may hold its address
+static std::atomic<uint64_t> g_cuda_pool_leg_generation[GGML_CUDA_MAX_DEVICES];
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -1198,6 +1204,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     };
 
     ggml_cuda_buffer buffer_pool[MAX_BUFFERS] = {};
+    std::vector<ggml_cuda_buffer> overflow; // released while buffer_pool was full, not yet freed
     size_t pool_size = 0;
     size_t pool_peak = 0; // fork (ELASTICMEM): high-water bytes (slow path only)
 
@@ -1210,9 +1217,23 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         GGML_ASSERT(pool_size == 0);
     }
 
+    void note_freed() {
+        g_cuda_pool_leg_generation[device].fetch_add(1, std::memory_order_release);
+        ggml_cuda_whole_graph_note_device_pool_evict(device);
+    }
+
+    void free_overflow() {
+        for (const ggml_cuda_buffer & b : overflow) {
+            CUDA_CHECK(cudaFree(b.ptr));
+            pool_size -= b.size;
+        }
+        overflow.clear();
+    }
+
     void clear_pool() {
         ggml_cuda_set_device(device);
-        bool freed_any = false;
+        bool freed_any = !overflow.empty();
+        free_overflow();
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
@@ -1224,7 +1245,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             }
         }
         if (freed_any) {
-            ggml_cuda_whole_graph_note_device_pool_evict(device);
+            note_freed();
         }
     }
 
@@ -1314,10 +1335,13 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             }
         }
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
+        overflow.push_back({ ptr, size });
+        if (ggml_cuda_lock_counter.load(std::memory_order_relaxed) != 0) {
+            return; // the graph being captured may use ptr
+        }
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
-        pool_size -= size;
-        ggml_cuda_whole_graph_note_device_pool_evict(device);
+        free_overflow();
+        note_freed();
     }
 };
 
@@ -1729,7 +1753,6 @@ struct ggml_cuda_pool_borrowed : public ggml_cuda_pool {
 
 static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
-static std::atomic<int> ggml_cuda_lock_counter;
 
 // fork (ELASTICMEM): per-context CUDA graph exec memory estimate (measured once per graph key on first instantiate).
 #ifdef USE_CUDA_GRAPH
@@ -27290,6 +27313,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        const uint64_t pool_leg_generation = g_cuda_pool_leg_generation[cuda_ctx->device].load(std::memory_order_acquire);
+        if (graph->pool_leg_generation != pool_leg_generation) {
+            if (graph->instance != nullptr || graph->graph != nullptr) {
+                ggml_cuda_graph_invalidate_entry(graph);
+            }
+            graph->pool_leg_generation = pool_leg_generation;
+        }
         if (graph->is_enabled()) {
             // GGML_CUDA_GRAPH_WARMUP=K (default 2 = as before): capture on the K-th call, after K-1 calls in a row
             // with no property change
