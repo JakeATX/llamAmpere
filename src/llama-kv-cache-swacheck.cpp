@@ -14,7 +14,8 @@
 // this covers the descriptor, not its expansion on the card.
 // A context that reads the cache of another one and writes no cells (an MTP drafter) asks for positions the cache does
 // not hold yet: only what the sequence has is expected there, and such rows are counted as "ahead of the cache",
-// with how far ahead they were and how many of them miss anything else (those are bad as well).
+// with how far ahead they were and how many of them miss anything else (those are bad as well). A context with cells of
+// its own must hold every position up to the row's own one: there a missing newest cell is bad like any other.
 
 #include "llama-kv-cache.h"
 
@@ -157,13 +158,14 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
             }
         }
         const llama_pos p_max = cells.seq_pos_max(seq);
-        const bool ahead = p > p_max;
+        const bool ahead = other != nullptr && p > p_max;
+        const llama_pos p_have = ahead ? p_max : p;
         if (ahead) {
             ++n_ahead;
             n_ahead_far = std::max(n_ahead_far.load(), (int) (p - p_max));
         }
         for (size_t k = 0; k < seen.size(); ++k) {
-            if (!seen[k] && lo + (llama_pos) k <= p_max) {
+            if (!seen[k] && lo + (llama_pos) k <= p_have) {
                 ++missing;
                 q_miss = q_miss < 0 ? lo + (llama_pos) k : q_miss;
             }
