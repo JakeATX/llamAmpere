@@ -34,6 +34,7 @@ def make_server(monkeypatch, tmp_path, fail: str | None, n_slots: int = 2, ctx: 
     s.temperature = 0.0
     s.spec_type = "draft-mtp"
     s.spec_draft_n_max = 3
+    s.server_slots = True
     s.slot_save_path = str(tmp_path)
     s.log_path = str(tmp_path / "server.log")
     s.start()
@@ -43,7 +44,7 @@ def make_server(monkeypatch, tmp_path, fail: str | None, n_slots: int = 2, ctx: 
 def complete(s: ServerProcess, prompt, n_predict: int, slot: int = -1, cache: bool = True, stop=()):
     return s.make_request("POST", "/completion", data={
         "prompt": prompt, "n_predict": n_predict, "temperature": 0.0, "ignore_eos": True, "seed": 1,
-        "id_slot": slot, "cache_prompt": cache, "return_tokens": True, "stop": list(stop),
+        "id_slot": slot, "cache_prompt": cache, "return_tokens": True, "stop": list(stop), "loop_guard": False,
     })
 
 
@@ -158,7 +159,7 @@ def test_saved_slot_without_draft_state(monkeypatch, tmp_path):
         assert "the saved text has no drafter state" in log(s)
         r = complete(s, LONG + text, 24, 1)
         check(r, 24)
-        assert r.body["timings"]["draft_n"] > 0  # a short text is read again for the drafts
+        assert r.body["timings"].get("draft_n", 0) > 0  # a short text is read again for the drafts
     finally:
         s.stop()
 
@@ -181,7 +182,7 @@ def test_loaded_chat_keeps_its_draft_state(monkeypatch, tmp_path):
             check(r, 24)
             assert "found better prompt" in log(s) or "restored prompt" in log(s)
             assert r.body["timings"]["cache_n"] > len(LONG) // 2, "chat A was read again"
-            assert r.body["timings"]["draft_n"] > 0, "chat A lost its drafts"
+            assert r.body["timings"].get("draft_n", 0) > 0, "chat A lost its drafts"
             return
         finally:
             s.stop()
@@ -192,28 +193,30 @@ def test_loaded_chat_keeps_its_draft_state(monkeypatch, tmp_path):
 @pytest.mark.parametrize("copies", ["0", "1"])
 def test_slot_used_again_after_a_failure(monkeypatch, tmp_path, step, copies):
     # The drafter fails while slot 0 writes the last tokens of its reply. Slot 1 writes on and drafts, then slot 0 gets
-    # another request: it must not find drafts that were made for it in the rounds of slot 1.
+    # another request: same text as without a failure, and drafts again. (That nothing stays marked for slot 0 inside the
+    # drafter cannot be seen here: test-mtp-state --draft-failure-only.)
     other = [4, 9] + SHORT[::-1]
+    n_long = 4000
 
     def run(s: ServerProcess):
         with ThreadPoolExecutor(1) as pool:
-            long = pool.submit(complete, s, LONG, 400, 1)
+            long = pool.submit(complete, s, LONG, n_long, 1)
             while s.make_request("GET", "/slots").body[1]["is_processing"] is False:
                 time.sleep(0.002)
             out = [check(complete(s, SHORT, 9, 0), 9)]
-            time.sleep(0.05)  # some rounds of slot 1 alone
+            time.sleep(0.02)  # some rounds of slot 1 alone
             busy = not long.done()
             res = complete(s, other, 24, 0)
             out.append(check(res, 24))
-            return out + [check(long.result(), 400)], busy, res.body["timings"].get("draft_n", 0)
+            return out + [check(long.result(), n_long)], busy, res.body["timings"].get("draft_n", 0)
 
-    s = make_server(monkeypatch, tmp_path, None, LLAMA_SPEC_HYBRID_NGRAM=copies)
-    ref = [check(complete(s, SHORT, 9, 0), 9), check(complete(s, other, 24, 0), 24), check(complete(s, LONG, 400, 1), 400)]
+    s = make_server(monkeypatch, tmp_path, None, ctx=6144, LLAMA_SPEC_HYBRID_NGRAM=copies)
+    ref = [check(complete(s, SHORT, 9, 0), 9), check(complete(s, other, 24, 0), 24), check(complete(s, LONG, n_long, 1), n_long)]
     s.stop()
 
     n_hit = 0
     for n in range(1, 17):
-        s = make_server(monkeypatch, tmp_path, f"{step}:{n}:throw", LLAMA_SPEC_HYBRID_NGRAM=copies)
+        s = make_server(monkeypatch, tmp_path, f"{step}:{n}:throw", ctx=6144, LLAMA_SPEC_HYBRID_NGRAM=copies)
         try:
             got, busy, n_draft = run(s)
             assert got == ref, f"{step}:{n}: other text"
@@ -254,7 +257,7 @@ def test_long_chat_gets_its_drafts_back(monkeypatch, tmp_path, n_fail):
         assert [g[0] for g in got] == [r[0] for r in ref], "other text"
         for turn in (1, 2):
             assert got[turn][1]["cache_n"] == ref[turn][1]["cache_n"], f"turn {turn}: the chat was read again"
-            assert got[turn][1]["draft_n"] > 0, f"turn {turn}: no drafts"
+            assert got[turn][1].get("draft_n", 0) > 0, f"turn {turn}: no drafts"
     finally:
         s.stop()
 
