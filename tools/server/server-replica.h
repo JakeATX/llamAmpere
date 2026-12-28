@@ -72,7 +72,7 @@ uint64_t server_replica_host_bytes(const std::vector<server_replica_ram_tensor> 
 // "" when n_replicas x (per_replica + overhead) fits avail - margin (avail == 0: unknown, no check); else the refusal text
 std::string server_replica_ram_verdict(uint64_t per_replica, int n_replicas, uint64_t overhead, uint64_t avail,
                                        uint64_t margin);
-uint64_t server_replica_available_ram(); // MemAvailable (Linux) / ullAvailPhys (Windows); 0 = unknown
+uint64_t server_replica_available_ram(); // MemAvailable within the memory limit of the process (Linux) / ullAvailPhys (Windows); 0 = unknown
 // whole check from params (GGUF header only): "" = fits / not applicable / LLAMA_REPLICA_RAM_CHECK=0; else the refusal.
 // Env: LLAMA_REPLICA_RAM_OVERHEAD_MIB (per replica, default 4096), LLAMA_REPLICA_RAM_MARGIN_MIB (default 8192).
 std::string server_replica_ram_check(const common_params & p, int n_replicas);

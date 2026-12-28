@@ -782,7 +782,9 @@ uint64_t server_replica_available_ram() {
     std::string line;
     while (std::getline(f, line)) {
         if (line.rfind("MemAvailable:", 0) == 0) {
-            return (uint64_t) std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;
+            const uint64_t avail = (uint64_t) std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;
+            uint64_t limit = 0, room = 0; // the memory limit of a container or systemd unit, which /proc/meminfo does not show
+            return llama_host_ram_cgroup(&limit, &room) ? std::max<uint64_t>(1, std::min(avail, room)) : avail;
         }
     }
     return 0;
