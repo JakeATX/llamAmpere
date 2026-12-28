@@ -1625,7 +1625,10 @@ common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & f
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams,
         bool * verify_compact_fit_safe = nullptr, size_t * verified_free_min_out = nullptr,
         bool * auto_dflash2_fit_ok_out = nullptr, bool * force_moe_arena_off_out = nullptr,
-        common_fit_outcome * outcome_out = nullptr);
+        common_fit_outcome * outcome_out = nullptr,
+        // the context at which host memory had no room for the old cells of the KV cache, kept by the caller between the
+        // fits of one start: not tried and not said again. Negative = none
+        int64_t * no_host_room_ctx = nullptr);
 
 // Generalized QSA CLOCK paged KV capability & auto-sized GPU page cache helpers (LLAMA_KVGPU_AUTO_SIZE=0 disables)
 bool     common_gguf_qsa_clock_capable(const common_gguf_info & info);

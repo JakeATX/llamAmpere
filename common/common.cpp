@@ -2726,7 +2726,7 @@ common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & f
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
         size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out,
-        common_fit_outcome * outcome_out) {
+        common_fit_outcome * outcome_out, int64_t * no_host_room_ctx) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
     const common_fit_probe_scope probe_scope;
     if (force_moe_arena_off_out != nullptr) {
@@ -3148,7 +3148,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             // The whole cache on the card at a smaller prompt batch beats cells in host memory. Each batch size starts from the
             // first tail and sink, and takes the smaller ones of the fit above only where those do not fit.
             const uint32_t ub_max = cparams_before.n_ubatch;
+            bool refit = false; // the last fit is not the one to go back to
             if (!whole() && params.n_ubatch_auto && ub_max > 512) {
+                refit = true;
                 const auto whole_at = [&](uint32_t n) -> int64_t {
                     cparams_before.n_ubatch = n;
                     fit_again(false, true);
@@ -3165,9 +3167,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                     COM_INF("fit: ub ceiling %u -> %u so that the whole KV cache stays on the GPU (-ub N keeps a ceiling of your choice)\n", ub_max, ub);
                 }
             }
-            if (!whole()) {
+            // An earlier fit of this start was refused at this context. The cells that would move are the same at every prompt
+            // batch, except in a sliding-window cache, which holds the batch, too.
+            const bool said = no_host_room_ctx != nullptr && *no_host_room_ctx == (int64_t) cparams_before.n_ctx;
+            if (!whole() && !(said && kvgpu_info.n_swa == 0)) {
                 llama_kv_tier_set_host_short(0, 0);
                 fit_again(true, true);
+                refit = true;
             }
             if (whole() && !llama_kv_tier_fit_short()) {
                 // a smaller batch was enough
@@ -3177,12 +3183,17 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             } else {
                 int64_t need = 0, have = 0;
                 llama_kv_tier_get_host_short(&need, &have);
-                if (need > 0) {
+                if (need > 0 && no_host_room_ctx != nullptr) {
+                    *no_host_room_ctx = cparams_before.n_ctx;
+                }
+                if (need > 0 && !said) {
                     COM_WRN("fit: the KV cache at ctx %u does not fit on the GPU beside all layers, and its oldest cells cannot go to host "
                             "memory: they need %.1f GiB there, %.1f GiB may be used. A smaller -c keeps all layers on the GPU\n",
                             cparams_before.n_ctx, need / 1073741824.0, std::max<int64_t>(0, have) / 1073741824.0);
                 }
-                fit_again(false, false);
+                if (refit) {
+                    fit_again(false, false);
+                }
             }
         }
         const bool kvgpu_try = kvgpu_eligible_base && cparams.n_ctx > 0;
@@ -3879,6 +3890,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     };
     uint32_t rs_copy_want = compute_rs_copy_want();
     size_t fit_headroom = 0; // bytes the fit verified free beyond its margin (0 = not verified)
+    int64_t no_host_room_ctx = -1; // set by the first fit that finds no host memory for old cells of the KV cache
 
     // fork (INKUB): 24ink with the auto ceiling asks the fit for its verified headroom too (read-only out value)
     const bool ink_ub_check = params.card_preset == "24ink" && params.n_ubatch_auto && cparams.n_ubatch > 1024;
@@ -3890,7 +3902,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                 params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr,
-                &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr);
+                &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr, &no_host_room_ctx);
     } catch (const std::exception & e) {
         const bool is_hard_asset_err =
                 std::strstr(e.what(), "missing Qwen4 N-gram table") != nullptr;
@@ -3935,7 +3947,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                    nullptr, &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr);
+                    nullptr, &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr, &no_host_room_ctx);
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
@@ -3969,7 +3981,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                    nullptr, &force_moe_arena_off, &o);
+                    nullptr, &force_moe_arena_off, &o, &no_host_room_ctx);
         } catch (const std::exception & e) {
             LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
             o = {};
@@ -4150,7 +4162,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             try {
                 common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                         (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
-                        nullptr, &force_moe_arena_off, &o);
+                        nullptr, &force_moe_arena_off, &o, &no_host_room_ctx);
             } catch (const std::exception & e) {
                 LOG_WRN("%s: %s\n", __func__, e.what());
                 o = {};
