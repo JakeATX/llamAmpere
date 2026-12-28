@@ -33746,6 +33746,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
             if (!have_mapped) {
                 (void) cudaGetLastError();
             }
+            // the driver walks all pages before it refuses (0.24 s for 682 MiB), so ask first
+            int ro_ok = 1;
+            if (cudaDeviceGetAttribute(&ro_ok, cudaDevAttrHostRegisterReadOnlySupported, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ro_ok = 1;
+            }
+            if (ro_ok == 0) {
+                GGML_LOG_INFO("%s: read-only page-lock of %.1f MiB not supported by driver (device attribute)\n",
+                        __func__, size / 1048576.0);
+                return false;
+            }
             const unsigned int base_flags = cudaHostRegisterPortable | cudaHostRegisterReadOnly;
             cudaError_t err = ggml_cuda_host_register(ptr, size, base_flags | (have_mapped ? cudaHostRegisterMapped : 0u));
             if (err != cudaSuccess && have_mapped) {
