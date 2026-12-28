@@ -1,6 +1,6 @@
 // See amp-mx.cuh
 #include "amp-mx.cuh"
-#include "amp-mm2-kernel.cuh"
+#include "amp-mm2-iq.cuh"
 #include "amp-mm.cuh"
 #include "amp-mm2.cuh"
 #include "amp-mv.cuh"
@@ -39,12 +39,21 @@ static bool amp_mx_n32(const ggml_type type) {
     return type == GGML_TYPE_MXFP4 ? ggml_cuda_amp_n32_on(4) : (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) && ggml_cuda_amp_n32_on(2);
 }
 
+// GGML_CUDA_AMP_MX_IQ=1 (off until measured): experts of IQ4_XS and IQ3_S, as 8-bit values with a scale per 32
+static bool amp_mx_iq(const ggml_type type) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_MX_IQ");
+        return e && atoi(e) != 0;
+    }();
+    return on && (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ3_S);
+}
+
 static bool amp_mx_type(const ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || ggml_cuda_amp_mm8(type) || amp_mx_n32(type);
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || ggml_cuda_amp_mm8(type) || amp_mx_n32(type) || amp_mx_iq(type);
 }
 
 bool ggml_cuda_amp_mx_d4(const ggml_type type) {
-    return ggml_cuda_amp_mm8(type) || amp_mx_n32(type);
+    return ggml_cuda_amp_mm8(type) || amp_mx_n32(type) || amp_mx_iq(type);
 }
 
 // Steps of 128 values: what a row lacks in the last one is zero in the activation. The kernels read the weights behind it (the next row, or the padding behind
@@ -153,6 +162,8 @@ static void amp_mx_run(const ggml_type type, const amp_mm_args & a, const E & e,
             case GGML_TYPE_Q5_0:  amp_mx_launch<amp_mm2::q5_0>(a, e, r, stream, from); break;
             case GGML_TYPE_Q5_1:  amp_mx_launch<amp_mm2::q5_1>(a, e, r, stream, from); break;
             case GGML_TYPE_MXFP4: amp_mx_launch<amp_mm2::mxfp4>(a, e, r, stream, from); break;
+            case GGML_TYPE_IQ4_XS: amp_mx_launch<amp_mm2::iq4_xs_bytes>(a, e, r, stream, from); break;
+            case GGML_TYPE_IQ3_S:  amp_mx_launch<amp_mm2::iq3_s>(a, e, r, stream, from); break;
             default:              amp_mx_launch<amp_mm2::q8_0>(a, e, r, stream, from); break;
         }
     }
@@ -269,6 +280,11 @@ static void amp_mx_log(const ggml_tensor * w, const int64_t n_tok, const int nod
                 ggml_type_name(w->type), (int) w->ne[0], (int) w->ne[1], (int) w->ne[2], (int) n_tok,
                 nodes == 5 ? "gate, up, GLU, down and sum with F16 between them" : nodes == 4 ? "gate, up, GLU, down" : nodes == 3 ? "gate, up, GLU" : "one mat-mul");
     }
+    static std::atomic_flag logged_iq = ATOMIC_FLAG_INIT;
+    if (amp_mx_iq(w->type) && !logged_iq.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MX_IQ] prompt mat-muls by experts of small weight types (first: %s, K %d, %d rows); GGML_CUDA_AMP_MX_IQ=0 turns them off\n",
+                ggml_type_name(w->type), (int) w->ne[0], (int) w->ne[1]);
+    }
 }
 
 // act(gate)*up of the experts and the products behind it. at: node of the GLU, gate: memory for the gate product. Nodes run after `at`, -1: not taken
@@ -318,7 +334,7 @@ static int amp_mx_net(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgrap
         if (M % 128 != 0) { // values behind the end of a row
             CUDA_CHECK(cudaMemsetAsync(act.get() + (size_t) (M/128)*n_act*AMP_MM_YCHUNK, 0, (size_t) n_act*AMP_MM_YCHUNK, stream));
         }
-        const bool pair = (ggml_cuda_amp_mm_pair() & 2) != 0 && wg->type != GGML_TYPE_MXFP4 && wg->type != GGML_TYPE_Q4_1 && wg->type != GGML_TYPE_Q5_0 && wg->type != GGML_TYPE_Q5_1; // the full tiles
+        const bool pair = (ggml_cuda_amp_mm_pair() & 2) != 0 && !amp_mx_iq(wg->type) && wg->type != GGML_TYPE_MXFP4 && wg->type != GGML_TYPE_Q4_1 && wg->type != GGML_TYPE_Q5_0 && wg->type != GGML_TYPE_Q5_1; // the full tiles
         if (pair) {
             amp_mm2::pair_experts e{};
             e.x2      = (const char *) wu->data;
