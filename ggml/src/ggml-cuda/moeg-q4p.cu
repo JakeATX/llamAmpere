@@ -6,6 +6,7 @@
 // 0-ULP bit-identical to base CUDA at T = 1..8 (verifiable on GPU via GGML_CUDA_Q4P_MOEG=check).
 
 #include "moeg-q4p.cuh"
+#include "ctx-slots.cuh"
 #include "cp-async.cuh"
 #include "ggml-impl.h"
 #include "hc-fused.cuh"
@@ -21,9 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 static_assert(sizeof(block_iq4_xs) == 136, "moeg-q4p: unexpected block_iq4_xs size");
 static_assert(sizeof(block_q4_K)   == 144, "moeg-q4p: unexpected block_q4_K size");
@@ -85,19 +84,8 @@ static __device__ unsigned int q4p_moeg_q_arrive[Q4P_MOEG_CNT_SLOTS * Q4P_MOEG_M
 static __device__ unsigned int q4p_moeg_dn_arrive[Q4P_MOEG_CNT_SLOTS * Q4P_MOEG_MAX_DNTILES];
 
 static int q4p_moeg_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mtx;
-    static std::unordered_map<const ggml_backend_cuda_context *, int> slots;
-    std::lock_guard<std::mutex> lock(mtx);
-    auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    if ((int) slots.size() >= Q4P_MOEG_CNT_SLOTS) {
-        return -1;
-    }
-    const int slot = (int) slots.size();
-    slots.emplace(&ctx, slot);
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("q4p_moeg_cnt_slot", Q4P_MOEG_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 // Compact device-memory hit list (560 B): populated once per layer from ids, reused by gate+up and down.

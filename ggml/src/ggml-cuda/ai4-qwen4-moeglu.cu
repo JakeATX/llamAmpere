@@ -1,6 +1,7 @@
 // [Q4_AI4_MOE_GLU] SM 8.0+ (Ampere) fused AI+ routed-expert gate + up + SwiGLU (+ optional H256 int8
 // activation prep into ctx.ai_prep_cache for down_exps). Standalone CUDA TU (zero edits to ai4.cu).
 #include "ai4-qwen4-moeglu.cuh"
+#include "ctx-slots.cuh"
 #include "ai4-kern.cuh"
 #include "ai4-mm.cuh"
 #include "ait5a16.cuh"
@@ -11,8 +12,6 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
-#include <unordered_map>
 
 bool ggml_cuda_q4_ai4_moeglu_enabled() {
     static const bool on = [] {
@@ -57,19 +56,8 @@ static bool q4_mu_wide_enabled() {
 }
 
 static int moeglu_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mu;
-    static std::unordered_map<const ggml_backend_cuda_context *, int> slots;
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    if ((int) slots.size() >= CNT_SLOTS) {
-        return -1;
-    }
-    const int s = (int) slots.size();
-    slots[&ctx] = s;
-    return s;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("moeglu_cnt_slot", CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 static bool ai_prep_cache_on() {

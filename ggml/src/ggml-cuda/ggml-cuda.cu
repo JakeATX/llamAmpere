@@ -3,6 +3,7 @@
 #include "win-vram.h"
 
 #include <chrono>
+#include "ctx-slots.cuh"
 #include "qsa-resident.cuh"
 #include "ggml-cuda-kv-stream-testing.h"
 #include "moe-devsort.cuh"
@@ -2042,9 +2043,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    const bool has_slots = ggml_cuda_slot_table::holds(this);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
+                // the next owner of a slot must find its counters back at zero: every launch that uses them has to be done
+                if (has_slots || ggml_cuda_slot_table::holds(streams[i][j])) {
+                    CUDA_CHECK(cudaStreamSynchronize(streams[i][j]));
+                }
+                ggml_cuda_slot_table::release(streams[i][j]);
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
             }
         }
@@ -2054,6 +2061,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         }
 #endif
     }
+    ggml_cuda_slot_table::release(this);
 }
 
 

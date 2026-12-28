@@ -12,13 +12,12 @@
 //      (plain or IQ4_XS-swizzled) for downstream shared-quantize cache consumers.
 
 #include "hc-q4p.cuh"
+#include "ctx-slots.cuh"
 #include "hc-p35.cuh"
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 static_assert(sizeof(block_q8_0) == 34, "hc-q4p: unexpected block_q8_0 size");
 static_assert(sizeof(block_q6_K) == 210, "hc-q4p: unexpected block_q6_K size");
@@ -73,31 +72,13 @@ static int q4p_down_cnt_slot(const ggml_backend_cuda_context & ctx) {
     if (!q4p_fused_finish_enabled()) {
         return -1;
     }
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < Q4P_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("q4p_down_cnt_slot", Q4P_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 static int q4p_up_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < Q4P_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("q4p_up_cnt_slot", Q4P_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 // Folded identity-comb hc_post inputs: h = __fmaf_rn(blk, post, res) (matches dsv4_hc_post_f32<false> bit-for-bit).
