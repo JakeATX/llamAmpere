@@ -28,8 +28,8 @@ static void set_env(const char * k, const char * v) {
 int main() {
     constexpr size_t MiB = size_t(1) << 20;
 
-    // 1. Mode and Q2 mode parsing (including LLAMA_DEFAULTS=legacy)
-    CHECK(llama_compact_draft_moe_parse_mode(nullptr, false) == llama_compact_draft_moe_mode::AUTO, "unset -> AUTO");
+    // 1. Mode and Q2 mode parsing (opt-in default OFF in v0.9.4.1; explicit auto/1 opt in)
+    CHECK(llama_compact_draft_moe_parse_mode(nullptr, false) == llama_compact_draft_moe_mode::OFF,  "unset -> OFF (opt-in)");
     CHECK(llama_compact_draft_moe_parse_mode(nullptr, true)  == llama_compact_draft_moe_mode::OFF,  "legacy unset -> OFF");
     CHECK(llama_compact_draft_moe_parse_mode("0", false)     == llama_compact_draft_moe_mode::OFF,  "0 -> OFF");
     CHECK(llama_compact_draft_moe_parse_mode("off", false)   == llama_compact_draft_moe_mode::OFF,  "off -> OFF");
@@ -204,17 +204,24 @@ int main() {
         set_env("LLAMA_DEFAULTS", nullptr);
         set_env("LLAMA_COMPACT_MOE_DRAFTER", nullptr);
 
-        // 8 GB still skips MTP
+        // Default (unset, opt-in OFF in v0.9.4.1): <= 12 GB skips MTP, >= 16/24 GB keeps MTP ON
         CHECK(common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 8192),
               "8 GB skips built-in nemochonk MTP");
-        // 10 GB and 12 GB keep MTP ON because Compact Partial MoE Drafter is AUTO ON!
-        CHECK(!common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 10240),
-              "10 GB keeps nemochonk MTP ON with compact drafter");
-        CHECK(!common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 12288),
-              "12 GB keeps nemochonk MTP ON with compact drafter");
+        CHECK(common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 10240),
+              "default opt-in OFF skips 10 GB nemochonk MTP");
+        CHECK(common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 12288),
+              "default opt-in OFF skips 12 GB nemochonk MTP");
         CHECK(!common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 24576),
               "24 GB keeps nemochonk MTP ON");
 
+        // Explicit opt-in LLAMA_COMPACT_MOE_DRAFTER=auto keeps 10-12 GB MTP ON (8 GB still skips)
+        set_env("LLAMA_COMPACT_MOE_DRAFTER", "auto");
+        CHECK(common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 8192),
+              "auto still skips 8 GB");
+        CHECK(!common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 10240),
+              "auto keeps 10 GB nemochonk MTP ON with compact drafter");
+        CHECK(!common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 12288),
+              "auto keeps 12 GB nemochonk MTP ON with compact drafter");
         // Kill switch LLAMA_COMPACT_MOE_DRAFTER=0 restores <= 12 GB skip
         set_env("LLAMA_COMPACT_MOE_DRAFTER", "0");
         CHECK(common_speculative_family_default_skip_small_gpu(spec, "nemochonk", 1, 10240),

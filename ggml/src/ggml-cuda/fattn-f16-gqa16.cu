@@ -598,7 +598,7 @@ static void launch_dispatch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
 bool ggml_cuda_fattn_f16_gqa16_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool preserve_cand) {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_FA_F16_GQA16");
-        if (!e || !*e) return !ggml_defaults_legacy();
+        if (!e || !*e) return false; // opt-in for v0.9.4.1 (=1)
         return atoi(e) != 0;
     }();
     if (!enabled || preserve_cand) {

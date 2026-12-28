@@ -28,7 +28,7 @@
 // Model-agnostic: works for both built-in MoE MTP drafters and external -md MoE drafters.
 //
 // Controls:
-//   LLAMA_COMPACT_MOE_DRAFTER         = auto (default, ON on 10-12 GB class) | 1/on/force | 0/off/false (kill switch)
+//   LLAMA_COMPACT_MOE_DRAFTER         = 0/off/false (default in v0.9.4.1) | auto (ON on 10-12 GB class) | 1/on/force
 //   LLAMA_COMPACT_MOE_DRAFTER_MIB     = optional explicit MiB budget for the hot drafter expert cache (0 = auto)
 //   LLAMA_COMPACT_MOE_DRAFTER_Q2      = auto (default, in-VRAM Q2_K when all experts fit) | 1/force (also Q2_K tiered) | 0/off
 //   LLAMA_COMPACT_MOE_DRAFTER_ROUTING = resident (default: dynamic warm-up -> zero-PCIe-miss resident-only drafting)
@@ -77,8 +77,9 @@ static inline bool llama_compact_draft_moe_gpu_eligible(size_t gpu_total_mib) {
 }
 
 static inline llama_compact_draft_moe_mode llama_compact_draft_moe_parse_mode(const char * env_val, bool legacy_defaults) {
+    (void) legacy_defaults;
     if (env_val == nullptr || env_val[0] == '\0') {
-        return legacy_defaults ? llama_compact_draft_moe_mode::OFF : llama_compact_draft_moe_mode::AUTO;
+        return llama_compact_draft_moe_mode::OFF; // opt-in for v0.9.4.1 pending real 10-12 GB ABBA speed gate
     }
     std::string v(env_val);
     std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
@@ -91,7 +92,7 @@ static inline llama_compact_draft_moe_mode llama_compact_draft_moe_parse_mode(co
     if (v == "1" || v == "on" || v == "true" || v == "yes" || v == "force") {
         return llama_compact_draft_moe_mode::FORCE;
     }
-    return legacy_defaults ? llama_compact_draft_moe_mode::OFF : llama_compact_draft_moe_mode::AUTO;
+    return llama_compact_draft_moe_mode::OFF;
 }
 
 static inline llama_compact_draft_moe_mode llama_compact_draft_moe_env_mode() {

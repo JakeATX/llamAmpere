@@ -1424,7 +1424,7 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_f16v_try(ggml_backend_cuda_context & ctx, g
     const int n_q = (int) Q->ne[1];
     static const bool f16v_32_on = [] {
         const char * e = getenv("GGML_SJKVARN_GQA16H_F16V_32");
-        if (!e || !*e) return !ggml_defaults_legacy();
+        if (!e || !*e) return false; // opt-in for v0.9.4.1 (=1)
         return atoi(e) != 0;
     }();
     const int max_nq = f16v_32_on ? 32 : 16;

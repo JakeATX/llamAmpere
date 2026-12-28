@@ -398,7 +398,7 @@ int main() {
     // verifies min_rows_override=max_rows_override=8 produces exact 8-row trees per user, exact target law,
     // and bit-identical tokens for user 0 vs user 0 run solo.
     {
-        CHECK(common_spec_xtree_mu_on());
+        CHECK(!common_spec_xtree_mu_on()); // opt-in for v0.9.4.1 (LLAMA_SPEC_XTREE_MU=1)
         CHECK(common_spec_xtree_mu_rows() == 8);
         const toy tg = { 9, 6, false, 0.8f, 1.3f };
         const int n_mu_gen = std::min(n_big, 25000);

@@ -42,7 +42,7 @@ bool common_spec_xtree_mu_on() {
             return false;
         }
         const char * e = std::getenv("LLAMA_SPEC_XTREE_MU");
-        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0; // opt-in for v0.9.4.1 (=1)
     }();
     return on;
 }
@@ -93,7 +93,7 @@ static float xtree_env_f(const char * name, float def, float lo, float hi) {
 const common_spec_xtree_cfg & common_spec_xtree_get_cfg() {
     static const common_spec_xtree_cfg cfg = [] {
         common_spec_xtree_cfg c;
-        c.row_step   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROW_STEP", ggml_defaults_legacy() ? 8.0f : 4.0f, 4.0f, 8.0f);
+        c.row_step   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROW_STEP", 8.0f, 4.0f, 8.0f);
         c.row_step   = (c.row_step <= 4) ? 4 : 8;
         c.max_rows   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_ROWS", 32.0f, 8.0f, 32.0f);
         c.max_rows   = std::max(8, c.max_rows / c.row_step * c.row_step);
