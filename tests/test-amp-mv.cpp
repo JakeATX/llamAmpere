@@ -649,6 +649,17 @@ static std::vector<test_def> all_cases() {
             { 16, GGML_ROPE_TYPE_NEOX, 0, 8, 1, 128 }, { 3, GGML_ROPE_TYPE_NEOX, 1, 40, 1, 256 }, { 2, GGML_ROPE_TYPE_NORMAL, 1, 127, 1, 256 }, { 2, GGML_ROPE_TYPE_NEOX, 0, 130, 1, 256 } }) {
         out.push_back({ "rows", GGML_TYPE_Q4_K, 1024, s[0], s[1], s[2] != 0, GGML_TYPE_COUNT, 256, s[5], 3, s[3], 1, s[4] ? 256 : 0, m++ % 3 == 2 ? GGML_TYPE_F16 : GGML_TYPE_Q8_0 });
     }
+    // F16 caches of 256- and 512-wide heads (GGML_CUDA_AMP_ATTN_WIDE): head size, KV heads, query heads per KV head, users, cells, of them visible (0: no window), product behind it
+    for (const auto & s : { std::array<int, 7>{ 256, 2, 4, 1, 4608, 512, 1 }, { 256, 2, 4, 4, 4608, 512, 0 }, { 256, 1, 8, 1, 4608, 512, 1 }, { 256, 8, 2, 1, 5120, 1024, 0 }, { 256, 8, 2, 3, 2304, 1024, 1 }, { 256, 4, 5, 2, 800, 512, 0 },
+            { 256, 2, 4, 1, 256, 0, 1 }, { 256, 2, 4, 1, 2048, 0, 0 }, { 256, 1, 16, 1, 1040, 0, 1 }, { 256, 2, 4, 1, 700, 1024, 0 }, { 512, 2, 4, 1, 7008, 0, 1 }, { 512, 2, 4, 4, 1504, 0, 1 }, { 512, 1, 16, 1, 9008, 0, 0 },
+            { 512, 4, 4, 1, 4608, 512, 0 }, { 512, 1, 8, 2, 272, 0, 1 } }) {
+        for (int loud : { 0, 1 }) {
+            const int64_t cells = s[4]/16*16;
+            test_def t = { "attn", GGML_TYPE_F16, s[0], cells, 0, false, s[6] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m++ % 4), 1, s[3], 0, GGML_TYPE_COUNT, loud };
+            t.arc = s[5];
+            out.push_back(t);
+        }
+    }
     return out;
 }
 
@@ -1379,7 +1390,7 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912, SEEN_SJ_TIER = 1073741824, SEEN_SJ_USERS = 2147483648, SEEN_ATTN16 = 4294967296, SEEN_HALVES = 8589934592, SEEN_HALVES_PROMPT = 17179869184, SEEN_WINDOW = 34359738368,
+enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912, SEEN_SJ_TIER = 1073741824, SEEN_SJ_USERS = 2147483648, SEEN_ATTN16 = 4294967296, SEEN_HALVES = 8589934592, SEEN_HALVES_PROMPT = 17179869184, SEEN_WINDOW = 34359738368, SEEN_ATTN_WIDE = INT64_MIN,
     SEEN_USERS = 68719476736, SEEN_SJ_ROWS_WIDE_Q = SEEN_USERS << 18 }; // this and the 26 bits behind it: 9 for the launches of each family that joins users, one per number of users
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
@@ -1393,9 +1404,9 @@ static int64_t seen_users(const char * text) {
 static int     g_engaged = 0;
 static int64_t g_seen    = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
-        g_seen |= (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+        g_seen |= (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
@@ -1465,6 +1476,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_NORM", "3", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
             setenv("GGML_CUDA_FATTN_WINDOW", "1", 0);
+            setenv("GGML_CUDA_AMP_ATTN_WIDE", "3", 0);
         }
         ggml_log_set(log_cb, nullptr);
         ggml_backend_dev_t dev = gpu();
@@ -1747,6 +1759,7 @@ int main(int argc, char ** argv) {
     must(SEEN_FA_FEW, "the attention of a few tokens did not run with several heads in a tile", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.r > 1 && c.cols > 16 && c.cols <= 64; });
     must(SEEN_FA_FEW_SJ, "the attention of a few tokens on an SJ-KVaRN cache did not run as a prompt", [](const test_def & c) { return c.kind == "sj" && c.streams == 1 && c.r*c.cols > 128 && c.cols < 128; });
     must(SEEN_WINDOW, "no attention on the ring of a sliding window looked for the visible cells first", [](const test_def & c) { return c.arc != 0 && (c.kind == "attn" || c.kind == "kvq"); });
+    must(SEEN_ATTN_WIDE, "a decode step on an F16 cache of 256- or 512-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.K >= 256 && c.cols == 1; });
     must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
     must(SEEN_FA_ACT, "no attention of a prompt wrote the 8-bit rows of its output projection", prompt_act);
     must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });

@@ -8,6 +8,9 @@
 #include "amp-pf.cuh"
 
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// the same for F16 caches of 256- and 512-wide heads (GGML_CUDA_AMP_ATTN_WIDE, bits 1 and 2; off by default)
+bool ggml_cuda_amp_attn_wide_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst);
 // before dst is computed on this thread: next_x is the view of dst that a mat-vec with activation layout fmt reads, so the launch writes that activation, too
 void ggml_cuda_amp_attn_next(const ggml_tensor * dst, const ggml_tensor * next_x, ggml_cuda_amp_fmt fmt);
 // what the launch of dst brings into the L2 cache for the next one, if it is ggml_cuda_amp_attn_try that runs dst

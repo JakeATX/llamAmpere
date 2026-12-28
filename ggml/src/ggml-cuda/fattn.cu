@@ -5347,7 +5347,7 @@ static bool ggml_cuda_fattn_mask_packed_native(const ggml_tensor * dst, ggml_bac
     ggml_tensor d2 = *dst;
     d2.src[3] = &m2;
     const int device = ggml_cuda_get_device();
-    if (ggml_cuda_amp_attn_fits(device, &d2) || ggml_cuda_fattn_q8_tc_takes(device, &d2) || ggml_cuda_fattn_q8_verify_would_run(device, &d2)) {
+    if (ggml_cuda_amp_attn_fits(device, &d2) || ggml_cuda_amp_attn_wide_fits(device, &d2) || ggml_cuda_fattn_q8_tc_takes(device, &d2) || ggml_cuda_fattn_q8_verify_would_run(device, &d2)) {
         return false; // these read an F16 mask
     }
     return ggml_cuda_flash_attn_ext_fused(nullptr, &d2, device) ||

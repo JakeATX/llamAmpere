@@ -198,6 +198,9 @@ bool ggml_cuda_amp_attn_q_pending() {
 }
 
 bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (t_amp_attn_q_norm.q == nullptr && ggml_cuda_amp_attn_wide_try(ctx, dst)) {
+        return true;
+    }
     const amp_attn_next next = t_amp_attn_next;
     t_amp_attn_next = {};
     const amp_attn_prefetch pre = t_amp_attn_prefetch;
