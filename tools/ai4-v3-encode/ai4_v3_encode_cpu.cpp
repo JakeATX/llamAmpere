@@ -62,6 +62,10 @@ bool ai4_v3_is_aitk_type(ggml_type type) {
            type == GGML_TYPE_AIT5_U;
 }
 
+bool ai4_v3_supports_row_w(ggml_type type) {
+    return ai4_v3_is_aitk_type(type);
+}
+
 int ai4_v3_aitk_k(ggml_type type) {
     if (type == GGML_TYPE_AIT2_U2 || type == GGML_TYPE_AIT2_U2_512 || type == GGML_TYPE_AIT2_U) return 2;
     if (type == GGML_TYPE_AIT3_U2 || type == GGML_TYPE_AIT3_U2_512 || type == GGML_TYPE_AIT3_U) return 3;

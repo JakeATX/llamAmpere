@@ -310,6 +310,7 @@ static void print_usage(const char * prog) {
            "  --allow-exp-formats        Allow experimental formats (and Inkling-only legacy formats 113 and 115-121 when arch=inkling2)\n"
            "  --allow-aif35-experts      Allow AIF35_V3/_128 on routed experts even when runtime expert caching is active\n"
            "  --allow-yaqa-a-drop        Allow dropping a YAQA A-factor row plan if Cholesky/unpack fails (default: fail; marks output non-release)\n"
+           "  --allow-yaqa-noop          Allow proceeding when >5%% of YAQA-eligible slices would be silent no-ops (default: fail exit 2; marks output non-release)\n"
            "  --allow-flat-sens          Allow role-prior/flat sensitivity when --cal lacks probe records (default: fail closed)\n"
            "  --allow-unweighted         Permit encoding without a calibration file (--no-cal)\n"
            "  --allow-unpolished         Publish output even if requested KL polish fails\n"
@@ -1764,6 +1765,7 @@ int main(int argc, char ** argv) {
     bool        expert_cache_target = false; // --expert-cache-target (also auto-on for <=16 GB VRAM or M5)
     bool        allow_aif35_experts = false; // --allow-aif35-experts
     bool        allow_yaqa_a_drop   = false; // --allow-yaqa-a-drop (fail closed on YAQA A-factor row-plan drop by default)
+    bool        allow_yaqa_noop     = false; // --allow-yaqa-noop (fail closed if >5% of YAQA-eligible slices are silent no-ops)
     bool        allow_flat_sens   = false; // --allow-flat-sens (missing probes fail closed by default)
     bool        quant_unobserved = true; // Default ON: never waste GiBs leaving unobserved MTP weights in BF16 (disable via --no-quant-unobserved)
     bool        allow_unpolished = false;    // --allow-unpolished
@@ -2011,6 +2013,7 @@ int main(int argc, char ** argv) {
         else if (a == "--expert-cache-target")                      expert_cache_target = true;
         else if (a == "--allow-aif35-experts")                      allow_aif35_experts = true;
         else if (a == "--allow-yaqa-a-drop")                        allow_yaqa_a_drop   = true;
+        else if (a == "--allow-yaqa-noop")                          allow_yaqa_noop     = true;
         else if (a == "--allow-flat-sens")                          allow_flat_sens   = true;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
         else if (a == "--no-quant-unobserved")                      { quant_unobserved = false; has_quant_unobserved = true; }
@@ -3681,7 +3684,7 @@ int main(int argc, char ** argv) {
     uint64_t yaqa_tensors_resumed_used = 0;
     uint64_t yaqa_slices_eligible = 0; // fresh V3 slices with a YAQA factor available
     uint64_t yaqa_slices_diag_noop = 0; // fresh non-AITk slices where diag-A row_w was a no-op (no full A, no B)
-    if (enable_yaqa && have_cal && !dry_run) {
+    if (enable_yaqa && (!yaqa_path.empty() ? (have_cal || dry_run) : (have_cal && !dry_run))) {
         if (!yaqa_path.empty()) {
             // Explicit --yaqa-file always opens regardless of --no-resume (mirrors --cal).
             std::string yerr;
@@ -6134,6 +6137,98 @@ int main(int argc, char ** argv) {
         }
     }
 
+    bool yaqa_noop_overridden = false;
+    // Fail-fast YAQA startup coverage check (runs on --dry-run too, before any GGUF creation or GPU encode spend).
+    // Evaluates planned formats against .ampyaqa TOC metadata so silent no-ops cannot burn multi-hour encodes.
+    if (have_yaqa) {
+        struct AmpYaqaCoveragePlan {
+            uint64_t eligible_tensors       = 0;
+            uint64_t eligible_slices        = 0;
+            uint64_t full_a_slices          = 0;
+            uint64_t moe_shared_full_slices = 0;
+            uint64_t diag_rw_eff_slices     = 0;
+            uint64_t b_fallback_slices      = 0;
+            uint64_t noop_slices            = 0;
+            uint64_t moe_diag_noop_slices   = 0;
+            uint64_t dense_diag_noop_slices = 0;
+        };
+        AmpYaqaCoveragePlan cov;
+        auto tally_slice_cov = [&](const std::string & tname, ggml_type stype, int64_t n_sl, bool is_moe, bool has_full_a, bool has_moe_shared_full_a, bool has_diag_a, bool has_cal_b_for_slice) -> bool {
+            if (n_sl <= 0 || !ai4_v3_is_v3_type(stype)) return false;
+            if (has_full_a) {
+                cov.full_a_slices += (uint64_t) n_sl;
+                if (has_moe_shared_full_a) cov.moe_shared_full_slices += (uint64_t) n_sl;
+            } else if (has_diag_a && ai4_v3_supports_row_w(stype)) {
+                cov.diag_rw_eff_slices += (uint64_t) n_sl;
+            } else if (!has_cal_b_for_slice && !amp::amp_is_unaligned_moe_name(tname) && false) {
+                // Updated in v5 commit to check yaqa_reader.tensor_has_b(tname) directly
+                cov.b_fallback_slices += (uint64_t) n_sl;
+            } else {
+                cov.noop_slices += (uint64_t) n_sl;
+                if (is_moe) cov.moe_diag_noop_slices += (uint64_t) n_sl;
+                else        cov.dense_diag_noop_slices += (uint64_t) n_sl;
+            }
+            cov.eligible_slices += (uint64_t) n_sl;
+            return true;
+        };
+        for (const auto & info : alloc_inputs) {
+            if (!yaqa_reader.has_tensor(info.name)) continue;
+            const bool is_moe = (info.is_moe_3d || info.ne[2] > 1);
+            const bool has_full_a = yaqa_reader.tensor_has_full_a(info.name);
+            const bool has_moe_shared_full_a = false; // bumped to yaqa_reader.tensor_has_moe_shared_full_a in v5 commit
+            const bool has_diag_a = yaqa_reader.tensor_has_diag_a(info.name);
+            const bool has_cal_b = have_cal && (cal_reader.find_group_for_tensor(info.name) != UINT32_MAX);
+            bool any_elig = false;
+            auto bit = bucket_meta_by_tensor.find(info.name);
+            if (bit != bucket_meta_by_tensor.end()) {
+                const auto & bm = bit->second;
+                const auto & bp = bucket_plans_by_layer.at(bm.layer_idx);
+                const bool hot_m5_src  = bm.m5 && (m5_hot.native  || m5_hot.repack);
+                const bool cold_m5_src = bm.m5 && (m5_cold.native || m5_cold.repack);
+                if (!hot_m5_src)  any_elig |= tally_slice_cov(info.name, bm.t_hot,  bp.n_hot,  is_moe, has_full_a, has_moe_shared_full_a, has_diag_a, has_cal_b);
+                if (!cold_m5_src) any_elig |= tally_slice_cov(info.name, bm.t_cold, bp.n_cold, is_moe, has_full_a, has_moe_shared_full_a, has_diag_a, has_cal_b);
+            } else {
+                const auto hpit = hilo_plans.find(info.name);
+                if (hpit != hilo_plans.end()) {
+                    const auto & hp = hpit->second;
+                    const int64_t n_sl = std::max<int64_t>(1, info.ne[2]);
+                    any_elig |= tally_slice_cov(info.name, hp.type_hi, n_sl, is_moe, has_full_a, has_moe_shared_full_a, has_diag_a, has_cal_b);
+                    any_elig |= tally_slice_cov(info.name, hp.type_lo, n_sl, is_moe, has_full_a, has_moe_shared_full_a, has_diag_a, has_cal_b);
+                } else {
+                    const ggml_type dt = alloc.target_types.at(info.name);
+                    const int64_t n_sl = std::max<int64_t>(1, info.ne[2]);
+                    any_elig |= tally_slice_cov(info.name, dt, n_sl, is_moe, has_full_a, has_moe_shared_full_a, has_diag_a, has_cal_b);
+                }
+            }
+            if (any_elig) ++cov.eligible_tensors;
+        }
+        if (cov.eligible_slices > 0) {
+            const double noop_pct = 100.0 * (double) cov.noop_slices / (double) cov.eligible_slices;
+            printf("[llama-amp-quantize] YAQA startup coverage check: eligible=%llu slices (%llu tensors) | full_A=%llu (moe_shared_A=%llu) | diag_row_w=%llu | B_fallback=%llu | silent_noop=%llu (%.1f%%) [moe_diag=%llu, dense_diag=%llu]\n",
+                   (unsigned long long) cov.eligible_slices, (unsigned long long) cov.eligible_tensors,
+                   (unsigned long long) cov.full_a_slices, (unsigned long long) cov.moe_shared_full_slices,
+                   (unsigned long long) cov.diag_rw_eff_slices, (unsigned long long) cov.b_fallback_slices,
+                   (unsigned long long) cov.noop_slices, noop_pct,
+                   (unsigned long long) cov.moe_diag_noop_slices, (unsigned long long) cov.dense_diag_noop_slices);
+            fflush(stdout);
+            if ((double) cov.noop_slices / (double) cov.eligible_slices > 0.05) {
+                if (!allow_yaqa_noop) {
+                    fprintf(stderr,
+                            "ERROR: --yaqa-file would be a silent no-op on %llu/%llu eligible slices (%.1f%% > 5.0%% threshold; moe_diag=%llu, dense_diag=%llu).\n"
+                            "       Either provide a v5 .ampyaqa with shared full A for MoE, use row_w-capable shared-scale formats (AITk), or pass --allow-yaqa-noop to override (marks output non-release).\n",
+                            (unsigned long long) cov.noop_slices, (unsigned long long) cov.eligible_slices, noop_pct,
+                            (unsigned long long) cov.moe_diag_noop_slices, (unsigned long long) cov.dense_diag_noop_slices);
+                    cleanup_in();
+                    return 2;
+                }
+                yaqa_noop_overridden = true;
+                fprintf(stderr,
+                        "[llama-amp-quantize] WARNING: --allow-yaqa-noop: proceeding with %llu/%llu silent no-op slices (%.1f%%; output marked non-release)\n",
+                        (unsigned long long) cov.noop_slices, (unsigned long long) cov.eligible_slices, noop_pct);
+            }
+        }
+    }
+
     if (dry_run) {
         if (verbose) {
             for (const auto & info : alloc_inputs) {
@@ -6558,6 +6653,7 @@ int main(int argc, char ** argv) {
     const std::string rw_pr_shard_tag = amp::amp_row_w_shrink_tag(rw_shrink_cfg) + amp::amp_pr_damp_tag() + (diag_h_only ? "|diagH" : "");
     double cur_tensor_yaqa_pr_damp = -1.0;
     amp::AmpFallbackCounter fb_cnt;
+    if (yaqa_noop_overridden) ++fb_cnt.other_fallbacks;
     auto yaqa_marker_touch = [](const fs::path & shard) { std::ofstream(shard.string() + ".yaqa", std::ios::trunc).put('1'); };
     auto yaqa_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yaqa", ec); };
     auto yaqa_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yaqa", ec); };
@@ -6903,7 +6999,7 @@ int main(int argc, char ** argv) {
             // Kill switch: AMP_ROW_PLAN_W=0.
             static const bool row_plan_w_on = [] { const char * v = getenv("AMP_ROW_PLAN_W"); return !(v && v[0] == '0'); }();
             std::vector<float> row_plan_w;
-            if (cur_row_ptr && row_plan_w_on && ai4_v3_is_aitk_type(slice_dst_type)) {
+            if (cur_row_ptr && row_plan_w_on && ai4_v3_supports_row_w(slice_dst_type)) {
                 const float * rmp = (row_mul_p && row_mul_p->size() >= (size_t) M_dim && E_total == 1) ? row_mul_p->data() : nullptr;
                 if (rw_shrink_cfg.on && (int64_t) cur_row_ptr->S_O_diag.size() == M_dim) {
                     std::vector<double> fis((size_t) M_dim);
@@ -6923,7 +7019,7 @@ int main(int argc, char ** argv) {
             o.row_w_len = o.row_w ? M_dim : 0;
             // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats); fold-only
             // weights are not YAQA. Two-sided row plans count through cur_row_ptr.
-            const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_is_aitk_type(slice_dst_type);
+            const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_supports_row_w(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
 
             const auto te0 = std::chrono::steady_clock::now();
@@ -6987,7 +7083,7 @@ int main(int argc, char ** argv) {
         }
 
         const bool rp_dropped = slice_ok && yaqa_row_ptr != nullptr && !rung_used_row_ptr;
-        const bool rw_dropped = slice_ok && have_rw && ai4_v3_is_aitk_type(slice_dst_type) && !rung_used_eff_rw;
+        const bool rw_dropped = slice_ok && have_rw && ai4_v3_supports_row_w(slice_dst_type) && !rung_used_eff_rw;
         if (rp_dropped || rw_dropped) {
             const char * what_drop = rp_dropped ? "YAQA A-factor row Hessian plan" : "YAQA diagonal row-weight vector";
             if (!allow_yaqa_a_drop) {
@@ -7004,7 +7100,7 @@ int main(int argc, char ** argv) {
         }
         if (have_yf && slice_is_v3) {
             ++yaqa_slices_eligible;
-            if (slice_ok && !rung_yaqa && have_rw && !ai4_v3_is_aitk_type(slice_dst_type) && yaqa_row_ptr == nullptr && !yaqa_b_used) {
+            if (slice_ok && !rung_yaqa && have_rw && !ai4_v3_supports_row_w(slice_dst_type) && yaqa_row_ptr == nullptr && !yaqa_b_used) {
                 ++yaqa_slices_diag_noop;
             }
         }
@@ -8103,6 +8199,26 @@ int main(int argc, char ** argv) {
     }
 
     // 7. Backpatch Final GGUF Header Metadata & Close
+    // Finalize deterministic fallback count & provenance flags BEFORE writing header metadata back to disk
+    // (polish state is still patched in-place afterward by amp_provenance_finalize).
+    fb_cnt.missing_hess_unwt = (uint32_t) std::min<uint64_t>(n_slices_unwt, UINT32_MAX);
+    fb_cnt.damp_escalations  = (uint32_t) std::min<uint64_t>(damp_tel.moe_escalated + damp_tel.dense_escalated, UINT32_MAX);
+    amp::AmpEncodeProvenance final_prov;
+    final_prov.quality        = quality_str;
+    final_prov.yaqa           = have_yaqa && yaqa_tensors_used > 0;
+    final_prov.draft          = draft_encode;
+    final_prov.polish         = enable_kl_pol ? amp::AMP_POLISH_STATE_PENDING : amp::AMP_POLISH_STATE_OFF;
+    final_prov.fallback_count   = fb_cnt.provenance_total();
+    final_prov.degraded_cal     = (have_cal && cal_reader.meta().degraded) || hd_overlay.any_degraded();
+    final_prov.unverified       = !verify;
+    final_prov.allow_unweighted = allow_unwt;
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_YAQA, final_prov.yaqa ? 1u : 0u);
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_FALLBACK_COUNT, final_prov.fallback_count);
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_DEGRADED_CAL, final_prov.degraded_cal ? 1u : 0u);
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_UNVERIFIED, final_prov.unverified ? 1u : 0u);
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_UNWEIGHTED, final_prov.allow_unweighted ? 1u : 0u);
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_RELEASE, amp::amp_provenance_release_ok(final_prov) ? 1u : 0u);
+
     std::vector<uint8_t> meta_buf(meta_size);
     if (gguf_get_meta_size(gf_out) != meta_size) {
         return fail_write("GGUF metadata size changed unexpectedly");
@@ -8133,18 +8249,8 @@ int main(int argc, char ** argv) {
 
     // 7B. Optional Post-Encode Whole-Model Polishing (0 extra bytes, strict val guard!)
     // YAQA counts as used only if at least one tensor consumed a factor (opening a factor file is not enough).
-    fb_cnt.missing_hess_unwt = (uint32_t) std::min<uint64_t>(n_slices_unwt, UINT32_MAX);
-    fb_cnt.damp_escalations  = (uint32_t) std::min<uint64_t>(damp_tel.moe_escalated + damp_tel.dense_escalated, UINT32_MAX);
     fb_cnt.print_summary("llama-amp-quantize");
-    amp::AmpEncodeProvenance final_prov;
-    final_prov.quality        = quality_str;
-    final_prov.yaqa           = have_yaqa && yaqa_tensors_used > 0;
-    final_prov.draft          = draft_encode;
-    final_prov.polish         = amp::AMP_POLISH_STATE_OFF;
-    final_prov.fallback_count   = fb_cnt.provenance_total();
-    final_prov.degraded_cal     = (have_cal && cal_reader.meta().degraded) || hd_overlay.any_degraded();
-    final_prov.unverified       = !verify;
-    final_prov.allow_unweighted = allow_unwt;
+    final_prov.polish = amp::AMP_POLISH_STATE_OFF;
     printf("[llama-amp-quantize] YAQA factors consumed by %llu tensor(s) (eligible=%llu, fresh_slices=%llu/%llu, resumed_with_yaqa=%llu, diag_a_non_aitk_noop=%llu)%s\n",
            (unsigned long long) yaqa_tensors_used, (unsigned long long) yaqa_tensors_eligible,
            (unsigned long long) yaqa_slices_applied, (unsigned long long) yaqa_slices_eligible,

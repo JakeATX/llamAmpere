@@ -166,6 +166,14 @@ bool ai4_v3_row_plan_row_weights(const ai4_v3_row_hess_plan & plan, std::vector<
 ggml_type ai4_v3_parse_type(const char * name);
 bool      ai4_v3_is_v3_type(ggml_type type);
 bool      ai4_v3_is_aitk_type(ggml_type type);
+// Single source of truth: true when positive diagonal row_w genuinely alters active-row quantization
+// (i.e. 16 rows share a slab scale). Independent per-row-scale formats (AIF25_V3/AIF35_V3/AIT4V/AIT5V/AI65NL/AI8H)
+// are mathematically scale-invariant to positive row_w[r] > 0; they benefit from full two-sided U_O row plans
+// (including v5 MoE shared full A) and use row_w only for dead-row masking.
+bool      ai4_v3_supports_row_w(ggml_type type);
+inline bool ai4_v3_row_w_is_scale_coupled(ggml_type type) {
+    return ai4_v3_supports_row_w(type);
+}
 inline bool ai4_v3_is_aitk_decode_type(ggml_type type) {
     return ai4_v3_is_aitk_type(type) || type == GGML_TYPE_AIT2P_U;
 }
