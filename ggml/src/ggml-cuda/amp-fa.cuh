@@ -1,5 +1,5 @@
 #pragma once
-// Prompt attention on Ampere tensor cores for F16 K and V (head sizes 64, 128, 256): one head and 128 queries per block, two warp groups that
+// Prompt attention on Ampere tensor cores for F16 K and V (head sizes 64, 128, 256; 512 in amp-fa-wide.cu): one head and 128 queries per block, two warp groups that
 // take turns on the tensor cores, F32 sums of P V. Same products as the generic kernel (F16 q, k, v and p), but p keeps its small values and the
 // sums are F32, so the result is closer to the exact one. GGML_CUDA_AMP_FA=0 or LLAMA_DEFAULTS=legacy: the generic kernel.
 #include "common.cuh"
@@ -38,6 +38,11 @@ static inline bool ggml_cuda_amp_fa_few_takes(const int64_t T, const int64_t gqa
     const int from = ggml_cuda_amp_fa_few(n_kv);
     return from > 0 && T >= from && (T > 64 || ggml_cuda_amp_fa_few_rows(T, gqa) > 0);
 }
+
+// Heads of 512 values, amp-fa-wide.cu: 64 queries per block, key tiles of 32 cells. GGML_CUDA_AMP_FA_WIDE: sum of 1 = K of 512 values, 2 = K of 576 (latent
+// attention); not set or 0: the generic kernel
+constexpr int GGML_CUDA_AMP_FA_WIDE_ROWS = 64, GGML_CUDA_AMP_FA_WIDE_KEYS = 32;
+bool ggml_cuda_amp_fa_wide_takes(int64_t DK, int64_t DV);
 
 // prompt batches on this card may come with a mask of one bit per cell (I32) instead of F16
 bool ggml_cuda_amp_fa_mask_bits(int device);

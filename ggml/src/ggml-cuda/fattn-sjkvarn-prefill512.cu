@@ -10,6 +10,7 @@
 #include "fattn.cuh"
 #include "qsa-resident.cuh"
 #include "fattn-sjkvarn-prefill512.cuh"
+#include "amp-fa.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -279,7 +280,14 @@ bool ggml_cuda_flash_attn_ext_sj_pf512(ggml_backend_cuda_context & ctx, ggml_ten
                 out.src[4] = &sinks;
             }
         }
-        ggml_cuda_flash_attn_ext(ctx, &out); // plain f16 node: the D 512 f16 MMA route
+        // plain f16 node: amp-fa-wide.cu (it wants no parameter of the packed cache left), else the D 512 f16 MMA route
+        ggml_tensor plain = out;
+        for (int i = 4; i < GGML_MAX_OP_PARAMS/(int) sizeof(int32_t); ++i) {
+            ggml_set_op_params_i32(&plain, i, 0);
+        }
+        if (!ggml_cuda_amp_fa_wide_takes(SJPF512_D, SJPF512_D) || !ggml_cuda_amp_fa_try(ctx, &plain)) {
+            ggml_cuda_flash_attn_ext(ctx, &out);
+        }
         if (grouped) {
             const size_t n = size_t(Q->ne[1])*gqa*heads*SJPF512_D;
             ggml_cuda_kernel_launch(sj_pf512_scatter, ggml_cuda_kernel_launch_params(dim3((n + 255)/256), dim3(256), 0, ctx.stream()),
