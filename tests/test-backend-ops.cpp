@@ -54984,6 +54984,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // Packed GQA-32 basis128 at depth (n_groups=32 so split-K parallel_blocks > 1 engages half128 combine under GGML_SJKVARN_GQA16H=1)
+    for (int64_t n_q : {7, 8, 16, 24, 32}) {
+        auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 32, 1, 32, 1100, false, false, GGML_TYPE_TQ6_0, 128,
+                true, GGML_TYPE_F32, 4, 4, 0, 0, 0);
+        t->inksj    = true;
+        t->d128     = true;
+        t->basis128 = true;
+        test_cases.emplace_back(t);
+    }
     // SJKV128 per-route accuracy (only with SJKV128_ROUTE_CASES=1; filter with -p route=): the unsplit pair node (packed
     // GQA 2g, inksj + D128 + basis128 markers) and both halves of the decode split (plain GQA-g nodes, zero q half) at
     // the decode widths, model head shapes (Nanbeige 48/8, Mellum 32/4, Qwen2.5-7B 28/4 as pairs), sealed-body and
