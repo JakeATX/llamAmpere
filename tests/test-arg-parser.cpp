@@ -1612,6 +1612,17 @@ static void test(void) {
     }
 #endif
 
+    // the service API is not in this server: refused, not taken and ignored
+    argv = {"binary_name", "--service-sock", "/tmp/llama.sock"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+#ifndef _WIN32
+    argv = {"binary_name"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    setenv("LLAMA_ARG_SERVICE_SOCK", "/tmp/llama.sock", 1);
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SERVER));
+    unsetenv("LLAMA_ARG_SERVICE_SOCK");
+#endif
+
     // missing value
     argv = {"binary_name", "-m"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
