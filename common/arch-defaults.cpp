@@ -120,6 +120,8 @@ R"ARCHJSON(
                   "evidence": "INKSMALL2/INKSTREAM 11-24 (8/10/12ink by card)"}
       }
     },
+)ARCHJSON",
+R"ARCHJSON(
     {
       "name": "Qwen3.8 27B (24dense)",
       "arch": ["qwen35"],
