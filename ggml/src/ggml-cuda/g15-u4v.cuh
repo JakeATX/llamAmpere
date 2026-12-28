@@ -15,3 +15,7 @@ bool g15_u4v_mul_mat(ggml_backend_cuda_context & ctx, const void * w, int n_rows
 
 // MUL_MAT(gate), MUL_MAT(up), GLU(SWIGLU) at node i on packed weights -> one launch. Returns nodes consumed (0 = no match).
 int g15_u4v_try_glu(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);
+
+// 2..12 consecutive packed Q4U MUL_MATs sharing one f32 activation -> one segmented launch. Returns extra nodes consumed.
+bool g15_u4v_group_enabled();
+int  g15_u4v_try_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i);

@@ -38,13 +38,13 @@ static inline int env_int(const char * name, int defval) {
 }
 
 static inline int igemm_mode() {
-    // -1 = auto (default ON on >= 20 GiB Ampere GPUs), 0 = OFF, 1 = force ON
+    // 0 = OFF (default: GRP=64 activation quantization is lossy vs GRP=32 MMQ; native Q4U MMQ handles prefill bit-exact), 1 = opt-in ON
     static const int m = []() {
         const char * e = std::getenv("GGML_CUDA_Q4U_IGEMM");
         if (e && *e) {
             return std::atoi(e);
         }
-        return ggml_defaults_legacy() ? 0 : -1;
+        return 0;
     }();
     return m;
 }
@@ -142,7 +142,7 @@ static __global__ void k_check_q4k_uniform(const block_q4_K * __restrict__ block
     }
 }
 
-// Decode compact 133 B/block Q4U tiles for strip [m0_slab .. m0_slab + m_slabs) into
+// Decode compact 134 B/block Q4U tiles for strip [m0_slab .. m0_slab + m_slabs) into
 // m16n8k32 fragment-major uint4 A-fragments [m_slab][ch128][k32][lane] (each byte in 0..15)
 // and per-unit float2 (d_eff, m_eff) table [m_slab][iu][r].
 static __global__ void __launch_bounds__(128) k_decode_q4u_strip(
@@ -175,57 +175,43 @@ static __global__ void __launch_bounds__(128) k_decode_q4u_strip(
         const int ch_off = (kc >> 1) * 128;
         const int k32_lo = (kc & 1) * 2;
 
+        const int sh = pick_hi << 4;
+
         // First 32 elements of the 64-element chunk (p.x = r0, p.y = r1)
         {
-            const uint32_t x_lo = s4x4_to_s8x4(p.x & 0xFFFFu);
-            const uint32_t x_hi = s4x4_to_s8x4(p.x >> 16);
-            const uint32_t y_lo = s4x4_to_s8x4(p.y & 0xFFFFu);
-            const uint32_t y_hi = s4x4_to_s8x4(p.y >> 16);
-
-            const uint32_t sx0_lo = __shfl_sync(0xffffffffu, x_lo, src0);
-            const uint32_t sx0_hi = __shfl_sync(0xffffffffu, x_hi, src0);
-            const uint32_t sy0_lo = __shfl_sync(0xffffffffu, y_lo, src0);
-            const uint32_t sy0_hi = __shfl_sync(0xffffffffu, y_hi, src0);
-            const uint32_t sx1_lo = __shfl_sync(0xffffffffu, x_lo, src1);
-            const uint32_t sx1_hi = __shfl_sync(0xffffffffu, x_hi, src1);
-            const uint32_t sy1_lo = __shfl_sync(0xffffffffu, y_lo, src1);
-            const uint32_t sy1_hi = __shfl_sync(0xffffffffu, y_hi, src1);
+            const uint32_t x0 = __shfl_sync(0xffffffffu, p.x, src0);
+            const uint32_t y0 = __shfl_sync(0xffffffffu, p.y, src0);
+            const uint32_t x1 = __shfl_sync(0xffffffffu, p.x, src1);
+            const uint32_t y1 = __shfl_sync(0xffffffffu, p.y, src1);
             a_base[ch_off + k32_lo * 32 + lane] = make_uint4(
-                pick_hi ? sx0_hi : sx0_lo,
-                pick_hi ? sy0_hi : sy0_lo,
-                pick_hi ? sx1_hi : sx1_lo,
-                pick_hi ? sy1_hi : sy1_lo);
+                s4x4_to_s8x4((x0 >> sh) & 0xFFFFu),
+                s4x4_to_s8x4((y0 >> sh) & 0xFFFFu),
+                s4x4_to_s8x4((x1 >> sh) & 0xFFFFu),
+                s4x4_to_s8x4((y1 >> sh) & 0xFFFFu));
         }
 
         // Second 32 elements of the 64-element chunk (p.z = r0, p.w = r1)
         {
-            const uint32_t x_lo = s4x4_to_s8x4(p.z & 0xFFFFu);
-            const uint32_t x_hi = s4x4_to_s8x4(p.z >> 16);
-            const uint32_t y_lo = s4x4_to_s8x4(p.w & 0xFFFFu);
-            const uint32_t y_hi = s4x4_to_s8x4(p.w >> 16);
-
-            const uint32_t sx0_lo = __shfl_sync(0xffffffffu, x_lo, src0);
-            const uint32_t sx0_hi = __shfl_sync(0xffffffffu, x_hi, src0);
-            const uint32_t sy0_lo = __shfl_sync(0xffffffffu, y_lo, src0);
-            const uint32_t sy0_hi = __shfl_sync(0xffffffffu, y_hi, src0);
-            const uint32_t sx1_lo = __shfl_sync(0xffffffffu, x_lo, src1);
-            const uint32_t sx1_hi = __shfl_sync(0xffffffffu, x_hi, src1);
-            const uint32_t sy1_lo = __shfl_sync(0xffffffffu, y_lo, src1);
-            const uint32_t sy1_hi = __shfl_sync(0xffffffffu, y_hi, src1);
+            const uint32_t z0 = __shfl_sync(0xffffffffu, p.z, src0);
+            const uint32_t w0 = __shfl_sync(0xffffffffu, p.w, src0);
+            const uint32_t z1 = __shfl_sync(0xffffffffu, p.z, src1);
+            const uint32_t w1 = __shfl_sync(0xffffffffu, p.w, src1);
             a_base[ch_off + (k32_lo + 1) * 32 + lane] = make_uint4(
-                pick_hi ? sx0_hi : sx0_lo,
-                pick_hi ? sy0_hi : sy0_lo,
-                pick_hi ? sx1_hi : sx1_lo,
-                pick_hi ? sy1_hi : sy1_lo);
+                s4x4_to_s8x4((z0 >> sh) & 0xFFFFu),
+                s4x4_to_s8x4((w0 >> sh) & 0xFFFFu),
+                s4x4_to_s8x4((z1 >> sh) & 0xFFFFu),
+                s4x4_to_s8x4((w1 >> sh) & 0xFFFFu));
         }
     }
 
     if (lane < 16) {
-        const half2 dm_h = ((const half2 *) (tile + G15_Q4U_DM_OFFSET))[lane];
-        const float2 dm  = __half22float2(dm_h);
-        const float m0   = float(tile[G15_Q4U_M_OFFSET + lane]);
-        // Centered identity: d*q - m = d*(q - 8) - (m - 8*d)
-        dm_out[((int64_t) s_loc * n_units + iu) * 16 + lane] = make_float2(dm.x, dm.y * m0 - 8.0f * dm.x);
+        const half2  dm_h  = ((const half2  *) (tile + G15_Q4U_DM_OFFSET))[lane];
+        const uchar2 sm_v  = ((const uchar2 *) (tile + G15_Q4U_SM_OFFSET))[lane];
+        const float2 dm    = __half22float2(dm_h);
+        const float  d_eff = dm.x * float(sm_v.x);
+        const float  m0    = float(sm_v.y);
+        // Centered identity: d_eff*q - m = d_eff*(q - 8) - (m - 8*d_eff)
+        dm_out[((int64_t) s_loc * n_units + iu) * 16 + lane] = make_float2(d_eff, dm.y * m0 - 8.0f * d_eff);
     }
 }
 
@@ -807,7 +793,7 @@ static bool run_igemm(
     static std::atomic_flag logged_q4k = ATOMIC_FLAG_INIT;
     if (is_q4u) {
         if (!logged_q4u.test_and_set(std::memory_order_relaxed)) {
-            GGML_LOG_INFO("g15-q4u-igemm: ENGAGED on compact 133B Q4U (BM=128 BN=128 BK=128 3-stage, grp=%d, min_n=%d; GGML_CUDA_Q4U_IGEMM=0 off)\n",
+            GGML_LOG_INFO("g15-q4u-igemm: ENGAGED on compact 134B Q4U (BM=128 BN=128 BK=128 3-stage, grp=%d, min_n=%d; GGML_CUDA_Q4U_IGEMM=0 off)\n",
                 grp, igemm_min_n());
         }
     } else {
