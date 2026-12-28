@@ -47,6 +47,7 @@ static const char * k_refs[] = {
 };
 
 int main(int argc, char ** argv) {
+    const bool verbose = argc > 2 && std::string(argv[2]) == "-v"; // print the forced text that is not in the reference
     if (argc < 2) {
         fprintf(stderr, "usage: %s <model.gguf>\n", argv[0]);
         return 2;
@@ -160,6 +161,12 @@ int main(int argc, char ** argv) {
             while (n < d.size() && i + n < ref.size() && d[n] == ref[i + n]) {
                 n++;
             }
+            if (verbose && n < d.size()) {
+                std::string before, draft;
+                for (size_t k = i > 4 ? i - 4 : 0; k < i; k++) { before += common_token_to_piece(vocab, ref[k], false); }
+                for (const llama_token t : d) { draft += "[" + common_token_to_piece(vocab, t, false) + "]"; }
+                printf("  %zu of %zu accepted after <%s>: %s\n", n, d.size(), before.c_str(), draft.c_str());
+            }
             rounds++;
             drafted  += d.size();
             accepted += n;
@@ -184,6 +191,8 @@ int main(int argc, char ** argv) {
            n_forced ? 100.0 * n_forced_match / n_forced : 0.0);
     printf("without a drafter: %ld tokens in %ld rounds, %ld of %ld forced tokens accepted, %.1f us per round\n",
            n_pos, n_alone_rounds, n_alone_accepted, n_alone_drafted, t_alone_us / n_alone_rounds);
+    // the whitespace between the parts is guessed from the reply; most guesses have to be right in all three styles
+    CHECK(n_alone_accepted * 100 >= n_alone_drafted * 85, "only %ld of %ld forced tokens accepted", n_alone_accepted, n_alone_drafted);
     printf("positions where an invalid 2nd token was cut: %ld of %ld\n", n_bad_cut, n_pos);
     printf("time per call: mean %.1f us, max %.1f us (%ld calls)\n", t_total_us / (2.0 * n_pos), t_max_us, n_calls);
     printf("failures: %d\n", g_failures);

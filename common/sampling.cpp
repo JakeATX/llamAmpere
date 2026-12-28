@@ -2458,20 +2458,75 @@ static std::bitset<256> grammar_allowed_bytes(llama_sampler * grmr, const gramma
     return res;
 }
 
-// The whitespace the reply puts after the ':' of a key or the ',' between entries: the run after the last one that is
-// complete in `text`, one space when there is none yet.
-static std::string grammar_space_style(const std::string & text, char sep) {
+// The whitespace a JSON reply is expected to put at the end of `text`, where the grammar allows any amount of it, guessed
+// from the way it was written so far. `text` may end inside that whitespace; false when there is nothing to go by.
+static bool grammar_space_rest(const std::string & text, std::string & rest) {
     static const char * ws = " \t\n\r";
-    for (size_t i = text.rfind(sep); i != std::string::npos && i > 0; i = text.rfind(sep, i - 1)) {
+    rest.clear();
+    const size_t last = text.find_last_not_of(ws);
+    if (last == std::string::npos) {
+        return true;
+    }
+    const std::string have = text.substr(last + 1);
+
+    // whitespace between `i` and the next character, which has to be there
+    const auto run_after = [&](size_t i, std::string & run) {
         const size_t e = text.find_first_not_of(ws, i + 1);
         if (e == std::string::npos) {
-            continue;
+            return false;
         }
-        if (sep == ':' ? text[i - 1] == '"' : text[e] == '"' && strchr("\"]}0123456789el", text[i - 1])) {
-            return text.substr(i + 1, e - i - 1);
+        run = text.substr(i + 1, e - i - 1);
+        return true;
+    };
+    // after a key: as after the last key
+    std::string colon = " ";
+    for (size_t i = text.rfind("\":", last); i != std::string::npos; i = i > 0 ? text.rfind("\":", i - 1) : std::string::npos) {
+        if (i + 1 < last && run_after(i + 1, colon)) {
+            break;
         }
     }
-    return " ";
+    // before an entry: as before the last one on the same level; when it is the second one, as the first one if that has a
+    // line of its own, else as after a key
+    std::string entry = colon.empty() ? "" : " ";
+    int         depth = 0;
+    for (size_t i = last; i-- > 0; ) {
+        const char c = text[i];
+        const bool open = c == '{' || c == '[';
+        if (c == '}' || c == ']') {
+            depth++;
+        } else if (open && depth > 0) {
+            depth--;
+        } else if (depth == 0 && (open || (c == ',' && i > 0 && strchr("\"]}0123456789el", text[i - 1])))) {
+            std::string run;
+            const bool found = run_after(i, run) && text[i + 1 + run.size()] == '"';
+            if (found && (!open || run.find('\n') != std::string::npos)) {
+                entry = run;
+            }
+            if (found || open) {
+                break;
+            }
+        }
+    }
+
+    std::string want;
+    if (text[last] == ':') {
+        want = colon;
+    } else if (text[last] == ',') {
+        want = entry;
+        if (last > 1 && strchr("]}", text[last - 1])) { // after a nested part: as deep as its closing bracket
+            const size_t e = text.find_last_not_of(ws, last - 2);
+            if (e != std::string::npos && text.find('\n', e + 1) < last - 1) {
+                want = text.substr(e + 1, last - 2 - e);
+            }
+        }
+    } else if (entry.find('\n') != std::string::npos || have.find('\n') != std::string::npos) {
+        return false; // one entry per line: the first or a deeper or a closing line, its indent is not known
+    }
+    if (want.compare(0, have.size(), have) != 0) {
+        return true; // written in another way this time
+    }
+    rest = want.substr(have.size());
+    return true;
 }
 
 // The text the grammar forces from its current state: one char at a time while exactly one byte (and no end of
@@ -2491,23 +2546,29 @@ static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft
         }
         auto ok = grammar_allowed_bytes(probe.get(), gv);
         if (ok.count() > 1 && ok[' '] && (ok['\n'] || ok['\t']) && !ok['~']) { // optional whitespace, not free text
-            const char last = !out.empty() ? out.back() : !before.empty() ? before.back() : 0;
-            if (last == ':' || last == ',') {
-                const std::string run = grammar_space_style(before + out, last);
-                bool fits = true;
-                for (const char c : run) {
-                    if (gv.by_byte[(unsigned char) c] == LLAMA_TOKEN_NULL || !grammar_allows(probe.get(), gv.by_byte[(unsigned char) c])) {
-                        fits = false;
-                        break;
-                    }
-                    push(c);
-                }
-                if (!fits) {
+            auto next = ok;
+            for (const char c : { ' ', '\t', '\n', '\r' }) {
+                next.reset((unsigned char) c);
+            }
+            std::string run;
+            if (next.count() == 1 && (next[':'] || next[','])) {
+                // nobody writes whitespace there
+            } else if (!grammar_space_rest(before + out, run)) {
+                break;
+            }
+            bool fits = true;
+            for (const char c : run) {
+                if (gv.by_byte[(unsigned char) c] == LLAMA_TOKEN_NULL || !grammar_allows(probe.get(), gv.by_byte[(unsigned char) c])) {
+                    fits = false;
                     break;
                 }
-                if (!run.empty()) {
-                    ok = grammar_allowed_bytes(probe.get(), gv);
-                }
+                push(c);
+            }
+            if (!fits) {
+                break;
+            }
+            if (!run.empty()) {
+                ok = grammar_allowed_bytes(probe.get(), gv);
             }
             for (const char c : { ' ', '\t', '\n', '\r' }) {
                 ok.reset((unsigned char) c);
@@ -2589,6 +2650,10 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
                 before += common_token_to_piece(vocab, t, false);
             }
             std::string  forced = grammar_forced_text(grmr, gv, 16*(size_t) (n_max - (int32_t) draft.size()), before);
+            // a space at the end belongs to the token of the free text that follows
+            while (!forced.empty() && forced.back() == ' ') {
+                forced.pop_back();
+            }
             const llama_tokens toks = grammar_tokenize_exact(vocab, forced);
             for (size_t i = 0; !forced.empty() && (int32_t) draft.size() < n_max; i++) {
                 llama_token tok = LLAMA_TOKEN_NULL;
