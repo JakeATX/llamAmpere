@@ -5,6 +5,7 @@
 #include "ait4v.cuh"
 #include "ait5v.cuh"
 #include "ait5v-glu.cuh"
+#include "ait45-n16-2tile.cuh"
 #include "aitv-igemm.cuh"
 #include "ggml-ait5v.h"
 #include "ggml-backend-impl.h"
@@ -924,6 +925,10 @@ void ggml_cuda_op_mul_mat_ait4v(
     float * Y = static_cast<float *>(dst->data);
     const int64_t ldy = dst->nb[1] / sizeof(float);
     if (N > 16 && ggml_cuda_aitv_igemm_try(ctx, src0->type, W, d_xq, d_xd, d_xs, Y, M, N, K, ldy, stream)) {
+        return;
+    }
+    if (N >= 9 && N <= 16 && ggml_cuda_ait45_n16_2tile_enabled()) {
+        ggml_cuda_ait45_n16_2tile_launch(2, W, Y, ldy, M, N, K, d_xq, d_xd, d_xs, stream);
         return;
     }
     if (N <= 16 && ggml_cuda_ait5v_ef_enabled()) {
