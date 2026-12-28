@@ -720,6 +720,15 @@ static std::vector<test_def> all_cases() {
             { GGML_TYPE_Q4_K, 2816, 3, 2 }, { GGML_TYPE_Q4_0, 1056, 1, 3 }, { GGML_TYPE_Q8_0, 2816, 1, 4 }, { GGML_TYPE_Q8_0, 2816, 4, 4 }, { GGML_TYPE_Q4_K, 5376, 1, 5 }, { GGML_TYPE_Q8_0, 2816, 8, 7 } }) {
         out.push_back({ "post", (ggml_type) t[0], t[1], t[1], 0, false, GGML_TYPE_COUNT, 0, 0, t[3], t[2] });
     }
+    // Q8_0 caches of 256-wide heads (GGML_CUDA_AMP_ATTN_WIDE, bit 4): KV heads, query heads per KV head, users, cells, of them visible (0: no window), product behind it
+    for (const auto & s : { std::array<int, 6>{ 8, 2, 1, 1536, 1024, 1 }, { 8, 2, 4, 1536, 1024, 0 }, { 16, 2, 1, 5120, 1024, 1 }, { 16, 2, 3, 1280, 1024, 1 }, { 4, 6, 1, 2048, 0, 0 }, { 2, 8, 2, 768, 512, 1 }, { 1, 8, 1, 4608, 512, 1 },
+            { 1, 16, 1, 1040, 0, 0 }, { 8, 2, 1, 256, 0, 1 } }) {
+        for (int loud : { 0, 1 }) {
+            test_def t = { "attn", GGML_TYPE_Q8_0, 256, s[3], 0, false, s[5] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], (int) (m++ % 4), 1, s[2], 0, GGML_TYPE_COUNT, loud };
+            t.arc = s[4];
+            out.push_back(t);
+        }
+    }
     return out;
 }
 
@@ -1690,7 +1699,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_QKV_F32", "1", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
             setenv("GGML_CUDA_FATTN_WINDOW", "1", 0);
-            setenv("GGML_CUDA_AMP_ATTN_WIDE", "3", 0);
+            setenv("GGML_CUDA_AMP_ATTN_WIDE", "7", 0);
             setenv("GGML_CUDA_AMP_ATTN_MLA", "1", 0);
             setenv("GGML_CUDA_AMP_MLA_FRONT", "1", 0);
             setenv("GGML_CUDA_AMP_MLA_BACK", "1", 0);
@@ -1982,7 +1991,8 @@ int main(int argc, char ** argv) {
     must(SEEN_MLA_FRONT, "Q and the cache row of a latent KV head did not come from one launch", [](const test_def & c) { return c.kind == "mlaf"; });
     must(SEEN_MLA_BACK, "the product behind the attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab"; });
     must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return (c.kind == "mla" || c.kind == "mlab") && c.cols == 1; });
-    must(SEEN_ATTN_WIDE, "a decode step on an F16 cache of 256- or 512-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.K >= 256 && c.cols == 1; });
+    must(SEEN_ATTN_WIDE, "a decode step on a cache of 256- or 512-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "attn" && (c.type == GGML_TYPE_F16 || c.type == GGML_TYPE_Q8_0) && c.K >= 256 && c.cols == 1 &&
+        (c.type == GGML_TYPE_F16 || (c.K == 256 && (c.arc ? c.arc : c.rows) <= 2048)); });
     must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
     must(SEEN_FA_ACT, "no attention of a prompt wrote the 8-bit rows of its output projection", prompt_act);
     must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
