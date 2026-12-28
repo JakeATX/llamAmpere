@@ -87,9 +87,10 @@ struct llama_cparams {
 
     bool kq_mask_packed = false; // fork: opt-in binary attention masks
     int  kq_mask_packed_prompt = 0; // the same for prompt batches only (LLAMA_KQ_MASK_PROMPT_BITS): 1 = of one stream, 2 = of any number of streams
-    // LLAMA_PRUNE_SHARED, layers behind the last one that writes a cache: 0 = take every row, 1 = the output rows with one user (several are not measured yet),
-    // 2 = with several users too, 3 = for tests: 2 with output rows repeated up to the rows of the whole batch, which must give what 0 gives
-    int  prune_shared = 1;
+    // LLAMA_PRUNE_SHARED, layers behind the last one that writes a cache: 0 = take every row, 1 = the output rows with one user,
+    // 2 = with several users too, 3 = for tests: 2 with output rows repeated up to the rows of the whole batch, which must give what 0 gives.
+    // Off: taking fewer rows changes the logits (rounding of the row count, not proven to be only that)
+    int  prune_shared = 0;
     uint8_t kq_maskfree = 0;     // LLAMA_KQ_MASKFREE: max sequences of a position-descriptor mask (0 = dense masks)
     uint32_t kv_stream_arena_mib;
     size_t moe_cache_size;
