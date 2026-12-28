@@ -849,7 +849,9 @@ struct realtime_conversation {
             return;
         }
 
-        const std::string status = res.cancelled ? "cancelled" : "completed";
+        // no client may run a call that was cut off
+        const size_t      cut_call = parse ? parse->chat_session.first_cut_call() : std::string::npos;
+        const std::string status   = res.cancelled ? "cancelled" : cut_call != std::string::npos ? "incomplete" : "completed";
         if (idx_message >= 0) {
             const json base = {{"response_id", response_id}, {"item_id", response_item_id}, {"output_index", idx_message}};
             for (size_t i = 0; i < parts.size(); i++) {
@@ -872,6 +874,9 @@ struct realtime_conversation {
         }
         for (const auto & [index, idx] : call_items) {
             json & item = output[idx];
+            if ((size_t) index >= cut_call) {
+                continue;
+            }
             send_event({{"type", "response.function_call_arguments.done"}, {"response_id", response_id}, {"item_id", item["id"]},
                         {"output_index", idx}, {"call_id", item["call_id"]}, {"name", item["name"]}, {"arguments", item["arguments"]}});
         }
