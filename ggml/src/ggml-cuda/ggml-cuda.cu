@@ -27,6 +27,7 @@
 #include "ggml-cuda/head-topk.h"
 #include "ggml-cuda/head-topk.cuh"
 #include "ggml-cuda/acc.cuh"
+#include "ggml-cuda/selfdraft-lora.cuh"
 #include "ggml-cuda/ai8a16.cuh"
 #include "ggml-cuda/ai8-verify-fuse.cuh"
 #include "ggml-cuda/s4g64.cuh"
@@ -5739,6 +5740,9 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
 static thread_local bool g_q4u_stock_bypass = false; // set while a rebuilt Q4_K copy of a packed weight runs the stock path
 
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0_, const ggml_tensor * src1_, ggml_tensor * dst) {
+    if (ggml_cuda_selfdraft_mul_mat(ctx, src0_, src1_, dst)) {
+        return;
+    }
     if (g15_q4u_s4_enabled() && !g_q4u_stock_bypass) {
         if (g15_q4u_s4_try_mul_mat(ctx, src0_, src1_, dst)) {
             return;
@@ -21768,6 +21772,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     if (ggml_cuda_fusion_disabled()) {
         return 0;
+    }
+    if (const int n_solo = ggml_cuda_selfdraft_try_fuse(*cuda_ctx, cgraph, i)) {
+        return n_solo;
     }
     // [MOE_REDUCE_PAR] (moe-reduce-par.cuh, default ON on sm_80+; GGML_CUDA_MOE_REDUCE_PAR=0 or LLAMA_DEFAULTS=legacy disables): decode expert sum in one launch
     if ((cgraph->nodes[i]->op == GGML_OP_ADD || cgraph->nodes[i]->op == GGML_OP_MUL) && ggml_cuda_moe_reduce_par_on(cuda_ctx->device) &&

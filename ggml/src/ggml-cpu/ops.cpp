@@ -12,6 +12,7 @@
 #include "ggml-tree1seq.h"
 #include "ggml-fa-kqpos.h"
 #include "ggml-pos-mask.h"
+#include "ggml-selfdraft.h"
 #include "unary-ops.h"
 #include "vec.h"
 
@@ -1256,6 +1257,9 @@ static void ggml_compute_forward_acc_f32(
         ggml_barrier(params->threadpool);
     }
 
+    const bool  scaled = ggml_get_op_params_i32(dst, GGML_SELFDRAFT_ACC_TAG) == GGML_SELFDRAFT_TAG;
+    const float scale  = scaled ? ggml_get_op_params_f32(dst, GGML_SELFDRAFT_ACC_SCALE) : 1.0f;
+
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -1291,6 +1295,16 @@ static void ggml_compute_forward_acc_f32(
         const int i3 = ir/(ne12*ne11);
         const int i2 = (ir - i3*ne12*ne11)/ne11;
         const int i1 = (ir - i3*ne12*ne11 - i2*ne11);
+
+        if (scaled) {
+            float       * d = (float *)       ((char *)  dst->data + i3*nb3  + i2*nb2  + i1*nb1  + offset);
+            const float * a = (const float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01 + offset);
+            const float * b = (const float *) ((char *) src1->data + i3*nb13 + i2*nb12 + i1*nb11);
+            for (int i = 0; i < nc; ++i) {
+                d[i] = a[i] + scale*b[i];
+            }
+            continue;
+        }
 
 #ifdef GGML_USE_ACCELERATE
         vDSP_vadd(
@@ -1680,9 +1694,15 @@ static void ggml_compute_forward_argmax_f32(
     const size_t nb01 = src0->nb[1];
     const size_t nb0 = dst->nb[0];
 
+    const bool solo = ggml_get_op_params_i32(dst, GGML_SELFDRAFT_ARGMAX_TAG) == GGML_SELFDRAFT_TAG;
+
     for (int64_t i1 = 0; i1 < ne01; i1++) {
         float * src = (float *) ((char *) src0->data + i1*nb01);
         int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
+        if (solo) {
+            dst_[0] = ggml_selfdraft_argmax_row(src, ne00, ggml_get_op_params_i32(dst, GGML_SELFDRAFT_ARGMAX_SKIP));
+            continue;
+        }
         int v = 0;
         ggml_vec_argmax_f32(ne00, &v, src);
         dst_[0] = v;

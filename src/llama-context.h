@@ -702,6 +702,33 @@ public:
     llama_pos spec_leaf_pos  = -1;
     int32_t   spec_leaf_hits = 0;
 
+    // self-draft (llama-selfdraft.cpp), adapter == nullptr = off
+    struct selfdraft_state {
+        const llama_adapter_lora * adapter = nullptr;
+        bool                two_pass = false;
+        llama_solo_schedule sched;
+
+        // one-pass: the next decode of armed_seq that starts at armed_pos carries the draft rows
+        llama_seq_id armed_seq = -1;
+        llama_pos    armed_pos = -1;
+
+        llama_solo_layout cur;  // of the running decode, inactive = an ordinary one
+        llama_solo_layout last; // of the round whose draft ids are kept, inactive = none
+        llama_seq_id      last_seq  = -1;
+        bool              last_host = false; // no ids came from the card: they were picked from the logits
+
+        ggml_backend_buffer_ptr ids_buf; // pinned if the device has such a type
+        int32_t *               ids = nullptr;
+    } selfdraft;
+
+    std::string selfdraft_init(const llama_adapter_lora * adapter, int32_t n_draft_max, bool two_pass);
+    void        selfdraft_free();
+    bool        selfdraft_takes(const llama_batch_ext & batch) const;
+    int         selfdraft_decode(const llama_batch_ext & batch);
+    int         selfdraft_run(llama_seq_id seq, const llama_token * tokens, const llama_solo_layout & lay);
+    void        selfdraft_read_ids(const ggml_tensor * t);
+    int32_t     selfdraft_draft(llama_seq_id seq, llama_token id_last, llama_pos pos0, llama_token * out, int32_t n_max);
+
     // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6): per-sequence armed verify metadata and submitted/detached owners
     llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
     bool     moe_verify_collect(const llama_ubatch & ubatch, const llm_graph_result & res);

@@ -1523,6 +1523,8 @@ void common_fit_env_snapshot::restore() const {
     g_slot_reserve_applied       = slot_reserve_applied;
 }
 
+static size_t common_fit_active_gpu_count(const common_params & params);
+
 static size_t common_fit_tbo_count(const std::vector<llama_model_tensor_buft_override> & v) {
     size_t n = 0;
     for (const auto & t : v) {
@@ -1543,7 +1545,17 @@ static std::vector<size_t> common_fit_detect_targets(const common_params & param
     if (out_vram_floor != nullptr) {
         *out_vram_floor = vram_floor;
     }
-    return common_fit_vram_targets(params, vram_floor, n_seq_max);
+    auto targets = common_fit_vram_targets(params, vram_floor, n_seq_max);
+    if (params.speculative.uses_selfdraft()) {
+        // the suffix adapter is loaded after the model, beside the layers it belongs to
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(std::filesystem::u8path(params.speculative.selfdraft.adapter), ec);
+        const size_t n_gpu = std::max<size_t>(1, common_fit_active_gpu_count(params));
+        for (size_t & target : targets) {
+            target += ec ? 0 : (size_t) (size + n_gpu - 1)/n_gpu;
+        }
+    }
+    return targets;
 }
 
 bool common_gguf_qsa_clock_capable(const common_gguf_info & info) {
@@ -4226,6 +4238,19 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         llama_adapter_meta_val_str(la.ptr, "adapter.lora.prompt_prefix", buf, sizeof(buf));
         la.prompt_prefix = buf;
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
+    }
+
+    // before the context, which sizes its graphs and its memory with the adapter in place
+    params.speculative.selfdraft.lora = nullptr;
+    if (params.speculative.uses_selfdraft()) {
+        const std::string & path = params.speculative.selfdraft.adapter;
+        llama_adapter_lora_ptr lora(llama_adapter_lora_init(model, path.c_str()));
+        if (lora == nullptr) {
+            COM_ERR("failed to load the self-draft adapter '%s'\n", path.c_str());
+            return;
+        }
+        params.speculative.selfdraft.lora = lora.get();
+        pimpl->lora.emplace_back(std::move(lora));
     }
 
     // updates params.sampling

@@ -734,6 +734,13 @@ static common_speculative_output_limits server_output_limits(const common_params
 
     auto result = common_speculative_get_output_limits(common_context_n_batch(params), params.n_parallel, n_max);
 
+    if (params.speculative.uses_selfdraft()) {
+        // the draft rows are outputs of the verify decode
+        const int32_t n_rows = llama_selfdraft_n_rows(params.speculative.draft.n_max, params.speculative.selfdraft.two_pass());
+        result.total   = std::max(result.total,   n_rows);
+        result.per_seq = std::max(result.per_seq, n_rows);
+    }
+
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
@@ -6133,6 +6140,10 @@ private:
                     ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
                 }
 
+                if (params_base.speculative.uses_selfdraft()) {
+                    params_base.speculative.draft.ctx_tgt = ctx_tgt;
+                }
+
                 try {
                     spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
                 } catch (const std::exception & e) {
@@ -8361,6 +8372,7 @@ private:
             llama_sampler * speculative_sampler = nullptr;
             bool speculative_sampled = false;
             const bool tool_gpu = llama_sampler_tool_gpu_enabled();
+            const bool selfdraft = params_base.speculative.uses_selfdraft(); // no backend samplers: the draft rows are outputs too
             const bool pen_linear_ok = !spec_tree1seq && !spec_q4s_tree && !common_speculative_verify_prestage_enabled();
             const bool slot_has_pen = task.params.sampling.penalty_last_n != 0 &&
                     (task.params.sampling.penalty_repeat != 1.0f ||
@@ -8384,7 +8396,7 @@ private:
             // Multi-row backend verify exports post-truncation target probabilities (sampled_backend_has_probs),
             // so both exact and mode-biased (spec_lossy / --spec-mb-mtp) p/q verification run on CPU while
             // supplying GPU verify IDs and distributions to LLAMA_MTP_DRAFT_AHEAD.
-            if (slot.can_speculate() && (!slot_has_pen || pen_linear_ok) &&
+            if (slot.can_speculate() && !selfdraft && (!slot_has_pen || pen_linear_ok) &&
                     (gpu_verify_ok || (tool_gpu && server_mtp_topk_verify_enabled()))) {
                 speculative_sampler = common_sampler_get_greedy_backend(slot.smpl.get(), model_tgt);
                 if (!speculative_sampler && gpu_verify_ok && server_mtp_gpu_verify_sampled_enabled()) {
@@ -8416,7 +8428,7 @@ private:
             }
 
             bool speculative_topk = false;
-            if (!use_blf && slot.can_speculate() && !speculative_sampler && server_mtp_topk_verify_enabled() &&
+            if (!use_blf && slot.can_speculate() && !selfdraft && !speculative_sampler && server_mtp_topk_verify_enabled() &&
                     (!slot_has_pen || pen_linear_ok)) {
                 speculative_sampler = common_sampler_get_topk_backend(slot.smpl.get(), model_tgt);
                 speculative_topk = speculative_sampler != nullptr;

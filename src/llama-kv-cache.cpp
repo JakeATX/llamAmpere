@@ -9736,6 +9736,7 @@ struct gpu_mask_deferred {
     bool                           copied       = false;
 };
 std::mutex                     g_gm_deferred_mu;
+std::atomic<bool>              g_gm_selfdraft { false };
 std::vector<gpu_mask_deferred> g_gm_deferred;
 
 gpu_mask_deferred * gpu_mask_deferred_find(const ggml_tensor * t) {
@@ -9764,6 +9765,10 @@ void gpu_mask_deferred_fill_host_locked(gpu_mask_deferred * d) {
     g_gm_deferred.pop_back();
 }
 } // namespace
+
+bool llama_gpu_mask_in_use() {
+    return ggml_gpu_mask_enabled() || g_gm_selfdraft.load(std::memory_order_relaxed);
+}
 
 void llama_gpu_mask_deferred_drop(const ggml_tensor * t) {
     if (!t) {
@@ -10244,7 +10249,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
     if (allow_defer && (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled())) {
         kq_mask_deferred_drop(dst);  // a previous deferred fill of this tensor is stale now
     }
-    if (ggml_gpu_mask_enabled()) {
+    if (llama_gpu_mask_in_use()) {
         // always: a TREE1SEQ ubatch (allow_defer == false) fills + patches the host mask, and a record kept
         // from an earlier ubatch of this tensor would otherwise overwrite it on the card
         llama_gpu_mask_deferred_drop(dst);
@@ -10721,7 +10726,7 @@ bool llama_kv_cache::can_use_causal_mrange(
         return true;
     }
 
-    if (tree1seq_live(ubatch) || ubatch->is_pos_2d() ||
+    if (tree1seq_live(ubatch) || ubatch->solo.active() || ubatch->is_pos_2d() ||
             ubatch->pos == nullptr || ubatch->seq_id == nullptr || ubatch->n_seq_id == nullptr) {
         return false;
     }
@@ -10848,6 +10853,91 @@ bool llama_kv_cache::set_input_causal_mrange(
     return true;
 }
 
+void llama_kv_cache::set_input_kq_mask_solo(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    const llama_solo_layout & lay = ubatch->solo;
+
+    const bool    packed = dst->type == GGML_TYPE_I32;
+    const int64_t n_kv   = packed ? (int64_t) dst->op_params[0] : dst->ne[0];
+    const int64_t n_rows = lay.rows();
+
+    GGML_ASSERT(packed || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+    GGML_ASSERT((int64_t) ubatch->n_tokens == n_rows && dst->ne[1] == n_rows && dst->ne[2] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer) && ggml_is_contiguous(dst));
+    GGML_ASSERT(!packed || dst->ne[0] == (n_kv + 31)/32);
+
+    kq_mask_deferred_drop(dst);
+    llama_gpu_mask_deferred_drop(dst);
+    llama_pos_mask_deferred_drop(dst);
+
+    const llama_seq_id seq   = ubatch->seq_id[0][0];
+    const auto &       cells = v_cells.at(seq_to_stream.at(seq));
+
+    // the usual state: cells [0, c0) are the prefix in position order and the rows follow behind it
+    const int64_t c0 = (int64_t) cells.used_max_p1() - n_rows;
+    bool prefix = swa_type == LLAMA_SWA_TYPE_NONE && c0 >= 0 && n_kv <= (int64_t) cells.size() &&
+            cells.seq_covers_used(seq) && cells.used_min() == 0 && cells.used_max_p1() == cells.get_used() &&
+            cells.is_prefix_pos_ordered((uint32_t) c0) && (c0 == 0 || cells.pos_get((uint32_t) c0 - 1) < lay.base);
+    for (int64_t i = 0; prefix && i < n_rows; ++i) {
+        prefix = cells.pos_get((uint32_t) (c0 + i)) == lay.base + (llama_pos) i;
+    }
+
+    if (prefix && !packed && kq_mask_defer_ok) {
+        std::vector<ggml_gpu_mask_row> gm_rows(n_rows);
+        for (int64_t i = 0; i < n_rows; ++i) {
+            gm_rows[i] = lay.mask_row((int32_t) i, c0, n_kv);
+        }
+        g_gm_selfdraft.store(true, std::memory_order_relaxed);
+        if (llama_gpu_mask_deferred_set(dst, n_kv, std::move(gm_rows), "gm_selfdraft", false)) {
+            return;
+        }
+    }
+
+    const auto fill = [&](auto && keep) {
+        for (int64_t i = 0; i < n_rows; ++i) {
+            if (prefix) {
+                const ggml_gpu_mask_row r = lay.mask_row((int32_t) i, c0, n_kv);
+                keep(i, (int64_t) 0, (int64_t) r.sink_end);
+                keep(i, (int64_t) r.win_beg, (int64_t) r.win_end);
+                continue;
+            }
+            const llama_pos p1 = lay.logical((int32_t) i);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (cells.is_empty(j) || !cells.seq_has(j, seq)) {
+                    continue;
+                }
+                const llama_pos p0 = cells.pos_get(j);
+                if (lay.visible((int32_t) i, p0) && (swa_type == LLAMA_SWA_TYPE_NONE || p0 < (llama_pos) n_swa_sink ||
+                            !llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1))) {
+                    keep(i, j, j + 1);
+                }
+            }
+        }
+    };
+
+    if (packed) {
+        uint32_t * data = (uint32_t *) dst->data;
+        std::fill(data, data + dst->ne[0]*n_rows, 0u);
+        fill([&](int64_t i, int64_t b, int64_t e) {
+            uint32_t * row = data + i*dst->ne[0];
+            for (; b < e && b % 32 != 0; ++b) { row[b/32] |= 1u << (b % 32); }
+            for (; b + 32 <= e; b += 32)      { row[b/32]  = 0xFFFFFFFFu; }
+            for (; b < e; ++b)                { row[b/32] |= 1u << (b % 32); }
+        });
+    } else if (dst->type == GGML_TYPE_F16) {
+        ggml_fp16_t * data = (ggml_fp16_t *) dst->data;
+        std::fill(data, data + n_kv*n_rows, (ggml_fp16_t) GGML_GPU_MASK_F16_DROP);
+        fill([&](int64_t i, int64_t b, int64_t e) {
+            if (b < e) { std::fill(data + i*n_kv + b, data + i*n_kv + e, (ggml_fp16_t) GGML_GPU_MASK_F16_KEEP); }
+        });
+    } else {
+        float * data = (float *) dst->data;
+        std::fill(data, data + n_kv*n_rows, -INFINITY);
+        fill([&](int64_t i, int64_t b, int64_t e) {
+            if (b < e) { std::fill(data + i*n_kv + b, data + i*n_kv + e, 0.0f); }
+        });
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice (upstream kv_rows; get_n_kv_rows() keeps them off on the fork's KV paths)
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -10873,6 +10963,12 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             return;
         }
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
+
+        if (ubatch->solo.active()) {
+            GGML_ASSERT(rows == nullptr && !attn_mask.block_uniform);
+            set_input_kq_mask_solo(dst, ubatch);
+            return;
+        }
 
         if (rows) {
             GGML_ASSERT(dst->type != GGML_TYPE_I32 && "kv_rows: not supported with the [#175] bit-packed KQ mask");
@@ -10977,7 +11073,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             if (llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled()) {
                 kq_mask_deferred_drop(dst);
             }
-            if (ggml_gpu_mask_enabled()) {
+            if (llama_gpu_mask_in_use()) {
                 llama_gpu_mask_deferred_drop(dst);
             }
             if (set_input_kq_mask_pos(dst, ubatch, causal_attn, /*tree=*/ true)) {
@@ -11109,7 +11205,7 @@ int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_uba
     if (llama_nk_dev_mask_enabled()) {
         kq_mask_deferred_drop(dst);
     }
-    if (ggml_gpu_mask_enabled()) {
+    if (llama_gpu_mask_in_use()) {
         llama_gpu_mask_deferred_drop(dst);
     }
     const int64_t n_kv = packed ? dst->op_params[0] : dst->ne[0];
@@ -11128,7 +11224,7 @@ int64_t llama_kv_cache::set_input_sj_far_mask(ggml_tensor * dst, const llama_uba
     // of a view never matches the deferred record of the whole tensor (the mask would reach the card unfilled:
     // non-finite logits with 2+ sequences in one decode). Those masks are filled on the host below. So is the one-plane
     // mask of a ragged ubatch (LLAMA_VERIFY_RAGGED): its stream nodes read row views of it.
-    if (llama_nk_dev_mask_enabled() && !packed && kq_mask_defer_ok && !tree1seq_live(ubatch) && dst->buffer != nullptr && dst->ne[3] == 1 &&
+    if (llama_nk_dev_mask_enabled() && !packed && kq_mask_defer_ok && !tree1seq_live(ubatch) && !ubatch->solo.active() && dst->buffer != nullptr && dst->ne[3] == 1 &&
             !ubatch->is_ragged() &&
             ggml_backend_buffer_is_host(dst->buffer) && ggml_is_contiguous(dst) && T > 0 && n_kv > 0) {
         std::vector<int32_t> counts((size_t) T, 0);
@@ -14636,10 +14732,15 @@ bool llama_kv_cache_context::set_input_causal_mrange(ggml_tensor * dst, const ll
 }
 
 bool llama_kv_cache_context::tree1seq_live(const llama_ubatch * ubatch) const {
-    return kv != nullptr && kv->tree1seq_live(ubatch);
+    // a self-draft ubatch needs what a tree needs from the graph: a dense mask of any shape and no sparse attention
+    return kv != nullptr && ((ubatch != nullptr && ubatch->solo.active()) || kv->tree1seq_live(ubatch));
 }
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (ubatch->solo.active()) {
+        kv->set_input_kq_mask_solo(dst, ubatch);
+        return;
+    }
     // fork compat: the dense mask without kv_rows (callers not yet on set_input_attn_mask)
     const bool tree = kv->tree1seq_live(ubatch);
     kv->set_input_kq_mask(dst, ubatch, causal_attn, nullptr, false, /*allow_defer=*/ !tree);

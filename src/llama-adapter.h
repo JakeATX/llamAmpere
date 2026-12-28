@@ -87,6 +87,11 @@ struct llama_adapter_lora_weight {
     ggml_tensor * a = nullptr;
     ggml_tensor * b = nullptr;
 
+    // self-draft: the A matrices of attn_q / attn_k / attn_v read one activation and are rows of one tensor, `a` is a view
+    // of it that starts at row a_row
+    ggml_tensor * a_stack = nullptr;
+    int64_t       a_row   = 0;
+
     // get actual scale based on rank and alpha
     float get_scale(float alpha, float adapter_scale) const {
         const float rank  = (float) b->ne[0];
@@ -96,6 +101,14 @@ struct llama_adapter_lora_weight {
 
     llama_adapter_lora_weight() = default;
     llama_adapter_lora_weight(ggml_tensor * a, ggml_tensor * b) : a(a), b(b) {}
+};
+
+// metadata of a self-draft suffix adapter (llama-selfdraft.h)
+struct llama_adapter_selfdraft {
+    int32_t     mask_token_id = -1; // -1 = not a self-draft adapter
+    int32_t     width         = 0;  // mask rows the adapter was trained with, 0 = unknown
+    int32_t     rank          = 0;
+    std::string mode;               // "onepass", "twopass" or empty
 };
 
 struct llama_adapter_lora {
@@ -114,6 +127,8 @@ struct llama_adapter_lora {
 
     // activated lora (aLoRA)
     std::vector<llama_token> alora_invocation_tokens;
+
+    llama_adapter_selfdraft selfdraft;
 
     explicit llama_adapter_lora(llama_model * model) : model(model) {}
     ~llama_adapter_lora() = default;

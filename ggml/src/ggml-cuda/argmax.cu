@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "sum.cuh"
 #include "gumbel-sample.cuh"
+#include "selfdraft-lora.cuh"
 
 static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
     const int64_t row = blockIdx.x;
@@ -68,6 +69,9 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
 }
 
 void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_selfdraft_argmax(ctx, dst)) {
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);

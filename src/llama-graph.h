@@ -1605,6 +1605,7 @@ struct llm_graph_params {
             ubatch.n_seqs       == other.ubatch.n_seqs &&
             ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
             ubatch.leaf_skip    == other.ubatch.leaf_skip && // TREELITE-b: the leaf's conv window is baked into the graph
+            ubatch.solo.same_topology(other.ubatch.solo) &&
             ubatch.verify_guaranteed == other.ubatch.verify_guaranteed && // Blocker #5: verify prefix baked into EXACT_VERIFY op_params[8]
             ubatch.is_mixed()   == other.ubatch.is_mixed() &&
             (
@@ -1875,6 +1876,7 @@ public:
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
+    ggml_tensor * t_self_draft  = nullptr; // I32 [n_draft], the ids of the self-draft draft rows
     ggml_tensor * t_mtp_conf    = nullptr;
     ggml_tensor * t_logits_ref  = nullptr; // opt-in LoopCD-Logits reference pass logits
     ggml_tensor * t_embd        = nullptr;
@@ -2096,6 +2098,7 @@ struct llm_graph_context {
 
     // Shared transforms are valid for one graph build only.
     mutable std::map<std::tuple<const ggml_tensor *, const ggml_tensor *, const ggml_tensor *, int64_t, int64_t, int64_t>, ggml_tensor *> hadamard_memo;
+    mutable std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> solo_a_memo; // (activation, A) -> A*x
 
     const llm_graph_cb & cb_func;
 
@@ -3078,6 +3081,12 @@ struct llm_graph_context {
     //
 
     void build_logits() const;
+
+    // self-draft: one id per draft row, picked on the card
+    void build_solo_draft() const;
+
+    // self-draft: add the LoRA delta of w to the draft rows of out = w*cur, the verify rows are not touched
+    ggml_tensor * build_solo_lora(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * out) const;
 
     //
     // sampling (backend sampling)
