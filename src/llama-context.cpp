@@ -2260,6 +2260,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
         backends.emplace_back(backend_cpu);
 
+        if (const char * env = getenv("LLAMA_PRUNE_SHARED"); env && *env) {
+            cparams.prune_shared = atoi(env);
+        }
+
         // [#175] one-bit packed KQ mask (opt-in LLAMA_KQ_MASK_PACKED=1): the CUDA and CPU flash-attention kernels read
         // the mask one bit per KV position; other backends, models that reshape or slice the mask themselves, ALiBi
         // (non-binary mask values), KV streaming and training keep the f16 mask

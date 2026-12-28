@@ -207,6 +207,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             inp_pos = inp_out_rows->pos;
             n_rows  = inp_out_rows->n_rows;
 
+            inp_out_ids = inp_out_rows->keep; // streams with fewer outputs than another one: the last layer drops the repeated rows
+
             inp_attn_prune.self_attn_mask     = inp_out_rows->self_attn_mask;
             inp_attn_prune.self_attn_mask_swa = inp_out_rows->self_attn_mask_swa;
 
@@ -394,7 +396,8 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             if (inp_out_rows && !hparams.has_kv(il)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_rows->take);
-            } else if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+            }
+            if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -420,9 +423,6 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
-    if (inp_out_rows && inp_out_rows->keep) {
-        cur = ggml_get_rows(ctx0, cur, inp_out_rows->keep);
-    }
 
     cur = build_norm(cur,
             model.output_norm, nullptr,

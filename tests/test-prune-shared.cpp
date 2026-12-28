@@ -1,7 +1,8 @@
 // Layers without a cache of their own (Gemma 4 E-series) take the output rows of a batch only. Two checks:
 //  masks: every token of a prompt batch is an output, one-bit prompt masks against F16 masks (LLAMA_KQ_MASK_PROMPT_BITS=0)
-//  rows:  some tokens are outputs, against the same batch with every token an output, where these layers take every row; 1 to 4 sequences with
-//         different numbers of outputs (none at all, too), streams apart and unified
+//  rows:  some tokens are outputs; the output rows only (LLAMA_PRUNE_SHARED=2) against every row in every layer (0), 1 to 4 sequences with different
+//         numbers of outputs (none at all, too), streams apart and unified. Kernels for few and for many rows round differently, so the same with the
+//         output rows repeated up to the rows of the batch (3), where the kernels see the same shapes as with 0: nothing may be left there
 // LLAMA_TEST_PRUNE_IDS=<file of int32 token ids>: text for a trained model, judged by the KL of each position instead of the logits
 #include "arg.h"
 #include "common.h"
@@ -56,7 +57,7 @@ static bool run(llama_context * ctx, const std::vector<row> & rows, const bool a
 
 struct comparison {
     double kl_sum = 0.0, kl_max = 0.0, rel_max = 0.0;
-    int    n = 0, n_top = 0;
+    int    n = 0, n_top = 0, n_same = 0;
 
     void add(const std::vector<float> & w, const std::vector<float> & h) {
         const size_t n_vocab = w.size();
@@ -78,15 +79,13 @@ struct comparison {
         kl_sum += kl;
         kl_max  = std::max(kl_max, kl);
         rel_max = std::max(rel_max, d/std::max(m, 1e-9));
+        n_same += w == h;
         n_top  += std::max_element(h.begin(), h.end()) - h.begin() == std::max_element(w.begin(), w.end()) - w.begin();
         ++n;
     }
 };
 
 int main(int argc, char ** argv) {
-    if (getenv("LLAMA_PRUNE_SHARED") == nullptr) {
-        set_env("LLAMA_PRUNE_SHARED", "2");
-    }
     common_params params;
     common_init();
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
@@ -123,11 +122,13 @@ int main(int argc, char ** argv) {
     const auto next = [&](const uint32_t n) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % n; };
     const auto token = [&](const int seq, const int pos) { return ids.empty() ? (llama_token) next((uint32_t) n_vocab) : ids[seq*2048 + pos]; };
 
-    const auto report = [&](const std::string & what, const bool ok, const comparison & c) {
-        const bool good = ok && c.n > 0 && (ids.empty() ? c.rel_max <= 1e-3 : c.kl_sum/c.n <= 1e-4 && c.kl_max <= 1e-2);
+    // exact: the same kernels on both sides
+    const auto report = [&](const std::string & what, const bool ok, const comparison & c, const bool exact) {
+        const bool good = ok && c.n > 0 && (exact ? c.rel_max <= 1e-5 && c.n_top == c.n :
+            ids.empty() ? c.rel_max <= 1e-3 : c.kl_sum/c.n <= 1e-4 && c.kl_max <= 1e-2);
         bad += !good;
-        printf("%s: %s: %d output rows, KL mean %.6f max %.6f, largest relative logit difference %.6f, same top token in %d\n", good ? "ok  " : "FAIL",
-                what.c_str(), c.n, c.kl_sum/std::max(c.n, 1), c.kl_max, c.rel_max, c.n_top);
+        printf("%s: %s: %d output rows, KL mean %.6f max %.6f, largest relative logit difference %.7f, same top token in %d, same bits in %d\n",
+                good ? "ok  " : "FAIL", what.c_str(), c.n, c.kl_sum/std::max(c.n, 1), c.kl_max, c.rel_max, c.n_top, c.n_same);
         fflush(stdout);
     };
     const auto make_ctx = [&](const int n_seq, const bool unified, const uint32_t n_ubatch) {
@@ -156,7 +157,7 @@ int main(int argc, char ** argv) {
         for (int i = 0; ok && i < n; ++i) {
             c.add(got[0].at(i), got[1].at(i));
         }
-        report("one-bit masks against F16 masks, " + std::to_string(n) + " rows in a batch", ok, c);
+        report("one-bit masks against F16 masks, " + std::to_string(n) + " rows in a batch", ok, c, true);
     }
     if (g_bits == 0 && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr) {
         printf("FAIL: no batch had one-bit masks\n");
@@ -166,16 +167,21 @@ int main(int argc, char ** argv) {
     for (const int kind : { 1, 2, 3, 4, -2, -4 }) { // below zero: one stream for all sequences
         const int n_seq = std::abs(kind);
         for (const uint32_t n_ubatch : { 512u, 96u }) {
-            auto ctx = make_ctx(n_seq, kind < 0, n_ubatch);
-            comparison c;
-            bool ok = ctx != nullptr;
+            llama_context_ptr ctx[3]; // every row in every layer, the output rows, the output rows repeated
+            bool ok = true;
+            for (int k = 0; k < 3; ++k) {
+                set_env("LLAMA_PRUNE_SHARED", k == 0 ? "0" : k == 1 ? "2" : "3");
+                ctx[k] = make_ctx(n_seq, kind < 0, n_ubatch);
+                ok = ok && ctx[k];
+            }
+            comparison c[3];
             for (int round = 0; ok && round < 6; ++round) {
-                // two batches a round, the second behind the first; the last round has more than 64 outputs
+                // two batches a round, the second behind the first; the last round has more than 64 outputs of each sequence
                 std::vector<row> part[2];
                 std::vector<llama_pos> pos(n_seq, 0);
                 for (auto & p : part) {
                     for (int s = 0; s < n_seq; ++s) {
-                        const uint32_t n    = round % 3 == 2 ? 100 : 2 + next(&p == &part[1] ? 40 : 220);
+                        const uint32_t n    = round == 5 ? 200 : round == 2 ? 100 : 2 + next(&p == &part[1] ? 40 : 220);
                         const uint32_t last = round % 2 ? next(4) : 1;
                         for (uint32_t i = 0; i < n; ++i) {
                             const llama_token t = token(s, pos[s]);
@@ -183,20 +189,27 @@ int main(int argc, char ** argv) {
                         }
                     }
                 }
-                logits_map want[2], have[2];
-                for (const bool all : { true, false }) {
-                    llama_memory_clear(llama_get_memory(ctx.get()), true);
-                    for (int b = 0; b < 2; ++b) {
-                        ok = ok && run(ctx.get(), part[b], all, all ? want[b] : have[b], n_vocab);
-                    }
-                }
+                logits_map got[3];
                 for (int b = 0; ok && b < 2; ++b) {
-                    for (const auto & [i, w] : want[b]) {
-                        c.add(w, have[b].at(i));
+                    for (int k = 0; k < 3; ++k) {
+                        if (b == 0) {
+                            llama_memory_clear(llama_get_memory(ctx[k].get()), true);
+                        }
+                        ok = ok && run(ctx[k].get(), part[b], false, got[k], n_vocab);
+                    }
+                    for (const auto & [i, w] : got[0]) {
+                        for (int k = 1; ok && k < 3; ++k) {
+                            c[k].add(w, got[k].at(i));
+                        }
+                    }
+                    for (auto & g : got) {
+                        g.clear();
                     }
                 }
             }
-            report(std::to_string(n_seq) + " sequences" + (kind < 0 ? " in one stream" : "") + ", n_ubatch " + std::to_string(n_ubatch) + ", some rows against all", ok, c);
+            const std::string what = std::to_string(n_seq) + " sequences" + (kind < 0 ? " in one stream" : "") + ", n_ubatch " + std::to_string(n_ubatch);
+            report(what + ", output rows repeated against all rows", ok, c[2], true);
+            report(what + ", output rows against all rows", ok, c[1], false);
         }
     }
     if (g_pruned < 2) { // a line for one stream and one for several

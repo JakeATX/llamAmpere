@@ -1884,7 +1884,7 @@ bool llm_graph_input_out_rows::can_reuse(const llm_graph_params & params) {
 
     const auto & ubatch = params.ubatch;
     if (ubatch.n_tokens != n_tokens || params.n_outputs != n_outputs || !ubatch.output || ubatch.is_ragged() || mctx->tree1seq_live(&ubatch) ||
-            most_outputs(ubatch, n_slices) != n_most) {
+            (cparams.prune_shared == 3 ? n_tokens/n_slices : most_outputs(ubatch, n_slices)) != n_most) {
         return false;
     }
 
@@ -6341,13 +6341,8 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
 }
 
 llm_graph_input_out_rows * llm_graph_context::build_inp_out_rows(const llm_graph_input_attn_kv_iswa * inp_attn) const {
-    // LLAMA_PRUNE_SHARED: 0 = every layer takes every row, 1 = one user (the default until several are measured), 2 = several users too
-    static const int mode = [] {
-        const char * e = getenv("LLAMA_PRUNE_SHARED");
-        return e && *e ? atoi(e) : 1;
-    }();
     const uint32_t from = hparams.n_layer_kv_from_start;
-    if (mode < (cparams.n_seq_max > 1 ? 2 : 1) || from == 0 || from >= (uint32_t) n_layer || cparams.embeddings ||
+    if (cparams.prune_shared < (cparams.n_seq_max > 1 ? 2 : 1) || from == 0 || from >= (uint32_t) n_layer || cparams.embeddings ||
             (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked)) {
         return nullptr;
     }
@@ -6376,7 +6371,8 @@ llm_graph_input_out_rows * llm_graph_context::build_inp_out_rows(const llm_graph
         return nullptr;
     }
 
-    auto inp = std::make_unique<llm_graph_input_out_rows>(cparams, mctx_cur, n_tokens, n_slices, most, n_outputs);
+    auto inp = std::make_unique<llm_graph_input_out_rows>(cparams, mctx_cur, n_tokens, n_slices,
+            cparams.prune_shared == 3 ? n_tokens/n_slices : most, n_outputs);
     const auto input = [&](const int64_t n, const char * name) {
         ggml_tensor * t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
         ggml_set_input(t);
