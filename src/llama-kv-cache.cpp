@@ -1130,6 +1130,7 @@ llama_kv_cache::llama_kv_cache(
         const auto & tc = llama_kv_tier_cfg();
         const uint64_t full_ctx_cells_pre = uint64_t(kv_size) * uint64_t(sj_kvarn_shared_pool ? 1u : n_stream);
         std::map<ggml_backend_dev_t, int64_t> full_kv_per_dev;
+        int64_t full_body_bytes = 0; // the part of it that can move to host memory, all cards
         bool    has_sub_ctx_ceiling       = false;
         bool    any_eligible_gpu          = false;
         bool    all_eligible_qsa_eager    = true;
@@ -1247,10 +1248,12 @@ llama_kv_cache::llama_kv_cache(
                     ggml_backend_dev_t sdev = ggml_backend_meta_dev_simple_dev(body_dev, d);
                     if (sdev && ggml_backend_dev_type(sdev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                         full_kv_per_dev[sdev] += int64_t(body_bytes_local + ring_bytes_local);
+                        full_body_bytes += int64_t(body_bytes_local);
                     }
                 }
             } else if (ggml_backend_dev_type(body_dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 full_kv_per_dev[body_dev] += int64_t(body_bytes_local + ring_bytes_local);
+                full_body_bytes += int64_t(body_bytes_local);
             }
         }
 
@@ -1290,6 +1293,33 @@ llama_kv_cache::llama_kv_cache(
             constexpr int64_t MiB = 1ll << 20;
             const char * beside_env = std::getenv("LLAMA_KV_TIER_BESIDE");
             const bool count_beside = !(beside_env && beside_env[0] == '0');
+            // host memory once the weights are loaded (a dry run has not loaded them)
+            const auto host_avail_after_weights = [&]() -> int64_t {
+                int64_t avail = read_host_mem_avail();
+                if ((ctxs_bufs.no_alloc || model.no_alloc()) && avail >= 0) {
+                    int64_t unalloc_host_w = 0;
+                    for (const auto & [wbuft, wbytes] : model.memory_breakdown()) {
+                        if (wbytes > 0 && wbuft && (ggml_backend_buft_is_host(wbuft) || llama_buft_is_meta_host(wbuft))) {
+                            unalloc_host_w += int64_t(wbytes);
+                        }
+                    }
+                    // Exclude lazy-read PLE n-gram table (mapped on demand from disk, not resident RAM at boot)
+                    if (model.per_layer_tok_embd != nullptr) {
+                        const int64_t ple_b = int64_t(ggml_nbytes(model.per_layer_tok_embd));
+                        unalloc_host_w = std::max<int64_t>(0, unalloc_host_w - ple_b);
+                    }
+                    avail = std::max<int64_t>(0, avail - unalloc_host_w);
+                }
+                return avail;
+            };
+            // the fit asks for cells in host memory: only where they have room there, else it keeps what it had before
+            bool fit_short = llama_kv_tier_fit_short();
+            if (fit_short && ctxs_bufs.no_alloc && !sj_kvarn.draft) {
+                int64_t have = 0;
+                fit_short = llama_kv_tier_host_room(full_body_bytes, host_avail_after_weights(), llama_kv_tier_host_pinned_inflight(),
+                        resident_host_floor, &have);
+                llama_kv_tier_set_host_short(fit_short ? 0 : full_body_bytes, have);
+            }
             ggml_backend_dev_t tight_dev = nullptr;
             int64_t tight_kv_bytes = 0, tight_free_bytes = 0, tight_guard_bytes = 0;
             for (const auto & [pdev, kv_b] : full_kv_per_dev) {
@@ -1321,7 +1351,7 @@ llama_kv_cache::llama_kv_cache(
                 // (not for the cache of a drafter: by then both are in place)
                 const int64_t compute_min = count_beside && !sj_kvarn.draft && !ctxs_bufs.no_alloc && llama_kv_tier_compute() > 0 ? int64_t(llama_kv_tier_compute()) + 512ll*MiB : 0;
                 const int64_t compute_slack = std::max(base_slack, compute_min - hard_res) + (sj_kvarn.draft ? 0ll : mmproj_bytes);
-                if (llama_kv_tier_auto_needs_tier(kv_b, free_after_w, hard_res, compute_slack, has_sub_ctx_ceiling, llama_kv_tier_fit_short())) {
+                if (llama_kv_tier_auto_needs_tier(kv_b, free_after_w, hard_res, compute_slack, has_sub_ctx_ceiling, fit_short)) {
                     kv_tier_auto_engage = true;
                     tight_dev = pdev;
                     tight_kv_bytes = kv_b;
@@ -1339,21 +1369,7 @@ llama_kv_cache::llama_kv_cache(
             bool    kv_tier_auto_eager_qsa   = false;
             int64_t eager_host_avail_checked = -1;
             if (kv_tier_auto_engage && all_eligible_qsa_eager && has_sub_ctx_ceiling && eager_qsa_cold_host_bytes > 0) {
-                int64_t host_avail_pre = read_host_mem_avail();
-                if ((ctxs_bufs.no_alloc || model.no_alloc()) && host_avail_pre >= 0) {
-                    int64_t unalloc_host_w = 0;
-                    for (const auto & [wbuft, wbytes] : model.memory_breakdown()) {
-                        if (wbytes > 0 && wbuft && (ggml_backend_buft_is_host(wbuft) || llama_buft_is_meta_host(wbuft))) {
-                            unalloc_host_w += int64_t(wbytes);
-                        }
-                    }
-                    // Exclude lazy-read PLE n-gram table (mapped on demand from disk, not resident RAM at boot)
-                    if (model.per_layer_tok_embd != nullptr) {
-                        const int64_t ple_b = int64_t(ggml_nbytes(model.per_layer_tok_embd));
-                        unalloc_host_w = std::max<int64_t>(0, unalloc_host_w - ple_b);
-                    }
-                    host_avail_pre = std::max<int64_t>(0, host_avail_pre - unalloc_host_w);
-                }
+                const int64_t host_avail_pre = host_avail_after_weights();
                 if (llama_kv_tier_auto_prefer_eager_qsa(
                         eager_qsa_cold_host_bytes, host_avail_pre, llama_kv_tier_host_pinned_inflight(),
                         resident_host_floor, /*eager_qsa_fallback_ok=*/true)) {
@@ -1366,7 +1382,7 @@ llama_kv_cache::llama_kv_cache(
                 if (kv_tier_auto_engage) {
                     LLAMA_LOG_INFO("%s: [KV-TIER] auto-engaged on %s (%s: full KV %.1f MiB + reserve/compute %.1f MiB vs %.1f MiB free)\n",
                             __func__, ggml_backend_dev_name(tight_dev),
-                            has_sub_ctx_ceiling ? "sub-context GPU KV ceiling" : llama_kv_tier_fit_short() ? "no room for all of it in the memory fit" : "requested context exceeds VRAM",
+                            has_sub_ctx_ceiling ? "sub-context GPU KV ceiling" : fit_short ? "no room for all of it in the memory fit" : "requested context exceeds VRAM",
                             double(tight_kv_bytes) / (1024.0 * 1024.0),
                             double(tight_guard_bytes) / (1024.0 * 1024.0),
                             double(tight_free_bytes) / (1024.0 * 1024.0));

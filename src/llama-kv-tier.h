@@ -175,6 +175,16 @@ static inline int64_t llama_kv_tier_keep_extra(int64_t keep_bytes, int64_t reser
     return std::max<int64_t>(0, keep_bytes - std::max(reserve_bytes, llama_kv_tier_hard_reserve(total_vram_bytes, headless)));
 }
 
+// Host memory for the cells a cache may move there: true when `floor_bytes` stay free. Unknown memory (avail < 0) = no,
+// as for the move itself. have_out: what the cells may take.
+static inline bool llama_kv_tier_host_room(int64_t need_bytes, int64_t avail_bytes, int64_t inflight_bytes, int64_t floor_bytes, int64_t * have_out) {
+    const int64_t have = avail_bytes < 0 ? -1 : std::max<int64_t>(0, avail_bytes - std::max<int64_t>(0, inflight_bytes) - std::max<int64_t>(0, floor_bytes));
+    if (have_out) {
+        *have_out = have;
+    }
+    return have >= need_bytes;
+}
+
 // ggml_backend_dev_memory() without that part
 void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total);
 

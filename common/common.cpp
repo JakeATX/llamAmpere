@@ -2804,10 +2804,27 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_MIB", std::to_string(m >> 20));
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_FROM", "--fit-target");
         }
-        // the same for a cache whose old cells go to host memory (--kv-tier): it fills the card down to its own reserve
-        {
-            const size_t n_gpu = params.fit_params_target_explicit ? std::min(common_fit_active_gpu_count(params), fit_targets.size()) : 0;
-            llama_kv_tier_set_keep_free(n_gpu > 0 ? *std::max_element(fit_targets.begin(), fit_targets.begin() + n_gpu) : 0);
+        // the same for a cache whose old cells go to host memory (--kv-tier): it fills the card down to its own reserve.
+        // The values go to the cards in the order in which the model takes them.
+        llama_kv_tier_set_keep_free(nullptr, 0);
+        if (params.fit_params_target_explicit) {
+            std::vector<ggml_backend_dev_t> cards;
+            for (ggml_backend_dev_t dev : params.devices) {
+                if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    cards.push_back(dev);
+                }
+            }
+            for (size_t i = 0; params.devices.empty() && i < ggml_backend_dev_count(); ++i) {
+                if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    cards.push_back(ggml_backend_dev_get(i));
+                }
+            }
+            if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < cards.size()) {
+                cards = { cards[params.main_gpu] };
+            }
+            for (size_t i = 0; i < std::min(cards.size(), fit_targets.size()); ++i) {
+                llama_kv_tier_set_keep_free(cards[i], fit_targets[i]);
+            }
         }
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
@@ -3111,6 +3128,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             const uint32_t kv_gpu_tokens = params.kv_gpu_tokens;
             const uint32_t  tail_max = sj_keep_tail_max;
             const ggml_type sink     = sj_keep_sink;
+            const auto whole = [&]() {
+                return fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified && cparams.n_ctx >= cparams_before.n_ctx &&
+                    mparams.n_gpu_layers == mparams_before.n_gpu_layers;
+            };
             const auto fit_again = [&](bool move_cells) {
                 llama_kv_tier_set_fit_short(move_cells);
                 // the tail and sink were made smaller for a cache that stays whole
@@ -3121,12 +3142,39 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 params.kv_gpu_tokens  = kv_gpu_tokens;
                 fit_status = run_fit(allow_kv_share);
             };
-            fit_again(true);
-            if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified && cparams.n_ctx >= cparams_before.n_ctx &&
-                    mparams.n_gpu_layers == mparams_before.n_gpu_layers) {
+            // No fit at all (layers the CPU cannot run, or -ngl given): the step to smaller prompt batches above needs a first
+            // fit and did not run. The whole cache on the card at a smaller batch beats cells in host memory.
+            const uint32_t ub_max = cparams_before.n_ubatch;
+            if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS && params.n_ubatch_auto && ub_max > 512) {
+                const uint32_t ub = common_fit_swa_ubatch(ub_max, -1, [&](uint32_t n) -> int64_t {
+                    cparams_before.n_ubatch = n;
+                    fit_again(false);
+                    return whole() ? INT32_MAX : -1;
+                });
+                cparams_before.n_ubatch = ub;
+                if (ub < ub_max) {
+                    fit_again(false);
+                    params.n_ubatch = ub;
+                    COM_INF("fit: ub ceiling %u -> %u so that the whole KV cache stays on the GPU (-ub N keeps a ceiling of your choice)\n", ub_max, ub);
+                }
+            }
+            if (!whole()) {
+                llama_kv_tier_set_host_short(0, 0);
+                fit_again(true);
+            }
+            if (whole() && !llama_kv_tier_fit_short()) {
+                // a smaller batch was enough
+            } else if (whole()) {
                 COM_INF("fit: the whole KV cache at ctx %u leaves no room for all layers on the GPU: the oldest cells go to host "
                         "memory once the card is full (a smaller -c keeps all on the GPU)\n", cparams.n_ctx);
             } else {
+                int64_t need = 0, have = 0;
+                llama_kv_tier_get_host_short(&need, &have);
+                if (need > 0) {
+                    COM_WRN("fit: the KV cache at ctx %u does not fit on the GPU beside all layers, and its oldest cells cannot go to host "
+                            "memory: they need %.1f GiB there, %.1f GiB may be used. A smaller -c keeps all layers on the GPU\n",
+                            cparams_before.n_ctx, need / 1073741824.0, std::max<int64_t>(0, have) / 1073741824.0);
+                }
                 fit_again(false);
             }
         }

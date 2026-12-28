@@ -361,7 +361,12 @@ LLAMA_API void   llama_kv_tier_set_fit_short(bool on);
 LLAMA_API bool   llama_kv_tier_fit_short();
 // Memory the user wants to stay free on each card (--fit-target). A cache with old cells in host memory keeps the larger of
 // this and its own reserve free, as far as the card has it. An explicit LLAMA_KV_TIER_RESERVE_MIB wins. 0 = the reserve alone.
-LLAMA_API void   llama_kv_tier_set_keep_free(size_t bytes);
+// Each card has its own value; dev = nullptr forgets them all.
+LLAMA_API void   llama_kv_tier_set_keep_free(ggml_backend_dev_t dev, size_t bytes);
+// Why the last fit with llama_kv_tier_set_fit_short(true) did not move cells: the host memory they need and what is there
+// beyond the part kept free, in bytes (need = 0: it was not the host memory; have < 0: unknown).
+LLAMA_API void   llama_kv_tier_set_host_short(int64_t need, int64_t have);
+LLAMA_API void   llama_kv_tier_get_host_short(int64_t * need, int64_t * have);
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
 // a layer adds a bias to its keys: TurboQuant types lose far more on such keys

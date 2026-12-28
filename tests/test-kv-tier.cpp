@@ -164,6 +164,13 @@ static void test_vram_band_and_hard_caps() {
     CHECK(llama_kv_tier_keep_extra(1024 * MiB, 1024 * MiB, 24576 * MiB, false) == 0);
     CHECK(llama_kv_tier_keep_extra( 300 * MiB,  500 * MiB, 12288 * MiB, true)  == 0);
     CHECK(llama_kv_tier_keep_extra(0, 1024 * MiB, 24576 * MiB, false) == 0);
+    // host memory for the moved cells: the floor stays free, what others have reserved counts, unknown memory = no
+    int64_t have = 0;
+    CHECK( llama_kv_tier_host_room(10 * GiB, 20 * GiB, 0, 5 * GiB, &have) && have == 15 * GiB);
+    CHECK( llama_kv_tier_host_room(15 * GiB, 20 * GiB, 0, 5 * GiB, nullptr));
+    CHECK(!llama_kv_tier_host_room(15 * GiB, 20 * GiB, 1 * GiB, 5 * GiB, &have) && have == 14 * GiB);
+    CHECK(!llama_kv_tier_host_room( 1 * GiB,  4 * GiB, 0, 5 * GiB, &have) && have == 0);
+    CHECK(!llama_kv_tier_host_room( 1 * GiB, -1, 0, 5 * GiB, &have) && have < 0);
     llama_kv_tier_vram_band(1024 * MiB, 1024 * MiB, 1600 * MiB, 24576 * MiB, false, &eff_r, &eff_s);
     CHECK(eff_r >= 1024 * MiB);
 

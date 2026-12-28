@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #if defined(__linux__)
 #    include <dirent.h>
@@ -166,21 +168,58 @@ bool llama_kv_tier_fit_short() {
     return g_kv_tier_fit_short.load(std::memory_order_acquire);
 }
 
-static std::atomic<int64_t> g_kv_tier_keep_free{0};
+static std::mutex g_kv_tier_keep_free_mutex;
+static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_kv_tier_keep_free;
 
-void llama_kv_tier_set_keep_free(size_t bytes) {
-    g_kv_tier_keep_free.store(int64_t(bytes), std::memory_order_release);
+void llama_kv_tier_set_keep_free(ggml_backend_dev_t dev, size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_kv_tier_keep_free_mutex);
+    if (dev == nullptr) {
+        g_kv_tier_keep_free.clear();
+        return;
+    }
+    for (auto & [d, b] : g_kv_tier_keep_free) {
+        if (d == dev) {
+            b = int64_t(bytes);
+            return;
+        }
+    }
+    g_kv_tier_keep_free.emplace_back(dev, int64_t(bytes));
 }
 
-static int64_t kv_tier_keep_extra(int64_t total_vram) {
+// a device that is not in the list (several cards behind one) takes the largest value
+static int64_t kv_tier_keep_free(ggml_backend_dev_t dev) {
+    std::lock_guard<std::mutex> lock(g_kv_tier_keep_free_mutex);
+    int64_t most = 0;
+    for (const auto & [d, b] : g_kv_tier_keep_free) {
+        if (d == dev) {
+            return b;
+        }
+        most = std::max(most, b);
+    }
+    return most;
+}
+
+static std::atomic<int64_t> g_kv_tier_host_need{0}, g_kv_tier_host_have{0};
+
+void llama_kv_tier_set_host_short(int64_t need, int64_t have) {
+    g_kv_tier_host_need.store(need, std::memory_order_release);
+    g_kv_tier_host_have.store(have, std::memory_order_release);
+}
+
+void llama_kv_tier_get_host_short(int64_t * need, int64_t * have) {
+    *need = g_kv_tier_host_need.load(std::memory_order_acquire);
+    *have = g_kv_tier_host_have.load(std::memory_order_acquire);
+}
+
+static int64_t kv_tier_keep_extra(ggml_backend_dev_t dev, int64_t total_vram) {
     static const bool own = [] { const char * e = std::getenv("LLAMA_KV_TIER_RESERVE_MIB"); return e != nullptr && *e; }();
     const auto & cfg = llama_kv_tier_cfg();
-    return own ? 0 : llama_kv_tier_keep_extra(g_kv_tier_keep_free.load(std::memory_order_acquire), cfg.reserve_mib << 20, total_vram, cfg.headless);
+    return own ? 0 : llama_kv_tier_keep_extra(kv_tier_keep_free(dev), cfg.reserve_mib << 20, total_vram, cfg.headless);
 }
 
 void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total) {
     ggml_backend_dev_memory(dev, free, total);
-    *free -= std::min(*free, size_t(kv_tier_keep_extra(int64_t(*total))));
+    *free -= std::min(*free, size_t(kv_tier_keep_extra(dev, int64_t(*total))));
 }
 
 void llama_kv_tier_set_test_force_override(int mode) {
@@ -453,7 +492,7 @@ static int64_t kv_tier_sync_entry_reserve(
         auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_set_hard_reserve"));
         if (res_fn) {
-            res_fn(e.buf, size_t(eff_res + kv_tier_keep_extra(total_vram))); // the backend sees the whole card
+            res_fn(e.buf, size_t(eff_res + kv_tier_keep_extra(e.dev, total_vram))); // the backend sees the whole card
         }
     }
     if (eff_span_out) {
@@ -798,7 +837,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
             std::max<int64_t>(0, cfg.hysteresis_mib) << 20,
             full_stage1_out, min_headroom_out, stage1_active_out);
     // the caller compares with the whole card
-    const size_t extra = size_t(kv_tier_keep_extra(int64_t(dtotal)));
+    const size_t extra = size_t(kv_tier_keep_extra(dev, int64_t(dtotal)));
     if (full_stage1_out)  { *full_stage1_out  += extra; }
     if (min_headroom_out) { *min_headroom_out += extra; }
     return true;
