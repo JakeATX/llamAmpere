@@ -38,8 +38,9 @@ struct common_lattice_cost;
 // LLAMA_SPEC_XTREE=1 (or common_spec_xtree_force(true) from --spec-tree)
 bool common_spec_xtree_on();
 void common_spec_xtree_force(bool on);
-// Multi-user XTREE (2..4 concurrent users, default ON when XTREE is enabled; kill switches: LLAMA_SPEC_XTREE_MU=0 or LLAMA_DEFAULTS=legacy)
+// Multi-user XTREE (2..3 concurrent users default ON when XTREE is enabled; 4+ users opt-in via LLAMA_SPEC_XTREE_MU=1 or LLAMA_SPEC_XTREE_MU_MAX_USERS; kill switches: LLAMA_SPEC_XTREE_MU=0 or LLAMA_DEFAULTS=legacy)
 bool common_spec_xtree_mu_on();
+int32_t common_spec_xtree_mu_max_users();
 // Uniform per-user verify row budget for multi-user XTREE rounds:
 // default fits the N <= 16 single-pass verify budget (2u -> 8, 3u -> 5, 4u -> 4);
 // override via LLAMA_SPEC_XTREE_MU_ROWS (4..32, e.g. 8 for 8 rows/user at any user count)

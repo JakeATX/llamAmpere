@@ -5002,8 +5002,9 @@ private:
             const char * why = nullptr;
             if (params.n_parallel != 1 && !common_tree1seq_on() && !common_spec_xtree_on()) { // TREE1SEQ needs no extra sequences
                 why = "needs --parallel 1";
-            } else if (common_spec_xtree_on() && params.n_parallel > 1 && !common_spec_xtree_mu_on()) {
-                why = "multi-user XTREE disabled (LLAMA_SPEC_XTREE_MU=0 or legacy)";
+            } else if (common_spec_xtree_on() && params.n_parallel > 1 &&
+                    (!common_spec_xtree_mu_on() || params.n_parallel > common_spec_xtree_mu_max_users())) {
+                why = "multi-user XTREE disabled for this -np (set LLAMA_SPEC_XTREE_MU=1 to opt in for 4+ users)";
             } else if (!params.speculative.has_dft() || spec_mtp_init) {
                 why = "needs a block drafter (-md DSpark), not MTP";
             } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {

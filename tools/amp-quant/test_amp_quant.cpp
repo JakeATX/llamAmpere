@@ -10532,7 +10532,7 @@ static void test_nextgen_v5_alloc_and_guards() {
         }
 
         // Sensitivity TSV save/load roundtrip
-        const std::string spath = "/tmp/test_amp_global_sens.tsv";
+        const std::string spath = (fs::temp_directory_path() / "test_amp_global_sens.tsv").string();
         std::vector<amp::AmpSensRecord> s_in = {
             { "blk.0.attn_q.weight", -1, "code", 1.25 },
             { "blk.0.ffn_down_exps.weight", 3, "math", 4.50 },

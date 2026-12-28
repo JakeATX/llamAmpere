@@ -47,6 +47,19 @@ bool common_spec_xtree_mu_on() {
     return on;
 }
 
+int32_t common_spec_xtree_mu_max_users() {
+    static const int32_t max_u = [] {
+        if (const char * em = std::getenv("LLAMA_SPEC_XTREE_MU_MAX_USERS"); em && *em) {
+            return std::max(1, std::atoi(em));
+        }
+        if (const char * e = std::getenv("LLAMA_SPEC_XTREE_MU"); e && *e && std::atoi(e) > 0) {
+            return INT32_MAX; // explicit opt-in enables 4+ users too
+        }
+        return 3; // 4+ users held opt-in pending 4u ABBA vs v0.9.4
+    }();
+    return max_u;
+}
+
 int32_t common_spec_xtree_mu_rows(int32_t n_users) {
     const auto & cfg = common_spec_xtree_get_cfg();
     static const int32_t env_r = [] {
@@ -109,7 +122,7 @@ const common_spec_xtree_cfg & common_spec_xtree_get_cfg() {
         c.log       = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_LOG", 1.0f, 0.0f, 2.0f);
         c.fit       = xtree_env_f("LLAMA_SPEC_XTREE_FIT", 1.0f, 0.0f, 1.0f) != 0.0f;
         c.fix_n     = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_FIX_N", 8.0f, 0.0f, 32.0f);
-        c.explore   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_EXPLORE", 64.0f, 0.0f, 100000.0f);
+        c.explore   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_EXPLORE", 256.0f, 0.0f, 100000.0f);
         {
             const char * md = std::getenv("LLAMA_SPEC_XTREE_MULTIDRAWN");
             if (md == nullptr || *md == '\0') {

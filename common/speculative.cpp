@@ -3225,7 +3225,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         int32_t mu_xtree_mode = -1; // -1 = solo/inactive, 0 = multi-user chain round, 1 = multi-user tree round
         const int32_t mu_xtree_rows = common_spec_xtree_mu_rows(n_xtree_elig);
         if (n_xtree_elig >= 2) {
-            if (!common_spec_xtree_mu_on()) {
+            if (!common_spec_xtree_mu_on() || n_xtree_elig > common_spec_xtree_mu_max_users()) {
                 mu_xtree_mode = 0;
             } else {
                 auto & smu = xtree_sel_mu[(size_t) n_xtree_elig];

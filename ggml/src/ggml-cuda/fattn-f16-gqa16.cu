@@ -627,7 +627,12 @@ bool ggml_cuda_fattn_f16_gqa16_try(ggml_backend_cuda_context & ctx, ggml_tensor 
         return false;
     }
     const int n_q = (int) Q->ne[1];
-    if (n_q < 5 || n_q > 32) {
+    static const int min_nq = [] {
+        const char * e = getenv("GGML_CUDA_FA_F16_GQA16_MIN_NQ");
+        if (!e || !*e) return 9;
+        return std::max(5, std::min(32, atoi(e)));
+    }();
+    if (n_q < min_nq || n_q > 32) {
         return false;
     }
     auto reject_once = [&](const char * reason) -> bool {
