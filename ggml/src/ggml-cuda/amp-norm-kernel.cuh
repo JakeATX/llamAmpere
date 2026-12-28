@@ -115,7 +115,28 @@ static __global__ void amp_norm_kernel(const amp_norm_args a) {
         }
     }
     const float4 y = make_float4(f*h.x*m.x, f*h.y*m.y, f*h.z*m.z, f*h.w*m.w);
-    if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
+    if constexpr (fmt == GGML_CUDA_AMP_FMT_F16) { // as amp_mq8_act_kernel: halves with a power of two per 256 values, here those of two warps
+        __shared__ uint32_t top[8];
+        uint32_t t = max(max(__float_as_uint(y.x) & 0x7FFFFFFFu, __float_as_uint(y.y) & 0x7FFFFFFFu), max(__float_as_uint(y.z) & 0x7FFFFFFFu, __float_as_uint(y.w) & 0x7FFFFFFFu));
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            t = max(t, __shfl_xor_sync(0xffffffffu, t, d));
+        }
+        if (lane == 0) {
+            top[warp] = t;
+        }
+        __syncthreads();
+        const uint32_t e = max(max(top[warp & ~1], top[warp | 1]) >> 23, 20u);
+        const float    c = __uint_as_float((264u - e) << 23);
+        const half2    p0 = __float22half2_rn(make_float2(y.x*c, y.y*c)), p1 = __float22half2_rn(make_float2(y.z*c, y.w*c));
+        char * o = a.act + row*a.act_stride;
+        if (ok) {
+            ((uint2 *) o)[i0] = make_uint2(*(const uint32_t *) &p0, *(const uint32_t *) &p1);
+            if (tid % 64 == 0) {
+                ((float *) (o + (size_t) a.K*sizeof(half)))[i0/64] = __uint_as_float((e - 10u) << 23);
+            }
+        }
+    } else if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
         amp_act_store<fmt>(y, i0, ok, a.act + row*a.act_stride, a.K);
     }
     if (a.meet) {

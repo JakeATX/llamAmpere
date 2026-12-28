@@ -16,7 +16,7 @@ int ggml_cuda_amp_norm_mode(const int device) {
 }
 
 bool ggml_cuda_amp_norm_takes(const ggml_cuda_amp_fmt fmt, const int64_t K, const int64_t n) {
-    return n >= 1 && n <= 8 && K >= 1024 && K <= 8*1024 && fmt != GGML_CUDA_AMP_FMT_F16 && ggml_cuda_amp_norm_fits(K, fmt);
+    return n >= 1 && n <= 8 && K >= 1024 && K <= 8*1024 && (fmt != GGML_CUDA_AMP_FMT_F16 || K % 256 == 0) && ggml_cuda_amp_norm_fits(K, fmt);
 }
 
 template <int fmt, bool POST>
@@ -43,6 +43,7 @@ static void amp_norm_fmt(const ggml_cuda_amp_fmt fmt, const amp_norm_args & a, c
         case GGML_CUDA_AMP_FMT_K128:   amp_norm_launch<GGML_CUDA_AMP_FMT_K128,   POST>(a, n, stream); break;
         case GGML_CUDA_AMP_FMT_B32:    amp_norm_launch<GGML_CUDA_AMP_FMT_B32,    POST>(a, n, stream); break;
         case GGML_CUDA_AMP_FMT_F32:    amp_norm_launch<GGML_CUDA_AMP_FMT_F32,    POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_F16:    amp_norm_launch<GGML_CUDA_AMP_FMT_F16,    POST>(a, n, stream); break;
         case GGML_CUDA_AMP_FMT_NONE:   amp_norm_launch<GGML_CUDA_AMP_FMT_NONE,   POST>(a, n, stream); break;
         default: GGML_ABORT("amp-norm: no layout");
     }
@@ -58,9 +59,9 @@ void ggml_cuda_amp_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_nor
     } else {
         amp_norm_fmt<false>(fmt, a, n, ctx.stream());
     }
-    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
-    if (!logged[post.o != nullptr].test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_NORM] %snorm and activation of a row spread over %d blocks (first: %d values, %d row(s)%s); GGML_CUDA_AMP_NORM=0 turns it off\n",
-                post.o ? "norm behind a layer, residual, " : "", a.nb, (int) K, (int) n, meet ? ", blocks meet before they store" : "");
+    static std::atomic_flag logged[4] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!logged[(post.o != nullptr) + 2*(fmt == GGML_CUDA_AMP_FMT_F16)].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_NORM] %snorm and %sactivation of a row spread over %d blocks (first: %d values, %d row(s)%s); GGML_CUDA_AMP_NORM=0 turns it off\n",
+                post.o ? "norm behind a layer, residual, " : "", fmt == GGML_CUDA_AMP_FMT_F16 ? "F16 " : "", a.nb, (int) K, (int) n, meet ? ", blocks meet before they store" : "");
     }
 }

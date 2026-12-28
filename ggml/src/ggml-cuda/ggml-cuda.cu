@@ -24101,6 +24101,16 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
         if (n > 1) {
             if (plain && ggml_cuda_amp_mt_can(ctx.device, w, mul) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
                 fmt = GGML_CUDA_AMP_FMT_K64;
+            } else if (plain && (ggml_cuda_amp_norm_mode(ctx.device) & 8)) {
+                const bool glu = j + 2 < lg->n_nodes && lg->nodes[j + 1]->op == GGML_OP_MUL_MAT && lg->nodes[j + 1]->src[1] == mul && lg->nodes[j + 2]->op == GGML_OP_GLU;
+                if (ggml_cuda_amp_mq8_can(ctx.device, w, mul, glu) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
+                    // only amp-norm.cu writes this layout: not with a sum alone ahead, nor in front of a router, which has launches of its own
+                    if (add || (!post && !(ggml_cuda_amp_norm_mode(ctx.device) & 1)) || !ggml_cuda_amp_norm_takes(GGML_CUDA_AMP_FMT_F16, K, n) ||
+                            (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32)) {
+                        return 0;
+                    }
+                    fmt = GGML_CUDA_AMP_FMT_F16;
+                }
             }
             break;
         }
