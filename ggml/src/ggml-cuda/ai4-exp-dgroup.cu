@@ -12,6 +12,12 @@ void ggml_cuda_ai4_exp_dgroup_dispatch(
         ggml_type, int, int, const uint8_t *, const int8_t *, const float *,
         float *, int, int, int, int, const ai4k::idmap &, cudaStream_t) {}
 
+bool ggml_cuda_ai4_exp_dgroup_nosplit_try(
+        ggml_type, int, int, const uint8_t *, const int8_t *, const float *,
+        float *, int, int, int, int, const ai4k::idmap &, cudaStream_t) {
+    return false;
+}
+
 #else
 
 namespace ai4_exp_dgroup {
@@ -106,6 +112,21 @@ static __device__ __forceinline__ void levels8_k2(
     const uint32_t f  = __funnelshift_l(w1, w0, sh);
     lo = ai4k::levels4_kr<2, MULT>(f >> 8);
     hi = ai4k::levels4_kr<2, MULT>(f);
+}
+
+template <uint32_t MULT>
+static __device__ __forceinline__ void levels8_k5(
+        const uint32_t * __restrict__ tile, int w0_idx, int w1_idx, int w2_idx, int sh0, int sh1,
+        uint32_t & lo, uint32_t & hi) {
+    const uint32_t u0 = tile[w0_idx];
+    const uint32_t u1 = tile[w1_idx];
+    const uint32_t u2 = tile[w2_idx];
+    const uint32_t f0 = __funnelshift_l(u1, u0, sh0);
+    const uint32_t v0 = (sh0 < 12) ? u0 : u1;
+    const uint32_t v1 = (sh0 < 12) ? u1 : u2;
+    const uint32_t f1 = __funnelshift_l(v1, v0, sh1);
+    lo = ai4k::levels4_k5<MULT>(f0);
+    hi = ai4k::levels4_k5<MULT>(f1);
 }
 
 // Direct-grouped Split-K expert kernel for verify widths 2..8 (n_pairs <= 64).
@@ -534,7 +555,7 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosp
         const float   * __restrict__ Xs,
         float         * __restrict__ Y,
         int64_t ldy, int ids_s1, const ai4k::idmap idm) {
-    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U, "unit layout");
+    static_assert(LAY == ai4k::LAY_AIT5_U || LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U, "unit layout");
     static_assert(!ai4k::lay_v2<LAY>(), "unit layout only");
     static_assert(WARPS == 2 || WARPS == 4, "warps");
     static_assert(KT == 512, "KT=512 specialization");
@@ -642,8 +663,14 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosp
     __syncwarp();
 
     const int gp = (g + 15) & 15;
+    uint32_t w_pack = 0u;
     int w_a0 = 0, w_a1 = 0, w_b0 = 0, w_b1 = 0, w_sh = 0;
-    if constexpr (LAY == ai4k::LAY_AIT3_U) {
+    if constexpr (LAY == ai4k::LAY_AIT5_U) {
+        const ai4k::k5win wa0 = ai4k::k5_win(g, 0);
+        const ai4k::k5win wa1 = ai4k::k5_win(g, 1);
+        w_pack = (uint32_t) wa0.w0 | ((uint32_t) wa0.w1 << 8) | ((uint32_t) wa1.w1 << 16) | ((uint32_t) wa0.sh << 24);
+        asm("" : "+r"(w_pack));
+    } else if constexpr (LAY == ai4k::LAY_AIT3_U) {
         const ai4k::k5win wa = k3_row_win(g);
         w_a0 = wa.w0;
         w_a1 = wa.w1;
@@ -658,7 +685,7 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosp
         w_b1 = (wa.w1 + 4) & 7;
         w_sh = wa.sh;
     }
-    (void) gp; (void) w_a0; (void) w_a1; (void) w_b0; (void) w_b1; (void) w_sh;
+    (void) gp; (void) w_pack; (void) w_a0; (void) w_a1; (void) w_b0; (void) w_b1; (void) w_sh;
 
     auto load_chunk = [&](const uint8_t * uptr, int kc, int slot) {
         uint8_t * st = ring + slot * ST;
@@ -727,7 +754,18 @@ static __global__ void __launch_bounds__(WARPS * 32, MINB) exp_turbo_dgroup_nosp
         for (int j = 0; j < 4; ++j) {
             const uint32_t * tile = tw_base + (4 * j) * TW;
             uint32_t a[4];
-            if constexpr (LAY == ai4k::LAY_AIT4_U) {
+            if constexpr (LAY == ai4k::LAY_AIT5_U) {
+                const int wa0 = (int) (w_pack & 0xFFu);
+                const int wa1 = (int) ((w_pack >> 8) & 0xFFu);
+                const int wa2 = (int) ((w_pack >> 16) & 0xFFu);
+                const int sh0 = (int) (w_pack >> 24);
+                const int sh1 = (sh0 + 20) & 31;
+                const int wb0 = (wa0 >= 10) ? (wa0 - 10) : (wa0 + 10);
+                const int wb1 = (wa1 >= 10) ? (wa1 - 10) : (wa1 + 10);
+                const int wb2 = (wa2 >= 10) ? (wa2 - 10) : (wa2 + 10);
+                levels8_k5<MULT>(tile, wa0, wa1, wa2, sh0, sh1, a[0], a[2]);
+                levels8_k5<MULT>(tile, wb0, wb1, wb2, sh0, sh1, a[1], a[3]);
+            } else if constexpr (LAY == ai4k::LAY_AIT4_U) {
                 levels8_k4<MULT>(tile[g],     tile[gp],    a[0], a[2]);
                 levels8_k4<MULT>(tile[g + 8], tile[g + 7], a[1], a[3]);
             } else if constexpr (LAY == ai4k::LAY_AIT3_U) {
@@ -891,6 +929,27 @@ void ggml_cuda_ai4_exp_dgroup_dispatch(
         if (xsh) ai4_exp_dgroup::dispatch_dgroup_lay<ai4k::LAY_AIT2_U, 1>(direct_cfg, W, xq, xs, Y, M, K, n_used, n_tok, idm, stream);
         else     ai4_exp_dgroup::dispatch_dgroup_lay<ai4k::LAY_AIT2_U, 0>(direct_cfg, W, xq, xs, Y, M, K, n_used, n_tok, idm, stream);
     }
+}
+
+bool ggml_cuda_ai4_exp_dgroup_nosplit_try(
+        ggml_type t,
+        int xsh,
+        int direct_cfg,
+        const uint8_t * W,
+        const int8_t * xq,
+        const float * xs,
+        float * Y,
+        int M,
+        int K,
+        int n_used,
+        int n_tok,
+        const ai4k::idmap & idm,
+        cudaStream_t stream) {
+    if (t == GGML_TYPE_AIT5_U) {
+        if (xsh) return ai4_exp_dgroup::try_launch_dgroup_nosplit<ai4k::LAY_AIT5_U, 1>(direct_cfg, W, xq, xs, Y, M, K, n_used, n_tok, idm, stream);
+        else     return ai4_exp_dgroup::try_launch_dgroup_nosplit<ai4k::LAY_AIT5_U, 0>(direct_cfg, W, xq, xs, Y, M, K, n_used, n_tok, idm, stream);
+    }
+    return false;
 }
 
 #endif

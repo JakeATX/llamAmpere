@@ -82,7 +82,7 @@ static bool ai_prep_cache_on() {
 }
 
 static bool moeglu_type_ok(ggml_type t) {
-    return t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT3_U || t == GGML_TYPE_AIT2_U ||
+    return t == GGML_TYPE_AIT5_U || t == GGML_TYPE_AIT4_U || t == GGML_TYPE_AIT3_U || t == GGML_TYPE_AIT2_U ||
            t == GGML_TYPE_AIT4_U2_512 || t == GGML_TYPE_AIT3_U2_512 || t == GGML_TYPE_AIT2_U2_512;
 }
 
@@ -162,6 +162,21 @@ static __device__ __forceinline__ void levels8_k2(
     hi = ai4k::levels4_kr<2, MULT>(f);
 }
 
+template <uint32_t MULT>
+static __device__ __forceinline__ void levels8_k5(
+        const uint32_t * __restrict__ tile, int w0_idx, int w1_idx, int w2_idx, int sh0, int sh1,
+        uint32_t & lo, uint32_t & hi) {
+    const uint32_t u0 = tile[w0_idx];
+    const uint32_t u1 = tile[w1_idx];
+    const uint32_t u2 = tile[w2_idx];
+    const uint32_t f0 = __funnelshift_l(u1, u0, sh0);
+    const uint32_t v0 = (sh0 < 12) ? u0 : u1;
+    const uint32_t v1 = (sh0 < 12) ? u1 : u2;
+    const uint32_t f1 = __funnelshift_l(v1, v0, sh1);
+    lo = ai4k::levels4_k5<MULT>(f0);
+    hi = ai4k::levels4_k5<MULT>(f1);
+}
+
 static __device__ __forceinline__ float eval_swiglu(const float g, const float u) {
     return u * (g / (1.0f + expf(-g)));
 }
@@ -230,7 +245,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         const char * __restrict__ ids_ptr,
         int64_t ids_nb0, int64_t ids_nb1,
         int n_used, int n_expert, int ne11) {
-    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U ||
+    static_assert(LAY == ai4k::LAY_AIT5_U || LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U ||
                   LAY == ai4k::LAY_AIT4_U2_512 || LAY == ai4k::LAY_AIT3_U2_512 || LAY == ai4k::LAY_AIT2_U2_512,
                   "unit or U2_512 layout");
     constexpr int WARPS = 4;
@@ -385,8 +400,19 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
     const int nmy = EXACT_NMY ? (KT / (128 * WARPS)) : ((nk - warp + WARPS - 1) / WARPS);
 
     const int gp = (g + 15) & 15;
-    int w_a0 = 0, w_a1 = 0, w_b0 = 0, w_b1 = 0, w_sh = 0;
-    if constexpr (KR == 3) {
+    int w_a0 = 0, w_a1 = 0, w_a2 = 0, w_b0 = 0, w_b1 = 0, w_b2 = 0, w_sh = 0, w_sh1 = 0;
+    if constexpr (KR == 5) {
+        const ai4k::k5win wa0 = ai4k::k5_win(g, 0);
+        const ai4k::k5win wa1 = ai4k::k5_win(g, 1);
+        w_a0  = wa0.w0;
+        w_a1  = wa0.w1;
+        w_a2  = wa1.w1;
+        w_b0  = (wa0.w0 + 10 >= 20) ? (wa0.w0 - 10) : (wa0.w0 + 10);
+        w_b1  = (wa0.w1 + 10 >= 20) ? (wa0.w1 - 10) : (wa0.w1 + 10);
+        w_b2  = (wa1.w1 + 10 >= 20) ? (wa1.w1 - 10) : (wa1.w1 + 10);
+        w_sh  = wa0.sh;
+        w_sh1 = (wa0.sh < 12) ? (wa0.sh + 20) : (wa0.sh - 12);
+    } else if constexpr (KR == 3) {
         const ai4k::k5win wa = k3_row_win(g);
         w_a0 = wa.w0;
         w_a1 = wa.w1;
@@ -401,7 +427,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         w_b1 = (wa.w1 + 4) & 7;
         w_sh = wa.sh;
     }
-    (void) gp; (void) w_a0; (void) w_a1; (void) w_b0; (void) w_b1; (void) w_sh;
+    (void) gp; (void) w_a0; (void) w_a1; (void) w_a2; (void) w_b0; (void) w_b1; (void) w_b2; (void) w_sh; (void) w_sh1;
 
     auto load_chunk = [&](const uint8_t * uptr, int kc, int slot, bool load_xsc) {
         uint8_t * st = ring + slot * ST;
@@ -443,7 +469,10 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
         for (int j = 0; j < 4; ++j) {
             const uint32_t * tile = tw_base + (4 * j) * TW;
             uint32_t a[4];
-            if constexpr (KR == 4) {
+            if constexpr (KR == 5) {
+                levels8_k5<MULT>(tile, w_a0, w_a1, w_a2, w_sh, w_sh1, a[0], a[2]);
+                levels8_k5<MULT>(tile, w_b0, w_b1, w_b2, w_sh, w_sh1, a[1], a[3]);
+            } else if constexpr (KR == 4) {
                 levels8_k4<MULT>(tile[g],     tile[gp],    a[0], a[2]);
                 levels8_k4<MULT>(tile[g + 8], tile[g + 7], a[1], a[3]);
             } else if constexpr (KR == 3) {
@@ -614,7 +643,7 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         const int32_t * __restrict__ ids,
         int ids_s1, int n_used, int n_expert) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static_assert(LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U ||
+    static_assert(LAY == ai4k::LAY_AIT5_U || LAY == ai4k::LAY_AIT4_U || LAY == ai4k::LAY_AIT3_U || LAY == ai4k::LAY_AIT2_U ||
                   LAY == ai4k::LAY_AIT4_U2_512 || LAY == ai4k::LAY_AIT3_U2_512 || LAY == ai4k::LAY_AIT2_U2_512,
                   "unit or U2_512 layout");
     static_assert(FAST_MODE == 1 || FAST_MODE == 2, "fast route mode");
@@ -729,7 +758,12 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
 
     const int gp = (g + 15) & 15;
     uint32_t w_pack = 0u;
-    if constexpr (KR == 3) {
+    if constexpr (KR == 5) {
+        const ai4k::k5win wa0 = ai4k::k5_win(g, 0);
+        const ai4k::k5win wa1 = ai4k::k5_win(g, 1);
+        w_pack = (uint32_t) wa0.w0 | ((uint32_t) wa0.w1 << 8) | ((uint32_t) wa1.w1 << 16) | ((uint32_t) wa0.sh << 24);
+        asm("" : "+r"(w_pack));
+    } else if constexpr (KR == 3) {
         const ai4k::k5win wa = k3_row_win(g);
         const int wb0 = (wa.w0 + 6 >= 12) ? (wa.w0 - 6) : (wa.w0 + 6);
         const int wb1 = (wa.w1 + 6 >= 12) ? (wa.w1 - 6) : (wa.w1 + 6);
@@ -744,7 +778,7 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
                  ((uint32_t) wb0 << 8) | ((uint32_t) wb1 << 12) | ((uint32_t) wa.sh << 16);
         asm("" : "+r"(w_pack));
     }
-    (void) gp;
+    (void) gp; (void) w_pack;
 
     const uint64_t pol = L2_EF ? l2_evict_first() : 0ull;
 
@@ -788,24 +822,39 @@ static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
         const float d0 = __half2float(sdw[g]);
         const float d1 = __half2float(sdw[g + 8]);
 
-        const int w_a0 = (int) (w_pack & 0xFu);
-        const int w_a1 = (int) ((w_pack >> 4) & 0xFu);
-        const int w_b0 = (int) ((w_pack >> 8) & 0xFu);
-        const int w_b1 = (int) ((w_pack >> 12) & 0xFu);
-        const int w_sh = (int) (w_pack >> 16);
-
         int p[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint32_t * tile = tw_base + (4 * j) * TW;
             uint32_t a[4];
-            if constexpr (KR == 4) {
+            if constexpr (KR == 5) {
+                const int wa0 = (int) (w_pack & 0xFFu);
+                const int wa1 = (int) ((w_pack >> 8) & 0xFFu);
+                const int wa2 = (int) ((w_pack >> 16) & 0xFFu);
+                const int sh0 = (int) (w_pack >> 24);
+                const int sh1 = (sh0 + 20) & 31;
+                const int wb0 = (wa0 >= 10) ? (wa0 - 10) : (wa0 + 10);
+                const int wb1 = (wa1 >= 10) ? (wa1 - 10) : (wa1 + 10);
+                const int wb2 = (wa2 >= 10) ? (wa2 - 10) : (wa2 + 10);
+                levels8_k5<MULT>(tile, wa0, wa1, wa2, sh0, sh1, a[0], a[2]);
+                levels8_k5<MULT>(tile, wb0, wb1, wb2, sh0, sh1, a[1], a[3]);
+            } else if constexpr (KR == 4) {
                 levels8_k4<MULT>(tile[g],     tile[gp],    a[0], a[2]);
                 levels8_k4<MULT>(tile[g + 8], tile[g + 7], a[1], a[3]);
             } else if constexpr (KR == 3) {
+                const int w_a0 = (int) (w_pack & 0xFu);
+                const int w_a1 = (int) ((w_pack >> 4) & 0xFu);
+                const int w_b0 = (int) ((w_pack >> 8) & 0xFu);
+                const int w_b1 = (int) ((w_pack >> 12) & 0xFu);
+                const int w_sh = (int) (w_pack >> 16);
                 levels8_k3<MULT>(tile, w_a0, w_a1, w_sh, a[0], a[2]);
                 levels8_k3<MULT>(tile, w_b0, w_b1, w_sh, a[1], a[3]);
             } else {
+                const int w_a0 = (int) (w_pack & 0xFu);
+                const int w_a1 = (int) ((w_pack >> 4) & 0xFu);
+                const int w_b0 = (int) ((w_pack >> 8) & 0xFu);
+                const int w_b1 = (int) ((w_pack >> 12) & 0xFu);
+                const int w_sh = (int) (w_pack >> 16);
                 levels8_k2<MULT>(tile, w_a0, w_a1, w_sh, a[0], a[2]);
                 levels8_k2<MULT>(tile, w_b0, w_b1, w_sh, a[1], a[3]);
             }
@@ -972,12 +1021,18 @@ static void launch_moeglu(
                         }
                     }
                     const int32_t * ids32 = (const int32_t *) ids_ptr;
+                    auto run_fast = [&](auto fm_tag, auto ef_tag) {
+                        constexpr int FM = decltype(fm_tag)::value;
+                        constexpr bool EF = decltype(ef_tag)::value;
+                        k_q4f_ai4_moeglu_fast<LAY, FM, EF, MW><<<grid, 128, smem, stream>>>(
+                            W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                    };
                     if (fast_m == 2) {
-                        if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, true,  MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
-                        else            k_q4f_ai4_moeglu_fast<LAY, 1, true,  MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                        if (fmode == 2) run_fast(std::integral_constant<int, 2>{}, std::true_type{});
+                        else            run_fast(std::integral_constant<int, 1>{}, std::true_type{});
                     } else {
-                        if (fmode == 2) k_q4f_ai4_moeglu_fast<LAY, 2, false, MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
-                        else            k_q4f_ai4_moeglu_fast<LAY, 1, false, MW><<<grid, 128, smem, stream>>>(W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
+                        if (fmode == 2) run_fast(std::integral_constant<int, 2>{}, std::false_type{});
+                        else            run_fast(std::integral_constant<int, 1>{}, std::false_type{});
                     }
                     CUDA_CHECK(cudaGetLastError());
                     return;
@@ -1168,6 +1223,9 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
     if (!ai4_q4_moeglu::moeglu_type_ok(w_gate->type) || w_up->type != w_gate->type) {
         return 0;
     }
+    if (w_gate->type == GGML_TYPE_AIT5_U && ggml_cuda_ait5a16_id_enabled()) {
+        return 0;
+    }
     if (!ggml_are_same_shape(w_gate, w_up) || !ggml_are_same_stride(w_gate, w_up) ||
             !ggml_is_contiguous(w_gate) || !ggml_is_contiguous(w_up) ||
             w_gate->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) {
@@ -1340,7 +1398,9 @@ int ggml_cuda_try_fuse_q4_ai4_moeglu(
         }
     };
 
-    if (w_gate->type == GGML_TYPE_AIT4_U) {
+    if (w_gate->type == GGML_TYPE_AIT5_U) {
+        dispatch(std::integral_constant<int, ai4k::LAY_AIT5_U>{});
+    } else if (w_gate->type == GGML_TYPE_AIT4_U) {
         dispatch(std::integral_constant<int, ai4k::LAY_AIT4_U>{});
     } else if (w_gate->type == GGML_TYPE_AIT3_U) {
         dispatch(std::integral_constant<int, ai4k::LAY_AIT3_U>{});
