@@ -17,6 +17,7 @@
 #include "mtp-draft-ahead.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
+#include "../ggml-host-ram.h"
 
 #include <atomic>
 #include <cstdint>
@@ -64,28 +65,12 @@ static bool mtp_ahead_host_copy_ram_ok(size_t need_bytes) {
         return false;
     }
 #if defined(__linux__)
-    FILE * f = std::fopen("/proc/meminfo", "r");
-    if (!f) {
-        return true;
-    }
-    char line[256];
-    unsigned long long avail_kb = 0;
-    bool found = false;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-            if (std::sscanf(line + 13, "%llu", &avail_kb) == 1) {
-                found = true;
-            }
-            break;
-        }
-    }
-    std::fclose(f);
-    if (found) {
-        const uint64_t avail_bytes = (uint64_t) avail_kb * 1024ULL;
+    const uint64_t avail_bytes = ggml_host_ram_available(); // 0 = unknown
+    if (avail_bytes > 0) {
         const uint64_t headroom    = 2ULL << 30;
         if (avail_bytes < (uint64_t) need_bytes + headroom) {
             GGML_LOG_WARN("mtp_ahead_map_host: [DRAFT-AHEAD] skipping pinned host copy fallback "
-                    "(need %.1f MiB + 2048 MiB headroom, MemAvailable %.1f MiB)\n",
+                    "(need %.1f MiB + 2048 MiB headroom, usable RAM %.1f MiB)\n",
                     need_bytes / 1048576.0, avail_bytes / 1048576.0);
             return false;
         }

@@ -248,6 +248,34 @@ static bool test_ram_view() {
     // usage over the limit gives 0 here, not a wrapped number (available_memory() then reports 1, "exhausted")
     ram_write(root + "/cg/a/memory.current", std::to_string(25 * GiB) + "\n");
     check(llama_moe_arena::read_ram_view(meminfo, root + "/cg", "/a/b").available == 0, "over the limit");
+    // cgroup v1: other file names under <root>/memory, "no limit" is a huge number, and a parent limit binds too
+    const std::string mk1 = "mkdir -p '" + root + "/v1/memory/docker/c'";
+    if (system(mk1.c_str()) != 0) { return false; }
+    const std::string own = root + "/v1/memory/docker/c", all = root + "/v1/memory";
+    ram_write(own + "/memory.limit_in_bytes", "9223372036854771712\n");
+    ram_write(own + "/memory.usage_in_bytes", std::to_string(10 * GiB) + "\n");
+    view = llama_moe_arena::read_ram_view(meminfo, root + "/v1", "", "/docker/c");
+    check(view.available == 40 * GiB && view.limit == UINT64_MAX && view.group.empty(), "v1: no limit");
+    ram_write(own + "/memory.limit_in_bytes", std::to_string(16 * GiB) + "\n");
+    ram_write(own + "/memory.stat", "inactive_file 1\nactive_file 1\ntotal_inactive_file " + std::to_string(3 * GiB) +
+            "\ntotal_active_file " + std::to_string(1 * GiB) + "\n");
+    view = llama_moe_arena::read_ram_view(meminfo, root + "/v1", "", "/docker/c");
+    check(view.available == 10 * GiB && view.total == 16 * GiB && view.group == own, "v1: own group limit");
+    // a mixed layout: the v2 path is there but has no memory files, the limit is in v1
+    view = llama_moe_arena::read_ram_view(meminfo, root + "/v1", "/x/y", "/docker/c");
+    check(view.available == 10 * GiB, "v1: mixed layout");
+    // in a container the reported path is that of the host and does not exist: the mount itself is the own group
+    ram_write(all + "/memory.limit_in_bytes", std::to_string(8 * GiB) + "\n");
+    ram_write(all + "/memory.usage_in_bytes", std::to_string(2 * GiB) + "\n");
+    view = llama_moe_arena::read_ram_view(meminfo, root + "/v1", "", "/docker/not-there");
+    check(view.available == 6 * GiB && view.total == 8 * GiB && view.group == all, "v1: path of the host");
+    std::string v2, v1;
+    llama_moe_arena::parse_cgroup_paths("12:cpu,cpuacct:/a\n9:memory:/docker/c\n1:name=systemd:/b\n0::/u/v.scope (deleted)\n", v2, v1);
+    check(v2 == "/u/v.scope" && v1 == "/docker/c", "group paths, mixed layout");
+    llama_moe_arena::parse_cgroup_paths("4:hugetlb,memory:/m:n\n3:memory_x:/no", v2, v1);
+    check(v2.empty() && v1 == "/m:n", "group paths, v1 only, last line without an end");
+    llama_moe_arena::parse_cgroup_paths("0::/\n", v2, v1);
+    check(v2 == "/" && v1.empty(), "group paths, v2 only");
     // no meminfo: unknown
     check(llama_moe_arena::read_ram_view(root + "/none", root + "/cg", "/a/b").available == 0, "no meminfo");
     const std::string rm = "rm -rf '" + root + "'";

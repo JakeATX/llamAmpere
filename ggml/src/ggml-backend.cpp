@@ -13,6 +13,7 @@
 #include "ggml-alloc.h"
 #include "ggml-fa-mask.h"
 #include "ggml-impl.h"
+#include "ggml-host-ram.h"
 #include "ggml-backend-moe-cache.h"
 #include "ggml-backend-bookkeep.h"
 #include "ggml-moe-onegraph.h"
@@ -2138,21 +2139,14 @@ static void ggml_sched_xs_free(struct ggml_sched_xstream * x) {
     delete x;
 }
 
+// usable host RAM, SIZE_MAX when unknown
 static size_t ggml_sched_xs_mem_available(void) {
-    size_t kb = SIZE_MAX;
 #if defined(__linux__)
-    FILE * f = fopen("/proc/meminfo", "r");
-    if (f) {
-        char line[256];
-        while (fgets(line, sizeof(line), f)) {
-            if (sscanf(line, "MemAvailable: %zu kB", &kb) == 1) {
-                break;
-            }
-        }
-        fclose(f);
-    }
+    const size_t avail = ggml_host_ram_available();
+    return avail > 0 ? avail : SIZE_MAX;
+#else
+    return SIZE_MAX;
 #endif
-    return kb == SIZE_MAX ? SIZE_MAX : kb << 10;
 }
 
 // copy up to pin_bytes of the streamed host weights into page-locked memory, once (see the env notes above), in graph
