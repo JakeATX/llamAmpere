@@ -1951,7 +1951,8 @@ struct server_slot {
     static constexpr size_t DRAFT_VOCAB_BYPASS_WINDOW = 64;
     static constexpr size_t DRAFT_VOCAB_BYPASS_PROMPT = 1024;
     bool         draft_vocab_bypass = false;
-    llama_tokens draft_vocab_recent;
+    size_t       draft_vocab_seen   = 0; // generated tokens in the current window
+    size_t       draft_vocab_miss   = 0; // of them outside the shortlist when they were written
 
     // one decision over `toks`: on above `thr`, off again under half of it (hysteresis; with thr 0 it never turns
     // off within a request); returns true on a change. Every change is logged: tests read the bypass state there.
@@ -1963,7 +1964,10 @@ struct server_slot {
         if (cov < 0.0f) {
             return false; // no shortlist on the draft context
         }
-        const float miss = 1.0f - cov;
+        return draft_vocab_bypass_decide(1.0f - cov, n, thr);
+    }
+
+    bool draft_vocab_bypass_decide(float miss, size_t n, float thr) {
         const bool  next = draft_vocab_bypass ? !(miss < 0.5f * thr) : miss > thr;
         if (next == draft_vocab_bypass) {
             return false;
@@ -1974,15 +1978,22 @@ struct server_slot {
         return true;
     }
 
-    // a generated token: one decision per full window
-    void draft_vocab_bypass_note(llama_token id, float thr) {
+    // generated tokens: one decision per full window. To be called before the adaptive tail takes them in: afterwards every
+    // token would count as listed, although the drafter could not propose it
+    void draft_vocab_bypass_note(const llama_token * toks, size_t n, float thr) {
         if (ctx_dft == nullptr || thr < 0.0f) {
             return;
         }
-        draft_vocab_recent.push_back(id);
-        if (draft_vocab_recent.size() >= DRAFT_VOCAB_BYPASS_WINDOW) {
-            draft_vocab_bypass_decide(draft_vocab_recent.data(), draft_vocab_recent.size(), thr);
-            draft_vocab_recent.clear();
+        for (size_t i = 0; i < n; ++i) {
+            const float cov = llama_draft_vocab_coverage(ctx_dft, &toks[i], 1);
+            if (cov < 0.0f) {
+                return; // no shortlist on the draft context
+            }
+            draft_vocab_miss += cov < 0.5f;
+            if (++draft_vocab_seen >= DRAFT_VOCAB_BYPASS_WINDOW) {
+                draft_vocab_bypass_decide((float) draft_vocab_miss / (float) draft_vocab_seen, draft_vocab_seen, thr);
+                draft_vocab_seen = draft_vocab_miss = 0;
+            }
         }
     }
 
@@ -2699,7 +2710,7 @@ struct server_slot {
         std::vector<llama_token_data>().swap(pit_cur);
         draft_vocab_observed = false;
         draft_vocab_bypass = false;
-        draft_vocab_recent.clear();
+        draft_vocab_seen = draft_vocab_miss = 0;
         json_schema = json();
 
         task_prev = std::move(task);
@@ -3550,7 +3561,7 @@ struct server_slot {
         other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = n_prompt_prev;
         other.bump_prompt_state();
         other.draft_vocab_bypass = draft_vocab_bypass;
-        other.draft_vocab_recent.clear();
+        other.draft_vocab_seen = other.draft_vocab_miss = 0;
         other.init_sampler();
     }
 };
@@ -13897,7 +13908,7 @@ private:
                                 return;
                             }
                             slot.draft_vocab_bypass = false;
-                            slot.draft_vocab_recent.clear();
+                            slot.draft_vocab_seen = slot.draft_vocab_miss = 0;
                             llama_tokens tail;
                             const size_t nt = input_tokens.size();
                             for (size_t i = nt > server_slot::DRAFT_VOCAB_BYPASS_PROMPT ? nt - server_slot::DRAFT_VOCAB_BYPASS_PROMPT : 0; i < nt; ++i) {
@@ -16839,7 +16850,7 @@ private:
             slot.spec_clock.start(slot.ctx_tgt, slot.ctx_dft);
 
             slot.stats.n_gen += 1;
-            slot.draft_vocab_bypass_note(id, params_base.speculative.draft.vocab_bypass);
+            slot.draft_vocab_bypass_note(&id, 1, params_base.speculative.draft.vocab_bypass);
             if (ctx_dft != nullptr && llama_draft_vocab_n_hot(ctx_dft) > 0 && server_draft_vocab_hot_live_enabled()) {
                 llama_draft_vocab_observe_live(ctx_dft, &id, 1);
             }
@@ -17709,6 +17720,7 @@ private:
             }
             slot.spec_tree.clear();
 
+            slot.draft_vocab_bypass_note(ids.data(), ids.size(), params_base.speculative.draft.vocab_bypass);
             if (ctx_dft != nullptr && !ids.empty() && llama_draft_vocab_n_hot(ctx_dft) > 0 && server_draft_vocab_hot_live_enabled()) {
                 llama_draft_vocab_observe_live(ctx_dft, ids.data(), ids.size());
             }
@@ -17729,7 +17741,6 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
-                slot.draft_vocab_bypass_note(ids[i], params_base.speculative.draft.vocab_bypass);
 
                 if (!process_token(result, slot, i + 1 == ids.size())) {
                     if (spec) {

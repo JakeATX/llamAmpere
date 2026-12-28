@@ -5144,6 +5144,16 @@ float llama_context::draft_vocab_coverage(const llama_token * toks, size_t n) {
     if (toks == nullptr || n == 0) {
         return 1.0f;
     }
+    if (draft_vocab.n_hot > 0 && !draft_vocab.hot_stale) {
+        // the tail changes after nearly every round: ask its own tables instead of listing all entries again
+        const auto & hv = draft_vocab.hot;
+        size_t hit = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const llama_token t = toks[i];
+            hit += t < 0 || t >= hv.n_vocab || hv.static_mask[t] || hv.slot_of[t] >= 0;
+        }
+        return (float) hit / (float) n;
+    }
     if (draft_vocab.listed_stale) {
         draft_vocab.listed.assign((size_t) model.vocab.n_tokens(), 0);
         for (const int32_t id : draft_vocab.host) {
