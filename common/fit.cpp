@@ -841,6 +841,7 @@ struct fit_probe_result {
     std::vector<ggml_backend_dev_t>       devs;
     std::vector<llama_moe_tensor_info>    moe;
     uint32_t ngl = 0, ngl_skip = 0, n_ctx_train = 0, n_expert = 0;
+    uint32_t n_nextn           = 0; // what g_fit_nextn_layers held after this measurement
     size_t   host_expert_bytes = 0;
     bool     cpu_unsupported   = false;
 };
@@ -1365,6 +1366,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
         m.mem = common_measure_device_memory(paths_model, mparams, cparams, m.devs, m.ngl, m.ngl_skip, m.n_ctx_train, m.n_expert, log_level,
                 &m.moe, ctx_parent, count_scratch, &m.host_expert_bytes, &m.unmapped);
+        m.n_nextn             = g_fit_nextn_layers.load();
         m.cpu_unsupported     = fit_take_cpu_unsupported();
         g_fit_cpu_unsupported = before || m.cpu_unsupported;
         if (found) {
@@ -1385,6 +1387,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_ngl_skip    = r.ngl_skip;
     hp_n_ctx_train = r.n_ctx_train;
     hp_n_expert    = r.n_expert;
+    g_fit_nextn_layers.store(r.n_nextn); // a kept result did not measure, the global is from another model then
     if (moe_tensors) {
         *moe_tensors = std::move(r.moe);
     }
