@@ -1272,6 +1272,9 @@ static __global__ void kv_tier_mark_units_body_kernel(
 }
 
 // Mark phase from LSA live-record list(s) (16-cell scalar 4/4 strips; supports both n_lists == 1 and per-head n_lists > 1).
+// One CTA: a thread per live record, its strips in order. More CTAs (GGML_KV_TIER_MARK_CTA): a thread per (record, strip).
+// kv_tier_mark_one_unit keeps no CTA-local state: every shared field is a device-scope atomic or a store by the one thread
+// that claimed the unit (table CAS) or the miss index, so the split only changes which thread wins a race, as before.
 static __global__ void kv_tier_mark_strip_lists_kernel(
         const ggml_cuda_tiered_map * d_tm, const int32_t * desc, const int32_t * lists, int n_lists, int list_stride) {
     const ggml_cuda_tiered_map tm = *d_tm;
@@ -1281,10 +1284,13 @@ static __global__ void kv_tier_mark_strip_lists_kernel(
     const uint32_t admit_win = max(2u, m.protect + 1u);
     constexpr int  P         = 128 / GGML_LSA_STRIP_CELLS;
 
+    const int per = gridDim.x == 1 ? 1 : P; // work items per live record
+
     for (int li = 0; li < n_lists; ++li) {
         const int32_t * list = lists + size_t(li) * size_t(list_stride);
         const int n_live = list[0];
-        for (int o = threadIdx.x; o < n_live; o += blockDim.x) {
+        for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_live * per; i += gridDim.x * blockDim.x) {
+            const int      o      = i / per;
             const uint32_t e      = uint32_t(list[1 + o]);
             const int      g      = int(e & 0xFFFFFFu);
             const int      sm     = int(e >> 24);
@@ -1292,7 +1298,8 @@ static __global__ void kv_tier_mark_strip_lists_kernel(
             if (record < 0 || uint32_t(record) >= m.records) {
                 continue;
             }
-            for (int sl = 0; sl < P; ++sl) {
+            const int sl0 = per == 1 ? 0 : i % per;
+            for (int sl = sl0; sl < (per == 1 ? P : sl0 + 1); ++sl) {
                 if (!((sm >> sl) & 1)) {
                     continue;
                 }
@@ -4259,6 +4266,15 @@ void ggml_cuda_kv_tier_prepare_qsa(ggml_backend_cuda_context & ctx, const ggml_t
     CUDA_CHECK(cudaGetLastError());
 }
 
+// GGML_KV_TIER_MARK_CTA (default 1, clamped to [1, 64]): CTAs of the strip-list mark kernel
+static int kv_tier_mark_ctas() {
+    static const int n = [] {
+        const char * v = getenv("GGML_KV_TIER_MARK_CTA");
+        return v ? std::min(64, std::max(1, atoi(v))) : 1;
+    }();
+    return n;
+}
+
 void ggml_cuda_kv_tier_prepare_strip_multi(
         ggml_backend_cuda_context & ctx, const ggml_tensor * body,
         const int32_t * desc, const int32_t * lists, int n_lists, int list_stride) {
@@ -4283,7 +4299,9 @@ void ggml_cuda_kv_tier_prepare_strip_multi(
         kv_tier_stage_reset_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
     }
     kv_tier_begin_epoch_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
-    kv_tier_mark_strip_lists_kernel<<<1, 1024, 0, ctx.stream()>>>(e->device_map, desc, lists, n_lists, list_stride);
+    const int mark_ctas = kv_tier_mark_ctas();
+    kv_tier_mark_strip_lists_kernel<<<mark_ctas, mark_ctas == 1 ? 1024 : 256, 0, ctx.stream()>>>(e->device_map, desc, lists,
+        n_lists, list_stride);
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
     kv_tier_record_launch(ctx, cap, e, has_reset, /*has_assign=*/true);
     if (e->strip_bypass_open) {
