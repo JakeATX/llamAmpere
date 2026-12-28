@@ -5200,6 +5200,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    // One scale per expert goes into the router weights instead of onto the n_embd values of every expert's output. The down projection and the weighted
+    // sum stand side by side then, which a backend can run in one launch, and a prompt saves a pass over all outputs. LLAMA_MOE_SCALE_WEIGHTS=1 turns it on
+    static const bool scale_weights = [] { const char * e = getenv("LLAMA_MOE_SCALE_WEIGHTS"); return e != nullptr && atoi(e) != 0; }();
+    if (scale_weights && down_exps_s != nullptr && weights != nullptr && !weight_before_ffn && !moe_defer_reduce && down_exps_b == nullptr && post_exp_norm == nullptr &&
+            pass_scale_down == nullptr && ggml_nelements(down_exps_s) == n_expert && ggml_nelements(weights) == ggml_nelements(selected_experts) &&
+            auto_weight_scale(down_exps, false) == nullptr) {
+        const int64_t n_routes = ggml_nelements(selected_experts);
+        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_tensor * scale = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, down_exps_s, 1, n_expert), ggml_reshape_1d(ctx0, ids, n_routes));
+        weights = ggml_mul(ctx0, weights, ggml_reshape_3d(ctx0, scale, weights->ne[0], weights->ne[1], weights->ne[2]));
+        cb(weights, "ffn_moe_weights_by_expert", il);
+        ggml_build_forward_expand(gf, weights);
+        down_exps_s = nullptr;
+        static std::atomic<int> told{-1};
+        if (llama_log_once(told)) {
+            LLAMA_LOG_WARN("%s: [MOE_SCALE_WEIGHTS] the scale of an expert's output is part of its router weight (first: layer %d); LLAMA_MOE_SCALE_WEIGHTS=0 turns it off\n", __func__, il);
+        }
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
     ggml_tensor * const moe_in = cur;
 
