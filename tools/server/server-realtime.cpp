@@ -872,16 +872,19 @@ struct realtime_conversation {
             }
             output[idx_message]["content"] = parts;
         }
+        for (json & item : output) {
+            item["status"] = res.cancelled ? "cancelled" : "completed";
+        }
         for (const auto & [index, idx] : call_items) {
             json & item = output[idx];
             if ((size_t) index >= cut_call) {
+                item["status"] = status;
                 continue;
             }
             send_event({{"type", "response.function_call_arguments.done"}, {"response_id", response_id}, {"item_id", item["id"]},
                         {"output_index", idx}, {"call_id", item["call_id"]}, {"name", item["name"]}, {"arguments", item["arguments"]}});
         }
         for (size_t i = 0; i < output.size(); i++) {
-            output[i]["status"] = status;
             send_event({{"type", "response.output_item.done"}, {"response_id", response_id}, {"output_index", i}, {"item", output[i]}});
             last_item_id = output[i]["id"];
         }
