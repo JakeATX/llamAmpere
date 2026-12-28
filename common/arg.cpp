@@ -573,6 +573,12 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 // same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at the default F16, no SJ-KVaRN bits are set and flash
 // attention is not off. LLAMA_INK_KV44=0 (or LLAMA_DEFAULTS=legacy) = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
+    if (params.sj_kvarn_set_by_default && !params.kv_cache_type_explicit && common_drafter_shares_kv_of_slots(params)) {
+        // the draft model came with a download (-hfd): its type was not known when the default was taken
+        params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 0;
+        params.sj_kvarn_default = params.sj_kvarn_set_by_default = false;
+        params.sj_kvarn_logged.clear();
+    }
     if (params.kv_cache_type_explicit || params.sj_kvarn_bits_k != 0 || params.sj_kvarn_bits_v != 0 ||
             params.model.path.empty() || params.cache_type_k != GGML_TYPE_F16 ||
             params.cache_type_v != GGML_TYPE_F16 ||
@@ -635,6 +641,7 @@ static void common_ink_kv44_default(common_params & params) {
         return;
     }
     params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
+    params.sj_kvarn_set_by_default = true;
     params.sj_kvarn_default = !prior && info.arch != "nemochonk" && !kv44_explicit_on && !ggml_defaults_legacy();
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && !inkling) {
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;

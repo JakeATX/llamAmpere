@@ -8,6 +8,7 @@
 #include "preset.h"
 #include "preset-auto.h"
 #include "fit.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 #include "test-portable-env.h"
 
@@ -3000,15 +3001,45 @@ static void test(void) {
         const std::string g4 = write("g4.gguf", "gemma4"), dft = write("dft.gguf", "gemma4-assistant"), other = write("other.gguf", "qwen35");
         const char * old = getenv("LLAMA_INK_KV44");
         const std::string saved = old ? old : "";
-        setenv("LLAMA_INK_KV44", "1", 1); // the default without a CUDA GPU
-        // "sj" = SJ-KVaRN 4/4, else the plain type
-        const auto kv = [&](std::vector<std::string> args) {
+        // "sj" = SJ-KVaRN 4/4, else the plain type; "K/V" when they differ. fetched: a draft model that a download brings
+        const auto kv = [&](std::vector<std::string> args, const std::string & fetched = "") {
             args.insert(args.begin(), { "binary_name", "-m", g4 });
             common_params p;
             assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
-            assert((p.sj_kvarn_bits_k > 0) == (p.sj_kvarn_bits_v > 0) && p.cache_type_k == p.cache_type_v);
-            return std::string(p.sj_kvarn_bits_k > 0 ? "sj" : ggml_type_name(p.cache_type_k));
+            if (!fetched.empty()) {
+                assert(!p.speculative.draft.mparams.empty() && p.speculative.draft.mparams.path != fetched);
+                p.speculative.draft.mparams.path = fetched;
+                common_models_handler handler;
+                common_models_handler_apply(handler, p);
+            }
+            const std::string k = p.sj_kvarn_bits_k > 0 ? "sj" : ggml_type_name(p.cache_type_k);
+            const std::string v = p.sj_kvarn_bits_v > 0 ? "sj" : ggml_type_name(p.cache_type_v);
+            return k == v ? k : k + "/" + v;
         };
+        // as users start it: the default needs a CUDA GPU
+        bool cuda = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            cuda = cuda || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_dev_get(i)))) == "CUDA";
+        }
+        unsetenv("LLAMA_INK_KV44");
+        printf("test-arg-parser: %s\n", cuda ? "with a CUDA GPU" : "without a CUDA GPU: F16 is the default");
+        assert(kv({}) == (cuda ? "sj" : "f16"));
+        assert(kv({ "-np", "4" }) == (cuda ? "sj" : "f16"));
+        assert(kv({ "-md", dft, "-np", "2" }) == (cuda ? "q8_0" : "f16"));
+        assert(kv({ "-hfd", "org/repo", "-np", "2" }, dft) == (cuda ? "q8_0" : "f16"));
+        assert(kv({ "-hfd", "org/repo", "-np", "2" }, other) == (cuda ? "sj" : "f16"));
+        setenv("LLAMA_INK_KV44", "0", 1);
+        assert(kv({ "-np", "4" }) == "f16");
+        assert(kv({ "-md", dft, "-np", "4" }) == "f16");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, dft) == "f16");
+        setenv("LLAMA_INK_KV44", "1", 1); // the default without a CUDA GPU
+        assert(kv({ "-hfd", "org/repo" }, dft) == "sj");
+        assert(kv({ "-hfd", "org/repo", "-np", "1" }, dft) == "sj");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, dft) == "q8_0");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, other) == "sj");
+        assert(kv({ "-hfd", "org/repo", "-np", "4", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4" }, dft) == "sj");
+        assert(kv({ "-md", dft, "-np", "4", "-ctk", "q8_0" }) == "q8_0/f16");  // one given: the other stays as it was
+        assert(kv({ "-md", dft, "-np", "4", "-ctv", "q8_0" }) == "f16/q8_0");
         assert(kv({}) == "sj");
         assert(kv({ "-np", "4" }) == "sj");
         assert(kv({ "-md", dft }) == "sj");
