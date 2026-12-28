@@ -2966,8 +2966,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             if (ub < ub_max) {
                 cparams_before.n_ubatch = ub;
                 params.n_ubatch         = ub;
-                COM_INF("fit: sliding-window cache: ub ceiling %u -> %u so that %d layers stay on the GPU instead of %d "
-                        "(-ub N keeps a ceiling of your choice)\n", ub_max, ub, mparams.n_gpu_layers, (int) layers_max);
+                // an untouched layer count (-1, the default) means that every layer stays
+                const std::string kept = mparams.n_gpu_layers == mparams_before.n_gpu_layers && mparams.n_gpu_layers < 0 ?
+                        "all" : std::to_string(mparams.n_gpu_layers);
+                COM_INF("fit: sliding-window cache: ub ceiling %u -> %u so that %s layers stay on the GPU instead of %d "
+                        "(-ub N keeps a ceiling of your choice)\n", ub_max, ub, kept.c_str(), (int) layers_max);
             }
         }
         // fork (SWAUSERS): the same cache with several slots: an auto ub ceiling over 2048 stays only when it costs less than a
