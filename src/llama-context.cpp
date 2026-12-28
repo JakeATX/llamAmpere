@@ -16070,6 +16070,12 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
         if (why) { *why = !cache ? "no single attention KV cache to lend from" : "empty compute graph"; }
         return false;
     }
+    // The loan is planned from the last graph measured. With two graphs that is the several-sequence one, and the
+    // one-sequence graph (its far mask is [n_kv, rows]) may need a chunk the plan does not have. Own memory only.
+    if (inkkv_dual_reserve(rows, cparams.n_seq_max)) {
+        if (why) { *why = "several slots with the near/far window split: two graphs to size, no loan"; }
+        return false;
+    }
     auto * backend = backend_ptrs[gpu];
     auto * buft = backend_buft[gpu];
     size_t chunk_bytes = 0;
@@ -16231,7 +16237,7 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     // masks and flash-attn solo reserves), which must all coexist inside the single owned chunk.
     // The planned owned size goes first: a loan that fits as planned stays as it is. Otherwise the whole budget tells
     // what the owned chunk needs, and the size taken is planned once more, so the reserve sees limits that passed.
-    // Not covered: a reserve that measures two graphs (one sequence, then several) is checked with the last one only.
+    // A reserve that measures two graphs never gets here (ub_loan_begin).
     size_t owned_need = 0;
     int used_n = 0;
     auto dry_run_mixed = [&](size_t n_kv, size_t owned) -> bool {
@@ -18985,35 +18991,41 @@ static void ubatch_prepare_reserve(
     }
 }
 
+// INKKV v2 (near/far window split) with several sequences: graph_reserve sizes two graphs
+bool llama_context::inkkv_dual_reserve(uint32_t n_tokens, uint32_t n_seqs) const {
+    if (n_seqs <= 1 || n_tokens <= n_seqs) {
+        return false;
+    }
+    const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
+    if (!iswa) {
+        if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+            iswa = hyb->get_mem_attn();
+        }
+    }
+    return iswa && iswa->inkkv_near_copy() && iswa->get_base()->is_sj_kvarn();
+}
+
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     pp_plan_gen++; // fork PPLAN: a reserve replaces the scheduler's plan
     // INKKV v2 with several sequences: a one-sequence prompt ubatch takes the far/near split (its [n_kv, T] far mask)
     // and a several-sequence one the row-chunked dense path; size the buffers for both (the larger per backend)
-    if (n_seqs > 1 && n_tokens > n_seqs && !inkkv_dual_reserve_busy) {
-        const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
-        if (!iswa) {
-            if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
-                iswa = hyb->get_mem_attn();
+    if (!inkkv_dual_reserve_busy && inkkv_dual_reserve(n_tokens, n_seqs)) {
+        struct busy_guard { bool & b; ~busy_guard() { b = false; } } guard{inkkv_dual_reserve_busy};
+        inkkv_dual_reserve_busy = true;
+        std::vector<size_t> s1(sizes ? backend_ptrs.size() : 0, 0);
+        // the one-sequence graph on a one-stream view (a full-cache context covers every stream)
+        const auto mctx1 = memory->init_full_single_seq();
+        ggml_cgraph * g1 = graph_reserve(n_tokens, 1, std::min(n_outputs, n_tokens), mctx1.get(), split_only, sizes ? s1.data() : nullptr);
+        // several-sequence ubatches carry at most inkkv_mix_max() tokens per sequence (llama_kv_cache_iswa::init_batch)
+        const uint32_t n_mix = std::min(n_tokens, n_seqs*llama_kv_cache_iswa::inkkv_mix_max());
+        ggml_cgraph * gn = g1 ? graph_reserve(n_mix, n_seqs, std::min(n_outputs, n_mix), mctx, split_only, sizes) : nullptr;
+        if (gn && sizes) {
+            for (size_t i = 0; i < s1.size(); ++i) {
+                sizes[i] = std::max(sizes[i], s1[i]);
             }
         }
-        if (iswa && iswa->inkkv_near_copy() && iswa->get_base()->is_sj_kvarn()) {
-            struct busy_guard { bool & b; ~busy_guard() { b = false; } } guard{inkkv_dual_reserve_busy};
-            inkkv_dual_reserve_busy = true;
-            std::vector<size_t> s1(sizes ? backend_ptrs.size() : 0, 0);
-            // the one-sequence graph on a one-stream view (a full-cache context covers every stream)
-            const auto mctx1 = memory->init_full_single_seq();
-            ggml_cgraph * g1 = graph_reserve(n_tokens, 1, std::min(n_outputs, n_tokens), mctx1.get(), split_only, sizes ? s1.data() : nullptr);
-            // several-sequence ubatches carry at most inkkv_mix_max() tokens per sequence (llama_kv_cache_iswa::init_batch)
-            const uint32_t n_mix = std::min(n_tokens, n_seqs*llama_kv_cache_iswa::inkkv_mix_max());
-            ggml_cgraph * gn = g1 ? graph_reserve(n_mix, n_seqs, std::min(n_outputs, n_mix), mctx, split_only, sizes) : nullptr;
-            if (gn && sizes) {
-                for (size_t i = 0; i < s1.size(); ++i) {
-                    sizes[i] = std::max(sizes[i], s1[i]);
-                }
-            }
-            return gn;
-        }
+        return gn;
     }
     const bool qwen_chain = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain;
     if (qwen_chain) {
