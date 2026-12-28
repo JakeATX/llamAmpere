@@ -78,7 +78,7 @@ static bool prompt_act(const test_def & c) {
     return (c.kind == "attn" || c.kind == "sj") && c.cols*c.streams >= 96 && c.cols >= 96 && c.gate != GGML_TYPE_COUNT;
 }
 
-// command line: only cases of these kinds and weight types, e.g. "test-amp-mv layer q4_0 iq4_nl"
+// command line: only cases of these kinds and weight types, e.g. "test-amp-mv layer q4_0 iq4_nl"; "order-q8": the kind eqkv with GGML_CUDA_AMP_ORDER_Q8
 static std::vector<std::string> only;
 
 static bool wanted(const test_def & c) {
@@ -1625,7 +1625,8 @@ enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EX
     SEEN_USERS = 68719476736, SEEN_SJ_ROWS_WIDE_Q = SEEN_USERS << 18, SEEN_PLE = SEEN_USERS << 10, SEEN_QKV_F32 = SEEN_USERS << 19 }; // this and the 26 bits behind it: 9 for the launches of each family that joins users, one per number of users
 using seen_t = unsigned __int128;
 static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen_t) 1 << 65, SEEN_MLA_FRONT = (seen_t) 1 << 66, SEEN_MLA_BACK = (seen_t) 1 << 67,
-    SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72, SEEN_NORM_HALVES = (seen_t) 1 << 73, SEEN_NORM_FACTOR = (seen_t) 1 << 74, SEEN_ME_IQ = (seen_t) 1 << 76, SEEN_MX_IQ = (seen_t) 1 << 77;
+    SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72, SEEN_NORM_HALVES = (seen_t) 1 << 73, SEEN_NORM_FACTOR = (seen_t) 1 << 74, SEEN_ME_IQ = (seen_t) 1 << 76, SEEN_MX_IQ = (seen_t) 1 << 77,
+    SEEN_ORDER_Q8 = (seen_t) 1 << 79;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1638,10 +1639,11 @@ static int64_t seen_users(const char * text) {
 static int     g_engaged = 0;
 static seen_t  g_seen    = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ORDER_Q8]") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "two halves") ? SEEN_NORM_HALVES : 0) |
-            (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_ME_IQ]") ? SEEN_ME_IQ : 0) | (strstr(text, "[AMP_MX_IQ]") ? SEEN_MX_IQ : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+            (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_ME_IQ]") ? SEEN_ME_IQ : 0) | (strstr(text, "[AMP_MX_IQ]") ? SEEN_MX_IQ : 0) |
+            (strstr(text, "[AMP_ORDER_Q8]") ? SEEN_ORDER_Q8 : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
@@ -1659,6 +1661,8 @@ static ggml_backend_dev_t gpu() {
     }
     return nullptr;
 }
+
+static bool g_order_q8 = false; // argument "order-q8"
 
 // all cases in a forked child; results come back through a file
 static pid_t child(const char * amp, const char * path) {
@@ -1769,6 +1773,12 @@ static bool finish(const pid_t pid, const char * path, int & engaged, seen_t & s
 
 int main(int argc, char ** argv) {
     only.assign(argv + 1, argv + argc);
+    if (const auto it = std::find(only.begin(), only.end(), "order-q8"); it != only.end()) { // Q, K and V next to each other for the older launches
+        g_order_q8 = true;
+        *it = "eqkv";
+        setenv("GGML_CUDA_AMP_QKV_F32", "0", 1);
+        setenv("GGML_CUDA_AMP_ORDER_Q8", "1", 1);
+    }
     const std::string dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     const std::string f0 = dir + "/test-amp-mv-old." + std::to_string(getpid()), f1 = dir + "/test-amp-mv-new." + std::to_string(getpid());
     int e0 = 0, e1 = 0;
@@ -2023,8 +2033,14 @@ int main(int argc, char ** argv) {
     must(SEEN_NORM_Q8, "no norm of a prompt wrote the 8-bit rows alone", [](const test_def & c) { return c.kind == "mlp" && c.bias && c.cols > 64; });
     must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols >= 128; });
     must(SEEN_SJ_ROWS_FEW, "keys and values of a few tokens did not go into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols < 128; });
-    must(SEEN_NORM_POST, "the norm behind a layer did not share a launch with the next norm", [](const test_def & c) { return c.kind == "post"; });
-    must(SEEN_QKV_F32, "Q, K and V with Q8_0 weights did not run in one launch", [](const test_def & c) { return c.kind == "eqkv" && c.gate == GGML_TYPE_Q8_0 && c.mask != 1; });
+    must(SEEN_NORM_POST, "the norm behind a layer did not share a launch with the next norm", [](const test_def & c) { return c.kind == "post" && !(c.mask & 8); });
+    if (g_order_q8) { // argument "order-q8"
+        must(SEEN_ORDER_Q8, "Q, K and V, all with Q8_0 weights, were not moved next to each other", [](const test_def & c) {
+            return c.kind == "eqkv" && c.gate == GGML_TYPE_Q8_0 && c.type == GGML_TYPE_Q8_0 && c.mask != 1;
+        });
+    } else {
+        must(SEEN_QKV_F32, "Q, K and V with Q8_0 weights did not run in one launch", [](const test_def & c) { return c.kind == "eqkv" && c.gate == GGML_TYPE_Q8_0 && c.mask != 1; });
+    }
     must(SEEN_PLE, "the gate of a per-layer embedding did not run in one launch", [](const test_def & c) { return c.kind == "ple"; });
     must(SEEN_SJ_ROWS_WIDE, "keys and values did not go into an SJ-KVaRN cache of 256-wide heads in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256; });
     must(SEEN_SJ_ROWS_WIDE_Q, "queries of 256-wide heads did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256 && c.mask == 3 && c.cols < 128; });

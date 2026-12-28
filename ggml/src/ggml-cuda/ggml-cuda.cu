@@ -22237,6 +22237,14 @@ static bool ggml_cuda_amp_qkv_f32_on() {
     return on;
 }
 
+// GGML_CUDA_AMP_ORDER_Q8=1 (off until measured): Q, K and V of one token with Q8_0 weights without a bias are moved next to each other,
+// too. The launch of a norm with the products behind it ([NORMQ]) or of products alone ([MMG]) then takes all three; one by one they are
+// up to three launches. The same bits
+static bool ggml_cuda_amp_order_q8_on() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_ORDER_Q8"); return e && *e && atoi(e) != 0; }();
+    return on;
+}
+
 // Whether gate, up and the GLU of one row of Q8_0 products on F32 values run in one launch (amp-q8v.cu). 0: no, 1: yes, 2: yes, from a copy of x: the result lies on x, for which
 // every other launch of the three is refused
 static int ggml_cuda_amp_q8v_glu_form(const int device, const ggml_tensor * x, const ggml_tensor * glu) {
@@ -22289,7 +22297,8 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
             return false;
         }
     }
-    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 ? ggml_cuda_amp_qkv_f32_on() : mm->ne[1] <= 8 && ggml_cuda_amp_mq8_group_on());
+    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 ? ggml_cuda_amp_qkv_f32_on() || (rows && ggml_cuda_amp_order_q8_on()) :
+        mm->ne[1] <= 8 && ggml_cuda_amp_mq8_group_on());
 }
 
 // node j may run before nodes [first, j): it reads none of them and none of them may write memory it reads.
@@ -22334,6 +22343,12 @@ static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, g
                 continue;
             }
             if (j != end) {
+                static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+                if (cand->ne[1] == 1 && c.n == 1 && ggml_cuda_amp_keeps_q8a16(cand->src[0]) && ggml_cuda_amp_order_q8_on() &&
+                        !logged.test_and_set(std::memory_order_relaxed)) {
+                    GGML_LOG_WARN("[AMP_ORDER_Q8] Q8_0 products of one token on one row stand next to each other (first: %s behind %s)\n",
+                            cand->name, cgraph->nodes[i]->name);
+                }
                 std::rotate(cgraph->nodes + end, cgraph->nodes + j, cgraph->nodes + j + c.n);
             }
             end += c.n;
