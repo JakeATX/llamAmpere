@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import time
 from utils import *
@@ -164,3 +166,28 @@ def test_server_sleep_token_counting_wake():
     assert res.status_code == 200
     assert res.body["input_tokens"] > 0
     assert is_sleeping(server) == False
+
+
+def test_server_sleep_frees_prompt_cache(tmp_path):
+    global server
+    server.sleep_idle_seconds = 1
+    server.cache_ram = 64
+    server.n_slots = 1
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    # the second prompt takes the only slot, the first one goes to the RAM prompt cache
+    for prompt in ["I believe the meaning of life is", "Once upon a time there was a dragon"]:
+        res = server.make_request("POST", "/completion", data={"n_predict": 4, "prompt": prompt})
+        assert res.status_code == 200
+
+    wait_for_sleep(server)
+
+    with open(server.log_path) as f:
+        freed = re.findall(r"prompt cache: (\d+) chats, .* freed for the time asleep", f.read())
+    assert len(freed) == 1 and int(freed[0]) >= 1
+
+    # waking up works without it
+    res = server.make_request("POST", "/completion", data={"n_predict": 4, "prompt": "I believe the meaning of life is"})
+    assert res.status_code == 200
+    assert not is_sleeping(server)

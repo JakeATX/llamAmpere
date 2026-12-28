@@ -5442,6 +5442,12 @@ private:
             keep_warm_pending = false;
             prompt_cache_flush();
             destroy();
+            if (prompt_cache) {
+                // load_model() starts with an empty one at wake-up, so what it holds would only be missing elsewhere
+                SRV_INF("prompt cache: %zu chats, %.1f MiB of host memory freed for the time asleep\n",
+                        prompt_cache->states.size(), prompt_cache->size() / (1024.0 * 1024.0));
+                prompt_cache.reset();
+            }
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
