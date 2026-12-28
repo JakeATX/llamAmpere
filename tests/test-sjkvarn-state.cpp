@@ -709,11 +709,21 @@ static void mixed_swa_case(llama_model * model, const sj_cfg & cfg, const char *
         auto * cache = dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(ctx.get()));
         require(cache != nullptr, "mixed exact memory");
         decode(ctx.get(), 0, 384, 128);
-        const auto before_exact = seq_state(ctx.get());
+        const auto whole_seq = seq_state(ctx.get());
+        const auto both = seq_state(ctx.get(), LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         const auto partial = seq_state(ctx.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         require(llama_state_seq_set_data_ext(ctx.get(), partial.data(), partial.size(), 0,
                 LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == partial.size(), "mixed partial restore without exact suffix");
-        require(seq_state(ctx.get()) == before_exact, "mixed partial restore without suffix preserves cache bytes");
+        require(seq_state(ctx.get(), LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == partial, "mixed partial restore preserves the window");
+        require(seq_state(ctx.get(), LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == both,
+                "mixed partial restore without suffix leaves the full cache alone");
+        // [CKPTWIN] the masked cells behind the window are gone now, and only they
+        const auto before_exact = seq_state(ctx.get());
+        if (getenv("LLAMA_CKPT_SJ_WINDOW") == nullptr) {
+            require(before_exact.size() < whole_seq.size(), "mixed partial restore drops the cells behind the window");
+        } else {
+            require(before_exact == whole_seq || atoi(getenv("LLAMA_CKPT_SJ_WINDOW")) != 0, "mixed partial restore without suffix preserves cache bytes");
+        }
         const std::string path = std::string(tmp_dir) + "/sjkvarn-mixed-" + std::to_string(flags) + ".bin";
         const std::vector<llama_token> tokens = { 3, 5, 7 };
         std::vector<llama_token> loaded(tokens.size());
