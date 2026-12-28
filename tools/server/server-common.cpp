@@ -9,6 +9,7 @@
 
 #include "server-common.h"
 #include "server-keepthink.h"
+#include "server-tool-order.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -1935,6 +1936,18 @@ json oaicompat_chat_params_parse(
 
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
+    if (server_tool_order::enabled()) {
+        // calls whose arguments came back in another order than the model wrote them: back to its order, for the prompt cache
+        int n_moved = 0;
+        for (auto & msg : inputs.messages) {
+            for (auto & call : msg.tool_calls) {
+                n_moved += server_tool_order::store().restore(call.id, call.name, call.arguments) ? 1 : 0;
+            }
+        }
+        if (n_moved > 0) {
+            LOG_INF("%s: argument order of %d tool calls restored\n", __func__, n_moved);
+        }
+    }
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
     inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();

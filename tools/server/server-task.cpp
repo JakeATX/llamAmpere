@@ -1,5 +1,6 @@
 #include "server-task.h"
 #include "server-keepthink.h"
+#include "server-tool-order.h"
 
 #include "build-info.h"
 #include "server-chat.h"
@@ -176,6 +177,15 @@ const common_chat_msg & task_result_state::update_chat_msg(
         std::vector<common_chat_msg_diff> & diffs,
         bool filter_tool_calls) {
     const auto & new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+    // the finished reply: keep the argument order of its tool calls (LLAMA_SERVER_TOOL_ORDER, server-tool-order.h)
+    const auto done = [&]() -> const common_chat_msg & {
+        if (!is_partial && server_tool_order::enabled()) {
+            for (const auto & call : chat_msg.tool_calls) {
+                server_tool_order::store().note(call.id, call.name, call.arguments);
+            }
+        }
+        return chat_msg;
+    };
     if (!new_msg.empty()) {
         std::vector<common_chat_msg_diff> all_diffs;
         if (const auto & delta = chat_session.last_delta()) {
@@ -186,7 +196,7 @@ const common_chat_msg & task_result_state::update_chat_msg(
                 if (!delta->empty()) {
                     diffs.push_back(*delta);
                 }
-                return chat_msg;
+                return done();
             }
             if (!delta->empty()) {
                 all_diffs.push_back(*delta);
@@ -255,7 +265,7 @@ const common_chat_msg & task_result_state::update_chat_msg(
             }
         }
     }
-    return chat_msg;
+    return done();
 }
 
 //

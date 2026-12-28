@@ -252,6 +252,8 @@ target_sources(test-server-draft-cap PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/
 target_include_directories(test-server-draft-cap PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 llama_build_and_test(test-server-park.cpp LABEL "turbo") # [PARK] MEGAK3-PARK pool allocator
 target_include_directories(test-server-park PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+llama_build_and_test(test-server-tool-order.cpp LABEL "turbo") # argument order of returning tool calls
+target_include_directories(test-server-tool-order PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
 # LLAMA_CUDA_SPIN host-wait policy parsing (pure, no GPU)
 llama_build_and_test(test-cuda-host-wait-policy.cpp LABEL "turbo")
 target_include_directories(test-cuda-host-wait-policy PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
