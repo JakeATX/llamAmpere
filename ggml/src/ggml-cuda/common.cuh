@@ -1874,7 +1874,8 @@ struct ggml_backend_cuda_context {
     };
 
     struct {
-        q8_cache_entry entries[2];
+        q8_cache_entry entries[3];
+        int            n    = 2;                 // entries in use, 3 once one launch writes two rows for later (amp-norm-outs.cu)
         uint64_t       tick = 0;
         std::vector<retired_buf> retired;        // outgrown buffers, freed at teardown (captured graphs may still use them)
     } q8_cache;

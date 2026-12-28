@@ -11,7 +11,8 @@
 int ggml_cuda_amp_norm_mode(const int device) {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AMP_NORM");
-        return e && e[0] ? atoi(e) : ggml_defaults_legacy() ? 0 : 30;
+        const char * f = getenv("LLAMA_NORMS_FIRST"); // read by the graph as well
+        return e && e[0] ? atoi(e) : ggml_defaults_legacy() ? 0 : 30 | (f && atoi(f) != 0 ? 32 : 0);
     }();
     return ggml_cuda_amp_mv_on(device) ? mode : 0;
 }

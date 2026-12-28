@@ -493,7 +493,8 @@ char * ggml_cuda_q8_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tens
     if (qe == nullptr) {
         // replace an entry from an older graph eval first, else the least recently used one
         qe = &qc.entries[0];
-        for (auto & e : qc.entries) {
+        for (int k = 0; k < qc.n; ++k) {
+            auto & e = qc.entries[k];
             if (e.epoch != ctx.graph_epoch) {
                 qe = &e;
                 break;

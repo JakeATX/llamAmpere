@@ -24333,6 +24333,70 @@ static bool ggml_cuda_amp_me_reads_f32(ggml_backend_cuda_context & ctx, const gg
     return !pair && !halves && ggml_cuda_moe_coalesced_would_claim(ctx, node);
 }
 
+// The form in which the first quantized product behind node from - 1 reads the rows of mul, and the tensor it names as its activation. f16: the caller can write that of amp-mq8.
+// false: the caller should leave the norm alone
+static bool ggml_cuda_amp_norm_form(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, const ggml_cgraph * lg, const int from, const int look_skip_begin, const int look_skip_end,
+                                    const bool f16, ggml_cuda_amp_fmt & fmt, const ggml_tensor *& reader) {
+    const int64_t n = mul->ne[1];
+    fmt    = GGML_CUDA_AMP_FMT_NONE;
+    reader = mul;
+    int look_end = lg->n_nodes;
+    for (int j = from; j < look_end; ++j) {
+        if (j >= look_skip_begin && j <= look_skip_end) {
+            continue;
+        }
+        const ggml_tensor * node = lg->nodes[j];
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[1]->view_src == mul && node->src[1]->data == mul->data &&
+                node->src[0]->buffer != nullptr && ggml_backend_buffer_is_cuda(node->src[0]->buffer) && ggml_cuda_amp_plain_weight(node->src[0]) &&
+                ggml_cuda_amp_me_can(ctx, node->src[0], node->src[1], node->src[2]) && !ggml_cuda_amp_me_reads_f32(ctx, lg, j)) {
+            fmt    = ggml_cuda_amp_mv_fmt(node->src[0]->type, node->src[0]->ne[0]);
+            reader = node->src[1];
+            break;
+        }
+        if (node->op != GGML_OP_MUL_MAT || node->src[1] != mul) {
+            continue;
+        }
+        const ggml_tensor * w = node->src[0];
+        if (!ggml_is_quantized(w->type)) {
+            look_end = std::min(look_end, j + 32); // the router of a mixture-of-experts layer: the experts read the same row soon
+            continue;
+        }
+        const bool plain = w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) &&
+            ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE;
+        if (n > 1) {
+            if (plain && ggml_cuda_amp_mt_can(ctx.device, w, mul) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
+                fmt = GGML_CUDA_AMP_FMT_K64;
+            } else if (plain && (ggml_cuda_amp_norm_mode(ctx.device) & 8)) {
+                const bool glu = j + 2 < lg->n_nodes && lg->nodes[j + 1]->op == GGML_OP_MUL_MAT && lg->nodes[j + 1]->src[1] == mul && lg->nodes[j + 2]->op == GGML_OP_GLU;
+                if (ggml_cuda_amp_mq8_can(ctx.device, w, mul, glu) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
+                    if (!f16 || !ggml_cuda_amp_norm_takes(GGML_CUDA_AMP_FMT_F16, mul->ne[0], n)) {
+                        return false;
+                    }
+                    fmt = GGML_CUDA_AMP_FMT_F16;
+                }
+            }
+            break;
+        }
+        if (plain && ggml_cuda_amp_mv_can(ctx, w, mul)) {
+            // a plain Q8_0 product reads the F32 row itself
+            const ggml_tensor * next = j + 1 < lg->n_nodes ? lg->nodes[j + 1] : nullptr;
+            const bool fused = next && (((next->op == GGML_OP_ADD || next->op == GGML_OP_GLU) && (next->src[0] == node || next->src[1] == node)) ||
+                                        (next->op == GGML_OP_MUL_MAT && next->src[1] == mul && j + 2 < lg->n_nodes && lg->nodes[j + 2]->op == GGML_OP_GLU));
+            if (!fused && ggml_cuda_amp_keeps_q8a16(w)) {
+                break;
+            }
+            const int q8v = next && next->op == GGML_OP_MUL_MAT && ggml_cuda_amp_keeps_q8a16(w) ? ggml_cuda_amp_q8v_glu_form(ctx.device, mul, lg->nodes[j + 2]) : 0;
+            if (q8v) { // gate, up and GLU on F32 values
+                fmt = q8v == 2 ? GGML_CUDA_AMP_FMT_F32 : GGML_CUDA_AMP_FMT_NONE;
+                break;
+            }
+            fmt = ggml_cuda_amp_mv_fmt(w->type, w->ne[0]);
+        }
+        break;
+    }
+    return true;
+}
+
 // RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation, and does
 // the F32 router right behind it as well (amp-router.cuh). post, add: the nodes or the one sum in front of i that make its x, for the same launch.
 // Returns the number of nodes after i that are done, 0 if nothing was launched
@@ -24367,68 +24431,16 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
     const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
-    ggml_cuda_amp_fmt fmt = GGML_CUDA_AMP_FMT_NONE;
-    const ggml_tensor * reader = mul; // the tensor the products name as their activation
-    int look_end = lg->n_nodes;
-    for (int j = i + 2; j < look_end; ++j) {
-        if (j >= look_skip_begin && j <= look_skip_end) {
-            continue;
-        }
-        const ggml_tensor * node = lg->nodes[j];
-        if (node->op == GGML_OP_MUL_MAT_ID && node->src[1]->view_src == mul && node->src[1]->data == mul->data &&
-                node->src[0]->buffer != nullptr && ggml_backend_buffer_is_cuda(node->src[0]->buffer) && ggml_cuda_amp_plain_weight(node->src[0]) &&
-                ggml_cuda_amp_me_can(ctx, node->src[0], node->src[1], node->src[2]) && !ggml_cuda_amp_me_reads_f32(ctx, lg, j)) {
-            fmt    = ggml_cuda_amp_mv_fmt(node->src[0]->type, node->src[0]->ne[0]);
-            reader = node->src[1];
-            break;
-        }
-        if (node->op != GGML_OP_MUL_MAT || node->src[1] != mul) {
-            continue;
-        }
-        const ggml_tensor * w = node->src[0];
-        if (!ggml_is_quantized(w->type)) {
-            look_end = std::min(look_end, j + 32); // the router of a mixture-of-experts layer: the experts read the same row soon
-            continue;
-        }
-        const bool plain = w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_cuda_amp_plain_weight(w) &&
-            ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE;
-        if (n > 1) {
-            if (plain && ggml_cuda_amp_mt_can(ctx.device, w, mul) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
-                fmt = GGML_CUDA_AMP_FMT_K64;
-            } else if (plain && (ggml_cuda_amp_norm_mode(ctx.device) & 8)) {
-                const bool glu = j + 2 < lg->n_nodes && lg->nodes[j + 1]->op == GGML_OP_MUL_MAT && lg->nodes[j + 1]->src[1] == mul && lg->nodes[j + 2]->op == GGML_OP_GLU;
-                if (ggml_cuda_amp_mq8_can(ctx.device, w, mul, glu) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
-                    // only amp-norm.cu writes this layout: not with a sum alone ahead, nor in front of a router, which has launches of its own
-                    if (add || (!post && !(ggml_cuda_amp_norm_mode(ctx.device) & 1)) || !ggml_cuda_amp_norm_takes(GGML_CUDA_AMP_FMT_F16, K, n) ||
-                            (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32)) {
-                        return 0;
-                    }
-                    fmt = GGML_CUDA_AMP_FMT_F16;
-                }
-            }
-            break;
-        }
-        if (plain && ggml_cuda_amp_mv_can(ctx, w, mul)) {
-            // a plain Q8_0 product reads the F32 row itself
-            const ggml_tensor * next = j + 1 < lg->n_nodes ? lg->nodes[j + 1] : nullptr;
-            const bool fused = next && (((next->op == GGML_OP_ADD || next->op == GGML_OP_GLU) && (next->src[0] == node || next->src[1] == node)) ||
-                                        (next->op == GGML_OP_MUL_MAT && next->src[1] == mul && j + 2 < lg->n_nodes && lg->nodes[j + 2]->op == GGML_OP_GLU));
-            if (!fused && ggml_cuda_amp_keeps_q8a16(w)) {
-                break;
-            }
-            const int q8v = next && next->op == GGML_OP_MUL_MAT && ggml_cuda_amp_keeps_q8a16(w) ? ggml_cuda_amp_q8v_glu_form(ctx.device, mul, lg->nodes[j + 2]) : 0;
-            if (q8v) { // gate, up and GLU on F32 values
-                fmt = q8v == 2 ? GGML_CUDA_AMP_FMT_F32 : GGML_CUDA_AMP_FMT_NONE;
-                break;
-            }
-            fmt = ggml_cuda_amp_mv_fmt(w->type, w->ne[0]);
-        }
-        break;
+    const bool to_router = i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32;
+    ggml_cuda_amp_fmt fmt;
+    const ggml_tensor * reader; // the tensor the products name as their activation
+    // only amp-norm.cu writes the layout of amp-mq8: not with a sum alone ahead, nor in front of a router, which has launches of its own
+    if (!ggml_cuda_amp_norm_form(ctx, mul, lg, i + 2, look_skip_begin, look_skip_end, !add && (post || (ggml_cuda_amp_norm_mode(ctx.device) & 1)) && !to_router, fmt, reader)) {
+        return 0;
     }
     // no product wants another form of the row: the norm alone, not in front of a router, which has launches of its own
     const bool bare = fmt == GGML_CUDA_AMP_FMT_NONE;
-    if (bare && (!(ggml_cuda_amp_norm_mode(ctx.device) & 4) || !ggml_cuda_amp_norm_takes(fmt, K, n) || (!post && !add && !(ggml_cuda_amp_norm_mode(ctx.device) & 1)) ||
-            (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32))) {
+    if (bare && (!(ggml_cuda_amp_norm_mode(ctx.device) & 4) || !ggml_cuda_amp_norm_takes(fmt, K, n) || (!post && !add && !(ggml_cuda_amp_norm_mode(ctx.device) & 1)) || to_router)) {
         return 0;
     }
     if (!ggml_cuda_amp_norm_fits(K, fmt) || (post && !ggml_cuda_amp_norm_takes(fmt, K, n))) {
@@ -24523,7 +24535,7 @@ static int ggml_cuda_try_amp_sum_norm(ggml_backend_cuda_context & ctx, ggml_cgra
 
 // The end of a layer whose output gets a norm: RMS_NORM, MUL(weight), ADD(residual), MUL(factor) or not, and the RMS_NORM and MUL of the next layer, which has the form of
 // ggml_cuda_try_amp_norm. With bit 4 of the mode also: the norms of two halves and their sum in front (RMS_NORM, MUL, RMS_NORM, MUL, ADD), and a factor (SCALE) between the last
-// RMS_NORM and its MUL. Returns as above
+// RMS_NORM and its MUL. With bit 5 also further norms of the same row that follow, see amp-norm-outs.cu. Returns as above
 static int ggml_cuda_try_amp_norm_post(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                        const int look_skip_begin, const int look_skip_end) {
     const int mode = ggml_cuda_amp_norm_mode(ctx.device);
@@ -24535,7 +24547,7 @@ static int ggml_cuda_try_amp_norm_post(ggml_backend_cuda_context & ctx, ggml_cgr
     const int pre = (mode & 16) && op(i + 2) == GGML_OP_RMS_NORM && op(i + 4) == GGML_OP_ADD && op(i + 5) == GGML_OP_RMS_NORM ? 5 : 0;
     ggml_tensor ** n = cgraph->nodes + i + pre;
     const int at = op(i + pre + 3) == GGML_OP_MUL ? 4 : 3; // the last norm
-    const int sc = (mode & 16) && op(i + pre + at + 1) == GGML_OP_SCALE ? 1 : 0;
+    const int sc = (mode & 48) && op(i + pre + at + 1) == GGML_OP_SCALE ? 1 : 0; // bit 5: the first of several norms may have the factor, too
     enum ggml_op ops[12];
     int          count = 0;
     for (const ggml_op o : { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }) {
@@ -24610,8 +24622,70 @@ static int ggml_cuda_try_amp_norm_post(ggml_backend_cuda_context & ctx, ggml_cgr
         }
     }
     post.meet = meet;
+    while ((mode & 32) && ggml_cuda_amp_mv_on(ctx.device) && ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_NORM) && ctx.curr_stream_no == 0 &&
+            ctx.stream_context().concurrent_events.empty()) { // left with break if there is no second norm of h or anything does not fit
+        ggml_cuda_amp_norm_out outs[3];
+        const ggml_tensor *    rows_of[3];
+        enum ggml_op           all[20];
+        int                    marks[4] = { out[0] };
+        int                    n_outs = 0, end = i + pre + at; // nodes [i, end) are looked at
+        const int64_t          n_rows = ggml_nrows(h);
+        bool                   ok = true;
+        std::copy(ops, ops + pre + at, all);
+        while (ok && n_outs < 3 && op(end) == GGML_OP_RMS_NORM && cgraph->nodes[end]->src[0] == h) {
+            const int s1 = op(end + 1) == GGML_OP_SCALE ? 1 : 0;
+            if (op(end + 1 + s1) != GGML_OP_MUL) {
+                break;
+            }
+            const ggml_tensor * rms = cgraph->nodes[end], * in_mul = cgraph->nodes[end + s1], * row = cgraph->nodes[end + 1 + s1];
+            const ggml_tensor * g   = other(row, in_mul);
+            ok = in_mul->src[0] == (s1 ? rms : h) && (!s1 || ((const float *) in_mul->op_params)[1] == 0.0f) && rows(row) && weight_row(g) && !ink_overlap(h, row);
+            for (const ggml_tensor * b : in) { // as above
+                if (ok && b != nullptr && ink_overlap(row, b)) {
+                    ok = row->data == b->data || n_rows == 1;
+                    post.meet = true;
+                }
+            }
+            for (int k = 0; k < n_outs; ++k) {
+                ok = ok && !ink_overlap(row, rows_of[k]);
+            }
+            if (!ok) {
+                break;
+            }
+            outs[n_outs] = { (const float *) g->data, (float *) row->data, nullptr, 0.0f, s1 ? ((const float *) in_mul->op_params)[0] : 1.0f, GGML_CUDA_AMP_FMT_NONE };
+            memcpy(&outs[n_outs].eps, rms->op_params, sizeof(float));
+            rows_of[n_outs] = row;
+            all[end - i] = GGML_OP_RMS_NORM;
+            if (s1) {
+                all[end - i + 1] = GGML_OP_SCALE;
+            }
+            all[end - i + 1 + s1] = GGML_OP_MUL;
+            marks[++n_outs] = end + 1 + s1;
+            end += 2 + s1;
+        }
+        if (!ok || n_outs < 2 || !ggml_can_fuse_subgraph(cgraph, i, end - i, all, marks, n_outs + 1)) {
+            break;
+        }
+        const ggml_cgraph * lg = look_graph ? look_graph : cgraph;
+        const ggml_tensor * reader[3];
+        for (int k = 0; k < n_outs && ok; ++k) {
+            ok = ggml_cuda_amp_norm_form(ctx, rows_of[k], lg, end, look_skip_begin, look_skip_end, true, outs[k].fmt, reader[k]) && ggml_cuda_amp_norm_takes(outs[k].fmt, K, n_rows);
+        }
+        if (!ok) {
+            break;
+        }
+        ctx.q8_cache.n = 3; // two rows wait for their readers, a third form may come between
+        for (int k = 0; k < n_outs; ++k) {
+            outs[k].act = outs[k].fmt == GGML_CUDA_AMP_FMT_NONE ? nullptr : ggml_cuda_amp_act_claim(ctx, reader[k], outs[k].fmt);
+            outs[k].fmt = outs[k].act == nullptr ? GGML_CUDA_AMP_FMT_NONE : outs[k].fmt;
+        }
+        ggml_cuda_amp_pf_set(ggml_cuda_amp_next_read(ctx, lg, end, look_skip_begin, look_skip_end));
+        ggml_cuda_amp_norm_outs(ctx, post, outs, n_outs, K, n_rows);
+        return end - i - 1;
+    }
+    post.meet = meet;
     if (sc) { // the row of a router: nothing else reads it, and it takes no other form
-        if (n[at + 1]->src[0] != n[at] || !ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_NORM) || ctx.curr_stream_no != 0 ||
+        if (!(mode & 16) || n[at + 1]->src[0] != n[at] || !ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_NORM) || ctx.curr_stream_no != 0 ||
                 !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_norm_takes(GGML_CUDA_AMP_FMT_NONE, K, ggml_nrows(h)) || ink_overlap(h, dst) ||
                 ((const float *) n[at + 1]->op_params)[1] != 0.0f) {
             return 0;
