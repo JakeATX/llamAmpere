@@ -250,7 +250,7 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
     } else if (params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF || params.moe_cache_size == SIZE_MAX) {
         row("OFF", "MoE cache", "--moe-cache off");
     } else if (params.moe_cache_size > 0) {
-        row("ON", "MoE cache", string_format("%zu MiB requested; see the cache summary lines", params.moe_cache_size >> 20));
+        row("AUTO", "MoE cache", string_format("%zu MiB requested, used when experts stay in host RAM; see the cache summary lines", params.moe_cache_size >> 20));
     } else {
         const char * a = getenv("LLAMA_MOE_CACHE_AUTO");
         const bool off = a && strcmp(a, "0") == 0;

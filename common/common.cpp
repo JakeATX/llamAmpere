@@ -9,6 +9,7 @@
 #include "arch-defaults.h"
 #include "feature-status.h"
 
+#include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 
 #include "fit.h"
@@ -4728,6 +4729,14 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     if (llama_model_nano_anon_loaded(model) && !llama_context_og_active(lctx)) {
         nano_anon_no_cache = true;
         return;
+    }
+
+    // a size the user asked for must not end without a cache in silence (--moe-cache off with a size has its own warning)
+    if (params.moe_cache_size != 0 && params.moe_cache_size != SIZE_MAX && lctx->moe_cache_bytes() == 0) {
+        COM_WRN("the expert cache you asked for (--moe-cache-mib, --moe-cache-dev-mib or --moe-cache-slots) is NOT in use: %s\n",
+                llama_model_n_expert(model) == 0 ? "this model has no experts" :
+                "it needs layers with all of their experts in host memory (--cpu-moe or --n-cpu-moe N) and a GPU that can "
+                "run them from a cache");
     }
 
     // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
