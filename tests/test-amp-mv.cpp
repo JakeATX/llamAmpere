@@ -25,6 +25,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-inksj.h"
+#include "ggml-fa-mask.h"
 #include "ggml-inksjd128.h"
 #include "../ggml/src/ggml-sjkvarn.h"
 #include "../src/llama-kv-tier.h"
@@ -69,6 +70,7 @@ struct test_def {
     ggml_type   cache = GGML_TYPE_COUNT; // layer: K and V rotated for an SJ-KVaRN cache, rows of this type
     int         loud = 0; // attn, sj, sjw: 1 = logits of several hundred and one visible cell in 16, 2 = such logits on the first cells of a cache (sj, sjw) or on the end and the beginning of a ring (attn)
     int         tier = 0; // sj, sjw: the records in a tiered buffer in its last stage, 10 x percent of the strips the card has room for + runs of the graph
+    int         arc  = 0; // the ring of a sliding window of so many cells. attn, kvq: the mask is marked as one, sj, sjw: the descriptor says where they lie (GGML_INKSJ_DESC_FLAG_ARC)
 };
 
 // a prompt's attention whose output projection takes the 8-bit rows from the attention itself
@@ -538,6 +540,115 @@ static std::vector<test_def> all_cases() {
             ++m;
         }
     }
+    // several users with 9 to 128 query rows per KV head each (GGML_CUDA_AMP_SJ_MANY_USERS): KV heads, query heads per KV head, tokens, records per head, cells behind them, users, room for the records
+    for (const auto & s : { std::array<int, 7>{ 2, 16, 1, 30, 300, 4, 0 }, { 2, 16, 1, 12, 4864, 4, 0 }, { 2, 16, 1, 61, 4488, 2, 0 }, { 2, 16, 1, 0, 4300, 3, 0 }, { 2, 16, 2, 7, 200, 8, 0 }, { 4, 7, 4, 20, 700, 2, 0 },
+            { 4, 7, 2, 40, 4361, 4, 0 }, { 8, 4, 5, 9, 4100, 3, 0 }, { 4, 8, 3, 25, 640, 4, 0 }, { 2, 16, 1, 20, 4224, 4, 1003 }, { 4, 7, 3, 30, 300, 2, 303 },
+            { 2, 16, 3, 15, 4300, 4, 0 }, { 2, 16, 4, 33, 600, 3, 0 }, { 2, 16, 5, 8, 4224, 2, 0 }, { 2, 16, 8, 21, 900, 4, 0 }, { 4, 8, 7, 12, 4100, 4, 0 }, { 2, 16, 6, 25, 400, 3, 603 } }) {
+        for (int loud : { 0, 1, 2 }) {
+            if (loud == 2 && (s[6] != 0 || s[2] > 2)) {
+                continue; // no records
+            }
+            out.push_back({ "sj", GGML_TYPE_Q8_0, loud == 2 ? 0 : s[3], s[4], 0, false, m % 3 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], (int) (m % 3), s[2], s[5], 0, GGML_TYPE_COUNT, loud, s[6] });
+            ++m;
+        }
+    }
+    // one token on plain caches with 10 to 16 query heads per KV head (GGML_CUDA_AMP_ATTN_ROWS): KV heads, query heads per KV head, cells, users, a logit for a value of zero
+    for (const auto & s : { std::array<int, 5>{ 2, 16, 4096, 1, 0 }, { 2, 16, 4096, 4, 0 }, { 2, 16, 2304, 3, 1 }, { 1, 12, 1024, 1, 0 }, { 4, 10, 8192, 2, 0 }, { 3, 14, 256, 1, 1 }, { 2, 16, 32768, 1, 0 } }) {
+        for (int k = 0; k < 4; ++k) { // F16, Q8_0, F16 with loud logits, F16 in heads of 64
+            out.push_back({ "attn", k == 1 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, k == 3 ? 64 : 128, s[2], 0, s[4] != 0, m % 2 && s[0]*s[1] % 4 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[0], s[1], k == 2 ? 0 : (int) (m % 4), 1, s[3], 0, GGML_TYPE_COUNT, k == 2 ? 1 : 0 });
+            ++m;
+        }
+    }
+    // weights in blocks of 32 values, rows of any number of them (GGML_CUDA_AMP_N32), and gate and up in one matrix (GGML_CUDA_AMP_HALVES)
+    for (const ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
+        for (const auto & s : { std::array<int, 2>{ 2112, 2816 }, { 2560, 10240 }, { 704, 1000 }, { 1056, 333 }, { 9248, 2049 } }) {
+            out.push_back({ "mv", t, s[0], s[1], 0, m++ % 2 == 0 });
+        }
+        out.push_back({ "glu", t, 2848, 2112, 0, false });
+        out.push_back({ "glu", t, 2560, 4096, 0, false });
+        out.push_back({ "layer", t, 2816, 2112, GGML_ROPE_TYPE_NEOX, false });
+        for (const int n : { 1, 3, 8 }) {
+            out.push_back({ "moe", t, 2848, 736, 0, false, GGML_TYPE_COUNT, 32, 0, 0, n });
+            out.push_back({ "moe", GGML_TYPE_Q4_K, 2816, 704, 0, false, t, 64, 0, n == 3 ? 2 : 1, n });
+        }
+    }
+    for (const int n : { 1, 4 }) {
+        out.push_back({ "moe", GGML_TYPE_Q4_0, 2816, 704, 0, false, GGML_TYPE_COUNT, 64, 0, 1, n });
+        out.push_back({ "moe", GGML_TYPE_Q8_0, 2848, 736, 0, false, GGML_TYPE_COUNT, 32, 0, 1, n });
+        out.push_back({ "moe", GGML_TYPE_Q6_K, 2560, 736, 0, false, GGML_TYPE_Q8_0, 32, 0, 2, n });
+    }
+    for (const ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        out.push_back({ "glu", t, 4096, 7000, 0, false, GGML_TYPE_COUNT, 0, 0, 1 });
+        out.push_back({ "glu", t, 2560, 512, 0, false, GGML_TYPE_COUNT, 0, 0, 2 });
+    }
+    // the same for prompts of experts (bit 2 of both): a width of 5.5 steps, tiles that end in the middle of a chunk, fewer columns than the 8-bit tiles take
+    for (const ggml_type t : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
+        out.push_back({ "moe", GGML_TYPE_Q4_K, 2816, 704, 0, false, t, 64, 0, 1, 1024 });
+        out.push_back({ "moe", t, 2848, 736, 0, false, GGML_TYPE_COUNT, 32, 0, 0, 700 });
+        out.push_back({ "moe", t, 2560, 768, 0, false, GGML_TYPE_COUNT, 24, 0, 2, 513 });
+    }
+    out.push_back({ "moe", GGML_TYPE_Q4_K, 2816, 704, 0, false, GGML_TYPE_Q5_1, 64, 0, 1, 300 });
+    out.push_back({ "moe", GGML_TYPE_Q5_K, 1536, 1280, 0, false, GGML_TYPE_COUNT, 24, 0, 2, 700 });
+    out.push_back({ "moe", GGML_TYPE_Q6_K, 1536, 1280, 0, false, GGML_TYPE_COUNT, 24, 0, 1, 700 });
+    out.push_back({ "moe", GGML_TYPE_Q4_0, 2816, 704, 0, false, GGML_TYPE_COUNT, 64, 0, 1, 2048 });
+    // Q4_0 weights times 9 to 255 rows in the kernel for few rows (GGML_CUDA_AMP_MTN with 16, from 33 rows on with 4 too)
+    for (int64_t cols : { 9, 16, 24, 25, 32, 33, 48, 63, 64, 65, 128, 200 }) {
+        out.push_back({ "mv", GGML_TYPE_Q4_0, cols % 2 ? 1280 : 3840, cols % 3 ? 1000 : 4096, 0, cols % 3 == 0, GGML_TYPE_COUNT, 0, 0, 0, cols });
+    }
+    out.push_back({ "mlp", GGML_TYPE_Q4_0, 2048, 5120, 0, true, GGML_TYPE_Q4_0, 0, 0, 0, 20 });
+    out.push_back({ "mlp", GGML_TYPE_Q4_0, 2048, 5120, 0, true, GGML_TYPE_Q4_0, 0, 0, 0, 45 });
+    out.push_back({ "mlp", GGML_TYPE_Q4_0, 3840, 15360, 0, false, GGML_TYPE_Q4_0, 0, 0, 0, 130 });
+    out.push_back({ "qkv", GGML_TYPE_Q4_0, 2048, 4096, 0, false, GGML_TYPE_COUNT, 512, 0, 0, 12 });
+    out.push_back({ "qkv", GGML_TYPE_Q4_0, 768, 1000, 0, true, GGML_TYPE_COUNT, 1541, 0, 0, 38 });
+    out.push_back({ "qkv", GGML_TYPE_Q4_0, 2048, 4096, 0, false, GGML_TYPE_COUNT, 512, 0, 0, 150 });
+    out.push_back({ "qkv", GGML_TYPE_Q4_0, 768, 1000, 0, true, GGML_TYPE_Q4_K, 1541, 0, 0, 24 });
+    // prompts of MXFP4 experts (GGML_CUDA_AMP_N32 with 4) with biases and the bounded SwiGLU, and without: rows that begin at any byte, tiles that end in the
+    // middle of a chunk, a width no 8-bit activation can be cut into (1440, the three products one by one), down weights of other types
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 2880, 2880, 0, true,  GGML_TYPE_COUNT, 12, 0, 0, 512 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 2880, 1472, 0, true,  GGML_TYPE_COUNT, 16, 0, 0, 300 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 2880, 1440, 0, true,  GGML_TYPE_COUNT, 16, 0, 0, 512 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 1056, 1024, 0, true,  GGML_TYPE_COUNT, 32, 0, 0, 1024 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 1056, 1024, 0, true,  GGML_TYPE_Q8_0,  32, 0, 0, 513 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 1056, 992,  0, false, GGML_TYPE_COUNT, 32, 0, 0, 700 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 2048, 768,  0, false, GGML_TYPE_COUNT, 24, 0, 0, 1024 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 1024, 1280, 0, false, GGML_TYPE_Q4_K,  24, 0, 0, 700 });
+    out.push_back({ "moe", GGML_TYPE_MXFP4, 2816, 704,  0, false, GGML_TYPE_COUNT, 64, 0, 1, 1024 });
+    // rings of sliding windows: head size, KV heads, query heads per KV head, tokens, users, cells of the ring, of them visible
+    for (const auto & s : { std::array<int, 7>{ 256, 8, 2, 1, 1, 5120, 1024 }, { 256, 8, 2, 1, 4, 5120, 1024 }, { 256, 8, 2, 1, 3, 2300, 512 }, { 256, 16, 2, 1, 2, 5120, 1024 }, { 256, 4, 2, 1, 8, 900, 512 }, { 256, 8, 2, 5, 1, 5120, 1024 },
+            { 256, 8, 2, 8, 1, 3000, 1000 }, { 256, 8, 2, 1, 4, 700, 1024 }, { 128, 4, 8, 1, 1, 5120, 1024 }, { 128, 4, 8, 1, 4, 5120, 1024 }, { 128, 8, 4, 1, 3, 2300, 512 }, { 128, 2, 16, 1, 4, 5120, 2048 }, { 128, 2, 16, 3, 2, 4700, 300 },
+            { 128, 4, 8, 4, 1, 5120, 1024 }, { 512, 4, 4, 1, 4, 5120, 1024 }, { 512, 1, 8, 1, 3, 4500, 512 }, { 512, 4, 4, 3, 1, 5120, 1024 } }) {
+        for (int loud : { 0, 1 }) {
+            test_def t = { s[0] == 128 ? "sj" : "sjw", GGML_TYPE_Q8_0, 0, s[5], 0, false, m % 3 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m % 3), s[3], s[4], s[0] == 512 ? 512 : 0, GGML_TYPE_COUNT, loud };
+            t.arc = s[6];
+            out.push_back(t);
+            ++m;
+        }
+    }
+    // the same on plain caches (GGML_CUDA_FATTN_WINDOW): type, head size, KV heads, query heads per KV head, tokens, users, cells of the ring, of them visible
+    for (const auto & s : { std::array<int, 8>{ GGML_TYPE_F16, 128, 2, 16, 1, 1, 6144, 2048 }, { GGML_TYPE_F16, 128, 2, 16, 1, 4, 6144, 2048 }, { GGML_TYPE_F16, 128, 4, 8, 1, 1, 5120, 1024 }, { GGML_TYPE_F16, 64, 8, 8, 1, 3, 4352, 128 },
+            { GGML_TYPE_F16, 128, 4, 7, 1, 2, 16384, 4096 }, { GGML_TYPE_Q8_0, 128, 4, 8, 1, 4, 5120, 1024 }, { GGML_TYPE_Q8_0, 128, 2, 16, 1, 1, 6144, 2048 }, { GGML_TYPE_Q8_0, 128, 8, 4, 1, 1, 1536, 1000 },
+            { GGML_TYPE_Q8_0, 256, 8, 2, 1, 1, 5120, 1024 }, { GGML_TYPE_Q8_0, 256, 8, 2, 3, 1, 5120, 1024 }, { GGML_TYPE_Q8_0, 256, 16, 2, 1, 1, 5120, 1024 }, { GGML_TYPE_Q4_0, 256, 8, 2, 8, 1, 5120, 1024 }, { GGML_TYPE_Q8_0, 128, 4, 8, 4, 2, 5120, 512 },
+            { GGML_TYPE_Q8_0, 256, 4, 2, 2, 4, 2560, 512 } }) {
+        for (int loud : { 0, 1 }) {
+            test_def t = { s[4] > 1 || s[1] == 256 ? "kvq" : "attn", (ggml_type) s[0], s[1], s[6], 0, false, m % 3 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[2], s[3], 0, s[4], s[5], 0, GGML_TYPE_COUNT, loud };
+            t.arc = s[7];
+            out.push_back(t);
+            ++m;
+        }
+    }
+    // one token with more than 8 query heads per KV head of 256 or 512, and several: head size, KV heads, query heads per KV head, tokens, users, records, cells
+    // behind them, output product
+    for (const auto & s : { std::array<int, 8>{ 512, 1, 16, 1, 1, 3, 9000, 0 }, { 512, 1, 16, 1, 1, 180, 640, 1 }, { 512, 1, 16, 4, 1, 60, 300, 1 }, { 512, 2, 12, 1, 1, 12, 77, 0 }, { 512, 1, 16, 1, 3, 25, 900, 0 }, { 512, 1, 16, 1, 4, 60, 700, 1 }, { 512, 2, 12, 1, 2, 7, 200, 0 }, { 256, 2, 16, 1, 4, 12, 500, 0 }, { 512, 1, 16, 2, 1, 0, 200, 0 },
+            { 256, 1, 16, 1, 1, 60, 1500, 1 }, { 256, 2, 10, 1, 1, 0, 300, 0 }, { 256, 1, 16, 3, 1, 90, 900, 1 } }) {
+        for (int loud : { 0, 1 }) {
+            out.push_back({ "sjw", GGML_TYPE_Q8_0, s[5], s[6], 0, false, s[7] ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m++ % 3), s[3], s[4], s[0] == 512 ? 512 : 0, GGML_TYPE_COUNT, loud });
+        }
+    }
+    // queries on their way to the attention in the launch of keys and values, 256-wide heads: KV heads, rotation, queries without the rotation of the cache, tokens, norm of K and Q, values rotated by position
+    for (const auto & s : { std::array<int, 6>{ 8, GGML_ROPE_TYPE_NEOX, 0, 1, 1, 256 }, { 8, GGML_ROPE_TYPE_NEOX, 1, 1, 1, 256 }, { 4, GGML_ROPE_TYPE_NEOX, 0, 4, 1, 64 }, { 2, GGML_ROPE_TYPE_NORMAL, 0, 3, 0, 256 },
+            { 16, GGML_ROPE_TYPE_NEOX, 0, 8, 1, 128 }, { 3, GGML_ROPE_TYPE_NEOX, 1, 40, 1, 256 }, { 2, GGML_ROPE_TYPE_NORMAL, 1, 127, 1, 256 }, { 2, GGML_ROPE_TYPE_NEOX, 0, 130, 1, 256 } }) {
+        out.push_back({ "rows", GGML_TYPE_Q4_K, 1024, s[0], s[1], s[2] != 0, GGML_TYPE_COUNT, 256, s[5], 3, s[3], 1, s[4] ? 256 : 0, m++ % 3 == 2 ? GGML_TYPE_F16 : GGML_TYPE_Q8_0 });
+    }
     return out;
 }
 
@@ -678,9 +789,15 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         }
     } else if (c.kind == "glu") {
         ggml_tensor * x  = vec("x", c.K, 1.0f, 0.0f, c.cols);
-        ggml_tensor * up = ggml_mul_mat(cg, weight("up", c.K, c.rows), x);
-        ggml_tensor * gt = ggml_mul_mat(cg, weight("gate", c.K, c.rows), x);
-        ggml_tensor * y  = ggml_swiglu_split(cg, gt, up);
+        ggml_tensor * y;
+        if (c.mask != 0) { // one matrix, the gate first
+            ggml_tensor * gu = ggml_mul_mat(cg, weight("up", c.K, 2*c.rows), x);
+            y = c.mask == 2 ? ggml_swiglu(cg, gu) : ggml_geglu_split(cg, ggml_view_2d(cg, gu, c.rows, c.cols, gu->nb[1], 0), ggml_view_2d(cg, gu, c.rows, c.cols, gu->nb[1], c.rows*sizeof(float)));
+        } else {
+            ggml_tensor * up = ggml_mul_mat(cg, weight("up", c.K, c.rows), x);
+            ggml_tensor * gt = ggml_mul_mat(cg, weight("gate", c.K, c.rows), x);
+            y = ggml_swiglu_split(cg, gt, up);
+        }
         ggml_build_forward_expand(gf, y);
         outs = { y };
     } else if (c.kind == "mlp") { // a prompt's feed-forward net: the last product alone is read
@@ -778,6 +895,15 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             q = ggml_rope_ext(cg, q, pos, nullptr, D, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
             ggml_build_forward_expand(gf, q);
             outs = { q };
+        } else if (c.mask == 3) {
+            ggml_tensor * q = ggml_reshape_3d(cg, ggml_mul_mat(cg, weight("wq", c.K, 2*D*H), x), D, 2*H, T);
+            if (c.head) {
+                q = ggml_mul(cg, ggml_rms_norm(cg, q, 1e-6f), vec("gq", D, 0.2f, 1.0f));
+            }
+            q = ggml_rope_ext(cg, q, pos, nullptr, c.r, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            q = c.bias ? q : ggml_turbo_wht(cg, q, 0, 256, nullptr); // the attention may do this itself
+            ggml_build_forward_expand(gf, q);
+            outs = { q };
         }
         for (int i = 0; i < 2; ++i) {
             ggml_tensor * cache = ggml_new_tensor_3d(cw, exact ? GGML_TYPE_F32 : c.cache, D*H, cells, c.streams);
@@ -815,13 +941,16 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         for (int64_t t = 0; t < T*S; ++t) { // 0: causal, 1: half of the cells and holes, 2: one cell, 3: all
             const int mask = (c.mask + t/T) % 4; // a pattern of its own for every stream
             for (int64_t i = 0; i < n; ++i) {
-                const bool hidden = c.loud == 2 ? i >= n/8 + t && i < n - n/8 + t : c.loud ? (i + 5*t) % 16 != 3 : mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
+                const bool hidden = c.arc ? (i - n*(3*(t/T) + 5)/7 - t % T + 2*n) % n >= c.arc || (c.loud && (i + 5*t) % 16 != 3) : c.loud == 2 ? i >= n/8 + t && i < n - n/8 + t : c.loud ? (i + 5*t) % 16 != 3 : mask == 0 ? i >= n - n/40 - (T - 1 - t % T) && i > 0 : mask == 1 ? i < n/2 || i % 7 == 3 : mask == 2 ? i != (n/3 + t) % n : false;
                 mv[t*n + i] = hidden ? -INFINITY : 0.0f;
             }
         }
         std::vector<ggml_fp16_t> mh(n*T*S);
         ggml_fp32_to_fp16_row(mv.data(), mh.data(), n*T*S);
         ggml_tensor * m = ggml_new_tensor_4d(cw, GGML_TYPE_F16, n, T, 1, S);
+        if (c.arc) {
+            ggml_kq_mask_set_window(m, c.arc);
+        }
         inits.push_back({ m, std::vector<char>((const char *) mh.data(), (const char *) (mh.data() + n*T*S)) });
         ggml_tensor * y = ggml_flash_attn_ext(cg, q, p[0], p[1], m, 1.0f/sqrtf((float) D), 0.0f, 0.0f);
         ggml_prec_set_acc(y, GGML_PREC_F32);
@@ -862,9 +991,17 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             return c.bias ? ggml_add_id(cg, r, vec(name, m->ne[1], 0.5f, 0.0f, E), sel) : r;
         };
         ggml_tensor * x  = ggml_reshape_3d(cg, n1, c.K, 1, T);
-        ggml_tensor * up = product("up_b", weight("up", c.K, c.rows, E), x);
-        ggml_tensor * gt = product("gate_b", weight("gate", c.K, c.rows, E), x);
-        ggml_tensor * dn = product("down_b", weight("down", c.rows, c.K, E), c.bias ? ggml_swiglu_oai(cg, gt, up, 1.702f, 7.0f) : ggml_swiglu_split(cg, gt, up));
+        ggml_tensor * act;
+        if (c.mask != 0) { // one matrix, the gate first. 1: GEGLU of two views, 2: SwiGLU of the product
+            ggml_tensor * gu = ggml_mul_mat_id(cg, weight("gate_up", c.K, 2*c.rows, E), x, sel);
+            act = c.mask == 2 ? ggml_swiglu(cg, gu) : ggml_geglu_split(cg, ggml_view_3d(cg, gu, c.rows, top, T, gu->nb[1], gu->nb[2], 0),
+                    ggml_view_3d(cg, gu, c.rows, top, T, gu->nb[1], gu->nb[2], c.rows*sizeof(float)));
+        } else {
+            ggml_tensor * up = product("up_b", weight("up", c.K, c.rows, E), x);
+            ggml_tensor * gt = product("gate_b", weight("gate", c.K, c.rows, E), x);
+            act = c.bias ? ggml_swiglu_oai(cg, gt, up, 1.702f, 7.0f) : ggml_swiglu_split(cg, gt, up);
+        }
+        ggml_tensor * dn = product("down_b", weight("down", c.rows, c.K, E), act);
         ggml_tensor * ex = ggml_mul(cg, dn, w);
         ggml_build_forward_expand(gf, ex);
         ggml_tensor * sum;
@@ -989,10 +1126,34 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
             for (int64_t i = 0; table && i < Ku; ++i) {
                 dd[GGML_SJKVARN_DESC_N_ENTRIES + i] = (int32_t) (u*pool + ((i*2 + 1) % pool == pool - 1 && Ku > 1 ? pool - 1 : Ku - 1 - i));
             }
+            const int64_t from = N*(3*u + 2)/7; // arc: the first cell the first token sees; the window goes round the end of the ring
+            const auto outside = [&](int64_t i, int64_t k) { return i >= N || (i - from - k + N) % N >= std::min<int64_t>(c.arc, N - nr) || (c.loud == 1 && (i + 5*(u*nr + k)) % 16 != 3); };
+            if (c.arc != 0) { // as llama_kv_cache::sj_kvarn_window_arc
+                const int64_t strips = (N + 15)/16;
+                int64_t first = -1, last = 0, gap = 0, behind = 0;
+                for (int64_t j = 0; j < strips; ++j) {
+                    bool live = false;
+                    for (int64_t i = 16*j; i < std::min(N, 16*j + 16); ++i) {
+                        for (int64_t k = 0; k < nr; ++k) { live |= !outside(i, k); }
+                    }
+                    if (live) {
+                        if (first < 0) {
+                            first = j;
+                        } else if (j - last - 1 > gap) {
+                            gap    = j - last - 1;
+                            behind = j;
+                        }
+                        last = j;
+                    }
+                }
+                const int64_t line = last - first + 1, round = strips - gap;
+                dd[GGML_SJKVARN_DESC_B_OLD] = (int32_t) (round < line ? behind | round << 16 : first | line << 16);
+                dd[GGML_INKSJ_DESC_FLAGS]   = GGML_INKSJ_DESC_FLAG_ARC;
+            }
             all_dd.insert(all_dd.end(), dd.begin(), dd.end());
             for (int64_t k = 0; k < nr; ++k) {
                 for (int64_t i = 0; i < n_kv; ++i) {
-                    const bool hidden = i > N - nr + k || (c.loud == 1 && i < N - nr && (i + 5*(u*nr + k)) % 16 != 3) || (c.mask == 1 && nr > 1 && i < N - nr && (i/50 + k) % 5 == 0); // the tokens of a step see different cells
+                    const bool hidden = c.arc != 0 ? outside(i, k) : i > N - nr + k || (c.loud == 1 && i < N - nr && (i + 5*(u*nr + k)) % 16 != 3) || (c.mask == 1 && nr > 1 && i < N - nr && (i/50 + k) % 5 == 0); // the tokens of a step see different cells
                     mv[(u*nr + k)*n_kv + i] = ggml_fp32_to_fp16(hidden ? -INFINITY : 0.0f);
                 }
             }
@@ -1218,14 +1379,25 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
 }
 
 // launches a case of a kind must have used, by the engage lines
-enum { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912, SEEN_SJ_TIER = 1073741824 };
-static int g_engaged = 0, g_seen = 0;
+enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EXPERT_MAP = 8, SEEN_SJ = 16, SEEN_KVQ = 32, SEEN_SJ_PROMPT = 64, SEEN_FA_ACT = 128, SEEN_PAIR = 256, SEEN_PAIR_MOE = 512, SEEN_SJ_ROWS = 1024, SEEN_NORM_Q8 = 2048, SEEN_SJ_WIDE = 4096, SEEN_GATED = 8192, SEEN_SJ_ROWS_WIDE = 16384, SEEN_NORM_POST = 32768, SEEN_SJ_MANY = 65536, SEEN_SJ_PAIRS = 131072, SEEN_SJ_ROWS_FEW = 262144, SEEN_SJ_FUSED = 524288, SEEN_FA_FEW = 1048576, SEEN_FA_FEW_SJ = 2097152, SEEN_MM_IQ4 = 4194304, SEEN_MT_GROUP = 8388608, SEEN_FA_REC = 16777216, SEEN_MTN = 33554432, SEEN_MTN_GROUP = 67108864, SEEN_SUM_NORM = 134217728, SEEN_SJ_ROWS_Q = 268435456, SEEN_MTN_WIDE = 536870912, SEEN_SJ_TIER = 1073741824, SEEN_SJ_USERS = 2147483648, SEEN_ATTN16 = 4294967296, SEEN_HALVES = 8589934592, SEEN_HALVES_PROMPT = 17179869184, SEEN_WINDOW = 34359738368,
+    SEEN_USERS = 68719476736, SEEN_SJ_ROWS_WIDE_Q = SEEN_USERS << 18 }; // this and the 26 bits behind it: 9 for the launches of each family that joins users, one per number of users
+static int64_t users_bit(const int family, const int n) {
+    return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
+}
+static int64_t seen_users(const char * text) {
+    const char * at = strstr(text, " user(s)");
+    const int family = strstr(text, "[AMP_SJ]") ? 0 : strstr(text, "[AMP_SJ_WIDE]") ? 1 : strstr(text, "[AMP_SJ_MANY_USERS]") ? strstr(text, "-wide heads in one") ? 3 : 2 : -1;
+    const int n = at == nullptr ? 0 : at[-1] - '0';
+    return family < 0 || n < 2 || (family == 3 && n > 4) ? 0 : users_bit(family, n);
+}
+static int     g_engaged = 0;
+static int64_t g_seen    = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
-        g_seen |= (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+        g_seen |= (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
+                  (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -1276,7 +1448,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_QKN", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_ROWS", "7", 0);
             setenv("GGML_CUDA_AMP_SUM_NORM", "1", 0);
-            setenv("GGML_CUDA_AMP_MTN", "11", 0); // with 4 as well it takes the small prompts of amp-mm.cu and amp-mmg.cu
+            setenv("GGML_CUDA_AMP_MTN", "27", 0); // with 4 as well it takes the small prompts of amp-mm.cu and amp-mmg.cu
             setenv("GGML_CUDA_AMP_SJP_FUSE", "2", 0);
             setenv("GGML_CUDA_AMP_FA_FEW", "4", 0);
             setenv("GGML_CUDA_AMP_FA_REC", "7", 0);
@@ -1284,8 +1456,12 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJP_FROM", "9", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
             setenv("GGML_CUDA_AMP_SJ_TIER", "3", 0);
+            setenv("GGML_CUDA_AMP_SJ_MANY_USERS", "1", 0);
+            setenv("GGML_CUDA_AMP_ATTN_ROWS", "16", 0);
+            setenv("GGML_CUDA_AMP_N32", "7", 0);
+            setenv("GGML_CUDA_AMP_HALVES", "3", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
-            setenv("GGML_CUDA_AMP_SJP_WIDE", "1", 0);
+            setenv("GGML_CUDA_AMP_SJP_WIDE", "3", 0);
             setenv("GGML_CUDA_AMP_NORM", "3", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
             setenv("GGML_CUDA_FATTN_WINDOW", "1", 0);
@@ -1302,7 +1478,7 @@ static pid_t child(const char * amp, const char * path) {
                 fwrite(v.data(), sizeof(float), v.size(), f);
             }
         }
-        fwrite(&g_seen, sizeof(int), 1, f);
+        fwrite(&g_seen, sizeof(g_seen), 1, f);
         fwrite(&g_engaged, sizeof(int), 1, f);
         fclose(f);
         ggml_backend_free(b);
@@ -1311,7 +1487,7 @@ static pid_t child(const char * amp, const char * path) {
     return pid;
 }
 
-static bool finish(const pid_t pid, const char * path, int & engaged, int & seen) {
+static bool finish(const pid_t pid, const char * path, int & engaged, int64_t & seen) {
     int st = 0;
     waitpid(pid, &st, 0);
     if (WIFEXITED(st) && WEXITSTATUS(st) == 77) {
@@ -1323,8 +1499,8 @@ static bool finish(const pid_t pid, const char * path, int & engaged, int & seen
         return false;
     }
     FILE * f = fopen(path, "rb");
-    fseek(f, -2*(long) sizeof(int), SEEK_END);
-    const bool ok = fread(&seen, sizeof(int), 1, f) == 1 && fread(&engaged, sizeof(int), 1, f) == 1;
+    fseek(f, -(long) (sizeof(seen) + sizeof(engaged)), SEEK_END);
+    const bool ok = fread(&seen, sizeof(seen), 1, f) == 1 && fread(&engaged, sizeof(engaged), 1, f) == 1;
     fclose(f);
     return ok;
 }
@@ -1333,7 +1509,8 @@ int main(int argc, char ** argv) {
     only.assign(argv + 1, argv + argc);
     const std::string dir = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     const std::string f0 = dir + "/test-amp-mv-old." + std::to_string(getpid()), f1 = dir + "/test-amp-mv-new." + std::to_string(getpid());
-    int e0 = 0, e1 = 0, s0 = 0, s1 = 0;
+    int e0 = 0, e1 = 0;
+    int64_t s0 = 0, s1 = 0;
     // The reference takes longer than the GPU's part. TEST_AMP_MV_MAKE_REF=<file>: only the reference, no GPU; TEST_AMP_MV_REF=<file>: read it from there
     const char * make = getenv("TEST_AMP_MV_MAKE_REF");
     const char * from = getenv("TEST_AMP_MV_REF");
@@ -1444,7 +1621,7 @@ int main(int argc, char ** argv) {
         const bool heads = c.kind == "heads";
         const bool attention = c.kind == "attn" || c.kind == "kvq" || c.kind == "sj" || c.kind == "sjw";
         const char * names[5] = { c.kind == "rows" ? "k" : c.kind == "layer" ? "o" : heads ? "q" : "y", c.kind == "rows" ? "v" : attention ? "wo" : heads || c.kind == "qkv" ? "k" : "down", heads || c.kind == "qkv" ? "v" : c.head && c.cache == GGML_TYPE_COUNT ? "attn" : "q", "k", "v" };
-        if (c.kind == "rows" && c.mask == 3 && c.hkv != 256) {
+        if (c.kind == "rows" && c.mask == 3) {
             names[0] = "q";
             names[1] = "k";
             names[2] = "v";
@@ -1470,10 +1647,13 @@ int main(int argc, char ** argv) {
             static const bool q6 = [] { const char * e = getenv("GGML_CUDA_AMP_MM8"); return !e || !e[0] || (atoi(e) & 2); }();
             // prompts on F16 K and V where the tensor cores add in F16 (cards at half the F32 rate): 4.7e-7 whatever the length; the generic kernel grows from
             // 3e-7 at 256 cells to 7e-6 at 8192
+            // prompts of experts on Q4_1 and Q5_1 weights: d*q + m as an 8-bit value with one scale per 32 values, 2.9e-5 a product
+            const auto has_min = [](const ggml_type t) { return t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_1; };
             // loud: a query rounded to F16 moves logits of several hundred by about 0.02
             const double slack = c.loud ? 1e-3 : c.kind == "attn" && c.type == GGML_TYPE_F16 && c.cols > 64 ? 2.5e-7 : (c.type == GGML_TYPE_Q8_0 && c.kind == "attn") || c.kind == "kvq" ? 1e-7 : c.type == GGML_TYPE_Q8_0 && c.cols*c.streams > 1 ? 1e-6 :
                 q6 && c.kind == "mlp" && (c.type == GGML_TYPE_Q6_K || c.gate == GGML_TYPE_Q6_K) ? 4.8e-5 : // three products
-                q6 && c.type == GGML_TYPE_Q6_K && c.kind == "mv" && c.cols > 256 ? 1.6e-5 : 1e-12;
+                q6 && c.type == GGML_TYPE_Q6_K && c.kind == "mv" && c.cols > 256 ? 1.6e-5 :
+                c.kind == "moe" && c.cols > 256 && has_min(c.type) ? 3e-5 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
             const bool cb = c.type == GGML_TYPE_IQ2_XXS || c.type == GGML_TYPE_IQ2_XS || c.type == GGML_TYPE_IQ2_S || c.type == GGML_TYPE_IQ3_XXS || c.type == GGML_TYPE_IQ3_S;
             const bool ok = std::isfinite(en) && en <= eo*(layer ? (cb ? 2.0 : 1.5) : attention ? 1.25 : cb ? 1.05 : 1.01) + slack*nr;
@@ -1520,7 +1700,7 @@ int main(int argc, char ** argv) {
         ++bad;
     }
     const auto all = cases();
-    const auto must = [&](const int flag, const char * what, const auto & of) {
+    const auto must = [&](const int64_t flag, const char * what, const auto & of) {
         if (e1 != 0 && !(s1 & flag) && std::any_of(all.begin(), all.end(), of)) {
             printf("FAIL: %s\n", what);
             ++bad;
@@ -1533,33 +1713,52 @@ int main(int argc, char ** argv) {
     must(SEEN_SJ_ROWS_Q, "queries of a few tokens did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.mask == 3; });
     const char * mtn = getenv("GGML_CUDA_AMP_MTN");
     const bool   mtn_wide = mtn != nullptr && (atoi(mtn) & 4) != 0;
+    const bool   mtn_q4_0 = mtn != nullptr && (atoi(mtn) & 16) != 0;
     must(SEEN_MTN_WIDE, "no mat-mul of more than 32 rows ran on the kernel for few rows", [&](const test_def & c) { return mtn_wide && c.kind == "mv" && c.cols > 32 && c.cols <= 48 && (c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_Q5_K || c.type == GGML_TYPE_Q6_K); });
     must(SEEN_SUM_NORM, "the sum with the residual did not run in the launch of the norm behind it", [](const test_def & c) { return c.kind == "mlp" && c.bias && c.cols <= 8; });
-    must(SEEN_MTN, "no mat-mul of 9 to 32 rows ran on the kernel for them", [](const test_def & c) { return (c.kind == "mv" || c.kind == "mlp") && c.cols > 8 && c.cols <= 32 && (c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_Q5_K || c.type == GGML_TYPE_Q6_K); });
+    must(SEEN_MTN, "no mat-mul of 9 to 32 rows ran on the kernel for them", [&](const test_def & c) { return (c.kind == "mv" || c.kind == "mlp") && c.cols > 8 && c.cols <= 32 && (c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_Q5_K || c.type == GGML_TYPE_Q6_K || (mtn_q4_0 && c.type == GGML_TYPE_Q4_0)); });
     must(SEEN_MM_IQ4, "no prompt mat-mul of IQ4_XS or IQ4_NL ran on the two-group kernel", [](const test_def & c) { return c.kind == "mv" && c.cols > 256 && (c.type == GGML_TYPE_IQ4_XS || c.type == GGML_TYPE_IQ4_NL); });
     must(SEEN_HEADS, "a prompt's Q and K did not run in one launch", [](const test_def & c) { return c.kind == "heads"; });
-    must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8; });
+    must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8 && c.streams == 1; });
     must(SEEN_SJ_TIER, "a decode step on an SJ-KVaRN cache of which the card holds a part did not run in one launch", [](const test_def & c) { return c.tier != 0; });
-    must(SEEN_SJ_WIDE, "a decode step on an SJ-KVaRN cache of 256-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "sjw" && c.cols == 1; });
-    must(SEEN_SJ_MANY, "a decode step of several tokens on an SJ-KVaRN cache of 256- or 512-wide heads did not run with one read of the cache", [](const test_def & c) { return c.kind == "sjw" && c.cols > 1; });
+    must(SEEN_SJ_WIDE, "a decode step on an SJ-KVaRN cache of 256-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "sjw" && c.cols == 1 && c.r <= 8; });
+    // the nodes of several users stand in the graph as llama-graph.cpp puts them: all attentions, then the joins. A match that misses this order costs a launch
+    // per user, and the results are right all the same
+    for (int n = 2; n <= 4; ++n) {
+        char what[160];
+        snprintf(what, sizeof(what), "a decode step of %d users on SJ-KVaRN caches was not joined in one launch", n);
+        must(users_bit(0, n), what, [&](const test_def & c) { return c.kind == "sj"  && c.cols == 1 && c.streams == n && c.r <= 8 && c.type == GGML_TYPE_Q8_0; });
+        must(users_bit(1, n), what, [&](const test_def & c) { return c.kind == "sjw" && c.cols == 1 && c.streams == n && c.r <= 8 && c.type == GGML_TYPE_Q8_0; });
+        must(users_bit(3, n), what, [&](const test_def & c) { return c.kind == "sjw" && c.cols == 1 && c.streams == n && c.r > 8 && c.r <= 16 && c.type == GGML_TYPE_Q8_0; });
+        must(users_bit(2, n), what, [&](const test_def & c) { return c.kind == "sj"  && c.cols <= 8 && c.streams == n && c.r*c.cols > 8 && c.r*c.cols <= 128 && c.type == GGML_TYPE_Q8_0; });
+    }
+    must(SEEN_SJ_MANY, "a decode step of several query rows on an SJ-KVaRN cache of 256- or 512-wide heads did not run with one read of the cache", [](const test_def & c) { return c.kind == "sjw" && (c.cols > 1 || c.r > 8); });
     must(SEEN_SJ_PAIRS, "a decode step of several tokens on an SJ-KVaRN cache of paired heads did not run with one read of the cache", [](const test_def & c) {
         return c.kind == "sj" && c.type == GGML_TYPE_Q8_0 && c.cols <= 8 && c.streams == 1 && c.r*c.cols > 8;
     });
+    must(SEEN_SJ_USERS, "a decode step of several users on SJ-KVaRN caches of paired heads did not run with one read for the query heads of a KV head", [](const test_def & c) {
+        return c.kind == "sj" && c.type == GGML_TYPE_Q8_0 && c.streams > 1 && c.r*c.cols > 8 && c.r*c.cols <= 128 && c.cols <= 8;
+    });
+    must(SEEN_ATTN16, "a decode step with more than 8 query heads per KV head did not run in one launch", [](const test_def & c) { return c.kind == "attn" && c.cols == 1 && c.r > 8 && c.r <= 16 && c.r % 2 == 0; });
     must(SEEN_GATED, "norm, gate and the 8-bit rows of the output projection did not run in one launch", [](const test_def & c) { return c.kind == "gated" && c.cols <= 8; });
     must(SEEN_SJ_PROMPT, "a prompt on an SJ-KVaRN cache did not run with one launch on either side of the attention", [](const test_def & c) { return c.kind == "sj" && c.cols >= 128; });
     must(SEEN_SJ_FUSED, "the attention of a prompt on an SJ-KVaRN cache did not rotate queries and result itself", [](const test_def & c) { return c.kind == "sj" && c.cols >= 128; });
     must(SEEN_FA_REC, "no prompt attention read the records of an SJ-KVaRN cache itself", [](const test_def & c) { return c.kind == "sj" && c.streams == 1 && c.r*c.cols > 128 && c.cols > 16; });
     must(SEEN_FA_FEW, "the attention of a few tokens did not run with several heads in a tile", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.r > 1 && c.cols > 16 && c.cols <= 64; });
     must(SEEN_FA_FEW_SJ, "the attention of a few tokens on an SJ-KVaRN cache did not run as a prompt", [](const test_def & c) { return c.kind == "sj" && c.streams == 1 && c.r*c.cols > 128 && c.cols < 128; });
+    must(SEEN_WINDOW, "no attention on the ring of a sliding window looked for the visible cells first", [](const test_def & c) { return c.arc != 0 && (c.kind == "attn" || c.kind == "kvq"); });
     must(SEEN_KVQ, "no attention on a quantized cache took the launch for many query rows", [](const test_def & c) { return c.kind == "kvq"; });
     must(SEEN_FA_ACT, "no attention of a prompt wrote the 8-bit rows of its output projection", prompt_act);
     must(SEEN_EXPERT_MAP, "the expert map was not built by several blocks", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
-    must(SEEN_PAIR, "no prompt ran the gate and up weights in one launch", [&](const test_def & c) { return !mtn_wide && c.kind == "mlp" && c.cols > 64; });
+    must(SEEN_PAIR, "no prompt ran the gate and up weights in one launch", [&](const test_def & c) { return !mtn_wide && c.kind == "mlp" && c.cols > 64 && c.type != GGML_TYPE_Q4_0; });
     must(SEEN_NORM_Q8, "no norm of a prompt wrote the 8-bit rows alone", [](const test_def & c) { return c.kind == "mlp" && c.bias && c.cols > 64; });
     must(SEEN_SJ_ROWS, "no prompt wrote its keys and values into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols >= 128; });
     must(SEEN_SJ_ROWS_FEW, "keys and values of a few tokens did not go into an SJ-KVaRN cache in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.cols < 128; });
     must(SEEN_NORM_POST, "the norm behind a layer did not share a launch with the next norm", [](const test_def & c) { return c.kind == "post"; });
     must(SEEN_SJ_ROWS_WIDE, "keys and values did not go into an SJ-KVaRN cache of 256-wide heads in one launch", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256; });
+    must(SEEN_SJ_ROWS_WIDE_Q, "queries of 256-wide heads did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256 && c.mask == 3 && c.cols < 128; });
+    must(SEEN_HALVES, "gate and up of one matrix did not run with their GLU in one launch", [](const test_def & c) { return (c.kind == "moe" || c.kind == "glu") && c.mask != 0 && c.cols <= 8; });
+    must(SEEN_HALVES_PROMPT, "gate and up of the experts of a prompt did not run as the halves of one matrix", [](const test_def & c) { return c.kind == "moe" && c.mask != 0 && c.cols >= 300; });
     must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
     if (e1 == 0) {
         printf("note: the path did not engage (not an Ampere card, or LLAMA_DEFAULTS=legacy)\n");

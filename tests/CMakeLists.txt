@@ -637,9 +637,13 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
         ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1"
     )
-    # random rounds of 2 to 4 seqs whose cells move: replay without lanes, and 1 + n_rs_seq states per seq
+    # random rounds of 2 to 4 seqs whose cells move: replay without lanes, the same with one state per seq, and 1 + n_rs_seq states per seq
     foreach(model qwen35-dense qwen4exp-moe)
-        foreach(layout replay copies)
+        foreach(layout replay one copies)
+            set(cells_env "LLAMA_TEST_LANES_RANDOM=${layout};LLAMA_GDN_REPLAY_LANES=0")
+            if (layout STREQUAL one)
+                set(cells_env "LLAMA_TEST_LANES_RANDOM=replay;LLAMA_GDN_REPLAY_LANES=0;LLAMA_GDN_REPLAY_ONE=1")
+            endif()
             llama_test(
                 test-gdn-replay-lanes
                 NAME test-recurrent-cells-${model}-${layout}
@@ -648,7 +652,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
             )
             set_tests_properties(test-recurrent-cells-${model}-${layout} PROPERTIES
                 FIXTURES_REQUIRED generate-models
-                ENVIRONMENT "LLAMA_TEST_LANES_RANDOM=${layout};LLAMA_GDN_REPLAY_LANES=0"
+                ENVIRONMENT "${cells_env}"
             )
         endforeach()
     endforeach()
