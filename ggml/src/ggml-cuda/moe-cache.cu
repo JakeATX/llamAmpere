@@ -288,6 +288,7 @@ static unsigned long long * g_missjoin_counts = nullptr;
 static constexpr int moe_missjoin_count_entries = 10;
 // Overlap mode: persistent per-projection scratch and table copies, filled on a side
 // stream so each projection's matrix-vector pass waits only for its own copies.
+static int g_mj_dev = -1; // the device g_mj_* was created on
 static cudaStream_t g_mj_side = nullptr;
 static cudaEvent_t g_mj_fork = nullptr;
 static cudaEvent_t g_mj_done[3] = {};
@@ -299,6 +300,7 @@ static int g_mj_slots = 0;
 // fork (missjoin hit-first, GGML_MOE_MISSJOIN_HITFIRST=1): one miss plan per layer on a high-priority side
 // stream, then one copy launch per projection; the resident routes of each projection compute while the
 // copies land. See moe_hf_begin.
+static int g_hf_dev = -1; // the device g_hf_*, g_tail_* and g_swscore were created on
 static cudaStream_t g_hf_side = nullptr;
 static cudaEvent_t g_hf_fork = nullptr;
 static cudaEvent_t g_hf_done[3] = {};
@@ -1456,6 +1458,12 @@ struct moe_cache_session {
     int64_t  calib_scope_max_tokens = 0;
     int      calib_scope_nodes      = 0;
 };
+
+// The miss-join streams, events and buffers (g_hf_*, g_mj_*) exist once per process, on the device of the first session
+// that needed them (owner, -1 = none yet): only a session on that one device may use them.
+static bool moe_missjoin_device_ok(const moe_cache_session & session, const int owner) {
+    return session.devices.size() == 1 && (owner < 0 || session.devices[0]->logical == owner);
+}
 
 struct moe_cache_pin {
     moe_cache_pool * pool = nullptr;
@@ -8930,7 +8938,7 @@ static bool moe_cache_swap_init(moe_cache_session & session) {
         }
     }
     session.swap_writes_cap = writes_cap;
-    if (g_swscore && g_hf_experts > 0) {
+    if (g_swscore && g_hf_experts > 0 && moe_missjoin_device_ok(session, g_hf_dev)) {
         // fork SWAPPOL: score counts restart with swap_prev; the readback below orders after this on the same stream.
         const size_t bytes = (size_t) MOE_SWST_LAYERS * g_hf_experts * sizeof(unsigned long long);
         if (cudaMemsetAsync(g_swscore, 0, bytes, session.swap_streams[0]) != cudaSuccess) {
@@ -10116,7 +10124,7 @@ bool ggml_cuda_moe_cache_swap_async_test() {
 // Called with mu held after the last scope left; never waits for the card.
 // fork SWAPPOL: map the per (layer, expert) score readback onto count indices for the planner.
 static void moe_swap_fill_policy_counts(moe_cache_session & session) {
-    if (!g_swscore_host || g_hf_experts <= 0) {
+    if (!g_swscore_host || g_hf_experts <= 0 || !moe_missjoin_device_ok(session, g_hf_dev)) {
         session.swap_policy_counts.clear();
         return;
     }
@@ -10260,7 +10268,8 @@ static void moe_cache_swap_step(moe_cache_session & session) {
         cudaStream_t main = session.swap_streams[0];
         if (cudaMemcpyAsync(session.swap_counts_host, session.device_expert_counts,
                     session.swap_prev.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost, main) == cudaSuccess &&
-                (!g_swscore_host || cudaMemcpyAsync(g_swscore_host, g_swscore, (size_t) MOE_SWST_LAYERS * g_hf_experts *
+                (!g_swscore_host || !moe_missjoin_device_ok(session, g_hf_dev) ||
+                 cudaMemcpyAsync(g_swscore_host, g_swscore, (size_t) MOE_SWST_LAYERS * g_hf_experts *
                     sizeof(unsigned long long), cudaMemcpyDeviceToHost, main) == cudaSuccess) &&
                 cudaEventRecord(session.swap_counts_event, main) == cudaSuccess) {
             session.swap_counts_pending = true;
@@ -11681,8 +11690,9 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
     }
     if (hitfirst) {
         const int slots = moe_hf_slots();
-        bool ok = complete > 0;
+        bool ok = complete > 0 && moe_missjoin_device_ok(session, g_hf_dev);
         if (ok && !g_hf_side) {
+            g_hf_dev = session.devices[0]->logical;
             int least = 0, greatest = 0;
             ok = cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess &&
                  cudaStreamCreateWithPriority(&g_hf_side, cudaStreamNonBlocking, greatest) == cudaSuccess &&
@@ -11739,8 +11749,9 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
         return;
     }
     const int slots = moe_missjoin_slots();
-    bool ok = complete > 0;
+    bool ok = complete > 0 && moe_missjoin_device_ok(session, g_mj_dev);
     if (ok && !g_mj_side) {
+        g_mj_dev = session.devices[0]->logical;
         ok = cudaStreamCreateWithFlags(&g_mj_side, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&g_mj_fork, cudaEventDisableTiming) == cudaSuccess;
         for (int k = 0; ok && k < 3; ++k) {
@@ -11771,7 +11782,7 @@ static void moe_missjoin_overlap_prepare(moe_cache_session & session) {
 // Stages all three projections of a layer on the side stream; returns the table copy for this one.
 static const void * const * moe_missjoin_overlap_table(ggml_backend_cuda_context & ctx, moe_cache_session & session,
         const moe_cache_device_table & table, const ggml_tensor * ids) {
-    if (table.mj_layer < 0 || table.mj_layer >= (int) session.mj_groups.size()) {
+    if (table.mj_layer < 0 || table.mj_layer >= (int) session.mj_groups.size() || ctx.device != g_mj_dev) {
         return nullptr;
     }
     const auto & group = session.mj_groups[table.mj_layer];
@@ -12644,7 +12655,7 @@ bool ggml_cuda_moe_skipmass_compute(ggml_backend_cuda_context & ctx, ggml_tensor
         return true;
     }
     auto & session = *active_session;
-    if (session.devices.size() != 1 || session.devices[0]->logical != ctx.device) {
+    if (session.devices.size() != 1 || session.devices[0]->logical != ctx.device || (g_hf_dev >= 0 && g_hf_dev != ctx.device)) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {
             GGML_LOG_WARN("[moe-skip] expert skipping supports one device only (%zu in use); routing weights are left unchanged\n",
@@ -12720,7 +12731,7 @@ static bool moe_hf_begin(ggml_backend_cuda_context & ctx, moe_cache_session & se
         const moe_cache_device_table & table, const ggml_tensor * a, const ggml_tensor * ids) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!moe_missjoin_hitfirst_enabled(&session) || session.mj_groups.empty() || table.staging_device || !table.hot ||
-            table.mj_layer < 0 || table.mj_layer >= (int) session.mj_groups.size() || !g_hf_scratch ||
+            table.mj_layer < 0 || table.mj_layer >= (int) session.mj_groups.size() || !g_hf_scratch || ctx.device != g_hf_dev ||
             ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || ids->nb[1] % sizeof(int32_t) != 0 ||
             !moe_hf_type_ok(table, ids->ne[1], cc)) {
         return false;

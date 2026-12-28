@@ -28,6 +28,7 @@
 #include "inkattn.cuh"
 #include "fattn-q8-tc.cuh"
 #include "fattn-q8-verify.cuh"
+#include "fattn-f16-gqa16.cuh"
 #include "fattn-sjkvarn-gqa16h.cuh"
 #include "ggml-inksj.h"
 #include "inkattn-rag.cuh"
@@ -3528,6 +3529,9 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             break;
         case 128:
             GGML_ASSERT(V->ne[0] == 128);
+            if (ggml_cuda_fattn_f16_gqa16_try(ctx, dst, preserve_cand)) {
+                break;
+            }
             ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128>(ctx, dst, preserve_cand);
             break;
         case 192: {

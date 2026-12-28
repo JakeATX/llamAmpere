@@ -98,7 +98,7 @@ int main(int argc, char ** argv) {
             n_calls++;
             t_total_us += s2.t_us;
             t_max_us = std::max(t_max_us, (double) s2.t_us);
-            CHECK(q2.size() == d2.size(), "ref pos %zu: draft_q not kept in step with the draft", i);
+            CHECK(q2.empty(), "ref pos %zu: draft_q not cleared for id-match under --spec-grammar-forced", i);
             CHECK((int) d2.size() == 1 + s2.n_forced, "ref pos %zu: size %zu vs forced %d", i, d2.size(), s2.n_forced);
             if (s2.n_forced > 0) {
                 n_rounds_forced++;

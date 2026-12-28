@@ -1065,7 +1065,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        uint8_t compact_draft_moe_mode)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud),
           tensor_source(tensor_source) {
     int trace = 0;
@@ -1763,6 +1764,7 @@ llama_model_loader::llama_model_loader(
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
+    this->compact_draft_moe_mode = compact_draft_moe_mode;
     if (this->load_mtp && get_arch() == LLM_ARCH_NEMOCHONK) {
         const char * skip_mtp = getenv("LLAMA_NANO_SKIP_MTP_LOAD");
         if (skip_mtp != nullptr && skip_mtp[0] != '\0') {
@@ -1801,8 +1803,11 @@ llama_model_loader::llama_model_loader(
         get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
         moe_arena_layers = n_nextn <= n_layers ? n_layers - n_nextn : 0;
         const char * shared_mtp = getenv("GGML_MOE_CACHE_MTP_SHARED");
-        if (load_mtp && shared_mtp && strcmp(shared_mtp, "1") == 0 && n_nextn <= n_layers) {
-            // fork: give the shared drafter the same pinned expert storage as the target.
+        const bool compact_mtp_host = compact_draft_moe_mode == 1 || compact_draft_moe_mode == 5;
+        const bool compact_ext_host = compact_draft_moe_mode == 2 || compact_draft_moe_mode == 6;
+        if (((load_mtp && ((shared_mtp && strcmp(shared_mtp, "1") == 0) || compact_mtp_host)) ||
+                compact_ext_host) && n_nextn <= n_layers) {
+            // fork: give the shared or compact MoE drafter the same pinned expert storage as the target.
             moe_arena_layers = n_layers;
         }
         for (const auto & entry : weights_map) {
@@ -2362,15 +2367,36 @@ bool llama_mtp_kept_on_gpu(bool load_mtp, bool is_mtp_layer, bool layer_has_gpu)
     return (!keep || atoi(keep) != 0) && (!shared || strcmp(shared, "1") != 0);
 }
 
+static bool llama_is_moe_routed_expert_tensor(llm_tensor t) {
+    switch (t) {
+        case LLM_TENSOR_FFN_DOWN_EXPS:
+        case LLM_TENSOR_FFN_GATE_EXPS:
+        case LLM_TENSOR_FFN_UP_EXPS:
+        case LLM_TENSOR_FFN_GATE_UP_EXPS:
+        case LLM_TENSOR_FFN_GATE_EXPS_HOT:
+        case LLM_TENSOR_FFN_UP_EXPS_HOT:
+        case LLM_TENSOR_FFN_DOWN_EXPS_HOT:
+        case LLM_TENSOR_FFN_GATE_UP_EXPS_HOT:
+        case LLM_TENSOR_FFN_GATE_EXPS_COLD:
+        case LLM_TENSOR_FFN_UP_EXPS_COLD:
+        case LLM_TENSOR_FFN_DOWN_EXPS_COLD:
+        case LLM_TENSOR_FFN_GATE_UP_EXPS_COLD:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
     bool source_mapped = false;
+    bool compact_draft_private = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy, source_mapped };
+        const ctx_key key { buft, is_lazy, source_mapped, compact_draft_private };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -2637,6 +2663,24 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                             "leaving %s at default buffer placement\n", __func__, tn.str().c_str());
                 }
             }
+        }
+
+        // Compact partial MoE drafter: keep non-expert drafter weights on GPU while placing routed
+        // expert weights in plain (non-repacked) host RAM (modes 1/2/5/6) so the drafter's bounded GPU
+        // hot-expert cache (llama_moe_cache) and PINHOST DMA can serve hot experts in VRAM (~0.35-0.45 GiB total).
+        // Modes 3/4 keep routed experts on GPU VRAM and re-quantize them to Q2_K below (zero PCIe stalls).
+        const bool compact_mtp_tiered = compact_draft_moe_mode == 1 || compact_draft_moe_mode == 5;
+        const bool compact_ext_tiered = compact_draft_moe_mode == 2 || compact_draft_moe_mode == 6;
+        const bool compact_host_expert =
+                ((compact_mtp_tiered && load_mtp && is_mtp_layer) ||
+                 compact_ext_tiered) &&
+                layer_has_gpu &&
+                llama_is_moe_routed_expert_tensor(tn.tensor);
+        if (!buft && compact_host_expert) {
+            buft = ggml_backend_cpu_buffer_type();
+            compact_draft_private = true;
+            LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) placed in private host RAM for compact partial MoE drafter\n",
+                    tn.str().c_str(), ggml_nbytes(t_meta) / 1048576, ggml_type_name(t_meta->type));
         }
 
         if (!buft) {
@@ -2912,6 +2956,23 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         mtp_q4 = true;
     }
 
+    // Compact partial MoE drafter Q2_K compression (modes 3/4 in-VRAM zero-PCIe, or 5/6 host-tiered Q2_K):
+    // drafter-side only (exact p/q target verification keeps final output unchanged).
+    bool compact_draft_q2 = false;
+    {
+        const uint32_t trunk_l = n_phys_trunk_layers != UINT32_MAX ? n_phys_trunk_layers : hparams.n_layer();
+        const bool is_mtp_l = tn.bid >= 0 && (uint32_t) tn.bid >= trunk_l;
+        if (!is_lazy && !mtp_q4 && compact_draft_q2_wanted(tn, t_meta, is_mtp_l)) {
+            t_meta.type = GGML_TYPE_Q2_K;
+            t_meta.nb[0] = ggml_type_size(t_meta.type);
+            t_meta.nb[1] = ggml_row_size(t_meta.type, t_meta.ne[0]);
+            for (size_t dim = 2; dim < GGML_MAX_DIMS; ++dim) {
+                t_meta.nb[dim] = t_meta.nb[dim - 1] * t_meta.ne[dim - 1];
+            }
+            compact_draft_q2 = true;
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -2928,6 +2989,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     ggml_set_name(tensor, ggml_get_name(&t_meta));
     if (mtp_q4) {
         mtp_q4_tensors.insert(tensor);
+    }
+    if (compact_draft_q2) {
+        compact_draft_q2_tensors.insert(tensor);
     }
 
     if (duplicated) {
@@ -2984,6 +3048,26 @@ bool llama_model_loader::mtp_q4_wanted(const LLM_TN_IMPL & tn, const ggml_tensor
     return ggml_n_dims(&t_meta) == 2 && ggml_is_contiguous(&t_meta) &&
             t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0 &&
             ggml_row_size(GGML_TYPE_Q4_0, t_meta.ne[0]) < ggml_row_size(t_meta.type, t_meta.ne[0]);
+}
+
+bool llama_model_loader::compact_draft_q2_wanted(const LLM_TN_IMPL & tn, const ggml_tensor & t_meta, bool is_mtp_layer) const {
+    const bool want_mtp = (compact_draft_moe_mode == 3 || compact_draft_moe_mode == 5) && load_mtp && is_mtp_layer;
+    const bool want_ext = (compact_draft_moe_mode == 4 || compact_draft_moe_mode == 6);
+    if ((!want_mtp && !want_ext) || tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 ||
+            !llama_is_moe_routed_expert_tensor(tn.tensor)) {
+        return false;
+    }
+    // Plain dequantizable non-rotated types only (never trellis/EXL3/slab rotated types).
+    if (ggml_ai4_is_unit(t_meta.type) || ggml_exl3_bits(t_meta.type) != 0) {
+        return false;
+    }
+    const auto * tt = ggml_get_type_traits(t_meta.type);
+    if (!tt || tt->to_float == nullptr) {
+        return false;
+    }
+    return ggml_is_contiguous(&t_meta) &&
+            t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q2_K) == 0 &&
+            ggml_row_size(GGML_TYPE_Q2_K, t_meta.ne[0]) < ggml_row_size(t_meta.type, t_meta.ne[0]);
 }
 
 bool llama_model_loader::hc_q8_wanted(const llm_tensor t) const {
@@ -3711,6 +3795,60 @@ bool llama_model_loader::load_all_data(
             mtp_q4_bytes += source_size - n_size;
             ++mtp_q4_count;
             LLAMA_LOG_DEBUG("%s: [MTPQ4] %s %s -> q4_0\n", __func__, cur->name, ggml_type_name(weight->tensor->type));
+            continue;
+        }
+
+        // [COMPACT-MOE-DRAFTER Q2_K] re-quantize drafter routed expert tensor row-by-row in parallel (in-VRAM or host-tiered)
+        if (compact_draft_q2_tensors.count(cur) && weight->tensor->type != cur->type) {
+            const int64_t n_per_row = cur->ne[0];
+            const int64_t nrows     = ggml_nelements(cur) / n_per_row;
+            const auto *  tt        = ggml_get_type_traits(weight->tensor->type);
+            if (!cur->data || !cur->buffer || tt == nullptr || tt->to_float == nullptr ||
+                    ggml_nelements(cur) != ggml_nelements(weight->tensor) || weight->tensor->ne[0] != n_per_row) {
+                throw std::runtime_error(format("invalid Q2_K compact drafter allocation for '%s'", cur->name));
+            }
+            const size_t source_size = ggml_nbytes(weight->tensor);
+            std::vector<uint8_t> staging(use_mmap ? 0 : source_size);
+            const auto * source = static_cast<const uint8_t *>(load_data_range(*weight, 0, source_size, staging.data()));
+            const size_t src_row = ggml_row_size(weight->tensor->type, n_per_row);
+            const size_t dst_row = ggml_row_size(GGML_TYPE_Q2_K, n_per_row);
+            const bool direct_host = ggml_backend_buffer_is_host(cur->buffer);
+            std::vector<uint8_t> q_buf(direct_host ? 0 : n_size);
+            uint8_t * dst_base = direct_host ? static_cast<uint8_t *>(cur->data) : q_buf.data();
+
+            const unsigned hw = std::thread::hardware_concurrency();
+            const int64_t n_thr = std::max<int64_t>(1, std::min<int64_t>((int64_t) (hw > 0 ? hw : 4), std::min<int64_t>(8, nrows)));
+            auto quant_slice = [&](int64_t r_beg, int64_t r_end) {
+                const int64_t chunk = 64;
+                std::vector<float> f32((size_t) std::min(chunk, r_end - r_beg) * (size_t) n_per_row);
+                for (int64_t r0 = r_beg; r0 < r_end; r0 += chunk) {
+                    const int64_t nr = std::min(chunk, r_end - r0);
+                    for (int64_t r = 0; r < nr; ++r) {
+                        tt->to_float(source + (size_t) (r0 + r) * src_row, f32.data() + (size_t) r * (size_t) n_per_row, n_per_row);
+                    }
+                    ggml_quantize_chunk(GGML_TYPE_Q2_K, f32.data(), dst_base + (size_t) r0 * dst_row, 0, nr, n_per_row, nullptr);
+                }
+            };
+            if (n_thr > 1) {
+                std::vector<std::thread> workers;
+                workers.reserve((size_t) n_thr);
+                for (int64_t t = 0; t < n_thr; ++t) {
+                    const int64_t r_beg = (nrows * t) / n_thr;
+                    const int64_t r_end = (nrows * (t + 1)) / n_thr;
+                    workers.emplace_back(quant_slice, r_beg, r_end);
+                }
+                for (auto & w : workers) { w.join(); }
+            } else {
+                quant_slice(0, nrows);
+            }
+            if (!direct_host) {
+                ggml_backend_tensor_set(cur, q_buf.data(), 0, n_size);
+            }
+            size_done += source_size;
+            LLAMA_LOG_INFO("%s: [COMPACT-MOE-DRAFTER] compressed %s %s -> q2_K (%.1f -> %.1f MiB, %s)\n",
+                    __func__, cur->name, ggml_type_name(weight->tensor->type),
+                    source_size / 1048576.0, n_size / 1048576.0,
+                    direct_host ? "pinned host RAM" : "in-VRAM zero-PCIe");
             continue;
         }
 

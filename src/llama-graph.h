@@ -451,6 +451,7 @@ public:
     uint32_t replay_len = 0;
     uint32_t ckpt_span  = 0;
     bool     s_stale    = false;
+    bool     cells_moved = false; // get_cells_moved(): a short round then writes the checkpoint rows too
     uint32_t span_new   = 0;
     uint32_t snap_shift = 0; // [TAG_RECURRENT_ROLLBACK_SHIFT] see llama_memory_recurrent_context::get_snap_shift
 
@@ -617,7 +618,8 @@ public:
     bool skip_unused = false; // fork: KV-only device-input graphs do not consume attention geometry
     bool skip_kq_mask = false; // LLAMA_MTP_DRAFT_AHEAD: device-filled F16 mask supplied directly by GPU prep kernel
     bool tree1seq_live = false; // TREE1SEQ (N5): live tree ubatch (keeps chain and tree graphs distinct)
-    bool built_kv_tier_stage3 = false; // Dynamic Tiered KV Stage 3 snapshot for 1-shot graph invalidation on cutover/reset
+    bool built_kv_tier_stage3   = false; // Dynamic Tiered KV Stage 3 snapshot for 1-shot graph invalidation on cutover/reset
+    bool built_kv_tier_overflow = false; // Stage 3 n_kv > resident_cells snapshot for 0-overhead residency gating
 
     // LSA probe (llama-lsa.h): F32 [n_kv, 1] position of each KV cell (1e9 for empty cells) and F32 [1, n_tokens]
     // position of each query row; nullptr unless LLAMA_LSA_MODE is set
@@ -2579,12 +2581,13 @@ struct llm_graph_context {
                     int   src,
             llm_graph_input_attn_kv * shadow = nullptr, // LLAMA_LSA_J3_LEAD + LLAMA_LSA_MULTI: stream s input set of inp
                 int64_t   s = 0) const;
-    // the [n_kv/F, T] 0/1 unit prediction of layer il's record pick from sq (nullptr: layer il would not pick)
+    // the [n_kv/F, T] 0/1 unit prediction (or continuous strip scores when out_target_ku != nullptr && *out_target_ku > 0)
     ggml_tensor * build_attn_lsa_j3_units(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * sq,
                     int   il,
-                    int   pct) const;
+                    int   pct,
+            int32_t     * out_target_ku = nullptr) const;
 
     // LSA fast path (LLAMA_LSA_FAST=1): S = [n_kv, T] index scores; gathers the kept cells into *k / *v and returns
     // their mask, or nullptr when the layer stays dense

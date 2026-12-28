@@ -172,6 +172,26 @@ struct llama_memory_hybrid_idx::kpool_layout {
     }
 };
 
+// What the indexer caches put on each card behind the attention cache: one pooled F16 key per indexer_kpool cells, or without compact pools every
+// row of every cell. An upper bound: Q8_0 pools are smaller.
+static llama_sj_kvarn_config count_indexer(llama_sj_kvarn_config cfg, const llama_model & model, const llama_memory_i::layer_filter_cb & filter_idx,
+        uint32_t kv_size, uint32_t n_seq_max, bool offload, ggml_backend_dev_t dev_override) {
+    const auto & hp = model.hparams;
+    if (!cfg.enabled() || !filter_idx || !offload) {
+        return cfg;
+    }
+    const char * compact = std::getenv("LLAMA_QSA_POOL_COMPACT");
+    const bool pooled = compact && std::atoi(compact) != 0 && model.arch == LLM_ARCH_QWEN4EXP && hp.indexer_kpool > 1;
+    const size_t rows = pooled ? size_t(kv_size/hp.indexer_kpool)*n_seq_max + 2 : size_t(kv_size)*n_seq_max*std::max<uint32_t>(1, hp.indexer_kpool_row);
+    for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
+        ggml_backend_dev_t dev = filter_idx(il) ? (dev_override ? dev_override : model.dev_layer(il)) : nullptr;
+        if (dev) {
+            cfg.beside[dev] += rows*hp.indexer_head_size*sizeof(ggml_fp16_t);
+        }
+    }
+    return cfg;
+}
+
 llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         const llama_model & model,
                      bool   no_alloc,
@@ -206,7 +226,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, gdn_replay_req, offload, unified,
         filter_attn, filter_recr,
-        0, nullptr, 0, sj_kvarn, dev_override),
+        0, nullptr, 0, count_indexer(sj_kvarn, model, filter_idx, kv_size, n_seq_max, offload, dev_override), dev_override),
     compact_pool([&] {
         const char * value = std::getenv("LLAMA_QSA_POOL_COMPACT");
         const char * inc   = std::getenv("LLAMA_MTP_POOL_INCREMENTAL");

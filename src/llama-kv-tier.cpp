@@ -1169,14 +1169,34 @@ bool llama_kv_tier_runtime::evaluate(
                     // final shared peak + mirror-inclusive host-floor admission check!
                     if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER &&
                         est_fn(e.buf, dec.target_hot_units, dec.stage_units, clamped_need, &plan_est)) {
-                        // With LLAMA_KV_TIER_LATE_CUTOVER the one-time cutover peak may borrow part of the reserve
+                        // With LLAMA_KV_TIER_LATE_CUTOVER or after a refused cutover the one-time cutover peak may borrow part of the reserve
                         // (llama_kv_tier_cutover_peak_borrow); the same allowance goes to the final admission below.
-                        const int64_t peak_borrow = late_cutover_on() ? llama_kv_tier_cutover_peak_borrow(dec.eff_reserve_bytes) : 0;
+                        const int64_t peak_borrow = late_cutover_on() || e.tight_cutover ? llama_kv_tier_cutover_peak_borrow(dec.eff_reserve_bytes) : 0;
                         const int64_t raw_free_headroom = std::max<int64_t>(0, int64_t(dfree) - (dec.eff_reserve_bytes - peak_borrow));
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom && dec.stage_units > 0) {
-                            dec.stage_units = 0;
-                            dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
-                            est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
+                            const char * compact_env = std::getenv("LLAMA_KV_TIER_COMPACT_CUTOVER");
+                            const bool compact_on = compact_env != nullptr && compact_env[0] != '\0' && std::atoi(compact_env) != 0;
+                            const uint32_t orig_stage = dec.stage_units;
+                            uint32_t kept_stage = 0u;
+                            if (compact_on) {
+                                constexpr uint32_t k_compact_stages[] = { 256u, 128u };
+                                for (uint32_t cs : k_compact_stages) {
+                                    if (cs < orig_stage &&
+                                        est_fn(e.buf, dec.target_hot_units, cs, clamped_need, &plan_est) &&
+                                        int64_t(plan_est.cutover_peak_extra_bytes) <= raw_free_headroom) {
+                                        kept_stage = cs;
+                                        break;
+                                    }
+                                }
+                            }
+                            dec.stage_units = kept_stage;
+                            if (kept_stage == 0u) {
+                                dec.enable_admit_2hit = false; // GH #252: never enable 2-hit admission without staging buffer
+                                est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, &plan_est);
+                            }
+                            if (compact_on) {
+                                dec.why += " [stage trimmed " + std::to_string(orig_stage) + " -> " + std::to_string(kept_stage) + "]";
+                            }
                         }
                         if (int64_t(plan_est.cutover_peak_extra_bytes) > raw_free_headroom) {
                             const uint32_t u_per_rec = std::max<uint32_t>(1u, e.spec.record_cells / std::max<uint32_t>(1u, e.spec.unit_cells));
@@ -1246,6 +1266,28 @@ bool llama_kv_tier_runtime::evaluate(
         // When Stage 2 host-RAM spill is vetoed/unavailable and the ceiling came only from an auto/default soft cap
         // (hot_ceiling_explicit == false), relax the soft ceiling so Stage 1 grows within hard VRAM cap headroom!
         const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - dec.eff_reserve_bytes);
+        // Stage 1 cannot take its next step and a cutover was refused, so the prompt would fail. First let the cutover's own
+        // memory borrow from the reserve; if the card holds fewer cells than the default floor, plan again with a smaller one:
+        // without LSA the floor only keeps replies fast. A floor from the environment is kept; caches with a hot ceiling and
+        // LSA or QSA layers are not touched.
+        if (e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && dec.budget_infeasible && clamped_need > e.mapped_groups &&
+                next_growth_bytes > headroom && !e.lsa_active && !e.has_hot_ceiling &&
+                (e.tight_cutover || entry_floor_cells == cfg.floor_cells)) {
+            const bool    room    = !e.tight_cutover && dec.budget_cells >= probe_min_cells;
+            const int64_t floor_c = room ? entry_floor_cells : cfg.floor_explicit ? 0 :
+                    llama_kv_tier_smaller_floor(entry_floor_cells, dec.budget_cells, sinks_cells, entry_window_cells, e.spec.record_cells);
+            if (floor_c > 0) {
+                if (!room) {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] the card has room for %lld cells, too few for the %lld it should keep: older cells go to host memory with at "
+                            "least %lld on the card, replies get slower (LLAMA_KV_TIER_FLOOR_CELLS sets this number; a smaller --ctx-size or more "
+                            "free VRAM avoids it)\n", __func__, (long long) dec.budget_cells, (long long) probe_min_cells, (long long) floor_c);
+                }
+                e.floor_cells   = floor_c;
+                e.tight_cutover = true;
+                return evaluate(kv_size_cells, n_kv_cells, n_sealed_records, groups_needed, n_active_streams,
+                        keep_cur_cells, sinks_cells, tail_window_cells, fallback_be, lsa_window_cells);
+            }
+        }
         auto try_stage1_grow_capped = [&](const char * reason, bool allow_soft_ceiling_override = false,
                 llama_kv_tier_reject_code vram_reject_code = LLAMA_KV_TIER_REJECT_VRAM_CAP) -> bool {
             if (clamped_need <= e.mapped_groups) {

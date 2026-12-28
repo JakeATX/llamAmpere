@@ -3542,7 +3542,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             std::string ex = "waived";
             const char * waive = std::getenv("AMP_CAL_ALLOW_EXE_CHANGE");
             if (!(waive && std::strcmp(waive, "1") == 0)) {
-                std::error_code ecx; const auto sl = std::filesystem::read_symlink("/proc/self/exe", ecx);
+                std::error_code ecx; const auto sl = amp::amp_self_executable_path(ecx);
                 ex = "unknown";
                 if (!ecx) {
                     const auto esz = (uint64_t) std::filesystem::file_size(sl, ecx);
@@ -3570,7 +3570,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     const bool exe_waived = [] { const char * w = std::getenv("AMP_CAL_ALLOW_EXE_CHANGE"); return w && std::strcmp(w, "1") == 0; }();
     if (opts.ckpt_strict && !exe_waived && plan_cached.find(";exe=unknown") != std::string::npos) {
         llama_model_free(model);
-        sum.error_msg = "--ckpt-strict: the executable identity could not be read (/proc/self/exe); a checkpoint could not be tied to this build";
+        sum.error_msg = "--ckpt-strict: the executable identity could not be read; a checkpoint could not be tied to this build";
         return sum;
     }
     if (resuming && (exe_waived ? strip_exe(ck_in.plan) != strip_exe(plan_cached) : ck_in.plan != plan_cached)) {

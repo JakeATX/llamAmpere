@@ -466,6 +466,15 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         LLAMA_LOG_INFO("%s: SJ-KVaRN on the non-SWA layers only; SWA cache K/V type %s\n", __func__, ggml_type_name(type_k_swa));
     }
 
+    if (sj_kvarn.enabled() && offload && !sj_both && !mem_other) { // the window cache comes behind the base cache
+        const size_t cells = size_t(size_swa)*(unified ? 1 : n_seq_max);
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (hparams.has_kv(il) && filter_swa(il) && model.dev_layer(il)) {
+                sj_kvarn.beside[model.dev_layer(il)] += cells*(ggml_row_size(type_k_swa, hparams.n_embd_k_gqa(il)) + ggml_row_size(type_v_swa, hparams.n_embd_v_gqa(il)));
+            }
+        }
+    }
+
     kv_base = std::make_unique<llama_kv_cache>(
             model, no_alloc, *hparams_base, type_k, type_v,
             v_trans, offload, unified, size_base, n_seq_max,
@@ -744,8 +753,17 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
     } while (false);
 
     // INKKV v2 (several sequences): prompts get ubatches of their own (inkkv_mix_compat)
+    // TREE1SEQ: keep armed trees whole in mixed batches (group equal-row sequences, never slice a tree across ubatches)
     std::vector<uint32_t> seq_n;
-    const llama_batch_allocr::seq_compat_fn compat = embd_all ? nullptr : inkkv_mix_compat(balloc, seq_n);
+    std::vector<uint32_t> tree_seq_n;
+    llama_batch_allocr::seq_compat_fn compat = embd_all ? nullptr : inkkv_mix_compat(balloc, seq_n);
+    if (!embd_all && (kv_base->tree1seq_has_any() || kv_swa->tree1seq_has_any())) {
+        compat = kv_base->tree1seq_mix_compat(balloc, n_ubatch, tree_seq_n, compat);
+    }
+    const uint32_t tree_cols_max = !embd_all
+            ? std::max(kv_base->tree1seq_armed_cols(), kv_swa->tree1seq_armed_cols())
+            : 0u;
+    const uint32_t tree_keep_tail = (tree_cols_max > 0 && tree_cols_max < n_ubatch) ? tree_cols_max : 0u;
 
     // if it fails, try equal split
     do {
@@ -756,7 +774,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         balloc.set_split_ragged(0, 0);
         while (true) {
             auto ubatch = embd_all ? (kv_base->nc_seq_group_on() ? balloc.split_seq_group(n_ubatch) : balloc.split_seq(n_ubatch))
-                                    : balloc.split_equal(n_ubatch, !unified, 0, compat);
+                                    : balloc.split_equal(n_ubatch, !unified, tree_keep_tail, compat);
 
             if (ubatch.n_tokens == 0) {
                 break;

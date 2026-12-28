@@ -38,6 +38,13 @@ struct common_lattice_cost;
 // LLAMA_SPEC_XTREE=1 (or common_spec_xtree_force(true) from --spec-tree)
 bool common_spec_xtree_on();
 void common_spec_xtree_force(bool on);
+// Multi-user XTREE (2..3 concurrent users default ON when XTREE is enabled; 4+ users opt-in via LLAMA_SPEC_XTREE_MU=1 or LLAMA_SPEC_XTREE_MU_MAX_USERS; kill switches: LLAMA_SPEC_XTREE_MU=0 or LLAMA_DEFAULTS=legacy)
+bool common_spec_xtree_mu_on();
+int32_t common_spec_xtree_mu_max_users();
+// Uniform per-user verify row budget for multi-user XTREE rounds:
+// default fits the N <= 16 single-pass verify budget (2u -> 8, 3u -> 5, 4u -> 4);
+// override via LLAMA_SPEC_XTREE_MU_ROWS (4..32, e.g. 8 for 8 rows/user at any user count)
+int32_t common_spec_xtree_mu_rows(int32_t n_users = 2);
 
 struct common_spec_xtree_cfg {
     int32_t max_rows   = 32;    // LLAMA_SPEC_XTREE_ROWS: verify rows incl. the anchor (8..32, multiple of row_step)
@@ -71,6 +78,10 @@ struct common_spec_xtree_cfg {
     float   rowcost_lo = 0.35f;
     float   rowcost_hi = 1.10f;
     int32_t explore    = 64;    // LLAMA_SPEC_XTREE_EXPLORE: every n-th tree round may open one block past the cost rule (0 = never)
+    // exact sequential without-replacement multi-drawn children per node (LLAMA_SPEC_XTREE_MULTIDRAWN: 0=off/v5, 1=default(4), 2..8=cap)
+    int32_t max_drawn  = 4;
+    float   ts_extra   = 0.90f; // LLAMA_SPEC_XTREE_TS_EXTRA: proposal temperature scale for 2nd+ drawn children
+    float   trim_extra = 0.01f; // LLAMA_SPEC_XTREE_TRIM_EXTRA: tail trim for 2nd+ drawn children
 };
 
 // v5 fitted calibration (built-in; LLAMA_SPEC_XTREE_MODEL=path reads the same numbers, whitespace separated, in this order)
@@ -168,9 +179,12 @@ struct common_spec_xtree_params {
     const common_lattice_cost     * cost  = nullptr;
     const common_spec_xtree_calib * calib = nullptr;
     const common_spec_xtree_suffix * sfx  = nullptr;
-    // fixed overrides (tests); < 0 = from cfg / calib
-    float   ts_fixed   = -1.0f;
-    float   trim_fixed = -1.0f;
+    // fixed overrides (tests / multi-user uniform budget); < 0 = from cfg / calib, <= 0 = from cfg
+    float   ts_fixed          = -1.0f;
+    float   trim_fixed        = -1.0f;
+    int32_t min_rows_override = 0;
+    int32_t max_rows_override = 0;
+    int32_t max_drawn_override = -1; // < 0 = from cfg, 0 = off (single drawn child), >= 2 = cap
 };
 
 enum common_spec_xtree_kind : uint8_t {
@@ -183,8 +197,11 @@ enum common_spec_xtree_kind : uint8_t {
 
 struct common_spec_xtree {
     common_tree1seq tree;                         // column layout (see spec-tree1seq.h)
-    std::vector<int32_t> drawn;                   // [col] column of the drawn child, -1 = none
-    std::vector<std::vector<llama_token_data>> q; // [col] proposal of its drawn child (p = q value), empty = none
+    std::vector<int32_t> drawn;                   // [col] column of the primary drawn child, -1 = none
+    std::vector<std::vector<llama_token_data>> q; // [col] proposal of its primary drawn child (p = q value), empty = none
+    // exact sequential without-replacement drawn children per column (index 0 == drawn[col] / q[col] when non-empty)
+    std::vector<std::vector<int32_t>>                          drawn_cols;
+    std::vector<std::vector<std::vector<llama_token_data>>>    drawn_q;
     std::vector<uint8_t> kind;                    // [col] common_spec_xtree_kind
     std::vector<float>   reach;                   // [col] estimated reach chance
     std::vector<float>   ahat;                    // [col] drafter-estimated alpha of its drawn child before beta, 0 = none
@@ -226,6 +243,11 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
 void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
         int32_t f_top_k, float f_top_p, float f_min_p, std::vector<llama_token_data> & q, std::vector<float> * p_hat);
 
+// Same proposal excluding a set of already-drawn tokens (without-replacement sequential multi-drawn children)
+void common_spec_xtree_proposal_excl(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
+        int32_t f_top_k, float f_top_p, float f_min_p, const std::vector<llama_token> & excl,
+        std::vector<llama_token_data> & q, std::vector<float> * p_hat);
+
 // Verify walk from column 0. emit(col, q, d) must return the token the target emits at column col: when q != nullptr,
 // the rejection-sampling result for the drawn token d (accepted d, or a residual draw), else a plain draw of p; it
 // must also accept the token into the target sampler. stop(y) ends the walk on y (EOG / stop strings).
@@ -234,7 +256,7 @@ struct common_spec_xtree_walk_result {
     std::vector<int32_t>     cols;     // cols[j] = column holding tokens[j]; size tokens.size() - 1 (the last token is held by
                                        // no column, or the walk stopped on it)
     bool    stopped = false;           // stop(y) ended the walk
-    int32_t n_drawn_acc = 0, n_drawn_rej = 0, n_fixed_hit = 0, n_suffix_hit = 0, n_pad_hit = 0;
+    int32_t n_drawn_acc = 0, n_drawn_rej = 0, n_fixed_hit = 0, n_suffix_hit = 0, n_pad_hit = 0, n_drawn_extra_hit = 0;
 };
 
 common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & xt,

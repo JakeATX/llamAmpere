@@ -279,6 +279,7 @@ llama_build_and_test(test-moe-kvtail.cpp) # [ING-S1] LLAMA_MOE_KVTAIL tail-slot 
 llama_build_and_test(test-moe-copy-dense.cpp) # [GS12] dense penalty table for expert copy coalescing: parser, run planner, byte equality (pure, no model)
 llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped-up KV loan plan (pure, no model)
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
+llama_build_and_test(test-compact-draft-moe.cpp) # Compact Partial MoE Drafter planner & headroom clamp (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
 llama_build_and_test(test-kv-dryrun-purge.cpp) # INKKV shared SWA staging: the prepare() dry run restores purged cells (pure, no model)
 llama_build_and_test(test-moe-host-pin-plan.cpp ../src/llama-moe-host-pin-plan.cpp) # [PINHOST-PARTIAL] RAM floor, WDDM guard, layer planner, rollback (pure, no model)
@@ -629,6 +630,21 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         FIXTURES_REQUIRED generate-models
         ENVIRONMENT "LLAMA_GDN_REPLAY_SHORT=1"
     )
+    # random rounds of 2 to 4 seqs whose cells move: replay without lanes, and 1 + n_rs_seq states per seq
+    foreach(model qwen35-dense qwen4exp-moe)
+        foreach(layout replay copies)
+            llama_test(
+                test-gdn-replay-lanes
+                NAME test-recurrent-cells-${model}-${layout}
+                LABEL main
+                ARGS -m "${MODEL_DIR}/${model}.gguf"
+            )
+            set_tests_properties(test-recurrent-cells-${model}-${layout} PROPERTIES
+                FIXTURES_REQUIRED generate-models
+                ENVIRONMENT "LLAMA_TEST_LANES_RANDOM=${layout};LLAMA_GDN_REPLAY_LANES=0"
+            )
+        endforeach()
+    endforeach()
 
     # [DSPINE-V07] 16-row verify rounds rolled back to every depth, ring and gdn_replay layouts
     llama_test(
@@ -1575,6 +1591,12 @@ endif()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
     llama_build_and_test(test-mtp-draft-ahead-pq.cpp LABEL "main")
 endif()
+
+# GRAMPQ: p/q draft verification under a grammar follows the plain grammar sampling law (CPU, no model file)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Windows DLL does not export
+    llama_build_and_test(test-sampler-grammar-pq.cpp LABEL "main")
+    llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-off LABEL "main" ARGS off)
+endif()
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
 target_link_libraries(test-lsa-headsplit PRIVATE ggml ggml-base)
@@ -1741,4 +1763,10 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_link_libraries(test-nano-sparse-attn-gpu PRIVATE ggml ggml-cuda)
     target_include_directories(test-nano-sparse-attn-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-nano-sparse-attn-gpu PRIVATE cxx_std_17)
+
+    # Fused 6-way linear-attention input projection + shortcut-MoE full-mixer overlap GPU tests
+    add_executable(test-linattn-fuse6-overlap test-linattn-fuse6-overlap.cpp)
+    target_link_libraries(test-linattn-fuse6-overlap PRIVATE ggml ggml-cuda)
+    target_include_directories(test-linattn-fuse6-overlap PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_compile_features(test-linattn-fuse6-overlap PRIVATE cxx_std_17)
 endif()

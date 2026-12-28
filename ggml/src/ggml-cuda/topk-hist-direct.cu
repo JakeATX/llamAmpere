@@ -246,7 +246,7 @@ static __global__ void __launch_bounds__(512) k_topk_hist12_thresh(
 
 static __device__ __forceinline__ void topk_hist_extract_emit(
         const bool in, const int c, const float val,
-        const int b_thresh, const bool eq_fits,
+        const int b_thresh, const bool eq_fits, const int k,
         const int lane, const uint32_t lt,
         int32_t  * m_row,
         int      * dst_row,
@@ -265,7 +265,11 @@ static __device__ __forceinline__ void topk_hist_extract_emit(
         }
         base = __shfl_sync(0xffffffffu, base, 0);
         if (is_gt) {
-            dst_row[base + __popc(bg & lt)] = c;
+            // the counts come from an earlier read of src: stay inside the row if the scores changed since
+            const int pos = base + __popc(bg & lt);
+            if (pos < k) {
+                dst_row[pos] = c;
+            }
         }
     }
     const uint32_t be = __ballot_sync(0xffffffffu, is_eq);
@@ -277,8 +281,10 @@ static __device__ __forceinline__ void topk_hist_extract_emit(
         base = __shfl_sync(0xffffffffu, base, 0);
         if (is_eq) {
             const int pos = base + __popc(be & lt);
-            eq_key_row[pos] = key;
-            eq_col_row[pos] = c;
+            if (pos < TOPK_HIST_EQ_CAP) {
+                eq_key_row[pos] = key;
+                eq_col_row[pos] = c;
+            }
         }
     }
 }
@@ -350,23 +356,23 @@ static __global__ void __launch_bounds__(256) k_topk_hist12_extract(
             const bool in = v < n_vec;
             const int base_c = l0 + (v << 2);
             const float4 vals = in ? __ldg(row4 + v) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            topk_hist_extract_emit(in, base_c + 0, vals.x, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
-            topk_hist_extract_emit(in, base_c + 1, vals.y, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
-            topk_hist_extract_emit(in, base_c + 2, vals.z, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
-            topk_hist_extract_emit(in, base_c + 3, vals.w, b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
+            topk_hist_extract_emit(in, base_c + 0, vals.x, b_thresh, eq_fits, k, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
+            topk_hist_extract_emit(in, base_c + 1, vals.y, b_thresh, eq_fits, k, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
+            topk_hist_extract_emit(in, base_c + 2, vals.z, b_thresh, eq_fits, k, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
+            topk_hist_extract_emit(in, base_c + 3, vals.w, b_thresh, eq_fits, k, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
         }
         const int tail0 = l0 + (n_vec << 2);
         const int c = tail0 + tid;
         const bool in_tail = c < l1;
         topk_hist_extract_emit(in_tail, c, in_tail ? __ldg(row + c) : 0.0f,
-                               b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
+                               b_thresh, eq_fits, k, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
     } else {
         const int n_iters = (len + 255) >> 8;
         for (int it = 0; it < n_iters; ++it) {
             const int c = l0 + it * 256 + tid;
             const bool in = c < l1;
             topk_hist_extract_emit(in, c, in ? __ldg(row + c) : 0.0f,
-                                   b_thresh, eq_fits, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
+                                   b_thresh, eq_fits, k, lane, lt, m_row, dst_row, eq_key_row, eq_col_row);
         }
     }
 }

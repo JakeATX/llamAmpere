@@ -5,11 +5,24 @@
 #include "llama-io.h"
 #include "llama-lsa.h"
 #include "llama-model.h"
+#include "llama-vmm-pool.h"
 #include "llama-context.h"
 
 //
 // llama_memory_hybrid
 //
+
+// The recurrent state is on the card by now, except in a dry run of the memory fit and with lazy slot states: then it is still to come.
+static llama_sj_kvarn_config count_recurrent(llama_sj_kvarn_config cfg, const llama_memory_recurrent & recr, bool no_alloc) {
+    if (cfg.enabled() && (no_alloc || llama_slot_state_lazy_enabled())) {
+        for (const auto & [buft, bytes] : recr.memory_breakdown()) {
+            if (!ggml_backend_buft_is_host(buft)) {
+                cfg.beside[ggml_backend_buft_get_device(buft)] += bytes;
+            }
+        }
+    }
+    return cfg;
+}
 
 llama_memory_hybrid::llama_memory_hybrid(
         const llama_model & model,
@@ -40,6 +53,20 @@ llama_memory_hybrid::llama_memory_hybrid(
       llama_sj_kvarn_config    sj_kvarn,
          ggml_backend_dev_t   dev_override) :
     hparams(model.hparams),
+    mem_recr(new llama_memory_recurrent(
+        model,
+        no_alloc,
+        type_r,
+        type_s,
+        offload,
+        rs_size,
+        n_seq_max,
+        n_rs_seq,
+        gdn_replay_req,
+        filter_recr == nullptr ?
+            [&](int32_t il) { return hparams.is_recr(il); }
+            : filter_recr
+    )),
     mem_attn(new llama_kv_cache(
         model,
         no_alloc,
@@ -63,24 +90,10 @@ llama_memory_hybrid::llama_memory_hybrid(
         kv_stream_stage_bytes,
         kv_stream_phase_arena,
         kv_stream_maximum_pool_bytes,
-        sj_kvarn,
+        count_recurrent(std::move(sj_kvarn), *mem_recr, no_alloc),
         /*k_host_mapped=*/ false,
         /*is_indexer=*/ false,
         dev_override
-    )),
-    mem_recr(new llama_memory_recurrent(
-        model,
-        no_alloc,
-        type_r,
-        type_s,
-        offload,
-        rs_size,
-        n_seq_max,
-        n_rs_seq,
-        gdn_replay_req,
-        filter_recr == nullptr ?
-            [&](int32_t il) { return hparams.is_recr(il); }
-            : filter_recr
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {

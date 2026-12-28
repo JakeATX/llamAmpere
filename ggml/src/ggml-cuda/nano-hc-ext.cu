@@ -430,7 +430,7 @@ int ggml_cuda_try_fuse_nano_hc_ext(ggml_backend_cuda_context & ctx, const ggml_c
     if (!ggml_cuda_nano_hc_ext_enabled() || !ggml_cuda_hc_fuse_enabled()) {
         return 0;
     }
-    if (ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty()) {
+    if ((ctx.curr_stream_no != 0 && ctx.curr_stream_no != 1) || !ctx.stream_context().concurrent_events.empty()) {
         return 0;
     }
 
@@ -441,6 +441,7 @@ int ggml_cuda_try_fuse_nano_hc_ext(ggml_backend_cuda_context & ctx, const ggml_c
     }
 
     const bool want_s128 =
+        ctx.curr_stream_no == 0 &&
         m.n_embd <= GGML_CUDA_NANO_HC_EXT_S128_MAX_EMBD && (m.n_embd & 255) == 0 &&
         m.n_tokens >= 1 && m.n_tokens <= GGML_CUDA_HC_FUSE_MAX_TOK &&
         nano_s128_has_ai65nl_consumer(cgraph, i + n_nodes, m.out0, (int) m.n_tokens, 96);

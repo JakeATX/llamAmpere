@@ -2480,7 +2480,7 @@ struct server_slot {
         spec_q4s_rounds = spec_q4s_tree_rounds = spec_q4s_tokens = spec_q4s_leaf_accepts = spec_q4s_rows = 0;
         spec_tree1_b0 = -1;
         spec_tree1_cols.clear();
-        if (ctx_tgt && (common_tree1seq_on() || common_q4s_tree_on())) {
+        if (ctx_tgt && (common_tree1seq_on() || common_spec_xtree_on() || common_q4s_tree_on())) {
             llama_tree1seq_set(ctx_tgt, id, nullptr, 0);
         }
         if (common_spec_tree_any()) {
@@ -5002,6 +5002,9 @@ private:
             const char * why = nullptr;
             if (params.n_parallel != 1 && !common_tree1seq_on() && !common_spec_xtree_on()) { // TREE1SEQ needs no extra sequences
                 why = "needs --parallel 1";
+            } else if (common_spec_xtree_on() && params.n_parallel > 1 &&
+                    (!common_spec_xtree_mu_on() || params.n_parallel > common_spec_xtree_mu_max_users())) {
+                why = "multi-user XTREE disabled for this -np (set LLAMA_SPEC_XTREE_MU=1 to opt in for 4+ users)";
             } else if (!params.speculative.has_dft() || spec_mtp_init) {
                 why = "needs a block drafter (-md DSpark), not MTP";
             } else if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
@@ -5018,12 +5021,15 @@ private:
                 spec_tree_n = std::max<int32_t>(1, common_spec_tree_paths());
                 params.n_seq_tree = spec_tree_n;
                 if (common_spec_xtree_on()) {
-                    // XTREE: the drafter builds the whole tree (8..32 rows); it verifies in the slot's own sequence
+                    // XTREE: the drafter builds the whole tree (8..32 rows; uniform mu_rows per user when -np > 1);
+                    // it verifies in each slot's own sequence
                     spec_xtree    = true;
                     spec_tree1seq = true;
                     params.n_seq_tree = 0;
-                    SRV_INF("[XTREE] requested: exact tree speculation, %d..%d rows per round\n",
-                            common_spec_xtree_get_cfg().min_rows, common_spec_xtree_get_cfg().max_rows);
+                    SRV_INF("[XTREE] requested: exact tree speculation, %d..%d rows per round%s\n",
+                            common_spec_xtree_get_cfg().min_rows, common_spec_xtree_get_cfg().max_rows,
+                            params.n_parallel > 1 ? string_format(" (multi-user -np %d: %d rows/user)",
+                                    params.n_parallel, common_spec_xtree_mu_rows(params.n_parallel)).c_str() : "");
                 } else if (common_tree1seq_on()) {
                     // TREE1SEQ: the paths become columns of each slot's own sequence (the memory check follows the
                     // context creation)
@@ -11551,6 +11557,9 @@ private:
     int32_t      decode_pass_mu_rows  = -1;
     int32_t      decode_pass_mu_nseq  = 0;
     bool         decode_pass_mu_fed   = false;
+    int32_t      decode_pass_mu_xt_n   = 0;
+    int32_t      decode_pass_mu_xt_tok = 0;
+    int64_t      decode_pass_mu_xt_us  = 0;
     int64_t t_post_decode = 0;
     int64_t t_sampl       = 0;
     int64_t n_pre_decode  = 0;
@@ -11948,6 +11957,9 @@ private:
         decode_pass_mu_rows  = -1;
         decode_pass_mu_nseq  = 0;
         decode_pass_mu_fed   = false;
+        decode_pass_mu_xt_n   = 0;
+        decode_pass_mu_xt_tok = 0;
+        decode_pass_mu_xt_us  = 0;
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = tree1seq_view_len(off, std::min(n_batch, batch.size() - off));
 
@@ -12736,6 +12748,12 @@ private:
                     s->stats.n_grammar_cut    += gs.n_cut;
                     s->stats.n_grammar_forced += gs.n_forced;
                     s->stats.t_grammar_us     += gs.t_us;
+                    if (gs.t_us > 0) {
+                        // grammar was active under --spec-grammar-forced: common_sampler_grammar_draft cleared
+                        // spec_draft_q for exact id-match; drop tree-verify structures so p/q cannot bypass it
+                        s->spec_xtree = nullptr;
+                        s->spec_q4s_tree = {};
+                    }
                     if (gs.n_cut > 0 || gs.n_forced > 0) {
                         common_speculative_discard_log(spec.get(), s->id); // the drafter's (q, token) rows no longer describe this draft
                     }
@@ -13349,6 +13367,10 @@ private:
                                         if (!do_reset) {
                                             try {
                                                 // fork: invalid disk checkpoints must fall back without aborting the server.
+                                                const bool tgt_sj_exact = !it->data_tgt.empty() &&
+                                                        llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr) >= 0;
+                                                const llama_state_seq_flags tgt_restore_flags =
+                                                        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (tgt_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
                                                 const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
                                                         llama_sj_kvarn_ckpt_sealed_end(it->data_dft.data(), it->data_dft.size(), nullptr) >= 0;
                                                 const llama_state_seq_flags dft_restore_flags =
@@ -13357,7 +13379,7 @@ private:
                                                 if (it->n_tokens < 0 || it->n_tokens > slot.prompt.n_tokens() || it->pos_min < 0 || it->pos_max < it->pos_min ||
                                                         it->data_tgt.empty() ||
                                                         (ckpt_needs_dft() && it->data_dft.empty()) ||
-                                                        llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size() ||
+                                                        llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, tgt_restore_flags) != it->data_tgt.size() ||
                                                         (ctx_dft && !it->data_dft.empty() && llama_state_seq_set_data_ext(ctx_dft, it->data_dft.data(), it->data_dft.size(), slot.id,
                                                                 dft_restore_flags) != it->data_dft.size()) ||
                                                         !common_speculative_restore_state(spec.get(), slot.id, it->data_spec)) {
@@ -14794,7 +14816,7 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
+        if (spec && model_dft && batch.has_embd()) {
             if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
@@ -15070,7 +15092,7 @@ private:
                 decode_pass_mu_rows = -1;
                 decode_pass_mu_nseq = 0;
                 static const bool mu_plan_env = [] { const char * e = getenv("LLAMA_SPEC_MU_PLAN"); return e && atoi(e) != 0; }();
-                if (mu_plan_env && decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION && decode_pass_solo_seq < 0 && spec) {
+                if ((mu_plan_env || spec_xtree) && decode_pass_n_calls == 1 && batch_phase == LLAMA_DECODE_PHASE_GENERATION && decode_pass_solo_seq < 0 && spec) {
                     std::map<llama_seq_id, int32_t> rows;
                     bool plain = true;
                     for (const auto & t : batch.view.tokens) {
@@ -15273,7 +15295,11 @@ private:
                                     continue;
                                 }
                                 try {
-                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != it->data_tgt.size()) {
+                                    const bool tgt_sj_exact = !it->data_tgt.empty() &&
+                                            llama_sj_kvarn_ckpt_sealed_end(it->data_tgt.data(), it->data_tgt.size(), nullptr) >= 0;
+                                    const llama_state_seq_flags tgt_restore_flags =
+                                            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (tgt_sj_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
+                                    if (llama_state_seq_set_data_ext(ctx_tgt, it->data_tgt.data(), it->data_tgt.size(), slot.id, tgt_restore_flags) != it->data_tgt.size()) {
                                         break; // ctx_tgt may have been partially mutated; fall back to prompt_clear()
                                     }
                                     const bool dft_sj_exact = ctx_dft && !it->data_dft.empty() &&
@@ -16414,6 +16440,7 @@ private:
                         common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
                         llama_tokens pre;
                         std::vector<llama_token> alt_children;
+                        std::vector<llama_token> drawn_toks;
                         const auto w = common_spec_xtree_walk(xt,
                                 [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
                                     const llama_token_data_array * pa = nullptr;
@@ -16428,10 +16455,24 @@ private:
                                         }
                                         alt_ptr = &alt_children;
                                     }
-                                    const llama_token y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
-                                            slot.spec_tree1_b0 - off + col, q, d,
-                                            [&](llama_token id) { return is_stop(id, pre); }, &pa,
-                                            alt_ptr, xtree_mb_strict);
+                                    llama_token y = LLAMA_TOKEN_NULL;
+                                    if (col >= 0 && (size_t) col < xt.drawn_cols.size() && xt.drawn_cols[col].size() >= 2 &&
+                                            xt.drawn_q[col].size() == xt.drawn_cols[col].size()) {
+                                        drawn_toks.clear();
+                                        drawn_toks.reserve(xt.drawn_cols[col].size());
+                                        for (const int32_t dc : xt.drawn_cols[col]) {
+                                            drawn_toks.push_back(xt.tree.tok[dc]);
+                                        }
+                                        y = common_sampler_sample_verify_col_multi(slot.smpl.get(), slot.ctx_tgt,
+                                                slot.spec_tree1_b0 - off + col, &xt.drawn_q[col], &drawn_toks,
+                                                [&](llama_token id) { return is_stop(id, pre); }, &pa,
+                                                alt_ptr, xtree_mb_strict);
+                                    } else {
+                                        y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
+                                                slot.spec_tree1_b0 - off + col, q, d,
+                                                [&](llama_token id) { return is_stop(id, pre); }, &pa,
+                                                alt_ptr, xtree_mb_strict);
+                                    }
                                     if (cal != nullptr && pa != nullptr) {
                                         common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);
                                         common_spec_xtree_observe_entropy(*cal, pa->data, pa->size);
@@ -16965,11 +17006,22 @@ private:
                                     (float) (t_now - slot.t_spec_round_last) * 1e-3f);
                         }
                     } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&
-                            decode_pass_mu_rows == (int32_t) w + 1) {
+                            slot.spec_tree1_b0 < 0 && decode_pass_mu_rows == (int32_t) w + 1) {
                         decode_pass_mu_fed = true; // one observation per pass, from its first accepted slot
                         common_speculative_observe_round_mu(spec.get(), decode_pass_mu_nseq, decode_pass_mu_rows,
                                 (float) t_decode_pass * 1e-3f,
                                 slot.spec_draft_us_pending > 0 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f);
+                    }
+                    if (spec_xtree && decode_pass_n_calls == 1 && decode_pass_mu_nseq >= 2) {
+                        decode_pass_mu_xt_n   += 1;
+                        decode_pass_mu_xt_tok += (int32_t) (ids.size() + (tree_k >= 0 ? tree_ext.size() : 0));
+                        if (decode_pass_mu_xt_us == 0) {
+                            decode_pass_mu_xt_us = t_now - slot.t_spec_round_last;
+                        }
+                        if (decode_pass_mu_xt_n == decode_pass_mu_nseq && decode_pass_mu_xt_us > 0) {
+                            common_speculative_observe_round_tokens_mu(spec.get(), decode_pass_mu_nseq,
+                                    decode_pass_mu_xt_tok, (float) decode_pass_mu_xt_us * 1e-3f);
+                        }
                     }
                     slot.spec_clock.finish(w);
                     if (slot.spec_sample_end_us > 0) {
@@ -17244,9 +17296,10 @@ private:
         std::vector<spec_cohort::member> ms;
         ms.reserve(generating.size());
         for (server_slot * s : generating) {
-            if (!s->spec_replay_prefix.empty() || !s->inp_embd.empty() || s->spec_smpl_after_verify) {
+            if (!s->spec_replay_prefix.empty() || !s->inp_embd.empty() || s->spec_smpl_after_verify ||
+                    (spec_xtree && common_speculative_get_xtree(spec.get(), s->id) != nullptr)) {
                 spec_cohort_st.skipped++;
-                return; // rows other than [sampled, draft...]: the split model does not hold
+                return; // rows other than [sampled, draft...]: the split model does not hold (XTREE already sizes uniform trees)
             }
             const bool fresh = std::find(drafting.begin(), drafting.end(), s) != drafting.end() && !s->spec_is_replay;
             spec_cohort::member m;

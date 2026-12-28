@@ -86,6 +86,31 @@ inline AmpCpuInfo amp_cpu_info() {
     return ci;
 }
 
+// Path of the running executable (Windows GetModuleFileNameW, POSIX /proc/self/exe).
+inline std::filesystem::path amp_self_executable_path(std::error_code & ec) {
+    ec.clear();
+#if defined(_WIN32)
+    std::vector<wchar_t> buf(512);
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD) buf.size());
+        if (n == 0) {
+            ec.assign((int) GetLastError(), std::system_category());
+            return {};
+        }
+        if (n < buf.size() - 1) {
+            return std::filesystem::path(std::wstring(buf.data(), n));
+        }
+        if (buf.size() >= 32768) {
+            ec.assign(ERROR_BUFFER_OVERFLOW, std::system_category());
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+#else
+    return std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+}
+
 // Default worker-thread count: physical cores in the affinity mask. Prints what it chose and why (once per call site).
 inline int amp_default_threads(const char * who) {
     const AmpCpuInfo ci = amp_cpu_info();

@@ -35,7 +35,9 @@ public:
     static bool legacy_defaults();
 
     static std::vector<int> discover_pool_cpus_for_test(bool smt);
-    static int default_pool_threads(size_t n_cpus);
+    // n_cpus: cpus the pool may use, after the host-core reserve; n_phys: physical cores before the reserve (0 = unknown),
+    // read only by LLAMA_MOE_CPU_THREADS_CAP=1 (default 0), which caps the result to clamp(n_phys/2, 1, 16)
+    static int default_pool_threads(size_t n_cpus, size_t n_phys = 0);
 
     llama_moe_og_cpu_pool();
     ~llama_moe_og_cpu_pool();

@@ -799,7 +799,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
                 rows[s] += used[m[k]] ? 0 : 1;
             }
         }
-        ok = ok && (!strict || !set_ok || set_ok(seqs));
+        ok = ok && (!set_ok || set_ok(seqs));
         if (ok && llama_verify_ragged_fits(rows, n_ubatch, ragged_rows_max, ragged_total_max)) {
             std::vector<int32_t> idxs;
             for (uint32_t s = 0; s < n_seqs; ++s) {
@@ -863,24 +863,42 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
-    // compat may admit seqs that can only share a ubatch of n_mixed_min or more tokens per seq: if the width came out
-    //   smaller (n_ubatch, position grid, a short seq), or set_ok rejects the seq list, keep the first seq alone
-    //   unless all seqs pass strict
-    if (strict && n_seqs > 1) {
-        const bool narrow = idxs_per_seq[0].size() < n_mixed_min;
-        bool set_bad = false;
-        if (!narrow && set_ok) {
-            std::vector<llama_seq_id> seqs;
-            for (uint32_t s = 0; s < n_seqs; ++s) {
-                const int32_t i0 = idxs_per_seq[s][0];
-                for (int32_t k = 0; k < batch.n_seq_id[i0]; ++k) {
-                    seqs.push_back(batch.seq_id[i0][k]);
-                }
+    // give the tokens of seqs [n_new, n_seqs) back to the pool
+    auto keep_seqs = [&](uint32_t n_new) {
+        for (uint32_t s = n_new; s < n_seqs; ++s) {
+            for (const int32_t idx : idxs_per_seq[s]) {
+                used[idx] = false;
+                --n_used;
             }
-            set_bad = !set_ok(seqs);
         }
+        n_seqs = n_new;
+    };
+
+    // set_ok rejects the seq list: keep the longest prefix that it accepts, at least the first seq
+    auto cut_to_set = [&]() {
+        std::vector<llama_seq_id> seqs;
+        std::vector<size_t>       ends;
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            const int32_t i0 = idxs_per_seq[s][0];
+            seqs.insert(seqs.end(), batch.seq_id[i0], batch.seq_id[i0] + batch.n_seq_id[i0]);
+            ends.push_back(seqs.size());
+        }
+        uint32_t n_new = n_seqs;
+        while (n_new > 1 && !set_ok(seqs)) {
+            --n_new;
+            seqs.resize(ends[n_new - 1]);
+        }
+        if (n_new < n_seqs) {
+            keep_seqs(n_new);
+            split_cut |= SPLIT_CUT_SET;
+        }
+    };
+
+    // compat may admit seqs that can only share a ubatch of n_mixed_min or more tokens per seq: if the width came out
+    //   smaller (n_ubatch, position grid, a short seq), keep the first seq alone unless all seqs pass strict
+    if (strict && n_seqs > 1 && idxs_per_seq[0].size() < n_mixed_min) {
         bool all_strict = true;
-        for (uint32_t s = 1; s < n_seqs && all_strict && (narrow || set_bad); ++s) {
+        for (uint32_t s = 1; s < n_seqs && all_strict; ++s) {
             const int32_t i0 = idxs_per_seq[s][0];
             for (int32_t k = 0; k < batch.n_seq_id[i0]; ++k) {
                 if (!strict(first_seq_id, batch.seq_id[i0][k])) {
@@ -890,15 +908,12 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             }
         }
         if (!all_strict) {
-            for (uint32_t s = 1; s < n_seqs; ++s) {
-                for (const int32_t idx : idxs_per_seq[s]) {
-                    used[idx] = false;
-                    --n_used;
-                }
-            }
-            n_seqs = 1;
-            split_cut |= narrow ? SPLIT_CUT_WIDTH : SPLIT_CUT_SET;
+            keep_seqs(1);
+            split_cut |= SPLIT_CUT_WIDTH;
         }
+    }
+    if (set_ok && n_seqs > 1) {
+        cut_to_set();
     }
 
     // if n_keep_tail > 0, keep only the seqs that either finish in this ubatch or have at least
@@ -968,37 +983,12 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
 
         // return the tokens of the deferred seqs back to the pool
-        for (uint32_t s = n_keep; s < n_seqs; ++s) {
-            for (const int32_t idx : idxs_per_seq[s]) {
-                used[idx] = false;
-                --n_used;
-            }
-        }
-
-        n_seqs = n_keep;
+        keep_seqs(n_keep);
     }
 
     // keep-tail may have deferred a member: it is a bystander now, so check the kept list again
-    if (strict && set_ok && n_seqs > 1 && (split_cut & SPLIT_CUT_TAIL)) {
-        std::vector<llama_seq_id> seqs;
-        bool all_strict = true;
-        for (uint32_t s = 0; s < n_seqs; ++s) {
-            const int32_t i0 = idxs_per_seq[s][0];
-            for (int32_t k = 0; k < batch.n_seq_id[i0]; ++k) {
-                seqs.push_back(batch.seq_id[i0][k]);
-                all_strict = all_strict && (s == 0 || strict(first_seq_id, batch.seq_id[i0][k]));
-            }
-        }
-        if (!all_strict && !set_ok(seqs)) {
-            for (uint32_t s = 1; s < n_seqs; ++s) {
-                for (const int32_t idx : idxs_per_seq[s]) {
-                    used[idx] = false;
-                    --n_used;
-                }
-            }
-            n_seqs = 1;
-            split_cut |= SPLIT_CUT_SET;
-        }
+    if (set_ok && n_seqs > 1 && (split_cut & SPLIT_CUT_TAIL)) {
+        cut_to_set();
     }
 
     // concat the per-sequence-set lists

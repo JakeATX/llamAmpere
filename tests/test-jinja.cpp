@@ -1841,6 +1841,12 @@ static void test_tests(testing & t) {
         "yes"
     );
 
+    test_template(t, "whole numbers above INT64_MAX keep their digits",
+        "{{ a }} {{ a|tojson }} {{ d|tojson }} {{ b }} {{ a > b }} {{ a == b }} {{ a is integer }} {{ a|string }}",
+        {{"a", UINT64_MAX}, {"b", INT64_MAX}, {"d", {{"id", (uint64_t) INT64_MAX + 1}}}},
+        "18446744073709551615 18446744073709551615 {\"id\": 9223372036854775808} 9223372036854775807 True False True 18446744073709551615"
+    );
+
     test_template(t, "is divisibleby -1 with INT64_MIN",
         "{{ x is divisibleby(-1) }}",
         {{"x", INT64_MIN}},

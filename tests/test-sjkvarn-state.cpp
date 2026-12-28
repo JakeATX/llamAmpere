@@ -751,6 +751,26 @@ static void exact_sink_case(llama_model * model) {
                         "exact checkpoint continuation is bit-identical at " + std::to_string(p));
             }
         }
+        // GH #297: CKMSG writes non-iSWA target checkpoints with PARTIAL_ONLY | SJ_EXACT. Restoring with
+        // PARTIAL_ONLY alone parses the "SJCK" magic as a stream count; trailer-peeking restores cleanly.
+        {
+            const llama_state_seq_flags ck_flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SJ_EXACT;
+            const auto ck_part = seq_state(ctx.get(), ck_flags);
+            g_last_error.clear();
+            require(llama_state_seq_set_data_ext(ctx.get(), ck_part.data(), ck_part.size(), 0,
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0,
+                    "GH #297: PARTIAL_ONLY alone rejects SJCK exact checkpoint");
+            require(g_last_error.find(std::to_string(LLAMA_SJ_KVARN_CKPT_MAGIC) + " streams") != std::string::npos,
+                    "GH #297: expected SJCK magic misread error, got: " + g_last_error);
+            const bool is_exact = llama_sj_kvarn_ckpt_sealed_end(ck_part.data(), ck_part.size(), nullptr) >= 0;
+            require(is_exact, "GH #297: trailer peek detects exact checkpoint");
+            const llama_state_seq_flags restore_flags =
+                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (is_exact ? LLAMA_STATE_SEQ_FLAGS_SJ_EXACT : 0);
+            require(llama_state_seq_set_data_ext(ctx.get(), ck_part.data(), ck_part.size(), 0, restore_flags) == ck_part.size(),
+                    "GH #297: restore exact checkpoint with trailer-peek flags");
+            require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n, -1), "GH #297: trim restored sequence");
+            require(seq_state(ctx.get()) == before, "GH #297: exact checkpoint restores prefix bytes");
+        }
         printf("OK: exact checkpoint n=%u restored twice with identical bytes and logits; invalid pending seal refused\n", n);
     }
 }
