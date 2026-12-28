@@ -12005,6 +12005,8 @@ build_graph:
     // [VGRAPH2C] cap: under the default only verify widths <= LLAMA_SPEC_VGRAPH_MAXW (default 8, 2..64) get their own kept graph;
     // wider verifies (hybrid n-gram rounds reach 32) use slot 0 as before, so host RAM stays bounded (~80 MiB per kept width).
     // An explicit LLAMA_SPEC_VGRAPH=1 keeps every width (unchanged opt-in behaviour).
+    // LLAMA_SPEC_VGRAPH_WIDE=1 (default off) also keeps 16, 24 and 32 rows, the steps of copy rounds (15, 23 and 31 drafted
+    // tokens and the sampled one). Other wide rounds are rare: a graph for each would cost host RAM and save little.
     int vgraph_maxw = LLAMA_PLAN_SLOTS_MAX;
     const bool vgraph_env = llama_context_vgraph_env_enabled(model, cparams, &vgraph_maxw, /*log_vgraph2c=*/ true);
     // DGRAPH (opt-in: LLAMA_DSPARK_DGRAPH=1): the DSpark drafter keeps one allocated graph per feature-inject row count
@@ -12053,7 +12055,12 @@ build_graph:
             const bool tree_live = mctx != nullptr && mctx->tree1seq_live(&ubatch);
             const int  slot_off  = tree_live ? 32 : 0;
             const int  max_w     = std::min(vgraph_maxw, (int) LLAMA_PLAN_SLOTS_MAX - slot_off);
-            const bool verify    = ubatch.n_tokens >= 2 && ubatch.n_tokens <= (uint32_t) max_w &&
+            static const bool wide_steps = [] {
+                const char * v = getenv("LLAMA_SPEC_VGRAPH_WIDE");
+                return v != nullptr && atoi(v) != 0;
+            }();
+            const bool wide      = wide_steps && !tree_live && (ubatch.n_tokens == 16 || ubatch.n_tokens == 24 || ubatch.n_tokens == 32);
+            const bool verify    = ubatch.n_tokens >= 2 && (ubatch.n_tokens <= (uint32_t) max_w || wide) &&
                     n_outputs == ubatch.n_tokens;
             want = verify ? (slot_off + (int) ubatch.n_tokens - 1) : 0;
         } else if (chain_plan_slots_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
