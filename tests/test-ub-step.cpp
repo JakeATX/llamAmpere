@@ -160,6 +160,124 @@ int main() {
         CHECK(llama_ub_step_next(1536, 512, true) == 1024);
         CHECK(llama_ub_step_next(2048, 512, true) == 1536);
     }
+    {
+        // GH #299 (Muse Glimmer 1.5 -np 2 --slot-ctx 262144,262144, LLAMA_UB_STEP_FINE=1):
+        // 13 full-attention KV tails of 135.90 MiB each (loanable 1767 MiB), owned_budget 1834 MiB.
+        // All 4 big tensors (2 per-stream masks + 2 FA solo-reserve nodes) are simultaneously live and > 135.90 MiB.
+        const size_t tail13 = llama_ub_align_down((size_t) (135.90 * MiB), align);
+        const std::vector<size_t> t13(13, tail13);
+        const size_t budget299 = 1834 * MiB;
+
+        // Faithful model of ggml_dyn_tallocr_alloc (ggml/src/ggml-alloc.c) for the overflow sentinel check.
+        auto sim_chunk_alloc = [&](const std::vector<size_t> & limits, const std::vector<size_t> & live_allocs,
+                size_t & out_owned_used, int & out_n_chunks) -> std::vector<size_t> {
+            struct blk { size_t off; size_t sz; };
+            struct chk { std::vector<blk> free_b; size_t max_sz = 0; };
+            std::vector<chk> chunks;
+            for (size_t cap : limits) {
+                chk ch;
+                ch.free_b.push_back({0, cap});
+                chunks.push_back(ch);
+            }
+            for (size_t sz : live_allocs) {
+                const size_t asz = llama_ub_align_up(sz, align);
+                int best_c = -1;
+                int64_t best_reuse = INT64_MIN;
+                for (int c = 0; c < (int) chunks.size(); ++c) {
+                    if (chunks[c].free_b.empty()) { continue; }
+                    const blk & b = chunks[c].free_b.back();
+                    const int64_t reuse = (int64_t) chunks[c].max_sz - (int64_t) b.off - (int64_t) asz;
+                    const bool better_reuse = best_reuse < 0 && reuse > best_reuse;
+                    const bool better_fit = reuse >= 0 && reuse < best_reuse;
+                    if (b.sz >= asz && (better_reuse || better_fit)) {
+                        best_c = c;
+                        best_reuse = reuse;
+                    }
+                }
+                if (best_c == -1) {
+                    chk ch;
+                    ch.free_b.push_back({0, SIZE_MAX / 2});
+                    chunks.push_back(ch);
+                    best_c = (int) chunks.size() - 1;
+                }
+                blk & b = chunks[best_c].free_b.back();
+                const size_t off = b.off;
+                b.off += asz;
+                b.sz -= asz;
+                if (b.sz == 0) { chunks[best_c].free_b.pop_back(); }
+                if (off + asz > chunks[best_c].max_sz) { chunks[best_c].max_sz = off + asz; }
+            }
+            out_n_chunks = (int) chunks.size();
+            out_owned_used = chunks.size() >= limits.size() ? chunks[limits.size() - 1].max_sz : 0;
+            std::vector<size_t> maxes;
+            for (const auto & ch : chunks) { maxes.push_back(ch.max_sz); }
+            return maxes;
+        };
+
+        // 1536 rows: compute 2694.47 MiB, largest 768 MiB -> old plan picks 13 x 135.90 + 1 x 1199.61 MiB.
+        const size_t bytes1536 = (size_t) (2694.47 * MiB);
+        const size_t largest1536 = 768 * MiB;
+        const size_t c1536 = 408 * MiB + 256; // 24 MiB dst + 384 MiB solo_cap + 256 B alignment
+        const size_t live1536 = 2 * largest1536 + 2 * c1536; // 2352 MiB + 512 B
+        const auto old1536 = llama_ub_loan_plan_mixed(bytes1536, largest1536, align, t13, budget299);
+        CHECK(old1536.ok && old1536.n_kv == 13 && old1536.n_owned == 1 && old1536.n_total == 14);
+        CHECK(old1536.owned_chunk > 1199 * MiB && old1536.owned_chunk < 1200 * MiB);
+        // Reproduces exact GH #299 chunk 14 overflow: 1233125632 bytes.
+        {
+            std::vector<size_t> limits(13, old1536.chunk);
+            limits.push_back(old1536.owned_chunk);
+            size_t owned_used = 0; int n_chunks = 0;
+            const auto maxes = sim_chunk_alloc(limits, { largest1536, c1536, largest1536, c1536 }, owned_used, n_chunks);
+            CHECK(n_chunks == 15);
+            CHECK(maxes[14] == 1233125632ULL);
+        }
+        // With min_owned = live1536 (2352 MiB > 1834 MiB budget), mixed plan declines cleanly.
+        CHECK(!llama_ub_loan_plan_mixed(bytes1536, largest1536, align, t13, budget299, 16, 2, live1536).ok);
+        auto fit1536 = old1536;
+        CHECK(!llama_ub_loan_mixed_fit_owned(fit1536, live1536, align, budget299));
+
+        // 1024 rows: 512 MiB per-stream masks + 400 MiB + 256 B FA nodes -> exact chunk 14 = 1375732224 bytes.
+        {
+            const size_t m1024 = 512 * MiB;
+            const size_t c1024 = 400 * MiB + 256;
+            const size_t live1024 = 2 * m1024 + 2 * c1024; // 1824 MiB + 512 B
+            std::vector<size_t> limits(13, tail13);
+            limits.push_back(llama_ub_align_up(m1024 + (m1024 >> 2), align)); // 640 MiB
+            size_t owned_used = 0; int n_chunks = 0;
+            const auto maxes = sim_chunk_alloc(limits, { m1024, c1024, m1024, c1024 }, owned_used, n_chunks);
+            CHECK(n_chunks == 15);
+            CHECK(maxes[14] == 1375732224ULL);
+            // If budget holds 1824 MiB + 512 B, raising owned_chunk fits cleanly with 14 chunks.
+            const auto ok1024 = llama_ub_loan_plan_mixed(2050 * MiB, m1024, align, t13, budget299, 16, 2, live1024);
+            CHECK(ok1024.ok && ok1024.owned_chunk >= live1024 && ok1024.owned_chunk <= budget299);
+            std::vector<size_t> ok_limits(ok1024.n_kv, ok1024.chunk);
+            ok_limits.push_back(ok1024.owned_chunk);
+            const auto ok_maxes = sim_chunk_alloc(ok_limits, { m1024, c1024, m1024, c1024 }, owned_used, n_chunks);
+            CHECK(n_chunks == (int) ok_limits.size() && ok_maxes.back() <= ok1024.owned_chunk);
+        }
+
+        // 768 rows: 384 MiB per-stream masks + 396 MiB + 256 B FA nodes -> exact chunk 14 = 1233125888 bytes.
+        {
+            const size_t m768 = 384 * MiB;
+            const size_t c768 = 396 * MiB + 256;
+            const size_t live768 = 2 * m768 + 2 * c768; // 1560 MiB + 512 B
+            std::vector<size_t> limits(13, tail13);
+            limits.push_back(llama_ub_align_up(c768 + (c768 >> 2), align)); // 495 MiB
+            size_t owned_used = 0; int n_chunks = 0;
+            const auto maxes = sim_chunk_alloc(limits, { m768, c768, m768, c768 }, owned_used, n_chunks);
+            CHECK(n_chunks == 15);
+            CHECK(maxes[14] == 1233125888ULL);
+            // Dry-run raises owned_chunk via llama_ub_loan_mixed_fit_owned and regrade preserves it.
+            auto p768 = llama_ub_loan_plan_mixed(1760 * MiB, c768, align, t13, budget299);
+            CHECK(p768.ok && p768.owned_chunk < live768);
+            CHECK(llama_ub_loan_mixed_fit_owned(p768, live768, align, budget299));
+            CHECK(p768.owned_chunk >= live768 && p768.owned_chunk <= budget299);
+            CHECK(llama_ub_loan_regrade(p768, p768.n_kv, align, budget299));
+            CHECK(p768.owned_chunk >= live768);
+            // And regrade with fewer KV chunks keeps big >= live768 (still declining if budget is exceeded).
+            CHECK(!llama_ub_loan_regrade(p768, 1, align, 1000 * MiB));
+        }
+    }
     if (n_fail) {
         fprintf(stderr, "test-ub-step: %d failures\n", n_fail);
         return 1;

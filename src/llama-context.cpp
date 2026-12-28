@@ -16210,21 +16210,76 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     if (!plan.ok) {
         return false;
     }
+    size_t fit_c = 0;
+    for (size_t u : tails) { fit_c += u / plan.chunk; }
+    const size_t max_kv = max_chunks >= 3 ? std::min(fit_c, max_chunks - 2) : 0;
+    const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
     // fork (Q4ARCH-G4): Qwen4 keeps res_hc (128 MiB) live beside ffn_down_exps (256 MiB); size the owned chunk up to
     // owned_budget and borrow all available KV tails (0 extra VRAM) so mixed-chunk packing never overflows.
     size_t desired_owned = plan.owned_chunk;
     if (q4_mix_fill && plan.mixed) {
-        size_t fit_c = 0;
-        for (size_t u : tails) { fit_c += u / plan.chunk; }
-        const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
         const size_t big_floor = llama_ub_align_up(2 * largest + (largest >> 1), alignment);
         if (owned_cap >= plan.owned_chunk) {
             desired_owned = std::min(owned_cap, std::max(plan.owned_chunk, big_floor));
             plan.owned_chunk = desired_owned;
         }
-        plan.n_kv = std::min(fit_c, max_chunks - 2);
+        plan.n_kv = max_kv;
         plan.n_total = plan.n_kv + 1;
     }
+    // Dry-run the exact graph allocator before borrowing KV tails or releasing the current compute buffer.
+    // A mixed plan can carry multiple simultaneously live tensors larger than a KV chunk (e.g. multi-stream
+    // masks and flash-attn solo reserves), which must all coexist inside the single owned chunk.
+    auto dry_run_mixed = [&](size_t dry_kv, size_t & owned_need, int & used_n) -> bool {
+        if (!sched || dry_kv == 0) {
+            owned_need = 0;
+            used_n = 0;
+            return false;
+        }
+        std::vector<size_t> limits(dry_kv, plan.chunk);
+        limits.push_back(owned_cap);
+        std::vector<size_t> used(limits.size(), 0);
+        used_n = 0;
+        const bool ok = ggml_backend_sched_plan_fits_buffers(sched.get(), backend, limits.data(), (int) limits.size(), used.data(), &used_n);
+        owned_need = used.back();
+        return ok;
+    };
+    if (sched) {
+        if (plan.mixed) {
+            size_t owned_need = 0;
+            int used_n = 0;
+            size_t dry_kv = plan.n_kv;
+            bool dry_ok = dry_run_mixed(dry_kv, owned_need, used_n);
+            if (!dry_ok && plan.n_kv < max_kv) {
+                dry_kv = max_kv;
+                dry_ok = dry_run_mixed(dry_kv, owned_need, used_n);
+                if (dry_ok) {
+                    plan.n_kv = max_kv;
+                    plan.n_total = max_kv + 1;
+                }
+            }
+            if (!dry_ok || !llama_ub_loan_mixed_fit_owned(plan, owned_need, alignment, owned_budget)) {
+                if (why) {
+                    snprintf(buf, sizeof(buf), "mixed plan does not fit in dry-run allocator (%d chunks vs %zu, %zu KV x %.0f MiB, owned need %.0f MiB vs budget %.0f MiB)",
+                            used_n, dry_kv + 1, dry_kv, plan.chunk / 1048576.0, owned_need / 1048576.0, owned_budget / 1048576.0);
+                    *why = buf;
+                }
+                return false;
+            }
+        } else {
+            std::vector<size_t> limits(plan.n_total, plan.chunk);
+            std::vector<size_t> used(limits.size(), 0);
+            int used_n = 0;
+            if (!ggml_backend_sched_plan_fits_buffers(sched.get(), backend, limits.data(), (int) limits.size(), used.data(), &used_n)) {
+                if (why) {
+                    snprintf(buf, sizeof(buf), "equal plan does not fit in dry-run allocator (%d chunks vs %zu of %.0f MiB)",
+                            used_n, plan.n_total, plan.chunk / 1048576.0);
+                    *why = buf;
+                }
+                return false;
+            }
+        }
+    }
+    const size_t checked_kv = plan.n_kv;
     const size_t want_kv = plan.mixed ? plan.n_kv : plan.n_total;
     auto cancel_cb = [](void * user) { static_cast<llama_context *>(user)->ub_loan_end(); };
     auto views = cache->scratch_borrow(buft, plan.chunk, want_kv, 0, guard, cancel_cb, this);
@@ -16247,8 +16302,22 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
         }
         return false;
     }
+    if (sched && plan.mixed && plan.n_kv < checked_kv) {
+        size_t owned_need = 0;
+        int used_n = 0;
+        if (!dry_run_mixed(plan.n_kv, owned_need, used_n) ||
+                !llama_ub_loan_mixed_fit_owned(plan, owned_need, alignment, owned_budget)) {
+            if (main_borrowed) { cache->scratch_release(); }
+            if (peer_borrowed) { peer_cache->scratch_release(); }
+            if (why) {
+                snprintf(buf, sizeof(buf), "regraded mixed plan does not fit (%zu of %zu KV x %.0f MiB, %d chunks vs %zu, owned need %.0f MiB vs budget %.0f MiB)",
+                        plan.n_kv, planned_kv, plan.chunk / 1048576.0, used_n, plan.n_total, owned_need / 1048576.0, owned_budget / 1048576.0);
+                *why = buf;
+            }
+            return false;
+        }
+    }
     if (q4_mix_fill && plan.mixed) {
-        const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
         if (owned_cap >= plan.owned_chunk) {
             plan.owned_chunk = std::min(owned_cap, std::max(plan.owned_chunk, desired_owned));
         }

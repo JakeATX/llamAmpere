@@ -6368,6 +6368,19 @@ bool ggml_backend_sched_set_buffers(ggml_backend_sched_t sched, ggml_backend_t b
     return ggml_gallocr_set_buffers(sched->galloc, backend_index, buffers, n_buffers);
 }
 
+bool ggml_backend_sched_plan_fits_buffers(ggml_backend_sched_t sched, ggml_backend_t backend,
+        const size_t * chunk_limits, int n_chunks, size_t * chunk_used, int * n_chunks_used) {
+    if (!sched || !backend || !chunk_limits || n_chunks <= 0 || sched->is_alloc || sched->graph.n_nodes <= 0) {
+        return false;
+    }
+    const int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    if (backend_index < 0 || backend_index >= sched->n_backends) {
+        return false;
+    }
+    return ggml_gallocr_plan_fits_limits(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids,
+            backend_index, chunk_limits, n_chunks, chunk_used, n_chunks_used);
+}
+
 uint64_t ggml_backend_sched_get_alloc_epoch(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return ggml_gallocr_get_epoch(sched->galloc) + (sched->plan_gen << 40);
