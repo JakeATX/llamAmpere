@@ -510,6 +510,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-mtp-state NAME test-mtp-draft-ring-restore ARGS --draft-ring-restore-only)
     llama_test(test-mtp-state NAME test-mtp-chain-merge ARGS --chain-merge-only)
     llama_test(test-mtp-state NAME test-mtp-draft-failure ARGS --draft-failure-only)
+    llama_test(test-mtp-state NAME test-mtp-nan-state ARGS --nan-state-only)
     llama_test(test-mtp-state NAME test-gemma4-device-feedback ARGS --gemma4-feedback-only)
     llama_test(test-mtp-state NAME test-kv-empty-seq-restore ARGS --empty-seq-restore-only)
     # [S2-BORROW] explicit KV copy completion, with and without the copy-only reserve skip

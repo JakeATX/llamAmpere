@@ -4556,6 +4556,45 @@ static void run_draft_simple_embd(llama_model * model) {
     printf("PASS draft model: an embedding batch reaches the draft context with its rows and positions\n");
 }
 
+static void run_nan_state(llama_model * model) {
+    // a sequence whose recurrent state became NaN and was removed must not reach the next prompt in its place:
+    // clearing the state by a product with 0 keeps NaN
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 256;
+    cp.n_batch = cp.n_ubatch = 64;
+    cp.n_seq_max = 1;
+    cp.n_threads = cp.n_threads_batch = 2;
+    llama_context_ptr ctx(llama_init_from_model(model, cp));
+    llama_context_ptr ref(llama_init_from_model(model, cp));
+    require(ctx && ref, "create the NaN state contexts");
+    const int32_t n_rows = 8;
+    const std::vector<float> rows((size_t) n_rows * n_embd, NAN);
+    {
+        common_batch batch(ctx.get());
+        for (int32_t i = 0; i < n_rows; ++i) {
+            const llama_pos pos[GGML_MROPE_SECTIONS] = { i, i, i, 0 };
+            batch.add_embd({ rows.data() + (size_t) i * n_embd, 1, n_embd }, pos, 0, i + 1 == n_rows);
+        }
+        require(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode the NaN rows");
+    }
+    const auto prompt = [&](llama_context * c, llama_pos p0) {
+        common_batch batch(c);
+        for (llama_pos i = 0; i < n_rows; ++i) {
+            batch.add(token_at(i), p0 + i, 0, i + 1 == n_rows);
+        }
+        require(llama_process(c, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode the prompt");
+        const float * logits = llama_get_logits_ith(c, -1);
+        require(logits != nullptr, "logits of the prompt");
+        return std::vector<float>(logits, logits + n_vocab);
+    };
+    require(std::isnan(prompt(ctx.get(), n_rows)[0]), "the sequence holds a NaN state");
+    require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1), "remove the sequence");
+    const auto got = prompt(ctx.get(), 0), want = prompt(ref.get(), 0);
+    require(std::isfinite(want[0]) && std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+            "after a removed NaN sequence a prompt gives the logits of a fresh context");
+    printf("PASS NaN state: the next prompt starts from a clean recurrent state\n");
+}
+
 static void model_ampere_reserve(ggml_cgraph * graph, const char * phase) {
     // Replay CPU placement with the Ampere attention allocation size; this does not measure a CUDA scheduler.
     struct model_state { bool supported = true; } state;
@@ -5707,6 +5746,12 @@ int main(int argc, char ** argv) {
             const bool recurrent[] = { true, false, false };
             gguf_set_arr_data(saver.gguf_ctx, saver.llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(), GGUF_TYPE_BOOL, recurrent, 3);
             saver.save(argv[2]);
+            llama_model_free(model);
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--nan-state-only") == 0) {
+            run_nan_state(model);
             llama_model_free(model);
             llama_backend_free();
             return 0;
