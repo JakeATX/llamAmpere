@@ -596,6 +596,12 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# a pooling type that does not exist (-1 in older saved files) counts as not set; ergo is refused by name
+llama_build(test-pooling-unset.cpp)
+add_dependencies(test-pooling-unset test-llama-archs) # the generate-models fixture runs it
+llama_test(test-pooling-unset LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-pooling-unset PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # several sequences in one stream of a sliding-window cache, a batch of several ubatches: every token sees its whole window
 llama_build(test-kv-swa-split.cpp)
 add_dependencies(test-kv-swa-split test-llama-archs) # the generate-models fixture runs it
