@@ -3168,9 +3168,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 }
             }
             // An earlier fit of this start was refused at this context. The cells that would move are the same at every prompt
-            // batch, except in a sliding-window cache, which holds the batch, too.
+            // batch, except in a sliding-window cache, which holds the batch, too. With experts the free host memory depends on
+            // how many of them the fit leaves there.
             const bool said = no_host_room_ctx != nullptr && *no_host_room_ctx == (int64_t) cparams_before.n_ctx;
-            if (!whole() && !(said && kvgpu_info.n_swa == 0)) {
+            if (!whole() && !(said && kvgpu_info.n_swa == 0 && kvgpu_info.n_expert == 0)) {
                 llama_kv_tier_set_host_short(0, 0);
                 fit_again(true, true);
                 refit = true;
