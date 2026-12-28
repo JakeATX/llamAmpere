@@ -3024,8 +3024,15 @@ struct server_slot {
 
     bool spec_grammar_only = false; // forced text is the only source of drafts: slots without a grammar run as without speculation
 
+    // probabilities after the sampling chain exist only for a token that the chain itself draws, not for the tokens of a
+    // drafted round: such a request takes plain steps and the sampler of a request without drafting. The drafter still
+    // follows its tokens, so that the next request of this slot can draft
+    static bool wants_post_probs(const server_task & t) {
+        return t.params.sampling.n_probs > 0 && t.params.post_sampling_probs;
+    }
+
     bool can_speculate_for(const server_task & t) const {
-        return !!spec && !spec_media && (!spec_grammar_only || !t.params.sampling.grammar.empty());
+        return !!spec && !spec_media && (!spec_grammar_only || !t.params.sampling.grammar.empty()) && !wants_post_probs(t);
     }
 
 
@@ -3081,7 +3088,7 @@ struct server_slot {
     int get_n_draft_max() const {
         GGML_ASSERT(task);
 
-        if (!can_speculate()) {
+        if (!can_speculate() || wants_post_probs(*task)) {
             return 0;
         }
 
@@ -9450,6 +9457,9 @@ private:
                 }
             }
             const bool need_pre_sample_logits = (task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs);
+            if (slot.can_speculate() && server_slot::wants_post_probs(task)) {
+                SLT_INF(slot, "%s", "post_sampling_probs: this request runs without drafting\n");
+            }
 
             bool use_backend_sampling = true;
 

@@ -265,3 +265,54 @@ def test_draft_token_probs():
         assert abs(tok_draft["logprob"] - tok_no_draft["logprob"]) < 0.25
     # real logprobs are not all exactly 0.0 (prob 1.0)
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
+
+
+@pytest.mark.parametrize("post_sampling_probs", [False, True])
+def test_draft_probs_match_no_draft(post_sampling_probs):
+    # with a drafter every token must have as many candidates, with the same values, as without one; probabilities after
+    # the sampling chain do not exist for drafted tokens, so that request (and only that one) runs without drafting
+    global server
+    plain = {
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.0,
+        "n_predict": 32,
+    }
+    request = {
+        **plain,
+        "temperature": 1.0 if post_sampling_probs else 0.0,
+        "top_k": 40,
+        "top_p": 1.0,
+        "min_p": 0.0,
+        "seed": 4242,
+        "n_probs": 5,
+        "post_sampling_probs": post_sampling_probs,
+    }
+    top, val = ("top_probs", "prob") if post_sampling_probs else ("top_logprobs", "logprob")
+
+    server.model_draft = None  # disable draft model
+    server.spec_type = None
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    want = res.body["completion_probabilities"]
+    server.stop()
+
+    create_server()
+    server.start()
+    res = server.make_request("POST", "/completion", data=request)
+    assert res.status_code == 200
+    draft_n = res.body["timings"].get("draft_n", 0)
+    got = res.body["completion_probabilities"]
+
+    assert len(got) == len(want)
+    for a, b in zip(got, want):
+        assert a["id"] == b["id"]
+        assert len(a[top]) == len(b[top]) == 5
+        assert abs(a[val] - b[val]) < 0.05
+        assert all(abs(x[val] - y[val]) < 0.05 for x, y in zip(a[top], b[top]))
+    assert (draft_n > 0) == (not post_sampling_probs)
+
+    # the next request of the same chat drafts again
+    res = server.make_request("POST", "/completion", data=plain)
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n"] > 0
