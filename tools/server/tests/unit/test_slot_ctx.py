@@ -114,7 +114,8 @@ def test_unknown_id_slot_finds_its_chat():
     assert c.body["id_slot"] == b.body["id_slot"]
 
 
-def test_long_prompt_routes_to_long_slot_despite_lcp():
+def test_long_prompt_routes_to_long_slot_despite_lcp(monkeypatch):
+    monkeypatch.setenv("LLAMA_SLOT_CTX_SWAP", "0")  # fixed caps: an idle slot does not take over the long one's size
     server.start()
     base = prompt_of(300)
     res = complete(base, id_slot=1)
@@ -147,7 +148,8 @@ def test_busy_long_slot_defers_not_errors():
         assert res.body["id_slot"] == 0
 
 
-def test_headroom_is_fixed_not_n_predict():
+def test_headroom_is_fixed_not_n_predict(monkeypatch):
+    monkeypatch.setenv("LLAMA_SLOT_CTX_SWAP", "0")  # fixed caps: an idle slot does not take over the long one's size
     # a large n_predict does not push a short prompt onto the long slot
     server.start()
     res = complete(prompt_of(200), n_predict=2000)
