@@ -38,6 +38,10 @@ int main(int argc, char ** argv) {
     const auto next = [&](const uint32_t n) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % n; };
 
     constexpr int n_batch = 512;
+    // rows with a missing cell were off by 0.0036 and more. A card has other kernels for one row than for a batch: up to 0.0016 with every cell
+    // there (LLAMA_INKKV_SWA_CHECK), the CPU 0.0006
+    const bool   on_card = params.n_gpu_layers != 0 && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+    const double limit   = on_card ? 0.0025 : 0.0008;
     struct round_kind {
         int users;  // sequences that draft, the others read prompts
         int drafts; // each
@@ -100,7 +104,7 @@ int main(int argc, char ** argv) {
                         m = std::max(m, (double) std::fabs(w[v]));
                     }
                     ++rows;
-                    wrong  += d/m > 0.0008;
+                    wrong  += d/m > limit;
                     largest = std::max(largest, d/m);
                 }
             };
