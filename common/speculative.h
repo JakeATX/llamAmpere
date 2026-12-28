@@ -216,8 +216,9 @@ bool common_speculative_supports_process_range(const common_speculative * spec);
 
 // --spec-grammar-forced without a draft model: true when forced text is the only source of drafts
 bool common_speculative_grammar_only(const common_speculative * spec);
-// true when a draft that the drafters left empty may be filled with forced text; n_forced > 0 records such a draft of seq_id
-bool common_speculative_note_forced(common_speculative * spec, llama_seq_id seq_id, int32_t n_forced);
+// true when a draft that the drafters left empty may be filled with forced text; n_forced > 0 records such a draft of seq_id,
+// n_rows its length with filler
+bool common_speculative_note_forced(common_speculative * spec, llama_seq_id seq_id, int32_t n_forced, int32_t n_rows = 0);
 bool common_speculative_process_range(common_speculative * spec, const common_batch & batch, int32_t first, int32_t count);
 // [PREFILLFAST] LLAMA_MTP_B1_HANDOFF=1: the MTP helper can catch up per ubatch from the target's device rows
 bool common_speculative_handoff_enabled(const common_speculative * spec);

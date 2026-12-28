@@ -4452,17 +4452,19 @@ public:
 
     // Decides whether this round verifies the forced text of its drafts, and gives two users the same number of rows.
     // The filler is checked like any draft token and is refused where the model does not write it.
-    void forced_text_round(const std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting) {
+    void forced_text_round(const std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting, const std::vector<int32_t> & row_budget) {
         const int n     = (int) generating.size();
         const int width = forced_gate.width(n);
         size_t n_most = 0;
         double tokens = 0.0;
-        bool   fits   = drafting.size() == generating.size();
+        // a row budget may have taken a user out of this round after forced_text_begin(), or left too few rows for the filler
+        const bool same = forced_last.users == n;
+        bool   fits   = same && drafting.size() == generating.size();
         for (const server_slot * s : drafting) {
             const size_t len = std::min<size_t>(s->spec_draft.size(), width);
             n_most  = std::max(n_most, len);
             tokens += 1.0 + common_forced_gate::share(s->forced_hit, s->forced_tried)*len;
-            fits   &= n == 1 || !s->spec_is_replay;
+            fits   &= n == 1 || (!s->spec_is_replay && (row_budget[s->id] < 0 || row_budget[s->id] >= width));
         }
         const bool yes = n_most > 0 && fits && forced_gate.worth(n, tokens);
         for (server_slot * s : drafting) {
@@ -4474,6 +4476,13 @@ public:
             while (yes && n > 1 && (int) s->spec_draft.size() < width) {
                 s->spec_draft.push_back(s->spec_draft.empty() ? s->sampled : s->spec_draft.back());
             }
+            s->stats.n_grammar_forced += s->forced_now;
+            if (!s->spec_draft.empty()) { // also for filler alone: some of it can be accepted
+                common_speculative_note_forced(spec.get(), s->id, s->forced_now, (int32_t) s->spec_draft.size());
+            }
+        }
+        if (!same) {
+            forced_last.users = 0; // not timed
         }
         if (yes) {
             forced_last.kind     = common_forced_gate::FORCED;
@@ -13278,11 +13287,13 @@ private:
                     }
                     const bool first_grammar = s->stats.t_grammar_us == 0;
                     const auto gs = common_sampler_grammar_draft(s->smpl.get(), vocab, s->spec_draft, s->spec_draft_q, n_max, grammar_draft_vocab, fill_empty);
-                    if (gs.n_forced > 0 && gs.n_forced == (int32_t) s->spec_draft.size()) {
-                        common_speculative_note_forced(spec.get(), s->id, gs.n_forced);
+                    s->stats.n_grammar_cut += gs.n_cut;
+                    if (!s->spec_grammar_only) { // else counted in forced_text_round(), which may drop it
+                        if (gs.n_forced > 0 && gs.n_forced == (int32_t) s->spec_draft.size()) {
+                            common_speculative_note_forced(spec.get(), s->id, gs.n_forced);
+                        }
+                        s->stats.n_grammar_forced += gs.n_forced;
                     }
-                    s->stats.n_grammar_cut    += gs.n_cut;
-                    s->stats.n_grammar_forced += gs.n_forced;
                     s->stats.t_grammar_us     += gs.t_us;
                     if (gs.n_cut > 0 || gs.n_forced > 0) {
                         common_speculative_discard_log(spec.get(), s->id); // the drafter's (q, token) rows no longer describe this draft
@@ -13294,7 +13305,7 @@ private:
             }
 
             if (common_speculative_grammar_only(spec.get())) {
-                forced_text_round(generating, drafting);
+                forced_text_round(generating, drafting, draft_budget);
             }
 
             // fixed-width multi-user draft cohort (LLAMA_SPEC_COHORT=1, default off): one shared verify width per round
@@ -17668,16 +17679,18 @@ private:
                 n_accepted--;
             }
             slot.spec_is_replay = false;
+            size_t n_accepted_shown = n_accepted;
             if (slot.spec_grammar_only) {
+                n_accepted_shown   = std::min<size_t>(n_accepted, slot.forced_now); // filler is no draft
                 slot.forced_tried += slot.forced_now;
-                slot.forced_hit   += std::min<int64_t>(n_accepted, slot.forced_now);
+                slot.forced_hit   += (int64_t) n_accepted_shown;
                 slot.forced_now    = 0;
             }
 
             slot.stats.update_gen_last();
 
             // update how many tokens out of those tested were accepted
-            slot.stats.n_draft_accepted += n_accepted;
+            slot.stats.n_draft_accepted += n_accepted_shown;
             slot.stats.n_draft_verif_steps += 1;
 
             {

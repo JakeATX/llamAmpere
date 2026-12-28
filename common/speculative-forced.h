@@ -106,7 +106,7 @@ struct common_forced_gate {
         if (!gate) {
             return true;
         }
-        if (s.left == 0 && s.since >= N_REFRESH && s.n == 0) {
+        if (s.left == 0 && s.since >= N_REFRESH) {
             s.left  = N_LEARN;
             s.since = 0;
         }

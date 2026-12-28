@@ -11024,16 +11024,17 @@ bool common_speculative_grammar_only(const common_speculative * spec) {
     return spec && spec->impls.size() == 1 && spec->impls[0]->type == COMMON_SPECULATIVE_TYPE_GRAMMAR;
 }
 
-bool common_speculative_note_forced(common_speculative * spec, llama_seq_id seq_id, int32_t n_forced) {
+bool common_speculative_note_forced(common_speculative * spec, llama_seq_id seq_id, int32_t n_forced, int32_t n_rows) {
+    n_rows = std::max(n_rows, n_forced);
     if (!spec || spec->impls.empty() || spec->impls.back()->type != COMMON_SPECULATIVE_TYPE_GRAMMAR) {
         return false;
     }
-    if (n_forced > 0) {
+    if (n_rows > 0) {
         auto * impl = spec->impls.back().get();
-        impl->n_gen_drafts++;
+        impl->n_gen_drafts += n_forced > 0;
         impl->n_gen_tokens += n_forced;
         spec->impl_last[seq_id]               = impl;
-        spec->dparams[seq_id].round_draft_len = n_forced;
+        spec->dparams[seq_id].round_draft_len = n_rows;
     }
     return true;
 }
