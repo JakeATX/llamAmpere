@@ -23,8 +23,11 @@
 //      one decode per seq. LLAMA_TEST_LANES_ROUNDS=N sets the rounds per configuration (default 60), _SEED the first seed.
 //      LLAMA_TEST_LANES_LAYERS=N compares only the rows of the first N recurrent layers and no logits: for a real model on
 //      a card, where the width of a batch changes the rounding and the difference grows with the depth.
-//      LLAMA_TEST_LANES_RANDOM=replay runs only E, F and G (also for models without replay lanes), =copies only G with
+//      LLAMA_TEST_LANES_RANDOM=replay runs only E, F, G and I (also for models without replay lanes), =copies only G and I with
 //      gdn_replay off (1 + n_rs_seq states per seq).
+//   I. the ubatches of one batch are tried in order before the first one runs. In that trial a seq leaves its cell, and a copied
+//      seq of the next ubatch gets it: the cell still holds the first seq and must not be marked as cleared.
+//      Here and before every joint batch of G the trial alone is also run: it must leave the whole cell table as it was.
 // With LLAMA_GDN_REPLAY_SHORT=1 in the environment the test also runs a third child, lanes on with
 // LLAMA_GDN_REPLAY_SHORT_JOIN=0 (short rounds split), and needs: off == split == joined (logits) and more joint
 // ubatches when joined than split.
@@ -33,9 +36,11 @@
 #include "common.h"
 #include "llama.h"
 
+#include "../src/llama-batch.h"
 #include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
 #include "../src/llama-memory-recurrent.h"
+#include "../src/llama-model.h"
 
 #include <algorithm>
 #include <climits>
@@ -67,6 +72,58 @@ static llama_memory_recurrent * get_recr(llama_context * ctx) {
         return h->get_mem_recr();
     }
     return dynamic_cast<llama_memory_recurrent *>(mem);
+}
+
+// all that says which rows of the memory belong to which seq
+static std::vector<std::pair<const char *, std::vector<int64_t>>> cell_table(const llama_memory_recurrent & m) {
+    std::vector<std::pair<const char *, std::vector<int64_t>>> t;
+    auto add = [&](const char * name, const auto & v) {
+        t.emplace_back(name, std::vector<int64_t>(v.begin(), v.end()));
+    };
+    std::vector<int64_t> v;
+    for (const auto & c : m.cells) {
+        v.insert(v.end(), { c.pos, c.src, c.src0, c.tail, (int64_t) c.rs_max, (int64_t) c.seq_id.size() });
+        v.insert(v.end(), c.seq_id.begin(), c.seq_id.end());
+    }
+    add("cells", v);
+    v = { (int64_t) m.head, (int64_t) m.used, (int64_t) m.n, m.rs_z };
+    add("head, used, n, rs_z", v);
+    v.clear();
+    for (const auto & f : m.fast_verify) {
+        v.insert(v.end(), { f.active, f.cell, f.base_plane, f.head_plane, f.ingr_plane, (int64_t) f.n_tokens, (int64_t) f.pending_rb, (int64_t) f.flushed_rb, f.pos_end });
+    }
+    add("fast_verify", v);
+    add("rs_idx",       m.rs_idx);
+    add("rs_valid",     m.rs_valid);
+    add("rs_keep_n",    m.rs_keep_n);
+    add("rs_base",      m.rs_base);
+    add("rs_off",       m.rs_off);
+    add("replay_len",   m.replay_len);
+    add("ckpt_span",    m.ckpt_span);
+    add("s_stale",      m.s_stale);
+    add("fast_s_plane", m.fast_s_plane);
+    return t;
+}
+
+// splits the batch as llama_decode does, which tries its ubatches on the cell table, but runs none of them
+static bool trial_keeps_table(llama_context * ctx, const llama_batch & batch, std::string & what) {
+    const llama_model * model = llama_get_model(ctx);
+    llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
+    llama_batch_compat compat(ctx, batch);
+    const auto before = cell_table(*get_recr(ctx));
+    if (!balloc.init(*compat.batch_ext, model->vocab, true) ||
+            ctx->get_memory()->init_batch(balloc, llama_n_ubatch(ctx), false)->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        what = "trial of the ubatches failed";
+        return false;
+    }
+    const auto after = cell_table(*get_recr(ctx));
+    for (size_t i = 0; i < before.size(); ++i) {
+        if (before[i].second != after[i].second) {
+            what = std::string(before[i].first) + " after the trial of the ubatches";
+            return false;
+        }
+    }
+    return true;
 }
 
 static llama_context * make_ctx(const common_params & params, llama_model * model, uint32_t n_ubatch, bool unified = false, int n_seqs = N_SEQS) {
@@ -554,8 +611,11 @@ static bool run_random(const common_params & params, llama_model * model, int n_
             pos[q] += (llama_pos) n[q];
             last[q] = n[q] > 0 ? n[q] : last[q];
         }
-        ok = ok && (batch.n_tokens == 0 || llama_decode(cj.get(), batch) == 0);
         double diff = 0.0;
+        if (ok && batch.n_tokens > 0 && !trial_keeps_table(cj.get(), batch, what)) {
+            diff = INFINITY;
+        }
+        ok = ok && (batch.n_tokens == 0 || llama_decode(cj.get(), batch) == 0);
         std::vector<uint32_t> seen(rc.n_seqs, 0);
         for (int32_t i = 0; ok && i < batch.n_tokens; ++i) {
             const int     q  = batch.seq_id[i][0];
@@ -620,9 +680,82 @@ static bool run_random(const common_params & params, llama_model * model, int n_
 }
 
 // scenarios E, F, G
+// scenario I: seqs 2, 1, 3 and 0 start in this order and decode short rounds, then seq 1 becomes a copy of seq 0 and shares its
+// cell. One batch with seqs 2 and 3 and then seq 0 is two ubatches with one cache per seq (a ubatch takes the seqs in rising
+// order): in the first one seq 3 moves next to seq 2, in the second one seq 0 leaves the shared cell for the one seq 3 had
+static bool run_trial(const common_params & params, llama_model * model, int n_vocab) {
+    llama_context_ptr ctx[2] = { llama_context_ptr(make_ctx(params, model, 64)), llama_context_ptr(make_ctx(params, model, 64)) }; // joint, alone
+    if (!ctx[0] || !ctx[1]) {
+        fprintf(stderr, "FAIL: scenario I did not run\n");
+        return false;
+    }
+    std::vector<llama_pos> pos(N_SEQS, 0);
+    double      d_worst = 0.0;
+    std::string what;
+    auto round = [&](const std::vector<int> & seqs, int n) {
+        std::vector<std::vector<float>> lg[2];
+        for (int side = 0; side < 2; ++side) {
+            lg[side].resize(N_SEQS);
+            llama_batch batch = llama_batch_init(64, 0, 1);
+            bool ok = true;
+            for (size_t k = 0; ok && k < seqs.size(); ++k) {
+                for (int i = 0; i < n; ++i) {
+                    const llama_pos p = pos[seqs[k]] + i;
+                    common_batch_add(batch, (llama_token) ((((uint32_t) seqs[k]*977u + (uint32_t) p) * 2654435761u >> 9) % (uint32_t) n_vocab), p, { seqs[k] }, true);
+                }
+                if (side == 1 || k + 1 == seqs.size()) {
+                    std::string w;
+                    if (side == 0 && !trial_keeps_table(ctx[side].get(), batch, w)) {
+                        what += " " + w;
+                        d_worst = INFINITY;
+                    }
+                    ok = llama_decode(ctx[side].get(), batch) == 0;
+                    for (int32_t i = 0; ok && i < batch.n_tokens; ++i) {
+                        const float * l = llama_get_logits_ith(ctx[side].get(), i);
+                        std::vector<float> & o = lg[side][batch.seq_id[i][0]];
+                        o.insert(o.end(), l, l + n_vocab);
+                    }
+                    common_batch_clear(batch);
+                }
+            }
+            llama_batch_free(batch);
+            if (!ok) {
+                return false;
+            }
+        }
+        for (const int s : seqs) {
+            pos[s] += n;
+            std::string  w;
+            const double d = std::max(seq_diff(*get_recr(ctx[0].get()), *get_recr(ctx[1].get()), s, moved_tol(), w),
+                                      logits_diff(lg[0][s].data(), lg[1][s].data(), lg[1][s].size()));
+            if (d > moved_tol()) {
+                what += " " + (w.empty() ? std::string("logits") : w) + " of seq " + std::to_string(s);
+            }
+            d_worst = std::max(d_worst, d);
+        }
+        return true;
+    };
+    bool ran = true;
+    for (const int n : { (int) K + 1, 2 }) { // the short round leaves the newest state in another plane of the ring
+        for (const int s : { 2, 1, 3, 0 }) {
+            ran = ran && round({ s }, n);
+        }
+    }
+    for (auto & c : ctx) {
+        ran = ran && llama_memory_seq_rm(llama_get_memory(c.get()), 1, -1, -1);
+        llama_memory_seq_cp(llama_get_memory(c.get()), 0, 1, -1, -1);
+    }
+    pos[1] = pos[0];
+    ran = ran && round({ 2, 3, 0 }, 2) && round({ 0, 1, 2, 3 }, 2);
+    const bool ok = ran && d_worst <= moved_tol();
+    fprintf(stderr, "%sscenario I: a copied seq in the cell another one leaves in the same batch: %s, largest relative difference %.1e%s%s\n",
+            ok ? "" : "FAIL: ", ran ? "ran" : "a call failed", d_worst, what.empty() ? "" : "; wrong:", what.c_str());
+    return ok;
+}
+
 static bool run_cells(const common_params & params, llama_model * model, int n_vocab) {
+    bool cells_ok = run_trial(params, model, n_vocab);
     // E, F: cells that move
-    bool cells_ok = true;
     for (const between_case & bc : between_cases) {
         if (test_copies()) {
             break;
