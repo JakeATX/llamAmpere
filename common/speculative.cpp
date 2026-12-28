@@ -760,6 +760,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
     // [per-seq] deferred boundary state
     std::vector<std::vector<float>> pending_g_last;
     std::vector<llama_pos>          pending_pos_last;
+    std::vector<llama_token>        pending_tok;      // the token that draft() completed that boundary with, NULL = not known
 
     // [per-seq] snapshot of the most recent process()'s encoder output
     std::vector<std::vector<float>> verify_g;         // [n_seq][n_rows * n_embd_dec]
@@ -844,6 +845,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
         pending_g_last.assign(n_seq, std::vector<float>(n_embd_dec, 0.0f));
         pending_pos_last.assign(n_seq, -1);
+        pending_tok.assign(n_seq, LLAMA_TOKEN_NULL);
 
         verify_g.assign(n_seq, std::vector<float>());
         verify_pos_first.assign(n_seq, -1);
@@ -999,11 +1001,16 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             // Fires iff all three preconditions hold:
             //   1) pending_pos_last >= 0
             //   2) pending_pos_last + 1 == pos[beg]
-            //   3) pending_pos_last > dft_pos_max // TODO: is this check needed?
+            //   3) the drafter's last row lies before pending_pos_last, or is the row there but may hold another token:
+            //      a restored checkpoint, or rejected drafts, may go on with a token it was not written with
             const llama_pos pending_pos = pending_pos_last[seq_id];
             if (pending_pos >= 0 && pending_pos + 1 == batch_in.pos[beg]) {
                 const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                if (pending_pos > dft_pos_max) {
+                const bool stale = pending_pos == dft_pos_max && pending_tok[seq_id] != batch_in.token[beg];
+                if (stale) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos, -1);
+                }
+                if (pending_pos > dft_pos_max || stale) {
                     common_batch_add(batch, batch_in.token[beg], pending_pos, { seq_id }, /*logits=*/ false);
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd_dec,
                                 pending_g_last[seq_id].data(), row_bytes);
@@ -1020,6 +1027,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             const int32_t n_rows = end - beg + 1;
             verify_pos_first[seq_id] = batch_in.pos[beg];
             pending_pos_last[seq_id] = batch_in.pos[end];
+            pending_tok[seq_id]      = LLAMA_TOKEN_NULL;
             verify_g_rows[seq_id]    = n_rows;
             verify_g[seq_id].resize((size_t) n_rows * n_embd_dec, 0.0f);
             std::memcpy(verify_g[seq_id].data(),       g_embd + (size_t) beg * n_embd_dec, row_bytes * n_rows);
@@ -1069,6 +1077,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
             llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pending_pos_last[seq_id], -1);
 
+            pending_tok[seq_id] = dp.id_last;
             common_batch_add(batch, dp.id_last, pending_pos_last[seq_id], { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd_dec,
                         pending_g_last[seq_id].data(),
@@ -1177,6 +1186,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 
         const int32_t i_g = std::min<int32_t>(n_accepted, n_rows - 1);
         pending_pos_last[seq_id] = verify_pos_first[seq_id] + i_g;
+        pending_tok[seq_id]      = LLAMA_TOKEN_NULL; // its row holds the rejected draft
         std::memcpy(pending_g_last[seq_id].data(),
                     verify_g[seq_id].data() + (size_t) i_g * n_embd_dec,
                     (size_t) n_embd_dec * sizeof(float));
@@ -1226,6 +1236,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         std::memcpy(&pos, data.data(), sizeof(llama_pos));
 
         pending_pos_last[seq_id] = pos;
+        pending_tok[seq_id]      = LLAMA_TOKEN_NULL;
         pending_g_last[seq_id].resize(n_embd_dec);
         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
     }
