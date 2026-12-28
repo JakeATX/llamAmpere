@@ -1698,7 +1698,7 @@ size_t server_prompt_cache::live_ram_budget(size_t freed) const {
 
 void server_prompt_cache::ram_follow_limit() {
     const double need = token_bytes * (double) full_tokens;
-    limit_size = (size_t) std::min<uint64_t>(SIZE_MAX, pc_ram::limit(limit_base, size(), ram_available(), ram_floor,
+    limit_size = (size_t) std::min<uint64_t>(limit_most, pc_ram::limit(limit_base, size(), ram_available(), ram_floor,
             need < 9e18 ? (uint64_t) need : UINT64_MAX));
 }
 
@@ -1717,9 +1717,11 @@ void server_prompt_cache::ram_give_back(int64_t now_us) {
     // counted from one reading: the counters of a memory limit can lag behind what was just freed
     const uint64_t missing = ram_floor - available;
     const size_t   before  = size();
+    ram_short = true;
     while (!states.empty() && before - size() < missing) {
         evict_front("free host memory is under its floor");
     }
+    ram_short = false;
     t_ram_check = now_us + 5000000;
 }
 
@@ -1756,8 +1758,10 @@ bool server_prompt_cache::reserve_ram(size_t extra, size_t held) {
         const uint64_t available = ram_available();
         const auto room = [&]() { return pc_ram::room(available + (before - size()), ram_floor); };
         while (!states.empty() && (size() > limit_size - extra || add > room())) {
+            ram_short = add > room();
             evict_front();
         }
+        ram_short = false;
         return size() <= limit_size - extra && add <= room();
     }
     while (!states.empty() && size() > limit_size - extra) {
@@ -1953,6 +1957,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
 
         limit_size = std::max<size_t>(1, 0.4*size());
+        limit_most = limit_size; // LLAMA_CACHE_RAM_FOLLOW=1 must not raise it again
 
         SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
 
@@ -2933,7 +2938,11 @@ bool server_prompt_cache::disk_spill_ok(const server_prompt_cache_state & state,
         return false;
     }
 
-    const size_t budget = live_ram_budget();
+    size_t budget = live_ram_budget();
+    if (ram_short) {
+        // the write takes a few MiB for a moment, and the whole entry is free after it
+        budget = std::max(budget, (size_t) std::min<uint64_t>(ram_available() / 2, 256ull << 20));
+    }
     const size_t token_bytes = server_prompt_ram_add(
             state.prompt.tokens.size() * sizeof(llama_token),
             state.prompt.tokens.media_placeholder_ram_bytes());
@@ -2964,8 +2973,9 @@ bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
 }
 
 bool server_prompt_cache::disk_spill_evicted(server_prompt_cache_state & state) {
-    // a prompt with media goes the synchronous way (its serialized chunks are not queued)
-    if (!disk_async || state.prompt.tokens.has_media()) {
+    // a prompt with media goes the synchronous way (its serialized chunks are not queued), and so does an entry that is
+    // dropped because free RAM is short: a queued one would still hold its memory
+    if (!disk_async || ram_short || state.prompt.tokens.has_media()) {
         return disk_spill(state);
     }
     size_t ram_budget = SIZE_MAX;

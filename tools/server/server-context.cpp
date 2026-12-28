@@ -7045,10 +7045,8 @@ private:
                     for (const auto & slot : slots) {
                         n_ctx_most = std::max<size_t>(n_ctx_most, slot.n_ctx);
                     }
-                    const bool moe_host = llama_model_moe_arena_size(model_tgt) > 0 || unpinned_host > 0;
                     prompt_cache->ram_follow  = true;
                     prompt_cache->limit_base  = prompt_cache->limit_size;
-                    prompt_cache->ram_floor   = (moe_host ? 11ull : 5ull) << 30;
                     prompt_cache->full_tokens = (slots.size() + 1) * n_ctx_most;
                     SRV_INF("prompt cache: the limit follows free host memory (LLAMA_CACHE_RAM_FOLLOW=1): at least %zu MiB, up to half of what is "
                             "free above %d GiB; memory is taken only for saved chats and given back when less than that is free\n",

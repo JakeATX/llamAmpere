@@ -4,7 +4,9 @@
 #include "server-task.h"
 #include "ggml.h"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 
 static int n_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { n_fail++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -95,6 +97,42 @@ int main() {
         CHECK(!h.save(50) && h.pc.states.size() == 4);
         CHECK(h.save(8) && !h.has(1) && h.pc.size() <= 40*MiB);
     }
+    {   // a disk tier: chats dropped because free memory is short are written there first, on the main loop
+        namespace fs = std::filesystem;
+        const std::string dir = (fs::temp_directory_path() / ("llama.cpp-pcram-test-" +
+                std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+        {
+            host h(8, 100, 1 << 20);
+            h.pc.disk.space_fn = [](const std::string &, uint64_t & capacity, uint64_t & available) {
+                capacity = available = 1ull << 40;
+                return true;
+            };
+            std::string err;
+            CHECK(h.pc.disk_open(dir, "k", 0, err));
+            for (int i = 0; i < 4; ++i) { CHECK(h.save(6)); }
+            const auto on_disk = [&]() {
+                int n = 0;
+                for (const auto & f : fs::directory_iterator(dir)) { n += f.path().extension() == ".bin"; }
+                return n;
+            };
+            CHECK(on_disk() == 0);
+            h.spare = 0;
+            h.pc.ram_give_back(later());
+            CHECK(h.pc.states.empty() && on_disk() == 4);
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    {   // an allocation fails though free memory reads high: the cache shrinks and the limit does not come back
+        host h(1 << 30, 1ull << 31, 1 << 20);
+        for (int i = 0; i < 4; ++i) { CHECK(h.save(6)); }
+        CHECK(h.pc.states.size() == 4);
+        CHECK(!h.save(1ull << 29) && h.pc.states.size() == 1);
+        for (int i = 0; i < 3; ++i) { CHECK(h.save(6)); }
+        CHECK(h.pc.states.size() == 1 && h.pc.limit_size < 10*MiB);
+    }
+#endif
     printf("test-prompt-cache-ram: %s\n", n_fail ? "FAILED" : "OK");
     return n_fail != 0;
 }

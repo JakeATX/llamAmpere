@@ -900,6 +900,8 @@ struct server_prompt_cache {
     // LLAMA_CACHE_RAM_FOLLOW=1 (default off), only with the automatic --cache-ram size: see server-prompt-cache-ram.h
     bool     ram_follow  = false;
     size_t   limit_base  = 0;          // the size chosen at the start
+    size_t   limit_most  = SIZE_MAX;   // set when an allocation failed: the limit stays under it
+    bool     ram_short   = false;      // entries are being dropped because free RAM is short
     uint64_t ram_floor   = 5ull << 30; // host memory that stays free
     size_t   full_tokens = 0;          // tokens of one full slot more than there are slots
     double   token_bytes = 0.0;        // bytes a token takes in the entry that was cheapest per token so far, 0 = none yet
