@@ -15,13 +15,13 @@
 //   GGML_CUDA_Q4_HC_Q8_DP4A=0|1|2|3|4 (default 1 = IMMA2-15b; 2 = TF32 fallback; 3 = down only; 4 = up only; 0 = off)
 
 #include "hc-q8-dp4a.cuh"
+#include "ctx-slots.cuh"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
-#include <unordered_map>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -100,34 +100,16 @@ static int down_cnt_slot(const ggml_backend_cuda_context & ctx) {
     if (ctx.curr_stream_no != 0) {
         return -1;
     }
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < HCD_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("down_cnt_slot", HCD_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 static int up_cnt_slot(const ggml_backend_cuda_context & ctx) {
     if (ctx.curr_stream_no != 0) {
         return -1;
     }
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < HCU_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("up_cnt_slot", HCU_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 struct ActSlotEntry {

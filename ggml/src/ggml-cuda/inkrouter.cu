@@ -1,9 +1,8 @@
 #include "inkrouter.cuh"
+#include "ctx-slots.cuh"
 #include "topk-moe-device.cuh"
 
 #include <climits>
-#include <mutex>
-#include <unordered_map>
 
 // The mul_mat_vec_f block size whose launch the logit blocks repeat (mmvf picks it for ncols = 2304;
 // ggml_cuda_inkrouter_supported checks the pick for the actual ncols).
@@ -137,19 +136,8 @@ bool ggml_cuda_inkrouter_supported(const ggml_tensor * w, const ggml_tensor * y,
 }
 
 static int inkrouter_slot(const ggml_backend_cuda_context * ctx) {
-    static std::mutex                                   mtx;
-    static std::unordered_map<const void *, int>        slots;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    if (slots.size() >= INKROUTER_MAX_SLOTS) {
-        return -1;
-    }
-    const int slot = (int) slots.size();
-    slots.emplace(ctx, slot);
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("inkrouter_slot", INKROUTER_MAX_SLOTS);
+    return slots.get(ctx);
 }
 
 template <int n_experts>

@@ -33,8 +33,17 @@ void ggml_cuda_ait5v_mm_small(
         const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
         int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, cudaStream_t stream);
 
-// Y[n*ldy + m] = glu(Wg x, Wu x) at 1 <= N <= 16
+// Y[n*ldy + m] = glu(Wg x, Wu x) at 1 <= N <= small_max_n()
 void ggml_cuda_ait5v_glu_small(
+        const uint8_t * Wg, const uint8_t * Wu, float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
+        const int8_t * Xq, const float * Xd, const float * Xs, int glu_op, float alpha, float limit, cudaStream_t stream);
+
+// Same contracts as ggml_cuda_ait5v_{mm,glu}_small for GGML_TYPE_AIT4V_U2_512 weights at 1 <= N <= 16 (ait4v-glu.cu).
+void ggml_cuda_ait4v_mm_small(
+        const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
+        int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, cudaStream_t stream);
+
+void ggml_cuda_ait4v_glu_small(
         const uint8_t * Wg, const uint8_t * Wu, float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
         const int8_t * Xq, const float * Xd, const float * Xs, int glu_op, float alpha, float limit, cudaStream_t stream);
 

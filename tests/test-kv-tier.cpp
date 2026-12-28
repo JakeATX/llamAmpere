@@ -11,6 +11,7 @@
 //                 sink & multi-user protect, set/get parity, and Stage 3 -> Stage 1 clear() reset.
 
 #include "../src/llama-kv-tier.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cells.h"
 #include "../src/llama-arch.h"
@@ -196,6 +197,41 @@ static void test_stage1_triggers_and_hysteresis() {
         CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
         CHECK(out.urgent_evac);
     }
+}
+
+// The tier must not plan with RAM that a memory limit of this process (container, systemd unit) keeps from it.
+// To test that part run it under a limit: systemd-run --user --scope -p MemoryMax=4G test-kv-tier
+static void test_host_ram_follows_memory_limit() {
+#if defined(__linux__)
+    for (const char * e : { "LLAMA_TEST_HOST_TOTAL_MIB", "LLAMA_TEST_HOST_AVAIL_MIB" }) {
+        const char * v = std::getenv(e);
+        if (v != nullptr && *v != '\0') {
+            printf("test_host_ram_follows_memory_limit: skipped, %s is set\n", e);
+            return;
+        }
+    }
+    int64_t memtotal = -1;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        long long kb = 0;
+        if (fscanf(f, "MemTotal: %lld kB", &kb) == 1) { memtotal = int64_t(kb) * 1024; }
+        fclose(f);
+    }
+    const int64_t total = llama_kv_tier_host_mem_total();
+    const int64_t avail = llama_kv_tier_host_mem_available();
+    uint64_t limit = 0, room = 0;
+    if (llama_host_ram_cgroup(&limit, &room) && int64_t(limit) < memtotal) {
+        CHECK(total == int64_t(limit));
+        CHECK(avail > 0 && avail <= int64_t(limit));
+        // a cold tier as large as the limit has to be refused, however much RAM the host has
+        CHECK(!llama_kv_tier_try_reserve_host_ram(int64_t(limit), 0));
+        printf("test_host_ram_follows_memory_limit: limit %.2f GiB, usable %.2f GiB, host %.2f GiB\n",
+                double(limit) / double(GiB), double(avail) / double(GiB), double(memtotal) / double(GiB));
+    } else {
+        CHECK(total == memtotal);
+        CHECK(avail > 0 && avail <= memtotal);
+        printf("test_host_ram_follows_memory_limit: no limit, host %.2f GiB\n", double(total) / double(GiB));
+    }
+#endif
 }
 
 static void test_host_ram_5gib_floor_veto() {
@@ -5034,6 +5070,7 @@ int main() {
     test_vram_band_and_hard_caps();
     test_stage1_triggers_and_hysteresis();
     test_host_ram_5gib_floor_veto();
+    test_host_ram_follows_memory_limit();
     test_51072_floor_and_small_card_stage();
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();

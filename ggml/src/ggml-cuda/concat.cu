@@ -150,17 +150,22 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb13,
            int64_t   ne0,
            int64_t /*ne1*/,
+           int64_t   ne2,
+           int64_t   ne3,
           uint64_t   nb0,
           uint64_t   nb1,
           uint64_t   nb2,
           uint64_t   nb3) {
-    const int64_t i3 = blockIdx.z;
-    const int64_t i2 = blockIdx.y;
     const int64_t i1 = blockIdx.x;
 
-    for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
-        concat_non_cont_elem<T, dim>(src0, src1, dst, ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03,
-                                     nb10, nb11, nb12, nb13, nb0, nb1, nb2, nb3, i0, i1, i2, i3);
+    // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
+    for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
+        for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+                concat_non_cont_elem<T, dim>(src0, src1, dst, ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03,
+                                             nb10, nb11, nb12, nb13, nb0, nb1, nb2, nb3, i0, i1, i2, i3);
+            }
+        }
     }
 }
 
@@ -187,12 +192,12 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb13,
            int64_t   ne0,
            int64_t   ne1,
+           int64_t   ne2,
+           int64_t   ne3,
           uint64_t   nb0,
           uint64_t   nb1,
           uint64_t   nb2,
           uint64_t   nb3) {
-    const int64_t i3 = blockIdx.z;
-    const int64_t i2 = blockIdx.y;
     const int64_t i  = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
 
     if (i >= ne0*ne1) {
@@ -202,8 +207,13 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     const int64_t i1 = i / ne0;
     const int64_t i0 = i - i1*ne0;
 
-    concat_non_cont_elem<T, dim>(src0, src1, dst, ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03,
-                                 nb10, nb11, nb12, nb13, nb0, nb1, nb2, nb3, i0, i1, i2, i3);
+    // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
+    for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
+        for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
+            concat_non_cont_elem<T, dim>(src0, src1, dst, ne00, ne01, ne02, ne03, nb00, nb01, nb02, nb03,
+                                         nb10, nb11, nb12, nb13, nb0, nb1, nb2, nb3, i0, i1, i2, i3);
+        }
+    }
 }
 
 // dim-0 concat whose src1 is a transposed view (the GDN conv input: conv state ++ transpose(qkv)). The kernels above
@@ -328,7 +338,9 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
             return;
         }
         const int64_t n_flat = (dst->ne[0]*dst->ne[1] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
-        const dim3 grid_dim((unsigned) (flat ? n_flat : dst->ne[1]), (unsigned) dst->ne[2], (unsigned) dst->ne[3]);
+        const dim3 grid_dim((unsigned) (flat ? n_flat : dst->ne[1]),
+                            (unsigned) std::min<int64_t>(dst->ne[2], 65535),
+                            (unsigned) std::min<int64_t>(dst->ne[3], 65535));
         auto launch_kernel = [&](auto dim) {
             auto kernel = flat ? concat_non_cont_flat<T, dim> : concat_non_cont<T, dim>;
             kernel<<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
@@ -336,7 +348,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                 src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
                 src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
                 src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
-                dst->ne[0], dst->ne[1],
+                dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
                 dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
         };
         switch (dim) {

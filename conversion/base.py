@@ -292,6 +292,8 @@ class ModelBase:
                 assert model_part is not None
 
                 for name in model_part.keys():
+                    if name in tensor_names_from_parts:
+                        raise ValueError(f"Duplicate tensor '{name!r}' found in '{part_name!r}'")
                     tensor_names_from_parts.add(name)
                     if is_safetensors:
                         data: gguf.utility.LocalTensor = model_part[name]
@@ -2317,6 +2319,9 @@ class TextModel(ModelBase):
         if chkhsh == "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a":
             # ref: https://huggingface.co/IFM/K2-Horizon-0.9B
             res = "k2-horizon"
+        if chkhsh == "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41":
+            # ref: https://huggingface.co/jingyaogong/minimind-3
+            res = "gpt-2"
         if chkhsh == "0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5":
             # ref: https://huggingface.co/meta-llama/Meta-Llama-3-8B
             res = "llama-bpe"

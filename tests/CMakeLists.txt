@@ -278,6 +278,8 @@ llama_build_and_test(test-head-tiers.cpp) # [HEADTIERS] tiered output head == si
 llama_build_and_test(test-moe-kvtail.cpp) # [ING-S1] LLAMA_MOE_KVTAIL tail-slot accounting and give-back order (pure, no model)
 llama_build_and_test(test-moe-copy-dense.cpp) # [GS12] dense penalty table for expert copy coalescing: parser, run planner, byte equality (pure, no model)
 llama_build_and_test(test-ub-step.cpp) # [UBSTEP] dynamic ub fine rungs + topped-up KV loan plan (pure, no model)
+llama_build_and_test(test-ctx-slots.cpp) # slots of static per-context device counters go back with the context (pure, no model)
+target_include_directories(test-ctx-slots PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-smallfit.cpp) # [SMALLFIT] fit-line sizing of the 8/10/12ink expert cache (pure, no model)
 llama_build_and_test(test-compact-draft-moe.cpp) # Compact Partial MoE Drafter planner & headroom clamp (pure, no model)
 llama_build_and_test(test-h2d-budget.cpp) # [HOSTKV08-INK] shared host-to-device byte budget (pure, no model)
@@ -593,6 +595,12 @@ set_tests_properties(test-llama-context PROPERTIES
     FIXTURES_REQUIRED generate-models
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
+
+# several sequences in one stream of a sliding-window cache, a batch of several ubatches: every token sees its whole window
+llama_build(test-kv-swa-split.cpp)
+add_dependencies(test-kv-swa-split test-llama-archs) # the generate-models fixture runs it
+llama_test(test-kv-swa-split LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-kv-swa-split PROPERTIES FIXTURES_REQUIRED generate-models)
 
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
 # against the single-call path (LLAMA_INKREL=0, the test re-runs itself for it)

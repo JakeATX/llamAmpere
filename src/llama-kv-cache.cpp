@@ -5693,18 +5693,14 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         std::vector<std::vector<uint32_t>> idxs_saved;
     };
 
-    // INKKV shared SWA staging (first-fit pool, LLAMA_INKKV_SWA_SHARED=1): the dry run also saves and restores the
-    // cells apply_ubatch() purges outside the ubatch's own cells (llama-kv-dryrun.h). Without it an earlier ubatch of
-    // the same batch ran without positions still inside its window. LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = the old dry run
-    // (A/B of the mask-holes fix); nothing here runs for a cache that is not first-fit.
+    // A ubatch that takes cells behind the window also purges the older positions of their owners, wherever these sit (apply_ubatch). The dry run has to
+    // put those cells back as well (llama-kv-dryrun.h): with several sequences in one stream, an earlier ubatch of the same batch still has them in its
+    // window and would run without them. LLAMA_INKKV_SWA_DRYRUN_KEEP=0 = only the cells the ubatch writes (for tests)
     static const bool dryrun_keep_env = [] {
         const char * e = getenv("LLAMA_INKKV_SWA_DRYRUN_KEEP");
         return !(e && *e && atoi(e) == 0);
     }();
-    // fork (Q4ARCH-G4): also save/restore extra SWA-purged cells during prepare() dry-run when
-    // swa_dryrun_keep is set (only on windowed qwen4exp MTP hybrid-idx rings mirrored by mem_idx),
-    // so a head wrap/reset cannot drop cells on mem_attn before real apply() while mem_idx holds them.
-    const bool dryrun_keep = (first_fit || swa_dryrun_keep) && dryrun_keep_env;
+    const bool dryrun_keep = (first_fit || swa_dryrun_keep || swa_type != LLAMA_SWA_TYPE_NONE) && dryrun_keep_env;
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;

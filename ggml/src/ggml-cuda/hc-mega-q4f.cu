@@ -4,11 +4,10 @@
 //   - Q5_K HC up + sigmoid gate + stream mean (+ optional fused q8_1 epilogue when GGML_CUDA_HC_UP_Q8=1)
 
 #include "hc-mega-q4f.cuh"
+#include "ctx-slots.cuh"
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
-#include <unordered_map>
 
 static_assert(sizeof(block_q5_K) == 176, "hc-mega-q4f: unexpected block_q5_K size");
 static_assert(QK_K == 256 && QK8_1 == 32, "hc-mega-q4f: unexpected quant block sizes");
@@ -52,31 +51,13 @@ static int q4f_hc_down_cnt_slot(const ggml_backend_cuda_context & ctx) {
     if (!q4f_hc_fused_finish_enabled()) {
         return -1;
     }
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < Q4F_HC_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("q4f_hc_down_cnt_slot", Q4F_HC_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 static int q4f_hc_up_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < Q4F_HC_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("q4f_hc_up_cnt_slot", Q4F_HC_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 // ============================================================================

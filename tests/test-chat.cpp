@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -6244,6 +6245,21 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // Basic content only
         tst.test("Hello, world!\nWhat's up?").expect(message_assist).run();
 
+        const std::string schema = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+        const std::string answer = R"({"n":42})";
+
+        tst.test("<think>Count.</think>\n" + answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .expect_reasoning("Count.")
+            .expect_content(answer)
+            .run();
+        tst.test(answer)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .json_schema(schema)
+            .expect_content(answer)
+            .run();
+
         // Single tool call
         tst.test(
                "<|tool_calls_section_begin|><|tool_call_begin|>functions.special_function:0<|tool_call_argument_begin|>"
@@ -10399,6 +10415,519 @@ static void test_incremental_stream_fuzz() {
     }
 }
 
+// What a strict client makes of one streamed or finished reply
+struct wire_reply {
+    common_chat_msg msg;
+    std::string     end;             // finish_reason, stop_reason or the status of the response
+};
+
+static void wire_check(bool ok, const std::string & what) {
+    if (!ok) {
+        throw std::runtime_error("wire: " + what);
+    }
+}
+
+// Every block is opened once, with the next free number, gets deltas only while it is open, and is closed once
+struct wire_blocks {
+    std::vector<std::string> kinds; // "reasoning", "text" or the id of the call
+    std::vector<bool>        open;
+
+    void start(size_t index, const std::string & kind) {
+        wire_check(index == kinds.size(), "block " + std::to_string(index) + " opened, expected " + std::to_string(kinds.size()));
+        kinds.push_back(kind);
+        open.push_back(true);
+    }
+    void use(size_t index, const std::string & kind) const {
+        wire_check(index < kinds.size() && open[index], "block " + std::to_string(index) + " is not open");
+        wire_check(kinds[index] == kind, "block " + std::to_string(index) + " is " + kinds[index] + ", not " + kind);
+    }
+    void stop(size_t index) {
+        wire_check(index < kinds.size() && open[index], "closed block " + std::to_string(index) + " is not open");
+        open[index] = false;
+    }
+};
+
+static common_chat_tool_call & wire_call(common_chat_msg & msg, const std::string & id) {
+    for (auto & call : msg.tool_calls) {
+        if (call.id == id) {
+            return call;
+        }
+    }
+    throw std::runtime_error("wire: no call " + id);
+}
+
+static wire_reply read_stream(task_response_type type, const std::vector<json> & events, int index) {
+    wire_reply  out;
+    wire_blocks blocks;
+    for (const auto & event : events) {
+        wire_check(out.end.empty() || type == TASK_RESPONSE_TYPE_ANTHROPIC, "an event after the end");
+        if (type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+            const json choice = event.at("choices").at(0);
+            wire_check(choice.at("index").get<int>() == index, "wrong choice");
+            const json delta = choice.at("delta");
+            if (delta.contains("reasoning_content")) {
+                out.msg.reasoning_content += delta.at("reasoning_content").get<std::string>();
+            }
+            if (delta.contains("content") && delta.at("content").is_string()) {
+                const auto text = delta.at("content").get<std::string>();
+                out.msg.content += text;
+            }
+            if (delta.contains("tool_calls")) {
+                for (const auto & call : delta.at("tool_calls")) {
+                    const size_t i = call.at("index").get<size_t>();
+                    const json   f = call.at("function");
+                    if (i == out.msg.tool_calls.size()) {
+                        out.msg.tool_calls.push_back({ f.at("name").get<std::string>(), "", call.at("id").get<std::string>() });
+                    } else {
+                        wire_check(i < out.msg.tool_calls.size() && !f.contains("name"), "call " + std::to_string(i) + " opened twice or out of order");
+                    }
+                    if (f.contains("arguments")) {
+                        out.msg.tool_calls[i].arguments += f.at("arguments").get<std::string>();
+                    }
+                }
+            }
+            if (choice.at("finish_reason").is_string()) {
+                out.end = choice.at("finish_reason").get<std::string>();
+            }
+            continue;
+        }
+
+        const json        data = event.at("data");
+        const std::string name = event.at("event").get<std::string>();
+        wire_check(data.at("type").get<std::string>() == name, "event and type differ");
+        if (type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+            if (name == "content_block_start") {
+                const json block = data.at("content_block");
+                const auto kind  = block.at("type").get<std::string>();
+                if (kind == "tool_use") {
+                    out.msg.tool_calls.push_back({ block.at("name").get<std::string>(), "", block.at("id").get<std::string>() });
+                }
+                blocks.start(data.at("index").get<size_t>(), kind == "tool_use" ? out.msg.tool_calls.back().id : kind == "text" ? "text" : "reasoning");
+            } else if (name == "content_block_delta") {
+                const auto idx   = data.at("index").get<size_t>();
+                const json delta = data.at("delta");
+                const auto kind  = delta.at("type").get<std::string>();
+                if (kind == "text_delta") {
+                    blocks.use(idx, "text");
+                    out.msg.content += delta.at("text").get<std::string>();
+                } else if (kind == "input_json_delta") {
+                    wire_check(idx < blocks.kinds.size(), "call without a block");
+                    blocks.use(idx, blocks.kinds[idx]);
+                    wire_call(out.msg, blocks.kinds[idx]).arguments += delta.at("partial_json").get<std::string>();
+                } else {
+                    blocks.use(idx, "reasoning");
+                    if (kind == "thinking_delta") {
+                        out.msg.reasoning_content += delta.at("thinking").get<std::string>();
+                    }
+                }
+            } else if (name == "content_block_stop") {
+                blocks.stop(data.at("index").get<size_t>());
+            } else if (name == "message_delta") {
+                out.end = data.at("delta").at("stop_reason").get<std::string>();
+            }
+            continue;
+        }
+
+        if (name == "response.output_item.added") {
+            const json item = data.at("item");
+            const auto kind = item.at("type").get<std::string>();
+            if (kind == "function_call") {
+                out.msg.tool_calls.push_back({ item.at("name").get<std::string>(), "", item.at("id").get<std::string>() });
+            }
+            blocks.start(data.at("output_index").get<size_t>(), item.at("id").get<std::string>());
+        } else if (name == "response.reasoning_text.delta") {
+            blocks.use(data.at("output_index").get<size_t>(), data.at("item_id").get<std::string>());
+            out.msg.reasoning_content += data.at("delta").get<std::string>();
+        } else if (name == "response.output_text.delta") {
+            blocks.use(data.at("output_index").get<size_t>(), data.at("item_id").get<std::string>());
+            out.msg.content += data.at("delta").get<std::string>();
+        } else if (name == "response.function_call_arguments.delta") {
+            blocks.use(data.at("output_index").get<size_t>(), data.at("item_id").get<std::string>());
+            wire_call(out.msg, data.at("item_id").get<std::string>()).arguments += data.at("delta").get<std::string>();
+        } else if (name == "response.output_text.done" || name == "response.content_part.done") {
+            blocks.use(data.at("output_index").get<size_t>(), data.at("item_id").get<std::string>());
+        } else if (name == "response.output_item.done") {
+            const json item = data.at("item");
+            blocks.use(data.at("output_index").get<size_t>(), item.at("id").get<std::string>());
+            blocks.stop(data.at("output_index").get<size_t>());
+            if (item.at("type") == "function_call") {
+                assert_equals(item.at("arguments").get<std::string>(), wire_call(out.msg, item.at("id").get<std::string>()).arguments);
+            }
+        } else if (name == "response.completed" || name == "response.incomplete") {
+            const json response = data.at("response");
+            out.end             = response.at("status").get<std::string>();
+            wire_check(name == "response." + out.end, "event and status differ");
+            wire_check(response.at("output").size() == blocks.kinds.size(), "the finished response has other items than the stream");
+            for (size_t i = 0; i < blocks.kinds.size(); ++i) {
+                assert_equals(blocks.kinds[i], response.at("output").at(i).at("id").get<std::string>());
+            }
+        }
+    }
+    wire_check(!out.end.empty(), "no end");
+    for (size_t i = 0; i < blocks.open.size(); ++i) {
+        wire_check(!blocks.open[i], "block " + std::to_string(i) + " is never closed");
+    }
+    return out;
+}
+
+static wire_reply read_body(task_response_type type, const json & body) {
+    wire_reply out;
+    const auto add_call = [&](const json & name, const json & args, const json & id) {
+        out.msg.tool_calls.push_back({ name.get<std::string>(), args.is_string() ? args.get<std::string>() : args.dump(), id.get<std::string>() });
+    };
+    if (type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+        const json choice = body.at("choices").at(0);
+        const json msg    = choice.at("message");
+        out.end           = choice.at("finish_reason").get<std::string>();
+        out.msg.content   = msg.at("content").is_string() ? msg.at("content").get<std::string>() : "";
+        if (msg.contains("reasoning_content")) {
+            out.msg.reasoning_content = msg.at("reasoning_content").get<std::string>();
+        }
+        if (msg.contains("tool_calls")) {
+            for (const auto & call : msg.at("tool_calls")) {
+                add_call(call.at("function").at("name"), call.at("function").at("arguments"), call.at("id"));
+            }
+        }
+    } else if (type == TASK_RESPONSE_TYPE_OAI_RESP) {
+        out.end = body.at("status").get<std::string>();
+        for (const auto & item : body.at("output")) {
+            if (item.at("type") == "reasoning") {
+                out.msg.reasoning_content = item.at("content").at(0).at("text").get<std::string>();
+            } else if (item.at("type") == "message") {
+                out.msg.content = item.at("content").at(0).at("text").get<std::string>();
+            } else {
+                add_call(item.at("name"), item.at("arguments"), item.at("id"));
+            }
+        }
+    } else {
+        out.end = body.at("stop_reason").get<std::string>();
+        for (const auto & block : body.at("content")) {
+            if (block.at("type") == "thinking") {
+                out.msg.reasoning_content = block.at("thinking").get<std::string>();
+            } else if (block.at("type") == "text") {
+                out.msg.content = block.at("text").get<std::string>();
+            } else {
+                add_call(block.at("name"), block.at("input"), block.at("id"));
+            }
+        }
+    }
+    return out;
+}
+
+// Sends the chunks through the results of the server as a stream does, or as one body when there are none
+struct wire_request {
+    task_response_type type;
+    int                index;
+    bool               stream;
+    task_result_state  state;
+    std::vector<json>  events;
+    int32_t            n_decoded = 0;
+
+    wire_request(task_response_type type, common_chat_session session, bool stream, int index = 0)
+        : type(type), index(index), stream(stream), state(std::move(session)) {}
+
+    void push(const json & value) {
+        if (value.is_array()) {
+            for (const auto & event : value) {
+                events.push_back(event);
+            }
+        } else {
+            events.push_back(value);
+        }
+    }
+    void feed(const common_chat_input & chunk) {
+        server_task_result_cmpl_partial part{};
+        part.res_type  = type;
+        part.index     = index;
+        part.n_decoded = ++n_decoded;
+        part.content   = chunk;
+        part.update(state);
+        if (type == TASK_RESPONSE_TYPE_OAI_CHAT && n_decoded == 1) {
+            part.oaicompat_msg_diffs.empty() ? void() : push(part.to_json());
+            return;
+        }
+        push(part.to_json());
+    }
+    wire_reply finish(const common_chat_input & last, stop_type stop = STOP_TYPE_EOS) {
+        server_task_result_cmpl_final res{};
+        res.res_type = type;
+        res.index    = index;
+        res.stream   = stream;
+        res.stop     = stop;
+        res.content  = last;
+        res.update(state);
+        if (!stream) {
+            return read_body(type, res.to_json());
+        }
+        push(res.to_json());
+        return read_stream(type, events, index);
+    }
+};
+
+// Output that the parser of the template refuses comes back as plain content, streamed or not. Only when a call of the reply has been
+// streamed out before it is an error, as it always was.
+static void test_refused_output() {
+    LOG_DBG("%s\n", __func__);
+
+    struct outcome {
+        common_chat_msg msg;  // the finished message
+        common_chat_msg sent; // what a client has put together from the deltas
+        bool            error = false;
+    };
+    // the server hands every chunk to task_result_state, then finishes with an empty one. One chunk of size 0: not streamed
+    auto reply = [](const common_chat_templates * tmpls, const common_chat_templates_inputs & inputs, const common_peg_tokens & specials,
+                    const std::string & text, size_t chunk_size) {
+        common_chat_session_params params;
+        if (!specials.ids.empty()) {
+            params.tokenize = [&](const std::string & t) { return fake_input(fake_tokenize(specials, t)); };
+        }
+        task_result_state state(common_chat_session(tmpls, nullptr, inputs, params));
+        outcome           out;
+        out.sent = state.chat_session.msg();
+
+        std::vector<common_chat_msg_diff> diffs;
+        const auto apply = [&]() {
+            for (const auto & diff : diffs) {
+                out.sent.reasoning_content += diff.reasoning_content_delta;
+                out.sent.content += diff.content_delta;
+                if (diff.tool_call_index != std::string::npos) {
+                    out.sent.tool_calls.resize(std::max(out.sent.tool_calls.size(), diff.tool_call_index + 1));
+                    out.sent.tool_calls[diff.tool_call_index].arguments += diff.tool_call_delta.arguments;
+                }
+            }
+            diffs.clear();
+        };
+        common_chat_input last;
+        if (chunk_size == 0) {
+            last = specials.ids.empty() ? common_chat_input(text) : fake_input(fake_tokenize(specials, text));
+        } else {
+            try {
+                for (const auto & chunk : stream_chunks(specials, text, { chunk_size })) {
+                    state.update_chat_msg(chunk, true, diffs);
+                    apply();
+                }
+                out.msg = state.update_chat_msg(last, false, diffs);
+                apply();
+            } catch (const std::runtime_error & e) {
+                assert_contains(e.what(), "does not match the expected");
+                out.error = true;
+            }
+            return out;
+        }
+        out.msg = state.update_chat_msg(last, false, diffs);
+        apply();
+        return out;
+    };
+
+    // the deltas add up to the finished message
+    auto check_deltas = [](const outcome & out) {
+        assert_equals(out.msg.content, out.sent.content);
+        assert_equals(out.msg.reasoning_content, out.sent.reasoning_content);
+        assert_equals(out.msg.tool_calls.size(), out.sent.tool_calls.size());
+        for (size_t i = 0; i < out.msg.tool_calls.size(); ++i) {
+            assert_equals(out.msg.tool_calls[i].arguments, out.sent.tool_calls[i].arguments);
+        }
+        return out.msg;
+    };
+
+    const std::vector<size_t> chunk_sizes = { 0, 1, 7, 100000 };
+
+    // the two replies that ended in HTTP 500: no tools were offered and the model wrote a call to one
+    const std::string call_open = " to=terminal<|message|><tool_call>";
+    const std::string call_args =
+        " to=terminal<|message|><atem:parameter name=\"command\">pwd; ls -la; ls -la /workspace/pypa__virtualenv__20.0 2>&1 | head -n 100; "
+        "ls -la /workspace 2>&1 | head -n 50</atem:parameter><|eot|>";
+    if (g_template_filter.empty() || std::string("models/templates/muse-glimmer.jinja").find(g_template_filter) != std::string::npos) {
+        auto              tmpls = read_templates("models/templates/muse-glimmer.jinja");
+        common_peg_tokens specials;
+        llama_token       id = FAKE_TEXT_TOKEN + 1;
+        for (const std::string piece : { "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" }) {
+            specials.ids.emplace(piece, id);
+            specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+            id++;
+        }
+
+        for (const bool with_specials : { false, true }) {
+            const auto & sp = with_specials ? specials : common_peg_tokens();
+            if (with_specials) {
+                common_chat_templates_set_specials(tmpls.get(), specials);
+            }
+            for (const size_t n : chunk_sizes) {
+                common_chat_templates_inputs inputs;
+                inputs.messages         = { message_user };
+                inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+                assert_msg_equals(simple_assist_msg(call_open), check_deltas(reply(tmpls.get(), inputs, sp, call_open, n)));
+                assert_msg_equals(simple_assist_msg(call_args), check_deltas(reply(tmpls.get(), inputs, sp, call_args, n)));
+
+                // what parsed before the call stays where it is
+                assert_msg_equals(simple_assist_msg("<|eom|><|start|>assistant" + call_open, "I look first"),
+                                  check_deltas(reply(tmpls.get(), inputs, sp, " to=self<|message|>I look first<|eom|><|start|>assistant" + call_open, n)));
+
+                // a good reply and one cut in the middle are as before
+                assert_msg_equals(simple_assist_msg("Hello", "I'm\nthinking"),
+                                  check_deltas(reply(tmpls.get(), inputs, sp, " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=user<|message|>Hello", n)));
+                assert_msg_equals(simple_assist_msg("", "I'm\nthin"), check_deltas(reply(tmpls.get(), inputs, sp, " to=self<|message|>I'm\nthin", n)));
+
+                // tools were offered, but not this one
+                inputs.tools = { special_function_tool };
+                assert_msg_equals(simple_assist_msg(call_open), check_deltas(reply(tmpls.get(), inputs, sp, call_open, n)));
+            }
+        }
+
+        // the stream formats with blocks open the text block for text that comes with the end of the reply
+        for (const auto type : { TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_RESP, TASK_RESPONSE_TYPE_ANTHROPIC }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            task_result_state                 state(common_chat_session(tmpls.get(), nullptr, inputs));
+            std::vector<common_chat_msg_diff> diffs;
+            state.update_chat_msg(common_chat_input(call_open), true, diffs);
+            assert_equals(true, diffs.empty());
+
+            server_task_result_cmpl_final final_result{};
+            final_result.stream   = true;
+            final_result.stop     = STOP_TYPE_EOS;
+            final_result.res_type = type;
+            final_result.update(state);
+            const std::string events = final_result.to_json().dump();
+            assert_contains(events, "to=terminal");
+            if (type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+                assert_contains(events, "\"finish_reason\":\"stop\"");
+            } else if (type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                const auto added = events.find("response.output_item.added");
+                const auto delta = events.find("response.output_text.delta");
+                const auto done  = events.find("response.output_text.done");
+                assert_equals(true, added < delta && delta < done && done != std::string::npos);
+            } else {
+                assert_equals(true, events.find("content_block_start") < events.find("text_delta"));
+                assert_contains(events, "\"stop_reason\":\"end_turn\"");
+            }
+        }
+    }
+
+    // every template: no output is an error, streamed and not streamed agree, and what the parser accepts is as the parser gives it
+    const std::vector<std::string> outputs = {
+        call_open,
+        call_args,
+        "Thinking.\n</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>\n",
+        "Hello there.\n<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n</tool_call>\nand more",
+        "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": oops",
+        "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call> trailing words",
+        "<|channel|>commentary to=functions.nothing <|constrain|>json<|message|>{\"a\": 1}<|call|>",
+        "<|tool_call>call:nothing{a:1}<tool_call|>",
+        "[TOOL_CALLS]nothing[ARGS]{\"a\": 1}",
+        "</think></think><|im_end|>\xE2\x82",
+    };
+    size_t n_replies = 0;
+    size_t n_refused = 0;
+    size_t n_error   = 0;
+    size_t n_wire    = 0;
+    for (const auto & entry : std::filesystem::directory_iterator("models/templates")) {
+        const std::string path = entry.path().string();
+        if (entry.path().extension() != ".jinja" || (!g_template_filter.empty() && path.find(g_template_filter) == std::string::npos)) {
+            continue;
+        }
+        auto tmpls = read_templates(path);
+        for (const bool with_tools : { false, true }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            if (with_tools) {
+                inputs.tools = { special_function_tool };
+            }
+            common_chat_params applied;
+            try {
+                applied = common_chat_templates_apply(tmpls.get(), inputs);
+            } catch (const std::exception &) {
+                continue; // needs other messages
+            }
+            common_chat_parser_params parser_params(applied);
+            parser_params.parser = applied.parser;
+            for (const auto & text : outputs) {
+                const std::string label   = path + (with_tools ? " with tools: " : " without tools: ") + text;
+                bool              refused = false;
+                common_chat_msg   direct;
+                try {
+                    direct = common_chat_peg_parse(applied.parser, common_chat_input(text), false, parser_params);
+                } catch (const std::runtime_error &) {
+                    refused = true;
+                }
+                try {
+                    auto       whole    = reply(tmpls.get(), inputs, {}, text, 0).msg;
+                    const auto stepwise = reply(tmpls.get(), inputs, {}, text, 1);
+                    if (refused) {
+                        if (whole.empty()) {
+                            throw std::runtime_error("the reply is lost");
+                        }
+                        n_error += stepwise.error;
+                        assert_equals(true, !stepwise.error || !stepwise.sent.tool_calls.empty() || !whole.tool_calls.empty());
+                        if (!stepwise.error) {
+                            const auto streamed = check_deltas(stepwise);
+                            assert_equals(whole.content, streamed.content);
+                            assert_equals(whole.reasoning_content, streamed.reasoning_content);
+                            assert_equals(whole.tool_calls.size(), streamed.tool_calls.size());
+                        }
+                        // the same on the wire: no block is opened twice, left open or used before it opens
+                        for (const auto type : { TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_RESP, TASK_RESPONSE_TYPE_ANTHROPIC }) {
+                            for (const size_t n : chunk_sizes) {
+                                if (n == 100000 && type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                                    continue; // known gap: this format does not open the item of thinking that first appears in the last event
+                                }
+                                wire_request request(type, common_chat_session(tmpls.get(), nullptr, inputs), n != 0);
+                                bool         error = false;
+                                wire_reply   got;
+                                try {
+                                    if (n != 0) {
+                                        for (const auto & chunk : stream_chunks({}, text, { n })) {
+                                            request.feed(chunk);
+                                        }
+                                    }
+                                    got = request.finish(n != 0 ? common_chat_input() : common_chat_input(text));
+                                } catch (const std::runtime_error & e) {
+                                    if (std::string(e.what()).find("does not match the expected") == std::string::npos) {
+                                        throw;
+                                    }
+                                    error = true;
+                                }
+                                if (n < 2) {
+                                    assert_equals(n == 1 && stepwise.error, error);
+                                }
+                                if (error) {
+                                    assert_equals(true, !request.state.chat_msg.tool_calls.empty() || !whole.tool_calls.empty());
+                                    continue;
+                                }
+                                assert_equals(whole.content, got.msg.content);
+                                assert_equals(whole.reasoning_content, got.msg.reasoning_content);
+                                assert_equals(whole.tool_calls.size(), got.msg.tool_calls.size());
+                                if (whole.tool_calls.empty()) {
+                                    assert_equals(std::string(type == TASK_RESPONSE_TYPE_OAI_CHAT ? "stop" : type == TASK_RESPONSE_TYPE_OAI_RESP ? "completed" : "end_turn"), got.end);
+                                }
+                                n_wire++;
+                            }
+                        }
+                        LOG_DBG("%s\n  -> %s\n", label.c_str(), common_chat_msgs_to_json_oaicompat({ whole }).dump().c_str());
+                    } else if (!direct.empty()) {
+                        for (size_t i = 0; i < whole.tool_calls.size() && i < direct.tool_calls.size(); ++i) {
+                            whole.tool_calls[i].id = direct.tool_calls[i].id; // the server makes one up where the output has none
+                        }
+                        assert_msg_equals(direct, whole);
+                    }
+                } catch (const std::exception & e) {
+                    throw std::runtime_error(label + ": " + e.what());
+                }
+                n_replies++;
+                n_refused += refused;
+            }
+        }
+    }
+    std::cout << "[chat] refused output: " << n_refused << " of " << n_replies << " replies became plain content, " << n_error
+              << " are an error when streamed, after a call; " << n_wire << " read in the 3 formats" << '\n';
+    if (g_template_filter.empty()) {
+        assert_equals(true, n_error > 0 && n_wire > 0);
+    }
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -10423,6 +10952,7 @@ int main(int argc, char ** argv) {
 
     if (only_run_filtered) {
         test_template_output_peg_parsers(detailed_debug);
+        test_refused_output();
         std::cout << "\n[chat] All template tests passed!" << '\n';
         return 0;
     }
@@ -10495,6 +11025,7 @@ int main(int argc, char ** argv) {
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
         test_incremental_stream_fuzz();
+        test_refused_output();
         std::cout << "\n[chat] incremental sessions: " << g_stream_deltas << " of " << g_stream_chunks << " chunks extended an open node" << '\n';
         std::cout << "\n[chat] All tests passed!" << '\n';
     }

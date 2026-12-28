@@ -12,6 +12,7 @@
 // Precision: f16 Q (pre-scaled), f16 K/V, f32 scores and accumulators, f16 P, like the MMA FA kernel.
 
 #include "inkattn.cuh"
+#include "ctx-slots.cuh"
 #include "inkattn-fast.cuh"
 #include "inkattn-hc.cuh"
 #include "inkattn-sr.cuh"
@@ -21,9 +22,7 @@
 #include <cstdlib>
 #include <climits>
 #include <cstdint>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace {
 
@@ -633,19 +632,8 @@ static bool inkattn_comb_on() {
 
 // one counter row per stream, so launches on different streams never share a counter; -1 when the slots run out
 static int inkattn_comb_slot(const cudaStream_t stream) {
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find((const void *) stream);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    if (slots.size() >= INKATTN_COMB_SLOTS) {
-        return -1;
-    }
-    const int slot = (int) slots.size();
-    slots.emplace((const void *) stream, slot);
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("inkattn_comb_slot", INKATTN_COMB_SLOTS);
+    return slots.get((const void *) stream);
 }
 
 static bool inkattn_aligned(const void * ptr, const int64_t a, const int64_t b, const int64_t c, const int64_t n) {
