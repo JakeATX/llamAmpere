@@ -10,6 +10,7 @@
 // =================================================================================================
 
 #include "aif25v3.cuh"
+#include "aif25-fast-dense.cuh"
 #include "aif-v3-igemm.cuh"
 #include "../ggml-nano-mmid2.h"
 #include "nano-aif25-fast.cuh"
@@ -2481,6 +2482,12 @@ static void dispatch_dense_slice(
     const int  amp_ef_mode  = ggml_cuda_amp_evict_first_mode();
     const bool amp_ef       = (amp_ef_mode != 0);
     const bool amp_ef256    = (amp_ef_mode == 1);
+
+    if (N >= 1 && N <= 8 &&
+            ggml_cuda_aif25_fast_dense_try(ctx, SPAN, W, X_q8, X_ds, Y, M, K, N, stream)) {
+        g_aif25v3_fire[(N == 1) ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 
     if (N == 1) {
         const int ng = M >> 4;
