@@ -705,17 +705,13 @@ size_t llama_kv_cache_iswa::shared_mirror_bytes() const {
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // first try simple split
-    do {
-        if (!unified) {
-            // requires equal splits, so we skip the simple split
-            break;
-        }
-
+    uint32_t no_room = 0; // for so many drafts of one sequence in front of the prompts of others, see llama_kv_cache::prepare
+    const auto simple = [&](const uint32_t n_ub, const llama_kv_cache::drafts mode) -> llama_memory_context_ptr {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = balloc.split_simple(n_ubatch);
+            auto ubatch = balloc.split_simple(n_ub);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -726,24 +722,26 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
-            break;
+            return nullptr;
         }
 
         auto sinfos_base = kv_base->prepare(ubatches);
         if (sinfos_base.empty()) {
-            break;
+            return nullptr;
         }
 
-        auto sinfos_swa = kv_swa->prepare(ubatches);
+        auto sinfos_swa = kv_swa->prepare(ubatches, mode);
         if (sinfos_swa.empty()) {
-            break;
+            no_room = kv_swa->drafts_no_room();
+            return nullptr;
         }
 
         llama_kv_cache::slot_info_vec_t sinfos_swa_mid;
         if (kv_swa_mid) {
-            sinfos_swa_mid = kv_swa_mid->prepare(ubatches);
+            sinfos_swa_mid = kv_swa_mid->prepare(ubatches, mode);
             if (sinfos_swa_mid.empty()) {
-                break;
+                no_room = kv_swa_mid->drafts_no_room();
+                return nullptr;
             }
             assert(sinfos_base.size() == sinfos_swa_mid.size());
         }
@@ -754,7 +752,26 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
-    } while (false);
+    };
+
+    if (unified) { // else: requires equal splits, so we skip the simple split
+        auto res = simple(n_ubatch, llama_kv_cache::drafts::hold);
+        // a full pool has the cells of one ubatch: a smaller ubatch leaves some for the drafts. (So many rows that an ubatch is full of them are no drafts)
+        const uint32_t n_less = GGML_PAD(no_room, 32);
+        for (const uint32_t n_ub : { n_less < n_ubatch/2 ? n_ubatch - n_less : 0, no_room < n_ubatch ? n_ubatch/2 : 0 }) {
+            if (!res && no_room > 0 && n_ub > 0) {
+                res = simple(n_ub, llama_kv_cache::drafts::hold);
+                LLAMA_LOG_DEBUG("%s: %u drafts beside prompts in a full window cache: ubatches of %u instead of %u rows%s\n", __func__, no_room, n_ub, n_ubatch,
+                        res ? "" : " do not fit either");
+            }
+        }
+        if (!res && no_room > 0) {
+            res = simple(n_ubatch, llama_kv_cache::drafts::hold_if_room);
+        }
+        if (res) {
+            return res;
+        }
+    }
 
     // INKKV v2 (several sequences): prompts get ubatches of their own (inkkv_mix_compat)
     std::vector<uint32_t> seq_n;

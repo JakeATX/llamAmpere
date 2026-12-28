@@ -638,7 +638,11 @@ public:
 
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
-    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    // drafts: the window of a sequence counts from its last certain token, not from its drafts (swa_certain). In a pool that is full this needs more
+    // cells than there are: hold gives up then (drafts_no_room), hold_if_room falls back to ignore = the drafts count, too
+    enum class drafts { hold, hold_if_room, ignore };
+    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches, drafts mode = drafts::hold_if_room);
+    uint32_t drafts_no_room() const { return swa_no_room; } // that many rows of the last batch may be drafts, and it did not fit for them. 0: it did
     llama_seq_id prepare_cow_writes(const slot_info_vec_t & slots);
     bool has_cow_pages() const { return cow_alias != nullptr; }
 
@@ -652,6 +656,12 @@ public:
     // if cont == true, then the slot must be continuous
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+
+    // the position that the window of a sequence counts from when its cells are given away
+    llama_pos swa_pos_last(const llama_kv_cells & cells, llama_seq_id seq_id) const {
+        const llama_pos last = cells.seq_pos_max(seq_id);
+        return (size_t) seq_id < swa_certain.size() && swa_certain[seq_id] >= 0 ? std::min(last, swa_certain[seq_id]) : last;
+    }
 
     // find_slot() may reuse this occupied cell: every sequence holding it masks it
     bool cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const;
@@ -1467,6 +1477,10 @@ public:
     uint32_t swa_back_max(llama_seq_id seq_id) const; // [CKPTBACK] how many tokens ago a window may end whose cells are all still here; seq_id < 0: at most
     void state_read_sj_ckpt (llama_io_read_i  & io, llama_seq_id seq_id);
 private:
+
+    // prepare(): by sequence, the first of several output rows; those behind it may be drafts and go again. -1: none
+    std::vector<llama_pos> swa_certain;
+    uint32_t               swa_no_room = 0;
 };
 
 // fork UBDEFAULT: while one is alive on this thread, init_full() of `kv` sizes its graph over `cells` cells instead of

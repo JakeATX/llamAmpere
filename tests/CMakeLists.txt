@@ -622,6 +622,12 @@ set_tests_properties(test-kv-swa-split PROPERTIES FIXTURES_REQUIRED generate-mod
 llama_test(test-kv-swa-split NAME test-kv-swa-split-fault LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-kv-swa-split-fault PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "LLAMA_INKKV_SWA_DRYRUN_KEEP=0")
 
+# drafts of one sequence in the same batch as the prompts of others, rejected: the next token sees its whole window
+llama_build(test-kv-swa-drafts.cpp)
+add_dependencies(test-kv-swa-drafts test-llama-archs) # the generate-models fixture runs it
+llama_test(test-kv-swa-drafts LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-kv-swa-drafts PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # tree rounds on the same model: a purge of old window positions must not drop the armed tree
 llama_build(test-tree1seq-window.cpp)
 add_dependencies(test-tree1seq-window test-llama-archs) # the generate-models fixture runs it

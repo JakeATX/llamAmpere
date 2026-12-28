@@ -5700,8 +5700,37 @@ static uint32_t llama_kv_swa_low_margin() {
     return margin;
 }
 
-llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches, drafts mode) {
     llama_kv_cache::slot_info_vec_t res;
+
+    // Drafts of one sequence in front of a prompt of another, in one stream: placed, they move the sequence's newest position ahead, and a later ubatch
+    // took cells that lie outside the window counted from there. With the drafts rejected, the next token missed them. A batch of one ubatch cannot do that
+    swa_certain.clear();
+    swa_no_room = 0;
+    uint32_t n_drafts = 0;
+    if (mode != drafts::ignore && ubatches.size() > 1 && swa_type != LLAMA_SWA_TYPE_NONE && n_swa > 0 && n_stream < n_seq_max) {
+        std::vector<int32_t> n_out(seq_to_stream.size(), 0);
+        swa_certain.assign(seq_to_stream.size(), -1);
+        for (const auto & ubatch : ubatches) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                for (int32_t s = 0; ubatch.output[i] && s < ubatch.n_seq_id[i]; ++s) {
+                    const llama_seq_id id = ubatch.seq_id[i][s];
+                    swa_certain[id] = n_out[id]++ == 0 ? ubatch.pos[i] : std::min(swa_certain[id], ubatch.pos[i]);
+                }
+            }
+        }
+        for (size_t s = 0; s < n_out.size(); ++s) {
+            if (n_out[s] < 2) {
+                swa_certain[s] = -1;
+            } else {
+                n_drafts += n_out[s] - 1;
+            }
+        }
+        if (n_drafts == 0) {
+            swa_certain.clear();
+        }
+    }
+    bool no_slot = false;
 
     struct state_t {
         slot_info sinfo; // slot info for the ubatch
@@ -5784,6 +5813,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         g_kv_host_us.add(g_kv_host_us.find);
         if (sinfo_new.empty()) {
             success = false;
+            no_slot = true;
             break;
         }
 
@@ -5936,7 +5966,16 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         }
     }
 
+    swa_certain.clear();
     if (!success) {
+        swa_no_room = no_slot ? n_drafts : 0;
+        if (swa_no_room > 0 && mode == drafts::hold_if_room) { // a rejected draft may cost cells of the window
+            static std::atomic<bool> logged { false };
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_WARN("%s: no room to keep the window in front of the drafts of a batch in %u cells\n", __func__, get_size());
+            }
+            return prepare(ubatches, drafts::ignore);
+        }
         return {};
     }
 
@@ -6207,7 +6246,7 @@ inline bool llama_kv_cache::cell_swa_reusable(const llama_kv_cells & cells, uint
 
         // SWA mask
         return pos_cell >= (llama_pos) n_swa_sink &&
-            llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1);
+            llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, swa_pos_last(cells, seq_id_cell) + 1);
     }
 
     if (!swa_shared_reuse || n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE) {
@@ -6224,7 +6263,7 @@ inline bool llama_kv_cache::cell_swa_reusable(const llama_kv_cells & cells, uint
     bool can_use = pos_cell >= (llama_pos) n_swa_sink;
     for (uint32_t seq_id_cell = 0; can_use && seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
         if (seq_set.test(seq_id_cell) &&
-            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, swa_pos_last(cells, (llama_seq_id) seq_id_cell) + 1)) {
             can_use = false;
         }
     }
@@ -6247,11 +6286,11 @@ bool llama_kv_cache::find_slot_swa_low(const llama_kv_cells & cells, uint32_t he
         }
         const llama_pos pos = cells.pos_get(i) + margin;
         if (cells.seq_count(i) == 1) {
-            return llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(cells.seq_get(i)) + 1);
+            return llama_hparams::is_masked_swa(n_swa, swa_type, pos, swa_pos_last(cells, cells.seq_get(i)) + 1);
         }
         const auto & set = cells.seq_get_all(i);
         for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            if (set.test(s) && !llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(s) + 1)) {
+            if (set.test(s) && !llama_hparams::is_masked_swa(n_swa, swa_type, pos, swa_pos_last(cells, s) + 1)) {
                 return false;
             }
         }
