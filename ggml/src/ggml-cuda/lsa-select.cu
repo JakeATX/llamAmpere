@@ -2,6 +2,7 @@
 #include "qsa-resident-clock.cuh"
 #include "../ggml-sjkvarn.h"
 #include <atomic>
+#include <mutex>
 
 // Keys: the score as an order-preserving uint32 (larger score -> larger key), eligible blocks >= 1, ineligible 0.
 // A 4-pass 8-bit radix select finds the k-th largest key thr (k = min(kb, eligible) >= 1, so thr >= 1); every key
@@ -9,6 +10,7 @@
 
 #define LSA_SEL_THREADS 256
 #define LSA_SEL_MAX_NBS 12288 // 48 KiB of keys in shared memory (n_kv up to ~1.5M cells at B = 128)
+#define LSA_SEL_MAX_NBS_EXT 24576 // GGML_LSA_SEL_SMEM_EXT=1: 96 KiB where the opt-in shared memory limit allows it
 
 // cells mode: one warp per (block, row): out[t][b] = logsumexp over the block's cells of tau*s + mask (-inf if all
 // masked). Replaces the full-row softmax + block sums + log of the graph path (a 200K-wide softmax row is one CTA).
@@ -43,6 +45,62 @@ static __global__ void k_lsa_block_lse(
     if (lane == 0) {
         out[(size_t) t*nbs + b] = mx == -INFINITY ? -INFINITY : mx + logf(sum);
     }
+}
+
+// GGML_LSA_LSE_OPT=1, B == 16: one half-warp per block, one cell per lane. Same values as k_lsa_block_lse, whose idle
+// upper half-warp only adds -inf to the max and +0 to the sum
+template <typename mask_t>
+static __global__ void k_lsa_block_lse16(
+        const float * __restrict__ S, const char * __restrict__ mask, const size_t mask_nb1, float * __restrict__ out,
+        const int n_kv, const int nbs, const float tau) {
+    const int lane = threadIdx.x & 15;
+    const int b    = blockIdx.x*(blockDim.x/16) + (threadIdx.x >> 4);
+    const int t    = blockIdx.y;
+    const int c    = b*16 + lane;
+    const bool in  = b < nbs && c < n_kv;
+    const mask_t * m = mask ? (const mask_t *) (mask + (size_t) t*mask_nb1) : nullptr;
+    const float x  = in ? tau*S[(size_t) t*n_kv + c] + (m ? (float) m[c] : 0.0f) : -INFINITY;
+    const float mx = warp_reduce_max<16>(fmaxf(-INFINITY, x));
+    float sum = 0.0f;
+    if (mx != -INFINITY && in) {
+        sum += expf(x - mx);
+    }
+    sum = warp_reduce_sum<16>(sum);
+    if (lane == 0 && b < nbs) {
+        out[(size_t) t*nbs + b] = mx == -INFINITY ? -INFINITY : mx + logf(sum);
+    }
+}
+
+static bool lsa_lse_opt_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_LSA_LSE_OPT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// cells mode block logsumexp [T][nbs] of S [T][n_kv]
+static void lsa_block_lse_launch(const float * S, const ggml_tensor * m, float * out, const int n_kv, const int nbs,
+        const int B, const float tau, const int T, cudaStream_t stream) {
+    const bool mh = m && m->type == GGML_TYPE_F16;
+    const char * md = m ? (const char *) m->data : nullptr;
+    const size_t mnb = m ? m->nb[1] : 0;
+    if (B == 16 && lsa_lse_opt_enabled()) {
+        const dim3 grid((nbs + 15)/16, T);
+        if (mh) {
+            k_lsa_block_lse16<half><<<grid, 256, 0, stream>>>(S, md, mnb, out, n_kv, nbs, tau);
+        } else {
+            k_lsa_block_lse16<float><<<grid, 256, 0, stream>>>(S, md, mnb, out, n_kv, nbs, tau);
+        }
+    } else {
+        const dim3 grid((nbs + 7)/8, T);
+        if (mh) {
+            k_lsa_block_lse<half><<<grid, 256, 0, stream>>>(S, md, mnb, out, n_kv, nbs, B, tau);
+        } else {
+            k_lsa_block_lse<float><<<grid, 256, 0, stream>>>(S, md, mnb, out, n_kv, nbs, B, tau);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // shared = 2: lse[r] = logsumexp over the nbs block scores of row r (-inf if all -inf); one CTA per row
@@ -969,11 +1027,18 @@ static bool lsa_slice_fused_enabled() {
     return on;
 }
 
+// GGML_LSA_SEL_AUTO_FAST=1: GGML_LSA_SEL_FAST, _WIDE, _MULTI and _SMEM_EXT default to on (an explicit setting of one wins)
+static bool lsa_sel_flag(const char * name) {
+    const char * e = getenv(name);
+    if (e != nullptr) {
+        return atoi(e) != 0;
+    }
+    static const bool auto_fast = getenv("GGML_LSA_SEL_AUTO_FAST") != nullptr && atoi(getenv("GGML_LSA_SEL_AUTO_FAST")) != 0;
+    return auto_fast;
+}
+
 static bool lsa_sel_multi_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_LSA_SEL_MULTI");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool on = lsa_sel_flag("GGML_LSA_SEL_MULTI");
     return on;
 }
 
@@ -990,10 +1055,7 @@ static int lsa_sum_inline_max() {
 }
 
 static bool lsa_sel_fast_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_LSA_SEL_FAST");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool on = lsa_sel_flag("GGML_LSA_SEL_FAST");
     return on;
 }
 
@@ -1017,11 +1079,38 @@ static int lsa_sum_tile_min() {
 }
 
 static bool lsa_sel_wide_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_LSA_SEL_WIDE");
-        return e != nullptr && atoi(e) != 0;
-    }();
+    static const bool on = lsa_sel_flag("GGML_LSA_SEL_WIDE");
     return on;
+}
+
+// units per row whose select keys fit in shared memory on the current device: LSA_SEL_MAX_NBS, or with
+// GGML_LSA_SEL_SMEM_EXT=1 LSA_SEL_MAX_NBS_EXT when the opt-in limit holds the keys next to the static shared memory of
+// both k_lsa_block_select instances (same keys, same radix, only where they live)
+static int lsa_sel_max_nbs() {
+    static const bool ext = lsa_sel_flag("GGML_LSA_SEL_SMEM_EXT");
+    if (!ext) {
+        return LSA_SEL_MAX_NBS;
+    }
+    static std::mutex mtx;
+    static int lim[GGML_CUDA_MAX_DEVICES] = {};
+    const int dev = ggml_cuda_get_device();
+    std::lock_guard<std::mutex> lock(mtx);
+    if (lim[dev] == 0) {
+        cudaFuncAttributes a0, a1;
+        CUDA_CHECK(cudaFuncGetAttributes(&a0, k_lsa_block_select<LSA_SEL_THREADS>));
+        CUDA_CHECK(cudaFuncGetAttributes(&a1, k_lsa_block_select<1024>));
+        const size_t keys = (size_t) LSA_SEL_MAX_NBS_EXT*sizeof(uint32_t);
+        const size_t smpbo = ggml_cuda_info().devices[dev].smpbo;
+        lim[dev] = LSA_SEL_MAX_NBS;
+        if (keys + std::max(a0.sharedSizeBytes, a1.sharedSizeBytes) <= smpbo) {
+            CUDA_CHECK(cudaFuncSetAttribute(k_lsa_block_select<LSA_SEL_THREADS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) keys));
+            CUDA_CHECK(cudaFuncSetAttribute(k_lsa_block_select<1024>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) keys));
+            lim[dev] = LSA_SEL_MAX_NBS_EXT;
+        }
+        GGML_LOG_INFO("LSA select: keys in shared memory up to %d units on device %d (smem ext, opt-in limit %zu B)\n",
+            lim[dev], dev, smpbo);
+    }
+    return lim[dev];
 }
 
 // summary mode: half2 loads need an even channel count and 4-byte aligned rows
@@ -1078,7 +1167,8 @@ void ggml_cuda_lsa_block_select(ggml_backend_cuda_context & ctx, ggml_tensor * d
         CUDA_CHECK(cudaGetLastError());
     };
 
-    if (nbs > LSA_SEL_MAX_NBS && lsa_sel_multi_enabled() && slice_u <= 0) {
+    const int max_nbs = lsa_sel_max_nbs();
+    if (nbs > max_nbs && lsa_sel_multi_enabled() && slice_u <= 0) {
         const int shared_mc = ggml_get_op_params_i32(dst, 4);
         const int n_kv_mc   = (int) a->ne[0];
         const ggml_tensor * g_mc = dst->src[4];
@@ -1094,14 +1184,7 @@ void ggml_cuda_lsa_block_select(ggml_backend_cuda_context & ctx, ggml_tensor * d
         } else if (cells && !cells1) {
             const float tau = ggml_get_op_params_f32(dst, 6);
             lse_mc.alloc((size_t) nbs*T);
-            const dim3 grid((nbs + 7)/8, T);
-            if (m && m->type == GGML_TYPE_F16) {
-                k_lsa_block_lse<half><<<grid, 256, 0, stream>>>(Smc, (const char *) m->data, m->nb[1], lse_mc.get(), n_kv_mc, nbs, B, tau);
-            } else {
-                k_lsa_block_lse<float><<<grid, 256, 0, stream>>>(Smc, m ? (const char *) m->data : nullptr, m ? m->nb[1] : 0,
-                    lse_mc.get(), n_kv_mc, nbs, B, tau);
-            }
-            CUDA_CHECK(cudaGetLastError());
+            lsa_block_lse_launch(Smc, m, lse_mc.get(), n_kv_mc, nbs, B, tau, T, stream);
             Smc = lse_mc.get();
         }
         lsa_sticky_args sticky;
@@ -1118,7 +1201,7 @@ void ggml_cuda_lsa_block_select(ggml_backend_cuda_context & ctx, ggml_tensor * d
                 if (!warned) {
                     warned = true;
                     GGML_LOG_WARN("LSA RESIDENT_STICKY: one-cell picks above %d units score inside the select; no bonus\n",
-                        LSA_SEL_MAX_NBS);
+                        max_nbs);
                 }
             }
         }
@@ -1167,14 +1250,7 @@ void ggml_cuda_lsa_block_select(ggml_backend_cuda_context & ctx, ggml_tensor * d
         const int   n_kv = (int) a->ne[0];
         const float tau  = ggml_get_op_params_f32(dst, 6);
         lse.alloc((size_t) nbs*T);
-        const dim3 grid((nbs + 7)/8, T);
-        if (m && m->type == GGML_TYPE_F16) {
-            k_lsa_block_lse<half><<<grid, 256, 0, stream>>>(S, (const char *) m->data, m->nb[1], lse.get(), n_kv, nbs, B, tau);
-        } else {
-            k_lsa_block_lse<float><<<grid, 256, 0, stream>>>(S, m ? (const char *) m->data : nullptr, m ? m->nb[1] : 0,
-                lse.get(), n_kv, nbs, B, tau);
-        }
-        CUDA_CHECK(cudaGetLastError());
+        lsa_block_lse_launch(S, m, lse.get(), n_kv, nbs, B, tau, T, stream);
         S = lse.get();
     }
     const int shared = ggml_get_op_params_i32(dst, 4);
@@ -1201,7 +1277,7 @@ void ggml_cuda_lsa_block_select(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const bool sel_inline = sum_inline && S == (const float *) a->data;
     const ggml_tensor * g = dst->src[4];
     ggml_cuda_pool_alloc<uint32_t> gkeys(ctx.pool());
-    if (nbs > LSA_SEL_MAX_NBS || (slice_u > 0 && !(lsa_slice_fused_enabled() &&
+    if (nbs > max_nbs || (slice_u > 0 && !(lsa_slice_fused_enabled() &&
             ((size_t) (nbs + slice_u - 1)/slice_u + (size_t) slice_u)*sizeof(uint32_t) <= 40*1024))) {
         gkeys.alloc((size_t) nbs*T);
     }
@@ -1213,14 +1289,14 @@ void ggml_cuda_lsa_block_select(ggml_backend_cuda_context & ctx, ggml_tensor * d
     }
     // wide: not with inline summaries (summary scoring per thread would spill at 1,024 threads)
     const bool wide = lsa_sel_wide_enabled() && nbs >= 2048 && !sel_inline;
-    const size_t smem = nbs > LSA_SEL_MAX_NBS ? 0 : (size_t) nbs*sizeof(uint32_t);
+    const size_t smem = nbs > max_nbs ? 0 : (size_t) nbs*sizeof(uint32_t);
     const float * cp = (const float *) dst->src[1]->data;
     const float * qp = (const float *) dst->src[2]->data;
     float * out = (float *) dst->data;
     const int win = ggml_get_op_params_i32(dst, 1), snk = ggml_get_op_params_i32(dst, 2), kb = ggml_get_op_params_i32(dst, 3);
     const float * gp = g ? (const float *) g->data : nullptr;
     const int gld = g ? (int) g->ne[0] : 0, gdiv = g ? ggml_get_op_params_i32(dst, 7) : 1;
-    uint32_t * gk = nbs > LSA_SEL_MAX_NBS ? gkeys.get() : nullptr;
+    uint32_t * gk = nbs > max_nbs ? gkeys.get() : nullptr;
     const float * rl = shared == 2 && T > 1 ? rlse.get() : nullptr;
     if (slice_u > 0) {
         const int ns = (nbs + slice_u - 1)/slice_u;
