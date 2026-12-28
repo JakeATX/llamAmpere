@@ -1,29 +1,42 @@
 #pragma once
 
-// Wide verify for GGML_TYPE_AIT5V_U2_512 at N = 17..64 tokens (tree verify of up to 64 rows), NVIDIA SM >= 8.0.
+// Wide verify for GGML_TYPE_AIT5V_U2_512 at N = 17..64 tokens (tree verify of up to 64 rows), NVIDIA SM >= 8.0:
+// single MUL_MATs, groups of MUL_MATs that read one activation, and the fused {ffn_gate, ffn_up, GLU}.
 //
-// One CTA per 16-row slab streams each 16 x 512 weight block into shared memory once and runs it against every token:
-// 4 warps split the block's K (as k_ait5v_verify_imma does), and at N > 32 a second group of 4 warps reads the same
-// staged block for tokens 32..63, so the weight traffic of a 64-row verify is that of one row. Per column the integer
-// sums, the FP32 epilogue and the cross-warp sum order are those of k_ait5v_verify_imma, so a column's output is
-// bit-identical to what the N <= 16 verify kernel gives for it.
+//   N 17..32  one CTA per 16-row slab, 128 threads: each 16 x 512 weight block is staged into shared memory once and run
+//             against every token; 4 warps split the block's K. The integer sums, the FP32 epilogue and the cross-warp sum
+//             order are those of k_ait5v_verify_imma, so a column is bit-identical to the N <= 16 verify kernel.
+//             The fused GLU alternates gate and up blocks through the same 2-slot ring.
+//   N 33..64  one CTA per 64-row x 48 / 64-token tile, 256 threads = 4 row warps x 2 token warps: the activations of one
+//             H256 block are staged once for all rows (and for both gate and up), the weights are decoded once for all
+//             tokens. Every warp covers all of K with the epilogue of k_ait5v_prefill_imma in the same H256 order, so
+//             the output is bit-identical to that kernel (and not to the N <= 16 one, whose sum order differs).
 //
-//   N  17..24: 128 threads, 3 n8 tiles      N 33..48: 256 threads, 2 x 3 n8 tiles
-//   N  25..32: 128 threads, 4 n8 tiles      N 49..64: 256 threads, 2 x 4 n8 tiles
+// A grouped or fused output is bit-identical to the single launches of the same N (before the GLU).
 //
 // Switches (everything off by default):
-//   GGML_CUDA_WIDE64_VERIFY  1 = ggml_cuda_wide64_ait5v_verify_try takes N = 17..64; 0 = off (always wins);
+//   GGML_CUDA_WIDE64_VERIFY  1 = the *_try entries below take N = 17..64; 0 = off (always wins);
 //                            unset = follows LLAMA_SPEC_WIDE64 (on only when that is set to a nonzero number)
-//   GGML_CUDA_WIDE64_GRAPH   1 = verify_try replays per-row-count CUDA graphs (wide64_graph_cache) on streams that
-//                            are not already being captured; unset or 0 = direct launches
+//   GGML_CUDA_WIDE64_GRAPH   1 = the *_try entries replay per-row-count CUDA graphs (wide64_graph_cache) on streams
+//                            that are not already being captured; unset or 0 = direct launches
+// GGML_CUDA_AIT5V_GLU=0 and GGML_CUDA_AIT5V_GROUP=0 keep the fused / grouped callers in ait5v-glu.cu off as before.
 //
 // Build GGML_WIDE64_STANDALONE (tests/test-wide64-verify.cu) to compile without the rest of ggml-cuda; N <= 16 then runs
 // the same kernel family with 1 or 2 n8 tiles instead of ggml_cuda_ait5v_mul_mat_raw.
 
 #if defined(GGML_WIDE64_STANDALONE)
 #include <cuda_runtime.h>
+// same values as ait5v-glu.cuh
+#define GGML_CUDA_AIT5V_GRP_MAX 8
+enum ggml_cuda_ait5v_glu_op {
+    GGML_CUDA_AIT5V_GLU_SWIGLU       = 0,
+    GGML_CUDA_AIT5V_GLU_GEGLU        = 1,
+    GGML_CUDA_AIT5V_GLU_SWIGLU_OAI   = 2,
+    GGML_CUDA_AIT5V_GLU_SWIGLU_CLAMP = 3,
+};
 #else
 #include "common.cuh"
+#include "ait5v-glu.cuh"
 #endif
 
 #include <cstddef>
@@ -106,14 +119,17 @@ struct ggml_cuda_wide64_graph_stats_t {
 extern "C" {
 bool     ggml_cuda_wide64_verify_enabled(void);   // GGML_CUDA_WIDE64_VERIFY / LLAMA_SPEC_WIDE64, see above
 bool     ggml_cuda_wide64_graph_enabled(void);    // GGML_CUDA_WIDE64_GRAPH
-uint64_t ggml_cuda_wide64_fire_count(int n);      // wide launches with N = n (1..64); n <= 0 = all
-void     ggml_cuda_wide64_reset_fire_count(void);
-void     ggml_cuda_wide64_graph_stats(struct ggml_cuda_wide64_graph_stats_t * out); // the cache of verify_try
+// launches with N = n (1..64); n <= 0 = all
+uint64_t ggml_cuda_wide64_fire_count(int n);       // single MUL_MATs
+uint64_t ggml_cuda_wide64_group_fire_count(int n); // grouped MUL_MATs, one per group
+uint64_t ggml_cuda_wide64_glu_fire_count(int n);   // fused GLUs
+void     ggml_cuda_wide64_reset_fire_count(void);  // all three
+void     ggml_cuda_wide64_graph_stats(struct ggml_cuda_wide64_graph_stats_t * out); // the cache of the *_try entries
 void     ggml_cuda_wide64_graph_clear(void);
 }
 
 // Y[n*ldy + m] = W x activations prepped by ggml_cuda_ait5v_prep_q8 (same contract as ggml_cuda_ait5v_mul_mat_raw),
-// N = 1..64, M % 16 == 0, K % 512 == 0, W 16-B aligned. mode 0 = u8 x s8 IMMA, 1 = s8 x s8 control. N <= 16 delegates
+// N = 1..64, M % 16 == 0, K % 512 == 0, W (and at N > 32 Xq) 16-B aligned. mode 0 = u8 x s8 IMMA, 1 = s8 x s8 control. N <= 16 delegates
 // to ggml_cuda_ait5v_mul_mat_raw (standalone: the 1/2-tile kernels). Ignores the env switches and the graph cache.
 void ggml_cuda_wide64_ait5v_mul_mat_raw(
         const uint8_t * W, const int8_t * Xq, const float * Xd, const float * Xs,
@@ -127,3 +143,22 @@ bool ggml_cuda_wide64_ait5v_verify_try(
         const uint8_t * W, const int8_t * Xq, const float * Xd, const float * Xs,
         float * Y, int64_t M, int64_t N, int64_t K, int64_t ldy,
         int mode, int device, cudaStream_t stream);
+
+// Y[i][n*ldy[i] + m] = W[i] x for n members (1..GGML_CUDA_AIT5V_GRP_MAX) with row length K, u8 x s8 IMMA. raw: N = 1..64,
+// N <= 16 delegates to ggml_cuda_ait5v_mm_small (standalone: 1/2-tile kernels), ignores the env switches and the graph
+// cache. try: same gates and return value as ggml_cuda_wide64_ait5v_verify_try.
+void ggml_cuda_wide64_ait5v_group_raw(
+        const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
+        int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, cudaStream_t stream);
+bool ggml_cuda_wide64_ait5v_group_try(
+        const uint8_t * const * W, float * const * Y, const int64_t * ldy, const int64_t * M, int n,
+        int64_t N, int64_t K, const int8_t * Xq, const float * Xd, const float * Xs, int device, cudaStream_t stream);
+
+// Y[n*ldy + m] = glu(Wg x, Wu x), glu_op = ggml_cuda_ait5v_glu_op. raw / try as above (N <= 16: ggml_cuda_ait5v_glu_small).
+void ggml_cuda_wide64_ait5v_glu_raw(
+        const uint8_t * Wg, const uint8_t * Wu, float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
+        const int8_t * Xq, const float * Xd, const float * Xs, int glu_op, float alpha, float limit, cudaStream_t stream);
+bool ggml_cuda_wide64_ait5v_glu_try(
+        const uint8_t * Wg, const uint8_t * Wu, float * Y, int64_t ldy, int64_t M, int64_t N, int64_t K,
+        const int8_t * Xq, const float * Xd, const float * Xs, int glu_op, float alpha, float limit,
+        int device, cudaStream_t stream);

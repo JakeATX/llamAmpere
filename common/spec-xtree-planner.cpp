@@ -23,16 +23,18 @@ bool common_spec_wide64_on() {
 //
 
 common_spec_step_cost common_spec_step_cost::default_1card() {
-    // Seed prior, not a measurement. Rows 1..16 follow the shape of common_lattice_cost::defaults() (24.8 ms at 1 row,
-    // 36.4 at 8, 54.3 at 16); rows 17..64 are extrapolated at ~2.5 ms per 4-row bucket for the wide verify kernels.
-    // common_spec_learned_cost replaces these with the card's own prices within a few dozen rounds; a measured latency
-    // sweep should replace the table itself.
+    // Verify step of the first wide64 kernels (single-slab, no fused wide GLU) measured at 95.6K context: Muse Glimmer
+    // 5-bit, SJ-KVaRN 4/4, RTX 3090 at 300 W. Measured rows 1, 8, 16, 24, 32, 48, 64 = 31.488, 35.882, 42.663, 79.060,
+    // 102.825, 179.617, 218.358 ms; the other buckets are interpolated linearly at their upper row bound. To be refreshed
+    // from the 95.6K sweep of the current kernels.
+    // The sweep includes the attention at that depth, which step_ms() adds on top: long-context steps are over-priced
+    // until common_spec_learned_cost has seen a few dozen rounds.
     static const double verify[COMMON_SPEC_XTREE_WIDE_BUCKETS] = {
         0.0,
-        29.6, 36.4, 51.6, 54.3,  //  1..16
-        57.0, 59.5, 62.0, 64.5,  // 17..32
-        67.5, 70.0, 72.5, 75.0,  // 33..48
-        78.0, 80.5, 83.0, 85.5,  // 49..64
+        33.4,  35.9,  39.3,  42.7,  //  1..16
+        60.9,  79.1,  90.9,  102.8, // 17..32
+        122.0, 141.2, 160.4, 179.6, // 33..48
+        189.3, 199.0, 208.7, 218.4, // 49..64
     };
     static const double draft[COMMON_SPEC_XTREE_WIDE_MAX_USERS + 1] = {
         0.0, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5,

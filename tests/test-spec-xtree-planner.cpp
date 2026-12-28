@@ -197,8 +197,9 @@ static common_spec_plan_tree chain_tree(double depth_k, int n, float p) {
     return t;
 }
 
-static void test_multi_user() {
-    const common_spec_step_cost c = common_spec_step_cost::default_1card();
+// strict_depth: the curve leaves room past 16 rows, so the long-history user must end with strictly fewer rows. A steep
+// curve stops every plan at 16 rows, where several users can tie.
+static void check_multi_user(const char * name, const common_spec_step_cost & c, bool strict_depth) {
     for (int n_users = 1; n_users <= 4; ++n_users) {
         common_spec_rate_ema rate;
         rate.add_at(n_users, 6.0 * n_users, 70.0); // ~0.09 tokens per ms per user
@@ -220,7 +221,8 @@ static void test_multi_user() {
         CHECK(r.verify_rows % 4 == 0 && r.verify_rows >= r.total_rows);
         CHECK((int) r.selected.size() == r.kept);
         for (int u = 1; u < n_users; ++u) {
-            CHECK(r.user_rows[0] < r.user_rows[u]);
+            CHECK(r.user_rows[0] <= r.user_rows[u]);
+            CHECK(!strict_depth || r.user_rows[0] < r.user_rows[u]);
         }
         // kept nodes are prefix-closed: a chain keeps nodes 0..k-1
         std::vector<int> kept_of(n_users, 0);
@@ -228,12 +230,25 @@ static void test_multi_user() {
             CHECK(s.id == kept_of[s.user_idx]);
             kept_of[s.user_idx]++;
         }
-        std::printf("  %d user(s): total %2d verify %2d rows/user:", n_users, r.total_rows, r.verify_rows);
+        std::printf("  %s, %d user(s): total %2d verify %2d rows/user:", name, n_users, r.total_rows, r.verify_rows);
         for (int u = 0; u < n_users; ++u) {
             std::printf(" %d", r.user_rows[u]);
         }
         std::printf("  E %.2f  ms %.1f  lambda %.4f\n", r.exp_tokens, r.step_ms, r.lambda);
     }
+}
+
+static void test_multi_user() {
+    const common_spec_step_cost seed = common_spec_step_cost::default_1card();
+    check_multi_user("seed", seed, false);
+
+    // the seed with a cheap wide range: 54 ms at 16 rows, then 2.6 ms per 4-row bucket
+    common_spec_step_cost cheap = seed;
+    const double narrow[5] = { 0.0, 29.6, 36.4, 51.6, 54.3 };
+    for (int b = 0; b < COMMON_SPEC_XTREE_WIDE_BUCKETS; ++b) {
+        cheap.verify_ms[b] = b <= 4 ? narrow[b] : 54.3 + 2.6 * (b - 4);
+    }
+    check_multi_user("cheap wide", cheap, true);
 
     // budget: 8 users with deep drafts never exceed 64 rows
     {
