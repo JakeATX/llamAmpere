@@ -474,6 +474,16 @@ struct common_speculative_impl {
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 
+    // a step of the draft model failed: keep nothing of seq_id (rows of the target to read, rows still to decode) and
+    // set back what the step may have left switched on in the draft context
+    virtual void forget(llama_seq_id /*seq_id*/) {}
+
+    // whether the last draft() lost rows of the text for good (read once)
+    virtual bool rows_lost() { return false; }
+
+    // process() finds the target's rows by their index in the batch and skips those of other sequences (id -1)
+    virtual bool skips_rows() const { return true; }
+
     // Slot resume is separate from partial checkpoints: adding carryover must not
     // change whether the server can capture an in-call prompt checkpoint.
     virtual bool get_resume_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const { return get_state(seq_id, data); }
@@ -575,6 +585,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
         // noop
     }
+
+    bool skips_rows() const override { return false; } // it decodes the batch as it is
 
     bool process(const llama_batch & batch) override {
         auto * ctx_dft = params.ctx_dft;
@@ -1180,6 +1192,13 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         std::memcpy(pending_g_last[seq_id].data(),
                     verify_g[seq_id].data() + (size_t) i_g * n_embd_dec,
                     (size_t) n_embd_dec * sizeof(float));
+    }
+
+    void forget(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            verify_g_rows[seq_id]    = 0;
+            pending_pos_last[seq_id] = -1;
+        }
     }
 
     // we only need to stash the deferred boundary's g_embd row for recurrent/hybrid targets:
@@ -3957,6 +3976,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return &xtree_cal[seq_id];
     }
 
+    void forget(llama_seq_id seq_id) override {
+        prestage_drop();
+        if (pending_rnn_valid && (pending_rnn_seqs.empty() || pending_rnn_seqs.size() != pending_rnn_pos.size())) {
+            if (pending_rnn_seq == seq_id) { // the rows of the failed chunk are not there to read
+                pending_rnn_valid = false;
+                pending_rnn_pos.clear();
+            }
+        } else if (pending_rnn_valid && std::find(pending_rnn_seqs.begin(), pending_rnn_seqs.end(), seq_id) != pending_rnn_seqs.end()) {
+            pending_rnn_valid = false; // one decode for several sequences: all of them are in the failed batch
+            pending_rnn_pos.clear();
+            pending_rnn_seqs.clear();
+        }
+        set_state(seq_id, {});
+        llama_set_dspark_walk(params.ctx_dft, 0);
+    }
+
     // Inkling2 DSpark: the per-sequence context rows travel with the slot state (prompt cache save/restore)
     size_t get_state_size(llama_seq_id seq_id) const override {
         if (!has_rnn_context || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
@@ -4411,6 +4446,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     int32_t dev_carry_row(llama_seq_id seq_id) const {
         return dev_carry_base + seq_id;
+    }
+
+    // rows that wait for the next draft ride along with its first decode. If that fails they are gone, and the draft
+    // context has a gap that nothing would report
+    bool rows_riding = false;
+    bool rows_gone   = false;
+    bool rows_lost() override {
+        const bool res = rows_gone;
+        rows_gone = false;
+        return res;
     }
 
     void clear_defer() {
@@ -5646,6 +5691,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        // the target's rows of the last batch are gone: until this call has gone through, accept() has none to read
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] >= 0) {
+                verify_h_rows[seq_id] = 0;
+            }
+        }
+
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
@@ -6259,6 +6311,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        rows_riding = false;
         if (!xbyte || !xb[0].pend || !dparams[0].drafting) {
             return draft_mtp(dparams);
         }
@@ -6438,6 +6491,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
                         batch_chain.set_embd_state_row(idx, defer_state_row[k]);
                     }
+                    rows_riding = !defer.tok.empty();
                     clear_defer();
                     ensure_dev_carry(seq_one);
                     const int32_t carry_row = dev_carry_row(seq_one);
@@ -6458,6 +6512,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                         std::memcpy(batch.embd + (size_t) k * n_embd, defer.embd.data() + (size_t) k * n_embd, row_bytes);
                     }
+                    rows_riding = !defer.tok.empty();
                     clear_defer();
 
                     for (int j = 0; j < n_chain; ++j) {
@@ -6552,6 +6607,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 if (ret != 0) {
                     SPC_ERR("llama_decode(chain) returned %d\n", ret);
+                    rows_gone = rows_riding;
                     return;
                 }
 
@@ -7153,6 +7209,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     common_batch_add(batch, defer.tok[k], defer.pos[k], { defer.seq[k] }, false);
                     std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, defer.embd.data() + k * (size_t) n_embd, row_bytes);
                 }
+                rows_riding = !defer.tok.empty();
                 clear_defer();
             }
         }
@@ -7228,6 +7285,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int32_t idx = batch_chain.add(defer.tok[k], defer.pos[k], defer.seq[k], false);
                     batch_chain.set_embd_state_row(idx, defer_state_row[k]);
                 }
+                rows_riding = !defer.tok.empty();
                 clear_defer();
                 ensure_dev_carry(seq_id);
                 const int32_t idx = batch_chain.add(dp.id_last, dp.pos0, seq_id, true);
@@ -7535,6 +7593,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (ret != 0) {
                 SPC_ERR("llama_decode[%d] returned %d\n", i, ret);
+                rows_gone = rows_gone || (rows_riding && i == 0);
                 if (pipe_queued) {
                     if (pipestop_round) {
                         ps_req[pipe_seq].wasted_preq++;
@@ -8024,6 +8083,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 ahead_last_accept_valid = true;
             }
         }
+    }
+
+    void forget(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (chain_heads) {
+            llama_set_nextn_layer_offset(params.ctx_dft, 0);
+        }
+        llama_set_mtp_chain(params.ctx_dft, false);
+        llama_set_mtp_chain_sampling(params.ctx_dft, 0, 0.0f, 0.0f, 0.0f, nullptr, 0);
+        set_resume_state(seq_id, {});
     }
 
     void on_skip_draft(llama_seq_id seq_id, llama_pos pos0) override {
@@ -9013,6 +9084,26 @@ void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id se
         spec->muted.resize(seq_id + 1, 0);
     }
     spec->muted[seq_id] = muted;
+}
+
+void common_speculative_forget(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->forget(seq_id);
+    }
+    if (seq_id >= 0) {
+        spec->dgate_log.clear_pending(seq_id);
+    }
+}
+
+bool common_speculative_rows_lost(common_speculative * spec) {
+    bool res = false;
+    for (size_t i = 0; spec != nullptr && i < spec->impls.size(); ++i) {
+        res = spec->impls[i]->rows_lost() || res;
+    }
+    return res;
 }
 
 bool common_speculative_media_jump_ok(const common_speculative * spec) {
@@ -10938,7 +11029,42 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
         }
         return result;
     }
-    if (n_muted == b.n_tokens || b.token == nullptr || !common_speculative_supports_process_range(spec)) {
+    if (n_muted == b.n_tokens) {
+        return true;
+    }
+    if (!common_speculative_supports_process_range(spec)) {
+        // the other sequences get their rows: a gap in their draft state would stay unseen
+        static thread_local std::vector<llama_seq_id>   seq;
+        static thread_local std::vector<llama_seq_id *> seq_ptr;
+        seq.resize(b.n_tokens);
+        seq_ptr.resize(b.n_tokens);
+        for (int32_t i = 0; i < b.n_tokens; ++i) {
+            seq[i]     = is_muted(i) ? -1 : b.seq_id[i][0];
+            seq_ptr[i] = &seq[i];
+        }
+        llama_batch masked = b;
+        masked.seq_id = seq_ptr.data();
+        static thread_local spec_batch_view kept_view;
+        for (auto & impl : spec->impls) {
+            if (!result) {
+                break;
+            }
+            if (impl->skips_rows()) {
+                result = impl->process(masked);
+                continue;
+            }
+            common_batch kept;
+            kept.n_pos = batch.n_pos;
+            for (int32_t i = 0; i < b.n_tokens; ++i) {
+                if (!is_muted(i)) {
+                    kept.tokens.push_back(batch.tokens[i]);
+                }
+            }
+            result = impl->process(kept_view.render(kept, copy_embd));
+        }
+        return result;
+    }
+    if (b.token == nullptr) {
         return true;
     }
 

@@ -324,6 +324,12 @@ void    common_speculative_observe(common_speculative_init_result * spec, const 
 
 // stop (or resume) mirroring seq_id's target rows into the draft in common_speculative_process()
 void common_speculative_set_seq_muted(common_speculative * spec, llama_seq_id seq_id, bool muted);
+
+// after a failed step of the draft model: drop all draft state of seq_id. Not decoded again, so nothing can fail here
+void common_speculative_forget(common_speculative * spec, llama_seq_id seq_id);
+
+// whether the last common_speculative_draft() lost rows of the text: a decode failed that carried them (read once)
+bool common_speculative_rows_lost(common_speculative * spec);
 // VISSPEC-DRAFT (common/visspec.h): true when the slot has a block drafter (DFlash family) or an MTP head and no drafter that
 // needs every target row (simple, Eagle3); n-gram drafters hold no cache and do not matter
 bool common_speculative_media_jump_ok(const common_speculative * spec);

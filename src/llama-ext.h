@@ -645,6 +645,14 @@ struct llama_logit_filter_row_view {
     const float   * logits    = nullptr;
 };
 
+// after a failed decode: its compute buffers may be gone, so the next decode reserves them again
+LLAMA_API void llama_reserve_again(struct llama_context * ctx);
+
+// tests only: let the n-th decode (or buffer reserve) of this context from now on fail, 1 = the next one, 0 = off.
+// by_throw: it throws, as a reserve that does not fit; otherwise the decode returns -2
+LLAMA_API void    llama_test_fail_nth(struct llama_context * ctx, int32_t n, bool by_throw);
+LLAMA_API int32_t llama_test_fail_left(const struct llama_context * ctx); // 0 = it has failed, or off
+
 LLAMA_API bool llama_logit_filter_supported(const struct llama_context * ctx);
 LLAMA_API bool llama_set_logit_filter(struct llama_context * ctx, llama_seq_id seq_id, const struct llama_logit_filter_config * cfg);
 LLAMA_API struct llama_logit_filter_row_view llama_get_logit_filter_row_ith(struct llama_context * ctx, int32_t idx);

@@ -231,6 +231,10 @@ struct llama_context {
 
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
     void set_decode_phase(enum llama_decode_phase phase);
+
+    void    reserve_again() { sched_need_reserve = true; } // after a step that failed: its buffers may be gone
+    void    test_fail_nth(int32_t n, bool by_throw) { test_fail_n = n; test_fail_throw = by_throw; }
+    int32_t test_fail_left() const { return test_fail_n; }
     // PP-1: generation phase with the expert cache refill on a helper thread (LLAMA_PP_OVERLAP=1)
     void set_decode_phase_async(enum llama_decode_phase phase);
     bool prompt_warm_join();
@@ -1086,6 +1090,14 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // reserves the buffers of the draft model that shares this context's; without room for them it does so at its next decode
+    void peer_reserve();
+
+    // tests only (llama_test_fail_nth)
+    bool test_fail_hit();
+    int32_t test_fail_n     = 0;
+    bool    test_fail_throw = false;
     // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
     bool sched_stream_released = false;
     // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()

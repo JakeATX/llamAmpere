@@ -6305,6 +6305,9 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     if (!sched_need_reserve) {
         return;
     }
+    if (test_fail_hit()) {
+        throw std::runtime_error("test: no room for the compute buffers");
+    }
     sampler_sig_reserved = sampler_signature(); // fork SAMPKEEP: the sampler set this reserve measures
     if (std::find(sampler_sigs_measured.begin(), sampler_sigs_measured.end(), sampler_sig_reserved) == sampler_sigs_measured.end()) {
         if (sampler_sigs_measured.size() >= 8) {
@@ -8227,6 +8230,35 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
     cparams.n_threads_batch = n_threads_batch;
 }
 
+bool llama_context::test_fail_hit() {
+    return test_fail_n > 0 && --test_fail_n == 0;
+}
+
+void llama_test_fail_nth(llama_context * ctx, int32_t n, bool by_throw) {
+    ctx->test_fail_nth(n, by_throw);
+}
+
+int32_t llama_test_fail_left(const llama_context * ctx) {
+    return ctx->test_fail_left();
+}
+
+void llama_reserve_again(llama_context * ctx) {
+    ctx->reserve_again();
+}
+
+void llama_context::peer_reserve() {
+    static const bool fail_soft = [] { const char * e = getenv("LLAMA_SPEC_FAIL_SOFT"); return !(e && strcmp(e, "0") == 0); }();
+    try {
+        compute_peer->sched_reserve();
+    } catch (const std::exception & e) {
+        if (!fail_soft) {
+            throw;
+        }
+        compute_peer->reserve_again();
+        LLAMA_LOG_WARN("%s: no room for the buffers of the draft model now (%s): it tries again at its next step\n", __func__, e.what());
+    }
+}
+
 void llama_context::set_decode_phase(enum llama_decode_phase phase) {
     if (!pp_warm_async && !prompt_warm_join()) {
         throw std::runtime_error("expert cache refill failed");
@@ -8280,9 +8312,11 @@ void llama_context::set_decode_phase(enum llama_decode_phase phase) {
             if (reserve_early && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer &&
                     compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer->sched &&
                     (compute_peer->sampler_reserve_check(), compute_peer->sched_need_reserve)) {
-                compute_peer->sched_reserve();
-                LLAMA_LOG_INFO("%s: helper scratch reserved before the expert cache build (%u rows)\n", __func__,
-                        compute_peer->sched_reserve_tokens);
+                peer_reserve();
+                if (!compute_peer->sched_need_reserve) {
+                    LLAMA_LOG_INFO("%s: helper scratch reserved before the expert cache build (%u rows)\n", __func__,
+                            compute_peer->sched_reserve_tokens);
+                }
             }
             if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
                 if (pp_warm_async) {
@@ -8495,7 +8529,7 @@ bool llama_context::prompt_warm_join() {
             }
             compute_peer->sampler_reserve_check();
             if (compute_peer->sched_need_reserve) {
-                compute_peer->sched_reserve();
+                peer_reserve();
             }
         }
         if (pp_overlap_pending_loan) {
@@ -16134,6 +16168,12 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (test_fail_n > 0 && !sched_need_reserve && test_fail_hit()) { // (with a reserve to do, that is the step that fails)
+        if (test_fail_throw) {
+            throw std::runtime_error("test: the decode failed");
+        }
+        return -2;
+    }
     if (!mtp_ahead.active && mtp_ahead.in_flight) {
         mtp_ahead_discard(GGML_MTP_AHEAD_MISS_NOT_ARMED);
     }
