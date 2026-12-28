@@ -24188,9 +24188,7 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
         return 1;
     }
     if (post || ((ggml_cuda_amp_norm_mode(ctx.device) & 1) && ggml_cuda_amp_norm_takes(fmt, K, n))) {
-        // rows of the same size: two of them share memory if their starts are less than a row block apart
-        const auto on = [&](const void * a, const void * b) { const ptrdiff_t d = (const char *) a - (const char *) b; return std::abs(d) < (ptrdiff_t) (K*n*sizeof(float)); };
-        const bool meet = post ? on(post->h, post->o) || on(post->h, post->res) || on(mul->data, post->o) || on(mul->data, post->res) : x->data == mul->data;
+        const bool meet = post ? post->meet : x->data == mul->data;
         ggml_cuda_amp_norm(ctx, post ? *post : ggml_cuda_amp_norm_post{}, (const float *) x->data, (const float *) gamma->data, eps, (float *) mul->data, act, fmt, K, n, meet);
         return 1;
     }
@@ -24229,21 +24227,44 @@ static int ggml_cuda_try_amp_sum_norm(ggml_backend_cuda_context & ctx, ggml_cgra
     return n > 0 ? n + 1 : 0;
 }
 
-// The end of a layer that norms its output, and the norm of the next one: RMS_NORM, MUL(weight), ADD(residual), at times MUL(one value), then RMS_NORM, MUL as above.
-// Returns the number of nodes after i that are done, 0 if nothing was launched
+// The end of a layer whose output gets a norm: RMS_NORM, MUL(weight), ADD(residual), MUL(factor) or not, and the RMS_NORM and MUL of the next layer, which has the form of
+// ggml_cuda_try_amp_norm. With bit 4 of the mode also: the norms of two halves and their sum in front (RMS_NORM, MUL, RMS_NORM, MUL, ADD), and a factor (SCALE) between the last
+// RMS_NORM and its MUL. Returns as above
 static int ggml_cuda_try_amp_norm_post(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i, const ggml_cgraph * look_graph,
                                        const int look_skip_begin, const int look_skip_end) {
-    if (!(ggml_cuda_amp_norm_mode(ctx.device) & 2) || i + 4 >= cgraph->n_nodes) {
+    const int mode = ggml_cuda_amp_norm_mode(ctx.device);
+    if (!(mode & 2) || i + 4 >= cgraph->n_nodes) {
         return 0;
     }
-    ggml_tensor ** n = cgraph->nodes + i;
-    const int at = n[3]->op == GGML_OP_MUL ? 4 : 3; // the second norm
-    if (at == 4 ? i + 5 >= cgraph->n_nodes || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 3, i + 5 }) :
-                  !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 })) {
-        return 0;
-    }
+    const auto op    = [&](const int j) { return j < cgraph->n_nodes ? cgraph->nodes[j]->op : GGML_OP_NONE; };
     const auto other = [](const ggml_tensor * t, const ggml_tensor * a) -> const ggml_tensor * { return t->src[0] == a ? t->src[1] : t->src[1] == a ? t->src[0] : nullptr; };
-    const ggml_tensor * o     = n[0]->src[0];
+    const int pre = (mode & 16) && op(i + 2) == GGML_OP_RMS_NORM && op(i + 4) == GGML_OP_ADD && op(i + 5) == GGML_OP_RMS_NORM ? 5 : 0;
+    ggml_tensor ** n = cgraph->nodes + i + pre;
+    const int at = op(i + pre + 3) == GGML_OP_MUL ? 4 : 3; // the last norm
+    const int sc = (mode & 16) && op(i + pre + at + 1) == GGML_OP_SCALE ? 1 : 0;
+    enum ggml_op ops[12];
+    int          count = 0;
+    for (const ggml_op o : { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }) {
+        if (pre) {
+            ops[count++] = o;
+        }
+    }
+    for (const ggml_op o : { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }) {
+        ops[count++] = o;
+    }
+    if (at == 4) {
+        ops[count++] = GGML_OP_MUL;
+    }
+    const int out[2] = { i + count - 1, i + count + 1 + sc }; // h and the row behind the last norm are read by others
+    ops[count++] = GGML_OP_RMS_NORM;
+    if (sc) {
+        ops[count++] = GGML_OP_SCALE;
+    }
+    ops[count++] = GGML_OP_MUL;
+    if (!ggml_can_fuse_subgraph(cgraph, i, count, ops, out, 2)) {
+        return 0;
+    }
+    const ggml_tensor * o     = n[0]->src[0]; // with pre: the sum, never written
     const ggml_tensor * gamma = other(n[1], n[0]);
     const ggml_tensor * res   = other(n[2], n[1]);
     const ggml_tensor * scale = at == 4 ? other(n[3], n[2]) : nullptr;
@@ -24256,16 +24277,63 @@ static int ggml_cuda_try_amp_norm_post(ggml_backend_cuda_context & ctx, ggml_cgr
         return t->type == GGML_TYPE_F32 && ggml_are_same_shape(t, o) && ggml_is_contiguous(t) && (uintptr_t) t->data % sizeof(float4) == 0;
     };
     const auto weight = [&](const ggml_tensor * t, const int64_t n_values) {
-        return t->type == GGML_TYPE_F32 && ggml_nelements(t) == n_values && t->ne[0] == n_values && t->nb[0] == sizeof(float) && t->buffer != nullptr &&
+        return t != nullptr && t->type == GGML_TYPE_F32 && ggml_nelements(t) == n_values && t->ne[0] == n_values && t->nb[0] == sizeof(float) && t->buffer != nullptr &&
             ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_cuda_q8p_buffer_device(t->buffer) == ctx.device;
     };
-    if (!rows(o) || !rows(res) || !rows(h) || !rows(n[at + 1]) || !weight(gamma, K) || (uintptr_t) gamma->data % sizeof(float4) != 0 || (scale && !weight(scale, 1))) {
+    const auto weight_row = [&](const ggml_tensor * t) { return weight(t, K) && (uintptr_t) t->data % sizeof(float4) == 0; };
+    ggml_tensor * dst = n[at + 1 + sc];
+    if ((!pre && !rows(o)) || !rows(res) || !rows(h) || !rows(dst) || !weight_row(gamma) || (scale && !weight(scale, 1))) {
         return 0;
     }
     ggml_cuda_amp_norm_post post = { (const float *) o->data, (const float *) gamma->data, 0.0f, (const float *) res->data, scale ? (const float *) scale->data : nullptr, (float *) h->data };
     memcpy(&post.eps, n[0]->op_params, sizeof(float));
-    const int done = ggml_cuda_try_amp_norm(ctx, cgraph, i + at, look_graph, look_skip_begin, look_skip_end, &post);
-    return done > 0 ? at + done : 0;
+    const ggml_tensor * in[3] = { res, o, nullptr };
+    if (pre) {
+        ggml_tensor ** m = cgraph->nodes + i; // norm, mul, norm, mul, add: the sum's launch today normed the second one and added the first
+        const ggml_tensor * o1 = m[0]->src[0], * g1 = other(m[1], m[0]), * o2 = m[2]->src[0], * g2 = other(m[3], m[2]);
+        if (o != m[4] || other(m[4], m[1]) != m[3] || K > GGML_CUDA_AMP_NORM_PRE_MAX || !rows(o1) || !rows(o2) || !weight_row(g1) || !weight_row(g2)) {
+            return 0;
+        }
+        post.o1 = (const float *) o1->data;
+        post.o2 = (const float *) o2->data;
+        post.o1_gamma = (const float *) g1->data;
+        post.o2_gamma = (const float *) g2->data;
+        memcpy(&post.o1_eps, m[0]->op_params, sizeof(float));
+        memcpy(&post.o2_eps, m[2]->op_params, sizeof(float));
+        in[1] = o1;
+        in[2] = o2;
+    }
+    // the blocks of a row meet before they store, those of different rows do not: with several rows an output lies on an input as a whole or not at all
+    bool meet = false;
+    for (const ggml_tensor * a : { (const ggml_tensor *) h, (const ggml_tensor *) dst }) {
+        for (const ggml_tensor * b : in) {
+            if (b != nullptr && ink_overlap(a, b)) {
+                if (a->data != b->data && ggml_nrows(h) > 1) {
+                    return 0;
+                }
+                meet = true;
+            }
+        }
+    }
+    post.meet = meet;
+    if (sc) { // the row of a router: nothing else reads it, and it takes no other form
+        if (n[at + 1]->src[0] != n[at] || !ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_NORM) || ctx.curr_stream_no != 0 ||
+                !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_norm_takes(GGML_CUDA_AMP_FMT_NONE, K, ggml_nrows(h)) || ink_overlap(h, dst) ||
+                ((const float *) n[at + 1]->op_params)[1] != 0.0f) {
+            return 0;
+        }
+        const ggml_tensor * g = other(dst, n[at + 1]);
+        if (!weight_row(g)) {
+            return 0;
+        }
+        float eps;
+        memcpy(&eps, n[at]->op_params, sizeof(float));
+        memcpy(&post.factor, n[at + 1]->op_params, sizeof(float));
+        ggml_cuda_amp_norm(ctx, post, (const float *) h->data, (const float *) g->data, eps, (float *) dst->data, nullptr, GGML_CUDA_AMP_FMT_NONE, K, ggml_nrows(h), meet);
+        return count - 1;
+    }
+    const int done = ggml_cuda_try_amp_norm(ctx, cgraph, i + pre + at, look_graph, look_skip_begin, look_skip_end, &post);
+    return done > 0 ? pre + at + done : 0;
 }
 
 // The gate of a per-layer embedding (amp-ple.cuh): MUL_MAT(W, h), GELU, MUL(v). Node i is the MUL_MAT, or the RMS_NORM of RMS_NORM, MUL(weight), ADD(residual) = h.

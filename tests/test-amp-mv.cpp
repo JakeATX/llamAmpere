@@ -715,6 +715,11 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "glu", type, t[0], t[1], 0, false, GGML_TYPE_COUNT, 1, 0, t[2] ? -1 : 0, t[3] });
         }
     }
+    // a layer of two halves, each with a norm, and one whose next norm has a factor and is read by a router: weights of the next product, K, rows of x, mask as in "post"
+    for (const auto & t : { std::array<int, 4>{ GGML_TYPE_Q8_0, 2816, 1, 3 }, { GGML_TYPE_Q8_0, 2816, 1, 2 }, { GGML_TYPE_Q8_0, 2816, 4, 3 }, { GGML_TYPE_Q8_0, 4096, 8, 2 }, { GGML_TYPE_Q4_K, 2816, 1, 3 },
+            { GGML_TYPE_Q4_K, 2816, 3, 2 }, { GGML_TYPE_Q4_0, 1056, 1, 3 }, { GGML_TYPE_Q8_0, 2816, 1, 4 }, { GGML_TYPE_Q8_0, 2816, 4, 4 }, { GGML_TYPE_Q4_K, 5376, 1, 5 }, { GGML_TYPE_Q8_0, 2816, 8, 7 } }) {
+        out.push_back({ "post", (ggml_type) t[0], t[1], t[1], 0, false, GGML_TYPE_COUNT, 0, 0, t[3], t[2] });
+    }
     return out;
 }
 
@@ -910,12 +915,26 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         ggml_tensor * r = ggml_mul_mat(cg, weight("w1", 1024, c.K), x); // the residual, its memory is free after the sum
         ggml_tensor * o = ggml_mul_mat(cg, weight("w2", 1024, c.K), x);
         ggml_build_forward_expand(gf, r);
+        if (c.mask & 2) { // the output is the sum of two halves with norms of their own
+            ggml_tensor * u = ggml_mul_mat(cg, weight("w4", 1024, c.K), x);
+            ggml_build_forward_expand(gf, o);
+            ggml_build_forward_expand(gf, u);
+            u = ggml_mul(cg, ggml_rms_norm(cg, u, 1e-6f), vec("g4", c.K, 0.3f, 1.0f));
+            o = ggml_add(cg, u, ggml_mul(cg, ggml_rms_norm(cg, o, 1e-5f), vec("g5", c.K, 0.3f, 0.8f)));
+        }
         ggml_tensor * h = ggml_add(cg, ggml_mul(cg, ggml_rms_norm(cg, o, 1e-6f), vec("g1", c.K, 0.2f, 1.0f)), r);
-        h = c.mask ? ggml_mul(cg, h, vec("f", 1, 0.0f, 0.7f)) : h;
-        ggml_tensor * y = ggml_mul(cg, ggml_rms_norm(cg, h, 1e-5f), vec("g2", c.K, 0.2f, 1.0f));
-        y = ggml_add(cg, ggml_mul_mat(cg, weight("w3", c.K, c.rows), y), h);
+        h = c.mask & 1 ? ggml_mul(cg, h, vec("f", 1, 0.0f, 0.7f)) : h;
+        ggml_tensor * y = ggml_rms_norm(cg, h, 1e-5f);
+        y = c.mask & 4 ? ggml_scale(cg, y, 0.0188f) : y; // the row a router reads
+        y = ggml_mul(cg, y, vec("g2", c.K, 0.2f, 1.0f));
+        y = c.mask & 4 ? ggml_mul_mat(cg, vec("router", c.K, 1.0f, 0.0f, 128), y) : ggml_add(cg, ggml_mul_mat(cg, weight("w3", c.K, c.rows), y), h);
+        if (c.mask & 4) {
+            ggml_build_forward_expand(gf, y);
+            outs = { y };
+            y = ggml_mul_mat(cg, weight("w3", c.K, c.rows), h);
+        }
         ggml_build_forward_expand(gf, y);
-        outs = { y };
+        outs.push_back(y);
     } else if (c.kind == "eqkv") {
         const int64_t D = c.head, G = c.hkv, H = G*c.r, cells = c.rows;
         ggml_tensor * x = ggml_mul_mat(cg, weight("w1", 1024, c.K), vec("x", 1024, 1.0f));
@@ -1578,7 +1597,7 @@ enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EX
     SEEN_USERS = 68719476736, SEEN_SJ_ROWS_WIDE_Q = SEEN_USERS << 18, SEEN_PLE = SEEN_USERS << 10, SEEN_QKV_F32 = SEEN_USERS << 19 }; // this and the 26 bits behind it: 9 for the launches of each family that joins users, one per number of users
 using seen_t = unsigned __int128;
 static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen_t) 1 << 65, SEEN_MLA_FRONT = (seen_t) 1 << 66, SEEN_MLA_BACK = (seen_t) 1 << 67,
-    SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72;
+    SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72, SEEN_NORM_HALVES = (seen_t) 1 << 73, SEEN_NORM_FACTOR = (seen_t) 1 << 74;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1593,7 +1612,8 @@ static seen_t  g_seen    = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
-        g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+        g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "two halves") ? SEEN_NORM_HALVES : 0) |
+            (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? SEEN_ATTN_WIDE : 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
@@ -1665,7 +1685,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_HALVES", "3", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "3", 0);
-            setenv("GGML_CUDA_AMP_NORM", "15", 0);
+            setenv("GGML_CUDA_AMP_NORM", "31", 0);
             setenv("GGML_CUDA_AMP_PLE", "3", 0);
             setenv("GGML_CUDA_AMP_QKV_F32", "1", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
@@ -1978,6 +1998,8 @@ int main(int argc, char ** argv) {
     must(SEEN_HALVES, "gate and up of one matrix did not run with their GLU in one launch", [](const test_def & c) { return (c.kind == "moe" || c.kind == "glu") && c.mask > 0 && c.cols <= 8; });
     const char * on_x = getenv("GGML_CUDA_AMP_MT_GLU"), * group = getenv("GGML_CUDA_AMP_MQ8_GROUP");
     const char * norm = getenv("GGML_CUDA_AMP_NORM");
+    must(SEEN_NORM_HALVES, "the norms of a layer's two halves did not join the next norm", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 23) == 23) && c.kind == "post" && (c.mask & 6) == 2 && c.cols == 1; });
+    must(SEEN_NORM_FACTOR, "the norm a router reads did not join the norm behind a layer", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 18) == 18) && c.kind == "post" && (c.mask & 6) == 4; });
     must(SEEN_NORM_F16, "no norm of several users wrote the F16 activation of a Q8_0 product", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 11) == 11) && c.kind == "post" && c.cols >= 3; });
     must(SEEN_MQ8_GROUP, "Q, K and V of Q8_0 for several users did not run in one launch", [&](const test_def & c) { return (group == nullptr || atoi(group) != 0) && c.kind == "qkv" && c.type == GGML_TYPE_Q8_0 && c.cols >= 3 && c.cols <= 8; });
     must(SEEN_GLU_ON_X, "gate, up and GLU of several users did not run in one launch with the result on the activation", [&](const test_def & c) { return (on_x == nullptr || (atoi(on_x) & 2) != 0) && c.kind == "glu" && c.hkv && c.mask <= 0 && c.cols >= 2 && c.cols <= 8; });
