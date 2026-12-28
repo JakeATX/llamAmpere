@@ -2530,16 +2530,16 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     return stats;
 }
 
-// [GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR (default on, =0 is the kill switch): exact p/q verification also runs when the slot has a
-// grammar (an OpenAI tools request carries a lazy tool-call grammar) or a reasoning budget sampler. Off, such slots fall back to
-// id-match. Positions where the grammar applies are verified by common_sampler_verify_pq_grammar() below against the exact law of
-// plain grammar sampling, never with mode bias. The reasoning budget sampler is part of the chain's law in both modes.
+// [GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=1 (default off): opt-in exact p/q verification when the slot has a
+// grammar (an OpenAI tools request carries a lazy tool-call grammar) or a reasoning budget sampler. Off (default), such slots
+// fall back to id-match. When enabled, positions where the grammar applies are verified by common_sampler_verify_pq_grammar()
+// below against the exact law of plain grammar sampling, never with mode bias. The reasoning budget sampler is part of the chain's law in both modes.
 static bool common_sampler_pq_grammar_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SPEC_PQ_GRAMMAR");
-        const bool v = e == nullptr || *e == '\0' || std::atoi(e) != 0;
-        if (!v) {
-            LOG_INF("[GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=0: grammar / reasoning-budget requests verify drafts by id-match (no exact p/q, no mode bias)\n");
+        const bool v = e != nullptr && *e != '\0' && std::atoi(e) != 0;
+        if (v) {
+            LOG_INF("[GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=1: exact p/q draft verification stays on for grammar / reasoning-budget requests (no mode bias)\n");
         }
         return v;
     }();
@@ -2547,8 +2547,8 @@ static bool common_sampler_pq_grammar_enabled() {
 }
 
 // [Q4S-DQ] LLAMA_Q4S_DQ=1 (default off): keep exact p/q verification (and mode-bias rescue when enabled)
-// active when a reasoning/answer-budget sampler (rbudget) is attached without a grammar. LLAMA_SPEC_PQ_GRAMMAR
-// (default on) already covers this case, so it only matters together with LLAMA_SPEC_PQ_GRAMMAR=0.
+// active when a reasoning/answer-budget sampler (rbudget) is attached without a grammar. Off, rbudget
+// falls back to id-match unless LLAMA_SPEC_PQ_GRAMMAR=1 is set.
 bool common_sampler_q4s_dq_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_Q4S_DQ");
