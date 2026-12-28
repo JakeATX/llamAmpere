@@ -1081,11 +1081,11 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     // block-diagonal attention mask: tokens in the same 4-token
                     // window attend to each other (mask = 0), all other positions
                     // are masked out (-inf). matches the window-major reorder above.
-                    std::vector<float> window_mask_data(n_pos * n_pos, std::numeric_limits<float>::lowest());
+                    std::vector<float> window_mask_data(mtmd_mask_offset(n_pos, n_pos), std::numeric_limits<float>::lowest());
                     for (int wi = 0; wi < n_pos / 4; wi++) {
                         for (int i = 0; i < 4; i++) {
                             for (int j = 0; j < 4; j++) {
-                                window_mask_data[(wi*4 + i) * n_pos + (wi*4 + j)] = 0.0f;
+                                window_mask_data[mtmd_mask_offset(n_pos, wi*4 + i) + (wi*4 + j)] = 0.0f;
                             }
                         }
                     }
@@ -1284,7 +1284,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     const int grid_window = attn_window_size / patch_size / merge_ratio;
                     int dst = 0;
                     // [num_vision_tokens, num_vision_tokens] attention mask tensor
-                    std::vector<float> mask(pow(ipw * iph, 2), std::numeric_limits<float>::lowest());
+                    std::vector<float> mask(mtmd_mask_offset(ipw * iph, ipw * iph), std::numeric_limits<float>::lowest());
                     int mask_row = 0;
 
                     for (int y = 0; y < ph; y += grid_window) {
@@ -1305,7 +1305,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                             }
 
                             for (int r=0; r < win_h * win_w * merge_ratio * merge_ratio; r++) {
-                                int row_offset = mask_row * (ipw * iph);
+                                const size_t row_offset = mtmd_mask_offset(ipw * iph, mask_row);
                                 std::fill(
                                     mask.begin() + row_offset + (dst_0 * merge_ratio * merge_ratio),
                                     mask.begin() + row_offset + (dst   * merge_ratio * merge_ratio),

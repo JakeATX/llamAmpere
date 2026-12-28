@@ -29,6 +29,21 @@
 // committed audio buffer on its own.
 //
 
+std::string server_realtime_set_status(json & output, const std::map<size_t, int> & call_items, size_t cut_call, bool cancelled) {
+    for (json & item : output) {
+        item["status"] = cancelled ? "cancelled" : "completed";
+    }
+    if (cancelled) {
+        return "cancelled";
+    }
+    for (const auto & [index, idx] : call_items) {
+        if (index >= cut_call) {
+            output[idx]["status"] = "incomplete";
+        }
+    }
+    return cut_call != std::string::npos ? "incomplete" : "completed";
+}
+
 namespace {
 
 // output_modalities of a response, unset: the model switches between text and audio itself
@@ -849,7 +864,9 @@ struct realtime_conversation {
             return;
         }
 
-        const std::string status = res.cancelled ? "cancelled" : "completed";
+        // no client may run a call that was cut off
+        const size_t      cut_call = parse ? parse->chat_session.first_cut_call() : std::string::npos;
+        const std::string status   = server_realtime_set_status(output, call_items, cut_call, res.cancelled);
         if (idx_message >= 0) {
             const json base = {{"response_id", response_id}, {"item_id", response_item_id}, {"output_index", idx_message}};
             for (size_t i = 0; i < parts.size(); i++) {
@@ -872,11 +889,13 @@ struct realtime_conversation {
         }
         for (const auto & [index, idx] : call_items) {
             json & item = output[idx];
+            if ((size_t) index >= cut_call) {
+                continue;
+            }
             send_event({{"type", "response.function_call_arguments.done"}, {"response_id", response_id}, {"item_id", item["id"]},
                         {"output_index", idx}, {"call_id", item["call_id"]}, {"name", item["name"]}, {"arguments", item["arguments"]}});
         }
         for (size_t i = 0; i < output.size(); i++) {
-            output[i]["status"] = status;
             send_event({{"type", "response.output_item.done"}, {"response_id", response_id}, {"output_index", i}, {"item", output[i]}});
             last_item_id = output[i]["id"];
         }

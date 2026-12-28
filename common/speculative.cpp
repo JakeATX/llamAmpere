@@ -8357,6 +8357,19 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     }
 };
 
+// Forced text of a grammar without a draft model (--spec-grammar-forced). It drafts nothing itself: the server fills the
+// empty draft (common_sampler_grammar_draft) and reports it with common_speculative_note_forced(). Last in the order.
+struct common_speculative_impl_grammar : public common_speculative_impl {
+    common_speculative_impl_grammar(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_GRAMMAR, n_seq, common_speculative_n_max(&params)) {}
+
+    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {}
+    bool process(const llama_batch & /*batch*/) override { return true; }
+    bool needs_embd_rows() const override { return false; }
+    void draft(common_speculative_draft_params_vec & /*dparams*/) override {}
+    void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {}
+};
+
 // Self-speculative decoding with the 3-level n-gram cache of common/ngram-cache.h:
 //   context: n-grams of the tokens of the current sequence, rebuilt when the sequence shrinks
 //   dynamic: n-grams accumulated over previous requests; with save_dynamic also over previous runs of the
@@ -9216,6 +9229,9 @@ const char * common_speculative_all_types_str() {
         std::vector<common_speculative_type> types;
         types.reserve(COMMON_SPECULATIVE_TYPE_COUNT);
         for (int i = 0; i < COMMON_SPECULATIVE_TYPE_COUNT; i++) {
+            if (i == COMMON_SPECULATIVE_TYPE_GRAMMAR) {
+                continue; // set by --spec-grammar-forced
+            }
             types.push_back((common_speculative_type) i);
         }
         return common_speculative_type_name_str(types);
@@ -9237,6 +9253,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:   return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_GRAMMAR:       return "grammar-forced";
         default:                                    return "unknown";
     }
 }
@@ -9346,9 +9363,14 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 n_max = std::max(n_max, (int32_t) common_speculative_impl_ngram_cache::n_draft_for(spec->ngram_cache));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
+            case COMMON_SPECULATIVE_TYPE_GRAMMAR:
             case COMMON_SPECULATIVE_TYPE_COUNT:
                 break;
         }
+    }
+
+    if (n_max == 0 && spec->grammar_forced) {
+        n_max = common_params_speculative::GRAMMAR_FORCED_N_MAX;
     }
 
     return n_max;
@@ -10432,7 +10454,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         bool has_ngram_mod     = (enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 12);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -10470,6 +10492,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         }
         if (has_draft_dspark) {
             configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params));
+        }
+        if (params.grammar_forced && !has_draft_simple && !has_draft_eagle3 && !has_draft_mtp && !has_draft_mtp_adaptive &&
+                !has_draft_dflash && !has_draft_dspark) {
+            configs.push_back(common_speculative_config(COMMON_SPECULATIVE_TYPE_GRAMMAR, params));
         }
     }
 
@@ -10543,6 +10569,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 const uint16_t n_draft = common_speculative_impl_ngram_cache::n_draft_for(config.params.ngram_cache);
 
                 impls.push_back(std::make_unique<common_speculative_impl_ngram_cache>(config.params, n_seq, n_draft));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_GRAMMAR: {
+                impls.push_back(std::make_unique<common_speculative_impl_grammar>(config.params, n_seq));
                 break;
             }
             default:
@@ -10916,7 +10946,7 @@ struct spec_batch_view {
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
     bool result = true;
 
-    if (spec == nullptr) {
+    if (spec == nullptr || common_speculative_grammar_only(spec)) {
         return result;
     }
 
@@ -11001,6 +11031,25 @@ bool common_speculative_can_pipe_process(const common_speculative * spec, const 
         has_dflash = has_dflash || impl->is_pipe_dflash();
     }
     return has_dflash;
+}
+
+bool common_speculative_grammar_only(const common_speculative * spec) {
+    return spec && spec->impls.size() == 1 && spec->impls[0]->type == COMMON_SPECULATIVE_TYPE_GRAMMAR;
+}
+
+bool common_speculative_note_forced(common_speculative * spec, llama_seq_id seq_id, int32_t n_forced, int32_t n_rows) {
+    n_rows = std::max(n_rows, n_forced);
+    if (!spec || spec->impls.empty() || spec->impls.back()->type != COMMON_SPECULATIVE_TYPE_GRAMMAR) {
+        return false;
+    }
+    if (n_rows > 0) {
+        auto * impl = spec->impls.back().get();
+        impl->n_gen_drafts += n_forced > 0;
+        impl->n_gen_tokens += n_forced;
+        spec->impl_last[seq_id]               = impl;
+        spec->dparams[seq_id].round_draft_len = n_rows;
+    }
+    return true;
 }
 
 bool common_speculative_supports_process_range(const common_speculative * spec) {

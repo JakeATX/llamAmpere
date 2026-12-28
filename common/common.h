@@ -197,6 +197,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_GRAMMAR,       // forced text of a grammar only (--spec-grammar-forced without a draft model), not a --spec-type
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -529,6 +530,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool grammar_forced = false; // --spec-grammar-forced: cut drafts at the first grammar-rejected token, append forced tokens
+    static constexpr int32_t GRAMMAR_FORCED_N_MAX = 7; // longest draft of forced text without a drafter (8 rows with the sampled token)
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -754,6 +756,8 @@ struct common_moe_cache_params {
 
 // --cache-ram not given: pick the prompt-cache RAM budget from the host's memory at startup
 #define COMMON_CACHE_RAM_AUTO (-2)
+#define COMMON_MMPROJ_CACHE_AUTO    (-1)
+#define COMMON_MMPROJ_CACHE_MAX_MIB 1024
 
 struct common_params {
     bool feature_status_server        = false; // set by llama-server: the features block describes the prompt cache
@@ -1018,6 +1022,8 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    bool    mmproj_reuse      = true;           // decode a picture that an earlier request had only if it has to be encoded
+    int32_t mmproj_cache_mib  = COMMON_MMPROJ_CACHE_AUTO; // host memory for encoder outputs kept between requests, 0 = off
 
     // for video input
     float       video_fps                   = 4.0f;

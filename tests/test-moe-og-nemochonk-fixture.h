@@ -27,6 +27,7 @@ struct nemochonk_fixture_cfg {
     uint32_t indexer_d_head = 64;
     uint64_t seed           = 0x20261219ULL;
     float    stdev          = 0.08f;
+    float    bias_step      = 0.005f; // the bias of expert i is i * bias_step; 0: the tokens alone pick the experts
     bool     mxfp4_experts  = true;
 };
 
@@ -135,9 +136,9 @@ static inline void nemochonk_fixture_set_tensor_data(struct ggml_tensor * tensor
     const bool is_norm  = std::strstr(tensor->name, "norm.weight") != nullptr;
 
     if (is_bias) {
-        // Small deterministic ramp so different tokens genuinely activate different top-k experts (misses + evictions).
+        // the ramp favours the last experts: with the default step most tokens pick the same ones
         for (size_t i = 0; i < n; ++i) {
-            vals[i] = 0.005f * (float) i;
+            vals[i] = cfg.bias_step * (float) i;
         }
     } else if (is_norm) {
         for (size_t i = 0; i < n; ++i) {

@@ -1,6 +1,7 @@
 #include "mtmd-image.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <vector>
 
@@ -72,7 +73,7 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
 
     const auto cols = filters(src.width,  size.width);
     const auto rows = filters(src.height, size.height);
-    size_t offset = 0;
+    float * dst = own().data();
     for (const auto & row : rows) {
         for (const auto & col : cols) {
             float rgb[3] = {};
@@ -86,7 +87,7 @@ void mtmd_image_f32::resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image
                 }
             }
             for (float v : rgb) {
-                buf[offset++] = v / 255.0f;
+                *dst++ = v / 255.0f;
             }
         }
     }
@@ -2090,6 +2091,16 @@ mtmd_image_preproc_out mtmd_image_preprocessor_youtuvl::preprocess(const mtmd_im
     }
 
     mtmd_image_size new_size = {target_width, target_height};
+
+    if (scale < 1.0f && hparams.custom_image_max_tokens <= 0) {
+        static std::atomic_flag said = ATOMIC_FLAG_INIT;
+        if (!said.test_and_set()) {
+            LOG_WRN("%s: a picture of %d x %d is scaled down to %d x %d: at most %d tokens by default for this model, because the "
+                    "memory of its attention mask grows with the square of the size (--image-max-tokens sets another limit)\n",
+                    __func__, img_size.width, img_size.height, target_width, target_height,
+                    max_num_patches / (merge_size * merge_size));
+        }
+    }
 
     // Resize the image
     mtmd_image_u8 resized;

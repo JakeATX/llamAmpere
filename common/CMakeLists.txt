@@ -143,6 +143,7 @@ add_library(${TARGET}
     speculative-chain.h
     speculative-xbyte.h
     speculative-cohort.h
+    speculative-forced.h
     speculative-copy-json.h
     speculative-hybrid-ngram.h
     visspec.h

@@ -516,6 +516,9 @@ class common_chat_session {
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
+    // the first tool call that finish() found cut off, npos when every call is whole. No client may run it or one behind it.
+    size_t first_cut_call() const { return cut_call; }
+
     // set by feed() when the message only grew by one append to one field, the diff from the previous msg()
     const std::optional<common_chat_msg_diff> & last_delta() const { return delta; }
 
@@ -538,7 +541,7 @@ class common_chat_session {
 
     common_peg_parse_context * stream_append(const common_chat_input & chunk);
     const common_chat_msg *    feed_incremental(const common_chat_input & chunk);
-    const common_chat_msg *    finish_incremental(const common_chat_input & chunk);
+    const common_chat_msg *    finish_incremental(const common_chat_input & chunk, size_t & n_complete);
 
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
@@ -555,6 +558,9 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    size_t                     n_parsed    = 0; // bytes of the input that result covers
+    size_t                     cut_call    = std::string::npos;
+    bool                       refused     = false; // the parser refused the input, no more text makes it fit
     bool                       templated   = false;
     bool                       finished    = false;
     bool                       incremental = true;
