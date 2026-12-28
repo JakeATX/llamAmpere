@@ -20,18 +20,18 @@ bool ggml_cuda_amp_mv_on(int device) {
     return mode > 0 || (cc >= 800 && cc < 890);
 }
 
-static int amp_bits(const char * name) {
-    const char * e = getenv(name); // off until measured
-    return e && *e && !ggml_defaults_legacy() ? atoi(e) : 0;
+static int amp_bits(const char * name, const int def) {
+    const char * e = getenv(name);
+    return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : def;
 }
 
 bool ggml_cuda_amp_n32_on(const int part) {
-    static const int bits = amp_bits("GGML_CUDA_AMP_N32");
+    static const int bits = amp_bits("GGML_CUDA_AMP_N32", 4);
     return (bits & part) != 0;
 }
 
 bool ggml_cuda_amp_halves_on(const int part) {
-    static const int bits = amp_bits("GGML_CUDA_AMP_HALVES");
+    static const int bits = amp_bits("GGML_CUDA_AMP_HALVES", 0);
     return (bits & part) != 0;
 }
 
