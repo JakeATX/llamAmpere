@@ -34,11 +34,16 @@ bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tens
                 return false;
             }
             break;
-        default:              return false;
+        default:
+            if (!ggml_cuda_amp_me_iq_takes(w->type, ids->ne[1]) || ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) == GGML_CUDA_AMP_FMT_NONE) {
+                return false;
+            }
+            break;
     }
     const bool   n32   = ggml_cuda_amp_n32_on(); // also rows of any number of 32 values
     const size_t align = w->type == GGML_TYPE_MXFP4 ? 1 : w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q5_0 || (n32 && w->ne[0] % 256 != 0 && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0)) ? 2 :
-        w->type == GGML_TYPE_Q4_1 ? 4 : w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q5_1 ? 8 : 16;
+        w->type == GGML_TYPE_Q3_K || (ggml_cuda_amp_me_iq_takes(w->type, ids->ne[1]) && ggml_cuda_amp_mv_fmt(w->type, 256) == GGML_CUDA_AMP_FMT_B32) ? 2 : w->type == GGML_TYPE_Q4_1 || w->type == GGML_TYPE_Q2_K ? 4 :
+        w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_IQ4_NL ? 8 : 16;
     return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
         ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[1] <= GGML_CUDA_AMP_ME_TOKENS && ids->ne[2] == 1 && ids->ne[3] == 1 &&
         (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
@@ -74,8 +79,16 @@ static void amp_me_log(const ggml_tensor * w, const ggml_tensor * ids, const cha
             what, ggml_type_name(w->type), (long long) w->ne[0], (long long) w->ne[1], (long long) ids->ne[0], (long long) w->ne[2]);
 }
 
+static void amp_me_iq_log(const ggml_tensor * w, const char * what) {
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_ME_IQ] %s of the selected experts with small weight types (first: %s, K %lld, %lld rows); GGML_CUDA_AMP_ME_IQ=0 turns them off\n",
+                what, ggml_type_name(w->type), (long long) w->ne[0], (long long) w->ne[1]);
+    }
+}
+
 // Blocks per group of rows, see amp-me-kernel.cuh. One token never picks an expert twice: all rows of an expert in one go.
-static uint32_t amp_me_group(const int64_t blocks, const int64_t tokens) {
+uint32_t ggml_cuda_amp_me_group(const int64_t blocks, const int64_t tokens) {
     static const int group = [] {
         const char * e = getenv("GGML_CUDA_AMP_ME_GROUP"); // 0: one group
         return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 16;
@@ -87,7 +100,7 @@ template <typename C>
 static void amp_me_launch(const amp_me_args & a, const int64_t rows, const int64_t used, const int64_t tokens, const ggml_glu_op glu_op, const float glu_limit,
                           cudaStream_t stream) {
     constexpr int P = 2;
-    const uint32_t group = amp_me_group(rows, tokens);
+    const uint32_t group = ggml_cuda_amp_me_group(rows, tokens);
     const ggml_cuda_kernel_launch_params lp(dim3(group, used*tokens, (rows + group - 1)/group), dim3(32, P, 1), 0, stream);
     if (!a.gate) {
         ggml_cuda_kernel_launch(amp_me_kernel<C, P, 0>, lp, a, glu_op, glu_limit);
@@ -103,7 +116,7 @@ template <typename C>
 static void amp_me_launch_sum(const amp_me_args & a, const int64_t tokens, cudaStream_t stream) {
     // MXFP4, gpt-oss-20b, us per token with 4x4 / 4x2 / 2x4 / 8x2 warps x rows: 727 / 615 / 639 / 679; K-quants are best or within 2% at 4x4 (RTX 3090, 300 W)
     constexpr int P = 4, R = C::type == GGML_TYPE_MXFP4 ? 2 : 4;
-    const uint32_t blocks = (a.nrows + R - 1)/R, group = amp_me_group(blocks, tokens);
+    const uint32_t blocks = (a.nrows + R - 1)/R, group = ggml_cuda_amp_me_group(blocks, tokens);
     const ggml_cuda_kernel_launch_params lp(dim3(group, tokens, (blocks + group - 1)/group), dim3(32, P, 1), 0, stream);
     ggml_cuda_kernel_launch(amp_me_sum_kernel<C, P, R>, lp, a);
     CUDA_CHECK(cudaGetLastError());
@@ -159,7 +172,7 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         AMP_N32_TYPES(AMP_ME_CASE)
 #undef AMP_ME_CASE
         case GGML_TYPE_MXFP4: amp_me_launch<amp_mxfp4>(a, rows, used, tokens, glu_op, glu_limit, ctx.stream()); break;
-        default: GGML_ABORT("amp-me: unsupported weight type");
+        default: ggml_cuda_amp_me_iq_launch(src0->type, a, tokens, glu_op, glu_limit, ctx.stream()); amp_me_iq_log(src0, "products"); break;
     }
     ggml_cuda_amp_n32_log(src0->type, src0->ne[0], "products of the selected experts");
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
@@ -197,7 +210,7 @@ bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor
         AMP_N32_TYPES(AMP_ME_CASE)
 #undef AMP_ME_CASE
         case GGML_TYPE_MXFP4: amp_me_launch_sum<amp_mxfp4>(a, ids->ne[1], ctx.stream()); break;
-        default: GGML_ABORT("amp-me: unsupported weight type");
+        default: ggml_cuda_amp_me_iq_launch(src0->type, a, ids->ne[1], GGML_GLU_OP_SWIGLU, 0.0f, ctx.stream()); amp_me_iq_log(src0, "down projection and weighted sum"); break;
     }
     ggml_cuda_amp_n32_log(src0->type, src0->ne[0], "products of the selected experts");
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
