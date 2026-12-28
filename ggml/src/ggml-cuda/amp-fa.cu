@@ -139,6 +139,7 @@ amp_fa_act ggml_cuda_fa_act_part(const void * dst, const int64_t D, const int64_
 
 void ggml_cuda_amp_fa_few_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, int D, int sums, dim3 grid); // amp-fa-few.cu
 void ggml_cuda_amp_fa_rec_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, int sums, dim3 grid);        // amp-fa-rec.cu
+void ggml_cuda_amp_fa_wide_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a, int64_t DK, int sums, dim3 grid); // amp-fa-wide.cu
 
 struct amp_fa_mask {
     const ggml_tensor * t;
@@ -165,7 +166,7 @@ static void amp_fa_launch(ggml_backend_cuda_context & ctx, const amp_fa_args & a
 
 // The flags of a mask are the same for every layer that reads it: built once per graph, while the mask is a tensor of the graph and not a copy in the
 // pool. nullptr: no room for them (have = false: to be built)
-static uint8_t * amp_fa_shared_flags(ggml_backend_cuda_context & ctx, const amp_fa_mask & m, const int D, const int n_q, const int n_kv, const size_t bytes, bool & have) {
+static uint8_t * amp_fa_shared_flags(ggml_backend_cuda_context & ctx, const amp_fa_mask & m, const int D /* of the head size with these key tiles */, const int n_q, const int n_kv, const size_t bytes, bool & have) {
     have = false;
     const ggml_backend_buffer_t buf = m.t->view_src ? m.t->view_src->buffer : m.t->buffer;
     if (buf == nullptr || !ggml_cuda_q8_cacheable(ctx, bytes)) {
@@ -182,11 +183,13 @@ static uint8_t * amp_fa_shared_flags(ggml_backend_cuda_context & ctx, const amp_
 }
 
 template <int D>
-static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int heads, const int sums, const amp_fa_mask & m, const ggml_cuda_amp_fa_part * part = nullptr) {
+static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int heads, const int sums, const amp_fa_mask & m, const ggml_cuda_amp_fa_part * part = nullptr, const int64_t DK = D) { // DK: values of a row of K
     using namespace amp_fa;
-    constexpr int BN = KEYS<D>;
+    constexpr bool WIDE = D == 512;
+    constexpr int  BN   = WIDE ? GGML_CUDA_AMP_FA_WIDE_KEYS : KEYS<D>;
     const int nsm = std::max(1, ggml_cuda_info().devices[ctx.device].nsm);
-    const int n_qt = (a.n_q + ROWS - 1)/ROWS;
+    const int n_qt = (a.n_q + ROWS - 1)/ROWS; // rows of the flags
+    const int n_bt = WIDE ? (a.n_q + GGML_CUDA_AMP_FA_WIDE_ROWS - 1)/GGML_CUDA_AMP_FA_WIDE_ROWS : n_qt; // blocks for the queries of a head
     a.n_ktiles = a.n_kv/BN;
     a.p_exp    = p_exp(sums);
 
@@ -196,7 +199,7 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
         const char * e = getenv("GGML_CUDA_AMP_FA_PART_MIB"); // pool memory for the partial sums of rows that are split by keys
         return (int64_t) (e && atoi(e) > 0 ? atoi(e) : 32) << 20;
     }();
-    const int few = part == nullptr && a.q_scale == nullptr && ggml_cuda_amp_fa_few(a.n_kv) > 0 && (a.n_q < 96 || sums <= 1) ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
+    const int few = !WIDE && part == nullptr && a.q_scale == nullptr && ggml_cuda_amp_fa_few(a.n_kv) > 0 && (a.n_q < 96 || sums <= 1) ? ggml_cuda_amp_fa_few_rows(a.n_q, a.gqa) : 0;
     int tiles = heads;
     if (few > 0) {
         a.few_rows  = few;
@@ -204,8 +207,8 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
         a.few_heads = heads;
         tiles       = heads/a.gqa*a.few_tiles;
     }
-    a.segs = part ? part->segs : ggml_cuda_amp_fa_segs((int64_t) (few > 0 ? 1 : n_qt)*tiles, nsm, a.n_ktiles, row_bytes, part_limit, few > 0);
-    const dim3 grid(few > 0 ? 1 : n_qt, tiles, a.segs);
+    a.segs = part ? part->segs : ggml_cuda_amp_fa_segs((int64_t) (few > 0 ? 1 : n_bt)*tiles, nsm, a.n_ktiles, row_bytes, part_limit, few > 0);
+    const dim3 grid(few > 0 ? 1 : n_bt, tiles, a.segs);
     if (part) {
         // the kernel divides where a row is not split. Twice the pieces over twice the tiles, of which only the first half is launched: the same ranges, never divided
         a.segs     *= 2;
@@ -213,7 +216,7 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
     }
     const size_t n_flags = GGML_PAD((size_t) n_qt*a.n_ktiles, 128);
     bool have = false;
-    uint8_t * flags = part ? nullptr : amp_fa_shared_flags(ctx, m, D, a.n_q, a.n_kv, n_flags, have);
+    uint8_t * flags = part ? nullptr : amp_fa_shared_flags(ctx, m, 8192/BN, a.n_q, a.n_kv, n_flags, have);
     const size_t own = flags ? 0 : n_flags;
     ggml_cuda_pool_alloc<char> pool(ctx.pool());
     if (own > 0 || a.segs > 1) {
@@ -237,7 +240,9 @@ static void amp_fa_run(ggml_backend_cuda_context & ctx, amp_fa_args a, const int
         }
         CUDA_CHECK(cudaGetLastError());
     }
-    if (a.body != nullptr) {
+    if constexpr (WIDE) {
+        ggml_cuda_amp_fa_wide_launch(ctx, a, DK, sums, grid);
+    } else if (a.body != nullptr) {
         ggml_cuda_amp_fa_rec_launch(ctx, a, sums, grid);
     } else if (few > 0) {
         ggml_cuda_amp_fa_few_launch(ctx, a, D, sums, grid);
@@ -343,10 +348,15 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
         }
     }
     const int64_t D = Q->ne[0], T = Q->ne[1], H = Q->ne[2], ns = Q->ne[3], Hkv = K->ne[2], n_kv = rec ? rec->n_kv : K->ne[1];
-    if ((D != 64 && D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D || Hkv < 1 || H % Hkv != 0 || (T < 96 && !part && !ggml_cuda_amp_fa_few_takes(T, H/Hkv, n_kv)) || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
+    const int64_t DV = V->ne[0];
+    const bool wide = (D == 512 || D == 576) && ggml_cuda_amp_fa_wide_takes(D, DV);
+    if (wide && (sj != nullptr || part != nullptr || T < 96)) {
+        return false;
+    }
+    if ((D != 64 && D != 128 && D != 256 && !wide) || K->ne[0] != D || (V->ne[0] != D && !wide) || Hkv < 1 || H % Hkv != 0 || (T < 96 && !part && !ggml_cuda_amp_fa_few_takes(T, H/Hkv, n_kv)) || T > (1 << 22) || K->ne[3] != ns || V->ne[3] != ns || V->ne[2] != Hkv ||
             V->ne[1] != K->ne[1] || (rec && (sj == nullptr || ns != 1 || Hkv % 2 != 0)) || H > 65535 || n_kv % 256 != 0 || n_kv > (1 << 24) || K->nb[1] > UINT32_MAX || V->nb[1] > UINT32_MAX || M->ne[0]*(bits ? 32 : 1) < n_kv || M->ne[1] < T || M->ne[2] != 1 ||
             M->ne[3] != ns || M->nb[0] != (bits ? sizeof(uint32_t) : sizeof(half)) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) ||
-            dst->nb[0] != sizeof(float) || dst->ne[0] != D || dst->ne[1] != H || dst->ne[2] != T) {
+            dst->nb[0] != sizeof(float) || dst->ne[0] != DV || dst->ne[1] != H || dst->ne[2] != T) {
         return false;
     }
     uintptr_t al = (uintptr_t) dst->data;
@@ -357,7 +367,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
         return false;
     }
     const int  sums = amp_fa_sums(ctx.device);
-    const bool i8   = amp_fa_i8() && T*n_kv >= (1 << 20) && !part; // small launches do not pay for the rotation
+    const bool i8   = !wide && amp_fa_i8() && T*n_kv >= (1 << 20) && !part; // small launches do not pay for the rotation
     for (int64_t s = 0; s < ns; ++s) {
         amp_fa_args a{};
         a.Q     = (const char *) Q->data + s*Q->nb[3];
@@ -380,13 +390,15 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
         a.gqa   = (int) (H/Hkv);
         a.scale = scale;
         a.sinks = sinks ? (const float *) sinks->data : nullptr;
-        a.act   = i8 || part ? amp_fa_act{} : ggml_cuda_fa_act_part(a.dst, D, H, T, dst->nb[1], dst->nb[2]);
+        a.act   = i8 || part || wide ? amp_fa_act{} : ggml_cuda_fa_act_part(a.dst, D, H, T, dst->nb[1], dst->nb[2]);
         a.sj    = sj != nullptr;
         a.in    = sj ? *sj : amp_sjp_row{};
         a.body  = rec ? rec->body : nullptr;
         a.desc  = rec ? rec->desc : nullptr;
         const amp_fa_mask m = { M, s };
-        if (i8) {
+        if (wide) {
+            amp_fa_run<512>(ctx, a, (int) H, sums, m, nullptr, D);
+        } else if (i8) {
             D == 64 ? amp_fa8_run<64>(ctx, a, (int) H, sums, m) : D == 128 ? amp_fa8_run<128>(ctx, a, (int) H, sums, m) : amp_fa8_run<256>(ctx, a, (int) H, sums, m);
         } else {
             D == 64 ? amp_fa_run<64>(ctx, a, (int) H, sums, m, part) : D == 128 ? amp_fa_run<128>(ctx, a, (int) H, sums, m, part) : amp_fa_run<256>(ctx, a, (int) H, sums, m, part);
