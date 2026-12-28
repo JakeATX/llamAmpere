@@ -1105,6 +1105,21 @@ static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(const AmpKlPolishOpti
     s.update_pod(opts.depth_sched.max_pos);
     const uint8_t ds_en = opts.depth_sched.enabled ? 1u : 0u;
     s.update_pod(ds_en);
+    // P1-8: hash guard, sampler, and soft-EAR settings into checkpoint config SHA
+    s.update_str(opts.guard_text_path);
+    s.update_pod(opts.guard_tokens);
+    s.update_pod(opts.guard_max_regress_pct);
+    const uint8_t gv_b = opts.guard_val_kl ? 1u : 0u;
+    s.update_pod(gv_b);
+    s.update_pod(opts.guard_val_kl_tol);
+    s.update_pod(opts.sampler_top_k);
+    s.update_pod(opts.sampler_temp);
+    s.update_pod(opts.sampler_top_p);
+    s.update_pod(opts.sampler_min_p);
+    s.update_pod(opts.soft_topk_beta);
+    s.update_pod(opts.ear_smooth_eps);
+    s.update_pod(opts.cutoff_margin_w);
+    s.update_pod(opts.anti_collapse_kl);
     return s.finish();
 }
 
@@ -3105,7 +3120,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 ckpt_loaded            = true;
                 best_step              = loaded.best_step;
                 start_step             = std::max<int32_t>(1, std::min<int32_t>(loaded.last_step + 1, steps + 1));
-                moment_step            = loaded.moment_step;
+                // P0-4(a): Adam moments m/v are not persisted in the v1 checkpoint payload, so reset
+                // moment_step to 0 to keep bias-correction denominators (1 - beta^t) consistent with zeroed m/v.
+                moment_step            = 0;
                 seq_cursor             = (size_t) loaded.seq_cursor;
                 sum.steps_accepted     = loaded.steps_accepted;
                 sum.steps_rejected     = loaded.steps_rejected;
@@ -3553,9 +3570,22 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         push_params_to_live();
         if (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()) {
-            // Remaining params (e.g. rarely routed experts) will be restored lazily on first touch in the loop.
-            printf("[amp-kl-polish] checkpoint discovery restored live tensors (%zu norms, %zu biases, %zu scales still pending lazy restore)\n",
-                   pending_norms.size(), pending_biases.size(), pending_scales.size());
+            // P0-4(b): run an additional discovery scan across remaining train seqs until pending maps clear
+            // (or up to 16 seqs) so restored params are pushed to live weights BEFORE the first optimization step.
+            const size_t max_scan = std::min<size_t>(train_seqs.size(), 16u);
+            for (size_t di = 1; di < max_scan && (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()); ++di) {
+                const auto & eseq = train_seqs[di];
+                const llama_token * eptoks = eseq.prefix_toks.empty() ? nullptr : eseq.prefix_toks.data();
+                std::string eerr;
+                if (tape.run_sequence_backward(sctx, eseq.toks.data(), seq_len, zero_grad, hooks, &eerr, eptoks, (int32_t) eseq.prefix_toks.size()) < 0.0) {
+                    break;
+                }
+            }
+            push_params_to_live();
+            if (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()) {
+                printf("[amp-kl-polish] checkpoint discovery restored live tensors (%zu norms, %zu biases, %zu scales still pending lazy restore)\n",
+                       pending_norms.size(), pending_biases.size(), pending_scales.size());
+            }
         }
     }
 

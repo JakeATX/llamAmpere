@@ -680,6 +680,9 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                 x_ptr = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
             }
             int64_t n_bad = 0;
+            double clean_w_sum  = 0.0;
+            double clean_w2_sum = 0.0;
+            const float * sw_diag = apply_tok_w ? sel_sqrt_w->data() : nullptr;
             for (int64_t r = 0; r < n_tok; ++r) {
                 const float * xr = x_ptr + (size_t) r * (size_t) eff_lda;
                 bool finite_row = true;
@@ -687,6 +690,9 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     if (!std::isfinite(xr[c])) { finite_row = false; break; }
                 }
                 if (!finite_row) { ++n_bad; continue; }
+                const double wr = sw_diag ? ((double) sw_diag[(size_t) r] * (double) sw_diag[(size_t) r]) : 1.0;
+                clean_w_sum  += wr;
+                clean_w2_sum += wr * wr;
                 for (int64_t c = 0; c < K; ++c) {
                     const double v = (double) xr[c];
                     g.diag_f64[(size_t) c] += v * v;
@@ -709,10 +715,14 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                 }
             }
             g.expert_counts[0] += (uint64_t) (n_tok - n_bad);
+            // P0-2 + P1-1: update BOTH w_sum and w2_sum using finite rows only so Kish n_eff is preserved!
             if (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && !ctx->group_expert_w_sums[it->second].empty()) {
-                ctx->group_expert_w_sums[it->second][0] += sel_w_sum;
+                ctx->group_expert_w_sums[it->second][0] += clean_w_sum;
+                if (it->second < ctx->group_expert_w2_sums.size() && !ctx->group_expert_w2_sums[it->second].empty()) {
+                    ctx->group_expert_w2_sums[it->second][0] += clean_w2_sum;
+                }
             }
-            g.shared_ntok += sel_w_sum;
+            g.shared_ntok += clean_w_sum;
         }
     } else if (t->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = t->src[2];
@@ -2774,6 +2784,9 @@ std::string amp_compute_cal_cache_hex(
                            (opts.allow_degraded_cal ? 16u : 0u) | (opts.allow_incomplete_routed_cal ? 32u : 0u) | (opts.cal_all_outputs ? 64u : 0u) |
                            (opts.probe_raw_mean ? 128u : 0u);
     s.update_pod(bflags);
+    const char * no_chat_ck = std::getenv("AMP_CAL_NO_CHAT_MIX");
+    const uint8_t no_chat_b = (no_chat_ck && std::strcmp(no_chat_ck, "1") == 0) ? 1u : 0u;
+    s.update_pod(no_chat_b); // P1-2: include AMP_CAL_NO_CHAT_MIX in calibration cache key
     const uint32_t pm = (uint32_t) opts.probe_metric;
     s.update_pod(pm);
     s.update_pod(opts.probe_tokens);
@@ -3634,7 +3647,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 auto ct = amp_tokenize_calib_segment(vocab, chat_tmpl, seg, &used_tmpl);
                 if (used_tmpl && ct.size() >= 64u) {
                     chat_toks_added += (int64_t) ct.size();
-                    tokens.insert(tokens.end(), ct.begin(), ct.end());
+                    // P1-2: keep synthetic chat docs out of the raw `tokens` tail so Pass-2 probes score user held-out text
                     native_chat_docs.push_back(std::move(ct));
                 }
             }
@@ -3652,7 +3665,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     interleaved.push_back(std::move(native_chat_docs[ci++]));
                 }
                 short_docs = std::move(interleaved);
-                printf("[llama-amp-cal] Built-in native-chat mix: +%zu templated docs (+%lld tokens, ~20%% chat/tool format; AMP_CAL_NO_CHAT_MIX=1 disables)\n",
+                printf("[llama-amp-cal] Built-in native-chat mix: +%zu templated docs (+%lld tokens, ~20%% chat/tool format; kept off Pass-2 probe tail; AMP_CAL_NO_CHAT_MIX=1 disables)\n",
                        ci, (long long) chat_toks_added);
                 fflush(stdout);
             }
@@ -5747,6 +5760,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 double kld_sum = 0.0;
                 double w_sum   = 0.0;
                 std::vector<double>  pos_klds;
+                std::vector<double>  pos_weights;
                 std::vector<float>   pos_p_top;
                 std::vector<uint8_t> pos_same_top;
                 size_t ref_idx = 0;
@@ -5805,8 +5819,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                                                                       diag_out ? &q_top : nullptr);
                                 kld_sum += pw * mval;
                                 w_sum   += pw;
+                                pos_klds.push_back(mval);
+                                pos_weights.push_back(pw);
                                 if (diag_out) {
-                                    pos_klds.push_back(mval);
                                     pos_p_top.push_back((*refs_in)[ref_idx].base_p_top);
                                     pos_same_top.push_back(q_top == (*refs_in)[ref_idx].base_top ? 1u : 0u);
                                 }
@@ -5817,7 +5832,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 }
                 if (refs_out) sum.depth_probe_positions = refs_out->size();
                 if (kld_out) {
-                    *kld_out = (w_sum > 0.0) ? (kld_sum / w_sum) : 0.0;
+                    // P1-3: match run_probe_pass 99% winsorization estimator parity
+                    if (opts.probe_raw_mean || opts.probe_metric == AMP_PROBE_KL_P999) {
+                        *kld_out = (w_sum > 0.0) ? (kld_sum / w_sum) : 0.0;
+                    } else {
+                        *kld_out = amp_weighted_winsorized_mean(pos_klds, pos_weights, 0.99);
+                    }
                 }
                 if (diag_out && refs_in) {
                     *diag_out = amp_compute_kld_diag(pos_klds, pos_p_top, pos_same_top);
@@ -5930,6 +5950,23 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     jk.update_pod(opts.probe_long_ctx);
                     jk.update_pod(opts.probe_long_frac);
                     jk.update_pod(long_len);
+                    // P1-4: include deep-probe settings & plan in ProbeJournal identity hash
+                    const uint8_t dp_on_b = deep_probe_on ? 1u : 0u;
+                    const uint8_t ds_en_b = opts.depth_sched.enabled ? 1u : 0u;
+                    jk.update_pod(dp_on_b);
+                    jk.update_pod(ds_en_b);
+                    jk.update_pod(opts.depth_sched.min_pos);
+                    jk.update_pod(opts.depth_sched.max_pos);
+                    if (deep_probe_on) {
+                        jk.update_pod(dprobe_stride);
+                        for (const auto & dp_e : dprobe_plan) {
+                            const uint64_t doc_u = (uint64_t) dp_e.doc;
+                            jk.update_pod(doc_u);
+                            const uint64_t ns_u = (uint64_t) dp_e.starts.size();
+                            jk.update_pod(ns_u);
+                            if (!dp_e.starts.empty()) jk.update(dp_e.starts.data(), dp_e.starts.size() * sizeof(int32_t));
+                        }
+                    }
                     if (long_len > 0) {
                         jk.update(long_doc->data() + long_doc->size() - long_len, long_len * sizeof(llama_token));
                         jk.update(probe_sched.long_positions.data(), probe_sched.long_positions.size() * sizeof(int32_t));
@@ -6642,11 +6679,26 @@ bool amp_merge_calibrations(
     for (const auto & r : readers) merged_meta.degraded = merged_meta.degraded || r->meta().degraded;   // any degraded input degrades the merge
     merged_meta.hess_toc.clear();
     merged_meta.probes.clear();
-    std::unordered_set<std::string> seen_probes;
+    // P1-5: weighted-average duplicate measured probes instead of silently keeping only the first slice
+    std::unordered_map<std::string, size_t> probe_idx;
+    std::unordered_map<std::string, uint64_t> probe_cnt;
     for (size_t ri = 0; ri < readers.size(); ++ri) {
         for (const auto & pr : readers[ri]->meta().probes) {
-            if (seen_probes.insert(pr.tensor_name).second) {
+            auto pit = probe_idx.find(pr.tensor_name);
+            if (pit == probe_idx.end()) {
+                probe_idx[pr.tensor_name] = merged_meta.probes.size();
+                probe_cnt[pr.tensor_name] = 1u;
                 merged_meta.probes.push_back(pr);
+            } else {
+                auto & dst_pr = merged_meta.probes[pit->second];
+                const uint64_t n = probe_cnt[pr.tensor_name];
+                if (dst_pr.is_measured_ok() && pr.is_measured_ok() && std::isfinite(pr.delta_kld)) {
+                    dst_pr.delta_kld = (dst_pr.delta_kld * (double) n + pr.delta_kld) / (double) (n + 1u);
+                    probe_cnt[pr.tensor_name] = n + 1u;
+                } else if (!dst_pr.is_measured_ok() && pr.is_measured_ok()) {
+                    dst_pr = pr;
+                    probe_cnt[pr.tensor_name] = 1u;
+                }
             }
         }
     }

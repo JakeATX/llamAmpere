@@ -539,7 +539,9 @@ void amp_yaqa_finalize_moe_diag_rows(
         int32_t hits_per_event = 1,
         std::vector<float> * expert_trace_out = nullptr,
         std::vector<float> * expert_freq_out = nullptr,
-        const std::vector<uint64_t> * freq_hits_override = nullptr);
+        const std::vector<uint64_t> * freq_hits_override = nullptr,
+        const std::vector<double> * expert_w_sum = nullptr,
+        const std::vector<double> * expert_w2_sum = nullptr);
 
 // Finalize v5 MoE shared full [M, M] output curvature matrix (symmetrize + unit mean diagonal)
 // alongside empirical-Bayes shrunk per-expert trace and normalized routing hit frequency.

@@ -5479,7 +5479,9 @@ void amp_yaqa_finalize_moe_diag_rows(
         int32_t hits_per_event,
         std::vector<float> * expert_trace_out,
         std::vector<float> * expert_freq_out,
-        const std::vector<uint64_t> * freq_hits_override) {
+        const std::vector<uint64_t> * freq_hits_override,
+        const std::vector<double> * expert_w_sum,
+        const std::vector<double> * expert_w2_sum) {
     if (E <= 0 || M <= 0) {
         out_em.clear();
         if (expert_trace_out) expert_trace_out->clear();
@@ -5500,6 +5502,7 @@ void amp_yaqa_finalize_moe_diag_rows(
     std::vector<double> ex_raw_trace((size_t) E, 0.0);
     std::vector<float>  tmp_row((size_t) M);
     uint64_t total_valid_hits   = 0;
+    double   total_valid_w      = 0.0;
     uint64_t total_routing_hits = 0;
     const std::vector<uint64_t> & freq_src = freq_hits_override ? *freq_hits_override : expert_hits;
     double global_trace_num = 0.0;
@@ -5516,11 +5519,18 @@ void amp_yaqa_finalize_moe_diag_rows(
         }
         if (!(rsum > 1e-30) || !std::isfinite(rsum)) continue;
 
+        const double w1 = (expert_w_sum && (size_t) ex < expert_w_sum->size() && (*expert_w_sum)[(size_t) ex] > 0.0 &&
+                           std::isfinite((*expert_w_sum)[(size_t) ex]))
+            ? (*expert_w_sum)[(size_t) ex]
+            : (double) hcnt;
+
         normalize_diag_vec_f64_to_f32(src, M, tmp_row);
         std::memcpy(raw_norm_em.data() + (size_t) ex * (size_t) M, tmp_row.data(), (size_t) M * sizeof(float));
         valid_ex[(size_t) ex] = 1u;
         total_valid_hits += hcnt;
-        ex_raw_trace[(size_t) ex] = rsum / ((double) M * (double) hcnt);
+        total_valid_w    += w1;
+        // P0-3: divide by actual weight sum w1 (not raw unweighted hit count hcnt)
+        ex_raw_trace[(size_t) ex] = rsum / ((double) M * w1);
         global_trace_num += rsum / (double) M;
         if (align_outputs) {
             const double hw = (double) hcnt;
@@ -5535,8 +5545,8 @@ void amp_yaqa_finalize_moe_diag_rows(
         normalize_diag_vec_f64_to_f32(pooled_acc.data(), M, prior_prof);
     }
 
-    const double mean_trace = (total_valid_hits > 0u && global_trace_num > 0.0)
-        ? (global_trace_num / (double) total_valid_hits)
+    const double mean_trace = (total_valid_w > 0.0 && global_trace_num > 0.0)
+        ? (global_trace_num / total_valid_w)
         : 1.0;
     const double inv_mean_trace = (mean_trace > 1e-30 && std::isfinite(mean_trace)) ? (1.0 / mean_trace) : 1.0;
 
@@ -5544,7 +5554,16 @@ void amp_yaqa_finalize_moe_diag_rows(
     for (int64_t ex = 0; ex < E; ++ex) {
         const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
         const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
-        const double n_eff  = (double) hcnt / draws_div;
+        // P0-3: Kish effective sample size n_eff = (sum w)^2 / (sum w^2 * draws_div) when weight sums are supplied
+        double n_eff = (double) hcnt / draws_div;
+        if (expert_w_sum && expert_w2_sum &&
+            (size_t) ex < expert_w_sum->size() && (size_t) ex < expert_w2_sum->size()) {
+            const double w1 = (*expert_w_sum)[(size_t) ex];
+            const double w2 = (*expert_w2_sum)[(size_t) ex];
+            if (w1 > 0.0 && w2 > 0.0 && std::isfinite(w1) && std::isfinite(w2)) {
+                n_eff = (w1 * w1) / (w2 * draws_div);
+            }
+        }
         const double alpha  = (!valid_ex[(size_t) ex]) ? 0.0
                             : ((tau > 0.0) ? (n_eff / (n_eff + tau)) : 1.0);
 
@@ -6723,6 +6742,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             std::vector<double>   B_acc;
             std::vector<uint64_t> expert_hits;
             std::vector<uint64_t> expert_seq_hits;
+            std::vector<double>   expert_w_sum;   // P0-3: sum(w_s) per expert (after winsorization)
+            std::vector<double>   expert_w2_sum;  // P0-3: sum(w_s^2) per expert for Kish n_eff
             double                b_raw_mean           = 1.0;
             double                emp_fisher_trace_sum = 0.0;
             double                raw_trace            = 0.0;
@@ -6800,6 +6821,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         wt *= inv_k;
                     } else {
                         for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) zt[c];
+                        wt *= inv_k; // P1-6: match INV & diag fallback 1/K scaling
                     }
                     w[(size_t) t] = (float) std::max(0.0, wt);
                 }
@@ -6863,6 +6885,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             ts.unaligned_moe_b      = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
             ts.expert_hits.assign((size_t) ts.E, 0u);
             ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+            ts.expert_w_sum.assign((size_t) ts.E, 0.0);
+            ts.expert_w2_sum.assign((size_t) ts.E, 0.0);
             if (ts.a_is_moe_shared_full) ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
             ts.spike_cap.cap_mult = opts.spike_cap_mult;
             ts.tok_cap.cap_mult   = ccfg.tok_cap;
@@ -6936,8 +6960,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         }
                     }
                 } else if (hg_ok && ts.is_moe && !ts.unaligned_moe_b) {
-                    // Aligned MoE input (e.g. ffn_gate/up_exps): reconstruct shared .ampcal input Hessian if available.
-                    if (AmpCalReader::reconstruct_slice_hess(hg, 0, h_full, h_diag)) {
+                    // P1-7: seed shared MoE B_cur from pooled (-1), never expert 0 (avoids cold/outlier tilt)
+                    if (AmpCalReader::reconstruct_slice_hess(hg, -1, h_full, h_diag)) {
                         if ((int64_t) h_full.size() == ts.K * ts.K) {
                             ts.B_cur = std::move(h_full);
                         } else if ((int64_t) h_diag.size() == ts.K) {
@@ -7004,6 +7028,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 ts.hits = 0;
                 ts.expert_hits.assign((size_t) ts.E, 0u);
                 ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+                ts.expert_w_sum.assign((size_t) ts.E, 0.0);
+                ts.expert_w2_sum.assign((size_t) ts.E, 0.0);
                 if (pass == 0) {
                     ts.grad_norm_sq = 0.0;
                     ts.emp_fisher_trace_sum = 0.0;
@@ -7371,6 +7397,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         for (int64_t s = 0; s < ns; ++s) {
                             const double ws = (double) w_f32[(size_t) s];
                             if (!(ws > 0.0)) continue;
+                            ts.expert_w_sum[(size_t) expert_idx]  += ws;
+                            ts.expert_w2_sum[(size_t) expert_idx] += ws * ws;
                             const float * gs = G_ex + (size_t) s * (size_t) M;
                             for (int64_t r = 0; r < M; ++r) {
                                 a_row[(size_t) r] += ws * (double) gs[r] * (double) gs[r];
@@ -7565,7 +7593,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
                             amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
-                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
                         ts.A_cur.resize(moe_em.size());
                         for (size_t i = 0; i < moe_em.size(); ++i) ts.A_cur[i] = (double) moe_em[i];
                         ts.a_valid = std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
@@ -7613,7 +7643,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
                             amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
-                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
                         for (size_t i = 0; i < moe_em.size(); ++i) ts.A_cur[i] = (double) moe_em[i];
                     } else if (ts.a_is_diag) {
                         double mean_d = 0.0;
@@ -7652,7 +7684,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
                             amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
-                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
                         std::vector<double> A_new(moe_em.size());
                         for (size_t i = 0; i < moe_em.size(); ++i) A_new[i] = (double) moe_em[i];
                         if (na > 0.0 && s_prev > 0.0 && n_samples > 0.0 && std::isfinite(s_prev)) {
