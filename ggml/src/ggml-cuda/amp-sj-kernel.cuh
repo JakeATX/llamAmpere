@@ -8,6 +8,7 @@
 #include "mma.cuh"
 
 #include <cfloat>
+#include <climits>
 #include <cstring>
 
 // Records hold 256 channels, 16 channel tiles of 16: a pair of KV heads of 128, or one of 256 of which a warp takes 8 tiles; or 512 channels of one head. A strip is 16 cells; its K and its V are 8 lines of 128
@@ -156,6 +157,7 @@ struct amp_sj_cut {
     int             S, cap, B, G, size;
     const int32_t * table;
     int             body, sink, rows, nr, nb;
+    int             first, wrap; // of the rows
 
     // n: the runs that share the cells, nr of them take rows, nb records
     __device__ __forceinline__ amp_sj_cut(const amp_sj_args & a, const amp_sj_user & u, const int n) {
@@ -165,11 +167,20 @@ struct amp_sj_cut {
         G     = __ldg(u.desc + GGML_SJKVARN_DESC_G);
         size  = __ldg(u.desc + GGML_SJKVARN_DESC_RECBYTES);
         table = __ldg(u.desc + GGML_SJKVARN_DESC_TABLE) ? u.desc + GGML_SJKVARN_DESC_N_ENTRIES : nullptr;
-        const int far = __ldg(u.desc + GGML_INKSJ_DESC_FLAGS) >> GGML_INKSJ_FAR_END_SHIFT;
+        const int flags = __ldg(u.desc + GGML_INKSJ_DESC_FLAGS);
+        const int far   = flags >> GGML_INKSJ_FAR_END_SHIFT;
         const int end = far > 0 ? min(u.n_kv, max(B, 16*((far + 15)/16))) : u.n_kv;
         body = (B - S)/16;
         sink = S/16;
         rows = sink + (end - B)/16;
+        first = 0;
+        wrap  = INT_MAX;
+        if (flags & GGML_INKSJ_DESC_FLAG_ARC) { // the ring of a sliding window: only the strips with visible cells
+            const uint32_t arc = (uint32_t) __ldg(u.desc + GGML_SJKVARN_DESC_B_OLD);
+            first = arc & 0xffff;
+            wrap  = min((__ldg(u.desc + GGML_SJKVARN_DESC_N) + 15)/16, rows);
+            rows  = arc >> 16;
+        }
         nr   = n;
         if (body > 0) { // the slowest run counts: of the two whole numbers around the even share the one whose slowest run has less to do
             const int all = rows*a.ring_cost + 2*body;
@@ -181,7 +192,8 @@ struct amp_sj_cut {
     }
     // strip t of `rows`: its first cell, and the row that holds it
     __device__ __forceinline__ int cell(const int t) const {
-        return t < sink ? 16*t : B + 16*(t - sink);
+        const int i = first + t < wrap ? first + t : first + t - wrap;
+        return i < sink ? 16*i : B + 16*(i - sink);
     }
     __device__ __forceinline__ int row(const int p) const {
         return p < S ? p : S + (p - S)%cap;

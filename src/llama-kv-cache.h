@@ -607,6 +607,7 @@ public:
     // multi-stream (paged) caches: I32[GGML_SJKVARN_DESC_N_ENTRIES + n_groups_seq, n_stream of the ubatch], one row per stream
     ggml_tensor * build_input_sj_kvarn_desc(ggml_context * ctx, const llama_ubatch & ubatch) const;
     void set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier = 0, bool force_full_hkv = false) const;
+    uint32_t sj_kvarn_window_arc(uint32_t strm, llama_pos q_min) const;
     // tier (0 interior, 1 edge) and body bits of a model layer
     int get_sj_kvarn_layer_tier(int32_t il, uint32_t & bits_k, uint32_t & bits_v) const;
     bool has_sj_kvarn_edge_tier() const { return sj_kvarn_n_layers_edge > 0; }

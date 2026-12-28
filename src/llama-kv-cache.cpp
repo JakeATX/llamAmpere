@@ -10,6 +10,7 @@
 #include "llama-kq-mask-bits.h"
 #include "llama-kq-mask-pack.h"
 #include "llama-pos-mask.h"
+#include "ggml-inksj.h"
 #include "ggml-fa-kqpos.h"
 #include "llama-kv-stream-plan.h"
 #include "llama-vmm-pool.h"
@@ -36,6 +37,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <string>
 #include <stdexcept>
 #include <tuple>
@@ -8361,6 +8363,41 @@ static bool sj_kvarn_tile_skip_env() {
     return on;
 }
 
+// [SWA_ARC] The strips of 16 cells of a sliding window's ring in which a query at position q_min or later may see a cell, as the shorter of two arcs: from the
+// first to the last, or round the end of the used cells past the widest gap. first | count << 16, 0: not known
+uint32_t llama_kv_cache::sj_kvarn_window_arc(uint32_t strm, llama_pos q_min) const {
+    const auto & cells = v_cells[strm];
+    const uint32_t n        = cells.used_max_p1();
+    const uint32_t n_strips = (n + 15)/16;
+    if (n_strips > 0x7fff) {
+        return 0;
+    }
+    const llama_pos   lo  = std::max<llama_pos>(q_min - (llama_pos) n_swa + 1, 0); // an empty cell has position -1
+    const llama_pos * pos = cells.pos_data();
+    uint32_t first = n_strips, last = 0, gap = 0, behind = 0;
+    for (uint32_t u = 0; u < n_strips; ++u) {
+        bool live = false;
+        for (uint32_t i = 16*u; i < std::min(n, 16*u + 16); ++i) {
+            live |= pos[i] >= lo || (pos[i] >= 0 && pos[i] < (llama_pos) n_swa_sink);
+        }
+        if (!live) {
+            continue;
+        }
+        if (first == n_strips) {
+            first = u;
+        } else if (u - last - 1 > gap) {
+            gap    = u - last - 1;
+            behind = u;
+        }
+        last = u;
+    }
+    if (first == n_strips) {
+        return 0;
+    }
+    const uint32_t line = last - first + 1, round = n_strips - gap;
+    return round < line ? behind | round << 16 : first | line << 16;
+}
+
 void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo, int tier, bool force_full_hkv) const {
     GGML_ASSERT(tier == 0 || tier == 1);
     GGML_ASSERT(sj_kvarn.enabled());
@@ -8368,7 +8405,6 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
     GGML_ASSERT(dst->ne[0] >= GGML_SJKVARN_DESC_N_ENTRIES);
 
     const int64_t row = dst->ne[0];
-    GGML_UNUSED(ubatch);
     GGML_ASSERT(n_stream == 1 || (dst->ne[1] == (int64_t) sinfo.n_stream() && row == GGML_SJKVARN_DESC_N_ENTRIES + (int64_t) sj_kvarn_n_groups_seq));
 
     for (uint32_t s = 0; s < (n_stream == 1 ? 1u : sinfo.n_stream()); ++s) {
@@ -8399,6 +8435,26 @@ void llama_kv_cache::set_input_sj_kvarn_desc(ggml_tensor * dst, const llama_ubat
         // R3-M4: Also enable exact masked-tile skipping when Dynamic Tiered KV Cache is in Stage 2/3 hybrid
         // so fully masked low-bit tiles never read cold pinned-host records over PCIe!
         d[15] = (sj_kvarn_tile_skip_env() || (llama_lsa_cfg().resident > 0.0 && !lsa_res_auto_off) || kv_tier.any_hybrid()) ? 1 : 0;
+        // [SWA_ARC] after a long prompt the ring of a sliding window holds its cells of up to n_ubatch tokens more, and a decode step would read them all to see
+        // one window. The decode launches (amp-sj.cuh) take the arc from here; the mask still decides. LLAMA_SJ_SWA_ARC=0 = every cell
+        static const bool swa_arc = [] {
+            const char * e = getenv("LLAMA_SJ_SWA_ARC");
+            return e != nullptr && *e != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
+        }();
+        const uint32_t n_q = sinfo.size_s(s);
+        if (swa_arc && ubatch != nullptr && ubatch->pos != nullptr && sj_kvarn_swa && st.B <= (uint32_t) sj_kvarn.sink && n_q > 0 && n_q <= 64) {
+            const llama_pos * pos = ubatch->pos + sinfo.off_s(s);
+            const uint32_t arc = sj_kvarn_window_arc(strm, *std::min_element(pos, pos + n_q));
+            if (arc != 0) {
+                d[GGML_SJKVARN_DESC_B_OLD] = (int32_t) arc;
+                d[GGML_INKSJ_DESC_FLAGS]  |= GGML_INKSJ_DESC_FLAG_ARC;
+                static std::atomic<int> logged{-1};
+                if ((arc >> 16) < ((v_cells[strm].used_max_p1() + 15)/16) && llama_log_once(logged)) {
+                    LLAMA_LOG_WARN("[SWA_ARC] decode attention on the ring of a sliding window reads the cells it can see only (first: %u of %u); LLAMA_SJ_SWA_ARC=0 = all\n",
+                            16*(arc >> 16), 16*((v_cells[strm].used_max_p1() + 15)/16));
+                }
+            }
+        }
         if (tier == 1 && sj_kvarn_noseal) {
             // [NOSEAL] nothing of this layer is sealed: positions [sink, N) are all ring rows (the ring never wraps)
             d[GGML_SJKVARN_DESC_B]     = (int32_t) sj_kvarn.sink;
@@ -14857,7 +14913,8 @@ const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
 
 void llama_kv_cache_context::set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
     // one stream (the iswa ctor refuses more): the drafter's slot (its query cells) addresses the source's stream 0
-    kv->get_sj_src()->set_input_sj_kvarn_desc(dst, ubatch, sinfos[i_cur], tier);
+    GGML_UNUSED(ubatch); // its positions go with the drafter's window, not with that of the source: no arc ([SWA_ARC])
+    kv->get_sj_src()->set_input_sj_kvarn_desc(dst, nullptr, sinfos[i_cur], tier);
 }
 
 std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const {

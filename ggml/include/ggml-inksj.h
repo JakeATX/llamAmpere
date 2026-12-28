@@ -38,6 +38,10 @@ static inline int ggml_inksj_half(int h, int r) {
 // SJ-KVaRN stream decode kernel skips the ring strips past it (fully masked, so exact). 0: no bound.
 #define GGML_INKSJ_DESC_FLAGS    15
 #define GGML_INKSJ_FAR_END_SHIFT 8
+// Bit 2 of the same entry, attention nodes on the ring of a sliding window (no sealed cells): desc[GGML_SJKVARN_DESC_B_OLD], an entry that only seals read,
+// names the strips of 16 cells in which a query may see a cell: first | count << 16. They go round behind the visible end, desc[GGML_SJKVARN_DESC_N]. A hint: the
+// mask decides, and a reader may look at every strip
+#define GGML_INKSJ_DESC_FLAG_ARC 4
 
 
 
