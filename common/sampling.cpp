@@ -1,5 +1,6 @@
 #include "sampling.h"
 
+#include "arg.h"
 #include "common.h"
 #include "chat.h"
 #include "fit.h"
@@ -2612,7 +2613,7 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
 
     llama_sampler * grmr = llama_sampler_clone(gsmpl->grmr);
     try {
-        // 1. keep the draft up to the first token the grammar rejects
+        // 1. keep the draft up to and including the first token the grammar rejects
         size_t keep  = 0;
         bool   ended = false; // no grammar state to continue from: an end-of-generation token or a rejected token
         for (; keep < draft.size(); keep++) {
@@ -2626,8 +2627,13 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
             }
             llama_sampler_accept(grmr, draft[keep]);
         }
-        if (keep == 0 && !draft.empty()) {
-            keep  = 1; // the first token is rejected: keep it so the round still verifies, append nothing after it
+        if (!ended && keep < draft.size()) {
+            // The rejected token stays as the last one and nothing is appended after it. The p/q test is exact only for a
+            // token drawn from its q: to drop it because of what it is would leave the others tested against the wrong q.
+            // Without q (id-match) it may go, but a round needs one token to verify.
+            if (keep == 0 || !draft_q.empty()) {
+                keep++;
+            }
             ended = true;
         }
         if (keep < draft.size()) {
@@ -2694,6 +2700,13 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     return stats;
 }
 
+// an environment switch set to 0, off, false, no or disabled (any case); every other value means on
+static bool common_sampler_env_is_off(const char * value) {
+    std::string v = value;
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return v == "no" || common_arg_utils::is_falsey(v);
+}
+
 // [GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR (default on, =0 is the kill switch): exact p/q verification also runs when the slot has a
 // grammar (an OpenAI tools request carries a lazy tool-call grammar) or a reasoning budget sampler. Off, such slots fall back to
 // id-match. Positions where the grammar applies are verified by common_sampler_verify_pq_grammar() below against the exact law of
@@ -2701,7 +2714,7 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
 static bool common_sampler_pq_grammar_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SPEC_PQ_GRAMMAR");
-        const bool v = e == nullptr || *e == '\0' || std::atoi(e) != 0;
+        const bool v = e == nullptr || !common_sampler_env_is_off(e);
         if (!v) {
             LOG_INF("[GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=0: grammar / reasoning-budget requests verify drafts by id-match (no exact p/q, no mode bias)\n");
         }
@@ -2719,7 +2732,7 @@ bool common_sampler_q4s_dq_enabled() {
         if (!e || !*e) {
             return false;
         }
-        const bool v = std::atoi(e) != 0;
+        const bool v = !common_sampler_env_is_off(e);
         if (v) {
             LOG_INF("[Q4S-DQ] engaged: exact p/q verification stays active under reasoning/answer-budget reserve (rbudget without grammar)\n");
         }

@@ -357,7 +357,8 @@ int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl);
 
 // Grammar-checked speculative draft (--spec-grammar-forced, default off). With an active grammar, walks the draft
 // on a copy of the grammar state (the sampler itself is not changed):
-//   1. cuts the draft at the first token the grammar rejects (keeping at least one token, so the round still verifies)
+//   1. cuts the draft after the first token the grammar rejects. That token itself stays, for the p/q test must see every
+//      token drawn from its q; without draft_q (id-match) it goes too, unless it is the first
 //   2. while the draft is shorter than n_max, appends the tokens of the text the grammar forces next (the text is forced
 //      when exactly one character, and no end-of-generation, can follow; optional whitespace between the parts of a JSON
 //      reply is guessed from the reply so far)

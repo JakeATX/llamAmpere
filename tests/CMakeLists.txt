@@ -1593,6 +1593,7 @@ endif()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Windows DLL does not export
     llama_build_and_test(test-sampler-grammar-pq.cpp LABEL "main")
     llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-off LABEL "main" ARGS off)
+    llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-word LABEL "main" ARGS on on)
 endif()
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)
