@@ -12,6 +12,7 @@
 #include "speculative.h"
 #include "server-common.h"
 #include "server-prompt-cache-evict.h"
+#include "server-prompt-cache-ram.h"
 #include "server-prefix-borrow.h"
 
 #include <sstream>
@@ -1680,19 +1681,46 @@ void server_prompt_cache::configure(std::unique_ptr<server_prompt_cache> & cache
     }
 }
 
-size_t server_prompt_cache::live_ram_budget() const {
+uint64_t server_prompt_cache::ram_available() const {
+    if (available_ram) {
+        return available_ram();
+    }
+    uint64_t total = 0, available = 0;
+    return common_host_memory(total, available) ? available : 0;
+}
+
+size_t server_prompt_cache::live_ram_budget(size_t freed) const {
     if (!fit_ram) {
         return SIZE_MAX;
     }
-    uint64_t total = 0, available = 0;
-    if (available_ram) {
-        available = available_ram();
-    } else if (!common_host_memory(total, available)) {
-        return 0;
+    return (size_t) std::min<uint64_t>(SIZE_MAX, pc_ram::room(ram_available() + freed, ram_floor));
+}
+
+void server_prompt_cache::ram_follow_limit() {
+    const double need = token_bytes * (double) full_tokens;
+    limit_size = (size_t) std::min<uint64_t>(SIZE_MAX, pc_ram::limit(limit_base, size(), ram_available(), ram_floor,
+            need < 9e18 ? (uint64_t) need : UINT64_MAX));
+}
+
+void server_prompt_cache::ram_give_back(int64_t now_us) {
+    if (!ram_follow || now_us < t_ram_check) {
+        return;
     }
-    const uint64_t floor = 5ull << 30;
-    const uint64_t spare = available > floor ? available - floor : 0;
-    return (size_t) std::min<uint64_t>(SIZE_MAX, spare - spare / 5);
+    t_ram_check = now_us + 1000000;
+    if (states.empty()) {
+        return;
+    }
+    const uint64_t available = ram_available();
+    if (available >= ram_floor) {
+        return;
+    }
+    // counted from one reading: the counters of a memory limit can lag behind what was just freed
+    const uint64_t missing = ram_floor - available;
+    const size_t   before  = size();
+    while (!states.empty() && before - size() < missing) {
+        evict_front("free host memory is under its floor");
+    }
+    t_ram_check = now_us + 5000000;
 }
 
 size_t server_prompt_cache::disk_read_budget() const {
@@ -1711,10 +1739,27 @@ bool server_prompt_cache::reserve_ram(size_t extra, size_t held) {
     if (!fit_ram) {
         return true;
     }
+    if (ram_follow) {
+        ram_follow_limit();
+    }
     if (extra > limit_size) {
         return false;
     }
     spare.clear();
+    if (ram_follow) {
+        // the oldest chats make room for the new one, where free RAM is short as well as at the limit
+        const size_t add    = extra - std::min(extra, held);
+        const size_t before = size();
+        if (add > live_ram_budget(before)) {
+            return false; // no room even without them: they stay
+        }
+        const uint64_t available = ram_available();
+        const auto room = [&]() { return pc_ram::room(available + (before - size()), ram_floor); };
+        while (!states.empty() && (size() > limit_size - extra || add > room())) {
+            evict_front();
+        }
+        return size() <= limit_size - extra && add <= room();
+    }
     while (!states.empty() && size() > limit_size - extra) {
         evict_front();
     }
@@ -1819,6 +1864,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 return nullptr;
             }
             state_size_new += part;
+        }
+        if (ram_follow && prompt.n_tokens() >= 1024) {
+            const double cost = (double) state_size_new / prompt.n_tokens();
+            token_bytes = token_bytes > 0.0 ? std::min(token_bytes, cost) : cost;
         }
         if (!reserve_ram(state_size_new, filled ? state_size_tgt + state_size_dft : 0)) {
             SRV_WRN("%s", "prompt cache save skipped to keep its RAM budget and leave 5 GiB free\n");
@@ -2659,6 +2708,11 @@ void server_prompt_cache::trim_spare(size_t extra) {
 void server_prompt_cache::update() {
     trim_spare(0);
 
+    if (ram_follow) {
+        ram_give_back(ggml_time_us());
+        ram_follow_limit();
+    }
+
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
             int64_t pick_idx   = -1;
@@ -2863,7 +2917,7 @@ void server_prompt_cache::evict_entry(std::list<server_prompt_cache_state>::iter
     states.erase(it);
 }
 
-void server_prompt_cache::evict_front() {
+void server_prompt_cache::evict_front(const char * reason) {
     if (states.empty()) {
         return;
     }
@@ -2871,7 +2925,7 @@ void server_prompt_cache::evict_front() {
     int64_t pick_idx   = -1;
     double  pick_score = 0.0;
     auto it = pick_evict(&pick_idx, &pick_score, evict_protect_back_room); // reserve_ram(): making room, as alloc()
-    evict_entry(it, pick_idx, pick_score, "to make room for another chat");
+    evict_entry(it, pick_idx, pick_score, reason);
 }
 
 bool server_prompt_cache::disk_spill_ok(const server_prompt_cache_state & state, size_t & ram_budget) {

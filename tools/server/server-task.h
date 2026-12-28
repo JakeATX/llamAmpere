@@ -895,7 +895,18 @@ struct server_prompt_cache {
     std::unordered_set<std::string> admit_refused_disk; // disk entry files refused once
     bool reserve_ram(size_t extra, size_t held = 0); // held: bytes of `extra` that are allocated already
     size_t disk_read_budget() const;
-    size_t live_ram_budget() const;
+    size_t live_ram_budget(size_t freed = 0) const; // freed: bytes given back since free RAM was read
+
+    // LLAMA_CACHE_RAM_FOLLOW=1 (default off), only with the automatic --cache-ram size: see server-prompt-cache-ram.h
+    bool     ram_follow  = false;
+    size_t   limit_base  = 0;          // the size chosen at the start
+    uint64_t ram_floor   = 5ull << 30; // host memory that stays free
+    size_t   full_tokens = 0;          // tokens of one full slot more than there are slots
+    double   token_bytes = 0.0;        // bytes a token takes in the entry that was cheapest per token so far, 0 = none yet
+    int64_t  t_ram_check = 0;
+    uint64_t ram_available() const;
+    void     ram_follow_limit();
+    void     ram_give_back(int64_t now_us); // free RAM under the floor: drop entries; looks at most once a second
 
     std::list<server_prompt_cache_state> states;
 
@@ -1020,7 +1031,7 @@ private:
 
     // drop the oldest RAM entry, spilling it to disk first when the disk tier is enabled
     // with evict_value (--cache-evict value): the entry with the least prompt work saved per resident byte instead
-    void evict_front();
+    void evict_front(const char * reason = "to make room for another chat");
 
     bool disk_spill(const server_prompt_cache_state & state);
     // false = this entry is not to be spilled; else ram_budget is what the writer may use, and token_bytes the size of its tokens

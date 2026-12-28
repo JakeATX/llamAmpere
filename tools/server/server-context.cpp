@@ -7028,6 +7028,28 @@ private:
             SRV_INF("idle chats are saved in the background (LLAMA_SERVER_SAVE_IDLE=%d), pool %s %zu MiB\n", idle_save.mode,
                     park_pool ? "of" : "at first use, up to", (park_pool ? park_pool->capacity() : park_pool_cap) >> 20);
         }
+        {
+            const char * follow = getenv("LLAMA_CACHE_RAM_FOLLOW");
+            if (prompt_cache && follow && atoi(follow) != 0) {
+                if (!prompt_cache->fit_ram || idle_save.mode > 0) {
+                    SRV_WRN("prompt cache: LLAMA_CACHE_RAM_FOLLOW=1 has no effect, %s\n", idle_save.mode > 0 ?
+                            "the pool for the background save of idle chats shares its memory" : "the size was given or the memory fit is off");
+                } else {
+                    size_t n_ctx_most = 0;
+                    for (const auto & slot : slots) {
+                        n_ctx_most = std::max<size_t>(n_ctx_most, slot.n_ctx);
+                    }
+                    const bool moe_host = llama_model_moe_arena_size(model_tgt) > 0 || unpinned_host > 0;
+                    prompt_cache->ram_follow  = true;
+                    prompt_cache->limit_base  = prompt_cache->limit_size;
+                    prompt_cache->ram_floor   = (moe_host ? 11ull : 5ull) << 30;
+                    prompt_cache->full_tokens = (slots.size() + 1) * n_ctx_most;
+                    SRV_INF("prompt cache: the limit follows free host memory (LLAMA_CACHE_RAM_FOLLOW=1): at least %zu MiB, up to half of what is "
+                            "free above %d GiB; memory is taken only for saved chats and given back when less than that is free\n",
+                            prompt_cache->limit_base >> 20, (int) (prompt_cache->ram_floor >> 30));
+                }
+            }
+        }
         if (prompt_cache && params_base.cache_evict_value) {
             prompt_cache->evict_value = true;
             SRV_INF("%s", "prompt cache: --cache-evict value\n");
@@ -7270,6 +7292,9 @@ private:
             stall_watch_update();
         });
         queue_tasks.on_idle_work([this]() {
+            if (prompt_cache) {
+                prompt_cache->ram_give_back(ggml_time_us());
+            }
             return idle_save_step(/*busy =*/ false);
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
@@ -13171,6 +13196,9 @@ private:
         LLAMA_HOSTPROF_SCOPE("srv.update_slots");
         retry_parked_warm(); // no-op unless LLAMA_SERVER_WARM_STAGGER parked a task
         slot_ctx_share_update();
+        if (prompt_cache) {
+            prompt_cache->ram_give_back(ggml_time_us()); // no-op without LLAMA_CACHE_RAM_FOLLOW
+        }
         // CB-ONECARD-96U: a waiting request that was cancelled must not hold the ones behind it until the next release
         if (cb.on && !cb.waiting.empty() && cb.prune([this](int id) { return queue_tasks.has_task(id); }, -1) > 0) {
             queue_tasks.pop_deferred_task(-1, true);
