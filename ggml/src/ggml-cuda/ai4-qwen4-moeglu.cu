@@ -632,7 +632,7 @@ static __global__ void __launch_bounds__(128, 4) k_q4_ai4_moeglu(
 // - Single p[4] accumulator via mma_s8_magic + mma_s8_acc (-4 regs, -24 insns/iter, 0-ULP exact)
 // - Optional L2::evict_first on expert weights (mode=2) to keep shared Xq hot in L2
 template <int LAY, int FAST_MODE, bool L2_EF, int MAX_WORDS = 2>
-static __global__ void __launch_bounds__(128, 8) k_q4f_ai4_moeglu_fast(
+static __global__ void __launch_bounds__(128, LAY == ai4k::LAY_AIT5_U ? 6 : 8) k_q4f_ai4_moeglu_fast(
         const uint8_t * __restrict__ W_gate,
         const uint8_t * __restrict__ W_up,
         const int8_t  * __restrict__ Xq,
