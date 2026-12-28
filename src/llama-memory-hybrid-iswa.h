@@ -108,6 +108,8 @@ private:
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
 
     const bool ragged_arch; // LLAMA_VERIFY_RAGGED: the arch's graph takes ragged ubatches
+
+    llama_kv_draft_split draft_split;
 };
 
 class llama_memory_hybrid_iswa_context : public llama_memory_context_i {

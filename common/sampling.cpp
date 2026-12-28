@@ -1,5 +1,6 @@
 #include "sampling.h"
 
+#include "arg.h"
 #include "common.h"
 #include "chat.h"
 #include "fit.h"
@@ -13,7 +14,9 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bitset>
 #include <cctype>
 #include <cfloat>
 #include <climits>
@@ -2396,6 +2399,7 @@ struct common_grammar_draft_vocab {
     int32_t                                      n_vocab = 0;
     std::unordered_map<std::string, llama_token> by_piece; // text piece -> token (first token with that piece)
     std::vector<std::pair<char, llama_token>>    bytes;    // single-byte pieces, used to probe the grammar one char at a time
+    std::array<llama_token, 256>                 by_byte;  // the same, by byte (LLAMA_TOKEN_NULL = none)
     std::vector<llama_token>                     eog;
     size_t                                       max_piece = 0;
 };
@@ -2409,6 +2413,7 @@ static const grammar_draft_vocab & grammar_draft_vocab_get(const llama_vocab * v
     auto gv = std::make_shared<common_grammar_draft_vocab>();
     gv->vocab   = vocab;
     gv->n_vocab = n_vocab;
+    gv->by_byte.fill(LLAMA_TOKEN_NULL);
     for (llama_token t = 0; t < n_vocab; t++) {
         if (llama_vocab_is_eog(vocab, t)) {
             gv->eog.push_back(t);
@@ -2422,6 +2427,7 @@ static const grammar_draft_vocab & grammar_draft_vocab_get(const llama_vocab * v
         gv->max_piece = std::max(gv->max_piece, piece.size());
         if (piece.size() == 1) {
             gv->bytes.emplace_back(piece[0], t);
+            gv->by_byte[(unsigned char) piece[0]] = t;
         }
     }
     cache = std::move(gv);
@@ -2435,58 +2441,179 @@ static bool grammar_allows(llama_sampler * grmr, llama_token token) {
     return td.logit != -INFINITY;
 }
 
-// the text the grammar forces from its current state: one char at a time while exactly one byte (and no end of
-// generation) can follow; stops at a non-ASCII byte
-static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft_vocab & gv, size_t n_max) {
-    std::string out;
-    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> probe(llama_sampler_clone(grmr), llama_sampler_free);
-    while (out.size() < n_max) {
-        bool can_end = false;
-        for (const llama_token t : gv.eog) {
-            if (grammar_allows(probe.get(), t)) {
-                can_end = true;
+// the bytes the grammar allows next, checked in one pass
+static std::bitset<256> grammar_allowed_bytes(llama_sampler * grmr, const grammar_draft_vocab & gv) {
+    std::vector<llama_token_data> data;
+    data.reserve(gv.bytes.size());
+    for (const auto & e : gv.bytes) {
+        data.push_back({ e.second, 0.0f, 0.0f });
+    }
+    llama_token_data_array arr = { data.data(), data.size(), -1, false };
+    llama_sampler_apply(grmr, &arr);
+    std::bitset<256> res;
+    for (size_t i = 0; i < data.size(); i++) {
+        if (data[i].logit != -INFINITY) {
+            res.set((unsigned char) gv.bytes[i].first);
+        }
+    }
+    return res;
+}
+
+// The whitespace a JSON reply is expected to put at the end of `text`, where the grammar allows any amount of it, guessed
+// from the way it was written so far. `text` may end inside that whitespace; false when there is nothing to go by.
+static bool grammar_space_rest(const std::string & text, std::string & rest) {
+    static const char * ws = " \t\n\r";
+    rest.clear();
+    const size_t last = text.find_last_not_of(ws);
+    if (last == std::string::npos) {
+        return true;
+    }
+    const std::string have = text.substr(last + 1);
+
+    // whitespace between `i` and the next character, which has to be there
+    const auto run_after = [&](size_t i, std::string & run) {
+        const size_t e = text.find_first_not_of(ws, i + 1);
+        if (e == std::string::npos) {
+            return false;
+        }
+        run = text.substr(i + 1, e - i - 1);
+        return true;
+    };
+    // after a key: as after the last key
+    std::string colon = " ";
+    for (size_t i = text.rfind("\":", last); i != std::string::npos; i = i > 0 ? text.rfind("\":", i - 1) : std::string::npos) {
+        if (i + 1 < last && run_after(i + 1, colon)) {
+            break;
+        }
+    }
+    // before an entry: as before the last one on the same level; when it is the second one, as the first one if that has a
+    // line of its own, else as after a key
+    std::string entry = colon.empty() ? "" : " ";
+    int         depth = 0;
+    for (size_t i = last; i-- > 0; ) {
+        const char c = text[i];
+        const bool open = c == '{' || c == '[';
+        if (c == '}' || c == ']') {
+            depth++;
+        } else if (open && depth > 0) {
+            depth--;
+        } else if (depth == 0 && (open || (c == ',' && i > 0 && strchr("\"]}0123456789el", text[i - 1])))) {
+            std::string run;
+            const bool found = run_after(i, run) && text[i + 1 + run.size()] == '"';
+            if (found && (!open || run.find('\n') != std::string::npos)) {
+                entry = run;
+            }
+            if (found || open) {
                 break;
             }
         }
-        if (can_end) {
-            break;
-        }
-        int         n_ok = 0;
-        char        c_ok = 0;
-        llama_token t_ok = LLAMA_TOKEN_NULL;
-        for (const auto & [c, t] : gv.bytes) {
-            if (grammar_allows(probe.get(), t)) {
-                c_ok = c;
-                t_ok = t;
-                if (++n_ok > 1) {
-                    break;
-                }
+    }
+
+    std::string want;
+    if (text[last] == ':') {
+        want = colon;
+    } else if (text[last] == ',') {
+        want = entry;
+        if (last > 1 && strchr("]}", text[last - 1])) { // after a nested part: as deep as its closing bracket
+            const size_t e = text.find_last_not_of(ws, last - 2);
+            if (e != std::string::npos && text.find('\n', e + 1) < last - 1) {
+                want = text.substr(e + 1, last - 2 - e);
             }
         }
-        if (n_ok != 1 || (unsigned char) c_ok >= 0x80) {
+    } else if (entry.find('\n') != std::string::npos || have.find('\n') != std::string::npos) {
+        return false; // one entry per line: the first or a deeper or a closing line, its indent is not known
+    }
+    if (want.compare(0, have.size(), have) != 0) {
+        return true; // written in another way this time
+    }
+    rest = want.substr(have.size());
+    return true;
+}
+
+// The text the grammar forces from its current state: one char at a time while exactly one byte (and no end of
+// generation) can follow; stops at a non-ASCII byte. Between the parts of a JSON reply the grammar allows optional
+// whitespace: there the text goes on as the reply did before (`before` = its last text). That part is a guess, which the
+// verification checks like every other draft token.
+static std::string grammar_forced_text(llama_sampler * grmr, const grammar_draft_vocab & gv, size_t n_max, const std::string & before) {
+    std::string out;
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> probe(llama_sampler_clone(grmr), llama_sampler_free);
+    const auto push = [&](char c) {
+        out += c;
+        llama_sampler_accept(probe.get(), gv.by_byte[(unsigned char) c]);
+    };
+    while (out.size() < n_max) {
+        if (std::any_of(gv.eog.begin(), gv.eog.end(), [&](llama_token t) { return grammar_allows(probe.get(), t); })) {
             break;
         }
-        out += c_ok;
-        llama_sampler_accept(probe.get(), t_ok);
+        auto ok = grammar_allowed_bytes(probe.get(), gv);
+        if (ok.count() > 1 && ok[' '] && (ok['\n'] || ok['\t']) && !ok['~']) { // optional whitespace, not free text
+            auto next = ok;
+            for (const char c : { ' ', '\t', '\n', '\r' }) {
+                next.reset((unsigned char) c);
+            }
+            std::string run;
+            if (next.count() == 1 && (next[':'] || next[','])) {
+                // nobody writes whitespace there
+            } else if (!grammar_space_rest(before + out, run)) {
+                break;
+            }
+            bool fits = true;
+            for (const char c : run) {
+                if (gv.by_byte[(unsigned char) c] == LLAMA_TOKEN_NULL || !grammar_allows(probe.get(), gv.by_byte[(unsigned char) c])) {
+                    fits = false;
+                    break;
+                }
+                push(c);
+            }
+            if (!fits) {
+                break;
+            }
+            if (!run.empty()) {
+                ok = grammar_allowed_bytes(probe.get(), gv);
+            }
+            for (const char c : { ' ', '\t', '\n', '\r' }) {
+                ok.reset((unsigned char) c);
+            }
+        }
+        if (ok.count() != 1) {
+            break;
+        }
+        int c = 0;
+        while (!ok[c]) {
+            c++;
+        }
+        if (c >= 0x80) {
+            break;
+        }
+        push((char) c);
     }
     return out;
 }
 
-common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache) {
+// the tokens of `text` as the tokenizer cuts it, which is how a model writes it; empty when they do not spell `text`
+static llama_tokens grammar_tokenize_exact(const llama_vocab * vocab, const std::string & text) {
+    llama_tokens res = common_tokenize(vocab, text, /*add_special=*/false, /*parse_special=*/false);
+    std::string back;
+    for (const llama_token t : res) {
+        back += common_token_to_piece(vocab, t, false);
+    }
+    if (back != text) {
+        res.clear();
+    }
+    return res;
+}
+
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache, bool fill_empty) {
     common_sampler_grammar_draft_stats stats;
-    if (!gsmpl || draft.empty() || !grammar_should_apply(gsmpl)) {
+    if (!gsmpl || (draft.empty() && !fill_empty) || !grammar_should_apply(gsmpl)) {
         return stats;
     }
-    // --spec-grammar-forced cuts/fills the draft against the grammar, which conditions the surviving draft on later
-    // tokens and breaks p/q independence. Clear draft_q so verification takes the exact v0.9.4 id-match path while
-    // leaving the default path (--spec-grammar-forced off) untouched.
-    draft_q.clear();
     const int64_t t_start = ggml_time_us();
     const auto &  gv      = grammar_draft_vocab_get(vocab, vocab_cache);
 
     llama_sampler * grmr = llama_sampler_clone(gsmpl->grmr);
     try {
-        // 1. keep the draft up to the first token the grammar rejects
+        // 1. keep the draft up to and including the first token the grammar rejects
         size_t keep  = 0;
         bool   ended = false; // no grammar state to continue from: an end-of-generation token or a rejected token
         for (; keep < draft.size(); keep++) {
@@ -2500,40 +2627,69 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
             }
             llama_sampler_accept(grmr, draft[keep]);
         }
-        if (keep == 0) {
-            keep  = 1; // the first token is rejected: keep it so the round still verifies, append nothing after it
+        if (!ended && keep < draft.size()) {
+            // The rejected token stays as the last one and nothing is appended after it. The p/q test is exact only for a
+            // token drawn from its q: to drop it because of what it is would leave the others tested against the wrong q.
+            // Without q (id-match) it may go, but a round needs one token to verify.
+            if (keep == 0 || !draft_q.empty()) {
+                keep++;
+            }
             ended = true;
         }
         if (keep < draft.size()) {
             stats.n_cut = (int32_t) (draft.size() - keep);
             draft.resize(keep);
+            if (!draft_q.empty()) {
+                draft_q.resize(keep);
+            }
         }
 
-        // 2. fill up with forced text: the longest vocabulary token that is a prefix of it, repeatedly
-        std::string forced;
-        while (!ended && (int32_t) draft.size() < n_max) {
-            if (forced.empty()) {
-                forced = grammar_forced_text(grmr, gv, 4*gv.max_piece);
-                if (forced.empty()) {
+        // 2. fill up with forced text, cut by the tokenizer; where that does not spell the text, the longest vocabulary
+        // token that is a prefix of it, repeatedly
+        if (!ended && (int32_t) draft.size() < n_max) {
+            std::string before;
+            const auto & prev = gsmpl->prev;
+            for (size_t i = std::min<size_t>(prev.size(), 64); i > 0; i--) {
+                before += common_token_to_piece(vocab, prev.rat(i - 1), false);
+            }
+            for (const llama_token t : draft) {
+                before += common_token_to_piece(vocab, t, false);
+            }
+            std::string  forced = grammar_forced_text(grmr, gv, 16*(size_t) (n_max - (int32_t) draft.size()), before);
+            // a space at the end belongs to the token of the free text that follows
+            while (!forced.empty() && forced.back() == ' ') {
+                forced.pop_back();
+            }
+            const llama_tokens toks = grammar_tokenize_exact(vocab, forced);
+            for (size_t i = 0; !forced.empty() && (int32_t) draft.size() < n_max; i++) {
+                llama_token tok = LLAMA_TOKEN_NULL;
+                size_t      len = 0;
+                if (!toks.empty()) {
+                    if (i == toks.size()) {
+                        break;
+                    }
+                    tok = toks[i];
+                    len = common_token_to_piece(vocab, tok, false).size();
+                } else {
+                    for (len = std::min(forced.size(), gv.max_piece); len > 0; len--) {
+                        const auto it = gv.by_piece.find(forced.substr(0, len));
+                        if (it != gv.by_piece.end()) {
+                            tok = it->second;
+                            break;
+                        }
+                    }
+                }
+                if (tok == LLAMA_TOKEN_NULL || !grammar_allows(grmr, tok)) {
                     break;
                 }
-            }
-            llama_token tok = LLAMA_TOKEN_NULL;
-            size_t      len = std::min(forced.size(), gv.max_piece);
-            for (; len > 0; len--) {
-                const auto it = gv.by_piece.find(forced.substr(0, len));
-                if (it != gv.by_piece.end()) {
-                    tok = it->second;
-                    break;
+                llama_sampler_accept(grmr, tok);
+                draft.push_back(tok);
+                if (!draft_q.empty()) {
+                    draft_q.push_back({ { tok, 0.0f, 1.0f } });
                 }
+                forced.erase(0, len);
+                stats.n_forced++;
             }
-            if (tok == LLAMA_TOKEN_NULL || !grammar_allows(grmr, tok)) {
-                break;
-            }
-            llama_sampler_accept(grmr, tok);
-            draft.push_back(tok);
-            forced.erase(0, len);
-            stats.n_forced++;
         }
     } catch (const std::exception & e) {
         LOG_WRN("%s: grammar check of the draft stopped: %s\n", __func__, e.what());
@@ -2544,6 +2700,13 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
     return stats;
 }
 
+// an environment switch set to 0, off, false, no or disabled (any case); every other value means on
+static bool common_sampler_env_is_off(const char * value) {
+    std::string v = value;
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return v == "no" || common_arg_utils::is_falsey(v);
+}
+
 // [GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR (default on, =0 is the kill switch): exact p/q verification also runs when the slot has a
 // grammar (an OpenAI tools request carries a lazy tool-call grammar) or a reasoning budget sampler. Off, such slots fall back to
 // id-match. Positions where the grammar applies are verified by common_sampler_verify_pq_grammar() below against the exact law of
@@ -2551,7 +2714,7 @@ common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sa
 static bool common_sampler_pq_grammar_enabled() {
     static const bool on = [] {
         const char * e = std::getenv("LLAMA_SPEC_PQ_GRAMMAR");
-        const bool v = e == nullptr || *e == '\0' || std::atoi(e) != 0;
+        const bool v = e == nullptr || !common_sampler_env_is_off(e);
         if (!v) {
             LOG_INF("[GRAMPQ] LLAMA_SPEC_PQ_GRAMMAR=0: grammar / reasoning-budget requests verify drafts by id-match (no exact p/q, no mode bias)\n");
         }
@@ -2569,7 +2732,7 @@ bool common_sampler_q4s_dq_enabled() {
         if (!e || !*e) {
             return false;
         }
-        const bool v = std::atoi(e) != 0;
+        const bool v = !common_sampler_env_is_off(e);
         if (v) {
             LOG_INF("[Q4S-DQ] engaged: exact p/q verification stays active under reasoning/answer-budget reserve (rbudget without grammar)\n");
         }

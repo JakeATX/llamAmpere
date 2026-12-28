@@ -75,7 +75,7 @@ static llama_model * make_model() {
 
 // the same row law at every position
 static void set_probs(llama_context * ctx, const std::vector<std::pair<llama_token, double>> & probs) {
-    for (int row = 0; row < 3; ++row) {
+    for (int row = 0; row < 4; ++row) {
         float * logits = llama_get_logits_ith(ctx, row);
         std::fill(logits, logits + N_VOCAB, -50.0f);
         for (const auto & [id, p] : probs) { logits[id] = (float) std::log(p); }
@@ -362,9 +362,9 @@ static void test_full_pass_count(llama_model * model, llama_context * ctx, bool 
     common_sampler_free(s);
 }
 
-// common_sampler_grammar_draft appends "cd" after "a" or "b" and clears draft_q so verification falls back to exact
-// id-match (matching v0.9.4) instead of running p/q on grammar-edited drafts.
-static void test_forced_tokens(llama_model * model, llama_context * ctx, bool /*on*/) {
+// common_sampler_grammar_draft appends "cd" (q = 1) after "a" or "b". It is not the only valid token there: "c" is too.
+// "cd" is the likelier one, so a mode-biased accept would shift its frequency.
+static void test_forced_tokens(llama_model * model, llama_context * ctx, bool on) {
     set_probs(ctx, { { A, 0.35 }, { B, 0.15 }, { C, 0.12 }, { CD, 0.3 }, { D, 0.08 } });
     auto sp = make_params("root ::= ([ab] \"cd\")*");
     sp.top_k         = 5;
@@ -383,7 +383,7 @@ static void test_forced_tokens(llama_model * model, llama_context * ctx, bool /*
         llama_tokens draft = { draw(rng, q) };
         std::vector<std::vector<llama_token_data>> dq = { qv };
         n_forced += common_sampler_grammar_draft(s, vocab, draft, dq, 2, cache).n_forced;
-        assert(draft.size() == 2 && draft[1] == CD && dq.empty());
+        assert(draft.size() == 2 && draft[1] == CD && dq[1].size() == 1 && dq[1][0].p == 1.0f);
         const auto out = common_sampler_sample_and_accept_n_pq(s, ctx, { 0, 1, 2 }, draft, dq);
         first[out[0]]++;
         if (out.size() > 1) { forced[out[1]]++; }
@@ -400,79 +400,59 @@ static void test_forced_tokens(llama_model * model, llama_context * ctx, bool /*
     law2[C] = 0.12/0.42; law2[CD] = 0.30/0.42; // c restricted to { c, cd }, the rest from g in the same ratio
     const fit f1 = check_fit(first, law1), f2 = check_fit(forced, law2);
     const auto & st = common_sampler_get_pq_stats(s);
-    assert(n_forced == 100000 && st.n_pos == 0 && st.n_grammar_pos == 0 && st.n_lossy == 0 && st.n_mb_weighted == 0);
-    printf("  grammar-forced tokens (id-match): drafted max|z| %.2f, forced max|z| %.2f, pq_pos %zu\n", f1.max_z, f2.max_z, st.n_pos);
+    assert(n_forced == 100000 && st.n_lossy == 0 && st.n_mb_weighted == 0);
+    assert(on ? st.n_grammar_pos > 100000 : st.n_pos == 0);
+    printf("  grammar-forced tokens: drafted max|z| %.2f, forced max|z| %.2f, mode-biased %zu\n", f1.max_z, f2.max_z, st.n_lossy);
     common_sampler_free(s);
 }
 
-// --spec-grammar-forced with a grammar-refused token at position 2 (and 3): draft is cut at the refused token and
-// draft_q is cleared so verification uses exact id-match and preserves the exact 50/50 target distribution.
-static void test_forced_cut_pos2(llama_model * model, llama_context * ctx) {
-    set_probs(ctx, { { A, 0.35 }, { B, 0.35 }, { C, 0.15 }, { D, 0.15 } });
-    auto sp = make_params("root ::= (\"a\" [ab] [ab] | \"b\" [bc] [bc])*");
-    sp.top_k         = 4;
-    sp.spec_lossy    = true;
-    sp.spec_mb_kappa = 3.0f;
+// common_sampler_grammar_draft on drafts with a refused token at any position: the law of every position stays that of plain
+// sampling. Dropping the refused token would give a = 0.75 instead of 0.5 from the second position on.
+static void test_refused_in_draft(llama_model * model, llama_context * ctx, bool on) {
+    set_probs(ctx, { { A, 0.5 }, { B, 0.5 } });
+    auto sp = make_params("root ::= [a-c]*");
+    sp.top_k = 2;
+    dist law(N_VOCAB, 0.0), q(N_VOCAB, 0.0);
+    law[A] = law[B] = 0.5;
+    q[A]   = q[D]   = 0.5;
+    const auto qv = to_q(q);
     common_sampler * s = common_sampler_init(model, sp);
     const llama_vocab * vocab = llama_model_get_vocab(model);
     common_grammar_draft_vocab_ptr cache;
-    dist q0(N_VOCAB, 0.0), q1(N_VOCAB, 0.0), q2(N_VOCAB, 0.0);
-    q0[A] = 0.5; q0[B] = 0.5;
-    q1[A] = 0.8; q1[B] = 0.2; // A is refused at pos 2 whenever pos 1 == B
-    q2[D] = 1.0;              // D is always refused at pos 3 (keeps surviving draft <= 2 so idxs <= 3)
-    const auto qv0 = to_q(q0), qv1 = to_q(q1), qv2 = to_q(q2);
-    std::mt19937 rng(42);
-    std::vector<int> pos0(N_VOCAB), pos1_after_a(N_VOCAB), pos1_after_b(N_VOCAB);
-    int64_t n_cut_pos2 = 0, n_cut_pos3 = 0;
-    for (int i = 0; i < 60000; ++i) {
-        const llama_token d0 = draw(rng, q0);
-        const llama_token d1 = draw(rng, q1);
-        const llama_token d2 = D;
-        llama_tokens draft = { d0, d1, d2 };
-        std::vector<std::vector<llama_token_data>> dq = { qv0, qv1, qv2 };
+    std::mt19937 rng(13);
+    std::vector<int> counts[4];
+    for (auto & c : counts) { c.resize(N_VOCAB); }
+    int n_refused[3] = {};
+    for (int i = 0; i < 200000; ++i) {
+        const llama_tokens drawn = { draw(rng, q), draw(rng, q), draw(rng, q) };
+        const size_t       bad   = std::find(drawn.begin(), drawn.end(), D) - drawn.begin();
+        const size_t       keep  = std::min<size_t>(3, bad + 1);
+
+        llama_tokens draft = drawn;
+        std::vector<std::vector<llama_token_data>> dq = { qv, qv, qv };
         const auto gs = common_sampler_grammar_draft(s, vocab, draft, dq, 3, cache);
-        assert(dq.empty());
-        if (d0 == B && d1 == A) {
-            assert(gs.n_cut == 2 && draft.size() == 1 && draft[0] == B);
-            n_cut_pos2++;
-        } else {
-            assert(gs.n_cut == 1 && draft.size() == 2);
-            n_cut_pos3++;
-        }
-        std::vector<int> idxs;
-        for (size_t k = 0; k <= draft.size(); ++k) { idxs.push_back((int) k); }
+        assert(draft == llama_tokens(drawn.begin(), drawn.begin() + keep));
+        assert(dq.size() == keep && dq.back().size() == qv.size());
+        assert(gs.n_cut == (int) (3 - keep) && gs.n_forced == 0);
+        if (bad < 3) { n_refused[bad]++; }
+
+        // without q the check is id-match: the refused token goes, unless it is the only one
+        llama_tokens d2 = drawn;
+        std::vector<std::vector<llama_token_data>> none;
+        common_sampler_grammar_draft(s, vocab, d2, none, 3, cache);
+        assert(d2.size() == std::max<size_t>(1, bad) && none.empty());
+
+        std::vector<int> idxs(draft.size() + 1);
+        for (size_t j = 0; j < idxs.size(); ++j) { idxs[j] = (int) j; }
         const auto out = common_sampler_sample_and_accept_n_pq(s, ctx, idxs, draft, dq);
-        pos0[out[0]]++;
-        if (out.size() >= 2) {
-            if (out[0] == A) { pos1_after_a[out[1]]++; }
-            else             { pos1_after_b[out[1]]++; }
-        }
-        size_t len = out.size();
-        while (len < 2) {
-            const llama_token t = common_sampler_sample(s, ctx, 0);
-            common_sampler_accept(s, t, true);
-            if (out[0] == A) { pos1_after_a[t]++; }
-            else             { pos1_after_b[t]++; }
-            len++;
-        }
-        while (len % 3 != 0) {
-            const llama_token t = common_sampler_sample(s, ctx, 0);
-            common_sampler_accept(s, t, true);
-            len++;
-        }
+        for (size_t j = 0; j < out.size(); ++j) { counts[j][out[j]]++; }
     }
-    dist law0(N_VOCAB, 0.0), law1a(N_VOCAB, 0.0), law1b(N_VOCAB, 0.0);
-    law0[A]  = 0.5;          law0[B]  = 0.5;
-    law1a[A] = 0.5;          law1a[B] = 0.5;
-    law1b[B] = 0.35 / 0.50;  law1b[C] = 0.15 / 0.50;
-    const fit f0 = check_fit(pos0, law0);
-    const fit fa = check_fit(pos1_after_a, law1a);
-    const fit fb = check_fit(pos1_after_b, law1b);
-    const auto & st = common_sampler_get_pq_stats(s);
-    assert(n_cut_pos2 > 20000 && n_cut_pos3 > 20000);
-    assert(st.n_pos == 0 && st.n_grammar_pos == 0 && st.n_lossy == 0);
-    printf("  grammar-forced cut pos2/pos3 (id-match): pos0 max|z| %.2f, after-a %.2f, after-b %.2f, cuts %lld/%lld, pq_pos %zu\n",
-           f0.max_z, fa.max_z, fb.max_z, (long long) n_cut_pos2, (long long) n_cut_pos3, st.n_pos);
+    assert(n_refused[1] > 1000 && n_refused[2] > 1000);
+    for (int j = 0; j < 4; ++j) {
+        const fit f = check_fit(counts[j], law);
+        printf("  refused token in the draft, position %d: max|z| %.2f\n", j + 1, f.max_z);
+    }
+    assert(on == (common_sampler_get_pq_stats(s).n_grammar_pos > 0));
     common_sampler_free(s);
 }
 
@@ -597,7 +577,8 @@ static void test_rbudget_supported(llama_model * model, bool on) {
 
 int main(int argc, char ** argv) {
     const bool on = !(argc > 1 && strcmp(argv[1], "off") == 0);
-    set_env("LLAMA_SPEC_PQ_GRAMMAR", on ? nullptr : "0");
+    const char * value = argc > 2 ? argv[2] : on ? nullptr : "0"; // a second argument is the value to test ("on on", "off false")
+    set_env("LLAMA_SPEC_PQ_GRAMMAR", value);
     set_env("LLAMA_Q4S_DQ", nullptr);
 
     llama_model * model = make_model();
@@ -608,7 +589,7 @@ int main(int argc, char ** argv) {
     assert(ctx);
     {
         common_batch batch(ctx);
-        for (int i = 0; i < 3; ++i) { batch.add(i, i, 0, true); }
+        for (int i = 0; i < 4; ++i) { batch.add(i, i, 0, true); }
         assert(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
     }
 
@@ -616,7 +597,7 @@ int main(int argc, char ** argv) {
     test_law_matrix(model, ctx, on);
     test_full_pass_count(model, ctx, on);
     test_forced_tokens(model, ctx, on);
-    test_forced_cut_pos2(model, ctx);
+    test_refused_in_draft(model, ctx, on);
     test_lazy(model, ctx, on);
     test_tree(model, ctx);
     test_no_probs(model, ctx);

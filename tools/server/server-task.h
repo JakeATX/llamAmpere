@@ -169,6 +169,26 @@ struct task_params {
     json to_json(bool only_metrics = false) const;
 };
 
+// The content blocks (Anthropic) or output items (OpenAI Responses) of a streamed reply, numbered in the order they are opened.
+// Text can come after a tool call, so a number never follows from the kind of the block.
+struct server_stream_blocks {
+    static constexpr size_t NONE = (size_t) -1;
+
+    struct call {
+        size_t      index;
+        std::string id;
+        std::string name;
+    };
+
+    size_t            count     = 0;
+    size_t            reasoning = NONE;
+    size_t            content   = NONE;
+    std::vector<call> calls;
+
+    // Opens what the diffs need, msg is the message after them. with_prefill: thinking that came with the request gets a block too
+    void add(const std::vector<common_chat_msg_diff> & diffs, const common_chat_msg & msg, bool with_prefill);
+};
+
 // struct for tracking the state of a task (e.g., for streaming)
 struct task_result_state {
     // tracking diffs for partial tool calls
@@ -180,15 +200,13 @@ struct task_result_state {
 
     // for OpenAI Responses and Anthropic streaming API:
     // track output item / content block state across chunks
-    bool thinking_block_started = false;
-    bool text_block_started = false;
+    server_stream_blocks blocks;
 
     // for OpenAI Responses streaming API
     bool oai_resp_created = false;
     const std::string oai_resp_id;
     const std::string oai_resp_reasoning_id;
     const std::string oai_resp_message_id;
-    std::string oai_resp_fc_id; // function call ID for current args delta
 
     task_result_state(common_chat_session session = {});
 
@@ -487,6 +505,12 @@ struct server_task_result_cmpl_final : server_task_result {
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
 
+    size_t first_cut_call = std::string::npos; // the tool calls from here on are cut off, see common_chat_session
+
+    // Streaming state copied from task_result_state: the blocks, and how many of them earlier chunks opened
+    server_stream_blocks blocks;
+    size_t               n_blocks_open = 0;
+
     // for OpenAI Responses API
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
@@ -503,9 +527,20 @@ struct server_task_result_cmpl_final : server_task_result {
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
         keepthink_attach(); // [KEEPTHINK]
 
+        first_cut_call = state.chat_session.first_cut_call();
+
+        n_blocks_open = state.blocks.count;
+        state.blocks.add(oaicompat_msg_diffs, oaicompat_msg, res_type == TASK_RESPONSE_TYPE_OAI_RESP);
+        blocks = state.blocks;
+
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+    }
+
+    // the reason to end when nothing cut the reply: a client may run the calls only when all of them are whole
+    bool ends_in_tool_calls() const {
+        return stop != STOP_TYPE_LOOP && !oaicompat_msg.tool_calls.empty() && first_cut_call == std::string::npos;
     }
 
     void keepthink_attach() const; // [KEEPTHINK] hand the parsed reply to the reasoning store
@@ -556,19 +591,15 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
 
-    // Streaming state copied from task_result_state for this chunk
-    bool thinking_block_started = false;
-    bool text_block_started     = false;
+    // Streaming state copied from task_result_state: the blocks, and how many of them earlier chunks opened
+    server_stream_blocks blocks;
+    size_t               n_blocks_open = 0;
 
     // for OpenAI Responses API
     bool oai_resp_created = false;
     std::string oai_resp_id;
     std::string oai_resp_reasoning_id;
     std::string oai_resp_message_id;
-    std::string oai_resp_fc_id;
-
-    // for Anthropic API: track if any reasoning content has been generated
-    bool anthropic_has_reasoning = false;
 
     virtual bool is_stop() override {
         return false; // in stream mode, partial responses are not considered stop

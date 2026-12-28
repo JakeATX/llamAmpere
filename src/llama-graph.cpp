@@ -3230,6 +3230,16 @@ llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
     return inputs.back().get();
 }
 
+std::map<const ggml_tensor *, const ggml_tensor *> llm_graph_result::staged_tables() const {
+    std::map<const ggml_tensor *, const ggml_tensor *> res;
+    for (const auto & inp : inputs) {
+        if (const auto * rows = dynamic_cast<const llm_graph_input_host_rows *>(inp.get())) {
+            res.emplace(rows->raw, rows->table);
+        }
+    }
+    return res;
+}
+
 void llm_graph_result::add_fused_node(llm_graph_fused_node result) {
     fused_nodes.push_back(result);
 }
@@ -3801,9 +3811,17 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     if (w_s) {
         const int64_t n_expert = w_s->ne[0];
         const int64_t n_tokens = cur->ne[2];
-        ggml_tensor * s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
-        s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
-        s = ggml_get_rows(ctx0, s, ids);
+        // LLAMA_MOE_SCALE_IDS=1 (off until measured): the scales are read with a flat list of ids, no copy of the table for each token. The same values
+        static const bool flat = [] { const char * e = getenv("LLAMA_MOE_SCALE_IDS"); return e != nullptr && atoi(e) != 0; }();
+        ggml_tensor * s;
+        if (flat && ggml_is_contiguous(ids) && ids->ne[2] == 1 && ids->ne[3] == 1) {
+            s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, w_s, 1, n_expert), ggml_reshape_1d(ctx0, ids, ggml_nelements(ids)));
+            s = ggml_reshape_3d(ctx0, s, 1, ids->ne[0], ids->ne[1]);
+        } else {
+            s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
+            s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
+            s = ggml_get_rows(ctx0, s, ids);
+        }
         res = ggml_mul(ctx0, res, s);
     }
     // [UPSYNC] auto scales of an upstream file: per tensor [1], per expert [n_expert] or per channel and expert [n_out, n_expert]
@@ -5197,6 +5215,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    // One scale per expert goes into the router weights instead of onto the n_embd values of every expert's output. The down projection and the weighted
+    // sum stand side by side then, which a backend can run in one launch, and a prompt saves a pass over all outputs. LLAMA_MOE_SCALE_WEIGHTS=1 turns it on
+    static const bool scale_weights = [] { const char * e = getenv("LLAMA_MOE_SCALE_WEIGHTS"); return e != nullptr && atoi(e) != 0; }();
+    if (scale_weights && down_exps_s != nullptr && weights != nullptr && !weight_before_ffn && !moe_defer_reduce && down_exps_b == nullptr && post_exp_norm == nullptr &&
+            pass_scale_down == nullptr && ggml_nelements(down_exps_s) == n_expert && ggml_nelements(weights) == ggml_nelements(selected_experts) &&
+            auto_weight_scale(down_exps, false) == nullptr) {
+        const int64_t n_routes = ggml_nelements(selected_experts);
+        ggml_tensor * ids = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_tensor * scale = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, down_exps_s, 1, n_expert), ggml_reshape_1d(ctx0, ids, n_routes));
+        weights = ggml_mul(ctx0, weights, ggml_reshape_3d(ctx0, scale, weights->ne[0], weights->ne[1], weights->ne[2]));
+        cb(weights, "ffn_moe_weights_by_expert", il);
+        ggml_build_forward_expand(gf, weights);
+        down_exps_s = nullptr;
+        static std::atomic<int> told{-1};
+        if (llama_log_once(told)) {
+            LLAMA_LOG_WARN("%s: [MOE_SCALE_WEIGHTS] the scale of an expert's output is part of its router weight (first: layer %d); LLAMA_MOE_SCALE_WEIGHTS=0 turns it off\n", __func__, il);
+        }
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
     ggml_tensor * const moe_in = cur;
 
@@ -6010,20 +6047,36 @@ void llm_graph_input_host_rows::set_input(const llama_ubatch * ubatch) {
     const bool raw_on_gpu = !ggml_backend_buffer_is_host(raw->buffer);
     const bool ids_on_gpu = !ggml_backend_buffer_is_host(raw_ids->buffer);
     if (pf_upload != nullptr && gpu_be != nullptr && raw_on_gpu && ids_on_gpu) {
-        const size_t ids_off = (raw_bytes + 255) & ~size_t(255);
-        uint8_t * stage = nullptr;
-        const int slot = pf_upload->acquire(gpu_be, ids_off + ids_bytes, stage);
-        if (slot >= 0) {
-            for (int64_t i = 0; i < n_tok; ++i) {
-                const int64_t r = ubatch->token[i];
+        // more rows than a slot of the ring holds go in equal pieces, the ids with the last one
+        const size_t  slot_rows = (llama_pinned_upload_ring::MAX_SLOT_BYTES - std::min(llama_pinned_upload_ring::MAX_SLOT_BYTES, ids_bytes + 255))/row_bytes;
+        const int64_t n_pieces  = slot_rows > 0 ? (n_tok + (int64_t) slot_rows - 1)/(int64_t) slot_rows : 0;
+        const int64_t per_piece = n_pieces > 0 ? (n_tok + n_pieces - 1)/n_pieces : n_tok;
+        int64_t done = n_pieces > 0 ? 0 : -1;
+        while (done >= 0 && done < n_tok) {
+            const int64_t n       = std::min(per_piece, n_tok - done);
+            const size_t  bytes   = (size_t) n*row_bytes;
+            const size_t  ids_off = (bytes + 255) & ~size_t(255);
+            const size_t  n_ids   = done + n == n_tok ? ids_bytes : 0;
+            uint8_t * stage = nullptr;
+            const int slot = pf_upload->acquire(gpu_be, ids_off + n_ids, stage);
+            if (slot < 0) {
+                break;
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t r = ubatch->token[done + i];
                 GGML_ASSERT(r >= 0 && r < n_vocab);
                 std::memcpy(stage + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
             }
-            int32_t * stage_ids = (int32_t *) (stage + ids_off);
-            for (int64_t i = 0; i < n_tok; ++i) {
-                stage_ids[i] = (int32_t) i;
+            if (n_ids > 0) {
+                int32_t * stage_ids = (int32_t *) (stage + ids_off);
+                for (int64_t i = 0; i < n_tok; ++i) {
+                    stage_ids[i] = (int32_t) i;
+                }
             }
-            pf_upload->commit_async2(slot, gpu_be, raw, raw_bytes, raw_ids, ids_off, ids_bytes);
+            pf_upload->commit_async2(slot, gpu_be, raw, bytes, raw_ids, ids_off, n_ids, (size_t) done*row_bytes);
+            done += n;
+        }
+        if (done == n_tok) {
             return;
         }
         // Pinned staging fallback: sync compute stream before cudaStreamPerThread set_tensor.
@@ -6063,9 +6116,10 @@ void llm_graph_input_host_rows::set_input(const llama_ubatch * ubatch) {
 
 ggml_tensor * llm_graph_context::build_host_rows(const ggml_tensor * table) const {
     // Expanding the rows of a table on the host and sending them as F32 takes time in which the card waits.
-    // The rows as stored are 4 to 8 times smaller, go through the pinned ring without a wait, and the card expands them to the same values. LLAMA_HOST_ROWS=0 turns it off
-    static const bool on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
-    if (!on || n_tokens < 64 || !ubatch.token || ubatch.is_mixed() || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+    // The rows as stored go through the pinned ring without a wait and the card expands them to the same values. They are smaller, too:
+    // about 7 times with 4 bits, 3.8 times with Q8_0, 2 times with F16 and BF16 (F32: the same size). LLAMA_HOST_ROWS=0 turns it off
+    const auto on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy(); };
+    if (n_tokens < 64 || !on() || !ubatch.token || ubatch.is_mixed() || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || !llama_host_rows_ok(table, table != nullptr ? table->ne[0] : 0)) {
         return nullptr;
     }

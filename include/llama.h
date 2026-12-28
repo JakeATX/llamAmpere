@@ -1325,6 +1325,11 @@ extern "C" {
 // seal state alone. It can be loaded into the same sequence while the ring has the rows; see llama_sj_kvarn_rows_open().
 #define LLAMA_STATE_SEQ_FLAGS_SJ_LAZY 64
 
+// [CKPT_LAND] with LLAMA_STATE_SEQ_FLAGS_ASYNC: a helper thread copies the bytes into dst, and llama_synchronize no longer
+// waits for them, nor does llama_state_seq_flush. The caller waits itself before it reads, resizes or frees dst:
+// llama_state_seq_landing() right after the save, llama_state_seq_landing_wait() with its result later.
+#define LLAMA_STATE_SEQ_FLAGS_LAND 128
+
 // [CKPTBACK] with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY: the state as it was n tokens ago, from the rollback snapshots of the
 // recurrent memory or the older rows of a sliding-window cache. Save only; n at most llama_state_seq_back_max()
 #define LLAMA_STATE_SEQ_FLAGS_BACK(n) ((llama_state_seq_flags) (n) << 24)
@@ -1336,8 +1341,13 @@ extern "C" {
                     llama_seq_id   seq_id,
            llama_state_seq_flags   flags);
 
-    // [CKPTASYNC] land every pending LLAMA_STATE_SEQ_FLAGS_ASYNC copy in its destination
+    // [CKPTASYNC] land every pending LLAMA_STATE_SEQ_FLAGS_ASYNC copy in its destination, except those of a helper thread
     LLAMA_API void llama_state_seq_flush(struct llama_context * ctx);
+
+    // [CKPT_LAND] the copy that the last llama_state_seq_get_data_ext() of ctx left to its helper thread, 0 if none. Waiting
+    // for it is possible from any thread, also after ctx is gone; a copy that is done, or 0, returns at once
+    LLAMA_API uint64_t llama_state_seq_landing(const struct llama_context * ctx);
+    LLAMA_API void     llama_state_seq_landing_wait(uint64_t landing);
 
     LLAMA_API size_t llama_state_seq_get_data_ext(
             struct llama_context * ctx,

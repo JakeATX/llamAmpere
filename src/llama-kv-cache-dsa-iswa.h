@@ -75,6 +75,8 @@ private:
 
     std::unique_ptr<llama_kv_cache_dsa> kv_dsa;
     std::unique_ptr<llama_kv_cache>     kv_swa;
+
+    llama_kv_draft_split draft_split;
 };
 
 class llama_kv_cache_dsa_iswa_context : public llama_memory_context_i {

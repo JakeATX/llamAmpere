@@ -94,6 +94,8 @@ struct llama_context::b1_warm_job {
 #include <unordered_map>
 #include <mutex>
 #include <condition_variable>
+#include <future>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -347,7 +349,8 @@ static void llama_verify_hadamard_graph(
         const llama_hadamard_rotations & inverses,
         const llama_moe_cache * moe_cache = nullptr,
         bool check_head = false, // check_head: upstream prism.hadamard check (fork tables keep their old behaviour)
-        const llama_ink_stream * moe_stream = nullptr) {
+        const llama_ink_stream * moe_stream = nullptr,
+        const llm_graph_result * res = nullptr) { // res: a lookup in rows sent as stored is a lookup in their table
     // the MoE cache / prompt streamer gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
@@ -371,12 +374,19 @@ static void llama_verify_hadamard_graph(
         return t;
     };
 
+    const auto staged = res != nullptr && !inverses.empty() ? res->staged_tables() : std::map<const ggml_tensor *, const ggml_tensor *>{};
+    const auto table_of = [&](const ggml_tensor * t) {
+        t = unwrap(t);
+        const auto it = staged.find(t);
+        return it != staged.end() ? it->second : t;
+    };
+
     std::map<const ggml_tensor *, bool> lookups; // get_rows results of latent tables
 
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         const ggml_tensor * node = ggml_graph_node(gf, i);
 
-        if (node->op == GGML_OP_GET_ROWS && inverses.count(unwrap(node->src[0]))) {
+        if (node->op == GGML_OP_GET_ROWS && inverses.count(table_of(node->src[0]))) {
             lookups.emplace(node, false);
             continue;
         }
@@ -388,7 +398,7 @@ static void llama_verify_hadamard_graph(
         if (node->op == GGML_OP_MUL_MAT && ((const int32_t *) node->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD) {
             const auto lk = lookups.find(unwrap(node->src[1]));
             if (lk != lookups.end()) {
-                const auto & transform = inverses.at(unwrap(lk->first->src[0]));
+                const auto & transform = inverses.at(table_of(lk->first->src[0]));
                 lk->second = node->src[0] == transform.rot;
             }
             continue;
@@ -4015,6 +4025,7 @@ llama_context::~llama_context() {
     if (gdn_fold.galloc) { ggml_gallocr_free(gdn_fold.galloc); gdn_fold.galloc = nullptr; }
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
+    for (auto & c : ckpt_async) { if (c.pending && c.landing) { llama_state_seq_landing_wait(c.landing); } } // [CKPT_LAND]
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
     pf_upload.free_all(sched.get()); // [PF-WAVE1] drain & free pinned upload staging before backends go away
     if (ink_stream) {
@@ -7081,7 +7092,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
         return;
     }
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.sync" : "tgt.sync");
-    ckpt_async_finish(); // [CKPTASYNC]
+    ckpt_async_sync(); // [CKPTASYNC]
 
     if (mtp_ahead.in_flight && !mtp_ahead.active && mtp_ahead.ev_done) {
         ggml_backend_event_synchronize(mtp_ahead.ev_done.get());
@@ -12375,7 +12386,7 @@ build_graph:
         pp_mark(3);
 
         if (gf && (!model.hadamard_rotations.empty() || !model.hadamard_inverses.empty())) {
-            llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get());
+            llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get(), res);
         }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -13279,8 +13290,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         seq = current;
     }
-    // [UB_MIXED] prompts of several users in one batch get the rows of a prompt alone (512 before): a card reads 512 rows at a time 1.2 (dense) to
-    // 1.6 times slower than 4096, and both reserves cover every sequence. LLAMA_UB_MIXED=1 turns it on, until its KL row against 512 rows is read
+    // [UB_MIXED] prompts of several users in one batch get the rows of a prompt alone (512 before): four prompts at once are read 1.12 to 1.3 times
+    // faster, and both reserves cover every sequence. Only where the reserve stays through the reply (ub_keep below): elsewhere each prompt
+    // beside a writing user would grow and shrink it. LLAMA_UB_MIXED=1 turns it on; off until its KL against 512 rows is accepted
     static const bool ub_mixed = [] {
         const char * e = getenv("LLAMA_UB_MIXED");
         return e && *e && atoi(e) != 0;
@@ -13904,7 +13916,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (g_pp_overlap_active.load(std::memory_order_acquire) > 0) {
             rows = std::min(rows, pp_overlap_rows()); // PP-1: the refill owns the rest of the card
         }
-    } else if (ubdefault && (single_seq_batch || shared_batch) && dynamic_ubatch && sched_cache_mode == 0 &&
+    } else if (ubdefault && (single_seq_batch || (shared_batch && ub_keep)) && dynamic_ubatch && sched_cache_mode == 0 &&
             (!moe_cache || (moe_boot_rows_cap && !ink_rows_cap)) && n_tokens > 512 &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
         // fork UBDEFAULT: without an expert cache any single-sequence prompt above 512 rows runs at its own size
@@ -14495,6 +14507,50 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         }
         return ink_cache_refill();
     }
+    const uint32_t want = rows;
+    // A rung that did not fit (or failed in the loan) is not measured again for 60 s: free memory only moves when
+    // other processes allocate, and a failed attempt costs a full reserve on every ubatch.
+    // A rung above the fit rows is sized over the used cells plus this call and the loan guard's later calls of the
+    // same prompt (8 batches), so one reserve covers several calls; the whole cache only when that bound reaches it.
+    // Not with a helper sharing the compute or another KV scratch user (the same conditions as the loan).
+    ub_bound_next_cache = nullptr;
+    ub_bound_next = 0;
+    if (exact_fit && rows > fit_floor && llama_ub_bound_enabled() && compute_peer == nullptr &&
+            mtp_scratch_clients.empty() && !mtp_scratch_active && b1_kv_backend == nullptr && !b1) {
+        if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
+            const uint64_t guard = (uint64_t) n_tokens + 8ull * std::max(cparams.n_ubatch, cparams.n_batch);
+            const uint32_t cells = kv->reserve_cells((uint32_t) std::min<uint64_t>(guard, UINT32_MAX - 1024));
+            if (cells < kv->get_size()) {
+                ub_bound_next_cache = kv;
+                ub_bound_next = cells;
+            }
+        }
+    }
+    // A memo taken over a smaller used-cells bound does not cover a larger one (the masks grow with it).
+    // fork (VISROT): not while a reclaimable projector is resident: the memo was measured without it (or before an
+    // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
+    // Dynamic Tiered KV: whenever a promoted memo (ub_memo_rows > fit_floor) would change the current reserve
+    // (e.g. stepping back up from floor) or live free VRAM is under KV-tier pressure, remeasure in ub_fit_rows().
+    const uint64_t pp_direct_sig_cur = (moe_cache != nullptr && (int64_t) want > moe_cache->get_max_batch())
+            ? moe_cache->pp_direct_sig((int64_t) want, (int64_t) model.hparams.n_expert_used_max())
+            : 0;
+    // One taken beside other users does not cover a prompt alone, which may borrow the KV tail.
+    bool memo_hit = exact_fit && want == ub_memo_want && (ub_memo_alone || !alone) && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
+            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) &&
+            pp_direct_sig_cur == ub_memo_pp_direct_sig && !vram_reclaim_held() && !kv_tier_reval;
+    if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
+                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
+        memo_hit = false;
+    }
+    if (memo_hit && ubdefault && ub_memo_rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve && !kv_tier_reval) {
+        // the reserve that did fit stays, and so do its graphs: no wait for the card before every batch of the prompt
+        if (ub_memo_rows <= fit_floor) {
+            ub_kv_tier_protect_full_devs.clear();
+        }
+        ub_bound_next_cache = ub_bound_cache;
+        ub_bound_next = ub_bound_cells;
+        return true;
+    }
     synchronize();
     for (ggml_backend_t backend : backend_ptrs) {
         auto dev = ggml_backend_get_device(backend);
@@ -14535,40 +14591,6 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         LLAMA_LOG_INFO("%s: dynamic ub ceiling %u: %s (expert cache mode %d)\n", __func__, cparams.n_ubatch,
                 exact_fit ? "exact fit per rung (free memory, then KV-tail loan, then next rung)" : "expert-cache trim heuristic",
                 sched_cache_mode);
-    }
-    const uint32_t want = rows;
-    // A rung that did not fit (or failed in the loan) is not measured again for 60 s: free memory only moves when
-    // other processes allocate, and a failed attempt costs a full reserve on every ubatch.
-    // A rung above the fit rows is sized over the used cells plus this call and the loan guard's later calls of the
-    // same prompt (8 batches), so one reserve covers several calls; the whole cache only when that bound reaches it.
-    // Not with a helper sharing the compute or another KV scratch user (the same conditions as the loan).
-    ub_bound_next_cache = nullptr;
-    ub_bound_next = 0;
-    if (exact_fit && rows > fit_floor && llama_ub_bound_enabled() && compute_peer == nullptr &&
-            mtp_scratch_clients.empty() && !mtp_scratch_active && b1_kv_backend == nullptr && !b1) {
-        if (auto * kv = llama_sj_kvarn_cache(memory.get())) {
-            const uint64_t guard = (uint64_t) n_tokens + 8ull * std::max(cparams.n_ubatch, cparams.n_batch);
-            const uint32_t cells = kv->reserve_cells((uint32_t) std::min<uint64_t>(guard, UINT32_MAX - 1024));
-            if (cells < kv->get_size()) {
-                ub_bound_next_cache = kv;
-                ub_bound_next = cells;
-            }
-        }
-    }
-    // A memo taken over a smaller used-cells bound does not cover a larger one (the masks grow with it).
-    // fork (VISROT): not while a reclaimable projector is resident: the memo was measured without it (or before an
-    // eviction could help), so this rung is measured again and ub_fit_rows may evict it.
-    // Dynamic Tiered KV: whenever a promoted memo (ub_memo_rows > fit_floor) would change the current reserve
-    // (e.g. stepping back up from floor) or live free VRAM is under KV-tier pressure, remeasure in ub_fit_rows().
-    const uint64_t pp_direct_sig_cur = (moe_cache != nullptr && (int64_t) want > moe_cache->get_max_batch())
-            ? moe_cache->pp_direct_sig((int64_t) want, (int64_t) model.hparams.n_expert_used_max())
-            : 0;
-    bool memo_hit = exact_fit && want == ub_memo_want && ggml_time_us() - ub_memo_us < 60ll * 1000 * 1000 &&
-            (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) &&
-            pp_direct_sig_cur == ub_memo_pp_direct_sig && !vram_reclaim_held() && !kv_tier_reval;
-    if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
-                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
-        memo_hit = false;
     }
     if (memo_hit) {
         rows = ub_memo_rows;
@@ -14711,6 +14733,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (rows < want) {
             ub_memo_want = want;
             ub_memo_rows = rows;
+            ub_memo_alone = alone;
             ub_memo_bound = ub_bound_next;
             ub_memo_pp_direct_sig = pp_direct_sig_cur;
             ub_memo_us = ggml_time_us();
@@ -18856,13 +18879,13 @@ ggml_cgraph * llama_context::graph_reserve(
     // verify transform coverage on the pristine graph: after scheduling,
     // cross-backend copies break the producer chain the check follows
     if (gf && (!model.hadamard_rotations.empty() || !model.hadamard_inverses.empty())) {
-        llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get());
+        llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get(), res);
     }
     // upstream prism.hadamard (model.hdmd): check the graph before scheduling, once (re-verify once when streamer arms)
     const bool stream_armed = ink_stream && ink_stream->armed();
     if ((!hadamard_verified || (stream_armed && !hadamard_verified_stream)) &&
             gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get(), /*check_head=*/true, ink_stream.get());
+        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get(), /*check_head=*/true, ink_stream.get(), res);
         hadamard_verified = true;
         if (stream_armed) {
             hadamard_verified_stream = true;
@@ -22842,14 +22865,86 @@ bool llama_context::ckpt_async_enabled() {
     return on;
 }
 
+// [CKPT_LAND] copies on their way into a checkpoint's bytes on helper threads, by number. Of the process, not of a context:
+// a checkpoint may outlive the context that made it
+static struct {
+    std::mutex mutex;
+    std::map<uint64_t, std::shared_future<void>> open;
+    uint64_t last = 0;
+} g_ckpt_landings;
+
+static uint64_t ckpt_landing_start(ggml_backend_event_t ev, uint8_t * dst, const void * src, size_t size) {
+    static const int delay_ms = [] { const char * e = getenv("LLAMA_CKPT_LAND_DELAY_MS"); return e ? atoi(e) : 0; }(); // for tests: a slow copy
+    std::shared_future<void> done;
+    try {
+        done = std::async(std::launch::async, [=] {
+            ggml_backend_event_synchronize(ev);
+            if (delay_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            }
+            memcpy(dst, src, size);
+        }).share();
+    } catch (const std::exception &) {
+        return 0; // no thread or no memory to be had: the copy lands at the next synchronize()
+    }
+    std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
+    g_ckpt_landings.open.emplace(++g_ckpt_landings.last, std::move(done));
+    return g_ckpt_landings.last;
+}
+
+// true: done, and forgotten
+static bool ckpt_landing_done(uint64_t landing, bool wait) {
+    std::shared_future<void> done;
+    {
+        std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
+        const auto it = g_ckpt_landings.open.find(landing);
+        if (it == g_ckpt_landings.open.end()) {
+            return true;
+        }
+        done = it->second;
+    }
+    if (wait) {
+        done.wait();
+    } else if (done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
+    g_ckpt_landings.open.erase(landing);
+    return true;
+}
+
+void llama_state_seq_landing_wait(uint64_t landing) {
+    if (landing) {
+        ckpt_landing_done(landing, true);
+    }
+}
+
+uint64_t llama_state_seq_landing(const llama_context * ctx) {
+    return ctx ? ctx->ckpt_landing : 0;
+}
+
 void llama_context::ckpt_async_finish() {
+    ckpt_async_sync();
+    for (auto & c : ckpt_async) {
+        if (c.pending && ckpt_landing_done(c.landing, true)) {
+            c.pending = false;
+        }
+    }
+}
+
+void llama_context::ckpt_async_sync() {
     bool any = false;
-    for (auto & c : ckpt_async) { any = any || c.pending; }
+    for (auto & c : ckpt_async) {
+        if (c.pending && c.landing && ckpt_landing_done(c.landing, false)) {
+            c.pending = false;
+        }
+        any = any || (c.pending && !c.landing);
+    }
     if (!any) {
         return;
     }
     for (auto & c : ckpt_async) {
-        if (c.pending) {
+        if (c.pending && !c.landing) {
             ggml_backend_event_synchronize(c.ev); // its copies only, so a pipelined MTP step keeps running
             if (moe_cache) {
                 moe_cache->og_check_result(); // ONEGRAPH B3: the recurrent state of a step with a timed-out lookup must not reach the caller
@@ -22883,7 +22978,7 @@ void llama_context::ckpt_async_reserve(llama_seq_id seq_id, llama_state_seq_flag
     }
 }
 
-size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, bool land) {
     gdn_fold_wait(); // [FOLDAHEAD]
     // (a pending injection waits on this card's stream for the target's rows: copies queued after it read the finished cache)
     if ((ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
@@ -22939,7 +23034,17 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
             }
         }
         ggml_backend_event_record(slot->ev, gpu_be);
+        // with an expert cache the step's result is checked before its bytes count (og_check_result): no helper there
+        slot->landing = land && !moe_cache ? ckpt_landing_start(slot->ev, dst, ggml_backend_buffer_get_base(slot->buf), n) : 0;
         slot->dst = dst; slot->size = n; slot->pending = true;
+        ckpt_landing = slot->landing;
+        if (slot->landing) {
+            static std::atomic<bool> logged_land{false};
+            if (!logged_land.exchange(true)) {
+                LLAMA_LOG_WARN("%s: [CKPT_LAND] a helper thread fills the checkpoint (%.2f MiB), the reply does not wait for it; LLAMA_CKPT_LAND=0 turns it off\n",
+                        __func__, n / 1048576.0);
+            }
+        }
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             LLAMA_LOG_WARN("%s: [CKPTASYNC] engaged: async checkpoint copies on %s (%.2f MiB; LLAMA_CKPT_ASYNC=0 = off)\n",
@@ -26930,17 +27035,17 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
         LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
         return 0;
     }
-    ctx->ckpt_async_finish(); // [CKPTASYNC] the caller may resize or swap a destination next
-    return ctx->state_seq_get_size(seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ASYNC);
+    ctx->ckpt_async_sync(); // [CKPTASYNC] the caller may resize or swap a destination next
+    return ctx->state_seq_get_size(seq_id, flags & ~(LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_LAND));
 }
 
-void llama_state_seq_flush(llama_context * ctx) {
+void llama_state_seq_flush(llama_context * ctx) { // (what a helper thread fills is the caller's: LLAMA_STATE_SEQ_FLAGS_LAND)
     if (ctx) {
         if (!ctx->prompt_warm_join()) {
             LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
             return;
         }
-        ctx->ckpt_async_finish();
+        ctx->ckpt_async_sync();
     }
 }
 
@@ -27079,9 +27184,11 @@ size_t llama_state_seq_get_data_ext(llama_context *       ctx,
         return 0;
     }
     const bool async = (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) != 0;
-    flags &= ~LLAMA_STATE_SEQ_FLAGS_ASYNC;
+    const bool land  = (flags & LLAMA_STATE_SEQ_FLAGS_LAND) != 0;
+    flags &= ~(LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_LAND);
+    ctx->ckpt_landing = 0;
     if (async && llama_context::ckpt_async_enabled()) {
-        if (const size_t n = ctx->state_seq_get_data_async(seq_id, dst, size, flags)) {
+        if (const size_t n = ctx->state_seq_get_data_async(seq_id, dst, size, flags, land)) {
             return n;
         }
     }

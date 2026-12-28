@@ -144,7 +144,7 @@ int ggml_cuda_amp_mt_group_fits(const ggml_cuda_amp_mt_member * it, const int n,
     }
     ggml_type second = GGML_TYPE_COUNT;
     int k = 0;
-    for (; k < std::min(n, AMP_MT_ITEMS); ++k) { // one type, or Q6_K beside Q4_K or Q5_K (V in the K_M files)
+    for (; k < std::min(n, AMP_MT_ITEMS) && it[k].w->type != GGML_TYPE_Q8_0; ++k) { // one type, or Q6_K beside Q4_K or Q5_K (V in the K_M files)
         const ggml_type t = it[k].w->type, t0 = it[0].w->type;
         if (t != t0 && t != second) {
             if (second != GGML_TYPE_COUNT || (t == GGML_TYPE_Q6_K) == (t0 == GGML_TYPE_Q6_K)) {

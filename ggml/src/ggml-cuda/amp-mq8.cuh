@@ -9,5 +9,12 @@ bool ggml_cuda_amp_mq8_try(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 // whether the product w * x takes this path; glu: as gate or up of a GLU
 bool ggml_cuda_amp_mq8_can(int device, const ggml_tensor * w, const ggml_tensor * x, bool glu);
 
+// Several of them on the same rows x (Q, K and V of a layer) in one launch (amp-mq8g.cu), 3 rows and more. GGML_CUDA_AMP_MQ8_GROUP=1, default 0. Every w must pass
+// ggml_cuda_amp_mq8_can with x, every dst be contiguous F32
+struct ggml_cuda_amp_mt_member;
+bool ggml_cuda_amp_mq8_group_on();
+int  ggml_cuda_amp_mq8_group_fits(const ggml_cuda_amp_mt_member * it, int n); // how many from the first one on
+void ggml_cuda_amp_mq8_group(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_mt_member * it, int n, const ggml_tensor * x);
+
 // layout GGML_CUDA_AMP_FMT_F16 of n consecutive rows
 void ggml_cuda_amp_mq8_quantize(const float * x, char * act, size_t stride, int64_t K, int64_t n, cudaStream_t stream);

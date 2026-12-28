@@ -7626,7 +7626,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     // fork (DSPARKWIN): --spec-dspark-window makes the Inkling DSpark drafter's
                                     // full-attention layer a ring (common_speculative_dspark_cparams); 0 = full context
                                     (arch == LLM_ARCH_DFLASH && hparams.dspark_markov_rank > 0) ? cparams.draft_attn_window : 0,
-                                    (arch == LLM_ARCH_DFLASH && hparams.dspark_markov_rank > 0) ? cparams.draft_attn_sink : 0);
+                                    (arch == LLM_ARCH_DFLASH && hparams.dspark_markov_rank > 0) ? cparams.draft_attn_sink : 0,
+                                    // drafts a batch may hold: known only if the caller limits the outputs of a sequence
+                                    cparams.n_outputs_max_per_seq > 1 && cparams.n_outputs_max_per_seq < cparams.n_batch ?
+                                            std::min(cparams.n_seq_max*(cparams.n_outputs_max_per_seq - 1), cparams.n_outputs_max) : 0);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());

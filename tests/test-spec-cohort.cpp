@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -205,6 +206,31 @@ int main() {
         }
         CHECK(spec_cohort::expected_tokens(m, 0, 0.8) == 1.0);
     }
+
+    // 13. the shared width must not depend on the drafted tokens. User 1 drafts x1, x2 from q = { a 0.5, r 0.5 }; the target
+    // law is { a 0.5, b 0.5 }; the grammar refuses r, which ends the draft but stays in it. User 2 verifies one row.
+    // The law of the second token, given that the first was an accepted a, must be a = 0.5.
+    for (const bool planned : { true, false }) {
+        double p_a = 0.0, p_all = 0.0;
+        for (const bool a1 : { true, false }) {
+            for (const bool a2 : { true, false }) {
+                const int32_t len = !a1 ? 1 : !a2 ? 2 : 7; // a refused token is the last one; none is refused after a, a
+                std::vector<member> ms{mk(planned ? spec_cohort::planned_width(len, 7, 7) : len, true, 0.95), mk(1, true, 0.95)};
+                const auto    pl = spec_cohort::choose(ms, UB, mkcfg());
+                const int32_t w  = pl.changed ? std::min(len, spec_cohort::eff_width(ms[0], pl.width)) : len;
+                if (!a1) {
+                    continue; // refused at once: no second position
+                }
+                // tested: a kept with min(1, p/q) = 1, r refused and b taken; cut: a fresh draw from the target law
+                p_a   += 0.25 * (w >= 2 ? (a2 ? 1.0 : 0.0) : 0.5);
+                p_all += 0.25;
+            }
+        }
+        std::fprintf(stderr, "second token a: %.3f with the %s width (law 0.500)\n", p_a / p_all, planned ? "planned" : "drafted");
+        CHECK(!planned || std::fabs(p_a / p_all - 0.5) < 1e-12);
+        CHECK(planned || std::fabs(p_a / p_all - 0.5) > 0.1); // the case does tell the two apart
+    }
+    CHECK(spec_cohort::planned_width(0, 5, 7) == 0 && spec_cohort::planned_width(2, 5, 7) == 5 && spec_cohort::planned_width(2, 9, 7) == 7);
 
     if (g_fail) {
         std::fprintf(stderr, "test-spec-cohort: %d FAILED\n", g_fail);

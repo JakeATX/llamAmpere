@@ -4157,6 +4157,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MTMD_BATCH_MAX_TOKENS"));
     add_opt(common_arg(
+        {"--mmproj-reuse"},
+        {"--no-mmproj-reuse"},
+        string_format("a picture that an earlier request had is not decoded and resized again to count its tokens, only if it has "
+                      "to be encoded (default: %s)", params.mmproj_reuse ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_reuse = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_REUSE"));
+    add_opt(common_arg(
+        {"--mmproj-cache-mib"}, "N",
+        string_format("host memory in MiB for encoder outputs of pictures, so that a picture that has to be read again (edited "
+                      "message, other slot) is not encoded again; taken only as pictures come in; 0 = off, -1 = up to %d, less or none when "
+                      "little RAM is free at start (default: %d)", COMMON_MMPROJ_CACHE_MAX_MIB, params.mmproj_cache_mib),
+        [](common_params & params, int value) {
+            if (value < COMMON_MMPROJ_CACHE_AUTO) {
+                throw std::invalid_argument("--mmproj-cache-mib must be -1 (auto), 0 (off) or more");
+            }
+            params.mmproj_cache_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_CACHE_MIB"));
+    add_opt(common_arg(
         {"--video-fps"}, "N",
         string_format("target video frame rate (default: %.1f)", params.video_fps),
         [](common_params & params, const std::string & value) {
@@ -6706,7 +6727,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_DFLASH2_TSCALE"));
     add_opt(common_arg(
         {"--spec-grammar-forced"},
-        "with a grammar (JSON schema, tool calls): cut each speculative draft at the first token the grammar rejects, "
+        "with a grammar (JSON schema, tool calls): cut each speculative draft after the first token the grammar rejects, "
         "and fill the draft up to its maximum length with the tokens the grammar forces (default: off)",
         [](common_params & params) {
             params.speculative.grammar_forced = true;

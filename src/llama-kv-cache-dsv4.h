@@ -200,6 +200,8 @@ private:
     std::unique_ptr<llama_dsv4_comp_state> hca_state;
     std::unique_ptr<llama_dsv4_comp_state> lid_state;
 
+    llama_kv_draft_split draft_split;
+
     void clear_compressed(llama_seq_id seq_id, bool data);
 };
 

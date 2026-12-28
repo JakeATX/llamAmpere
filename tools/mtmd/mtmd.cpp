@@ -5,6 +5,7 @@
 #include "mtmd-internal.h"
 #include "mtmd-audio.h"
 #include "mtmd-image.h"
+#include "mtmd-media-cache.h"
 #include "debug/mtmd-debug.h"
 
 #include "llama.h"
@@ -155,7 +156,8 @@ void mtmd_image_f32::deserialize(mtmd_serialization & ser) {
     }
     nx_ = ser.read<int32_t>();
     ny_ = ser.read<int32_t>();
-    buf.clear(); // always a placeholder after loading
+    buf.reset(); // always a placeholder after loading
+    source.reset();
 }
 
 void mtmd_image_f32_batch::serialize(mtmd_serialization & ser) const {
@@ -196,6 +198,8 @@ struct mtmd_bitmap {
     std::shared_ptr<const mtmd_gen_ref> gen_ref; // gen-side reference of a predefined voice, if any
     bool mergeable = false; // [QWEN_VIDEO] set only on frames of the same video
     bool is_video  = false; // see mtmd_bitmap_set_is_video()
+    bool id_is_content = false; // id is a hash of the whole file: what is learned about the picture may be kept under it
+    std::shared_ptr<const mtmd_image_preproc_out> prepared; // known picture: the pixels are made on demand, data is empty
 
     // lazy-loaded bitmap
     mtmd_bitmap_lazy_callback lazy_callback = nullptr;
@@ -303,6 +307,7 @@ struct mtmd_image_tokens {
     }
     mtmd_image_f32_batch batch_f32; // preprocessed image patches
     std::string id; // optional user-defined ID, useful for KV cache tracking
+    std::string embd_key; // names the encoder output in the media cache, empty = not kept; not saved with the chunk
 
     // true if one of entries in batch_f32 is a placeholder
     bool is_placeholder() const {
@@ -335,7 +340,8 @@ struct mtmd_image_tokens {
             image_idx,
             n_temporal_merge,
             batch_f32.clone(),
-            id
+            id,
+            embd_key
         };
     }
 
@@ -688,6 +694,9 @@ struct mtmd_context {
 
     // batching
     int32_t batch_max_tokens;
+
+    // what is remembered of the pictures of earlier requests, off until mtmd_set_media_cache()
+    mutable mtmd_media_cache media_cache;
 
     // on-demand: release the compute buffers after warmup and after every encode
     bool release_compute_after_encode = false;
@@ -1792,6 +1801,27 @@ struct mtmd_tokenizer {
         }
     }
 
+    // one still picture whose id is the hash of its file
+    static bool is_cacheable(const std::vector<const mtmd_bitmap *> & bitmaps) {
+        const auto * bmp = bitmaps[0];
+        return bitmaps.size() == 1 && bmp->id_is_content && !bmp->id.empty() && !bmp->is_audio && !bmp->is_voice &&
+            !bmp->is_video && !bmp->mergeable && (bmp->prepared || !bmp->is_placeholder());
+    }
+
+    // names the encoder output of the image chunks from index i0 on: the file, the piece of the picture, and what the
+    // encoder reads from the chunk beside the pixels
+    void set_embd_keys(size_t i0, const std::string & id) {
+        int n = 0;
+        for (size_t i = i0; i < cur.entries.size(); i++) {
+            auto & img = cur.entries[i].tokens_image;
+            if (!img || img->batch_f32.entries.empty()) {
+                continue;
+            }
+            img->embd_key = mtmd_format("%s:%d:%u:%u:%d:%d", id.c_str(), n++, img->nx, img->ny,
+                    (int) img->pos, img->batch_f32.entries[0].lead_pad);
+        }
+    }
+
     int32_t add_media(std::vector<const mtmd_bitmap *> & bitmaps) {
         GGML_ASSERT(!bitmaps.empty());
 
@@ -1816,6 +1846,7 @@ struct mtmd_tokenizer {
             const bool is_glimmer = ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER ||
                                     ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
             const bool emit_img_markers = !(is_glimmer && is_video);
+            const size_t i_chunk0 = cur.entries.size();
             if (emit_img_markers && !ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
@@ -1837,17 +1868,31 @@ struct mtmd_tokenizer {
                     return 2;
                 }
 
-                // convert mtmd_bitmap to mtmd_image_u8
-                mtmd_image_u8 img_u8;
-                img_u8.set_size(
-                    {(int)bmp->nx, (int)bmp->ny},
-                    bmp->is_placeholder());
-                img_u8.cpy_buf(bmp->get_ro_buf());
+                mtmd_image_preproc_out tmp_preproc_out;
+                if (bmp->prepared) {
+                    tmp_preproc_out = *bmp->prepared;
+                } else {
+                    // convert mtmd_bitmap to mtmd_image_u8
+                    mtmd_image_u8 img_u8;
+                    img_u8.set_size(
+                        {(int)bmp->nx, (int)bmp->ny},
+                        bmp->is_placeholder());
+                    img_u8.cpy_buf(bmp->get_ro_buf());
 
-                // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = bmp->is_video_frame()
-                    ? ctx->image_preproc->preprocess_video_frame(img_u8)
-                    : ctx->image_preproc->preprocess(img_u8);
+                    // preprocess image
+                    tmp_preproc_out = bmp->is_video_frame()
+                        ? ctx->image_preproc->preprocess_video_frame(img_u8)
+                        : ctx->image_preproc->preprocess(img_u8);
+
+                    if (is_cacheable(bitmaps)) {
+                        auto shape = std::make_shared<mtmd_media_shape>();
+                        shape->nx  = bmp->nx;
+                        shape->ny  = bmp->ny;
+                        shape->out = mtmd_media_shape::strip(tmp_preproc_out, nullptr);
+                        const size_t n_bytes = shape->n_bytes();
+                        ctx->media_cache.shapes.put(bmp->id, std::move(shape), n_bytes);
+                    }
+                }
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -2035,6 +2080,10 @@ struct mtmd_tokenizer {
 
             if (emit_img_markers && !ctx->img_end.empty()) {
                 add_text(ctx->img_end, true); // add image end token
+            }
+
+            if (is_cacheable(bitmaps)) {
+                set_embd_keys(i_chunk0, bitmaps[0]->id);
             }
 
             // advance image-chunk counter so the next image gets the next XD-RoPE dim-3 slot
@@ -3468,6 +3517,131 @@ float * mtmd_batch_get_output_embd(mtmd_batch * batch, const mtmd_input_chunk * 
     return nullptr; // not found
 }
 
+void mtmd_set_media_cache(mtmd_context * ctx, bool shapes, size_t embd_max_bytes) {
+    ctx->media_cache.shapes.set_limit(shapes ? mtmd_media_cache::SHAPES_MAX_BYTES : 0);
+    ctx->media_cache.embds.set_limit(embd_max_bytes);
+}
+
+mtmd_media_cache_stats mtmd_get_media_cache_stats(const mtmd_context * ctx) {
+    const auto s = ctx->media_cache.shapes.get_stats();
+    const auto e = ctx->media_cache.embds.get_stats();
+    return { s.max_bytes > 0, s.n_entries, s.n_hit, s.n_miss, e.n_entries, e.n_bytes, e.max_bytes, e.n_hit, e.n_miss, e.n_evicted };
+}
+
+// the pixels of a known picture: decoded and prepared once, by the first chunk that is encoded
+struct mtmd_pixel_source_file : mtmd_pixel_source {
+    const mtmd_context * ctx;
+    std::vector<unsigned char> file;
+    mtmd_bitmap_decode_callback decode;
+    std::shared_ptr<void> user_data;
+    std::shared_ptr<const mtmd_media_shape> shape;
+
+    std::mutex mu;
+    bool done = false;
+    mtmd_image_preproc_out out;
+
+    const std::vector<float> & pixels(int piece) override {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!done) {
+            const int64_t t0 = ggml_time_us();
+            mtmd::bitmap bmp(decode(file.data(), file.size(), user_data.get()));
+            if (!bmp.ptr || bmp.ptr->is_placeholder() || bmp.ptr->nx != shape->nx || bmp.ptr->ny != shape->ny) {
+                throw std::runtime_error("cannot decode a picture that was decoded before");
+            }
+            mtmd_image_u8 img;
+            img.set_size({ (int) bmp.ptr->nx, (int) bmp.ptr->ny }, false);
+            img.cpy_buf(bmp.ptr->get_ro_buf());
+            auto res = ctx->image_preproc->preprocess(img);
+            bool same = res.entries.size() == shape->out.entries.size() && res.overview.get_size() == shape->out.overview.get_size();
+            for (size_t i = 0; same && i < res.entries.size(); i++) {
+                same = res.entries[i].get_size() == shape->out.entries[i].get_size();
+            }
+            if (!same) {
+                throw std::runtime_error("a picture was prepared in another shape than before");
+            }
+            out  = std::move(res);
+            done = true;
+            file = {};
+            LOG_DBG("%s: %u x %u picture decoded and prepared for the encoder in %.1f ms\n", __func__,
+                    shape->nx, shape->ny, (ggml_time_us() - t0) / 1000.0);
+        }
+        return (piece == 0 ? out.overview : out.entries.at(piece - 1)).get_ro_buf();
+    }
+};
+
+bool mtmd_remembers_shapes(const mtmd_context * ctx) {
+    return ctx != nullptr && ctx->media_cache.shapes.enabled();
+}
+
+mtmd_bitmap * mtmd_bitmap_init_known(const mtmd_context * ctx, const char * content_id, const unsigned char * file, size_t len,
+                                     mtmd_bitmap_decode_callback decode, void * user_data, void (*free_user_data)(void *)) {
+    std::shared_ptr<void> data(user_data, [free_user_data](void * p) { if (free_user_data) { free_user_data(p); } });
+    if (ctx == nullptr || content_id == nullptr || file == nullptr || decode == nullptr || !ctx->image_preproc || !ctx->media_cache.shapes.enabled()) {
+        return nullptr;
+    }
+    auto shape = ctx->media_cache.shapes.get(content_id);
+    if (!shape) {
+        return nullptr;
+    }
+    if (len > shape->n_pixel_bytes()) {
+        return nullptr; // the copy of the file lives as long as the prompt: never more memory than the prepared pixels
+    }
+    auto src = std::make_shared<mtmd_pixel_source_file>();
+    src->ctx    = ctx;
+    src->shape  = shape;
+    src->decode = decode;
+    src->user_data = std::move(data);
+    src->file.assign(file, file + len);
+
+    mtmd_bitmap * bitmap = new mtmd_bitmap(nullptr, shape->nx, shape->ny);
+    bitmap->prepared = std::make_shared<const mtmd_image_preproc_out>(mtmd_media_shape::strip(shape->out, src));
+    mtmd_bitmap_set_content_id(bitmap, content_id);
+    return bitmap;
+}
+
+void mtmd_bitmap_set_content_id(mtmd_bitmap * bitmap, const char * content_id) {
+    mtmd_bitmap_set_id(bitmap, content_id);
+    bitmap->id_is_content = !bitmap->id.empty();
+}
+
+// Names the output of the whole batch: the encoder reads its chunks together, and a chunk that was read beside others can
+// differ in the last bits. "" = not kept.
+static std::string mtmd_batch_embd_key(const mtmd_batch * batch) {
+    std::string key;
+    for (const auto * chunk : batch->entries) {
+        if (!chunk->tokens_image || chunk->tokens_image->embd_key.empty()) {
+            return "";
+        }
+        key += chunk->tokens_image->embd_key;
+        key += '|';
+    }
+    return key;
+}
+
+bool mtmd_batch_load_cached(mtmd_batch * batch) {
+    if (!batch->ctx->media_cache.embds.enabled()) {
+        return false;
+    }
+    const std::string key = mtmd_batch_embd_key(batch);
+    const auto embd = key.empty() ? nullptr : batch->ctx->media_cache.embds.get(key);
+    if (!embd || embd->size() != (size_t) batch->n_tokens() * batch->ctx->n_embd_out()) {
+        return false;
+    }
+    batch->output_embd = *embd;
+    return true;
+}
+
+void mtmd_batch_store_cached(mtmd_batch * batch) {
+    if (!batch->ctx->media_cache.embds.enabled()) {
+        return;
+    }
+    const std::string key = mtmd_batch_embd_key(batch);
+    const size_t n = (size_t) batch->n_tokens() * batch->ctx->n_embd_out();
+    if (!key.empty() && n > 0 && batch->output_embd.size() == n) {
+        batch->ctx->media_cache.embds.put(key, std::make_shared<const std::vector<float>>(batch->output_embd), n * sizeof(float));
+    }
+}
+
 void mtmd_batch_set_ctx(mtmd_batch * batch, mtmd_context * ctx) {
     GGML_ASSERT(batch != nullptr);
     GGML_ASSERT(ctx   != nullptr);
@@ -3732,6 +3906,7 @@ const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap) {
 }
 
 void mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id) {
+    bitmap->id_is_content = false; // see mtmd_bitmap_set_content_id()
     if (id) {
         bitmap->id = std::string(id);
     } else {

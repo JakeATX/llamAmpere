@@ -373,10 +373,13 @@ int32_t common_sampler_get_first_rescue(const struct common_sampler * gsmpl);
 
 // Grammar-checked speculative draft (--spec-grammar-forced, default off). With an active grammar, walks the draft
 // on a copy of the grammar state (the sampler itself is not changed):
-//   1. cuts the draft at the first token the grammar rejects (keeping at least one token, so the round still verifies)
-//   2. while the draft is shorter than n_max, appends the longest vocabulary token that is a prefix of the text the
-//      grammar forces next (the text is forced when exactly one character, and no end-of-generation, can follow)
-// draft_q is cleared whenever the grammar applies so verification falls back to exact id-match (no p/q on grammar-edited drafts).
+//   1. cuts the draft after the first token the grammar rejects. That token itself stays, for the p/q test must see every
+//      token drawn from its q; without draft_q (id-match) it goes too, unless it is the first
+//   2. while the draft is shorter than n_max, appends the tokens of the text the grammar forces next (the text is forced
+//      when exactly one character, and no end-of-generation, can follow; optional whitespace between the parts of a JSON
+//      reply is guessed from the reply so far)
+// draft_q (if not empty) is kept one entry per draft token; an appended token gets a one-hot entry.
+// An empty draft stays empty unless fill_empty is set (no drafter, or n-gram drafters that found nothing).
 // Verification is unchanged: every draft token is still checked against the target.
 struct common_sampler_grammar_draft_stats {
     int32_t n_cut    = 0; // draft tokens removed because the grammar rejects them
@@ -389,7 +392,7 @@ struct common_sampler_grammar_draft_stats {
 struct common_grammar_draft_vocab;
 using common_grammar_draft_vocab_ptr = std::shared_ptr<common_grammar_draft_vocab>;
 
-common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache);
+common_sampler_grammar_draft_stats common_sampler_grammar_draft(struct common_sampler * gsmpl, const struct llama_vocab * vocab, llama_tokens & draft, std::vector<std::vector<llama_token_data>> & draft_q, int32_t n_max, common_grammar_draft_vocab_ptr & vocab_cache, bool fill_empty = false);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 

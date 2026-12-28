@@ -16,6 +16,7 @@
 // Kill switches: LLAMA_GPU_LOGIT_FILTER=0, GGML_CUDA_BATCHED_LOGIT_FILTER=0, or LLAMA_DEFAULTS=legacy.
 
 #include "batched-logit-filter.cuh"
+#include "amp-top64.cuh"
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 #include "ggml-defaults.h"
@@ -1434,7 +1435,9 @@ static bool blf_launch_impl(
 
     const size_t out_bytes   = (size_t) n_rows * ggml_blf_row_bytes(cap);
     const size_t state_bytes = (size_t) n_rows * sizeof(blf_row_state);
-    const size_t tc_bytes    = any_topk64 ? ((size_t) n_rows * (size_t) n_tiles * GGML_BLF_CAP_SMALL * sizeof(blf_cand)) : 0u;
+    const bool   amp_top64   = any_topk64 && !any_minp && !any_hist && ggml_cuda_amp_top64_fits(n_vocab, params);
+    const size_t tc_bytes    = amp_top64  ? ggml_cuda_amp_top64_ws_bytes(n_rows) :
+                               any_topk64 ? ((size_t) n_rows * (size_t) n_tiles * GGML_BLF_CAP_SMALL * sizeof(blf_cand)) : 0u;
     const size_t hist_bytes  = any_hist   ? ((size_t) n_rows * BLF_HIST_BINS * sizeof(uint32_t)) : 0u;
     const size_t scr_bytes   = any_hist   ? ((size_t) n_rows * BLF_SCRATCH_CAP * sizeof(blf_cand)) : 0u;
 
@@ -1448,10 +1451,14 @@ static bool blf_launch_impl(
         return false;
     }
 
-    const int init_blocks = any_hist ? std::min(64, (n_rows * BLF_HIST_BINS + 255) / 256) : 1;
-    blf_init_state_kernel<<<init_blocks, 256, 0, stream>>>(d_state, d_hist, n_rows, any_hist ? 1 : 0);
+    if (amp_top64) {
+        ggml_cuda_amp_top64_launch(logits_d, n_vocab, *params, d_tc, d_out, stream);
+    } else {
+        const int init_blocks = any_hist ? std::min(64, (n_rows * BLF_HIST_BINS + 255) / 256) : 1;
+        blf_init_state_kernel<<<init_blocks, 256, 0, stream>>>(d_state, d_hist, n_rows, any_hist ? 1 : 0);
+    }
 
-    if (any_topk64) {
+    if (any_topk64 && !amp_top64) {
         dim3 g1(n_tiles, n_rows);
         blf_topk64_stage1_kernel<<<g1, BLF_THREADS, 0, stream>>>(
                 logits_d, n_vocab, *params, n_tiles, d_tc, d_state);
@@ -1515,7 +1522,7 @@ static size_t blf_calc_ws_bytes(int64_t n_vocab, const ggml_blf_batch_params * p
     total += align256((size_t) n_rows * ggml_blf_row_bytes(cap));
     total += align256((size_t) n_rows * sizeof(blf_row_state));
     if (any_topk64) {
-        total += align256((size_t) n_rows * (size_t) n_tiles * GGML_BLF_CAP_SMALL * sizeof(blf_cand));
+        total += align256(std::max(ggml_cuda_amp_top64_ws_bytes(n_rows), (size_t) n_rows * (size_t) n_tiles * GGML_BLF_CAP_SMALL * sizeof(blf_cand)));
     }
     if (any_hist) {
         total += align256((size_t) n_rows * BLF_HIST_BINS * sizeof(uint32_t));

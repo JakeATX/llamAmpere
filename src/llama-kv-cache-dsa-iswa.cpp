@@ -131,17 +131,12 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
     GGML_UNUSED(embd_all);
 
     // first try simple split
-    do {
-        if (!unified) {
-            // requires equal splits, so we skip the simple split
-            break;
-        }
-
+    const auto simple = [&](const uint32_t n_ub, const llama_kv_cache::drafts mode, uint32_t & no_room) -> llama_memory_context_ptr {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = balloc.split_simple(n_ubatch);
+            auto ubatch = balloc.split_simple(n_ub);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -152,29 +147,36 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
-            break;
+            return nullptr;
         }
 
         auto sinfos_mla = kv_dsa->get_mla()->prepare(ubatches);
         if (sinfos_mla.empty()) {
-            break;
+            return nullptr;
         }
 
         auto sinfos_lid = kv_dsa->get_lid()->prepare(ubatches);
         if (sinfos_lid.empty()) {
-            break;
+            return nullptr;
         }
 
-        auto sinfos_swa = kv_swa->prepare(ubatches);
+        auto sinfos_swa = kv_swa->prepare(ubatches, mode);
         if (sinfos_swa.empty()) {
-            break;
+            no_room = kv_swa->drafts_no_room();
+            return nullptr;
         }
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+    };
+
+    if (unified) { // else: requires equal splits, so we skip the simple split
+        if (auto res = draft_split.run(balloc.get_batch(), n_ubatch, simple)) {
+            return res;
+        }
+    }
 
     // if it fails, try equal split
     do {

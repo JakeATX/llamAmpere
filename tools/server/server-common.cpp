@@ -4,6 +4,7 @@
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-internal.h"
 #include "chat.h"
 #include "base64.hpp"
 
@@ -1437,6 +1438,7 @@ server_tokens process_mtmd_prompt(
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder) {
+    const int64_t t0 = ggml_time_us();
     // these will be freed upon going out of scope
     mtmd::bitmaps bitmaps;
     std::vector<mtmd_helper::video_ptr> videos;
@@ -1450,8 +1452,7 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
-    // process prompt
-    std::vector<server_tokens> inputs;
+    const int64_t t1 = ggml_time_us();
     // multimodal
     mtmd_input_text inp_txt = {
         prompt.data(),
@@ -1470,6 +1471,13 @@ server_tokens process_mtmd_prompt(
         throw std::runtime_error("Failed to tokenize prompt");
     }
     auto result = server_tokens(chunks, true);
+    if (!files.empty()) {
+        const auto st = mtmd_get_media_cache_stats(mctx);
+        SRV_TRC("media: %zu files read in %.1f ms, prompt prepared in %.1f ms; known pictures %zu (%" PRIu64 " found, %" PRIu64 " not), "
+                "encoder outputs %zu (%.1f of %.0f MiB, %" PRIu64 " found, %" PRIu64 " dropped)\n",
+                files.size(), (t1 - t0) / 1000.0, (ggml_time_us() - t1) / 1000.0, st.n_shapes, st.shape_hits, st.shape_miss,
+                st.n_embds, st.embd_bytes / 1048576.0, st.embd_max_bytes / 1048576.0, st.embd_hits, st.embd_evicted);
+    }
     return result;
 }
 

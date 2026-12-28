@@ -1813,6 +1813,7 @@ int main() {
 
         nemochonk_fixture_cfg cfg;
         cfg.n_expert_used = 10;
+        cfg.bias_step     = 0.0f; // more experts than slots over the steps, so that the arms evict
         set_env_var("LLAMA_MOE_CACHE_SLOTS", "16");
         struct gguf_context * gctx = nemochonk_fixture_make_gguf(cfg);
         CHECK(gctx != nullptr);

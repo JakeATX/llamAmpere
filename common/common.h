@@ -9,6 +9,7 @@
 #include "llama.h"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <list>
 #include <memory>
@@ -196,6 +197,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_GRAMMAR,       // forced text of a grammar only (--spec-grammar-forced without a draft model), not a --spec-type
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -538,6 +540,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_cache ngram_cache;
 
     bool grammar_forced = false; // --spec-grammar-forced: cut drafts at the first grammar-rejected token, append forced tokens
+    static constexpr int32_t GRAMMAR_FORCED_N_MAX = 7; // longest draft of forced text without a drafter (8 rows with the sampled token)
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -763,6 +766,8 @@ struct common_moe_cache_params {
 
 // --cache-ram not given: pick the prompt-cache RAM budget from the host's memory at startup
 #define COMMON_CACHE_RAM_AUTO (-2)
+#define COMMON_MMPROJ_CACHE_AUTO    (-1)
+#define COMMON_MMPROJ_CACHE_MAX_MIB 1024
 
 struct common_params {
     bool feature_status_server        = false; // set by llama-server: the features block describes the prompt cache
@@ -1027,6 +1032,8 @@ struct common_params {
     int image_min_tokens = -1;
     int image_max_tokens = -1;
     int mtmd_batch_max_tokens = 1024;
+    bool    mmproj_reuse      = true;           // decode a picture that an earlier request had only if it has to be encoded
+    int32_t mmproj_cache_mib  = COMMON_MMPROJ_CACHE_AUTO; // host memory for encoder outputs kept between requests, 0 = off
 
     // for video input
     float       video_fps                   = 4.0f;
@@ -1997,50 +2004,84 @@ using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>
 // Opt-in (port, default off): LLAMA_HOST_HUGEPAGES=1; unset or 0 = plain resize (reserve cap, then resize).
 void common_buf_resize(std::vector<uint8_t> & buf, size_t n, size_t cap = 0);
 
+// [CKPT_LAND] LLAMA_CKPT_LAND, bits: 1 = a helper thread fills a checkpoint and the reply does not wait for it, 2 = a spare
+// buffer is judged by its capacity, a fresh one gets room to grow, and big buffers are freed off the main thread
+int  common_ckpt_land();
+// is a used buffer of that capacity right for a checkpoint of n bytes: no growth, at most 1/8 waste
+bool common_ckpt_spare_fits(const std::vector<uint8_t> & spare, size_t n);
+void common_buf_free(std::vector<uint8_t> && buf);
+
 // Snapshots share their bytes until a writer replaces them. Readers must use
 // read() so inspecting a checkpoint never detaches it from its siblings.
 class common_checkpoint_blob {
-    std::shared_ptr<std::vector<uint8_t>> bytes;
+    // [CKPT_LAND] a helper thread may still be filling the bytes (LLAMA_STATE_SEQ_FLAGS_LAND): whoever reads, changes or frees
+    // them waits for it, whoever asks for their size does not
+    struct body {
+        std::vector<uint8_t> bytes;
+        mutable std::atomic<uint64_t> landing { 0 };
+
+        void wait() const {
+            if (const uint64_t l = landing.load()) {
+                llama_state_seq_landing_wait(l);
+                landing.store(0);
+            }
+        }
+        ~body() { wait(); }
+    };
+    std::shared_ptr<body> bytes;
+
+    const std::vector<uint8_t> & peek() const {
+        static const std::vector<uint8_t> empty;
+        return bytes ? bytes->bytes : empty;
+    }
 
 public:
     const std::vector<uint8_t> & read() const {
-        static const std::vector<uint8_t> empty;
-        return bytes ? *bytes : empty;
+        if (bytes) {
+            bytes->wait();
+        }
+        return peek();
     }
 
     std::vector<uint8_t> & overwrite() {
         if (!bytes || !bytes.unique()) {
-            bytes = std::make_shared<std::vector<uint8_t>>();
+            bytes = std::make_shared<body>();
         }
-        return *bytes;
+        bytes->wait();
+        return bytes->bytes;
     }
+
+    // the bytes of overwrite() are on their way: llama_state_seq_landing()
+    void set_landing(uint64_t landing) { bytes->landing.store(landing); }
 
     std::vector<uint8_t> take_unique() {
         if (!bytes || !bytes.unique()) {
             return {};
         }
-        auto result = std::move(*bytes);
+        auto result = std::move(overwrite());
         bytes.reset();
         return result;
     }
 
     void clear() {
         if (bytes && bytes.unique()) {
-            bytes->clear();
+            overwrite().clear();
         } else {
             bytes.reset();
         }
     }
-    size_t size() const { return read().size(); }
-    size_t capacity() const { return read().capacity(); }
-    bool empty() const { return read().empty(); }
+    size_t size() const { return peek().size(); }
+    size_t capacity() const { return peek().capacity(); }
+    bool empty() const { return peek().empty(); }
     const uint8_t * data() const { return read().data(); }
 
     void assign(size_t count, uint8_t value) { overwrite().assign(count, value); }
     void reserve(size_t count) {
         if (capacity() < count) {
             if (bytes && !bytes.unique()) {
-                bytes = std::make_shared<std::vector<uint8_t>>(*bytes);
+                auto own = std::make_shared<body>();
+                own->bytes = read();
+                bytes = std::move(own);
             }
             overwrite().reserve(count);
         }

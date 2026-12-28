@@ -639,7 +639,11 @@ public:
 
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
-    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
+    // drafts: the window of a sequence counts from its last certain token, not from its drafts (swa_certain). In a pool that is full this needs more
+    // cells than there are: hold gives up then (drafts_no_room), hold_if_room falls back to ignore = the drafts count, too
+    enum class drafts { hold, hold_if_room, ignore };
+    slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches, drafts mode = drafts::hold_if_room);
+    uint32_t drafts_no_room() const { return swa_no_room; } // that many rows of the last batch may be drafts, and it did not fit for them. 0: it did
     llama_seq_id prepare_cow_writes(const slot_info_vec_t & slots);
     bool has_cow_pages() const { return cow_alias != nullptr; }
 
@@ -653,6 +657,12 @@ public:
     // if cont == true, then the slot must be continuous
     // return empty slot_info on failure
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+
+    // the position that the window of a sequence counts from when its cells are given away
+    llama_pos swa_pos_last(const llama_kv_cells & cells, llama_seq_id seq_id) const {
+        const llama_pos last = cells.seq_pos_max(seq_id);
+        return (size_t) seq_id < swa_certain.size() && swa_certain[seq_id] >= 0 ? std::min(last, swa_certain[seq_id]) : last;
+    }
 
     // find_slot() may reuse this occupied cell: every sequence holding it masks it
     bool cell_swa_reusable(const llama_kv_cells & cells, uint32_t idx) const;
@@ -1473,6 +1483,10 @@ public:
     uint32_t swa_back_max(llama_seq_id seq_id) const; // [CKPTBACK] how many tokens ago a window may end whose cells are all still here; seq_id < 0: at most
     void state_read_sj_ckpt (llama_io_read_i  & io, llama_seq_id seq_id);
 private:
+
+    // prepare(): by sequence, the first of several output rows; those behind it may be drafts and go again. -1: none
+    std::vector<llama_pos> swa_certain;
+    uint32_t               swa_no_room = 0;
 };
 
 // fork UBDEFAULT: while one is alive on this thread, init_full() of `kv` sizes its graph over `cells` cells instead of
@@ -1482,6 +1496,48 @@ struct llama_kv_reserve_bound {
     ~llama_kv_reserve_bound();
     const llama_kv_cache * prev_kv;
     uint32_t prev_cells;
+};
+
+// The ubatches of a batch in which some sequences have drafts and others prompts, over a window cache with one stream (llama_kv_cache::prepare).
+// A full pool has the cells of the windows and of one ubatch: a smaller ubatch leaves some for the drafts; if none does, the drafts count.
+struct llama_kv_draft_split {
+    uint32_t n_ub = 0; // what fitted when a batch had to be cut (0: none had to), tried first for the next 64 batches with drafts
+    uint32_t used = 0;
+
+    // split(n_ubatch, mode, no_room): the context of the batch, or nullptr with no_room = drafts_no_room() if the window cache has no cells for it
+    template <typename F>
+    llama_memory_context_ptr run(const llama_batch & batch, const uint32_t n_ubatch, const F & split) {
+        uint32_t   no_room = 0;
+        const bool cut     = n_ub > 0 && n_ub < n_ubatch && has_drafts(batch);
+        llama_memory_context_ptr res;
+        if (cut && used++ < 64) {
+            res = split(n_ub, llama_kv_cache::drafts::hold, no_room);
+        }
+        if (!res) {
+            no_room = 0;
+            res     = split(n_ubatch, llama_kv_cache::drafts::hold, no_room);
+            if (cut) {
+                n_ub = used = 0;
+            }
+        }
+        // (so many rows that an ubatch is full of them are no drafts)
+        const uint32_t n_rows = no_room, n_less = GGML_PAD(n_rows, 32);
+        for (const uint32_t n : { n_less < n_ubatch/2 ? n_ubatch - n_less : 0, n_rows < n_ubatch ? n_ubatch/2 : 0 }) {
+            if (!res && n_rows > 0 && n > 0) {
+                res  = split(n, llama_kv_cache::drafts::hold, no_room);
+                n_ub = res ? n : 0;
+                log(n_rows, n, n_ubatch, res != nullptr);
+            }
+        }
+        if (!res && n_rows > 0) {
+            res = split(n_ubatch, llama_kv_cache::drafts::hold_if_room, no_room);
+        }
+        return res;
+    }
+
+private:
+    static bool has_drafts(const llama_batch & batch);
+    static void log(uint32_t n_rows, uint32_t n_ub, uint32_t n_ubatch, bool fits);
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {

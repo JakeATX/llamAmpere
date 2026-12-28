@@ -7,6 +7,12 @@
 // 32-value group. ok: this lane has values; every lane of the warp calls this.
 template <int fmt>
 static __device__ __forceinline__ void amp_act_store(const float4 & v, const int i, const bool ok, char * act, const int K) {
+    if constexpr (fmt == GGML_CUDA_AMP_FMT_F32) {
+        if (ok) {
+            ((float4 *) act)[i] = v;
+        }
+        return;
+    }
     const int  b  = i / 8;  // 32-value group
     const int  l  = i % 8;
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));

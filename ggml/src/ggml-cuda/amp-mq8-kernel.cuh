@@ -150,10 +150,10 @@ static __device__ __forceinline__ void amp_mq8_sum(float (&acc)[2*RP][2], const 
     }
 }
 
-template <int P, bool glu, int RP = 1, int MB = 2>
-__launch_bounds__(32*P, MB)
-static __global__ void amp_mq8_kernel(const amp_mt_args a) {
-    const int lane = threadIdx.x, warp = threadIdx.y, g = lane >> 2, q = lane & 3, row0 = blockIdx.x*16*RP;
+// rows row0 .. row0 + 16*RP - 1 of the matrix in a
+template <int P, bool glu, int RP>
+static __device__ __forceinline__ void amp_mq8_block(const amp_mt_args & a, const int row0) {
+    const int lane = threadIdx.x, warp = threadIdx.y, g = lane >> 2, q = lane & 3;
     constexpr int NM = glu ? 2 : 1, NV = NM*4*RP;
     float acc[NM][2*RP][2];
     amp_mq8_sum<P, RP>(acc[0], a, a.x, a.nbx, row0, warp, g, q);
@@ -203,4 +203,26 @@ static __global__ void amp_mq8_kernel(const amp_mt_args a) {
             }
         }
     }
+}
+
+template <int P, bool glu, int RP = 1, int MB = 2>
+__launch_bounds__(32*P, MB)
+static __global__ void amp_mq8_kernel(const amp_mt_args a) {
+    amp_mq8_block<P, glu, RP>(a, blockIdx.x*16*RP);
+}
+
+// several matrices on the same rows; end of an item: blocks of 16*RP rows up to and with it
+template <int P, int RP, int MB>
+__launch_bounds__(32*P, MB)
+static __global__ void amp_mq8_group_kernel(const amp_mt_group_args s) {
+    int first;
+    const amp_mt_item it = amp_mt_pick(s, first);
+    amp_mt_args a = s.a;
+    a.x    = it.x;
+    a.nbx  = it.nbx;
+    a.m    = it.m;
+    a.bias = it.bias;
+    a.dst  = it.dst;
+    a.ld   = it.m;
+    amp_mq8_block<P, false, RP>(a, (blockIdx.x - first)*16*RP);
 }

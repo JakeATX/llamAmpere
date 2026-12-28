@@ -346,6 +346,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-cinf.cpp)      # CINF calibrated copy gate + LLAMA_SPEC_SUFFIX automaton (pure, no model)
     llama_build_and_test(test-spec-xbyte.cpp)     # [XBYTE] cost-aware draft depth (pure, no model)
     llama_build_and_test(test-spec-cohort.cpp)    # fixed-width multi-user draft cohort (pure, no model)
+    llama_build_and_test(test-spec-forced-gate.cpp) # width and gate of forced text without a draft model (pure, no model)
     llama_build_and_test(test-spec-confcal.cpp)   # CONF-CAL: calibrated draft stop (pure header)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
@@ -608,6 +609,12 @@ add_dependencies(test-prune-shared test-llama-archs) # the generate-models fixtu
 llama_test(test-prune-shared LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-prune-shared PROPERTIES FIXTURES_REQUIRED generate-models)
 
+# rows of a table in host memory: sent as stored against expanded on the host, for every type of the table
+llama_build(test-host-rows.cpp)
+add_dependencies(test-host-rows test-llama-archs) # the generate-models fixture runs it
+llama_test(test-host-rows LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-host-rows PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # several sequences in one stream of a sliding-window cache, a batch of several ubatches: every token sees its whole window
 llama_build(test-kv-swa-split.cpp)
 add_dependencies(test-kv-swa-split test-llama-archs) # the generate-models fixture runs it
@@ -617,10 +624,22 @@ set_tests_properties(test-kv-swa-split PROPERTIES FIXTURES_REQUIRED generate-mod
 llama_test(test-kv-swa-split NAME test-kv-swa-split-fault LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-kv-swa-split-fault PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "LLAMA_INKKV_SWA_DRYRUN_KEEP=0")
 
+# drafts of one sequence in the same batch as the prompts of others, rejected: the next token sees its whole window
+llama_build(test-kv-swa-drafts.cpp)
+add_dependencies(test-kv-swa-drafts test-llama-archs) # the generate-models fixture runs it
+llama_test(test-kv-swa-drafts LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-kv-swa-drafts PROPERTIES FIXTURES_REQUIRED generate-models)
+
+# checkpoints that a helper thread fills, against copies made at once
+llama_build(test-ckpt-land.cpp)
+add_dependencies(test-ckpt-land test-llama-archs) # the generate-models fixture runs it
+llama_test(test-ckpt-land LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-ckpt-land PROPERTIES FIXTURES_REQUIRED generate-models SKIP_RETURN_CODE 77) # 77: no card
+
 # tree rounds on the same model: a purge of old window positions must not drop the armed tree
 llama_build(test-tree1seq-window.cpp)
 add_dependencies(test-tree1seq-window test-llama-archs) # the generate-models fixture runs it
-llama_test(test-tree1seq-window LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+llama_test(test-tree1seq-window LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf" -ngl 0) # rounding on a card is as large as the fault
 set_tests_properties(test-tree1seq-window PROPERTIES FIXTURES_REQUIRED generate-models)
 
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
@@ -1635,6 +1654,7 @@ endif()
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama internals that a Windows DLL does not export
     llama_build_and_test(test-sampler-grammar-pq.cpp LABEL "main")
     llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-off LABEL "main" ARGS off)
+    llama_build_and_test(test-sampler-grammar-pq.cpp NAME test-sampler-grammar-pq-word LABEL "main" ARGS on on)
 endif()
 # Split-head LSA parity harness (runs on 2 CUDA GPUs if present, else 2 CPU backends via meta device)
 add_executable(test-lsa-headsplit test-lsa-headsplit.cpp)

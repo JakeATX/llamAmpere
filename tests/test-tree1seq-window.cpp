@@ -1,6 +1,7 @@
 // Tree rounds (llama_tree1seq_set) on a sliding-window model with two sequences in one stream: every column must see its ancestors and nothing of its
 // siblings, also when the decode purges old positions of the sequence that carries the tree. Logits of every column against its root path in a context with
-// the full cache. usage: test-tree1seq-window -m <gemma4-dense.gguf> [common args]
+// the full cache. The fault this looks for is 0.0010 to 0.0036 of the largest logit, rounding on the CPU at most 0.0005, on a card up to 0.0018: run it on
+// the CPU to judge the logits; on a card it judges the refused calls and gross errors only. usage: test-tree1seq-window -m <gemma4-dense.gguf> [common args]
 #include "arg.h"
 #include "common.h"
 #include "llama-cpp.h"
@@ -21,6 +22,9 @@ int main(int argc, char ** argv) {
     uint32_t rng = 7;
     const auto next = [&](const uint32_t n) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % n; };
     int bad = 0;
+    const bool   on_card = params.n_gpu_layers != 0 && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr;
+    const double limit   = on_card ? 0.01 : 0.0008;
+    printf("limit %.4f of the largest logit (%s)\n", limit, on_card ? "on a card" : "CPU");
     for (const int window : { 32, 48 }) {
         llama_model_kv_override window_kv[2] = {};
         snprintf(window_kv[0].key, sizeof(window_kv[0].key), "gemma4.attention.sliding_window");
@@ -122,7 +126,7 @@ int main(int argc, char ** argv) {
                         m = std::max(m, (double) std::fabs(w[v]));
                     }
                     ++columns;
-                    wrong += d/m > 0.01;
+                    wrong += d/m > limit;
                     largest = std::max(largest, d/m);
                     ok = rm(want.get(), q, n_past[q]);
                 }

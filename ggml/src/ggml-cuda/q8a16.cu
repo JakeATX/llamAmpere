@@ -1,5 +1,6 @@
 // INKNVFP4K Q8A16: host side of the Q8_0 f32-activation decode matvec (see q8a16-kern.cuh, lanes/INKNVFP4K.md)
 #include "q8a16.cuh"
+#include "amp-q8v.cuh"
 #include "q8p.cuh"
 #include "q8tc.cuh"
 #include "ggml-defaults.h"
@@ -133,6 +134,9 @@ bool ggml_cuda_q8a16_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     if (ggml_cuda_q8tc_try(ctx, a, (int) T, (int) (src0->ne[0] / QK8_0), src0, false)) { // INKNVFP4K Q8TC (GGML_CUDA_Q8TC, set by the defaults table), T = MINT..8
         return true;
     }
+    if (T == 1 && ggml_cuda_amp_q8v(ctx, a, (int) (src0->ne[0] / QK8_0))) {
+        return true;
+    }
     q8a16_dispatch(a, (int) T, (int) (src0->ne[0] / QK8_0), ctx.stream());
     if (T > 1) {
         ctx.fusion_stats.verify_q8a16++;
@@ -230,6 +234,9 @@ bool ggml_cuda_q8a16_group(ggml_backend_cuda_context & ctx, ggml_tensor * const 
             a.sd[k]    = (int64_t) (dsts[k]->nb[1] / sizeof(float));
         }
         if (ggml_cuda_q8tc_try(ctx, a, (int) T, nb, dsts[0]->src[0], true)) { // INKNVFP4K Q8TC (GGML_CUDA_Q8TC, set by the defaults table), T = MINT..8
+            return true;
+        }
+        if (T == 1 && ggml_cuda_amp_q8v(ctx, a, nb)) {
             return true;
         }
         q8a16_dispatch(a, (int) T, nb, ctx.stream());

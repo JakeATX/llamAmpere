@@ -26160,12 +26160,12 @@ struct test_router_f32 : public test_case {
 };
 
 struct test_moe_reduce_par : public test_case {
-    const int64_t n_embd, n_used, T; const bool two_banks;
-    ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {};
-    test_moe_reduce_par(int64_t n_embd, int64_t n_used, int64_t T, bool two_banks) :
-        n_embd(n_embd), n_used(n_used), T(T), two_banks(two_banks) {}
+    const int64_t n_embd, n_used, T; const bool two_banks, scaled; // scaled: a factor per expert ahead of the router weight (GGML_CUDA_MOE_REDUCE_SCALE=1)
+    ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {}; ggml_tensor * q {};
+    test_moe_reduce_par(int64_t n_embd, int64_t n_used, int64_t T, bool two_banks, bool scaled = false) :
+        n_embd(n_embd), n_used(n_used), T(T), two_banks(two_banks), scaled(scaled) {}
     std::string op_desc(ggml_tensor *) override { return "MOE_REDUCE_PAR"; }
-    std::string vars() override { return VARS_TO_STR4(n_embd, n_used, T, two_banks); }
+    std::string vars() override { return VARS_TO_STR5(n_embd, n_used, T, two_banks, scaled); }
     bool run_whole_graph() override { return true; }
     bool perf_whole_graph() override { return true; }
     int graph_replays() override { return getenv("GGML_TEST_BACKEND_REPLAY") ? 4 : 1; }
@@ -26174,7 +26174,7 @@ struct test_moe_reduce_par : public test_case {
         if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
             return "cuda_graph_replays";
         }
-        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") ? "moe_reduce_par" : nullptr;
+        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") && (!scaled || getenv("GGML_CUDA_MOE_REDUCE_SCALE")) ? "moe_reduce_par" : nullptr;
     }
     bool dump_hash() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -26183,6 +26183,10 @@ struct test_moe_reduce_par : public test_case {
         if (two_banks) {
             b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_used, T);
             experts = ggml_add(ctx, a, b);
+        }
+        if (scaled) {
+            q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
+            experts = ggml_mul(ctx, experts, q);
         }
         w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, T);
         ggml_tensor * weighted = ggml_mul(ctx, experts, w);
@@ -26211,6 +26215,12 @@ struct test_moe_reduce_par : public test_case {
             wd[i] = (i % 7 == 3) ? 0.0f : std::fabs(nd(rng)) * 0.3f;
         }
         ggml_backend_tensor_set(w, wd.data(), 0, ggml_nbytes(w));
+        if (q) {
+            for (auto & v : wd) {
+                v = 0.5f + std::fabs(nd(rng));
+            }
+            ggml_backend_tensor_set(q, wd.data(), 0, ggml_nbytes(q));
+        }
     }
 };
 
@@ -52284,6 +52294,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 3, 2, 1}, 1e-6f, false, false, false, false, true));
     }
 
+    // rows of a model's width: read four values at a time (GGML_CUDA_AMP_RMS), one row, several users, a prompt, three dimensions
+    for (int64_t n : { 1024, 2560, 2816, 3584, 5376, 8192 }) {
+        for (int64_t rows : { 1, 4, 70 }) {
+            test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { n, rows, 1, 1 }));
+            test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { n, rows, 1, 1 }, 1e-6f, true, 1.5f));
+            test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, rows, 1, 1 }, 1e-6f, false, false, false, false, true));
+            test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, rows, 1, 1 }, 1e-6f, false, false, false, true, true));
+        }
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { n, 3, 2, 2 }, false, 1e-6f, true));
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 2*n, 6, 4, 2 }, true));
+        test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, 3, 2, 2 }));
+    }
+
     for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 128, 4, 3, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
@@ -52604,6 +52627,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1700000,  3, 2592, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 1700000,  1, 2592, {1, 1}, {1, 1}));
 
+    // rows of a small expert for several tokens that share experts (the grouped launch, GGML_CUDA_MOE_SMEM_NARROW)
+    for (ggml_type type_a : { GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL }) {
+        for (int n : { 2, 3, 4, 8 }) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, false, 2816, n, 704));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, true, 1409, 4, 2816));
+    }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, false, 8192, 2, 5120)); // Llama-4-Maverick-17B-128E-PAB-Q8_0
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 128, 128, false, 8192, 1, 5120)); // Llama-4-Maverick-17B-128E-PAB-Q8_0
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 1, 5120, {128, 1}, {1, 1}));
@@ -56629,6 +56659,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // K=2176 ties at 224 and 256 threads. K=2304 needs 256 with a partial last iteration.
     test_cases.emplace_back(new test_router_f32(256, 2176, 1, 8, 1, true, 2.5f, 0));
     test_cases.emplace_back(new test_router_f32(256, 2304, 3, 8, 1, true, 2.5f, 0));
+    for (int64_t T : { 1, 4 }) {
+        test_cases.emplace_back(new test_router_f32(128, 2816, T, 8, 1, false, 0.0f, 0));
+        test_cases.emplace_back(new test_router_f32(256, 2048, T, 8, 1, false, 0.0f, 0));
+    }
     for (int64_t T = 1; T <= 8; ++T) {
         for (int nm : {1, 2}) {
             test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, nm, true, 3.16f, 0));
@@ -56641,6 +56675,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_moe_reduce_par(2048, 8, 2, true));
+    for (int64_t T : { 1, 4, 8 }) {
+        test_cases.emplace_back(new test_moe_reduce_par(2816, 8, T, false, true));
+    }
     // [A6] routert-fast (GGML_CUDA_ROUTERT_FAST=1..4): complete T=1..8 at Inkling router shape (128 experts, top-8, K=2304,
     // sigmoid + norm_eps + optional bias/scale), partial K tiles / non-16 top-k, and declined guard cases.
     for (int64_t T : {4, 6, 7}) {
@@ -58953,6 +58990,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t T = 1; T <= 8; ++T) {
         test_cases.emplace_back(new test_router_f32(512, 3072, T, 10, 1, true, 3.16f, 0));
+        if (T == 1 || T == 4) {
+            test_cases.emplace_back(new test_router_f32(128, 2816, T, 8, 1, false, 0.0f, 0));
+        }
         for (bool two_banks : {false, true}) {
             test_cases.emplace_back(new test_moe_reduce_par(768, 10, T, two_banks));
         }
@@ -60197,6 +60237,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 248320, 1, 5120, {1, 1}, {1, 1}));
         for (int n_used : {32768, 65536}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 248320, n_used, true, 1, 1, 5120));
+        }
+    }
+
+    for (int64_t rows : { 1, 4, 512, 4096 }) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 2816, rows, 1, 1 }));
+    }
+    for (int bs : {2, 4, 8}) { // the down matrices of small experts
+        for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2816, bs, 704));
         }
     }
 

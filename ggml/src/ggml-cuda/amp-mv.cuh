@@ -35,8 +35,10 @@ enum ggml_cuda_amp_fmt {
     GGML_CUDA_AMP_FMT_K128 = 7,
     // K values in order; then per 32 values { float d, int sum } (IQ2 and IQ3 types)
     GGML_CUDA_AMP_FMT_B32 = 8,
+    // K values as they are: a second copy for a launch whose result lies on the first (amp-q8v.cu)
+    GGML_CUDA_AMP_FMT_F32 = 9,
 };
-#define GGML_CUDA_AMP_FMT_COUNT 9
+#define GGML_CUDA_AMP_FMT_COUNT 10
 #define GGML_CUDA_AMP_I2F_BIAS 0x4B400000 // the bits of 1.5*2^23, see amp-mv-types.cuh
 
 bool              ggml_cuda_amp_mv_on(int device);

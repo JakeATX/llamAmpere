@@ -107,10 +107,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      size_t kv_stream_maximum_pool_bytes,
        llama_sj_kvarn_config sj_kvarn,
                      uint32_t base_window,
-                     uint32_t base_sink) :
+                     uint32_t base_sink,
+                     uint32_t n_draft_rows) :
     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
             kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share,
-            kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes, sj_kvarn, base_window, base_sink) {
+            kv_stream_stage_bytes, kv_stream_phase_arena, kv_stream_maximum_pool_bytes, sj_kvarn, base_window, base_sink, n_draft_rows) {
 }
 
 llama_kv_cache_iswa::llama_kv_cache_iswa(
@@ -135,7 +136,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      size_t kv_stream_maximum_pool_bytes,
        llama_sj_kvarn_config sj_kvarn,
                      uint32_t base_window,
-                     uint32_t base_sink) : unified(unified) {
+                     uint32_t base_sink,
+                     uint32_t n_draft_rows) : unified(unified) {
     if (mem_other) {
         // fork: a cache that reads another context's cells (Gemma 4 assistant drafter). SJMTP: over an SJ-KVaRN main
         // cache the drafter's halves are plain caches whose shared layers are read through the SJ-KVaRN attention path
@@ -350,9 +352,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // decode-size rows; the context grows it for a prompt (SWA-GROW resize) and gives the cells back after
     const uint32_t n_ub_swa = sj_kvarn.enabled() && llama_ubloan_kv_ok(sj_kvarn, unified ? 1 : n_seq_max) && !swa_full &&
             (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) ? std::min(n_ubatch, sj_kvarn.ring_ubatch) : n_ubatch;
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ub_swa), 256);
+    // in one pool a sequence keeps its window behind its drafts until they are accepted (llama_kv_cache::prepare): room for these rows
+    // beside the windows and one ubatch, else such batches need smaller ubatches. LLAMA_SWA_DRAFT_ROOM=0 = no room
+    const uint32_t n_room = n_seq_max > 1 && !(getenv("LLAMA_SWA_DRAFT_ROOM") && atoi(getenv("LLAMA_SWA_DRAFT_ROOM")) == 0) ? std::min(n_draft_rows, n_ubatch) : 0;
+    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ub_swa + (unified ? n_room : 0)), 256);
     uint32_t size_swa_mid = has_swa_mid
-        ? GGML_PAD(std::min(size_base, hparams.n_swa_mid*(unified ? n_seq_max : 1) + n_ubatch), 256)
+        ? GGML_PAD(std::min(size_base, hparams.n_swa_mid*(unified ? n_seq_max : 1) + n_ubatch + (unified ? n_room : 0)), 256)
         : 0;
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
@@ -495,7 +500,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         const char * e = getenv("LLAMA_INKKV_SWA_SHARED");
         if (e && *e && atoi(e) != 0) {
             swa_unified = true;
-            size_swa = GGML_PAD(std::min<uint32_t>(size_base*n_seq_max, hparams.n_swa*n_seq_max + n_ubatch), 256);
+            size_swa = GGML_PAD(std::min<uint32_t>(size_base*n_seq_max, hparams.n_swa*n_seq_max + n_ubatch + n_room), 256);
             LLAMA_LOG_INFO("%s: INKKV shared SWA staging: one SWA cell pool for %u sequences (LLAMA_INKKV_SWA_SHARED=1; unset = "
                     "per-stream)\n", __func__, n_seq_max);
         }
@@ -705,17 +710,12 @@ size_t llama_kv_cache_iswa::shared_mirror_bytes() const {
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // first try simple split
-    do {
-        if (!unified) {
-            // requires equal splits, so we skip the simple split
-            break;
-        }
-
+    const auto simple = [&](const uint32_t n_ub, const llama_kv_cache::drafts mode, uint32_t & no_room) -> llama_memory_context_ptr {
         balloc.split_reset();
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
-            auto ubatch = balloc.split_simple(n_ubatch);
+            auto ubatch = balloc.split_simple(n_ub);
 
             if (ubatch.n_tokens == 0) {
                 break;
@@ -726,24 +726,26 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         if (balloc.get_n_used() < balloc.get_n_tokens()) {
             // failed to find a suitable split
-            break;
+            return nullptr;
         }
 
         auto sinfos_base = kv_base->prepare(ubatches);
         if (sinfos_base.empty()) {
-            break;
+            return nullptr;
         }
 
-        auto sinfos_swa = kv_swa->prepare(ubatches);
+        auto sinfos_swa = kv_swa->prepare(ubatches, mode);
         if (sinfos_swa.empty()) {
-            break;
+            no_room = kv_swa->drafts_no_room();
+            return nullptr;
         }
 
         llama_kv_cache::slot_info_vec_t sinfos_swa_mid;
         if (kv_swa_mid) {
-            sinfos_swa_mid = kv_swa_mid->prepare(ubatches);
+            sinfos_swa_mid = kv_swa_mid->prepare(ubatches, mode);
             if (sinfos_swa_mid.empty()) {
-                break;
+                no_room = kv_swa_mid->drafts_no_room();
+                return nullptr;
             }
             assert(sinfos_base.size() == sinfos_swa_mid.size());
         }
@@ -754,7 +756,14 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches), std::move(sinfos_swa_mid));
-    } while (false);
+    };
+
+    if (unified) { // else: requires equal splits, so we skip the simple split
+        auto res = draft_split.run(balloc.get_batch(), n_ubatch, simple);
+        if (res) {
+            return res;
+        }
+    }
 
     // INKKV v2 (several sequences): prompts get ubatches of their own (inkkv_mix_compat)
     // TREE1SEQ: keep armed trees whole in mixed batches (group equal-row sequences, never slice a tree across ubatches)

@@ -17,8 +17,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 static uint32_t float_bits(float f) {
@@ -414,6 +416,59 @@ static bool run_gpu_tests() {
         std::vector<bool> exp_fb(R, false);
 
         all_ok &= run_case("mixed_multiuser_np4_topk20_minp_topp_topk128", V, R, h, bp, refs, exp_fb, /*allow_topp_guard_fb=*/true);
+    }
+
+    // 4b. TOP_K 1..64 on kinds of rows that are hard for a threshold taken from group maxima (GGML_CUDA_AMP_TOP64=1): many ties, sorted
+    //     rows, one value everywhere, fewer finite values than K, frequent tokens first, both zeros. Random widths, rows, K and bans.
+    for (int it = 0; it < 36; ++it) {
+        const int32_t vocabs[] = { 32000, 32001, 50257, 128256, 151936, 201088, 248320, 262144, 262208 };
+        const int32_t V = vocabs[it % 9];
+        const int32_t R = 1 + (int32_t) (rng() % 8);
+        std::vector<float> h((size_t) V * R);
+        ggml_blf_batch_params bp{};
+        bp.n_rows  = R;
+        bp.out_cap = it % 3 == 2 ? GGML_BLF_MAX_KEEP : GGML_BLF_CAP_SMALL;
+        std::vector<std::vector<cand_ref>> refs(R);
+        std::vector<bool> exp_fb(R, false);
+        std::string what = "topk_le64_random";
+        for (int r = 0; r < R; ++r) {
+            float * row = h.data() + (size_t) r * V;
+            const int kind = (int) (rng() % 8);
+            what += " " + std::to_string(kind);
+            for (int i = 0; i < V; ++i) {
+                const float x = norm(rng);
+                row[i] = kind == 1 ? std::round(x) : kind == 4 ? -3.25f : kind == 5 ? -INFINITY :
+                         kind == 6 ? x - 1.2f * std::log(1.0f + i / 1000.0f) : kind == 7 ? (i & 1 ? 0.0f : -0.0f) : x;
+            }
+            if (kind == 2) { std::sort(row, row + V); }
+            if (kind == 3) { std::sort(row, row + V, std::greater<float>()); }
+            if (kind == 5) { for (int j = 0; j < 9; ++j) { row[rng() % V] = (float) j; } }
+            const int32_t K = it % 4 == 0 ? 64 : 1 + (int32_t) (rng() % 64);
+            bp.rows[r] = { r, GGML_BLF_MODE_TOP_K, K, 1, 1.0f, 0.0f, 0, 0 };
+            std::vector<int32_t> bans;
+            if (r < 4 && rng() % 2) {
+                const auto top = cpu_ref_topk(row, V, 64, {});
+                bp.rows[r].ban_off = bp.n_bans;
+                for (int j = 0; j < 8; ++j) {
+                    const int32_t id = top[(size_t) (j * 8)].id;
+                    bans.push_back(id);
+                    bp.bans[bp.n_bans++] = id;
+                }
+                bp.rows[r].ban_cnt = 8;
+            }
+            if (it % 6 == 5 && r == 0) {
+                row[rng() % V] = it % 12 == 5 ? std::numeric_limits<float>::quiet_NaN() : INFINITY;
+                exp_fb[0] = bans.empty();
+                if (!bans.empty()) { row[bans[0]] = INFINITY; }
+            }
+            if (!exp_fb[(size_t) r]) {
+                for (int i = 0; it % 6 == 5 && r == 0 && i < V; ++i) {
+                    if (std::isnan(row[i]) || (row[i] == INFINITY && i != bans[0])) { row[i] = 0.5f; }
+                }
+                refs[(size_t) r] = cpu_ref_topk(row, V, K, bans);
+            }
+        }
+        all_ok &= run_case(what.c_str(), V, R, h, bp, refs, exp_fb);
     }
 
     // 5. Microbenchmark: 8 x 262,144 (Glimmer verify) and 1 x 262,144 (Glimmer plain) and 8 x 131,072 (Nano verify)

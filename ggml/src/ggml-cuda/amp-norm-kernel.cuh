@@ -23,12 +23,54 @@ struct amp_norm_args {
     int           K;
     int           nb;         // blocks per row
     ggml_cuda_amp_pf pf;
+    // PRE only: o is not read but made here, o = o2 normed * o2_gamma + o1 normed * o1_gamma (the two halves of a layer with experts beside a dense net)
+    const float * o1;
+    const float * o1_gamma;
+    const float * o2;
+    const float * o2_gamma;
+    float         o1_eps;
+    float         o2_eps;
+    float         factor;     // of the last norm, ahead of gamma: 1 if there is none
 };
 
+// Sum of the squares of a row of which this thread has the values 4*(tid + 256*k) .., in the order of rms_norm_f32<1024> with one value per thread: its thread
+// 4*tid + e added up the values 4*tid + e + 1024*k. to: 32 floats of shared memory; the caller syncs and sums them up over a warp
+template <int V>
+static __device__ __forceinline__ void amp_norm_squares(const float4 (&v)[V], float * to) {
+    const int tid = threadIdx.x;
+    float4 t = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int k = 0; k < V; ++k) {
+        t.x += v[k].x*v[k].x;
+        t.y += v[k].y*v[k].y;
+        t.z += v[k].z*v[k].z;
+        t.w += v[k].w*v[k].w;
+    }
+#pragma unroll
+    for (int d = 4; d > 0; d >>= 1) { // its lane bits 16, 8 and 4 are bits 4, 2 and 1 of the lane here
+        t.x += __shfl_xor_sync(0xffffffffu, t.x, d);
+        t.y += __shfl_xor_sync(0xffffffffu, t.y, d);
+        t.z += __shfl_xor_sync(0xffffffffu, t.z, d);
+        t.w += __shfl_xor_sync(0xffffffffu, t.w, d);
+    }
+    if (tid % 8 == 0) {
+        to[tid/8] = (t.x + t.z) + (t.y + t.w);
+    }
+}
+
+template <int V>
+static __device__ __forceinline__ void amp_norm_read(float4 (&v)[V], const float * from, const int n4) {
+#pragma unroll
+    for (int k = 0; k < V; ++k) {
+        const int i = threadIdx.x + k*AMP_NORM_NT;
+        v[k] = i < n4 ? ((const float4 *) from)[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+}
+
 // Block b of a row writes values 1024*b .. of it. The norm needs the sum over the row: every block reads all of it (V*4 values per thread), which is cheap next to
-// scaling, rounding and storing. The sums are those of the kernels before, bit by bit: amp_act_norm with 1024 threads of four values, and rms_norm_f32<1024> with
-// one value per thread for the norm of the layer before. If an output lies on an input, all blocks of a row meet before they store.
-template <int V, int fmt, bool POST>
+// scaling, rounding and storing. The sums are those of the kernels before, bit by bit: rms_norm_f32<1024> with one value per thread for the norms of the layer
+// before and where no 8-bit activation is written, else amp_act_norm with 1024 threads of four values. If an output lies on an input, all blocks of a row meet before they store.
+template <int V, int fmt, bool POST, bool PRE>
 __launch_bounds__(AMP_NORM_NT)
 static __global__ void amp_norm_kernel(const amp_norm_args a) {
     constexpr int NT = AMP_NORM_NT;
@@ -46,42 +88,35 @@ static __global__ void amp_norm_kernel(const amp_norm_args a) {
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     __shared__ float s0[32], s1[32];
     float4 v[V];
-    const float4 * in = (const float4 *) (POST ? a.o : a.x) + row*n4;
+    if constexpr (PRE) {
+        float4 u[V], gu[V], gv[V];
+        amp_norm_read(u,  a.o1 + row*a.K, n4);
+        amp_norm_read(v,  a.o2 + row*a.K, n4);
+        amp_norm_read(gu, a.o1_gamma,     n4);
+        amp_norm_read(gv, a.o2_gamma,     n4);
+        amp_norm_squares(u, s0);
+        amp_norm_squares(v, s1);
+        __syncthreads();
+        const float fu = rsqrtf(warp_reduce_sum<32>(s0[lane])/a.K + a.o1_eps);
+        const float fv = rsqrtf(warp_reduce_sum<32>(s1[lane])/a.K + a.o2_eps);
 #pragma unroll
-    for (int k = 0; k < V; ++k) {
-        const int i = tid + k*NT;
-        v[k] = i < n4 ? in[i] : zero;
+        for (int k = 0; k < V; ++k) {
+            v[k].x = fv*v[k].x*gv[k].x + fu*u[k].x*gu[k].x;
+            v[k].y = fv*v[k].y*gv[k].y + fu*u[k].y*gu[k].y;
+            v[k].z = fv*v[k].z*gv[k].z + fu*u[k].z*gu[k].z;
+            v[k].w = fv*v[k].w*gv[k].w + fu*u[k].w*gu[k].w;
+        }
+        __syncthreads(); // both arrays are used again
+    } else {
+        amp_norm_read(v, (POST ? a.o : a.x) + row*a.K, n4);
     }
     const float4 m = ok ? ((const float4 *) a.gamma)[i0] : zero;
     if constexpr (POST) {
         float4 g[V], r[V];
-        const float4 * res = (const float4 *) a.res + row*n4;
-#pragma unroll
-        for (int k = 0; k < V; ++k) {
-            const int i = tid + k*NT;
-            g[k] = i < n4 ? ((const float4 *) a.post_gamma)[i] : zero;
-            r[k] = i < n4 ? res[i] : zero;
-        }
+        amp_norm_read(g, a.post_gamma,    n4);
+        amp_norm_read(r, a.res + row*a.K, n4);
         const float c = a.scale ? *a.scale : 1.0f;
-        // thread 4*tid + e of the 1,024 added up values 4*tid + e + 1024*k
-        float4 t = zero;
-#pragma unroll
-        for (int k = 0; k < V; ++k) {
-            t.x += v[k].x*v[k].x;
-            t.y += v[k].y*v[k].y;
-            t.z += v[k].z*v[k].z;
-            t.w += v[k].w*v[k].w;
-        }
-#pragma unroll
-        for (int d = 4; d > 0; d >>= 1) { // its lane bits 16, 8 and 4 are bits 4, 2 and 1 of the lane here
-            t.x += __shfl_xor_sync(0xffffffffu, t.x, d);
-            t.y += __shfl_xor_sync(0xffffffffu, t.y, d);
-            t.z += __shfl_xor_sync(0xffffffffu, t.z, d);
-            t.w += __shfl_xor_sync(0xffffffffu, t.w, d);
-        }
-        if (tid % 8 == 0) {
-            s0[tid/8] = (t.x + t.z) + (t.y + t.w);
-        }
+        amp_norm_squares(v, s0);
         __syncthreads();
         const float f = rsqrtf(warp_reduce_sum<32>(s0[lane])/a.K + a.post_eps);
 #pragma unroll
@@ -92,17 +127,21 @@ static __global__ void amp_norm_kernel(const amp_norm_args a) {
             v[k].w = (f*v[k].w*g[k].w + r[k].w)*c;
         }
     }
-    // thread tid + 256*j of the 1,024 added up groups of four tid + 256*(j + 4*k)
-    float p[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if constexpr (fmt == GGML_CUDA_AMP_FMT_NONE || fmt == GGML_CUDA_AMP_FMT_F32 || fmt == GGML_CUDA_AMP_FMT_F16) { // rms_norm_f32<1024> was there before
+        amp_norm_squares(v, s1);
+    } else {
+        // thread tid + 256*j of the 1,024 added up groups of four tid + 256*(j + 4*k)
+        float p[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
-    for (int k = 0; k < V; ++k) {
-        p[k & 3] += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
-    }
+        for (int k = 0; k < V; ++k) {
+            p[k & 3] += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
+        }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float t = j < V ? warp_reduce_sum<32>(p[j]) : 0.0f;
-        if (lane == 0) {
-            s1[8*j + warp] = t;
+        for (int j = 0; j < 4; ++j) {
+            const float t = j < V ? warp_reduce_sum<32>(p[j]) : 0.0f;
+            if (lane == 0) {
+                s1[8*j + warp] = t;
+            }
         }
     }
     __syncthreads();
@@ -114,8 +153,30 @@ static __global__ void amp_norm_kernel(const amp_norm_args a) {
             h = v[k];
         }
     }
-    const float4 y = make_float4(f*h.x*m.x, f*h.y*m.y, f*h.z*m.z, f*h.w*m.w);
-    if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
+    const float  q = a.factor;
+    const float4 y = make_float4(q*(f*h.x)*m.x, q*(f*h.y)*m.y, q*(f*h.z)*m.z, q*(f*h.w)*m.w);
+    if constexpr (fmt == GGML_CUDA_AMP_FMT_F16) { // as amp_mq8_act_kernel: halves with a power of two per 256 values, here those of two warps
+        __shared__ uint32_t top[8];
+        uint32_t t = max(max(__float_as_uint(y.x) & 0x7FFFFFFFu, __float_as_uint(y.y) & 0x7FFFFFFFu), max(__float_as_uint(y.z) & 0x7FFFFFFFu, __float_as_uint(y.w) & 0x7FFFFFFFu));
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            t = max(t, __shfl_xor_sync(0xffffffffu, t, d));
+        }
+        if (lane == 0) {
+            top[warp] = t;
+        }
+        __syncthreads();
+        const uint32_t e = max(max(top[warp & ~1], top[warp | 1]) >> 23, 20u);
+        const float    c = __uint_as_float((264u - e) << 23);
+        const half2    p0 = __float22half2_rn(make_float2(y.x*c, y.y*c)), p1 = __float22half2_rn(make_float2(y.z*c, y.w*c));
+        char * o = a.act + row*a.act_stride;
+        if (ok) {
+            ((uint2 *) o)[i0] = make_uint2(*(const uint32_t *) &p0, *(const uint32_t *) &p1);
+            if (tid % 64 == 0) {
+                ((float *) (o + (size_t) a.K*sizeof(half)))[i0/64] = __uint_as_float((e - 10u) << 23);
+            }
+        }
+    } else if constexpr (fmt != GGML_CUDA_AMP_FMT_NONE) {
         amp_act_store<fmt>(y, i0, ok, a.act + row*a.act_stride, a.K);
     }
     if (a.meet) {
