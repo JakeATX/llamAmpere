@@ -1318,7 +1318,7 @@ llama_kv_cache::llama_kv_cache(
                 // (not for the cache of a drafter: by then both are in place)
                 const int64_t compute_min = count_beside && !sj_kvarn.draft && !ctxs_bufs.no_alloc && llama_kv_tier_compute() > 0 ? int64_t(llama_kv_tier_compute()) + 512ll*MiB : 0;
                 const int64_t compute_slack = std::max(base_slack, compute_min - hard_res) + (sj_kvarn.draft ? 0ll : mmproj_bytes);
-                if (llama_kv_tier_auto_needs_tier(kv_b, free_after_w, hard_res, compute_slack, has_sub_ctx_ceiling)) {
+                if (llama_kv_tier_auto_needs_tier(kv_b, free_after_w, hard_res, compute_slack, has_sub_ctx_ceiling, llama_kv_tier_fit_short())) {
                     kv_tier_auto_engage = true;
                     tight_dev = pdev;
                     tight_kv_bytes = kv_b;
@@ -1363,7 +1363,7 @@ llama_kv_cache::llama_kv_cache(
                 if (kv_tier_auto_engage) {
                     LLAMA_LOG_INFO("%s: [KV-TIER] auto-engaged on %s (%s: full KV %.1f MiB + reserve/compute %.1f MiB vs %.1f MiB free)\n",
                             __func__, ggml_backend_dev_name(tight_dev),
-                            has_sub_ctx_ceiling ? "sub-context GPU KV ceiling" : "requested context exceeds VRAM",
+                            has_sub_ctx_ceiling ? "sub-context GPU KV ceiling" : llama_kv_tier_fit_short() ? "no room for all of it in the memory fit" : "requested context exceeds VRAM",
                             double(tight_kv_bytes) / (1024.0 * 1024.0),
                             double(tight_guard_bytes) / (1024.0 * 1024.0),
                             double(tight_free_bytes) / (1024.0 * 1024.0));

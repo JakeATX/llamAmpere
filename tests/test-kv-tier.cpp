@@ -4069,6 +4069,10 @@ static void test_bugbash_auto_engage_windows_and_debounce() {
         CHECK( llama_kv_tier_auto_needs_tier(6800 * MiB, 7800 * MiB, 1024 * MiB, 768 * MiB, /*sub_ctx=*/false));
         CHECK(!llama_kv_tier_auto_needs_tier(3500 * MiB, 5000 * MiB, 500 * MiB, 768 * MiB, /*sub_ctx=*/false));
         CHECK( llama_kv_tier_auto_needs_tier(500 * MiB, 12 * GiB, 1024 * MiB, 768 * MiB, /*sub_ctx=*/true));
+        // 600 MiB beyond this limit, but the fit wants 1,024 MiB free beside 1,600 MiB of compute buffers: 440 short
+        CHECK(!llama_kv_tier_auto_needs_tier(8000 * MiB, 10184 * MiB, 560 * MiB, 1024 * MiB, /*sub_ctx=*/false));
+        CHECK( llama_kv_tier_auto_needs_tier(8000 * MiB, 10184 * MiB, 560 * MiB, 1024 * MiB, /*sub_ctx=*/false, /*fit_short=*/true));
+        CHECK(!llama_kv_tier_auto_needs_tier(0, 10184 * MiB, 560 * MiB, 1024 * MiB, /*sub_ctx=*/false, /*fit_short=*/true));
     }
 
     // 3. Stage 3 WDDM jitter debounce:

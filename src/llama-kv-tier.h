@@ -1743,18 +1743,23 @@ static inline void llama_kv_tier_resolve_mode(
 // whenever the full requested context fits cleanly in available VRAM alongside weights + compute +
 // hard VRAM reserve. Engage Dynamic Tiered KV ONLY when:
 //   (1) full requested KV exceeds available post-weights VRAM minus reserve and compute slack, OR
-//   (2) a sub-context GPU KV ceiling (--kv-gpu-tokens < n_ctx) was selected to preserve MoE expert cache.
+//   (2) a sub-context GPU KV ceiling (--kv-gpu-tokens < n_ctx) was selected to preserve MoE expert cache, OR
+//   (3) the memory fit, which keeps its own margin, found no room for the whole cache (llama_kv_tier_set_fit_short).
 static inline bool llama_kv_tier_auto_needs_tier(
         int64_t full_kv_bytes,
         int64_t free_after_weights_bytes,
         int64_t hard_reserve_bytes,
         int64_t compute_slack_bytes,
-        bool    has_sub_ctx_ceiling) {
+        bool    has_sub_ctx_ceiling,
+        bool    fit_short = false) {
     if (has_sub_ctx_ceiling) {
         return true;
     }
     if (full_kv_bytes <= 0 || free_after_weights_bytes < 0) {
         return false;
+    }
+    if (fit_short) {
+        return true;
     }
     const int64_t res   = std::max<int64_t>(0, hard_reserve_bytes);
     const int64_t slack = std::max<int64_t>(0, compute_slack_bytes);

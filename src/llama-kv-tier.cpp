@@ -155,6 +155,16 @@ size_t llama_kv_tier_compute() {
     return g_kv_tier_compute.load(std::memory_order_acquire);
 }
 
+static std::atomic<bool> g_kv_tier_fit_short{false};
+
+void llama_kv_tier_set_fit_short(bool on) {
+    g_kv_tier_fit_short.store(on, std::memory_order_release);
+}
+
+bool llama_kv_tier_fit_short() {
+    return g_kv_tier_fit_short.load(std::memory_order_acquire);
+}
+
 void llama_kv_tier_set_test_force_override(int mode) {
     g_kv_tier_test_force_override.store(mode, std::memory_order_release);
 }
