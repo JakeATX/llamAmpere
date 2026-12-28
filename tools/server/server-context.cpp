@@ -5654,6 +5654,11 @@ private:
         }
 
         const bool has_mmproj = !params_base.mmproj.path.empty();
+        // without this the type of the file stays unknown and the server would start without drafts
+        if (const std::string why = common_draft_file_error(params_base); !why.empty()) {
+            SRV_ERR("draft model '%s' (-md) cannot be used: %s\n", params_base.speculative.draft.named_file.c_str(), why.c_str());
+            return false;
+        }
         if (params_base.speculative.has_dft()) {
             // a draft file (-md) is only used by the draft-model speculative types; with none of them
             // (e.g. --spec-type none, or n-gram types only) it would be loaded and never used. An MTP head file

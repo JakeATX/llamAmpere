@@ -3072,6 +3072,36 @@ static void test(void) {
 #endif
 
     {
+        printf("test-arg-parser: test a draft file that cannot be used\n\n");
+        const auto dir = std::filesystem::temp_directory_path() / "llama_test_draft_file";
+        std::filesystem::create_directories(dir);
+        const std::string good = (dir / "good.gguf").string(), cut = (dir / "cut.gguf").string(), missing = (dir / "missing.gguf").string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen2");
+        assert(gguf_write_to_file(g, good.c_str(), true));
+        gguf_free(g);
+        std::ofstream(cut, std::ios::binary) << "GGUF";
+        const auto error = [&](const std::string & file) {
+            std::vector<std::string> args = { "binary_name", "-m", good };
+            if (!file.empty()) {
+                args.insert(args.end(), { "-md", file });
+            }
+            common_params p;
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            return common_draft_file_error(p);
+        };
+        assert(error("").empty());
+        assert(error(good).empty());
+        assert(error(dir.string()).empty());
+        assert(error(missing).find("opened") != std::string::npos);
+        assert(error(cut).find("GGUF") != std::string::npos);
+        common_params found; // named by a preset or found beside the model: a warning at most, as before
+        found.speculative.draft.mparams.path = missing;
+        assert(common_draft_file_error(found).empty());
+        std::filesystem::remove_all(dir);
+    }
+
+    {
         printf("test-arg-parser: test qwen4exp SJ-KVaRN 4/4 default & server n_parallel_explicit\n\n");
         const auto tmp_dir = std::filesystem::temp_directory_path() / "llama_test_q4_kv44";
         std::filesystem::create_directories(tmp_dir);

@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -569,6 +570,24 @@ std::string common_arch_of_model(const std::string & path) {
     std::string arch = common_get_gguf_info(path).arch;
     cache[path] = arch;
     return arch;
+}
+
+std::string common_draft_file_error(const common_params & params) {
+    const auto & d = params.speculative.draft;
+    if (d.named_file.empty() || d.mparams.path != d.named_file) {
+        return {};
+    }
+    std::error_code ec;
+    if (std::filesystem::is_directory(d.named_file, ec)) {
+        return {}; // a model folder: the loader checks it
+    }
+    if (!std::ifstream(d.named_file, std::ios::binary)) {
+        return "it cannot be opened";
+    }
+    if (std::filesystem::path(d.named_file).extension() == ".gguf" && common_arch_of_model(d.named_file).empty()) {
+        return "it is not a complete GGUF model";
+    }
+    return {};
 }
 
 size_t common_arch_min_gpu_total_mib(const common_params & params) {
