@@ -20,6 +20,7 @@
 // up_gate and the later readers, and the expression is dsv4_hc_post_f32<false>'s, so h is the same float bit for bit.
 
 #include "hc-fused.cuh"
+#include "ctx-slots.cuh"
 #include "hc-q4p.cuh"
 #include "hc-q8-exact.cuh"
 #include "hc-q8-dp4a.cuh"
@@ -30,9 +31,7 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 static constexpr int HCF_CHUNK      = 512;  // columns per split-K chunk; n_embd must be a multiple
 static constexpr int HCF_DOWN_WARPS_DEF = 8;
@@ -1350,34 +1349,13 @@ static int hcf_cnt_slot(const ggml_backend_cuda_context & ctx) {
     if (!hcf_fused_finish_enabled()) {
         return -1;
     }
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;  // one numbering for all devices: virtual devices may share a GPU (and its counters)
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    int slot = -1;
-    if (next < HCF_CNT_SLOTS) {
-        slot = next++;
-    }
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("hcf_cnt_slot", HCF_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 static int hcf_owner_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < HCF_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("hcf_owner_cnt_slot", HCF_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 template <int T>
@@ -1670,17 +1648,8 @@ static void hcf_down_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
 
 // [MOEGAP HCUPQ8] counter slot of a backend context for the q8 epilogue (-1: none left)
 static int hcf_up_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < HCF_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("hcf_up_cnt_slot", HCF_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 template <int T, int PRE>

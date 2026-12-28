@@ -2,6 +2,7 @@
 // (GGML_CUDA_Q4P_GDNR=1|check, default off; 0-ULP bit-identical to gated_delta_net_cuda + rms_norm_rows_f32).
 
 #include "gdn-q4p.cuh"
+#include "ctx-slots.cuh"
 #include "convert.cuh"
 #include "gated_delta_net_v16.cuh"
 #include "ggml-impl.h"
@@ -17,10 +18,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <string>
 #include <type_traits>
-#include <unordered_map>
 #include <vector>
 
 static constexpr int Q4P_GDNR_MAX_T     = 8;
@@ -101,17 +100,8 @@ int64_t ggml_cuda_q4p_gdnr_norm_count() {
 }
 
 int ggml_cuda_q4p_gdnr_cnt_slot(const ggml_backend_cuda_context & ctx) {
-    static std::mutex mtx;
-    static std::unordered_map<const void *, int> slots;
-    static int next = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(&ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    const int slot = next < Q4P_GDNR_CNT_SLOTS ? next++ : -1;
-    slots[&ctx] = slot;
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("ggml_cuda_q4p_gdnr_cnt_slot", Q4P_GDNR_CNT_SLOTS);
+    return slots.get(&ctx);
 }
 
 // ============================================================================

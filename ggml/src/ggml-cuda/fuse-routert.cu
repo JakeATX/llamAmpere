@@ -1,10 +1,9 @@
 #include "fuse-routert.cuh"
+#include "ctx-slots.cuh"
 #include "routert-fast.cuh"
 #include "topk-moe-device.cuh"
 #include "mu-groups.cuh"
 
-#include <mutex>
-#include <unordered_map>
 
 #define ROUTERT_BLOCK     256
 #define ROUTERT_MAX_SLOTS 64
@@ -112,19 +111,8 @@ k_fuse_routert(const nv_bfloat16 * w_ptr, const float * y_ptr, float * logits, f
 }
 
 static int routert_slot(const ggml_backend_cuda_context * ctx) {
-    static std::mutex                            mtx;
-    static std::unordered_map<const void *, int> slots;
-    std::lock_guard<std::mutex> lock(mtx);
-    const auto it = slots.find(ctx);
-    if (it != slots.end()) {
-        return it->second;
-    }
-    if (slots.size() >= ROUTERT_MAX_SLOTS) {
-        return -1;
-    }
-    const int slot = (int) slots.size();
-    slots.emplace(ctx, slot);
-    return slot;
+    static ggml_cuda_slot_table & slots = *new ggml_cuda_slot_table("routert_slot", ROUTERT_MAX_SLOTS);
+    return slots.get(ctx);
 }
 
 struct routert_launch_args {
