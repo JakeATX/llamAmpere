@@ -66,7 +66,7 @@ int main(int argc, char ** argv) {
         };
 
         for (const int n_seq : { 2, 3, 4 }) {
-            for (const uint32_t n_ubatch : { 64u, 96u, 128u, 512u }) {
+            for (const uint32_t n_ubatch : { 32u, 64u, 96u, 128u, 512u }) { // 32: 24 new tokens each, as replies and short turns; else a whole message each
                 if (want_fault && (n_seq != 3 || n_ubatch != 64)) {
                     continue;
                 }
@@ -99,8 +99,9 @@ int main(int argc, char ** argv) {
                     wrong  += d/m > 0.01;
                     largest = std::max(largest, d/m);
                 };
-                for (int first = 0; ok && first < n; first += n/2) {
-                    ok = decode(pool.get(), text, all, first, n/2, check);
+                const int step = n_ubatch == 32 ? 24 : n/2;
+                for (int first = 0; ok && first < n; first += step) {
+                    ok = decode(pool.get(), text, all, first, std::min(step, n - first), check);
                 }
                 printf("%s: window %d, %d sequences in one stream, n_ubatch %u: %d of %d rows wrong, largest relative logit difference %.6f\n",
                         ok && wrong == 0 ? "ok  " : "FAIL", window, n_seq, n_ubatch, wrong, n_seq*n, largest);
