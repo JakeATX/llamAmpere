@@ -2478,6 +2478,32 @@ struct server_slot {
         }
         const double ms = (ggml_time_us() - t0) / 1000.0;
 
+        if (server_idle_save::check_env()) {
+            // back in the slot it came from: no byte may differ. In another one the slot number of every cell does, and with a split
+            // F16 cache the cell counts of the slots stand in another order in front, so everything behind them is shifted
+            for (const bool d : { false, true }) {
+                const size_t    n    = d ? best->n_dft : best->n_tgt;
+                const uint8_t * want = pool.at(best->off + (d ? best->n_tgt : 0));
+                if (n == 0) {
+                    continue;
+                }
+                std::vector<uint8_t> got(n);
+                const size_t w     = llama_state_seq_get_size_ext(d ? ctx_dft : ctx_tgt, id, 0);
+                const size_t r     = w == n ? llama_state_seq_get_data_ext(d ? ctx_dft : ctx_tgt, got.data(), n, id, 0) : 0;
+                size_t       diff  = 0;
+                size_t       first = n;
+                size_t       last  = 0;
+                for (size_t i = 0; r == n && i < n; ++i) {
+                    if (got[i] != want[i]) {
+                        first = std::min(first, i);
+                        last  = i;
+                        diff++;
+                    }
+                }
+                SLT_WRN(*this, "restore check (%s): %zu bytes, read back %zu, %zu differ (first %zu, last %zu)\n", d ? "draft" : "target", n, r, diff, first, last);
+            }
+        }
+
         const int    n_tok   = best->prompt.n_tokens();
         const size_t n_bytes = best->n_span();
         const double idle_s  = (ggml_time_us() - best->t_parked_us) / 1e6;
@@ -7337,7 +7363,7 @@ private:
                 // recently used idle slots park (and clear) until it fits. Flag off, a RAM cache restore into a full pool
                 // fails with "failed to find N available cells" and the conversation is read again.
                 const auto park_make_room = [&](size_t need) {
-                    make_kv_room(ret, need, true);
+                    make_kv_room(ret, need, true, idle_save.mode > 0);
                 };
 
                 const int32_t req_loop_passes = resolve_task_loop_passes(task.params);
@@ -7350,7 +7376,7 @@ private:
                 std::function<void(size_t)> ram_make_room;
                 if (server_restore_order_enabled() && (park_pool || (params_base.cache_idle_slots &&
                         params_base.kv_unified && params_base.slot_ctx.empty()))) {
-                    ram_make_room = [&](size_t need) { make_kv_room(ret, need, park_pool != nullptr); };
+                    ram_make_room = [&](size_t need) { make_kv_room(ret, need, park_pool != nullptr, idle_save.mode > 0); };
                 }
                 if (park_res < 0 || (park_res == 0 && !ret->prompt_load(*prompt_cache, task.tokens, req_loop_passes, ram_make_room))) {
                     ret->prompt_clear();
@@ -8589,12 +8615,26 @@ private:
         make_kv_room(&ret, need, park_pool != nullptr);
     }
 
+    // the RAM cache already holds this whole prompt (prompt_save returns no entry then): clearing loses nothing
+    bool ram_covers(const server_prompt & p) const {
+        for (const auto & st : prompt_cache->states) {
+            if ((size_t) st.prompt.tokens.get_common_prefix(p.tokens) == p.tokens.size() &&
+                    (st.prompt.loop_passes <= 0 || p.loop_passes <= 0 || st.prompt.loop_passes == p.loop_passes)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // free cells of a unified KV pool for a restore of `need` tokens into `ret`: the least recently used idle slots (not
     // `ret`) are saved, into the park pool when `park` (the RAM prompt cache when it does not take them) else the RAM
     // prompt cache, and cleared, until the other slots fit next to `need`. A slot is cleared only once a copy exists.
     // Counted as CB admission counts (LLAMA_SERVER_CB=1: busy slots by their claim, pool = CB pool cells); otherwise cells
     // held now against n_ctx (the paged capacity when smaller). No-op without a unified pool, with --slot-ctx, or when it fits.
-    void make_kv_room(server_slot * ret, size_t need, bool park) {
+    // `last_resort` (background save, a restore only): when no idle slot can be saved any more, the least recently used ones are
+    // cleared without a copy, if that makes the room. Otherwise the restore fails, its chat is read again, and that needs the
+    // same cells: an idle slot would be purged then, and both chats would be lost.
+    void make_kv_room(server_slot * ret, size_t need, bool park, bool last_resort = false) {
         if (!params_base.kv_unified || !params_base.slot_ctx.empty() || !prompt_cache || (park && !park_pool)) {
             return;
         }
@@ -8602,20 +8642,12 @@ private:
         const uint32_t cap_pos   = llama_elastic_kv_capacity_pos(ctx_tgt);
         const size_t   n_ctx_all = cb_pool > 0 ? (size_t) cb_pool
                                  : (cap_pos > 0 ? std::min<size_t>(llama_n_ctx(ctx_tgt), cap_pos) : (size_t) llama_n_ctx(ctx_tgt));
-        // the RAM cache already holds this whole prompt (prompt_save returns no entry then): clearing loses nothing
-        const auto ram_covers = [&](const server_prompt & p) {
-            for (const auto & st : prompt_cache->states) {
-                if ((size_t) st.prompt.tokens.get_common_prefix(p.tokens) == p.tokens.size() &&
-                        (st.prompt.loop_passes <= 0 || p.loop_passes <= 0 || st.prompt.loop_passes == p.loop_passes)) {
-                    return true;
-                }
-            }
-            return false;
-        };
         std::unordered_set<const server_slot *> kept; // idle slots that could not be saved: never cleared, the next one is tried
         for (;;) {
             size_t used = 0;
+            size_t used_kept = 0;
             server_slot * pick = nullptr;
+            server_slot * pick_kept = nullptr;
             for (auto & o : slots) {
                 if (&o == ret) {
                     continue;
@@ -8629,6 +8661,18 @@ private:
                         (pick == nullptr || o.t_last_used < pick->t_last_used)) {
                     pick = &o;
                 }
+                if (kept.count(&o) != 0) {
+                    used_kept += o.prompt.n_tokens();
+                    if (pick_kept == nullptr || o.t_last_used < pick_kept->t_last_used) {
+                        pick_kept = &o;
+                    }
+                }
+            }
+            if (used + need > n_ctx_all && pick == nullptr && pick_kept != nullptr && last_resort && used - used_kept + need <= n_ctx_all) {
+                SLT_WRN(*pick_kept, "cleared without a copy (%d tokens, no room to keep it) for a restore of %zu tokens\n", pick_kept->prompt.n_tokens(), need);
+                kept.erase(pick_kept);
+                pick_kept->prompt_clear();
+                continue;
             }
             if (used + need <= n_ctx_all || pick == nullptr) {
                 return;
@@ -8736,6 +8780,38 @@ private:
             return res;
         }
 
+        // background save: idle slots were not saved when the running requests started. The longest unused one that the pool or
+        // the RAM cache takes is saved and cleared; only when none can be kept does the purge below make the room, because
+        // without it a reply that is being written would end
+        if (idle_save.mode > 0 && prompt_cache) {
+            std::vector<server_slot *> idle;
+            for (auto & slot : slots) {
+                if (!slot.is_processing() && slot.prompt.n_tokens() > 0 && (params_base.slot_ctx.empty() || slot.ctx_shared ||
+                        !(slot_ctx_share_budget > 0 || (slot.n_ctx == n_ctx_slot() && n_ctx_slot_min() < n_ctx_slot())))) {
+                    idle.push_back(&slot);
+                }
+            }
+            std::sort(idle.begin(), idle.end(), [](const auto * a, const auto * b) { return a->t_last_used < b->t_last_used; });
+            for (auto * slot : idle) {
+                bool covered = false;
+                bool saved   = false;
+                if (park_pool && server_park_idle_enabled()) {
+                    idle_save_finish(*slot);
+                    saved = slot->park_save(*park_pool, prompt_cache.get(), "idle slot under KV pool pressure", &covered) != 0 || covered;
+                    park_pool->n_idle_park += saved;
+                }
+                if (!saved && slot->prompt_save(*prompt_cache, true) != nullptr) {
+                    prompt_cache->update();
+                    saved = true;
+                }
+                if (saved || ram_covers(slot->prompt)) {
+                    SLT_WRN(*slot, "saved and cleared (%d tokens) to make KV room\n", slot->prompt.n_tokens());
+                    slot->prompt_clear();
+                    return true;
+                }
+            }
+        }
+
         // [PARK] MEGAK3-PARK policy B: under KV pool pressure the least recently used idle slot parks its
         // conversation in the pinned pool before it is cleared (flag off: the purge below, unchanged)
         if (park_pool && server_park_idle_enabled()) {
@@ -8777,9 +8853,6 @@ private:
                     SRV_WRN("--slot-ctx: KV pool full, NOT purging reserved slot %d (cap %d, %zu tokens)\n",
                             slot.id, slot.n_ctx, slot.prompt.tokens.size());
                     continue;
-                }
-                if (idle_save.mode > 0 && prompt_cache && slot.prompt_save(*prompt_cache, true) != nullptr) {
-                    prompt_cache->update(); // it was not saved when the running requests started
                 }
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 

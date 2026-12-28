@@ -14,6 +14,7 @@
 //                              (attention then no longer runs over its cells; the chat comes back from host memory)
 //   LLAMA_SERVER_PARK_MIB=N    pool size; unset = chosen here, 0 = no pool: idle slots stay, saves happen when room is needed
 //   LLAMA_SERVER_SAVE_IDLE_TEST=kib,ms,check   tests: piece size, pause after each piece, compare each copy with a one-go copy
+//                              and each restored chat with its copy
 
 #include <algorithm>
 #include <cstdint>
@@ -62,6 +63,16 @@ struct server_idle_save {
             pause_ms = std::max(0, ms);
             check    = ck != 0;
         }
+    }
+
+    // LLAMA_SERVER_SAVE_IDLE_TEST=...,1 is set: also read a chat back after its restore from the pool
+    static bool check_env() {
+        static const bool on = [] {
+            server_idle_save s;
+            s.read_env();
+            return s.check;
+        }();
+        return on;
     }
 
     // most the pool may take when no size was given: an eighth of the RAM, at most 8 GiB, at most a quarter of what is free and

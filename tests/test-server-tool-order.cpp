@@ -109,6 +109,15 @@ int main() {
         m.note("p", "f", R"({"b": 2, "c": 3, "a": 1})"); // models that number their calls reuse an id
         check("id used twice", m, "p", "f", R"({"b":2,"a":1,"c":3})", R"({"b":2,"a":1,"c":3})");
     }
+    {   // an order that belongs to another structure (two contents with one hash) is refused, never applied in part
+        const std::string s = R"({"a":{"c":1,"b":2},"d":[{"f":1,"e":2}]})";
+        for (const std::vector<uint32_t> & order : std::vector<std::vector<uint32_t>> { {}, { 0 }, { 0, 1, 1 }, { 0, 1, 1, 0, 2, 0 }, { 0, 0, 1, 0, 1, 0 }, { 5, 0, 1, 0, 1, 0 }, { 0, 1, 1, 0, 1, 0, 0, 1 } }) {
+            server_tool_order::node root;
+            size_t at = 0;
+            if (server_tool_order::parser(s).object(root)) { server_tool_order::arrange(s, root, order, at); }
+            if (at == order.size()) { printf("FAIL foreign order of %zu taken\n", order.size()); n_fail++; }
+        }
+    }
     {   // the oldest calls leave
         memory m(100);
         for (int i = 0; i < 1000; ++i) { m.note("i" + std::to_string(i), "f", "{\"b\": " + std::to_string(i) + ", \"a\": 0}"); }

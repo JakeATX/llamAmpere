@@ -244,7 +244,21 @@ inline std::string arrange(const std::string & t, const node & n, const std::vec
     std::vector<uint32_t> from(m); // place in the text -> member that goes there
     for (size_t i = 0; i < m; ++i) { from[i] = (uint32_t) i; }
     if (n.kind == '{' && m > 1) {
-        for (size_t k = 0; k < m; ++k) { from[order[at + k]] = n.sorted[k]; }
+        // two different structures with one hash: the order does not belong to this text
+        std::vector<bool> seen(m);
+        bool ok = at <= order.size() && m <= order.size() - at;
+        for (size_t k = 0; ok && k < m; ++k) {
+            const uint32_t to = order[at + k];
+            ok = to < m && !seen[to];
+            if (ok) {
+                seen[to] = true;
+                from[to] = n.sorted[k];
+            }
+        }
+        if (!ok) {
+            at = SIZE_MAX;
+            return "";
+        }
         at += m;
     }
     std::vector<std::string> piece(m);
@@ -333,6 +347,7 @@ public:
         }
         size_t at = 0;
         const std::string body = arrange(args, root, order, at);
+        if (at != order.size()) { return false; }
         args = args.substr(0, root.beg) + body + args.substr(root.end);
         return true;
     }
