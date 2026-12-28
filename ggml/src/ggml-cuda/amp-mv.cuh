@@ -89,6 +89,8 @@ struct ggml_cuda_amp_qkv_item {
     int                 norm; // with gamma: 1 the launch applies the norm (cache rows), 2 dst holds rotated gamma*x and amp-attn, the only reader, applies 1/rms,
                               // 3 the launch applies the norm (F32 row)
     bool                hadamard; // heads of 128: the 128-point rotation of the SJ-KVaRN cache behind the rest; dst is a SET_ROWS node in F16 or Q8_0
+    bool                f32 = false; // a Q8_0 weight whose product takes x itself (amp-qkv-f32.cu)
+    bool                plain_norm = false; // an RMS norm over each head without weights, no rotation, stored in the cache
 };
 // scratch of one context, kept: a later launch reads it. sq: sums of the squares of each pair of rows (Q, then K), raw: Q and K ahead of 1/rms, K and V
 // ahead of the Hadamard rotation, count: finished pairs per head of these, zero between launches

@@ -22078,6 +22078,13 @@ static bool ggml_cuda_amp_keeps_q8a16(const ggml_tensor * w) {
     return w->type == GGML_TYPE_Q8_0 && ggml_cuda_q8a16_enabled();
 }
 
+// GGML_CUDA_AMP_QKV_F32=1 (off until measured): Q, K and V of one token in one launch also with Q8_0 weights without a bias, with heads of 256 and 512, with a norm of V, and
+// Q alone with its norm and rotation (layers that read the cache of another one)
+static bool ggml_cuda_amp_qkv_f32_on() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_QKV_F32"); return e && *e && atoi(e) != 0; }();
+    return on;
+}
+
 struct ggml_cuda_amp_group_item {
     ggml_tensor * mm;
     ggml_tensor * add;  // bias ADD right after mm, or nullptr
@@ -22123,7 +22130,7 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
             return false;
         }
     }
-    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w);
+    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 && ggml_cuda_amp_qkv_f32_on());
 }
 
 // node j may run before nodes [first, j): it reads none of them and none of them may write memory it reads.
@@ -22244,13 +22251,23 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
         if (k == n || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_amp_one_use(cgraph, cur_i[k])) {
             break;
         }
+        if (with_norm && node->op == GGML_OP_RMS_NORM && ggml_cuda_amp_qkv_f32_on() && it[k].gamma == nullptr && it[k].rope == 0 && !it[k].plain_norm && node->type == GGML_TYPE_F32 &&
+                !(j + 1 < cgraph->n_nodes && cgraph->nodes[j + 1]->op == GGML_OP_MUL) && ggml_is_contiguous(node) && node->ne[0]*node->ne[1] == it[k].w->ne[1]) {
+            it[k].plain_norm = true; // V of a Gemma 4 layer
+            it[k].eps        = ggml_get_op_params_f32(node, 0);
+            it[k].dst        = node;
+            cur[k]           = node;
+            cur_i[k]         = j;
+            last             = j + 1;
+            continue;
+        }
         if (with_norm && node->op == GGML_OP_RMS_NORM && it[k].gamma == nullptr && it[k].rope == 0 && j + 1 < cgraph->n_nodes) {
             ggml_tensor * mul = cgraph->nodes[j + 1];
             const ggml_tensor * gamma = mul->op == GGML_OP_MUL ? mul->src[mul->src[0] == node ? 1 : 0] : nullptr;
             const int64_t D = node->ne[0];
             if (gamma == nullptr || (mul->src[0] != node && mul->src[1] != node) || !ggml_node_has_n_uses(cgraph, j, 1) || (mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
                     node->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(node, mul) || !ggml_is_contiguous(node) || !ggml_is_contiguous(mul) ||
-                    (D != 64 && D != 128) || D*node->ne[1] != it[k].w->ne[1] || ggml_nelements(gamma) != D || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) ||
+                    (D != 64 && D != 128 && !(ggml_cuda_amp_qkv_f32_on() && (D == 256 || D == 512))) || D*node->ne[1] != it[k].w->ne[1] || ggml_nelements(gamma) != D || gamma->type != GGML_TYPE_F32 || !ggml_is_contiguous(gamma) ||
                     gamma->buffer == nullptr || !ggml_backend_buffer_is_cuda(gamma->buffer) || ggml_backend_buffer_get_usage(gamma->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
                 break;
             }
@@ -22297,7 +22314,7 @@ static int ggml_cuda_amp_group_tail(const ggml_cgraph * cgraph, int end, const g
             continue;
         }
         if (node->op == GGML_OP_TURBO_WHT) { // K and V of an SJ-KVaRN cache, in groups of 128
-            if ((it[k].gamma != nullptr && (it[k].rope == 0 || rope.n_dims != 128)) || it[k].hadamard || node->type != GGML_TYPE_F32 || node->src[1] != nullptr || ggml_get_op_params_i32(node, 0) != 0 ||
+            if ((it[k].gamma != nullptr && (it[k].rope == 0 || rope.n_dims != 128)) || it[k].plain_norm || it[k].hadamard || node->type != GGML_TYPE_F32 || node->src[1] != nullptr || ggml_get_op_params_i32(node, 0) != 0 ||
                     ggml_get_op_params_i32(node, 4) != 128 || node->ne[0] % 128 != 0 || node->ne[2] != 1 || node->ne[3] != 1 || !ggml_is_contiguous(node) ||
                     (rope_node != nullptr && (rope.n_dims > 128 || 128 % rope.n_dims != 0)) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_KVW) ||
                     rotated + ggml_nelements(node) > std::min<int64_t>(GGML_CUDA_AMP_QK_ROWS, 128*GGML_CUDA_AMP_QK_HEADS)) {
@@ -22350,6 +22367,19 @@ static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, con
     int64_t rows   = 0;
     for (int k = 0; k < m.n; ++k) {
         ggml_cuda_amp_qkv_item & it = m.it[k];
+        if (it.plain_norm) {
+            const ggml_tensor * node = nullptr;
+            for (int j = start; j < m.end && node == nullptr; ++j) { // its head size
+                node = cgraph->nodes[j]->op == GGML_OP_RMS_NORM && ggml_nelements(cgraph->nodes[j]) == it.w->ne[1] && ggml_get_op_params_f32(cgraph->nodes[j], 0) == it.eps &&
+                    j + 1 < cgraph->n_nodes && cgraph->nodes[j + 1]->op != GGML_OP_MUL ? cgraph->nodes[j] : nullptr;
+            }
+            if (it.idx == nullptr || node == nullptr || node->ne[0] != m.rope.n_dims || it.w->ne[1] > GGML_CUDA_AMP_QK_HEADS*(int64_t) m.rope.n_dims) {
+                return false;
+            }
+            rows   += it.w->ne[1];
+            it.norm = 1;
+            continue;
+        }
         if (it.gamma == nullptr) {
             if (it.rope != 0) {
                 return false;
@@ -22375,6 +22405,14 @@ static bool ggml_cuda_amp_group_norms(const ggml_backend_cuda_context & ctx, con
     }
     if (q == nullptr || rows > GGML_CUDA_AMP_QK_ROWS) {
         return false;
+    }
+    if (m.rope.n_dims > 128 || (ggml_cuda_amp_qkv_f32_on() && m.n == 1)) {
+        for (int k = 0; k < m.n; ++k) {
+            if (&m.it[k] == q) {
+                m.it[k].norm = 3;
+            }
+        }
+        return std::none_of(m.it, m.it + m.n, [](const ggml_cuda_amp_qkv_item & it) { return it.hadamard; });
     }
     bool rotated = false;
     for (int k = 0; k < m.n; ++k) {
@@ -22438,6 +22476,7 @@ static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const 
     for (;;) {
         for (int k = 0; k < m.n; ++k) {
             m.it[k] = { m.g[k].mm->src[0], m.g[k].bias, m.g[k].out, nullptr, 0, nullptr, 0.0f, 0, false };
+            m.it[k].f32 = m.g[k].add == nullptr && ggml_cuda_amp_keeps_q8a16(m.it[k].w);
         }
         const int most = limit;
         m.end = ggml_cuda_amp_group_tail(cgraph, first, m.g, m.it, m.n, m.rope, m.norm, limit);
@@ -22450,7 +22489,7 @@ static bool ggml_cuda_amp_group_at(const ggml_backend_cuda_context & ctx, const 
         }
         bool any = false;
         for (int k = 0; k < m.n; ++k) {
-            any |= m.it[k].gamma != nullptr;
+            any |= m.it[k].gamma != nullptr || m.it[k].plain_norm;
         }
         if (!any) {
             m.norm = false;
@@ -22544,10 +22583,14 @@ static void ggml_cuda_amp_group_log(const ggml_cuda_amp_group_match & m) {
 static int ggml_cuda_try_fuse_amp_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
     ggml_cuda_amp_group_match m;
     if (!ggml_cuda_amp_mv_on(ctx.device) || !ggml_cuda_amp_part_on(GGML_CUDA_AMP_PART_GROUP) || ctx.curr_stream_no != 0 ||
-            !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_group_at(ctx, cgraph, i, 2, m)) {
+            !ctx.stream_context().concurrent_events.empty() || !ggml_cuda_amp_group_at(ctx, cgraph, i, ggml_cuda_amp_qkv_f32_on() ? 1 : 2, m)) {
         return 0;
     }
-    if (m.tail) {
+    const bool f32 = std::any_of(m.it, m.it + m.n, [](const ggml_cuda_amp_qkv_item & it) { return it.f32; });
+    if (m.n == 1 && !m.norm) { // a product alone gains only with its norm and rotation
+        return 0;
+    }
+    if (m.tail || f32) {
         ggml_cuda_amp_pf_set(ggml_cuda_amp_next_read(ctx, cgraph, m.end, -1, -1));
         ggml_cuda_amp_qkv(ctx, cgraph->nodes[i]->src[1], m.it, m.n, m.rope);
         for (int k = 0; k < m.n; ++k) {
