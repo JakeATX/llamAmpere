@@ -93,6 +93,8 @@ struct llama_context::b1_warm_job {
 #include <unordered_map>
 #include <mutex>
 #include <condition_variable>
+#include <future>
+#include <map>
 #include <thread>
 #include <vector>
 
@@ -3936,6 +3938,7 @@ llama_context::~llama_context() {
     if (gdn_fold.galloc) { ggml_gallocr_free(gdn_fold.galloc); gdn_fold.galloc = nullptr; }
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
+    for (auto & c : ckpt_async) { if (c.pending && c.landing) { llama_state_seq_landing_wait(c.landing); } } // [CKPT_LAND]
     for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
     pf_upload.free_all(sched.get()); // [PF-WAVE1] drain & free pinned upload staging before backends go away
     if (ink_stream) {
@@ -6996,7 +6999,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
         return;
     }
     LLAMA_HOSTPROF_SCOPE(model.arch == LLM_ARCH_DFLASH ? "dft.sync" : "tgt.sync");
-    ckpt_async_finish(); // [CKPTASYNC]
+    ckpt_async_sync(); // [CKPTASYNC]
 
     if (mtp_ahead.in_flight && !mtp_ahead.active && mtp_ahead.ev_done) {
         ggml_backend_event_synchronize(mtp_ahead.ev_done.get());
@@ -22750,14 +22753,82 @@ bool llama_context::ckpt_async_enabled() {
     return on;
 }
 
+// [CKPT_LAND] copies on their way into a checkpoint's bytes on helper threads, by number. Of the process, not of a context:
+// a checkpoint may outlive the context that made it
+static struct {
+    std::mutex mutex;
+    std::map<uint64_t, std::shared_future<void>> open;
+    uint64_t last = 0;
+} g_ckpt_landings;
+
+static uint64_t ckpt_landing_start(ggml_backend_event_t ev, uint8_t * dst, const void * src, size_t size) {
+    std::shared_future<void> done;
+    try {
+        done = std::async(std::launch::async, [=] {
+            ggml_backend_event_synchronize(ev);
+            memcpy(dst, src, size);
+        }).share();
+    } catch (const std::system_error &) {
+        return 0; // no thread to be had: the copy lands at the next synchronize()
+    }
+    std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
+    g_ckpt_landings.open.emplace(++g_ckpt_landings.last, std::move(done));
+    return g_ckpt_landings.last;
+}
+
+// true: done, and forgotten
+static bool ckpt_landing_done(uint64_t landing, bool wait) {
+    std::shared_future<void> done;
+    {
+        std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
+        const auto it = g_ckpt_landings.open.find(landing);
+        if (it == g_ckpt_landings.open.end()) {
+            return true;
+        }
+        done = it->second;
+    }
+    if (wait) {
+        done.wait();
+    } else if (done.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_ckpt_landings.mutex);
+    g_ckpt_landings.open.erase(landing);
+    return true;
+}
+
+void llama_state_seq_landing_wait(uint64_t landing) {
+    if (landing) {
+        ckpt_landing_done(landing, true);
+    }
+}
+
+uint64_t llama_state_seq_landing(const llama_context * ctx) {
+    return ctx ? ctx->ckpt_landing : 0;
+}
+
 void llama_context::ckpt_async_finish() {
+    ckpt_async_sync();
+    for (auto & c : ckpt_async) {
+        if (c.pending && ckpt_landing_done(c.landing, true)) {
+            c.pending = false;
+        }
+    }
+}
+
+void llama_context::ckpt_async_sync() {
     bool any = false;
-    for (auto & c : ckpt_async) { any = any || c.pending; }
+    for (auto & c : ckpt_async) {
+        if (c.pending && c.landing && ckpt_landing_done(c.landing, false)) {
+            c.pending = false;
+        }
+        any = any || (c.pending && !c.landing);
+    }
     if (!any) {
         return;
     }
     for (auto & c : ckpt_async) {
-        if (c.pending) {
+        if (c.pending && !c.landing) {
             ggml_backend_event_synchronize(c.ev); // its copies only, so a pipelined MTP step keeps running
             if (moe_cache) {
                 moe_cache->og_check_result(); // ONEGRAPH B3: the recurrent state of a step with a timed-out lookup must not reach the caller
@@ -22791,7 +22862,7 @@ void llama_context::ckpt_async_reserve(llama_seq_id seq_id, llama_state_seq_flag
     }
 }
 
-size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, bool land) {
     gdn_fold_wait(); // [FOLDAHEAD]
     // (a pending injection waits on this card's stream for the target's rows: copies queued after it read the finished cache)
     if ((ckpt_sel >= 0 && seq_id == ckpt_seq) || !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {
@@ -22847,7 +22918,17 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
             }
         }
         ggml_backend_event_record(slot->ev, gpu_be);
+        // with an expert cache the step's result is checked before its bytes count (og_check_result): no helper there
+        slot->landing = land && !moe_cache ? ckpt_landing_start(slot->ev, dst, ggml_backend_buffer_get_base(slot->buf), n) : 0;
         slot->dst = dst; slot->size = n; slot->pending = true;
+        ckpt_landing = slot->landing;
+        if (slot->landing) {
+            static std::atomic<bool> logged_land{false};
+            if (!logged_land.exchange(true)) {
+                LLAMA_LOG_WARN("%s: [CKPT_LAND] a helper thread fills the checkpoint (%.2f MiB), the reply does not wait for it; LLAMA_CKPT_LAND=0 turns it off\n",
+                        __func__, n / 1048576.0);
+            }
+        }
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             LLAMA_LOG_WARN("%s: [CKPTASYNC] engaged: async checkpoint copies on %s (%.2f MiB; LLAMA_CKPT_ASYNC=0 = off)\n",
@@ -26836,17 +26917,17 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
         LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
         return 0;
     }
-    ctx->ckpt_async_finish(); // [CKPTASYNC] the caller may resize or swap a destination next
-    return ctx->state_seq_get_size(seq_id, flags & ~LLAMA_STATE_SEQ_FLAGS_ASYNC);
+    ctx->ckpt_async_sync(); // [CKPTASYNC] the caller may resize or swap a destination next
+    return ctx->state_seq_get_size(seq_id, flags & ~(LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_LAND));
 }
 
-void llama_state_seq_flush(llama_context * ctx) {
+void llama_state_seq_flush(llama_context * ctx) { // (what a helper thread fills is the caller's: LLAMA_STATE_SEQ_FLAGS_LAND)
     if (ctx) {
         if (!ctx->prompt_warm_join()) {
             LLAMA_LOG_ERROR("%s: expert cache refill failed\n", __func__);
             return;
         }
-        ctx->ckpt_async_finish();
+        ctx->ckpt_async_sync();
     }
 }
 
@@ -26985,9 +27066,11 @@ size_t llama_state_seq_get_data_ext(llama_context *       ctx,
         return 0;
     }
     const bool async = (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) != 0;
-    flags &= ~LLAMA_STATE_SEQ_FLAGS_ASYNC;
+    const bool land  = (flags & LLAMA_STATE_SEQ_FLAGS_LAND) != 0;
+    flags &= ~(LLAMA_STATE_SEQ_FLAGS_ASYNC | LLAMA_STATE_SEQ_FLAGS_LAND);
+    ctx->ckpt_landing = 0;
     if (async && llama_context::ckpt_async_enabled()) {
-        if (const size_t n = ctx->state_seq_get_data_async(seq_id, dst, size, flags)) {
+        if (const size_t n = ctx->state_seq_get_data_async(seq_id, dst, size, flags, land)) {
             return n;
         }
     }

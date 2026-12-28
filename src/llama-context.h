@@ -421,8 +421,11 @@ struct llama_context {
     // [CKPTASYNC] LLAMA_CKPT_ASYNC=1: a PARTIAL_ONLY checkpoint whose state is all in device buffers is copied with async
     // D2H copies on the compute stream into pinned staging; the bytes land in dst at the next synchronize() (or state
     // call). 0: not taken (caller falls back to the synchronous copy).
-    size_t state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags);
-    void   ckpt_async_finish();
+    size_t state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, bool land);
+    // land (LLAMA_STATE_SEQ_FLAGS_LAND): a helper thread waits for the copies and fills dst; ckpt_landing names it, 0 = no helper
+    void   ckpt_async_finish(); // every copy has landed
+    void   ckpt_async_sync();   // every copy without a helper has landed
+    uint64_t ckpt_landing = 0;
     ggml_backend_dev_t ckpt_async_gpu() const; // nullptr: such copies are not made
     void   ckpt_async_reserve(llama_seq_id seq_id, llama_state_seq_flags flags);
     static bool ckpt_async_enabled();
@@ -1129,7 +1132,7 @@ private:
     // streamer for a prompt call; release: disarm, shrink the prompt scratch and refill the cache (before decode).
     std::unique_ptr<llama_ink_stream> ink_stream;
     std::unique_ptr<llama_ink_headloan> ink_headloan; // [HEADLOAN] (#247) LLAMA_INK_HEAD_LOAN=1
-    struct ckpt_async_slot { ggml_backend_buffer_t buf = nullptr; ggml_backend_event_t ev = nullptr; uint8_t * dst = nullptr; size_t size = 0; bool pending = false; };
+    struct ckpt_async_slot { ggml_backend_buffer_t buf = nullptr; ggml_backend_event_t ev = nullptr; uint8_t * dst = nullptr; size_t size = 0; bool pending = false; uint64_t landing = 0; };
     std::array<ckpt_async_slot, 2> ckpt_async; // [CKPTASYNC] two in flight (the prompt-end pair)
     mutable llama_pinned_upload_ring pf_upload; // [PF-WAVE1] 4-slot pinned async H2D ring for packed prefill inputs
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph runs on its own backend instance (own lowest-priority
