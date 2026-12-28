@@ -1760,7 +1760,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (is_lilicorr) {
             // upstream 843e7dcc1 feeds the LiliCorr state rows through common_batch set_embd_state on the draft
             // batch; this tree's DFlash drafter uses a token-only llama_batch, so that half is not ported
-            GGML_ABORT("LiliCorr drafters (lilicorr.candidate_topk) are not supported by this tree's DFlash drafter");
+            // (the caller logs this and goes on without a drafter)
+            throw std::runtime_error(string_format("this drafter file is of the LiLiCorr kind (lilicorr.candidate_topk = %d), which is not supported yet; "
+                    "the model runs without a drafter", (int) lilicorr_top_k));
         }
         if (is_lilicorr) {
             lilicorr_rows = (size_t) block_size + 1;
