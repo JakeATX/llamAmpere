@@ -1562,6 +1562,21 @@ struct server_slot {
     }
 
     void ckpt_recycle(common_prompt_checkpoint & c) {
+        if (common_ckpt_land() & 2) { // [CKPT_LAND] by capacity, and the buffer that is not kept goes back off this thread
+            const auto keep = [](common_checkpoint_blob & from, std::vector<uint8_t> & spare, size_t next) {
+                std::vector<uint8_t> buf = from.take_unique();
+                const bool fits = common_ckpt_spare_fits(buf, next);
+                if (fits != common_ckpt_spare_fits(spare, next) ? fits : buf.capacity() > spare.capacity()) {
+                    buf.swap(spare);
+                }
+                common_buf_free(std::move(buf));
+            };
+            keep(c.data_tgt, ckpt_spare, ckpt_size_next());
+            if (ckpt_dft_window) {
+                keep(c.data_dft, ckpt_spare_dft, c.data_dft.size());
+            }
+            return;
+        }
         if (c.data_tgt.size() > ckpt_spare.size()) {
             auto spare = c.data_tgt.take_unique();
             if (!spare.empty()) {
@@ -1710,11 +1725,6 @@ struct server_slot {
         return ckpt_size_last + std::min(grow, ckpt_size_last / 16);
     }
 
-    // update_tgt's rule for taking a spare: no growth and at most 1/8 waste
-    static bool ckpt_fits(const std::vector<uint8_t> & buf, size_t need) {
-        return need > 0 && buf.size() >= need && buf.size() - need <= need / 8;
-    }
-
     // list_full: the next checkpoint erases an old one, whose buffer becomes the spare
     // exact: the size the checkpoint at the end of this batch needs, if known
     void ckpt_prefault_start(bool list_full, size_t exact = 0) {
@@ -1726,7 +1736,7 @@ struct server_slot {
             return !ggml_defaults_legacy();
         }();
         const size_t need = exact > 0 ? exact : ckpt_size_next();
-        if (!on || list_full || need == 0 || need > (1ull << 31) || ckpt_pf_next.valid() || ckpt_fits(ckpt_spare, need)) {
+        if (!on || list_full || need == 0 || need > (1ull << 31) || ckpt_pf_next.valid() || common_ckpt_spare_fits(ckpt_spare, need)) {
             return;
         }
         static std::atomic<bool> logged_once{false};
@@ -1758,14 +1768,14 @@ struct server_slot {
     bool ckpt_prefault_take(size_t * pf_bytes = nullptr, int64_t * pf_wait_us = nullptr) {
         const size_t need = ckpt_size_next();
         const bool sized = ckpt_pf_sized;
-        if (!ckpt_pf_next.valid() || (!sized && ckpt_fits(ckpt_spare, need))) {
+        if (!ckpt_pf_next.valid() || (!sized && common_ckpt_spare_fits(ckpt_spare, need))) {
             return false;
         }
         ckpt_pf_sized = false;
         const int64_t t0 = ggml_time_us();
         try {
             std::vector<uint8_t> buf = ckpt_pf_next.get();
-            if (sized || ckpt_fits(buf, need) || ckpt_spare.empty()) {
+            if (sized || common_ckpt_spare_fits(buf, need) || ckpt_spare.empty()) {
                 if (pf_bytes) {
                     *pf_bytes = buf.size();
                 }
@@ -3176,9 +3186,11 @@ struct server_slot {
             state = SLOT_STATE_IDLE;
 
             ckpt_flush(); // [CKPTASYNC] land any pending copy before ckpt_spare is freed
-            if (!server_ckpt_prefault_turn() || !ckpt_fits(ckpt_spare, ckpt_size_next())) {
+            if (!server_ckpt_prefault_turn() || !common_ckpt_spare_fits(ckpt_spare, ckpt_size_next())) {
+                common_buf_free(std::move(ckpt_spare));
                 ckpt_spare = {};
             }
+            common_buf_free(std::move(ckpt_spare_dft));
             ckpt_spare_dft = {};
             if (!server_ckpt_prefault_turn()) {
                 ckpt_prefault_end(false);

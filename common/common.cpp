@@ -6207,6 +6207,54 @@ void common_buf_resize(std::vector<uint8_t> & buf, size_t n, size_t cap) {
     buf.resize(n);
 }
 
+int common_ckpt_land() {
+    static const int bits = [] {
+        const char * e = getenv("LLAMA_CKPT_LAND");
+        return e != nullptr && e[0] != '\0' ? atoi(e) : 0;
+    }();
+    return bits;
+}
+
+bool common_ckpt_spare_fits(const std::vector<uint8_t> & spare, size_t n) {
+    const size_t have = common_ckpt_land() & 2 ? spare.capacity() : spare.size();
+    return n > 0 && have >= n && have - n <= n/8;
+}
+
+void common_buf_free(std::vector<uint8_t> && buf) {
+    std::vector<uint8_t> old = std::move(buf);
+    if ((common_ckpt_land() & 2) == 0 || old.capacity() < (size_t(16) << 20)) {
+        return; // freed here
+    }
+    try {
+        std::thread([](std::vector<uint8_t>) {}, std::move(old)).detach();
+    } catch (const std::system_error &) {
+        // no thread to be had: freed here
+    }
+}
+
+// the state of a sequence into `blob`; its bytes may still be on their way when this returns
+static void common_ckpt_save(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, common_checkpoint_blob & blob, std::vector<uint8_t> * spare) {
+    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+
+    auto & bytes = blob.overwrite();
+    if (spare != nullptr && bytes.capacity() < ckpt_size && common_ckpt_spare_fits(*spare, ckpt_size)) {
+        bytes.swap(*spare);
+        spare->clear();
+        spare->shrink_to_fit();
+    }
+
+    const bool land = (common_ckpt_land() & 1) != 0 && (flags & LLAMA_STATE_SEQ_FLAGS_ASYNC) != 0;
+    common_buf_resize(bytes, ckpt_size, common_ckpt_land() & 2 ? ckpt_size + ckpt_size/64 : 0);
+
+    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags | (land ? LLAMA_STATE_SEQ_FLAGS_LAND : 0));
+    if (n != ckpt_size) {
+        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+    }
+    if (land) {
+        blob.set_landing(llama_state_seq_landing(ctx));
+    }
+}
+
 void common_prompt_checkpoint::update_pos(
         int64_t n_tokens,
         llama_pos pos_min,
@@ -6225,23 +6273,7 @@ void common_prompt_checkpoint::update_tgt(
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-
-    // reuse the spare only when it fits without growing and without wasting more than 1/8 of it
-    auto & bytes = data_tgt.overwrite();
-    if (spare != nullptr && bytes.capacity() < ckpt_size &&
-            spare->size() >= ckpt_size && spare->size() - ckpt_size <= ckpt_size / 8) {
-        bytes.swap(*spare);
-        spare->clear();
-        spare->shrink_to_fit();
-    }
-
-    common_buf_resize(bytes, ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
-    }
+    common_ckpt_save(ctx, seq_id, flags, data_tgt, spare);
 }
 
 void common_prompt_checkpoint::update_dft(
@@ -6252,15 +6284,7 @@ void common_prompt_checkpoint::update_dft(
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
-
-    auto & bytes = data_dft.overwrite();
-    common_buf_resize(bytes, ckpt_size);
-
-    const size_t n = llama_state_seq_get_data_ext(ctx, bytes.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
-    }
+    common_ckpt_save(ctx, seq_id, flags, data_dft, nullptr);
 }
 
 bool common_prompt_checkpoint::load_tgt(
