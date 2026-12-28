@@ -22306,6 +22306,62 @@ public:
     std::vector<write_info> winfos;
 };
 
+// one piece [lo, hi) of the image llama_io_write_host writes, see llama_state_seq_get_data_part
+class llama_io_write_part : public llama_io_write_i {
+public:
+    llama_io_write_part(uint8_t * p, size_t len, size_t lo, size_t hi) : base(p), len(len), lo(lo), hi(hi) {}
+
+    void write(const void * src, size_t size) override {
+        room(size);
+        if (lo == 0) {
+            memcpy(base + pos, src, size);
+        } else if (memcmp(base + pos, src, size) != 0) {
+            throw std::runtime_error("the sequence changed between two pieces");
+        }
+        pos += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        room(size);
+        // only plain device and host buffers can be read from any byte on; other rows go whole with the piece they begin in
+        ggml_backend_buffer_t      buf  = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+        ggml_backend_dev_t         dev  = ggml_backend_buft_get_device(buft);
+        const bool   cut = dev && buft == ggml_backend_dev_buffer_type(dev);
+        const size_t b   = cut ? std::max(pos, lo) : pos;
+        const size_t e   = cut ? std::min(pos + size, hi) : pos + size;
+        if (b < e && b >= lo && b < hi) {
+            tensors.push_back(tensor);
+            offsets.push_back(offset + (b - pos));
+            sizes.push_back(e - b);
+            data_offsets.push_back(b);
+        }
+        pos += size;
+    }
+
+    void finish() {
+        if (!tensors.empty()) {
+            ggml_backend_tensor_get_n(tensors.data(), base, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        }
+    }
+
+    size_t n_bytes() override { return pos; }
+
+private:
+    void room(size_t size) const {
+        if (size > len - pos) {
+            throw std::runtime_error("the sequence grew between two pieces");
+        }
+    }
+
+    uint8_t * base;
+    size_t    len, lo, hi;
+    size_t    pos = 0;
+
+    std::vector<const ggml_tensor *> tensors;
+    std::vector<size_t>              offsets, sizes, data_offsets;
+};
+
 // [CKPTASYNC] state bytes go to pinned staging; device tensor slices are async D2H copies on their device's compute
 // backend (stream order snapshots the state before the next ubatch writes it). A host-buffer tensor first waits for the
 // queued compute (sync_all), as the synchronous path does.
@@ -23242,6 +23298,27 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
     }
+}
+
+size_t llama_context::state_seq_get_data_part(llama_seq_id seq_id, uint8_t * dst, size_t size, size_t lo, size_t hi) {
+    gdn_fold_wait(); // [FOLDAHEAD]
+    if (pipe_inject_pending) {
+        synchronize();
+    }
+    llama_hydra_read_dev_guard hydra_read_guard(llama_hydra_active(model) ? seq_id : -1);
+    llama_io_write_part io(dst, size, lo, hi);
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+        if (state_seq_write_data(io, seq_id, 0) != size) {
+            return 0;
+        }
+        io.finish();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_DEBUG("%s: %s\n", __func__, err.what());
+        return 0;
+    }
+    return size;
 }
 
 // in-call checkpoints: lays out the PARTIAL_ONLY state like llama_io_write_host would write it, without reading the
@@ -27360,6 +27437,15 @@ size_t llama_state_seq_get_data_ext(llama_context *       ctx,
     ctx->synchronize();
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
+}
+
+size_t llama_state_seq_get_data_part(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, size_t lo, size_t hi) {
+    if (lo >= hi || !ctx->prompt_warm_join()) {
+        return 0;
+    }
+    ctx->ckpt_async_finish(); // [CKPTASYNC]
+    ctx->synchronize();
+    return ctx->state_seq_get_data_part(seq_id, dst, size, lo, hi);
 }
 
 int32_t llama_state_seq_capture_arm(llama_context * ctx, llama_seq_id seq_id, const llama_pos * n_tokens, int32_t n) {

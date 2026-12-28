@@ -1,3 +1,4 @@
+#include "server-idle-save.h"
 #include "server-replica.h"
 
 #include "arch-defaults.h"
@@ -404,7 +405,14 @@ common_params make_replica_params(
     {
         // [PARK] each replica gets its share of the pinned park pool, as of --cache-ram
         const char * e = getenv("LLAMA_SERVER_PARK_MIB");
-        const int32_t park = rp.park_mib >= 0 ? rp.park_mib : (e && *e ? std::max(0, atoi(e)) : 0);
+        int32_t park = rp.park_mib >= 0 ? rp.park_mib : (e && *e ? std::max(0, atoi(e)) : 0);
+        server_idle_save save;
+        save.read_env();
+        if (rp.park_mib < 0 && e == nullptr && save.mode > 0) { // one automatic pool, shared out
+            uint64_t total = 0, avail = 0;
+            common_host_memory(total, avail);
+            park = server_idle_save::pool_auto_mib(total, avail);
+        }
         rp.park_mib = park > 0 ? std::max(256, park / std::max(1, n_replicas)) : 0;
     }
 

@@ -17,6 +17,7 @@ add_library(${TARGET} STATIC
     server-prefix-radix.h
     server-park.cpp
     server-park.h
+    server-idle-save.h
     server-park-arena.h
     server-numerics-probe.cpp
     server-numerics-probe.h
@@ -44,6 +45,7 @@ add_library(${TARGET} STATIC
     server-heat-gate.h
     server-keepthink.cpp
     server-keepthink.h
+    server-tool-order.h
     server-draft-cap.cpp
     server-draft-cap.h
 )
