@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -10414,6 +10415,216 @@ static void test_incremental_stream_fuzz() {
     }
 }
 
+// Output that the parser of the template refuses comes back as plain content, streamed or not, and never as an error
+static void test_refused_output() {
+    LOG_DBG("%s\n", __func__);
+
+    struct outcome {
+        common_chat_msg msg;  // the finished message
+        common_chat_msg sent; // what a client has put together from the deltas
+    };
+    // the server hands every chunk to task_result_state, then finishes with an empty one. One chunk of size 0: not streamed
+    auto reply = [](const common_chat_templates * tmpls, const common_chat_templates_inputs & inputs, const common_peg_tokens & specials,
+                    const std::string & text, size_t chunk_size) {
+        common_chat_session_params params;
+        if (!specials.ids.empty()) {
+            params.tokenize = [&](const std::string & t) { return fake_input(fake_tokenize(specials, t)); };
+        }
+        task_result_state state(common_chat_session(tmpls, nullptr, inputs, params));
+        outcome           out;
+        out.sent = state.chat_session.msg();
+
+        std::vector<common_chat_msg_diff> diffs;
+        const auto apply = [&]() {
+            for (const auto & diff : diffs) {
+                out.sent.reasoning_content += diff.reasoning_content_delta;
+                out.sent.content += diff.content_delta;
+                if (diff.tool_call_index != std::string::npos) {
+                    out.sent.tool_calls.resize(std::max(out.sent.tool_calls.size(), diff.tool_call_index + 1));
+                    out.sent.tool_calls[diff.tool_call_index].arguments += diff.tool_call_delta.arguments;
+                }
+            }
+            diffs.clear();
+        };
+        common_chat_input last;
+        if (chunk_size == 0) {
+            last = specials.ids.empty() ? common_chat_input(text) : fake_input(fake_tokenize(specials, text));
+        } else {
+            for (const auto & chunk : stream_chunks(specials, text, { chunk_size })) {
+                state.update_chat_msg(chunk, true, diffs);
+                apply();
+            }
+        }
+        out.msg = state.update_chat_msg(last, false, diffs);
+        apply();
+        return out;
+    };
+
+    // the deltas add up to the finished message
+    auto check_deltas = [](const outcome & out) {
+        assert_equals(out.msg.content, out.sent.content);
+        assert_equals(out.msg.reasoning_content, out.sent.reasoning_content);
+        assert_equals(out.msg.tool_calls.size(), out.sent.tool_calls.size());
+        for (size_t i = 0; i < out.msg.tool_calls.size(); ++i) {
+            assert_equals(out.msg.tool_calls[i].arguments, out.sent.tool_calls[i].arguments);
+        }
+        return out.msg;
+    };
+
+    const std::vector<size_t> chunk_sizes = { 0, 1, 7, 100000 };
+
+    // the two replies that ended in HTTP 500: no tools were offered and the model wrote a call to one
+    const std::string call_open = " to=terminal<|message|><tool_call>";
+    const std::string call_args =
+        " to=terminal<|message|><atem:parameter name=\"command\">pwd; ls -la; ls -la /workspace/pypa__virtualenv__20.0 2>&1 | head -n 100; "
+        "ls -la /workspace 2>&1 | head -n 50</atem:parameter><|eot|>";
+    if (g_template_filter.empty() || std::string("models/templates/muse-glimmer.jinja").find(g_template_filter) != std::string::npos) {
+        auto              tmpls = read_templates("models/templates/muse-glimmer.jinja");
+        common_peg_tokens specials;
+        llama_token       id = FAKE_TEXT_TOKEN + 1;
+        for (const std::string piece : { "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" }) {
+            specials.ids.emplace(piece, id);
+            specials.tokens.emplace(id, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+            id++;
+        }
+
+        for (const bool with_specials : { false, true }) {
+            const auto & sp = with_specials ? specials : common_peg_tokens();
+            if (with_specials) {
+                common_chat_templates_set_specials(tmpls.get(), specials);
+            }
+            for (const size_t n : chunk_sizes) {
+                common_chat_templates_inputs inputs;
+                inputs.messages         = { message_user };
+                inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+                assert_msg_equals(simple_assist_msg(call_open), check_deltas(reply(tmpls.get(), inputs, sp, call_open, n)));
+                assert_msg_equals(simple_assist_msg(call_args), check_deltas(reply(tmpls.get(), inputs, sp, call_args, n)));
+
+                // what parsed before the call stays where it is
+                assert_msg_equals(simple_assist_msg("<|eom|><|start|>assistant" + call_open, "I look first"),
+                                  check_deltas(reply(tmpls.get(), inputs, sp, " to=self<|message|>I look first<|eom|><|start|>assistant" + call_open, n)));
+
+                // a good reply and one cut in the middle are as before
+                assert_msg_equals(simple_assist_msg("Hello", "I'm\nthinking"),
+                                  check_deltas(reply(tmpls.get(), inputs, sp, " to=self<|message|>I'm\nthinking<|eom|><|start|>assistant to=user<|message|>Hello", n)));
+                assert_msg_equals(simple_assist_msg("", "I'm\nthin"), check_deltas(reply(tmpls.get(), inputs, sp, " to=self<|message|>I'm\nthin", n)));
+
+                // tools were offered, but not this one
+                inputs.tools = { special_function_tool };
+                assert_msg_equals(simple_assist_msg(call_open), check_deltas(reply(tmpls.get(), inputs, sp, call_open, n)));
+            }
+        }
+
+        // the stream formats with blocks open the text block for text that comes with the end of the reply
+        for (const auto type : { TASK_RESPONSE_TYPE_OAI_CHAT, TASK_RESPONSE_TYPE_OAI_RESP, TASK_RESPONSE_TYPE_ANTHROPIC }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            task_result_state                 state(common_chat_session(tmpls.get(), nullptr, inputs));
+            std::vector<common_chat_msg_diff> diffs;
+            state.update_chat_msg(common_chat_input(call_open), true, diffs);
+            assert_equals(true, diffs.empty());
+
+            server_task_result_cmpl_final final_result{};
+            final_result.stream   = true;
+            final_result.stop     = STOP_TYPE_EOS;
+            final_result.res_type = type;
+            final_result.update(state);
+            const std::string events = final_result.to_json().dump();
+            assert_contains(events, "to=terminal");
+            if (type == TASK_RESPONSE_TYPE_OAI_CHAT) {
+                assert_contains(events, "\"finish_reason\":\"stop\"");
+            } else if (type == TASK_RESPONSE_TYPE_OAI_RESP) {
+                const auto added = events.find("response.output_item.added");
+                const auto delta = events.find("response.output_text.delta");
+                const auto done  = events.find("response.output_text.done");
+                assert_equals(true, added < delta && delta < done && done != std::string::npos);
+            } else {
+                assert_equals(true, events.find("content_block_start") < events.find("text_delta"));
+                assert_contains(events, "\"stop_reason\":\"end_turn\"");
+            }
+        }
+    }
+
+    // every template: no output is an error, streamed and not streamed agree, and what the parser accepts is as the parser gives it
+    const std::vector<std::string> outputs = {
+        call_open,
+        call_args,
+        "Thinking.\n</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>\n",
+        "Hello there.\n<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}\n</tool_call>\nand more",
+        "<tool_call>\n{\"name\": \"special_function\", \"arguments\": {\"arg1\": oops",
+        "<tool_call>\n<function=special_function>\n<parameter=arg1>\n1\n</parameter>\n</function>\n</tool_call> trailing words",
+        "<|channel|>commentary to=functions.nothing <|constrain|>json<|message|>{\"a\": 1}<|call|>",
+        "<|tool_call>call:nothing{a:1}<tool_call|>",
+        "[TOOL_CALLS]nothing[ARGS]{\"a\": 1}",
+        "</think></think><|im_end|>\xE2\x82",
+    };
+    size_t n_replies = 0;
+    size_t n_refused = 0;
+    size_t n_cut     = 0;
+    for (const auto & entry : std::filesystem::directory_iterator("models/templates")) {
+        const std::string path = entry.path().string();
+        if (entry.path().extension() != ".jinja" || (!g_template_filter.empty() && path.find(g_template_filter) == std::string::npos)) {
+            continue;
+        }
+        auto tmpls = read_templates(path);
+        for (const bool with_tools : { false, true }) {
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            if (with_tools) {
+                inputs.tools = { special_function_tool };
+            }
+            common_chat_params applied;
+            try {
+                applied = common_chat_templates_apply(tmpls.get(), inputs);
+            } catch (const std::exception &) {
+                continue; // needs other messages
+            }
+            common_chat_parser_params parser_params(applied);
+            parser_params.parser = applied.parser;
+            for (const auto & text : outputs) {
+                const std::string label   = path + (with_tools ? " with tools: " : " without tools: ") + text;
+                bool              refused = false;
+                common_chat_msg   direct;
+                try {
+                    direct = common_chat_peg_parse(applied.parser, common_chat_input(text), false, parser_params);
+                } catch (const std::runtime_error &) {
+                    refused = true;
+                }
+                try {
+                    auto       whole    = reply(tmpls.get(), inputs, {}, text, 0).msg;
+                    const auto stepwise = reply(tmpls.get(), inputs, {}, text, 1);
+                    if (refused) {
+                        const auto streamed = check_deltas(stepwise);
+                        if (whole.empty()) {
+                            throw std::runtime_error("the reply is lost");
+                        }
+                        assert_equals(whole.content, streamed.content);
+                        assert_equals(whole.reasoning_content, streamed.reasoning_content);
+                        // a call that was cut off after its name went out cannot be taken back
+                        assert_equals(true, streamed.tool_calls.size() >= whole.tool_calls.size());
+                        n_cut += streamed.tool_calls.size() > whole.tool_calls.size();
+                        LOG_DBG("%s\n  -> %s\n", label.c_str(), common_chat_msgs_to_json_oaicompat({ whole }).dump().c_str());
+                    } else if (!direct.empty()) {
+                        for (size_t i = 0; i < whole.tool_calls.size() && i < direct.tool_calls.size(); ++i) {
+                            whole.tool_calls[i].id = direct.tool_calls[i].id; // the server makes one up where the output has none
+                        }
+                        assert_msg_equals(direct, whole);
+                    }
+                } catch (const std::exception & e) {
+                    throw std::runtime_error(label + ": " + e.what());
+                }
+                n_replies++;
+                n_refused += refused;
+            }
+        }
+    }
+    std::cout << "[chat] refused output: " << n_refused << " of " << n_replies << " replies became plain content, " << n_cut
+              << " after the name of a call was streamed" << '\n';
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -10438,6 +10649,7 @@ int main(int argc, char ** argv) {
 
     if (only_run_filtered) {
         test_template_output_peg_parsers(detailed_debug);
+        test_refused_output();
         std::cout << "\n[chat] All template tests passed!" << '\n';
         return 0;
     }
@@ -10510,6 +10722,7 @@ int main(int argc, char ** argv) {
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
         test_incremental_stream_fuzz();
+        test_refused_output();
         std::cout << "\n[chat] incremental sessions: " << g_stream_deltas << " of " << g_stream_chunks << " chunks extended an open node" << '\n';
         std::cout << "\n[chat] All tests passed!" << '\n';
     }
