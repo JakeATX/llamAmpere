@@ -1,6 +1,8 @@
 #include "common.cuh"
 #include "mmid.cuh"
 
+#include <atomic>
+
 // To reduce shared memory use, store "it" and "iex_used" with 22/10 bits each.
 struct mm_ids_helper_store {
     uint32_t data;
@@ -528,6 +530,11 @@ void ggml_cuda_launch_mm_ids_helper(
             ok = launch(ids_src1, ids_dst, tile_spec);
         }
         if (ok) {
+            static std::atomic<int> logged{-1};
+            if (ggml_log_once(logged)) {
+                GGML_LOG_WARN("[MMID_PAR] expert lists of a prompt batch by a counting sort (first: %d tokens, %d experts, %s)\n", n_tokens, n_experts,
+                        par_mode > 0 ? "GGML_CUDA_MMID_PAR=0 turns it off" : "too many tokens for the other kernel");
+            }
             return;
         }
     }

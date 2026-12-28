@@ -8434,6 +8434,12 @@ void ggml_cuda_moe_cache_device_graph_record(int logical, bool captured, const g
     }
     auto * session = g_session_stack.back().active;
     (captured ? session->device_captures : session->device_replays).fetch_add(1, std::memory_order_relaxed);
+    if (!captured) {
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
+            GGML_LOG_WARN("[MOE_CACHE_DEVICE_CAPTURE] a captured graph with cached experts runs again; GGML_MOE_CACHE_DEVICE_CAPTURE=0 turns it off\n");
+        }
+    }
     if (session->prefetch_enabled && graph) {
         // Replay bypasses the host dispatch hooks. Only count staged projections
         // present in this successfully launched graph, including fused gate/up.
@@ -9739,6 +9745,10 @@ static void moe_cache_swap_apply_decision(moe_cache_session & session, const std
     session.swap_inflight_bytes = bytes;
     session.swap_issue_time = std::chrono::steady_clock::now();
     session.swap_total += session.swap_inflight.size();
+    static std::atomic<int> logged{-1};
+    if (!session.swap_inflight.empty() && ggml_log_once(logged)) {
+        GGML_LOG_WARN("[MOE_CACHE_SWAP] cached experts are swapped by their use (first: %zu experts); GGML_MOE_CACHE_SWAP=0 turns it off\n", session.swap_inflight.size());
+    }
     session.swap_bytes_total += bytes;
     MOE_CACHE_LOG("[moe-cache] swap update: scope=%llu swaps=%zu evictions=%d candidates=%zu pairs=%zu bytes=%zu host_ms=%.3f\n",
             (unsigned long long)session.swap_scopes, session.swap_inflight.size(), evictions, n_cands, pairs.size(), bytes, host_ms);
@@ -13892,6 +13902,14 @@ static int moe_q8_share_mode() {
     return mode;
 }
 
+static void moe_q8_share_hit() { // one activation less to write
+    g_st_q8hit.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        GGML_LOG_WARN("[MOE_Q8_SHARE] the experts' mat-muls share an 8-bit activation; GGML_MOE_Q8_SHARE=0 turns it off\n");
+    }
+}
+
 // fork AIPFIX: with a bank, its AI activations (bank_q, bank_s) are written too, by the same launch as the q8_1
 // buffer when that one is quantized here (GGML_MOE_BANK_MIXED_DUALQ), on their own otherwise.
 static char * moe_quantize_act(ggml_backend_cuda_context & ctx, const ggml_tensor * a, ggml_type type, bool share,
@@ -13911,7 +13929,7 @@ static char * moe_quantize_act(ggml_backend_cuda_context & ctx, const ggml_tenso
                 ggml_cuda_q8_cacheable(ctx, aif_bytes)) {
             char * hit = ggml_cuda_q8_cache_lookup(ctx, a, cache_type, aif_bytes, cache_tag);
             if (hit) {
-                g_st_q8hit.fetch_add(1, std::memory_order_relaxed);
+                moe_q8_share_hit();
                 return hit;
             }
             char * buf = ggml_cuda_q8_cache_claim(ctx, a, cache_type, aif_bytes, cache_tag);
@@ -13934,7 +13952,7 @@ static char * moe_quantize_act(ggml_backend_cuda_context & ctx, const ggml_tenso
                 ggml_cuda_q8_cacheable(ctx, ai_bytes)) {
             char * hit = ggml_cuda_q8_cache_lookup(ctx, a, type, ai_bytes, -a->ne[0]);
             if (hit) {
-                g_st_q8hit.fetch_add(1, std::memory_order_relaxed);
+                moe_q8_share_hit();
                 return hit;
             }
             char * buf = ggml_cuda_q8_cache_claim(ctx, a, type, ai_bytes, -a->ne[0]);
@@ -13976,7 +13994,7 @@ static char * moe_quantize_act(ggml_backend_cuda_context & ctx, const ggml_tenso
         }
         char * hit = ggml_cuda_q8_cache_lookup(ctx, base, type, q8_bytes, padded);
         if (hit) {
-            g_st_q8hit.fetch_add(1, std::memory_order_relaxed);
+            moe_q8_share_hit();
             if (mode == 2) {
                 char * ref = local.alloc(q8_bytes);
                 quantize(ref);

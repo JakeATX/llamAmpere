@@ -33,6 +33,13 @@ static bool ggml_cuda_unary_vec_on() {
 inline std::atomic<int64_t> g_unary_vec_count{0};
 inline std::atomic<int64_t> g_unary_gated_vec_count{0};
 
+static void unary_vec_log(const int64_t k, const int64_t n) { // n: values a row of the gated kernel, else 0. Not in the templates: one line for all of them
+    static std::atomic<int> logged[2] = {{-1}, {-1}};
+    if (ggml_log_once(logged[n > 0])) {
+        GGML_LOG_WARN("[UNARY_VEC] %sunary kernel with 16-byte vectors (first: %lld values); GGML_CUDA_UNARY_VEC=0 turns it off\n", n > 0 ? "gated " : "", (long long) k);
+    }
+}
+
 template <typename T> struct unary_vec_n {
     static_assert(sizeof(T) <= 16 && 16 % sizeof(T) == 0 && std::is_trivially_copyable<T>::value, "16-byte vectors of T");
     static constexpr int V = 16 / sizeof(T);
@@ -108,6 +115,7 @@ static void unary_cuda_vec(const T * x, T * dst, const int64_t k, cudaStream_t s
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_op_kernel_vec<op, T>, launch_params, x, dst, k_vec);
     ++g_unary_vec_count;
+    unary_vec_log(k, 0);
 }
 
 template <typename T>
@@ -125,4 +133,5 @@ static void unary_gated_cuda_vec(const T * x, const T * g, T * dst, const int64_
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel_vec<op, T>, launch_params, x, g, dst, n_vec, n, o0, o1);
     ++g_unary_gated_vec_count;
+    unary_vec_log(k, n);
 }

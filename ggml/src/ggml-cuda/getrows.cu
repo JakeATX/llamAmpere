@@ -2,6 +2,7 @@
 #include "path-log.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include <atomic>
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -405,6 +406,13 @@ static void get_rows_cuda_float(
                 src0_d, src1_d, dst_d, n_elements,
                 init_fastdiv_values(ne00), init_fastdiv_values(ne10), init_fastdiv_values(ne11),
                 s1, s2, s3, nb01, nb02, nb03, s10, s11, s12);
+            if (narrow_enabled) {
+                static std::atomic<int> logged{-1};
+                if (ggml_log_once(logged)) {
+                    GGML_LOG_WARN("[GET_ROWS_NARROW] rows of up to 4 values packed into blocks (first: %lld values a row, %lld rows); GGML_CUDA_GET_ROWS_NARROW=0 turns it off\n",
+                        (long long) ne00, (long long) (ne10*n_batch));
+                }
+            }
             return;
         }
         constexpr int VEC = 16 / sizeof(dst_t);

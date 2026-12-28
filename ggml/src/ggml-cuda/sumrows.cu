@@ -1,5 +1,6 @@
 #include "reduce_rows.cuh"
 #include "sumrows.cuh"
+#include <atomic>
 
 // fork: rows of at most 32 columns, one thread per row. The 32-thread block per row below leaves most lanes idle and is
 // bound by block scheduling there (147,456 rows of 4: ~100 us on a 3090). Adds in the order of that block's
@@ -40,6 +41,10 @@ void sum_rows_f32_cuda(const float * x, float * dst, const int ncols, const int 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
                 dim3((nrows + 255) / 256, 1, 1), dim3(256, 1, 1), 0, stream);
         ggml_cuda_kernel_launch(sum_rows_f32_short, launch_params, x, dst, ncols, nrows);
+        static std::atomic<int> logged{-1};
+        if (ggml_log_once(logged)) {
+            GGML_LOG_WARN("[SUM_ROWS_SHORT] a thread per row for sums of short rows (first: %d values, %d rows); GGML_CUDA_SUM_ROWS_SHORT=0 turns it off\n", ncols, nrows);
+        }
         return;
     }
     if ((nrows / nsm) < 2) {

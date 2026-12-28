@@ -1,5 +1,6 @@
 // [KQROWS] switch, defaults and dispatch for the K-quant row kernel (see mmvq-kqrows.cuh).
 #include "mmvq-kqrows.cuh"
+#include <atomic>
 
 #include <cstdlib>
 #include <cstring>
@@ -158,5 +159,10 @@ bool ggml_cuda_kqrows_try(ggml_type type, const void * vx, const void * vy_q8_1,
             return false;
     }
     ++ggml_cuda_kqrows_count;
+    static std::atomic<int> logged{-1};
+    if (ggml_log_once(logged)) {
+        GGML_LOG_WARN("[KQ_ROWS] mat-mul of few columns with several rows a block (first: %s, %d rows, %d columns, %d rows a block); GGML_CUDA_KQ_ROWS=0 turns it off\n",
+                ggml_type_name(type), nrows_x, ncols_dst, rows);
+    }
     return true;
 }
