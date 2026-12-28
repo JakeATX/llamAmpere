@@ -8489,6 +8489,10 @@ private:
     // [EVALFLAG] builder: store the slot's state (the first n_tokens prompt tokens, already decoded) as an entry
     bool eval_cache_save(server_slot & slot, int64_t n_tokens) {
         const int64_t t_start = ggml_time_us();
+        if (slot.prompt.draft_lost) { // no valid draft state, as for the other ways to keep a prompt
+            SLT_WRN(slot, "%s", "eval cache: entry was not saved because the drafter failed on this prompt\n");
+            return false;
+        }
         slot.ckpt_rows_keep(-1);
 
         const size_t spec_bytes = common_speculative_get_state_size(spec.get(), slot.id);
