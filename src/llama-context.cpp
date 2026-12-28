@@ -21808,7 +21808,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
             static const uint8_t ep2_zero_pad[512] = {};
             const size_t pad_bytes = std::min<size_t>(expert_size, sizeof(ep2_zero_pad));
-            llama_moe_ram_tier * ram_tier = llama_moe_ram_tier_global();
+            // the reference keeps the tier alive when another model of the process replaces or releases it during the copy
+            const std::shared_ptr<llama_moe_ram_tier> ram_tier = llama_moe_ram_tier_global_shared();
             if (ram_tier != nullptr && ram_tier->prefill_bypass_enabled()) {
                 // Zero-eviction prefill stream-bypass: stream cold prefill misses through a small CUDA-pinned
                 // scratch buffer so large prefill batches NEVER evict warm decode experts from the RAM tier.
@@ -21973,7 +21974,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // [MOE-RAM-TIER] When bounded hot-RAM tier covers this host expert tensor (e.g. -sm layer on 169 GiB DSV4.1),
     // stream misses via O_DIRECT + CUDA-pinned ram_tier instead of page-cache mmap faults (~8x faster prefill).
-    if (llama_moe_ram_tier * ram_tier = llama_moe_ram_tier_global();
+    if (const std::shared_ptr<llama_moe_ram_tier> ram_tier = llama_moe_ram_tier_global_shared();
             ram_tier != nullptr && !ink_tsplit && ram_tier->contains(src->data, expert_size)) {
         std::vector<int64_t> miss;
         miss.reserve((size_t) n_expert);
