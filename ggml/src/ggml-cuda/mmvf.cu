@@ -176,6 +176,7 @@ static __global__ void mul_mat_vec_f(
                     tmpx_gate = gate_x2[col2];
                 }
             }
+            (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
@@ -210,6 +211,7 @@ static __global__ void mul_mat_vec_f(
                         tmpx_gate = __half22float2(gate_x2[col2]);
                     }
                 }
+                (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -237,6 +239,7 @@ static __global__ void mul_mat_vec_f(
                         tmpx_gate = gate_x2[col2];
                     }
                 }
+                (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
                     const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -286,6 +289,7 @@ static __global__ void mul_mat_vec_f(
                     tmpx_gate = gate_x2[col2];
                 }
             }
+            (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
                 const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -320,6 +324,7 @@ static __global__ void mul_mat_vec_f(
                     tmpx_gate = gate_x2[col2];
                 }
             }
+            (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
                 const float2 tmpy = y2[j*stride_col_y2 + col2];
@@ -345,6 +350,7 @@ static __global__ void mul_mat_vec_f(
                     tmpx_gate = mmvf_load_fp8x2(gate_x, col2);
                 }
             }
+            (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
                 const float2 tmpy = y2[j*stride_col_y2 + col2];
