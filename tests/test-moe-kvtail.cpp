@@ -496,6 +496,147 @@ static void test_cache_prior_deferred_drain() {
     CHECK(llama_moe_cache_prior_drain(dirty, all, up) == 6 - 6 + 0);
 }
 
+// the resume after a whole-cache loan to a prompt (prompt_buffers_resize): the give-back skips a suspended cache, so a
+// long prompt maps KV records on the VRAM the tail slots had, and the resume then maps every live slot again. When that
+// no longer fits the free VRAM the tail slots the KV took are retired first, down to free - margin (as far as the floor
+// allows); when it fits nothing changes.
+static void test_resume_fit() {
+    for (size_t page : { (size_t) 4096, (size_t) 65536, (size_t) 2 << 20 }) {
+        size_t size = 0;
+        // more slots than test_accounting, so that even at 2 MiB pages the tail above the floor is many pages
+        llama_moe_kvtail t = make_tail(page, 9000, 4000, 3000, 1000, &size);
+        const std::vector<int32_t> all = t.live();
+        const size_t full   = t.mapped();
+        const size_t floor  = t.mapped({ 3000, 1000 });
+        const size_t margin = 3*page;
+        std::vector<int32_t> out;
+        CHECK(full > floor + margin + 8*page);
+
+        // the live slots fit the free VRAM: nothing is retired, whatever the margin (the resume maps as before)
+        for (size_t free : { full, full + 1, 2*full }) {
+            CHECK(!t.plan_resume_fit(free, margin, out));
+            CHECK(out == all);
+        }
+
+        // the KV took part of the tail while the cache was lent: the live slots no longer fit, so the resume maps at
+        // most free - margin, with the fewest slots retired, and no live or pad slot loses a page
+        for (size_t took : { (size_t) 1, page, 7*page + 123, (full - floor)/3, full - floor - margin }) {
+            const size_t free = full - took;
+            CHECK(t.plan_resume_fit(free, margin, out));
+            const auto map = page_map(t, out, size);
+            CHECK(t.mapped(out) <= free - margin);
+            CHECK(t.mapped(out) == count(map)*page);
+            CHECK(live_is_mapped(t, out, map));
+            CHECK(out[0] >= 3000 && out[0] <= 9000 && out[1] >= 1000 && out[1] <= 4000);
+            std::vector<int32_t> drop;
+            CHECK(t.plan_drop(full - (free - margin), drop) && drop == out); // the same choice as a decode give-back
+        }
+
+        // less free VRAM than the floor (or a margin larger than the free VRAM): everything above the floor goes, the
+        // resume maps the floor and its own fallback decides what happens next
+        for (size_t free : { floor, floor/2, (size_t) 0 }) {
+            CHECK(t.plan_resume_fit(free, margin, out));
+            CHECK(out[0] == 3000 && out[1] == 1000);
+        }
+        CHECK(t.plan_resume_fit(full - 1, full, out));
+        CHECK(out[0] == 3000 && out[1] == 1000);
+
+        // a grown loan whose fit reached the floor is no longer grown (the floor is the boot size: kvtail_arm(boot)),
+        // one that kept slots above the floor still is, and a loan that was not grown never becomes grown
+        CHECK(t.plan_resume_fit(floor/2, margin, out));
+        CHECK(!llama_moe_kvtail_still_grown(true, t.mapped(out), floor));
+        CHECK(t.plan_resume_fit(full - page, margin, out));
+        CHECK(llama_moe_kvtail_still_grown(true, t.mapped(out), floor));
+        CHECK(!llama_moe_kvtail_still_grown(false, t.mapped(out), 0));
+
+        // already at the floor and still over: nothing left to retire
+        t.set_live({ 3000, 1000 });
+        CHECK(!t.plan_resume_fit(floor/2, margin, out));
+        CHECK(out[0] == 3000 && out[1] == 1000);
+    }
+    // not armed: nothing to plan
+    llama_moe_kvtail off;
+    std::vector<int32_t> out;
+    CHECK(!off.plan_resume_fit(0, 0, out) && out.empty());
+}
+
+// stand-in for llama_moe_cache in the step before the resume: the tail accounting only, size() = the live bytes
+struct mini_cache {
+    llama_moe_kvtail t;
+    bool susp = true;
+    bool part = false;
+    int  n_fit = 0;
+    bool   kvtail_armed() const { return t.armed(); }
+    bool   suspended() const { return susp; }
+    bool   partial() const { return part; }
+    size_t kvtail_live_bytes() const { return t.armed() ? t.mapped() : 0; }
+    size_t size() const { return t.mapped(); }
+    size_t kvtail_fit_suspended(size_t free, size_t margin) {
+        n_fit++;
+        std::vector<int32_t> out;
+        if (!t.armed() || !susp || part || !t.plan_resume_fit(free, margin, out)) {
+            return 0;
+        }
+        const size_t before = t.mapped();
+        t.set_live(out);
+        return before - t.mapped();
+    }
+};
+
+// llama_moe_kvtail_fit_before_resume(), as prompt_buffers_resize() runs it before every resume: the fit and the grown
+// loan state it hands back (published as ink_loan_grown)
+static void test_fit_before_resume() {
+    const size_t page = 65536;
+    size_t size = 0;
+    const llama_moe_kvtail base = make_tail(page, 9000, 4000, 3000, 1000, &size);
+    const size_t full   = base.mapped();
+    const size_t boot   = base.mapped({ 3000, 1000 }); // kvtail_arm(boot): the floor is the boot size
+    const size_t margin = 3*page;
+    int n_free = 0;
+    auto free_of = [&](size_t v) { return [&n_free, v]() { n_free++; return v; }; };
+
+    {   // fits: nothing retired, a grown loan stays grown
+        mini_cache c; c.t = base;
+        bool grown = true;
+        const auto r = llama_moe_kvtail_fit_before_resume(c, free_of(full), margin, boot, grown);
+        CHECK(!r.over && r.retired == 0 && c.n_fit == 0 && grown && c.size() == full);
+    }
+    {   // the KV took a little of the tail: retired down to free - margin, still above the boot size: still grown
+        mini_cache c; c.t = base;
+        bool grown = true;
+        const auto r = llama_moe_kvtail_fit_before_resume(c, free_of(full - page), margin, boot, grown);
+        CHECK(r.over && r.live == full && r.free == full - page && r.retired > 0);
+        CHECK(c.size() <= full - page - margin && c.size() > boot);
+        CHECK(grown);
+    }
+    {   // less free VRAM than the boot size: the fit reaches the floor, the loan is no longer grown
+        mini_cache c; c.t = base;
+        bool grown = true;
+        const auto r = llama_moe_kvtail_fit_before_resume(c, free_of(boot/2), margin, boot, grown);
+        CHECK(r.over && r.retired == full - boot && c.size() == boot);
+        CHECK(!grown);
+    }
+    {   // a loan that was not grown (LLAMA_INK_CACHE_LOAN=0: nothing is ever grown) stays not grown
+        mini_cache c; c.t = base;
+        bool grown = false;
+        const auto r = llama_moe_kvtail_fit_before_resume(c, free_of(full - page), margin, boot, grown);
+        CHECK(r.over && !grown);
+    }
+    {   // not suspended, a partial loan, or no tail: the step does nothing and reads no free VRAM
+        n_free = 0;
+        mini_cache a; a.t = base; a.susp = false;
+        mini_cache b; b.t = base; b.part = true;
+        mini_cache o;
+        for (mini_cache * c : { &a, &b, &o }) {
+            bool grown = true;
+            const auto r = llama_moe_kvtail_fit_before_resume(*c, free_of(0), margin, boot, grown);
+            CHECK(!r.over && r.retired == 0 && c->n_fit == 0 && grown);
+        }
+        CHECK(n_free == 0);
+        CHECK(a.size() == full && b.size() == full);
+    }
+}
+
 int main() {
     test_cache_prior_deferred_drain();
     test_cache_prior_kvtail();
@@ -503,6 +644,8 @@ int main() {
     test_accounting();
     test_give_back();
     test_prearm_plan();
+    test_resume_fit();
+    test_fit_before_resume();
     if (n_fail) {
         fprintf(stderr, "test-moe-kvtail: %d FAILED\n", n_fail);
         return 1;

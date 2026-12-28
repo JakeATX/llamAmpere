@@ -7452,6 +7452,40 @@ struct llama_moe_cache::impl {
         return before > after ? before - after : 0;
     }
 
+    // a whole-cache loan (suspended) the KV grew into during the prompt: the tail slots its records now hold are retired
+    // before the resume maps the banks again, so that the live ranges fit in `free` less `margin` (as far as the floor
+    // allows; llama_moe_kvtail::plan_resume_fit). Nothing is mapped while suspended: only the slot accounting changes (the
+    // retired slots' experts read as misses and the resume uploads the live slots only). Returns the bytes the resume
+    // will map less.
+    size_t kvtail_fit_suspended(size_t free, size_t margin) {
+        if (!kvtail.armed() || !is_suspended || is_partial) {
+            return 0;
+        }
+        const size_t live_b = kvtail.mapped();
+        std::vector<int32_t> out;
+        if (!kvtail.plan_resume_fit(free, margin, out)) {
+            return 0;
+        }
+        const std::vector<int32_t> live = kvtail.live();
+        prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
+        og_exact_verify_cancel_all();
+        const og_guard og_lock = og_hold(true);
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            groups[ig].verify_pre_snap.valid = false;
+            for (int32_t s = live[ig] - 1; s >= out[ig]; --s) {
+                kvtail_n_retired += groups[ig].lru.key_of[s] >= 0 ? 1 : 0;
+                llama_moe_kvtail_retire(groups[ig].lru, s);
+            }
+            if (groups[ig].lru.arc_enabled) {
+                groups[ig].lru.arc_sync_lengths_force();
+            }
+        }
+        kvtail.set_live(out);
+        kvtail_n_drop++;
+        const size_t after = kvtail.mapped();
+        return live_b > after ? live_b - after : 0;
+    }
+
     // map retired slots again within `bytes`: returns the bytes mapped (0: none fit, or the map failed and nothing changed)
     size_t kvtail_grow(size_t bytes) {
         prior_dirty_all = true; // [CACHE-PRIOR] tail slots change residency: re-derive every layer's bonus before the next compute
@@ -8869,6 +8903,14 @@ bool llama_moe_cache::kvtail_prearm(size_t floor_bytes, size_t live_bytes) {
 
 size_t llama_moe_cache::kvtail_drop(size_t bytes, bool * needs_graph_reset) {
     return pimpl->kvtail_drop(bytes, needs_graph_reset);
+}
+
+size_t llama_moe_cache::kvtail_live_bytes() const {
+    return pimpl->kvtail.armed() ? pimpl->kvtail.mapped() : 0;
+}
+
+size_t llama_moe_cache::kvtail_fit_suspended(size_t free, size_t margin) {
+    return pimpl->kvtail_fit_suspended(free, margin);
 }
 
 size_t llama_moe_cache::kvtail_grow(size_t bytes) {

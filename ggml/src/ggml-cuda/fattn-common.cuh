@@ -1836,6 +1836,18 @@ static __global__ void flash_attn_combine_results(
         }
     }
 
+    __syncthreads();
+
+    for (int l = tid; l < parallel_blocks; l += D) {
+        if constexpr (bounded) {
+            meta[l].x = meta[l].y == 0.0f ? 0.0f : expf(meta[l].x - kqmax);
+        } else {
+            meta[l].x = expf(meta[l].x - kqmax);
+        }
+    }
+
+    __syncthreads();
+
     float VKQ_numerator   = 0.0f;
     float VKQ_denominator = 0.0f;
     for (int l = 0; l < parallel_blocks; ++l) {
@@ -1844,7 +1856,7 @@ static __global__ void flash_attn_combine_results(
                 continue; // [FA-BMERGE] empty block: adds exactly 0, its parts are not read
             }
         }
-        const float KQ_max_scale = expf(meta[l].x - kqmax);
+        const float KQ_max_scale = meta[l].x;
 
         VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
         VKQ_denominator += KQ_max_scale * meta[l].y;
@@ -1872,6 +1884,102 @@ static __global__ void flash_attn_combine_results(
         return;
     }
     dst[tid] = VKQ_numerator / VKQ_denominator;
+}
+
+// Packed half-D (128 active channels per head) combine for basis128 GQA16H-F16V:
+// halves VKQ_parts DRAM traffic and precomputes expf once per split.
+template <bool bounded = false>
+__launch_bounds__(128, 2)
+static __global__ void flash_attn_combine_results_half128(
+        const float  * __restrict__ VKQ_parts,
+        const float2 * __restrict__ VKQ_meta,
+        float * __restrict__ dst,
+        const int parallel_blocks,
+        float * __restrict__ lse = nullptr,
+        const bool l2_discard = false) {
+    constexpr int DH = 128;
+
+    const int ne01 = gridDim.x;
+    const int ne02 = gridDim.y;
+
+    const int col      = blockIdx.x;
+    const int head     = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int64_t j_dst_unrolled = ((int64_t) sequence * ne01 + col) * ne02 + head;
+
+    VKQ_parts += (size_t) j_dst_unrolled * parallel_blocks * DH;
+    VKQ_meta  += (size_t) j_dst_unrolled * parallel_blocks;
+    dst       += (size_t) j_dst_unrolled * (2 * DH);
+
+    const int tid = threadIdx.x;
+    __builtin_assume(tid < DH);
+
+    extern __shared__ float2 meta[];
+    for (int i = tid; i < 2 * parallel_blocks; i += DH) {
+        ((float *) meta)[i] = ((const float *) VKQ_meta)[i];
+    }
+
+    __syncthreads();
+
+    float kqmax;
+    if constexpr (bounded) {
+        kqmax = -INFINITY;
+        for (int l = 0; l < parallel_blocks; ++l) {
+            kqmax = meta[l].y == 0.0f ? kqmax : max(kqmax, meta[l].x);
+        }
+    } else {
+        kqmax = meta[0].x;
+        for (int l = 1; l < parallel_blocks; ++l) {
+            kqmax = max(kqmax, meta[l].x);
+        }
+    }
+
+    __syncthreads();
+
+    for (int l = tid; l < parallel_blocks; l += DH) {
+        if constexpr (bounded) {
+            meta[l].x = meta[l].y == 0.0f ? 0.0f : expf(meta[l].x - kqmax);
+        } else {
+            meta[l].x = expf(meta[l].x - kqmax);
+        }
+    }
+
+    __syncthreads();
+
+    float VKQ_numerator   = 0.0f;
+    float VKQ_denominator = 0.0f;
+    for (int l = 0; l < parallel_blocks; ++l) {
+        if constexpr (bounded) {
+            if (meta[l].y == 0.0f) {
+                continue;
+            }
+        }
+        const float KQ_max_scale = meta[l].x;
+        VKQ_numerator   += KQ_max_scale * VKQ_parts[(size_t) l * DH + tid];
+        VKQ_denominator += KQ_max_scale * meta[l].y;
+    }
+
+    if (l2_discard) {
+        __syncthreads();
+        ggml_cuda_l2_discard_range(VKQ_parts, (int64_t) parallel_blocks * DH * sizeof(float), tid, DH);
+        ggml_cuda_l2_discard_range(VKQ_meta, (int64_t) parallel_blocks * sizeof(float2), tid, DH);
+    }
+
+    if (lse != nullptr && tid == 0) {
+        lse[j_dst_unrolled] = VKQ_denominator > 0.0f ? kqmax + logf(VKQ_denominator) : -INFINITY;
+    }
+
+    if constexpr (bounded) {
+        if (VKQ_denominator == 0.0f) {
+            VKQ_numerator   = 0.0f;
+            VKQ_denominator = 1.0f;
+        }
+    }
+
+    const int half_side = (head >> 4) & 1;
+    dst[half_side * DH + tid]       = VKQ_numerator / VKQ_denominator;
+    dst[(1 - half_side) * DH + tid] = 0.0f;
 }
 
 // fork: device pointer to one KV bound (multiple of FATTN_KQ_STRIDE) for a single-query-tile, single-sequence launch
@@ -1981,7 +2089,8 @@ void launch_fattn(
     float * partial_dst = nullptr, float2 * partial_meta = nullptr,
     const int parallel_blocks_override = 0, const bool async_kv_preload = false, const int sj_fill_kv_splits = 0,
     const bool skip_dead_tiles = false, const int sj_fill_route = SJ_FILL_ROUTE_STREAM,
-    const char * sj_kernel_name = nullptr, fattn_kernel_t tilerot_kernel = nullptr
+    const char * sj_kernel_name = nullptr, fattn_kernel_t tilerot_kernel = nullptr,
+    const bool half128_parts = false
 ) {
     if constexpr (compact_q5g6) {
         GGML_ASSERT(stream_k && !use_sparse && dst->src[0]->ne[1] == 5 && dst->src[0]->ne[3] == 1);
@@ -2018,6 +2127,7 @@ void launch_fattn(
     GGML_ASSERT(output_partial == (partial_meta != nullptr));
     GGML_ASSERT(!output_partial || !stream_k);
     GGML_ASSERT(!ggml_cuda_fattn_sj_kvarn_rot(KQV) || (!stream_k && !output_partial)); // [#139] combine_results rotates
+    GGML_ASSERT(!half128_parts || (!stream_k && !output_partial && DV == 256 && !ggml_cuda_fattn_sj_kvarn_rot(KQV)));
 
     GGML_ASSERT(Q->type == GGML_TYPE_F32);
     GGML_ASSERT(KQV->type == GGML_TYPE_F32);
@@ -2442,7 +2552,7 @@ void launch_fattn(
         }
 
         if (parallel_blocks > 1) {
-            dst_tmp.alloc(parallel_blocks*ggml_nelements(KQV));
+            dst_tmp.alloc(half128_parts ? (parallel_blocks * (ggml_nelements(KQV) / 2)) : (parallel_blocks*ggml_nelements(KQV)));
             dst_tmp_meta.alloc(parallel_blocks*ggml_nrows(KQV));
         }
     }
@@ -2608,7 +2718,7 @@ void launch_fattn(
         bool qgf_done = false;
         if constexpr (DV == 256) {
             ggml_cuda_q4_qsa_gate_fuse_active qgf_info;
-            if (ggml_cuda_q4_qsa_gate_fuse_query_fa(KQV, Q, lse_ptr, qgf_info)) {
+            if (!half128_parts && ggml_cuda_q4_qsa_gate_fuse_query_fa(KQV, Q, lse_ptr, qgf_info)) {
                 ggml_cuda_pool_alloc<float> ref_fa(ctx.pool());
                 if (ggml_cuda_q4_qsa_gate_fuse_mode() == 2) {
                     ref_fa.alloc((size_t) ggml_nelements(KQV));
@@ -2632,7 +2742,14 @@ void launch_fattn(
             }
         }
         if (!qgf_done) {
-            if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
+            if (half128_parts) {
+                const dim3 block_dim_h128(128, 1, 1);
+                auto combine_h128 = bmerge ? flash_attn_combine_results_half128<true> : flash_attn_combine_results_half128<false>;
+                combine_h128
+                    <<<blocks_num_combine, block_dim_h128, nbytes_shared_combine, main_stream>>>
+                    (dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks,
+                     lse_ptr, ggml_cuda_l2_discard_on());
+            } else if (ggml_cuda_fattn_sj_kvarn_rot(KQV)) { // [#139] the SJ-KVaRN stream kernel rotated Q; the combine rotates the output
                 if constexpr (DV == 256) {
                     auto combine = bmerge ? flash_attn_combine_results<DV, true, true> : flash_attn_combine_results<DV, true>;
                     combine
