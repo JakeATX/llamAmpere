@@ -226,6 +226,12 @@ struct common_fit_moe_placement {
 // is the GPU layer count of a fit at ub (negative = failed). Returns ub_max when 512 rows gain no layer.
 uint32_t common_fit_swa_ubatch(uint32_t ub_max, int64_t layers_max, const std::function<int64_t(uint32_t)> & layers_at);
 
+// Several slots with a sliding-window cache: each slot holds window + ubatch cells in the window layers, so a high ubatch
+// ceiling costs context in every slot. True = keep the high ceiling: it costs less than a quarter of the context per slot
+// that the low one gives, and n_slots + 1 slots cannot get more per slot than these get. Contexts are per slot; ctx_full is
+// the model's own limit. shared = one cache for all slots: the ubatch rows are held once, only the quarter counts.
+bool common_fit_swa_keep_ubatch(uint32_t n_slots, uint32_t ctx_high, uint32_t ctx_low, uint32_t ctx_full, bool shared);
+
 // Which partial placements the fit measures. Experts without a fast CPU kernel are served by the expert cache instead of
 // a resident prefix (NONE with an explicit -c). Before a defaulted context would be cut, try every expert layer in host
 // RAM with the context kept (ALL_HOST).

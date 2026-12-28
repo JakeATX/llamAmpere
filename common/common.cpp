@@ -2970,6 +2970,37 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                         "(-ub N keeps a ceiling of your choice)\n", ub_max, ub, mparams.n_gpu_layers, (int) layers_max);
             }
         }
+        // fork (SWAUSERS): the same cache with several slots: an auto ub ceiling over 2048 stays only when it costs less than a
+        // quarter of the context per slot (gemma-4-31B-it-IQ4_XS, 3 slots, 3090 Ti: 4,096 tokens a slot at 4096 rows, 24,832
+        // at 2048). Only without -c and -ub; one slot is untouched. LLAMA_FIT_SWA_USERS=0 = off.
+        const char * swa_users_env = std::getenv("LLAMA_FIT_SWA_USERS");
+        const bool swa_users_on = swa_users_env && swa_users_env[0] ? atoi(swa_users_env) != 0 : !ggml_defaults_legacy();
+        constexpr uint32_t swa_users_ub = 2048;
+        if (swa_users_on && params.n_ubatch_auto && kvgpu_info.n_swa > 0 && cparams.n_seq_max > 1 && cparams.n_ubatch > swa_users_ub &&
+                cparams_before.n_ctx == 0 && fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && mparams.n_gpu_layers == mparams_before.n_gpu_layers) {
+            const uint32_t n_div    = cparams.kv_unified ? 1 : cparams.n_seq_max; // caches the context is split over
+            const uint32_t ub_high  = cparams.n_ubatch;
+            const uint32_t ctx_high = cparams.n_ctx/n_div;
+            if (kvgpu_info.n_ctx_train == 0 || ctx_high < kvgpu_info.n_ctx_train) { // else nothing to win
+                restore_prefit();
+                cparams.n_ubatch = swa_users_ub;
+                fit_status = run_fit(allow_kv_share);
+                const bool     ok      = fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && mparams.n_gpu_layers == mparams_before.n_gpu_layers;
+                const uint32_t ctx_low = ok ? cparams.n_ctx/n_div : 0;
+                const bool     keep    = common_fit_swa_keep_ubatch(cparams.n_seq_max, ctx_high, ctx_low,
+                        kvgpu_info.n_ctx_train > 0 ? kvgpu_info.n_ctx_train : UINT32_MAX, cparams.kv_unified);
+                if (keep) {
+                    restore_prefit();
+                    fit_status = run_fit(allow_kv_share);
+                } else {
+                    cparams_before.n_ubatch = swa_users_ub;
+                    params.n_ubatch         = swa_users_ub;
+                }
+                COM_INF("fit: sliding-window cache, %u slots: ub ceiling %u%s: %u tokens per slot at %u rows, %u at %u rows "
+                        "(-ub N keeps a ceiling of your choice, LLAMA_FIT_SWA_USERS=0 = always %u)\n", cparams.n_seq_max, ub_high,
+                        keep ? " kept" : " -> 2048", ctx_high, ub_high, ctx_low, swa_users_ub, ub_high);
+            }
+        }
         // fork (DRAFTCAP, Jake 12-04): the default draft window cap (arg.cpp) may make the draft KV larger than the old
         // window. Keep it only when the fit with that draft KV still proves the margin at the same context and GPU layers;
         // otherwise step down the ladder (pre-fit state restored, fit rerun each time) and say why. Last step = old window.

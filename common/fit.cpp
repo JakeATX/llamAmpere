@@ -3992,6 +3992,20 @@ uint32_t common_fit_swa_ubatch(uint32_t ub_max, int64_t layers_max, const std::f
     return 512;
 }
 
+bool common_fit_swa_keep_ubatch(uint32_t n_slots, uint32_t ctx_high, uint32_t ctx_low, uint32_t ctx_full, bool shared) {
+    if (ctx_high >= ctx_low) {
+        return true;
+    }
+    if (uint64_t(ctx_high)*4 <= uint64_t(ctx_low)*3) {
+        return false;
+    }
+    if (shared) {
+        return true;
+    }
+    // the memory of n slots split over n + 1 gives each at most n/(n + 1) of the context, unless the model's limit cut it
+    return ctx_low < ctx_full && uint64_t(ctx_high)*(uint64_t(n_slots) + 1) >= uint64_t(ctx_low)*n_slots;
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
