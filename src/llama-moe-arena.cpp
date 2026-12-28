@@ -372,30 +372,27 @@ static bool ram_file_value(const std::string & path, uint64_t & out) {
     return true;
 }
 
-llama_moe_arena::ram_view llama_moe_arena::read_ram_view(const std::string & meminfo_path,
-        const std::string & cgroup_root, const std::string & cgroup_rel) {
-    ram_view view;
-    static const char * const mem_keys[] = { "MemAvailable:", "MemTotal:" };
-    uint64_t kib[2] = { UINT64_MAX, UINT64_MAX }; // UINT64_MAX = not found
-    ram_file_keys(meminfo_path, mem_keys, kib, 2);
-    if (kib[0] == UINT64_MAX || kib[0] > UINT64_MAX / 1024) { return view; }
-    view.meminfo = kib[0] * 1024;
-    view.memtotal = kib[1] <= UINT64_MAX / 1024 ? kib[1] * 1024 : 0;
-    // Walk from our group up to the root: a parent limit binds its children, and MemAvailable sees none of them.
-    std::string rel = cgroup_rel;
+// The limits of one cgroup hierarchy, from our group up to the root: a parent limit binds its children, and MemAvailable
+// sees none of them. v1 is the memory controller of the old layout, with other file names and "no limit" as a huge number.
+static void ram_view_groups(llama_moe_arena::ram_view & view, const std::string & root, std::string rel, bool v1) {
     while (!rel.empty() && rel[0] == '/') {
-        const std::string dir = cgroup_root + (rel == "/" ? "" : rel);
+        const std::string dir = root + (rel == "/" ? "" : rel);
         uint64_t limit = UINT64_MAX, high = 0, current = 0;
-        ram_file_value(dir + "/memory.max", limit); // "max" or no file leaves UINT64_MAX
-        if (ram_file_value(dir + "/memory.high", high) && high < limit) { limit = high; }
+        if (v1) {
+            if (ram_file_value(dir + "/memory.limit_in_bytes", limit) && limit >= (1ull << 60)) { limit = UINT64_MAX; }
+        } else {
+            ram_file_value(dir + "/memory.max", limit); // "max" or no file leaves UINT64_MAX
+            if (ram_file_value(dir + "/memory.high", high) && high < limit) { limit = high; }
+        }
         if (limit < view.limit) { view.limit = limit; } // RAMSAFE: caps total_memory(); does not touch available
-        if (limit != UINT64_MAX && ram_file_value(dir + "/memory.current", current)) {
+        if (limit != UINT64_MAX && ram_file_value(dir + (v1 ? "/memory.usage_in_bytes" : "/memory.current"), current)) {
             // The group's file LRU (active + inactive) is page cache the kernel reclaims at the limit, as MemAvailable
-            // assumes system-wide. shmem sits on the anon LRU in cgroup v2 and mlocked pages on unevictable, so both
-            // stay counted as used.
-            static const char * const stat_keys[] = { "inactive_file", "active_file" };
+            // assumes system-wide. shmem sits on the anon LRU and mlocked pages on unevictable, so both stay counted as
+            // used. In v1 the plain keys leave out the child groups, which the usage contains: take the total_ ones.
+            static const char * const stat_v2[] = { "inactive_file", "active_file" };
+            static const char * const stat_v1[] = { "total_inactive_file", "total_active_file" };
             uint64_t file[2] = { 0, 0 };
-            ram_file_keys(dir + "/memory.stat", stat_keys, file, 2);
+            ram_file_keys(dir + "/memory.stat", v1 ? stat_v1 : stat_v2, file, 2);
             const uint64_t cache = file[0] + file[1];
             const uint64_t used = current > cache ? current - cache : 0;
             const uint64_t room = limit > used ? limit - used : 0;
@@ -405,6 +402,19 @@ llama_moe_arena::ram_view llama_moe_arena::read_ram_view(const std::string & mem
         const size_t cut = rel.find_last_of('/');
         rel = cut == 0 ? "/" : rel.substr(0, cut);
     }
+}
+
+llama_moe_arena::ram_view llama_moe_arena::read_ram_view(const std::string & meminfo_path,
+        const std::string & cgroup_root, const std::string & cgroup_rel, const std::string & cgroup_v1_rel) {
+    ram_view view;
+    static const char * const mem_keys[] = { "MemAvailable:", "MemTotal:" };
+    uint64_t kib[2] = { UINT64_MAX, UINT64_MAX }; // UINT64_MAX = not found
+    ram_file_keys(meminfo_path, mem_keys, kib, 2);
+    if (kib[0] == UINT64_MAX || kib[0] > UINT64_MAX / 1024) { return view; }
+    view.meminfo = kib[0] * 1024;
+    view.memtotal = kib[1] <= UINT64_MAX / 1024 ? kib[1] * 1024 : 0;
+    ram_view_groups(view, cgroup_root, cgroup_rel, false);
+    ram_view_groups(view, cgroup_root + "/memory", cgroup_v1_rel, true);
     view.available = std::min(view.meminfo, view.cgroup);
     view.total = std::min(view.memtotal, view.limit);
     if (view.cgroup >= view.meminfo) { view.group.clear(); }
@@ -415,31 +425,58 @@ llama_moe_arena::ram_view llama_moe_arena::read_ram_view(const std::string & mem
 // The group path cannot change under us without a restart of the unit: read it once. A path that is gone or not
 // under /sys/fs/cgroup (no cgroup namespace in a container) has no limit files, which reads as no limit: today's
 // behavior.
-static const std::string & arena_cgroup_rel() {
-    static const std::string rel = [] {
+struct arena_cgroup_paths {
+    std::string v2; // the "0::" line
+    std::string v1; // the line of the v1 memory controller; a mixed layout has both
+};
+
+static const arena_cgroup_paths & arena_cgroups() {
+    static const arena_cgroup_paths paths = [] {
+        arena_cgroup_paths out;
         const char * source = getenv("LLAMA_RAM_AVAIL_SOURCE");
-        if (source && strcmp(source, "meminfo") == 0) { return std::string(); }
+        if (source && strcmp(source, "meminfo") == 0) { return out; }
         std::ifstream input("/proc/self/cgroup");
-        std::string line;
-        while (std::getline(input, line)) {
-            if (line.compare(0, 3, "0::") == 0) {
-                std::string path = line.substr(3);
-                const std::string deleted = " (deleted)";
-                if (path.size() > deleted.size() && path.compare(path.size() - deleted.size(), deleted.size(), deleted) == 0) {
-                    path.resize(path.size() - deleted.size());
-                }
-                return path;
-            }
-        }
-        return std::string(); // cgroup v1 or none: MemAvailable only, as before
+        std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+        llama_moe_arena::parse_cgroup_paths(text, out.v2, out.v1);
+        return out;
     }();
-    return rel;
+    return paths;
+}
+
+static llama_moe_arena::ram_view arena_ram_view() {
+    const auto & paths = arena_cgroups();
+    return llama_moe_arena::read_ram_view("/proc/meminfo", "/sys/fs/cgroup", paths.v2, paths.v1);
 }
 #endif
 
+void llama_moe_arena::parse_cgroup_paths(const std::string & text, std::string & v2, std::string & v1) {
+    v2.clear();
+    v1.clear();
+    size_t at = 0;
+    while (at < text.size()) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        // "<id>:<controllers>:<path>"; v2 has id 0 and no controllers, v1 lists them with commas
+        const size_t c1 = line.find(':');
+        const size_t c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) { continue; }
+        std::string path = line.substr(c2 + 1);
+        const std::string deleted = " (deleted)";
+        if (path.size() > deleted.size() && path.compare(path.size() - deleted.size(), deleted.size(), deleted) == 0) {
+            path.resize(path.size() - deleted.size());
+        }
+        if (line.compare(0, 3, "0::") == 0) {
+            v2 = path;
+        } else if (("," + line.substr(c1 + 1, c2 - c1 - 1) + ",").find(",memory,") != std::string::npos) {
+            v1 = path;
+        }
+    }
+}
+
 size_t llama_moe_arena::total_memory() {
 #ifdef __linux__
-    const uint64_t total = read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel()).total;
+    const uint64_t total = arena_ram_view().total;
     return total > SIZE_MAX ? SIZE_MAX : (size_t) total;
 #elif defined(_WIN32)
     MEMORYSTATUSEX st;
@@ -483,7 +520,7 @@ size_t llama_moe_arena::ram_headroom() {
 
 size_t llama_moe_arena::available_memory() {
 #ifdef __linux__
-    const ram_view view = read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
+    const ram_view view = arena_ram_view();
     // Say it once, the first time the group limit is the tighter figure: from then on every RAM gate may decide
     // differently from what MemAvailable alone would give.
     static std::atomic<int> said{-1};
@@ -554,7 +591,7 @@ bool llama_moe_arena::commit_room(size_t bytes, int timeout_ms) {
 
 bool llama_host_ram_cgroup(uint64_t * limit, uint64_t * room) {
 #ifdef __linux__
-    const llama_moe_arena::ram_view view = llama_moe_arena::read_ram_view("/proc/meminfo", "/sys/fs/cgroup", arena_cgroup_rel());
+    const llama_moe_arena::ram_view view = arena_ram_view();
     if (view.limit == UINT64_MAX) {
         return false;
     }

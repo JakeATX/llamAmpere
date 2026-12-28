@@ -71,9 +71,9 @@ struct llama_moe_arena {
     static bool is_expert(const char * name);
     static bool is_trunk_expert(const char * name, uint32_t trunk_layers);
     // RAM we can really use, in bytes (0 when unknown; 1 when a group limit is reached). The single reader for
-    // every RAM gate: min(MemAvailable, cgroup v2 headroom), where the headroom is the smallest of
+    // every RAM gate: min(MemAvailable, cgroup headroom), where the headroom is the smallest of
     // limit - memory.current + inactive_file + active_file over our group and all its parents
-    // (limit = min(memory.max, memory.high)). With no group limit it is MemAvailable, as before.
+    // (limit = min(memory.max, memory.high); cgroup v1: memory.limit_in_bytes and memory.usage_in_bytes). With no group limit it is MemAvailable, as before.
     // LLAMA_RAM_AVAIL_SOURCE=meminfo skips the group check.
     static size_t available_memory();
     // Windows only: physical RAM minus the current commit charge, in MiB (-1 when unavailable). The budget for
@@ -92,10 +92,13 @@ struct llama_moe_arena {
         uint64_t total     = 0;          // min(memtotal, limit): host RAM this process may use; 0 when unknown
     };
     // Pure reader behind available_memory(): meminfo_path is a /proc/meminfo, cgroup_root a /sys/fs/cgroup and
-    // cgroup_rel the "0::" path of /proc/self/cgroup ("" skips the group check). Tests pass fake files.
+    // cgroup_rel the "0::" path of /proc/self/cgroup ("" skips the group check). cgroup_v1_rel is the path of the v1
+    // memory controller, whose files lie under cgroup_root/memory. Tests pass fake files.
     static ram_view read_ram_view(const std::string & meminfo_path, const std::string & cgroup_root,
-            const std::string & cgroup_rel);
-    // RAMSAFE: host RAM from the same reader, capped by the tightest cgroup v2 limit; 0 when unknown.
+            const std::string & cgroup_rel, const std::string & cgroup_v1_rel = "");
+    // the group paths in the text of /proc/self/cgroup ("" = none)
+    static void parse_cgroup_paths(const std::string & text, std::string & v2, std::string & v1);
+    // RAMSAFE: host RAM from the same reader, capped by the tightest cgroup limit; 0 when unknown.
     static size_t total_memory();
     // RAMSAFE (opt-in): RAM left free when page-locked expert storage is admitted (the arena, and the in-place
     // locked mappings behind it). One sixth of RAM, held to 8..16 GiB: 64 GB -> about 10.4 GiB, 96 GB and up ->
