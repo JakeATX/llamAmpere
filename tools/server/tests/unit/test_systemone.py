@@ -260,7 +260,8 @@ def test_systemone_prompt_cache_reads_less():
         decide("Ticket B: " + TEST_STATE * 2, questions)
         again, n_again = decide("Ticket A: " + TEST_STATE * 3, questions)
 
-        # the state comes back from the prompt cache: only the question is read, and the answers stay
+        # a state with the same question comes back from the prompt cache, and the answers stay. With several questions on
+        # one slot only some of them come back: the slot is not saved when the next question keeps half of it
         assert n_again < n_first
         assert again["angry"]["noul"] == pytest.approx(first["angry"]["noul"], abs=1e-3)
         assert list(again.keys()) == list(first.keys())
