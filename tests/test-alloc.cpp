@@ -977,6 +977,68 @@ static void test_scheduler_borrowed_buffer() {
     }
 }
 
+// A plan under given chunk sizes says beforehand whether borrowed chunks can hold the graph, and what the last one needs.
+static void test_scheduler_plan_fits_buffers() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.buffer_type.iface.alloc_buffer = [](ggml_backend_buffer_type_t buft, size_t size) {
+        ++((dummy_backend_context *) buft->context)->alloc_buffer_calls;
+        return scheduler_copy_alloc_buffer(buft, size);
+    };
+    backend.context->backend.iface.graph_compute = scheduler_copy_graph_compute;
+    scheduler_copy_state state;
+    backend.context->backend.context = &state;
+    ggml_backend_t backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft = &backend.buffer_type;
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 48, false, false));
+    auto [ctx, graph, ctx_ptr] = make_context();
+    // two tensors of 384 bytes live at once, both larger than the 128-byte chunks
+    ggml_tensor * input_a = make_input_1d(ctx, 96);
+    ggml_tensor * input_b = make_input_1d(ctx, 96);
+    ggml_tensor * output = ggml_add(ctx, input_a, input_b);
+    ggml_set_output(output);
+    ggml_build_forward_expand(graph, output);
+
+    size_t limits[3] = { 128, 128, 512 };
+    size_t used[3] = {};
+    int n_used = 0;
+    GGML_ASSERT(!ggml_backend_sched_plan_fits_buffers(sched.get(), backend_ptr, limits, 3, used, &n_used)); // no graph yet
+    size_t measured = 0;
+    ggml_backend_sched_reserve_size(sched.get(), graph, &measured);
+    GGML_ASSERT(!ggml_backend_sched_plan_fits_buffers(sched.get(), backend_ptr, limits, 3, used, &n_used));
+    GGML_ASSERT(n_used > 3);
+    limits[2] = 4096;
+    GGML_ASSERT(ggml_backend_sched_plan_fits_buffers(sched.get(), backend_ptr, limits, 3, used, &n_used));
+    GGML_ASSERT(n_used == 3 && used[2] >= 768 && used[2] < 4096);
+    const size_t need = used[2];
+    limits[2] = need + 8;
+    GGML_ASSERT(ggml_backend_sched_plan_fits_buffers(sched.get(), backend_ptr, limits, 3, used, &n_used));
+    GGML_ASSERT(used[2] == need);
+    GGML_ASSERT(backend.context->alloc_buffer_calls == 0);
+    ggml_backend_sched_reset(sched.get());
+
+    // the reserve agrees with the plan: too small fails, the planned size holds
+    ggml_backend_buffer_ptr parent(ggml_backend_buft_alloc_buffer(buft, 256));
+    ggml_backend_buffer_ptr first(ggml_backend_buffer_view(parent.get(), 0, 128));
+    ggml_backend_buffer_ptr second(ggml_backend_buffer_view(parent.get(), 128, 128));
+    for (size_t size : { (size_t) 512, need + 8 }) {
+        ggml_backend_buffer_ptr owned(ggml_backend_buft_alloc_buffer(buft, size));
+        ggml_backend_buffer_t chunks[] = { first.get(), second.get(), owned.get() };
+        GGML_ASSERT(ggml_backend_sched_set_buffers(sched.get(), backend_ptr, chunks, 3));
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph) == (size > 512));
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_set_buffers(sched.get(), backend_ptr, nullptr, 0));
+    }
+
+    // a declined plan leaves the limits as they were: the graph still gets a buffer of its own
+    limits[2] = 512;
+    ggml_backend_sched_reserve_size(sched.get(), graph, &measured);
+    GGML_ASSERT(!ggml_backend_sched_plan_fits_buffers(sched.get(), backend_ptr, limits, 3, used, &n_used));
+    ggml_backend_sched_reset(sched.get());
+    GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    GGML_ASSERT(ggml_backend_sched_get_buffer_size(sched.get(), backend_ptr) == measured);
+}
+
 static void test_scheduler_borrowed_preflight() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
     backend.buffer_type.iface.alloc_buffer = [](ggml_backend_buffer_type_t buft, size_t size) {
@@ -1576,6 +1638,7 @@ int main() {
     run("test_scheduler_input_copy", test_scheduler_input_copy);
     run("test_scheduler_borrowed_buffer", test_scheduler_borrowed_buffer);
     run("test_scheduler_borrowed_preflight", test_scheduler_borrowed_preflight);
+    run("test_scheduler_plan_fits_buffers", test_scheduler_plan_fits_buffers);
     run("test_borrowed_arena", test_borrowed_arena);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);

@@ -234,7 +234,8 @@ static inline bool llama_ub_loan_mixed_fit_owned(llama_ub_loan_plan_t & p, size_
     if (!p.ok || !p.mixed) {
         return p.ok;
     }
-    const size_t aligned = llama_ub_align_up(owned_need, alignment);
+    // one unit to spare: a chunk filled to its last byte loses its last free block, and the allocator then searches it differently
+    const size_t aligned = llama_ub_align_up(owned_need, alignment) + alignment;
     const size_t next_big = std::max(p.big, aligned);
     const size_t next_owned = std::max(p.owned_chunk, next_big);
     if (next_owned > owned_budget) {
