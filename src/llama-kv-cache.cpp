@@ -14698,6 +14698,12 @@ bool llama_kv_cache_context::apply() {
 }
 
 bool llama_kv_cache_context::b1_supported() const {
+    // b1_seek() only moves the counters, which is right as long as later ubatches only add cells. A sliding-window cache
+    // drops and reuses them: the iSWA memory asks b1_ready() for its window half and seeks that with b1_seek_cells()
+    return kv->get_swa_type() == LLAMA_SWA_TYPE_NONE && b1_ready();
+}
+
+bool llama_kv_cache_context::b1_ready() const {
     // block streaming switches phases inside apply(), which is not a pure function of the ubatch. SJ-KVaRN keeps its
     // seal bookkeeping per ubatch (b1_sj_*).
     return status == LLAMA_MEMORY_STATUS_SUCCESS && !ubatches.empty() && !has_kv_stream_targets() && !kv->tree1seq_has_any();

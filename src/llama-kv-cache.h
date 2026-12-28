@@ -1523,6 +1523,7 @@ public:
 
     // [B1] layer-major prefill: the per-ubatch view is i_cur + n_kv (the slot infos are kept anyway)
     bool b1_supported() const override;
+    bool b1_ready() const; // b1_supported() without the check for a sliding window
     void b1_save() override;
     bool b1_seek(size_t i) override;
     bool tree1seq_live(const llama_ubatch * ubatch) const override;

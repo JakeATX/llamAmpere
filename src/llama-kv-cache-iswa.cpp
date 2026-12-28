@@ -1064,7 +1064,7 @@ bool llama_kv_cache_iswa_context::ink_b1_supported() const {
         return false;
     }
     const auto * swa = get_swa();
-    return get_base()->b1_supported() && swa->b1_supported() && !swa->is_sj_kvarn() && swa->b1_cells_supported();
+    return get_base()->b1_supported() && swa->b1_ready() && !swa->is_sj_kvarn() && swa->b1_cells_supported();
 }
 
 void llama_kv_cache_iswa_context::ink_b1_save() {
