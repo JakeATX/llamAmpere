@@ -601,6 +601,12 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# layers without a cache of their own take the output rows of a batch only: same logits as with all rows, one-bit masks as F16 masks
+llama_build(test-prune-shared.cpp)
+add_dependencies(test-prune-shared test-llama-archs) # the generate-models fixture runs it
+llama_test(test-prune-shared LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-prune-shared PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
 # against the single-call path (LLAMA_INKREL=0, the test re-runs itself for it)
 llama_build(test-inkrel-dummy.cpp)

@@ -908,6 +908,45 @@ public:
     bool tree1seq_live = false; // TREE1SEQ: live tree ubatch (keeps chain and tree graphs distinct)
 };
 
+// Layers that read the cache of earlier layers write nothing into it: behind the last layer that writes, only the output rows of a batch are of use.
+// This input takes them. Every stream of the masks gets the same number of rows, the most any stream has (one with fewer repeats a row of its own), and
+// the masks are filled for these rows as for a batch of them alone, so their type and their hints fit them too.
+class llm_graph_input_out_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_out_rows(const llama_cparams & cparams, const llama_kv_cache_iswa_context * mctx, uint32_t n_tokens, uint32_t n_slices, uint32_t n_most, uint32_t n_outputs) :
+        n_rows(n_slices*n_most), cparams(cparams), mctx(mctx), n_tokens(n_tokens), n_slices(n_slices), n_most(n_most), n_outputs(n_outputs) {
+    }
+    ~llm_graph_input_out_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    static uint32_t most_outputs(const llama_ubatch & ubatch, uint32_t n_slices);
+
+    // a batch of n_most rows per stream, without its rows
+    llama_ubatch shape_of(const llama_ubatch & ubatch) const;
+
+    ggml_tensor * take = nullptr; // I32 [n_rows]    rows of the batch
+    ggml_tensor * pos  = nullptr; // I32 [n_rows]    their positions
+    ggml_tensor * keep = nullptr; // I32 [n_outputs] the outputs among them, nullptr: all of them, in order
+
+    llm_attn_mask self_attn_mask;
+    llm_attn_mask self_attn_mask_swa;
+
+    const uint32_t n_rows;
+
+    const llama_cparams cparams;
+
+    const llama_kv_cache_iswa_context * mctx;
+
+private:
+    const uint32_t n_tokens;
+    const uint32_t n_slices;
+    const uint32_t n_most;
+    const uint32_t n_outputs;
+};
+
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {
 public:
     llm_graph_input_attn_k_iswa(
@@ -2479,6 +2518,8 @@ struct llm_graph_context {
     ggml_tensor * build_rope_indexer(ggml_tensor * cur, ggml_tensor * pos, int il) const;
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
+    // the output rows for the layers behind the last one that writes into the cache; nullptr: those layers take every row
+    llm_graph_input_out_rows * build_inp_out_rows(const llm_graph_input_attn_kv_iswa * inp_attn) const;
     // LLAMA_VERIFY_RAGGED: conv maps of the current ragged ubatch (nullptr for any other ubatch)
     llm_graph_input_ragged * build_inp_ragged(uint32_t n_past) const;
     ggml_tensor * build_inp_mean() const;

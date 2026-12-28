@@ -1813,6 +1813,93 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 }
 
 
+uint32_t llm_graph_input_out_rows::most_outputs(const llama_ubatch & ubatch, const uint32_t n_slices) {
+    const uint32_t n = ubatch.n_tokens/n_slices;
+    uint32_t most = 0;
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        most = std::max<uint32_t>(most, std::count_if(ubatch.output + s*n, ubatch.output + (s + 1)*n, [](const int8_t v) { return v != 0; }));
+    }
+    return most;
+}
+
+llama_ubatch llm_graph_input_out_rows::shape_of(const llama_ubatch & ubatch) const {
+    llama_ubatch res = ubatch;
+    res.n_tokens     = n_rows;
+    res.n_seq_tokens = n_most;
+    res.n_seqs       = n_slices;
+    res.b_equal_seqs = 1;
+    res.type         = nullptr;
+    return res;
+}
+
+void llm_graph_input_out_rows::set_input(const llama_ubatch * ubatch) {
+    if (n_rows == 0) {
+        return;
+    }
+    const uint32_t n = n_tokens/n_slices;
+    std::vector<int32_t> rows;
+    std::vector<int32_t> outs;
+    rows.reserve(n_rows);
+    outs.reserve(n_outputs);
+    for (uint32_t s = 0; s < n_slices; ++s) {
+        for (uint32_t i = s*n; i < (s + 1)*n; ++i) {
+            if (ubatch->output[i]) {
+                outs.push_back((int32_t) rows.size());
+                rows.push_back((int32_t) i);
+            }
+        }
+        rows.resize((s + 1)*n_most, rows.size() > s*n_most ? rows.back() : (int32_t) (s*n));
+    }
+    GGML_ASSERT(rows.size() == n_rows && outs.size() == n_outputs);
+
+    std::vector<llama_pos>      pos_of(n_rows);
+    std::vector<int32_t>        n_seq_id(n_rows);
+    std::vector<llama_seq_id *> seq_id(n_rows);
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        pos_of[i]   = ubatch->pos[rows[i]];
+        n_seq_id[i] = ubatch->n_seq_id[rows[i]];
+        seq_id[i]   = ubatch->seq_id[rows[i]];
+    }
+
+    const auto set = [](ggml_tensor * t, const std::vector<int32_t> & v) {
+        if (t && t->buffer) {
+            ggml_backend_tensor_set(t, v.data(), 0, v.size()*sizeof(int32_t));
+        }
+    };
+    set(take, rows);
+    set(pos,  pos_of);
+    set(keep, outs);
+
+    llama_ubatch sub = shape_of(*ubatch);
+    sub.pos      = pos_of.data();
+    sub.n_seq_id = n_seq_id.data();
+    sub.seq_id   = seq_id.data();
+
+    mctx->get_base()->set_input_attn_mask(self_attn_mask,     &sub, cparams.causal_attn);
+    mctx->get_swa ()->set_input_attn_mask(self_attn_mask_swa, &sub, cparams.causal_attn);
+}
+
+bool llm_graph_input_out_rows::can_reuse(const llm_graph_params & params) {
+    mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+    const auto & ubatch = params.ubatch;
+    if (ubatch.n_tokens != n_tokens || params.n_outputs != n_outputs || !ubatch.output || ubatch.is_ragged() || mctx->tree1seq_live(&ubatch) ||
+            most_outputs(ubatch, n_slices) != n_most) {
+        return false;
+    }
+
+    const llama_ubatch sub = shape_of(ubatch);
+
+    bool res = true;
+    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+        res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), sub, params.cparams);
+    }
+    if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
+        res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), sub, params.cparams);
+    }
+    return res;
+}
+
 void llm_graph_input_attn_k_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
@@ -6251,6 +6338,56 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     res->add_input(std::move(inp));
 
     return cur;
+}
+
+llm_graph_input_out_rows * llm_graph_context::build_inp_out_rows(const llm_graph_input_attn_kv_iswa * inp_attn) const {
+    const uint32_t from = hparams.n_layer_kv_from_start;
+    if (cparams.n_seq_max != 1 || from == 0 || from >= (uint32_t) n_layer || cparams.embeddings ||
+            (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked)) {
+        return nullptr;
+    }
+    for (int il = (int) from; il <= n_layer; ++il) {
+        if (cparams.embeddings_layer_inp[il]) {
+            return nullptr;
+        }
+    }
+    // a decode step: all its rows are outputs
+    if (n_outputs >= n_tokens || !ubatch.output || ubatch.n_pos != 1 || ubatch.is_ragged() || cparams.fused_kv_rows) {
+        return nullptr;
+    }
+    // caches that bring masks of their own
+    const auto * mctx_cur = inp_attn->mctx;
+    if (inp_attn->sj_base || inp_attn->plain_base_lsa || inp_attn->self_sj_kvarn_desc || inp_attn->sj_src_desc[0][0] || inp_attn->sj_src_desc[1][0] ||
+            mctx_cur->get_swa_mid() || mctx_cur->tree1seq_live(&ubatch)) {
+        return nullptr;
+    }
+    const auto slices = [&](const llama_kv_cache_context * m) { return cparams.kv_unified || m->get_n_stream_cache() == 1 ? 1u : ubatch.n_seqs_unq; };
+    const uint32_t n_slices = slices(mctx_cur->get_base());
+    if (n_slices != slices(mctx_cur->get_swa()) || n_tokens % n_slices != 0) {
+        return nullptr;
+    }
+    const uint32_t most = llm_graph_input_out_rows::most_outputs(ubatch, n_slices);
+    if ((int64_t) most*n_slices >= n_tokens) {
+        return nullptr;
+    }
+
+    auto inp = std::make_unique<llm_graph_input_out_rows>(cparams, mctx_cur, n_tokens, n_slices, most, n_outputs);
+    const auto input = [&](const int64_t n, const char * name) {
+        ggml_tensor * t = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n);
+        ggml_set_input(t);
+        ggml_set_name(t, name);
+        return t;
+    };
+    inp->take = input(inp->n_rows, "out_rows");
+    inp->pos  = input(inp->n_rows, "out_rows_pos");
+    if ((int64_t) inp->n_rows != n_outputs) {
+        inp->keep = input(n_outputs, "out_rows_keep");
+    }
+    const llama_ubatch sub = inp->shape_of(ubatch);
+    inp->self_attn_mask     = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), sub, cparams, /*allow_packed=*/cparams.kq_mask_packed_prompt == 2);
+    inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(),  sub, cparams);
+
+    return (llm_graph_input_out_rows *) res->add_input(std::move(inp));
 }
 
 llm_graph_input_ragged * llm_graph_context::build_inp_ragged(uint32_t n_past) const {

@@ -181,10 +181,12 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     // TODO: is causal == true correct? might need some changes
     auto * inp_attn = build_attn_inp_kv_iswa();
 
-    auto inp_attn_full  = *inp_attn;
+    // KV-shared layers do not write to the KV cache, so only the output rows go on from the first of them
+    llm_graph_input_out_rows * inp_out_rows = build_inp_out_rows(inp_attn);
+
     auto inp_attn_prune = *inp_attn;
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = inp_out_rows ? nullptr : build_inp_out_ids();
 
     if (model.per_layer_tok_embd) {
         // fold per_layer_input_scale (1/sqrt(2)) from project_per_layer_inputs() into tok_embd_scale
@@ -197,33 +199,16 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         inp_per_layer = project_per_layer_inputs(inpL, inp_per_layer);
     }
 
-    // KV-shared layers do not write to the KV cache, so prune non-output token rows before the first KV-shared layer
-    bool prune_shared = crop_before_nextn(inp_out_ids) &&
-                        hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < n_layer &&
-                        !cparams.embeddings && cparams.n_seq_max == 1 &&
-                        !inp_attn->sj_base; // SJ-KVaRN per-half inputs carry their own masks: no pruned copy
-    for (int il = (int) hparams.n_layer_kv_from_start; prune_shared && il <= n_layer; ++il) {
-        prune_shared = !cparams.embeddings_layer_inp[il];
-    }
-
     int64_t n_rows = n_tokens;
 
     for (int il = 0; il < n_layer; ++il) {
-        if (prune_shared && il == (int) hparams.n_layer_kv_from_start) {
-            inpL    = ggml_get_rows(ctx0, inpL, inp_out_ids);
-            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_out_ids), n_outputs);
+        if (inp_out_rows && il == (int) hparams.n_layer_kv_from_start) {
+            inpL    = ggml_get_rows(ctx0, inpL, inp_out_rows->take);
+            inp_pos = inp_out_rows->pos;
+            n_rows  = inp_out_rows->n_rows;
 
-            // TODO: instead of doing get_rows here, extend llm_attn_mask to have a `out` mask that
-            //       is construted during set_input to contain just the pruned output cells
-            //       this can be used to enable pruning with more than 1 sequence, both with unified and split KV cache
-            //       ref: https://github.com/ggml-org/llama.cpp/pull/31356#discussion_r4455286628
-            inp_attn_prune.self_attn_mask.raw     = ggml_get_rows(ctx0, inp_attn_full.self_attn_mask.raw,     inp_out_ids);
-            inp_attn_prune.self_attn_mask_swa.raw = ggml_get_rows(ctx0, inp_attn_full.self_attn_mask_swa.raw, inp_out_ids);
-
-            inp_attn_prune.self_attn_mask.raw     = ggml_cast(ctx0, inp_attn_prune.self_attn_mask.raw,     GGML_TYPE_F16);
-            inp_attn_prune.self_attn_mask_swa.raw = ggml_cast(ctx0, inp_attn_prune.self_attn_mask_swa.raw, GGML_TYPE_F16);
-
-            n_rows = n_outputs;
+            inp_attn_prune.self_attn_mask     = inp_out_rows->self_attn_mask;
+            inp_attn_prune.self_attn_mask_swa = inp_out_rows->self_attn_mask_swa;
 
             inp_attn = &inp_attn_prune;
         }
@@ -308,7 +293,7 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         }
 
         // keep all rows when extracting unmasked nextn embeddings (MTP target needs the hidden state for every token)
-        if (!prune_shared && il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
             inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
         }
@@ -407,7 +392,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
 
             ggml_tensor * inp_this_layer = gemma4_view_2d_slice(ctx0, inp_per_layer, il); // [n_embd_per_layer, n_tokens]
 
-            if ((prune_shared && !hparams.has_kv(il)) || (il == n_layer - 1 && crop_before_nextn(inp_out_ids))) {
+            if (inp_out_rows && !hparams.has_kv(il)) {
+                inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_rows->take);
+            } else if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
                 inp_this_layer = ggml_get_rows(ctx0, inp_this_layer, inp_out_ids);
             }
 
@@ -433,6 +420,9 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
         inpL = cur;
     }
     cur = inpL;
+    if (inp_out_rows && inp_out_rows->keep) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_rows->keep);
+    }
 
     cur = build_norm(cur,
             model.output_norm, nullptr,
