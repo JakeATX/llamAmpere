@@ -3092,10 +3092,13 @@ static void test(void) {
         assert(gguf_write_to_file(g, good.c_str(), true));
         gguf_free(g);
         std::ofstream(cut, std::ios::binary) << "GGUF";
-        const auto error = [&](const std::string & file) {
+        const auto error = [&](const std::string & file, const std::string & type = "") {
             std::vector<std::string> args = { "binary_name", "-m", good };
             if (!file.empty()) {
                 args.insert(args.end(), { "-md", file });
+            }
+            if (!type.empty()) {
+                args.insert(args.end(), { "--spec-type", type });
             }
             common_params p;
             assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
@@ -3106,6 +3109,9 @@ static void test(void) {
         assert(error(dir.string()).empty());
         assert(error(missing).find("opened") != std::string::npos);
         assert(error(cut).find("GGUF") != std::string::npos);
+        assert(error(missing, "none").empty()); // the file is not used: a warning, as before
+        assert(error(missing, "ngram-simple").empty());
+        assert(!error(missing, "draft-simple").empty());
         common_params found; // named by a preset or found beside the model: a warning at most, as before
         found.speculative.draft.mparams.path = missing;
         assert(common_draft_file_error(found).empty());

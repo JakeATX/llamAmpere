@@ -577,6 +577,13 @@ std::string common_draft_file_error(const common_params & params) {
     if (d.named_file.empty() || d.mparams.path != d.named_file) {
         return {};
     }
+    // --spec-type none, or copy drafts only: the file is not loaded, the server says so and starts
+    if ((params.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_TYPE) != 0 &&
+            std::none_of(params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+                return t >= COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE && t <= COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            })) {
+        return {};
+    }
     std::error_code ec;
     if (std::filesystem::is_directory(d.named_file, ec)) {
         return {}; // a model folder: the loader checks it

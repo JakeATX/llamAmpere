@@ -33,7 +33,7 @@ bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legac
 // general.architecture of the GGUF header (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);
 // why the draft file the user named (-md) cannot be used: it does not open or is no model file ("" = usable, or no such
-// file named: a drafter that a preset, a download or the server itself found is not checked here)
+// file named, or a --spec-type that uses no draft model: a drafter that a preset, a download or the server itself found is not checked here)
 std::string common_draft_file_error(const common_params & params);
 
 // test hook: pretend the GPUs have this much total memory (MiB) for the spec env gate; (size_t) -1 = real devices
