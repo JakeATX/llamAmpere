@@ -36,6 +36,7 @@ struct amp_attn_args {
     float         scale;
     const float * q_sq;                // the queries still miss 1/rms: sums of squares, [H][D/2]; one stream. Or nullptr
     float         q_eps;
+    int           window;              // the mask of a sliding window's ring: look for the strips with a visible cell first, see amp_attn_seen
     const float * sinks;               // [H]: the logit of a cell whose value is zero, or nullptr
     ggml_cuda_amp_pf pf;               // a line per thread that is done
 };
@@ -436,6 +437,43 @@ static __device__ __forceinline__ void amp_attn_head_out(const amp_attn_args & a
     place(x, qh, d4, mine);
 }
 
+// After a long prompt the ring of a sliding window holds n_ubatch cells that no query sees next to those of the window. The strips of 16 cells with a visible one,
+// in ascending order: at[0 .. returned number). mask: aligned to 16 bytes
+static constexpr int AMP_ATTN_STRIPS = 1024;
+struct amp_attn_seen {
+    uint32_t bits[AMP_ATTN_STRIPS/32];
+    uint16_t at[AMP_ATTN_STRIPS];
+};
+static __device__ __forceinline__ int amp_attn_look(amp_attn_seen & s, const half * mask, const int strips) {
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    for (int w = warp; 32*w < strips; w += AMP_ATTN_WARPS) {
+        const int t = 32*w + lane;
+        bool live = false;
+        if (t < strips) { // -infinity is 0xfc00
+            const uint4 x = __ldg((const uint4 *) (mask + (size_t) t*16));
+            const uint4 y = __ldg((const uint4 *) (mask + (size_t) t*16) + 1);
+            live = ((x.x ^ 0xfc00fc00u) | (x.y ^ 0xfc00fc00u) | (x.z ^ 0xfc00fc00u) | (x.w ^ 0xfc00fc00u) |
+                    (y.x ^ 0xfc00fc00u) | (y.y ^ 0xfc00fc00u) | (y.z ^ 0xfc00fc00u) | (y.w ^ 0xfc00fc00u)) != 0;
+        }
+        const uint32_t b = __ballot_sync(0xffffffffu, live);
+        if (lane == 0) {
+            s.bits[w] = b;
+        }
+    }
+    __syncthreads();
+    int n = 0;
+    for (int w = 0; 32*w < strips; ++w) {
+        const uint32_t b = s.bits[w];
+        if (w % AMP_ATTN_WARPS == warp && (b >> lane & 1)) {
+            s.at[n + __popc(b & ((1u << lane) - 1))] = (uint16_t) (32*w + lane);
+        }
+        n += __popc(b);
+    }
+    __syncthreads();
+    return n;
+}
+
 template <template <int> class cache, int D, int fmt>
 static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
     using C = cache<D>;
@@ -448,7 +486,9 @@ static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
     const int lane = threadIdx.x;
     const int g    = lane >> 2; // query head of the group
     const int q    = lane & 3;
-    const int nt   = a.n_kv/16;
+    const half * mh = a.mask + st*a.mask_stride;
+    __shared__ amp_attn_seen seen;
+    const int nt   = a.window ? amp_attn_look(seen, mh, a.n_kv/16) : a.n_kv/16;
     const int t0   = nt*b/a.blocks;
     const int t1   = nt*(b + 1)/a.blocks;
 
@@ -489,13 +529,13 @@ static __device__ __forceinline__ void amp_attn_body(const amp_attn_args & a) {
 
     const char * kh = a.k + st*a.nbks + (size_t) (hk >> a.kv_shift)*a.nbk2;
     const char * vh = a.v + st*a.nbvs + (size_t) (hk >> a.kv_shift)*a.nbv2;
-    const half * mh = a.mask + st*a.mask_stride;
     float o[C::NO][2] = {}; // query g, columns 2q and 2q + 1 of product i
     float mx  = -INFINITY;
     float sum = 0.0f;
 
     amp_attn_team<1> team;
-    amp_attn_sum<C>(a, qa, t0 + warp, t1, [&](const int t) {
+    amp_attn_sum<C>(a, qa, t0 + warp, t1, [&](const int i) {
+        const int t = a.window ? (int) seen.at[i] : i;
         return amp_attn_strip{ kh + (size_t) t*16*a.nbk1, vh + (size_t) t*16*a.nbv1, mh + (size_t) t*16 };
     }, team, g, q, o, mx, sum);
 

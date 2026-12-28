@@ -43,14 +43,25 @@ static inline void ggml_flash_attn_ext_set_union_contig_seq(struct ggml_tensor *
 #define GGML_KQ_MASK_WINDOW_PARAM  3
 #define GGML_KQ_MASK_WINDOW_MAGIC  0x574e4457
 
-static inline void ggml_kq_mask_set_window(struct ggml_tensor * mask) {
-    mask->op_params[GGML_KQ_MASK_WINDOW_PARAM] = GGML_KQ_MASK_WINDOW_MAGIC;
+static inline void ggml_kq_mask_set_window(struct ggml_tensor * mask, int32_t n_window) {
+    mask->op_params[GGML_KQ_MASK_WINDOW_PARAM]     = GGML_KQ_MASK_WINDOW_MAGIC;
+    mask->op_params[GGML_KQ_MASK_WINDOW_PARAM + 1] = n_window;
 }
 
-static inline bool ggml_kq_mask_is_window(const struct ggml_tensor * mask) {
+// The cache cell of the mask's first column (its K and V views start there too); 0 unless set
+static inline void ggml_kq_mask_set_first(struct ggml_tensor * mask, int32_t first) {
+    mask->op_params[GGML_KQ_MASK_WINDOW_PARAM + 2] = first;
+}
+
+static inline int32_t ggml_kq_mask_first(const struct ggml_tensor * mask) {
+    return mask->op_params[GGML_KQ_MASK_WINDOW_PARAM + 2];
+}
+
+// cells of the window, 0: not such a mask
+static inline int32_t ggml_kq_mask_window(const struct ggml_tensor * mask) {
     if (mask != NULL && mask->view_src != NULL) {
         mask = mask->view_src;
     }
     return mask != NULL && mask->op == GGML_OP_NONE && mask->type == GGML_TYPE_F16 &&
-        mask->op_params[GGML_KQ_MASK_WINDOW_PARAM] == GGML_KQ_MASK_WINDOW_MAGIC;
+        mask->op_params[GGML_KQ_MASK_WINDOW_PARAM] == GGML_KQ_MASK_WINDOW_MAGIC ? mask->op_params[GGML_KQ_MASK_WINDOW_PARAM + 1] : 0;
 }

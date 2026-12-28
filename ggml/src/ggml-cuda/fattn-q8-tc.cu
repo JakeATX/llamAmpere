@@ -4,7 +4,7 @@
 // heads x tokens), so each cell leaves the memory once per launch. Four warps stand for groups of 16 rows; with fewer than four groups the warps of a
 // group share its work: the cells of the tile for S = Q K^T, the columns for O += P V, with the weights P handed over in shared memory. That halves or
 // quarters the sums a thread has to hold, and no partial result has to be merged inside the block.
-// On the ring of a sliding window (ggml_kq_mask_is_window) a block looks at the masks first and the blocks share the tiles that hold a visible cell.
+// On the ring of a sliding window (ggml_cuda_fattn_window) a block looks at the masks first and the blocks share the tiles that hold a visible cell.
 // Staging and products overlap: V of a tile arrives while S is computed, K of the next tile while O is.
 
 #include "fattn-q8-tc.cuh"
@@ -655,19 +655,20 @@ static bool fq8_enabled(const int cc) {
     return mode > 0 || (mode < 0 && cc >= 800 && cc < 890);
 }
 
-static bool fq8_window() {
-    static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_FATTN_WINDOW");
-        return e && *e && atoi(e) != 0;
-    }();
-    return on;
-}
-
 static bool fq8_al(const void * ptr, const int64_t a, const int64_t b, const int64_t c, const int64_t n) {
     return (reinterpret_cast<uintptr_t>(ptr) % n) == 0 && a % n == 0 && b % n == 0 && c % n == 0;
 }
 
 } // namespace
+
+bool ggml_cuda_fattn_window(const ggml_tensor * mask, const int64_t n_kv) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_FATTN_WINDOW");
+        return e && *e && atoi(e) != 0;
+    }();
+    const int64_t n = on ? ggml_kq_mask_window(mask) : 0;
+    return n > 0 && n_kv >= n + std::max<int64_t>(n/4, 256);
+}
 
 bool ggml_cuda_fattn_q8_tc_takes(const int device, const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -777,7 +778,7 @@ bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     p.ne32 = (int) mask->ne[2];
     p.ne33 = (int) mask->ne[3];
     p.mask_al4 = fq8_al(mask->data, mask->nb[1], mask->nb[2], mask->nb[3], 4);
-    p.window = fq8_window() && ggml_kq_mask_is_window(mask) && mask->ne[2] == 1 && fq8_al(mask->data, mask->nb[1], mask->nb[2], mask->nb[3], 16);
+    p.window = ggml_cuda_fattn_window(mask, n_kv) && mask->ne[2] == 1 && fq8_al(mask->data, mask->nb[1], mask->nb[2], mask->nb[3], 16);
     p.n_kv = n_kv;
     p.T    = T;
     p.g    = g;

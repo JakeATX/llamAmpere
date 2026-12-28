@@ -475,8 +475,12 @@ public:
     bool kv_rows_supported() const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    // first: the cell the views start at (window_view)
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first = 0) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first = 0) const;
+    // [SWA_VIEW] the first cell of the part of a window's ring that a small ubatch of one user can see; n_kv becomes its length. 0: all n_kv cells
+    uint32_t window_view(const llama_ubatch & ubatch, const slot_info & sinfo, uint32_t & n_kv) const;
+    void allow_window_view() { window_view_ok = true; }
 
     // TurboQuant: get rotation matrices (stored as row-major C arrays)
     // turbo_rotation = R (forward rotation, for Q pre-rotate-queries)
@@ -1099,6 +1103,7 @@ private:
     size_t   sj_kvarn_rec_bytes[2]  = {0, 0}; // per tier (0 interior, 1 edge)
     uint32_t sj_kvarn_n_layers_edge = 0;      // cache layers on tier 1 (first + last edge_layers)
     bool sj_kvarn_swa = false; // bounded, unsealed staging slots with the ordinary SWA mask
+    bool window_view_ok = false; // the graphs of this cache read K, V and the mask from the first cell on
     mutable bool sj_swa_plain_logged[2] = {false, false}; // SJSWAPLAIN, see sj_swa_plain_first_use()
     bool sj_kvarn_empty_restore_clear = false; // see set_sj_kvarn_empty_restore_clear
 
@@ -1537,6 +1542,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_kv_first() const; // the cell its views and masks start at, see llama_kv_cache::window_view
     uint32_t get_n_stream_cache() const; // streams of the cache (1 = unified: one-stream masks)
     uint32_t get_n_kv_rows() const;
     uint32_t get_kv_size() const; // cells of the cache (LSA index cache rows on SJ-KVaRN)
@@ -1685,9 +1691,13 @@ private:
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
+    // [SWA_VIEW] the first of them, and the n_kv it belongs to (a planned n_kv starts at 0)
+    uint32_t kv_first      = 0;
+    int32_t  kv_first_n_kv = 0;
 
     // [B1] n_kv of each ubatch, recorded right after its apply()
     std::vector<int32_t> b1_n_kv;
+    std::vector<uint32_t> b1_kv_first;
     // [INKB1] b1_save_cells: the cells after each ubatch's apply; the entry of the ubatch the cache holds is vacant
     std::vector<llama_kv_cells_vec> b1_cells;
     std::vector<uint32_t> b1_n_kv_rows;

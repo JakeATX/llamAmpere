@@ -228,6 +228,7 @@ static ggml_tensor * build_attn_inp_kq_mask(
         // for the fill and for the users that need the KV length
         ggml_tensor * res = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, (n_kv + 31)/32, n_tokens/n_stream, 1, n_stream);
         res->op_params[0] = (int32_t) n_kv;
+        ggml_kq_mask_set_first(res, (int32_t) mctx->get_kv_first());
         ggml_set_input(res);
         ggml_set_name(res, "attn_inp_kq_mask");
         return res;
@@ -238,7 +239,8 @@ static ggml_tensor * build_attn_inp_kq_mask(
 
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     if (mctx->get_swa_type() != LLAMA_SWA_TYPE_NONE) {
-        ggml_kq_mask_set_window(res);
+        ggml_kq_mask_set_window(res, (int32_t) mctx->get_n_swa());
+        ggml_kq_mask_set_first(res, (int32_t) mctx->get_kv_first());
     }
     ggml_set_input(res);
     ggml_set_name(res, "attn_inp_kq_mask");
@@ -357,6 +359,7 @@ static bool can_reuse_kq_mask(
     res &= (kq_mask->ne[1] == n_tokens/n_stream);
     res &= (kq_mask->ne[2] == 1);
     res &= (kq_mask->ne[3] == n_stream);
+    res &= (ggml_kq_mask_first(kq_mask) == (int32_t) mctx->get_kv_first());
 
     return res;
 }

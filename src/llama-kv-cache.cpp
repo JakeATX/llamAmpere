@@ -12,6 +12,7 @@
 #include "llama-pos-mask.h"
 #include "ggml-inksj.h"
 #include "ggml-fa-kqpos.h"
+#include "ggml-fa-mask.h"
 #include "llama-kv-stream-plan.h"
 #include "llama-vmm-pool.h"
 #include "llama-kv-moe-lend.h"
@@ -7706,6 +7707,43 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+// The ring of a sliding window has room for the window and one batch: with n_ubatch 4096 a token that sees 1,024 cells would read 5,120. Whole blocks of 256
+// from the first visible cell on, always the same number, so the graph changes once every 256 tokens; all cells while the window goes round the end of the ring
+uint32_t llama_kv_cache::window_view(const llama_ubatch & ubatch, const slot_info & sinfo, uint32_t & n_kv) const {
+    static const bool on = [] {
+        const char * e    = getenv("LLAMA_SWA_VIEW");
+        const char * rows = getenv("LLAMA_KV_ROWS"); // lists of cells, read from the first cell of the cache on
+        return e != nullptr && atoi(e) != 0 && (rows == nullptr || atoi(rows) == 0);
+    }();
+    const uint32_t n_view = GGML_PAD(n_swa + ubatch.n_tokens + 254, 256);
+    if (!on || !window_view_ok || n_swa == 0 || swa_type != LLAMA_SWA_TYPE_STANDARD || n_swa_sink > 0 || ubatch.n_tokens == 0 || ubatch.n_tokens > 64 || ubatch.pos == nullptr ||
+            n_kv < n_view + 256 || sinfo.empty() || sinfo.s0 != sinfo.s1 || sinfo.n_stream() != 1 || is_indexer || other != nullptr || v_trans || sj_kvarn.enabled() ||
+            get_sj_src() != nullptr || hparams.use_alibi || kv_stream_runtime.runtime != nullptr || tree1seq_has_any()) {
+        return 0;
+    }
+    const auto &      cells = v_cells[sinfo.strm[0]];
+    const llama_pos * pos   = cells.pos_data();
+    const llama_pos   lo    = std::max<llama_pos>(*std::min_element(ubatch.pos, ubatch.pos + ubatch.n_tokens) - (llama_pos) n_swa + 1, 0); // an empty cell has position -1
+    const uint32_t    n     = std::min(cells.used_max_p1(), n_kv);
+    uint32_t a = n, b = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (pos[i] >= lo) {
+            a = std::min(a, i);
+            b = i + 1;
+        }
+    }
+    const uint32_t first = std::min(a/256*256, n_kv - n_view);
+    if (a >= b || b > first + n_view) {
+        return 0;
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (first > 0 && !logged.test_and_set(std::memory_order_relaxed)) {
+        LLAMA_LOG_WARN("[SWA_VIEW] small batches attend to %u of the %u cells of a window of %u (LLAMA_SWA_VIEW=0 = all)\n", n_view, n_kv, n_swa);
+    }
+    n_kv = n_view;
+    return first;
+}
+
 uint32_t llama_kv_cache::get_n_kv_bound(const slot_info_vec_t & sinfos, size_t i0, uint32_t extra) const {
     const uint32_t n_pad = 256; // as get_n_kv()
     uint32_t result = 0;
@@ -7843,7 +7881,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -7883,10 +7921,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(k->type, head_k_eff),
             k->nb[1],
             k->nb[2],
-            k->nb[2]*sinfo.s0);
+            k->nb[2]*sinfo.s0 + k->nb[1]*first);
 }
 
-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t first) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -7923,9 +7961,10 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 ggml_row_size(v->type, head_v_eff),                      // v->nb[1]
                 v->nb[1],                                                // v->nb[2]
                 v->nb[2],                                                // v->nb[3]
-                v->nb[2]*sinfo.s0);
+                v->nb[2]*sinfo.s0 + v->nb[1]*first);
     }
 
+    GGML_ASSERT(first == 0);
     // note: v->nb[1] > v->nb[2]
     return ggml_view_4d(ctx, v,
             n_kv, hparams.n_head_kv(il), head_v_eff, ns,
@@ -10479,6 +10518,17 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
+    if (const int32_t first = ggml_kq_mask_first(dst); first > 0 && dst->type != GGML_TYPE_I32) { // [SWA_VIEW] column c is cell first + c
+        GGML_ASSERT(rows == nullptr && dst->ne[3] == 1);
+        thread_local std::vector<int32_t> cells_of;
+        cells_of.resize(dst->ne[0]);
+        std::iota(cells_of.begin(), cells_of.end(), first);
+        ggml_tensor view = *dst;
+        ggml_kq_mask_set_first(&view, 0);
+        set_input_kq_mask(&view, ubatch, causal_attn, cells_of.data(), block_uniform, /*allow_defer=*/ false);
+        return;
+    }
+
     if (dst->type == GGML_TYPE_I32) {
         GGML_ASSERT(rows == nullptr && "kv_rows: not supported with the [#175] bit-packed KQ mask");
         // [#175] one bit per KV position (bit j%32 of word j/32 set = visible).
@@ -10564,7 +10614,7 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
             }
         }
 
-        if (allow_defer && !block_uniform && set_input_kq_mask_pos(dst, ubatch, causal_attn)) {
+        if (allow_defer && !block_uniform && ggml_kq_mask_first(dst) == 0 && set_input_kq_mask_pos(dst, ubatch, causal_attn)) {
             return;
         }
 
@@ -14632,7 +14682,10 @@ bool llama_kv_cache_context::apply() {
     kv->tree1seq_sj_capture_pre(sinfos[i_cur], ubatches[i_cur]); // TREE1SEQ N3: no-op unless SJ-KVaRN tree armed
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     kv->tree1seq_record(sinfos[i_cur], ubatches[i_cur]); // TREE1SEQ: no-op unless llama_tree1seq_set armed a tree
-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
+    uint32_t n_cells = kv->get_n_kv(sinfos[i_cur]);
+    kv_first  = kv->window_view(ubatches[i_cur], sinfos[i_cur], n_cells);
+    n_kv      = n_cells;
+    kv_first_n_kv = n_kv;
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
     // InnerQ: check if CUDA calibration finalized and tensor needs update
@@ -14657,8 +14710,10 @@ bool llama_kv_cache_context::b1_supported() const {
 void llama_kv_cache_context::b1_save() {
     if (b1_n_kv.size() <= i_cur) {
         b1_n_kv.resize(i_cur + 1, 0);
+        b1_kv_first.resize(i_cur + 1, 0);
     }
-    b1_n_kv[i_cur] = n_kv;
+    b1_n_kv[i_cur]     = n_kv;
+    b1_kv_first[i_cur] = kv_first;
     kv->b1_sj_save(i_cur);
     kv->tree1seq_b1_decline(); // TREE1SEQ: masks still patched per ubatch; commit takes the chain only
 }
@@ -14671,6 +14726,8 @@ bool llama_kv_cache_context::b1_seek(size_t i) {
     // causal rule hides them exactly like the empty cells the normal order would see
     i_cur = i;
     n_kv  = b1_n_kv[i];
+    kv_first      = b1_kv_first[i];
+    kv_first_n_kv = n_kv;
     return kv->b1_sj_seek(i);
 }
 
@@ -14777,6 +14834,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+uint32_t llama_kv_cache_context::get_kv_first() const {
+    return n_kv == kv_first_n_kv ? kv_first : 0;
+}
+
 uint32_t llama_kv_cache_context::n_kv_ahead(uint32_t extra) const {
     if (ubatches.empty() || sinfos.empty() || i_cur >= sinfos.size()) {
         return 0;
@@ -14823,11 +14884,11 @@ ggml_type llama_kv_cache_context::type_v() const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
-    return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_k(ctx, il, n_kv, sinfos[i_cur], get_kv_first());
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
-    return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_v(ctx, il, n_kv, sinfos[i_cur], get_kv_first());
 }
 
 ggml_tensor * llama_kv_cache_context::get_turbo_rotation() const {

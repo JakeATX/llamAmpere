@@ -527,6 +527,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         kv_swa->set_first_fit(true);
     }
     kv_swa->set_swa_full(swa_full);
+    if (hparams.n_relative == 0) { // relative positions are built for all cells
+        kv_swa->allow_window_view();
+    }
 
     if (has_swa_mid) {
         LLAMA_LOG_INFO("%s: creating SWA-mid KV cache (n_swa_mid = %u), size = %u cells, type %s/%s\n",

@@ -1,6 +1,7 @@
 // See amp-attn.cuh; the kernel is in amp-attn-kernel.cuh.
 #include "amp-attn-kernel.cuh"
 #include "fattn-common.cuh"
+#include "fattn-q8-tc.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
 
@@ -115,7 +116,7 @@ ggml_cuda_amp_pf ggml_cuda_amp_attn_reads(const ggml_backend_cuda_context & ctx,
     const ggml_tensor * V = dst->src[2];
     const size_t head = ggml_row_size(K->type, K->ne[0]);
     const size_t cell = head*K->ne[2];
-    if (bytes == 0 || !ggml_cuda_amp_attn_fits(ctx.device, dst) || K->ne[3] != 1 || K->nb[1] != cell || V->nb[1] != cell || K->nb[2] != head ||
+    if (bytes == 0 || !ggml_cuda_amp_attn_fits(ctx.device, dst) || ggml_cuda_fattn_window(dst->src[3], K->ne[1]) || K->ne[3] != 1 || K->nb[1] != cell || V->nb[1] != cell || K->nb[2] != head ||
             V->nb[2] != head) {
         return {};
     }
@@ -244,6 +245,7 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // About 40 blocks of 8 warps keep the memory busy; fewer partial results make the merge short
     const int64_t heads = S*a.hkv;
     a.blocks = amp_attn_blocks(heads);
+    a.window = ggml_cuda_fattn_window(M, n_kv) && n_kv <= 16*AMP_ATTN_STRIPS && ((uintptr_t) M->data | (S > 1 ? M->nb[3] : 0)) % 16 == 0;
     if (pre.dst == dst) {
         a.pf = pre.pf;
     }
@@ -269,6 +271,11 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (a.kv_shift && !logged16.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_ATTN] 9 to 16 query heads per KV head go to the one-launch decode attention in two halves (%d x %d, %d cells, %d stream(s)); GGML_CUDA_AMP_ATTN_ROWS=8 turns it off\n",
                 (int) Hkv, (int) (H/Hkv), (int) n_kv, (int) S);
+    }
+    static std::atomic_flag logged_window = ATOMIC_FLAG_INIT;
+    if (a.window && !logged_window.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[FATTN_WINDOW] one-launch decode attention on the ring of a sliding window reads the cells it can see only (first: window %d, %d cells); GGML_CUDA_FATTN_WINDOW=0 = all\n",
+                (int) ggml_kq_mask_window(M), (int) n_kv);
     }
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         GGML_LOG_WARN("[AMP_ATTN] one-launch tensor-core decode attention (head size %d, %d x %d query heads, %d cells, %d stream(s), %s cache); GGML_CUDA_AMP_ATTN=0 turns it off\n",

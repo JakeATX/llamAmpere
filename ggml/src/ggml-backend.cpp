@@ -3356,8 +3356,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         ggml_backend_t backend = sched->backends[cur_backend_id];
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
-                            if (ggml_kq_mask_is_window(src)) { // a copy has no op_params, and this mark is for the backend that reads it
-                                ggml_kq_mask_set_window(tensor_copy);
+                            if (ggml_kq_mask_window(src) > 0) { // a copy has no op_params, and this mark is for the backend that reads it
+                                ggml_kq_mask_set_window(tensor_copy, ggml_kq_mask_window(src));
                             }
                             // fork: arena expert planes use a host stride; device copies are packed.
                             if (sched->callback_copy && is_exps_weight &&
