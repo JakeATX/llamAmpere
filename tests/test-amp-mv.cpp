@@ -1943,7 +1943,8 @@ int main(int argc, char ** argv) {
     must(SEEN_SJ_ROWS_WIDE_Q, "queries of 256-wide heads did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv == 256 && c.mask == 3 && c.cols < 128; });
     must(SEEN_HALVES, "gate and up of one matrix did not run with their GLU in one launch", [](const test_def & c) { return (c.kind == "moe" || c.kind == "glu") && c.mask != 0 && c.cols <= 8; });
     must(SEEN_HALVES_PROMPT, "gate and up of the experts of a prompt did not run as the halves of one matrix", [](const test_def & c) { return c.kind == "moe" && c.mask != 0 && c.cols >= 300; });
-    must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
+    must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { // amp-mx.cu: not these types
+        return c.kind == "moe" && c.mask == 0 && c.cols >= 1024 && c.type != GGML_TYPE_MXFP4 && c.type != GGML_TYPE_Q4_1 && c.type != GGML_TYPE_Q5_0 && c.type != GGML_TYPE_Q5_1; });
     if (e1 == 0) { // every check above asks for a path that engaged at least once, so on an Ampere card none at all is a failure of its own
         const char * defaults = getenv("LLAMA_DEFAULTS");
         const ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
