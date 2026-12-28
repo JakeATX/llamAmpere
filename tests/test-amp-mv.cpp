@@ -1944,8 +1944,17 @@ int main(int argc, char ** argv) {
     must(SEEN_HALVES, "gate and up of one matrix did not run with their GLU in one launch", [](const test_def & c) { return (c.kind == "moe" || c.kind == "glu") && c.mask != 0 && c.cols <= 8; });
     must(SEEN_HALVES_PROMPT, "gate and up of the experts of a prompt did not run as the halves of one matrix", [](const test_def & c) { return c.kind == "moe" && c.mask != 0 && c.cols >= 300; });
     must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024; });
-    if (e1 == 0) {
-        printf("note: the path did not engage (not an Ampere card, or LLAMA_DEFAULTS=legacy)\n");
+    if (e1 == 0) { // every check above asks for a path that engaged at least once, so on an Ampere card none at all is a failure of its own
+        const char * defaults = getenv("LLAMA_DEFAULTS");
+        const ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        const std::string card = dev ? ggml_backend_dev_description(dev) : "";
+        bool ampere = false;
+        for (const char * name : { "RTX 30", "RTX A", "A10", "A16", "A30", "A40" }) {
+            ampere = ampere || card.find(name) != std::string::npos;
+        }
+        const bool wanted = ampere && !(defaults && std::string(defaults) == "legacy");
+        printf("%s: the path did not engage (%s%s)\n", wanted ? "FAIL" : "note", card.c_str(), defaults ? ", LLAMA_DEFAULTS is set" : "");
+        bad += wanted;
     }
     printf("%d of %d outputs ok\n", n - bad, n);
     return bad ? 1 : 0;
