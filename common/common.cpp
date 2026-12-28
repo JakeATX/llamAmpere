@@ -3049,7 +3049,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // A context given with -c that just does not fit: --kv-tier auto counts a fixed amount beside the cache, the fit the
         // real buffers and its margin. Between the two the cache stayed whole and layers went to the CPU, or the start failed.
         // Old cells in host memory cost far less than layers there. LLAMA_KV_TIER_FIT=0 = as before.
-        const bool ctx_given = cparams_before.n_ctx > 0 && !params.card_preset_ctx_default;
+        // -c 0 asks for the full context of the model for each slot; without -c the fit takes a smaller context instead.
+        const bool ctx_full  = cparams_before.n_ctx == 0 && (uint32_t) params.fit_params_min_ctx == UINT32_MAX;
+        const bool ctx_given = ctx_full || (cparams_before.n_ctx > 0 && !params.card_preset_ctx_default);
         if (ctx_given && cparams.sj_kvarn_bits_k > 0 && cparams.sj_kvarn_bits_v > 0 && common_get_env("LLAMA_KV_TIER_FIT") != "0" &&
                 (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS || mparams.n_gpu_layers != mparams_before.n_gpu_layers)) {
             const uint32_t kv_gpu_tokens = params.kv_gpu_tokens;
