@@ -2789,6 +2789,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_MIB", std::to_string(m >> 20));
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_FROM", "--fit-target");
         }
+        // the same for a cache whose old cells go to host memory (--kv-tier): it fills the card down to its own reserve
+        {
+            const size_t n_gpu = params.fit_params_target_explicit ? std::min(common_fit_active_gpu_count(params), fit_targets.size()) : 0;
+            llama_kv_tier_set_keep_free(n_gpu > 0 ? *std::max_element(fit_targets.begin(), fit_targets.begin() + n_gpu) : 0);
+        }
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
         // Snapshot the pre-fit state before any temporary fit mutations so failed-fit rollback is exact.

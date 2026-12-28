@@ -158,6 +158,11 @@ static void test_vram_band_and_hard_caps() {
 
     // Pool slack calibration: baseline_free = 1,600 MiB -> slack = 256 MiB -> adj_base = 1,344 MiB;
     // eff_reserve must NEVER drop below hard_floor (1,024 MiB on 24 GB).
+    // free memory the user asks for (--fit-target): only what goes beyond the tier's own reserve counts
+    CHECK(llama_kv_tier_keep_extra(3072 * MiB, 1024 * MiB, 24576 * MiB, false) == 2048 * MiB);
+    CHECK(llama_kv_tier_keep_extra(1024 * MiB, 1024 * MiB, 24576 * MiB, false) == 0);
+    CHECK(llama_kv_tier_keep_extra( 300 * MiB,  500 * MiB, 12288 * MiB, true)  == 0);
+    CHECK(llama_kv_tier_keep_extra(0, 1024 * MiB, 24576 * MiB, false) == 0);
     llama_kv_tier_vram_band(1024 * MiB, 1024 * MiB, 1600 * MiB, 24576 * MiB, false, &eff_r, &eff_s);
     CHECK(eff_r >= 1024 * MiB);
 }

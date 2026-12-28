@@ -168,6 +168,15 @@ static inline int64_t llama_kv_tier_hard_reserve(int64_t total_vram_bytes, bool 
     return headless ? (500ll * MiB) : (1024ll * MiB);
 }
 
+// What a wish for free memory (--fit-target) asks beyond the reserve the tier keeps by itself. The tier never sees this part of
+// the card: every limit below works on what is left, as on a card that is smaller by it.
+static inline int64_t llama_kv_tier_keep_extra(int64_t keep_bytes, int64_t reserve_bytes, int64_t total_vram_bytes, bool headless) {
+    return std::max<int64_t>(0, keep_bytes - std::max(reserve_bytes, llama_kv_tier_hard_reserve(total_vram_bytes, headless)));
+}
+
+// ggml_backend_dev_memory() without that part
+void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total);
+
 static inline void llama_kv_tier_vram_band(
         int64_t reserve_bytes, int64_t span_bytes, int64_t baseline_free,
         int64_t total_vram_bytes, bool headless,

@@ -165,6 +165,23 @@ bool llama_kv_tier_fit_short() {
     return g_kv_tier_fit_short.load(std::memory_order_acquire);
 }
 
+static std::atomic<int64_t> g_kv_tier_keep_free{0};
+
+void llama_kv_tier_set_keep_free(size_t bytes) {
+    g_kv_tier_keep_free.store(int64_t(bytes), std::memory_order_release);
+}
+
+static int64_t kv_tier_keep_extra(int64_t total_vram) {
+    static const bool own = [] { const char * e = std::getenv("LLAMA_KV_TIER_RESERVE_MIB"); return e != nullptr && *e; }();
+    const auto & cfg = llama_kv_tier_cfg();
+    return own ? 0 : llama_kv_tier_keep_extra(g_kv_tier_keep_free.load(std::memory_order_acquire), cfg.reserve_mib << 20, total_vram, cfg.headless);
+}
+
+void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total) {
+    ggml_backend_dev_memory(dev, free, total);
+    *free -= std::min(*free, size_t(kv_tier_keep_extra(int64_t(*total))));
+}
+
 void llama_kv_tier_set_test_force_override(int mode) {
     g_kv_tier_test_force_override.store(mode, std::memory_order_release);
 }
@@ -449,7 +466,7 @@ static int64_t kv_tier_sync_entry_reserve(
         auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_set_hard_reserve"));
         if (res_fn) {
-            res_fn(e.buf, size_t(eff_res));
+            res_fn(e.buf, size_t(eff_res + kv_tier_keep_extra(total_vram))); // the backend sees the whole card
         }
     }
     if (eff_span_out) {
@@ -566,7 +583,7 @@ bool llama_kv_tier_runtime::attach(
     e.init_groups = e.mapped_groups;
 
     size_t dfree = 0, dtotal = 0;
-    ggml_backend_dev_memory(dev, &dfree, &dtotal);
+    llama_kv_tier_dev_memory(dev, &dfree, &dtotal);
     e.baseline_free = int64_t(dfree);
     e.total_vram    = int64_t(dtotal);
 
@@ -669,7 +686,7 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
         // on 8/10/12 GB or total - 23,552 MiB on >= 24 GB) and the margin already covered by MoE auto-sizing,
         // plus cutover hysteresis so MoE expert cache never starves Stage 1 growth or Stage 2 cutover.
         size_t dfree = 0, dtotal = 0;
-        ggml_backend_dev_memory(dev, &dfree, &dtotal);
+        llama_kv_tier_dev_memory(dev, &dfree, &dtotal);
         const int64_t total_v = dtotal > 0 ? int64_t(dtotal) : max_total_vram;
         const int64_t base_f  = max_baseline_free > 0 ? max_baseline_free : int64_t(dfree);
         int64_t eff_res = 0, eff_span = 0;
@@ -699,7 +716,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
     const auto & cfg = llama_kv_tier_cfg();
 
     size_t dfree = 0, dtotal = 0;
-    ggml_backend_dev_memory(dev, &dfree, &dtotal);
+    llama_kv_tier_dev_memory(dev, &dfree, &dtotal);
 
     std::vector<llama_kv_tier_ub_dev_entry> dev_entries;
 
@@ -793,6 +810,10 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
             dev_entries.data(), dev_entries.size(),
             std::max<int64_t>(0, cfg.hysteresis_mib) << 20,
             full_stage1_out, min_headroom_out, stage1_active_out);
+    // the caller compares with the whole card
+    const size_t extra = size_t(kv_tier_keep_extra(int64_t(dtotal)));
+    if (full_stage1_out)  { *full_stage1_out  += extra; }
+    if (min_headroom_out) { *min_headroom_out += extra; }
     return true;
 }
 
@@ -860,7 +881,7 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
         e.last_headroom_ok = false;
 
         size_t dfree = 0, dtotal = 0;
-        ggml_backend_dev_memory(e.dev, &dfree, &dtotal);
+        llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal);
         if (free_vram_override_ != INT64_MIN) {
             dfree = size_t(std::max<int64_t>(0, free_vram_override_));
         }
@@ -1028,7 +1049,7 @@ bool llama_kv_tier_runtime::evaluate(
         }
 
         size_t dfree = 0, dtotal = 0;
-        ggml_backend_dev_memory(e.dev, &dfree, &dtotal);
+        llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal);
         if (free_vram_override_ != INT64_MIN) {
             dfree = size_t(std::max<int64_t>(0, free_vram_override_));
         }
@@ -1494,7 +1515,7 @@ bool llama_kv_tier_runtime::evaluate(
                     bool need_urgent = dec.urgent_evac || (n_sealed_records == 0);
                     if (!inplace && n_sealed_records > 0 && clamped_need > e.mapped_groups) {
                         size_t dfree2 = 0, dtotal2 = 0;
-                        ggml_backend_dev_memory(e.dev, &dfree2, &dtotal2);
+                        llama_kv_tier_dev_memory(e.dev, &dfree2, &dtotal2);
                         const int64_t post_headroom = std::max<int64_t>(0, int64_t(dfree2) - dec.eff_reserve_bytes);
                         int64_t post_growth = next_growth_bytes;
                         llama_kv_tier_budget_est post_est{};
@@ -1640,7 +1661,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         // so synced_hard_reserve reflects true post-load headroom on tight cards!
         if (e.dev != nullptr && e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && e.mapped_groups <= e.boot_groups) {
             size_t dfree = 0, dtotal = 0;
-            ggml_backend_dev_memory(e.dev, &dfree, &dtotal);
+            llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal);
             if (dtotal > 0) {
                 e.total_vram = int64_t(dtotal);
             }

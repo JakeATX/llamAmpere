@@ -359,6 +359,9 @@ LLAMA_API size_t llama_kv_tier_compute();
 // host memory, even where its own limit would still call the cache small enough.
 LLAMA_API void   llama_kv_tier_set_fit_short(bool on);
 LLAMA_API bool   llama_kv_tier_fit_short();
+// Memory the user wants to stay free on each card (--fit-target). A cache with old cells in host memory keeps the larger of
+// this and its own reserve free, as far as the card has it. An explicit LLAMA_KV_TIER_RESERVE_MIB wins. 0 = the reserve alone.
+LLAMA_API void   llama_kv_tier_set_keep_free(size_t bytes);
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
 // a layer adds a bias to its keys: TurboQuant types lose far more on such keys
