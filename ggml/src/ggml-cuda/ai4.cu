@@ -16,6 +16,7 @@
 #include "ai4-exp-turbo.cuh"
 #include "ai4-decode-fast.cuh"
 #include "ai4-qwen4-fast.cuh"
+#include "ait3-fast-dense.cuh"
 #include "q4fast-v10-moe.cuh"
 #include "ai4-turbo-ids.cuh"
 #include "ai4-swiglu-epi.cuh"
@@ -1841,6 +1842,11 @@ static void ai4_mul_mat_fast(ggml_backend_cuda_context & ctx, ggml_type t, const
     if (t == GGML_TYPE_AIT5_U && N <= 8 && !swap8 && !xperm &&
             ggml_cuda_ai5_verify_fast_try(ctx, W, xq_p, xs_p, Y, M, N, K, xsh)) {
         GGML_CUDA_PATH_FAM_RAW("ai5-verify-fast", "mul_mat", t, N, K, M, 1, nullptr);
+        return;
+    }
+    if (N <= 8 && !swap8 && !xperm &&
+            ggml_cuda_ait3_fast_dense_try(ctx, t, W, xq_p, xs_p, Y, M, N, K, xsh)) {
+        GGML_CUDA_PATH_FAM_RAW("ait3-fast-dense", "mul_mat", t, N, K, M, 1, nullptr);
         return;
     }
     if (N <= 8 && !swap8 && !xperm &&
