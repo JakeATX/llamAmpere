@@ -616,6 +616,12 @@ set_tests_properties(test-kv-swa-split PROPERTIES FIXTURES_REQUIRED generate-mod
 llama_test(test-kv-swa-split NAME test-kv-swa-split-fault LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-kv-swa-split-fault PROPERTIES FIXTURES_REQUIRED generate-models ENVIRONMENT "LLAMA_INKKV_SWA_DRYRUN_KEEP=0")
 
+# tree rounds on the same model: a purge of old window positions must not drop the armed tree
+llama_build(test-tree1seq-window.cpp)
+add_dependencies(test-tree1seq-window test-llama-archs) # the generate-models fixture runs it
+llama_test(test-tree1seq-window LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-tree1seq-window PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # INKREL (wide-ubatch far/near attention split, default on) on the dummy Inkling 2 model with an F16 KV cache,
 # against the single-call path (LLAMA_INKREL=0, the test re-runs itself for it)
 llama_build(test-inkrel-dummy.cpp)

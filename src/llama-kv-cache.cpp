@@ -6634,7 +6634,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
                     __func__, p_purge, seq_pos_max_rm[s], s);
 
+            // seq_rm() drops the armed tree of the sequence (TREE1SEQ), which is right for a rollback. The purge takes only
+            // positions behind the window, so the tree of this batch stays: without it the siblings would see each other
+            std::map<llama_seq_id, tree1seq_state> trees;
+            trees.swap(tree1);
             seq_rm(s, p_purge, seq_pos_max_rm[s] + 1);
+            trees.swap(tree1);
         }
     }
 
