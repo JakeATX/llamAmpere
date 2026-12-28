@@ -10301,15 +10301,16 @@ private:
     // reply's start is left out; an exact checkpoint copies the open rows of the cache to the host.
     static constexpr int64_t ckpt_sj_near = 64;
 
-    // a cold prompt pays for it before its first token (the end of the prompt becomes a batch of its own): only from
-    // LLAMA_CKPT_SJ_END_MIN tokens on (default 16384), at any length where a layer-major prompt over experts in host
-    // memory makes reading again slow
+    // a cold prompt pays for it before its first token: the copy, and a batch of its own for the end of the prompt unless the
+    // state 4 tokens back can be had from the batch ([CKPTBACK]). From LLAMA_CKPT_SJ_END_MIN tokens on; default 1024 with
+    // [CKPTBACK], else 16384, and any length where a layer-major prompt over experts in host memory makes reading again slow
     int64_t ckpt_sj_end_min() const {
         static const int64_t v = [] {
             const char * e = getenv("LLAMA_CKPT_SJ_END_MIN");
             return e && *e ? std::max<int64_t>(0, atoll(e)) : (int64_t) -1;
         }();
-        return v >= 0 ? v : ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt) ? 0 : 16384;
+        return v >= 0 ? v : ctx_tgt != nullptr && llama_context_nano_b1_eligible(ctx_tgt) ? 0 :
+            ctx_tgt != nullptr && ckpt_end_back_on() && llama_state_seq_back_max(ctx_tgt, -1) >= 4 ? 1024 : 16384;
     }
 
     static bool ckpt_sj_switch(const char * name) {
