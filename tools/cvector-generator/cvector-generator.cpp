@@ -414,6 +414,9 @@ int main(int argc, char ** argv) {
     }
 
 
+    // the callback wants every row of every layer, also of layers that would only compute the output rows
+    common_set_env("LLAMA_PRUNE_SHARED", "0");
+
     callback_data cb_data;
 
     // pass the callback to the backend scheduler
