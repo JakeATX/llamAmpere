@@ -2188,10 +2188,12 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
 // The message for a finished output that the parser refused: what the longest accepted start of it holds, then the rest as plain content.
 // Tool calls stay when they are complete. An incomplete one is text, and it also stays a call when sent, the message the caller has seen so far, holds it.
+// n_sent: the bytes of the output that sent covers. From there on a parse that drops a call of sent is a refusal too.
 static common_chat_msg common_chat_mismatch_msg(const common_chat_input &         input,
                                                 const common_chat_parser_params & params,
                                                 const std::vector<std::string> &  thinking_ends,
                                                 const common_chat_msg &           sent,
+                                                size_t                            n_sent,
                                                 size_t &                          n_complete) {
     const common_peg_arena & parser = common_chat_effective_parser(params.parser);
 
@@ -2222,6 +2224,9 @@ static common_chat_msg common_chat_mismatch_msg(const common_chat_input &       
         common_chat_msg cur;
         cur.role = "assistant";
         common_chat_make_mapper(params.format, cur)->from_ast(ctx.ast, parsed);
+        if (n >= begin + n_sent && cur.tool_calls.size() < sent.tool_calls.size()) {
+            return false;
+        }
 
         rest = begin;
         ctx.ast.visit(parsed, [&](const common_peg_ast_node & node) {
@@ -2239,10 +2244,11 @@ static common_chat_msg common_chat_mismatch_msg(const common_chat_input &       
         return true;
     };
 
-    if (!parse_start(full.size())) {
+    size_t lo = full.size(); // the longest accepted start
+    if (!parse_start(lo)) {
         // a start that is refused stays refused when more text follows
-        size_t lo = begin;
-        size_t hi = full.size();
+        size_t hi = lo;
+        lo        = begin;
         parse_start(lo);
         while (lo + 1 < hi) {
             const size_t mid = lo + (hi - lo) / 2;
@@ -2256,8 +2262,20 @@ static common_chat_msg common_chat_mismatch_msg(const common_chat_input &       
         msg = sent;
     }
 
+    // what closes the last whole call belongs to the calls: the reply could end behind it
+    if (n_complete > 0) {
+        for (size_t n = std::min(lo, rest + 64); n > rest; --n) {
+            auto                     start = full.substr(0, n);
+            common_peg_parse_context ctx(std::move(start.text), std::move(start.tokens));
+            if (parser.parse(ctx).success()) {
+                rest = n;
+                break;
+            }
+        }
+    }
+
     auto text = full.substr(rest);
-    if (!msg.reasoning_content.empty() && msg.content.empty() && msg.tool_calls.empty() && !thinking_ends.empty()) {
+    if (msg.content.empty() && msg.tool_calls.empty() && !thinking_ends.empty()) {
         // the marker that closes the thinking is not content. The others in the list start a tool call, so they stay.
         const auto   end = string_strip(thinking_ends.front());
         const size_t pos = text.text.find_first_not_of(" \t\r\n");
@@ -2401,6 +2419,7 @@ const common_chat_msg * common_chat_session::feed_incremental(const common_chat_
         auto & diff = delta.emplace();
         if (state->span.advance(ctx.input, new_end, result, diff)) {
             result.apply_delta(diff);
+            n_parsed = input.text.size();
             return &result;
         }
         delta.reset();
@@ -2417,11 +2436,15 @@ const common_chat_msg * common_chat_session::feed_incremental(const common_chat_
     auto mapper          = common_chat_make_mapper(parser_params.format, msg);
     mapper->escape_cache = &state->escapes;
     mapper->from_ast(ctx.ast, parse_result);
+    if (!msg.empty() && msg.tool_calls.size() < result.tool_calls.size()) {
+        return nullptr; // the parse from scratch finds the same and refuses it
+    }
     if (!msg.empty()) {
         if (parse_result.need_more_input()) {
             state->span = mapper->detect_open_span(ctx.ast, parse_result);
         }
-        result = std::move(msg);
+        result   = std::move(msg);
+        n_parsed = input.text.size();
     }
     return &result;
 }
@@ -2446,6 +2469,9 @@ const common_chat_msg * common_chat_session::finish_incremental(const common_cha
     mapper->escape_cache = &stream.state->escapes;
     mapper->from_ast(ctx->ast, parse_result);
     n_complete = common_chat_complete_calls(ctx->ast, parse_result);
+    if (!msg.empty() && msg.tool_calls.size() < result.tool_calls.size()) {
+        return nullptr;
+    }
     if (!msg.empty()) {
         result = std::move(msg);
     }
@@ -2456,6 +2482,9 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
     delta.reset();
+    if (refused) {
+        return result; // finish() returns the text as content
+    }
     if (incremental) {
         const common_chat_msg * msg = nullptr;
         try {
@@ -2476,12 +2505,15 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     try {
         msg = common_chat_parse(input, true, parser_params);
     } catch (const common_chat_output_mismatch &) {
-        return result; // finish() returns the text as content
+        refused = true;
     } catch (const common_peg_recursion_error &) {
-        return result;
+        refused = true;
     }
-    if (!msg.empty()) {
-        result = std::move(msg);
+    // a parse that drops a call which the caller has seen does not fit either
+    refused = refused || (!msg.empty() && msg.tool_calls.size() < result.tool_calls.size());
+    if (!refused && !msg.empty()) {
+        result   = std::move(msg);
+        n_parsed = input.text.size();
     }
     return result;
 }
@@ -2493,7 +2525,6 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     input.append(chunk);
 
     size_t n_complete = 0;
-    bool   refused    = false;
     bool   done       = false;
     if (incremental) {
         try {
@@ -2504,6 +2535,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
         stream.state.reset();
     }
     if (!done) {
+        refused = false; // the parse of the whole output decides
         common_chat_msg msg;
         try {
             msg = common_chat_peg_parse_count(parser_params.parser, input, false, parser_params, &n_complete);
@@ -2512,8 +2544,9 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
         } catch (const common_peg_recursion_error &) {
             refused = true;
         }
+        refused = refused || (!msg.empty() && msg.tool_calls.size() < result.tool_calls.size());
         if (refused) {
-            msg = common_chat_mismatch_msg(input, parser_params, thinking_ends, result, n_complete);
+            msg = common_chat_mismatch_msg(input, parser_params, thinking_ends, result, n_parsed, n_complete);
         }
         if (!msg.empty()) {
             result = std::move(msg);

@@ -558,7 +558,9 @@ class common_chat_session {
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    size_t                     n_parsed    = 0; // bytes of the input that result covers
     size_t                     cut_call    = std::string::npos;
+    bool                       refused     = false; // the parser refused the input, no more text makes it fit
     bool                       templated   = false;
     bool                       finished    = false;
     bool                       incremental = true;
