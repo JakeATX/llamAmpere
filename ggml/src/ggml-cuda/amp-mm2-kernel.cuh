@@ -118,10 +118,10 @@ struct q8_0 {
             amp_mm_copy16(raw + (r2 + 64)*RAW + 128 + 16*q2, (const char *) down<P>(64, nbx, p2, dx));
         }
     }
-    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane) {
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane, const int blocks) {
         const int    c = lane & 3; // one block of 32 values per lane
         const char * p = raw + m + 34*c;
-        ((float *) x)[c] = amp_mm_half0(*(const uint16_t *) p);
+        ((float *) x)[c] = 4*kc + c < blocks ? amp_mm_half0(*(const uint16_t *) p) : 0.0f; // no block behind the end of a row
         const uint32_t   a = ((uint32_t) (uint64_t) p + 2) & 3;
         const uint32_t * q = (const uint32_t *) (p + 2 - a);
         uint32_t v[9];
@@ -164,7 +164,7 @@ struct q6_k {
         amp_mm_copy16(raw + r2*RAW + 128 + 16*q2, (const char *) p2);
         amp_mm_copy16(raw + (r2 + 64)*RAW + 128 + 16*q2, (const char *) down<P>(64, nbx, p2, dx));
     }
-    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane) {
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane, const int) {
         const int c = lane & 3, half = kc & 1;
         // the scales of 32 values per lane, passed on as two 16-bit factors (1024: exact)
         const char * ps = raw + 128 + m;
@@ -257,7 +257,7 @@ struct iq4_nl {
             amp_mm_copy16(d2 + 64*RAW, (const char *) down<P>(64, nbx, p2, dx));
         }
     }
-    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane) {
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane, const int) {
         const int    c = lane & 3;
         const char * p = raw + m + 18*c;
         ((float *) x)[c] = amp_mm_half0(*(const uint16_t *) p);
@@ -288,7 +288,7 @@ AMP_MM_FN void fp4_values(uint32_t & lo, uint32_t & hi, const uint32_t w) {
 
 // Q4_0, Q4_1, Q5_0, Q5_1 and MXFP4: blocks of 32 values behind their scale (B bytes, 17 = MXFP4: an exponent), any number of blocks a row. MIN: values d*q + m become v*d' with 8-bit v and
 // d' = max |d*q + m|/127, off by at most d'/2, an eighth of the step d of Q5_1 and a seventeenth of the one of Q4_1 where the range lies even around zero.
-// FIVE: the fifth bits lie in a word in front of the nibbles. A row that ends within a step reads on: the activation is zero there
+// FIVE: the fifth bits lie in a word in front of the nibbles. A row that ends within a step reads on: scale and activation are zero there
 template <int B, bool FIVE, bool MIN> struct n32 {
     static constexpr bool conv  = true;
     static constexpr int  block = 8*B; // 256 values
@@ -321,7 +321,7 @@ template <int B, bool FIVE, bool MIN> struct n32 {
             }
         }
     }
-    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int, const int lane) {
+    AMP_MM_FN void convert(char * x, const char * raw, const uint32_t m, const int kc, const int lane, const int blocks) {
         const int    c = lane & 3; // a block per lane
         const char * p = raw + m + B*c;
         float        d;
@@ -331,10 +331,12 @@ template <int B, bool FIVE, bool MIN> struct n32 {
         } else {
             d = amp_mm_half0(*(const uint16_t *) p);
         }
+        const bool in = 4*kc + c < blocks; // the bytes behind the end of a row are any (the activation is zero there, but 0*NaN is NaN)
+        d = in ? d : 0.0f;
         uint32_t     mul = 0, add = 0, flip = 0;
         if constexpr (MIN) {
             constexpr int TOP = FIVE ? 31 : 15;
-            float lo = amp_mm_half0(*(const uint16_t *) (p + 2));
+            float lo = in ? amp_mm_half0(*(const uint16_t *) (p + 2)) : 0.0f;
             if (d < 0.0f) { // the same values from the other end
                 lo  += TOP*d;
                 d    = -d;
@@ -508,7 +510,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
     extern __shared__ __align__(16) char mem[];
     smem<T> & S = *reinterpret_cast<smem<T> *>(mem);
     smem_ids<T> & I = *reinterpret_cast<smem_ids<T> *>(mem); // E::ids only
-    const int nk   = a.K/128;
+    const int nk   = (a.K + 127)/128; // the last step may lie behind the end of a row in part
     constexpr bool P = E::pair;
     constexpr int  RT = P ? ROWS/2 : ROWS; // rows of the result per tile
     const int mt   = (a.m + RT - 1)/RT;
@@ -602,7 +604,7 @@ static __global__ void kernel(const amp_mm_args a, const E e) { // a.m >= ROWS, 
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int r = (tid >> 2) + 64*i;
-                T::convert(S.x[kc % ST][r], S.raw[r], ((uint32_t) (uint64_t) wx + (P && i ? (uint32_t) dx + (uint32_t) (m0 + r - 64)*nbx : (uint32_t) (m0 + r)*nbx) + T::start(kc)) & 15, kc, lane);
+                T::convert(S.x[kc % ST][r], S.raw[r], ((uint32_t) (uint64_t) wx + (P && i ? (uint32_t) dx + (uint32_t) (m0 + r - 64)*nbx : (uint32_t) (m0 + r)*nbx) + T::start(kc)) & 15, kc, lane, a.K/32);
             }
         }
     };

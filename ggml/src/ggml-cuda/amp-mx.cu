@@ -47,8 +47,8 @@ bool ggml_cuda_amp_mx_d4(const ggml_type type) {
     return ggml_cuda_amp_mm8(type) || amp_mx_n32(type);
 }
 
-// Steps of 128 values: what a row lacks in the last one is zero in the activation, the kernels read the weights behind it (the next row, or the padding
-// behind the last one)
+// Steps of 128 values: what a row lacks in the last one is zero in the activation. The kernels read the weights behind it (the next row, or the padding behind
+// the last one, which nobody has cleared in a copy of a host weight) and give them a zero scale
 static int64_t amp_mx_padded(const int64_t K) {
     return GGML_PAD(K, 128);
 }
@@ -158,7 +158,7 @@ static amp_mm_args amp_mx_args(const ggml_tensor * w, const char * y, const int6
     a.ld    = w->ne[1];
     a.m     = (int) w->ne[1];
     a.n     = (int) rows_y;
-    a.K     = (int) amp_mx_padded(w->ne[0]);
+    a.K     = (int) w->ne[0];
     a.panel = 1;
     return a;
 }
