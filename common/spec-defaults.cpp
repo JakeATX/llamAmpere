@@ -95,9 +95,9 @@ bool common_speculative_family_default_skip_small_gpu(
     if (min_gpu_mib == 0 || min_gpu_mib > k_nemochonk_mtp_small_gpu_mib) {
         return false;
     }
-    // On 10-12 GB cards, Compact Partial MoE Drafter keeps MTP drafting ON in ~0.35-0.40 GiB VRAM
-    // instead of stealing ~1.98 GiB from the trunk MoE cache. 8 GB cards (< 9,000 MiB) still skip MTP,
-    // and LLAMA_COMPACT_MOE_DRAFTER=0 restores the <= 12 GB skip.
+    // 8 to 12 GB cards skip MTP by default. LLAMA_COMPACT_MOE_DRAFTER=1 or auto (off when unset) keeps it on 10-12 GB
+    // cards: the compact drafter needs ~0.35-0.40 GiB instead of ~1.98 GiB from the trunk expert cache. 8 GB cards
+    // (< 9,000 MiB) skip MTP in every case.
     if (llama_compact_draft_moe_gpu_eligible(min_gpu_mib) &&
             llama_compact_draft_moe_env_mode() != llama_compact_draft_moe_mode::OFF) {
         return false;
@@ -1076,8 +1076,8 @@ bool common_speculative_should_skip_low_coverage(
     if (!spec.auto_coverage_rule && (env_pct == nullptr || env_pct[0] == '\0')) {
         return false;
     }
-    // Compact partial MoE drafter keeps total drafter VRAM to ~0.35-0.40 GiB on 10-12 GB cards instead of
-    // starving the trunk expert cache; let it run unless the caller set an explicit LLAMA_SPEC_MIN_EXPERT_COV_PCT.
+    // The compact drafter (LLAMA_COMPACT_MOE_DRAFTER, off when unset) needs ~0.35-0.40 GiB on 10-12 GB cards and does
+    // not starve the trunk expert cache; let it run unless the caller set an explicit LLAMA_SPEC_MIN_EXPERT_COV_PCT.
     if (spec.draft.compact_moe && (env_pct == nullptr || env_pct[0] == '\0')) {
         return false;
     }
