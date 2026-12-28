@@ -52294,6 +52294,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 3, 2, 1}, 1e-6f, false, false, false, false, true));
     }
 
+    // rows of a model's width: read four values at a time (GGML_CUDA_AMP_RMS), one row, several users, a prompt, three dimensions
+    for (int64_t n : { 1024, 2560, 2816, 3584, 5376, 8192 }) {
+        for (int64_t rows : { 1, 4, 70 }) {
+            test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { n, rows, 1, 1 }));
+            test_cases.emplace_back(new test_norm_scale(GGML_TYPE_F32, { n, rows, 1, 1 }, 1e-6f, true, 1.5f));
+            test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, rows, 1, 1 }, 1e-6f, false, false, false, false, true));
+            test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, rows, 1, 1 }, 1e-6f, false, false, false, true, true));
+        }
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { n, 3, 2, 2 }, false, 1e-6f, true));
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 2*n, 6, 4, 2 }, true));
+        test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, 3, 2, 2 }));
+    }
+
     for (ggml_type set_rows_type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 256, 1, 1, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
         test_cases.emplace_back(new test_rms_norm_mul_rope({ 128, 4, 3, 1 }, 1e-6f, false, true, false, GGML_ROPE_TYPE_NORMAL, false, false, set_rows_type));
@@ -60227,6 +60240,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    for (int64_t rows : { 1, 4, 512, 4096 }) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, { 2816, rows, 1, 1 }));
+    }
     for (int bs : {2, 4, 8}) { // the down matrices of small experts
         for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2816, bs, 704));

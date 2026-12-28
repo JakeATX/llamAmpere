@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "amp-rms.cuh"
 #include "convert.cuh"
 #include "mmq.cuh"
 #include <cstdint>
@@ -819,6 +820,23 @@ static void rms_norm_f32_dispatch(
             rms_norm_rows_or<do_multiply ? RMS_ROWS_MUL : (do_scale ? RMS_ROWS_SCALE : RMS_ROWS_PLAIN)>(legacy, x, dst,
                 ncols, (int) blocks_num.x, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream,
                 scale_out, mul);
+            return;
+        }
+    }
+
+    if (ggml_cuda_amp_rms_takes(ncols) && (((uintptr_t) x | (uintptr_t) dst | (uintptr_t) mul | (uintptr_t) add) & 15) == 0 && stride_row % 4 == 0 &&
+            (nchannels == 1 || stride_channel == blocks_num.x*stride_row) && (nsamples == 1 || stride_sample == nchannels*stride_channel)) {
+        const int64_t rows = (int64_t) blocks_num.x*nchannels*nsamples;
+        // the weight row and the residual: one row for all, or one for each
+        const auto stride = [&](const uint3 & nc, const uint3 & nr, const uint3 & nh, const uint3 & ns, const int64_t sr, const int64_t sc, const int64_t ss) -> int64_t {
+            const int64_t n = (int64_t) nr.z*nh.z*ns.z;
+            return nc.z != (uint32_t) ncols ? -1 : n == 1 ? 0 : n == rows && nr.z == blocks_num.x && nh.z == (uint32_t) nchannels && sr % 4 == 0 &&
+                (nchannels == 1 || sc == nr.z*sr) && (nsamples == 1 || ss == nh.z*sc) ? sr : -1;
+        };
+        const int64_t sm = do_multiply ? stride(mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed, mul_stride_row, mul_stride_channel, mul_stride_sample) : 0;
+        const int64_t sa = do_add      ? stride(add_ncols_packed, add_nrows_packed, add_nchannels_packed, add_nsamples_packed, add_stride_row, add_stride_channel, add_stride_sample) : 0;
+        if (sm >= 0 && sa >= 0) {
+            ggml_cuda_amp_rms({ x, dst, mul, add, stride_row, sm, sa, ncols, eps, scale_out }, rows, do_scale, stream);
             return;
         }
     }
