@@ -32,6 +32,7 @@ static __device__ __forceinline__ void amp_router_act(const amp_router_kargs & a
             case GGML_CUDA_AMP_FMT_N18_IL: amp_act_store<GGML_CUDA_AMP_FMT_N18_IL>(v[r], i, ok, act, K); break;
             case GGML_CUDA_AMP_FMT_K128:   amp_act_store<GGML_CUDA_AMP_FMT_K128  >(v[r], i, ok, act, K); break;
             case GGML_CUDA_AMP_FMT_B32:    amp_act_store<GGML_CUDA_AMP_FMT_B32   >(v[r], i, ok, act, K); break;
+            case GGML_CUDA_AMP_FMT_F32:    amp_act_store<GGML_CUDA_AMP_FMT_F32   >(v[r], i, ok, act, K); break;
         }
     }
 }

@@ -278,6 +278,7 @@
 #include "ggml-cuda/moe-router-epilogue.cuh"
 #include "ggml-cuda/router-union.cuh"
 #include "ggml-cuda/q8a16.cuh"
+#include "ggml-cuda/amp-q8v.cuh"
 #include "ggml-cuda/q8tc-wide.cuh"
 #include "ggml-cuda/q8tc.cuh"
 #include "ggml-cuda/head2.cuh"
@@ -22093,6 +22094,12 @@ static bool ggml_cuda_amp_qkv_f32_on() {
     return on;
 }
 
+// Whether gate, up and the GLU of one row of Q8_0 products on F32 values run in one launch (amp-q8v.cu). 0: no, 1: yes, 2: yes, from a copy of x: the result lies on x, for which
+// every other launch of the three is refused
+static int ggml_cuda_amp_q8v_glu_form(const int device, const ggml_tensor * x, const ggml_tensor * glu) {
+    return ink_overlap(glu, x) ? 2*(int) ggml_cuda_amp_q8v_on(device, 2) : (int) ggml_cuda_amp_q8v_on(device, 4);
+}
+
 struct ggml_cuda_amp_group_item {
     ggml_tensor * mm;
     ggml_tensor * add;  // bias ADD right after mm, or nullptr
@@ -22754,6 +22761,38 @@ static int ggml_cuda_try_fuse_amp_glu(ggml_backend_cuda_context & ctx, const ggm
     fusion.glu_op    = ggml_get_glu_op(glu);
     fusion.glu_limit = ggml_get_op_params_f32(glu, 3);
     if (!ggml_cuda_amp_mv_try(ctx, up->src[0], up->src[1], glu, &fusion)) {
+        return 0;
+    }
+    ctx.fusion_stats.mul_mat_glu++;
+    return 2;
+}
+
+// gate + up + GLU of one row with Q8_0 weights on F32 values (amp-q8v.cu). Returns the nodes to skip after i.
+static int ggml_cuda_try_fuse_amp_q8v_glu(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    if (i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->src[0]->type != GGML_TYPE_Q8_0 || cgraph->nodes[i]->ne[1] != 1 || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT ||
+            cgraph->nodes[i + 2]->op != GGML_OP_GLU || !ggml_cuda_amp_q8v_glu_form(ctx.device, cgraph->nodes[i]->src[1], cgraph->nodes[i + 2]) || !ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * a = cgraph->nodes[i];
+    const ggml_tensor * b = cgraph->nodes[i + 1];
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    const ggml_tensor * gate = glu->src[0];
+    const ggml_tensor * up   = glu->src[1];
+    const ggml_tensor * x    = a->src[1];
+    if (!((gate == a && up == b) || (gate == b && up == a)) || ggml_get_op_params_i32(glu, 1) != 0 || !ggml_cuda_should_fuse_mul_mat(up, gate, glu) || b->src[1] != x ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || ggml_nrows(x) != 1 || ggml_nelements(glu) != up->src[0]->ne[1] ||
+            !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, { i + 2 })) {
+        return 0;
+    }
+    for (const ggml_tensor * mm : { gate, up }) {
+        const ggml_tensor * w = mm->src[0];
+        if (mm->src[2] != nullptr || ggml_get_op_params_i32(mm, 1) != GGML_HINT_NONE || w->buffer == nullptr || !ggml_backend_buffer_is_cuda(w->buffer) ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE || !ggml_cuda_amp_plain_weight(w) || !ggml_cuda_amp_mv_can(ctx, w, x) ||
+                !ggml_cuda_amp_keeps_q8a16(w) || ink_overlap(glu, w)) {
+            return 0;
+        }
+    }
+    if (!ggml_cuda_amp_q8v_glu(ctx, up->src[0], gate->src[0], x, glu)) {
         return 0;
     }
     ctx.fusion_stats.mul_mat_glu++;
@@ -24058,15 +24097,26 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
             if (!fused && ggml_cuda_amp_keeps_q8a16(w)) {
                 break;
             }
+            const int q8v = next && next->op == GGML_OP_MUL_MAT && ggml_cuda_amp_keeps_q8a16(w) ? ggml_cuda_amp_q8v_glu_form(ctx.device, mul, lg->nodes[j + 2]) : 0;
+            if (q8v) { // gate, up and GLU on F32 values
+                fmt = q8v == 2 ? GGML_CUDA_AMP_FMT_F32 : GGML_CUDA_AMP_FMT_NONE;
+                break;
+            }
             fmt = ggml_cuda_amp_mv_fmt(w->type, w->ne[0]);
         }
         break;
     }
-    if (fmt == GGML_CUDA_AMP_FMT_NONE || !ggml_cuda_amp_norm_fits(K, fmt) || (post && !ggml_cuda_amp_norm_takes(fmt, K, n))) {
+    // no product wants another form of the row: the norm alone, not in front of a router, which has launches of its own
+    const bool bare = fmt == GGML_CUDA_AMP_FMT_NONE;
+    if (bare && (!(ggml_cuda_amp_norm_mode(ctx.device) & 4) || !ggml_cuda_amp_norm_takes(fmt, K, n) || (!post && !add && !(ggml_cuda_amp_norm_mode(ctx.device) & 1)) ||
+            (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32))) {
         return 0;
     }
-    char * act = ggml_cuda_amp_act_claim(ctx, reader, fmt);
-    if (act == nullptr) {
+    if (!ggml_cuda_amp_norm_fits(K, fmt) || (post && !ggml_cuda_amp_norm_takes(fmt, K, n))) {
+        return 0;
+    }
+    char * act = bare ? nullptr : ggml_cuda_amp_act_claim(ctx, reader, fmt);
+    if (act == nullptr && !bare) {
         return 0;
     }
     float eps;
@@ -24075,7 +24125,7 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
         const char * e = getenv("GGML_CUDA_AMP_ROUTER");
         return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
-    if (!post && with_router && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[1] == mul &&
+    if (!post && !bare && with_router && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->src[1] == mul &&
             cgraph->nodes[i + 2]->src[0]->type == GGML_TYPE_F32 && ggml_cuda_router_f32_on() && !ggml_cuda_q4_router_union_enabled() &&
             !ink_overlap(mul, x)) {
         const int n_router = ggml_cuda_try_fuse_ink_router(nullptr, cgraph, i + 2);
@@ -25551,6 +25601,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_glu = ggml_cuda_try_fuse_amp_glu(*cuda_ctx, cgraph, i);
         if (n_glu > 0) {
             return n_glu;
+        }
+        const int n_q8v = ggml_cuda_try_fuse_amp_q8v_glu(*cuda_ctx, cgraph, i);
+        if (n_q8v > 0) {
+            return n_q8v;
         }
         const int n_half = ggml_cuda_try_fuse_amp_halves(*cuda_ctx, cgraph, i);
         if (n_half > 0) {

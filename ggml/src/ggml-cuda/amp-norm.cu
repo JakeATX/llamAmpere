@@ -16,7 +16,7 @@ int ggml_cuda_amp_norm_mode(const int device) {
 }
 
 bool ggml_cuda_amp_norm_takes(const ggml_cuda_amp_fmt fmt, const int64_t K, const int64_t n) {
-    return n >= 1 && n <= 8 && K >= 1024 && K <= 8*1024 && fmt != GGML_CUDA_AMP_FMT_NONE && fmt != GGML_CUDA_AMP_FMT_F16 && ggml_cuda_amp_norm_fits(K, fmt);
+    return n >= 1 && n <= 8 && K >= 1024 && K <= 8*1024 && fmt != GGML_CUDA_AMP_FMT_F16 && ggml_cuda_amp_norm_fits(K, fmt);
 }
 
 template <int fmt, bool POST>
@@ -42,6 +42,8 @@ static void amp_norm_fmt(const ggml_cuda_amp_fmt fmt, const amp_norm_args & a, c
         case GGML_CUDA_AMP_FMT_N18_IL: amp_norm_launch<GGML_CUDA_AMP_FMT_N18_IL, POST>(a, n, stream); break;
         case GGML_CUDA_AMP_FMT_K128:   amp_norm_launch<GGML_CUDA_AMP_FMT_K128,   POST>(a, n, stream); break;
         case GGML_CUDA_AMP_FMT_B32:    amp_norm_launch<GGML_CUDA_AMP_FMT_B32,    POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_F32:    amp_norm_launch<GGML_CUDA_AMP_FMT_F32,    POST>(a, n, stream); break;
+        case GGML_CUDA_AMP_FMT_NONE:   amp_norm_launch<GGML_CUDA_AMP_FMT_NONE,   POST>(a, n, stream); break;
         default: GGML_ABORT("amp-norm: no layout");
     }
 }

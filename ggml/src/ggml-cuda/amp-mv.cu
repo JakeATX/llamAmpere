@@ -97,6 +97,7 @@ size_t ggml_cuda_amp_act_bytes(ggml_cuda_amp_fmt fmt, int64_t K) {
         case GGML_CUDA_AMP_FMT_K128: return (size_t) K + (size_t) K/256*96;
         case GGML_CUDA_AMP_FMT_B32: return GGML_PAD((size_t) K + (size_t) K/32*sizeof(float2), 16);
         case GGML_CUDA_AMP_FMT_F16: return GGML_PAD((size_t) K*sizeof(uint16_t) + (size_t) K/256*sizeof(float), 16);
+        case GGML_CUDA_AMP_FMT_F32: return (size_t) K*sizeof(float);
         default:                    return 0;
     }
 }
