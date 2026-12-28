@@ -3234,16 +3234,26 @@ static void common_params_fit_impl(
                 part_idx.push_back(il);
             }
             const uint32_t n_nextn = fit_main_nextn;
-            if (nd == 1 && mparams.load_mtp && n_nextn > 0 && hp_ngl > n_nextn && common_get_env("LLAMA_FIT_MTP_GPU") != "0") {
+            // a separate drafter file drafts instead of the model's own MTP layers: those are idle then and may stay on the host
+            const bool own_drafter = extra == nullptr || extra->shares_model;
+            if (nd == 1 && mparams.load_mtp && own_drafter && n_nextn > 0 && hp_ngl > n_nextn && common_get_env("LLAMA_FIT_MTP_GPU") != "0") {
                 const uint32_t trunk_end = hp_ngl - n_nextn;
                 uint32_t swapped = 0;
+                uint32_t r_min = trunk_end;
+                uint32_t r_max = 0;
+                // a leading dense layer has no experts to give: taking it would only add the MTP experts to the card
+                auto has_experts = [&](uint32_t r) {
+                    return std::any_of(moe_tensors.begin(), moe_tensors.end(), [r](const llama_moe_tensor_info & t) { return t.layer == (int64_t) r; });
+                };
                 for (uint32_t & il : part_idx) {
                     if (il < trunk_end || il >= hp_ngl) {
                         continue; // trunk layer, or the output slot (no expert tensors)
                     }
                     for (uint32_t r = trunk_end; r-- > il_gpu_start; ) {
-                        if (std::find(part_idx.begin(), part_idx.end(), r) == part_idx.end()) {
+                        if (std::find(part_idx.begin(), part_idx.end(), r) == part_idx.end() && has_experts(r)) {
                             il = r;
+                            r_min = std::min(r_min, r);
+                            r_max = std::max(r_max, r);
                             swapped++;
                             break;
                         }
@@ -3254,7 +3264,7 @@ static void common_params_fit_impl(
                     static std::atomic<bool> logged{false};
                     if (!logged.exchange(true)) {
                         LOG_INF("%s: MTP-on-GPU: %u MTP layer(s) kept off the host overflow; the same expert bytes come from trunk layer(s) %u..%u (LLAMA_FIT_MTP_GPU=0 restores the old pick)\n",
-                            __func__, swapped, part_idx.front(), part_idx.back());
+                            __func__, swapped, r_min, r_max);
                     }
                 }
             }
