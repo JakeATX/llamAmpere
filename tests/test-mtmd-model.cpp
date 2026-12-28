@@ -3555,7 +3555,7 @@ static bool check_kept_output(run_ctx & rc, const test_model & tm, const std::ve
                 ok = ok && mtmd_batch_encode(batch.get()) == 0;
                 mtmd_batch_store_cached(batch.get());
             } else {
-                ok = ok && mtmd_media_cache_has(rc.ctx, chunk) && mtmd_batch_load_cached(batch.get());
+                ok = ok && mtmd_batch_load_cached(batch.get());
             }
             const float * embd = ok ? mtmd_batch_get_output_embd(batch.get(), chunk) : nullptr;
             ok = ok && embd != nullptr;
@@ -3572,11 +3572,67 @@ static bool check_kept_output(run_ctx & rc, const test_model & tm, const std::ve
     return ok;
 }
 
+// Pictures that the encoder read together are given back only to the same batch: another one, or the same in another order,
+// is encoded. Returns 0 = wrong, 1 = right, 2 = this projector does not read these two together.
+static int check_kept_batch(run_ctx & rc, const test_model & tm, const std::vector<uint8_t> & file) {
+    auto other = file;
+    other[54] ^= 0x80; // one byte of one pixel
+    mtmd_set_media_cache(rc.ctx, true, (size_t) 1 << 30);
+    const auto wrap_a = mtmd_helper_bitmap_init_from_buf(rc.ctx, file.data(),  file.size(),  false, mtmd_helper_init_opt_default());
+    const auto wrap_b = mtmd_helper_bitmap_init_from_buf(rc.ctx, other.data(), other.size(), false, mtmd_helper_init_opt_default());
+    mtmd::bitmap a(wrap_a.bitmap), b(wrap_b.bitmap);
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    const std::string text = std::string(mtmd_default_marker()) + mtmd_default_marker();
+    mtmd_input_text txt = { text.c_str(), text.size(), false, true };
+    const mtmd_bitmap * ptr[2] = { a.ptr.get(), b.ptr.get() };
+    int res = 0;
+    if (ptr[0] && ptr[1] && mtmd_tokenize(rc.ctx, chunks.ptr.get(), &txt, ptr, 2) == 0) {
+        std::vector<const mtmd_input_chunk *> media;
+        for (size_t i = 0; i < chunks.size(); i++) {
+            if (mtmd_input_chunk_get_type(chunks[i]) != MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                media.push_back(chunks[i]);
+            }
+        }
+        const auto batch_of = [&](std::vector<const mtmd_input_chunk *> list, bool & fits) {
+            mtmd::batch_ptr batch(mtmd_batch_init(rc.ctx));
+            fits = true;
+            for (const auto * chunk : list) {
+                fits = fits && mtmd_batch_add_chunk(batch.get(), chunk) == 0;
+            }
+            return batch;
+        };
+        bool fits = false;
+        if (media.size() < 2) {
+            res = 2;
+        } else {
+            const auto * x = media.front();
+            const auto * y = media.back();
+            auto both = batch_of({ x, y }, fits);
+            if (!fits) {
+                res = 2;
+            } else if (mtmd_batch_encode(both.get()) == 0) {
+                mtmd_batch_store_cached(both.get());
+                auto again = batch_of({ x, y }, fits);
+                const bool same = mtmd_batch_load_cached(again.get());
+                const size_t n = mtmd_input_chunk_get_n_tokens(y) * tm.n_embd_out;
+                const float * e0 = mtmd_batch_get_output_embd(both.get(), y);
+                const float * e1 = same ? mtmd_batch_get_output_embd(again.get(), y) : nullptr;
+                res = e0 && e1 && memcmp(e0, e1, n * sizeof(float)) == 0 &&
+                    !mtmd_batch_load_cached(batch_of({ x }, fits).get()) && !mtmd_batch_load_cached(batch_of({ y }, fits).get()) &&
+                    !mtmd_batch_load_cached(batch_of({ y, x }, fits).get());
+            }
+        }
+    }
+    mtmd_set_media_cache(rc.ctx, true, 0);
+    return res;
+}
+
 // a picture that an earlier request had must give the same chunks and, bit for bit, the same encoder output
 static void run_known_pictures(run_ctx & rc, const test_model & tm) {
     size_t n_count_differs = 0;
     size_t n_known_used = 0;
     size_t n_known_all  = 0;
+    size_t n_batched    = 0; // pictures read together with another one
     auto inputs = make_inputs(tm);
     for (const auto & inp : inputs) {
         if (inp.name.compare(0, 5, "image") != 0) {
@@ -3616,6 +3672,11 @@ static void run_known_pictures(run_ctx & rc, const test_model & tm) {
         if (!check_kept_output(rc, tm, file)) {
             rc.fail(inp.name, "kept encoder output: not the one that was stored");
         }
+        const int kept_batch = check_kept_batch(rc, tm, file);
+        if (kept_batch == 0) {
+            rc.fail(inp.name, "kept encoder output: wrong for pictures read together");
+        }
+        n_batched += kept_batch == 1;
 
         // damaged files, with the undamaged one known: what is refused without the switch is refused at once with it
         auto bad_header = file;
@@ -3643,6 +3704,9 @@ static void run_known_pictures(run_ctx & rc, const test_model & tm) {
     }
     if (n_count_differs > 0) { // not an error of the pictures kept here, printed for whoever counts tokens without pixels
         printf("    note: %zu inputs have another token count when only the size is given\n", n_count_differs);
+    }
+    if (n_batched > 0) {
+        printf("    note: %zu pictures were also read together with another one\n", n_batched);
     }
 }
 

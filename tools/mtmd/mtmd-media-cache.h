@@ -14,7 +14,8 @@
 //   shapes: the size of the picture and of its prepared pieces, no pixels, by the hash of the file. A picture that was
 //           decoded once is not decoded again to find out how many tokens it takes; its pixels are made only if it has
 //           to be encoded. The hash also says that the file is not damaged, so errors come as early as without it.
-//   encoder output: by the hash of the file, the piece of the picture and what the encoder reads beside the pixels.
+//   encoder output: of a whole batch, by the hash of each file, the piece of the picture and what the encoder reads beside
+//           the pixels. Only the same batch gets it back, so it is what the encoder would give.
 // The least recently used entry goes first. The caches belong to one mtmd_context, whose settings never change, so the
 // settings are not part of the keys.
 

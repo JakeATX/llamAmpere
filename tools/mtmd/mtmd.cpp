@@ -3604,45 +3604,41 @@ void mtmd_bitmap_set_content_id(mtmd_bitmap * bitmap, const char * content_id) {
     bitmap->id_is_content = !bitmap->id.empty();
 }
 
-bool mtmd_media_cache_has(const mtmd_context * ctx, const mtmd_input_chunk * chunk) {
-    return chunk->tokens_image && !chunk->tokens_image->embd_key.empty() &&
-        ctx->media_cache.embds.has(chunk->tokens_image->embd_key);
+// Names the output of the whole batch: the encoder reads its chunks together, and a chunk that was read beside others can
+// differ in the last bits. "" = not kept.
+static std::string mtmd_batch_embd_key(const mtmd_batch * batch) {
+    std::string key;
+    for (const auto * chunk : batch->entries) {
+        if (!chunk->tokens_image || chunk->tokens_image->embd_key.empty()) {
+            return "";
+        }
+        key += chunk->tokens_image->embd_key;
+        key += '|';
+    }
+    return key;
 }
 
 bool mtmd_batch_load_cached(mtmd_batch * batch) {
-    const size_t n_embd = batch->ctx->n_embd_out();
-    std::vector<float> out;
-    for (const auto * chunk : batch->entries) {
-        if (!mtmd_media_cache_has(batch->ctx, chunk)) {
-            return false;
-        }
-        const auto embd = batch->ctx->media_cache.embds.get(chunk->tokens_image->embd_key);
-        if (!embd || embd->size() != mtmd_input_chunk_get_n_tokens(chunk) * n_embd) {
-            return false;
-        }
-        out.insert(out.end(), embd->begin(), embd->end());
-    }
-    if (out.empty()) {
+    if (!batch->ctx->media_cache.embds.enabled()) {
         return false;
     }
-    batch->output_embd = std::move(out);
+    const std::string key = mtmd_batch_embd_key(batch);
+    const auto embd = key.empty() ? nullptr : batch->ctx->media_cache.embds.get(key);
+    if (!embd || embd->size() != (size_t) batch->n_tokens() * batch->ctx->n_embd_out()) {
+        return false;
+    }
+    batch->output_embd = *embd;
     return true;
 }
 
 void mtmd_batch_store_cached(mtmd_batch * batch) {
-    if (!batch->ctx->media_cache.embds.enabled() || batch->output_embd.empty()) {
+    if (!batch->ctx->media_cache.embds.enabled()) {
         return;
     }
-    const size_t n_embd = batch->ctx->n_embd_out();
-    for (const auto * chunk : batch->entries) {
-        if (!chunk->tokens_image || chunk->tokens_image->embd_key.empty() || mtmd_media_cache_has(batch->ctx, chunk)) {
-            continue;
-        }
-        if (const float * embd = mtmd_batch_get_output_embd(batch, chunk)) {
-            const size_t n = mtmd_input_chunk_get_n_tokens(chunk) * n_embd;
-            batch->ctx->media_cache.embds.put(chunk->tokens_image->embd_key,
-                    std::make_shared<const std::vector<float>>(embd, embd + n), n * sizeof(float));
-        }
+    const std::string key = mtmd_batch_embd_key(batch);
+    const size_t n = (size_t) batch->n_tokens() * batch->ctx->n_embd_out();
+    if (!key.empty() && n > 0 && batch->output_embd.size() == n) {
+        batch->ctx->media_cache.embds.put(key, std::make_shared<const std::vector<float>>(batch->output_embd), n * sizeof(float));
     }
 }
 
