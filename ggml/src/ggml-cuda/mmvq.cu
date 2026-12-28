@@ -23,6 +23,7 @@
 #include "mmvq-iq4xs-k4.cuh"
 #include "mmvq-iq4xs-wide.cuh"
 #include "vgemv-exp.cuh"
+#include "lsa-idx-q4-dot.cuh"
 #endif
 
 // fork AIPNEXTK BANKSKIP: the shared all-zero block that the MoE cache tables point at for the always-resident bank
@@ -4287,6 +4288,14 @@ void ggml_cuda_mul_mat_vec_q(
             return;
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // [LSA_IDX_Q4] Q4_0 K=64 index scans (GGML_LSA_IDX_Q4_FAST=1, default off, bit-exact)
+    if (!ids && !fusion && !convrot && ne10 == 64 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+            ggml_cuda_lsa_idx_q4_dot_try(src0, src1_q8_1, dst_d, ncols_dst, stride_col_y, stride_col_dst, stream)) {
+        return;
+    }
+#endif
 
     mul_mat_vec_q_switch_type(
         src0->data, src0->type, src1_q8_1, ids_d, fusion_local, dst_d, ne00,
