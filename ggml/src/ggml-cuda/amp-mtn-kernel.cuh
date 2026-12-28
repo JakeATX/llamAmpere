@@ -1,5 +1,5 @@
 #pragma once
-// Mat-muls of Q4_K, Q5_K or Q6_K weights with 9 and more rows (the next turn of a chat, a tool result) on the int8 tensor cores of Ampere, see amp-mtn.cuh.
+// Mat-muls of Q4_K, Q5_K, Q6_K or Q4_0 weights with 9 and more rows (the next turn of a chat, a tool result) on the int8 tensor cores of Ampere, see amp-mtn.cuh.
 // No ggml includes: microbenches use it as it is.
 //
 // One block per SM, 8 warps of 16 weight rows each. It walks K in steps of a superblock of 256 values; the weights and the activation of a step lie in shared
@@ -10,7 +10,7 @@
 // several blocks have worked on is added up by the warp that comes last. One tile per block instead: 96 tiles on 82 SMs take the time of two.
 //
 // Products, scales and sums as in amp-mm-kernel.cuh; the activation is the one of the generic prompt kernels (block_q8_1_mmq, per 128 values and column
-// 144 bytes: scale and scale*sum of 4 groups as F16 for Q4_K and Q5_K or their scales as F32 for Q6_K, then the values).
+// 144 bytes: scale and scale*sum of 4 groups as F16 for Q4_K, Q5_K and Q4_0 or their scales as F32 for Q6_K, then the values).
 #include "amp-mm-kernel.cuh"
 
 namespace amp_mtn {
@@ -31,12 +31,13 @@ AMP_MM_FN void mma_s8(int (&)[4], uint32_t, uint32_t, uint32_t, uint32_t, uint32
 // The weight types. PIECES: words of 16 bytes copied per row and superblock, STRIDE: bytes from row to row in shared memory, an odd number of them (the 8 rows of a
 // load lie in 8 bank groups). H: products per 32 values, one per scale. scales(): what is computed once per row, dx: H*8 scales times the superblock's.
 // state, begin(half), frag(j, p): the fragments of the values 64*j + 32*p of rows g and g + 8 of the warp
+// MINS: a minimum per 32 values. PAIRS: the activation has F16 pairs of scale and sum. SIGNED: the fragments are int8, not uint8
 // GROUP: rows that lie together in memory, 16 are a warp's (BLOCK, STRIDE and PIECES are theirs then). EVEN_ODD: of 32 values the 16 even ones come first
 
 template <bool Q5> struct q45_k {
     static constexpr int  BLOCK = Q5 ? 176 : 144, HDR = Q5 ? 48 : 16, STRIDE = BLOCK, PIECES = BLOCK/16;
     static constexpr int  H = 1, GROUP = 1;
-    static constexpr bool MINS = true, ALIGNED = true, EVEN_ODD = false;
+    static constexpr bool MINS = true, PAIRS = true, SIGNED = false, ALIGNED = true, EVEN_ODD = false;
     struct state { uint32_t h[4], r[4]; const char * x; };
 
     // -dmin*m of the 8 groups as F16 take the place of the first 16 bytes
@@ -79,7 +80,7 @@ template <bool Q5> struct q45_k {
 struct q6_k { // 128 bytes with the low 4 bits, 64 with the high 2, 16 scales, d: 210 bytes that begin at any even address, `at` in the first word of 16 bytes
     static constexpr int  BLOCK = 210, STRIDE = 240, PIECES = 14;
     static constexpr int  H = 2, GROUP = 1;
-    static constexpr bool MINS = false, ALIGNED = false, EVEN_ODD = false;
+    static constexpr bool MINS = false, PAIRS = false, SIGNED = true, ALIGNED = false, EVEN_ODD = false;
     struct state { uint32_t l[2][2][2], h[2][2]; }; // [32 values][row][first or second 16]
 
     AMP_MM_FN uint32_t word(const char * p, const uint32_t sh) { // sh: 0 or 16, how far p lies behind a multiple of 4
@@ -121,13 +122,38 @@ struct q6_k { // 128 bytes with the low 4 bits, 64 with the high 2, 16 scales, d
     }
 };
 
+struct q4_0 { // 8 blocks of 32 values: d as F16, then 16 bytes with the values l and l + 16, 8 above what they are
+    static constexpr int  BLOCK = 144, STRIDE = BLOCK, PIECES = BLOCK/16;
+    static constexpr int  H = 1, GROUP = 1;
+    static constexpr bool MINS = false, PAIRS = true, SIGNED = true, ALIGNED = true, EVEN_ODD = false;
+    struct state { const char * x; };
+
+    AMP_MM_FN void scales(char * x, float (*dx)[4], uint32_t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dx[i >> 2][i & 3] = 0.0625f*amp_mm_half0(*(const uint16_t *) (x + 18*i)); // exact
+        }
+    }
+    AMP_MM_FN void begin(state & s, const char * x, int, uint32_t, uint32_t) { s.x = x; }
+    AMP_MM_FN void frag(uint32_t (&f)[4], state & s, const int j, const int p) { // 16*(value - 8) as int8
+        const int g = (threadIdx.x & 31) >> 2, q = threadIdx.x & 3;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const uint32_t * w = (const uint32_t *) (s.x + (g + 8*r)*STRIDE + 36*j + (p ? 20 : 0)) + q; // of the first block of a pair the values begin 2 bytes later
+            const uint32_t   v = p ? w[0] : __funnelshift_r(w[0], w[1], 16);
+            f[r]     = ((v << 4) & 0xF0F0F0F0u) ^ 0x80808080u;
+            f[r + 2] = (v & 0xF0F0F0F0u) ^ 0x80808080u;
+        }
+    }
+};
+
 // Q4_K whose 256 values share a scale and a minimum, packed for the few-row kernels (g15-q4u-s4.cuh): 16 rows of a superblock are 2128 bytes, for thread
 // 4*g + t of a warp 4 times 16 of them (values 8*t.. of rows g and g + 8, the same of the 32 values behind, as value - 8), then d and dmin of the rows and
 // their m. A word has 8 neighbouring values in its half bytes, so the even ones and the odd ones come out as bytes.
 struct q4_k_packed {
     static constexpr int  BLOCK = 2128, STRIDE = BLOCK, PIECES = BLOCK/16;
     static constexpr int  H = 1, GROUP = 16;
-    static constexpr bool MINS = true, ALIGNED = true, EVEN_ODD = true;
+    static constexpr bool MINS = true, PAIRS = true, SIGNED = false, ALIGNED = true, EVEN_ODD = true;
     struct state { uint4 u; const char * x; };
 
     AMP_MM_FN void scales(char * x, float (*dx)[4], uint32_t) { // -dmin*m takes the place of d and dmin
@@ -295,7 +321,7 @@ static __global__ void kernel(const args a) {
             const int c = (tid - ROWS) % (8*NC), e = (tid - ROWS)/(8*NC);
             char * const h = S.y[slot][e][c];
             const uint4  u = *(const uint4 *) h;
-            const auto   f = [](const uint32_t v) { return T::MINS ? amp_mm_half0(v) : __uint_as_float(v); };
+            const auto   f = [](const uint32_t v) { return T::PAIRS ? amp_mm_half0(v) : __uint_as_float(v); };
             ((float2 *) &S.dy[2*e][c >> 1])[c & 1]     = make_float2(f(u.x), f(u.y));
             ((float2 *) &S.dy[2*e + 1][c >> 1])[c & 1] = make_float2(f(u.z), f(u.w));
             if constexpr (T::MINS) {
@@ -352,7 +378,9 @@ static __global__ void kernel(const args a) {
 #pragma unroll
                     for (int h = 0; h < T::H; ++h) {
                         int z[4];
-                        if constexpr (T::H == 1) {
+                        if constexpr (T::H == 1 && T::SIGNED) {
+                            mma_s8(z, fa[p][0], fa[p][1], fa[p][2], fa[p][3], fb[2*p], fb[2*p + 1], bias);
+                        } else if constexpr (T::H == 1) {
                             amp_mm_mma_i8(z, fa[p], fb[2*p], fb[2*p + 1], bias);
                         } else {
                             mma_s8(z, h ? 0 : fa[p][0], h ? 0 : fa[p][1], h ? fa[p][2] : 0, h ? fa[p][3] : 0, fb[2*p], fb[2*p + 1], bias);

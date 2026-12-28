@@ -1884,14 +1884,14 @@ int main(int argc, char ** argv) {
             ++bad;
         }
     };
-    must(SEEN_EXPERT_SUM, "the experts' down projection and their weighted sum did not run in one launch", [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; });
-    must(SEEN_ROTATION, "Q, K and V did not run in one launch with the rotation and the cache write", [](const test_def & c) { return c.kind == "layer"; });
-    must(SEEN_MT_GROUP, "Q, K and V of a few rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv" && c.cols <= 8; });
-    must(SEEN_MTN_GROUP, "Q, K and V of 9 to 32 rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv" && c.cols > 8 && c.gate == GGML_TYPE_COUNT; });
-    must(SEEN_SJ_ROWS_Q, "queries of a few tokens did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.mask == 3; });
     const char * mtn = getenv("GGML_CUDA_AMP_MTN");
     const bool   mtn_wide = mtn != nullptr && (atoi(mtn) & 4) != 0;
     const bool   mtn_q4_0 = mtn != nullptr && (atoi(mtn) & 16) != 0;
+    must(SEEN_EXPERT_SUM, "the experts' down projection and their weighted sum did not run in one launch", [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; });
+    must(SEEN_ROTATION, "Q, K and V did not run in one launch with the rotation and the cache write", [](const test_def & c) { return c.kind == "layer"; });
+    must(SEEN_MT_GROUP, "Q, K and V of a few rows did not run in one launch", [](const test_def & c) { return c.kind == "qkv" && c.cols <= 8; });
+    must(SEEN_MTN_GROUP, "Q, K and V of 9 to 32 rows did not run in one launch", [&](const test_def & c) { return c.kind == "qkv" && c.cols > 8 && c.gate == GGML_TYPE_COUNT && (mtn_q4_0 || c.type != GGML_TYPE_Q4_0); });
+    must(SEEN_SJ_ROWS_Q, "queries of a few tokens did not go into the launch of their keys and values", [](const test_def & c) { return c.kind == "rows" && c.hkv != 256 && c.mask == 3; });
     must(SEEN_MTN_WIDE, "no mat-mul of more than 32 rows ran on the kernel for few rows", [&](const test_def & c) { return mtn_wide && c.kind == "mv" && c.cols > 32 && c.cols <= 48 && (c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_Q5_K || c.type == GGML_TYPE_Q6_K); });
     must(SEEN_SUM_NORM, "the sum with the residual did not run in the launch of the norm behind it", [](const test_def & c) { return c.kind == "mlp" && c.bias && c.cols <= 8; });
     must(SEEN_MTN, "no mat-mul of 9 to 32 rows ran on the kernel for them", [&](const test_def & c) { return (c.kind == "mv" || c.kind == "mlp") && c.cols > 8 && c.cols <= 32 && (c.type == GGML_TYPE_Q4_K || c.type == GGML_TYPE_Q5_K || c.type == GGML_TYPE_Q6_K || (mtn_q4_0 && c.type == GGML_TYPE_Q4_0)); });

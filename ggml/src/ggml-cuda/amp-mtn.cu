@@ -37,7 +37,7 @@ static bool amp_mtn_type(const int device, const ggml_type type, const int64_t n
     const int cc = ggml_cuda_info().devices[device].cc;
     // Q6_K with more than 48 rows needs more shared memory than an SM has, and from 41 on the generic kernels are faster
     const int64_t most = !(amp_mtn_mode() & 4) ? AMP_MTN_MAX : type == GGML_TYPE_Q6_K ? 40 : amp_mtn::ITEMS*AMP_MTN_COLS;
-    return amp_mtn_mode() != 0 && n >= AMP_MTN_MIN && n <= most && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) &&
+    return amp_mtn_mode() != 0 && n >= AMP_MTN_MIN && n <= most && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || (type == GGML_TYPE_Q4_0 && (amp_mtn_mode() & 16))) &&
         GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
@@ -92,6 +92,12 @@ bool ggml_cuda_amp_mtn_takes(const int device, const ggml_type type, const int64
     if (amp_mtn_mode() & 8) {
         return true;
     }
+    if (type == GGML_TYPE_Q4_0) {
+        // against the generic kernel (mmq.cu), six shapes on an RTX 3090: 9 to 63 rows gain 6 to 32%, 64 to 255 rows up to 34% with few weights; with many
+        // of them it is as fast from 96 rows on, on 2560 keys faster
+        const int64_t size = m*K;
+        return n < AMP_MTN_COLS ? size >= 1 << 23 : size >= 1 << 22 && (size <= 1 << 24 || (n <= 128 && K > 2560));
+    }
     if (n >= AMP_MTN_COLS) {
         return amp_mtn_us(device, amp_mtn_bytes(type), (double) m*K, n) < ggml_cuda_amp_mm_us(device, m, n, K);
     }
@@ -110,6 +116,7 @@ static void amp_mtn_launch_type(ggml_backend_cuda_context & ctx, const ggml_type
         switch (type) {
             case GGML_TYPE_Q4_K: amp_mtn_launch<amp_mtn::q4_k, NC, N>(ctx, a, stream); break;
             case GGML_TYPE_Q5_K: amp_mtn_launch<amp_mtn::q5_k, NC, N>(ctx, a, stream); break;
+            case GGML_TYPE_Q4_0: amp_mtn_launch<amp_mtn::q4_0, NC, N>(ctx, a, stream); break;
             default:
                 if constexpr (sizeof(amp_mtn::smem<amp_mtn::q6_k, NC, 2>) <= amp_mtn::SMEM_MAX) {
                     amp_mtn_launch<amp_mtn::q6_k, NC, N>(ctx, a, stream);
