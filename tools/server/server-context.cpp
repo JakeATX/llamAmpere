@@ -2942,6 +2942,7 @@ struct server_slot {
     // follows at the next round; spec_failed: spec_media is set for this reason, not for images
     bool spec_drop   = false;
     bool spec_failed = false;
+    bool spec_reread = false; // a long text was read again for the drafter
 
     // from now on the drafter gets nothing more of this slot and nothing it holds for the slot is used
     void draft_state_drop() {
@@ -13604,8 +13605,24 @@ private:
                                 slot.spec_failed = false; // the slot has another text now, loaded with its draft state
                                 slot.spec_media  = false;
                             }
-                            const bool keep_text = !media && slot.prompt.draft_lost &&
-                                    slot.prompt.tokens.get_common_prefix(input_tokens) >= 4096;
+                            bool keep_text = false;
+                            if (!media && slot.prompt.draft_lost) {
+                                const bool shared = common_speculative_reads_target_cache(slot.spec); // nothing was lost
+                                const bool longer = slot.prompt.tokens.get_common_prefix(input_tokens) >= 4096;
+                                if (shared || (longer && !block_sjkvarn && common_speculative_start_late_ok(slot.spec))) {
+                                    SLT_INF(slot, "%s", shared ? "drafts are back on\n" :
+                                            "drafts are back on: the drafter starts with the new part of the text\n");
+                                    slot.prompt.draft_lost = false;
+                                    slot.spec_failed       = false;
+                                    slot.spec_media        = false;
+                                } else {
+                                    // this drafter needs the whole text: read it again once, not at every failure
+                                    keep_text        = longer && slot.spec_reread;
+                                    slot.spec_reread = longer;
+                                }
+                            } else if (!slot.prompt.draft_lost) {
+                                slot.spec_reread = false;
+                            }
                             if (keep_text) {
                                 SLT_INF(slot, "%s", "the cached text has no drafter state: no drafts for this request\n");
                                 media = true;
