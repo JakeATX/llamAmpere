@@ -836,6 +836,24 @@ def test_router_incomplete_sidecars():
     server.make_request("DELETE", f"/models?model={MODEL_DOWNLOAD_ID}")
 
 
+def test_router_preset_service_sock_ignored():
+    """service-sock in a preset file is dropped: the server refuses it, so a child that got it would end at its start"""
+    global server
+
+    preset_path = os.path.join(TMP_DIR, "test_service_sock.ini")
+    with open(preset_path, "w") as f:
+        f.write("[*]\nservice-sock = /tmp/llama-test.sock\n\n[sock-model]\nhf-repo = ggml-org-dev/test-model-stories260K\n")
+
+    server.models_preset = preset_path
+    try:
+        server.start()
+        _load_model_and_wait("sock-model", timeout=120)
+        entries = {m["id"]: m for m in server.make_request("GET", "/models").body["data"]}
+        assert not any("service-sock" in a for a in entries["sock-model"]["status"]["args"])
+    finally:
+        os.remove(preset_path)
+
+
 def test_router_preset_model_sidecars():
     """A preset model reports the sidecars its files have on disk, like a cached one."""
     global server

@@ -294,6 +294,7 @@ static void unset_reserved_args(common_preset & preset, bool unset_model_args) {
     preset.unset_option("LLAMA_ARG_MODELS_AUTOLOAD");
     preset.unset_option("LLAMA_ARG_CONNECT");
     preset.unset_option("LLAMA_ARG_CONNECT_CODE");
+    preset.unset_option("LLAMA_ARG_SERVICE_SOCK"); // refused by the server: a child would end at its start
     if (unset_model_args) {
         preset.unset_option("LLAMA_ARG_MODEL");
         preset.unset_option("LLAMA_ARG_SHARD");
@@ -329,6 +330,10 @@ static std::vector<std::string> get_environment() {
 
 void server_model_meta::update_args(common_preset_context & ctx_preset, std::string bin_path) {
     // update params
+    std::string service_sock;
+    if (preset.get_option("LLAMA_ARG_SERVICE_SOCK", service_sock)) {
+        SRV_WRN("model %s: service-sock in its preset is ignored, this server has no service API\n", name.c_str());
+    }
     unset_reserved_args(preset, false);
     preset.set_option(ctx_preset, "LLAMA_ARG_HOST",  CHILD_ADDR);
     preset.set_option(ctx_preset, "LLAMA_ARG_PORT",  std::to_string(port));
