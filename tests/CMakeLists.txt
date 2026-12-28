@@ -607,6 +607,12 @@ add_dependencies(test-prune-shared test-llama-archs) # the generate-models fixtu
 llama_test(test-prune-shared LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-prune-shared PROPERTIES FIXTURES_REQUIRED generate-models)
 
+# rows of a table in host memory: sent as stored against expanded on the host, for every type of the table
+llama_build(test-host-rows.cpp)
+add_dependencies(test-host-rows test-llama-archs) # the generate-models fixture runs it
+llama_test(test-host-rows LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
+set_tests_properties(test-host-rows PROPERTIES FIXTURES_REQUIRED generate-models)
+
 # several sequences in one stream of a sliding-window cache, a batch of several ubatches: every token sees its whole window
 llama_build(test-kv-swa-split.cpp)
 add_dependencies(test-kv-swa-split test-llama-archs) # the generate-models fixture runs it

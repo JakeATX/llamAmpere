@@ -346,7 +346,8 @@ static void llama_verify_hadamard_graph(
         const llama_hadamard_rotations & inverses,
         const llama_moe_cache * moe_cache = nullptr,
         bool check_head = false, // check_head: upstream prism.hadamard check (fork tables keep their old behaviour)
-        const llama_ink_stream * moe_stream = nullptr) {
+        const llama_ink_stream * moe_stream = nullptr,
+        const llm_graph_result * res = nullptr) { // res: a lookup in rows sent as stored is a lookup in their table
     // the MoE cache / prompt streamer gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
     for (const auto & [w, t] : rotations) {
@@ -370,12 +371,19 @@ static void llama_verify_hadamard_graph(
         return t;
     };
 
+    const auto staged = res != nullptr && !inverses.empty() ? res->staged_tables() : std::map<const ggml_tensor *, const ggml_tensor *>{};
+    const auto table_of = [&](const ggml_tensor * t) {
+        t = unwrap(t);
+        const auto it = staged.find(t);
+        return it != staged.end() ? it->second : t;
+    };
+
     std::map<const ggml_tensor *, bool> lookups; // get_rows results of latent tables
 
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
         const ggml_tensor * node = ggml_graph_node(gf, i);
 
-        if (node->op == GGML_OP_GET_ROWS && inverses.count(unwrap(node->src[0]))) {
+        if (node->op == GGML_OP_GET_ROWS && inverses.count(table_of(node->src[0]))) {
             lookups.emplace(node, false);
             continue;
         }
@@ -387,7 +395,7 @@ static void llama_verify_hadamard_graph(
         if (node->op == GGML_OP_MUL_MAT && ((const int32_t *) node->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD) {
             const auto lk = lookups.find(unwrap(node->src[1]));
             if (lk != lookups.end()) {
-                const auto & transform = inverses.at(unwrap(lk->first->src[0]));
+                const auto & transform = inverses.at(table_of(lk->first->src[0]));
                 lk->second = node->src[0] == transform.rot;
             }
             continue;
@@ -12277,7 +12285,7 @@ build_graph:
         pp_mark(3);
 
         if (gf && (!model.hadamard_rotations.empty() || !model.hadamard_inverses.empty())) {
-            llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get());
+            llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get(), res);
         }
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -18744,13 +18752,13 @@ ggml_cgraph * llama_context::graph_reserve(
     // verify transform coverage on the pristine graph: after scheduling,
     // cross-backend copies break the producer chain the check follows
     if (gf && (!model.hadamard_rotations.empty() || !model.hadamard_inverses.empty())) {
-        llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get());
+        llama_verify_hadamard_graph(gf, model.hadamard_rotations, model.hadamard_inverses, moe_cache.get(), /*check_head=*/false, ink_stream.get(), res);
     }
     // upstream prism.hadamard (model.hdmd): check the graph before scheduling, once (re-verify once when streamer arms)
     const bool stream_armed = ink_stream && ink_stream->armed();
     if ((!hadamard_verified || (stream_armed && !hadamard_verified_stream)) &&
             gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get(), /*check_head=*/true, ink_stream.get());
+        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get(), /*check_head=*/true, ink_stream.get(), res);
         hadamard_verified = true;
         if (stream_armed) {
             hadamard_verified_stream = true;

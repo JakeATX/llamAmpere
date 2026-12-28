@@ -3223,6 +3223,16 @@ llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
     return inputs.back().get();
 }
 
+std::map<const ggml_tensor *, const ggml_tensor *> llm_graph_result::staged_tables() const {
+    std::map<const ggml_tensor *, const ggml_tensor *> res;
+    for (const auto & inp : inputs) {
+        if (const auto * rows = dynamic_cast<const llm_graph_input_host_rows *>(inp.get())) {
+            res.emplace(rows->raw, rows->table);
+        }
+    }
+    return res;
+}
+
 void llm_graph_result::add_fused_node(llm_graph_fused_node result) {
     fused_nodes.push_back(result);
 }
@@ -6003,20 +6013,36 @@ void llm_graph_input_host_rows::set_input(const llama_ubatch * ubatch) {
     const bool raw_on_gpu = !ggml_backend_buffer_is_host(raw->buffer);
     const bool ids_on_gpu = !ggml_backend_buffer_is_host(raw_ids->buffer);
     if (pf_upload != nullptr && gpu_be != nullptr && raw_on_gpu && ids_on_gpu) {
-        const size_t ids_off = (raw_bytes + 255) & ~size_t(255);
-        uint8_t * stage = nullptr;
-        const int slot = pf_upload->acquire(gpu_be, ids_off + ids_bytes, stage);
-        if (slot >= 0) {
-            for (int64_t i = 0; i < n_tok; ++i) {
-                const int64_t r = ubatch->token[i];
+        // more rows than a slot of the ring holds go in equal pieces, the ids with the last one
+        const size_t  slot_rows = (llama_pinned_upload_ring::MAX_SLOT_BYTES - std::min(llama_pinned_upload_ring::MAX_SLOT_BYTES, ids_bytes + 255))/row_bytes;
+        const int64_t n_pieces  = slot_rows > 0 ? (n_tok + (int64_t) slot_rows - 1)/(int64_t) slot_rows : 0;
+        const int64_t per_piece = n_pieces > 0 ? (n_tok + n_pieces - 1)/n_pieces : n_tok;
+        int64_t done = n_pieces > 0 ? 0 : -1;
+        while (done >= 0 && done < n_tok) {
+            const int64_t n       = std::min(per_piece, n_tok - done);
+            const size_t  bytes   = (size_t) n*row_bytes;
+            const size_t  ids_off = (bytes + 255) & ~size_t(255);
+            const size_t  n_ids   = done + n == n_tok ? ids_bytes : 0;
+            uint8_t * stage = nullptr;
+            const int slot = pf_upload->acquire(gpu_be, ids_off + n_ids, stage);
+            if (slot < 0) {
+                break;
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t r = ubatch->token[done + i];
                 GGML_ASSERT(r >= 0 && r < n_vocab);
                 std::memcpy(stage + (size_t) i * row_bytes, src_base + (size_t) r * row_bytes, row_bytes);
             }
-            int32_t * stage_ids = (int32_t *) (stage + ids_off);
-            for (int64_t i = 0; i < n_tok; ++i) {
-                stage_ids[i] = (int32_t) i;
+            if (n_ids > 0) {
+                int32_t * stage_ids = (int32_t *) (stage + ids_off);
+                for (int64_t i = 0; i < n_tok; ++i) {
+                    stage_ids[i] = (int32_t) i;
+                }
             }
-            pf_upload->commit_async2(slot, gpu_be, raw, raw_bytes, raw_ids, ids_off, ids_bytes);
+            pf_upload->commit_async2(slot, gpu_be, raw, bytes, raw_ids, ids_off, n_ids, (size_t) done*row_bytes);
+            done += n;
+        }
+        if (done == n_tok) {
             return;
         }
         // Pinned staging fallback: sync compute stream before cudaStreamPerThread set_tensor.
@@ -6056,9 +6082,10 @@ void llm_graph_input_host_rows::set_input(const llama_ubatch * ubatch) {
 
 ggml_tensor * llm_graph_context::build_host_rows(const ggml_tensor * table) const {
     // Expanding the rows of a table on the host and sending them as F32 takes time in which the card waits.
-    // The rows as stored are 4 to 8 times smaller, go through the pinned ring without a wait, and the card expands them to the same values. LLAMA_HOST_ROWS=0 turns it off
-    static const bool on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
-    if (!on || n_tokens < 64 || !ubatch.token || ubatch.is_mixed() || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+    // The rows as stored go through the pinned ring without a wait and the card expands them to the same values. They are smaller, too:
+    // about 7 times with 4 bits, 3.8 times with Q8_0, 2 times with F16 and BF16 (F32: the same size). LLAMA_HOST_ROWS=0 turns it off
+    const auto on = [] { const char * e = getenv("LLAMA_HOST_ROWS"); return e != nullptr && e[0] != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy(); };
+    if (n_tokens < 64 || !on() || !ubatch.token || ubatch.is_mixed() || cparams.training || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || !llama_host_rows_ok(table, table != nullptr ? table->ne[0] : 0)) {
         return nullptr;
     }

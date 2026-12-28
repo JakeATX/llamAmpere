@@ -1494,11 +1494,14 @@ struct llama_pinned_upload_ring {
         return idx;
     }
 
-    void commit_async2(int idx, ggml_backend_t backend, ggml_tensor * t1, size_t n1, ggml_tensor * t2, size_t off2, size_t n2) {
+    // at1: where the n1 bytes go in t1; n2 = 0: nothing for t2
+    void commit_async2(int idx, ggml_backend_t backend, ggml_tensor * t1, size_t n1, ggml_tensor * t2, size_t off2, size_t n2, size_t at1 = 0) {
         auto & s = slots[idx];
         const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(s.buf);
-        ggml_backend_tensor_set_async(backend, t1, base, 0, n1);
-        ggml_backend_tensor_set_async(backend, t2, base + off2, 0, n2);
+        ggml_backend_tensor_set_async(backend, t1, base, at1, n1);
+        if (n2 > 0) {
+            ggml_backend_tensor_set_async(backend, t2, base + off2, 0, n2);
+        }
         ggml_backend_event_record(s.ev, backend);
         s.pending = true;
     }
@@ -1943,6 +1946,9 @@ public:
     bool can_reuse(const llm_graph_params & params);
 
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
+
+    // rows that reach the graph as stored (llm_graph_input_host_rows) and the tables they are from
+    std::map<const ggml_tensor *, const ggml_tensor *> staged_tables() const;
 
     void add_fused_node(llm_graph_fused_node result);
 
