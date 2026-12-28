@@ -316,3 +316,32 @@ def test_draft_probs_match_no_draft(post_sampling_probs):
     res = server.make_request("POST", "/completion", data=plain)
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
+
+
+def test_draft_goes_on_beside_post_sampling_probs():
+    # two requests at once: the one that asks for probabilities after the sampling chain runs without drafting,
+    # the other one keeps its drafts
+    global server
+    server.n_slots = 2
+    server.start()
+    request = {
+        "prompt": "I believe the meaning of life is",
+        "n_predict": 64,
+        "ignore_eos": True,
+    }
+    probs, plain = parallel_function_calls([
+        (server.make_request, ("POST", "/completion", {
+            **request, "temperature": 1.0, "top_k": 40, "top_p": 1.0, "min_p": 0.0, "seed": 4242,
+            "n_probs": 5, "post_sampling_probs": True,
+        })),
+        (server.make_request, ("POST", "/completion", {**request, "temperature": 0.0})),
+    ])
+    assert probs.status_code == 200
+    assert plain.status_code == 200
+    assert probs.body["timings"].get("draft_n", 0) == 0
+    assert plain.body["timings"]["draft_n"] > 0
+
+    toks = probs.body["completion_probabilities"]
+    assert len(toks) == request["n_predict"]
+    assert all(len(tok["top_probs"]) == 5 for tok in toks)
+    assert any(tok["prob"] < 0.99 for tok in toks)
