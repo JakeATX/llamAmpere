@@ -4622,9 +4622,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         GGML_ABORT("%s: a gate_up pass scale needs merged gate_up experts (layer %d)", __func__, il);
     }
     // fork: use the actual top-k and the same bank-specific capacity and backend checks as a late lookup.
-    ggml_tensor * early_ids[2] = {};
-    ggml_tensor * early_slots[2] = {};
-    bool          early_cs[2] = { false, false };
+    ggml_tensor * early_ids[LLAMA_MOE_MAX_BUCKETS]   = {};
+    ggml_tensor * early_slots[LLAMA_MOE_MAX_BUCKETS] = {};
+    bool          early_cs[LLAMA_MOE_MAX_BUCKETS]    = {};
     // ONEGRAPH CPU-split eligibility for gate-less ReLU^2 MoE (e.g. Mistral 5 Nano MXFP4 + AIF25_V3).
     const bool og_cs_eligible_base = moe_cache != nullptr && !weight_before_ffn && type_op == LLM_FFN_RELU_SQR &&
             !up_exps_b && !gate_exps_b && !down_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s &&
@@ -4632,21 +4632,31 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_onechain_bank == nullptr && moe_route_skip == nullptr &&
             cur != nullptr && cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && cur->ne[2] == 1 && cur->ne[3] == 1;
     // fork: a late lookup also refills the bank immediately, even if only the acceptance policy is enabled.
-    const bool shared_bank = moe_bucket.on() && moe_cache && moe_cache->og_nano_enabled() &&
-            llama_moe_bucket_shared_bank(moe_cache->get_experts(moe_bucket.down[0]), moe_cache->get_experts(moe_bucket.down[1]));
+    const int n_moe_buckets = moe_bucket.on() ? moe_bucket.active_count() : 0;
+    bool shared_bank = false;
+    if (n_moe_buckets >= 2 && moe_cache && moe_cache->og_nano_enabled()) {
+        const ggml_tensor * b0 = moe_cache->get_experts(moe_bucket.down[0]);
+        for (int s = 1; s < n_moe_buckets; ++s) {
+            if (llama_moe_bucket_shared_bank(b0, moe_cache->get_experts(moe_bucket.down[s]))) {
+                shared_bank = true;
+                break;
+            }
+        }
+    }
     if (moe_overlap) {
         const bool allow_early_og_skip = moe_cache != nullptr && moe_cache->og_skip_enabled() && moe_cache->ssd_skip_enabled() &&
                 !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
                 n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
         if (moe_bucket.on()) {
-            for (int s = 0; s < 2; ++s) {
+            const int last_b = n_moe_buckets - 1;
+            for (int s = 0; s < n_moe_buckets; ++s) {
                 early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
-                if (s == 1 && shared_bank) {
+                if (s > 0 && shared_bank) {
                     continue;
                 }
-                // [B2] the device skip runs on the cold bucket only: each bucket's lookup sees the token's full weight total,
-                // so skipping in both would let the two lookups drop up to 2x the budget between them.
-                const bool bucket_skip = allow_early_og_skip && s == 1;
+                // [B2/N-BUCKET] the device skip runs on the last (coldest) bucket only: each bucket's lookup sees the
+                // token's full weight total, so skipping in multiple buckets would drop more than the budget.
+                const bool bucket_skip = allow_early_og_skip && s == last_b;
                 const bool bucket_cs = og_cs_eligible_base && moe_bucket.gate[s] == nullptr && moe_bucket.gate_up[s] == nullptr &&
                         moe_bucket.up_s[s] == nullptr && moe_bucket.down_s[s] == nullptr;
                 const auto early_res = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
@@ -4695,19 +4705,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Under [EP2], mark the merged EP2 output as ep_partial so cross-GPU AllReduce sums both buckets cleanly.
     if (moe_bucket.on()) {
         const llama_moe_bucket_split bucket = moe_bucket;
+        const int n_b = bucket.active_count();
+        const int last_b = n_b - 1;
         moe_bucket = {};
         GGML_ASSERT(moe_hot.hot_map == nullptr && !moe_split.on() && !weight_before_ffn &&
                     !moe_defer_reduce && moe_weights_override == nullptr && res->get_b1_ffn_phase() == 0);
-        ggml_tensor * bucket_out[2] = {};
-        bool          bucket_ep2[2] = { false, false };
+        ggml_tensor * bucket_out[LLAMA_MOE_MAX_BUCKETS] = {};
+        bool          bucket_ep2[LLAMA_MOE_MAX_BUCKETS] = {};
         const bool og_skip_on_b2 = moe_cache != nullptr && moe_cache->og_skip_enabled();
-        for (int s = 0; s < 2; ++s) {
-            // [B2] host SSD-skip reconciles jointly across hot+cold buckets; device OG-skip runs on cold bucket only (no down bias)
-            moe_ssd_skip_weights = og_skip_on_b2 ? ((s == 1 && down_exps_b == nullptr) ? weights : nullptr) : weights;
+        for (int s = 0; s < n_b; ++s) {
+            // [B2/N-BUCKET] host SSD-skip reconciles jointly across buckets; device OG-skip runs on coldest bucket only
+            moe_ssd_skip_weights = og_skip_on_b2 ? ((s == last_b && down_exps_b == nullptr) ? weights : nullptr) : weights;
             ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
             moe_bucket_slots = early_slots[s];
             moe_bucket_cs    = early_cs[s];
-            cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
+            if (n_b == 2) {
+                cb(b_ids, s == 0 ? "ffn_moe_bucket_hot_ids" : "ffn_moe_bucket_cold_ids", il);
+            } else {
+                cb(b_ids, "ffn_moe_bucket_ids", il);
+            }
             const int64_t n_bucket = bucket.down[s]->ne[2];
             moe_defer_reduce = true;
             moe_last_ep2     = false;
@@ -4719,9 +4735,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     b_ids, post_exp_norm, post_exp_norm_eps);
             moe_defer_reduce = false;
             bucket_ep2[s]    = moe_last_ep2;
-            if (s == 0 && (shared_bank || (moe_cache && moe_cache->needs_bucket_order(il)))) {
-                // fork: finish the deferred hot products before a late cold lookup can evict or reuse their slots.
-                ggml_build_forward_expand(gf, bucket_out[0]);
+            if (s < last_b && (shared_bank || (moe_cache && moe_cache->needs_bucket_order(il)))) {
+                // fork: finish deferred bucket products before a late lookup in the next bucket can reuse their slots.
+                ggml_build_forward_expand(gf, bucket_out[s]);
             }
         }
         moe_ssd_skip_weights = nullptr;
@@ -4735,20 +4751,43 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             }
         };
-        if (bucket_ep2[0] != bucket_ep2[1]) {
-            // Hybrid case (one bucket EP2-partial, other VRAM-resident): reduce each bucket first and tag ONLY the
-            // EP2 bucket as ep_partial so ggml_backend_meta never doubles a replicated bucket.
-            ggml_tensor * moe_0 = build_moe_reduce(bucket_out[0], weights, n_expert_used, il);
-            ggml_tensor * moe_1 = build_moe_reduce(bucket_out[1], weights, n_expert_used, il);
-            tag_ep_partial(bucket_ep2[0] ? moe_0 : moe_1);
-            ggml_tensor * moe_out = ggml_add(ctx0, moe_0, moe_1);
+        auto balanced_sum = [&](std::vector<ggml_tensor *> items) -> ggml_tensor * {
+            while (items.size() > 1) {
+                std::vector<ggml_tensor *> next;
+                next.reserve((items.size() + 1) / 2);
+                for (size_t i = 0; i < items.size(); i += 2) {
+                    if (i + 1 < items.size()) {
+                        next.push_back(ggml_add(ctx0, items[i], items[i + 1]));
+                    } else {
+                        next.push_back(items[i]);
+                    }
+                }
+                items = std::move(next);
+            }
+            return items[0];
+        };
+        bool any_ep2 = false, all_ep2 = true;
+        for (int s = 0; s < n_b; ++s) {
+            any_ep2 = any_ep2 || bucket_ep2[s];
+            all_ep2 = all_ep2 && bucket_ep2[s];
+        }
+        if (any_ep2 && !all_ep2) {
+            // Hybrid case (some buckets EP2-partial, others VRAM-resident): reduce each bucket first and tag ONLY
+            // EP2-partial buckets as ep_partial so ggml_backend_meta never doubles a replicated bucket.
+            std::vector<ggml_tensor *> reduced((size_t) n_b);
+            for (int s = 0; s < n_b; ++s) {
+                reduced[(size_t) s] = build_moe_reduce(bucket_out[s], weights, n_expert_used, il);
+                if (bucket_ep2[s]) tag_ep_partial(reduced[(size_t) s]);
+            }
+            ggml_tensor * moe_out = balanced_sum(std::move(reduced));
             cb(moe_out, "ffn_moe_bucket_merged", il);
             return moe_out;
         }
-        ggml_tensor * experts = ggml_add(ctx0, bucket_out[0], bucket_out[1]);
+        std::vector<ggml_tensor *> outs(bucket_out, bucket_out + n_b);
+        ggml_tensor * experts = balanced_sum(std::move(outs));
         cb(experts, "ffn_moe_bucket_merged", il);
         ggml_tensor * moe_out = build_moe_reduce(experts, weights, n_expert_used, il);
-        if (bucket_ep2[0] && bucket_ep2[1]) {
+        if (all_ep2) {
             tag_ep_partial(moe_out);
         }
         return moe_out;

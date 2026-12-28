@@ -1930,6 +1930,86 @@ static int test_pp_pipe_predicates() {
     return 0;
 }
 
+static int test_n_bucket_perm_and_legacy_compat() {
+    std::string err;
+    const int64_t E = 512;
+
+    // 1. Legacy 2-bucket (0x8000u) compatibility via _n helpers
+    {
+        const int64_t counts2[2] = { 200, 312 };
+        std::vector<uint16_t> perm2((size_t) E);
+        uint16_t h = 0, c = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            const bool hot = (e % 5 < 2) && (h < counts2[0]) ? true : (c >= counts2[1]);
+            perm2[(size_t) e] = llama_moe_bucket_encode_perm(!hot, hot ? h++ : c++);
+        }
+        CHECK(llama_moe_bucket_validate_perm_n(perm2.data(), E, counts2, 2, true, &err), "legacy 2-bucket perm valid via _n");
+        std::vector<std::vector<float>> maps2;
+        llama_moe_bucket_expand_maps_n(perm2.data(), E, 2, true, maps2);
+        CHECK(maps2.size() == 2 && maps2[0].size() == (size_t) (E + 1) && maps2[1].size() == (size_t) (E + 1), "legacy map sizes");
+        CHECK(maps2[0][(size_t) E] == -1.0f && maps2[1][(size_t) E] == -1.0f, "legacy sentinel -1");
+        for (int64_t e = 0; e < E; ++e) {
+            const bool cold = llama_moe_bucket_is_cold(perm2[(size_t) e]);
+            const float slot = (float) llama_moe_bucket_slot(perm2[(size_t) e]);
+            CHECK(maps2[cold ? 1 : 0][(size_t) e] == slot && maps2[cold ? 0 : 1][(size_t) e] == -1.0f, "legacy slot parity");
+        }
+    }
+
+    // 2. 3-bucket, 5-bucket (Nano v3), and 8-bucket (max) validation & map expansion
+    for (int n_b : { 3, 5, 8 }) {
+        int64_t counts[LLAMA_MOE_MAX_BUCKETS] = {};
+        int64_t rem = E;
+        for (int b = 0; b < n_b; ++b) {
+            counts[b] = (b + 1 == n_b) ? rem : (E / n_b);
+            rem -= counts[b];
+        }
+        std::vector<uint16_t> perm((size_t) E);
+        uint16_t next_slot[LLAMA_MOE_MAX_BUCKETS] = {};
+        for (int64_t e = 0; e < E; ++e) {
+            int b = (int) (e % n_b);
+            while (next_slot[b] >= counts[b]) b = (b + 1) % n_b;
+            perm[(size_t) e] = llama_moe_bucket_encode_perm_n(b, next_slot[b]++);
+        }
+        CHECK(llama_moe_bucket_validate_perm_n(perm.data(), E, counts, n_b, false, &err), "valid N-bucket perm");
+
+        // Reject duplicate slot
+        auto dup = perm;
+        dup[1] = dup[0];
+        CHECK(!llama_moe_bucket_validate_perm_n(dup.data(), E, counts, n_b, false, &err), "duplicate N-bucket slot rejected");
+
+        // Reject OOB slot
+        auto oob = perm;
+        oob[0] = llama_moe_bucket_encode_perm_n(0, (uint16_t) counts[0]);
+        CHECK(!llama_moe_bucket_validate_perm_n(oob.data(), E, counts, n_b, false, &err), "OOB N-bucket slot rejected");
+
+        // Reject bad bucket sum
+        int64_t bad_counts[LLAMA_MOE_MAX_BUCKETS];
+        std::copy(counts, counts + n_b, bad_counts);
+        bad_counts[0] += 1;
+        CHECK(!llama_moe_bucket_validate_perm_n(perm.data(), E, bad_counts, n_b, false, &err), "bad N-bucket sum rejected");
+
+        std::vector<std::vector<float>> maps;
+        llama_moe_bucket_expand_maps_n(perm.data(), E, n_b, false, maps);
+        CHECK((int) maps.size() == n_b, "N-bucket map count");
+        for (int b = 0; b < n_b; ++b) CHECK(maps[(size_t) b][(size_t) E] == -1.0f, "N-bucket sentinel -1");
+        for (int64_t e = 0; e < E; ++e) {
+            const int b = llama_moe_bucket_id_of(perm[(size_t) e], false);
+            const float s = (float) llama_moe_bucket_slot_of(perm[(size_t) e], false);
+            for (int bb = 0; bb < n_b; ++bb) {
+                CHECK(maps[(size_t) bb][(size_t) e] == (bb == b ? s : -1.0f), "N-bucket map bijection");
+            }
+        }
+    }
+
+    // 3. Reject n_buckets > 8
+    int64_t c9[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    uint16_t p9[9] = {};
+    CHECK(!llama_moe_bucket_validate_perm_n(p9, 9, c9, 9, false, &err), "n_buckets > 8 rejected");
+
+    printf("  [PASS] test_n_bucket_perm_and_legacy_compat (legacy 0x8000u + 3/5/8-bucket bijection & sentinel)\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1977,6 +2057,7 @@ int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     int rc = run_all_for(cpu, "CPU");
     if (rc == 0) rc = test_cache_prior_routing(cpu);
+    if (rc == 0) rc = test_n_bucket_perm_and_legacy_compat();
     if (rc == 0) rc = test_cache_prior_protect_top(cpu);
     if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
     if (rc == 0) rc = test_multigpu_2bucket_auto_size();

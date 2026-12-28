@@ -614,9 +614,53 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
             mark_q8mv(l.ffn_down_shexp);
         }
 
-        // routed experts: one tensor per layer, or [B2] a hot and a cold group per layer (llama-moe-bucket.h) with the
-        // expert -> (group, slot) table ffn_exps_perm. Ungated: up (latent -> f), clamped squared ReLU, down (f -> latent).
-        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", i).str().c_str())) {
+        // routed experts: one tensor per layer, [N-BUCKET] _b0.._b7 (up to 8 tiers, optional independent perm_up/perm_down),
+        // or [B2] legacy hot/cold group per layer (llama-moe-bucket.h). Ungated: up (latent -> f), clamped squared ReLU, down (f -> latent).
+        static const llm_tensor k_up_b[LLAMA_MOE_MAX_BUCKETS] = {
+            LLM_TENSOR_FFN_UP_EXPS_B0, LLM_TENSOR_FFN_UP_EXPS_B1, LLM_TENSOR_FFN_UP_EXPS_B2, LLM_TENSOR_FFN_UP_EXPS_B3,
+            LLM_TENSOR_FFN_UP_EXPS_B4, LLM_TENSOR_FFN_UP_EXPS_B5, LLM_TENSOR_FFN_UP_EXPS_B6, LLM_TENSOR_FFN_UP_EXPS_B7,
+        };
+        static const llm_tensor k_dn_b[LLAMA_MOE_MAX_BUCKETS] = {
+            LLM_TENSOR_FFN_DOWN_EXPS_B0, LLM_TENSOR_FFN_DOWN_EXPS_B1, LLM_TENSOR_FFN_DOWN_EXPS_B2, LLM_TENSOR_FFN_DOWN_EXPS_B3,
+            LLM_TENSOR_FFN_DOWN_EXPS_B4, LLM_TENSOR_FFN_DOWN_EXPS_B5, LLM_TENSOR_FFN_DOWN_EXPS_B6, LLM_TENSOR_FFN_DOWN_EXPS_B7,
+        };
+        if (ml.get_tensor_meta(tn(k_dn_b[0], "weight", i).str().c_str())) {
+            int n_b = 0;
+            for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+                if (ml.get_tensor_meta(tn(k_dn_b[b], "weight", i).str().c_str())) n_b = b + 1;
+                else break;
+            }
+            if (n_b < 2) {
+                throw std::runtime_error(format("nemochonk: layer %d: N-bucket mode requires at least b0 and b1", i));
+            }
+            const bool has_split_perm = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM_DOWN, "weight", i).str().c_str()) != nullptr;
+            if (has_split_perm) {
+                l.ffn_exps_perm_down = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM_DOWN, "weight", i), {n_expert}, flags);
+                l.ffn_exps_perm_up   = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM_UP,   "weight", i), {n_expert}, flags);
+            } else {
+                l.ffn_exps_perm      = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM,      "weight", i), {n_expert}, flags);
+            }
+            l.ffn_exps_n_buckets = n_b;
+            l.ffn_exps_legacy_b2 = false;
+            int64_t sum_dn = 0, sum_up = 0;
+            for (int b = 0; b < n_b; ++b) {
+                const ggml_tensor * dn_meta = ml.get_tensor_meta(tn(k_dn_b[b], "weight", i).str().c_str());
+                const ggml_tensor * up_meta = ml.get_tensor_meta(tn(k_up_b[b], "weight", i).str().c_str());
+                if (!dn_meta || !up_meta) {
+                    throw std::runtime_error(format("nemochonk: layer %d: missing up/down meta for bucket %d", i, b));
+                }
+                const int64_t nb_dn = dn_meta->ne[2];
+                const int64_t nb_up = up_meta->ne[2];
+                sum_dn += nb_dn;
+                sum_up += nb_up;
+                l.ffn_up_exps_bk[b]   = create_tensor(tn(k_up_b[b], "weight", i), {d, f, nb_up}, flags);
+                l.ffn_down_exps_bk[b] = create_tensor(tn(k_dn_b[b], "weight", i), {f, d, nb_dn}, flags);
+            }
+            if (sum_dn != n_expert || sum_up != n_expert) {
+                throw std::runtime_error(format("nemochonk: layer %d: N-bucket expert counts (dn=%lld, up=%lld) != n_expert (%lld)",
+                        i, (long long) sum_dn, (long long) sum_up, (long long) n_expert));
+            }
+        } else if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", i).str().c_str())) {
             const ggml_tensor * hot_dn_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", i).str().c_str());
             const ggml_tensor * cold_dn_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", i).str().c_str());
             if (!hot_dn_meta || !cold_dn_meta) {
@@ -743,14 +787,16 @@ ggml_tensor * llm_build_nemochonk_base::build_latent_moe(ggml_tensor * const & x
     }
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
 
-    // [B2] hot/cold expert groups of the layer: the hot group is a fixed-stride bucket beside the cold one
+    // [B2 / N-BUCKET] hot/cold or N-tier expert groups of the layer: each bucket is a fixed-stride bank
     if (l.has_moe_bucket_split()) {
-        moe_bucket.up[0]   = l.ffn_up_exps_hot;
-        moe_bucket.down[0] = l.ffn_down_exps_hot;
-        moe_bucket.up[1]   = l.ffn_up_exps_cold;
-        moe_bucket.down[1] = l.ffn_down_exps_cold;
-        moe_bucket.map[0]  = l.ffn_exps_bucket_hot_map;
-        moe_bucket.map[1]  = l.ffn_exps_bucket_cold_map;
+        const int n_b = l.bucket_count();
+        moe_bucket.n_buckets = n_b;
+        for (int b = 0; b < n_b; ++b) {
+            moe_bucket.up[b]     = l.bucket_up(b);
+            moe_bucket.down[b]   = l.bucket_down(b);
+            moe_bucket.map[b]    = l.bucket_map(b);
+            moe_bucket.map_up[b] = l.bucket_map_up(b);
+        }
     }
 
     latent = build_moe_ffn(latent,
@@ -1495,9 +1541,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                     pf_scores = ggml_add(ctx0, hparams.router_bias_on_logits ? logits_early : ggml_sigmoid(ctx0, logits_early), l.ffn_exp_probs_b);
                 }
                 if (l.has_moe_bucket_split()) {
-                    // fork (PFPRIOR): reserve a shared tail for the cold bank only if it can actually use the cache.
-                    const int32_t il_cold = moe_cache->layer_for_experts(l.ffn_down_exps_cold, il);
-                    const int32_t il_hot  = moe_cache->layer_for_experts(l.ffn_down_exps_hot,  il);
+                    // fork (PFPRIOR): submit prefetch per bucket (coldest first), skipping earlier buckets sharing a tail.
+                    const int n_b = l.bucket_count();
                     auto submit = [&](int32_t row, const char * name) {
                         if (!moe_cache->get_slot_map(row, n_tokens, hparams.n_expert_used(il), false)) {
                             return false;
@@ -1511,9 +1556,18 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
                         ggml_build_forward_expand(gf, node);
                         return true;
                     };
-                    const bool cold = submit(il_cold, "ffn_moe_nanopf_cold");
-                    if (!cold || !moe_cache->og_prefetch_shares_tail(il_hot, il_cold)) {
-                        submit(il_hot, "ffn_moe_nanopf_hot");
+                    int32_t last_submitted_row = -1;
+                    for (int b = n_b - 1; b >= 0; --b) {
+                        const int32_t row = moe_cache->layer_for_experts(l.bucket_down(b), il);
+                        if (last_submitted_row >= 0 && moe_cache->og_prefetch_shares_tail(row, last_submitted_row)) {
+                            continue;
+                        }
+                        const char * pname = (n_b == 2)
+                            ? (b == 1 ? "ffn_moe_nanopf_cold" : "ffn_moe_nanopf_hot")
+                            : "ffn_moe_nanopf_bucket";
+                        if (submit(row, pname)) {
+                            last_submitted_row = row;
+                        }
                     }
                 } else if (ggml_tensor * pf_node = moe_cache->og_prefetch(ctx0, pf_scores, il)) {
                     ggml_backend_sched_set_tensor_backend(sched, pf_node, moe_cache->backend(il));
@@ -1646,9 +1700,14 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
         rm(lr.ffn_up_shexp); rm(lr.ffn_down_shexp);
         rm(lr.ffn_up_exps); rm(lr.ffn_down_exps);
         rm(lr.ffn_exps_perm);
+        rm(lr.ffn_exps_perm_up); rm(lr.ffn_exps_perm_down);
         rm(lr.ffn_up_exps_hot); rm(lr.ffn_down_exps_hot);
         rm(lr.ffn_up_exps_cold); rm(lr.ffn_down_exps_cold);
         rm(lr.ffn_exps_bucket_hot_map); rm(lr.ffn_exps_bucket_cold_map);
+        for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+            rm(lr.ffn_up_exps_bk[b]); rm(lr.ffn_down_exps_bk[b]);
+            rm(lr.ffn_exps_bucket_map_bk[b]); rm(lr.ffn_exps_bucket_map_up_bk[b]);
+        }
         rm(lr.nextn.eh_proj); rm(lr.nextn.enorm); rm(lr.nextn.hnorm);
         rm(lr.nextn.shared_head_norm);
     }
