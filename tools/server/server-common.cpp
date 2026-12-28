@@ -2259,7 +2259,16 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
     const auto * logits = llama_get_logits_ith(ctx, idx);
     const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
 
-    const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+
+    if (n_logits == 0) {
+        // the count is 0 for a row without backend sampling as soon as another row of the batch has it (another request
+        // of the server): this row still has its full logits, and the ids above are the full vocab list
+        if (logits == nullptr) {
+            return cur;
+        }
+        n_logits = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    }
 
     cur.resize(n_logits);
     if (sampled_ids) {
