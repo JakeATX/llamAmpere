@@ -4141,14 +4141,32 @@ static void llama_draft_compact_upload_converted(
             (int64_t) (chunk_budget / std::max<size_t>(1, src_row + dst_row))));
     std::vector<uint8_t> src_buf((size_t) chunk_max * src_row);
     std::vector<uint8_t> dst_buf((size_t) chunk_max * dst_row);
+    std::vector<uint8_t> span_buf;
+    const int64_t gap_max = std::max<int64_t>(1, (int64_t) ((size_t) 48 * 1024 / std::max<size_t>(1, src_row)));
     const int n_thr = std::max(1, n_threads);
 
     for (int64_t i0 = 0; i0 < n_sel; i0 += chunk_max) {
         const int64_t cn = std::min(chunk_max, n_sel - i0);
-        for (int64_t r = 0; r < cn; ++r) {
-            const int32_t id = ids[i0 + r];
-            GGML_ASSERT(id >= 0 && id < head->ne[1]);
-            ggml_backend_tensor_get(head, src_buf.data() + (size_t) r * src_row, (size_t) id * src_row, src_row);
+        // one read per run of near ids: a read of its own for every row takes longer than the rows in between
+        for (int64_t r = 0, e; r < cn; r = e) {
+            const int32_t id0 = ids[i0 + r];
+            GGML_ASSERT(id0 >= 0 && id0 < head->ne[1]);
+            int32_t id1 = id0;
+            for (e = r + 1; e < cn && ids[i0 + e] > id1 && ids[i0 + e] - id1 <= gap_max && ids[i0 + e] - id0 < chunk_max &&
+                    ids[i0 + e] < head->ne[1]; ++e) {
+                id1 = ids[i0 + e];
+            }
+            const int64_t n_span = (int64_t) id1 - id0 + 1;
+            uint8_t * dst = src_buf.data() + (size_t) r * src_row;
+            if (n_span == e - r) {
+                ggml_backend_tensor_get(head, dst, (size_t) id0 * src_row, (size_t) n_span * src_row);
+                continue;
+            }
+            span_buf.resize((size_t) n_span * src_row);
+            ggml_backend_tensor_get(head, span_buf.data(), (size_t) id0 * src_row, span_buf.size());
+            for (int64_t k = r; k < e; ++k) {
+                memcpy(src_buf.data() + (size_t) k * src_row, span_buf.data() + (size_t) (ids[i0 + k] - id0) * src_row, src_row);
+            }
         }
         const int n_use = (int) std::min<int64_t>(n_thr, cn);
         std::atomic<int64_t> next{0};
@@ -5028,7 +5046,13 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const int64_t t0 = ggml_time_us();
         const int n_thr = std::max(1, (int) std::min<uint32_t>(cparams.n_threads_batch, 16));
         llama_fnv1a64 rh;
-        llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr, &rh);
+        // the hash of the rows goes byte by byte (about 0.2 s for 180 MiB), so only on request (else 0 in the line below)
+        const char * env_hash = getenv("LLAMA_DRAFT_HEAD_HASH");
+        const bool   hash     = env_hash != nullptr && atoi(env_hash) != 0;
+        llama_draft_compact_upload_converted(head, draft_vocab.compact, map.ids.data(), n_sel, n_thr, hash ? &rh : nullptr);
+        if (!hash) {
+            rh.h = 0;
+        }
         draft_vocab.compact_src = head;
         draft_vocab.compact_raw = true;
         llama_draft_head_q4_log(head->type, compact_type,
