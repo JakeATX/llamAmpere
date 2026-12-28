@@ -3249,19 +3249,19 @@ llama_token common_sampler_sample_verify_col_multi(struct common_sampler * gsmpl
     if (qs->size() == 1) {
         return common_sampler_sample_verify_col(gsmpl, ctx, idx, &(*qs)[0], (*drafts)[0], is_stop, p_out, alt_children, mb_strict);
     }
-    const llama_token x = gsmpl->grmr != nullptr ? common_sampler_sample_grammar_law(gsmpl, ctx, idx)
-                                                 : common_sampler_sample(gsmpl, ctx, idx, false);
+    const bool grammar_on = grammar_should_apply(gsmpl);
+    const llama_token x = common_sampler_sample(gsmpl, ctx, idx, false);
     const auto & p = gsmpl->cur_p;
     const bool have_p = p.size > 0 && p.selected >= 0 && (!gsmpl->sampled_backend || gsmpl->sampled_backend_has_probs);
     const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
     llama_token y = x;
     bool accepted_drawn = false;
-    if (have_p && common_sampler_pq_supported(gsmpl)) {
+    if (!grammar_on && have_p && common_sampler_pq_supported(gsmpl)) {
         const auto res = common_sampler_verify_pq_multi(p, *qs, *drafts, x, gsmpl->pq_rng, gsmpl->pq_stats);
         y = res.id;
         accepted_drawn = res.accepted;
     }
-    if (mb_strict >= 1 && !accepted_drawn && have_p && common_sampler_pq_supported(gsmpl)) {
+    if (!grammar_on && mb_strict >= 1 && !accepted_drawn && have_p && common_sampler_pq_supported(gsmpl)) {
         const std::vector<llama_token> * cand_list = (mb_strict == 1 && alt_children != nullptr && !alt_children->empty())
                 ? alt_children : drafts;
         const auto ends = [&](llama_token id) {
