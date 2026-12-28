@@ -4935,7 +4935,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         { "-fitt", "--fit-target" }, "MiB0,MiB1,MiB2,...",
         string_format("target margin per device for --fit, comma-separated list of values, "
-            "single value is broadcast across all devices; automatic: 300 MiB headless, 800 MiB with a display or unknown display state"),
+            "single value is broadcast across all devices; automatic: 300 MiB headless, 800 MiB with a display or unknown display state; "
+            "with cells of the KV cache in host memory (--kv-tier) the server may keep about 300 to 500 MiB less than asked"),
         [](common_params & params, const std::string & value) {
             std::string arg_next = value;
 
