@@ -2710,7 +2710,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         settle_moe_verify(0);
-        if (can_speculate()) {
+        if (spec) { // also when the drafter is off for this text: nothing of it may reach the next request
             spec_draft.clear();
             spec_draft_q.clear();
             spec_i_batch.clear();

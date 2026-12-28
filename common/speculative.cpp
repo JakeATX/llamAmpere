@@ -11371,6 +11371,17 @@ void common_speculative_draft(common_speculative * spec) {
 
     auto & dparams = spec->dparams;
 
+    // no sequence stays marked when a step throws: the next round would draft for it too, into the text of a request
+    // that has ended
+    struct drafting_end {
+        common_speculative_draft_params_vec & dparams;
+        ~drafting_end() {
+            for (auto & dp : dparams) {
+                dp.drafting = false;
+            }
+        }
+    } drafting_end_ { dparams };
+
     {
         int n_drafting = 0;
 
