@@ -17,6 +17,17 @@ static inline bool ggml_cuda_router_f32_on() {
     return on;
 }
 
+// GGML_CUDA_ROUTER_EXACT=1: also where the product alone would go to the tile kernel, which reads F32 values with 11 bits (TF32), i.e. 256 and
+// 512 experts from 4 rows on. The logits are then those of mul_mat_vec_f. A router graph on an RTX 3090 (300 W, top-k and norm included), tiles against
+// this: 256 experts x 4 rows 21.8 and 14.7 us, x 8 27.1 and 22.7, 512 x 4 31.6 and 27.2, x 7 35.5 and 33.5, x 8 35.7 and 43.1. Off until measured on models.
+static inline bool ggml_cuda_router_f32_exact(const int64_t n_expert, const int64_t n_rows) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_ROUTER_EXACT");
+        return e && atoi(e) != 0;
+    }();
+    return on && n_expert*n_rows < 8*512;
+}
+
 // w = F32 [ncols, n_expert] (contiguous), y = F32 [ncols, n_rows]; n_expert 64 / 128 / 256 / 512, and
 // mul_mat_vec_f must pick its 256-thread block for ncols (else its per-thread order differs from this kernel's).
 bool ggml_cuda_router_f32_supported(const ggml_tensor * w, const ggml_tensor * y, int64_t n_expert_used, int64_t n_rows,

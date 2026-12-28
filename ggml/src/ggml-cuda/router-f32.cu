@@ -373,6 +373,11 @@ bool ggml_cuda_op_router_f32(ggml_backend_cuda_context &     ctx,
         }
         return true;
     }
+    static std::atomic_flag logged_exact = ATOMIC_FLAG_INIT;
+    if (n_rows > 3 && ggml_cuda_router_f32_exact(n_experts, n_rows) && !logged_exact.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[ROUTER_EXACT] F32 router of %d rows without the 11-bit tile kernel (first: %s, %d experts, K %lld); GGML_CUDA_ROUTER_EXACT=0 turns it off\n",
+                      n_rows, w->name, n_experts, (long long) w->ne[0]);
+    }
     ++ctx.fusion_stats.router_f32;
     if (redux) {
         ++ctx.fusion_stats.topk_redux;

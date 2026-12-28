@@ -19165,8 +19165,11 @@ static int ggml_cuda_try_fuse_ink_router(ggml_backend_cuda_context * ctx, ggml_c
     }
     const int cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    if ((!multi || f32w) && ggml_cuda_mul_mat_route(w, y, mm, cc, warp_size) != GGML_CUDA_MM_ROUTE_MMVF) {
-        return 0; // the logits replay mul_mat_vec_f (2..8 rows: its per-column sums whatever route the node would take)
+    if (!multi || f32w) {
+        const ggml_cuda_mm_route route = ggml_cuda_mul_mat_route(w, y, mm, cc, warp_size);
+        if (route != GGML_CUDA_MM_ROUTE_MMVF && !(route == GGML_CUDA_MM_ROUTE_MMF && f32w && ggml_cuda_router_f32_exact(w->ne[1], n_rows))) {
+            return 0; // the logits replay mul_mat_vec_f (2..8 rows: its per-column sums whatever route the node would take)
+        }
     }
 
     ggml_tensor * gating = cgraph->nodes[i + 1];
