@@ -2804,6 +2804,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_MIB", std::to_string(m >> 20));
             common_set_env("LLAMA_LSA_RESIDENT_MARGIN_FROM", "--fit-target");
         }
+        // the same for a cache whose old cells go to host memory (--kv-tier): it fills the card down to its own reserve
+        {
+            const size_t n_gpu = params.fit_params_target_explicit ? std::min(common_fit_active_gpu_count(params), fit_targets.size()) : 0;
+            llama_kv_tier_set_keep_free(n_gpu > 0 ? *std::max_element(fit_targets.begin(), fit_targets.begin() + n_gpu) : 0);
+        }
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
         // Snapshot the pre-fit state before any temporary fit mutations so failed-fit rollback is exact.
@@ -2919,6 +2924,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             common_set_env("LLAMA_ELASTIC_KV_MU_PCT", mu_pct_before); // the fit's KV pool share step-down sets it
         };
         bool allow_kv_share = !has_draft_ladder;
+        llama_kv_tier_set_fit_short(false);
         common_params_fit_status fit_status = run_fit(allow_kv_share);
         // SJ-KVaRN v1 VRAM cap safety ladder: if the larger default warm ceiling (8192) or F16 sink prevents
         // proving the hard VRAM margin at the requested context / GPU layers, step down non-explicit headroom
@@ -3092,6 +3098,36 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 }
                 // fork (ELASTICMEM): allow KV pool boot-share step-down once the draft window reaches its floor
                 fit_window(ladder[i], i + 1 == ladder.size());
+            }
+        }
+        // A context given with -c that just does not fit: --kv-tier auto counts a fixed amount beside the cache, the fit the
+        // real buffers and its margin. Between the two the cache stayed whole and layers went to the CPU, or the start failed.
+        // Old cells in host memory cost far less than layers there. LLAMA_KV_TIER_FIT=0 = as before.
+        // -c 0 asks for the full context of the model for each slot; without -c the fit takes a smaller context instead.
+        const bool ctx_full  = cparams_before.n_ctx == 0 && (uint32_t) params.fit_params_min_ctx == UINT32_MAX;
+        const bool ctx_given = ctx_full || (cparams_before.n_ctx > 0 && !params.card_preset_ctx_default);
+        if (ctx_given && cparams.sj_kvarn_bits_k > 0 && cparams.sj_kvarn_bits_v > 0 && common_get_env("LLAMA_KV_TIER_FIT") != "0" &&
+                (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS || mparams.n_gpu_layers != mparams_before.n_gpu_layers)) {
+            const uint32_t kv_gpu_tokens = params.kv_gpu_tokens;
+            const uint32_t  tail_max = sj_keep_tail_max;
+            const ggml_type sink     = sj_keep_sink;
+            const auto fit_again = [&](bool move_cells) {
+                llama_kv_tier_set_fit_short(move_cells);
+                // the tail and sink were made smaller for a cache that stays whole
+                sj_keep_tail_max = move_cells ? cparams_before.sj_kvarn_tail_max  : tail_max;
+                sj_keep_sink     = move_cells ? cparams_before.sj_kvarn_sink_type : sink;
+                restore_prefit();
+                cparams.kv_gpu_tokens = kv_gpu_tokens;
+                params.kv_gpu_tokens  = kv_gpu_tokens;
+                fit_status = run_fit(allow_kv_share);
+            };
+            fit_again(true);
+            if (fit_status == COMMON_PARAMS_FIT_STATUS_SUCCESS && fit_margins_verified && cparams.n_ctx >= cparams_before.n_ctx &&
+                    mparams.n_gpu_layers == mparams_before.n_gpu_layers) {
+                COM_INF("fit: the whole KV cache at ctx %u leaves no room for all layers on the GPU: the oldest cells go to host "
+                        "memory once the card is full (a smaller -c keeps all on the GPU)\n", cparams.n_ctx);
+            } else {
+                fit_again(false);
             }
         }
         const bool kvgpu_try = kvgpu_eligible_base && cparams.n_ctx > 0;
