@@ -3,6 +3,7 @@
 #include "win-vram.h"
 
 #include <chrono>
+#include "ctx-release.cuh"
 #include "ctx-slots.cuh"
 #include "qsa-resident.cuh"
 #include "ggml-cuda-kv-stream-testing.h"
@@ -1993,6 +1994,15 @@ void ggml_backend_cuda_context::release_scratch(bool preserve_blas) {
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+    // every launch has to be done before anything is given back: the next owner of a counter slot must find its counters at zero
+    ggml_cuda_set_device(device);
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+            if (streams[i][j] != nullptr) {
+                CUDA_CHECK(cudaStreamSynchronize(streams[i][j]));
+            }
+        }
+    }
     // per-context device caches: cudaFree only after no other context is mid-capture (same rule as graph_reset / pool_trim)
     ggml_cuda_ink_ai4_preq_free(this);
     ggml_cuda_ai4_exp_turbo_free(this);
@@ -2044,15 +2054,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
-    const bool has_slots = ggml_cuda_slot_table::holds(this);
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
-                // the next owner of a slot must find its counters back at zero: every launch that uses them has to be done
-                if (has_slots || ggml_cuda_slot_table::holds(streams[i][j])) {
-                    CUDA_CHECK(cudaStreamSynchronize(streams[i][j]));
-                }
                 ggml_cuda_slot_table::release(streams[i][j]);
+                ggml_cuda_ctx_release::run(streams[i][j]);
                 CUDA_CHECK(cudaStreamDestroy(streams[i][j]));
             }
         }
@@ -2063,6 +2069,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 #endif
     }
     ggml_cuda_slot_table::release(this);
+    ggml_cuda_ctx_release::run(this);
 }
 
 

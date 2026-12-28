@@ -21,6 +21,8 @@
 #include <map>
 #include <mutex>
 
+#include "ctx-release.cuh"
+
 namespace {
 static std::atomic<int> g_m5_ai8h_vgroup_told[GGML_CUDA_MAX_DEVICES];
 static std::atomic<int> g_ai8h_kvf_told[GGML_CUDA_MAX_DEVICES];
@@ -38,14 +40,24 @@ static int ai8h_kvf_mode() {
 }
 
 // split-K arrival counters for the in-kernel reduce (mode 2), one buffer per backend context (its stream 0 only), handed out
-// in ranges; every launch leaves its counters at 0. Never freed: a captured CUDA graph keeps pointing at them.
+// in ranges; every launch leaves its counters at 0. Freed with the context: a captured CUDA graph keeps pointing at them.
 struct ai8h_kvf_ctr_state {
     int * ptr    = nullptr;
     int   cap    = 0;
     int   cursor = 0;
 };
 static std::mutex                                                     g_ai8h_kvf_mu;
-static std::map<const ggml_backend_cuda_context *, ai8h_kvf_ctr_state> g_ai8h_kvf_ctr;
+static std::map<const ggml_backend_cuda_context *, ai8h_kvf_ctr_state> & g_ai8h_kvf_ctr = *new std::map<const ggml_backend_cuda_context *, ai8h_kvf_ctr_state>; // never destroyed, see ctx-release.cuh
+
+static void ai8h_kvf_ctx_free(const void * ctx) {
+    std::lock_guard<std::mutex> lock(g_ai8h_kvf_mu);
+    const auto it = g_ai8h_kvf_ctr.find(static_cast<const ggml_backend_cuda_context *>(ctx));
+    if (it != g_ai8h_kvf_ctr.end()) {
+        cudaFree(it->second.ptr);
+        g_ai8h_kvf_ctr.erase(it);
+    }
+}
+static const ggml_cuda_ctx_release g_ai8h_kvf_release(ai8h_kvf_ctx_free);
 
 static int * ai8h_kvf_counters(ggml_backend_cuda_context & ctx, int need) {
     std::lock_guard<std::mutex> lock(g_ai8h_kvf_mu);

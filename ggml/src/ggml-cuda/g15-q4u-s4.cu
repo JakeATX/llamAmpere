@@ -2,6 +2,7 @@
 #include "g15-q4u-igemm.cuh"
 #include "g15-u4v.cuh"
 #include "cp-async.cuh"
+#include "ctx-release.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -86,8 +87,24 @@ struct q4u_act_state {
 };
 
 static std::mutex                                                  g_q4u_act_mu;
-static std::map<const ggml_backend_cuda_context *, q4u_act_state>  g_q4u_act_cache;
+static std::map<const ggml_backend_cuda_context *, q4u_act_state> & g_q4u_act_cache = *new std::map<const ggml_backend_cuda_context *, q4u_act_state>; // never destroyed, see ctx-release.cuh
 static std::atomic_flag                                            g_q4u_act_logged = ATOMIC_FLAG_INIT;
+
+static void q4u_act_ctx_free(const void * ctx) {
+    std::lock_guard<std::mutex> lk(g_q4u_act_mu);
+    const auto it = g_q4u_act_cache.find(static_cast<const ggml_backend_cuda_context *>(ctx));
+    if (it == g_q4u_act_cache.end()) {
+        return;
+    }
+    for (const q4u_act_entry & e : it->second.entries) {
+        cudaFree(e.ptr);
+    }
+    for (const auto & p : it->second.retired) {
+        cudaFree(p.first);
+    }
+    g_q4u_act_cache.erase(it);
+}
+static const ggml_cuda_ctx_release g_q4u_act_release(q4u_act_ctx_free);
 
 static char * q4u_act_share_get(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src1,

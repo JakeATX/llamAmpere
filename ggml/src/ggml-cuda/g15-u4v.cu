@@ -1,6 +1,7 @@
 #include "g15-u4v.cuh"
 #include "g15-q4u-s4.cuh"
 #include "g15-u4v-kern.cuh"
+#include "ctx-release.cuh"
 #include "ggml-impl.h"
 
 #include <atomic>
@@ -48,10 +49,11 @@ struct u4v_ctx_state {
     u4v_slot       slots[4];
     uint64_t       clock  = 0;
     unsigned int * arrive = nullptr;   // zeroed once; each split-K launch leaves it zeroed again
+    std::vector<char *> retired;
 };
 
 std::mutex                                                 g_u4v_mu;
-std::map<const ggml_backend_cuda_context *, u4v_ctx_state> g_u4v_state;
+std::map<const ggml_backend_cuda_context *, u4v_ctx_state> & g_u4v_state = *new std::map<const ggml_backend_cuda_context *, u4v_ctx_state>; // never destroyed, see ctx-release.cuh
 std::atomic_flag                                           g_u4v_logged     = ATOMIC_FLAG_INIT;
 std::atomic_flag                                           g_u4v_glu_logged = ATOMIC_FLAG_INIT;
 
@@ -98,7 +100,10 @@ static char * u4v_pack_slot(ggml_backend_cuda_context & ctx, const ggml_tensor *
             (void) cudaGetLastError();
             return nullptr;
         }
-        // the old buffer may still be referenced by captured graphs of this context: it is kept, not freed
+        // the old buffer may still be referenced by captured graphs of this context: it is kept until the context ends
+        if (v->buf != nullptr) {
+            st.retired.push_back(v->buf);
+        }
         v->buf = nb;
         v->cap = cap;
         v->dev = ctx.device;
@@ -113,6 +118,23 @@ static char * u4v_pack_slot(ggml_backend_cuda_context & ctx, const ggml_tensor *
     v->used   = ++st.clock;
     return v->buf;
 }
+
+static void u4v_ctx_free(const void * ctx) {
+    std::lock_guard<std::mutex> lk(g_u4v_mu);
+    const auto it = g_u4v_state.find(static_cast<const ggml_backend_cuda_context *>(ctx));
+    if (it == g_u4v_state.end()) {
+        return;
+    }
+    for (const u4v_slot & s : it->second.slots) {
+        cudaFree(s.buf);
+    }
+    for (char * p : it->second.retired) {
+        cudaFree(p);
+    }
+    cudaFree(it->second.arrive);
+    g_u4v_state.erase(it);
+}
+const ggml_cuda_ctx_release g_u4v_release(u4v_ctx_free);
 
 static unsigned int * u4v_arrive(ggml_backend_cuda_context & ctx) {
     std::lock_guard<std::mutex> lk(g_u4v_mu);

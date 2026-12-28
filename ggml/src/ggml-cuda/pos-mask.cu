@@ -1,5 +1,6 @@
 #include "pos-mask.cuh"
 #include "common.cuh"
+#include "ctx-release.cuh"
 #include "ggml-backend-impl.h"
 
 #include <map>
@@ -53,6 +54,30 @@ struct pos_mask_stage {
     size_t      dev_cap = 0;
     bool        failed = false;
 };
+
+std::mutex                             g_pos_mask_mu;
+std::map<cudaStream_t, pos_mask_stage> & g_pos_mask_stages = *new std::map<cudaStream_t, pos_mask_stage>; // never destroyed, see ctx-release.cuh
+
+void pos_mask_stream_free(const void * stream) {
+    std::lock_guard<std::mutex> lock(g_pos_mask_mu);
+    for (auto it = g_pos_mask_stages.begin(); it != g_pos_mask_stages.end(); ++it) {
+        if (it->first != stream) {
+            continue;
+        }
+        for (int i = 0; i < pos_mask_stage::N_SLOTS; ++i) {
+            if (it->second.ev[i]) {
+                cudaEventDestroy(it->second.ev[i]);
+            }
+            if (it->second.host[i]) {
+                cudaFreeHost(it->second.host[i]);
+            }
+        }
+        cudaFree(it->second.dev);
+        g_pos_mask_stages.erase(it);
+        return;
+    }
+}
+const ggml_cuda_ctx_release g_pos_mask_release(pos_mask_stream_free);
 }
 
 bool ggml_backend_cuda_pos_mask_fill(ggml_backend_t backend, ggml_tensor * dst, const ggml_pos_mask_params * p, const int32_t * desc) {
@@ -77,10 +102,8 @@ bool ggml_backend_cuda_pos_mask_fill(ggml_backend_t backend, ggml_tensor * dst, 
         return false; // the staging below allocates and waits on events
     }
 
-    static std::mutex mu;
-    static std::map<cudaStream_t, pos_mask_stage> stages;
-    std::lock_guard<std::mutex> lock(mu);
-    pos_mask_stage & st = stages[stream];
+    std::lock_guard<std::mutex> lock(g_pos_mask_mu);
+    pos_mask_stage & st = g_pos_mask_stages[stream];
     if (st.failed) {
         return false;
     }
