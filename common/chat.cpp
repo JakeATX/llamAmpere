@@ -2165,7 +2165,7 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 }
 
 // The message for a finished output that the parser refused: what the longest accepted start of it holds, then the rest as plain content.
-// Tool calls stay when they are complete. An incomplete one is text, and it also stays a call when sent, the message the caller has seen so far, holds it.
+// Tool calls stay when they are complete, an incomplete one is text. sent: the message the caller has seen so far, without calls.
 static common_chat_msg common_chat_mismatch_msg(const common_chat_input &         input,
                                                 const common_chat_parser_params & params,
                                                 const std::vector<std::string> &  thinking_ends,
@@ -2206,7 +2206,7 @@ static common_chat_msg common_chat_mismatch_msg(const common_chat_input &       
                 text_end = std::max(text_end, node.end);
             }
         });
-        const size_t n_keep = std::max({ n_closed, n_tools, sent.tool_calls.size() });
+        const size_t n_keep = std::max(n_closed, n_tools);
         if (cur.tool_calls.size() > n_keep) {
             cur.tool_calls.resize(n_keep);
         }
@@ -2227,8 +2227,7 @@ static common_chat_msg common_chat_mismatch_msg(const common_chat_input &       
     }
 
     // never take back what the caller has seen
-    if (!string_starts_with(msg.reasoning_content, sent.reasoning_content) || !string_starts_with(msg.content, sent.content) ||
-        msg.tool_calls.size() < sent.tool_calls.size()) {
+    if (!string_starts_with(msg.reasoning_content, sent.reasoning_content) || !string_starts_with(msg.content, sent.content)) {
         msg = sent;
     }
 
@@ -2448,8 +2447,10 @@ const common_chat_msg & common_chat_session::feed(const common_chat_input & chun
     try {
         msg = common_chat_parse(input, true, parser_params);
     } catch (const common_chat_output_mismatch &) {
-        // finish() returns the text as content
-        return result;
+        if (!result.tool_calls.empty()) {
+            throw; // the caller has seen a call that cannot be taken back
+        }
+        return result; // finish() returns the text as content
     }
     if (!msg.empty()) {
         result = std::move(msg);
@@ -2461,6 +2462,7 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     delta.reset();
+    const bool streamed = !input.text.empty();
     input.append(chunk);
     if (incremental) {
         const common_chat_msg * msg = nullptr;
@@ -2479,6 +2481,9 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
         msg = common_chat_parse(input, false, parser_params);
     } catch (const common_chat_output_mismatch &) {
         msg = common_chat_mismatch_msg(input, parser_params, thinking_ends, result);
+        if (streamed && !(result.tool_calls.empty() && msg.tool_calls.empty())) {
+            throw; // text behind a call has no block of its own in a stream
+        }
     }
     if (!msg.empty()) {
         result = std::move(msg);
