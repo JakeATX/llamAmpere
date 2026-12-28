@@ -65,9 +65,11 @@ bool common_arch_model_matches_shape(const std::string & arch, const std::string
 // GEMDEF (REL083 row 6): the Gemma 4 31B defaults (one slot, SJ-KVaRN 4/4 KV) apply to this run. Only the measured
 // 31B file (row shape), not --embedding, not with --kv-stream-arena-mib; slot count resolved to one: -np 1, a non-server
 // tool (one sequence), or server auto slots with no --kv-unified / --slot-ctx / --kv-unified-per-slot and
-// LLAMA_GEMMA4_ONE_SLOT not 0/off/false/no. -np N > 1 keeps F16 (a gemma4-assistant drafter cannot share an SJ cache
-// with more than one sequence).
+// LLAMA_GEMMA4_ONE_SLOT not 0/off/false/no.
 bool common_gemma4_one_slot_default(const common_params & params);
+// the draft model reads the main model's KV cache in place (gemma4-assistant beside gemma4) and the server opens more than
+// one slot (-np, --slot-ctx, auto slots): an SJ-KVaRN cache refuses this, so the default cache is q8_0 then
+bool common_drafter_shares_kv_of_slots(const common_params & params);
 // the arch row's single-slot fit target in MiB (fit_target_mib; 0 = none: the fit's own floor rule)
 int32_t common_arch_fit_target_mib(const std::string & arch);
 

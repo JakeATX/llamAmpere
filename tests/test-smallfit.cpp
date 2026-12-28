@@ -369,6 +369,35 @@ int main() {
         CHECK(pick(39, -1, -1, -1) == 4096);
         CHECK(common_fit_swa_ubatch(512, 39, [](uint32_t) { return int64_t(60); }) == 512);
     }
+    // the same cache with several slots: the high ubatch ceiling stays only when it costs little context per slot
+    {
+        const uint32_t full = 262144;
+        CHECK(!common_fit_swa_keep_ubatch(3,  4096, 24832, full, false)); // measured, Gemma 4 31B
+        CHECK(!common_fit_swa_keep_ubatch(2, 28416, 67584, full, false));
+        CHECK( common_fit_swa_keep_ubatch(2, 80000, 100000, full, false)); // a fifth
+        CHECK(!common_fit_swa_keep_ubatch(2, 75000, 100000, full, false)); // exactly a quarter
+        CHECK( common_fit_swa_keep_ubatch(2, 75001, 100000, full, false));
+        CHECK( common_fit_swa_keep_ubatch(3, 24832, 24832, full, false)); // nothing to win
+        CHECK( common_fit_swa_keep_ubatch(3,  4096,     0, full, false)); // the low fit failed
+        CHECK(!common_fit_swa_keep_ubatch(7, 80000, 100000, full, false)); // eight slots could get 87,500 each
+        CHECK( common_fit_swa_keep_ubatch(7, 80000, 100000, full, true));  // one cache for all
+        CHECK(!common_fit_swa_keep_ubatch(2, 200000, full, full, false));  // three slots could get the full context, too
+        // memory for a slot = context + 5*(window + ubatch) cells: never less per slot than with one slot more
+        for (uint32_t mem = 40000; mem <= 3000000; mem += 1777) {
+            const auto ctx = [&](uint32_t n, uint32_t ub) -> uint32_t {
+                const int64_t c = int64_t(mem/n) - 5*(1024 + int64_t(ub));
+                return uint32_t(std::min<int64_t>(std::max<int64_t>(c, 4096), full));
+            };
+            uint32_t before = UINT32_MAX;
+            for (uint32_t n = 2; n <= 12; n++) {
+                const uint32_t high = ctx(n, 4096), low = ctx(n, 2048);
+                const uint32_t got = common_fit_swa_keep_ubatch(n, high, low, full, false) ? high : low;
+                CHECK(got <= before);
+                CHECK(uint64_t(got)*4 > uint64_t(low)*3);
+                before = got;
+            }
+        }
+    }
 
     // partial expert placement: resident layers keep the cache off; with none (one physical expert block) the context is
     // kept and the cache is on

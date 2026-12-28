@@ -8,6 +8,7 @@
 #include "preset.h"
 #include "preset-auto.h"
 #include "fit.h"
+#include "ggml-backend.h"
 #include "gguf.h"
 #include "test-portable-env.h"
 
@@ -2988,6 +2989,87 @@ static void test(void) {
         assert(conv(sj_x, 2, false) == 32768); // explicit value kept (the kv cache still reports the error)
         assert(conv(sj_x, 1, false) == 32768);
     }
+
+#ifndef _WIN32
+    {
+        printf("test-arg-parser: test the default KV cache for a draft model that shares it, one and several slots\n\n");
+        const auto dir = std::filesystem::temp_directory_path() / "llama_test_shared_kv_draft";
+        std::filesystem::create_directories(dir);
+        const auto write = [&](const char * name, const std::string & arch) {
+            const std::string p = (dir / name).string();
+            gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, "general.architecture", arch.c_str());
+            for (const auto & e : std::vector<std::pair<std::string, uint32_t>>{ { "block_count", 60 }, { "attention.head_count_kv", 4 },
+                    { "attention.key_length", 512 }, { "attention.value_length", 512 }, { "attention.sliding_window", 1024 },
+                    { "attention.key_length_swa", 256 }, { "attention.value_length_swa", 256 } }) {
+                gguf_set_val_u32(g, (arch + "." + e.first).c_str(), e.second);
+            }
+            assert(gguf_write_to_file(g, p.c_str(), true));
+            gguf_free(g);
+            return p;
+        };
+        const std::string g4 = write("g4.gguf", "gemma4"), dft = write("dft.gguf", "gemma4-assistant"), other = write("other.gguf", "qwen35");
+        const char * old = getenv("LLAMA_INK_KV44");
+        const std::string saved = old ? old : "";
+        // "sj" = SJ-KVaRN 4/4, else the plain type; "K/V" when they differ. fetched: a draft model that a download brings
+        const auto kv = [&](std::vector<std::string> args, const std::string & fetched = "") {
+            args.insert(args.begin(), { "binary_name", "-m", g4 });
+            common_params p;
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            if (!fetched.empty()) {
+                assert(!p.speculative.draft.mparams.empty() && p.speculative.draft.mparams.path != fetched);
+                p.speculative.draft.mparams.path = fetched;
+                common_models_handler handler;
+                common_models_handler_apply(handler, p);
+            }
+            const std::string k = p.sj_kvarn_bits_k > 0 ? "sj" : ggml_type_name(p.cache_type_k);
+            const std::string v = p.sj_kvarn_bits_v > 0 ? "sj" : ggml_type_name(p.cache_type_v);
+            return k == v ? k : k + "/" + v;
+        };
+        // as users start it: the default needs a CUDA GPU
+        bool cuda = false;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            cuda = cuda || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_dev_get(i)))) == "CUDA";
+        }
+        unsetenv("LLAMA_INK_KV44");
+        printf("test-arg-parser: %s\n", cuda ? "with a CUDA GPU" : "without a CUDA GPU: F16 is the default");
+        assert(kv({}) == (cuda ? "sj" : "f16"));
+        assert(kv({ "-np", "4" }) == (cuda ? "sj" : "f16"));
+        assert(kv({ "-md", dft, "-np", "2" }) == (cuda ? "q8_0" : "f16"));
+        assert(kv({ "-hfd", "org/repo", "-np", "2" }, dft) == (cuda ? "q8_0" : "f16"));
+        assert(kv({ "-hfd", "org/repo", "-np", "2" }, other) == (cuda ? "sj" : "f16"));
+        setenv("LLAMA_INK_KV44", "0", 1);
+        assert(kv({ "-np", "4" }) == "f16");
+        assert(kv({ "-md", dft, "-np", "4" }) == "f16");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, dft) == "f16");
+        setenv("LLAMA_INK_KV44", "1", 1); // the default without a CUDA GPU
+        assert(kv({ "-hfd", "org/repo" }, dft) == "sj");
+        assert(kv({ "-hfd", "org/repo", "-np", "1" }, dft) == "sj");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, dft) == "q8_0");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, other) == "sj");
+        assert(kv({ "-hfd", "org/repo", "-np", "4", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4" }, dft) == "sj");
+        assert(kv({ "-md", dft, "-np", "4", "-ctk", "q8_0" }) == "q8_0/f16");  // one given: the other stays as it was
+        assert(kv({ "-md", dft, "-np", "4", "-ctv", "q8_0" }) == "f16/q8_0");
+        assert(kv({}) == "sj");
+        assert(kv({ "-np", "4" }) == "sj");
+        assert(kv({ "-md", dft }) == "sj");
+        assert(kv({ "-md", dft, "-np", "1" }) == "sj");
+        assert(kv({ "-md", dft, "-np", "2" }) == "q8_0");
+        assert(kv({ "-np", "4", "-md", dft }) == "q8_0");
+        assert(kv({ "-md", dft, "--kv-unified" }) == "q8_0");                          // four automatic slots
+        assert(kv({ "-md", dft, "-np", "2", "--slot-ctx", "8192,4096" }) == "q8_0");
+        assert(kv({ "-md", dft, "--kv-unified-per-slot", "8192" }) == "q8_0");         // four automatic slots
+        assert(kv({ "-md", other, "-np", "4" }) == "sj");                              // a draft model with its own cache
+        assert(kv({ "-md", dft, "-np", "4", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4" }) == "sj"); // asked for: the start says why not
+        assert(kv({ "-md", dft, "-np", "4", "-ctk", "f16", "-ctv", "f16" }) == "f16");
+        if (old) {
+            setenv("LLAMA_INK_KV44", saved.c_str(), 1);
+        } else {
+            unsetenv("LLAMA_INK_KV44");
+        }
+        std::filesystem::remove_all(dir);
+    }
+#endif
 
     {
         printf("test-arg-parser: test qwen4exp SJ-KVaRN 4/4 default & server n_parallel_explicit\n\n");
