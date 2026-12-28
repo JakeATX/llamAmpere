@@ -71,15 +71,14 @@ static inline bool ggml_cuda_q8p_is(const ggml_tensor * t)  { return ggml_cuda_q
 static inline bool ggml_cuda_q8p_any(const ggml_tensor * t) { return ggml_cuda_q8p_touches(t); }
 
 // Single centralized eligibility rule (one function with explicit reason per exclusion).
-ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out_device = nullptr,
-                                                bool allow_non_weights = false, bool allow_3d = false);
+ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out_device = nullptr, bool allow_non_weights = false);
 const char *       ggml_cuda_q8p_excl_name(ggml_cuda_q8p_excl reason);
 
 // Load-time repack entry point (called once after model upload completes, outside CUDA graph capture).
 void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const * tensors, size_t n_tensors);
 
 // Test-only repack entry point using the exact same in-place pack kernel and registry.
-bool ggml_cuda_q8p_repack_test(ggml_tensor * w, int device, bool allow_3d = false);
+bool ggml_cuda_q8p_repack_test(ggml_tensor * w, int device);
 
 // Buffer lifecycle hooks: restore GGUF block_q8_0 bytes before any host read/write/copy; purge on clear/free.
 void ggml_cuda_q8p_ensure_blocks(const ggml_tensor * t);

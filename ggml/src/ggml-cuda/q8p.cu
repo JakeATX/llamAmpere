@@ -463,8 +463,7 @@ bool ggml_cuda_q8p_op_touches(const ggml_tensor * dst) {
     return false;
 }
 
-ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out_device,
-                                                const bool allow_non_weights, const bool allow_3d) {
+ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out_device, const bool allow_non_weights) {
     if (out_device != nullptr) {
         *out_device = -1;
     }
@@ -493,10 +492,7 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != 32) {
         return GGML_CUDA_Q8P_EXCL_ARCH;
     }
-    if (!allow_3d && (w->ne[2] != 1 || w->ne[3] != 1)) {
-        return GGML_CUDA_Q8P_EXCL_DIMS_3D;
-    }
-    if (allow_3d && w->ne[3] != 1) {
+    if (w->ne[2] != 1 || w->ne[3] != 1) { // expert matrices: not every kernel of MUL_MAT_ID knows the planar layout
         return GGML_CUDA_Q8P_EXCL_DIMS_3D;
     }
 
@@ -556,6 +552,9 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
 }
 
 static bool q8p_repack_one_unlocked(ggml_tensor * w, const int dev, const bool sync_now) {
+    if (w->ne[2] != 1 || w->ne[3] != 1) { // whoever calls: two to eight tokens would read planar experts as blocks
+        return false;
+    }
     const int64_t nb        = w->ne[0] / QK8_0;
     const int64_t nrows     = w->ne[1] * w->ne[2] * w->ne[3];
     const size_t  row_bytes = (size_t) nb * sizeof(block_q8_0);
@@ -614,7 +613,7 @@ void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const * tensors, const size_t n
             continue;
         }
         int dev = -1;
-        const ggml_cuda_q8p_excl reason = ggml_cuda_q8p_check_eligible(w, &dev, /*allow_non_weights=*/ false, /*allow_3d=*/ false);
+        const ggml_cuda_q8p_excl reason = ggml_cuda_q8p_check_eligible(w, &dev, /*allow_non_weights=*/ false);
         if (reason != GGML_CUDA_Q8P_ELIGIBLE) {
             if (reason < GGML_CUDA_Q8P_EXCL_COUNT) {
                 excl_cnt[reason]++;
@@ -653,9 +652,9 @@ void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const * tensors, const size_t n
     }
 }
 
-bool ggml_cuda_q8p_repack_test(ggml_tensor * w, const int device, const bool allow_3d) {
+bool ggml_cuda_q8p_repack_test(ggml_tensor * w, const int device) {
     int dev = -1;
-    const ggml_cuda_q8p_excl reason = ggml_cuda_q8p_check_eligible(w, &dev, /*allow_non_weights=*/ true, allow_3d);
+    const ggml_cuda_q8p_excl reason = ggml_cuda_q8p_check_eligible(w, &dev, /*allow_non_weights=*/ true);
     if (reason != GGML_CUDA_Q8P_ELIGIBLE) {
         return false;
     }
@@ -893,12 +892,12 @@ ggml_cuda_q8p_state ggml_cuda_q8p_classify(const ggml_tensor *) { return GGML_CU
 bool     ggml_cuda_q8p_is_planar(const ggml_tensor *) { return false; }
 bool     ggml_cuda_q8p_touches(const ggml_tensor *) { return false; }
 bool     ggml_cuda_q8p_op_touches(const ggml_tensor *) { return false; }
-ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor *, int * out_device, bool, bool) {
+ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor *, int * out_device, bool) {
     if (out_device) { *out_device = -1; }
     return GGML_CUDA_Q8P_EXCL_ARCH;
 }
 void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const *, size_t) {}
-bool ggml_cuda_q8p_repack_test(ggml_tensor *, int, bool) { return false; }
+bool ggml_cuda_q8p_repack_test(ggml_tensor *, int) { return false; }
 void ggml_cuda_q8p_ensure_blocks(const ggml_tensor *) {}
 void ggml_cuda_q8p_on_buffer_clear(ggml_backend_buffer_t) {}
 void ggml_cuda_q8p_on_buffer_free(ggml_backend_buffer_t) {}

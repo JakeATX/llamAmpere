@@ -34137,8 +34137,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_repack_test") == 0) {
-        return (void *) +[](ggml_tensor * w, int device, bool allow_3d) -> bool {
-            return ggml_cuda_q8p_repack_test(w, device, allow_3d);
+        return (void *) +[](ggml_tensor * w, int device) -> bool {
+            return ggml_cuda_q8p_repack_test(w, device);
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8dense_weight_ok_test") == 0) {
@@ -34322,8 +34322,8 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_check_eligible") == 0) {
-        return (void *) +[](const ggml_tensor * w, bool allow_non_weights, bool allow_3d) -> int {
-            return (int) ggml_cuda_q8p_check_eligible(w, nullptr, allow_non_weights, allow_3d);
+        return (void *) +[](const ggml_tensor * w, bool allow_non_weights) -> int {
+            return (int) ggml_cuda_q8p_check_eligible(w, nullptr, allow_non_weights);
         };
     }
     if (strcmp(name, "ggml_backend_cuda_q8p_get_counters") == 0) {
