@@ -12,6 +12,10 @@
 // ", cannot check K" behind it when K rows had a mask in a form this check cannot read (they are never counted as bad).
 // A mask sent as a position descriptor (LLAMA_KQ_POSMASK, the default) is expanded on the host and that copy is checked:
 // this covers the descriptor, not its expansion on the card.
+// A context that reads the cache of another one and writes no cells (an MTP drafter) asks for positions the cache does
+// not hold yet: only what the sequence has is expected there, and such rows are counted as "ahead of the cache",
+// with how far ahead they were and how many of them miss anything else (those are bad as well). A context with cells of
+// its own must hold every position up to the row's own one: there a missing newest cell is bad like any other.
 
 #include "llama-kv-cache.h"
 
@@ -19,6 +23,7 @@
 #include "llama-hparams.h"
 #include "llama-pos-mask.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -37,7 +42,8 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
         return; // causal windows only
     }
 
-    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0}, n_last{0}, n_unread{0};
+    static std::atomic<int64_t> n_rows_checked{0}, n_bad{0}, n_last{0}, n_unread{0}, n_ahead{0}, n_ahead_bad{0};
+    static std::atomic<int>     n_ahead_far{0}; // most positions between a row and the newest cell of its sequence
     static std::atomic<int>     n_skipped{0};
 
     const bool    packed   = dst->type == GGML_TYPE_I32;
@@ -151,8 +157,15 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
                 q_miss = q_miss < 0 ? q : q_miss;
             }
         }
+        const llama_pos p_max = cells.seq_pos_max(seq);
+        const bool ahead = other != nullptr && p > p_max;
+        const llama_pos p_have = ahead ? p_max : p;
+        if (ahead) {
+            ++n_ahead;
+            n_ahead_far = std::max(n_ahead_far.load(), (int) (p - p_max));
+        }
         for (size_t k = 0; k < seen.size(); ++k) {
-            if (!seen[k]) {
+            if (!seen[k] && lo + (llama_pos) k <= p_have) {
                 ++missing;
                 q_miss = q_miss < 0 ? lo + (llama_pos) k : q_miss;
             }
@@ -160,6 +173,7 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
 
         ++n_rows_checked;
         if (foreign || future || outside || dup || missing) {
+            n_ahead_bad += ahead;
             if (n_bad.fetch_add(1) < 50) {
                 // where the first missing position is: its cell (-1 = no cell holds it), and whether that cell is a
                 // column of this mask and visible (-1 = beyond n_kv)
@@ -190,7 +204,9 @@ void llama_kv_cache::check_swa_mask(const ggml_tensor * dst, const llama_ubatch 
     if (l == 0 || n - l >= 4096) {
         n_last = n;
         const int64_t u = n_unread.load();
-        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld%s\n", __func__, (long long) n, (long long) n_bad.load(),
-                u > 0 ? (", cannot check " + std::to_string(u)).c_str() : "");
+        const int64_t a = n_ahead.load();
+        LLAMA_LOG_INFO("%s: SWA CHECK rows %lld bad %lld%s%s\n", __func__, (long long) n, (long long) n_bad.load(),
+                u > 0 ? (", cannot check " + std::to_string(u)).c_str() : "", a > 0 ? (", ahead of the cache " + std::to_string(a) + " (at most " + std::to_string(n_ahead_far.load()) +
+                " positions), of them bad " + std::to_string(n_ahead_bad.load())).c_str() : "");
     }
 }
