@@ -6060,7 +6060,7 @@ private:
                 return false;
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
-            mtmd_set_media_cache(mctx, params_base.mmproj_reuse, (size_t) params_base.mmproj_cache_mib << 20);
+            mtmd_set_media_cache(mctx, params_base.mmproj_reuse, 0); // encoder outputs: when the free RAM after the load is known
             if (mmproj_on_demand_strict) {
                 SRV_INF("%s", "[VISOD] --mmproj-on-demand: the GPU projector loads for each image encode and is freed right after "
                         "(never kept resident, 0 B idle vision VRAM)\n");
@@ -6627,6 +6627,26 @@ private:
             why += unpinned_why;
             SRV_INF("prompt cache RAM tier: %d MiB (%s; set --cache-ram N to override, 0 disables it)\n",
                     cache_ram_mib, why.c_str());
+        }
+
+        if (mctx != nullptr) {
+            int32_t mib = params_base.mmproj_cache_mib;
+            std::string why = "--mmproj-cache-mib";
+            if (mib == COMMON_MMPROJ_CACHE_AUTO) {
+                uint64_t total = 0, avail = 0;
+                common_host_memory(total, avail);
+                const uint64_t not_free = unpinned_host + kv_tier_deferred_init;
+                const uint64_t free_ram = avail > not_free ? avail - not_free : 0;
+                // no limit on the prompt cache (< 0): it may take half
+                const uint64_t prompt_bytes = cache_ram_mib < 0 ? free_ram / 2 : (uint64_t) cache_ram_mib << 20;
+                const bool     moe_host     = llama_model_moe_arena_size(model_tgt) > 0 || unpinned_host > 0;
+                const uint64_t floor        = (moe_host ? 11ull : 5ull) << 30; // the headroom the prompt cache keeps
+                mib = common_fit_mmproj_cache_mib(free_ram, prompt_bytes, floor);
+                why = string_format("auto: %.1f GiB free, %.1f GiB of it for the prompt cache, %d GiB stay free; --mmproj-cache-mib N sets it, 0 = off",
+                        free_ram / 1073741824.0, prompt_bytes / 1073741824.0, (int) (floor >> 30));
+            }
+            mtmd_set_media_cache(mctx, params_base.mmproj_reuse, (size_t) mib << 20);
+            SRV_INF("picture cache: up to %d MiB host RAM for encoder outputs, taken as pictures come in (%s)\n", mib, why.c_str());
         }
 
         // server_prompt_cache(0) means unlimited internally, so never construct

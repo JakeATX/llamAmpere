@@ -75,6 +75,13 @@ common_fit_ram_result common_fit_ram_plan(uint64_t available,
     return result;
 }
 
+int32_t common_fit_mmproj_cache_mib(uint64_t available, uint64_t prompt_cache_bytes, uint64_t floor_bytes) {
+    constexpr uint64_t min_mib = 128;
+    const uint64_t taken = prompt_cache_bytes > UINT64_MAX - floor_bytes ? UINT64_MAX : prompt_cache_bytes + floor_bytes;
+    const uint64_t mib   = available > taken ? ((available - taken) / 2) >> 20 : 0;
+    return mib < min_mib ? 0 : (int32_t) std::min<uint64_t>(mib, COMMON_MMPROJ_CACHE_MAX_MIB);
+}
+
 int32_t common_fit_prompt_cache_ram_mib(uint64_t total, uint64_t available,
         int32_t requested_mib, bool fit, std::string & why, uint64_t explicit_free) {
     constexpr uint64_t MiB = 1ull << 20;

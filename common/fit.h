@@ -57,6 +57,10 @@ bool common_fit_eval_cache_save_fits(uint64_t available, bool fit, uint64_t n_to
 int32_t common_fit_prompt_cache_ram_mib(uint64_t total, uint64_t available,
         int32_t requested_mib, bool fit, std::string & why, uint64_t explicit_free = 0);
 
+// Host memory in MiB for kept encoder outputs of pictures (--mmproj-cache-mib auto): half of what the prompt cache leaves above
+// the floor, at most COMMON_MMPROJ_CACHE_MAX_MIB, 0 when that is too little for a few pictures or free RAM is unknown (0).
+int32_t common_fit_mmproj_cache_mib(uint64_t available, uint64_t prompt_cache_bytes, uint64_t floor_bytes = 5ull << 30);
+
 struct common_moe_cache_params;
 
 const char * common_moe_cache_tensor_override_pattern();

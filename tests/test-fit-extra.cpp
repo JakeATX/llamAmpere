@@ -1337,6 +1337,17 @@ static void test_ram_eval_fit() {
     }
 }
 
+static void test_mmproj_cache_fit() {
+    constexpr uint64_t GiB = 1ull << 30;
+    expect(common_fit_mmproj_cache_mib(50 * GiB, 12 * GiB) == 1024, "picture cache stops at its ceiling");
+    expect(common_fit_mmproj_cache_mib(10 * GiB, 4 * GiB) == 512, "picture cache takes half of what is left above the floor");
+    expect(common_fit_mmproj_cache_mib(5 * GiB + (256ull << 20), 0) == 128, "smallest picture cache");
+    expect(common_fit_mmproj_cache_mib(5 * GiB + (254ull << 20), 0) == 0, "no picture cache when it would hold too little");
+    expect(common_fit_mmproj_cache_mib(4 * GiB, 0) == 0, "no picture cache below the floor");
+    expect(common_fit_mmproj_cache_mib(12 * GiB, 0, 11 * GiB) == 512, "a higher floor counts");
+    expect(common_fit_mmproj_cache_mib(0, 0) == 0 && common_fit_mmproj_cache_mib(GiB, UINT64_MAX) == 0, "unknown RAM, no overflow");
+}
+
 static void test_ram_prompt_fit() {
     constexpr uint64_t GiB = 1ull << 30;
     std::string why;
@@ -1591,6 +1602,7 @@ int main() {
     test_ngram_live_limit();
     test_ngram_delta_admission();
     test_ram_fit();
+    test_mmproj_cache_fit();
     test_ram_prompt_fit();
     test_ram_eval_fit();
     constexpr size_t MiB = 1024*1024;

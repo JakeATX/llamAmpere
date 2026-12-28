@@ -198,6 +198,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--image-min-tokens N` | minimum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MIN_TOKENS) |
 | `--image-max-tokens N` | maximum number of tokens each image can take, only used by vision models with dynamic resolution (default: read from model)<br/>(env: LLAMA_ARG_IMAGE_MAX_TOKENS) |
 | `--mtmd-batch-max-tokens N` | maximum number of image tokens per batch when encoding images (default: 1024)<br/>(env: LLAMA_ARG_MTMD_BATCH_MAX_TOKENS) |
+| `--mmproj-reuse, --no-mmproj-reuse` | a picture that an earlier request had is not decoded and resized again to count its tokens, only if it has to be encoded (default: enabled)<br/>(env: LLAMA_ARG_MMPROJ_REUSE) |
+| `--mmproj-cache-mib N` | host memory in MiB for encoder outputs of pictures, so that a picture that has to be read again (edited message, other slot) is not encoded again; taken only as pictures come in; 0 = off, -1 = up to 1024, less or none when little RAM is free at start (default: -1)<br/>(env: LLAMA_ARG_MMPROJ_CACHE_MIB) |
 | `--video-fps N` | target video frame rate (default: 4.0)<br/>(env: LLAMA_ARG_VIDEO_FPS) |
 | `--video-timestamp-interval N` | interval in milliseconds between text timestamps (default: 5000)<br/>(env: LLAMA_ARG_VIDEO_TIMESTAMP_INTERVAL) |
 | `--video-ffmpeg-dir DIR` | path to the directory containing ffmpeg and ffprobe (default: search in PATH)<br/>(env: LLAMA_ARG_VIDEO_FFMPEG_DIR) |

@@ -4166,10 +4166,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--mmproj-cache-mib"}, "N",
         string_format("host memory in MiB for encoder outputs of pictures, so that a picture that has to be read again (edited "
-                      "message, other slot) is not encoded again; 0 = off (default: %d)", params.mmproj_cache_mib),
+                      "message, other slot) is not encoded again; taken only as pictures come in; 0 = off, -1 = up to %d, less or none when "
+                      "little RAM is free at start (default: %d)", COMMON_MMPROJ_CACHE_MAX_MIB, params.mmproj_cache_mib),
         [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("--mmproj-cache-mib must be 0 or more");
+            if (value < COMMON_MMPROJ_CACHE_AUTO) {
+                throw std::invalid_argument("--mmproj-cache-mib must be -1 (auto), 0 (off) or more");
             }
             params.mmproj_cache_mib = value;
         }
