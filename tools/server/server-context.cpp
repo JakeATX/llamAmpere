@@ -1519,6 +1519,78 @@ static bool server_ckpt_prefault_turn() {
     return on;
 }
 
+// LLAMA_SPEC_FAIL_SOFT=0: a failed step of the draft model ends the running requests, as before
+static bool server_spec_fail_soft() {
+    static const bool on = [] { const char * e = getenv("LLAMA_SPEC_FAIL_SOFT"); return !(e && strcmp(e, "0") == 0); }();
+    return on;
+}
+
+// tests only: LLAMA_TEST_DRAFT_FAIL=<step>:<n>[:throw] lets the n-th decode (or buffer reserve) of the draft model
+// inside that step fail, once
+struct server_spec_fail_test {
+    llama_context * ctx_dft = nullptr; // set while this step is the one to fail
+    const char    * what;
+
+    struct plan {
+        std::string step;
+        int32_t     n        = 0;
+        bool        by_throw = false;
+        plan() {
+            const char * e = getenv("LLAMA_TEST_DRAFT_FAIL");
+            const std::string v = e ? e : "";
+            const size_t p = v.find(':');
+            if (p != std::string::npos) {
+                step     = v.substr(0, p);
+                n        = atoi(v.c_str() + p + 1);
+                by_throw = v.find(":throw", p) != std::string::npos;
+            }
+        }
+    };
+    static plan & get() {
+        static plan p;
+        return p;
+    }
+
+    server_spec_fail_test(llama_context * ctx, const char * what) : what(what) {
+        if (get().n > 0 && ctx && get().step == what) {
+            ctx_dft = ctx;
+            llama_test_fail_nth(ctx_dft, get().n, get().by_throw);
+        }
+    }
+    ~server_spec_fail_test() {
+        if (ctx_dft) {
+            get().n = llama_test_fail_left(ctx_dft);
+            llama_test_fail_nth(ctx_dft, 0, false);
+            if (get().n == 0) {
+                SRV_WRN("LLAMA_TEST_DRAFT_FAIL: failed in step '%s'\n", what);
+            }
+        }
+    }
+};
+
+// runs a step of the draft model. false = it failed, and the caller takes the drafts away from its slots
+template <typename F>
+static bool server_spec_try(llama_context * ctx_dft, const char * what, F && step) {
+    std::string err;
+    bool ok = false;
+    try {
+        const server_spec_fail_test test(ctx_dft, what);
+        ok = step();
+    } catch (const std::exception & e) {
+        if (!server_spec_fail_soft() || llama_target_refill_failed(ctx_dft)) {
+            throw; // the second: not the drafter's error, the target's expert cache is not filled
+        }
+        err = std::string(": ") + e.what();
+    }
+    if (!ok) {
+        SRV_ERR("the drafter failed: %s%s\n", what, err.c_str());
+        if (!server_spec_fail_soft()) {
+            throw std::runtime_error(std::string("the drafter failed: ") + what);
+        }
+    }
+    return ok;
+}
+
 struct server_slot {
     int id;
 
@@ -2096,7 +2168,7 @@ struct server_slot {
     std::function<void(const llama_tokens &)> callback_on_save;
 
     server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache, bool hand_over_ckpts = false) {
-        if (prompt.tokens.size() == 0 || state_save_unsupported || spec_media) { // [VISSPEC] no valid draft state
+        if (prompt.tokens.size() == 0 || state_save_unsupported || spec_media || prompt.draft_lost) { // no valid draft state
             return nullptr;
         }
         ckpt_rows_keep(-1);
@@ -2244,7 +2316,7 @@ struct server_slot {
         if (covered) {
             *covered = false;
         }
-        if (!pool.enabled() || prompt.tokens.size() == 0 || state_save_unsupported || spec_media) {
+        if (!pool.enabled() || prompt.tokens.size() == 0 || state_save_unsupported || spec_media || prompt.draft_lost) {
             return 0;
         }
         ckpt_rows_keep(-1);
@@ -2653,7 +2725,7 @@ struct server_slot {
         n_sent_text    = 0;
 
         settle_moe_verify(0);
-        if (spec && !spec_media) {
+        if (spec) { // also when the drafter is off for this text: nothing of it may reach the next request
             spec_draft.clear();
             spec_draft_q.clear();
             spec_i_batch.clear();
@@ -2891,6 +2963,38 @@ struct server_slot {
 
     bool can_speculate_for(const server_task & t) const {
         return !!spec && !spec_media && (!spec_grammar_only || !t.params.sampling.grammar.empty());
+    }
+
+
+    // the drafter failed on this slot's text (prompt.draft_lost). spec_drop: a draft may still be in flight, so spec_media
+    // follows at the next round; spec_failed: spec_media is set for this reason, not for images
+    bool spec_drop   = false;
+    bool spec_failed = false;
+    bool spec_reread = false; // a long text was read again for the drafter
+
+    // from now on the drafter gets nothing more of this slot and nothing it holds for the slot is used
+    void draft_state_drop() {
+        if (!spec || !ctx_dft || spec_media || prompt.draft_lost) {
+            return;
+        }
+        spec_drop         = true;
+        prompt.draft_lost = true;
+        common_speculative_set_seq_muted(spec, id, true);
+        common_speculative_forget(spec, id);
+        llama_reserve_again(ctx_dft);
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), id, -1, -1);
+        SLT_WRN(*this, "%s", "the drafter failed: the reply goes on without drafts, slower but complete\n");
+    }
+
+    // a slot that takes over this slot's text takes over whether it can draft
+    void draft_state_pass(server_slot & other) const {
+        if (!spec || !ctx_dft) {
+            return;
+        }
+        other.spec_drop   = false;
+        other.spec_failed = prompt.draft_lost;
+        other.spec_media  = spec_media || prompt.draft_lost;
+        common_speculative_set_seq_muted(spec, other.id, other.spec_media);
     }
 
     bool can_speculate() const {
@@ -3557,6 +3661,7 @@ struct server_slot {
         // fork (ELASTICMEM): only n>1 children with their own prompt come here (shared prefix): they take the parent's age
         other.t_kv_nonempty_us = t_kv_nonempty_us; other.n_prompt_prev = 0;
         other.bump_prompt_state();
+        draft_state_pass(other);
     }
 
     void copy_state_to(server_slot & other, bool finish_memory = false) const {
@@ -3580,6 +3685,7 @@ struct server_slot {
         other.bump_prompt_state();
         other.draft_vocab_bypass = draft_vocab_bypass;
         other.draft_vocab_recent.clear();
+        draft_state_pass(other);
         other.init_sampler();
     }
 };
@@ -3706,8 +3812,9 @@ static int encode_mtmd_chunk_swapped(const server_slot & slot, mtmd::batch_ptr &
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
 //       some pointers are allowed to be used, they are not used by to_json()
+//       draft_failed: set when the drafter could not take the image; the caller then drops the slot's draft state
 static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch, size_t idx, size_t & n_tokens_out,
-        const mtmd_vram_swap * swap) {
+        const mtmd_vram_swap * swap, bool & draft_failed) {
     GGML_ASSERT(slot.mctx);
     const auto & mctx = slot.mctx;
     const auto & input_tokens = slot.task->tokens;
@@ -3719,9 +3826,10 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
             float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
             if (embd) {
                 struct cb_data_t {
-                    common_speculative * spec;
+                    const server_slot & slot;
                     llama_context * ctx;
-                } cb_data = { slot.spec_media ? nullptr : slot.spec, slot.ctx_tgt };
+                    bool & draft_failed;
+                } cb_data = { slot, slot.ctx_tgt, draft_failed };
 
                 static auto cb = [](const mtmd_helper_embd_batch * b, void * user_data) {
                     const auto * data = static_cast<cb_data_t *>(user_data);
@@ -3735,7 +3843,15 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                         batch.add_embd({ b->embd + (size_t) i * b->n_embd, 1, (size_t) b->n_embd }, pos, b->seq_id, false);
                     }
 
-                    return common_speculative_process(data->spec, batch) ? 0 : 1;
+                    const auto & slot = data->slot;
+                    const auto feed = [&]() { return slot.spec_media || common_speculative_process(slot.spec, batch); };
+                    if (!server_spec_fail_soft()) {
+                        return feed() ? 0 : 1;
+                    }
+                    if (!data->draft_failed) {
+                        data->draft_failed = !server_spec_try(slot.ctx_dft, "image", feed);
+                    }
+                    return 0;
                 };
 
                 llama_pos new_n_past; // unused for now
@@ -7545,7 +7661,7 @@ private:
             const size_t prefix = candidate.prompt.tokens.size();
             if (candidate.id == receiver.id || candidate.is_processing() ||
                     candidate.loop_passes != req_loop_passes ||
-                    candidate.prompt.tokens.has_media() || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
+                    candidate.prompt.tokens.has_media() || candidate.prompt.draft_lost || !candidate.lora.empty() || prefix <= best || prefix >= task.tokens.size() ||
                     llama_memory_seq_pos_max(memory, candidate.id) != (llama_pos) prefix - 1 ||
                     candidate.prompt.tokens.get_common_prefix(task.tokens) != prefix) {
                 continue;
@@ -7585,7 +7701,7 @@ private:
         const size_t n_slot   = (size_t) donor.prompt.n_tokens();
         const size_t lcp      = donor.prompt.tokens.get_common_prefix(task.tokens);
         const size_t min_gain = server_prefix_borrow_min_gain();
-        if (!server_prefix_borrow_route_away(n_slot, lcp, min_gain) || donor.prompt.tokens.has_media()) {
+        if (!server_prefix_borrow_route_away(n_slot, lcp, min_gain) || donor.prompt.tokens.has_media() || donor.prompt.draft_lost) {
             return false;
         }
         if (donor.task_prev && lcp >= (size_t) donor.task_prev->n_tokens()) {
@@ -7683,7 +7799,7 @@ private:
             // without clearing the prompt (aLoRA), so this case is taken only on a server without adapters.
             const bool started_ok = other.state == SLOT_STATE_STARTED && server_prefix_borrow_started_donor() &&
                     params_base.lora_adapters.empty() && task.params.lora.empty() && other.task && !other.task->is_child();
-            if (&other == &receiver || other.prompt.tokens.has_media() || other.prompt.tokens.empty() ||
+            if (&other == &receiver || other.prompt.tokens.has_media() || other.prompt.draft_lost || other.prompt.tokens.empty() ||
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
@@ -7810,7 +7926,7 @@ private:
         for (auto & other : slots) {
             const bool started_ok = other.state == SLOT_STATE_STARTED && server_prefix_borrow_started_donor() &&
                     params_base.lora_adapters.empty() && task.params.lora.empty() && other.task && !other.task->is_child();
-            if (&other == &receiver || other.prompt.tokens.has_media() || other.prompt.tokens.empty() ||
+            if (&other == &receiver || other.prompt.tokens.has_media() || other.prompt.draft_lost || other.prompt.tokens.empty() ||
                     (other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_GENERATING &&
                      other.state != SLOT_STATE_PROCESSING_PROMPT && !started_ok) ||
                     (other.state != SLOT_STATE_IDLE && !server_prefix_borrow_busy_donor()) ||
@@ -10075,8 +10191,10 @@ private:
             }
             f = g;
         }
-        if (!settled && ctx_dft && !dft_windowed() && common_speculative_prompt_skip_enabled(spec.get())) {
-            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid from prompt skip can fail to converge in 4 rounds;
+        if (!settled && ctx_dft && !dft_windowed() &&
+                (common_speculative_prompt_skip_enabled(spec.get()) || common_speculative_start_late_ok(spec.get()))) {
+            // fork (Q4ARCH-G4): an offset draft SJ-KVaRN grid (prompt skip, or a drafter that started late after a failure)
+            // can fail to converge in 4 rounds;
             // cutting at or below the draft sequence's non-zero start resets the draft cleanly to empty
             const llama_pos p0_dft = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), seq_id);
             if (p0_dft > 0) {
@@ -11750,7 +11868,11 @@ private:
                     // Both rollback checkpoints and the tip need the MTP carry and adaptive-depth state.
                     slot->ckpt_rows_keep(-1);
                     std::vector<uint8_t> spec_state;
-                    common_speculative_get_state(spec.get(), slot->id, spec_state);
+                    if (slot->prompt.draft_lost) {
+                        spec_state = draft_lost_mark();
+                    } else {
+                        common_speculative_get_state(spec.get(), slot->id, spec_state);
+                    }
                     std::array<uint8_t, SHA256_DIGEST_SIZE> digest, draft_digest = {};
                     if (!state_file_digest(filepath, digest) ||
                             (ctx_dft && !state_file_digest(filepath + ".dft", draft_digest)) ||
@@ -11845,8 +11967,17 @@ private:
                     const bool has_sidecar = state_file_digest(filepath, digest) &&
                             (!ctx_dft || state_file_digest(filepath + ".dft", draft_digest)) &&
                             checkpoints_load_sidecar(slot->prompt.checkpoints, spec_state, filepath + ".ckpt", digest, draft_digest, ctx_dft != nullptr, limits, std::max(0, params_base.n_ctx_checkpoints), slot->prompt.n_tokens());
-                    bool has_dft_state = ctx_dft == nullptr;
-                    if (ctx_dft && has_sidecar) {
+                    // saved after a failure of the draft model: the text without its draft state
+                    const bool draft_lost = ctx_dft && has_sidecar && spec_state == draft_lost_mark();
+                    if (draft_lost) {
+                        spec_state.clear();
+                        common_speculative_forget(spec.get(), slot->id);
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot->id, -1, -1);
+                        slot->prompt.draft_lost = true;
+                        SLT_INF(*slot, "%s", "the saved text has no drafter state\n");
+                    }
+                    bool has_dft_state = ctx_dft == nullptr || draft_lost;
+                    if (ctx_dft && has_sidecar && !draft_lost) {
                         const std::string path_dft = filepath + ".dft";
                         size_t n_tok_dft = 0;
                         // A non-null token buffer loads the state instead of only probing its token count.
@@ -11866,7 +11997,7 @@ private:
                         }
                     }
 
-                    const bool spec_ok = common_speculative_restore_state(spec.get(), slot->id, spec_state);
+                    const bool spec_ok = draft_lost || common_speculative_restore_state(spec.get(), slot->id, spec_state);
                     const bool needs_spec = common_speculative_get_state(spec.get(), slot->id, spec_current);
                     if (!spec_ok || (ctx_dft && (!has_sidecar || !has_dft_state)) || (needs_spec && !has_sidecar)) {
                         slot->prompt_clear();
@@ -12112,6 +12243,63 @@ private:
             llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, -1, -1);
         }
         slot.release();
+    }
+
+    // stands in a saved slot file where the state of the drafter would be, when that was lost
+    static std::vector<uint8_t> draft_lost_mark() {
+        return { 'D', 'L', 'S', 'T' };
+    }
+
+    // Runs a step of the drafter. false = it failed; the caller then calls spec_drop_view().
+    template <typename F>
+    bool spec_try(const char * what, F && step) {
+        return server_spec_try(ctx_dft, what, std::forward<F>(step));
+    }
+
+    // the rows of the branch a tree round took: without the switch a failure here was a warning only
+    template <typename F>
+    bool spec_try_tree(server_slot & slot, F && step) {
+        if (!server_spec_fail_soft()) {
+            return step();
+        }
+        if (spec_try("tree", std::forward<F>(step))) {
+            return true;
+        }
+        slot.draft_state_drop();
+        return false;
+    }
+
+    // rows that waited for the next decode of the drafter and failed with it, whoever's they are
+    void spec_drop_seqs(const std::vector<llama_seq_id> & seqs) {
+        for (const llama_seq_id seq_id : seqs) {
+            if (seq_id >= 0 && seq_id < (llama_seq_id) slots.size()) {
+                slots[seq_id].draft_state_drop();
+            }
+        }
+    }
+
+    // the drafter does not have all tokens of these slots: they go on without drafts, their requests do not end
+    void spec_drop_view(const common_batch & view) {
+        for (const auto & t : view.tokens) {
+            if (t.seq_id >= 0 && t.seq_id < (llama_seq_id) slots.size()) {
+                slots[t.seq_id].draft_state_drop();
+            }
+        }
+        spec_drop_seqs(common_speculative_rows_lost(spec.get()));
+        spec_drop_apply(false);
+    }
+
+    // round_start: no draft of an earlier round is left, so slots that write can change over too
+    void spec_drop_apply(bool round_start) {
+        for (auto & slot : slots) {
+            if (!slot.spec_drop || (slot.state == SLOT_STATE_GENERATING &&
+                        (!round_start || !slot.spec_draft.empty() || slot.spec_is_replay || slot.spec_smpl_after_verify))) {
+                continue;
+            }
+            slot.spec_drop   = false;
+            slot.spec_failed = true;
+            slot.spec_media  = true;
+        }
     }
 
     void abort_all_slots(const std::string & reason) {
@@ -12709,6 +12897,7 @@ private:
     }
 
     void pre_decode() {
+        spec_drop_apply(true);
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 slot.sj_kvarn_accepted_end = -1;
@@ -13286,9 +13475,26 @@ private:
             }
             const int64_t t_draft_start = ggml_time_us();
             LLAMA_HOSTPROF_SCOPE("srv.draft");
+            bool drafted = false;
+            std::vector<llama_seq_id> rows_lost;
             queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
+                drafted = spec_try("draft", [&]() {
+                    common_speculative_draft(spec.get());
+                    rows_lost = common_speculative_rows_lost(spec.get());
+                    return rows_lost.empty() || !server_spec_fail_soft();
+                });
             });
+            if (!drafted) {
+                spec_drop_seqs(rows_lost);
+                spec_drop_seqs(common_speculative_rows_lost(spec.get())); // it threw
+                for (server_slot * s : drafting) {
+                    if (!s->spec_is_replay) {
+                        s->spec_draft.clear();
+                        s->spec_draft_q.clear();
+                        s->draft_state_drop();
+                    }
+                }
+            }
             for (auto & s : slots) { s.spec_clock.exclude_end(); }
             const int64_t t_draft = ggml_time_us() - t_draft_start;
             for (server_slot * s : drafting) {
@@ -13378,7 +13584,7 @@ private:
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-            if (ctx_dft) {
+            if (ctx_dft && !slot.prompt.draft_lost) {
                 if (use_ckpt_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                     common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
@@ -13613,15 +13819,44 @@ private:
                                 SLT_INF(slot, "%s", "VISSPEC-DRAFT engaged: prompt has media, drafter stays on (image rows not in the draft cache)\n");
                                 media = false;
                             }
-                            if (media || slot.spec_media) {
+                            // after a failure of the drafter a long cached text is worth more than drafts: keep it and go on without
+                            if (slot.spec_failed && !slot.prompt.draft_lost) {
+                                slot.spec_failed = false; // the slot has another text now, loaded with its draft state
+                                slot.spec_media  = false;
+                            }
+                            bool keep_text = false;
+                            if (!media && slot.prompt.draft_lost) {
+                                const bool shared = common_speculative_reads_target_cache(slot.spec); // nothing was lost
+                                const bool longer = slot.prompt.tokens.get_common_prefix(input_tokens) >= 4096;
+                                if (shared || (longer && !block_sjkvarn && common_speculative_start_late_ok(slot.spec))) {
+                                    SLT_INF(slot, "%s", shared ? "drafts are back on\n" :
+                                            "drafts are back on: the drafter starts with the new part of the text\n");
+                                    slot.prompt.draft_lost = false;
+                                    slot.spec_failed       = false;
+                                    slot.spec_media        = false;
+                                } else {
+                                    // this drafter needs the whole text: read it again once, not at every failure
+                                    keep_text        = longer && slot.spec_reread;
+                                    slot.spec_reread = longer;
+                                }
+                            } else if (!slot.prompt.draft_lost) {
+                                slot.spec_reread = false;
+                            }
+                            if (keep_text) {
+                                SLT_INF(slot, "%s", "the cached text has no drafter state: no drafts for this request\n");
+                                media = true;
+                                slot.spec_failed = true;
+                            } else if (media || slot.spec_media || slot.prompt.draft_lost) {
                                 if (!media) {
                                     slot.prompt_clear();
                                 }
+                                slot.spec_failed = false;
                                 llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                                 SLT_INF(slot, "prompt %s media: drafter %s for this request\n", media ? "has" : "has no",
                                         media ? "off" : "back on, caches rebuilt");
                             }
                             slot.spec_media = media;
+                            slot.spec_drop  = false; // a failure in this round was the old text's: it is settled above
                             common_speculative_set_seq_muted(slot.spec, slot.id, media);
                         }
 
@@ -14333,15 +14568,19 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
+                        bool draft_failed = false;
                         queue_tasks.yield_to_queue([&]() {
                             mtmd_vram_swap swap;
                             const bool use_swap = mmproj_swap_hooks(swap);
                             // [GH172] the image's own decode: this chunk plus everything after it in the prompt
                             mmproj_rotate_prompt_left = (int64_t) slot.task->n_tokens() - (int64_t) cur_token_idx;
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out,
-                                    use_swap ? &swap : nullptr);
+                                    use_swap ? &swap : nullptr, draft_failed);
                             mmproj_rotate_prompt_left = -1;
                         });
+                        if (draft_failed) {
+                            slot.draft_state_drop();
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
@@ -15640,7 +15879,7 @@ private:
                         llama_set_decode_phase(h->ctx_dft, LLAMA_DECODE_PHASE_PROMPT);
                         h->phase_set = true;
                     }
-                    if (!common_speculative_process_range(h->spec, *h->view, first, count)) {
+                    if (!server_spec_try(h->ctx_dft, "handoff", [&]() { return common_speculative_process_range(h->spec, *h->view, first, count); })) {
                         SRV_ERR("ubatch handoff process_range failed (first = %d, count = %d, done = %d)\n", first, count, h->done);
                         h->failed = true;
                         return;
@@ -15682,6 +15921,7 @@ private:
             }
             ~ingraph_guard() { finish(false); }
         } ingraph;
+        bool spec_lost  = false; // the drafter failed in this call and gets nothing more from it
         bool ingraph_on = false;
         if (spec && ctx_dft && !media_slot && !batch.has_embd() && single_seq_prompt && !(ckpt_armed && ckpt_takes_dft())) {
             bool all_prompt = true;
@@ -15693,18 +15933,25 @@ private:
                 }
             }
             if (all_prompt) {
-                ingraph_on = common_speculative_ingraph_begin(spec.get(),
-                        batch.view.tokens.front().seq_id,
-                        pos0,
-                        ckpt_armed ? batch.ckpt_spots.data() : nullptr,
-                        ckpt_armed ? (int32_t) batch.ckpt_spots.size() : 0);
+                spec_lost = !spec_try("prompt pass", [&]() {
+                    ingraph_on = common_speculative_ingraph_begin(spec.get(),
+                            batch.view.tokens.front().seq_id,
+                            pos0,
+                            ckpt_armed ? batch.ckpt_spots.data() : nullptr,
+                            ckpt_armed ? (int32_t) batch.ckpt_spots.size() : 0);
+                    return true; // false = not for this batch
+                });
+                if (spec_lost) {
+                    ingraph_on = false;
+                    spec_drop_view(batch.view);
+                }
                 if (ingraph_on) {
                     ingraph.spec = spec.get();
                     ingraph.active = true;
                 }
             }
         }
-        const bool handoff_on = !ingraph_on && spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
+        const bool handoff_on = !ingraph_on && !spec_lost && spec && ctx_dft && !media_slot && common_speculative_handoff_enabled(spec.get()) && batch.view.size() > 3072 &&
                 single_seq_prompt;
         if (handoff_on) {
             handoff.spec = spec.get();
@@ -15923,7 +16170,10 @@ private:
                 }
                 mmproj_rotate_prompt_left = -1; // [GH172] only valid inside the decode above
                 if (ret == 0 && draft_ahead_armed) {
-                    common_speculative_draft_ahead_launch(spec.get());
+                    if (!spec_try("draft ahead", [&]() { common_speculative_draft_ahead_launch(spec.get()); return true; })) {
+                        spec_lost = true;
+                        spec_drop_view(batch.view);
+                    }
                 }
                 if (ret == 0 && (spec_tree1seq || spec_q4s_tree)) {
                     batch.tree1seq_hide(off, (llama_seq_id) params_base.n_parallel);
@@ -15946,7 +16196,7 @@ private:
                 if (ret == 0 && llama_context_dspine_pipe_mode(ctx_dft ? ctx_dft : ctx_tgt) == 1 && spec && has_output && !ovl_win &&
                         batch_phase == LLAMA_DECODE_PHASE_GENERATION && !ckpt_armed && !handoff_on &&
                         common_speculative_can_pipe_process(spec.get(), batch.view)) {
-                    spec_early_ok        = common_speculative_process(spec.get(), batch.view);
+                    spec_early_ok        = spec_try("batch", [&]() { return common_speculative_process(spec.get(), batch.view); });
                     spec_processed_early = true;
                 }
                 if (ret == 0 && has_output && !ovl_win) {
@@ -16108,7 +16358,12 @@ private:
             }
             if (handoff.failed || (ret != 0 && handoff.done > 0)) {
                 SRV_ERR("ubatch handoff failed (done = %d, ret = %d)\n", handoff.done, ret);
-                throw std::runtime_error("MTP ubatch handoff failed");
+                if (ret != 0 || !server_spec_fail_soft()) {
+                    throw std::runtime_error("MTP ubatch handoff failed");
+                }
+                spec_lost = true;
+                spec_drop_view(batch.view);
+                handoff.spot_have.assign(handoff.spot_have.size(), false);
             }
             // the full catch-up (with the last ubatch deferred by design under PP overlap) is routine: debug level
             if (handoff.done + handoff.deferred_count < batch.view.size()) {
@@ -16546,7 +16801,10 @@ private:
         // fork: grow draft scratch only for a large prompt, then return it before generation.
         if (ctx_dft && !ingraph_on && batch.view.size() > 3072 &&
                 single_seq_prompt) {
-            llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_PROMPT);
+            if (!spec_lost && !spec_try("prompt buffers", [&]() { llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_PROMPT); return true; })) {
+                spec_lost = true;
+                spec_drop_view(batch.view);
+            }
         }
 
         // in-call checkpoints: catch the hybrid draft up to each captured target boundary before saving it.
@@ -16566,16 +16824,18 @@ private:
             batch.ckpt_back_slot = -1;
             if (cslot && cslot->task && off == 0 && batch.view.size() == batch.size() && !ckpt_armed && !ingraph_on && !handoff_on &&
                     !spec_processed_early && back > 0 && end > 0 && back <= llama_state_seq_back_max(ctx_tgt, cslot->id)) {
-                if (spec) {
+                if (spec && !spec_lost) {
                     bool ok = false;
                     queue_tasks.yield_to_queue([&]() {
-                        ok = common_speculative_process_range(spec.get(), batch.view, 0, end);
+                        ok = spec_try("checkpoint range", [&]() { return common_speculative_process_range(spec.get(), batch.view, 0, end); });
                     });
-                    if (!ok) {
-                        throw std::runtime_error("failed to process speculative checkpoint range");
+                    if (ok) {
+                        spec_processed = end;
+                        spec_ranges    = true;
+                    } else {
+                        spec_lost = true;
+                        spec_drop_view(batch.view);
                     }
-                    spec_processed = end;
-                    spec_ranges    = true;
                 }
                 // (a window holds rows from further back, a recurrent state is its last position alone)
                 const llama_pos pos_min = std::min(llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), cslot->id), (llama_pos) spot - 1);
@@ -16627,7 +16887,7 @@ private:
                     continue;
                 }
                 const bool spot_handed = handoff_on && k < handoff.spot_have.size() && handoff.spot_have[k];
-                if (spec_ranges) {
+                if (spec_ranges && !spec_lost) {
                     const int32_t end = batch.ckpt_spots[k] - batch.view.tokens.front().pos[0];
                     bool ok = false;
                     if (spot_handed || (handoff_on && end <= handoff.done)) {
@@ -16635,15 +16895,18 @@ private:
                         ok = spot_handed;
                     } else {
                         queue_tasks.yield_to_queue([&]() {
-                            ok = common_speculative_process_range(spec.get(), batch.view, std::max(spec_processed, handoff.done),
-                                    end - std::max(spec_processed, handoff.done));
+                            ok = spec_try("checkpoint range", [&]() {
+                                return common_speculative_process_range(spec.get(), batch.view, std::max(spec_processed, handoff.done),
+                                        end - std::max(spec_processed, handoff.done));
+                            });
                         });
                     }
-                    if (!ok) {
-                        llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
-                        throw std::runtime_error("failed to process speculative checkpoint range");
+                    if (ok) {
+                        spec_processed = end;
+                    } else {
+                        spec_lost = true;
+                        spec_drop_view(batch.view);
                     }
-                    spec_processed = end;
                 }
                 if (cslot->ckpt_spare.empty() && !pf_bufs.empty()) {
                     // a size mismatch falls back to a fresh buffer inside update_tgt
@@ -16677,11 +16940,13 @@ private:
                         cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
                     // fork (Q4ARCH-G4): populate in-call checkpoint speculative carry from the captured 1-row device carry
                     std::vector<uint8_t> ig_state;
-                    if (!common_speculative_ingraph_ckpt_state(spec.get(), cslot->id, (int32_t) k, ig_state)) {
-                        llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
-                        throw std::runtime_error("failed to read in-graph MTP checkpoint carry");
+                    if (spec_lost || spec_try("prompt pass state", [&]() {
+                                return common_speculative_ingraph_ckpt_state(spec.get(), cslot->id, (int32_t) k, ig_state); })) {
+                        cslot->prompt.checkpoints.back().data_spec = std::move(ig_state);
+                    } else {
+                        spec_lost = true;
+                        spec_drop_view(batch.view);
                     }
-                    cslot->prompt.checkpoints.back().data_spec = std::move(ig_state);
                 }
                 llama_state_seq_capture_select(ctx_tgt, -1, nullptr, nullptr);
             }
@@ -16703,23 +16968,22 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec && !ingraph_on) {
+        if (spec && !ingraph_on && !spec_lost) {
             bool ok = spec_early_ok;
             LLAMA_HOSTPROF_SCOPE("srv.spec_process");
             if (!spec_processed_early) {
                 queue_tasks.yield_to_queue([&]() {
                     const int32_t from = std::max(spec_processed, handoff.done);
-                    ok = (spec_ranges || handoff_on)
-                        ? common_speculative_process_range(spec.get(), batch.view, from, batch.view.size() - from)
-                        : common_speculative_process(spec.get(), batch.view);
+                    ok = spec_try("batch", [&]() {
+                        return (spec_ranges || handoff_on)
+                            ? common_speculative_process_range(spec.get(), batch.view, from, batch.view.size() - from)
+                            : common_speculative_process(spec.get(), batch.view);
+                    });
                 });
             }
 
             if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
-
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                spec_drop_view(batch.view);
             }
         }
 
@@ -16739,7 +17003,9 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 joined = llama_prompt_warm_join(ctx_tgt);
                 pp_overlap_guard.active = false;
-                llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_GENERATION);
+                if (!spec_try("writing buffers", [&]() { llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_GENERATION); return true; })) {
+                    spec_drop_view(batch.view);
+                }
                 if (joined) {
                     joined = llama_prompt_warm_join(ctx_tgt);
                 }
@@ -16752,9 +17018,10 @@ private:
             // The deferred range was consumed above, even if the refill stayed synchronous.
             handoff.release();
             queue_tasks.yield_to_queue([&]() {
-                if (ctx_dft) {
-                    llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_GENERATION);
+                if (ctx_dft && !spec_try("writing buffers", [&]() { llama_set_decode_phase(ctx_dft, LLAMA_DECODE_PHASE_GENERATION); return true; })) {
+                    spec_drop_view(batch.view);
                 }
+                const server_spec_fail_test test(ctx_dft, "target buffers"); // it may reserve those of the drafter too
                 llama_set_decode_phase(ctx_tgt, LLAMA_DECODE_PHASE_GENERATION);
             });
         }
@@ -17638,11 +17905,13 @@ private:
                         selfcommit_sync_release();
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
-                        if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                        }
+                        if (!slot.prompt.draft_lost) {
+                            if (slot.ctx_dft) {
+                                GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            }
 
-                        common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+                            common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
+                        }
 
                         // the target state may come from an earlier wide round (copy mode): go back to where it was
                         // taken and queue the committed tokens in between for the replay pass
@@ -17736,9 +18005,16 @@ private:
                     common_speculative_set_accepted_real(spec.get(), slot.id, (int32_t) slot.spec_n_nat - 1);
                 }
                 if (q4s_tree_used && q4s_tr.leaf_committed) {
-                    if (!common_speculative_commit_tree_leaf(spec.get(), slot.id,
-                            slot.spec_tree_pos0 + (llama_pos) (q4s_tr.leaf_depth + 1),
-                            q4s_tr.leaf_tok, q4s_tr.leaf_depth, q4s_tr.leaf_col)) {
+                    bool committed = false;
+                    if (!slot.prompt.draft_lost) {
+                        spec_try_tree(slot, [&]() {
+                            committed = common_speculative_commit_tree_leaf(spec.get(), slot.id,
+                                    slot.spec_tree_pos0 + (llama_pos) (q4s_tr.leaf_depth + 1),
+                                    q4s_tr.leaf_tok, q4s_tr.leaf_depth, q4s_tr.leaf_col);
+                            return true;
+                        });
+                    }
+                    if (!committed) {
                         SLT_WRN(slot, "%s", "[Q4S-TREE] drafter leaf commit failed\n");
                     }
                 }
@@ -17897,7 +18173,7 @@ private:
                     }
                 }
                 if (tree_k >= 0) {
-                    if (!spec_tree1seq_commit_dft(slot, n_accepted + 1, off)) {
+                    if (!slot.prompt.draft_lost && !spec_try_tree(slot, [&]() { return spec_tree1seq_commit_dft(slot, n_accepted + 1, off); })) {
                         SLT_WRN(slot, "%s", "[TREE1SEQ] drafter feature commit failed\n");
                     }
                     if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
@@ -17968,7 +18244,7 @@ private:
                 // UZU-1T: the path's rows of x and the extension go to the drafter now; the target re-decodes those
                 // tokens ahead of the next anchor (no output rows), the last extension token is the new anchor
                 const auto & tp = leaf_won ? leaf_path : slot.spec_tree[tree_k];
-                if (!spec_tree_commit_dft(slot, tp, n_accepted + 1, tree_ext.size())) {
+                if (!slot.prompt.draft_lost && !spec_try_tree(slot, [&]() { return spec_tree_commit_dft(slot, tp, n_accepted + 1, tree_ext.size()); })) {
                     SLT_WRN(slot, "%s", "tree verify: drafter feature commit failed\n");
                 }
                 GGML_ASSERT(slot.spec_replay_prefix.empty());

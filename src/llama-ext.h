@@ -518,6 +518,9 @@ LLAMA_API void llama_set_next_prompt_rows(struct llama_context * ctx, int32_t n_
 // waits explicitly and returns false if the refill failed.
 LLAMA_API void llama_set_decode_phase_async(struct llama_context * ctx, enum llama_decode_phase phase);
 LLAMA_API bool llama_prompt_warm_join(struct llama_context * ctx);
+
+// whether the last error a step of this helper context threw was the failed refill of its target's expert cache (read once)
+LLAMA_API bool llama_target_refill_failed(struct llama_context * ctx);
 LLAMA_API bool llama_prompt_overlap_enabled(void);
 
 // Expert keep map parser (#217, --moe-keep-map): "N" (every layer) or a comma list of "L:N", "A-B:N", "*:N".
@@ -644,6 +647,14 @@ struct llama_logit_filter_row_view {
     const int32_t * ids       = nullptr;
     const float   * logits    = nullptr;
 };
+
+// after a failed decode: its compute buffers may be gone, so the next decode reserves them again
+LLAMA_API void llama_reserve_again(struct llama_context * ctx);
+
+// tests only: let the n-th decode (or buffer reserve) of this context from now on fail, 1 = the next one, 0 = off.
+// by_throw: it throws, as a reserve that does not fit; otherwise the decode returns -2
+LLAMA_API void    llama_test_fail_nth(struct llama_context * ctx, int32_t n, bool by_throw);
+LLAMA_API int32_t llama_test_fail_left(const struct llama_context * ctx); // 0 = it has failed, or off
 
 LLAMA_API bool llama_logit_filter_supported(const struct llama_context * ctx);
 LLAMA_API bool llama_set_logit_filter(struct llama_context * ctx, llama_seq_id seq_id, const struct llama_logit_filter_config * cfg);

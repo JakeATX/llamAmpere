@@ -589,6 +589,85 @@ static void run_draft_ring_restore(llama_model * model) {
     printf("DRAFT_RING_RESTORE PASS: window %u, prompt %d, checkpoint %zu bytes\n", window, n_prompt - 1, dft0.size());
 }
 
+// A failed decode of the drafter with two sequences whose accepted tokens wait for the next draft decode; only sequence 1
+// drafts in that round. Both have lost their waiting rows, so both must be reported, once. No sequence may stay marked for
+// drafting, also when the decode throws: the next round of another sequence would draft for it, too.
+static void run_draft_failure(llama_model * model) {
+    const std::string defer_before = common_get_env("LLAMA_SPEC_DEFER_CATCHUP");
+    const bool sequential_before = bookkeep_sequential;
+    common_set_env("LLAMA_SPEC_DEFER_CATCHUP", "1");
+    bookkeep_sequential = true;
+    for (const int fail : { 0, 1, 2 }) { // none, the decode returns an error, it throws
+        contexts ctx(model, { "draft failure", GGML_TYPE_F16, GGML_TYPE_F16 }, /*batch_size=*/ 64, COMMON_SPECULATIVE_TYPE_DRAFT_MTP,
+                /*ubatch_size=*/ 64, /*parallel=*/ 2, /*context_per_seq=*/ 512);
+        llama_tokens prompt;
+        for (llama_pos pos = 0; pos < 20; ++pos) {
+            prompt.push_back(token_at(pos));
+        }
+        for (llama_seq_id seq = 0; seq < 2; ++seq) {
+            common_speculative_begin(ctx.spec, seq, prompt);
+            process(ctx, prompt, 0, seq);
+        }
+        common_params_sampling greedy;
+        greedy.temp = 0.0f;
+        llama_tokens drafts[2];
+        const auto draft = [&](bool first, llama_pos pos) {
+            for (llama_seq_id seq = 0; seq < 2; ++seq) {
+                drafts[seq].clear();
+                auto & dp = common_speculative_get_draft_params(ctx.spec, seq);
+                dp = {};
+                dp.drafting = seq == 1 || first;
+                dp.pos0     = pos;
+                dp.id_last  = token_at(pos);
+                dp.prompt   = &prompt;
+                dp.result   = &drafts[seq];
+                dp.sampling = &greedy;
+            }
+            try {
+                common_speculative_draft(ctx.spec);
+            } catch (const std::exception &) {
+                return false;
+            }
+            return true;
+        };
+        // a round of both sequences, nothing accepted: the row of its first token waits in both
+        llama_pos pos = 20;
+        require(draft(true, pos) && !drafts[0].empty() && !drafts[1].empty(), "both sequences draft");
+        common_batch verify(ctx.tgt);
+        for (llama_seq_id seq = 0; seq < 2; ++seq) {
+            verify.add(token_at(pos), pos, seq, true);
+            for (size_t i = 0; i < drafts[seq].size(); ++i) {
+                verify.add(drafts[seq][i], pos + 1 + (llama_pos) i, seq, true);
+            }
+        }
+        require(llama_process(ctx.tgt, LLAMA_PROCESS_TYPE_DECODE, verify.get()) == 0, "verify decode");
+        require(common_speculative_process(ctx.spec, verify), "verify MTP process");
+        pos++;
+        for (llama_seq_id seq = 0; seq < 2; ++seq) {
+            common_speculative_accept(ctx.spec, seq, 0);
+            require(llama_memory_seq_rm(llama_get_memory(ctx.tgt), seq, pos, -1), "target rollback");
+            require(llama_memory_seq_rm(llama_get_memory(ctx.dft), seq, pos, -1), "draft rollback");
+        }
+        require(common_speculative_rows_lost(ctx.spec).empty(), "no rows are lost without a failure");
+
+        llama_test_fail_nth(ctx.dft, fail > 0 ? 1 : 0, fail == 2);
+        const bool returned = draft(false, pos);
+        require(returned == (fail != 2), "the failure is the one that was asked for");
+        require(llama_test_fail_left(ctx.dft) == 0, "the failure was used");
+        for (llama_seq_id seq = 0; seq < 2; ++seq) {
+            require(!common_speculative_get_draft_params(ctx.spec, seq).drafting, "no sequence stays marked for drafting");
+        }
+        const std::vector<llama_seq_id> lost = common_speculative_rows_lost(ctx.spec);
+        const std::vector<llama_seq_id> want = fail > 0 ? std::vector<llama_seq_id>{ 0, 1 } : std::vector<llama_seq_id>{};
+        require(lost == want, "every sequence whose rows were in the failed decode is reported");
+        require(common_speculative_rows_lost(ctx.spec).empty(), "lost rows are reported once");
+        require(fail > 0 || (drafts[0].empty() && !drafts[1].empty()), "only the sequence that asked gets a draft");
+    }
+    bookkeep_sequential = sequential_before;
+    common_set_env("LLAMA_SPEC_DEFER_CATCHUP", defer_before);
+    printf("PASS draft failure: lost rows of all sequences reported, none stays marked for drafting\n");
+}
+
 struct prefill_env_restore {
     std::string overlap = common_get_env("GGML_MTP_PREFILL_OVERLAP");
     std::string async = common_get_env("GGML_MTP_PREFILL_ASYNC");
@@ -5604,14 +5683,36 @@ int main(int argc, char ** argv) {
             return 0;
         }
         if (argc == 3 && std::strcmp(argv[1], "--save-model") == 0) {
+            // weights that give finite and changing text at any length: with random gates the recurrent state overflows
+            // after some 1,000 tokens
+            std::mt19937 rng(7);
+            for (const auto & [name, tensor] : model->tensors_by_name) {
+                if (tensor->type != GGML_TYPE_F32) {
+                    continue;
+                }
+                const auto has = [&](const char * part) { return name.find(part) != std::string::npos; };
+                std::normal_distribution<float> dist(0.0f, name == "token_embd.weight" ? 1.0f : name == "output.weight" ? 0.5f : 0.06f);
+                std::vector<float> data(ggml_nelements(tensor));
+                for (float & x : data) {
+                    x = has("scale") || has("norm") ? 1.0f : has(".bias") || has("ssm_a.") || string_ends_with(name, "ssm_a") ? 0.0f : dist(rng);
+                }
+                ggml_backend_tensor_set(tensor, data.data(), 0, ggml_nbytes(tensor));
+            }
             llama_model_saver saver(model);
             saver.add_kv_from_model();
             saver.add_tensors_from_model();
             gguf_set_val_u32(saver.gguf_ctx, "tokenizer.ggml.eos_token_id", 2);
+            gguf_set_val_u32(saver.gguf_ctx, saver.llm_kv(LLM_KV_POOLING_TYPE).c_str(), LLAMA_POOLING_TYPE_NONE);
             // Include the MTP block in the fixture's recurrent-layer metadata.
             const bool recurrent[] = { true, false, false };
             gguf_set_arr_data(saver.gguf_ctx, saver.llm_kv(LLM_KV_ATTENTION_RECURRENT_LAYERS).c_str(), GGUF_TYPE_BOOL, recurrent, 3);
             saver.save(argv[2]);
+            llama_model_free(model);
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--draft-failure-only") == 0) {
+            run_draft_failure(model);
             llama_model_free(model);
             llama_backend_free();
             return 0;

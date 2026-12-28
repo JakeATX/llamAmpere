@@ -787,11 +787,15 @@ struct server_prompt {
     // loop pass count active when this KV state was computed (0 = default / unset)
     int32_t loop_passes = 0;
 
+    // the draft model failed on this text: the draft context does not have it (never set in a cache entry)
+    bool draft_lost = false;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         lora_scales.clear();
         loop_passes = 0;
+        draft_lost  = false;
     }
 
     int n_tokens() const {
@@ -804,6 +808,7 @@ struct server_prompt {
             checkpoints,
             lora_scales,
             loop_passes,
+            draft_lost,
         };
     }
 };

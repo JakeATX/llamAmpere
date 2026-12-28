@@ -3829,6 +3829,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // Publish the backlink only after all throwing initialization has completed.
     if (compute_peer) {
         compute_peer->compute_peer = this;
+        if (auto * kv = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? llama_sj_kvarn_cache(compute_peer->memory.get()) : nullptr) {
+            kv->kv_tier_set_draft_room([target = compute_peer](ggml_backend_dev_t dev) { return target->draft_room(dev); });
+        }
         if (!model.no_alloc() && !hparams.vocab_only) {
             vram_ledger_attach_peer(compute_peer);
         }
@@ -6431,6 +6434,9 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     if (!sched_need_reserve) {
         return;
     }
+    if (test_fail_hit()) {
+        throw std::runtime_error("test: no room for the compute buffers");
+    }
     sampler_sig_reserved = sampler_signature(); // fork SAMPKEEP: the sampler set this reserve measures
     if (std::find(sampler_sigs_measured.begin(), sampler_sigs_measured.end(), sampler_sig_reserved) == sampler_sigs_measured.end()) {
         if (sampler_sigs_measured.size() >= 8) {
@@ -6853,6 +6859,14 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         }
     }
 
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer && !model.no_alloc() && n_tokens > 64 && !draft_pp_bytes.count(n_tokens)) {
+        // what the prompt graph needs by itself: the buffer it gets may be the larger one of the target
+        std::vector<size_t> bytes(backend_ptrs.size());
+        if (graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), true, bytes.data())) {
+            draft_pp_bytes[n_tokens] = std::move(bytes);
+        }
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(),
@@ -7041,6 +7055,59 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n", __func__, (t_end_us - t_start_us) / 1000.0,
                    ggml_backend_sched_get_n_copies(sched.get()));
     note_prompt_reserve();
+}
+
+bool llama_context::draft_buffer(ggml_backend_dev_t dev, size_t & need, size_t & held) const {
+    need = held = 0;
+    const llama_context * dft = compute_peer;
+    static const bool on = [] { const char * e = getenv("LLAMA_KV_TIER_DRAFT_ROOM"); return e && atoi(e) != 0; }();
+    // with an expert cache the prompt buffers take their memory from it
+    if (!on || !dft || dft->cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || dft->draft_pp_bytes.empty() || !dft->sched || !sched ||
+            moe_cache || sched_cache_mode != 0) {
+        return false;
+    }
+    // the rows of a prompt when memory is short: more rows are only taken when they fit
+    const uint32_t rows = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
+    auto it = dft->draft_pp_bytes.lower_bound(rows);
+    if (it == dft->draft_pp_bytes.end()) {
+        --it;
+    }
+    // both contexts share one buffer, so what either holds counts
+    size_t held_dft = 0;
+    for (size_t i = 0; i < dft->backend_ptrs.size() && i < it->second.size(); ++i) {
+        if (ggml_backend_get_device(dft->backend_ptrs[i]) == dev) {
+            need     += it->second[i];
+            held_dft += ggml_backend_sched_get_buffer_size(dft->sched.get(), dft->backend_ptrs[i]);
+        }
+    }
+    for (ggml_backend_t backend : backend_ptrs) {
+        if (!ub_loan_active && ggml_backend_get_device(backend) == dev) {
+            held += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        }
+    }
+    held = std::max(held, held_dft);
+    return true;
+}
+
+int64_t llama_context::draft_room(ggml_backend_dev_t dev) const {
+    size_t need = 0, held = 0;
+    return draft_buffer(dev, need, held) && need > held ? int64_t(need - held) : 0;
+}
+
+bool llama_context::draft_keeps_buffer() const {
+    bool any = false;
+    for (ggml_backend_t backend : backend_ptrs) {
+        auto dev = ggml_backend_get_device(backend);
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t need = 0, held = 0;
+        if (!draft_buffer(dev, need, held) || need + (1u << 20) < held) { // (a buffer may be rounded up)
+            return false;
+        }
+        any = any || need > 0;
+    }
+    return any;
 }
 
 // The first long prompt grows the compute buffers from the rows of the boot reserve to n_ubatch. On the host that is page-locked memory, 800 MiB for the mask
@@ -8293,6 +8360,35 @@ void llama_context::set_n_threads(int32_t n_threads, int32_t n_threads_batch) {
     cparams.n_threads_batch = n_threads_batch;
 }
 
+bool llama_context::test_fail_hit() {
+    return test_fail_n > 0 && --test_fail_n == 0;
+}
+
+void llama_test_fail_nth(llama_context * ctx, int32_t n, bool by_throw) {
+    ctx->test_fail_nth(n, by_throw);
+}
+
+int32_t llama_test_fail_left(const llama_context * ctx) {
+    return ctx->test_fail_left();
+}
+
+void llama_reserve_again(llama_context * ctx) {
+    ctx->reserve_again();
+}
+
+void llama_context::peer_reserve() {
+    static const bool fail_soft = [] { const char * e = getenv("LLAMA_SPEC_FAIL_SOFT"); return !(e && strcmp(e, "0") == 0); }();
+    try {
+        compute_peer->sched_reserve();
+    } catch (const std::exception & e) {
+        if (!fail_soft) {
+            throw;
+        }
+        compute_peer->reserve_again();
+        LLAMA_LOG_WARN("%s: no room for the buffers of the draft model now (%s): it tries again at its next step\n", __func__, e.what());
+    }
+}
+
 void llama_context::set_decode_phase(enum llama_decode_phase phase) {
     if (!pp_warm_async && !prompt_warm_join()) {
         throw std::runtime_error("expert cache refill failed");
@@ -8346,9 +8442,11 @@ void llama_context::set_decode_phase(enum llama_decode_phase phase) {
             if (reserve_early && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && compute_peer &&
                     compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer->sched &&
                     (compute_peer->sampler_reserve_check(), compute_peer->sched_need_reserve)) {
-                compute_peer->sched_reserve();
-                LLAMA_LOG_INFO("%s: helper scratch reserved before the expert cache build (%u rows)\n", __func__,
-                        compute_peer->sched_reserve_tokens);
+                peer_reserve();
+                if (!compute_peer->sched_need_reserve) {
+                    LLAMA_LOG_INFO("%s: helper scratch reserved before the expert cache build (%u rows)\n", __func__,
+                            compute_peer->sched_reserve_tokens);
+                }
             }
             if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
                 if (pp_warm_async) {
@@ -8561,7 +8659,7 @@ bool llama_context::prompt_warm_join() {
             }
             compute_peer->sampler_reserve_check();
             if (compute_peer->sched_need_reserve) {
-                compute_peer->sched_reserve();
+                peer_reserve();
             }
         }
         if (pp_overlap_pending_loan) {
@@ -14510,7 +14608,9 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     const size_t     seq_pend_n   = pending_seq_tokens.size();
     // Dynamic Tiered KV: revalidate an existing promoted reserve (rows > fit_floor) if live free VRAM
     // dropped below KV-tier's required headroom, so we step ub down before KV-TIER spills or shrinks Stage 3.
-    const bool kv_tier_reval = exact_fit && rows > fit_floor && kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n);
+    // Not when the draft model needs the whole shared buffer anyway: fewer rows free nothing, and both contexts would
+    // size it again in every round.
+    const bool kv_tier_reval = exact_fit && rows > fit_floor && !draft_keeps_buffer() && kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n);
     if (kv_tier_reval && ub_loan_active) {
         ub_loan_end();
     }
@@ -14648,6 +14748,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr &&
             rows > mtp_keep_rows && compute_peer->ink_loan_grown) {
         if (compute_peer->prompt_warm_running() && !compute_peer->prompt_warm_join()) {
+            pp_warm_failed_peer = true;
             throw std::runtime_error("expert cache refill failed");
         }
         if (compute_peer->ink_loan_grown) {
@@ -16231,6 +16332,12 @@ void llama_context::ub_loan_end() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (test_fail_n > 0 && !sched_need_reserve && test_fail_hit()) { // (with a reserve to do, that is the step that fails)
+        if (test_fail_throw) {
+            throw std::runtime_error("test: the decode failed");
+        }
+        return -2;
+    }
     if (!mtp_ahead.active && mtp_ahead.in_flight) {
         mtp_ahead_discard(GGML_MTP_AHEAD_MISS_NOT_ARMED);
     }
@@ -25217,6 +25324,14 @@ void llama_set_decode_phase_async(llama_context * ctx, enum llama_decode_phase p
 
 bool llama_prompt_warm_join(llama_context * ctx) {
     return ctx ? ctx->prompt_warm_join() : true;
+}
+
+bool llama_context::take_target_refill_failed() {
+    return std::exchange(pp_warm_failed_peer, false);
+}
+
+bool llama_target_refill_failed(llama_context * ctx) {
+    return ctx && ctx->take_target_refill_failed();
 }
 
 bool llama_prompt_overlap_enabled(void) {

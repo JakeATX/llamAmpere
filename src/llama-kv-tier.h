@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -2015,6 +2016,7 @@ public:
         bool                  soft_ceiling_relaxed = false; // GH #233: true once soft ceiling relaxed on Stage 2 veto/failure
         bool                  explicit_full_gpu_kv = false; // GH #230: true when --kv-gpu-tokens >= n_ctx explicitly requests full GPU KV
         int64_t               floor_cells          = 0;     // per-entry floor override (0 = use cfg.floor_cells)
+        bool                  draft_room_off       = false; // the card is too small to keep the draft model's room
         bool                  tight_cutover        = false; // a cutover was refused: floor_cells may be a smaller one, the peak may borrow from the reserve
         int64_t               window_cells      = -1;    // M1-R13: winning per-entry window paired with floor_cells (-1 = use caller window)
         bool                  lsa_active        = false; // M1-R11: true iff at least one layer on this buffer uses LSA
@@ -2088,6 +2090,10 @@ public:
     // M1: Associate each physical CUDA device with its owning ggml_backend for stream-scoped sync.
     void bind_backend(ggml_backend_device * dev, ggml_backend * be);
 
+    // Returns the bytes on a device that the draft model's prompt buffer needs beyond what is allocated now.
+    // evaluate() plans the move to host memory without them.
+    void set_draft_room(std::function<int64_t(ggml_backend_device *)> fn) { draft_room_fn = std::move(fn); }
+
     // B2: Called at ubatch boundaries (prepare / update) outside graph capture.
     // Returns false if physical backing for `groups_needed` could NOT be secured (caller must reject ubatch!).
     bool evaluate(int64_t kv_size_cells, int64_t n_kv_cells, uint32_t n_sealed_records,
@@ -2139,6 +2145,7 @@ private:
     }
 
     std::vector<entry>        entries;
+    std::function<int64_t(ggml_backend_device *)> draft_room_fn;
     int64_t                   host_avail_override_ = INT64_MIN;
     int64_t                   free_vram_override_  = INT64_MIN;
     int                       late_cutover_test_   = -1;

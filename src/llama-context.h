@@ -231,9 +231,14 @@ struct llama_context {
 
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
     void set_decode_phase(enum llama_decode_phase phase);
+
+    void    reserve_again() { sched_need_reserve = true; } // after a step that failed: its buffers may be gone
+    void    test_fail_nth(int32_t n, bool by_throw) { test_fail_n = n; test_fail_throw = by_throw; }
+    int32_t test_fail_left() const { return test_fail_n; }
     // PP-1: generation phase with the expert cache refill on a helper thread (LLAMA_PP_OVERLAP=1)
     void set_decode_phase_async(enum llama_decode_phase phase);
     bool prompt_warm_join();
+    bool take_target_refill_failed();
     bool prompt_warm_running() const { return pp_warm_thread.joinable(); }
     LLAMA_API size_t moe_cache_bytes() const;
     bool moe_cache_xbyte_row_stats(uint64_t * misses, uint64_t * bytes, uint64_t * lookups, int32_t n_rows) const; // [XBYTE]
@@ -1089,6 +1094,14 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // reserves the buffers of the draft model that shares this context's; without room for them it does so at its next decode
+    void peer_reserve();
+
+    // tests only (llama_test_fail_nth)
+    bool test_fail_hit();
+    int32_t test_fail_n     = 0;
+    bool    test_fail_throw = false;
     // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
     bool sched_stream_released = false;
     // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()
@@ -1325,6 +1338,13 @@ private:
     uint32_t ub_peer_rows = 0;     // the helper's prompt rows while the loan is out (= the rows it was measured at)
     int      ub_peer_tries = 0;    // failed measurements (3 = give up for this context)
     bool ub_peer_need_measure(uint32_t rows);
+    // draft context: bytes per backend its prompt graph needs, by rows
+    std::map<uint32_t, std::vector<size_t>> draft_pp_bytes;
+    // target context: what the draft context's prompt graph needs on the device and what both hold there now (one shared
+    // buffer); false = no draft context, or its memory comes from the expert cache
+    bool draft_buffer(ggml_backend_dev_t dev, size_t & need, size_t & held) const;
+    int64_t draft_room(ggml_backend_dev_t dev) const; // bytes still missing for it
+    bool draft_keeps_buffer() const;                  // the draft context needs all of the shared buffer
     uint32_t dynamic_ubatch_rows = 0;
     int64_t dynamic_ubatch_pp_check_us = 0;
     // per-backend compute buffer bytes and rows of the last prompt-sized reserve (LLAMA_UB_LADDER_HOLD)
@@ -1558,6 +1578,7 @@ private:
     std::atomic<bool> pp_warm_pools_sized{false};
     std::atomic<bool> pp_warm_done{false};
     std::atomic<bool> pp_warm_failed{false};
+    bool pp_warm_failed_peer = false; // a step of this helper context found the refill of its target failed
     std::atomic<bool> pp_warm_overlap_held{false};
     bool pp_warm_async = false;
     bool pp_overlap_pending_loan = false;

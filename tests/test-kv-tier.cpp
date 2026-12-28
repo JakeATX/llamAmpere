@@ -161,6 +161,21 @@ static void test_vram_band_and_hard_caps() {
     // eff_reserve must NEVER drop below hard_floor (1,024 MiB on 24 GB).
     llama_kv_tier_vram_band(1024 * MiB, 1024 * MiB, 1600 * MiB, 24576 * MiB, false, &eff_r, &eff_s);
     CHECK(eff_r >= 1024 * MiB);
+
+    // Fixed values for given free memory; the test on the card below reads the reserve from the tier and does not repeat them.
+    // A 24 GB card that reports 24,111 MiB: floor 559 MiB. With 3,000 MiB free that is the reserve without a display (500
+    // asked), 1,024 with one; with 1,600 free half of the 1,344 MiB behind the slack.
+    CHECK(llama_kv_tier_hard_reserve(24111 * MiB, true) == 559 * MiB);
+    llama_kv_tier_vram_band(500 * MiB, 1024 * MiB, 3000 * MiB, 24111 * MiB, true, &eff_r, &eff_s);
+    CHECK(eff_r == 559 * MiB && eff_s == 1024 * MiB);
+    llama_kv_tier_vram_band(1024 * MiB, 1024 * MiB, 3000 * MiB, 24111 * MiB, false, &eff_r, &eff_s);
+    CHECK(eff_r == 1024 * MiB && eff_s == 1024 * MiB);
+    llama_kv_tier_vram_band(1024 * MiB, 1024 * MiB, 1600 * MiB, 24111 * MiB, false, &eff_r, &eff_s);
+    CHECK(eff_r == 672 * MiB && eff_s == 672 * MiB);
+    // less free than reserve and hysteresis: 800 MiB free, 400 for the work, 136 of the rest hysteresis
+    int64_t eff_h = 0;
+    llama_kv_tier_calibrate_triggers(559 * MiB, 256 * MiB, 800 * MiB, false, &eff_r, &eff_h);
+    CHECK(eff_r == 264 * MiB && eff_h == 136 * MiB);
 }
 
 static void test_stage1_triggers_and_hysteresis() {
@@ -4219,7 +4234,17 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
     CHECK(buf != nullptr);
 
-    // Case (a): Post-drafter free VRAM drops < 1,024 MiB before Stage 1 grows past boot_groups (128).
+    // 1,024 MiB on a card that reports 24,576 MiB, less on one that reports less: read it once the free memory is known
+    // and hang every amount below on it
+    const auto reserve_of = [](const llama_kv_tier_runtime & rt) {
+        const int64_t r = rt.get_entries()[0].synced_hard_reserve;
+        printf("  reserve %.1f MiB of %.1f, %.1f free\n", r / double(MiB), rt.get_entries()[0].total_vram / double(MiB),
+                rt.get_entries()[0].baseline_free / double(MiB));
+        CHECK(r >= 500 * MiB && r <= 1024 * MiB);
+        return r;
+    };
+
+    // Case (a): Post-drafter free VRAM drops below the reserve before Stage 1 grows past boot_groups (128).
     // Explicit --kv-gpu-tokens 32768 ceiling must reconcile baseline_free + hard_reserve and enter Stage 2 cleanly.
     {
         llama_kv_tier_runtime rt;
@@ -4228,14 +4253,14 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
                 /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
                 llama_kv_tier_ceiling_kind::user_explicit));
         CHECK(rt.get_entries()[0].boot_groups == 128);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        const int64_t reserve = reserve_of(rt);
 
-        rt.set_test_overrides(32768, 8192, 48 * GiB, /*ceiling_explicit=*/true, /*free_vram_override=*/1000 * MiB);
+        rt.set_test_overrides(32768, 8192, 48 * GiB, /*ceiling_explicit=*/true, /*free_vram_override=*/reserve - 24 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 33280, 256, 260, 1, 8192, 128, 4864));
         CHECK(rt.any_hybrid());
-        CHECK(rt.get_entries()[0].baseline_free == 1000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve >= 320 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve < 1024 * MiB);
+        CHECK(rt.get_entries()[0].baseline_free == reserve - 24 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve >= 128 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve < reserve);
         CHECK(rt.reset(128));
         CHECK(rt.get_entries()[0].boot_groups == 0);
     }
@@ -4252,27 +4277,53 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        const int64_t reserve = reserve_of(rt);
 
         CHECK(rt.ensure_groups(192));
         CHECK(rt.get_entries()[0].mapped_groups == 192);
         CHECK(rt.get_entries()[0].boot_groups == 0);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1600 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == reserve);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1150 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 126 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == reserve);
         CHECK(rt.reset(128));
     }
 
-    // Case (b) with LLAMA_KV_TIER_LATE_CUTOVER: the same freeze, and at 1150 MiB free (above the 1024 MiB reserve, the
+    // Case (c): 576 MiB above the reserve are free, of which the draft model still needs 450: planned like 126 MiB, so
+    // Stage 1 ends here. The baseline is what is really free. The reserve depends on the card's size (1024 or 559 MiB).
+    {
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128,
+                /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
+                /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                llama_kv_tier_ceiling_kind::auto_soft));
+        int64_t room = 0;
+        rt.set_draft_room([&](ggml_backend_device * dev) { return dev == p.dev ? room : 0; });
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
+        CHECK(rt.ensure_groups(192));
+        const int64_t reserve = reserve_of(rt);
+
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(!rt.any_hybrid());
+        room = 450 * MiB;
+        CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
+        CHECK(rt.any_hybrid());
+        CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
+        CHECK(!rt.get_entries()[0].draft_room_off);
+        CHECK(rt.reset(128));
+    }
+
+    // Case (b) with LLAMA_KV_TIER_LATE_CUTOVER: the same freeze, and at 126 MiB above the reserve (the
     // whole 320-record cache fits above it, no growth step can fail) the late policy keeps Stage 1
     // and never ratchet downward during further Stage 1 growth or VRAM pressure.
     {
@@ -4286,23 +4337,23 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        const int64_t reserve = reserve_of(rt);
 
         CHECK(rt.ensure_groups(192));
         CHECK(rt.get_entries()[0].mapped_groups == 192);
         CHECK(rt.get_entries()[0].boot_groups == 0);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1600 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == reserve);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/1150 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 126 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
-        CHECK(rt.get_entries()[0].synced_hard_reserve == 1024 * MiB);
+        CHECK(rt.get_entries()[0].synced_hard_reserve == reserve);
         CHECK(rt.reset(128));
     }
 
