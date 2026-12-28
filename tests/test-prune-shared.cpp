@@ -122,13 +122,13 @@ int main(int argc, char ** argv) {
     const auto next = [&](const uint32_t n) { rng = rng*1664525u + 1013904223u; return (rng >> 8) % n; };
     const auto token = [&](const int seq, const int pos) { return ids.empty() ? (llama_token) next((uint32_t) n_vocab) : ids[seq*2048 + pos]; };
 
-    // exact: the same kernels on both sides
-    const auto report = [&](const std::string & what, const bool ok, const comparison & c, const bool exact) {
-        const bool good = ok && c.n > 0 && (exact ? c.rel_max <= 1e-5 && c.n_top == c.n :
-            ids.empty() ? c.rel_max <= 1e-3 : c.kl_sum/c.n <= 1e-4 && c.kl_max <= 1e-2);
+    // limit 0: the same kernels on both sides
+    const auto report = [&](const std::string & what, const bool ok, const comparison & c, const double limit) {
+        const bool good = ok && c.n > 0 && (limit == 0.0 ? c.rel_max <= 1e-5 && c.n_top == c.n :
+            ids.empty() ? c.rel_max <= limit : c.kl_sum/c.n <= 1e-4 && c.kl_max <= 1e-2);
         bad += !good;
-        printf("%s: %s: %d output rows, KL mean %.6f max %.6f, largest relative logit difference %.7f, same top token in %d, same bits in %d\n",
-                good ? "ok  " : "FAIL", what.c_str(), c.n, c.kl_sum/std::max(c.n, 1), c.kl_max, c.rel_max, c.n_top, c.n_same);
+        printf("%s: %s: %d output rows, KL mean %.6f max %.6f, largest relative logit difference %.7f (limit %.7f), same top token in %d, same bits in %d\n",
+                good ? "ok  " : "FAIL", what.c_str(), c.n, c.kl_sum/std::max(c.n, 1), c.kl_max, c.rel_max, std::max(limit, 1e-5), c.n_top, c.n_same);
         fflush(stdout);
     };
     const auto make_ctx = [&](const int n_seq, const bool unified, const uint32_t n_ubatch) {
@@ -157,7 +157,7 @@ int main(int argc, char ** argv) {
         for (int i = 0; ok && i < n; ++i) {
             c.add(got[0].at(i), got[1].at(i));
         }
-        report("one-bit masks against F16 masks, " + std::to_string(n) + " rows in a batch", ok, c, true);
+        report("one-bit masks against F16 masks, " + std::to_string(n) + " rows in a batch", ok, c, 0.0);
     }
     if (g_bits == 0 && ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr) {
         printf("FAIL: no batch had one-bit masks\n");
@@ -167,14 +167,15 @@ int main(int argc, char ** argv) {
     for (const int kind : { 1, 2, 3, 4, -2, -4 }) { // below zero: one stream for all sequences
         const int n_seq = std::abs(kind);
         for (const uint32_t n_ubatch : { 512u, 96u }) {
-            llama_context_ptr ctx[3]; // every row in every layer, the output rows, the output rows repeated
+            // every row in every layer, the output rows, the output rows repeated, and every row again in batches of 24 and of 8 rows
+            llama_context_ptr ctx[5];
             bool ok = true;
-            for (int k = 0; k < 3; ++k) {
-                set_env("LLAMA_PRUNE_SHARED", k == 0 ? "0" : k == 1 ? "2" : "3");
-                ctx[k] = make_ctx(n_seq, kind < 0, n_ubatch);
+            for (int k = 0; k < 5; ++k) {
+                set_env("LLAMA_PRUNE_SHARED", k == 1 ? "2" : k == 2 ? "3" : "0");
+                ctx[k] = make_ctx(n_seq, kind < 0, k < 3 ? n_ubatch : k == 3 ? 24 : 8);
                 ok = ok && ctx[k];
             }
-            comparison c[3];
+            comparison c[5];
             for (int round = 0; ok && round < 6; ++round) {
                 // two batches a round, the second behind the first; the last round has more than 64 outputs of each sequence
                 std::vector<row> part[2];
@@ -189,16 +190,16 @@ int main(int argc, char ** argv) {
                         }
                     }
                 }
-                logits_map got[3];
+                logits_map got[5];
                 for (int b = 0; ok && b < 2; ++b) {
-                    for (int k = 0; k < 3; ++k) {
+                    for (int k = 0; k < 5; ++k) {
                         if (b == 0) {
                             llama_memory_clear(llama_get_memory(ctx[k].get()), true);
                         }
                         ok = ok && run(ctx[k].get(), part[b], false, got[k], n_vocab);
                     }
                     for (const auto & [i, w] : got[0]) {
-                        for (int k = 1; ok && k < 3; ++k) {
+                        for (int k = 1; ok && k < 5; ++k) {
                             c[k].add(w, got[k].at(i));
                         }
                     }
@@ -208,8 +209,11 @@ int main(int argc, char ** argv) {
                 }
             }
             const std::string what = std::to_string(n_seq) + " sequences" + (kind < 0 ? " in one stream" : "") + ", n_ubatch " + std::to_string(n_ubatch);
-            report(what + ", output rows repeated against all rows", ok, c[2], true);
-            report(what + ", output rows against all rows", ok, c[1], false);
+            report(what + ", output rows repeated against all rows", ok, c[2], 0.0);
+            // fewer rows run on other kernels, and these round differently: the difference may be as large as that of other batch widths with nothing
+            // left out. Twice, as both are the largest of some hundred rows; never above 0.005
+            const double width = std::max(c[3].rel_max, c[4].rel_max);
+            report(what + ", output rows against all rows", ok, c[1], std::min(std::max(2*width, 1e-3), 5e-3));
         }
     }
     if (g_pruned < 2) { // a line for one stream and one for several
