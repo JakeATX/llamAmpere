@@ -1,5 +1,6 @@
 import pytest
 import requests
+import threading
 import time
 import random
 
@@ -687,6 +688,50 @@ def test_n_probs_post_backend_sampling():
 
         for (aa, bb) in zip(a["top_probs"], b["top_probs"]):
             verify_token(aa, bb)
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_n_probs_beside_backend_sampling(stream):
+    """A request keeps its candidates while another request in the same batch samples on the backend."""
+    global server
+    server.n_ctx = 4096
+    server.n_predict = -1
+    server.backend_sampling = True
+    server.start()
+
+    writing = threading.Event()
+
+    def write():
+        for _ in server.make_stream_request("POST", "/completion", data={
+            "prompt": "Once upon a time", "n_predict": 1500, "temperature": 0.0, "ignore_eos": True,
+            "backend_sampling": True, "stream": True,
+        }):
+            writing.set()
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    assert writing.wait(60)
+
+    n_predict = 32
+    data = {
+        "prompt": "I believe the meaning of life is", "n_predict": n_predict, "temperature": 0.0, "ignore_eos": True,
+        "n_probs": 10, "stream": stream,
+    }
+    if stream:
+        toks = [tok for chunk in server.make_stream_request("POST", "/completion", data=data)
+                if not chunk["stop"] for tok in chunk.get("completion_probabilities", [])]
+    else:
+        res = server.make_request("POST", "/completion", data=data)
+        assert res.status_code == 200
+        toks = res.body["completion_probabilities"]
+    both = writer.is_alive()
+    writer.join()
+
+    assert both, "the other request ended too early, nothing was tested"
+    assert len(toks) == n_predict
+    for tok in toks:
+        assert len(tok["top_logprobs"]) == 10
+        assert tok["top_logprobs"][0]["id"] == tok["id"]  # greedy: the best candidate of this row is the token
+
 
 @pytest.mark.parametrize("tokenize,openai_style", [(False, False), (False, True), (True, False), (True, True)])
 def test_logit_bias(tokenize, openai_style):
