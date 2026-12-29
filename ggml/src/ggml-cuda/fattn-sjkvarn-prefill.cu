@@ -268,6 +268,7 @@ struct fattn_sj_kvarn_prefill_plan {
     int    work_q           = 0;
     size_t parts_bytes      = 0;     // work_q*n_head*256 floats
     size_t meta_bytes       = 0;     // work_q*n_head float2
+    int    part_segs        = 0;     // chunks by the kernel with F32 sums (GGML_CUDA_AMP_SJP_CHUNK): room for so many sets of these two, 0 = generic kernel, one set
     // [I8SJ] unless GGML_CUDA_FA_I8QK=0, the group's attention runs the int8-QK kernel (fattn-i8qk.cu) on the expanded f16 K/V
     // (not chunked plans: the int8 kernel writes no partials). Its int8 K takes n_kv*256 bytes per KV head of the group
     // behind the output temporary; the head grouping counts those bytes, so the scratch stays within the same budget.
@@ -282,6 +283,24 @@ struct fattn_sj_kvarn_prefill_plan {
     size_t lse_offset       = 0;
     size_t reserve          = 0;     // 4/4: the most scratch any n_kv up to this one can ask for
 };
+
+// The generic kernel adds up a chunk of the cache in F16. With this the prompt kernel with F32 sums (amp-fa.cuh) takes the chunks. GGML_CUDA_AMP_SJP_CHUNK=1 on, 0 off (default)
+static bool fattn_sj_prefill_chunk_f32(const int device, const ggml_tensor * dst) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_AMP_SJP_CHUNK");
+        return e && atoi(e) != 0;
+    }();
+    const ggml_tensor * M = dst->src[3];
+    if (!on || M == nullptr || dst->src[4] != nullptr || (M->type != GGML_TYPE_F16 && !(M->type == GGML_TYPE_I32 && ggml_cuda_amp_fa_mask_bits(device)))) {
+        return false;
+    }
+    for (int i = 7; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i] != nullptr) {
+            return false; // picked cells, log-sum-exp: not in that kernel
+        }
+    }
+    return true;
+}
 
 static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int device, const ggml_tensor * dst) {
     fattn_sj_kvarn_prefill_plan p;
@@ -377,7 +396,11 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
         while (work_q > 64 && acc_meta_bytes + work_q*per_query > budget/2) {
             work_q = GGML_PAD(work_q/2, 64);
         }
-        const size_t fixed = acc_meta_bytes + size_t(work_q)*per_query;
+        // F32 sums: one head and 128 tokens a block, split by keys where that fills the card better and a quarter of the budget holds the sums
+        const bool f32 = fattn_sj_prefill_chunk_f32(device, dst);
+        const int  segs = f32 ? ggml_cuda_amp_fa_segs((work_q + 127)/128*int64_t(n_head), std::max(1, ggml_cuda_info().devices[device].nsm), 1 << 20,
+                int64_t(work_q*per_query), int64_t(budget/4)) : 1;
+        const size_t fixed = acc_meta_bytes + segs*size_t(work_q)*per_query;
         const size_t kv_bytes_per_token = size_t(K->ne[2])*2*256*sizeof(half);
         int64_t chunk_kv = fixed < budget ? int64_t((budget - fixed)/kv_bytes_per_token/256*256) : 0;
         if (force_chunk_kv > 0) {
@@ -388,8 +411,9 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
             p.chunked = true;
             p.chunk_kv = int(std::min<int64_t>(chunk_kv, n_kv));
             p.work_q = int(work_q);
-            p.parts_bytes = size_t(work_q)*n_head*256*sizeof(float);
-            p.meta_bytes = size_t(work_q)*n_head*sizeof(float2);
+            p.part_segs = f32 ? segs : 0;
+            p.parts_bytes = segs*size_t(work_q)*n_head*256*sizeof(float);
+            p.meta_bytes = segs*size_t(work_q)*n_head*sizeof(float2);
             p.heads_per_group = K->ne[2];
             p.kv_elements_per_head = size_t(p.chunk_kv)*256;
             p.kv_elements = p.kv_elements_per_head*K->ne[2];
@@ -554,6 +578,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
         float2 * acc_meta = (float2 *) (tail + GGML_PAD(plan.parts_bytes, 128) + GGML_PAD(plan.meta_bytes, 128));
         float  * acc      = (float *) dst->data;
         const ggml_tensor * mask = dst->src[3];
+        bool f32 = plan.part_segs > 0;
         for (int c0 = 0; c0 < n_kv; c0 += chunk_kv) {
             const int cn = std::min(chunk_kv, n_kv - c0);
             const size_t elements = size_t(cn)*256*heads;
@@ -622,6 +647,21 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
                 out.buffer = nullptr;
                 out.view_src = nullptr;
                 out.view_offs = 0;
+                const size_t row0 = size_t(q0)*n_head;
+                if (f32) {
+                    ggml_tensor plain = out; // as in fattn_sj_prefill_amp_fa: without the slots of the packed cache
+                    for (int i = 4; i < GGML_MAX_OP_PARAMS/(int) sizeof(int32_t); ++i) {
+                        ggml_set_op_params_i32(&plain, i, 0);
+                    }
+                    const ggml_cuda_amp_fa_part part = { parts, meta, plan.part_segs };
+                    f32 = ggml_cuda_amp_fa_try(ctx, &plain, nullptr, nullptr, &part);
+                    GGML_ASSERT(f32 || (c0 == 0 && q0 == 0)); // what it declines (a switch, a bias) is the same for all launches of a node
+                    if (f32) {
+                        ggml_cuda_amp_fa_chunk_add(part, acc + row0*256, acc_meta + row0, qn*n_head, c0 == 0, ctx.stream());
+                        q0 += qn;
+                        continue;
+                    }
+                }
                 ggml_cuda_flash_attn_ext_set_rows_window(q0, c0); // src[8] rows hold node cells for all queries
                 if (trellis && gqa == 12 && ggml_cuda_sj_kvarn_gqa12_enabled()) {
                     ggml_cuda_flash_attn_ext_mma_f16_partial_case<256, 256, 16, 4>(ctx, &out, parts, meta);
@@ -629,13 +669,17 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
                     ggml_cuda_sj_kvarn_prefill_partial(ctx, &out, parts, meta);
                 }
                 ggml_cuda_flash_attn_ext_set_rows_window(0, 0);
-                const size_t row0 = size_t(q0)*n_head;
                 ggml_cuda_sj_kvarn_prefill_accumulate(parts, meta, acc + row0*256, acc_meta + row0,
                     int(qn*n_head), c0 == 0, ctx.stream());
                 q0 += qn;
             }
         }
         ggml_cuda_sj_kvarn_prefill_normalize(acc, acc_meta, acc, int(Q->ne[1]*n_head), ctx.stream());
+        static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+        if (!logged[f32].test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[SJP_CHUNK] prompt attention in chunks of %d of %d cells (%d x %d query heads, %d tokens, %d at a time), %s sums, %d pieces; GGML_CUDA_AMP_SJP_CHUNK\n",
+                    chunk_kv, n_kv, heads, gqa, (int) Q->ne[1], plan.work_q, f32 ? "F32" : "F16", std::max(1, plan.part_segs));
+        }
         return true;
     }
 
