@@ -1387,6 +1387,8 @@ target_include_directories(test-graph-share-class PRIVATE ${PROJECT_SOURCE_DIR}/
 llama_build_and_test(test-head-topk-match.cpp)   # [HEADTOPK] LM-head -> top-k graph matcher (CPU only)
 target_include_directories(test-head-topk-match PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_build_and_test(test-ai65nl-cpu.cpp)
+# AIT4V and AIT5V weights in host memory: MUL_MAT and MUL_MAT_ID against the decoded weights
+llama_build_and_test(test-aitv-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 llama_build_and_test(test-gguf-typemap.cpp)   # [TYPEMAP] upstream on-disk type IDs mapped at load (CPU only)
 

@@ -571,7 +571,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;   // AI+ tile layout: CUDA only
             }
-            if (src0->type == GGML_TYPE_AIT5V_U2_512) {
+            if (ggml_is_aitv(src0->type)) {
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                        src0->ne[2] == 1 && src0->ne[3] == 1 &&
                        src0->ne[0] > 0 && src0->ne[0] % AIT5V_BLOCK_K == 0 && src0->ne[1] % AIT5V_SLAB_ROWS == 0;
@@ -629,7 +629,7 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 // opt-in EXL3 expert matmul (GGML_CPU_EXL3=1)
                 return ggml_cpu_exl3_enabled() && ggml_cpu_exl3_supported(op);
             }
-            if (src0->type == GGML_TYPE_AIT5V_U2_512) {
+            if (ggml_is_aitv(src0->type)) {
                 const struct ggml_tensor * ids = op->src[2];
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                        ids != nullptr && ids->type == GGML_TYPE_I32 && src0->ne[3] == 1 &&
