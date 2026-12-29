@@ -38,6 +38,14 @@ template <int DK, int QR> struct layout {
     static_assert(DK % 32 == 0 && QR <= NS && bytes <= 102400);  // the most a block may have on 8.6
 };
 
+// The same value, but not known to be the same: what is derived from it is computed in place. Without it the parts of the addresses of the copies and of
+// the mask are taken out of the loop over the tiles, where the products have every register, and end up on the stack.
+static __device__ __forceinline__ int in_place(const int x) {
+    int y;
+    asm volatile("mov.b32 %0, %1;" : "=r"(y) : "r"(x));
+    return y;
+}
+
 // SUMS: 0 = F32 sums, else P V in F16 within a key tile (cards that add in F32 at half the rate). AHEAD: fragments of K or V loaded ahead of their
 // products, the products of as many are issued after the token has gone
 template <int DK, int QR, int SUMS, int AHEAD>
@@ -48,7 +56,7 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_wide_prompt(const amp_fa_
     using M = layout<DK, QR>;
     constexpr int NS = M::NS, NV = DVH/16; // steps along the channels of K, of V
     extern __shared__ __align__(16) char mem[];
-    const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2), gtid = tid % GT;
+    const int tid = threadIdx.x, lane = tid % 32, warp = tid/32, grp = warp/(NW/2);
     const int g = lane/4, t = lane%4, r8 = lane%8, m4 = lane/8;
     const int strip = warp/2, half_of = warp%2;
     const int h = blockIdx.y, hkv = h/a.gqa, q0 = blockIdx.x*BQ + strip*16 + g; // rows q0 and q0 + 8
@@ -63,15 +71,16 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_wide_prompt(const amp_fa_
         }
     };
     const auto load = [&](const int v, const int j) {
-        const uint32_t piece = 16*(gtid % 64), r0 = gtid/64;
+        const int at = in_place(tid) % GT, hk = in_place(hkv);
+        const uint32_t piece = 16*(at % 64), r0 = at/64;
         const uint32_t nb = v ? (uint32_t) a.v_nb1 : (uint32_t) a.k_nb1;
-        const uint64_t b  = v ? (uint64_t) a.V + hkv*a.v_nb2 : (uint64_t) a.K + hkv*a.k_nb2;
+        const uint64_t b  = v ? (uint64_t) a.V + hk*a.v_nb2 : (uint64_t) a.K + hk*a.k_nb2;
         if (v) {
             copy(sp(mem + M::v) + r0*M::v_row + piece, mad(j*BN + r0, nb, b + piece), nb, std::integral_constant<int, M::v_row>(), std::integral_constant<int, GT/64>());
         } else {
             copy(sp(mem + M::k) + r0*M::k_row + piece, mad(j*BN + r0, nb, b + piece), nb, std::integral_constant<int, M::k_row>(), std::integral_constant<int, GT/64>());
             if constexpr (DK == 576) {
-                const uint32_t piece8 = 1024 + 16*(gtid % 8), r8k = gtid/8;
+                const uint32_t piece8 = 1024 + 16*(at % 8), r8k = at/8;
                 copy(sp(mem + M::k) + r8k*M::k_row + piece8, mad(j*BN + r8k, nb, b + piece8), nb, std::integral_constant<int, M::k_row>(), std::integral_constant<int, GT/8>());
             }
         }
@@ -195,13 +204,14 @@ __launch_bounds__(NT, 1) static __global__ void amp_fa_wide_prompt(const amp_fa_
             cp_commit();
         }
         if (half_of == 0 && fl[j] == 2) { // the mask goes into one of the halves
+            const int id = in_place(tid), q_at = blockIdx.x*BQ + id/64*16 + id % 32/4; // q0
 #pragma unroll
             for (int i = 0; i < BN/8; ++i) {
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {
                     float2 x = make_float2(0.0f, 0.0f);
-                    if (q0 + 8*u < a.n_q) {
-                        x = __half22float2(mask2(a, q0 + 8*u, j*BN + i*8 + 2*t));
+                    if (q_at + 8*u < a.n_q) {
+                        x = __half22float2(mask2(a, q_at + 8*u, j*BN + i*8 + 2*t));
                     }
                     C[i][2*u + 0] += x.x*L2E;
                     C[i][2*u + 1] += x.y*L2E;
