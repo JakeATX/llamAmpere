@@ -1171,18 +1171,6 @@ static __device__ __forceinline__ void otf_decode_w_kg(
         const int p_lo = kg * 16 + 2 * t;
         const int p_hi = p_lo + 8;
         a_out[kg * 32 + lane] = make_uint4(dec_quad(r0, p_lo), dec_quad(r1, p_lo), dec_quad(r0, p_hi), dec_quad(r1, p_hi));
-    } else if constexpr (FMT == FMT_25V2) {
-        const uint32_t * bw = reinterpret_cast<const uint32_t *>(w_smem);
-        auto dec_pair = [&](int r, int p0) -> uint32_t {
-            const int bit = p0 * 5, wi = bit >> 5, sh = bit & 31;
-            const uint32_t lo = bw[wi * 16 + r];
-            const uint32_t hi = (sh == 0) ? 0u : bw[(wi + 1) * 16 + r];
-            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
-            return ih4_alt_25v2_q4(u, u >> 5);
-        };
-        const int p_lo = kg * 16 + 2 * t;
-        const int p_hi = p_lo + 8;
-        a_out[kg * 32 + lane] = make_uint4(dec_pair(r0, p_lo), dec_pair(r1, p_lo), dec_pair(r0, p_hi), dec_pair(r1, p_hi));
     }
 }
 
