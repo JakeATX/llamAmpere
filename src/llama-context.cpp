@@ -21778,32 +21778,44 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const char * v = getenv("LLAMA_MOE_ARENA_RUNS");
             return v && atoi(v) != 0;
         }();
-        for (int64_t e = 0; e < src->ne[2]; ++e) {
-            if (used[e]) {
-                if (from_cache && lctx->moe_cache->copy_experts(backend, src, dst, e, e) > 0) {
-                    g_pp_cache_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
-                } else if (arena_runs && !ink_tsplit && !from_cache) {
-                    int64_t n = 1;
-                    while (e + n < src->ne[2] && used[e + n]) {
-                        ++n;
-                    }
-                    ggml_backend_tensor_set_2d_async(backend, dst, (const char *) src->data + e * src->nb[2], e * dst->nb[2],
-                            expert_bytes, n, dst->nb[2], src->nb[2]);
-                    g_pp_upload_bytes.fetch_add(n * expert_bytes, std::memory_order_relaxed);
-                    static std::atomic<int> shown{-1};
-                    if (llama_log_once(shown)) {
-                        LLAMA_LOG_INFO("%s: experts of the arena go up in runs, one copy each (first: %lld experts of %s; LLAMA_MOE_ARENA_RUNS)\n",
-                                __func__, (long long) n, src->name);
-                    }
-                    e += n - 1;
-                } else {
-                    upload((const char *)src->data + e * src->nb[2], e * dst->nb[2], expert_bytes);
-                    g_pp_upload_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+        // Runs work together with the cache: neighbours that lie side by side in its banks are copied there in one call,
+        // and the missing ones between them come from the arena in one call.
+        const bool runs = arena_runs && !ink_tsplit;
+        for (int64_t e = 0; e < src->ne[2]; ) {
+            if (!used[e]) {
+                ++e;
+                continue;
+            }
+            int64_t last = e;
+            while (runs && last + 1 < src->ne[2] && used[last + 1]) {
+                ++last;
+            }
+            int64_t n = from_cache ? lctx->moe_cache->copy_experts(backend, src, dst, e, last) : 0;
+            if (n > 0) {
+                g_pp_cache_bytes.fetch_add(n * expert_bytes, std::memory_order_relaxed);
+            } else if (runs) {
+                n = 1;
+                while (e + n <= last && !(from_cache && lctx->moe_cache->peek_experts(backend, src, e + n, e + n) > 0)) {
+                    ++n;
                 }
-                if (e + 1 < src->ne[2]) {
-                    static const uint8_t padding[512] = {};
-                    upload(padding, (e + 1) * dst->nb[2], std::min(expert_bytes, sizeof(padding)));
+                ggml_backend_tensor_set_2d_async(backend, dst, (const char *) src->data + e * src->nb[2], e * dst->nb[2],
+                        expert_bytes, n, dst->nb[2], src->nb[2]);
+                g_pp_upload_bytes.fetch_add(n * expert_bytes, std::memory_order_relaxed);
+                static std::atomic<int> shown{-1};
+                if (llama_log_once(shown)) {
+                    LLAMA_LOG_INFO("%s: experts of the arena go up in runs, one copy each (first: %lld experts of %s, card cache %s; LLAMA_MOE_ARENA_RUNS)\n",
+                            __func__, (long long) n, src->name, from_cache ? "used" : "not used");
                 }
+            } else {
+                n = 1;
+                upload((const char *)src->data + e * src->nb[2], e * dst->nb[2], expert_bytes);
+                g_pp_upload_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+            }
+            e += n;
+            // padding behind the last expert of a run; a used expert that follows in the same run overwrites its place
+            if (e < src->ne[2] && e > last) {
+                static const uint8_t padding[512] = {};
+                upload(padding, e * dst->nb[2], std::min(expert_bytes, sizeof(padding)));
             }
         }
         return true;
