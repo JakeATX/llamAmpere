@@ -2576,8 +2576,8 @@ static void common_params_fit_impl(
             // Each prefix probe re-measures the MTP draft model (~0.3 s/probe measured). Expect 5-6 probes for 40 layers (~1.5-1.8 s per fit) and ~5-12 s extra boot with DRAFTCAP's old-window and current-window refits and any KVGPU refits.
             // In the same cell, peak VRAM above 23,552 MiB, median decode below 45 tok/s/user or median prefill below 1080/2160 tok/s at -ub 512/2048 falsifies the corresponding estimate.
 
-            // When asked for, room for larger prompt batches and for the whole context comes first: the expert layers they push out go
-            // to host RAM, the context stays. A rule that would leave no expert layer on the card, or move the model's own draft layer,
+            // Room for larger prompt batches and for the whole context comes first: the expert layers they push out go to host RAM,
+            // the context stays. A rule that would leave no expert layer on the card, or move the model's own draft layer,
             // is not worth it: the next one.
             const bool cache_off = moe_cache && moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF;
             const auto tries = all_host ? std::vector<common_fit_moe_try>{{}} : common_fit_moe_tries(
@@ -4204,7 +4204,7 @@ common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint
 
 std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch) {
     std::vector<uint32_t> rows;
-    const long most = room_env && *room_env && !(fit_rows_env && *fit_rows_env) ? std::strtol(room_env, nullptr, 10) : 0;
+    const long most = fit_rows_env && *fit_rows_env ? 0 : room_env && *room_env ? std::strtol(room_env, nullptr, 10) : 4096;
     for (uint32_t r = 4096; r > 512; r /= 2) {
         if (most >= long(r) && n_ubatch >= r) {
             rows.push_back(r);
@@ -4216,7 +4216,7 @@ std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char
 
 std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env) {
     std::vector<common_fit_moe_try> tries;
-    if (ctx_env && std::atoi(ctx_env) != 0) {
+    if (!ctx_env || !*ctx_env || std::atoi(ctx_env) != 0) {
         for (const uint32_t room : room_rows) {
             tries.push_back({room, true});
         }
@@ -4300,10 +4300,10 @@ void common_fit_moe_placement::log() const {
                 n_host, n_layers, n_layers - n_host, free_bytes >> 20,
                 kept_default_ctx ? ". Spilled experts first to keep the default context" : "");
         if (room_rows > 0) {
-            LOG_INF("MoE placement: room kept for prompt batches of %" PRIu32 " rows (LLAMA_MOEPLACE_UB)\n", room_rows);
+            LOG_INF("MoE placement: room kept for prompt batches of %" PRIu32 " rows (LLAMA_MOEPLACE_UB=0 turns this off)\n", room_rows);
         }
         if (full_ctx) {
-            LOG_INF("MoE placement: the whole context has room on the GPU (LLAMA_MOEPLACE_CTX)\n");
+            LOG_INF("MoE placement: the whole context has room on the GPU (LLAMA_MOEPLACE_CTX=0 turns this off)\n");
         }
     }
     if (draft_in_host) {

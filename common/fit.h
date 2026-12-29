@@ -297,13 +297,13 @@ enum common_fit_moe_partial_choice {
     COMMON_FIT_MOE_PARTIAL_CACHE_ON,  // every expert in host RAM, context kept, expert cache from what is left
 };
 // Prompts copy every expert that stays in host RAM to the card once per prompt batch, so larger batches read much faster, but their
-// compute buffer then takes the room of expert layers. LLAMA_MOEPLACE_UB=<rows> (unset or 0 = off): keep room for batches
+// compute buffer then takes the room of expert layers. LLAMA_MOEPLACE_UB=<rows> (default 4096, 0 = off): keep room for batches
 // of up to that many rows, then place the expert layers. The sizes to try in order, 0 = the normal 512-row reserve, always last;
 // only that one when LLAMA_UB_FIT_ROWS sets the reserve.
 std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch);
 // A tiered KV cache takes its memory as the context fills, so the fit sees only its first part. Expert layers placed in the rest push
-// the oldest cells to host memory later, and every reply after that is slow. LLAMA_MOEPLACE_CTX=1 (off by default): first look for a
-// placement that leaves room for all of it.
+// the oldest cells to host memory later, and every reply after that is slow. So first look for a
+// placement that leaves room for all of it. LLAMA_MOEPLACE_CTX=0 turns this off.
 struct common_fit_moe_try {
     uint32_t room_rows = 0;     // as common_fit_moe_room_rows
     bool     full_ctx  = false; // leave room for the whole context
