@@ -11865,7 +11865,16 @@ static bool ggml_cuda_conv_ring_match_at(const ggml_cgraph * cgraph, int conv_id
 // pointer checks of the match (see the list above ggml_cuda_conv_ring_enabled)
 static bool ggml_cuda_conv_ring_check(const ggml_cgraph * cgraph, int conv_idx, ggml_cuda_conv_ring_match & m) {
     const ggml_tensor * conv = cgraph->nodes[conv_idx];
-    std::vector<const ggml_tensor *> reads  = { m.concat->src[0], m.concat->src[1], conv->src[1] };
+    const ggml_tensor * keep = m.concat->src[0];
+    // The state of two or more sequences read from its own cells (LLAMA_RS_IN_PLACE) with one window that lies exactly on it: every thread reads its channel before
+    // it writes it, and the write covers the same bytes, so the checks against the writes below cover the state too
+    static const bool in_place_on = [] { const char * e = getenv("GGML_CUDA_CONV_RING_IN_PLACE"); return e && *e && atoi(e) != 0; }(); // off until measured
+    const bool in_place = in_place_on && conv->ne[1] <= GGML_CUDA_CONV_RING_MAX_T && m.n_win == 1 && !m.keep_concat && m.win[0].rows == nullptr && !m.win[0].is_span &&
+        m.win[0].dst->data == keep->data && keep->nb[1] == 3*sizeof(float) && keep->nb[2] == m.win[0].dst->nb[1];
+    std::vector<const ggml_tensor *> reads  = { m.concat->src[1], conv->src[1] };
+    if (!in_place) {
+        reads.push_back(keep);
+    }
     std::vector<const ggml_tensor *> writes;
     if (m.last_idx == conv_idx + 2) {
         const ggml_tensor * add = cgraph->nodes[conv_idx + 1];
@@ -11947,6 +11956,12 @@ static bool ggml_cuda_conv_ring_check(const ggml_cgraph * cgraph, int conv_idx, 
                 m.why = "a node in between reads the windows";
                 return false;
             }
+        }
+    }
+    if (in_place) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[CONV_RING_IN_PLACE] convolution state of %d sequences read and written in its cells by one launch; GGML_CUDA_CONV_RING_IN_PLACE=0 turns it off\n", (int) conv->ne[2]);
         }
     }
     return true;
@@ -22223,6 +22238,14 @@ static bool ggml_cuda_amp_qkv_f32_on() {
     return on;
 }
 
+// GGML_CUDA_AMP_ORDER_Q8=1 (off until measured): Q, K and V of one token with Q8_0 weights without a bias are moved next to each other,
+// too. The launch of a norm with the products behind it ([NORMQ]) or of products alone ([MMG]) then takes all three; one by one they are
+// up to three launches. The same bits
+static bool ggml_cuda_amp_order_q8_on() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_AMP_ORDER_Q8"); return e && *e && atoi(e) != 0; }();
+    return on;
+}
+
 // Whether gate, up and the GLU of one row of Q8_0 products on F32 values run in one launch (amp-q8v.cu). 0: no, 1: yes, 2: yes, from a copy of x: the result lies on x, for which
 // every other launch of the three is refused
 static int ggml_cuda_amp_q8v_glu_form(const int device, const ggml_tensor * x, const ggml_tensor * glu) {
@@ -22275,7 +22298,8 @@ static bool ggml_cuda_amp_group_item_at(const ggml_backend_cuda_context & ctx, c
             return false;
         }
     }
-    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 ? ggml_cuda_amp_qkv_f32_on() : mm->ne[1] <= 8 && ggml_cuda_amp_mq8_group_on());
+    return it.add != nullptr || !ggml_cuda_amp_keeps_q8a16(w) || (mm->ne[1] == 1 ? ggml_cuda_amp_qkv_f32_on() || (rows && ggml_cuda_amp_order_q8_on()) :
+        mm->ne[1] <= 8 && ggml_cuda_amp_mq8_group_on());
 }
 
 // node j may run before nodes [first, j): it reads none of them and none of them may write memory it reads.
@@ -22320,6 +22344,12 @@ static void ggml_cuda_amp_group_reorder(const ggml_backend_cuda_context & ctx, g
                 continue;
             }
             if (j != end) {
+                static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+                if (cand->ne[1] == 1 && c.n == 1 && ggml_cuda_amp_keeps_q8a16(cand->src[0]) && ggml_cuda_amp_order_q8_on() &&
+                        !logged.test_and_set(std::memory_order_relaxed)) {
+                    GGML_LOG_WARN("[AMP_ORDER_Q8] Q8_0 products of one token on one row stand next to each other (first: %s behind %s)\n",
+                            cand->name, cgraph->nodes[i]->name);
+                }
                 std::rotate(cgraph->nodes + end, cgraph->nodes + j, cgraph->nodes + j + c.n);
             }
             end += c.n;

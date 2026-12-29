@@ -54798,6 +54798,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // heads of 512 values in prompts: batches that end inside a block, few and many key tiles, with and without sinks
+    for (int nb : { 96, 130, 300, 700, }) {
+        for (int kv : { 256, 2048, }) {
+            for (bool sinks : { false, true, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+                test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                    {0, 1, 2, 3}, true, /*v_is_view_of_k =*/ true)); // latent attention: V is a part of K
+            }
+        }
+    }
 
     for (int hsk : { 40, 64, 72, 80, 96, 128, 192, 256, 320, 512, 576 }) {
         for (int hsv : { 40, 64, 72, 80, 96, 128, 192, 256, 512 }) {
