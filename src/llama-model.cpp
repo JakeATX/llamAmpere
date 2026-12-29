@@ -3037,13 +3037,19 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
             for (const ggml_tensor * cand : { layer.bucket_down(b), layer.bucket_gate(b), layer.bucket_gate_up(b), layer.bucket_up(b) }) {
                 if (cand != nullptr && cand->buffer != nullptr) {
                     ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(cand->buffer);
-                    if (cb != nullptr && !ggml_backend_buft_is_host(cb)) { buft = cb; break; }
+                    if (cb != nullptr && !ggml_backend_buft_is_host(cb)) {
+                        ggml_backend_dev_t dev = ggml_backend_buft_get_device(cb);
+                        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) { buft = cb; break; }
+                    }
                 }
             }
         }
         if (buft == nullptr && layer.ffn_gate_inp != nullptr && layer.ffn_gate_inp->buffer != nullptr) {
             ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(layer.ffn_gate_inp->buffer);
-            if (cb != nullptr && !ggml_backend_buft_is_host(cb)) buft = cb;
+            if (cb != nullptr && !ggml_backend_buft_is_host(cb)) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(cb);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) buft = cb;
+            }
         }
         if (buft == nullptr) {
             buft = ggml_backend_cpu_buffer_type();
