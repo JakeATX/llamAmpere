@@ -5,12 +5,57 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+
+// A part of the file given back twice: what was put into the gap in between must stay
+static void test_unmap_twice() {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    FILE * file = tmpfile();
+    if (!file) { throw std::runtime_error("no temporary file"); }
+    const std::vector<unsigned char> bytes(8 * page + 100, 0x5a);
+    const bool written = fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size() && fflush(file) == 0;
+    rewind(file);
+    const auto is_mapped = [&](void * p) { unsigned char v; return mincore(p, 1, &v) == 0; };
+    std::string err = written ? "" : "write";
+    void * other = MAP_FAILED;
+    if (err.empty()) {
+        llama_file f(file);
+        llama_mmap map(&f, 0);
+        auto * base = (unsigned char *) map.addr();
+        map.unmap_fragment(2 * page, 4 * page);
+        other = mmap(base + 2 * page, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (other == MAP_FAILED) {
+            err = "gap not usable";
+        } else {
+            memset(other, 0x77, 2 * page);
+            map.unmap_fragment(0, 6 * page); // the whole front, as after the last tensor
+            if (is_mapped(base) || is_mapped(base + 5 * page)) { err = "the front is still mapped"; }
+            else if (!is_mapped(base + 2 * page) || !is_mapped(base + 3 * page)) { err = "memory of another owner was unmapped"; }
+            else if (base[2 * page] != 0x77 || base[4 * page - 1] != 0x77) { err = "memory of another owner has changed"; }
+            else if (!is_mapped(base + 6 * page) || base[8 * page + 99] != 0x5a) { err = "the tail is gone"; }
+            map.unmap_fragment(0, map.size());
+        }
+    }
+    if (err.empty() && !is_mapped(other)) { err = "memory of another owner went with the mapping"; }
+    if (other != MAP_FAILED) { munmap(other, 2 * page); }
+    fclose(file);
+    if (!err.empty()) { throw std::runtime_error("a part unmapped twice: " + err); }
+    puts("file mapping: a part unmapped twice leaves the memory put there in between PASS");
+}
+#endif
 
 int main() {
     FILE * file = tmpfile();
     if (!file) { return 1; }
     try {
+#ifdef __linux__
+        test_unmap_twice();
+#endif
         ggml_backend_cpu_reg();
         ggml_context_ptr ctx(ggml_init({ 1u << 20, nullptr, false }));
         gguf_context_ptr meta(gguf_init_empty());
