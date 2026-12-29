@@ -1181,34 +1181,35 @@ static void lsa_ckpt_case(llama_model * model, bool window) {
         printf("OK: lazy checkpoint, rows %s\n", mode == 2 ? "joined" : over ? "put back" : "still in the ring");
     }
     // the index is dropped: a lazy checkpoint with another one at the same cell after a cut, and a load that fails at its end
-    if (run("lazy")) {
+    for (const llama_seq_id seq : { 0, 1 }) { // 1: the second of two users, whose index is not in stream 0
+        if (!run("lazy")) { break; }
         const llama_pos n = 1000;
-        llama_context_ptr ctx(make_ctx(model, cfg, 1));
-        decode(ctx.get(), 0, n, 128);
-        const auto light = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        llama_context_ptr ctx(make_ctx(model, cfg, 1 + seq));
+        for (llama_seq_id q = 0; q <= seq; ++q) { decode(ctx.get(), 0, n, 128, 0, q); }
+        const auto light = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY, seq);
         uint64_t life = 0;
         int32_t  lo = -1, hi = -1;
-        require(llama_sj_kvarn_rows_open(ctx.get(), 0, &life, &lo, &hi) && hi == n && lo < n - 50, "open rows");
-        std::vector<uint8_t> rows(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, nullptr, 0));
-        require(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, rows.data(), rows.size()) == rows.size(), "rows copied");
-        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n - 50, -1), "cut");
-        decode(ctx.get(), n - 50, n, 50, 9);
+        require(llama_sj_kvarn_rows_open(ctx.get(), seq, &life, &lo, &hi) && hi == n && lo < n - 50, "open rows");
+        std::vector<uint8_t> rows(llama_sj_kvarn_rows_get(ctx.get(), seq, life, lo, hi, nullptr, 0));
+        require(llama_sj_kvarn_rows_get(ctx.get(), seq, life, lo, hi, rows.data(), rows.size()) == rows.size(), "rows copied");
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), seq, n - 50, -1), "cut");
+        decode(ctx.get(), n - 50, n, 50, 9, seq);
         require(n_valid(ctx.get()) == (int) n_layer, "the index holds the other cells");
-        seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY, seq);
         const llama_sj_kvarn_rows r = { lo, hi, rows.data() };
-        require(llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, hi, &r, 1), "rows put back");
-        back_to(ctx.get(), light, n);
+        require(llama_sj_kvarn_rows_put(ctx.get(), seq, life, lo, hi, hi, &r, 1), "rows put back");
+        back_to(ctx.get(), light, n, seq);
         require(n_valid(ctx.get()) == 0, "a checkpoint of the cells before the cut drops the index");
 
-        ctx.reset(make_ctx(model, cfg, 1));
-        decode(ctx.get(), 0, n, 128);
-        auto bad = seq_state(ctx.get(), exact);
+        ctx.reset(make_ctx(model, cfg, 1 + seq));
+        for (llama_seq_id q = 0; q <= seq; ++q) { decode(ctx.get(), 0, n, 128, 0, q); }
+        auto bad = seq_state(ctx.get(), exact, seq);
         bad[bad.size() - 1] ^= 0xff;
-        decode(ctx.get(), n, n + 8, 8, 3);
+        decode(ctx.get(), n, n + 8, 8, 3, seq);
         require(n_valid(ctx.get()) == (int) n_layer, "index before the failed load");
-        require(llama_state_seq_set_data_ext(ctx.get(), bad.data(), bad.size(), 0, exact) == 0, "a damaged checkpoint is refused");
+        require(llama_state_seq_set_data_ext(ctx.get(), bad.data(), bad.size(), seq, exact) == 0, "a damaged checkpoint is refused");
         require(n_valid(ctx.get()) == 0, "a load that failed drops the index");
-        printf("OK: another checkpoint at the same cell, a load that fails\n");
+        printf("OK: another checkpoint at the same cell, a load that fails, user %d\n", (int) seq);
     }
     // two users on paged groups: the index is the one of the user who started last
     for (const bool unified : { false, true }) {

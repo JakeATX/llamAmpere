@@ -4653,8 +4653,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (c0 % 256 != 0 && lsa_ckpt_keep_on()) {
                 llama_lsa_ctx_scope lsa_ctx(this);
                 const auto ks = lsa_k_tensors(); // the LSA index has one row a cell: the cells below c0 keep theirs
-                if (!llama_lsa_idx_cut_keep(ks.data(), ks.size(), (int32_t) strm)) {
-                    lsa_idx_invalidate("seq_rm_trunc", (int32_t) strm);
+                llama_seq_id seq = seq_id; // the one that lives in this stream
+                for (llama_seq_id q = 0; seq < 0 && q < (llama_seq_id) seq_to_stream.size(); ++q) {
+                    seq = seq_to_stream[q] == strm ? q : seq;
+                }
+                if (!llama_lsa_idx_cut_keep(ks.data(), ks.size(), seq, (int32_t) strm)) {
+                    lsa_idx_invalidate("seq_rm_trunc", llama_lsa_stream_of(seq)); // -1 without LLAMA_LSA_MULTI: the one index there is
                 }
             } else if (c0 % 256 != 0) {
                 lsa_idx_invalidate("seq_rm_trunc", (int32_t) strm);
@@ -13681,10 +13685,11 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
         sj_kvarn_release_groups(strm, (B - S)/G); // groups at or above B re-seal later from the restored rows
     }
     // the cells below n are as they were when the checkpoint was made, and so are their rows of the LSA index
-    if (!guard.kv || !lsa_idx_restored(seq_id, strm, n, lsa_same)) {
+    if (!guard.kv) {
         lsa_idx_invalidate("state_read_sj_ckpt", (int32_t) strm);
+    } else if (lsa_idx_restored(seq_id, strm, n, lsa_same)) {
+        guard.kv = nullptr; // else the guard invalidates it
     }
-    guard.kv = nullptr;
     // ring rows still valid: [B, n) were just rewritten; below B the live rows of [ring_lo, B) survive unless one of
     // the rewritten rows held them (positions below n - cap)
     if (!lazy) {
