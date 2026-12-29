@@ -12,6 +12,7 @@
 #include "llama.h"
 #include "sampling.h"
 #include "spec-tree1seq.h"
+#include "spec-xtree.h"
 #include "../src/llama-arch.h"
 #include "test-kv-writer.h"
 
@@ -528,6 +529,133 @@ static void test_tree(llama_model * model, llama_context * ctx) {
     common_sampler_free(col);
 }
 
+// LLAMA_SPEC_XTREE_MB=1: a tree column accepts its drawn child by the chain's mode-biased rule. (1) at one node, with other
+// children beside the drawn one, the emitted token follows the law of the chain's rule and the chain itself does too;
+// (2) a tree without branches gives the chain's tokens, counters and first rescue, seed by seed.
+static void test_tree_chain_rule(llama_model * model, llama_context * ctx) {
+    const llama_token E = 4;
+    const std::vector<std::vector<std::pair<llama_token, double>>> rows = {
+        { { A, 0.40 }, { B, 0.30 }, { C, 0.20 }, { D, 0.10 } },
+        { { A, 0.15 }, { B, 0.25 }, { C, 0.35 }, { D, 0.25 } },
+        { { A, 0.25 }, { B, 0.05 }, { C, 0.30 }, { E, 0.40 } },
+        { { B, 0.50 }, { D, 0.30 }, { E, 0.20 } },
+    };
+    for (int r = 0; r < 4; ++r) {
+        float * logits = llama_get_logits_ith(ctx, r);
+        std::fill(logits, logits + N_VOCAB, -50.0f);
+        for (const auto & [id, p] : rows[r]) { logits[id] = (float) std::log(p); }
+    }
+    std::vector<std::vector<llama_token_data>> qs;
+    std::vector<dist> qd;
+    for (const auto & def : std::vector<std::vector<std::pair<llama_token, double>>>{
+            { { A, 0.10 }, { B, 0.50 }, { C, 0.35 }, { D, 0.05 } }, { { A, 0.40 }, { C, 0.20 }, { D, 0.40 } }, { { B, 0.45 }, { C, 0.45 }, { E, 0.10 } } }) {
+        dist q(N_VOCAB, 0.0);
+        for (const auto & [t, p] : def) { q[t] = p; }
+        qd.push_back(q);
+        qs.push_back(to_q(q));
+    }
+    auto sp = make_params("");
+    sp.grammar = {};
+    sp.top_k   = 4;
+
+    // a tree of the drawn chain and, at the first node, the children in extra
+    const auto tree_of = [&](const llama_tokens & draft, const llama_tokens & extra) {
+        common_spec_xtree xt;
+        const auto add = [&](llama_token t, int32_t parent, int32_t depth) {
+            xt.tree.tok.push_back(t); xt.tree.parent.push_back(parent); xt.tree.depth.push_back(depth);
+            xt.drawn.push_back(-1); xt.q.push_back({}); xt.kind.push_back(XTREE_FIXED);
+        };
+        add(A, -1, 0);
+        for (size_t i = 0; i < draft.size(); ++i) {
+            add(draft[i], (int32_t) i, (int32_t) i + 1);
+            xt.drawn[i] = (int32_t) i + 1;
+            xt.q[i]     = qs[i];
+        }
+        for (const llama_token t : extra) {
+            if (draft.empty() || t != draft[0]) { add(t, 0, 1); }
+        }
+        xt.chain = draft;
+        return xt;
+    };
+    // the server's walk; the row of a column is its depth
+    const auto walk = [&](common_sampler * s, const common_spec_xtree & xt, llama_token stop_tok, int strict, bool chain_rule) {
+        common_sampler_mb_walk mb;
+        mb.n_draft = xt.chain.size();
+        size_t n = 0;
+        const auto is_stop = [&](llama_token t) { return t == stop_tok; };
+        return common_spec_xtree_walk(xt, [&](int32_t col, const std::vector<llama_token_data> * q, llama_token d) {
+            mb.pos = n++;
+            std::vector<llama_token> alt;
+            for (size_t c = 0; c < xt.size(); ++c) { if (xt.tree.parent[c] == col) { alt.push_back(xt.tree.tok[c]); } }
+            return common_sampler_sample_verify_col(s, ctx, xt.tree.depth[col], q, d, is_stop, nullptr, &alt, strict, chain_rule ? &mb : nullptr);
+        }, is_stop);
+    };
+
+    struct cfg { const char * name; bool lossy; float kappa, alpha; bool pos_weight, no_consec; llama_token stop; };
+    const cfg cfgs[] = {
+        { "kappa 3 (default)", true,  3.0f, 1.0f, false, false, LLAMA_TOKEN_NULL },
+        { "kappa 3, stop on c", true, 3.0f, 1.0f, false, false, C },
+        { "kappa 3, by position", true, 3.0f, 1.0f, true, false, LLAMA_TOKEN_NULL },
+        { "kappa 2.5, alpha 0.7, no two in a row", true, 2.5f, 0.7f, true, true, LLAMA_TOKEN_NULL },
+        { "classic", true, 0.0f, 1.0f, false, false, LLAMA_TOKEN_NULL },
+        { "exact", false, 3.0f, 1.0f, false, false, LLAMA_TOKEN_NULL },
+    };
+    for (const auto & c : cfgs) {
+        sp.spec_lossy = c.lossy; sp.spec_mb_kappa = c.kappa; sp.spec_mb_alpha = c.alpha;
+        sp.spec_mb_pos_weight = c.pos_weight; sp.spec_mb_no_consec = c.no_consec;
+        const auto stop_n = [&](llama_token t, const llama_tokens &) { return t == c.stop; };
+
+        // (1) one node: the law of the rule, from its own formula
+        dist law(N_VOCAB, 0.0);
+        {
+            std::vector<llama_token_data> pv;
+            for (const auto & [id, p] : rows[0]) { pv.push_back({ id, 0.0f, (float) p }); }
+            llama_token_data_array pa = { pv.data(), pv.size(), 0, false };
+            common_sampler_mb_params mb;
+            mb.kappa = c.kappa; mb.alpha = c.alpha; mb.pos_weight = c.pos_weight; mb.no_consec = c.no_consec;
+            mb.kappa = common_sampler_mb_effective_kappa(mb, 0, 1);
+            const auto l = common_sampler_pq_mode_distribution(pa, qs[0], [&](llama_token t) { return t == c.stop; }, mb);
+            for (size_t k = 0; k < pv.size(); ++k) { law[pv[k].id] = c.lossy ? l[k] : pv[k].p; }
+        }
+        common_sampler * s1 = common_sampler_init(model, sp), * s2 = common_sampler_init(model, sp);
+        std::mt19937 rng(31);
+        std::vector<int> n_node(N_VOCAB), n_chain(N_VOCAB);
+        for (int i = 0; i < 100000; ++i) {
+            const llama_tokens draft = { draw(rng, qd[0]) };
+            n_node[walk(s1, tree_of(draft, { A, B, C, E }), c.stop, 0, true).tokens[0]]++;
+            n_chain[common_sampler_sample_and_accept_n_pq(s2, ctx, { 0, 1 }, draft, { qs[0] }, false, false, -1, -1, stop_n)[0]]++;
+        }
+        const fit fn = check_fit(n_node, law), fc = check_fit(n_chain, law);
+        assert((common_sampler_get_pq_stats(s1).n_lossy > 0) == c.lossy);
+        common_sampler_free(s1); common_sampler_free(s2);
+
+        // (2) no branches: the same tokens and counters as the chain; the other two rules must differ somewhere
+        int n_diff_exact = 0, n_diff_strict = 0, n_rescued = 0;
+        for (int i = 0; i < 20000; ++i) {
+            sp.seed = 5000 + i;
+            const llama_tokens draft = { draw(rng, qd[0]), draw(rng, qd[1]), draw(rng, qd[2]) };
+            const auto xt = tree_of(draft, {});
+            common_sampler * s[4];
+            for (auto & x : s) { x = common_sampler_init(model, sp); }
+            const auto out = common_sampler_sample_and_accept_n_pq(s[0], ctx, { 0, 1, 2, 3 }, draft, qs, false, false, -1, -1, stop_n);
+            assert(walk(s[1], xt, c.stop, 0, true).tokens == out);
+            const auto & a = common_sampler_get_pq_stats(s[0]), & b = common_sampler_get_pq_stats(s[1]);
+            assert(a.n_pos == b.n_pos && a.n_match == b.n_match && a.n_extra == b.n_extra && a.n_rej == b.n_rej && a.n_lossy == b.n_lossy);
+            assert(a.n_mb_weighted == b.n_mb_weighted && a.n_mb_no_consec == b.n_mb_no_consec && a.sum_p_d == b.sum_p_d && a.sum_min == b.sum_min);
+            assert(common_sampler_get_first_rescue(s[0]) == common_sampler_get_first_rescue(s[1]));
+            n_rescued     += common_sampler_get_first_rescue(s[0]) >= 0;
+            n_diff_exact  += walk(s[2], xt, c.stop, 0, false).tokens != out;
+            n_diff_strict += walk(s[3], xt, c.stop, 1, false).tokens != out;
+            for (auto & x : s) { common_sampler_free(x); }
+        }
+        sp.seed = 4242;
+        printf("  %-38s node max|z| %.2f, chain max|z| %.2f; no branches: 20000 of 20000 as the chain, %d with a rescue; exact rule differs in %d, strict in %d\n",
+                c.name, fn.max_z, fc.max_z, n_rescued, n_diff_exact, n_diff_strict);
+        assert((n_rescued > 200) == c.lossy && (n_diff_exact > 200) == c.lossy && (n_rescued == 0) == !c.lossy);
+        assert(!c.lossy || c.kappa <= 1.0f || n_diff_strict > 200);
+    }
+}
+
 // a trailing top-k 1 selects greedily and leaves no probabilities: the grammar must still be checked
 static void test_no_probs(llama_model * model, llama_context * ctx) {
     auto sp = make_params("root ::= [b-c]*");
@@ -600,6 +728,7 @@ int main(int argc, char ** argv) {
     test_refused_in_draft(model, ctx, on);
     test_lazy(model, ctx, on);
     test_tree(model, ctx);
+    test_tree_chain_rule(model, ctx);
     test_no_probs(model, ctx);
     if (TEST_RELEASE_LIB) { // the dist sampler has its own debug assert on rows without a finite logit
         test_no_candidates(model, ctx);

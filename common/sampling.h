@@ -254,17 +254,29 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
 bool common_sampler_q4s_dq_enabled();
 
 // The server re-decodes a verified prefix with a saved post-verification sampler; it does not re-decide tokens.
+// Where a tree walk stands for the chain's mode-biased accept rule: pos and n_draft as in the chain (draft position, drafts
+// of the chain), rescued = the last position kept its draft by a rescue (--spec-mb-no-consec).
+struct common_sampler_mb_walk {
+    size_t pos     = 0;
+    size_t n_draft = 0;
+    bool   rescued = false;
+};
+
 // XTREE (common/spec-xtree.h): one tree column. x ~ p at logits row idx; with a drafted child d and its proposal q
 // (sorted by id, as the draft walk drew it) the exact p/q rule (common_sampler_verify_pq) picks the emitted token, else
 // x is emitted. Accepts the emitted token. p_out (optional) is the filtered target distribution of the row (under a grammar:
 // before the grammar check, unless the row needed the full-vocab grammar pass).
 // Opt-in LLAMA_SPEC_XTREE_MB_STRICT (default 0 = exact): when mb_strict >= 1, applies strict mode-biased rescue
 // (p_candidate >= p_replacement, never EOG/stop; mode 1 = drawn + verified tree children in alt_children, mode 2 = drawn only).
+// Opt-in LLAMA_SPEC_XTREE_MB (default 0 = exact): with chain_mb the drafted child is accepted by the rule of
+// common_sampler_sample_and_accept_n_pq with the sampler's own settings (--spec-mb-mtp, kappa, alpha, ...), so a tree
+// without branches gives what the chain gives. Other children take no part in the rule. Not together with mb_strict.
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
         const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
         const llama_token_data_array ** p_out = nullptr,
         const std::vector<llama_token> * alt_children = nullptr,
-        int mb_strict = 0);
+        int mb_strict = 0,
+        common_sampler_mb_walk * chain_mb = nullptr);
 
 // Multi-drawn XTREE variant of common_sampler_sample_verify_col: verifies ordered sequential without-replacement
 // drawn children (qs[m], drafts[m]) via exact residual updates (100% exact when mb_strict == 0).
