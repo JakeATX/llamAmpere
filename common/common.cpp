@@ -3547,6 +3547,83 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     pass(true);
 }
 
+// A context given with -c made layers leave the card: says it in one line, with the largest -c that keeps them. That context comes from the
+// same fit with the same margins on copies of the settings; nothing of the placement that was chosen changes. A start whose layers all
+// stay never gets here. A model that is too large at every context gets no line: a smaller -c would not help it.
+static void common_fit_warn_layers_off(
+        const common_params & asked, const common_params & settled, const llama_model_params & mparams, const llama_context_params & cparams,
+        const common_fit_env_snapshot & env_asked, bool ub_steps) {
+    const int64_t t0 = llama_time_us();
+    const uint32_t n_ctx  = cparams.n_ctx;
+    const uint32_t n_slot = std::max<uint32_t>(1, cparams.n_seq_max);
+    uint32_t keep   = 0;
+    int      n_fits = 0;
+    bool     limited = false;
+    {
+        const struct restore_state {
+            common_fit_kept_state   kept;
+            common_fit_probe_compute compute;
+            common_fit_env_snapshot env;
+            bool    fit_short = llama_kv_tier_fit_short();
+            int64_t need = 0, have = 0;
+            int     verbosity = common_log_get_verbosity_thold();
+            restore_state() {
+                env.save();
+                llama_kv_tier_get_host_short(&need, &have);
+                if (verbosity < LOG_LEVEL_DEBUG) {
+                    common_log_set_verbosity_thold(-1); // the lines of these fits name contexts nobody asked for
+                }
+            }
+            ~restore_state() {
+                common_log_set_verbosity_thold(verbosity);
+                llama_kv_tier_set_host_short(need, have);
+                llama_kv_tier_set_fit_short(fit_short);
+                env.restore();
+            }
+        } state;
+        const auto left = [&](uint32_t n) -> int64_t {
+            env_asked.restore();
+            common_params p = asked;
+            // the drafter as the start settled it; one that a default dropped to make room counts, as at a start with this context
+            if (!settled.speculative.default_dropped) {
+                p.speculative           = settled.speculative;
+                p.n_outputs_max         = settled.n_outputs_max;
+                p.n_outputs_max_per_seq = settled.n_outputs_max_per_seq;
+            }
+            p.n_ctx = n;
+            if (ub_steps) {
+                p.n_ubatch      = std::min(p.n_ubatch, 512); // the last step of a start before a layer leaves
+                p.n_ubatch_auto = false;
+            }
+            auto mp = common_model_params_to_llama(p);
+            auto cp = common_context_params_to_llama(p);
+            cp.n_rs_seq = std::min(cp.n_rs_seq, cparams.n_rs_seq);
+            common_fit_outcome o;
+            size_t bytes = 0;
+            n_fits++;
+            try {
+                common_fit_apply(p, mp, cp, nullptr, &bytes, nullptr, nullptr, &o);
+            } catch (const std::exception &) {
+                return -1;
+            }
+            return common_fit_outcome_clean(o, n, asked.n_gpu_layers, common_fit_tbo_count(asked.tensor_buft_overrides)) ? (int64_t) bytes : -1;
+        };
+        // one fit takes about 1 to 2 s: none is begun after 4 s when the search is past its first halving, and none after 8 s
+        keep = common_fit_ctx_all_layers(n_ctx, 4096 * n_slot, 1024 * n_slot, left, [&](bool refined) {
+            const bool stop = llama_time_us() - t0 > (refined ? 4000000 : 8000000);
+            limited |= stop;
+            return stop;
+        });
+    }
+    COM_TRC("fit: largest context with all layers on the GPU: %u%s, %d fits in %.2f s\n", keep, limited ? " (time limit)" : "", n_fits,
+            (llama_time_us() - t0) / 1e6);
+    if (keep == 0) {
+        return;
+    }
+    const uint32_t n_layer = common_get_gguf_info(settled.model.path).n_layer;
+    COM_WRN("%s", common_fit_layers_off_text(n_ctx, asked.n_ctx == 0, mparams.n_gpu_layers, n_layer, keep).c_str());
+}
+
 // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
 // (sink inherits) instead of tq6_0. LLAMA_SJKVARN_GEMMA_Q8TAIL=0/false/off is the kill switch.
 static bool common_sjkvarn_env_off(const char * name) {
@@ -3907,6 +3984,15 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const std::string pre_df2_res_env     = snap ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB") : std::string{};
     const std::string pre_df2_res_dev_env = snap ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
     const std::string pre_df2_res_g       = g_moe_cache_auto_reserve_mib;
+
+    // for the warning after the last fit: what was asked for, when the context comes from -c (0 = the full one)
+    const char * ch_env = getenv("LLAMA_FIT_CTX_HINT");
+    const bool ch_on = !(ch_env && ch_env[0] == '0') && params.fit_params && !params.card_preset_ctx_default &&
+        (params.n_ctx > 0 || (uint32_t) params.fit_params_min_ctx == UINT32_MAX) && !params.n_cpu_moe_auto &&
+        common_params_should_fit_device_memory(params);
+    const common_params params_asked = ch_on ? params : common_params{};
+    common_fit_env_snapshot env_asked;
+    env_asked.save();
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
@@ -4286,6 +4372,17 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 LOG_ERR("%s: %s\n", __func__, e.what());
                 return;
             }
+        }
+    }
+    if (ch_on) {
+        common_fit_outcome o;
+        o.success      = true;
+        o.n_ctx        = cparams.n_ctx;
+        o.n_gpu_layers = mparams.n_gpu_layers;
+        o.n_tbo        = common_fit_tbo_count(params.tensor_buft_overrides);
+        o.moe          = common_get_gguf_info(params.model.path).n_expert > 0;
+        if (!common_fit_outcome_clean(o, params_asked.n_ctx, params_asked.n_gpu_layers, common_fit_tbo_count(params_asked.tensor_buft_overrides))) {
+            common_fit_warn_layers_off(params_asked, params, mparams, cparams, env_asked, /*ub_steps =*/ fub_on);
         }
     }
     if (params.speculative.auto_qwen4_dflash2 || params.speculative.draft.dflash2_tune) {

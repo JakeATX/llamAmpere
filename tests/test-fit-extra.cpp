@@ -1587,8 +1587,71 @@ static void test_fit_scratch_bytes() {
     expect(frac > 146*MiB && frac <= 147*MiB, "scratch: fractional MiB rounds up inside the next MiB");
 }
 
+// The largest -c that keeps all layers on the card, for the warning of a start whose -c made layers leave it
+static void test_ctx_all_layers() {
+    const int64_t room = 20000ll << 20;
+    int n_fits = 0;
+    const auto run = [&](int64_t per_token, int64_t fixed, uint32_t asked, uint32_t step, bool sizes = true) {
+        n_fits = 0;
+        return common_fit_ctx_all_layers(asked, 4 * step, step, [&](uint32_t n) -> int64_t {
+            n_fits++;
+            const int64_t left = room - fixed - per_token * n;
+            return left < 0 ? -1 : sizes ? left : 1; // 1: all layers stay, how much is left is not known
+        });
+    };
+    const auto keeps = [&](int64_t per_token, int64_t fixed, uint32_t n) { return fixed + per_token * n <= room; };
+    for (const uint32_t step : { 1024u, 4096u }) {
+        for (const int64_t per_token : { 9000ll, 30000ll, 61000ll, 200000ll }) {
+            for (const int64_t fixed : { 0ll, 6000ll << 20, 15000ll << 20 }) {
+                for (const uint32_t asked : { 32768u, 100000u, 262144u, 1048576u }) {
+                    if (keeps(per_token, fixed, asked)) {
+                        continue; // no layer leaves: a start does not ask
+                    }
+                    const uint32_t n = run(per_token, fixed, asked, step);
+                    const bool any = keeps(per_token, fixed, 4 * step);
+                    expect((n > 0) == any, "a context that keeps all layers is found exactly when there is one");
+                    if (n > 0) {
+                        expect(n < asked && n % step == 0 && keeps(per_token, fixed, n), "-c N keeps all layers");
+                        expect(n + step >= asked || !keeps(per_token, fixed, n + step), "one step more does not");
+                        expect(n_fits <= 10, "the line through two measurements saves most fits");
+                    }
+                    expect(run(per_token, fixed, asked, step, false) == n, "the same without sizes");
+                }
+            }
+        }
+    }
+    expect(run(9000, room + 1, 262144, 1024) == 0 && n_fits <= 8, "too large at every context: no number");
+    for (int most = 0; most <= 6; most++) { // stopped after so many measurements: a smaller context, never one that was not measured
+        int n = 0;
+        std::vector<uint32_t> good;
+        const uint32_t found = common_fit_ctx_all_layers(262144, 4096, 1024, [&](uint32_t c) -> int64_t {
+            n++;
+            const int64_t left = room - (6000ll << 20) - 61000ll * c;
+            if (left >= 0) {
+                good.push_back(c);
+            }
+            return left < 0 ? -1 : left;
+        }, [&](bool) { return n >= most; });
+        expect(n <= most, "no measurement after the limit");
+        expect(found == 0 ? good.empty() : found == *std::max_element(good.begin(), good.end()), "the best measured context is named");
+    }
+    expect(common_fit_layers_off_text(262144, true, 33, 60, 225280).find("at the full context of 262144 only 33") != std::string::npos, "-c 0 names no -c");
+    const std::string text = common_fit_layers_off_text(227328, false, 33, 60, 225280);
+    expect(text == "fit: at -c 227328 only 33 of 61 layers fit on the GPU: replies will be much slower. -c 225280 or less keeps all layers on the GPU\n",
+            "the line names the layers and the context");
+    expect(common_fit_layers_off_text(8192, false, -1, 60, 4096).find("a part of the layers") != std::string::npos, "no layer count: no numbers");
+
+    common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", "");
+    common_fit_set_elastic_keep_mib("");
+    {
+        const common_fit_kept_state kept;
+    }
+    expect(common_fit_moe_slow_warning().empty(), "a question leaves no warning behind");
+}
+
 int main() {
     test_fit_scratch_bytes();
+    test_ctx_all_layers();
     test_vram_layer_step();
     test_vram_fit_floor();
     test_ngram_ram_load_fit();
