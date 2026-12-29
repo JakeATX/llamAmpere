@@ -15914,7 +15914,7 @@ static bool ggml_cuda_ai_mmv_group_member(const ggml_tensor * n) {
     }
     const ggml_tensor * w = n->src[0];
     const ggml_type t = w->type;
-    if (ggml_is_ait5v(t)) {
+    if (ggml_is_aitv(t)) {
         return ggml_cuda_ait5v_group_enabled() && w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 &&
                w->ne[0] % 512 == 0 && w->ne[1] % 16 == 0 && n->src[1]->type == GGML_TYPE_F32 &&
                n->type == GGML_TYPE_F32 && ggml_get_op_params_i32(n, 1) == 0;
@@ -16016,7 +16016,7 @@ static int ggml_cuda_ai_mmv_group_optimize(
             // with those off the other group types reorder as in cand11
             const bool glu_fused_type = a->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(a->src[0]->type) ||
                     (a->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) || ggml_cuda_ai_fuse_glu_enabled() ||
-                    (ggml_is_ait5v(a->src[0]->type) && ggml_cuda_ait5v_glu_enabled());
+                    (ggml_is_aitv(a->src[0]->type) && ggml_cuda_ait5v_glu_enabled());
             if (!taken[j] && glu_fused_type && k->op == GGML_OP_GLU && (k->src[0] == a || k->src[1] == a)) {
                 break;
             }
@@ -16061,11 +16061,12 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
             return 0;   // split / host / foreign weights keep their own path
         }
     }
-    if (ggml_is_ait5v(a->src[0]->type)) {
-        // {gate, up, GLU} at N <= small_max_n() belongs to the fused dense AIT5V GLU
+    if (ggml_is_aitv(a->src[0]->type)) {
+        // {gate, up, GLU} at N <= small_max_n (16 for AIT4V) belongs to the fused dense AIT5V/AIT4V GLU
         const ggml_tensor * x = a->src[1];
+        const int64_t aitv_max_n = (a->src[0]->type == GGML_TYPE_AIT4V_U2_512) ? 16 : ggml_cuda_ait5v_small_max_n();
         if (n == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
-                ggml_cuda_ait5v_glu_enabled() && x->ne[1]*x->ne[2]*x->ne[3] <= ggml_cuda_ait5v_small_max_n()) {
+                ggml_cuda_ait5v_glu_enabled() && x->ne[1]*x->ne[2]*x->ne[3] <= aitv_max_n) {
             const ggml_tensor * glu = cgraph->nodes[i + 2];
             if ((glu->src[0] == dsts[0] && glu->src[1] == dsts[1]) ||
                 (glu->src[0] == dsts[1] && glu->src[1] == dsts[0])) {
@@ -26288,7 +26289,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 break;
             }
 
-            if (ggml_is_ait5v(src0->type) && op == GGML_OP_MUL_MAT &&
+            if (ggml_is_aitv(src0->type) && op == GGML_OP_MUL_MAT &&
                     cuda_ctx->stream_context().concurrent_events.empty() &&
                     ggml_cuda_ait5v_dense_glu_try(*cuda_ctx, gate, up, glu)) {
                 cuda_ctx->fusion_stats.mul_mat_glu++;
@@ -31066,7 +31067,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                              (gate->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) ||
                                              ggml_is_aif25_v3(gate->src[0]->type))) ||
                                            (glu_n == 1 && gate->src[0]->type == GGML_TYPE_AI65NL) ||
-                                           (glu_n <= ggml_cuda_ait5v_small_max_n() && ggml_is_ait5v(gate->src[0]->type) && ggml_cuda_ait5v_glu_enabled()));
+                                           (glu_n <= (gate->src[0]->type == GGML_TYPE_AIT4V_U2_512 ? 16 : ggml_cuda_ait5v_small_max_n()) && ggml_is_aitv(gate->src[0]->type) && ggml_cuda_ait5v_glu_enabled()));
                 if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || ai_dense_glu)) {
                     add_alloc_deps(i, i + 2);
                     i += 2;

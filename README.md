@@ -18,7 +18,7 @@
 | **Muse Glimmer 1.5 30B** | Standard GGUFs (`INT4-Q4_K`, `UD-IQ4_XS`) & Ampere mixed-precision (`5 bpw` / `10 GB`) + **DFlash 2** drafter + vision `mmproj` | 4-bit `SJ-KVaRN` KV cache by default (global layers 4-bit, sliding window `F16`; `-ctk f16 -ctv f16` for `F16` everywhere, which fits ~110K on 24 GB with DFlash 2), **Dynamic Tiered Memory + Adaptive Sparse Attention** on 10 GB cards (`50K/100K/250K` with 0 OOMs), exact lossless tree speculation (`--spec-tree`, `+16.8%` 5-bit decode), default-ON multi-user shared draft planner (`+31.0%` 4u / `+15.2%` 2u), compact `Q4U` + `s4` verify GEMM (`+21.5%` decode, `-1,054 MiB` VRAM), native 128×128 integer tensor-core prefill, and direct 8-bit/4-bit KV verify FlashAttention |
 | **Gemma 4 31B, Mistral 5 (NemoChonk) & Nanbeige 4.3 3B** | Standard GGUF files (e.g., Gemma 4 `IQ4_XS` + MTP + `mmproj-F16.gguf`; Mistral 5 Nano 41.3 GiB + Pixtral `mmproj`; Nanbeige `Q4_K_M` + DFlash 2) | Automatic 4-bit `SJ-KVaRN` KV cache across all three; on Mistral 5 Nano: single-sync batched GPU logit filter (`+2.1%–4.3%` bit-exact decode), Split-BF16 tensor-core recurrent prefill (`+9.4%` at 30K), lossless ReLU² activation-sparse MoE down-projection (`2.8×–4.1×`), hybrid dual-engine interactive prefill (`2.26×–2.85×` at 1.5K), `T=8` MTP + lookup tail chaining, persistent hot-expert warm-boot profiles (`--moe-warmboot-profile`), 1-card **108.0+ tok/s** 96K decode · **107.5** (2u) · **129.8** (4u), and 2-card hybrid P2P (**129.7** 1u / **251.6 tok/s** 4u at 100K); automatic DFlash 2 + 128-wide split-half attention on Nanbeige 4.3 3B (`5.31×` faster than stock 8-bit KV at 100K) |
 
-## Verified Speeds & Quality (v0.9.4.1)
+## Verified Speeds & Quality (v0.9.5)
 
 Benchmarked at ~96K–100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -72,7 +72,7 @@ Use only one tensor unlock at a time.
 
 ## Quick Start
 
-1. Download the **Linux tar** (Ubuntu 22.04+), **Windows zip** (`llama-server.exe`, bundled CUDA 12.4 runtime), or **Docker image** (`ghcr.io/jakeatx/llamampere:server-cuda12-v0.9.4.1`) from [Releases](https://github.com/JakeATX/llamAmpere/releases). Needs an RTX 30-series GPU and NVIDIA driver R550+ (no separate CUDA toolkit needed).
+1. Download the **Linux tar** (Ubuntu 22.04+) or **Windows zip** (`llama-server.exe`, bundled CUDA 12.4 runtime) from [Releases](https://github.com/JakeATX/llamAmpere/releases). Needs an RTX 30-series GPU and NVIDIA driver R550+ (no separate CUDA toolkit needed).
 2. Download a model from the lineup above (`hf download <repo> --local-dir models`).
 3. Start `llama-server` (or `llama-server.exe` on Windows — identical flags). Listens at `http://127.0.0.1:8080` with an OpenAI-compatible API and web UI. Explicit flags override presets; do not pass `-b` or `-ub`.
 4. Open http://localhost:8080 in a browser for the chat UI.
@@ -105,7 +105,14 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
-## What's New in v0.9.4.1
+## What's New in v0.9.5
+
+- **4-Bit (`AIT4V`) Ampere Kernel Speedups (isolated single-tensor):** Adds tuned small-batch (`N=1..16`) kernels and a `/256` scale cadence (`N>=257`) on integer-GEMM prefill (`801–837 GB/s` / `85.6–89.4%` BW at `N=1`, `+44.7%` to `+72.8%` at `N=8`, `+66.9%` to `+109.2%` at `N=16`, `+19.9%` to `+20.9%` / `143.9–151.5 TOPS` at `N=2048` on RTX 3090, bit-identical, `0` spills; unsplit tensors only — split high/low model throughput matches `v0.9.4.1`).
+- **Multi-User Memory Safety & CUDA Stability:** Respects Linux `cgroup` v2 memory limits (`docker --memory`, systemd `MemoryMax`) for tiered KV sizing, bounds `F16` attention-cache copies across multiple streams with full single-user prompt-batch headroom, frees per-context CUDA counter slots on context destruction (fixing rare Qwen 4 reload/sleep-wake rounding drift), and restores cleared cells during sliding-window cache batch dry runs.
+- **Resilient Streaming Chat & Tool-Call Parsing:** Fixes Responses (`/v1/responses`) and Messages (`/v1/messages`) API stream block opening at reply end, and returns malformed chat replies as plain text with a warning instead of HTTP 500 (caveat: streams that already emitted a tool call still error, and raw model markers may appear in plain text).
+- **Upstream `llama.cpp` Sync (`b13209`–`b13741`) & Pinned Web UI:** Cleanly syncs upstream chat/Jinja/grammar, multimodal/converter, GGML/CPU/server, sticky-NaN recurrent state, misaligned cuBLAS, `>65K`-token loop, and `nvcc 12.4` `#pragma unroll` fixes, and pins the embedded Web UI to upstream `b13741` (301 assets) across Linux and Windows.
+
+### Highlights from v0.9.4.1
 
 - **Exact Structured-Output Drafting & Multi-User Reliability:** Keeps exact probabilistic draft verification default-ON under grammars/tool calls (with zero mode bias under grammars and exact ID-match fallback under opt-in forced-grammar drafting), fixes 2–4 user recurrent state rollback on hybrid models (plus a rare multi-user `n > 1` draft-model bookkeeping edge case on Qwen 3.5 class models; single-card presets unaffected), fixes 4-bit `SJ-KVaRN` checkpoint trailer restores (`#297`), fixes streaming audio n-gram drafter null safety, and preserves exact Jinja unsigned 64-bit integers.
 - **Muse Glimmer 1.5, Mistral 5 Nano & Tiered Memory:** Defaults Muse Glimmer 1.5 global attention layers to 4-bit `SJ-KVaRN` KV cache (sliding-window layers stay `F16`; `-ctk f16 -ctv f16` restores `F16` everywhere), lands hardened auxiliary-stream overlap & 6-way fused linear-attention input projection (`+7.4%` mean decode at 100K on Mistral 5 Nano, `0 B` spills), improves multi-user tiered KV sizing, and adds five CUDA runtime safety fixes (`0` register/spill regressions).
