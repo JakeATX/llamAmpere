@@ -732,7 +732,7 @@ json server_chat_convert_anthropic_to_oai(const json & body, bool think_on_reque
     }
 
     // Pass through common params
-    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"}) {
+    for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot", "cvec_think"}) {
         if (body.contains(key)) {
             oai_body[key] = body.at(key);
         }

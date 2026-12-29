@@ -139,6 +139,10 @@ def test_all_requests_and_missing_flag(start):
     server = start("without", think=None)
     res = server.make_request("POST", "/completion", data={"prompt": prompt, "n_predict": 1, "cvec_think": True})
     assert res.status_code == 400 and "--cvec-think" in str(res.body)
+    # the field reaches the request through the other chat formats too
+    for path, body in (("/v1/messages", {"max_tokens": 1, "messages": [{"role": "user", "content": "x"}]}), ("/v1/responses", {"input": "x"})):
+        res = server.make_request("POST", path, data={**body, "cvec_think": True})
+        assert res.status_code == 400 and "--cvec-think" in str(res.body)
 
 
 @pytest.mark.parametrize("cache_ram", [0, 64])

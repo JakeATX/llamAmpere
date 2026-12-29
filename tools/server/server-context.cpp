@@ -1626,6 +1626,7 @@ struct server_slot {
     int id;
 
     llama_context * ctx_tgt = nullptr;
+    bool cvec_think = false; // --cvec-think: the control vector of ctx_tgt acts on named rows only
     llama_context * ctx_dft = nullptr;
 
     common_memory mem;
@@ -3945,6 +3946,9 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
                     return 0;
                 };
 
+                if (slot.cvec_think) {
+                    llama_set_adapter_cvec_rows(slot.ctx_tgt, true, nullptr, 0); // the rows of the last batch are not the ones of this image
+                }
                 llama_pos new_n_past; // unused for now
                 res = mtmd_helper_decode_image_chunk(
                     mctx,
@@ -6814,6 +6818,7 @@ private:
             slot.loop_passes = loop_passes_default;
             slot.n_ckpt_max  = params_base.n_ctx_checkpoints;
             slot.ctx_tgt = ctx_tgt;
+            slot.cvec_think = params_base.control_vector_think_start >= 0;
             slot.ctx_dft = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
@@ -12991,7 +12996,6 @@ private:
         }
     }
 
-    // the drafter does not have all tokens of these slots: they go on without drafts, their requests do not end
     // --cvec-think: names the rows of the batch view [off, off + n) the control vector acts on. A row's state follows from the
     // tokens of its chat up to it, so drafted rows get the one they have if they are kept
     void cvec_think_rows(int32_t off, int32_t n) {
@@ -13016,7 +13020,7 @@ private:
             }
             const std::vector<bool> on = slot.prompt.tokens.steered_rows(slot.prompt.tokens.size_up_to_pos(pos[0]), rows);
             for (size_t i = 0; i < on.size(); ++i) {
-                if (!on[i]) {
+                if (!on[i] || rows[i] == LLAMA_TOKEN_NULL) { // never an image or audio row, some of them are decoded outside this batch
                     continue;
                 }
                 if (ranges.empty() || ranges.back().seq_id != slot.id || ranges.back().p1 != pos[i]) {
@@ -13028,6 +13032,7 @@ private:
         llama_set_adapter_cvec_rows(ctx_tgt, true, ranges.data(), ranges.size());
     }
 
+    // the drafter does not have all tokens of these slots: they go on without drafts, their requests do not end
     void spec_drop_view(const common_batch & view) {
         for (const auto & t : view.tokens) {
             if (t.seq_id >= 0 && t.seq_id < (llama_seq_id) slots.size()) {
