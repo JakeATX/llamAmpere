@@ -1911,7 +1911,9 @@ int main(int argc, char ** argv) {
                 c.kind == "moe" && c.cols > 256 && has_min(c.type) ? 3e-5 : 1e-12;
             // codebook types have 61 different rows only, so their mean error moves more
             const bool cb = c.type == GGML_TYPE_IQ2_XXS || c.type == GGML_TYPE_IQ2_XS || c.type == GGML_TYPE_IQ2_S || c.type == GGML_TYPE_IQ3_XXS || c.type == GGML_TYPE_IQ3_S;
-            const bool ok = std::isfinite(en) && en <= eo*(layer ? (cb ? 2.0 : 1.5) : attention ? 1.25 : cb ? 1.05 : 1.01) + slack*nr;
+            // a latent KV head with a V beside K and not 4n query heads: the old path gives zeros (run), so the new one is judged by itself
+            const bool alone = c.kind == "mla" && !c.head && c.r % 4 != 0;
+            const bool ok = std::isfinite(en) && en <= (alone ? 1e-6*nr : eo*(layer ? (cb ? 2.0 : 1.5) : attention ? 1.25 : cb ? 1.05 : 1.01)) + slack*nr;
             if (layer && eo > 0 && en > 0) {
                 lsum += std::log(std::max(en, slack*nr)/std::max(eo, slack*nr)); // below that both are exact but for a rounding
                 ++nl;
