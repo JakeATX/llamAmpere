@@ -27,7 +27,7 @@ bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, co
 void ggml_cuda_amp_fa_chunk_add(const ggml_cuda_amp_fa_part & p, float * acc, float2 * acc_ml, int64_t rows, bool first, cudaStream_t stream);
 
 // Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more,
-// 8 = any batch if the F16 rows of not even one pair of heads fit their memory (no_room); default 3. Needs GGML_CUDA_AMP_SJP_FUSE
+// 8 = any batch if neither the F16 rows nor the int8 keys of one pair of heads fit their memory (no_room); default 3. Needs GGML_CUDA_AMP_SJP_FUSE
 bool ggml_cuda_amp_fa_rec_on(int device, int64_t T, bool no_room = false);
 
 // Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, default 9, in caches of up to 8,192 cells
