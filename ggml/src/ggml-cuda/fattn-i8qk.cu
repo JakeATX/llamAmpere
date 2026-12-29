@@ -16,12 +16,13 @@
 
 static constexpr int i8qk_nthreads = I8QK_NW*WARP_SIZE;
 
-static bool ggml_cuda_fattn_i8qk_flagcache() {
-    static const bool enabled = [] {
+// GGML_CUDA_FA_I8QK_FLAGCACHE: 1 = the classes of the mask tiles are kept from layer to layer while no graph is recorded, 2 = also while one is (i8qk_kept_flags)
+static int ggml_cuda_fattn_i8qk_flagcache() {
+    static const int which = [] {
         const char * e = getenv("GGML_CUDA_FA_I8QK_FLAGCACHE");
-        return e != nullptr && e[0] == '1' && e[1] == '\0';
+        return e != nullptr && *e ? atoi(e) : 0;
     }();
-    return enabled;
+    return which;
 }
 
 static bool i8qk_mask_is_read_only(const ggml_cgraph * graph, const ggml_tensor * mask) {
@@ -1422,6 +1423,26 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
 #include "amp-fa-kernel.cuh" // amp_fa_merge
 #include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (default on, =0 off)
 #include "fattn-i8qk-i8v.cuh" // [I8V] opt-in variants (GGML_CUDA_FA_I8QK_VDEC, GGML_CUDA_FA_I8QK_PV8)
+#include "mmvq.cuh" // ggml_cuda_q8_cache_*
+
+// The classes of the mask tiles are the same for every layer that reads the mask: one launch a graph, as amp-fa.cu does it. Only for a mask that is an input of the
+// graph, so nothing writes to it between two layers. nullptr: to be built in the pool; have = false: to be built where the pointer says
+static uint8_t * i8qk_kept_flags(ggml_backend_cuda_context & ctx, const ggml_tensor * mask, const int n_q, const int n_kv, const size_t bytes, bool & have) {
+    have = false;
+    const ggml_tensor * root = mask->view_src ? mask->view_src : mask;
+    if (ggml_cuda_fattn_i8qk_flagcache() != 2 || mask->ne[2] != 1 || mask->ne[3] != 1 || root->op != GGML_OP_NONE || root->buffer == nullptr ||
+            n_q >= 1 << 23 || n_kv >= 1 << 25 || !ggml_cuda_q8_cacheable(ctx, bytes)) {
+        return nullptr;
+    }
+    const char * base = (const char *) ggml_backend_buffer_get_base(root->buffer);
+    if ((const char *) mask->data < base || (const char *) mask->data >= base + ggml_backend_buffer_get_size(root->buffer)) {
+        return nullptr; // a copy in the pool
+    }
+    const int64_t tag = (((int64_t(7) << 23) | n_q) << 25) | n_kv; // 7: no tile size of amp-fa.cu
+    uint8_t * f = (uint8_t *) ggml_cuda_q8_cache_lookup(ctx, mask, GGML_TYPE_Q4_K, bytes, tag);
+    have = f != nullptr;
+    return have ? f : (uint8_t *) ggml_cuda_q8_cache_claim(ctx, mask, GGML_TYPE_Q4_K, bytes, tag);
+}
 
 template <int D>
 static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int first,
@@ -1620,7 +1641,7 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     if (mask != nullptr) {
         const int64_t mask_stride = mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1]/sizeof(uint32_t)) : int64_t(mask->nb[1]/sizeof(half));
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        const bool enabled = ggml_cuda_fattn_i8qk_flagcache() && ctx.curr_stream_no == 0 && mask_ne2 == 1 &&
+        const bool enabled = ggml_cuda_fattn_i8qk_flagcache() == 1 && ctx.curr_stream_no == 0 && mask_ne2 == 1 &&
                 n_kv % I8QK_BN == 0;
         if (enabled) {
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
@@ -1628,15 +1649,19 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         auto & fc = ctx.i8qk_flags;
         const bool can_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32*1024*1024;
         // fc is filled only after the read-only check passed in this graph epoch, so a hit needs no graph scan
-        const bool hit = can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
+        bool have = false;
+        if (uint8_t * kept = i8qk_kept_flags(ctx, mask, n_q, n_kv, n_flags, have)) {
+            flags_ptr = kept;
+        }
+        const bool hit = have || (can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
                 fc.data == mask->data && fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
-                fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles;
+                fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles);
         if (hit) {
-            flags_ptr = (uint8_t *) fc.ptr;
+            flags_ptr = have ? flags_ptr : (uint8_t *) fc.ptr;
             static bool logged = false;
             if (!logged) {
                 logged = true;
-                GGML_LOG_INFO("%s: GGML_CUDA_FA_I8QK_FLAGCACHE=1 engaged (n_q=%d n_ktiles=%d)\n", __func__, n_q, n_ktiles);
+                GGML_LOG_INFO("%s: GGML_CUDA_FA_I8QK_FLAGCACHE=%d engaged (n_q=%d n_ktiles=%d)\n", __func__, ggml_cuda_fattn_i8qk_flagcache(), n_q, n_ktiles);
             }
         } else {
             if (can_cache && i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask)) {
@@ -1785,18 +1810,22 @@ void ggml_cuda_flash_attn_ext_i8qk_prequant_d128(ggml_backend_cuda_context & ctx
     if (mask != nullptr) {
         const int64_t mask_stride = mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1] / sizeof(uint32_t)) : int64_t(mask->nb[1] / sizeof(half));
         cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-        const bool enabled = ggml_cuda_fattn_i8qk_flagcache() && ctx.curr_stream_no == 0 && mask_ne2 == 1 &&
+        const bool enabled = ggml_cuda_fattn_i8qk_flagcache() == 1 && ctx.curr_stream_no == 0 && mask_ne2 == 1 &&
                 n_kv % I8QK_BN == 0;
         if (enabled) {
             CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
         }
         auto & fc = ctx.i8qk_flags;
         const bool can_cache = enabled && capture == cudaStreamCaptureStatusNone && n_flags <= 32 * 1024 * 1024;
-        const bool hit = can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
+        bool have = false;
+        if (uint8_t * kept = i8qk_kept_flags(ctx, mask, n_q, n_kv, n_flags, have)) {
+            flags_ptr = kept;
+        }
+        const bool hit = have || (can_cache && fc.ptr && fc.dev == ctx.device && fc.epoch == ctx.graph_epoch && fc.mask == mask &&
                 fc.data == mask->data && fc.type == mask->type && fc.stride == mask_stride && fc.n_q == n_q &&
-                fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles;
+                fc.n_qtiles == n_qtiles && fc.n_ktiles == n_ktiles);
         if (hit) {
-            flags_ptr = (uint8_t *) fc.ptr;
+            flags_ptr = have ? flags_ptr : (uint8_t *) fc.ptr;
         } else {
             if (can_cache && i8qk_mask_is_read_only(ctx.i8qk_mask_graph, mask)) {
                 if (!(fc.ptr && fc.dev == ctx.device && fc.cap >= n_flags)) {
