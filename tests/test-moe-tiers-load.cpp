@@ -377,6 +377,24 @@ static int test_mixed_types(const std::string & path) {
 #endif
         }
 
+        // and it has to notice a fault in any single tier: its up or its down matrices cleared
+        for (int b = 0; b < 8; ++b) {
+            for (const char * role : { "up", "down" }) {
+                auto broken = tiers;
+                auto & data = broken[std::string("blk.1.ffn_") + role + "_exps_b" + std::to_string(b) + ".weight"].data;
+                std::fill(data.begin(), data.end(), (uint8_t) 0);
+                std::vector<float> out;
+                CHECK(write_model(path, kv, broken));
+                CHECK(run(path, fx.cfg, false, 8, out, where));
+                const float off = max_diff(out, ref);
+                if (!(off > limit)) {
+                    fprintf(stderr, "tier %d without its %s matrices: difference %g is within the limit %g\n", b, role, off, limit);
+                    CHECK(!"a tier does not matter");
+                }
+            }
+        }
+        printf("each of the 8 tiers without its up or its down matrices: noticed OK\n");
+
         // the test has to notice wrong experts: the table of the neighbour
         auto wrong = tiers;
         auto moved = perm;
