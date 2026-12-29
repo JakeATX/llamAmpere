@@ -21763,20 +21763,20 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 }
             }
         }
-        // fork (REL0806 item 7): with several slots, experts resident in the context cache banks are copied on the
-        // GPU instead of uploaded from host RAM. -np 1 keeps the old upload path unless LLAMA_ARENA_CACHE_COPY=1
-        // (=0 turns it off everywhere).
+        // fork (REL0806 item 7): experts resident in the context cache banks are copied on the GPU instead of uploaded from
+        // host RAM, with one slot too. LLAMA_ARENA_CACHE_COPY=0 turns it off, LLAMA_DEFAULTS=legacy with one slot only.
         static const int arena_cache_env = [] {
             const char * v = getenv("LLAMA_ARENA_CACHE_COPY");
             return v && *v ? atoi(v) : -1;
         }();
-        const bool from_cache = lctx->moe_cache && (arena_cache_env < 0 ? lctx->cparams.n_seq_max > 1 : arena_cache_env > 0);
-        // LLAMA_MOE_ARENA_RUNS=1 (default off): neighbouring experts go up in one strided copy, with one padding after
-        // the last of them. A large prompt batch needs nearly all experts, and one copy call each plus one for the
-        // padding costs more than the page-locking gains. The same bytes arrive.
+        const bool from_cache = lctx->moe_cache &&
+                (arena_cache_env < 0 ? lctx->cparams.n_seq_max > 1 || !ggml_defaults_legacy() : arena_cache_env > 0);
+        // Neighbouring experts go up in one strided copy, with one padding after the last of them: a large prompt batch
+        // needs nearly all experts, and a copy call for each plus one for its padding costs more than the page-locking
+        // gains. The same bytes arrive. LLAMA_MOE_ARENA_RUNS=0 (or LLAMA_DEFAULTS=legacy) copies each expert on its own.
         static const bool arena_runs = [] {
             const char * v = getenv("LLAMA_MOE_ARENA_RUNS");
-            return v && atoi(v) != 0;
+            return v && *v ? atoi(v) != 0 : !ggml_defaults_legacy();
         }();
         // Runs work together with the cache: neighbours that lie side by side in its banks are copied there in one call,
         // and the missing ones between them come from the arena in one call.
