@@ -401,7 +401,11 @@ bool CkptReader::read_payload(const CkptHeader & h, const std::vector<CkptSpanMu
     for (const auto & s : payload) total += s.bytes;
     if (total != h.payload_bytes()) return fail("internal: checkpoint payload spans do not match the header");
     // re-read the header region from the same handle so the integrity hash covers exactly the generation we parsed
-    if (std::fseek(f, (long) (CK_PREAMBLE - 0), SEEK_SET) != 0) return fail("'" + path_ + "' seek failed");
+#if defined(_WIN32)
+    if (_fseeki64(f, (int64_t) CK_PREAMBLE, SEEK_SET) != 0) return fail("'" + path_ + "' seek failed");
+#else
+    if (fseeko(f, (off_t) CK_PREAMBLE, SEEK_SET) != 0) return fail("'" + path_ + "' seek failed");
+#endif
     std::string blob((size_t) (blob_end_ - CK_PREAMBLE), '\0');
     if (std::fread(blob.data(), 1, blob.size(), f) != blob.size()) return fail("'" + path_ + "' is truncated (header)");
     FastHash hash;
