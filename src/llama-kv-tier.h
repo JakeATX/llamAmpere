@@ -779,6 +779,7 @@ struct llama_kv_tier_ub_headroom_in {
     bool     has_hot_ceiling          = false;
     bool     explicit_full_gpu_kv     = false;
     int64_t  keep_bytes               = 0; // llama_kv_tier_margin_floor
+    bool     late_cutover             = false; // as in llama_kv_tier_step_in
 };
 
 struct llama_kv_tier_ub_headroom_out {
@@ -850,7 +851,7 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
     // Exact 1:1 mirror of llama_kv_tier_step() Stage 1 proactive_growth / proactive_peak:
     // repacked_runway applies ONLY when !in_place_codec && n_sealed_records > 0 && eff_growth > 0!
     int64_t repacked_runway = 0;
-    if (!in.in_place_codec && in.n_sealed_records > 0 && eff_growth > 0) {
+    if (!in.late_cutover && !in.in_place_codec && in.n_sealed_records > 0 && eff_growth > 0) {
         constexpr int64_t k_max_nonurgent_quantum = 256ll << 20;
         const int64_t base_quantum = std::min<int64_t>(k_max_nonurgent_quantum, std::max<int64_t>(1ll << 20, in.quantum_bytes));
         const int64_t s1_pace_target = (eff_growth > (64ll << 20))
@@ -872,7 +873,9 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
         const int64_t raw_runway = std::max<int64_t>(g4, std::max<int64_t>(256ll << 20, growth_during_drain));
         repacked_runway = rem_valid ? std::min<int64_t>(raw_runway, raw_remaining_vmm) : raw_runway;
     }
-    const int64_t proactive_slack = (eff_growth > 0)
+    // With the late cutover Stage 1 asks for its next step only (stage1_step_fits in llama_kv_tier_step): large
+    // prompt batches run until the cache needs their room, then the ladder steps down, and cells move last.
+    const int64_t proactive_slack = in.late_cutover ? next_vmm : (eff_growth > 0)
             ? sat_add(sat_add(next_vmm, peak), repacked_runway)
             : peak;
 

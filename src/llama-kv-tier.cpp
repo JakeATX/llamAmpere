@@ -873,6 +873,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
         in.has_hot_ceiling          = e.has_hot_ceiling;
         in.explicit_full_gpu_kv     = e.explicit_full_gpu_kv;
         in.keep_bytes               = kv_tier_entry_keep(e, cfg, 0);
+        in.late_cutover             = late_cutover_on();
 
         const llama_kv_tier_ub_headroom_out out = llama_kv_tier_ub_headroom_batch(
                 in, cur_sealed, proj_sealed, e.last_sealed_recs, clamped_need, e.s2_growth_rate);

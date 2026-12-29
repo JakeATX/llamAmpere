@@ -3679,6 +3679,34 @@ static void test_ub_headroom_and_stage1_priority() {
             const auto b_trunc = llama_kv_tier_ub_headroom_batch(in_b, 100u, 164u, 500u, 164u, 0);
             CHECK(b_trunc.proactive_slack_bytes >= 256ll * MiB);
 
+            // (e) Starts whose whole cache does not fit, 128 records mapped and 32 more with each batch. The early cutover
+            // counts the mapped records as growth and asks for the rest of the cache, so the prompt batch stays at its floor
+            // with most of the card free; the late one asks for the next step above the reserve and the hysteresis.
+            struct { int64_t free, rec, layers, records; } starts[] = {
+                {  5180ll * MiB, 70144, 48, 1916 }, // four slots of a 48-layer MoE model
+                { 19700ll * MiB, 70144 * 2, 44, 4063 }, // one slot of a 3B model with 520,064 cells
+            };
+            for (const auto & st : starts) {
+                llama_kv_tier_ub_headroom_in in_l;
+                in_l.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+                in_l.total_vram_bytes         = total_24g;
+                in_l.baseline_free_bytes      = st.free;
+                in_l.hysteresis_bytes         = 256ll * MiB;
+                in_l.total_records            = st.records;
+                in_l.record_cells             = 128;
+                in_l.record_bytes_total       = st.layers * st.rec;
+                in_l.n_layers                 = uint32_t(st.layers);
+                in_l.vmm_mapped_bytes         = 128ll * in_l.record_bytes_total;
+                in_l.next_vmm_growth_bytes    = 96ll * MiB;
+                in_l.cutover_peak_extra_bytes = 860ll * MiB;
+                const auto early = llama_kv_tier_ub_headroom_batch(in_l, 0u, 32u, 0u, 128u, 0);
+                in_l.late_cutover = true;
+                const auto late  = llama_kv_tier_ub_headroom_batch(in_l, 0u, 32u, 0u, 128u, 0);
+                CHECK(early.min_headroom_bytes > st.free);
+                CHECK(late.min_headroom_bytes == late.eff_reserve_bytes + (96ll + 256ll) * MiB);
+                CHECK(late.full_stage1_headroom_bytes == early.full_stage1_headroom_bytes);
+            }
+
             // (d) Post-growth reactive hysteresis: in_place_codec=true, next_g=200 MiB, hyst=256 MiB, rem_vmm=210 MiB:
             // Both min_headroom_bytes and full_stage1_headroom_bytes MUST include eff_reserve + 200 + 256 = 1,480 MiB!
             llama_kv_tier_ub_headroom_in in_h;
