@@ -10,8 +10,9 @@ namespace aitvl_pc {
 struct cache_key;
 }
 
-// Batched, CUDA-graph-safe on-the-fly IGEMM prefill for MoE MUL_MAT_ID across all 5 Vernier formats:
-//   GGML_TYPE_AIT175V (138), AIT2V (134), AIT25V (135), AIT3V (136), AIT35V (137).
+// Batched, CUDA-graph-safe on-the-fly IGEMM prefill for MoE MUL_MAT_ID across all 8 Vernier formats:
+//   GGML_TYPE_AIT175V (138), AIT2V (134), AIT25V (135), AIT3V (136), AIT35V (137),
+//   AIT3V2 (139), AIT35V2 (140), AIT25V2 (141).
 // Zero D2H syncs, zero stream syncs, 0 B register spills on SM 8.6.
 //
 // Kill switch & tuning env vars:
