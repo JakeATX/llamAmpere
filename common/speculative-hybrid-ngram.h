@@ -102,8 +102,8 @@ struct common_spec_hybrid_ngram_params {
     }
 
     // Longest span of a server whose slots are deeper than DEEP_CAP_CTX tokens on a card of up to DEEP_CAP_MIB: 15, a verify batch of 16 rows.
-    // LLAMA_SPEC_HYBRID_NGRAM_DEEP_CAP=1 (default 0). The limit is a context length because no scratch belongs to the rounds of 24 and 32 rows alone:
-    // on an SJ-KVaRN 4/4 cache they take the attention route of prompts and its memory. Reported once, near 750K tokens on a 24 GB card under Windows.
+    // LLAMA_SPEC_HYBRID_NGRAM_DEEP_CAP=1 (default 0). Reported once, near 750K tokens on a 24 GB card under Windows. Measured on an RTX 3090 under Linux behind
+    // 743K tokens (Muse Glimmer 5 bpw, SJ-KVaRN 4/4): rounds of 24 and 32 rows raise the memory peak no more than rounds of 16, and take less time a row.
     // Not for recurrent targets (they have limits of their own) and not when LLAMA_SPEC_HYBRID_NGRAM_MAX is set.
     static constexpr int32_t DEEP_CAP_CTX  = 524288;
     static constexpr size_t  DEEP_CAP_MIB  = 24576;
