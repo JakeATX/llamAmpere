@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-slot-gap.h"
 #include "llama-ext.h"
 #include "llama-hydra.h"
 #include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buft_is_meta (as llama-context.cpp)
@@ -5625,7 +5626,8 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
         balloc.set_split_pos_grid(sj_kvarn_split_grid); // [#197] full grid mode only
 
-        const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
+        const bool allow_seq_gap = is_sj_kvarn_nonseq_ok() &&
+                (llama_hydra_active(model) || (llama_slot_gap_enabled() && model.devices.size() <= 1));
         std::vector<uint32_t> tree_seq_n;
         const llama_batch_allocr::seq_compat_fn tree_compat = (n_stream > 1 && !embd_all)
                 ? tree1seq_mix_compat(balloc, n_ubatch, tree_seq_n)
