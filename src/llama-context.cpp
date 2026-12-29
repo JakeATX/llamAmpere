@@ -21771,10 +21771,31 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             return v && *v ? atoi(v) : -1;
         }();
         const bool from_cache = lctx->moe_cache && (arena_cache_env < 0 ? lctx->cparams.n_seq_max > 1 : arena_cache_env > 0);
+        // LLAMA_MOE_ARENA_RUNS=1 (default off): neighbouring experts go up in one strided copy, with one padding after
+        // the last of them. A large prompt batch needs nearly all experts, and one copy call each plus one for the
+        // padding costs more than the page-locking gains. The same bytes arrive.
+        static const bool arena_runs = [] {
+            const char * v = getenv("LLAMA_MOE_ARENA_RUNS");
+            return v && atoi(v) != 0;
+        }();
         for (int64_t e = 0; e < src->ne[2]; ++e) {
             if (used[e]) {
                 if (from_cache && lctx->moe_cache->copy_experts(backend, src, dst, e, e) > 0) {
                     g_pp_cache_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
+                } else if (arena_runs && !ink_tsplit && !from_cache) {
+                    int64_t n = 1;
+                    while (e + n < src->ne[2] && used[e + n]) {
+                        ++n;
+                    }
+                    ggml_backend_tensor_set_2d_async(backend, dst, (const char *) src->data + e * src->nb[2], e * dst->nb[2],
+                            expert_bytes, n, dst->nb[2], src->nb[2]);
+                    g_pp_upload_bytes.fetch_add(n * expert_bytes, std::memory_order_relaxed);
+                    static std::atomic<int> shown{-1};
+                    if (llama_log_once(shown)) {
+                        LLAMA_LOG_INFO("%s: experts of the arena go up in runs, one copy each (first: %lld experts of %s; LLAMA_MOE_ARENA_RUNS)\n",
+                                __func__, (long long) n, src->name);
+                    }
+                    e += n - 1;
                 } else {
                     upload((const char *)src->data + e * src->nb[2], e * dst->nb[2], expert_bytes);
                     g_pp_upload_bytes.fetch_add(expert_bytes, std::memory_order_relaxed);
