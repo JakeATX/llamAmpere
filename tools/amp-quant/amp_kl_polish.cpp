@@ -1847,7 +1847,6 @@ static bool patch_gguf_splits_atomic(
         fs::path tmp;
         fs::path bak;
         bool     backed_up = false;
-        bool     replaced  = false;
     };
     std::vector<StagedShard> staged;
     staged.reserve(split_targets.size());
@@ -1865,24 +1864,27 @@ static bool patch_gguf_splits_atomic(
             return false;
         }
         if (changed) {
-            staged.push_back({ fs::path(split_path), tmp_p, make_unique_tmp_path(fs::path(split_path).string() + ".bak"), false, false });
+            staged.push_back({ fs::path(split_path), tmp_p, make_unique_tmp_path(fs::path(split_path).string() + ".bak"), false });
         }
     }
     if (staged.empty()) {
         return true;
     }
     // Phase 2: move originals aside to backups (only needed when >1 shard) and rename all staged files in place.
+    // A backup that cannot be moved back is the only copy of its shard: keep it and return its name.
     auto rollback = [&]() {
+        std::string kept;
         for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
             std::error_code ec;
-            if (it->replaced && it->backed_up) {
-                atomic_replace_file(it->bak, it->dst);
-            } else if (it->backed_up && !it->replaced) {
+            if (it->backed_up) {
                 fs::rename(it->bak, it->dst, ec);
+                if (ec) {
+                    kept += "; NOT restored, rename it back by hand: " + it->bak.string();
+                }
             }
             if (!it->tmp.empty()) fs::remove(it->tmp, ec);
-            if (!it->bak.empty()) fs::remove(it->bak, ec);
         }
+        return kept;
     };
     if (staged.size() == 1) {
         if (!atomic_replace_file(staged[0].tmp, staged[0].dst)) {
@@ -1896,19 +1898,18 @@ static bool patch_gguf_splits_atomic(
         std::error_code ec;
         fs::rename(s.dst, s.bak, ec);
         if (ec) {
-            rollback();
-            if (err) *err = "failed backing up shard before multi-shard KL-polish commit: " + s.dst.string() + ": " + ec.message();
+            const std::string kept = rollback();
+            if (err) *err = "failed backing up shard before multi-shard KL-polish commit: " + s.dst.string() + ": " + ec.message() + kept;
             return false;
         }
         s.backed_up = true;
     }
     for (auto & s : staged) {
         if (!atomic_replace_file(s.tmp, s.dst)) {
-            rollback();
-            if (err) *err = "failed committing staged KL-polish shard (rolled back all shards): " + s.dst.string();
+            const std::string kept = rollback();
+            if (err) *err = "failed committing staged KL-polish shard, rolled back: " + s.dst.string() + kept;
             return false;
         }
-        s.replaced = true;
     }
     for (const auto & s : staged) {
         std::error_code ec;
