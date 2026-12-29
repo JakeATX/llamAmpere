@@ -3,7 +3,8 @@
 // Each case is a whole start up to the loaded model: arguments, card preset, drafter default, every memory fit, loader. The card is a device of
 // this test that reports a memory size and holds nothing; the model is a file with the names, types and sizes of a released one and no data.
 // A draft layer in system memory makes every draft step several times slower, so:
-//   (1) every tensor of the draft layer is on the card, or the start says why it is not (or why there is no drafter);
+//   (1) every tensor of the draft layer is on the card, or the start says why it is not (or why there is no drafter); a draft layer with
+//       large experts (Nano) may move so that the expert cache keeps the room, a small one (Qwen4) moves only when nothing else is enough;
 //   (2) a card preset keeps its context on 8 to 12 GB: the expert cache gives way, then the draft layer;
 //   (3) experts leave the card in whole layers, the count of tensors is that of the layers, and both are what the start printed. Where the
 //       fit places layer by layer instead (it prints no such count), the layer at the edge may be split: one, not more.
@@ -339,6 +340,9 @@ static void check(test_case & c) {
     } else if (says("own draft layer is in host RAM too")) {
         c.error = "the start says that the draft layer is in host RAM, but it is on the card";
     }
+    if (c.model != "nano" && says("its experts are large")) {
+        c.error += " a small draft layer was moved as a large one";
+    }
     // (2)
     const int ctx_preset = c.args.find("8qwen4") != std::string::npos ? 212992 : c.args.find("10qwen4") != std::string::npos ||
         c.args.find("12qwen4") != std::string::npos ? 262144 : 0;
@@ -397,8 +401,9 @@ int main(int argc, char ** argv) {
         add("qwen4-q4k",   12, 0,      "-np 1" + mtp);
         add("qwen4-24gb",  24, 0,      "-np 1");
         add("qwen4-24gb",  24, screen, "-np 4" + mtp);
-        add("nano",         8, 0,      "-np 4" + mtp); // layer by layer, no room for the draft layer at the smallest context: the start says so
+        add("nano",         8, 0,      "-np 4" + mtp); // layer by layer
         add("nano",        16, 0,      "-np 1" + mtp);
+        add("nano",        16, 0,      "-np 1" + mtp, "LLAMA_MTP_KEEP_GPU=1");
         add("nano",        24, screen, "-np 1");
         add("nano",        24, 0,      "-np 4" + mtp);
     }

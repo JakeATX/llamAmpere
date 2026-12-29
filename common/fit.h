@@ -227,12 +227,19 @@ struct common_fit_moe_placement {
     int64_t kv_over = 0; // one GPU: bytes of a full tiered KV cache that do not fit next to the margin (<= 0: all of it fits, minus the bytes left over)
     bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
     bool draft_in_host = false; // the experts of the model's own draft layers had to go to host RAM as well
+    uint64_t draft_host_by_size = 0; // they are there because they are large (common_fit_moe_keep_draft_layers): their bytes
 
     void log() const;
 };
+struct llama_moe_tensor_info;
 // #308: do the model's own draft (NextN) layers stay on the GPU while the experts of other layers move to host RAM? The same switches
-// as in the model loader, which does not apply its rule to layers that are named one by one
-bool common_fit_moe_keep_draft_layers(bool load_mtp, int compact_draft_moe_mode, const char * keep_env, const char * shared_env);
+// as in the model loader, which does not apply its rule to layers that are named one by one. Experts of more than
+// COMMON_FIT_DRAFT_KEEP_MAX_BYTES move like those of any other layer, and the expert cache gets the room.
+// LLAMA_MTP_KEEP_GPU=1 (keep_env) keeps them at any size, 0 at none
+static constexpr uint64_t COMMON_FIT_DRAFT_KEEP_MAX_BYTES = 512ull << 20;
+bool common_fit_moe_keep_draft_layers(bool load_mtp, int compact_draft_moe_mode, uint64_t draft_expert_bytes, const char * keep_env, const char * shared_env);
+// the bytes of the routed experts in the layers [n_layer_main, n_layer)
+uint64_t common_fit_moe_draft_expert_bytes(const std::vector<llama_moe_tensor_info> & moe_tensors, uint32_t n_layer_main, uint32_t n_layer);
 // Off (the default): a fit that needs the draft layers in host RAM as well does not take that placement, it only notes that this one
 // would have fitted (common_fit_draft_needs_host, of the last fit on this thread), so that a smaller draft window can be tried first
 void common_fit_set_draft_may_leave(bool may_leave);

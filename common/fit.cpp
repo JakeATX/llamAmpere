@@ -1977,11 +1977,17 @@ static void common_params_fit_impl(
         }
     };
 
+    // #308: do the experts of the model's own draft layers stay on the GPU for as long as others can move?
+    const auto draft_expert_bytes = [&] {
+        return common_fit_moe_draft_expert_bytes(moe_tensors, hp_ngl - std::min(hp_ngl, fit_main_nextn), hp_ngl);
+    };
+    const auto keep_draft_layers = [&](uint64_t bytes) {
+        return common_fit_moe_keep_draft_layers(mparams->load_mtp, mparams->compact_draft_moe_mode, bytes,
+                common_get_env("LLAMA_MTP_KEEP_GPU").c_str(), common_get_env("GGML_MOE_CACHE_MTP_SHARED").c_str());
+    };
     // Layers that are placed one by one: the draft layer goes last, but on a card that is too small it goes (the start says so)
     const auto draft_layer_in_host = [&] {
-        if (hp_nex == 0 || mparams->tensor_buft_overrides == nullptr ||
-                !common_fit_moe_keep_draft_layers(mparams->load_mtp, mparams->compact_draft_moe_mode,
-                    common_get_env("LLAMA_MTP_KEEP_GPU").c_str(), common_get_env("GGML_MOE_CACHE_MTP_SHARED").c_str())) {
+        if (hp_nex == 0 || mparams->tensor_buft_overrides == nullptr || !keep_draft_layers(0)) {
             return false;
         }
         for (const auto * o = mparams->tensor_buft_overrides; o->pattern != nullptr; o++) {
@@ -2003,8 +2009,15 @@ static void common_params_fit_impl(
         return false;
     };
 
+    const auto note_draft_layer = [&] {
+        const bool     draft_host  = draft_layer_in_host();
+        const uint64_t draft_bytes = draft_host ? draft_expert_bytes() : 0;
+        moe_placement.draft_in_host      = draft_host && keep_draft_layers(draft_bytes);
+        moe_placement.draft_host_by_size = draft_host && !moe_placement.draft_in_host ? draft_bytes : 0;
+    };
+
     auto verify_final_fit = [&] {
-        moe_placement.draft_in_host = draft_layer_in_host();
+        note_draft_layer();
         if (!margins_verified) {
             return;
         }
@@ -2465,8 +2478,7 @@ static void common_params_fit_impl(
             std::sort(expert_layers.begin(), expert_layers.end());
             expert_layers.erase(std::unique(expert_layers.begin(), expert_layers.end()), expert_layers.end());
             // #308: a draft layer in host RAM slows every draft step down, so it goes last, and only if the others are not enough
-            const bool     keep_draft     = common_fit_moe_keep_draft_layers(mparams->load_mtp, mparams->compact_draft_moe_mode,
-                    common_get_env("LLAMA_MTP_KEEP_GPU").c_str(), common_get_env("GGML_MOE_CACHE_MTP_SHARED").c_str());
+            const bool     keep_draft     = keep_draft_layers(draft_expert_bytes());
             const uint32_t n_expert_main  = common_fit_moe_main_layers(expert_layers, n_layer_main, keep_draft);
 
             const uint32_t max_prefix = std::min<size_t>(hp_ngl, llama_max_tensor_buft_overrides() - 1);
@@ -2572,6 +2584,7 @@ static void common_params_fit_impl(
                             "the %zu MiB left\n", __func__, best.free_bytes >> 20);
                 }
                 moe_placement = best;
+                note_draft_layer();
                 dmds_extra = std::move(dmds_extra_best);
                 dmds_extra_unmapped = std::move(dmds_extra_unmapped_best);
                 if (margins_verified) {
@@ -3874,8 +3887,7 @@ static void common_params_fit_impl(
                 for (int i = 0; i < total_layers; i++) {
                     order[i] = i;
                 }
-                const bool keep_draft = common_fit_moe_keep_draft_layers(mparams->load_mtp, mparams->compact_draft_moe_mode,
-                        common_get_env("LLAMA_MTP_KEEP_GPU").c_str(), common_get_env("GGML_MOE_CACHE_MTP_SHARED").c_str());
+                const bool keep_draft = keep_draft_layers(draft_expert_bytes());
                 const auto is_draft = [&](int il) { return keep_draft && il >= (int) n_layer_main && il < (int) hp_ngl; };
                 std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
                     if (is_draft(a) != is_draft(b)) {
@@ -4109,10 +4121,20 @@ bool common_fit_draft_needs_host() {
     return g_fit_draft_needs_host;
 }
 
-bool common_fit_moe_keep_draft_layers(bool load_mtp, int compact_draft_moe_mode, const char * keep_env, const char * shared_env) {
+uint64_t common_fit_moe_draft_expert_bytes(const std::vector<llama_moe_tensor_info> & moe_tensors, uint32_t n_layer_main, uint32_t n_layer) {
+    uint64_t res = 0;
+    for (const auto & t : moe_tensors) {
+        if (t.layer >= 0 && (uint32_t) t.layer >= n_layer_main && (uint32_t) t.layer < n_layer) {
+            res += (uint64_t) t.n_expert * t.expert_size;
+        }
+    }
+    return res;
+}
+
+bool common_fit_moe_keep_draft_layers(bool load_mtp, int compact_draft_moe_mode, uint64_t draft_expert_bytes, const char * keep_env, const char * shared_env) {
     const bool compact_host = compact_draft_moe_mode == 1 || compact_draft_moe_mode == 5; // the compact drafter wants its experts in host RAM
     return load_mtp && !compact_host &&
-        (!keep_env   || !*keep_env   || std::atoi(keep_env) != 0) &&
+        (keep_env && *keep_env ? std::atoi(keep_env) != 0 : draft_expert_bytes <= COMMON_FIT_DRAFT_KEEP_MAX_BYTES) &&
         (!shared_env || std::strcmp(shared_env, "1") != 0);
 }
 
@@ -4130,6 +4152,10 @@ void common_fit_moe_placement::log() const {
     if (draft_in_host) {
         LOG_WRN("MoE placement: the model's own draft layer is in host RAM too, there is not enough free GPU memory for it at this context: "
                 "drafting is slower. More free GPU memory, a smaller -c or fewer users (-np) can put it back on the GPU\n");
+    }
+    if (draft_host_by_size > 0) {
+        LOG_INF("MoE placement: the model's own draft layer is in host RAM too, its experts are large (%" PRIu64 " MiB) and the expert cache gets the room "
+                "(LLAMA_MTP_KEEP_GPU=1 keeps them on the GPU)\n", draft_host_by_size >> 20);
     }
 }
 

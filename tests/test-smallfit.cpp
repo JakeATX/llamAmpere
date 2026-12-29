@@ -3,6 +3,7 @@
 #include "../src/llama-smallfit.h"
 #include "common.h"
 #include "fit.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -416,14 +417,24 @@ int main() {
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, false) == COMMON_FIT_MOE_PROBE_NONE);
     }
     { // #308: the model's own draft layer stays on the GPU while the experts of the other layers move to host RAM
-        CHECK( common_fit_moe_keep_draft_layers(true,  0, nullptr, nullptr));
-        CHECK( common_fit_moe_keep_draft_layers(true,  0, "",      ""));
-        CHECK( common_fit_moe_keep_draft_layers(true,  0, "1",     "0"));
-        CHECK(!common_fit_moe_keep_draft_layers(false, 0, nullptr, nullptr));
-        CHECK(!common_fit_moe_keep_draft_layers(true,  0, "0",     nullptr));
-        CHECK(!common_fit_moe_keep_draft_layers(true,  0, nullptr, "1"));
-        CHECK(!common_fit_moe_keep_draft_layers(true,  1, nullptr, nullptr));
-        CHECK(!common_fit_moe_keep_draft_layers(true,  5, nullptr, nullptr));
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, 246u << 20, nullptr, nullptr));
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, 246u << 20, "",      ""));
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, 246u << 20, "1",     "0"));
+        CHECK(!common_fit_moe_keep_draft_layers(false, 0, 246u << 20, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  0, 246u << 20, "0",     nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  0, 246u << 20, nullptr, "1"));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  1, 246u << 20, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  5, 246u << 20, nullptr, nullptr));
+        // a large draft layer moves like any other, unless the user says otherwise
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, 512u << 20,       nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  0, (512u << 20) + 1, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  0, 1400u << 20,      "",      ""));
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, 1400u << 20,      "1",     nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  5, 1400u << 20,      "1",     nullptr));
+        const std::vector<llama_moe_tensor_info> experts = { // type, bytes of an expert, rows, columns, experts, layer
+            { GGML_TYPE_F16, 1000, 1, 1, 8, 39 }, { GGML_TYPE_F16, 1000, 1, 1, 8, 40 }, { GGML_TYPE_F16, 500, 1, 1, 8, 40 }, { GGML_TYPE_F16, 1000, 1, 1, 8, -1 } };
+        CHECK(common_fit_moe_draft_expert_bytes(experts, 40, 41) == 12000);
+        CHECK(common_fit_moe_draft_expert_bytes(experts, 41, 41) == 0); // no draft layer
         std::vector<uint32_t> layers; // 40 layers and one draft layer, as Qwen4 35B
         for (uint32_t il = 0; il < 41; il++) {
             layers.push_back(il);
