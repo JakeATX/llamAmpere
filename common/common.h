@@ -1951,7 +1951,8 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
 
 // Keep _exps_hot. unmatched so always-resident GPU hot banks ([MOE-BANK] and [B2] hot buckets) stay on GPU
 // while monolithic _exps. and [B2] _exps_cold. tensors offload to CPU / [MOE-CACHE].
-const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold)?\\.";
+// Experts in tiers (_exps_b0. to _exps_b7.) leave a layer together, like monolithic ones.
+const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_cold|_b[0-7])?\\.";
 
 const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
 

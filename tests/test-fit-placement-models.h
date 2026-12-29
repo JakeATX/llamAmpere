@@ -2,6 +2,9 @@
 // K key type values   T name type dims layers (names with %d stand for one tensor in each of the layers)
 #pragma once
 
+#include <sstream>
+#include <string>
+
 static const char * const qwen4_small =
     "K general.architecture str qwen4exp\n"
     "K qwen4exp.block_count u32 41\n"
@@ -485,3 +488,30 @@ static const char * const qwen25_7b =
     "T blk.%d.attn_v.weight 8 3584x512 0-27\n"
     "T output.weight 8 3584x152064 -\n"
     "T output_norm.weight 0 3584 -\n";
+
+// nano with its experts in 8 tiers and the up and down matrices of a tier in different types; one tier has a single expert
+static inline std::string nano_tiers() {
+    std::string res;
+    std::istringstream in(nano);
+    for (std::string line; std::getline(in, line); ) {
+        if (line.find("_exps_hot.") == std::string::npos && line.find("_exps_cold.") == std::string::npos) {
+            res += line + "\n";
+        }
+    }
+    static const int types[8][2] = { { 39, 39 }, { 137, 39 }, { 136, 39 }, { 136, 137 }, { 136, 136 }, { 135, 136 }, { 135, 135 }, { 134, 134 } };
+    static const int count[8]    = { 150, 90, 70, 60, 50, 1, 40, 51 };
+    int n = 0;
+    for (int il = 3; il < 38; il++) {
+        if (il == 6 || il == 11 || il == 16 || il == 21 || il == 26 || il == 31 || il == 35) {
+            continue; // no experts
+        }
+        const int more = n++ % 5; // the tiers of the layers have other sizes
+        for (int b = 0; b < 8; b++) {
+            const std::string b_name = "_exps_b" + std::to_string(b) + ".weight ";
+            const std::string b_rest = "x" + std::to_string(count[b] + (b == 0 ? more : b == 7 ? -more : 0)) + " " + std::to_string(il) + "\n";
+            res += "T blk.%d.ffn_up"   + b_name + std::to_string(types[b][0]) + " 768x4096" + b_rest;
+            res += "T blk.%d.ffn_down" + b_name + std::to_string(types[b][1]) + " 4096x768" + b_rest;
+        }
+    }
+    return res;
+}

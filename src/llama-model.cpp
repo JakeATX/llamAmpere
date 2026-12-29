@@ -8523,7 +8523,12 @@ size_t llama_model_get_moe_tensor_info(
         const std::string & name = entry.first;
         const ggml_tensor * tensor = entry.second;
         const char * suffix = nullptr;
-        if (name.size() >= strlen("_exps.weight") &&
+        const size_t pos_tier = name.find("_exps_b");
+        const bool is_tier = pos_tier != std::string::npos && name.size() == pos_tier + strlen("_exps_b0.weight") &&
+            name[pos_tier + 7] >= '0' && name[pos_tier + 7] < '0' + LLAMA_MOE_MAX_BUCKETS && name.compare(pos_tier + 8, std::string::npos, ".weight") == 0;
+        if (is_tier) {
+            suffix = "_exps.weight"; // experts split into tiers, one of which may hold a single expert
+        } else if (name.size() >= strlen("_exps.weight") &&
             name.compare(name.size() - strlen("_exps.weight"), strlen("_exps.weight"), "_exps.weight") == 0) {
             suffix = "_exps.weight";
         } else if (name.size() >= strlen("_chexps.weight") &&
@@ -8533,7 +8538,7 @@ size_t llama_model_get_moe_tensor_info(
             suffix = "_exps.weight"; // experts split into a hot and a cold tensor are routed experts too
         }
         if (!suffix || name.find(".ffn_") == std::string::npos ||
-            ggml_n_dims(tensor) != 3 || tensor->ne[0] <= 0 ||
+            (is_tier ? tensor->ne[3] != 1 : ggml_n_dims(tensor) != 3) || tensor->ne[0] <= 0 ||
             tensor->ne[1] <= 0 || tensor->ne[2] <= 0 || tensor->nb[2] == 0) {
             continue;
         }

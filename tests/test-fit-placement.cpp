@@ -21,6 +21,7 @@
 int main() { return 0; } // calls internals that the DLLs do not export
 #else
 #include "../ggml/src/ggml-backend-impl.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-model.h"
 #include "arg.h"
 #include "common.h"
@@ -35,6 +36,7 @@ int main() { return 0; } // calls internals that the DLLs do not export
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -256,6 +258,8 @@ static int run_start(int argc, char ** argv) {
     int n_host   = 0; // expert tensors of the other layers in system memory
     std::map<int, std::array<int, 2>> experts; // layer: expert tensors, those in system memory
     std::set<int> cpu_layers; // layers with a tensor in system memory
+    size_t card_bytes   = 0;  // weights of the layers on the card
+    size_t expert_bytes = 0;
     std::string off;
     for (const auto & [name, t] : model->tensors_by_name) {
         int il = -1;
@@ -265,6 +269,11 @@ static int run_start(int argc, char ** argv) {
         const bool on_card = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) == &card_dev;
         if (!on_card) {
             cpu_layers.insert(il);
+        } else {
+            card_bytes += ggml_nbytes(t);
+        }
+        if (name.find("_exps") != std::string::npos && ggml_n_dims(t) >= 2) {
+            expert_bytes += ggml_nbytes(t);
         }
         if (il >= n_trunk) {
             n_draft++;
@@ -273,7 +282,7 @@ static int run_start(int argc, char ** argv) {
                 n_off_ex += name.find("_exps") != std::string::npos;
                 off += " " + name;
             }
-        } else if (name.find("_exps") != std::string::npos && ggml_n_dims(t) == 3) {
+        } else if (name.find("_exps") != std::string::npos && ggml_n_dims(t) >= 2) {
             experts[il][0]++;
             experts[il][1] += !on_card;
             n_host += !on_card;
@@ -286,6 +295,14 @@ static int run_start(int argc, char ** argv) {
         n_part  += n[1] > 0 && n[1] < n[0];
     }
     const int per_layer = experts.empty() ? 0 : experts.begin()->second[0];
+    std::vector<llama_moe_tensor_info> info(llama_model_get_moe_tensor_info(model, nullptr, 0));
+    llama_model_get_moe_tensor_info(model, info.data(), info.size());
+    size_t fit_bytes = 0;
+    for (const auto & i : info) {
+        fit_bytes += i.expert_size*i.n_expert;
+    }
+    printf("\nWEIGHTS card %zu MiB of %zu experts %zu for the fit %zu for the server %zu\n", card_bytes >> 20, card_free >> 20, expert_bytes, fit_bytes,
+            llama_model_total_expert_bytes(model));
     printf("\nLAYERS %zu off the card, cache in system memory %d, SJ-KVaRN %d\n", cpu_layers.size(), params.no_kv_offload, params.sj_kvarn_bits_k > 0);
     printf("\nPLACED draft %d off %d host %d whole %d part %d layers %zu each %d offex %d ctx %d ngl %d :%s\n",
             n_draft, n_off, n_host, n_whole, n_part, experts.size(), per_layer, n_off_ex, params.n_ctx, params.n_gpu_layers, off.c_str());
@@ -371,6 +388,32 @@ static void check(test_case & c) {
     const size_t names = c.out.find(':', at);
     const std::string draft_names = c.out.substr(names, c.out.find('\n', names) - names);
     c.note = string_format("experts of %d of %d layers in system memory", n_whole + n_part, n_layers);
+    size_t card, room, bytes, bytes_fit, bytes_server;
+    const size_t weights = c.out.rfind("\nWEIGHTS ");
+    if (weights == std::string::npos || sscanf(c.out.c_str() + weights, "\nWEIGHTS card %zu MiB of %zu experts %zu for the fit %zu for the server %zu",
+                &card, &room, &bytes, &bytes_fit, &bytes_server) != 5) {
+        c.error = "no sizes";
+        return;
+    }
+    c.note += string_format(", %zu MiB of weights on the card of %zu free", card, room);
+    if (bytes != bytes_fit || bytes != bytes_server) {
+        c.error += string_format(" the experts have %zu bytes, the fit counts %zu, the server %zu", bytes, bytes_fit, bytes_server);
+    }
+    if (const size_t p = c.args.find("-ncmoe "); p != std::string::npos || c.args.find("--cpu-moe") != std::string::npos) {
+        // the first layers as asked for; a start whose arguments say so needs no word about the draft layer
+        int n_want = 0;
+        const int n_first = p != std::string::npos ? std::atoi(c.args.c_str() + p + 7) : INT_MAX;
+        for (const int il : { 3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19, 20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37 }) {
+            n_want += il < n_first;
+        }
+        if (n_whole != n_want || n_part != 0 || n_host != n_want*per_layer) {
+            c.error += string_format(" %d whole and %d partial layers in system memory instead of %d", n_whole, n_part, n_want);
+        }
+        return;
+    }
+    if (card >= room) {
+        c.error += " the weights are larger than the free memory";
+    }
     // (1)
     if (n_draft == 0) {
         c.note += ", no drafter";
@@ -385,7 +428,7 @@ static void check(test_case & c) {
     } else if (says("own draft layer is in host RAM too")) {
         c.error = "the start says that the draft layer is in host RAM, but it is on the card";
     }
-    if (c.model != "nano" && says("its experts are large")) {
+    if (c.model.rfind("nano", 0) != 0 && says("its experts are large")) {
         c.error += " a small draft layer was moved as a large one";
     }
     // (2)
@@ -423,6 +466,7 @@ int main(int argc, char ** argv) {
     write_model(qwen4_small, dir + "/qwen4-q4k.gguf", GGML_TYPE_Q4_K);
     write_model(qwen4_ngram, dir + "/ngram.gguf");
     write_model(nano,        dir + "/nano.gguf");
+    write_model(nano_tiers().c_str(), dir + "/nano-tiers.gguf");
     write_model(qwen25_7b,   dir + "/dense.gguf");
     if (only_write) {
         return 0;
@@ -452,6 +496,13 @@ int main(int argc, char ** argv) {
         add("nano",        16, 0,      "-np 1" + mtp, "LLAMA_MTP_KEEP_GPU=1");
         add("nano",        24, screen, "-np 1");
         add("nano",        24, 0,      "-np 4" + mtp);
+        add("nano-tiers",   8, 0,      "-np 4" + mtp);
+        add("nano-tiers",  16, 0,      "-np 1" + mtp);
+        add("nano-tiers",  24, 0,      "-np 1");
+        add("nano-tiers",  24, screen, "-np 1");
+        add("nano-tiers",  24, 0,      "-np 4" + mtp);
+        add("nano-tiers",  24, 0,      "-np 1 -ncmoe 20");
+        add("nano-tiers",  24, 0,      "-np 1 --cpu-moe");
     }
     for (int used = 0; used <= 3000; used += all ? 100 : 500) {
         for (const char * keep : { "1", "2", "3" }) {
@@ -463,7 +514,7 @@ int main(int argc, char ** argv) {
         }
     }
     for (const int used : { 0, screen }) {
-        for (const char * model : { "qwen4-small", "qwen4-24gb", "qwen4-q4k", "nano" }) {
+        for (const char * model : { "qwen4-small", "qwen4-24gb", "qwen4-q4k", "nano", "nano-tiers" }) {
             for (const int gb : { 8, 10, 12, 16, 24 }) {
                 if (!all) {
                     continue;
@@ -472,7 +523,7 @@ int main(int argc, char ** argv) {
                     for (const char * np : { "-np 1", "-np 4" }) {
                         add(model, gb, used, np + spec);
                     }
-                    if (strcmp(model, "nano") != 0 && gb < 24) { // no card preset for the others
+                    if (strncmp(model, "nano", 4) != 0 && gb < 24) { // no card preset for the others
                         add(model, gb, used, "--preset " + std::to_string(gb) + "qwen4" + spec);
                     }
                 }
@@ -490,7 +541,7 @@ int main(int argc, char ** argv) {
             for (size_t i; (i = next++) < cases.size(); ) {
                 auto & c = cases[i];
                 const std::string start = " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
-                        (c.model == "nano" || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
+                        (c.model.rfind("nano", 0) == 0 || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
                 if (c.model == "dense") {
                     c.out = run("LLAMA_FIT_KEEP_CTX=0" + start);
                     check_dense(c, run(c.env + start), c.env.back() - '0');

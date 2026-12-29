@@ -331,11 +331,11 @@ int64_t common_fit_vram_margin_surplus(int64_t free_bytes, const std::vector<int
 }
 
 const char * common_moe_cache_tensor_override_pattern() {
-    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
+    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold|_b[0-7])?\\.";
 }
 
 const char * common_moe_cache_all_exps_override_pattern() {
-    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold)?\\.";
+    return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold|_b[0-7])?\\.";
 }
 
 bool common_fit_should_offload_hot_exps(int64_t cold_only_surplus, int64_t all_exps_surplus) {
@@ -3319,13 +3319,13 @@ static void common_params_fit_impl(
                 if (offload_hot_exps) {
                     static std::array<std::string, n_strings> patterns_all;
                     if (patterns_all[il].empty()) {
-                        patterns_all[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold)?\\.";
+                        patterns_all[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_hot|_cold|_b[0-7])?\\.";
                     }
                     return patterns_all[il].c_str();
                 }
                 static std::array<std::string, n_strings> patterns;
                 if (patterns[il].empty()) {
-                    patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold)?\\.";
+                    patterns[il] = "blk\\." + std::to_string(il) + "\\.ffn_(up|down|gate_up|gate)_(ch|)exps(_cold|_b[0-7])?\\.";
                 }
                 return patterns[il].c_str();
             }
@@ -4013,7 +4013,7 @@ static void common_params_fit_impl(
 
                     // Per-layer overrides: evict the chosen layers' experts to CPU
                     const char * soft_exps_regex = offload_hot_exps
-                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold)?\\."
+                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold|_b[0-7])?\\."
                         : LLM_FFN_EXPS_REGEX;
                     pattern_strings.clear();
                     int n_overrides = 0;
@@ -4077,7 +4077,7 @@ static void common_params_fit_impl(
 
                     // Generate final per-layer overrides
                     const char * soft_exps_regex_final = offload_hot_exps
-                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold)?\\."
+                        ? "\\.ffn_(up|down|gate|gate_up)_(ch|)exps(_hot|_cold|_b[0-7])?\\."
                         : LLM_FFN_EXPS_REGEX;
                     pattern_strings.clear();
                     int n_overrides = 0;
