@@ -603,8 +603,8 @@ struct llama_moe_cache::impl {
                             bank == nullptr || bank->data == nullptr ||
                             w->type != bank->type || w->ne[0] != bank->ne[0] || w->ne[1] != bank->ne[1] ||
                             w->ne[2] < g.lru.n_expert ||
-                            w->nb[0] != bank->nb[0] || w->nb[1] != bank->nb[1] || w->nb[2] != bank->nb[2]) {
-                        return false;
+                            w->nb[0] != bank->nb[0] || w->nb[1] != bank->nb[1] || w->nb[2] < bank->nb[2]) {
+                        return false; // nb[2] may be larger: the arena stores gate, up and down of an expert side by side
                     }
                 }
             }
@@ -758,10 +758,13 @@ struct llama_moe_cache::impl {
                 ggml_tensor * bank = g.banks[ip];
                 const size_t expert_size = bank->nb[2];
                 const size_t copy_bytes  = (size_t) r.n * expert_size;
-                ggml_backend_tensor_set_async(be, bank,
-                        (const uint8_t *) w->data + (size_t) r.e0 * w->nb[2],
-                        (size_t) r.s0 * expert_size,
-                        copy_bytes);
+                const uint8_t * src = (const uint8_t *) w->data + (size_t) r.e0 * w->nb[2];
+                if (w->nb[2] == expert_size) {
+                    ggml_backend_tensor_set_async(be, bank, src, (size_t) r.s0 * expert_size, copy_bytes);
+                } else {
+                    ggml_backend_tensor_set_2d_async(be, bank, src, (size_t) r.s0 * expert_size, expert_size, (size_t) r.n,
+                            expert_size, w->nb[2]);
+                }
                 n_bytes += copy_bytes;
             }
         }
