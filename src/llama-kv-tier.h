@@ -267,7 +267,7 @@ static inline void llama_kv_tier_calibrate_triggers(
 
 // LLAMA_FIT_CACHE_MARGIN=1: a cache that starts with little free memory scales its reserve down (llama_kv_tier_calibrate_triggers) and
 // fills the card to 128 MiB, below the margin of the memory fit. With this the reserve stays at the margin, as far as the cells that have
-// to be on the card (need_bytes) and work_bytes of prompt memory leave it. Those come first: a prompt must never fail for the margin.
+// to be on the card (need_bytes) and work_bytes of prompt memory leave it. A prompt never fails for it: see kv_tier_drop_margin.
 static inline int64_t llama_kv_tier_margin_floor(int64_t reserve_bytes, int64_t baseline_free, int64_t need_bytes, int64_t work_bytes) {
     if (baseline_free <= 0) {
         return 0;
@@ -1947,6 +1947,8 @@ static inline bool llama_kv_tier_stage3_should_shrink(
 const llama_kv_tier_config & llama_kv_tier_cfg();
 // Test hook: override force_on without mutating env (-1 = use cfg, 0 = auto, 1 = force).
 void llama_kv_tier_set_test_force_override(int mode);
+// TEST-ONLY: 0 / 1 instead of LLAMA_FIT_CACHE_MARGIN, -1 = the environment
+void llama_kv_tier_set_test_margin(int on);
 bool llama_kv_tier_effective_force_on();
 
 // Query live host RAM availability (/proc/meminfo MemAvailable on Linux; reclaimable-aware on Windows; -1 if unavailable).
@@ -2066,6 +2068,7 @@ public:
         bool                  explicit_full_gpu_kv = false; // GH #230: true when --kv-gpu-tokens >= n_ctx explicitly requests full GPU KV
         int64_t               floor_cells          = 0;     // per-entry floor override (0 = use cfg.floor_cells)
         bool                  draft_room_off       = false; // the card is too small to keep the draft model's room
+        bool                  margin_off           = false; // LLAMA_FIT_CACHE_MARGIN: a prompt needed the margin, so the reserve is scaled as without it until the next reset
         bool                  tight_cutover        = false; // a cutover was refused: floor_cells may be a smaller one, the peak may borrow from the reserve
         int64_t               window_cells      = -1;    // M1-R13: winning per-entry window paired with floor_cells (-1 = use caller window)
         bool                  lsa_active        = false; // M1-R11: true iff at least one layer on this buffer uses LSA

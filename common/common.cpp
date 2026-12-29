@@ -2759,7 +2759,7 @@ int64_t common_fit_cells_lack(const common_fit_outcome & o, uint32_t cells) {
     if (!o.success || o.n_ctx == 0) {
         return INT64_MAX;
     }
-    return int64_t(double(o.kv_grow) * std::min(cells, o.n_ctx) / o.n_ctx) + COMMON_FIT_CELLS_WORK_BYTES - o.left;
+    return int64_t(double(o.kv_grow) * std::min(cells, o.n_ctx) / o.n_ctx) - o.left;
 }
 
 uint32_t common_fit_cells_ctx_min(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t align) {
@@ -4305,7 +4305,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // grows into the margin and most of a long chat is read from host memory (Glimmer 30B on 10 GB: 568,064 tokens, 80 MiB free, 26 tok/s at
     // 100,000 tokens where 250,112 gave 52). So the context shrinks until its newest 102,400 cells fit beside the margin and the prompt's work
     // memory, never below common_fit_cells_ctx_min. The cache itself keeps the margin by the same switch (llama_kv_tier_margin_floor).
-    if (cm_on && fd_first.success && fd_first.kv_over > 0 && !fd_first.moe && fd_first.n_cpu_moe == 0 &&
+    // A later refit from params_pre_fd would start without -c again: the drafter ladder below runs only after an unclean fit, and that one has
+    // already gone to the least context.
+    if (cm_on && fd_first.success && fd_first.kv_over > 0 && params_pre_fd.n_gpu_layers < 0 && !fd_first.moe && fd_first.n_cpu_moe == 0 &&
         (params_pre_fd.n_parallel <= 1 || params_pre_fd.kv_unified)) {
         const common_params      from = params;
         const common_fit_outcome had  = fd_first;

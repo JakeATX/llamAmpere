@@ -481,10 +481,17 @@ void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * 
     }
 }
 
+static std::atomic<int> g_kv_tier_test_margin{-1};
+
+void llama_kv_tier_set_test_margin(int on) {
+    g_kv_tier_test_margin.store(on, std::memory_order_release);
+}
+
 // the reserve this cache keeps at least (llama_kv_tier_margin_floor), 0 = LLAMA_FIT_CACHE_MARGIN is off
 static int64_t kv_tier_entry_keep(const llama_kv_tier_runtime::entry & e, const llama_kv_tier_config & cfg, int64_t kv_cap_cells) {
-    static const bool on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
-    if (!on) {
+    static const bool env_on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
+    const int test = g_kv_tier_test_margin.load(std::memory_order_acquire);
+    if (!(test >= 0 ? test != 0 : env_on) || e.margin_off) {
         return 0;
     }
     const int64_t rec    = std::max<int64_t>(1, int64_t(e.spec.record_cells));
@@ -521,6 +528,27 @@ static int64_t kv_tier_sync_entry_reserve(
         *eff_span_out = eff_span;
     }
     return eff_res;
+}
+
+// The next step of the cache does not fit beside the margin: give the margin up for this chat before the prompt fails or the
+// number of cells on the card goes down. True when that lowers the reserve; the backend gets the new one as well.
+static bool kv_tier_drop_margin(
+        llama_kv_tier_runtime::entry & e,
+        const llama_kv_tier_config & cfg,
+        int64_t total_vram,
+        int64_t kv_cap_cells) {
+    if (kv_tier_entry_keep(e, cfg, kv_cap_cells) == 0) {
+        return false;
+    }
+    const int64_t had = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/false);
+    e.margin_off = true;
+    const int64_t now = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/true);
+    if (now >= had) {
+        return false;
+    }
+    LLAMA_LOG_WARN("%s: [KV-TIER] this prompt needs part of the free memory margin: %.0f instead of %.0f MiB stay free until the chat is cleared "
+            "(a smaller --ctx-size or more free VRAM avoids it)\n", __func__, double(now) / (1024.0 * 1024.0), double(had) / (1024.0 * 1024.0));
+    return true;
 }
 
 static void kv_tier_reconcile_post_load_baseline(
@@ -937,9 +965,10 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
         const int64_t total_vram_e = dtotal > 0 ? int64_t(dtotal) : e.total_vram;
         const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
         kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), total_vram_e, kv_cap_e);
-        const int64_t eff_reserve = kv_tier_sync_entry_reserve(
-                e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false);
-        const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - eff_reserve);
+        const auto room = [&] {
+            return std::max<int64_t>(0, int64_t(dfree) - kv_tier_sync_entry_reserve(e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false));
+        };
+        int64_t headroom = room();
 
         auto est_fn = reinterpret_cast<kv_tier_estimate_bytes_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_estimate_bytes"));
@@ -951,6 +980,9 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             } else {
                 growth_bytes = int64_t(clamped - e.mapped_groups) * int64_t(e.spec.record_stride) * int64_t(e.n_layers);
             }
+        }
+        if (growth_bytes > headroom && kv_tier_drop_margin(e, cfg, total_vram_e, kv_cap_e)) {
+            headroom = room();
         }
 
         if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
@@ -1363,7 +1395,12 @@ bool llama_kv_tier_runtime::evaluate(
         // When Stage 2 host-RAM spill is vetoed/unavailable and the ceiling came only from an auto/default soft cap
         // (hot_ceiling_explicit == false), relax the soft ceiling so Stage 1 grows within hard VRAM cap headroom!
         // Growth on the card may use the room kept for the draft model: a prompt that fits comes before drafts.
-        const int64_t headroom = std::max<int64_t>(0, dfree_all - dec.eff_reserve_bytes);
+        int64_t headroom = std::max<int64_t>(0, dfree_all - dec.eff_reserve_bytes);
+        // The margin goes first, before the draft model's room and before cells
+        if (dec.budget_infeasible && next_growth_bytes > headroom && kv_tier_drop_margin(e, cfg, e.total_vram, kv_cap_now)) {
+            return evaluate(kv_size_cells, n_kv_cells, n_sealed_records, groups_needed, n_active_streams,
+                    keep_cur_cells, sinks_cells, tail_window_cells, fallback_be, lsa_window_cells);
+        }
         if (draft_room > 0 && dec.budget_infeasible && (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || next_growth_bytes > headroom)) {
             LLAMA_LOG_WARN("%s: [KV-TIER] the card is too small to keep %.0f MiB for the prompt buffer of the draft model\n",
                     __func__, double(draft_room) / (1024.0 * 1024.0));
@@ -1397,6 +1434,9 @@ bool llama_kv_tier_runtime::evaluate(
                 llama_kv_tier_reject_code vram_reject_code = LLAMA_KV_TIER_REJECT_VRAM_CAP) -> bool {
             if (clamped_need <= e.mapped_groups) {
                 return true;
+            }
+            if (next_growth_bytes > headroom && kv_tier_drop_margin(e, cfg, e.total_vram, kv_cap_now)) { // host RAM veto, failed cutover
+                headroom = std::max<int64_t>(0, dfree_all - kv_tier_sync_entry_reserve(e, cfg, e.total_vram, kv_cap_now, /*sync_backend=*/false));
             }
             const uint32_t rec_cells = std::max<uint32_t>(1u, e.spec.record_cells);
             const bool relax_soft = (allow_soft_ceiling_override || e.soft_ceiling_relaxed) &&
@@ -1754,6 +1794,10 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             }
             const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
             kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), e.total_vram, kv_cap_e);
+        }
+        if (e.margin_off) { // the next chat starts with the margin again
+            e.margin_off = false;
+            kv_tier_sync_entry_reserve(e, cfg, e.total_vram, int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)), /*sync_backend=*/true);
         }
         const uint32_t req_init = (e.init_groups > 0 && initial_groups > 0)
                 ? std::min(initial_groups, e.init_groups)

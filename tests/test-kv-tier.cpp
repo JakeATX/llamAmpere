@@ -4255,6 +4255,59 @@ static void test_cuda_gh233_soft_vs_explicit_ceiling(const cuda_tier_procs & p) 
     printf("    PASS: test_cuda_gh233_soft_vs_explicit_ceiling\n");
 }
 
+// LLAMA_FIT_CACHE_MARGIN: a prompt that passes without the margin must pass with it
+static void test_cuda_margin_gives_way(const cuda_tier_procs & p) {
+    printf("[B11] the margin gives way before a prompt fails\n");
+    constexpr uint32_t n_records = 320;
+    const uint32_t heads = 2;
+    const size_t stride = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4) * heads;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_qsa(heads, stride);
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    ggml_init_params gip = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * ctx = ggml_init(gip);
+    ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    CHECK(buf != nullptr);
+    for (const bool veto : { true, false }) { // host RAM too full for the move, or enough of it
+        bool dropped = false;
+        for (int64_t base = 200; base <= 1200; base += 100) {
+            for (int64_t now = 100; now <= base; now += 50) { // free after other memory was taken
+                bool ok[2] = {}, off = false;
+                int64_t res[2] = {};
+                for (int on = 0; on < 2; on++) {
+                    llama_kv_tier_set_test_margin(on);
+                    llama_kv_tier_runtime rt;
+                    CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128, /*hot_ceiling_cells=*/0,
+                            /*has_hot_ceiling=*/false, /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                            llama_kv_tier_ceiling_kind::auto_soft));
+                    const int64_t host = veto ? 1 * GiB : 48 * GiB;
+                    rt.set_test_overrides(0, 8192, host, false, base * MiB);
+                    CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 120, 128, 1, 2048, 128, 4864));
+                    res[on] = rt.get_entries()[0].synced_hard_reserve;
+                    rt.set_test_overrides(0, 8192, host, false, now * MiB);
+                    ok[on] = rt.evaluate(int64_t(n_records) * 128, 32322, 217, 256, 1, 2048, 128, 4864);
+                    off    = rt.get_entries()[0].margin_off;
+                    CHECK(rt.reset(128));
+                    CHECK(!rt.get_entries()[0].margin_off);
+                }
+                CHECK(res[1] >= res[0]);
+                if (ok[0] && !ok[1]) {
+                    printf("  free %lld then %lld MiB, veto %d: passes without the margin only\n", (long long) base, (long long) now, veto);
+                }
+                CHECK(ok[1] || !ok[0]);
+                dropped |= off;
+            }
+        }
+        CHECK(dropped || !veto);
+    }
+    llama_kv_tier_set_test_margin(-1);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    printf("    PASS: test_cuda_margin_gives_way\n");
+}
+
 static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
     printf("[B10] GH #236 boot baseline reconciliation: post-drafter dfree < 1024 MiB & no Stage 1 growth ratchet\n");
     constexpr uint32_t n_records = 320;
@@ -5196,6 +5249,7 @@ int main() {
         test_cuda_chunked_64m_boundary(procs);
         test_cuda_gh233_soft_vs_explicit_ceiling(procs);
         test_cuda_boot_baseline_reconcile(procs);
+        test_cuda_margin_gives_way(procs);
         test_cuda_pair128_lifecycle_and_lsa_prefetch(procs);
     } else if (lstat == proc_load_status::MISSING_PROCS) {
         fprintf(stderr, "FAIL: CUDA VMM device present (%s) but required kv-tier proc registrations are missing!\n",

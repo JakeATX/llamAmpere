@@ -2133,7 +2133,8 @@ static void common_params_fit_impl(
                 if (devs.size() == 1) {
                     log_kv_growth(h, unmapped, margins_s[id]);
                     moe_placement.kv_grow = int64_t(unmapped);
-                    moe_placement.left    = h - int64_t(margins_s[id]);
+                    // beside the margin and the prompt's work memory, and above the line where the running cache starts to move cells
+                    moe_placement.left    = h - std::max(int64_t(margins_s[id]) + COMMON_FIT_CELLS_WORK_BYTES, int64_t(llama_kv_tier_spill_line(final_memory[id].total)));
                     moe_placement.kv_over = unmapped > 0 ? int64_t(unmapped) - (h - int64_t(margins_s[id])) : std::min<int64_t>(0, int64_t(margins_s[id]) - h);
                 }
                 full_kv_past_margin.push_back(llama_kv_tier_fit_headroom(h_pos, margins_s[id], unmapped));
