@@ -1336,6 +1336,10 @@ extern "C" {
 // llama_state_seq_landing() right after the save, llama_state_seq_landing_wait() with its result later.
 #define LLAMA_STATE_SEQ_FLAGS_LAND 128
 
+// [CHATWIN] a full state whose sliding-window half under SJ-KVaRN leaves out the cells that are older than the window (other
+// window caches do so without the flag). The load needs no flag; such a state cannot be cut back without a checkpoint.
+#define LLAMA_STATE_SEQ_FLAGS_WINDOW 256
+
 // [CKPTBACK] with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY: the state as it was n tokens ago, from the rollback snapshots of the
 // recurrent memory or the older rows of a sliding-window cache. Save only; n at most llama_state_seq_back_max()
 #define LLAMA_STATE_SEQ_FLAGS_BACK(n) ((llama_state_seq_flags) (n) << 24)
