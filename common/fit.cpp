@@ -2633,7 +2633,7 @@ static void common_params_fit_impl(
                     disable_moe_cache();
                     // LLAMA_MOEPLACE_LOCK=1 (default off): page-lock the experts that stay in host RAM, unless the user set the arena
                     const char * lock = std::getenv("LLAMA_MOEPLACE_LOCK");
-                    mparams->moe_lock_host_experts = !arena_set_by_user && lock && std::strcmp(lock, "0") != 0;
+                    mparams->moe_lock_host_experts = !arena_set_by_user && lock && *lock && std::strcmp(lock, "0") != 0;
                 } else {
                     *cparams = cparams_stock;                 // the probes above had the cache off
                     apply_inkling_op_offload(*mparams, *cparams);
