@@ -1478,6 +1478,12 @@ static int common_gpu_count(const common_params & params) {
     return n;
 }
 
+size_t common_fit_work_bytes(uint32_t n_ubatch, uint32_t n_users) {
+    // Measured on an RTX 3090 with Q8_0 (3,584 wide) and AI-format (6,656 wide) dense models, batches of 256 to 4,096 rows: 80 to 306 MiB for
+    // one user, 26 to 36 more for four. The amount does not depend on the context.
+    return (size_t(110) << 20) + (size_t(25) << 20) * n_ubatch / 512 + (size_t(12) << 20) * (std::max(n_users, 1u) - 1);
+}
+
 uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots) {
     uint32_t n = 32768;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "qwen4exp") {
@@ -4008,7 +4014,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // leaves all the same: a cache that grows as it fills costs next to nothing at the start, so 32,768 -> 4,096 tokens freed 1 MiB where
     // 88 were missing (Qwen2.5 7B Q8_0 on 8 GB). With LLAMA_FIT_KEEP_CTX the context stops at common_fit_ctx_floor in such a start, then
     // 1 = the cache goes to host memory and layers only after it, 2 = layers go and take their part of the cache along, 3 = layers go and the
-    // SJ-KVaRN cache of all layers stays on the card (one GPU; its old cells move to host memory as it fills). 0 = off (default).
+    // SJ-KVaRN cache of all layers stays on the card at its full size (one GPU). 0 = off (default).
     const char * keep_env  = getenv("LLAMA_FIT_KEEP_CTX");
     const bool   ctx_asked = params.n_ctx != 0 || (uint32_t) params.fit_params_min_ctx == UINT32_MAX; // -c: 3 keeps the cache on the card at that size
     const int    keep_all  = params.fit_params &&
@@ -4425,7 +4431,24 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             const int32_t       ngl_was = mparams.n_gpu_layers;
             common_set_env("LLAMA_SJKV_ON_GPU", "1");
             common_fit_outcome o;
-            sj_on_gpu = refit_settled(settled, [&](common_params & p) { p.n_ctx = ctx_asked ? p.n_ctx : floor; }, &o) && o.success && cparams.n_ctx >= floor;
+            // The cache is made at its full size, not grown as it fills: the fit then counts all of it, and a full context leaves the margin
+            // free. On top of the margin comes what the kernels take while they work, which no buffer of the fit holds.
+            const std::vector<size_t> targets = common_fit_detect_targets(params, cparams.n_seq_max);
+            const uint32_t            keep    = cparams.fit_margin_free_mib;
+            sj_on_gpu = refit_settled(settled, [&](common_params & p) {
+                p.n_ctx = ctx_asked ? p.n_ctx : floor;
+                if (p.kv_tier_mode < 0 && common_get_env("LLAMA_KV_TIER").empty()) {
+                    p.kv_tier_mode = 2; // off
+                }
+                p.fit_params_target = targets;
+                for (size_t & t : p.fit_params_target) {
+                    t += common_fit_work_bytes(settled.n_ubatch, cparams.n_seq_max);
+                }
+            }, &o) && o.success && cparams.n_ctx >= floor;
+            if (sj_on_gpu) {
+                params.fit_params_target    = settled.fit_params_target;
+                cparams.fit_margin_free_mib = keep;
+            }
             if (sj_on_gpu && ctx_asked) {
                 COM_WRN("fit: the SJ-KVaRN cache of all layers is on the GPU, %d of %u layers on the GPU; LLAMA_FIT_KEEP_CTX=0 = F16 cache next to its layers\n",
                         mparams.n_gpu_layers < 0 ? (int) info.n_layer + 1 : mparams.n_gpu_layers, info.n_layer + 1);
