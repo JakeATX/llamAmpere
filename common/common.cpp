@@ -4010,9 +4010,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // 1 = the cache goes to host memory and layers only after it, 2 = layers go and take their part of the cache along, 3 = layers go and the
     // SJ-KVaRN cache of all layers stays on the card (one GPU; its old cells move to host memory as it fills). 0 = off (default).
     const char * keep_env  = getenv("LLAMA_FIT_KEEP_CTX");
-    const int    keep_mode = params.fit_params && params.n_ctx == 0 && (uint32_t) params.fit_params_min_ctx != UINT32_MAX &&
+    const bool   ctx_asked = params.n_ctx != 0 || (uint32_t) params.fit_params_min_ctx == UINT32_MAX; // -c: 3 keeps the cache on the card at that size
+    const int    keep_all  = params.fit_params &&
         params.n_gpu_layers == -1 && params.card_preset.empty() && !params.no_kv_offload && !params.n_cpu_moe_auto &&
         common_params_should_fit_device_memory(params) && keep_env ? std::clamp(atoi(keep_env), 0, 3) : 0;
+    const int    keep_mode = ctx_asked ? 0 : keep_all;
     const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0;
     const common_params params_pre_df2 = snap ? params : common_params{};
     const std::string pre_df2_arena   = snap ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
@@ -4414,17 +4416,20 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // No layer-count comparison: per CPU layer SJ cost 20x F16 on replies (73 vs 3.6 ms) and 5x on prompts, growing with depth.
     // LLAMA_SJKV_ON_GPU (llama-context.cpp): no layer's cache is on the CPU, whatever -ngl says
     bool sj_on_gpu = common_get_env("LLAMA_SJKV_ON_GPU") == "1" && common_gpu_count(params) == 1;
-    if (keep_mode == 3 && params.sj_kvarn_default && common_gpu_count(params) == 1) {
+    if (keep_all == 3 && params.sj_kvarn_default && common_gpu_count(params) == 1) {
         const auto     info  = common_get_gguf_info(params.model.path);
-        const uint32_t floor = common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, std::max<uint32_t>(1, cparams.n_seq_max));
-        if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && cparams.n_ctx < floor) {
+        const uint32_t floor = ctx_asked ? 0 : common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, std::max<uint32_t>(1, cparams.n_seq_max));
+        if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && (ctx_asked || cparams.n_ctx < floor)) {
             const common_params settled = params;
             const uint32_t      ctx_was = cparams.n_ctx;
             const int32_t       ngl_was = mparams.n_gpu_layers;
             common_set_env("LLAMA_SJKV_ON_GPU", "1");
             common_fit_outcome o;
-            sj_on_gpu = refit_settled(settled, [&](common_params & p) { p.n_ctx = floor; }, &o) && o.success && cparams.n_ctx >= floor;
-            if (sj_on_gpu) {
+            sj_on_gpu = refit_settled(settled, [&](common_params & p) { p.n_ctx = ctx_asked ? p.n_ctx : floor; }, &o) && o.success && cparams.n_ctx >= floor;
+            if (sj_on_gpu && ctx_asked) {
+                COM_WRN("fit: the SJ-KVaRN cache of all layers is on the GPU, %d of %u layers on the GPU; LLAMA_FIT_KEEP_CTX=0 = F16 cache next to its layers\n",
+                        mparams.n_gpu_layers < 0 ? (int) info.n_layer + 1 : mparams.n_gpu_layers, info.n_layer + 1);
+            } else if (sj_on_gpu) {
                 COM_WRN("fit: context %u instead of %u: the SJ-KVaRN cache of all layers is on the GPU, %d of %u layers on the GPU (%d with the smaller "
                         "context); -c sets another context, LLAMA_FIT_KEEP_CTX=0 = old order\n", cparams.n_ctx, ctx_was,
                         mparams.n_gpu_layers < 0 ? (int) info.n_layer + 1 : mparams.n_gpu_layers, info.n_layer + 1, ngl_was);
