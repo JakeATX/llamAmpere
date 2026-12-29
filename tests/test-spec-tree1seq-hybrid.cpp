@@ -241,7 +241,8 @@ static llama_context_ptr make_ctx(
         bool is_gpu,
         uint32_t n_rs_seq,
         bool gdn_replay,
-        uint32_t n_seq_max = 1) {
+        uint32_t n_seq_max = 1,
+        bool one_state = false) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = TEST_N_CTX;
     cparams.n_batch         = 64;
@@ -260,7 +261,7 @@ static llama_context_ptr make_ctx(
     cparams.no_perf         = true;
 
     // replay with one state a sequence (the default) refuses trees: the replay cases here are about the layout with two
-    scoped_env env_one("LLAMA_GDN_REPLAY_ONE", gdn_replay ? "0" : nullptr);
+    scoped_env env_one("LLAMA_GDN_REPLAY_ONE", gdn_replay && !one_state ? "0" : nullptr);
     llama_context_ptr ctx(llama_init_from_model(model, cparams));
     CHECK(ctx != nullptr);
     return ctx;
@@ -749,6 +750,21 @@ static void run_cpu_bit_exact_suite(llama_model * model) {
                               true, 0.0, 0.0, tag);
                 }
             }
+            // the oldest state counted, the one before the first token: only the plain chain still has it
+            auto * mr_p = get_hybrid(ctx_p.get())->get_mem_recr();
+            llama_synchronize(ctx_p.get());
+            const int32_t cell_p = seq0_cell(mr_p);
+            for (size_t il = 0; il < mr_t->s_l.size(); ++il) {
+                if (mr_t->s_l[il] == nullptr) {
+                    continue;
+                }
+                const uint32_t pt = (mr_t->rs_base[cell_t] + check_planes) % K;
+                const uint32_t pp = (mr_p->rs_base[cell_p] + check_planes) % K;
+                check_f32(read_tensor_row_f32(mr_t->s_l[il], pt * mr_t->size + cell_t),
+                          read_tensor_row_f32(mr_p->s_l[il], pp * mr_p->size + cell_p), true, 0.0, 0.0, tag);
+                check_f32(read_tensor_row_f32(mr_t->r_l[il], pt * mr_t->size + cell_t),
+                          read_tensor_row_f32(mr_p->r_l[il], pp * mr_p->size + cell_p), true, 0.0, 0.0, tag);
+            }
             check_kv(capture_kv(ctx_t.get()), capture_kv(ctx_r.get()), true, 0.0, 0.0, tag);
 
             // Continued decode after commit (also proves ctx_r's rolled-back state matches ctx_t's committed state)
@@ -1168,6 +1184,15 @@ static void run_refusal_and_planning_suite(llama_model * model, ggml_backend_dev
         const char * why = llama_tree1seq_unsupported(ctx2.get());
         CHECK(why != nullptr);
         CHECK(!llama_tree1seq_set(ctx2.get(), 0, TREE12_PARENT.data(), (int32_t) TREE12_PARENT.size()));
+    }
+
+    // 1b. replay as it is by default, with one state a sequence, must be refused (the replay cases of this file ask for two)
+    {
+        scoped_env env_tree("LLAMA_TREE1SEQ", nullptr);
+        auto ctx1 = make_ctx(model, false, 4, true, 1, /*one_state=*/ true);
+        CHECK(get_hybrid(ctx1.get())->get_mem_recr()->gdn_replay_one);
+        CHECK(llama_tree1seq_unsupported(ctx1.get()) != nullptr);
+        CHECK(!llama_tree1seq_set(ctx1.get(), 0, TREE12_PARENT.data(), (int32_t) TREE12_PARENT.size()));
     }
 
     // 2. Depth > GGML_TREE1SEQ_MAX_DEPTH (8) must be refused at arm time (depth 8 accepted, depth 9 refused)
