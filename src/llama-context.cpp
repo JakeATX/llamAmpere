@@ -14834,7 +14834,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 continue;
             }
             if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(keep_stream_scoped); return false; }
-            rows = llama_ub_step_next(rows, floor, fine);
+            rows = llama_ub_step_next(rows, floor, fine || llama_ub_step_mid_on());
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
                 rows = ub_fit_rows(rows, fit_floor, n_tokens, alone, seq_pend_ptr, seq_pend_n);
@@ -15914,6 +15914,13 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         }
         if (fits) {
             if (rows != first) {
+                if (!step_fine && !q4_mtp_ub && (rows & (rows - 1)) != 0 && llama_ub_step_mid_on()) {
+                    static std::atomic<bool> told { false };
+                    if (!told.exchange(true)) {
+                        LLAMA_LOG_WARN("%s: [UB_STEP_MID] a prompt batch of %u rows, between two powers of two (need %zu MiB, free %zu MiB); "
+                                "LLAMA_UB_STEP_MID=0 = halves only\n", __func__, rows, need_mib, free_mib);
+                    }
+                }
                 LLAMA_LOG_INFO("%s: dynamic ub %u -> %u rows (fits in free memory: need %zu MiB, free %zu MiB)\n",
                         __func__, first, rows, need_mib, free_mib);
                 // fork (UBSTEP, log only): a -ub that is not honored is visible without -v (one line per change)
@@ -16016,7 +16023,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 continue;
             }
         }
-        const uint32_t next = llama_ub_step_next(rows, floor, step_fine || q4_mtp_ub);
+        const uint32_t next = llama_ub_step_next(rows, floor, step_fine || q4_mtp_ub || llama_ub_step_mid_on());
         last_why = why ? why : "declined";
         LLAMA_LOG_INFO("%s: dynamic ub step down %u -> %u rows (need %zu MiB incl. headroom, free %zu MiB, no KV loan: %s)\n",
                 __func__, rows, next, need_mib, free_mib, last_why);
