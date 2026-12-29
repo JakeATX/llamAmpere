@@ -182,6 +182,28 @@ static void test_place(const place_case & p, bool merged) {
     require(loader.use_moe_arena == !p.in_arena.empty() && loader.use_mmap == loader.use_moe_arena, "arena or mapping not switched back");
 }
 
+// The caller decides the placement (llama-server): layers that it leaves on the GPU are not taken into an arena that files
+// with merged gate and up did not have before, neither in the estimate nor in the load.
+static void test_placed_merged(bool merged, bool no_alloc, int ngl, const char * to_host, const std::vector<int> & in_arena) {
+    const std::vector<const char *> layer = merged ? std::vector<const char *>{ "gate_up", "down" } : std::vector<const char *>{ "gate", "up", "down" };
+    FILE * file = tmpfile();
+    require(file != nullptr, "no temporary file");
+    closer close_file{ file };
+    ggml_context_ptr src;
+    write_file({ "placed by the caller", "gemma4", std::vector<std::vector<const char *>>(4, layer), true }, file, src);
+    const llama_model_tensor_buft_override overrides[] = { { to_host, ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
+    std::vector<std::string> splits;
+    llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_NONE, false, no_alloc, false, nullptr,
+            to_host ? overrides : nullptr);
+    require(loader.use_moe_arena, "no arena to begin with");
+    loader.keep_placed_merged_experts(4, ngl);
+    std::vector<int> got;
+    for (int il = 0; il < 4; ++il) {
+        if (loader.arena_takes(("blk." + std::to_string(il) + ".ffn_down_exps.weight").c_str())) { got.push_back(il); }
+    }
+    require(loader.use_moe_arena && got == in_arena, "wrong layers in the arena");
+}
+
 // The caller has placed whole layers in host memory and switched the arena off. Without a card nothing can be locked: the
 // start has to stay as it was. The RAM rule and the places are checked without one.
 static void test_lock_host() {
@@ -372,6 +394,21 @@ int main() {
         if (!ok) { printf("FAIL short of RAM after %d reads\n", reads); ++failed; }
     }
 #endif
+    for (bool no_alloc : { false, true }) {
+        const struct { const char * name; bool merged; int ngl; const char * to_host; std::vector<int> in_arena; } placed[] = {
+            { "merged, two layers by override", true,  99, "blk\\.[01]\\.ffn_.*_exps", { 0, 1 } },
+            { "merged, two layers by -ngl",     true,  3,  nullptr,                    { 0, 1 } },
+            { "merged, all by override",        true,  99, "exps",                     all },
+            { "merged, none in host memory",    true,  99, nullptr,                    all },
+            { "merged, no GPU layers",          true,  0,  nullptr,                    all },
+            { "separate, two layers",           false, 99, "blk\\.[01]\\.ffn_.*_exps", all },
+        };
+        for (const auto & p : placed) {
+            try { test_placed_merged(p.merged, no_alloc, p.ngl, p.to_host, p.in_arena); } catch (const std::exception & e) {
+                printf("FAIL placed by the caller, %s, %s: %s\n", p.name, no_alloc ? "estimate" : "load", e.what()); ++failed;
+            }
+        }
+    }
     if (llama_model_default_params().moe_lock_host_experts) { printf("FAIL locking is on by default\n"); ++failed; }
     if (!llama_model_default_params().moe_keep_on_gpu) { printf("FAIL the default does not keep experts on the GPU\n"); ++failed; }
     printf("expert arena layouts and placement: %s\n", failed ? "FAIL" : "OK");

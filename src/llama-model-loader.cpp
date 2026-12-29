@@ -4305,6 +4305,24 @@ void llama_model_loader::lock_host_experts(int n_layer_all, int n_gpu_layers) {
     use_mmap              = true; // the arena copies out of the mapping
 }
 
+void llama_model_loader::keep_placed_merged_experts(int n_layer_all, int n_gpu_layers) {
+    if (!use_moe_arena || n_gpu_layers <= 0 || getenv("LLAMA_MOE_ARENA")) { return; }
+    const bool merged = std::any_of(weights_map.begin(), weights_map.end(), [&](const auto & entry) {
+        const char * name = entry.second.tensor->name;
+        return llama_moe_arena::role(name) == llama_moe_arena::ROLE_GATE_UP && llama_moe_arena::is_trunk_expert(name, moe_arena_layers);
+    });
+    if (!merged) { return; }
+    std::set<int> on_gpu, on_host;
+    std::map<int, size_t> layer_bytes;
+    expert_places(n_layer_all, n_gpu_layers, on_gpu, on_host, layer_bytes);
+    if (on_gpu.empty() || on_host.empty()) { return; }
+    moe_gpu_layers = std::move(on_gpu);
+    if (!no_alloc) {
+        LLAMA_LOG_INFO("%s: experts of %zu layers stay on the GPU as placed, the expert arena takes the other %zu\n", __func__,
+                moe_gpu_layers.size(), on_host.size());
+    }
+}
+
 void llama_model_loader::keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free,
         const float * tensor_split) {
     const char * place = getenv("LLAMA_MOEPLACE");

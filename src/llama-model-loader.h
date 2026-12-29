@@ -114,6 +114,10 @@ struct llama_model_loader {
     // weights meant for the GPUs fit in their free memory (one entry per GPU, tensor_split as in llama_model_params).
     // Otherwise, and with LLAMA_MOE_ARENA set or LLAMA_MOEPLACE=0, the arena takes every expert.
     void keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free, const float * tensor_split);
+    // Also before the first tensor is created, and for a size estimate (no_alloc) too, for a caller that decides the placement
+    // itself: with merged gate and up the arena takes only the layers that -ngl and the overrides put in host memory, when
+    // there are layers of both kinds. Files with separate gate and up are left as they are. Not with LLAMA_MOE_ARENA set.
+    void keep_placed_merged_experts(int n_layer_all, int n_gpu_layers);
     // the bytes of all experts an arena can hold, 0 when it cannot; sets moe_arena_layers
     size_t scan_experts(bool with_draft_layers);
     // sorts the layers by the place that -ngl and the overrides give their experts; returns the bytes of all weights meant for the GPU
