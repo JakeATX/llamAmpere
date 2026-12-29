@@ -1525,6 +1525,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname);
 std::string common_sjkvarn_unfit_reason(const std::string & fname);
 // with that -ngl at least one layer's KV cache is in host memory
 bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer);
+// [FIT-ORDER] the context below which the fit moves the cache or layers instead (all users together, a multiple of 256 a user): 32,768 tokens
+// or what the model was trained for; the small-card floor for the models that have one. gpu_total_mib: the smallest GPU in use, 0 = unknown
+uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {

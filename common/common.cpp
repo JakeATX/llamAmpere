@@ -1444,6 +1444,51 @@ bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer) {
     return n_gpu_layers >= 0 && n_layer > 0 && (uint32_t) n_gpu_layers <= n_layer;
 }
 
+// memory of the smallest GPU in use in bytes, 0 = no GPU
+static size_t common_min_gpu_total(const common_params & params, int * n_gpus = nullptr) {
+    size_t min_total = 0;
+    int    n         = 0;
+    auto consider = [&](ggml_backend_dev_t dev) {
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        min_total = min_total ? std::min(min_total, total) : total;
+        n++;
+    };
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            consider(dev);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            consider(ggml_backend_dev_get(i));
+        }
+    }
+    if (n_gpus != nullptr) {
+        *n_gpus = n;
+    }
+    return min_total;
+}
+
+static int common_gpu_count(const common_params & params) {
+    int n = 0;
+    common_min_gpu_total(params, &n);
+    return n;
+}
+
+uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots) {
+    uint32_t n = 32768;
+    if (arch == "inkling2" || arch == "inkling2_loop" || arch == "qwen4exp") {
+        // their experts leave the card, never the context: 200K on the 8 GB class, 250K on 10 and 12 GB (classes as in --preset auto)
+        n = gpu_total_mib == 0 || gpu_total_mib >= 15616 ? n : gpu_total_mib < 9472 ? 204800 : 250112;
+    }
+    const uint32_t step = 256 * std::max<uint32_t>(1, n_slots);
+    n = (n + step - 1) / step * step;
+    return n_ctx_train > 0 && n > n_ctx_train ? std::max<uint32_t>(1, n_ctx_train / step) * step : n;
+}
+
 common_gguf_info common_get_gguf_info(const std::string & fname) {
     common_gguf_info info;
 
@@ -3883,24 +3928,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     fixed_ub, fixed_b, ub_fixed_env ? "LLAMA_UBDEFAULT=0" : params.n_ubatch_fixed_why.c_str(), preset_ub_cap);
         }
     } else if (params.n_ubatch_auto && !ub_fixed_env) {
-        size_t min_total = 0;
-        auto consider = [&](ggml_backend_dev_t dev) {
-            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-                return;
-            }
-            size_t free = 0, total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
-            min_total = min_total ? std::min(min_total, total) : total;
-        };
-        if (!params.devices.empty()) {
-            for (auto * dev : params.devices) {
-                consider(dev);
-            }
-        } else {
-            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                consider(ggml_backend_dev_get(i));
-            }
-        }
+        const size_t min_total = common_min_gpu_total(params);
         const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
         const bool ladder_on = !ladder || !ladder[0] || strcmp(ladder, "0") != 0;
         // Inkling (iSWA + relative bias): each prompt row attends n_swa + n_ubatch SWA cells and the bias of those
@@ -3976,7 +4004,16 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const std::string pre_fd_res_dev_env = save_pre_fit ? common_get_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB") : std::string{};
     const std::string pre_fd_res_g       = g_moe_cache_auto_reserve_mib;
     common_fit_outcome fd_first;
-    const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default;
+    // [FIT-ORDER] A context that nobody asked for shrinks to --fit-ctx before a layer leaves, and stays that small even when the layer
+    // leaves all the same: a cache that grows as it fills costs next to nothing at the start, so 32,768 -> 4,096 tokens freed 1 MiB where
+    // 88 were missing (Qwen2.5 7B Q8_0 on 8 GB). With LLAMA_FIT_KEEP_CTX the context stops at common_fit_ctx_floor in such a start, then
+    // 1 = the cache goes to host memory and layers only after it, 2 = layers go and take their part of the cache along, 3 = layers go and the
+    // SJ-KVaRN cache of all layers stays on the card (one GPU; its old cells move to host memory as it fills). 0 = off (default).
+    const char * keep_env  = getenv("LLAMA_FIT_KEEP_CTX");
+    const int    keep_mode = params.fit_params && params.n_ctx == 0 && (uint32_t) params.fit_params_min_ctx != UINT32_MAX &&
+        params.n_gpu_layers == -1 && params.card_preset.empty() && !params.no_kv_offload && !params.n_cpu_moe_auto &&
+        common_params_should_fit_device_memory(params) && keep_env ? std::clamp(atoi(keep_env), 0, 3) : 0;
+    const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0;
     const common_params params_pre_df2 = snap ? params : common_params{};
     const std::string pre_df2_arena   = snap ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
     const std::string pre_df2_mupct   = snap ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
@@ -4334,42 +4371,107 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 break;
         }
     }
+    // one more fit from the settings of before, with the ubatch and the drafter that the steps above settled; false: the fit threw
+    const auto refit_settled = [&](const common_params & settled, const std::function<void(common_params &)> & edit, common_fit_outcome * o) {
+        params = params_pre_df2;
+        edit(params);
+        common_set_env("LLAMA_MOE_ARENA", pre_df2_arena);
+        common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_df2_mupct);
+        common_fit_set_elastic_keep_mib(pre_df2_keep);
+        common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_df2_res_env);
+        common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_df2_res_dev_env);
+        g_moe_cache_auto_reserve_mib = pre_df2_res_g;
+
+        params.n_ubatch              = settled.n_ubatch;
+        params.n_batch               = settled.n_batch;
+        params.speculative           = settled.speculative;
+        params.draft_window_ladder   = settled.draft_window_ladder;
+        params.n_outputs_max         = settled.n_outputs_max;
+        params.n_outputs_max_per_seq = settled.n_outputs_max_per_seq;
+        mparams = common_model_params_to_llama(params);
+        cparams = common_context_params_to_llama(params);
+        rs_copy_want = compute_rs_copy_want();
+        fit_headroom = 0;
+        force_moe_arena_off = false;
+        try {
+            common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
+                    (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr, nullptr, &force_moe_arena_off, o);
+        } catch (const std::exception & e) {
+            LOG_ERR("%s: %s\n", __func__, e.what());
+            return false;
+        }
+        return true;
+    };
+    const auto f16_cache = [](common_params & p) {
+        if (p.sj_kvarn_default) {
+            p.sj_kvarn_default = false;
+            p.sj_kvarn_bits_k = p.sj_kvarn_bits_v = 0;
+        }
+    };
     // SJ-KVaRN by default only while every KV layer is on a GPU: the CPU attention of that cache is many times slower than
     // F16's. A partial layout (asked for with -ngl, or left by the fit after the steps above) is fitted again with the F16
     // cache; ubatch and drafter stay as these steps settled them.
     // No layer-count comparison: per CPU layer SJ cost 20x F16 on replies (73 vs 3.6 ms) and 5x on prompts, growing with depth.
-    if (params.sj_kvarn_default) {
+    // LLAMA_SJKV_ON_GPU (llama-context.cpp): no layer's cache is on the CPU, whatever -ngl says
+    bool sj_on_gpu = common_get_env("LLAMA_SJKV_ON_GPU") == "1" && common_gpu_count(params) == 1;
+    if (keep_mode == 3 && params.sj_kvarn_default && common_gpu_count(params) == 1) {
+        const auto     info  = common_get_gguf_info(params.model.path);
+        const uint32_t floor = common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, std::max<uint32_t>(1, cparams.n_seq_max));
+        if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && cparams.n_ctx < floor) {
+            const common_params settled = params;
+            const uint32_t      ctx_was = cparams.n_ctx;
+            const int32_t       ngl_was = mparams.n_gpu_layers;
+            common_set_env("LLAMA_SJKV_ON_GPU", "1");
+            common_fit_outcome o;
+            sj_on_gpu = refit_settled(settled, [&](common_params & p) { p.n_ctx = floor; }, &o) && o.success && cparams.n_ctx >= floor;
+            if (sj_on_gpu) {
+                COM_WRN("fit: context %u instead of %u: the SJ-KVaRN cache of all layers is on the GPU, %d of %u layers on the GPU (%d with the smaller "
+                        "context); -c sets another context, LLAMA_FIT_KEEP_CTX=0 = old order\n", cparams.n_ctx, ctx_was,
+                        mparams.n_gpu_layers < 0 ? (int) info.n_layer + 1 : mparams.n_gpu_layers, info.n_layer + 1, ngl_was);
+            } else {
+                common_set_env("LLAMA_SJKV_ON_GPU", "");
+                (void) refit_settled(settled, [](common_params &) {}, nullptr);
+            }
+        }
+    }
+    if (params.sj_kvarn_default && !sj_on_gpu) {
         const uint32_t n_layer = common_get_gguf_info(params.model.path).n_layer;
         if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, n_layer)) {
             LOG_INF("%s: F16 KV cache: SJ-KVaRN 4/4 does not fit (%d of %u layers on the GPU, KV on the CPU); -ctk sjkvarn4 -ctv sjkvarn4 keeps it\n",
                     __func__, std::max(0, mparams.n_gpu_layers - 1), n_layer);
+            if (!refit_settled(common_params(params), f16_cache, nullptr)) {
+                return;
+            }
+        }
+    }
+    if (keep_mode > 0 && !sj_on_gpu) {
+        const auto     info    = common_get_gguf_info(params.model.path);
+        const uint32_t n_slots = std::max<uint32_t>(1, cparams.n_seq_max);
+        const uint32_t floor   = common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, n_slots);
+        if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && cparams.n_ctx < floor) {
             const common_params settled = params;
-            params = params_pre_df2;
-            params.sj_kvarn_default = false;
-            params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 0;
-            common_set_env("LLAMA_MOE_ARENA", pre_df2_arena);
-            common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_df2_mupct);
-            common_fit_set_elastic_keep_mib(pre_df2_keep);
-            common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_df2_res_env);
-            common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_df2_res_dev_env);
-            g_moe_cache_auto_reserve_mib = pre_df2_res_g;
-
-            params.n_ubatch              = settled.n_ubatch;
-            params.n_batch               = settled.n_batch;
-            params.speculative           = settled.speculative;
-            params.draft_window_ladder   = settled.draft_window_ladder;
-            params.n_outputs_max         = settled.n_outputs_max;
-            params.n_outputs_max_per_seq = settled.n_outputs_max_per_seq;
-            mparams = common_model_params_to_llama(params);
-            cparams = common_context_params_to_llama(params);
-            rs_copy_want = compute_rs_copy_want();
-            fit_headroom = 0;
-            force_moe_arena_off = false;
-            try {
-                common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
-                        (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr, nullptr, &force_moe_arena_off);
-            } catch (const std::exception & e) {
-                LOG_ERR("%s: %s\n", __func__, e.what());
+            const uint32_t      ctx_was = cparams.n_ctx;
+            const int32_t       ngl_was = mparams.n_gpu_layers;
+            // SJ-KVaRN that was asked for is never moved to the CPU, where it is slow; the cache of a model with experts stays on the card
+            const bool cache_first = keep_mode == 1 && info.n_expert == 0 && params_pre_df2.sj_kvarn_default == (params_pre_df2.sj_kvarn_bits_k > 0);
+            bool kept = false;
+            for (const bool host_cache : { true, false }) {
+                if (kept || (host_cache && !cache_first)) {
+                    continue;
+                }
+                common_fit_outcome o;
+                kept = refit_settled(settled, [&](common_params & p) {
+                    f16_cache(p);
+                    p.n_ctx         = floor;
+                    p.no_kv_offload = host_cache;
+                }, &o) && o.success && cparams.n_ctx >= floor;
+            }
+            if (kept) {
+                COM_WRN("fit: context %u instead of %u: %s, %d of %u layers on the GPU (%d with the smaller context); "
+                        "-c sets another context, LLAMA_FIT_KEEP_CTX=0 = old order\n", cparams.n_ctx, ctx_was,
+                        params.no_kv_offload ? "the KV cache is in host memory" : "layers on the CPU keep their KV cache there",
+                        mparams.n_gpu_layers < 0 ? (int) info.n_layer + 1 : mparams.n_gpu_layers, info.n_layer + 1, ngl_was);
+            } else if (!refit_settled(settled, f16_cache, nullptr)) { // no room for that context either: as without the switch
                 return;
             }
         }
