@@ -178,6 +178,9 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_layer_inp_dev_for_dev(ggml_backend_dev_t dev) const;
+    // tokens and largest ubatch of the last decode call
+    int32_t       last_call_tokens = 0;
+    int32_t       last_call_ubatch = 0;
     int32_t       get_layer_inp_dev_rows() const { return layer_inp_dev ? (int32_t) layer_inp_dev->ne[1] : 0; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
     ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }

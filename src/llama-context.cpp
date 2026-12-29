@@ -8976,9 +8976,10 @@ void llama_context::layer_inp_dev_alloc() {
     const int64_t full_rows    = (int64_t) cparams.n_batch;
     const int64_t compact_rows = (dspine_pipe_mode() > 0 && full_rows > 64) ? 64 : 0;
     // LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS=1 (default 0): between the two, one ubatch of rows (or N > 64 rows with =N) under the headroom rule of the full buffer.
-    // Only calls of at most that many tokens keep the features on the card; the server cuts its prompt chunks to it (common/dev-rows.h).
+    // Only calls of at most that many tokens keep the features on the card; the server cuts its prompt calls to it where they run in ubatches that small anyway
+    // (common/dev-rows.h). Never with experts: there large calls spread the copies of experts over more tokens.
     const char *  ub_rows_e = std::getenv("LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS");
-    const int64_t ub_rows   = llama_dev_rows_ubatch(ub_rows_e != nullptr ? std::atoi(ub_rows_e) : 0, dspine_pipe_mode(), full_rows, cparams.n_ubatch);
+    const int64_t ub_rows   = llama_dev_rows_ubatch(ub_rows_e != nullptr ? std::atoi(ub_rows_e) : 0, dspine_pipe_mode(), full_rows, cparams.n_ubatch, model.hparams.n_expert > 0);
 
     auto try_alloc_rows = [&](int64_t rows, int default_headroom_mib, bool log_skip) -> bool {
         ctx_layer_inp_dev.reset();
@@ -17192,6 +17193,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
+    last_call_tokens   = (int32_t) n_tokens_all;
+    last_call_ubatch   = 0;
     layer_inp_dev_call = cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr && (int64_t) n_tokens_all <= layer_inp_dev->ne[1];
     struct layer_inp_dev_guard {
         bool & active;
@@ -17427,6 +17430,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         const auto & ubatch = mctx->get_ubatch();
+        last_call_ubatch = std::max(last_call_ubatch, (int32_t) ubatch.n_tokens);
         if (pp_nlog.on) {
             ++pp_nlog.chunks;
             pp_nlog.max_chunk = std::max(pp_nlog.max_chunk, ubatch.n_tokens);
@@ -26653,6 +26657,13 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
+int32_t llama_last_call_ubatch(const llama_context * ctx, int32_t * n_tokens) {
+    if (n_tokens != nullptr) {
+        *n_tokens = ctx ? ctx->last_call_tokens : 0;
+    }
+    return ctx ? ctx->last_call_ubatch : 0;
 }
 
 int32_t llama_layer_inp_dev_rows(const llama_context * ctx) {

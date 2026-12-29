@@ -312,6 +312,9 @@ using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+// Rows of the largest ubatch of the last decode call, and in n_tokens (may be null) the tokens of that call
+LLAMA_API int32_t llama_last_call_ubatch(const struct llama_context * ctx, int32_t * n_tokens);
+
 // fork: use the same Nano tail selection for tensor marking, graph construction and cache keys.
 LLAMA_API bool llama_model_nano_hc_tail_enabled(const llama_model * model);
 
