@@ -26,14 +26,14 @@
 //     Per 16-row slab: [n_blk * 896 B: 384 B cw[6][16] + 512 B fw[8][16]][W_tail: 16*u32][D_row: 16*f16]
 //     (row_size = (K*7)/32 + 6 B)
 //
-//   GGML_TYPE_AIT3V2  (type 139): 3.001 bpw unified V=1,k=3 full-range u8 [0..252] trellis (K % 256 == 0, M % 16 == 0)
-//     R = 512 if K % 512 == 0 else 256. L = 18 bits (S = 32,768), single plane, zero LUT, zero phase table.
-//     Per 16-row slab: [n_blk * ((R/256)*1536) B: 48/24 u32/row][D_row: 16*f16]
+//   GGML_TYPE_AIT3V2  (type 139): 3.001 bpw tail-biting V=2,k=6 IH4_ALT trellis (K % 256 == 0, M % 16 == 0)
+//     R = 512 if K % 512 == 0 else 256. L = 21 bits (S = 32,768), SOA-16 words, zero LUT, q0=b0+b2, q1=b1+b3.
+//     Per 16-row slab: [n_blk * ((R/256)*1536) B: 48/24 u32/row SOA-16][D_row: 16*f16]
 //     (row_size = (K*3)/8 + 2 B)
 //
-//   GGML_TYPE_AIT35V2 (type 140): 3.502 bpw exact V=2,k=7 IH8 [0..120] trellis (K % 256 == 0, M % 16 == 0)
-//     R = 512 if K % 512 == 0 else 256. L = 20 bits (S = 8,192), zero LUT, zero phase table.
-//     Per 16-row slab: [n_blk * ((R/256)*1792) B: 56/28 u32/row][D_row: 16*f32]
+//   GGML_TYPE_AIT35V2 (type 140): 3.502 bpw tail-biting V=2,k=7 IH4_ALT trellis (K % 256 == 0, M % 16 == 0)
+//     R = 512 if K % 512 == 0 else 256. L = 22 bits (S = 32,768), SOA-16 words, zero LUT, q0=b0+b2, q1=b1+b3.
+//     Per 16-row slab: [n_blk * ((R/256)*1792) B: 56/28 u32/row SOA-16][D_row: 16*f32]
 //     (row_size = (K*7)/16 + 4 B)
 //
 //   GGML_TYPE_AIT25V2 (type 141): 2.502 bpw tail-biting V=2,k=5 IH4_ALT trellis (K % 256 == 0, M % 16 == 0)
@@ -110,22 +110,21 @@
 #define AIT175V_BLOCK_BYTES  896u
 #define AIT175V_ROW_META_B   6u      // 4 B tail + 2 B FP16 row scale
 
-// ---- AIT3V2 (type 139, V=1, k=3, L=18, S=32768, full-range u8 [0..252], 3 ops/wt) ----
-#define AIT3V2_L_BITS       18
+// ---- AIT3V2 (type 139, V=2, k=6, L=21, S=32768, IH4_ALT [0..60], 0.5 mul/wt, q0=b0+b2, q1=b1+b3) ----
+#define AIT3V2_L_BITS       21
 #define AIT3V2_MASK         ((1u << AIT3V2_L_BITS) - 1u)
-#define AIT3V2_K0           0x49FC3D95u
-#define AIT3V2_CENTRE       126.0f
-#define AIT3V2_SIG          36.945906f
-#define AIT3V2_DEFAULT_UNIT (1.0f / 36.945906f)
+#define AIT3V2_K_MULT       0x9E3779B9u
+#define AIT3V2_CENTRE       30.0f
+#define AIT3V2_SIG          9.219544f
+#define AIT3V2_DEFAULT_UNIT (1.0f / (9.219544f * 0.94f))
 
-// ---- AIT35V2 (type 140, V=2, k=7, L=20, S=8192, IH8 [0..120], 5 ops/wt) ----
-#define AIT35V2_L_BITS       20
+// ---- AIT35V2 (type 140, V=2, k=7, L=22, S=32768, IH4_ALT [0..60], 0.5 mul/wt, q0=b0+b2, q1=b1+b3) ----
+#define AIT35V2_L_BITS       22
 #define AIT35V2_MASK         ((1u << AIT35V2_L_BITS) - 1u)
-#define AIT35V2_KA           0x6FAAF093u
-#define AIT35V2_KB           0xB9883AF1u
-#define AIT35V2_CENTRE       60.0f
-#define AIT35V2_SIG          13.038405f
-#define AIT35V2_DEFAULT_UNIT (1.0f / 13.038405f)
+#define AIT35V2_K_MULT       0x9E3779B9u
+#define AIT35V2_CENTRE       30.0f
+#define AIT35V2_SIG          9.219544f
+#define AIT35V2_DEFAULT_UNIT (1.0f / (9.219544f * 0.93f))
 
 // ---- AIT25V2 (type 141, V=2, k=5, L=20, S=32768, IH4_ALT [0..60], 1-mul, q0=b0+b2, q1=b1+b3) ----
 #define AIT25V2_L_BITS       20
@@ -263,33 +262,54 @@ static inline uint32_t ait175v_decode_q4_c(const uint32_t * cw6, uint32_t cw_nxt
     return c + fb * AIT175V_DELTA;
 }
 
-static inline uint8_t ait3v2_byte_sum_c(uint32_t x) {
-    return (uint8_t) ((x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24));
+static inline void ait3v2_decode_state_c(uint32_t st_masked, uint8_t * q0, uint8_t * q1) {
+    const uint32_t p = (st_masked & AIT3V2_MASK) * AIT3V2_K_MULT;
+    const uint32_t d = p - 15u * ((p >> 4) & 0x0F0F0F0Fu);
+    *q0 = (uint8_t) ((d & 0xFFu) + ((d >> 16) & 0xFFu));
+    *q1 = (uint8_t) (((d >> 8) & 0xFFu) + (d >> 24));
 }
 
-static inline uint8_t ait3v2_decode_u8_c(uint32_t st_masked) {
-    const uint32_t p = (st_masked & AIT3V2_MASK) * AIT3V2_K0;
-    return ait3v2_byte_sum_c(p & 0x3F3F3F3Fu);
-}
-
-static inline uint8_t ait3v2_decode_at_c(const uint32_t * rw, int p, int R) {
+static inline void ait3v2_decode_pair_soa_c(const uint32_t * bw_soa, int row, int p, int R, uint8_t * q0, uint8_t * q1) {
     const int n_words = (R == 512) ? 48 : 24;
-    const int bit = p * 3;
+    const int bit = p * 6;
+    const int wi  = bit >> 5;
+    const int sh  = bit & 31;
+    const uint32_t lo = bw_soa[wi * AITVL_SLAB_ROWS + row];
+    const uint32_t hi = bw_soa[((wi + 1 == n_words) ? 0 : (wi + 1)) * AITVL_SLAB_ROWS + row];
+    const uint32_t s  = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT3V2_MASK;
+    ait3v2_decode_state_c(s, q0, q1);
+}
+
+static inline void ait3v2_decode_pair_row_c(const uint32_t * rw, int p, int R, uint8_t * q0, uint8_t * q1) {
+    const int n_words = (R == 512) ? 48 : 24;
+    const int bit = p * 6;
     const int wi  = bit >> 5;
     const int sh  = bit & 31;
     const uint32_t lo = rw[wi];
     const uint32_t hi = rw[(wi + 1 == n_words) ? 0 : (wi + 1)];
     const uint32_t s  = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT3V2_MASK;
-    return ait3v2_decode_u8_c(s);
+    ait3v2_decode_state_c(s, q0, q1);
 }
 
-static inline uint8_t ait35v2_ih8_u8_c(uint32_t st_masked, uint32_t mult) {
-    const uint32_t p  = (st_masked & AIT35V2_MASK) * mult;
-    const uint32_t sn = p - 15u * ((p >> 4) & 0x0F0F0F0Fu);
-    return ait3v2_byte_sum_c(sn);
+static inline void ait35v2_decode_state_c(uint32_t st_masked, uint8_t * q0, uint8_t * q1) {
+    const uint32_t p = (st_masked & AIT35V2_MASK) * AIT35V2_K_MULT;
+    const uint32_t d = p - 15u * ((p >> 4) & 0x0F0F0F0Fu);
+    *q0 = (uint8_t) ((d & 0xFFu) + ((d >> 16) & 0xFFu));
+    *q1 = (uint8_t) (((d >> 8) & 0xFFu) + (d >> 24));
 }
 
-static inline void ait35v2_decode_pair_c(const uint32_t * rw, int p, int R, uint8_t * q0, uint8_t * q1) {
+static inline void ait35v2_decode_pair_soa_c(const uint32_t * bw_soa, int row, int p, int R, uint8_t * q0, uint8_t * q1) {
+    const int n_words = (R == 512) ? 56 : 28;
+    const int bit = p * 7;
+    const int wi  = bit >> 5;
+    const int sh  = bit & 31;
+    const uint32_t lo = bw_soa[wi * AITVL_SLAB_ROWS + row];
+    const uint32_t hi = bw_soa[((wi + 1 == n_words) ? 0 : (wi + 1)) * AITVL_SLAB_ROWS + row];
+    const uint32_t s  = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT35V2_MASK;
+    ait35v2_decode_state_c(s, q0, q1);
+}
+
+static inline void ait35v2_decode_pair_row_c(const uint32_t * rw, int p, int R, uint8_t * q0, uint8_t * q1) {
     const int n_words = (R == 512) ? 56 : 28;
     const int bit = p * 7;
     const int wi  = bit >> 5;
@@ -297,8 +317,7 @@ static inline void ait35v2_decode_pair_c(const uint32_t * rw, int p, int R, uint
     const uint32_t lo = rw[wi];
     const uint32_t hi = rw[(wi + 1 == n_words) ? 0 : (wi + 1)];
     const uint32_t s  = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT35V2_MASK;
-    *q0 = ait35v2_ih8_u8_c(s, AIT35V2_KA);
-    *q1 = ait35v2_ih8_u8_c(s, AIT35V2_KB);
+    ait35v2_decode_state_c(s, q0, q1);
 }
 
 static inline void ait25v2_decode_state_c(uint32_t st_masked, uint8_t * q0, uint8_t * q1) {

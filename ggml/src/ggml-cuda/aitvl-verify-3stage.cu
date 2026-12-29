@@ -53,7 +53,7 @@ static inline int env_v3s_fmt_mask() {
         if (e && e[0] != '\0') {
             return std::atoi(e);
         }
-        return 14; // AIT25V (2) | AIT3V2 (4) | AIT35V2 (8); AIT2V uses existing K=512 IMMA path
+        return 2; // AIT25V only; AIT3V2/AIT35V2 use faster IH4_ALT 8w LB2 W_reg+SMEM_Xq kernels
     }();
     return v;
 }
@@ -172,22 +172,18 @@ static __device__ __forceinline__ uint32_t ih4_q4_25v(uint32_t a, uint32_t b) {
     return prmt(s0, s1, 0x6420u) + prmt(s0, s1, 0x7531u);
 }
 static __device__ __forceinline__ uint32_t dq4_3v2_fast(uint32_t x) {
-    return pack_imad(
-        dp4((bfe18(x, 0) * AIT3V2_K0) & 0x3F3F3F3Fu),
-        dp4((bfe18(x, 3) * AIT3V2_K0) & 0x3F3F3F3Fu),
-        dp4((bfe18(x, 6) * AIT3V2_K0) & 0x3F3F3F3Fu),
-        dp4((bfe18(x, 9) * AIT3V2_K0) & 0x3F3F3F3Fu));
+    const uint32_t p0 = (x & AIT3V2_MASK) * AIT3V2_K_MULT;
+    const uint32_t d0 = p0 - 15u * ((p0 >> 4) & 0x0F0F0F0Fu);
+    const uint32_t p1 = ((x >> 6) & AIT3V2_MASK) * AIT3V2_K_MULT;
+    const uint32_t d1 = p1 - 15u * ((p1 >> 4) & 0x0F0F0F0Fu);
+    return prmt(d0, d1, 0x5410u) + prmt(d0, d1, 0x7632u);
 }
 static __device__ __forceinline__ uint32_t dq4_35v2_fast(uint32_t x) {
-    const uint32_t s0 = x & AIT35V2_MASK;
-    const uint32_t s1 = (x >> 7) & AIT35V2_MASK;
-    const uint32_t p0 = s0 * AIT35V2_KA, p1 = s0 * AIT35V2_KB;
-    const uint32_t p2 = s1 * AIT35V2_KA, p3 = s1 * AIT35V2_KB;
-    return pack_imad(
-        dp4(p0 - 15u * ((p0 >> 4) & 0x0F0F0F0Fu)),
-        dp4(p1 - 15u * ((p1 >> 4) & 0x0F0F0F0Fu)),
-        dp4(p2 - 15u * ((p2 >> 4) & 0x0F0F0F0Fu)),
-        dp4(p3 - 15u * ((p3 >> 4) & 0x0F0F0F0Fu)));
+    const uint32_t p0 = (x & AIT35V2_MASK) * AIT35V2_K_MULT;
+    const uint32_t d0 = p0 - 15u * ((p0 >> 4) & 0x0F0F0F0Fu);
+    const uint32_t p1 = ((x >> 7) & AIT35V2_MASK) * AIT35V2_K_MULT;
+    const uint32_t d1 = p1 - 15u * ((p1 >> 4) & 0x0F0F0F0Fu);
+    return prmt(d0, d1, 0x5410u) + prmt(d0, d1, 0x7632u);
 }
 
 template <int NTILES>
