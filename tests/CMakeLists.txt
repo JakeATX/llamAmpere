@@ -1042,6 +1042,11 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build_and_test(test-backend-ops.cpp LINK ggml Threads::Threads)
+if (GGML_CUDA)
+    # the packed SJ-KVaRN reader of Muse Glimmer (Ampere or newer): fails when its kernel was never launched
+    add_test(NAME test-backend-ops-gqa32-reader COMMAND $<TARGET_FILE:test-backend-ops> test)
+    set_tests_properties(test-backend-ops-gqa32-reader PROPERTIES ENVIRONMENT "GGML_TEST_GQA32_READER=1" SKIP_RETURN_CODE 77)
+endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU) # the tests call ggml_graph_compute_with_ctx
     llama_build_and_test(test-m5-moe.cpp LINK ggml Threads::Threads) # [M5-MOE] fused Nano expert op vs the plain op chain, CPU only
     target_include_directories(test-m5-moe PRIVATE ${PROJECT_SOURCE_DIR}/src)
