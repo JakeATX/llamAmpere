@@ -3848,14 +3848,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (params.moe_keep_on_gpu && ml.use_moe_arena) {
         std::vector<size_t> gpu_free;
-        for (const auto & dev : devices) {
-            if (ggml_backend_dev_type(dev.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-                gpu_free.clear();
-                break;
-            }
+        const auto add_gpu = [&](ggml_backend_dev_t dev) {
             size_t free, total;
-            ggml_backend_dev_memory(dev.dev, &free, &total);
+            ggml_backend_dev_memory(dev, &free, &total);
             gpu_free.push_back(free);
+        };
+        if (devices.size() == 1 && ggml_backend_dev_type(devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+            // -sm tensor: every GPU holds a slice of every layer, equal ones without --tensor-split, so the fullest GPU decides
+            for (size_t i = 0; i < ggml_backend_meta_dev_n_devs(devices[0].dev); ++i) {
+                add_gpu(ggml_backend_meta_dev_simple_dev(devices[0].dev, i));
+            }
+            if (!gpu_free.empty() && (tensor_split == nullptr || std::all_of(tensor_split, tensor_split + gpu_free.size(), [](float x) { return x == 0.0f; }))) {
+                gpu_free.assign(gpu_free.size(), *std::min_element(gpu_free.begin(), gpu_free.end()));
+            }
+        } else {
+            for (const auto & dev : devices) {
+                if (ggml_backend_dev_type(dev.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    gpu_free.clear();
+                    break;
+                }
+                add_gpu(dev.dev);
+            }
         }
         ml.keep_experts_on_gpu(n_layer_all, n_gpu_layers, gpu_free, tensor_split);
     }
