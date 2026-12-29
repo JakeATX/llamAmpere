@@ -1,4 +1,4 @@
-// rows of the layer input device buffer between the full batch and 64, and the server's prompt chunk that follows them
+// rows of the layer input device buffer between the full batch and 64, and the length of the server's prompt calls
 #include "dev-rows.h"
 #include "../src/llama-dev-rows.h"
 
@@ -30,22 +30,40 @@ int main() {
     CHECK(llama_dev_rows_ubatch(64,   1, 2048, 512)  == 0);
     CHECK(llama_dev_rows_ubatch(-1,   1, 2048, 512)  == 0);
 
-    CHECK(common_dev_rows_chunk(2048, 2048) == 2048);      // the full buffer fits: nothing changes
-    CHECK(common_dev_rows_chunk(2048, 0) == 2048);         // no buffer
-    CHECK(common_dev_rows_chunk(2048, 64) == 2048);        // decode steps only
-    CHECK(common_dev_rows_chunk(2048, 512) == 512);
-    CHECK(common_dev_rows_chunk(32, 64) == 32);            // never above the batch
+    CHECK(llama_dev_rows_ubatch(512,  1, 2048, 2048, true) == 0); // experts: never
+    CHECK(llama_dev_rows_ubatch(1,    1, 2048, 512,  true) == 0);
 
-    // whatever step is taken, the chunk fits it, and no step means the whole batch
-    for (int32_t n_batch : { 1, 63, 64, 65, 512, 2048, 4096 }) {
-        for (int32_t n_ubatch : { 1, 64, 65, 256, 512, 2048, 4096 }) {
-            if (n_ubatch > n_batch) {
-                continue;
-            }
-            const int64_t rows = llama_dev_rows_ubatch(1, 1, n_batch, n_ubatch);
-            CHECK(common_dev_rows_chunk(n_batch, (int32_t) rows) == (rows > 0 ? n_ubatch : n_batch));
-        }
-    }
+    using ctl = common_dev_rows_ctl;
+    CHECK(!ctl::usable(2048, 2048)); // the full buffer fits: nothing changes
+    CHECK(!ctl::usable(2048, 0));    // no buffer
+    CHECK(!ctl::usable(2048, 64));   // decode steps only
+    CHECK(!ctl::usable(32, 64));
+    CHECK( ctl::usable(2048, 512));
+
+    // a full card: two whole calls in ubatches of 512, then short ones until the next prompt
+    ctl c;
+    c.start();
+    CHECK(!c.seen(2048, 512, 512) && !c.cut);
+    CHECK( c.seen(2048, 512, 512) &&  c.cut);
+    CHECK(!c.seen(512,  512, 512) &&  c.cut);
+    c.start();
+    CHECK(!c.cut);
+
+    // the ladder gets more: calls stay whole, said once
+    CHECK( c.seen(2048, 2048, 512) && !c.cut);
+    CHECK(!c.seen(2048, 2048, 512) && !c.cut);
+    CHECK(!c.seen(2048, 1024, 512) && !c.cut);
+    // the borrowed memory is gone deeper in the prompt
+    CHECK(!c.seen(2048, 512, 512) && !c.cut);
+    CHECK( c.seen(2048, 512, 512) &&  c.cut);
+
+    // one small call between large ones does not count, short calls say nothing
+    c.start();
+    CHECK(!c.seen(2048, 512, 512) && !c.cut);
+    CHECK(!c.seen(300,  300, 512) && !c.cut);
+    CHECK( c.seen(2048, 2048, 512) && !c.cut);
+    CHECK(!c.seen(2048, 512, 512) && !c.cut);
+    CHECK(!c.seen(0, 0, 512) && !c.cut);
     if (g_fail == 0) {
         std::printf("test-dev-rows: OK\n");
     }
