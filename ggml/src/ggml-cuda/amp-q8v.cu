@@ -2,6 +2,7 @@
 #include "amp-q8v.cuh"
 #include "amp-mv-kernel.cuh"
 #include "amp-q8f.cuh"
+#include "ggml-defaults.h"
 #include "q8a16-kern.cuh"
 
 #include <atomic>
@@ -9,8 +10,8 @@
 
 bool ggml_cuda_amp_q8v_on(const int device, const int part) {
     static const int mode = [] {
-        const char * e = getenv("GGML_CUDA_AMP_Q8V"); // off until measured
-        return e && *e ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_Q8V");
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 7;
     }();
     return (mode & part) != 0 && ggml_cuda_amp_mv_on(device);
 }

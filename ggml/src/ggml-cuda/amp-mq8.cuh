@@ -9,7 +9,7 @@ bool ggml_cuda_amp_mq8_try(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 // whether the product w * x takes this path; glu: as gate or up of a GLU
 bool ggml_cuda_amp_mq8_can(int device, const ggml_tensor * w, const ggml_tensor * x, bool glu);
 
-// Several of them on the same rows x (Q, K and V of a layer) in one launch (amp-mq8g.cu), 3 rows and more. GGML_CUDA_AMP_MQ8_GROUP=1, default 0. Every w must pass
+// Several of them on the same rows x (Q, K and V of a layer) in one launch (amp-mq8g.cu), 3 rows and more. GGML_CUDA_AMP_MQ8_GROUP=0 = apart. Every w must pass
 // ggml_cuda_amp_mq8_can with x, every dst be contiguous F32
 struct ggml_cuda_amp_mt_member;
 bool ggml_cuda_amp_mq8_group_on();

@@ -1,6 +1,7 @@
 // see amp-rms.cuh
 #include "amp-rms.cuh"
 #include "amp-norm-kernel.cuh"
+#include "ggml-defaults.h"
 #include "ggml-impl.h"
 
 #include <atomic>
@@ -47,8 +48,8 @@ bool ggml_cuda_amp_rms_takes(const int64_t K) {
     return false;
 #else
     static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_RMS"); // off until measured
-        return e && atoi(e) != 0;
+        const char * e = getenv("GGML_CUDA_AMP_RMS");
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     if (!on || K < 1024 || K > 8*1024 || K % 4 != 0) {
         return false;
