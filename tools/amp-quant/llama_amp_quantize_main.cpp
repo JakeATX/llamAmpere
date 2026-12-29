@@ -7760,7 +7760,7 @@ auto_promote_retry:
             if (!amp::amp_fmt_is_allowed(dst_type, arch, info.ne[0], allow_exp_formats, &pol_err)) {
                 return fail_write("refused verbatim emission on " + info.name + ": " + pol_err);
             }
-            if (shard_worker_m > 0) continue;
+            if (shard_worker_m > 0 || new_promotions_this_pass) continue;
             if (!read_in_tensor_bytes(info.name, raw_in, raw_bytes)) return fail_write("short read on " + info.name);
 
             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
@@ -7777,7 +7777,7 @@ auto_promote_retry:
 
         // Folded 1D norm override (written in exact source dtype)
         if (has_norm_ov) {
-            if (shard_worker_m > 0) continue;
+            if (shard_worker_m > 0 || new_promotions_this_pass) continue;
             const auto & nf = fold_plan.norm_overrides_f32.at(info.name);
             std::vector<uint8_t> norm_bytes;
             if (!encode_f32_to_raw_type(nf.data(), 1, K, dst_type, nullptr, norm_bytes)) {
@@ -8348,7 +8348,7 @@ auto_promote_retry:
                 printf("  [%3lld/%3lld] %-40s [%5lld x %5lld x %3lld] %-5s -> %-11s | cos=%.4f | %.2f -> %.2f MiB | damp_esc=%llu/%lld (max_rung=%zu, rare_ad=%llu)",
                        (long long) (tid + 1), (long long) n_in, info.name.c_str(),
                        (long long) K, (long long) M, (long long) E,
-                       ggml_type_name(t->type), ggml_type_name(dst_type),
+                       ggml_type_name(t->type), ggml_type_name(eff_dst_type),
                        verify ? min_cos_all : 0.0,
                        (double) raw_bytes / (1024.0 * 1024.0),
                        (double) encoded_all.size() / (1024.0 * 1024.0),
@@ -8358,7 +8358,7 @@ auto_promote_retry:
                 printf("  [%3lld/%3lld] %-40s [%5lld x %5lld x %3lld] %-5s -> %-11s | cos=%.4f | %.2f -> %.2f MiB%s",
                        (long long) (tid + 1), (long long) n_in, info.name.c_str(),
                        (long long) K, (long long) M, (long long) E,
-                       ggml_type_name(t->type), ggml_type_name(dst_type),
+                       ggml_type_name(t->type), ggml_type_name(eff_dst_type),
                        verify ? min_cos_all : 0.0,
                        (double) raw_bytes / (1024.0 * 1024.0),
                        (double) encoded_all.size() / (1024.0 * 1024.0),

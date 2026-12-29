@@ -1004,7 +1004,7 @@ static __global__ void __launch_bounds__(512) amp_ait25v_to_f32_kernel(
     const int64_t b256 = (int64_t) blockIdx.x;
     const int64_t u = b256 * 2 + (l >> 4);
     const int64_t n_blk = K / RING_K;
-    const int n_seg = ggml_ait25v_n_seg(K);
+    const int n_seg = (int) ((K + AIT25V_K_SEG - 1) / AIT25V_K_SEG);
     const size_t pay_b  = (size_t) n_blk * (size_t) WORDS * 64u;
     const size_t slab_b = pay_b + (size_t) 32u * (size_t) n_seg;
     const uint8_t * slab = src + (size_t) blockIdx.y * slab_b;

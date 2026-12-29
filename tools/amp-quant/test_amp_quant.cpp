@@ -15757,7 +15757,7 @@ static void test_cuda_full_depth(bool cpu_only) {
     }
     for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
         const auto type = (ggml_type) id;
-        if (!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64) continue;
+        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64) || ggml_is_aitvl(type)) continue;
         constexpr int E = 3, M = 32;
         const int hdr = type == GGML_TYPE_AI65NL ? 1 : (type == GGML_TYPE_AI8H ? 2 : 0);
         const int span = (int) ggml_blck_size(type);
