@@ -398,6 +398,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT2_U:
             case GGML_TYPE_AIT2_U2:
             case GGML_TYPE_AIT2_U2_512:  return 0.8700;
+            case GGML_TYPE_AIT175V:      return 0.8400;
             default:                     return 0.9000;
         }
     }
@@ -422,6 +423,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128: return 0.9500;
         case GGML_TYPE_AIT2V:        return 0.9200;
+        case GGML_TYPE_AIT175V:      return 0.8900;
         default:                     return 0.9200;
     }
 }
@@ -1956,6 +1958,7 @@ int main(int argc, char ** argv) {
     std::string row_sens_file;
     bool        allow_cross_prec_cal = false;
     bool        no_yaqa_flag  = false;
+    int32_t     yaqa_ckpt_every_min = 0;
     std::string yaqa_only_out;
     std::string check_release_path;
     int32_t     ngl           = -1;
@@ -2226,6 +2229,7 @@ int main(int argc, char ** argv) {
         else if (a == "--check-release" && i + 1 < argc)            check_release_path = argv[++i];
         else if (a == "--yaqa-file" && i + 1 < argc)                { yaqa_path = argv[++i]; enable_yaqa = true; }
         else if (a == "--yaqa-only" && i + 1 < argc)                { yaqa_only_out = argv[++i]; enable_yaqa = true; }
+        else if ((a == "--yaqa-ckpt-every-min" || a == "--ckpt-every-min") && i + 1 < argc) { yaqa_ckpt_every_min = std::atoi(argv[++i]); }
         else if (a == "--yaqa-level" && i + 1 < argc) {
             const std::string lv = argv[++i];
             if (lv == "token") yaqa_level = amp::AMP_YAQA_TOKEN;
@@ -3762,6 +3766,8 @@ int main(int argc, char ** argv) {
             yopts.spike_cap_mult  = yaqa_spike_cap;
             if (yaqa_spike_cap_set) yopts.tok_cap_mult = yaqa_spike_cap;
             yopts.sens_out_path   = yaqa_sens_out;
+            yopts.auto_resume     = do_resume;
+            yopts.ckpt_every_min  = yaqa_ckpt_every_min;
             yopts.verbose         = verbose;
             yopts.progress_cb     = progress_cb;
             const std::string want_ycfg = amp::amp_compute_yaqa_cache_hex(model_sha, cal_reader.meta_toc_sha256(), yopts);

@@ -345,7 +345,45 @@ struct AmpYaqaOptions {
     // across all layers in a single pass with O(n_tensors) accumulator memory.
     bool          trace_only      = false;
     bool          include_output_head = false; // Also include output.weight (always on when trace_only == true)
+    // Atomic per-slice resumable checkpointing for Pass-2 .ampyaqa collection (--yaqa-only / --yaqa):
+    bool          auto_resume     = true;  // Resume from <out_path>.yaqackpt + <out_path>.part when config hash matches
+    std::string   ckpt_path;               // Optional explicit checkpoint path (default: <out_path>.yaqackpt)
+    int32_t       ckpt_every_min  = 0;     // 0 = checkpoint after every completed slice (recommended, <1 ms overhead)
 };
+
+struct AmpYaqaCkptTocEntry {
+    std::string             name;
+    int64_t                 M = 0, K = 0, E = 1;
+    uint8_t                 a_is_diag = 0;
+    double                  raw_trace = 0.0;
+    uint64_t                off = 0, size = 0;
+    std::array<uint8_t, 32> sha{};
+};
+
+struct AmpYaqaCkptState {
+    std::string cfg_hex;
+    int32_t     n_slices            = 0;
+    int32_t     next_slice          = 0;
+    uint64_t    cursor              = 0;
+    double      worst_rel           = 0.0;
+    uint32_t    n_tensors           = 0;
+    uint32_t    n_full_a            = 0;
+    uint32_t    n_moe_shared_full_a = 0;
+    uint32_t    n_diag_a            = 0;
+    uint32_t    n_moe_diag_a        = 0;
+    uint32_t    n_zero_grad         = 0;
+    uint64_t    n_spike_clamped     = 0;
+    double      max_spike_ratio     = 1.0;
+    uint64_t    n_tok_capped        = 0;
+    double      max_top1_share      = 0.0;
+    std::vector<double>              tok_n_eff_all;
+    std::vector<AmpYaqaCkptTocEntry> toc;
+};
+
+// Atomic temp -> fsync -> rename checkpoint save/load for Pass-2 YAQA collection.
+bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptState & st, std::string * err = nullptr);
+bool amp_yaqa_ckpt_load(const std::string & ckpt_path, const std::string & expect_cfg_hex, int32_t expect_n_slices,
+                        AmpYaqaCkptState & out, std::string * err = nullptr);
 
 struct AmpFisherTraceEntry {
     std::string name;

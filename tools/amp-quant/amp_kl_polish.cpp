@@ -14,6 +14,7 @@
 #include "ggml-aif35v3.h"
 #include "ggml-s4g64-impl.h"
 #include "ggml-ait5v.h"
+#include "ggml-aitvl.h"
 #include "ggml-s4g64-impl.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -57,8 +58,19 @@ static inline uint16_t scale_fp16_u16(uint16_t h_raw, float mul) {
     return out;
 }
 
+static inline uint32_t scale_fp32_bits(uint32_t f_raw, float mul) {
+    float v;
+    std::memcpy(&v, &f_raw, sizeof(v));
+    if (!std::isfinite(v) || v == 0.0f) return f_raw;
+    float nv = v * mul;
+    if (!std::isfinite(nv)) nv = v;
+    uint32_t out;
+    std::memcpy(&out, &nv, sizeof(out));
+    return out;
+}
+
 static bool polish_is_row_scale_type(ggml_type type) {
-    return ai4_v3_is_slab16_decode_type(type) || type == GGML_TYPE_S4G64;
+    return ai4_v3_is_slab16_decode_type(type) || type == GGML_TYPE_S4G64 || ggml_is_aitvl(type);
 }
 
 struct V3ScaleLayout {
@@ -66,7 +78,8 @@ struct V3ScaleLayout {
     int64_t n_sp     = 0;
     size_t  slab_b   = 0;
     size_t  blk_b    = 0;
-    int     hdr_kind = 0; // 0=standard 32B d[16], 1=AI65NL 1664/0, 2=AI8H 64B uint32 ds[16]
+    size_t  tail_off = 0; // byte offset inside slab for Vernier tail scale arrays (hdr_kind 3/4/5)
+    int     hdr_kind = 0; // 0=standard 32B d[16], 1=AI65NL 1664/0, 2=AI8H 64B uint32 ds[16], 3=AITVL f16 d[16], 4=AIT25V f16 d[16][n_seg], 5=AIT35V f32 d[16]
     bool    valid    = false;
 };
 
@@ -74,11 +87,47 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
     V3ScaleLayout lay;
     if (!polish_is_row_scale_type(type) || M <= 0 || K <= 0 || E <= 0 || (M % 16) != 0) return lay;
     if (M > INT64_MAX / E || (uint64_t) K > SIZE_MAX / 32) return lay;
-    lay.slab_b = type == GGML_TYPE_S4G64 ? s4g64_slab_nbytes(K) : ggml_ai4_slab_nbytes(type, K);
+    lay.slab_b = (type == GGML_TYPE_S4G64) ? s4g64_slab_nbytes(K)
+               : ggml_is_aitvl(type)       ? ggml_aitvl_slab_nbytes(type, K)
+               :                             ggml_ai4_slab_nbytes(type, K);
     if (lay.slab_b == 0) return lay;
     if (M / 16 > INT64_MAX / E) return lay;
     lay.n_slabs = E * (M / 16);
     if ((size_t) lay.n_slabs > SIZE_MAX / lay.slab_b) return lay;
+    if (ggml_is_aitvl(type)) {
+        if ((K % 256) != 0) return lay;
+        if (type == GGML_TYPE_AIT175V) {
+            lay.tail_off = (size_t) (K / 256) * AIT175V_BLOCK_BYTES + AITVL_SLAB_ROWS * 4u;
+            lay.n_sp     = 1;
+            lay.hdr_kind = 3;
+            lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 2u == lay.slab_b);
+        } else if (type == GGML_TYPE_AIT2V) {
+            lay.tail_off = (size_t) AITVL_SLAB_ROWS * (size_t) (K / 4) + AITVL_SLAB_ROWS * 4u;
+            lay.n_sp     = 1;
+            lay.hdr_kind = 3;
+            lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 2u == lay.slab_b);
+        } else if (type == GGML_TYPE_AIT25V) {
+            const int R = ggml_aitvl_ring_k(K);
+            const int n_seg = ggml_ait25v_n_seg(K);
+            lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            lay.n_sp     = n_seg;
+            lay.hdr_kind = 4;
+            lay.valid    = (lay.tail_off + (size_t) AITVL_SLAB_ROWS * (size_t) n_seg * 2u == lay.slab_b);
+        } else if (type == GGML_TYPE_AIT3V) {
+            const int R = ggml_aitvl_ring_k(K);
+            lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
+            lay.n_sp     = 1;
+            lay.hdr_kind = 3;
+            lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 2u == lay.slab_b);
+        } else if (type == GGML_TYPE_AIT35V) {
+            const int R = ggml_aitvl_ring_k(K);
+            lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+            lay.n_sp     = 1;
+            lay.hdr_kind = 5;
+            lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 4u == lay.slab_b);
+        }
+        return lay;
+    }
     if (type == GGML_TYPE_S4G64) {
         if (K % S4G64_SPAN != 0) return lay;
         lay.n_sp  = K / S4G64_SPAN;
@@ -146,6 +195,9 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
 }
 
 static inline size_t v3_scale_header_offset(const V3ScaleLayout & lay, int64_t g, int64_t sp) {
+    if (lay.hdr_kind >= 3) {
+        return (size_t) g * lay.slab_b + lay.tail_off;
+    }
     const size_t d_off = (lay.hdr_kind == 1 && ((sp & 1) == 0)) ? 1664u : 0u;
     return (size_t) g * lay.slab_b + (size_t) sp * lay.blk_b + d_off;
 }
@@ -159,6 +211,37 @@ bool amp_scale_v3_tensor_rows_inplace(
         int64_t E) {
     const auto lay = compute_v3_scale_layout(type, M, K, E);
     if (!lay.valid || !raw_bytes || !row_mul || nbytes != (size_t) lay.n_slabs * lay.slab_b) return false;
+    if (lay.hdr_kind == 4) {
+        // AIT25V: row-major FP16 scales[16][n_seg] at tail_off
+        for (int64_t g = 0; g < lay.n_slabs; ++g) {
+            uint8_t * hdr = raw_bytes + (size_t) g * lay.slab_b + lay.tail_off;
+            for (int r = 0; r < 16; ++r) {
+                const float rm = row_mul[g * 16 + r];
+                for (int64_t s = 0; s < lay.n_sp; ++s) {
+                    uint8_t * ptr = hdr + (size_t) (r * lay.n_sp + s) * 2u;
+                    uint16_t d;
+                    std::memcpy(&d, ptr, sizeof(d));
+                    d = scale_fp16_u16(d, rm);
+                    std::memcpy(ptr, &d, sizeof(d));
+                }
+            }
+        }
+        return true;
+    }
+    if (lay.hdr_kind == 5) {
+        // AIT35V: FP32 scales[16] at tail_off
+        for (int64_t g = 0; g < lay.n_slabs; ++g) {
+            uint8_t * hdr = raw_bytes + (size_t) g * lay.slab_b + lay.tail_off;
+            for (int r = 0; r < 16; ++r) {
+                uint8_t * ptr = hdr + (size_t) r * 4u;
+                uint32_t d;
+                std::memcpy(&d, ptr, sizeof(d));
+                d = scale_fp32_bits(d, row_mul[g * 16 + r]);
+                std::memcpy(ptr, &d, sizeof(d));
+            }
+        }
+        return true;
+    }
     for (int64_t g = 0; g < lay.n_slabs; ++g) {
         for (int64_t sp = 0; sp < lay.n_sp; ++sp) {
             uint8_t * hdr = raw_bytes + v3_scale_header_offset(lay, g, sp);
@@ -1576,6 +1659,7 @@ struct RowScaleParamState {
     int64_t               K           = 0;
     V3ScaleLayout         layout;
     std::vector<uint16_t> d0_u16;     // Compact FP16 scale headers ONLY (<1% of tensor bytes! Zero full-tensor RAM copy!)
+    std::vector<uint32_t> d0_f32_bits; // AIT35V only: FP32 d[16] tail scale bits
     std::vector<float>    delta;      // log-scale delta (mul = exp(clamp(delta, -0.30, +0.30)))
     std::vector<float>    cur_mul;
     std::vector<float>    start;
@@ -1588,6 +1672,7 @@ struct RowScaleParamState {
 struct ScaleHeaderPatch {
     V3ScaleLayout         layout;
     std::vector<uint16_t> d_new_u16; // [n_slabs * n_sp * 16] patched FP16 headers
+    std::vector<uint32_t> d_new_f32_bits; // AIT35V only: [n_slabs * 16] patched FP32 tail scales
 };
 
 static bool patch_gguf_tensors_atomic(
@@ -1675,6 +1760,35 @@ static bool patch_gguf_tensors_atomic(
     }
     for (const auto & sp : scale_spans) {
         const auto & lay = sp.patch->layout;
+        if (lay.hdr_kind == 4) {
+            const size_t seg_u16 = (size_t) (16 * lay.n_sp);
+            const uint16_t * hdrs = sp.patch->d_new_u16.data();
+            for (int64_t g = 0; g < lay.n_slabs; ++g) {
+                const uint64_t off = sp.tensor_offset + (uint64_t) v3_scale_header_offset(lay, g, 0);
+                fio.seekp((std::streamoff) off, std::ios::beg);
+                fio.write(reinterpret_cast<const char *>(hdrs + (size_t) g * seg_u16), (std::streamsize) (seg_u16 * 2u));
+                if (!fio.good()) {
+                    fio.close(); fs::remove(tmp_p, ec);
+                    if (err) *err = "write failed while patching KL-polished AIT25V scale headers";
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (lay.hdr_kind == 5) {
+            const uint32_t * hdrs = sp.patch->d_new_f32_bits.data();
+            for (int64_t g = 0; g < lay.n_slabs; ++g) {
+                const uint64_t off = sp.tensor_offset + (uint64_t) v3_scale_header_offset(lay, g, 0);
+                fio.seekp((std::streamoff) off, std::ios::beg);
+                fio.write(reinterpret_cast<const char *>(hdrs + (size_t) g * 16u), 64);
+                if (!fio.good()) {
+                    fio.close(); fs::remove(tmp_p, ec);
+                    if (err) *err = "write failed while patching KL-polished AIT35V scale headers";
+                    return false;
+                }
+            }
+            continue;
+        }
         const uint16_t * hdrs = sp.patch->d_new_u16.data();
         for (int64_t g = 0; g < lay.n_slabs; ++g) {
             for (int64_t s = 0; s < lay.n_sp; ++s) {
@@ -3039,7 +3153,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         for (auto & kv : scale_params) {
             if (subset && !std::binary_search(subset->begin(), subset->end(), kv.first)) continue;
             auto & sp = kv.second;
-            if (!sp.layout.valid || sp.d0_u16.empty()) continue;
+            if (!sp.layout.valid || (sp.d0_u16.empty() && sp.d0_f32_bits.empty())) continue;
             sp.cur_mul.resize((size_t) sp.tot_rows);
             for (int64_t r = 0; r < sp.tot_rows; ++r) {
                 sp.cur_mul[(size_t) r] = std::exp(std::clamp(sp.delta[(size_t) r], -max_delta_clamp, max_delta_clamp));
@@ -3047,7 +3161,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             const auto & mul = sp.cur_mul;
             bool patched_live = false;
 #ifdef GGML_USE_CUDA
-            if (!opts.cpu_only && sp.live_tensor->buffer && !ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
+            if (!opts.cpu_only && sp.layout.hdr_kind <= 2 && sp.live_tensor->buffer && !ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
                 patched_live = amp_yaqa_cuda_patch_v3_scales(
                     sp.live_tensor->data, sp.d0_u16.data(), mul.data(),
                     sp.layout.n_slabs, sp.layout.n_sp, sp.layout.slab_b, sp.layout.blk_b, sp.layout.hdr_kind);
@@ -3056,37 +3170,81 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             if (!patched_live) {
                 if (sp.live_tensor->buffer && ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
                     uint8_t * base = reinterpret_cast<uint8_t *>(sp.live_tensor->data);
-                    for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                        for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                            const uint16_t * d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
-                            if (sp.layout.hdr_kind == 2) {
-                                uint32_t * ds = reinterpret_cast<uint32_t *>(base + v3_scale_header_offset(sp.layout, g, s));
-                                for (int r = 0; r < 16; ++r) {
-                                    ds[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                    if (sp.layout.hdr_kind == 4) {
+                        const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
+                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                            const uint16_t * d0 = sp.d0_u16.data() + (size_t) g * seg_u16;
+                            uint16_t * dh = reinterpret_cast<uint16_t *>(base + v3_scale_header_offset(sp.layout, g, 0));
+                            for (int r = 0; r < 16; ++r) {
+                                const float rm = mul[(size_t) (g * 16 + r)];
+                                for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                                    dh[(size_t) (r * sp.layout.n_sp + s)] = scale_fp16_u16(d0[(size_t) (r * sp.layout.n_sp + s)], rm);
                                 }
-                            } else {
-                                uint16_t * dh = reinterpret_cast<uint16_t *>(base + v3_scale_header_offset(sp.layout, g, s));
-                                for (int r = 0; r < 16; ++r) dh[r] = scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                            }
+                        }
+                    } else if (sp.layout.hdr_kind == 5) {
+                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                            const uint32_t * d0 = sp.d0_f32_bits.data() + (size_t) g * 16u;
+                            uint32_t * df = reinterpret_cast<uint32_t *>(base + v3_scale_header_offset(sp.layout, g, 0));
+                            for (int r = 0; r < 16; ++r) df[r] = scale_fp32_bits(d0[r], mul[(size_t) (g * 16 + r)]);
+                        }
+                    } else {
+                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                            for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                                const uint16_t * d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
+                                if (sp.layout.hdr_kind == 2) {
+                                    uint32_t * ds = reinterpret_cast<uint32_t *>(base + v3_scale_header_offset(sp.layout, g, s));
+                                    for (int r = 0; r < 16; ++r) {
+                                        ds[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                                    }
+                                } else {
+                                    uint16_t * dh = reinterpret_cast<uint16_t *>(base + v3_scale_header_offset(sp.layout, g, s));
+                                    for (int r = 0; r < 16; ++r) dh[r] = scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                                }
                             }
                         }
                     }
                 } else {
-                    // Fallback for non-CUDA device buffers: patch only the FP16 scale headers
-                    uint16_t dh[16];
-                    uint32_t ds[16];
-                    for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                        for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                            const size_t off = v3_scale_header_offset(sp.layout, g, s);
-                            const uint16_t * d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
-                            if (sp.layout.hdr_kind == 2) {
-                                ggml_backend_tensor_get(sp.live_tensor, ds, off, 64);
-                                for (int r = 0; r < 16; ++r) {
-                                    ds[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                    // Fallback for non-CUDA device buffers (and Vernier tail scales on CUDA): patch only scale headers
+                    if (sp.layout.hdr_kind == 4) {
+                        const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
+                        std::vector<uint16_t> buf(seg_u16);
+                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                            const size_t off = v3_scale_header_offset(sp.layout, g, 0);
+                            const uint16_t * d0 = sp.d0_u16.data() + (size_t) g * seg_u16;
+                            for (int r = 0; r < 16; ++r) {
+                                const float rm = mul[(size_t) (g * 16 + r)];
+                                for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                                    buf[(size_t) (r * sp.layout.n_sp + s)] = scale_fp16_u16(d0[(size_t) (r * sp.layout.n_sp + s)], rm);
                                 }
-                                ggml_backend_tensor_set(sp.live_tensor, ds, off, 64);
-                            } else {
-                                for (int r = 0; r < 16; ++r) dh[r] = scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
-                                ggml_backend_tensor_set(sp.live_tensor, dh, off, 32);
+                            }
+                            ggml_backend_tensor_set(sp.live_tensor, buf.data(), off, seg_u16 * 2u);
+                        }
+                    } else if (sp.layout.hdr_kind == 5) {
+                        uint32_t df[16];
+                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                            const size_t off = v3_scale_header_offset(sp.layout, g, 0);
+                            const uint32_t * d0 = sp.d0_f32_bits.data() + (size_t) g * 16u;
+                            for (int r = 0; r < 16; ++r) df[r] = scale_fp32_bits(d0[r], mul[(size_t) (g * 16 + r)]);
+                            ggml_backend_tensor_set(sp.live_tensor, df, off, 64);
+                        }
+                    } else {
+                        uint16_t dh[16];
+                        uint32_t ds[16];
+                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                            for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                                const size_t off = v3_scale_header_offset(sp.layout, g, s);
+                                const uint16_t * d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
+                                if (sp.layout.hdr_kind == 2) {
+                                    ggml_backend_tensor_get(sp.live_tensor, ds, off, 64);
+                                    for (int r = 0; r < 16; ++r) {
+                                        ds[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                                    }
+                                    ggml_backend_tensor_set(sp.live_tensor, ds, off, 64);
+                                } else {
+                                    for (int r = 0; r < 16; ++r) dh[r] = scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
+                                    ggml_backend_tensor_set(sp.live_tensor, dh, off, 32);
+                                }
                             }
                         }
                     }
@@ -3388,14 +3546,33 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         sp.tot_rows = E * M;
         const size_t nb = ggml_nbytes(wt);
         if (nb != (size_t) sp.layout.n_slabs * sp.layout.slab_b) return nullptr;
-        sp.d0_u16.resize((size_t) (sp.layout.n_slabs * sp.layout.n_sp * 16));
+        if (sp.layout.hdr_kind == 5) {
+            sp.d0_f32_bits.resize((size_t) (sp.layout.n_slabs * 16));
+        } else {
+            sp.d0_u16.resize((size_t) (sp.layout.n_slabs * sp.layout.n_sp * 16));
+        }
         auto extract_slab_range = [&](const uint8_t * src_buf, int64_t g_base, int64_t g_cnt) {
             for (int64_t dg = 0; dg < g_cnt; ++dg) {
                 const int64_t g = g_base + dg;
+                if (sp.layout.hdr_kind == 4) {
+                    const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
+                    std::memcpy(sp.d0_u16.data() + (size_t) g * seg_u16,
+                                src_buf + (size_t) dg * sp.layout.slab_b + sp.layout.tail_off,
+                                seg_u16 * 2u);
+                    continue;
+                }
+                if (sp.layout.hdr_kind == 5) {
+                    std::memcpy(sp.d0_f32_bits.data() + (size_t) g * 16u,
+                                src_buf + (size_t) dg * sp.layout.slab_b + sp.layout.tail_off,
+                                64);
+                    continue;
+                }
                 for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
                     uint16_t * dst_d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
-                    const size_t d_off = (sp.layout.hdr_kind == 1 && ((s & 1) == 0)) ? 1664u : 0u;
-                    const uint8_t * hdr_p = src_buf + (size_t) dg * sp.layout.slab_b + (size_t) s * sp.layout.blk_b + d_off;
+                    const uint8_t * hdr_p = (sp.layout.hdr_kind == 3)
+                        ? (src_buf + (size_t) dg * sp.layout.slab_b + sp.layout.tail_off)
+                        : (src_buf + (size_t) dg * sp.layout.slab_b + (size_t) s * sp.layout.blk_b +
+                           ((sp.layout.hdr_kind == 1 && ((s & 1) == 0)) ? 1664u : 0u));
                     if (sp.layout.hdr_kind == 2) {
                         const uint32_t * ds = reinterpret_cast<const uint32_t *>(hdr_p);
                         for (int r = 0; r < 16; ++r) dst_d0[r] = (uint16_t) (ds[r] & 0xFFFFu);
@@ -3949,13 +4126,43 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         for (const auto & kv : scale_params) {
             const auto & sp = kv.second;
-            if (!sp.layout.valid || sp.d0_u16.empty()) continue;
+            if (!sp.layout.valid || (sp.d0_u16.empty() && sp.d0_f32_bits.empty())) continue;
             ScaleHeaderPatch shp;
             shp.layout = sp.layout;
-            amp_polish_round_tied_row_scales_fp16(
-                sp.d0_u16, sp.best_delta, sp.layout.n_slabs, sp.layout.n_sp,
-                af, max_delta_clamp, shp.d_new_u16);
-            const bool any_changed = shp.d_new_u16 != sp.d0_u16;
+            bool any_changed = false;
+            if (sp.layout.hdr_kind == 4) {
+                const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
+                shp.d_new_u16.resize(sp.d0_u16.size());
+                for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                    const uint16_t * d0 = sp.d0_u16.data() + (size_t) g * seg_u16;
+                    uint16_t * dn = shp.d_new_u16.data() + (size_t) g * seg_u16;
+                    for (int r = 0; r < 16; ++r) {
+                        const size_t row_idx = (size_t) (g * 16 + r);
+                        const float dr = (row_idx < sp.best_delta.size()) ? sp.best_delta[row_idx] : 0.0f;
+                        const float mul = std::exp(std::clamp(af * dr, -max_delta_clamp, max_delta_clamp));
+                        for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                            dn[(size_t) (r * sp.layout.n_sp + s)] = scale_fp16_u16(d0[(size_t) (r * sp.layout.n_sp + s)], mul);
+                        }
+                    }
+                }
+                any_changed = (shp.d_new_u16 != sp.d0_u16);
+            } else if (sp.layout.hdr_kind == 5) {
+                shp.d_new_f32_bits.resize(sp.d0_f32_bits.size());
+                for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                    for (int r = 0; r < 16; ++r) {
+                        const size_t row_idx = (size_t) (g * 16 + r);
+                        const float dr = (row_idx < sp.best_delta.size()) ? sp.best_delta[row_idx] : 0.0f;
+                        const float mul = std::exp(std::clamp(af * dr, -max_delta_clamp, max_delta_clamp));
+                        shp.d_new_f32_bits[row_idx] = scale_fp32_bits(sp.d0_f32_bits[row_idx], mul);
+                    }
+                }
+                any_changed = (shp.d_new_f32_bits != sp.d0_f32_bits);
+            } else {
+                amp_polish_round_tied_row_scales_fp16(
+                    sp.d0_u16, sp.best_delta, sp.layout.n_slabs, sp.layout.n_sp,
+                    af, max_delta_clamp, shp.d_new_u16);
+                any_changed = (shp.d_new_u16 != sp.d0_u16);
+            }
             patched_scales[sp.name] = std::move(shp);
             ++sum.n_tensors_scaled;
             if (any_changed) ++sum.n_scales_updated;

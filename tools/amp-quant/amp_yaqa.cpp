@@ -33,6 +33,9 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -6156,6 +6159,220 @@ static void weighted_syrk_f64_cpu(
     });
 }
 
+static constexpr char     kYaqaCkptMagic[8] = { 'Y','A','Q','C','K','P','T','1' };
+static constexpr uint32_t kYaqaCkptVersion  = 1u;
+
+static void ckpt_push(std::vector<uint8_t> & buf, const void * p, size_t n) {
+    const size_t o = buf.size();
+    buf.resize(o + n);
+    if (n > 0) std::memcpy(buf.data() + o, p, n);
+}
+
+static bool ckpt_pop(const uint8_t * data, size_t len, size_t & pos, void * out, size_t n) {
+    if (n > len - pos) return false;
+    if (n > 0) std::memcpy(out, data + pos, n);
+    pos += n;
+    return true;
+}
+
+bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptState & st, std::string * err) {
+    if (ckpt_path.empty()) {
+        if (err) *err = "empty YAQA checkpoint path";
+        return false;
+    }
+    std::vector<uint8_t> payload;
+    const uint32_t cfg_len = (uint32_t) st.cfg_hex.size();
+    ckpt_push(payload, &cfg_len, 4);
+    if (cfg_len > 0) ckpt_push(payload, st.cfg_hex.data(), cfg_len);
+    ckpt_push(payload, &st.n_slices, 4);
+    ckpt_push(payload, &st.next_slice, 4);
+    ckpt_push(payload, &st.cursor, 8);
+    ckpt_push(payload, &st.worst_rel, 8);
+    ckpt_push(payload, &st.n_tensors, 4);
+    ckpt_push(payload, &st.n_full_a, 4);
+    ckpt_push(payload, &st.n_moe_shared_full_a, 4);
+    ckpt_push(payload, &st.n_diag_a, 4);
+    ckpt_push(payload, &st.n_moe_diag_a, 4);
+    ckpt_push(payload, &st.n_zero_grad, 4);
+    ckpt_push(payload, &st.n_spike_clamped, 8);
+    ckpt_push(payload, &st.max_spike_ratio, 8);
+    ckpt_push(payload, &st.n_tok_capped, 8);
+    ckpt_push(payload, &st.max_top1_share, 8);
+    const uint64_t n_neff = (uint64_t) st.tok_n_eff_all.size();
+    ckpt_push(payload, &n_neff, 8);
+    if (n_neff > 0) ckpt_push(payload, st.tok_n_eff_all.data(), (size_t) n_neff * sizeof(double));
+    const uint64_t n_toc = (uint64_t) st.toc.size();
+    ckpt_push(payload, &n_toc, 8);
+    for (const auto & e : st.toc) {
+        const uint32_t nl = (uint32_t) e.name.size();
+        ckpt_push(payload, &nl, 4);
+        if (nl > 0) ckpt_push(payload, e.name.data(), nl);
+        ckpt_push(payload, &e.M, 8);
+        ckpt_push(payload, &e.K, 8);
+        ckpt_push(payload, &e.E, 8);
+        ckpt_push(payload, &e.a_is_diag, 1);
+        ckpt_push(payload, &e.raw_trace, 8);
+        ckpt_push(payload, &e.off, 8);
+        ckpt_push(payload, &e.size, 8);
+        ckpt_push(payload, e.sha.data(), 32);
+    }
+
+    Sha256 sh;
+    sh.update(payload.data(), payload.size());
+    const auto dig = sh.finish();
+    const uint64_t pay_sz = (uint64_t) payload.size();
+
+    const fs::path dst_p(ckpt_path);
+    const fs::path tmp_p = make_unique_tmp_path(dst_p);
+    FILE * f = std::fopen(tmp_p.string().c_str(), "wb");
+    if (!f) {
+        if (err) *err = "cannot open temp YAQA checkpoint file: " + tmp_p.string();
+        return false;
+    }
+    bool ok = (std::fwrite(kYaqaCkptMagic, 1, 8, f) == 8) &&
+              (std::fwrite(&kYaqaCkptVersion, 4, 1, f) == 1) &&
+              (std::fwrite(&pay_sz, 8, 1, f) == 1) &&
+              (std::fwrite(dig.data(), 1, 32, f) == 32) &&
+              (payload.empty() || std::fwrite(payload.data(), 1, payload.size(), f) == payload.size()) &&
+              (std::fflush(f) == 0);
+#if !defined(_WIN32)
+    if (ok) ok = (::fsync(fileno(f)) == 0);
+#endif
+    const bool closed = (std::fclose(f) == 0);
+    if (!ok || !closed || !atomic_replace_file(tmp_p, dst_p)) {
+        std::error_code ec;
+        fs::remove(tmp_p, ec);
+        if (err) *err = "failed finalizing YAQA checkpoint: " + ckpt_path;
+        return false;
+    }
+    return true;
+}
+
+bool amp_yaqa_ckpt_load(
+        const std::string & ckpt_path, const std::string & expect_cfg_hex, int32_t expect_n_slices,
+        AmpYaqaCkptState & out, std::string * err) {
+    out = {};
+    std::ifstream ifs(ckpt_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (err) *err = "cannot open YAQA checkpoint";
+        return false;
+    }
+    const std::streamoff fsz = ifs.tellg();
+    if (fsz < 52) {
+        if (err) *err = "YAQA checkpoint truncated header";
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    char magic[8];
+    uint32_t ver = 0;
+    uint64_t pay_sz = 0;
+    std::array<uint8_t, 32> want_dig{};
+    ifs.read(magic, 8);
+    ifs.read(reinterpret_cast<char *>(&ver), 4);
+    ifs.read(reinterpret_cast<char *>(&pay_sz), 8);
+    ifs.read(reinterpret_cast<char *>(want_dig.data()), 32);
+    if (!ifs.good() || std::memcmp(magic, kYaqaCkptMagic, 8) != 0 || ver != kYaqaCkptVersion ||
+        (uint64_t) fsz != 52u + pay_sz || pay_sz > (512ULL << 20)) {
+        if (err) *err = "YAQA checkpoint magic/version/size mismatch";
+        return false;
+    }
+    std::vector<uint8_t> payload((size_t) pay_sz);
+    if (pay_sz > 0) ifs.read(reinterpret_cast<char *>(payload.data()), (std::streamsize) pay_sz);
+    if (!ifs.good()) {
+        if (err) *err = "YAQA checkpoint payload read error";
+        return false;
+    }
+    Sha256 sh;
+    sh.update(payload.data(), payload.size());
+    if (sh.finish() != want_dig) {
+        if (err) *err = "YAQA checkpoint SHA-256 mismatch";
+        return false;
+    }
+
+    size_t pos = 0;
+    uint32_t cfg_len = 0;
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &cfg_len, 4) || cfg_len > 256u) {
+        if (err) *err = "YAQA checkpoint corrupt cfg_len";
+        return false;
+    }
+    out.cfg_hex.resize(cfg_len);
+    if (cfg_len > 0 && !ckpt_pop(payload.data(), payload.size(), pos, out.cfg_hex.data(), cfg_len)) {
+        if (err) *err = "YAQA checkpoint corrupt cfg_hex";
+        return false;
+    }
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &out.n_slices, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.next_slice, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.cursor, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.worst_rel, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_tensors, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_full_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_moe_shared_full_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_diag_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_moe_diag_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_zero_grad, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_spike_clamped, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.max_spike_ratio, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_tok_capped, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.max_top1_share, 8)) {
+        if (err) *err = "YAQA checkpoint corrupt header counters";
+        return false;
+    }
+    uint64_t n_neff = 0, n_toc = 0;
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &n_neff, 8) || n_neff > (1ULL << 20)) {
+        if (err) *err = "YAQA checkpoint corrupt n_eff count";
+        return false;
+    }
+    out.tok_n_eff_all.resize((size_t) n_neff);
+    if (n_neff > 0 && !ckpt_pop(payload.data(), payload.size(), pos, out.tok_n_eff_all.data(), (size_t) n_neff * sizeof(double))) {
+        if (err) *err = "YAQA checkpoint corrupt n_eff data";
+        return false;
+    }
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &n_toc, 8) || n_toc > (1ULL << 20)) {
+        if (err) *err = "YAQA checkpoint corrupt toc count";
+        return false;
+    }
+    out.toc.reserve((size_t) n_toc);
+    for (uint64_t i = 0; i < n_toc; ++i) {
+        AmpYaqaCkptTocEntry e;
+        uint32_t nl = 0;
+        if (!ckpt_pop(payload.data(), payload.size(), pos, &nl, 4) || nl > 4096u) {
+            if (err) *err = "YAQA checkpoint corrupt toc name len";
+            return false;
+        }
+        e.name.resize(nl);
+        if ((nl > 0 && !ckpt_pop(payload.data(), payload.size(), pos, e.name.data(), nl)) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.M, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.K, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.E, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.a_is_diag, 1) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.raw_trace, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.off, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.size, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, e.sha.data(), 32)) {
+            if (err) *err = "YAQA checkpoint corrupt toc entry";
+            return false;
+        }
+        out.toc.push_back(std::move(e));
+    }
+    if (pos != payload.size()) {
+        if (err) *err = "YAQA checkpoint trailing bytes";
+        return false;
+    }
+    if (!expect_cfg_hex.empty() && out.cfg_hex != expect_cfg_hex) {
+        if (err) *err = "YAQA checkpoint config hash mismatch";
+        return false;
+    }
+    if (expect_n_slices > 0 && out.n_slices != expect_n_slices) {
+        if (err) *err = "YAQA checkpoint slice count mismatch";
+        return false;
+    }
+    if (out.next_slice < 0 || out.next_slice > out.n_slices || out.cursor < sizeof(YaqaFileHdr)) {
+        if (err) *err = "YAQA checkpoint slice/cursor out of bounds";
+        return false;
+    }
+    return true;
+}
+
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     AmpYaqaSummary sum;
     const auto t0 = std::chrono::steady_clock::now();
@@ -6685,38 +6902,87 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
            trace_only ? ", trace-only scalar mode" : "");
     fflush(stdout);
 
-    // Atomic output writer (only opened when writing .ampyaqa)
+    // Atomic output writer with optional per-slice resumable checkpointing (.part + .yaqackpt)
     const fs::path out_p(opts.out_path);
-    const fs::path tmp_p = write_yaqa_file ? make_unique_tmp_path(out_p) : fs::path();
+    const fs::path ckpt_p = write_yaqa_file
+        ? (opts.ckpt_path.empty() ? fs::path(opts.out_path + ".yaqackpt") : fs::path(opts.ckpt_path))
+        : fs::path();
+    const bool use_ckpt = write_yaqa_file && opts.auto_resume;
+    const fs::path tmp_p = write_yaqa_file
+        ? (use_ckpt ? fs::path(opts.out_path + ".part") : make_unique_tmp_path(out_p))
+        : fs::path();
+    const std::string ckpt_cfg_hex = use_ckpt
+        ? amp_compute_yaqa_cache_hex(model_sha, cal.meta_toc_sha256(), opts)
+        : std::string();
+
     std::ofstream ofs;
     YaqaFileHdr hdr{};
     uint64_t cursor = sizeof(hdr);
-    if (write_yaqa_file) {
-        ofs.open(tmp_p, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            llama_free(lctx);
-            llama_model_free(model);
-            sum.error_msg = "cannot open temp .ampyaqa file";
-            return sum;
-        }
-        ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
-    }
-
-    struct OutToc {
-        std::string             name;
-        int64_t                 M = 0, K = 0, E = 1;
-        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M]
-        double                  raw_trace = 0.0;
-        uint64_t                off = 0, size = 0;
-        std::array<uint8_t, 32> sha{};
-    };
+    using OutToc = AmpYaqaCkptTocEntry;
     std::vector<OutToc> out_toc;
-
     const int32_t n_slices = (int32_t) layer_slices.size();
+    int32_t start_slice = 0;
     double worst_rel = 0.0;
     std::vector<double> tok_n_eff_all;
 
-    for (int32_t si = 0; si < n_slices; ++si) {
+    if (use_ckpt && !ckpt_cfg_hex.empty() && fs::exists(ckpt_p) && fs::exists(tmp_p)) {
+        AmpYaqaCkptState cst;
+        std::string cerr;
+        std::error_code ec;
+        const uint64_t part_sz = fs::file_size(tmp_p, ec);
+        if (!ec && amp_yaqa_ckpt_load(ckpt_p.string(), ckpt_cfg_hex, n_slices, cst, &cerr) && part_sz >= cst.cursor) {
+            if (part_sz > cst.cursor) {
+                fs::resize_file(tmp_p, cst.cursor, ec);
+            }
+            if (!ec) {
+                start_slice             = cst.next_slice;
+                cursor                  = cst.cursor;
+                worst_rel               = cst.worst_rel;
+                sum.n_tensors           = cst.n_tensors;
+                sum.n_full_a            = cst.n_full_a;
+                sum.n_moe_shared_full_a = cst.n_moe_shared_full_a;
+                sum.n_diag_a            = cst.n_diag_a;
+                sum.n_moe_diag_a        = cst.n_moe_diag_a;
+                sum.n_zero_grad         = cst.n_zero_grad;
+                sum.n_spike_clamped     = cst.n_spike_clamped;
+                sum.max_spike_ratio     = cst.max_spike_ratio;
+                sum.n_tok_capped        = cst.n_tok_capped;
+                sum.max_top1_share      = cst.max_top1_share;
+                tok_n_eff_all           = std::move(cst.tok_n_eff_all);
+                out_toc                 = std::move(cst.toc);
+                printf("[amp-yaqa] Resuming from checkpoint '%s' at slice %d/%d (%zu tensors, %.2f GiB on disk)\n",
+                       ckpt_p.string().c_str(), start_slice + 1, n_slices, out_toc.size(),
+                       (double) cursor / (1024.0 * 1024.0 * 1024.0));
+                fflush(stdout);
+            }
+        } else if (!cerr.empty()) {
+            fprintf(stderr, "[amp-yaqa] Ignoring checkpoint '%s': %s\n", ckpt_p.string().c_str(), cerr.c_str());
+        }
+    }
+
+    if (write_yaqa_file) {
+        if (start_slice > 0) {
+            ofs.open(tmp_p, std::ios::in | std::ios::out | std::ios::binary);
+            if (!ofs) {
+                llama_free(lctx);
+                llama_model_free(model);
+                sum.error_msg = "cannot reopen partial .ampyaqa file for resume";
+                return sum;
+            }
+            ofs.seekp((std::streamoff) cursor, std::ios::beg);
+        } else {
+            ofs.open(tmp_p, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                llama_free(lctx);
+                llama_model_free(model);
+                sum.error_msg = "cannot open temp .ampyaqa file";
+                return sum;
+            }
+            ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        }
+    }
+
+    for (int32_t si = start_slice; si < n_slices; ++si) {
         std::unordered_set<int32_t> slice_layers(layer_slices[(size_t) si].begin(), layer_slices[(size_t) si].end());
 
         struct TensorKronState {
@@ -7914,6 +8180,38 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             out_toc.push_back(std::move(te));
             ++sum.n_tensors;
         }
+
+        // Persist atomic per-slice checkpoint immediately so crash/preemption resumes cleanly at si + 1.
+        if (use_ckpt && !ckpt_cfg_hex.empty() && ofs.good()) {
+            ofs.flush();
+            AmpYaqaCkptState cst;
+            cst.cfg_hex             = ckpt_cfg_hex;
+            cst.n_slices            = n_slices;
+            cst.next_slice          = si + 1;
+            cst.cursor              = cursor;
+            cst.worst_rel           = worst_rel;
+            cst.n_tensors           = sum.n_tensors;
+            cst.n_full_a            = sum.n_full_a;
+            cst.n_moe_shared_full_a = sum.n_moe_shared_full_a;
+            cst.n_diag_a            = sum.n_diag_a;
+            cst.n_moe_diag_a        = sum.n_moe_diag_a;
+            cst.n_zero_grad         = sum.n_zero_grad;
+            cst.n_spike_clamped     = sum.n_spike_clamped;
+            cst.max_spike_ratio     = sum.max_spike_ratio;
+            cst.n_tok_capped        = sum.n_tok_capped;
+            cst.max_top1_share      = sum.max_top1_share;
+            cst.tok_n_eff_all       = tok_n_eff_all;
+            cst.toc                 = out_toc;
+            std::string cerr;
+            if (!amp_yaqa_ckpt_save_atomic(ckpt_p.string(), cst, &cerr)) {
+                fprintf(stderr, "[amp-yaqa] WARNING: failed saving slice checkpoint '%s': %s\n",
+                        ckpt_p.string().c_str(), cerr.c_str());
+            } else {
+                printf("[amp-yaqa] Checkpoint saved: slice %d/%d -> '%s'\n",
+                       si + 1, n_slices, ckpt_p.string().c_str());
+                fflush(stdout);
+            }
+        }
     }
 
     llama_free(lctx);
@@ -8012,9 +8310,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const bool ok_w = ofs.good();
     ofs.close();
     if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
-        std::error_code ec; fs::remove(tmp_p, ec);
+        if (!use_ckpt) { std::error_code ec; fs::remove(tmp_p, ec); }
         sum.error_msg = "failed finalizing .ampyaqa file";
         return sum;
+    }
+    if (use_ckpt) {
+        std::error_code ec;
+        fs::remove(ckpt_p, ec);
     }
 
     sum.ok             = true;

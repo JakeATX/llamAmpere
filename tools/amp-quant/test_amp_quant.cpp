@@ -1,5 +1,6 @@
 #include "ai4_v3_encode.h"
 #include "ait5v_encode.h"
+#include "ggml-aitvl.h"
 #include "amp_aif175.h"
 #include "s4g64_mix_recipe.h"
 #include "amp_cal_cuda.h"
@@ -15008,6 +15009,111 @@ static void test_polish_stability() {
     }
 }
 
+static void test_yaqa_ckpt_roundtrip() {
+    printf("[test] Pass-2 YAQA atomic resumable checkpoint round-trip\n");
+    const std::string p = "/tmp/test_yaqa_ckpt_roundtrip.yaqackpt";
+    std::remove(p.c_str());
+    amp::AmpYaqaCkptState st;
+    st.cfg_hex             = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    st.n_slices            = 4;
+    st.next_slice          = 2;
+    st.cursor              = 123456u;
+    st.worst_rel           = 0.042;
+    st.n_tensors           = 12;
+    st.n_moe_shared_full_a = 8;
+    st.n_spike_clamped     = 3;
+    st.max_spike_ratio     = 19.5;
+    st.tok_n_eff_all       = { 12.5, 44.0, 99.25 };
+    amp::AmpYaqaCkptTocEntry te;
+    te.name = "blk.0.ffn_down_exps.weight";
+    te.M = 4096; te.K = 768; te.E = 128; te.a_is_diag = 3;
+    te.raw_trace = 1.25e-3; te.off = 4096; te.size = 65536;
+    te.sha[0] = 0xAAu; te.sha[31] = 0x55u;
+    st.toc.push_back(te);
+
+    std::string err;
+    AMP_CHECK(amp::amp_yaqa_ckpt_save_atomic(p, st, &err), "yaqa ckpt save atomic");
+    amp::AmpYaqaCkptState got;
+    AMP_CHECK(amp::amp_yaqa_ckpt_load(p, st.cfg_hex, 4, got, &err), "yaqa ckpt load valid");
+    AMP_CHECK(got.next_slice == 2 && got.cursor == 123456u && got.n_moe_shared_full_a == 8, "yaqa ckpt counters exact");
+    AMP_CHECK(got.tok_n_eff_all.size() == 3 && std::fabs(got.tok_n_eff_all[2] - 99.25) < 1e-12, "yaqa ckpt n_eff exact");
+    AMP_CHECK(got.toc.size() == 1 && got.toc[0].name == te.name && got.toc[0].sha[0] == 0xAAu && got.toc[0].sha[31] == 0x55u, "yaqa ckpt toc exact");
+    AMP_CHECK(!amp::amp_yaqa_ckpt_load(p, "deadbeef", 4, got, &err), "yaqa ckpt rejects wrong cfg_hex");
+    AMP_CHECK(!amp::amp_yaqa_ckpt_load(p, st.cfg_hex, 5, got, &err), "yaqa ckpt rejects wrong n_slices");
+    // Flip a payload byte and verify SHA-256 rejection.
+    {
+        std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(-1, std::ios::end);
+        char b = 0; f.read(&b, 1); b ^= 0x01;
+        f.seekp(-1, std::ios::end); f.write(&b, 1);
+    }
+    AMP_CHECK(!amp::amp_yaqa_ckpt_load(p, st.cfg_hex, 4, got, &err), "yaqa ckpt rejects corrupted byte");
+    std::remove(p.c_str());
+}
+
+static void test_vernier_polish_scales() {
+    printf("[test] Vernier per-row scale patching (AIT175V/AIT2V/AIT25V/AIT3V/AIT35V, E=2, K=768/4096)\n");
+    const ggml_type types[] = {
+        GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V
+    };
+    const int64_t Ks[] = { 768, 4096 };
+    for (ggml_type t : types) {
+        for (int64_t K : Ks) {
+            const int64_t M = 16, E = 2;
+            const size_t sb = ggml_aitvl_slab_nbytes(t, K);
+            const size_t bytes = (size_t) E * sb;
+            std::vector<uint8_t> data(bytes, 0x33u);
+            for (int64_t e = 0; e < E; ++e) {
+                uint8_t * sl = data.data() + (size_t) e * sb;
+                if (t == GGML_TYPE_AIT175V) {
+                    const size_t off = (size_t) (K / 256) * AIT175V_BLOCK_BYTES + 64u;
+                    for (int r = 0; r < 16; ++r) { uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r)); std::memcpy(sl + off + r * 2, &h, 2); }
+                } else if (t == GGML_TYPE_AIT2V) {
+                    const size_t off = (size_t) 16 * (size_t) (K / 4) + 64u;
+                    for (int r = 0; r < 16; ++r) { uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r)); std::memcpy(sl + off + r * 2, &h, 2); }
+                } else if (t == GGML_TYPE_AIT25V) {
+                    const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
+                    const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+                    for (int r = 0; r < 16; ++r) for (int s = 0; s < n_seg; ++s) {
+                        uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r) + 0.01f * (float) s);
+                        std::memcpy(sl + off + (size_t) (r * n_seg + s) * 2u, &h, 2);
+                    }
+                } else if (t == GGML_TYPE_AIT3V) {
+                    const int R = ggml_aitvl_ring_k(K);
+                    const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
+                    for (int r = 0; r < 16; ++r) { uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r)); std::memcpy(sl + off + r * 2, &h, 2); }
+                } else if (t == GGML_TYPE_AIT35V) {
+                    const int R = ggml_aitvl_ring_k(K);
+                    const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+                    for (int r = 0; r < 16; ++r) { float f = 0.05f + 0.002f * (float) (e * 16 + r); std::memcpy(sl + off + r * 4, &f, 4); }
+                }
+            }
+            std::vector<float> y0((size_t) E * M * K), y1((size_t) E * M * K);
+            for (int64_t e = 0; e < E; ++e) {
+                AMP_CHECK(ggml_aitvl_dequantize_slab_rotated(t, data.data() + (size_t) e * sb, K, 0, y0.data() + (size_t) e * M * K), "vernier deq0");
+            }
+            std::vector<float> mul((size_t) E * M, 1.0f);
+            for (int64_t r = 0; r < E * M; ++r) mul[(size_t) r] = (r % 3 == 0) ? 1.0f : (0.80f + 0.015f * (float) r);
+            AMP_CHECK(amp::amp_scale_v3_tensor_rows_inplace(t, M, K, data.data(), bytes, mul.data(), E), "vernier scale inplace");
+            for (int64_t e = 0; e < E; ++e) {
+                AMP_CHECK(ggml_aitvl_dequantize_slab_rotated(t, data.data() + (size_t) e * sb, K, 0, y1.data() + (size_t) e * M * K), "vernier deq1");
+            }
+            double max_rel = 0.0;
+            for (int64_t gr = 0; gr < E * M; ++gr) {
+                for (int64_t c = 0; c < K; ++c) {
+                    const double exp_v = (double) y0[(size_t) gr * K + c] * (double) mul[(size_t) gr];
+                    const double got_v = (double) y1[(size_t) gr * K + c];
+                    const double rel = std::fabs(got_v - exp_v) / std::max(1e-6, std::fabs(exp_v));
+                    max_rel = std::max(max_rel, rel);
+                }
+            }
+            const double tol = (t == GGML_TYPE_AIT35V) ? 1e-6 : 2e-3;
+            AMP_CHECK(max_rel < tol, "vernier scaled row values match mul[r]");
+            AMP_CHECK(!ai4_v3_supports_row_w(t), "vernier per-row-scale reports row_w unsupported");
+        }
+    }
+}
+
 static void test_glimmer_polish() {
     llama_backend_init();
     // ---- (a) logit post-chain backward vs finite differences ----
@@ -16179,7 +16285,9 @@ int main(int argc, char ** argv) {
             test_polish_document_split();
             test_polish_stability();
             test_flash_attn_fd_kv_precision();
-            test_glimmer_polish();
+            test_yaqa_ckpt_roundtrip();
+    test_vernier_polish_scales();
+    test_glimmer_polish();
             test_tape_strided_moe_and_op_adjoint_fd(cpu_only);
             test_cuda_polish_kernels_vs_cpu(cpu_only);
             test_cuda_val_batch_repeat_determinism(cpu_only);
@@ -16323,6 +16431,8 @@ int main(int argc, char ** argv) {
     test_moe_auto_cal_tier(argv[0]);
     test_polish_document_split();
     test_polish_stability();
+    test_yaqa_ckpt_roundtrip();
+    test_vernier_polish_scales();
     test_glimmer_polish();
     test_cuda_val_batch_repeat_determinism(cpu_only);
     test_cuda_full_depth(cpu_only);
