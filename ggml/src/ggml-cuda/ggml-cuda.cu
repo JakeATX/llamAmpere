@@ -24211,6 +24211,17 @@ static int ggml_cuda_try_amp_vtopk(ggml_backend_cuda_context & ctx, ggml_cgraph 
     return end - i;
 }
 
+// Whether node j, a product of several tokens with their experts, goes to the kernel that reads each expert once
+// (moe-coalesced-mmvq.cu). It quantizes the F32 row itself. Products with a gate and a GLU behind them go to amp-me
+static bool ggml_cuda_amp_me_reads_f32(ggml_backend_cuda_context & ctx, const ggml_cgraph * g, const int j) {
+    const ggml_tensor * node = g->nodes[j];
+    const ggml_tensor * next = j + 1 < g->n_nodes ? g->nodes[j + 1] : nullptr;
+    const bool pair   = next && next->op == GGML_OP_MUL_MAT_ID && next->src[1] == node->src[1] && j + 2 < g->n_nodes &&
+        g->nodes[j + 2]->op == GGML_OP_GLU;
+    const bool halves = next && (next->op == GGML_OP_VIEW || next->op == GGML_OP_GLU) && ggml_cuda_amp_halves_on(1);
+    return !pair && !halves && ggml_cuda_moe_coalesced_would_claim(ctx, node);
+}
+
 // RMS_NORM + MUL of 1 to 8 rows whose next reader is an amp-mv, amp-mt or amp-me weight: one launch norms, scales and writes the activation, and does
 // the F32 router right behind it as well (amp-router.cuh). post, add: the nodes or the one sum in front of i that make its x, for the same launch.
 // Returns the number of nodes after i that are done, 0 if nothing was launched
@@ -24255,7 +24266,7 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
         const ggml_tensor * node = lg->nodes[j];
         if (node->op == GGML_OP_MUL_MAT_ID && node->src[1]->view_src == mul && node->src[1]->data == mul->data &&
                 node->src[0]->buffer != nullptr && ggml_backend_buffer_is_cuda(node->src[0]->buffer) && ggml_cuda_amp_plain_weight(node->src[0]) &&
-                ggml_cuda_amp_me_can(ctx, node->src[0], node->src[1], node->src[2])) {
+                ggml_cuda_amp_me_can(ctx, node->src[0], node->src[1], node->src[2]) && !ggml_cuda_amp_me_reads_f32(ctx, lg, j)) {
             fmt    = ggml_cuda_amp_mv_fmt(node->src[0]->type, node->src[0]->ne[0]);
             reader = node->src[1];
             break;
