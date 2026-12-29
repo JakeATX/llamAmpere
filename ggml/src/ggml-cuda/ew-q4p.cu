@@ -1135,6 +1135,12 @@ void ggml_cuda_q4p_ew_conv_execute(
     g_q4p_ew_conv_count.fetch_add(1, std::memory_order_relaxed);
 }
 
+static ggml_cuda_q4p_ew_check_mem q4p_ew_check_alloc(const size_t n) {
+    void * p = nullptr;
+    CUDA_CHECK(cudaMalloc(&p, n*sizeof(float)));
+    return ggml_cuda_q4p_ew_check_mem((float *) p);
+}
+
 void ggml_cuda_q4p_ew_conv_check_pre(
         ggml_backend_cuda_context &  ctx,
         ggml_cuda_q4p_ew_conv_plan & plan,
@@ -1143,21 +1149,21 @@ void ggml_cuda_q4p_ew_conv_check_pre(
     q4p_ew_conv_kargs ka = q4p_ew_make_conv_kargs(e);
 
     const size_t n_mixed = (size_t) e.channels * (size_t) e.n_t * (size_t) e.n_s;
-    e.chk_mixed = std::make_unique<ggml_cuda_pool_alloc<float>>(ctx.pool(), n_mixed);
-    ka.mixed_ptr = e.chk_mixed->get();
+    e.chk_mixed = q4p_ew_check_alloc(n_mixed);
+    ka.mixed_ptr = e.chk_mixed.get();
 
     if (e.has_qk_norm) {
         const size_t n_qk = (size_t) 128 * (size_t) e.heads * (size_t) e.n_t * (size_t) e.n_s;
-        e.chk_q = std::make_unique<ggml_cuda_pool_alloc<float>>(ctx.pool(), n_qk);
-        e.chk_k = std::make_unique<ggml_cuda_pool_alloc<float>>(ctx.pool(), n_qk);
-        ka.q_ptr = e.chk_q->get();
-        ka.k_ptr = e.chk_k->get();
+        e.chk_q = q4p_ew_check_alloc(n_qk);
+        e.chk_k = q4p_ew_check_alloc(n_qk);
+        ka.q_ptr = e.chk_q.get();
+        ka.k_ptr = e.chk_k.get();
     }
 
     const size_t n_win_elems = (size_t) 3 * (size_t) e.channels * (size_t) e.n_s;
     for (int k = 0; k < e.n_win; ++k) {
-        e.chk_win[k] = std::make_unique<ggml_cuda_pool_alloc<float>>(ctx.pool(), n_win_elems);
-        ka.win[k].dst        = e.chk_win[k]->get();
+        e.chk_win[k] = q4p_ew_check_alloc(n_win_elems);
+        ka.win[k].dst        = e.chk_win[k].get();
         ka.win[k].rows       = nullptr;
         ka.win[k].row_stride = (int64_t) 3 * e.channels;
     }
@@ -1176,27 +1182,28 @@ void ggml_cuda_q4p_ew_conv_check_ready(
             continue;
         }
         const int64_t n_mixed = (int64_t) e.channels * e.n_t * e.n_s;
-        q4p_ew_launch_bits_check_u32(e.chk_mixed->get(), e.mixed_ptr, n_mixed, stream);
+        q4p_ew_launch_bits_check_u32(e.chk_mixed.get(), e.mixed_ptr, n_mixed, stream);
         if (e.has_qk_norm) {
             const int64_t n_qk = (int64_t) 128 * e.heads * e.n_t * e.n_s;
-            q4p_ew_launch_bits_check_u32(e.chk_q->get(), e.q_ptr, n_qk, stream);
-            q4p_ew_launch_bits_check_u32(e.chk_k->get(), e.k_ptr, n_qk, stream);
+            q4p_ew_launch_bits_check_u32(e.chk_q.get(), e.q_ptr, n_qk, stream);
+            q4p_ew_launch_bits_check_u32(e.chk_k.get(), e.k_ptr, n_qk, stream);
         }
         if (e.check_wins_ok) {
             const int64_t n_w = (int64_t) 3 * e.channels;
             for (int k = 0; k < e.n_win; ++k) {
                 if (e.win[k].rows == nullptr) {
-                    q4p_ew_launch_bits_check_u32(e.chk_win[k]->get(), e.win[k].dst, n_w, stream);
+                    q4p_ew_launch_bits_check_u32(e.chk_win[k].get(), e.win[k].dst, n_w, stream);
                 } else {
                     const unsigned blocks = (unsigned) ((n_w + 255) / 256);
                     k_q4p_ew_bits_check_u32_indexed<<<blocks, 256, 0, stream>>>(
-                            (const uint32_t *) e.chk_win[k]->get(), (const uint32_t *) e.win[k].dst,
+                            (const uint32_t *) e.chk_win[k].get(), (const uint32_t *) e.win[k].dst,
                             e.win[k].rows, e.win[k].row_stride, n_w);
                     CUDA_CHECK(cudaGetLastError());
                 }
             }
         }
-        // Release pool scratch immediately so multi-layer check runs stay lean.
+        // Free the outputs at once, so that check runs over many layers stay lean
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         e.chk_mixed.reset();
         e.chk_q.reset();
         e.chk_k.reset();
