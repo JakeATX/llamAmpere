@@ -12594,7 +12594,7 @@ void llama_kv_cache::state_mirror_cell_ext(const llama_kv_cache & source, const 
 
 static bool kv_empty_restore_clear_enabled() {
     const char * env = getenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
-    return env != nullptr && atoi(env) != 0;
+    return env != nullptr && *env != '\0' ? atoi(env) != 0 : !ggml_defaults_legacy();
 }
 
 void llama_kv_cache::state_read_sinfo(
@@ -12785,8 +12785,8 @@ const slot_info_vec_t *   sinfos_in) {
         throw std::runtime_error("failed to restore kv cache: mirrored cache holds cells this one does not");
     }
 
-    // LLAMA_KV_EMPTY_RESTORE_CLEAR=1 (default off): a single-sequence state with no cells empties the destination
-    // sequence, like a state with cells replaces it. Off: the destination keeps its old cells (the base behaviour).
+    // LLAMA_KV_EMPTY_RESTORE_CLEAR (default on; 0 or LLAMA_DEFAULTS=legacy off): a single-sequence state with no cells empties the destination
+    // sequence, like a state with cells replaces it. Off: the destination keeps its old cells.
     // Only when no stream of the file held cells: an empty stream must not clear cells restored from an earlier one.
     // SJ-KVaRN sliding-window half: always (the full-attention SJ half clears its sequence too, see
     // state_read_sj_kvarn), so both halves of the iSWA pair stay consistent.
