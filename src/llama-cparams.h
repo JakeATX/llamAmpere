@@ -98,6 +98,7 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
     size_t compact_draft_moe_cache_bytes = 0; // compact partial MoE drafter hot-expert GPU cache budget (0 = off)
     bool   compact_draft_moe_mtp_only    = false;
+    uint32_t n_ubatch_reserve = 0; // prompt rows of the first compute reserve on the dynamic ubatch path (0 = 512)
 
     // expert keep policy (#215/#217): keep_default for layers past the table, -1 = keep every expert
     int32_t              moe_keep_default = -1;

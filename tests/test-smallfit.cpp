@@ -1,6 +1,7 @@
 #include <map>
 // fork (SMALLFIT, row 45v; FIT-STEP-MIN): sizing math of LLAMA_SMALLFIT + binary-halving context fit (pure, no model, no GPU)
 #include "../src/llama-smallfit.h"
+#include "../src/llama-ub-rows.h"
 #include "common.h"
 #include "fit.h"
 #include "../src/llama-ext.h"
@@ -407,6 +408,22 @@ int main() {
         CHECK(common_fit_moe_partial_cache(1, 1, false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
         CHECK(common_fit_moe_partial_cache(40, 40, false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
         CHECK(common_fit_moe_partial_cache(1, 1, true) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF); // --n-cpu-moe auto
+    }
+    { // room for larger prompt batches: off by default, largest size first, the normal reserve always last
+        using rows = std::vector<uint32_t>;
+        CHECK((common_fit_moe_room_rows(nullptr, nullptr, 4096) == rows{0}));
+        CHECK((common_fit_moe_room_rows("",      nullptr, 4096) == rows{0}));
+        CHECK((common_fit_moe_room_rows("0",     nullptr, 4096) == rows{0}));
+        CHECK((common_fit_moe_room_rows("512",   nullptr, 4096) == rows{0}));
+        CHECK((common_fit_moe_room_rows("4096",  nullptr, 4096) == rows{4096, 2048, 1024, 0}));
+        CHECK((common_fit_moe_room_rows("4096",  "",      2048) == rows{2048, 1024, 0}));
+        CHECK((common_fit_moe_room_rows("2048",  nullptr, 4096) == rows{2048, 1024, 0}));
+        CHECK((common_fit_moe_room_rows("4096",  nullptr, 512)  == rows{0}));
+        CHECK((common_fit_moe_room_rows("4096",  "512",   4096) == rows{0})); // the user set the reserve
+        CHECK(llama_ub_reserve_rows(0, 0) == 512);
+        CHECK(llama_ub_reserve_rows(0, 4096) == 4096);
+        CHECK(llama_ub_reserve_rows(1024, 4096) == 1024);
+        CHECK(llama_context_default_params().n_ubatch_reserve == 0);
     }
     // experts split into hot and cold tensors count as experts; slow ones keep a defaulted context behind the cache
     {

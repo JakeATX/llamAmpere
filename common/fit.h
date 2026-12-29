@@ -248,6 +248,7 @@ struct common_fit_moe_placement {
     int64_t kv_over = 0; // one GPU: bytes of a full tiered KV cache that do not fit next to the margin (<= 0: all of it fits, minus the bytes left over)
     bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
     bool draft_in_host = false; // the experts of the model's own draft layers had to go to host RAM as well
+    uint32_t room_rows = 0; // room is kept for prompt batches of this many rows (0 = the normal reserve)
     uint64_t draft_host_by_size = 0; // they are there because they are large (common_fit_moe_keep_draft_layers): their bytes
 
     void log() const;
@@ -294,6 +295,11 @@ enum common_fit_moe_partial_choice {
     COMMON_FIT_MOE_PARTIAL_CACHE_OFF, // resident expert layers, no expert cache
     COMMON_FIT_MOE_PARTIAL_CACHE_ON,  // every expert in host RAM, context kept, expert cache from what is left
 };
+// Prompts copy every expert that stays in host RAM to the card once per prompt batch, so larger batches read much faster, but their
+// compute buffer then takes the room of expert layers. LLAMA_MOEPLACE_UB=<rows> (unset or 0 = off): keep room for batches
+// of up to that many rows, then place the expert layers. The sizes to try in order, 0 = the normal 512-row reserve, always last;
+// only that one when LLAMA_UB_FIT_ROWS sets the reserve.
+std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch);
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory

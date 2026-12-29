@@ -473,6 +473,7 @@ struct llama_context {
     void perf_print_gdn_state_dst(const char * fn) const;
 
     llama_memory_breakdown memory_breakdown() const;
+    size_t ub_reserve_pool_bytes() const; // see llama_get_ub_reserve_pool_bytes
     std::map<ggml_backend_buffer_type_t, size_t> kv_tier_unmapped_growth() const;
 
     //
