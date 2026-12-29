@@ -464,7 +464,13 @@ static std::vector<float> run_shortcut_moe_graph(ggml_backend_t backend, ggml_ba
 
 int main(int argc, char ** argv) {
     const bool bench = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
-#if !defined(_WIN32)
+    // the fused projection also for the types that the one-launch kernels of amp-mv.cuh take by default
+#if defined(_WIN32)
+    if (std::getenv("GGML_CUDA_LINATTN_FUSE6") == nullptr) {
+        _putenv_s("GGML_CUDA_LINATTN_FUSE6", "2");
+    }
+#else
+    setenv("GGML_CUDA_LINATTN_FUSE6", "2", 0);
     // Enable 3-stream HC fusion by default in standalone unit test so Stream-1 capture safety engages on synthetic HC graph.
     setenv("GGML_CUDA_NANO_HC_FUSE", "1", 0);
 #endif

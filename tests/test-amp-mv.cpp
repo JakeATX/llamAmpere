@@ -1598,6 +1598,8 @@ enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EX
 using seen_t = unsigned __int128;
 static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen_t) 1 << 65, SEEN_MLA_FRONT = (seen_t) 1 << 66, SEEN_MLA_BACK = (seen_t) 1 << 67,
     SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72, SEEN_NORM_HALVES = (seen_t) 1 << 73, SEEN_NORM_FACTOR = (seen_t) 1 << 74;
+// products of one activation in a launch that knows nothing of what follows them
+static constexpr seen_t SEEN_ALONE = (seen_t) 1 << 90;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1610,6 +1612,15 @@ static int64_t seen_users(const char * text) {
 static int     g_engaged = 0;
 static seen_t  g_seen    = 0;
 static void log_cb(ggml_log_level level, const char * text, void *) {
+    if (strstr(text, "[LINATTN-FUSE6]")) { // not counted as engaged: the old path may use it
+        bool other = false; // types without a kernel of this path by default
+        for (const char * type : { "(q8_0 +", "(q4_1 +", "(q5_0 +", "(q5_1 +" }) {
+            other = other || strstr(text, type) != nullptr;
+        }
+        g_seen |= other ? (seen_t) 0 : SEEN_ALONE;
+        fputs(text, stderr);
+        return;
+    }
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "two halves") ? SEEN_NORM_HALVES : 0) |
@@ -2009,6 +2020,11 @@ int main(int argc, char ** argv) {
     must(SEEN_HALVES_PROMPT, "gate and up of the experts of a prompt did not run as the halves of one matrix", [](const test_def & c) { return c.kind == "moe" && c.mask != 0 && c.cols >= 300; });
     must(SEEN_PAIR_MOE, "no prompt ran the gate and up weights of the experts in one tile", [](const test_def & c) { // amp-mx.cu: not these types
         return c.kind == "moe" && c.mask == 0 && c.cols >= 1024 && c.type != GGML_TYPE_MXFP4 && c.type != GGML_TYPE_Q4_1 && c.type != GGML_TYPE_Q5_0 && c.type != GGML_TYPE_Q5_1; });
+    if (s1 & SEEN_ALONE) {
+        printf("FAIL: products of one activation ran in a launch of their own, without the norms, the rotation and "
+               "the cache writes behind them\n");
+        ++bad;
+    }
     if (e1 == 0) { // every check above asks for a path that engaged at least once, so on an Ampere card none at all is a failure of its own
         const char * defaults = getenv("LLAMA_DEFAULTS");
         const ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
