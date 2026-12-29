@@ -800,6 +800,10 @@ struct common_params {
     bool    sj_kvarn_set_by_default = false; // SJ-KVaRN 4/4 comes from the default of the model, not from an argument
     std::string sj_kvarn_logged;             // the model the SJ-KVaRN default was last logged for
     bool    sj_kvarn_default       = false; // SJ-KVaRN was taken by default, not asked for: F16 if KV ends up on the CPU
+    // for the one warning of the features block (common/feature-status.cpp): defaults the user's own arguments turned off
+    std::string sj_kvarn_lost_by;            // the argument(s) without which SJ-KVaRN 4/4 would be the KV cache; empty = nothing lost
+    int32_t     ub_ceiling_lost     = 0;     // the automatic ubatch ceiling an explicit -ub/-b turned off; 0 = nothing lost
+    std::string ub_lost_by;                  // that argument
     bool    kv_default_plain       = false; // this tool measures logits or has no decode loop: keep the plain F16 default
     bool    kv_cache_type_explicit = false; // true if -ctk/-ctv or --sjkvarn-bits-* was explicitly set
     int32_t n_sequences           =     1; // number of sequences to decode

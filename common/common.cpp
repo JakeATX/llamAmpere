@@ -3982,6 +3982,39 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
                 "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
     }
+    // an explicit -ub/-b keeps that value: note the automatic ceiling it turned off, where there was one to lose
+    params.ub_ceiling_lost = 0;
+    params.ub_lost_by.clear();
+    // only where removing -ub/-b would bring the ceiling back (not: embedding, perplexity, imatrix, --no-ub-auto on a preset)
+    const char * ink_ub = getenv("LLAMA_INK_UBAUTO");
+    if (!params.n_ubatch_auto && (params.ubatch_size_explicit || params.batch_size_explicit) && !ub_fixed_env &&
+            common_arch_defaults_enabled() && !params.embedding && !params.all_logits_tool && params.n_gpu_layers != 0 &&
+            (params.ub_auto || params.card_preset.empty() || (params.card_preset == "24dense" && params.n_parallel == 1)) &&
+            !(params.card_preset == "24ink" && ink_ub && ink_ub[0] == '0')) {
+        const char * ladder    = getenv("LLAMA_DEEPCTX_LADDER");
+        const char * ceil_env  = getenv("LLAMA_UB_CEILING");
+        const char * kv_bound  = getenv("LLAMA_UB_KV_BOUND");
+        const std::string arch = common_arch_of_model(params.model.path);
+        int32_t ceiling = preset_ub_cap;
+        if (!params.card_preset.empty()) {
+            if (const int32_t a = common_arch_preset_ub_cap(arch, params.card_preset); a > 0) {
+                ceiling = a;
+            }
+        }
+        if (ceiling == 0 && (common_min_gpu_total(params) >> 20) >= 23552) {
+            bool needs_ctx = false;
+            const int32_t a = common_arch_ub_ceiling_24g(arch, &needs_ctx);
+            const bool waived = (kv_bound && kv_bound[0] == '1') || params.card_preset == "24ink";
+            ceiling = needs_ctx && !waived && !(params.n_ctx > 0 && !params.card_preset_ctx_default) ? 0 : a;
+        }
+        if (ceiling > 0 && ceil_env && atoi(ceil_env) > 0) {
+            ceiling = std::max(64, std::min(65536, atoi(ceil_env)));
+        }
+        if ((!ladder || !ladder[0] || strcmp(ladder, "0") != 0) && ceiling > params.n_ubatch) {
+            params.ub_ceiling_lost = ceiling;
+            params.ub_lost_by = params.ubatch_size_explicit ? "-ub " + std::to_string(params.n_ubatch) : "-b " + std::to_string(params.n_batch);
+        }
+    }
     // Plan Compact Partial MoE Drafter placement (10-12 GB cards, general across built-in MoE MTP & -md MoE drafters)
     // before fit & model load so both --fit dry-run and real allocation keep drafter routed experts in host RAM.
     common_speculative_plan_compact_moe(params);
@@ -5024,6 +5057,14 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // fork DEFPATH: one WARN block, every speed lever on/off/overridden and why (LLAMA_ENGAGED_REPORT=0 hides it)
     common_arch_defaults_report(params, model, lctx);
     // fork (FEATLOG): feature status block + FEATURE-WHY-NOT lines, WARN level (log only; LLAMA_LOG_FEATURES=0 hides them)
+    // a layout that keeps KV layers on the CPU takes F16 anyway (the fallback above): the cache arguments cost nothing there
+    if (!params.sj_kvarn_lost_by.empty()) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        const bool keeps = info.arch == "inkling2" || info.arch == "inkling2_loop" || info.arch == "qwen4exp" || info.arch == "nemochonk";
+        if (!keeps && common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer)) {
+            params.sj_kvarn_lost_by.clear();
+        }
+    }
     common_feature_status_report(params, model, lctx);
 
     set_process_priority(params.cpuparams.priority);
