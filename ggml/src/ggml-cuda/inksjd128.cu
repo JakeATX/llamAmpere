@@ -335,18 +335,34 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int  fuse = raw == nullptr ? 0 : ggml_cuda_amp_sjp_fuse();
     const bool one  = fuse > 0 && !ggml_cuda_inkgqa_far_enabled() && apart(mask->data, ggml_nbytes(mask)) && apart(dst->src[5]->data, ggml_nbytes(dst->src[5])) &&
         apart(dst->src[6]->data, ggml_nbytes(dst->src[6])) && apart(raw->x->data, ggml_nbytes(raw->x));
-    // it may take the sealed cells from the records: then only the others are written out, into the pool
-    const bool rec = one && basis128 && ggml_cuda_amp_fa_rec_on(ctx.device, T) && (uintptr_t) body % 16 == 0;
-    const int  n_rows = rec ? (int) std::min<int64_t>(n_kv, GGML_PAD(K->ne[1], 64)) : n_kv;
-
-    // K/V of G packed heads at a time (2G 128-wide planes, n_kv KiB per packed head for K + V): the generic route's
-    // expand scratch has the same size per head, and its plan reserves heads_per_group of them behind dst
-    const size_t kv_head_bytes = (size_t) n_rows*256*2*sizeof(half);
     const size_t offset   = GGML_PAD(ggml_nbytes(dst), 128);
     const size_t alloc    = dst->buffer != nullptr && dst->view_src == nullptr && (uintptr_t) dst->data % 128 == 0 ?
         ggml_backend_buffer_get_alloc_size(dst->buffer, dst) : 0;
     const size_t avail_r  = alloc > offset ? alloc - offset : 0;
     const size_t pool_cap = size_t(256) << 20;
+    const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
+    const bool can_rec    = one && basis128 && (uintptr_t) body % 16 == 0;
+    // Long caches: the F16 rows of one packed head (n_kv KiB) fit neither behind dst nor into the pool beside the queries and results, and the node would be left to
+    // slower kernels. The records need no such rows
+    const bool no_room = can_rec && [&] {
+        const size_t head = (size_t) n_kv*256*2*sizeof(half);
+        const bool behind = avail_r >= head;
+        const auto need = [&](const int heads, const int results) {
+            return qu_bytes + GGML_PAD((size_t) 2*g*results*T*128*sizeof(float), 128) + (behind ? 0 : GGML_PAD((size_t) heads*head, 128));
+        };
+        int n = (int) std::min<size_t>(P, (behind ? avail_r : pool_cap)/head);
+        while (n >= 1 && need(n, n) > pool_cap) {
+            --n;
+        }
+        return n < 1 || (n < P && need(n, P) > pool_cap); // several groups: all results wait in the pool, see late
+    }();
+    // it may take the sealed cells from the records: then only the others are written out, into the pool
+    const bool rec = can_rec && ggml_cuda_amp_fa_rec_on(ctx.device, T, no_room);
+    const int  n_rows = rec ? (int) std::min<int64_t>(n_kv, GGML_PAD(K->ne[1], 64)) : n_kv;
+
+    // K/V of G packed heads at a time (2G 128-wide planes, n_kv KiB per packed head for K + V): the generic route's
+    // expand scratch has the same size per head, and its plan reserves heads_per_group of them behind dst
+    const size_t kv_head_bytes = (size_t) n_rows*256*2*sizeof(half);
     // [INKGQA-4] GGML_CUDA_INKGQA_DIRECT=1 (with _FAR, default off): inkgqa-direct.cu decodes each key tile straight
     // from the 4/4 records, skipping k_ink_sj_d128_expand and pool K/V scratch. Group size G still matches the expand
     // route (same avail_r / pool_cap logic) so each group gets the exact same key split as inkgqa_fa.
@@ -357,7 +373,6 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
              : (mask->nb[0] == sizeof(half)     && mask->nb[1] % sizeof(half)     == 0));
     const bool direct = !kunrot && !rec && ggml_cuda_inkgqa_direct_enabled() && ggml_cuda_inkgqa_far_enabled() && direct_shape_ok && !bits &&
         ggml_cuda_inkgqa_direct_supported(ctx.device, g, T, n_kv, mpk, lse != nullptr, snk != nullptr);
-    const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
     // [I8SJ] GGML_CUDA_FA_I8QK_SJ=1 (opt-in, default off) takes the two-pass F16->I8QK route.
     // Fused basis128 direct INT8 K + F16 V expand (inksjd128-i8qk.cu, default ON for basis128, kill switch GGML_CUDA_INK_SJ_D128_I8QK=0)
     // skips writing F16 K and skips the K-mean/K-quant passes when basis128 is active and no sinks/LSE/packed-mask block it.
@@ -399,6 +414,13 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 pool_cap/1048576.0, pool_bytes_for(1, true, false)/1048576.0);
         }
         return false; // keep the VMM pool bounded: the generic route
+    }
+    if (rec && no_room) {
+        static std::atomic<int> told{-1};
+        if (ggml_log_once(told)) {
+            GGML_LOG_WARN("[AMP_FA_REC] %d cells: %d MiB of F16 keys and values of one pair of heads do not fit, prompt attention of %d tokens reads the records itself; "
+                "GGML_CUDA_AMP_FA_REC=3 turns it off\n", n_kv, n_kv/1024, T);
+        }
     }
     GGML_ASSERT(raw == nullptr || basis128);
     // raw->dst may lie on what the attention node reads or on its scratch: with several groups all results wait in the pool for the last one
