@@ -333,6 +333,11 @@ LLAMA_API size_t llama_model_get_moe_tensor_info(
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// The model's own weight tensor called <name> (the one in its weights buffer), or NULL. Tools that meet a scheduler
+// copy of a host weight ("<backend>#<name>#<copy>", made when a GPU runs the op of a CPU-resident weight) use it to
+// reach the weight itself.
+LLAMA_API struct ggml_tensor * llama_model_get_weight_tensor(const struct llama_model * model, const char * name);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // Unmapped Stage 1 Dynamic Tiered KV growth bytes per device buffer type (full Stage 1 KV minus boot-mapped pages).

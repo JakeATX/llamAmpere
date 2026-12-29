@@ -78,11 +78,17 @@ static __device__ __forceinline__ unsigned long long og_now_ns() {
 // kernel 1: one block with at least one thread per route
 // fork (ONEGRAPH skip): when skip_w != nullptr, drops low-weight cold routes (not resident and not prefetched)
 // on the device before publish/miss using the host SSD-skip rule, up to GGML_MOE_OG_RECORD_IDS routes.
+// Joint 2-bucket mode (skip_joint_word != 0): leader (mode 1) ranks both buckets' misses jointly by w_i / bytes_i
+// under one shared per-token budget and writes the 80-bit drop mask to ctrl[6..7]; follower (mode 2) applies it.
 static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_ids, int n_used, const int32_t * map_row,
         int row, int n_expert, int n_slots, unsigned long long * ctrl, ggml_moe_og_ring * ring, int layer,
         int32_t * __restrict__ out, unsigned long long timeout_ns,
         const float * __restrict__ skip_w, float skip_budget, int skip_rank_floor, int idle_pf,
-        const float * __restrict__ x_latent, int x_n_embd, uint64_t * __restrict__ d_layer_seq) {
+        const float * __restrict__ x_latent, int x_n_embd, uint64_t * __restrict__ d_layer_seq,
+        int32_t skip_joint_word, const int32_t * __restrict__ partner_ids, const int32_t * __restrict__ partner_map_row,
+        int partner_n_slots, float self_bytes, float partner_bytes) {
+    static_assert(GGML_MOE_OG_RECORD_IDS <= 80, "joint skip mask fits in ctrl[6] (64b) + ctrl[7] low 16b");
+    const int skip_jmode = ggml_moe_og_skip_joint_mode(skip_joint_word);
     __shared__ unsigned long long s_seq;
     __shared__ uint32_t s_pf_stamp;
     __shared__ int s_pf_k;
@@ -92,6 +98,14 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     __shared__ unsigned s_pf_misses;
     __shared__ unsigned s_pf_used;
     __shared__ bool s_pf_enabled;
+    __shared__ uint32_t s_ppf_stamp;
+    __shared__ int s_ppf_k;
+    __shared__ uint64_t * s_ppf_tags;
+    __shared__ uint64_t s_fdrop_lo;
+    __shared__ uint64_t s_fdrop_hi;
+    __shared__ uint64_t s_drop_m0;
+    __shared__ uint64_t s_drop_m1;
+    __shared__ unsigned long long s_n_dropped;
     const int t = threadIdx.x;
     if (t == 0) {
         s_pf_stamp = 0;
@@ -102,6 +116,23 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         s_pf_misses = 0;
         s_pf_used = 0;
         s_pf_enabled = false;
+        s_ppf_stamp = 0;
+        s_ppf_k = 0;
+        s_ppf_tags = nullptr;
+        s_fdrop_lo = 0ULL;
+        s_fdrop_hi = 0ULL;
+        s_drop_m0 = 0ULL;
+        s_drop_m1 = 0ULL;
+        s_n_dropped = 0ULL;
+        if (skip_jmode == GGML_MOE_OG_SKIP_MODE_FOLLOWER) {
+            const unsigned long long f_off = (unsigned long long) ggml_moe_og_skip_partner_row(skip_joint_word);
+            const unsigned long long prev_seq = ctrl[0];
+            const unsigned long long w_hi = ctrl[7];
+            if (prev_seq >= f_off && (w_hi >> 16) == ((prev_seq - f_off) & 0xFFFFFFFFFFFFULL)) {
+                s_fdrop_lo = ctrl[6];
+                s_fdrop_hi = w_hi & 0xFFFFULL;
+            }
+        }
         ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
         if (idle_pf && pf) {
             // Immediate doorbell halt signal for idle-window prefetch before miss check or demand copies.
@@ -133,6 +164,21 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
                         }
                     }
                 }
+                if (skip_jmode == GGML_MOE_OG_SKIP_MODE_LEADER && partner_ids != nullptr && partner_map_row != nullptr) {
+                    const int p_layer = ggml_moe_og_skip_partner_layer(skip_joint_word);
+                    if (p_layer >= 0 && p_layer < GGML_MOE_OG_PF_MAX_LAYERS) {
+                        const ggml_moe_og_pf_layer & ply = pf->layers[p_layer];
+                        const uint64_t * p_owner = (const uint64_t *) (uintptr_t) stamp_u + ply.tail;
+                        const uint64_t p_claim = og_ld_volatile_u64((const unsigned long long *) p_owner);
+                        const uint32_t p_stamp = (uint32_t) (p_claim >> 16);
+                        if (p_stamp != 0 && (p_claim & 0xffff) == (uint64_t) p_layer && ply.pf_base >= partner_n_slots) {
+                            // Peek only: follower claims and records prefetch stats for the partner bucket.
+                            s_ppf_stamp = p_stamp;
+                            s_ppf_k = pf->budget > 0 ? min(pf->budget, pf->k_pf) : pf->k_pf;
+                            s_ppf_tags = (uint64_t *) (uintptr_t) tags_u + ply.tail * GGML_MOE_OG_PF_MAX_K;
+                        }
+                    }
+                }
             }
         }
     }
@@ -156,67 +202,165 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
             }
         }
     }
-    if (skip_w != nullptr) {
-        __shared__ int32_t s_ids[GGML_MOE_OG_RECORD_IDS];
-        __shared__ float   s_w[GGML_MOE_OG_RECORD_IDS];
-        __shared__ uint8_t s_cold[GGML_MOE_OG_RECORD_IDS];
-        __shared__ uint8_t s_drop[GGML_MOE_OG_RECORD_IDS];
+    if (skip_jmode == GGML_MOE_OG_SKIP_MODE_FOLLOWER) {
         if (t < n_ids) {
-            s_ids[t]  = e;
-            s_w[t]    = skip_w[t];
-            s_cold[t] = (active && !pf_hit && slot0 >= n_slots) ? 1 : 0;
-            s_drop[t] = 0;
+            const bool fdrop = (t < 64) ? (((s_fdrop_lo >> t) & 1ULL) != 0ULL) : (((s_fdrop_hi >> (t - 64)) & 1ULL) != 0ULL);
+            if (fdrop) {
+                active = false;
+                slot0  = -1;
+            }
         }
-        __syncthreads();
-        if (t == 0) {
-            const int n_tok = n_ids / n_used;
-            const int floor_c = min(max(skip_rank_floor, 1), n_used);
-            unsigned long long n_dropped = 0;
-            for (int tok = 0; tok < n_tok; ++tok) {
-                const int base = tok * n_used;
-                int order[GGML_MOE_OG_RECORD_IDS];
-                double total = 0.0;
-                for (int j = 0; j < n_used; ++j) {
-                    order[j] = j;
-                    if (s_w[base + j] > 0.0f) { total += (double) s_w[base + j]; }
-                }
-                if (total <= 0.0) { continue; }
-                for (int a = 1; a < n_used; ++a) { // insertion sort, weight descending, ties keep original rank
-                    const int v = order[a];
-                    int b = a - 1;
-                    while (b >= 0 && (s_w[base + order[b]] < s_w[base + v] || (s_w[base + order[b]] == s_w[base + v] && order[b] > v))) {
-                        order[b + 1] = order[b];
-                        --b;
-                    }
-                    order[b + 1] = v;
-                }
-                const double max_drop = (double) skip_budget * total + 1e-12 * total;
-                double dropped_mass = 0.0;
-                for (int r = n_used - 1; r >= floor_c; --r) {
-                    const int idx = base + order[r];
-                    if (!s_cold[idx]) { continue; }
-                    const double wi = s_w[idx] > 0.0f ? (double) s_w[idx] : 0.0;
-                    if (dropped_mass + wi <= max_drop) {
-                        s_drop[idx] = 1;
-                        dropped_mass += wi;
-                        ++n_dropped;
+    } else if (skip_w != nullptr) {
+        const bool is_joint = (skip_jmode == GGML_MOE_OG_SKIP_MODE_LEADER && partner_ids != nullptr && partner_map_row != nullptr);
+        const bool self_cold = active && !pf_hit && slot0 >= n_slots;
+        int p_e = -1;
+        bool p_active = false;
+        bool p_cold = false;
+        if (is_joint && t < n_ids && !active) {
+            p_e = partner_ids[t];
+            if (p_e >= 0 && p_e < n_expert) {
+                const int pslot = og_ld_volatile_i32(partner_map_row + p_e);
+                if (pslot >= 0) {
+                    p_active = true;
+                    if (pslot >= partner_n_slots) {
+                        bool p_pf_hit = false;
+                        if (s_ppf_stamp != 0 && s_ppf_tags != nullptr && s_ppf_k > 0) {
+                            const int p_layer = ggml_moe_og_skip_partner_layer(skip_joint_word);
+                            const uint64_t want = og_pf_pack_tag(s_ppf_stamp, p_layer, p_e);
+                            for (int j = 0; j < s_ppf_k; ++j) {
+                                if (og_ld_volatile_u64((const unsigned long long *) (s_ppf_tags + j)) == want) {
+                                    p_pf_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                        p_cold = !p_pf_hit;
                     }
                 }
             }
-            if (n_tok > 1 && n_dropped > 0) { // as the host rule: an expert another token of the batch keeps is not dropped
-                for (int i = 0; i < n_ids; ++i) {
-                    if (!s_drop[i]) { continue; }
-                    for (int j = 0; j < n_ids; ++j) {
-                        if (!s_drop[j] && s_ids[j] == s_ids[i]) { s_drop[i] = 0; --n_dropped; break; }
+        }
+        // Fast exit: skip shared-memory staging, sorting, and rescue when there are zero cold misses.
+        if (__syncthreads_or(self_cold || p_cold)) {
+            __shared__ int32_t s_key[GGML_MOE_OG_RECORD_IDS];
+            __shared__ float   s_w[GGML_MOE_OG_RECORD_IDS];
+            __shared__ float   s_bytes[GGML_MOE_OG_RECORD_IDS];
+            __shared__ uint8_t s_cold[GGML_MOE_OG_RECORD_IDS];
+            __shared__ uint8_t s_drop[GGML_MOE_OG_RECORD_IDS];
+            if (t < n_ids) {
+                if (active) {
+                    s_key[t]   = e;
+                    s_bytes[t] = self_bytes > 0.0f ? self_bytes : 1.0f;
+                    s_cold[t]  = self_cold ? 1 : 0;
+                } else if (p_active) {
+                    s_key[t]   = (1 << 24) | p_e;
+                    s_bytes[t] = partner_bytes > 0.0f ? partner_bytes : 1.0f;
+                    s_cold[t]  = p_cold ? 1 : 0;
+                } else {
+                    s_key[t]   = -1;
+                    s_bytes[t] = 1.0f;
+                    s_cold[t]  = 0;
+                }
+                s_w[t]    = skip_w[t];
+                s_drop[t] = 0;
+            }
+            __syncthreads();
+            if (t == 0) {
+                const int n_tok = n_ids / n_used;
+                const int floor_c = min(max(skip_rank_floor, 1), n_used);
+                unsigned long long n_dropped = 0;
+                for (int tok = 0; tok < n_tok; ++tok) {
+                    const int base = tok * n_used;
+                    bool tok_has_cold = false;
+                    float total = 0.0f;
+                    int order[GGML_MOE_OG_RECORD_IDS];
+                    for (int j = 0; j < n_used; ++j) {
+                        order[j] = j;
+                        const float wj = s_w[base + j];
+                        if (wj > 0.0f) { total += wj; }
+                        if (s_cold[base + j]) { tok_has_cold = true; }
+                    }
+                    if (!tok_has_cold || total <= 0.0f) { continue; }
+                    // Protect top skip_rank_floor routes by router weight descending (ties keep original rank).
+                    for (int a = 1; a < n_used; ++a) {
+                        const int v = order[a];
+                        const float wv = s_w[base + v];
+                        int b = a - 1;
+                        while (b >= 0 && (s_w[base + order[b]] < wv || (s_w[base + order[b]] == wv && order[b] > v))) {
+                            order[b + 1] = order[b];
+                            --b;
+                        }
+                        order[b + 1] = v;
+                    }
+                    // Collect droppable cold routes below floor_c and rank by w_i / bytes_i ascending
+                    // so heavier misses (e.g. mxfp4 hot) are skipped before lighter misses of equal weight.
+                    int cand[GGML_MOE_OG_RECORD_IDS];
+                    float cand_score[GGML_MOE_OG_RECORD_IDS];
+                    int n_cand = 0;
+                    for (int r = n_used - 1; r >= floor_c; --r) {
+                        const int idx = base + order[r];
+                        if (!s_cold[idx]) { continue; }
+                        const float wi = s_w[idx] > 0.0f ? s_w[idx] : 0.0f;
+                        const float sc = wi / s_bytes[idx];
+                        int pos = n_cand;
+                        while (pos > 0) {
+                            const int prev = cand[pos - 1];
+                            const float prev_w = s_w[prev] > 0.0f ? s_w[prev] : 0.0f;
+                            const bool swap = is_joint
+                                ? (cand_score[pos - 1] > sc || (cand_score[pos - 1] == sc && prev_w > wi))
+                                : (prev_w > wi);
+                            if (!swap) { break; }
+                            cand[pos] = cand[pos - 1];
+                            cand_score[pos] = cand_score[pos - 1];
+                            --pos;
+                        }
+                        cand[pos] = idx;
+                        cand_score[pos] = sc;
+                        ++n_cand;
+                    }
+                    const float max_drop = skip_budget * total + 1e-6f * total;
+                    float dropped_mass = 0.0f;
+                    for (int c = 0; c < n_cand; ++c) {
+                        const int idx = cand[c];
+                        const float wi = s_w[idx] > 0.0f ? s_w[idx] : 0.0f;
+                        if (dropped_mass + wi <= max_drop) {
+                            s_drop[idx] = 1;
+                            dropped_mass += wi;
+                            ++n_dropped;
+                        }
                     }
                 }
+                if (n_tok > 1 && n_dropped > 0) { // as the host rule: an expert another token of the batch keeps is not dropped
+                    for (int i = 0; i < n_ids && n_dropped > 0; ++i) {
+                        if (!s_drop[i]) { continue; }
+                        const int32_t ki = s_key[i];
+                        for (int j = 0; j < n_ids; ++j) {
+                            if (s_key[j] >= 0 && !s_drop[j] && s_key[j] == ki) {
+                                s_drop[i] = 0;
+                                --n_dropped;
+                                break;
+                            }
+                        }
+                    }
+                }
+                s_n_dropped = n_dropped;
+                if (is_joint && n_dropped > 0) {
+                    uint64_t m0 = 0ULL;
+                    uint64_t m1 = 0ULL;
+                    for (int i = 0; i < n_ids; ++i) {
+                        if (s_drop[i]) {
+                            if (i < 64) { m0 |= (1ULL << i); }
+                            else        { m1 |= (1ULL << (i - 64)); }
+                        }
+                    }
+                    s_drop_m0 = m0;
+                    s_drop_m1 = m1;
+                }
             }
-            (void) n_dropped; // no ctrl[] word: [5] is CTRL_T_BEGIN of the exact-PF modes sharing this ctrl tensor
-        }
-        __syncthreads();
-        if (t < n_ids && s_drop[t]) {
-            active = false;
-            slot0  = -1;
+            __syncthreads();
+            if (t < n_ids && s_drop[t] && active) {
+                active = false;
+                slot0  = -1;
+            }
         }
     }
     if (s_pf_enabled && active && !pf_hit && slot0 >= n_slots) {
@@ -226,6 +370,9 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
     const int miss = n_miss_routes > 0;
 
     if (t == 0) {
+        if (s_n_dropped > 0) {
+            *(volatile unsigned long long *) &ring->n_skip_dropped += s_n_dropped;
+        }
         if (s_pf_hits || s_pf_misses) {
             ggml_moe_og_pf_ring * pf = (ggml_moe_og_pf_ring *) (uintptr_t) ring->pf_ring_ptr;
             if (pf) {
@@ -237,6 +384,10 @@ static __global__ void k_moe_og_publish(const int32_t * __restrict__ ids, int n_
         const unsigned long long seq = ctrl[0] + 1;   // one block: no other writer of the counter
         ctrl[0] = seq;
         ctrl[1] = seq;
+        if (skip_jmode == GGML_MOE_OG_SKIP_MODE_LEADER) {
+            ctrl[6] = s_drop_m0;
+            ctrl[7] = (s_drop_m1 & 0xFFFFULL) | ((seq & 0xFFFFFFFFFFFFULL) << 16);
+        }
         s_seq = seq;
         ggml_moe_og_rec * rec = &ring->rec[seq % GGML_MOE_OG_RING];
         *(volatile unsigned long long *) &rec->seq = 0;   // seqlock: a reader that sees 0 or a new value retries
@@ -853,6 +1004,32 @@ bool ggml_cuda_moe_og_supported(const ggml_tensor * op) {
                 return false;
             }
         }
+        if (op->src[6] != nullptr) {
+            const int jmode = ggml_moe_og_skip_joint_mode(p[12]);
+            const ggml_tensor * jsrc = op->src[6];
+            if (jsrc->type != GGML_TYPE_I32 || !ggml_is_contiguous(jsrc) || ggml_nelements(jsrc) != n_ids) {
+                return false;
+            }
+            if (jmode == GGML_MOE_OG_SKIP_MODE_LEADER) {
+                const int32_t p_row = ggml_moe_og_skip_partner_row(p[12]);
+                float self_b = 0.0f, partner_b = 0.0f;
+                memcpy(&self_b, p + 14, sizeof(self_b));
+                memcpy(&partner_b, p + 15, sizeof(partner_b));
+                if (op->src[3] == nullptr || p_row < 0 || p_row >= map->ne[1] || p[13] <= 0 ||
+                        !std::isfinite(self_b) || !(self_b > 0.0f) ||
+                        !std::isfinite(partner_b) || !(partner_b > 0.0f)) {
+                    return false;
+                }
+            } else if (jmode == GGML_MOE_OG_SKIP_MODE_FOLLOWER) {
+                if (op->src[3] != nullptr || ggml_moe_og_skip_partner_row(p[12]) >= GGML_MOE_OG_PF_MAX_LAYERS) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        } else if (ggml_moe_og_skip_joint_mode(p[12]) != GGML_MOE_OG_SKIP_MODE_SINGLE) {
+            return false;
+        }
         return true;
     }
     if (op_mode == GGML_MOE_OG_MODE_PF_SUBMIT) {
@@ -1363,12 +1540,28 @@ void ggml_cuda_moe_og_slots(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (dst->src[5] != nullptr) {
         d_layer_seq = (uint64_t *) dst->src[5]->data;
     }
+    const int32_t skip_joint_word = p[12];
+    const int skip_jmode = ggml_moe_og_skip_joint_mode(skip_joint_word);
+    const int32_t * partner_ids = nullptr;
+    const int32_t * partner_map_row = nullptr;
+    int partner_n_slots = 0;
+    float self_bytes = 1.0f;
+    float partner_bytes = 1.0f;
+    if (skip_jmode == GGML_MOE_OG_SKIP_MODE_LEADER && dst->src[6] != nullptr) {
+        const int32_t p_row = ggml_moe_og_skip_partner_row(skip_joint_word);
+        partner_ids = (const int32_t *) dst->src[6]->data;
+        partner_map_row = (const int32_t *) ((const char *) map->data + (size_t) p_row * map->nb[1]);
+        partner_n_slots = p[13];
+        memcpy(&self_bytes, p + 14, sizeof(self_bytes));
+        memcpy(&partner_bytes, p + 15, sizeof(partner_bytes));
+    }
     const int threads = n_ids > GGML_MOE_OG_MAX_IDS ? GGML_MOE_OG_RECORD_IDS : GGML_MOE_OG_MAX_IDS;
     ggml_moe_og_pf_ring * pf_idle = og_pf_lookup(ring);
     const int idle_pf = pf_idle != nullptr && ggml_moe_og_load_acq(&pf_idle->idle_mode) != 0 ? 1 : 0;
     k_moe_og_publish<<<1, threads, 0, ctx.stream()>>>((const int32_t *) ids->data, n_ids, n_used, map_row, row, n_expert,
         n_slots, (unsigned long long *) ctrl->data, ring, layer, (int32_t *) dst->data, timeout_ns,
-        skip_w, skip_budget, skip_rank_floor, idle_pf, x_latent, x_n_embd, d_layer_seq);
+        skip_w, skip_budget, skip_rank_floor, idle_pf, x_latent, x_n_embd, d_layer_seq,
+        skip_joint_word, partner_ids, partner_map_row, partner_n_slots, self_bytes, partner_bytes);
     CUDA_CHECK(cudaGetLastError());
     const ggml_cuda_msd_cm_table * cm_tab = ggml_cuda_moe_sparse_down_cm_table(ctx.device);
     if (op_mode == GGML_MOE_OG_EARLY) {

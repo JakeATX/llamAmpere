@@ -3,6 +3,7 @@
 #include "llama-ait-format.h"
 
 #include "ggml-alloc.h"
+#include "ggml-aitvl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
@@ -37,6 +38,13 @@
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
+
+static bool validate_tensor_data(const ggml_tensor * t, const void * data, size_t nbytes) {
+    if (ggml_is_aitvl(t->type)) {
+        return ggml_aitvl_validate_data(t->type, data, nbytes, t->ne[0]);
+    }
+    return ggml_validate_row_data(t->type, data, nbytes);
+}
 
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
@@ -1676,6 +1684,11 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT4_U2_512:
             case GGML_TYPE_AIT5V_U2_512:
             case GGML_TYPE_AIT4V_U2_512:
+            case GGML_TYPE_AIT2V:
+            case GGML_TYPE_AIT25V:
+            case GGML_TYPE_AIT3V:
+            case GGML_TYPE_AIT35V:
+            case GGML_TYPE_AIT175V:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:
@@ -3477,7 +3490,7 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
         file->read_raw(buf, size);
     }
 
-    if (check_tensors && !ggml_validate_row_data(w.tensor->type, data, size)) {
+    if (check_tensors && !validate_tensor_data(w.tensor, data, size)) {
         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(w.tensor)));
     }
 
@@ -3894,7 +3907,7 @@ bool llama_model_loader::load_all_data(
 
             if (check_tensors && tensor_source == nullptr) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                    return std::make_pair(cur, validate_tensor_data(cur, data, n_size));
                 }));
             }
 
@@ -3941,7 +3954,7 @@ bool llama_model_loader::load_all_data(
                     tensor_source->load(cur, true);
                 } else if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
-                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        return std::make_pair(cur, validate_tensor_data(cur, cur->data, n_size));
                     }));
                 }
             } else {
@@ -4044,7 +4057,7 @@ bool llama_model_loader::load_all_data(
 
                     const uint8_t * data = read_dst + pad;
                     ggml_backend_tensor_set(cur, data, 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                    if (check_tensors && !validate_tensor_data(cur, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
                 }
@@ -4381,7 +4394,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
             const size_t bytes = t->nb[2];
             if (check_tensors) {
                 for (int64_t e = 0; e < t->ne[2]; ++e) {
-                    if (!ggml_validate_row_data(t->type, (char *) arena->data + p.offset + (size_t) e * p.stride, bytes)) {
+                    if (!validate_tensor_data(t, (char *) arena->data + p.offset + (size_t) e * p.stride, bytes)) {
                         throw std::runtime_error(format("expert arena tensor '%s' has invalid data", t->name));
                     }
                 }
@@ -4458,7 +4471,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
                 void * dst = (char *) arena->data + base + role_offset + (size_t) e * stride;
                 const void * src = load_data_range(w, (size_t) e * bytes, bytes, dst);
                 if (src != dst) { memcpy(dst, src, bytes); }
-                if (check_tensors && !ggml_validate_row_data(t->type, dst, bytes)) {
+                if (check_tensors && !validate_tensor_data(t, dst, bytes)) {
                     throw std::runtime_error(format("expert arena tensor '%s' has invalid data", t->name));
                 }
                 // Bound live file pages without leaving one mapped boundary

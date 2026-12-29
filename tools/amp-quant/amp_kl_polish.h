@@ -3,6 +3,7 @@
 #include "amp_cal_engine.h"
 #include "ggml.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,10 +21,11 @@ enum AmpPolishLoss : uint32_t {
     AMP_POLISH_KL_P999      = 5, // Tail-lumped KL over teacher top tokens covering 99.9% probability mass
     AMP_POLISH_KL_EAR100    = 6, // Hybrid tail-lumped KL-p999 + w * smooth Charbonnier EAR@100 (spike-safe acceptance)
     AMP_POLISH_KL_TOPK_MASS = 7, // Tail-lumped non-renormalized KL clipped at min(kl_topk, nucleus(kl_mass))
+    AMP_POLISH_SYM_KL       = 8, // (1 - rev_kl_w) * KL(p || q) + rev_kl_w * KL(q || p) over the KL256+tail buckets
 };
 
 enum AmpPolishNormMode : uint32_t {
-    AMP_POLISH_NORM_ADD  = 0, // Legacy additive AdamW update (default for strict flag-OFF compatibility)
+    AMP_POLISH_NORM_ADD  = 0, // Legacy additive AdamW update
     AMP_POLISH_NORM_MULT = 1, // Sign-preserving bounded multiplicative AdamW: w = w0 * exp(delta)
 };
 
@@ -31,7 +33,9 @@ struct AmpKlPolishOptions {
     std::string   teacher_model_path;       // Unquantized / Q8_0 / native NVFP4 exact parent GGUF
     std::string   student_gguf_path;        // Quantized GGUF to polish (patched atomically to same exact byte size!)
     std::string   ple_path;                 // Optional external PLE/shard GGUF loaded alongside teacher (and student if needed)
-    std::string   calib_text_path;          // Optional calibration text (else built-in 40/25/20/15 corpus)
+    std::string   calib_text_path;          // Optional calibration text (else four-domain built-in snippets)
+    std::string   calib_chat_path;          // Optional model-native chat-template / on-policy reasoning traces
+    double        chat_mix_frac    = 0.20;  // Fraction [0..0.50] of non-deep seqs drawn from calib_chat_path (default 0.20)
     AmpPolishLoss loss_type        = AMP_POLISH_KL; // Default: KL
     int32_t       sampler_top_k    = 20;    // Runtime sampler top_k (used by sampler-kl / soft-ear20 & val metrics)
     double        sampler_temp     = 1.0;   // Runtime sampler temperature
@@ -42,6 +46,12 @@ struct AmpKlPolishOptions {
     double        cutoff_margin_w  = 0.25;  // Weight on ranks [k-6..k-1] vs [k..k+10] cutoff-boundary margin loss
     double        anti_collapse_kl = 0.10;  // Small KL anchor inside soft-ear20 to prevent vanishing grad when q -> 0
     int32_t       n_steps            = 96;     // AdamW optimization steps (default: 96)
+    int32_t       warmup_steps       = 4;
+    int32_t       min_layer          = 0;
+    int32_t       fd_check_seqs      = 0;
+    bool          fd_no_fa           = false; // Diagnostic only. Avoid the F16 K/V casts in flash attention.
+    double        fd_check_eps_scale = 0.004;
+    double        fd_check_eps_norm  = 0.002;
     int32_t       seqs_per_step      = 4;      // Sequences per optimizer step
     int32_t       val_every          = 8;      // Evaluate validation every N steps (default: 8)
     int32_t       seq_len            = 512;    // Tokens per supervised backward window
@@ -55,10 +65,11 @@ struct AmpKlPolishOptions {
     double        l2_anchor          = 5e-4;   // Gentle L2 anchor toward pre-polish values (prevents overfitting)
     double        max_scale_delta    = 0.25;  // Max abs log-scale change for per-row FP16 slab scales (default +/-0.25)
     double        hybrid_ear_w       = 1.0;   // Weight on smooth EAR@100 inside AMP_POLISH_KL_EAR100
+    double        rev_kl_w           = 0.5;   // Reverse-KL weight in [0, 1] inside AMP_POLISH_SYM_KL
     int32_t       kl_topk            = 100;   // Top-K cap for AMP_POLISH_KL_TOPK_MASS & val_kl_mass telemetry
     double        kl_mass            = 0.99;  // Cumulative mass target in (0, 1] for AMP_POLISH_KL_TOPK_MASS & val_kl_mass
     double        margin_w           = 0.0;   // Opt-in top-1 margin hinge-squared weight (default 0.0 = OFF)
-    AmpPolishNormMode norm_mode      = AMP_POLISH_NORM_ADD; // Norm AdamW mode: add (default) or mult (sign-preserving)
+    AmpPolishNormMode norm_mode      = AMP_POLISH_NORM_MULT; // Sign-preserving log coordinates by default
     bool          polish_norms       = true;  // Polish 1D RMSNorm / LayerNorm weights
     bool          polish_row_scales  = true;  // Polish per-row FP16 slab scales inside AITk/AIF25/AI65NL tensors
     bool          polish_biases      = false; // Opt-in: polish 1D F32/F16/BF16 bias tensors (flag-OFF, 0 extra bytes)
@@ -69,7 +80,8 @@ struct AmpKlPolishOptions {
     bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL * (1 + guard_val_kl_tol)
     double        guard_val_kl_tol   = 0.0;   // Allowed relative val KL256+tail tolerance (e.g. 0.02 = +2%) when guarded
     std::string   guard_text_path;            // Optional general-domain text for TRUE full-vocab rollback guard
-    double        guard_max_regress_pct = 0.5;// Max allowed general-domain full-vocab KL regression % before alpha-blend / rollback
+    std::string   guard_text;                 // Guard text itself, used when guard_text_path is empty
+    double        guard_max_regress_pct = 0.0;// Max allowed general-domain full-vocab KL regression % before alpha-blend / rollback
     int64_t       guard_tokens       = 2048;  // General-domain tokens evaluated for true full-vocab rollback guard
     double        polish_vram_cap_gib = 20.0; // Peak VRAM cap (GiB) enforcing pinned-CPU / packed-mmap streaming when model > cap
     bool          enable_gdn_grad    = true;  // Exact GDN + SSM_CONV reverse-mode backward (false = legacy drop)
@@ -82,6 +94,8 @@ struct AmpKlPolishOptions {
     AmpProgressCb progress_cb;
     bool          tmask            = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); train loss
                                             // and validation metrics use model-written positions only
+    std::string   ckpt_path;                // Optional atomic best-step checkpoint path (saved on validation updates)
+    bool          ckpt_resume      = true;  // Resume from ckpt_path when present and config matches
 };
 
 struct AmpKlPolishSummary {
@@ -115,6 +129,12 @@ struct AmpKlPolishSummary {
     uint32_t    n_scales_captured     = 0;
     uint32_t    n_tensors_scaled      = 0;
     uint32_t    n_scales_updated      = 0;
+    uint32_t    fd_groups              = 0;
+    uint32_t    fd_sign_agree          = 0;
+    uint32_t    fd_random_agree        = 0;
+    uint32_t    steps_accepted         = 0;
+    uint32_t    steps_rejected         = 0;
+    uint64_t    token_rows_clipped     = 0;
     bool        guard_checked         = false;
     bool        guard_rolled_back     = false;
     double      guard_kl_before       = 0.0;
@@ -195,6 +215,38 @@ AmpPolishStreamPlan amp_plan_polish_streaming(
         int32_t seq_len,
         double vram_cap_gib = 20.0);
 
+struct AmpPolishTokenStats {
+    double peak    = 0;
+    double median  = 0;
+    int64_t index  = -1;
+    size_t clipped = 0;
+    bool valid     = true;
+};
+
+// Accumulate dy * x over [tokens, heads, width]. A zero cap leaves the analytical gradient unchanged.
+AmpPolishTokenStats amp_polish_accumulate_rows(
+        const float * x, const float * dy, int64_t tokens, int64_t heads, int64_t width,
+        float * grad, double cap_mult, int n_threads = 1);
+
+// Replaces each layer's predicted first-order change sum |g * u| with its step fraction. The total budget `loss` is
+// split max-min fairly: layers predicting less than an equal share keep their full step and the remainder is shared
+// equally by the others, so sum(fraction * predicted) = min(loss, sum(predicted)).
+void amp_polish_layer_fractions(std::vector<double> & predicted, double loss);
+
+// Appends step_loss to history and returns min(step_loss, median(history)), so an outlier batch cannot enlarge the step.
+double amp_polish_budget_loss(std::vector<double> & history, double step_loss);
+
+// Step-size trust region of the polish line search. Each validation reject halves the ceiling for the rest of the run,
+// so accepted training steps can never grow the step back to a size that already overshot validation.
+struct AmpPolishTrustState {
+    static constexpr double TRUST_FLOOR = 1.0 / 64.0;
+    double trust     = 1.0; // first alpha tried by the next line search
+    double trust_cap = 1.0; // ceiling of trust, never increases
+
+    void on_train_step(double accepted_alpha); // accepted alpha of the line search, 0 when every trial was rejected
+    void on_validation_reject();
+};
+
 // Applies one AdamW step to a 1D parameter vector (add or sign-preserving bounded mult mode).
 void amp_apply_norm_adam_step(
         const std::vector<float> & w0,
@@ -228,7 +280,7 @@ bool amp_polish_patch_gguf_1d_atomic(
         std::string * err = nullptr);
 
 // In-place zero-extra-byte FP16 row-scale multiplier for all AmpInt+ v3 slab16 formats
-// (AIT2/3/4/5_U/U2/U2_512, AIF25_V3/128, AI65NL, AI8H), supporting both 2D (E=1) and 3D MoE (E>1) tensors.
+// (AIT2/3/4/5_U/U2/U2_512, AIT5V, AIF25/35_V3, AI65NL, AI8H, S4G64), supporting both 2D (E=1) and 3D MoE (E>1) tensors.
 // `row_mul` has length E * M, indexed as e * M + row.
 bool amp_scale_v3_tensor_rows_inplace(
         ggml_type type,
@@ -238,6 +290,46 @@ bool amp_scale_v3_tensor_rows_inplace(
         size_t nbytes,
         const float * row_mul,
         int64_t E = 1);
+
+// Atomic best-step checkpoint serialization for post-encode KL polish resume.
+struct AmpPolishCkptParam {
+    std::string        name;
+    int32_t            dtype = 0;
+    int64_t            K     = 0;
+    int64_t            M     = 0;
+    int64_t            E     = 1;
+    std::vector<float> best_w;
+    std::vector<float> best_delta;
+};
+
+struct AmpPolishCkptState {
+    std::array<uint8_t, 32>         cfg_sha{};
+    int32_t                         best_step          = 0;
+    int32_t                         last_step          = 0;
+    int32_t                         moment_step        = 0;
+    uint64_t                        seq_cursor         = 0;
+    uint32_t                        steps_accepted     = 0;
+    uint32_t                        steps_rejected     = 0;
+    uint64_t                        token_rows_clipped = 0;
+    double                          trust              = 1.0;
+    double                          trust_cap          = 1.0;
+    double                          best_loss          = 0.0;
+    double                          best_kl            = 0.0;
+    double                          best_kl_mass       = 0.0;
+    double                          best_top1          = 0.0;
+    double                          best_trim1_kl      = 0.0;
+    double                          best_flip_p90      = 0.0;
+    uint64_t                        best_n_p90         = 0;
+    double                          best_ear50         = 0.0;
+    double                          best_sear          = 0.0;
+    std::vector<double>             loss_history;
+    std::vector<AmpPolishCkptParam> norms;
+    std::vector<AmpPolishCkptParam> biases;
+    std::vector<AmpPolishCkptParam> scales;
+};
+
+bool amp_polish_ckpt_save_atomic(const std::string & path, const AmpPolishCkptState & state, std::string * err = nullptr);
+bool amp_polish_ckpt_load(const std::string & path, const std::array<uint8_t, 32> & expected_cfg_sha, AmpPolishCkptState & out, std::string * err = nullptr);
 
 // Runs whole-model post-encode logit-KL polishing sequentially (teacher freed before student loads,
 // fitting comfortably on a single 24 GB GPU with full-VRAM or partial offload).

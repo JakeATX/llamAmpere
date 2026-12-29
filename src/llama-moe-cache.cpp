@@ -30,6 +30,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -46,33 +47,26 @@
 
 namespace {
 
-// gate, up, down or gate_up, down (for B2 static 2-bucket split layers, hot_bucket vs cold_bucket
-// are resolved independently so models with both buckets on host — e.g. 552B 80/20 EP2 — cache both).
-static std::vector<ggml_tensor *> llama_moe_cache_layer_experts_bucket(const llama_layer & layer, bool cold_bucket) {
+// gate, up, down or gate_up, down (for B2 / N-bucket split layers, each bucket b in [0, bucket_count())
+// is resolved independently so models with multiple buckets on host cache all of them).
+static std::vector<ggml_tensor *> llama_moe_cache_layer_experts_bucket(const llama_layer & layer, int bucket_idx) {
     std::vector<ggml_tensor *> res;
     if (layer.has_moe_bucket_split()) {
-        if (cold_bucket) {
-            for (ggml_tensor * t : { layer.ffn_gate_up_exps_cold, layer.ffn_gate_exps_cold, layer.ffn_up_exps_cold, layer.ffn_down_exps_cold }) {
-                if (t != nullptr) {
-                    if (ggml_type_is_exl3_nt(t->type)) {
-                        return {};
-                    }
-                    res.push_back(t);
+        if (bucket_idx < 0 || bucket_idx >= layer.bucket_count()) {
+            return res;
+        }
+        for (ggml_tensor * t : { layer.bucket_gate_up(bucket_idx), layer.bucket_gate(bucket_idx),
+                                 layer.bucket_up(bucket_idx), layer.bucket_down(bucket_idx) }) {
+            if (t != nullptr) {
+                if (ggml_type_is_exl3_nt(t->type)) {
+                    return {};
                 }
-            }
-        } else {
-            for (ggml_tensor * t : { layer.ffn_gate_up_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_up_exps_hot, layer.ffn_down_exps_hot }) {
-                if (t != nullptr) {
-                    if (ggml_type_is_exl3_nt(t->type)) {
-                        return {};
-                    }
-                    res.push_back(t);
-                }
+                res.push_back(t);
             }
         }
         return res;
     }
-    if (cold_bucket) {
+    if (bucket_idx != 0) {
         return res;
     }
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
@@ -156,8 +150,8 @@ size_t llama_moe_cache_host_expert_bytes(const llama_model & model, llama_moe_ca
             continue;
         }
         const auto & layer = model.layers[il];
-        for (int b = 0; b < (layer.has_moe_bucket_split() ? 2 : 1); ++b) {
-            auto experts = llama_moe_cache_layer_experts_bucket(layer, b == 1);
+        for (int b = 0; b < (layer.has_moe_bucket_split() ? layer.bucket_count() : 1); ++b) {
+            auto experts = llama_moe_cache_layer_experts_bucket(layer, b);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight) ||
                 std::find(seen.begin(), seen.end(), experts) != seen.end()) {
                 continue;
@@ -184,8 +178,8 @@ size_t llama_moe_cache_single_expert_bytes(const llama_model & model, llama_moe_
             continue;
         }
         const auto & layer = model.layers[il];
-        for (int b = 0; b < (layer.has_moe_bucket_split() ? 2 : 1); ++b) {
-            auto experts = llama_moe_cache_layer_experts_bucket(layer, b == 1);
+        for (int b = 0; b < (layer.has_moe_bucket_split() ? layer.bucket_count() : 1); ++b) {
+            auto experts = llama_moe_cache_layer_experts_bucket(layer, b);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
                 continue;
             }
@@ -230,8 +224,8 @@ void llama_moe_cache_host_expert_bytes_by_dev(
             continue;
         }
         const auto & ly = layers[il];
-        for (int b = 0; b < (ly.has_moe_bucket_split() ? 2 : 1); ++b) {
-            const auto exps = llama_moe_cache_layer_experts_bucket(ly, b == 1);
+        for (int b = 0; b < (ly.has_moe_bucket_split() ? ly.bucket_count() : 1); ++b) {
+            const auto exps = llama_moe_cache_layer_experts_bucket(ly, b);
             if (exps.empty() || !std::all_of(exps.begin(), exps.end(), llama_moe_cache_is_host_weight_with_data)) {
                 continue;
             }
@@ -1256,9 +1250,9 @@ struct llama_moe_cache::impl {
     uint64_t prior_last_ram_gen = 0;
     std::vector<ggml_tensor *>         prior_bias;       // [n_model_layers] F32 [n_expert] on device
     std::vector<int32_t>               prior_dev_id;     // [n_model_layers] owning device index (-1 if none)
-    std::vector<std::vector<uint16_t>> prior_b2_perm;    // [n_model_layers] B2 perm table (empty if monolithic)
-    std::vector<uint8_t>               prior_b2_hot_gpu; // [n_model_layers] true iff uncached hot bucket is permanently on GPU
-    std::vector<uint8_t>               prior_b2_cold_gpu;// [n_model_layers] true iff uncached cold bucket is permanently on GPU
+    std::vector<std::vector<uint16_t>> prior_b2_perm;     // [n_model_layers] bucket perm table (empty if monolithic)
+    std::vector<uint8_t>               prior_b2_legacy;   // [n_model_layers] true iff legacy 0x8000u 2-bucket encoding
+    std::vector<std::array<uint8_t, LLAMA_MOE_MAX_BUCKETS>> prior_b2_gpu; // [n_model_layers][b] true iff uncached bucket permanently on GPU
     bool                               prior_decode_tag = false; // GENERATION tag of the current llama_decode()
     bool                               prior_exec_on    = false; // this compute multiplies the prior by 1 (snapshot valid)
     std::vector<std::vector<uint8_t>>  prior_res_snap;   // residency consumed by this compute's router (copy of prior_bucket_res)
@@ -1291,13 +1285,12 @@ struct llama_moe_cache::impl {
         return std::min(f, 10.0f);
     }
 
-    uint8_t cache_prior_bucket_residency(int32_t cil, int32_t b_slot, bool is_b2_cold) const {
+    uint8_t cache_prior_bucket_residency(int32_t cil, int32_t b_slot, int b_idx) const {
         const size_t mil = (size_t) cil % n_model_layers;
         if (cil < 0 || cil >= (int32_t) layers.size() || layers[cil].ig < 0) {
             // Uncached bucket: ONLY treat as VRAM-resident if we explicitly verified non-host GPU residency at init.
-            const bool perm_gpu = is_b2_cold
-                ? (mil < prior_b2_cold_gpu.size() && prior_b2_cold_gpu[mil] != 0)
-                : (mil < prior_b2_hot_gpu.size()  && prior_b2_hot_gpu[mil]  != 0);
+            const bool perm_gpu = (mil < prior_b2_gpu.size() && b_idx >= 0 && b_idx < LLAMA_MOE_MAX_BUCKETS &&
+                                   prior_b2_gpu[mil][(size_t) b_idx] != 0);
             return perm_gpu ? 2u : 0u;
         }
         const int32_t ci = canon[cil];
@@ -1361,13 +1354,12 @@ struct llama_moe_cache::impl {
         prior_tmp_res.assign((size_t) prior_n_expert, 0u);
         const auto & perm = prior_b2_perm[model_il];
         if (!perm.empty()) {
-            const int32_t hot_cil  = model_il;
-            const int32_t cold_cil = model_il + (int32_t) n_model_layers;
+            const bool legacy_b2 = ((size_t) model_il < prior_b2_legacy.size() && prior_b2_legacy[model_il] != 0u);
             for (int32_t e = 0; e < prior_n_expert; ++e) {
-                const bool is_cold  = llama_moe_bucket_is_cold(perm[(size_t) e]);
-                const int32_t bslot = (int32_t) llama_moe_bucket_slot(perm[(size_t) e]);
-                const int32_t tcil  = is_cold ? cold_cil : hot_cil;
-                const uint8_t r     = cache_prior_bucket_residency(tcil, bslot, is_cold);
+                const int b_idx     = llama_moe_bucket_id_of(perm[(size_t) e], legacy_b2);
+                const int32_t bslot = (int32_t) llama_moe_bucket_slot_of(perm[(size_t) e], legacy_b2);
+                const int32_t tcil  = model_il + b_idx * (int32_t) n_model_layers;
+                const uint8_t r     = cache_prior_bucket_residency(tcil, bslot, b_idx);
                 prior_tmp_res[(size_t) e] = r;
                 if ((size_t) tcil < prior_bucket_res.size() && (size_t) bslot < prior_bucket_res[tcil].size()) {
                     prior_bucket_res[tcil][(size_t) bslot] = r;
@@ -1375,7 +1367,7 @@ struct llama_moe_cache::impl {
             }
         } else {
             for (int32_t e = 0; e < prior_n_expert; ++e) {
-                const uint8_t r = cache_prior_bucket_residency(model_il, e, false);
+                const uint8_t r = cache_prior_bucket_residency(model_il, e, 0);
                 prior_tmp_res[(size_t) e] = r;
                 if ((size_t) model_il < prior_bucket_res.size() && (size_t) e < prior_bucket_res[model_il].size()) {
                     prior_bucket_res[model_il][(size_t) e] = r;
@@ -1864,14 +1856,14 @@ struct llama_moe_cache::impl {
             n_expert_used(model.hparams.n_expert_used_max()),
             n_model_layers(model.layers.size()),
             n_target_layers(model.hparams.n_layer()),
-            layers(model.has_moe_bucket_splits ? model.layers.size() * 2 : model.layers.size()),
+            layers(model.has_moe_bucket_splits ? model.layers.size() * (size_t) model.max_moe_buckets() : model.layers.size()),
             cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             kv_lend_on(!compact_drafter_in && kv_lend_banks),
             kvtail_blocks_og(!compact_drafter_in && kvtail_on && !kv_lend_banks),
             ssd_b2_state(model.has_moe_bucket_splits ? model.layers.size() : 0),
             compact_drafter(compact_drafter_in) {
         auto cache_layer_experts = [&](size_t cil) {
-            return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], cil >= n_model_layers);
+            return llama_moe_cache_layer_experts_bucket(model.layers[cil % n_model_layers], (int) (cil / n_model_layers));
         };
         const bool ink_tsplit = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && llm_ink_tsplit_on(); // [INKTSPLIT]
         ep2 = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on(); // [EP2]
@@ -2536,8 +2528,8 @@ struct llama_moe_cache::impl {
             prior_bias.assign(n_model_layers, nullptr);
             prior_dev_id.assign(n_model_layers, -1);
             prior_b2_perm.assign(n_model_layers, {});
-            prior_b2_hot_gpu.assign(n_model_layers, 0u);
-            prior_b2_cold_gpu.assign(n_model_layers, 0u);
+            prior_b2_legacy.assign(n_model_layers, 0u);
+            prior_b2_gpu.assign(n_model_layers, {});
             prior_nz_snap.assign(n_model_layers, 0);
             prior_layer_on.assign(n_model_layers, 0u);
             prior_layer_dirty.assign(n_model_layers, 0u);
@@ -2578,10 +2570,11 @@ struct llama_moe_cache::impl {
                     }
                     return f;
                 };
-                prior_b2_hot_gpu[mil]  = llama_moe_cache_prior_all_resident(bucket_flags(
-                        { ly.ffn_gate_up_exps_hot, ly.ffn_gate_exps_hot, ly.ffn_up_exps_hot, ly.ffn_down_exps_hot })) ? 1u : 0u;
-                prior_b2_cold_gpu[mil] = llama_moe_cache_prior_all_resident(bucket_flags(
-                        { ly.ffn_gate_up_exps_cold, ly.ffn_gate_exps_cold, ly.ffn_up_exps_cold, ly.ffn_down_exps_cold })) ? 1u : 0u;
+                prior_b2_legacy[mil] = ly.ffn_exps_legacy_b2 ? 1u : 0u;
+                for (int b = 0; b < ly.bucket_count(); ++b) {
+                    prior_b2_gpu[mil][(size_t) b] = llama_moe_cache_prior_all_resident(bucket_flags(
+                            { ly.bucket_gate_up(b), ly.bucket_gate(b), ly.bucket_up(b), ly.bucket_down(b) })) ? 1u : 0u;
+                }
             }
         }
         if (arc_on) {
@@ -2696,9 +2689,10 @@ struct llama_moe_cache::impl {
                 prior_bias[mil] = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, prior_n_expert);
                 ggml_format_name(prior_bias[mil], "moe_cache.prior_bias-%zu", mil);
                 prior_host[mil].assign((size_t) prior_n_expert, 0.0f);
-                if (!no_alloc && model.layers[mil].has_moe_bucket_split() && model.layers[mil].ffn_exps_perm != nullptr) {
+                ggml_tensor * p_src = model.layers[mil].ffn_exps_perm_down ? model.layers[mil].ffn_exps_perm_down : model.layers[mil].ffn_exps_perm;
+                if (!no_alloc && model.layers[mil].has_moe_bucket_split() && p_src != nullptr) {
                     prior_b2_perm[mil].resize((size_t) prior_n_expert);
-                    ggml_backend_tensor_get(model.layers[mil].ffn_exps_perm, prior_b2_perm[mil].data(), 0,
+                    ggml_backend_tensor_get(p_src, prior_b2_perm[mil].data(), 0,
                             (size_t) prior_n_expert * sizeof(uint16_t));
                 }
             }
@@ -3332,9 +3326,9 @@ struct llama_moe_cache::impl {
     }
 
     // fork (PFPRIOR): read just the router entries, excluding the optional sentinel.
-    static std::vector<int32_t> bucket_ids(const llama_layer & ml, bool cold, int32_t n_route) {
-        const ggml_tensor * map = cold ? ml.ffn_exps_bucket_cold_map : ml.ffn_exps_bucket_hot_map;
-        const ggml_tensor * bank = cold ? ml.ffn_down_exps_cold : ml.ffn_down_exps_hot;
+    static std::vector<int32_t> bucket_ids(const llama_layer & ml, int bucket_idx, int32_t n_route) {
+        const ggml_tensor * map = ml.bucket_map(bucket_idx);
+        const ggml_tensor * bank = ml.bucket_down(bucket_idx);
         if (!bank || !map || !map->buffer || !map->data || map->type != GGML_TYPE_F32 || !ggml_is_contiguous(map) ||
                 map->ne[0] < n_route || n_route <= 0 || bank->ne[2] <= 0 || bank->ne[2] > n_route) {
             return {};
@@ -3371,16 +3365,16 @@ struct llama_moe_cache::impl {
         int32_t n_split_rows = 0;
         for (int32_t r = 0; r < n_rows; ++r) {
             const size_t model_il = (size_t) r % n_model_layers;
-            const bool   cold     = (size_t) r >= n_model_layers;
+            const int    b_idx    = (int) ((size_t) r / n_model_layers);
             const llama_layer & ml = model.layers[model_il];
-            if (!ml.has_moe_bucket_split()) {
+            if (!ml.has_moe_bucket_split() || b_idx >= ml.bucket_count()) {
                 continue; // old rule: the scores must be exactly as wide as the map
             }
             if (canon[r] != r || layers[r].ig < 0) {
                 continue;
             }
             needs[r] = 1;
-            const auto ids = bucket_ids(ml, cold, n_route);
+            const auto ids = bucket_ids(ml, b_idx, n_route);
             if (ids.empty()) {
                 continue;
             }
@@ -3590,15 +3584,17 @@ struct llama_moe_cache::impl {
         }
         size_t n_hit = 0;
         auto no_cpu = [](size_t) { return (size_t) 0; };
-        const int64_t plan_tok = dev.og_ids.size() == (size_t) rec.n_ids ? (rec.n_ids / rec.n_used) : 1;
-        const int32_t plan_used = dev.og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) dev.og_ids.size();
+        // Preserve full [n_tok, n_used] batch shape (including -1 masked/skipped/CPU routes) so CRF clock aging,
+        // Belady window boundaries, heat.add_rows(), and warmboot see true token counts instead of collapsing to 1.
+        const int64_t plan_tok = rec.n_ids / rec.n_used;
+        const int32_t plan_used = rec.n_used;
         // Fallback routes come from graph outputs. Undo ordinary execution residency before crediting accepted rows.
         const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) && submitted_verify_gen == 0;
         if (replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
         }
-        belady_note(g, il, ci, dev.og_ids.data(), plan_tok, plan_used);
-        if (!g.lru.plan(ci, dev.og_ids.data(), dev.og_ids.size(), plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd, verify ? verify_rows.data() : nullptr)) {
+        belady_note(g, il, ci, eff_ids, plan_tok, plan_used);
+        if (!g.lru.plan(ci, eff_ids, (size_t) rec.n_ids, plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd, verify ? verify_rows.data() : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (prior_on) {
@@ -3881,6 +3877,74 @@ struct llama_moe_cache::impl {
             node = ggml_moe_og_slots_skip(ctx, node, skip_weights, ssd_skip_budget, ssd_skip_rank_floor);
         }
         return node;
+    }
+
+    size_t og_expert_bytes(int32_t il) const {
+        if (il < 0 || (size_t) il >= layers.size() || layers[il].ig < 0) {
+            return 0;
+        }
+        const group & g = groups[layers[il].ig];
+        size_t total = 0;
+        for (const ggml_tensor * b : g.banks) {
+            if (b) {
+                total += (size_t) b->nb[2];
+            }
+        }
+        return total;
+    }
+
+    bool og_joint_skip_ok(int32_t il_leader, int32_t il_partner) const {
+        if (is_suspended || !og_skip_on || !(ssd_skip_budget > 0.0f) ||
+                il_leader < 0 || il_leader >= (int32_t) layers.size() ||
+                il_partner < 0 || il_partner >= (int32_t) layers.size() ||
+                layers[il_leader].ig < 0 || layers[il_partner].ig < 0 ||
+                il_leader == il_partner) {
+            return false;
+        }
+        const group & g0 = groups[layers[il_leader].ig];
+        const group & g1 = groups[layers[il_partner].ig];
+        if (g0.id != g1.id || g0.n_slots <= 0 || g1.n_slots <= 0 ||
+                canon[il_partner] < 0 || canon[il_partner] >= 16384 || il_partner >= 65536 ||
+                og_expert_bytes(il_leader) == 0 || og_expert_bytes(il_partner) == 0) {
+            return false;
+        }
+        const llama_moe_og * dev_og = og_for_dev(g0.id);
+        return dev_og != nullptr && dev_og->active_mode() == 1 && !dev_og->exact_pf_active();
+    }
+
+    bool og_skip_set_joint_leader(ggml_tensor * leader_og, ggml_tensor * partner_ids, int32_t il_leader, int32_t il_partner) const {
+        if (!leader_og || !partner_ids || leader_og->src[3] == nullptr || leader_og->src[6] != nullptr ||
+                !og_joint_skip_ok(il_leader, il_partner) ||
+                partner_ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(partner_ids) ||
+                ggml_nelements(partner_ids) != ggml_nelements(leader_og->src[0])) {
+            return false;
+        }
+        const group & g1 = groups[layers[il_partner].ig];
+        const float self_b = (float) og_expert_bytes(il_leader);
+        const float part_b = (float) og_expert_bytes(il_partner);
+        int32_t * p = (int32_t *) leader_og->op_params;
+        p[12] = ggml_moe_og_skip_pack_joint(GGML_MOE_OG_SKIP_MODE_LEADER, canon[il_partner], il_partner);
+        p[13] = g1.n_slots;
+        memcpy(p + 14, &self_b, sizeof(self_b));
+        memcpy(p + 15, &part_b, sizeof(part_b));
+        leader_og->src[6] = partner_ids;
+        return true;
+    }
+
+    bool og_skip_set_joint_follower(ggml_tensor * follower_og, ggml_tensor * leader_og, int32_t follower_offset) const {
+        if (!follower_og || !leader_og || follower_og->src[3] != nullptr || follower_og->src[6] != nullptr ||
+                leader_og->src[6] == nullptr || follower_offset < 0 || follower_offset >= GGML_MOE_OG_PF_MAX_LAYERS ||
+                ggml_moe_og_skip_joint_mode(((const int32_t *) leader_og->op_params)[12]) != GGML_MOE_OG_SKIP_MODE_LEADER ||
+                ggml_nelements(follower_og->src[0]) != ggml_nelements(leader_og->src[0])) {
+            return false;
+        }
+        int32_t * p = (int32_t *) follower_og->op_params;
+        p[12] = ggml_moe_og_skip_pack_joint(GGML_MOE_OG_SKIP_MODE_FOLLOWER, follower_offset, 0);
+        p[13] = 0;
+        p[14] = 0;
+        p[15] = 0;
+        follower_og->src[6] = leader_og;
+        return true;
     }
 
     bool og_cpu_split_layer_ok(int32_t il) const {
@@ -5085,17 +5149,16 @@ struct llama_moe_cache::impl {
             }
         }
         const int32_t n_route = (int32_t) model.hparams.n_expert;
-        // bucket maps of split layers, read once: router id -> local id (or -1) for the hot and the cold bank
-        std::vector<std::vector<int32_t>> bmap[2];
-        bmap[0].resize(n_model_layers);
-        bmap[1].resize(n_model_layers);
+        // bucket maps of split layers, read once: router id -> local id (or -1) for each bucket
+        std::vector<std::vector<int32_t>> bmap[LLAMA_MOE_MAX_BUCKETS];
+        for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) bmap[b].resize(n_model_layers);
         for (size_t il = 0; il < n_model_layers; ++il) {
             const llama_layer & ml = model.layers[il];
             if (!ml.has_moe_bucket_split()) {
                 continue;
             }
-            for (int b = 0; b < 2; ++b) {
-                bmap[b][il] = bucket_ids(ml, b != 0, n_route);
+            for (int b = 0; b < ml.bucket_count(); ++b) {
+                bmap[b][il] = bucket_ids(ml, b, n_route);
             }
         }
         std::vector<std::unordered_map<int32_t, double>> cand(groups.size());
@@ -5115,14 +5178,17 @@ struct llama_moe_cache::impl {
             int32_t cil = il;
             int32_t loc = e;
             if (model.layers[il].has_moe_bucket_split()) {
-                const bool cold_ok = !bmap[1][il].empty() && bmap[1][il][e] >= 0;
-                const bool hot_ok  = !bmap[0][il].empty() && bmap[0][il][e] >= 0;
-                if (cold_ok) {
-                    cil += (int32_t) n_model_layers;
-                    loc = bmap[1][il][e];
-                } else if (hot_ok) {
-                    loc = bmap[0][il][e];
-                } else {
+                const int n_b = model.layers[il].bucket_count();
+                bool found = false;
+                for (int b = n_b - 1; b >= 0; --b) {
+                    if (!bmap[b][il].empty() && bmap[b][il][e] >= 0) {
+                        cil += b * (int32_t) n_model_layers;
+                        loc = bmap[b][il][e];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
                     n_skip++;
                     continue;
                 }
@@ -9160,6 +9226,18 @@ ggml_tensor * llama_moe_cache::og_cpu_join(ggml_context * ctx, ggml_tensor * exp
 
 bool llama_moe_cache::og_skip_enabled() const {
     return pimpl->og_skip_on && pimpl->ssd_skip_budget > 0.0f;
+}
+
+bool llama_moe_cache::og_joint_skip_ok(int32_t il_leader, int32_t il_partner) const {
+    return pimpl->og_joint_skip_ok(il_leader, il_partner);
+}
+
+bool llama_moe_cache::og_skip_set_joint_leader(ggml_tensor * leader_og, ggml_tensor * partner_ids, int32_t il_leader, int32_t il_partner) const {
+    return pimpl->og_skip_set_joint_leader(leader_og, partner_ids, il_leader, il_partner);
+}
+
+bool llama_moe_cache::og_skip_set_joint_follower(ggml_tensor * follower_og, ggml_tensor * leader_og, int32_t follower_offset) const {
+    return pimpl->og_skip_set_joint_follower(follower_og, leader_og, follower_offset);
 }
 
 ggml_tensor * llama_moe_cache::og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {

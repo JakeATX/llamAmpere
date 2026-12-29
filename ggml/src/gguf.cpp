@@ -540,7 +540,9 @@ static bool gguf_check_tensor_type_set_nb(struct ggml_tensor & info, bool local_
     }
 
     // check that the size of the tensor in bytes is representable
-    if (uint64_t(ggml_nelements(&info)/ggml_blck_size(info.type)) > SIZE_MAX/ggml_type_size(info.type)) {
+    const size_t row_bytes = ggml_row_size(info.type, info.ne[0]);
+    const int64_t n_rows   = info.ne[1] * info.ne[2] * info.ne[3];
+    if (n_rows > 0 && row_bytes > 0 && (uint64_t) n_rows > SIZE_MAX / row_bytes) {
         GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
             __func__, info.name, info.ne[0], info.ne[1], info.ne[2], info.ne[3], SIZE_MAX);
         return false;
@@ -548,7 +550,7 @@ static bool gguf_check_tensor_type_set_nb(struct ggml_tensor & info, bool local_
 
     // calculate byte offsets given the tensor shape and type
     info.nb[0] = type_size;
-    info.nb[1] = info.nb[0]*(info.ne[0]/blck_size);
+    info.nb[1] = row_bytes;
     for (int j = 2; j < GGML_MAX_DIMS; ++j) {
         info.nb[j] = info.nb[j - 1]*info.ne[j - 1];
     }
@@ -909,7 +911,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             if (span == 0) {
                 return true;
             }
-            const size_t nbytes = (size_t) (ggml_nelements(&probe) / ggml_blck_size(t)) * ggml_type_size(t);
+            const size_t nbytes = (size_t) (probe.ne[1] * probe.ne[2] * probe.ne[3]) * ggml_row_size(t, probe.ne[0]);
             return GGML_PAD(nbytes, ctx->alignment) == span;
         };
         for (const int64_t disk_id : ids_seen) {
@@ -1649,7 +1651,7 @@ void gguf_set_tensor_type(struct gguf_context * ctx, const char * name, enum ggm
     GGML_ASSERT(tensor->ne[0] % blck_size == 0 && "tensor row size not divisible by block size of new type");
 
     tensor->nb[0] = type_size;
-    tensor->nb[1] = tensor->nb[0]*(tensor->ne[0]/blck_size);
+    tensor->nb[1] = ggml_row_size(type, tensor->ne[0]);
     for (int i = 2; i < GGML_MAX_DIMS; i++) {
         tensor->nb[i] = tensor->nb[i - 1]*tensor->ne[i - 1];
     }

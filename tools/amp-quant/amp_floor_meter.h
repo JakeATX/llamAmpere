@@ -25,6 +25,12 @@
 
 namespace amp {
 
+// The common ladder before shape, source precision and policy checks. AI8H and scalar fallbacks are conditional.
+constexpr ggml_type kRungs[] = {
+    GGML_TYPE_AIT2_U2_512, GGML_TYPE_AIF25_V3, GGML_TYPE_AIT3_U2_512, GGML_TYPE_AIF35_V3,
+    GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT4V_U2_512, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT5_U, GGML_TYPE_AI65NL,
+};
+
 struct AmpFloorFmt {
     double bpw      = 16.0;  // stored bits per weight (scales and headers included)
     double sqnr_db  = 0.0;   // measured SQNR on i.i.d. N(0,1) rows (dB), unweighted encode
@@ -44,6 +50,8 @@ double amp_floor_pct(ggml_type type);
 std::string amp_floor_group(const std::string & name);
 // Per-weight sensitivity prior for a group (ffn_gate/ffn_up = 1).
 double amp_floor_default_sens(const std::string & group);
+double amp_floor_prior(const std::string & name, const std::string & group,
+                       const std::unordered_map<std::string, double> & params);
 
 // Fast scalar stand-in for a slow trellis/lattice type (AITk / AIF -> k-quant of nearly equal Gaussian SQNR), or
 // GGML_TYPE_COUNT when the type is already fast or no stand-in fits K (K-quants need K % 256 == 0).
@@ -60,6 +68,7 @@ struct AmpFloorTensor {
     ggml_type   type_lo       = GGML_TYPE_COUNT;
     double      hi_frac       = 0.0;  // M_hi / M_logical
     double      hi_sens_share = -1.0; // S_hi, share of the row sensitivity in .hi rows; < 0: hi_frac (uniform rows)
+    bool        expert_split  = false; // the two types split experts (hot/cold buckets), not rows
 };
 
 bool amp_floor_is_hilo(const AmpFloorTensor & t);
@@ -69,7 +78,7 @@ double amp_floor_tensor_rel_mse(const AmpFloorTensor & t);
 double amp_floor_tensor_bpw(const AmpFloorTensor & t);
 // Percent of the Gaussian floor at the tensor's stored rate.
 double amp_floor_tensor_pct(const AmpFloorTensor & t);
-// "ai65nl" or "hilo(ai65nl:ait5v_u2_512@25%)".
+// "ai65nl", "hilo(ai65nl:ait5v_u2_512@25%)" or, for an expert split, "b2(ai65nl:ait5v_u2_512@25%)".
 std::string amp_floor_type_str(const AmpFloorTensor & t);
 
 struct AmpFloorGroupRow {
@@ -93,7 +102,7 @@ struct AmpFloorOptions {
     double big_group_frac   = 0.02; // groups below this share of params are not used for imbalance warnings
     double practical_gap_db = 0.86; // best measured trellis gap to the floor (AIT4_U2_512 on Gaussian rows)
     double measured_total   = 0.0;  // > 0: measured model KLD of this exact plan; scales the projection to absolute units
-    bool   skip_token_embd  = true; // host-RAM lookup table: kept out of the shares and the byte budget
+    bool   skip_token_embd  = true; // omit input and per-layer token lookup tables from shares and bytes
 };
 
 struct AmpFloorReport {
@@ -124,5 +133,71 @@ void amp_floor_print(const AmpFloorReport & rep, FILE * out, bool per_tensor, co
 
 // Sensitivity file: one "<tensor-or-group-name> <per-weight sensitivity>" per line; '#' comments.
 bool amp_floor_load_sens(const std::string & path, std::unordered_map<std::string, double> & out, std::string * err);
+
+// ---- Stage 1 handoff: measured calibration probes -> per-weight sensitivities ----
+// A probe adds block-RMS Gaussian noise of relative MSE r to one tensor and measures the full-vocab KLD it causes, so
+// (for small r) delta_kld ~= s * N * r with N = weight count and s = per-weight sensitivity in the meter's error model.
+// s = delta_kld / (r * N), normalized so the param-weighted mean over ffn_gate/ffn_up (or their _exps forms, else all
+// probed tensors) is 1: the same convention as the group priors, so measured and prior tensors can be mixed.
+struct AmpFloorProbe {
+    std::string name;
+    int32_t     layer     = -1;
+    double      delta_kld = 0.0;
+    double      rel_mse   = 0.0;
+    bool        below_floor = false;
+};
+
+struct AmpProbeRecord;
+AmpFloorProbe amp_floor_probe(const AmpProbeRecord & p);
+
+struct AmpFloorProbeSens {
+    std::string name;
+    std::string group;
+    int32_t     layer     = -1;
+    double      params    = 0.0;
+    double      delta_kld = 0.0; // measured KLD at the probe noise (the tensor's total sensitivity)
+    double      sens      = 0.0; // normalized per-weight sensitivity
+    bool        below_floor = false;
+};
+
+// Probes whose tensor is missing from `params` (or has rel_mse <= 0 / non-finite values) are skipped. Output keeps the
+// input order. Returns false (and sets *err) when nothing usable is left.
+bool amp_floor_sens_from_probes(const std::vector<AmpFloorProbe> & probes,
+                                const std::unordered_map<std::string, double> & params,
+                                std::vector<AmpFloorProbeSens> & out, std::string * err, double * ref_out = nullptr);
+
+// "<name> <sens>  # layer group params delta_kld" lines, loadable by amp_floor_load_sens. Atomic (tmp + rename).
+bool amp_floor_write_sens(const std::string & path, const std::vector<AmpFloorProbeSens> & sens,
+                          const std::string & header, std::string * err);
+
+// Sensitivity map: share of the summed probe delta_kld per projection group and per layer band (n_bands equal-width
+// bands over [0, n_layers)), plus per-weight sensitivity per group. Shares are what each part would contribute at the
+// same relative noise everywhere; a real plan's KLD split also depends on its bits (use the meter for that).
+void amp_floor_print_sens_map(const std::vector<AmpFloorProbeSens> & sens, int32_t n_layers, int32_t n_bands, FILE * out,
+                              const char * tag = "sens-map");
+
+// Stage-1 downstream sensitivity row (from trace-only Fisher or forward perturbation probe):
+// total_sens = expected dKL at unit relative MSE (0.5 * R_i * mean(W_i^2) for Fisher trace, or delta_kld / rel_mse for probes).
+// raw_per_weight_sens = total_sens / params; sens = normalized per-weight sensitivity (ffn_gate/ffn_up param-weighted mean = 1.0).
+struct AmpFloorSensRow {
+    std::string name;
+    std::string group;
+    int32_t     layer               = -1;
+    double      params              = 0.0;
+    double      total_sens          = 0.0;
+    double      raw_per_weight_sens = 0.0;
+    double      sens                = 0.0;
+};
+
+// Normalize rows[*].raw_per_weight_sens -> rows[*].sens so ffn_gate/ffn_up (or MoE _exps, else all) mean = 1.0 (floor 1e-4).
+bool amp_floor_normalize_sens(std::vector<AmpFloorSensRow> & rows, std::string * err = nullptr);
+
+// Atomically write "<name> <sens>  # layer group params total_sens" lines loadable by amp_floor_load_sens.
+bool amp_floor_write_sens_rows(const std::string & path, const std::vector<AmpFloorSensRow> & rows,
+                               const std::string & header, std::string * err = nullptr);
+
+// Print per-group and per-depth-band sensitivity shares and relative per-layer amplification.
+void amp_floor_print_sens_summary(const std::vector<AmpFloorSensRow> & rows, int32_t n_layers, int32_t n_bands,
+                                  FILE * out, const char * tag = "fisher-sens");
 
 } // namespace amp

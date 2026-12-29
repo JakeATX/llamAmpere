@@ -83,12 +83,18 @@ struct GroupChoice {
     std::vector<double>    unit_bpw;
     std::vector<double>    unit_dist;
     std::vector<UnitHilo>  unit_hilo;  // empty: no HiLo split; else parallel to unit_types
+    // layer bucket group (unit vectors stay empty): hot count (0 = unsplit) and per member the (cold, hot) rung indices
+    int64_t                b2_k = -1;
+    std::vector<uint16_t>  b2_lo;
+    std::vector<uint16_t>  b2_hi;
 };
 
 struct AllocGroup {
     std::vector<size_t>      unit_indices;
     std::vector<GroupChoice> choices; // Pareto-optimal: strictly increasing bytes, strictly decreasing distortion
     size_t                   chosen = 0;
+    // layer bucket group: [member][tensor][rank in the shared expert order] -> unit index (a member is one tensor or a tied set)
+    std::vector<std::vector<std::vector<size_t>>> b2_members;
 };
 
 // Keep only strictly Pareto-optimal choices (increasing bytes, strictly decreasing distortion) + upper convex hull?
@@ -168,31 +174,25 @@ static std::vector<int64_t> hilo_split_grid(int64_t M_logical, int32_t steps) {
     return out;
 }
 
-// Formats with fused Ampere CUDA HiLo kernels in ggml/src/ggml-cuda/ampint-hilo.cu (avoid silent CPU fallback).
-static bool hilo_cuda_type_ok(ggml_type t) {
-    switch (t) {
-        case GGML_TYPE_AI65NL:
-        case GGML_TYPE_AIT5V_U2_512:
-        case GGML_TYPE_AIT4V_U2_512:
-        case GGML_TYPE_AIT4_U2_512:
-        case GGML_TYPE_AIT3_U2_512:
-        case GGML_TYPE_AIT2_U2_512:
-            return true;
-        default:
-            return false;
-    }
-}
-
-// (lo, hi) rung index pairs with bpw(lo) < bpw(hi): neighbours in bpw order, or every pair when non_adjacent.
+// (lo, hi) rung index pairs with bpw(lo) < bpw(hi): neighbours in bpw order among Pareto-best GPU-supported HiLo formats,
+// or every GPU-supported pair when non_adjacent.
 static std::vector<std::pair<size_t, size_t>> hilo_rung_pairs(const std::vector<AmpGlobalRung> & rungs, bool non_adjacent) {
-    std::vector<size_t> ord;
-    ord.reserve(rungs.size());
+    std::vector<size_t> cand;
+    cand.reserve(rungs.size());
     for (size_t i = 0; i < rungs.size(); ++i) {
-        if (hilo_cuda_type_ok(rungs[i].type)) {
-            ord.push_back(i);
-        }
+        if (amp_hilo_gpu_supported(rungs[i].type)) cand.push_back(i);
     }
-    std::stable_sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return rungs[a].bpw < rungs[b].bpw; });
+    std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
+        if (rungs[a].bpw != rungs[b].bpw) return rungs[a].bpw < rungs[b].bpw;
+        return rungs[a].rel_mse < rungs[b].rel_mse;
+    });
+    // Keep only the lowest-distortion rung at each distinct bpw (e.g. AIT4V beats AIT4 at identical 4.03125 bpw).
+    std::vector<size_t> ord;
+    ord.reserve(cand.size());
+    for (size_t idx : cand) {
+        if (!ord.empty() && std::fabs(rungs[ord.back()].bpw - rungs[idx].bpw) < 1e-6) continue;
+        ord.push_back(idx);
+    }
     std::vector<std::pair<size_t, size_t>> out;
     for (size_t i = 0; i < ord.size(); ++i) {
         for (size_t j = i + 1; j < ord.size(); ++j) {
@@ -206,15 +206,9 @@ static std::vector<std::pair<size_t, size_t>> hilo_rung_pairs(const std::vector<
     return out;
 }
 
-// HiLo candidates of a singleton group (dense unit or whole 3D tensor, expert_idx == -1).
-static void add_hilo_singleton(AllocGroup & g, const AmpGlobalUnit & u, const AmpGlobalAllocOptions & opts) {
-    if (!u.allow_hilo || u.K <= 0 || u.M <= 0 || u.M < std::max<int64_t>(32, opts.hilo_min_rows)) return;
-    const int64_t KM = u.K * u.M;
-    const int64_t E  = (u.n_params > 0 && KM > 0 && (int64_t) (u.n_params % (uint64_t) KM) == 0) ? (int64_t) (u.n_params / (uint64_t) KM) : 1;
-    const bool per_expert = opts.hilo_per_expert_perm && E > 1;
-    const int64_t M  = u.M;
-    const int64_t Mp = amp_hilo_packed_rows(M);
-
+// Share curve of one unit (dense unit or whole 3D tensor, expert_idx == -1) over its M rows.
+static std::vector<double> hilo_unit_curve(const AmpGlobalUnit & u, int64_t E, bool per_expert) {
+    const int64_t M = u.M;
     std::vector<double> curve;
     if (u.row_sens.size() == (size_t) (M * E) && E > 1) {
         if (per_expert) {
@@ -241,30 +235,60 @@ static void add_hilo_singleton(AllocGroup & g, const AmpGlobalUnit & u, const Am
     } else {
         curve = share_curve(u.row_sens.size() == (size_t) M ? u.row_sens.data() : nullptr, M);
     }
+    return curve;
+}
 
-    const double sens = std::max(0.0, u.sens);
+// HiLo candidates of a group of index-aligned units (one unit, or a tied set sharing one rung pair and m_hi; each unit
+// keeps its own row map).
+static void add_hilo_tied(AllocGroup & g, const std::vector<AmpGlobalUnit> & units, const AmpGlobalAllocOptions & opts) {
+    const auto & idxs = g.unit_indices;
+    if (idxs.empty()) return;
+    const AmpGlobalUnit & u0 = units[idxs[0]];
+    const int64_t M = u0.M;
+    if (u0.K <= 0 || M <= 0 || M < std::max<int64_t>(32, opts.hilo_min_rows)) return;
+    const size_t n = idxs.size();
+    std::vector<int64_t> Es(n, 1);
+    std::vector<bool> per_expert(n, false);
+    std::vector<std::vector<double>> curves(n);
+    for (size_t k = 0; k < n; ++k) {
+        const auto & u = units[idxs[k]];
+        if (!u.allow_hilo || u.K <= 0 || u.M != M || u.allowed_rungs.size() != u0.allowed_rungs.size()) return;
+        const int64_t KM = u.K * u.M;
+        Es[k] = (u.n_params > 0 && KM > 0 && (int64_t) (u.n_params % (uint64_t) KM) == 0) ? (int64_t) (u.n_params / (uint64_t) KM) : 1;
+        per_expert[k] = opts.hilo_per_expert_perm && Es[k] > 1;
+        curves[k] = hilo_unit_curve(u, Es[k], per_expert[k]);
+    }
+    const int64_t Mp = amp_hilo_packed_rows(M);
     const auto grid = hilo_split_grid(M, opts.hilo_grid_steps);
-    for (const auto & pr : hilo_rung_pairs(u.allowed_rungs, opts.hilo_non_adjacent_pairs)) {
-        const auto & rl = u.allowed_rungs[pr.first];
-        const auto & rh = u.allowed_rungs[pr.second];
+    for (const auto & pr : hilo_rung_pairs(u0.allowed_rungs, opts.hilo_non_adjacent_pairs)) {
         for (int64_t m_hi : grid) {
             const int64_t m_lo = Mp - m_hi;
-            if (!amp_is_type_compatible_for_shape(rh.type, u.K, m_hi, E) || !amp_is_type_compatible_for_shape(rl.type, u.K, m_lo, E)) continue;
-            const uint64_t nb = amp_hilo_exact_bytes(rh.type, rl.type, u.K, M, m_hi, E, per_expert);
-            if (nb == 0) continue;
-            const double S = curve[(size_t) std::min(m_hi, M)];
-            const double dist = sens * (S * rh.rel_mse + (1.0 - S) * rl.rel_mse);
             GroupChoice gc;
-            gc.bytes      = nb;
-            gc.distortion = dist;
-            gc.unit_types = { rh.type };
-            gc.unit_bytes = { nb };
-            gc.unit_bpw   = { 8.0 * (double) nb / (double) std::max<uint64_t>(1u, u.n_params) };
-            gc.unit_dist  = { dist };
-            UnitHilo h;
-            h.type_hi = rh.type; h.type_lo = rl.type; h.m_hi = m_hi; h.m_lo = m_lo; h.per_expert_perm = per_expert; h.sens_share = S;
-            gc.unit_hilo  = { h };
-            g.choices.push_back(std::move(gc));
+            bool ok = true;
+            for (size_t k = 0; k < n && ok; ++k) {
+                const auto & u  = units[idxs[k]];
+                const auto & rl = u.allowed_rungs[pr.first];
+                const auto & rh = u.allowed_rungs[pr.second];
+                if (!amp_hilo_gpu_supported(rl.type) || !amp_hilo_gpu_supported(rh.type) || !(rl.bpw < rh.bpw) ||
+                    !amp_is_type_compatible_for_shape(rh.type, u.K, m_hi, Es[k]) || !amp_is_type_compatible_for_shape(rl.type, u.K, m_lo, Es[k])) {
+                    ok = false;
+                    break;
+                }
+                const uint64_t nb = amp_hilo_exact_bytes(rh.type, rl.type, u.K, M, m_hi, Es[k], per_expert[k]);
+                if (nb == 0) { ok = false; break; }
+                const double S = curves[k][(size_t) std::min(m_hi, M)];
+                const double dist = std::max(0.0, u.sens) * (S * rh.rel_mse + (1.0 - S) * rl.rel_mse);
+                gc.unit_types.push_back(rh.type);
+                gc.unit_bytes.push_back(nb);
+                gc.unit_bpw.push_back(8.0 * (double) nb / (double) std::max<uint64_t>(1u, u.n_params));
+                gc.unit_dist.push_back(dist);
+                UnitHilo h;
+                h.type_hi = rh.type; h.type_lo = rl.type; h.m_hi = m_hi; h.m_lo = m_lo; h.per_expert_perm = per_expert[k]; h.sens_share = S;
+                gc.unit_hilo.push_back(h);
+                gc.bytes      += nb;
+                gc.distortion += dist;
+            }
+            if (ok) g.choices.push_back(std::move(gc));
         }
     }
 }
@@ -360,7 +384,276 @@ static void add_hilo_moe_group(AllocGroup & g, const std::vector<AmpGlobalUnit> 
     }
 }
 
+// (bytes, distortion) point with two back-pointers (merge level / option indices, or the cold / hot rung)
+struct FrontPt {
+    uint64_t bytes = 0;
+    double   dist  = 0.0;
+    uint32_t a     = 0;
+    uint32_t b     = 0;
+};
+
+static void prune_front(std::vector<FrontPt> & v) {
+    std::sort(v.begin(), v.end(), [](const FrontPt & x, const FrontPt & y) {
+        if (x.bytes != y.bytes) return x.bytes < y.bytes;
+        return x.dist < y.dist;
+    });
+    std::vector<FrontPt> out;
+    out.reserve(v.size());
+    for (const auto & p : v) {
+        if (!out.empty() && (p.bytes == out.back().bytes || p.dist >= out.back().dist - 1e-15 * std::max(1.0, out.back().dist))) continue;
+        out.push_back(p);
+    }
+    v = std::move(out);
+}
+
+static uint64_t bank_bytes(const AmpGlobalUnit & u, const AmpGlobalRung & r, int64_t n_exp) {
+    if (n_exp <= 0) return 0;
+    const size_t nb = (u.K > 0 && u.M > 0) ? amp_exact_tensor_nbytes(r.type, u.K, u.M, n_exp) : 0;
+    if (nb > 0) return ((uint64_t) nb + 31u) & ~uint64_t(31); // tensors are 32-byte aligned in the file
+    return (uint64_t) std::llround((double) u.n_params * (double) n_exp * r.bpw / 8.0);
+}
+
+// One runtime hot/cold layer split over the per-expert units of a bucket_key: a shared expert order (summed sensitivity
+// density over the layer's tensors) and hot count k, and per member (one tensor or a tied set) a (cold, hot) rung pair.
+// k = 0 is the unsplit layer. The frontier is the Pareto union over k of the member frontiers' Minkowski sums.
+static bool build_layer_bucket_group(AllocGroup & g, const std::vector<AmpGlobalUnit> & units, const std::vector<size_t> & idxs,
+                                     const AmpGlobalAllocOptions & opts, std::string & err) {
+    std::vector<std::string> tnames;
+    std::unordered_map<std::string, std::vector<size_t>> by_tensor;
+    for (size_t i : idxs) {
+        if (!by_tensor.count(units[i].name)) tnames.push_back(units[i].name);
+        by_tensor[units[i].name].push_back(i);
+    }
+    const std::string & key = units[idxs[0]].bucket_key;
+    const size_t E = by_tensor[tnames[0]].size();
+    if (E < 2) {
+        err = "layer split '" + key + "' has fewer than two experts";
+        return false;
+    }
+    for (const auto & name : tnames) {
+        auto & v = by_tensor[name];
+        if (v.size() != E) {
+            err = "layer split '" + key + "': '" + name + "' has " + std::to_string(v.size()) + " experts, expected " + std::to_string(E);
+            return false;
+        }
+        std::sort(v.begin(), v.end(), [&](size_t a, size_t b) { return units[a].expert_idx < units[b].expert_idx; });
+        const auto & u0 = units[v[0]];
+        for (size_t e = 0; e < E; ++e) {
+            const auto & u = units[v[e]];
+            if (u.expert_idx != (int32_t) e || u.K != u0.K || u.M != u0.M || u.allowed_rungs.size() != u0.allowed_rungs.size() || u0.allowed_rungs.empty()) {
+                err = "layer split '" + key + "': experts of '" + name + "' must be 0.." + std::to_string(E - 1) + " with one shape and one rung list";
+                return false;
+            }
+            for (size_t r = 0; r < u.allowed_rungs.size(); ++r) {
+                if (u.allowed_rungs[r].type != u0.allowed_rungs[r].type) {
+                    err = "layer split '" + key + "': experts of '" + name + "' have different rung lists";
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::vector<double> dens(E, 0.0), par(E, 0.0);
+    for (const auto & name : tnames) {
+        for (size_t e = 0; e < E; ++e) {
+            const auto & u = units[by_tensor[name][e]];
+            dens[e] += std::max(0.0, u.sens);
+            par[e]  += (double) std::max<uint64_t>(1u, u.n_params);
+        }
+    }
+    std::vector<size_t> order(E);
+    std::iota(order.begin(), order.end(), (size_t) 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return dens[a] / par[a] > dens[b] / par[b]; });
+
+    std::vector<std::vector<std::string>> members;
+    std::unordered_map<std::string, size_t> mpos;
+    for (const auto & name : tnames) {
+        const std::string & tie = units[by_tensor[name][0]].tie_key;
+        if (!tie.empty() && mpos.count(tie)) {
+            const size_t m = mpos.at(tie);
+            if (units[by_tensor[members[m][0]][0]].allowed_rungs.size() != units[by_tensor[name][0]].allowed_rungs.size()) {
+                err = "layer split '" + key + "': tied '" + members[m][0] + "' and '" + name + "' have different rung counts";
+                return false;
+            }
+            members[m].push_back(name);
+        } else {
+            if (!tie.empty()) mpos[tie] = members.size();
+            members.push_back({ name });
+        }
+    }
+    g.unit_indices = idxs;
+    g.b2_members.assign(members.size(), {});
+    for (size_t m = 0; m < members.size(); ++m) {
+        for (const auto & name : members[m]) {
+            std::vector<size_t> ranked(E);
+            for (size_t j = 0; j < E; ++j) ranked[j] = by_tensor[name][order[j]];
+            g.b2_members[m].push_back(std::move(ranked));
+        }
+    }
+
+    // prefix[t][k]: sensitivity of the k densest experts of tensor t
+    std::vector<std::vector<std::vector<double>>> prefix(members.size());
+    for (size_t m = 0; m < members.size(); ++m) {
+        for (const auto & ranked : g.b2_members[m]) {
+            std::vector<double> p(E + 1, 0.0);
+            for (size_t j = 0; j < E; ++j) p[j + 1] = p[j] + std::max(0.0, units[ranked[j]].sens);
+            prefix[m].push_back(std::move(p));
+        }
+    }
+
+    std::vector<int64_t> ks = { 0 };
+    if (opts.max_expert_codes_per_layer == 2) {
+        if (opts.b2_grid_steps <= 0 || (size_t) opts.b2_grid_steps >= E) {
+            for (size_t k = 1; k < E; ++k) ks.push_back((int64_t) k);
+        } else {
+            for (int s = 1; s < opts.b2_grid_steps; ++s) {
+                const int64_t k = std::clamp<int64_t>((int64_t) std::llround((double) E * (double) s / (double) opts.b2_grid_steps), 1, (int64_t) E - 1);
+                if (ks.back() != k) ks.push_back(k);
+            }
+        }
+    }
+    uint64_t overhead = 0;
+    for (size_t i : idxs) overhead = std::max(overhead, units[i].bucket_overhead_bytes);
+
+    for (int64_t k : ks) {
+        std::vector<std::vector<FrontPt>> levels(1, std::vector<FrontPt>(1));
+        std::vector<std::vector<FrontPt>> mopts(members.size());
+        bool feasible = true;
+        for (size_t m = 0; m < members.size() && feasible; ++m) {
+            const auto & rungs = units[g.b2_members[m][0][0]].allowed_rungs;
+            const size_t R = rungs.size();
+            auto & mo = mopts[m];
+            for (size_t lo = 0; lo < R; ++lo) {
+                for (size_t hi = (k == 0 ? lo : lo + 1); hi < (k == 0 ? lo + 1 : R); ++hi) {
+                    FrontPt pt;
+                    pt.a = (uint32_t) lo;
+                    pt.b = (uint32_t) hi;
+                    bool ok = true;
+                    for (size_t t = 0; t < g.b2_members[m].size() && ok; ++t) {
+                        const auto & u  = units[g.b2_members[m][t][0]];
+                        const auto & rl = u.allowed_rungs[lo];
+                        const auto & rh = u.allowed_rungs[hi];
+                        if (k > 0 && (!(rh.bpw > rl.bpw) || rh.type == rl.type)) { ok = false; break; }
+                        const uint64_t nb = (k == 0) ? bank_bytes(u, rl, (int64_t) E)
+                                                     : bank_bytes(u, rh, k) + bank_bytes(u, rl, (int64_t) E - k);
+                        if (nb == 0) { ok = false; break; }
+                        const auto & p = prefix[m][t];
+                        pt.bytes += nb;
+                        pt.dist  += p[(size_t) k] * rh.rel_mse + (p[E] - p[(size_t) k]) * rl.rel_mse;
+                    }
+                    if (ok) mo.push_back(pt);
+                }
+            }
+            prune_front(mo);
+            if (mo.empty()) { feasible = false; break; }
+            std::vector<FrontPt> nx;
+            const auto & prev = levels.back();
+            nx.reserve(prev.size() * mo.size());
+            for (size_t i = 0; i < prev.size(); ++i) {
+                for (size_t j = 0; j < mo.size(); ++j) {
+                    nx.push_back({ prev[i].bytes + mo[j].bytes, prev[i].dist + mo[j].dist, (uint32_t) i, (uint32_t) j });
+                }
+            }
+            prune_front(nx);
+            levels.push_back(std::move(nx));
+        }
+        if (!feasible) continue;
+        for (const auto & fin : levels.back()) {
+            GroupChoice gc;
+            gc.b2_k       = k;
+            gc.bytes      = fin.bytes + (k > 0 ? overhead : 0u);
+            gc.distortion = fin.dist;
+            gc.b2_lo.assign(members.size(), 0);
+            gc.b2_hi.assign(members.size(), 0);
+            FrontPt p = fin;
+            for (size_t m = members.size(); m-- > 0;) {
+                const FrontPt & o = mopts[m][p.b];
+                gc.b2_lo[m] = (uint16_t) o.a;
+                gc.b2_hi[m] = (uint16_t) o.b;
+                p = levels[m][p.a];
+            }
+            g.choices.push_back(std::move(gc));
+        }
+    }
+    if (g.choices.empty()) {
+        err = "layer split '" + key + "' has no feasible choice";
+        return false;
+    }
+    return true;
+}
+
+static void unpack_layer_bucket(const AllocGroup & g, const GroupChoice & gc, const std::vector<AmpGlobalUnit> & units,
+                                AmpGlobalAllocResult & res) {
+    const int64_t k = gc.b2_k;
+    bool overhead_left = k > 0;
+    uint64_t bank_sum = 0;
+    for (size_t m = 0; m < g.b2_members.size(); ++m) {
+        for (const auto & ranked : g.b2_members[m]) {
+            const int64_t E = (int64_t) ranked.size();
+            const auto & u0 = units[ranked[0]];
+            const auto & rl = u0.allowed_rungs[gc.b2_lo[m]];
+            const auto & rh = u0.allowed_rungs[gc.b2_hi[m]];
+            const uint64_t b_hot  = (k > 0) ? bank_bytes(u0, rh, k) : 0u;
+            const uint64_t b_cold = bank_bytes(u0, rl, E - std::max<int64_t>(0, k));
+            bank_sum += b_hot + b_cold;
+            for (int64_t j = 0; j < E; ++j) {
+                const size_t ui = ranked[(size_t) j];
+                const auto & u  = units[ui];
+                const bool hot  = k > 0 && j < k;
+                const auto & r  = hot ? rh : rl;
+                const int64_t n_bank = hot ? k : E - std::max<int64_t>(0, k);
+                const uint64_t bank  = hot ? b_hot : b_cold;
+                const bool first     = hot ? j == 0 : j == std::max<int64_t>(0, k);
+                AmpGlobalChoice c;
+                c.name          = u.name;
+                c.layer_idx     = u.layer_idx;
+                c.expert_idx    = u.expert_idx;
+                c.type          = r.type;
+                c.type_hi       = r.type;
+                c.type_lo       = r.type;
+                c.m_hi          = u.M;
+                c.bytes         = bank / (uint64_t) n_bank + (first ? bank % (uint64_t) n_bank : 0u);
+                c.distortion    = std::max(0.0, u.sens) * r.rel_mse;
+                c.bucket_split  = k > 0;
+                c.bucket_is_hot = hot;
+                c.bucket_n_hot  = std::max<int64_t>(0, k);
+                c.bucket_t_hot  = k > 0 ? rh.type : rl.type;
+                c.bucket_t_cold = rl.type;
+                res.choices[ui] = std::move(c);
+            }
+        }
+    }
+    // the split's one-off bytes go on the first unit of the group so the per-unit bytes add up to the choice
+    if (overhead_left && gc.bytes > bank_sum) {
+        res.choices[g.b2_members[0][0][0]].bytes += gc.bytes - bank_sum;
+    }
+    for (const auto & m : g.b2_members) {
+        for (const auto & ranked : m) {
+            for (size_t ui : ranked) {
+                auto & c = res.choices[ui];
+                c.bpw = 8.0 * (double) c.bytes / (double) std::max<uint64_t>(1u, units[ui].n_params);
+                res.used_bytes       += c.bytes;
+                res.total_distortion += c.distortion;
+            }
+        }
+    }
+}
+
 } // namespace
+
+bool amp_hilo_gpu_supported(ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_AI65NL:
+        case GGML_TYPE_AIT5V_U2_512:
+        case GGML_TYPE_AIT4V_U2_512:
+        case GGML_TYPE_AIT4_U2_512:
+        case GGML_TYPE_AIT3_U2_512:
+        case GGML_TYPE_AIT2_U2_512:
+            return true;
+        default:
+            return false;
+    }
+}
 
 int64_t amp_hilo_packed_rows(int64_t M_logical) {
     if (M_logical <= 0) return 0;
@@ -399,7 +692,7 @@ std::string amp_hilo_choice_str(const AmpGlobalChoice & c) {
     return "hilo:" + tname(c.type_hi) + ":" + std::to_string(c.m_hi) + ":" + tname(c.type_lo);
 }
 
-std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow_sub4, bool allow_ai8h, bool allow_ait4v) {
+std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow_sub4, bool allow_ai8h, bool allow_ait4v, bool allow_fp16) {
     // Gaussian relative MSE anchored directly to measured 131K N(0,1) benchmarks (strictly monotonic in bpw).
     std::vector<AmpGlobalRung> out;
     if (allow_sub4) {
@@ -411,7 +704,7 @@ std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow
     out.push_back({ GGML_TYPE_AIT4_U2_512,  4.03125, 0.004560 });
     if (allow_ait4v) {
         // same bytes as AIT4_U2_512 at lower error: prune_pareto keeps AIT4V at that byte count
-        out.push_back({ GGML_TYPE_AIT4V_U2_512, 4.03125, 0.00430 });
+        out.push_back({ GGML_TYPE_AIT4V_U2_512, 4.03125, 0.0043442 });
     }
     if (allow_ait5v) {
         out.push_back({ GGML_TYPE_AIT5V_U2_512, 5.03125, 0.0010883 });
@@ -419,6 +712,9 @@ std::vector<AmpGlobalRung> amp_global_default_rungs(bool allow_ait5v, bool allow
     out.push_back({ GGML_TYPE_AI65NL,       6.62500, 0.0002333 });
     if (allow_ai8h) {
         out.push_back({ GGML_TYPE_AI8H,     8.25000, 0.0000274 });
+    }
+    if (allow_fp16) {
+        out.push_back({ GGML_TYPE_F16,     16.00000, 0.0 });
     }
     return out;
 }
@@ -588,7 +884,7 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
     }
 
     std::vector<AmpGlobalUnit> units = units_in;
-    const auto def_rungs = amp_global_default_rungs(opts.allow_ait5v, opts.allow_sub4, opts.allow_ai8h, opts.allow_ait4v);
+    const auto def_rungs = amp_global_default_rungs(opts.allow_ait5v, opts.allow_sub4, opts.allow_ai8h, opts.allow_ait4v, opts.allow_fp16);
 
     // Stage 1: Multi-domain outlier capping (2.5x median)
     res.domain_audit = amp_winsorize_domain_sensitivities(units, opts.domain_outlier_cap);
@@ -619,35 +915,66 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
     // Dense units and unconstrained experts (max_expert_codes_per_layer == 0) become singleton groups.
     std::vector<AllocGroup> groups;
     std::map<std::pair<int32_t, std::string>, std::vector<size_t>> moe_buckets;
+    std::vector<std::vector<size_t>> tie_groups; // in order of first appearance
+    std::unordered_map<std::string, size_t> tie_pos;
+    std::map<std::string, std::vector<size_t>> layer_buckets;
+    const bool codes_bounded = (opts.max_expert_codes_per_layer == 1 || opts.max_expert_codes_per_layer == 2);
 
     for (size_t i = 0; i < units.size(); ++i) {
         const auto & u = units[i];
-        if (u.is_routed_moe && u.expert_idx >= 0 && u.layer_idx >= 0 &&
-            (opts.max_expert_codes_per_layer == 1 || opts.max_expert_codes_per_layer == 2)) {
+        if (u.expert_idx >= 0 && !u.bucket_key.empty() && codes_bounded) {
+            layer_buckets[u.bucket_key].push_back(i);
+        } else if (u.is_routed_moe && u.expert_idx >= 0 && u.layer_idx >= 0 && codes_bounded) {
             moe_buckets[{ u.layer_idx, u.name }].push_back(i);
+        } else if (!u.tie_key.empty() && tie_pos.count(u.tie_key)) {
+            tie_groups[tie_pos.at(u.tie_key)].push_back(i);
         } else {
-            AllocGroup g;
-            g.unit_indices.push_back(i);
-            for (size_t r = 0; r < u.allowed_rungs.size(); ++r) {
+            if (!u.tie_key.empty()) tie_pos[u.tie_key] = tie_groups.size();
+            tie_groups.push_back({ i });
+        }
+    }
+    for (auto & members : tie_groups) {
+        AllocGroup g;
+        g.unit_indices = members;
+        const size_t R = units[g.unit_indices[0]].allowed_rungs.size();
+        for (size_t ui : g.unit_indices) {
+            if (units[ui].allowed_rungs.size() != R) {
+                res.error_msg = "tied units '" + units[g.unit_indices[0]].name + "' and '" + units[ui].name + "' have different rung counts";
+                return res;
+            }
+        }
+        for (size_t r = 0; r < R; ++r) {
+            GroupChoice gc;
+            for (size_t ui : g.unit_indices) {
+                const auto & u  = units[ui];
                 const auto & rg = u.allowed_rungs[r];
                 const uint64_t nb = rung_exact_bytes(u, rg, r);
                 const double dist = std::max(0.0, u.sens) * rg.rel_mse;
-                GroupChoice gc;
-                gc.bytes      = nb;
-                gc.distortion = dist;
-                gc.unit_types = { rg.type };
-                gc.unit_bytes = { nb };
-                gc.unit_bpw   = { rg.bpw };
-                gc.unit_dist  = { dist };
-                g.choices.push_back(std::move(gc));
+                gc.bytes      += nb;
+                gc.distortion += dist;
+                gc.unit_types.push_back(rg.type);
+                gc.unit_bytes.push_back(nb);
+                gc.unit_bpw.push_back(rg.bpw);
+                gc.unit_dist.push_back(dist);
             }
-            // a per-expert unit (expert_idx >= 0) is a slice of a 3D tensor: its split must be shared, so no HiLo here
-            if (opts.enable_hilo && u.expert_idx < 0) {
-                add_hilo_singleton(g, u, opts);
-            }
-            prune_pareto(g.choices);
-            groups.push_back(std::move(g));
+            g.choices.push_back(std::move(gc));
         }
+        // a per-expert unit (expert_idx >= 0) is a slice of a 3D tensor: its split must be shared, so no HiLo here
+        bool hilo_ok = opts.enable_hilo;
+        for (size_t ui : g.unit_indices) hilo_ok = hilo_ok && units[ui].expert_idx < 0;
+        if (hilo_ok) {
+            add_hilo_tied(g, units, opts);
+        }
+        prune_pareto(g.choices);
+        groups.push_back(std::move(g));
+    }
+    for (auto & kv : layer_buckets) {
+        AllocGroup g;
+        if (!build_layer_bucket_group(g, units, kv.second, opts, res.error_msg)) {
+            return res;
+        }
+        prune_pareto(g.choices);
+        groups.push_back(std::move(g));
     }
 
     // Build exact Pareto frontiers for grouped MoE layers honoring max_expert_codes_per_layer in {1, 2}.
@@ -900,6 +1227,10 @@ AmpGlobalAllocResult amp_solve_global_lagrangian(
     res.total_distortion = 0.0;
     for (const auto & g : groups) {
         const auto & gc = g.choices[g.chosen];
+        if (!g.b2_members.empty()) {
+            unpack_layer_bucket(g, gc, units, res);
+            continue;
+        }
         for (size_t k = 0; k < g.unit_indices.size(); ++k) {
             const size_t ui = g.unit_indices[k];
             AmpGlobalChoice c;

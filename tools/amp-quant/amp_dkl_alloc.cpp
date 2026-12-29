@@ -666,19 +666,26 @@ bool amp_dkl_read_state_tsv(const std::string & path, std::unordered_map<std::st
     if (!f) { if (err) *err = "cannot open state TSV '" + path + "'"; return false; }
     std::string line;
     size_t lineno = 0;
+    size_t fmt_col = 1u;
+    bool saw_header = false;
     while (std::getline(f, line)) {
         ++lineno;
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         const bool has_tab = (line.find('\t') != std::string::npos);
         auto cols = split_ws_or_tab(line, has_tab);
-        if (cols.size() >= 2 && cols[0] == "unit_id" && (cols[1] == "format" || cols[1] == "base_format")) continue;
-        if (cols.size() < 2) {
-            if (err) *err = path + ":" + std::to_string(lineno) + ": expected 'unit_id format'";
+        if (!saw_header && cols.size() >= 2 && cols[0] == "unit_id") {
+            saw_header = true;
+            for (size_t ci = 1; ci < cols.size(); ++ci) {
+                if (cols[ci] == "format" || cols[ci] == "base_format") { fmt_col = ci; break; }
+            }
+            continue;
+        }
+        if (cols.size() <= fmt_col) {
+            if (err) *err = path + ":" + std::to_string(lineno) + ": expected at least " + std::to_string(fmt_col + 1u) + " columns";
             return false;
         }
-        // In 4+ column output TSV (unit_id layer role format ...), detect column 3 cleanly if header absent only for 2-col input.
-        const std::string fmt = amp_dkl_norm_format(cols[1]);
+        const std::string fmt = amp_dkl_norm_format(cols[fmt_col]);
         if (fmt.empty()) {
             if (err) *err = path + ":" + std::to_string(lineno) + ": empty format";
             return false;
@@ -1299,7 +1306,7 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
         for (;;) {
             const uint64_t slack = opts.target_bytes - total_bytes;
             int best_idx = -1;
-            double best_ratio = -std::numeric_limits<double>::infinity();
+            double best_ratio = 0.0; // P1-9: never revert negative-efficiency (total_delta_kl-worsening) moves
             uint64_t best_db = 0;
             // Only consider each unit's MOST RECENT applied move so chains remain exact.
             std::vector<int> latest_idx(n_units, -1);
@@ -1310,7 +1317,7 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
                 const int mi = latest_idx[i];
                 if (mi < 0) continue;
                 const auto & mv = applied[(size_t) mi];
-                if (mv.dbytes > slack) continue;
+                if (mv.dbytes > slack || !(mv.eff_dkl > 0.0)) continue;
                 if (mv.ratio > best_ratio || (mv.ratio == best_ratio && mv.dbytes > best_db)) {
                     best_ratio = mv.ratio;
                     best_db = mv.dbytes;

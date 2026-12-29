@@ -5,6 +5,7 @@
 #include "gguf.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -38,6 +39,7 @@ struct AmpFoldOptions {
     bool fold_swiglu    = true; // Unbiased SwiGLU ffn_up -> ffn_down
     bool fold_head_norm = true; // Per-head norm (e.g. GDN ssm_norm -> ssm_out)
     bool verify_invar   = true; // Run algebraic invariance self-check on every folded group
+    std::map<int, std::vector<int64_t>> expert_id_maps; // local slice -> calibration expert, by layer (-1 is the default)
 };
 
 // Pure-math helper: compute block-geometric-mean normalized channel balancing vector p[dim].
@@ -48,6 +50,18 @@ std::vector<float> amp_compute_balanced_pis(
         int64_t block_size = 0,
         double clip_min = 0.1,
         double clip_max = 10.0);
+
+// Tensor location map for native multi-shard split GGUF reading (no --merge required).
+struct AmpGgufTensorLoc {
+    int32_t  shard_idx = 0;
+    uint64_t file_off  = 0;
+};
+
+struct AmpGgufShardMap {
+    std::vector<std::string> shard_paths;
+    std::unordered_map<std::string, AmpGgufTensorLoc> tensor_loc;
+    uint64_t total_file_bytes = 0;
+};
 
 // Compute complete on-the-fly algebraic fold plan directly from input GGUF + AmpCalReader.
 // Zero duplicate GGUF or Hessian files written to disk!
@@ -62,7 +76,8 @@ bool amp_compute_fold_plan(
         const AmpFoldOptions & opts,
         AmpFoldPlan & out,
         std::string * err = nullptr,
-        const AmpYaqaReader * yaqa_reader_opt = nullptr);
+        const AmpYaqaReader * yaqa_reader_opt = nullptr,
+        const AmpGgufShardMap * shard_map_opt = nullptr);
 
 // Convex shrink of the YAQA output factor toward identity: A_rho = (1 - rho) I + rho A_hat, A_hat = A / mean(diag A).
 // rho is chosen so the participation ratio PR = tr(A)^2 / ||A||_F^2 reaches pr_target * M, capped at rho_max.
@@ -106,8 +121,6 @@ bool amp_shrink_output_diag_weights(
         double * pr_out = nullptr);
 
 // Fold-only row weights: 1 / p_r^2 from a SwiGLU row multiplier, normalized to mean 1 (all ones if row_mul is null).
-std::vector<float> amp_fold_row_weights(const float * row_mul, int64_t M);
-
 // Apply on-the-fly fold transforms to a single [M, K] slice W (and optional H_full [K*K] / h_diag [K]).
 void amp_apply_fold_to_slice(
         const AmpFoldPlan & plan,
@@ -118,5 +131,38 @@ void amp_apply_fold_to_slice(
         float * W_f32,
         double * H_full_f64_opt,
         double * h_diag_f64_opt);
+
+// Row weights that undo a row fold for an encoder that minimizes absolute row error: row r of a folded tensor was
+// multiplied by p[r] and its consumer column divided by p[r], so its output error weight is 1 / p[r]^2. Returned
+// mean-normalized to 1 and clamped to [1e-3, 1000] (same scheme as the YAQA diag row weights). Non-finite or ~0 p
+// entries count as 1.
+std::vector<float> amp_fold_row_weights(const float * p, int64_t M);
+
+// Bounded sqrt-compressed diagonal Fisher row-weight shrinkage (applies to Fisher ratios ONLY while keeping
+// exact SwiGLU fold compensation 1 / p[r]^2, then mean-normalizes to 1.0). Prevents 16-row coupled trellis
+// cold-row starvation from noisy/low-rank diagonal output Fisher estimates.
+// Kill switch: AMP_RW_SHRINK=0. Knobs: AMP_RW_ALPHA (default 0.5), AMP_RW_LO (default 0.5), AMP_RW_HI (default 2.0).
+struct AmpRowWShrink {
+    bool   on    = true;
+    double alpha = 0.5;
+    double lo    = 0.5;
+    double hi    = 2.0;
+};
+AmpRowWShrink amp_row_w_shrink_cfg();
+std::string   amp_row_w_shrink_tag(const AmpRowWShrink & cfg);
+
+// Compute mean-normalized per-row weights combining Fisher diagonal `fisher_diag[M]` (either bounded via `cfg`
+// or legacy [1e-3, 1000] when !cfg.on) with optional exact SwiGLU fold factor `row_mul[M]` (1 / p[r]^2).
+std::vector<float> amp_row_weights_shrunk(
+        const double * fisher_diag,
+        int64_t M,
+        const float * row_mul_opt,
+        const AmpRowWShrink & cfg);
+
+// Participation-ratio-based output damping for full output Fisher A [M x M]:
+// when PR(A) < pr_frac * M, raises damp_out toward [damp_lo, 0.50] to prevent low-rank output-Hessian overfit.
+// Kill switch: AMP_YAQA_PR_DAMP=0. Knobs: AMP_YAQA_PR_FRAC (default 0.10), AMP_YAQA_PR_LO (default 0.35).
+double amp_pr_damp_out(double pr, int64_t M, double base_damp_out);
+std::string amp_pr_damp_tag();
 
 } // namespace amp

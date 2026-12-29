@@ -2072,6 +2072,7 @@ struct llm_graph_moe_cache_slots {
     ggml_tensor * slots;   // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, or nullptr
     ggml_tensor * cpu_ids; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
     bool          og_cs_emitted = false; // true iff ONEGRAPH lookup attached x_latent for CPU-split join after down
+    ggml_tensor * og_node = nullptr;     // raw GGML_OP_MOE_OG_SLOTS tensor (for joint cross-bucket skip ordering)
 };
 
 struct llm_graph_context {
@@ -2301,6 +2302,16 @@ struct llm_graph_context {
     mutable bool          moe_defer_reduce     = false;
     mutable llm_graph_input_cache_prior * moe_prior_inp = nullptr; // [CACHE-PRIOR] graph input (scale + attached layers) shared by all layers
     mutable ggml_tensor * moe_ssd_skip_weights = nullptr; // [B2][SSD-SKIP] router weights forwarded only to build_moe_cache_slots
+    // Optional joint cross-bucket OG_SKIP state (leader bucket 0 ranks all active buckets by w_i / bytes_i; followers apply mask).
+    struct moe_og_skip_joint_state {
+        int32_t       mode             = 0;  // GGML_MOE_OG_SKIP_MODE_*
+        int32_t       partner_cache_il = -1;
+        int32_t       follower_offset  = 0;
+        ggml_tensor * partner_ids      = nullptr;
+        ggml_tensor * leader_og        = nullptr;
+    };
+    mutable moe_og_skip_joint_state moe_og_skip_joint;
+    mutable ggml_tensor * moe_last_og_node = nullptr;
     mutable bool          moe_last_ep2         = false; // true if the last deferred-reduce build_moe_ffn ran under EP2
     mutable bool          moe_b1_bypass        = false; // [B1] hot bank call inside the routing phase: compute it now
     mutable ggml_tensor * moe_route_skip       = nullptr; // per-route value >= 0: the cold MUL_MAT_IDs may skip the route

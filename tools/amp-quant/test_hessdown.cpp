@@ -611,6 +611,28 @@ static void test_quantize_e2e(const std::string & self, const f::path & work) {
     }
     CHECK(read_all(o0) == read_all(o3), "baseline is deterministic (precondition for the identity checks)");
     CHECK(read_all(o0) == read_all(o2), "an overlay that selects nothing leaves the file byte-identical");
+    // B2 bucketed hot-tier HESSDOWN: default skips hot v3 experts with a loud warning; --hess-down-allow-hot applies them cleanly!
+    {
+        // Put experts {0,1,2,3} in HOT and {4,5,6,7} in COLD via --moe-pick so ovl targets expert 2 (hot) and expert 5 (cold).
+        const f::path pick_p = work / "b2_pick.json";
+        { std::ofstream pf(pick_p); pf << "{\"hot\": {\"0\": [0, 1, 2, 3]}}\n"; }
+        const f::path b2_nohot = work / "b2_nohot.gguf", b2_hot = work / "b2_hot.gguf", b2_base = work / "b2_base.gguf";
+        const std::string b2_flags = " --moe-bucket-split 0.5 --moe-pick " + q(pick_p) + " --moe-bucket-hot-type aif35_v3 --moe-bucket-cold-type aif25_v3";
+        CHECK(run(b2_flags, b2_base, "b2_base") == 0, "B2 baseline quantize");
+        CHECK(run(b2_flags + " --hess-down-full " + q(ovl), b2_nohot, "b2_nohot") == 0, "B2 overlay without --hess-down-allow-hot");
+        const std::string l_nohot = read_all(f::path(b2_nohot.string() + ".hessdown_ledger.json"));
+        CHECK(has(l_nohot, "\"applied_count\": 1") && has(l_nohot, "\"skipped_hot_or_native_count\": 1") &&
+              has(l_nohot, "\"hess_down_allow_hot\": false") &&
+              has(read_all(work / "b2_nohot.log"), "HESSDOWN skipped 1 hot v3-encoded expert"),
+              "B2 default logs warning and skips hot v3 expert 2 while applying cold expert 5");
+        CHECK(run(b2_flags + " --hess-down-full " + q(ovl) + " --hess-down-allow-hot", b2_hot, "b2_hot") == 0,
+              "B2 overlay WITH --hess-down-allow-hot");
+        const std::string l_hot = read_all(f::path(b2_hot.string() + ".hessdown_ledger.json"));
+        CHECK(has(l_hot, "\"applied_count\": 2") && has(l_hot, "\"skipped_hot_or_native_count\": 0") &&
+              has(l_hot, "\"missing_count\": 0") && has(l_hot, "\"hess_down_allow_hot\": true"),
+              "B2 --hess-down-allow-hot applies BOTH hot expert 2 and cold expert 5 with 0 skipped/missing");
+        CHECK(read_all(b2_hot) != read_all(b2_nohot), "B2 --hess-down-allow-hot actually changes hot expert bytes");
+    }
     std::vector<TensorBytes> t0, t1;
     CHECK(read_tensors(o0, t0) && read_tensors(o1, t1) && t0.size() == t1.size(), "outputs readable");
     for (size_t i = 0; i < t0.size() && i < t1.size(); ++i) {

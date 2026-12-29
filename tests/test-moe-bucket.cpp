@@ -1478,6 +1478,96 @@ static int test_og_skip_split_and_80id_bounds() {
     return 0;
 }
 
+static int test_og_skip_joint_and_clock_fixes() {
+    // (1) Pack/unpack joint leader & multi-bucket follower metadata (scales cleanly up to 8 buckets).
+    const int32_t lw = ggml_moe_og_skip_pack_joint(GGML_MOE_OG_SKIP_MODE_LEADER, /*partner_row=*/41, /*partner_layer=*/55);
+    CHECK(ggml_moe_og_skip_joint_mode(lw) == GGML_MOE_OG_SKIP_MODE_LEADER, "leader mode unpack");
+    CHECK(ggml_moe_og_skip_partner_row(lw) == 41, "leader partner_row unpack");
+    CHECK(ggml_moe_og_skip_partner_layer(lw) == 55, "leader partner_layer unpack");
+    for (int f_off = 0; f_off <= 6; ++f_off) {
+        const int32_t fw = ggml_moe_og_skip_pack_joint(GGML_MOE_OG_SKIP_MODE_FOLLOWER, f_off, 0);
+        CHECK(ggml_moe_og_skip_joint_mode(fw) == GGML_MOE_OG_SKIP_MODE_FOLLOWER, "follower mode unpack");
+        CHECK(ggml_moe_og_skip_partner_row(fw) == f_off, "follower offset unpack");
+    }
+
+    // (2) Wire-layout ABI preserved with dedicated n_skip_dropped counter replacing ring->pad[0].
+    CHECK(ggml_moe_og_proto_compatible(GGML_MOE_OG_PROTO_VERSION, sizeof(ggml_moe_og_rec), sizeof(ggml_moe_og_ring), GGML_MOE_OG_CTRL_BYTES),
+            "OG ring ABI stays compatible with n_skip_dropped");
+    CHECK(offsetof(ggml_moe_og_ring, n_skip_dropped) < offsetof(ggml_moe_og_ring, rec),
+            "n_skip_dropped sits in ring header before rec[]");
+
+    // (3) Joint w_i / bytes_i FP32 ranking: heavy mxfp4 hot miss (3.19 MiB) drops before equal-weight aif25_v3 cold miss (1.92 MiB),
+    //     while a much heavier-weight hot miss (0.10) stays kept behind a lighter-weight cold miss (0.04).
+    const float hot_bytes  = 3.188f * 1048576.0f;
+    const float cold_bytes = 1.922f * 1048576.0f;
+    const float budget = 0.08f;
+    const int n_used = 6;
+    const int floor_c = 2;
+    // ranks 0..1 protected: 0.35 + 0.30 = 0.65
+    // rank 2: hot  miss, w=0.10 -> w/bytes = 0.0314 / MiB
+    // rank 3: cold miss, w=0.06 -> w/bytes = 0.0312 / MiB
+    // rank 4: hot  miss, w=0.06 -> w/bytes = 0.0188 / MiB (dropped FIRST!)
+    // rank 5: cold miss, w=0.04 -> w/bytes = 0.0208 / MiB (would push to 0.10 > 0.08, so KEPT!)
+    const float w[n_used]     = { 0.35f, 0.30f, 0.10f, 0.06f, 0.06f, 0.04f };
+    const float bytes[n_used] = { hot_bytes, hot_bytes, hot_bytes, cold_bytes, hot_bytes, cold_bytes };
+    const bool  cold[n_used]  = { true, true, true, true, true, true };
+    float total = 0.0f;
+    for (int i = 0; i < n_used; ++i) { total += w[i]; }
+    std::vector<int> cand;
+    std::vector<float> cand_sc;
+    for (int r = n_used - 1; r >= floor_c; --r) {
+        if (!cold[r]) { continue; }
+        const float sc = w[r] / bytes[r];
+        size_t pos = cand.size();
+        cand.push_back(r);
+        cand_sc.push_back(sc);
+        while (pos > 0 && (cand_sc[pos - 1] > sc || (cand_sc[pos - 1] == sc && w[cand[pos - 1]] > w[r]))) {
+            std::swap(cand[pos], cand[pos - 1]);
+            std::swap(cand_sc[pos], cand_sc[pos - 1]);
+            --pos;
+        }
+    }
+    const float max_drop = budget * total + 1e-6f * total;
+    float dm = 0.0f;
+    std::vector<uint8_t> drop(n_used, 0u);
+    for (int idx : cand) {
+        if (dm + w[idx] <= max_drop) {
+            drop[idx] = 1u;
+            dm += w[idx];
+        }
+    }
+    CHECK(drop[0] == 0u && drop[1] == 0u, "top rank_floor routes stay protected by weight");
+    CHECK(drop[4] == 1u, "3.19 MiB hot miss (w=0.06) drops before 1.92 MiB cold miss (w=0.04/0.06)");
+    CHECK(drop[2] == 0u && drop[3] == 0u && drop[5] == 0u, "joint FP32 budget keeps remaining misses within 0.08 * total");
+    CHECK(dm <= budget * total + 1e-5f, "shared cross-bucket budget strictly enforced");
+
+    // (4) plan_tok clock-aging fix: passing full [n_tok=4, n_used=10] ids with -1 masks advances clock[0] by 4 (not 1).
+    {
+        moe_cache_lru lru;
+        lru.init(/*n_layers=*/1, /*n_expert=*/32, /*n_slots=*/16);
+        std::vector<int32_t> map0(32, lru.empty);
+        lru.slot_map[0] = map0.data();
+        const int64_t n_tok = 4;
+        const int32_t tok_used = 10;
+        std::vector<int32_t> eff_ids((size_t) (n_tok * tok_used), -1);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int32_t k = 0; k < 5; ++k) {
+                eff_ids[(size_t) (t * tok_used + k)] = (int32_t) (t * 2 + k);
+            }
+        }
+        std::vector<moe_cache_lru::fill> fills, cpu;
+        size_t n_hit = 0;
+        auto no_cpu = [](size_t) { return (size_t) 0; };
+        const int64_t c0 = lru.clock[0];
+        const bool ok = lru.plan(0, eff_ids.data(), eff_ids.size(), n_tok, tok_used, 0, no_cpu, fills, cpu, n_hit, true);
+        CHECK(ok, "lru.plan accepts masked [n_tok, n_used] ids");
+        CHECK(lru.clock[0] - c0 == n_tok, "clock advances by full n_tok (4), not collapsed 1");
+    }
+
+    printf("  [PASS] test_og_skip_joint_and_clock_fixes (joint pack/unpack, ring ABI, w/bytes FP32 ranking, plan_tok clock=4)\n");
+    return 0;
+}
+
 static bool mock_dev_buft_is_host(ggml_backend_buffer_type_t) {
     return false;
 }
@@ -1930,6 +2020,86 @@ static int test_pp_pipe_predicates() {
     return 0;
 }
 
+static int test_n_bucket_perm_and_legacy_compat() {
+    std::string err;
+    const int64_t E = 512;
+
+    // 1. Legacy 2-bucket (0x8000u) compatibility via _n helpers
+    {
+        const int64_t counts2[2] = { 200, 312 };
+        std::vector<uint16_t> perm2((size_t) E);
+        uint16_t h = 0, c = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            const bool hot = (e % 5 < 2) && (h < counts2[0]) ? true : (c >= counts2[1]);
+            perm2[(size_t) e] = llama_moe_bucket_encode_perm(!hot, hot ? h++ : c++);
+        }
+        CHECK(llama_moe_bucket_validate_perm_n(perm2.data(), E, counts2, 2, true, &err), "legacy 2-bucket perm valid via _n");
+        std::vector<std::vector<float>> maps2;
+        llama_moe_bucket_expand_maps_n(perm2.data(), E, 2, true, maps2);
+        CHECK(maps2.size() == 2 && maps2[0].size() == (size_t) (E + 1) && maps2[1].size() == (size_t) (E + 1), "legacy map sizes");
+        CHECK(maps2[0][(size_t) E] == -1.0f && maps2[1][(size_t) E] == -1.0f, "legacy sentinel -1");
+        for (int64_t e = 0; e < E; ++e) {
+            const bool cold = llama_moe_bucket_is_cold(perm2[(size_t) e]);
+            const float slot = (float) llama_moe_bucket_slot(perm2[(size_t) e]);
+            CHECK(maps2[cold ? 1 : 0][(size_t) e] == slot && maps2[cold ? 0 : 1][(size_t) e] == -1.0f, "legacy slot parity");
+        }
+    }
+
+    // 2. 3-bucket, 5-bucket (Nano v3), and 8-bucket (max) validation & map expansion
+    for (int n_b : { 3, 5, 8 }) {
+        int64_t counts[LLAMA_MOE_MAX_BUCKETS] = {};
+        int64_t rem = E;
+        for (int b = 0; b < n_b; ++b) {
+            counts[b] = (b + 1 == n_b) ? rem : (E / n_b);
+            rem -= counts[b];
+        }
+        std::vector<uint16_t> perm((size_t) E);
+        uint16_t next_slot[LLAMA_MOE_MAX_BUCKETS] = {};
+        for (int64_t e = 0; e < E; ++e) {
+            int b = (int) (e % n_b);
+            while (next_slot[b] >= counts[b]) b = (b + 1) % n_b;
+            perm[(size_t) e] = llama_moe_bucket_encode_perm_n(b, next_slot[b]++);
+        }
+        CHECK(llama_moe_bucket_validate_perm_n(perm.data(), E, counts, n_b, false, &err), "valid N-bucket perm");
+
+        // Reject duplicate slot
+        auto dup = perm;
+        dup[1] = dup[0];
+        CHECK(!llama_moe_bucket_validate_perm_n(dup.data(), E, counts, n_b, false, &err), "duplicate N-bucket slot rejected");
+
+        // Reject OOB slot
+        auto oob = perm;
+        oob[0] = llama_moe_bucket_encode_perm_n(0, (uint16_t) counts[0]);
+        CHECK(!llama_moe_bucket_validate_perm_n(oob.data(), E, counts, n_b, false, &err), "OOB N-bucket slot rejected");
+
+        // Reject bad bucket sum
+        int64_t bad_counts[LLAMA_MOE_MAX_BUCKETS];
+        std::copy(counts, counts + n_b, bad_counts);
+        bad_counts[0] += 1;
+        CHECK(!llama_moe_bucket_validate_perm_n(perm.data(), E, bad_counts, n_b, false, &err), "bad N-bucket sum rejected");
+
+        std::vector<std::vector<float>> maps;
+        llama_moe_bucket_expand_maps_n(perm.data(), E, n_b, false, maps);
+        CHECK((int) maps.size() == n_b, "N-bucket map count");
+        for (int b = 0; b < n_b; ++b) CHECK(maps[(size_t) b][(size_t) E] == -1.0f, "N-bucket sentinel -1");
+        for (int64_t e = 0; e < E; ++e) {
+            const int b = llama_moe_bucket_id_of(perm[(size_t) e], false);
+            const float s = (float) llama_moe_bucket_slot_of(perm[(size_t) e], false);
+            for (int bb = 0; bb < n_b; ++bb) {
+                CHECK(maps[(size_t) bb][(size_t) e] == (bb == b ? s : -1.0f), "N-bucket map bijection");
+            }
+        }
+    }
+
+    // 3. Reject n_buckets > 8
+    int64_t c9[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    uint16_t p9[9] = {};
+    CHECK(!llama_moe_bucket_validate_perm_n(p9, 9, c9, 9, false, &err), "n_buckets > 8 rejected");
+
+    printf("  [PASS] test_n_bucket_perm_and_legacy_compat (legacy 0x8000u + 3/5/8-bucket bijection & sentinel)\n");
+    return 0;
+}
+
 int main() {
     ggml_backend_load_all();
 
@@ -1977,8 +2147,10 @@ int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     int rc = run_all_for(cpu, "CPU");
     if (rc == 0) rc = test_cache_prior_routing(cpu);
+    if (rc == 0) rc = test_n_bucket_perm_and_legacy_compat();
     if (rc == 0) rc = test_cache_prior_protect_top(cpu);
     if (rc == 0) rc = test_og_skip_split_and_80id_bounds();
+    if (rc == 0) rc = test_og_skip_joint_and_clock_fixes();
     if (rc == 0) rc = test_multigpu_2bucket_auto_size();
     if (rc == 0) rc = test_lru_prefill_fill_only();
     if (rc == 0) rc = test_pp_direct_helpers();

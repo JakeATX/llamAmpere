@@ -1,0 +1,24 @@
+# Qwen 4 35B-A3B (arch=qwen4exp, 256 experts x 512) — Universal 8/10/12 GB MoE Streaming Trellis Recipe
+# Uses --moe-cache + --embd-host so dense attention/GDN/shared-experts/head stay 100% resident in VRAM while
+# the 9.09 GiB trellis expert bank streams into an adaptive 4.8 / 6.8 / 8.8 GiB VRAM expert cache alongside 256K+ KV.
+# Exact byte budget (verified against qwen4_trunk_bf16.gguf headers, all expert/dense K in {512,2048,4096} % 512 == 0):
+#   - Dense non-expert VRAM (always resident): 1,463.8 MiB (1.43 GiB; 1,216.6 MiB trunk + 247.2 MiB AIT4_U2_512 head)
+#   - Routed MoE expert bank (RAM + VRAM cache): 9,307.0 MiB (9.09 GiB: AIT3_U2_512 down + AIT2_U2_512 gate/up)
+#   - Host RAM token_embd (Q8_0, --embd-host): 515.3 MiB (0 MiB VRAM)
+#   - 256K SJ-KVaRN 4/4 KV + GDN state: ~300 MiB VRAM
+#   - Free VRAM for hot MoE cache: ~4.8 GiB on 8 GB (53% resident), ~6.8 GiB on 10 GB (75%), ~8.8 GiB on 12 GB (95%)!
+
+(_norm\.weight|ssm_a|ssm_dt\.bias|conv1d\.weight|ffn_gate_inp_shexp\.weight)$ f32
+(ffn_gate_inp|ssm_beta_alpha|hc_.*|indexer\..*_proj|ple_.*)\.weight$          q8_0
+^token_embd\.weight$                                                          q8_0
+^output\.weight$                                                              ait4_u2_512
+nextn\.eh_proj\.weight$                                                       ait4_u2_512
+
+# Dense attention, GDN, shared experts: high precision (only 1.22 GiB total!)
+attn_[kv]\.weight$                                                            ai8h
+attn_(q|output)\.weight$                                                      ai65nl
+(attn_qkv_gate|ssm_out|ffn_.*_shexp)\.weight$                                 ait4_u2_512
+
+# 256 routed experts (3D stacks, all K%512==0 & M%16==0): AIT3_U2_512 down + AIT2_U2_512 gate/up
+ffn_down_exps\.weight$                                                        ait3_u2_512
+ffn_(gate|up)_exps\.weight$                                                   ait2_u2_512

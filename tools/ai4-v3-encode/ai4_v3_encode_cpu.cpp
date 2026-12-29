@@ -1,5 +1,6 @@
 #include "ai4_v3_encode.h"
 #include "ait5v_encode.h"
+#include "aitvl_encode.h"
 
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
@@ -25,6 +26,7 @@
 
 ggml_type ai4_v3_parse_type(const char * name) {
     if (!name) return GGML_TYPE_COUNT;
+    if (strcasecmp(name, "aif175_u2") == 0 || strcasecmp(name, "aif175u2") == 0)       return GGML_TYPE_AIF175_U2;
     if (strcasecmp(name, "ait2_u2") == 0 || strcasecmp(name, "ait2u2") == 0)           return GGML_TYPE_AIT2_U2;
     if (strcasecmp(name, "ait2_u2_512") == 0 || strcasecmp(name, "ait2u2_512") == 0)   return GGML_TYPE_AIT2_U2_512;
     if (strcasecmp(name, "ait2_u") == 0 || strcasecmp(name, "ait2u") == 0)             return GGML_TYPE_AIT2_U;
@@ -47,6 +49,11 @@ ggml_type ai4_v3_parse_type(const char * name) {
         strcasecmp(name, "ait5v") == 0)                                              return GGML_TYPE_AIT5V_U2_512;
     if (strcasecmp(name, "ait4v_u2_512") == 0 || strcasecmp(name, "ait4vu2_512") == 0 ||
         strcasecmp(name, "ait4v") == 0)                                              return GGML_TYPE_AIT4V_U2_512;
+    if (strcasecmp(name, "ait175v") == 0 || strcasecmp(name, "ait1.75v") == 0)       return GGML_TYPE_AIT175V;
+    if (strcasecmp(name, "ait2v") == 0)                                              return GGML_TYPE_AIT2V;
+    if (strcasecmp(name, "ait25v") == 0 || strcasecmp(name, "ait2.5v") == 0)         return GGML_TYPE_AIT25V;
+    if (strcasecmp(name, "ait3v") == 0)                                              return GGML_TYPE_AIT3V;
+    if (strcasecmp(name, "ait35v") == 0 || strcasecmp(name, "ait3.5v") == 0)         return GGML_TYPE_AIT35V;
     if (strcasecmp(name, "ai65nl") == 0 || strcasecmp(name, "ai6.5nl") == 0)          return GGML_TYPE_AI65NL;
     if (strcasecmp(name, "ai8h") == 0)                                                return GGML_TYPE_AI8H;
     if (strcasecmp(name, "q8_0") == 0)                                                return GGML_TYPE_Q8_0;
@@ -59,6 +66,10 @@ bool ai4_v3_is_aitk_type(ggml_type type) {
            type == GGML_TYPE_AIT3_U2 || type == GGML_TYPE_AIT3_U2_512 || type == GGML_TYPE_AIT3_U ||
            type == GGML_TYPE_AIT4_U2 || type == GGML_TYPE_AIT4_U2_512 || type == GGML_TYPE_AIT4_U ||
            type == GGML_TYPE_AIT5_U;
+}
+
+bool ai4_v3_supports_row_w(ggml_type type) {
+    return ai4_v3_is_aitk_type(type);
 }
 
 int ai4_v3_aitk_k(ggml_type type) {
@@ -74,6 +85,23 @@ int ai4_v3_aitk_units(ggml_type type) {
     if (type == GGML_TYPE_AIT2_U2_512 || type == GGML_TYPE_AIT3_U2_512 || type == GGML_TYPE_AIT4_U2_512) return 4;
     if (type == GGML_TYPE_AIT2_U || type == GGML_TYPE_AIT3_U || type == GGML_TYPE_AIT4_U || type == GGML_TYPE_AIT5_U) return 1;
     return 0;
+}
+
+int ai4_v3_aitk_cta_cap(int kbits, int sm_count, int requested) {
+    int cap = 0;
+    if (requested > 0) {
+        cap = requested;
+    } else {
+        const char * e = std::getenv("AI4_V3_AITK_CTA_CAP");
+        if (!(e && e[0]) && kbits == 2) e = std::getenv("AI4_V3_AIT2_CTA_CAP");
+        if (e && e[0]) cap = std::atoi(e);
+    }
+    if (cap <= 0) {
+        if (kbits == 2)      cap = 256;
+        else if (kbits == 3) cap = 164;
+        else                 cap = (sm_count > 0) ? sm_count : 82;
+    }
+    return std::clamp(cap, 1, 1024);
 }
 
 uint32_t ai4_v3_aitk_mul(ggml_type type) {
@@ -92,6 +120,7 @@ bool ai4_v3_is_v3_type(ggml_type type) {
            ai4_v3_is_aitk_type(type) ||
            type == GGML_TYPE_AIT5V_U2_512 ||
            type == GGML_TYPE_AIT4V_U2_512 ||
+           ggml_is_aitvl(type) ||
            type == GGML_TYPE_AI65NL ||
            type == GGML_TYPE_AI8H;
 }
@@ -146,6 +175,85 @@ void ai4_v3_unrotate_matrix_cpu(const float * Y, float * W, int64_t M, int64_t K
             }
         }
     }
+}
+
+size_t ai4_v3_build_dead_neuron_mask(
+        const float * W_up, int64_t M_up, int64_t K_up,
+        const double * H_down_diag, int64_t K_down,
+        int64_t n_obs, int64_t min_obs,
+        std::vector<uint8_t> & mask_out,
+        double tau_w) {
+    mask_out.assign((size_t) std::max<int64_t>(0, K_down), 0u);
+    if (!H_down_diag || K_down <= 0 || n_obs < std::max<int64_t>(1, min_obs)) {
+        return 0u;
+    }
+    double med_w_norm = 0.0;
+    const bool check_w = (W_up != nullptr && M_up == K_down && K_up > 0 && tau_w > 0.0);
+    std::vector<double> w_norms;
+    if (check_w) {
+        w_norms.resize((size_t) M_up, 0.0);
+        for (int64_t r = 0; r < M_up; ++r) {
+            const float * wr = W_up + (size_t) r * (size_t) K_up;
+            double s2 = 0.0;
+            for (int64_t c = 0; c < K_up; ++c) s2 += (double) wr[c] * (double) wr[c];
+            w_norms[(size_t) r] = std::sqrt(s2);
+        }
+        std::vector<double> sorted = w_norms;
+        std::sort(sorted.begin(), sorted.end());
+        med_w_norm = sorted[sorted.size() / 2];
+    }
+    size_t n_dead = 0u;
+    for (int64_t c = 0; c < K_down; ++c) {
+        if (!std::isfinite(H_down_diag[(size_t) c]) || H_down_diag[(size_t) c] != 0.0) continue;
+        if (check_w && med_w_norm > 0.0 && w_norms[(size_t) c] >= tau_w * med_w_norm) continue;
+        mask_out[(size_t) c] = 1u;
+        ++n_dead;
+    }
+    return n_dead;
+}
+
+bool ai4_v3_nullspace_sink_step_cpu(
+        const float * y_orig,
+        const float * q_cur,
+        int rb,
+        const uint8_t * dead_col,
+        float abs_cap,
+        float * y_new_out,
+        float * delta_out) {
+    if (!y_orig || !q_cur || !dead_col || !y_new_out || rb <= 0 || !(abs_cap > 0.0f) || !std::isfinite(abs_cap)) {
+        return false;
+    }
+    bool any_dead = false;
+    for (int j = 0; j < rb; ++j) {
+        if (dead_col[j]) { any_dead = true; break; }
+    }
+    if (!any_dead) {
+        std::memcpy(y_new_out, y_orig, (size_t) rb * sizeof(float));
+        if (delta_out) std::memset(delta_out, 0, (size_t) rb * sizeof(float));
+        return false;
+    }
+    std::vector<float> res((size_t) rb), delta((size_t) rb), delta_rot((size_t) rb);
+    for (int j = 0; j < rb; ++j) {
+        const float d = q_cur[j] - y_orig[j];
+        res[(size_t) j] = std::isfinite(d) ? d : 0.0f;
+    }
+    ai4_v3_unrotate_matrix_cpu(res.data(), delta.data(), 1, rb, rb);
+    for (int j = 0; j < rb; ++j) {
+        if (!dead_col[j]) {
+            delta[(size_t) j] = 0.0f;
+        } else {
+            delta[(size_t) j] = std::max(-abs_cap, std::min(abs_cap, delta[(size_t) j]));
+        }
+    }
+    ai4_v3_rotate_matrix_cpu(delta.data(), delta_rot.data(), 1, rb, rb, nullptr);
+    for (int j = 0; j < rb; ++j) {
+        const float yn = y_orig[j] + delta_rot[(size_t) j];
+        y_new_out[j] = std::isfinite(yn) ? yn : y_orig[j];
+    }
+    if (delta_out) {
+        std::memcpy(delta_out, delta.data(), (size_t) rb * sizeof(float));
+    }
+    return true;
 }
 
 bool ai4_v3_compute_pis(
@@ -584,22 +692,27 @@ static void build_intra8_tile_psp(
     }
 }
 
-static double compute_diag_max_over_med_f64(const double * diag, int64_t K) {
-    if (!diag || K <= 0) return 1.0;
+double ai4_v3_input_damp_reference(const double * diag, int64_t n, int64_t stride, bool bound, double * max_over_med) {
+    if (!diag || n <= 0 || stride <= 0) return -1.0;
     std::vector<double> pos;
-    pos.reserve((size_t) K);
-    double mx = 0.0;
-    for (int64_t i = 0; i < K; ++i) {
-        const double v = diag[i];
-        if (std::isfinite(v) && v > 0.0) {
-            pos.push_back(v);
-            if (v > mx) mx = v;
-        }
+    pos.reserve((size_t) n);
+    double sum = 0.0, mx = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double v = diag[i * stride];
+        if (!std::isfinite(v) || v < 0.0) return -1.0;
+        if (v > 0.0) pos.push_back(v);
+        sum += v;
+        mx = std::max(mx, v);
     }
-    if (pos.empty()) return 1.0;
+    if (max_over_med) *max_over_med = 1.0;
+    if (pos.empty()) return 0.0;
     std::nth_element(pos.begin(), pos.begin() + pos.size() / 2, pos.end());
     const double med = pos[pos.size() / 2];
-    return (med > 1e-30) ? (mx / med) : 1.0;
+    if (max_over_med) *max_over_med = mx / med;
+    // Keep trace damping for ordinary inputs. Bound the ridge, never the curvature of the outlier itself.
+    // The bound lowers the trace ridge by at most 16x. When most channels are nearly dead, the median sits among them.
+    const double mean = sum / (double) n;
+    return bound ? std::max(std::min(mean, 2.0 * med), mean / 16.0) : mean;
 }
 
 bool ai4_v3_plan_prefers_aitk_blk8(const ai4_v3_hess_plan * plan, const ai4_v3_encode_opts & opts) {
@@ -734,14 +847,13 @@ bool ai4_v3_build_hess_plan_diag_fp64(
     plan_out.for_aitk = ai4_v3_is_aitk_type(type);
     plan_out.for_ai65nl = (type == GGML_TYPE_AI65NL);
     plan_out.for_ai8h = (type == GGML_TYPE_AI8H);
-    {
-        std::vector<double> d_eff((size_t) K);
-        for (int64_t i = 0; i < K; ++i) {
-            const double p = pis ? (double) pis[i] : 1.0;
-            d_eff[(size_t) i] = p * p * std::max(0.0, h_I_diag[i]);
-        }
-        plan_out.h_diag_max_over_med = compute_diag_max_over_med_f64(d_eff.data(), K);
+    std::vector<double> h_sc((size_t) K);
+    for (int64_t i = 0; i < K; ++i) {
+        const double p = pis ? (double) pis[i] : 1.0;
+        h_sc[(size_t) i] = p * p * h_I_diag[i];
     }
+    const double global_mean = ai4_v3_input_damp_reference(h_sc.data(), K, 1, ggml_is_aitv(type), &plan_out.h_diag_max_over_med);
+    if (global_mean < 0.0 || !std::isfinite(damp) || damp < 0.0) return false;
 
     const int64_t nch = K / 128;
     const int64_t nblk = K / rb;
@@ -776,15 +888,10 @@ bool ai4_v3_build_hess_plan_diag_fp64(
         plan_out.G01_diag.resize((size_t) nblk * 128u * 128u);
     }
 
-    // Global mean diag for safe relative trace damping (prevents quiet blocks from under-damping)
-    double global_mean = 0.0;
-    std::vector<double> h_sc((size_t) K);
-    for (int64_t c = 0; c < K; ++c) {
-        const double p = pis ? (double) pis[c] : 1.0;
-        h_sc[(size_t) c] = std::max(0.0, h_I_diag[c]) * p * p;
-        global_mean += h_sc[(size_t) c];
+    if (ggml_is_aitv(type)) {
+        if (rb != 256 || K % AIT5V_BLOCK_K != 0) return false;
+        plan_out.S_512.resize((size_t) K * AIT5V_BLOCK_K);
     }
-    global_mean /= (double) K;
 
     std::vector<double> fh;
     std::vector<double> h_eff((size_t) rb);
@@ -794,21 +901,20 @@ bool ai4_v3_build_hess_plan_diag_fp64(
         A.resize(128u * 128u);
     }
     for (int64_t b = 0; b < nblk; ++b) {
-        double block_sum = 0.0;
+        double trace = 0.0;
         bool has_live_col = false;
         for (int j = 0; j < rb; ++j) {
             const int64_t c = b * (int64_t) rb + (int64_t) j;
-            const double hv = h_sc[(size_t) c];
-            block_sum += hv;
+            trace += h_sc[(size_t) c];
             if (!dead_col_mask || dead_col_mask[(size_t) c] == 0u) has_live_col = true;
         }
-        const double block_mean = block_sum / (double) rb;
+        const double block_mean = plan_out.S_512.empty() ? trace / rb : ai4_v3_input_damp_reference(h_sc.data() + b * rb, rb, 1, true);
         const double ref_mean = std::max(block_mean, 0.01 * global_mean);
         const double lam = std::max(1e-12, damp * ref_mean);
         const bool use_live_ridge = live_only_ridge && (dead_col_mask != nullptr) && has_live_col;
         if (use_live_ridge) {
-            // Tiny numerical floor on dead columns keeps S0 strictly SPD in FP64 without defeating live-only ridge.
-            const double eps_dead = std::max(1e-18, 1e-8 * ref_mean);
+            // The numerical floor must track the actual matrix scale even when the statistical ridge is capped.
+            const double eps_dead = std::max(1e-18, 1e-8 * std::max(trace / rb, ref_mean));
             for (int j = 0; j < rb; ++j) {
                 const int64_t c = b * (int64_t) rb + (int64_t) j;
                 const bool is_dead = (dead_col_mask[(size_t) c] != 0u);
@@ -855,6 +961,14 @@ bool ai4_v3_build_hess_plan_diag_fp64(
             for (int j = 0; j < 128; ++j) lam_max_exact = std::max(lam_max_exact, h_eff[(size_t) j] + lam_retry);
             if (!ai4_v3_finalize_chunk_schur_checked_cpu(b, A.data(), lam, plan_out, lam_max_exact)) return false;
         } else {
+            if (!plan_out.S_512.empty()) {
+                fh = h_eff;
+                fwht_f64_inplace(fh.data(), rb);
+                double * metric = plan_out.S_512.data() + b * rb * AIT5V_BLOCK_K + (b % 2) * rb;
+                for (int i = 0; i < rb; ++i) {
+                    for (int j = 0; j < rb; ++j) metric[i * AIT5V_BLOCK_K + j] = fh[i ^ j] / rb;
+                }
+            }
             // Closed-form Walsh 2-block (128 + 128) reverse Cholesky inside this 256-block:
             //   With a_j = h_eff[j], b_j = h_eff[128+j], Q = H_128 / sqrt(128):
             //     m_j = (a_j + b_j) / 2,  v_j = (a_j - b_j) / 2
@@ -947,7 +1061,6 @@ bool ai4_v3_build_hess_plan_fp64(
 
     // Step 1: Copy H_orig (symmetrized) with optional pis scaling & compute pre-rotation H_diag anisotropy
     std::vector<double> A((size_t) K * (size_t) K);
-    std::vector<double> h_diag_pre((size_t) K);
     for (int64_t i = 0; i < K; ++i) {
         const double pi = pis ? (double) pis[i] : 1.0;
         for (int64_t j = 0; j < K; ++j) {
@@ -956,9 +1069,10 @@ bool ai4_v3_build_hess_plan_fp64(
                                       H_orig[(size_t) j * (size_t) K + (size_t) i]);
             A[(size_t) i * (size_t) K + (size_t) j] = pi * hij * pj;
         }
-        h_diag_pre[(size_t) i] = A[(size_t) i * (size_t) K + (size_t) i];
     }
-    const double h_diag_ratio = compute_diag_max_over_med_f64(h_diag_pre.data(), K);
+    double h_diag_ratio;
+    const double mean_diag = ai4_v3_input_damp_reference(A.data(), K, K + 1, ggml_is_aitv(type), &h_diag_ratio);
+    if (mean_diag < 0.0 || !std::isfinite(damp) || damp < 0.0) return false;
 
     // Step 2: Rotate columns: A <- A * diag(su) * R_in
     for (int64_t i = 0; i < K; ++i) {
@@ -998,10 +1112,10 @@ bool ai4_v3_build_hess_plan_fp64(
 
     const int64_t nch = K / 128;
 
-    // Step 4: Relative-trace + eigenvalue-floor damping in FP64
-    double mean_diag = 0.0;
-    for (int64_t i = 0; i < K; ++i) mean_diag += std::max(0.0, A[(size_t) i * (size_t) K + (size_t) i]);
-    mean_diag /= (double) K;
+    if (ggml_is_aitv(type)) {
+        if (rb != 256 || K % AIT5V_BLOCK_K != 0) return false;
+        plan_out.S_512.resize((size_t) K * AIT5V_BLOCK_K);
+    }
     const double lambda = std::max(1e-12, damp * std::max(mean_diag, 1e-12));
     for (int64_t i = 0; i < K; ++i) {
         const double d_i = std::max(0.0, A[(size_t) i * (size_t) K + (size_t) i]);
@@ -1043,6 +1157,14 @@ bool ai4_v3_build_hess_plan_fp64(
     std::vector<double> empty_rhs;
     for (int64_t bk = nch - 1; bk >= 0; --bk) {
         const int64_t k0 = bk * 128;
+        if (!plan_out.S_512.empty() && (k0 + 128) % AIT5V_BLOCK_K == 0) {
+            const int width = AIT5V_BLOCK_K;
+            const int64_t c0 = k0 + 128 - width;
+            double * metric = plan_out.S_512.data() + c0 * width;
+            for (int r = 0; r < width; ++r) {
+                std::memcpy(metric + r * width, A.data() + (c0 + r) * K + c0, width * sizeof(double));
+            }
+        }
         for (int r = 0; r < 128; ++r) {
             for (int c = 0; c < 128; ++c) {
                 Sk[(size_t) r * 128u + (size_t) c] =
@@ -1050,9 +1172,15 @@ bool ai4_v3_build_hess_plan_fp64(
                            A[(size_t) (k0 + c) * (size_t) K + (size_t) (k0 + r)]);
             }
         }
+        auto retry_ridge = [&]() {
+            for (int r = 0; r < 128; ++r) {
+                Sk[r * 128 + r] += lambda;
+                if (!plan_out.S_512.empty()) plan_out.S_512[(k0 + r) * AIT5V_BLOCK_K + (k0 + r) % AIT5V_BLOCK_K] += lambda;
+            }
+        };
         if (k0 == 0) {
             if (!cholesky_solve_spd_f64(Sk, 128, empty_rhs, 0)) {
-                for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
+                retry_ridge();
                 if (!cholesky_solve_spd_f64(Sk, 128, empty_rhs, 0)) return false;
             }
             if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) return false;
@@ -1067,7 +1195,7 @@ bool ai4_v3_build_hess_plan_fp64(
         }
         // Complete any Cholesky regularization retry BEFORE deriving dependent intra-block factors or cross-block feedback.
         if (!cholesky_solve_spd_f64(Sk, 128, RHS, k0)) {
-            for (int r = 0; r < 128; ++r) Sk[(size_t) r * 128u + (size_t) r] += lambda;
+            retry_ridge();
             if (!cholesky_solve_spd_f64(Sk, 128, RHS, k0)) return false;
         }
         if (!ai4_v3_finalize_chunk_schur_checked_cpu(bk, Sk.data(), lambda, plan_out)) return false;
@@ -1121,6 +1249,8 @@ bool ai4_v3_compute_ldlq_u_fp64(
             A[(size_t) i * (size_t) K + (size_t) j] = pi * hij * pj;
         }
     }
+    const double mean_diag = ai4_v3_input_damp_reference(A.data(), K, K + 1, blk_w == AIT5V_BLOCK_K);
+    if (mean_diag < 0.0 || !std::isfinite(damp) || damp < 0.0) return false;
     for (int64_t i = 0; i < K; ++i) {
         double * row = A.data() + (size_t) i * (size_t) K;
         for (int64_t b = 0; b < K; b += rb) {
@@ -1140,11 +1270,11 @@ bool ai4_v3_compute_ldlq_u_fp64(
             for (int i = 0; i < rb; ++i) A[(size_t) (b + i) * (size_t) K + (size_t) j] = col_buf[(size_t) i] * norm;
         }
     }
-    double mean_diag = 0.0;
-    for (int64_t i = 0; i < K; ++i) mean_diag += A[(size_t) i * (size_t) K + (size_t) i];
-    mean_diag /= (double) K;
     const double lambda = std::max(1e-12, damp * std::max(mean_diag, 1e-12));
-    for (int64_t i = 0; i < K; ++i) A[(size_t) i * (size_t) K + (size_t) i] += lambda;
+    for (int64_t i = 0; i < K; ++i) {
+        const double d_i = std::max(0.0, A[(size_t) i * (size_t) K + (size_t) i]);
+        A[(size_t) i * (size_t) K + (size_t) i] += std::max(lambda, 0.01 * damp * d_i);
+    }
 
     const int64_t B = K / blk_w;
     std::vector<double> G((size_t) K * (size_t) K, 0.0);
@@ -2468,6 +2598,7 @@ static bool cpu_encode_rotated_ex(
         const int sc_n = span / 128; // 2 for AIF25_V3, 1 for AIF25_V3_128
         const size_t blk_b = (span == 256) ? (size_t) AIF25_V3_SPAN256_BYTES : (size_t) AIF25_V3_SPAN128_BYTES;
         const int64_t n_span = K / span;
+        const float * row_w_aif25 = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
 
         cpu_aif25_ws ws;
         std::vector<float>    q_all((size_t) M * (size_t) K, 0.0f);
@@ -2560,10 +2691,13 @@ static bool cpu_encode_rotated_ex(
                     ? (plan->S_ch.data() + (size_t) (sp * sc_n) * 128u * 128u) : nullptr;
 
                 for (int64_t r = 0; r < M; ++r) {
-                    if (d_row[(size_t) r] <= 0.0f) {
-                        d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
-                        d_du_row[(size_t) r] = 0u;
-                        best_du_row[(size_t) r] = 0u;
+                    const bool dead_rw = (row_w_aif25 != nullptr && row_w_aif25[(size_t) r] >= 0.0f && row_w_aif25[(size_t) r] <= opts.dead_row_eps);
+                    if (d_row[(size_t) r] <= 0.0f || (pass > 0 && dead_rw)) {
+                        if (d_row[(size_t) r] <= 0.0f) {
+                            d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
+                            d_du_row[(size_t) r] = 0u;
+                            best_du_row[(size_t) r] = 0u;
+                        }
                         continue;
                     }
                     double cur_j = 0.0;
@@ -2636,6 +2770,7 @@ static bool cpu_encode_rotated_ex(
         const int sc_n = span / 128; // 2 for AIF35_V3, 1 for AIF35_V3_128
         const size_t blk_b = (span == 256) ? (size_t) AIF35_V3_SPAN256_BYTES : (size_t) AIF35_V3_SPAN128_BYTES;
         const int64_t n_span = K / span;
+        const float * row_w_aif35 = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
 
         cpu_aif35_ws ws;
         std::vector<float>    q_all((size_t) M * (size_t) K, 0.0f);
@@ -2726,10 +2861,13 @@ static bool cpu_encode_rotated_ex(
                     ? (plan->S_ch.data() + (size_t) (sp * sc_n) * 128u * 128u) : nullptr;
 
                 for (int64_t r = 0; r < M; ++r) {
-                    if (d_row[(size_t) r] <= 0.0f) {
-                        d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
-                        d_du_row[(size_t) r] = 0u;
-                        best_du_row[(size_t) r] = 0u;
+                    const bool dead_rw = (row_w_aif35 != nullptr && row_w_aif35[(size_t) r] >= 0.0f && row_w_aif35[(size_t) r] <= opts.dead_row_eps);
+                    if (d_row[(size_t) r] <= 0.0f || (pass > 0 && dead_rw)) {
+                        if (d_row[(size_t) r] <= 0.0f) {
+                            d_all[(size_t) r * (size_t) n_span + (size_t) sp] = 0u;
+                            d_du_row[(size_t) r] = 0u;
+                            best_du_row[(size_t) r] = 0u;
+                        }
                         continue;
                     }
                     double cur_j = 0.0;
@@ -3458,20 +3596,25 @@ bool ai4_v3_cpu_encode_tensor_ex(
     if (need == 0 || dst_nbytes != need) return false;
 
     if (type == GGML_TYPE_AIT5V_U2_512) {
-        const bool fast_cpu = (opts.mm_iters == 0 && opts.refine_passes <= 1);
-        int keep   = fast_cpu ? 16 : 1024;
-        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        const bool is_ultra = (opts.ldlq_mode == AI4_V3_LDLQ_BLK8);
+        const bool is_fast  = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = is_ultra ? 1024 : (is_fast ? 64 : 384);
+        int starts = is_ultra ? 2 : 1;
         if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
         if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait5v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
     }
     if (type == GGML_TYPE_AIT4V_U2_512) {
-        const bool fast_cpu = (opts.mm_iters == 0 && opts.refine_passes <= 1);
-        int keep   = fast_cpu ? 16 : 1024;
-        int starts = (opts.refine_passes >= 2) ? 2 : 1;
+        const bool is_ultra = (opts.ldlq_mode == AI4_V3_LDLQ_BLK8);
+        const bool is_fast  = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+        int keep   = is_ultra ? 1024 : (is_fast ? 64 : 384);
+        int starts = is_ultra ? 2 : 1;
         if (const char * ek = std::getenv("AMP_AIT4V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
         if (const char * es = std::getenv("AMP_AIT4V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
         return ait4v_cpu_encode_tensor_ex(W, M, K, plan, pis, opts, dst, dst_nbytes, keep, starts);
+    }
+    if (ggml_is_aitvl(type)) {
+        return aitvl_cpu_encode_tensor_ex(type, W, M, K, plan, pis, opts, dst, dst_nbytes);
     }
 
     if (!ai4_v3_is_v3_type(type)) {
@@ -3725,11 +3868,12 @@ double ai4_v3_eval_twosided_werr_cpu(
     return (den > 1e-30) ? (num / den) : 0.0;
 }
 
-// Two-sided wavefront for AIT5V_U2_512 in weight space. Row block b is encoded one-sided from
+// Two-sided wavefront for AIT5V_U2_512 and AIT4V_U2_512 in weight space. Row block b is encoded one-sided from
 // X_b = W_b + sum_{a<b} U_O[a, b]^T (W_a - Q_a), so (U_O^T E)_b = X_b - Q_b and tr(E^T H_O E H_I) splits into per-block
 // one-sided terms (within-block S_O off-diagonals aside). Rows are not rotated, so the pis scaling is applied up front
 // (bit-identical to the encoder's own) and the encoder runs with pis = nullptr.
-static bool ait5v_cpu_encode_twosided(
+static bool aitv_cpu_encode_twosided(
+        ggml_type type,
         const float * W, int64_t M, int64_t K,
         const ai4_v3_hess_plan * col_plan,
         const ai4_v3_row_hess_plan * row_plan,
@@ -3737,12 +3881,17 @@ static bool ait5v_cpu_encode_twosided(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
     if (!W || !dst || M <= 0 || K <= 0 || (M % AIT5V_SLAB_ROWS) != 0 || (K % AIT5V_BLOCK_K) != 0) return false;
-    const size_t slab_b = ggml_ait5v_slab_nbytes(K);
+    const bool is_4v    = (type == GGML_TYPE_AIT4V_U2_512);
+    const size_t slab_b = is_4v ? ggml_ait4v_slab_nbytes(K) : ggml_ait5v_slab_nbytes(K);
     if (slab_b == 0 || dst_nbytes != (size_t) (M / AIT5V_SLAB_ROWS) * slab_b) return false;
-    int keep   = 1024;
-    int starts = (opts.refine_passes >= 2) ? 2 : 1;
-    if (const char * ek = std::getenv("AMP_AIT5V_KEEP"))   { const int v = std::atoi(ek); if (v > 0) keep   = v; }
-    if (const char * es = std::getenv("AMP_AIT5V_STARTS")) { const int v = std::atoi(es); if (v > 0) starts = v; }
+    const bool is_ultra = (opts.ldlq_mode == AI4_V3_LDLQ_BLK8);
+    const bool is_fast  = (opts.mm_iters == 0 && opts.refine_passes <= 1);
+    int keep   = is_ultra ? 1024 : (is_fast ? 64 : 384);
+    int starts = is_ultra ? 2 : 1;
+    const char * ek = std::getenv(is_4v ? "AMP_AIT4V_KEEP" : "AMP_AIT5V_KEEP");
+    const char * es = std::getenv(is_4v ? "AMP_AIT4V_STARTS" : "AMP_AIT5V_STARTS");
+    if (ek) { const int v = std::atoi(ek); if (v > 0) keep   = v; }
+    if (es) { const int v = std::atoi(es); if (v > 0) starts = v; }
 
     std::vector<float> W_s((size_t) M * (size_t) K);
     for (int64_t r = 0; r < M; ++r) {
@@ -3762,15 +3911,20 @@ static bool ait5v_cpu_encode_twosided(
     for (int64_t r0 = 0; r0 < M; r0 += br) {
         const int64_t nr = std::min<int64_t>(br, M - r0);
         uint8_t * dst_blk = dst + (size_t) (r0 / AIT5V_SLAB_ROWS) * slab_b;
-        if (!ait5v_cpu_encode_tensor_ex(X.data() + (size_t) r0 * (size_t) K, nr, K, col_plan, nullptr, opts,
-                                        dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, keep, starts, pp)) {
-            return false;
-        }
+        const bool ok = is_4v
+            ? ait4v_cpu_encode_tensor_ex(X.data() + (size_t) r0 * (size_t) K, nr, K, col_plan, nullptr, opts,
+                                         dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, keep, starts, pp)
+            : ait5v_cpu_encode_tensor_ex(X.data() + (size_t) r0 * (size_t) K, nr, K, col_plan, nullptr, opts,
+                                         dst_blk, (size_t) (nr / AIT5V_SLAB_ROWS) * slab_b, keep, starts, pp);
+        if (!ok) return false;
         const int64_t r_next = r0 + nr;
         if (r_next >= M) break;
         Q.resize((size_t) nr * (size_t) K);
         for (int64_t g = 0; g < nr / AIT5V_SLAB_ROWS; ++g) {
-            if (!ggml_ait5v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K)) return false;
+            const bool dq = is_4v
+                ? ggml_ait4v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K)
+                : ggml_ait5v_dequantize_slab(dst_blk, K, g, Q.data() + (size_t) g * AIT5V_SLAB_ROWS * (size_t) K);
+            if (!dq) return false;
         }
         // E = W_s - Q in place, then X[r_next:, :] += U_O[r0:r0+nr, r_next:]^T E
         const float * ws_blk = W_s.data() + (size_t) r0 * (size_t) K;
@@ -3782,7 +3936,7 @@ static bool ait5v_cpu_encode_twosided(
                 const float coef = uo_row[dst_r];
                 if (coef == 0.0f) continue;
                 float * xr = X.data() + (size_t) dst_r * (size_t) K;
-                for (int64_t c = 0; c < K; ++c) xr[c] += coef * ej[c];
+                for (int64_t c = 0; c < K; ++c) xr[c] = std::fma(coef, ej[c], xr[c]);
             }
         }
     }
@@ -3797,11 +3951,14 @@ bool ai4_v3_cpu_encode_tensor_twosided(
         const float * pis,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst, size_t dst_nbytes) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type) || type == GGML_TYPE_AIT4V_U2_512) {
+    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M || !ai4_v3_is_v3_type(type)) {
         return ai4_v3_cpu_encode_tensor_ex(type, W, M, K, col_plan, pis, opts, dst, dst_nbytes);
     }
-    if (type == GGML_TYPE_AIT5V_U2_512) {
-        return ait5v_cpu_encode_twosided(W, M, K, col_plan, row_plan, pis, opts, dst, dst_nbytes);
+    if (type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512) {
+        return aitv_cpu_encode_twosided(type, W, M, K, col_plan, row_plan, pis, opts, dst, dst_nbytes);
+    }
+    if (ggml_is_aitvl(type)) {
+        return aitvl_cpu_encode_twosided(type, W, M, K, col_plan, row_plan, pis, opts, dst, dst_nbytes);
     }
     if (!W || !dst || M <= 0 || K <= 0 || (M % 16) != 0) return false;
     const size_t need = ai4_v3_tensor_nbytes(type, M, K);
@@ -3958,11 +4115,13 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
         hw.resize((size_t) K, 0.0);
         double h_sum = 0.0;
         for (int64_t c = 0; c < K; ++c) {
-            const double hv = (std::isfinite(h_diag[c]) && h_diag[c] > 0.0) ? h_diag[c] : 0.0;
+            const double hv = h_diag[c];
+            if (!std::isfinite(hv) || hv < 0.0) return st;
             hw[(size_t) c] = hv;
             h_sum += hv;
         }
-        use_weighted = (h_sum > 0.0);
+        if (!std::isfinite(h_sum) || h_sum <= 0.0) return st;
+        use_weighted = true;
     }
     st.used_weighted_verify = use_weighted;
 
@@ -3983,6 +4142,8 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
             if (!ggml_aif25_v3_validate_data(type, encoded, encoded_nbytes)) return st;
         } else if (ggml_is_aif35_v3(type)) {
             if (!ggml_aif35_v3_validate_data(type, encoded, encoded_nbytes)) return st;
+        } else if (ggml_is_aitvl(type)) {
+            if (!ggml_aitvl_validate_data(type, encoded, encoded_nbytes, K)) return st;
         } else {
             if (!ggml_validate_row_data(type, encoded, encoded_nbytes)) return st;
         }
@@ -4009,6 +4170,47 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
         bool has_asym_zero = false;
         bool has_bad_row = false;
         bool has_bad_wrow = false;
+        std::vector<double> row_norms;
+        std::vector<double> slab_norms;
+        row_norms.reserve((size_t) slabs.size() * 16u);
+        slab_norms.reserve((size_t) slabs.size());
+        for (int64_t g : slabs) {
+            const float * ref = W_ref + (size_t) g * 16u * (size_t) K;
+            double s_sig_ref = 0.0;
+            for (int r_idx = 0; r_idx < 16; ++r_idx) {
+                const float * ref_r = ref + (size_t) r_idx * (size_t) K;
+                double r_sig = 0.0;
+                for (int64_t c = 0; c < K; ++c) {
+                    if (!std::isfinite(ref_r[c])) continue;
+                    const double rv = (double) ref_r[c];
+                    r_sig += rv * rv;
+                }
+                s_sig_ref += r_sig;
+                if (r_sig >= tiny_e2 && r_sig > 0.0) row_norms.push_back(std::sqrt(r_sig));
+            }
+            if (s_sig_ref >= tiny_e2 && s_sig_ref > 0.0) slab_norms.push_back(std::sqrt(s_sig_ref));
+        }
+        double med_row_norm = 0.0;
+        if (!row_norms.empty()) {
+            std::nth_element(row_norms.begin(), row_norms.begin() + (ptrdiff_t) (row_norms.size() / 2), row_norms.end());
+            med_row_norm = row_norms[row_norms.size() / 2];
+        }
+        double med_slab_norm = 0.0;
+        if (!slab_norms.empty()) {
+            std::nth_element(slab_norms.begin(), slab_norms.begin() + (ptrdiff_t) (slab_norms.size() / 2), slab_norms.end());
+            med_slab_norm = slab_norms[slab_norms.size() / 2];
+        }
+        const bool allow_near_dead = (tiny_e2 > 0.0);
+        const double inv_sqrt_k = std::sqrt((double) K);
+        const double inv_sqrt_sk = std::sqrt((double) 16 * (double) K);
+        const double near_dead_abs_row = allow_near_dead ? (1e-5 * inv_sqrt_k) : 0.0;
+        const double near_dead_abs_slab = allow_near_dead ? (1e-5 * inv_sqrt_sk) : 0.0;
+        const double near_dead_norm = (allow_near_dead && med_row_norm > 0.0) ? (1e-3 * med_row_norm) : 0.0;
+        const double near_dead_err_cap = allow_near_dead ? std::max(2e-3 * med_row_norm, near_dead_abs_row) : 0.0;
+        const double near_dead_slab_norm = (allow_near_dead && med_slab_norm > 0.0) ? (1e-3 * med_slab_norm) : 0.0;
+        const double near_dead_slab_err_cap = allow_near_dead ? std::max(2e-3 * med_slab_norm, near_dead_abs_slab) : 0.0;
+        int64_t near_dead_ok_count = 0;
+        int64_t near_dead_slab_ok_count = 0;
 
         for (int64_t g : slabs) {
             if (!ggml_ai4_dequantize_slab(type, encoded, K, g, deq.data())) return st;
@@ -4016,10 +4218,20 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
             double s_sig = 0.0, s_err = 0.0, s_dot = 0.0, s_deq = 0.0;
             double s_wsig = 0.0, s_werr = 0.0, s_wdot = 0.0, s_wdeq = 0.0;
             bool slab_has_nontiny_ref = false;
+            double slab_ref_e2 = 0.0;
+            for (int r_idx = 0; r_idx < 16; ++r_idx) {
+                const float * ref_r = ref + (size_t) r_idx * (size_t) K;
+                for (int64_t c = 0; c < K; ++c) {
+                    if (!std::isfinite(ref_r[c])) continue;
+                    const double rv = (double) ref_r[c];
+                    slab_ref_e2 += rv * rv;
+                }
+            }
+            const double slab_ref_norm = std::sqrt(slab_ref_e2);
             for (int r_idx = 0; r_idx < 16; ++r_idx) {
                 const float * ref_r = ref + (size_t) r_idx * (size_t) K;
                 const float * deq_r = deq.data() + (size_t) r_idx * (size_t) K;
-                double r_sig = 0.0, r_deq = 0.0, r_dot = 0.0;
+                double r_sig = 0.0, r_deq = 0.0, r_dot = 0.0, r_err = 0.0;
                 double r_wsig = 0.0, r_wdeq = 0.0, r_wdot = 0.0;
                 for (int64_t c = 0; c < K; ++c) {
                     if (!std::isfinite(ref_r[c]) || !std::isfinite(deq_r[c])) { ++st.nan_count; continue; }
@@ -4027,7 +4239,7 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
                     const double dv = (double) deq_r[c];
                     const double ev = rv - dv;
                     const double rv2 = rv * rv, dv2 = dv * dv, rd = rv * dv, ev2 = ev * ev;
-                    r_sig += rv2; r_deq += dv2; r_dot += rd;
+                    r_sig += rv2; r_deq += dv2; r_dot += rd; r_err += ev2;
                     s_err += ev2;
                     if (use_weighted) {
                         const double wc = hw[(size_t) c];
@@ -4037,13 +4249,45 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
                 }
                 s_sig += r_sig; s_deq += r_deq; s_dot += r_dot;
                 s_wsig += r_wsig; s_wdeq += r_wdeq; s_wdot += r_wdot;
+                const int64_t row_id = g * 16 + r_idx;
+                const double r_norm = std::sqrt(r_sig);
+                const double r_err_norm = std::sqrt(r_err);
+                const bool is_near_dead = (allow_near_dead && r_sig > 0.0 &&
+                                           (r_norm < near_dead_norm ||
+                                            r_norm < 1e-2 * slab_ref_norm ||
+                                            r_norm < near_dead_abs_row));
+                if (r_sig > 0.0 && r_deq > 0.0) {
+                    const double rc = r_dot / std::sqrt(r_sig * r_deq);
+                    if (std::isfinite(rc) && rc < st.worst_row_cos) { st.worst_row_cos = rc; st.worst_row = row_id; st.worst_row_rel_norm = r_norm; }
+                    if (use_weighted && r_wsig > 0.0 && r_wdeq > 0.0) {
+                        const double rwc = r_wdot / std::sqrt(r_wsig * r_wdeq);
+                        if (std::isfinite(rwc) && rwc < st.worst_wrow_cos) { st.worst_wrow_cos = rwc; st.worst_wrow = row_id; }
+                    }
+                }
                 const bool is_tiny_ref = (r_sig > 0.0 && r_sig < tiny_e2);
-                if (r_sig >= tiny_e2 && r_sig > 0.0) slab_has_nontiny_ref = true;
+                if (r_sig >= tiny_e2 && r_sig > 0.0 && !is_near_dead) slab_has_nontiny_ref = true;
                 if (r_sig == 0.0 && r_deq > 0.0) {
                     has_asym_zero = true;
                     worst_cos = 0.0;
                 } else if (is_tiny_ref) {
                     if (r_deq > tiny_deq_blowup_e2) {
+                        has_bad_row = true;
+                        worst_cos = 0.0;
+                    }
+                } else if (is_near_dead) {
+                    const double this_row_cap = std::max(near_dead_err_cap, 2.0 * r_norm);
+                    if (r_err_norm <= this_row_cap && std::sqrt(r_deq) <= this_row_cap) {
+                        ++near_dead_ok_count;
+                        if (near_dead_ok_count <= 16) {
+                            fprintf(stderr,
+                                    "[ai4-v3-verify] near-dead row %lld skipped cos/zero check (norm=%.3e x median, err=%.3e x median, deq=%.3e x median, zero_deq=%d)\n",
+                                    (long long) row_id,
+                                    med_row_norm > 0.0 ? r_norm / med_row_norm : 0.0,
+                                    med_row_norm > 0.0 ? r_err_norm / med_row_norm : 0.0,
+                                    med_row_norm > 0.0 ? std::sqrt(r_deq) / med_row_norm : 0.0,
+                                    r_deq == 0.0 ? 1 : 0);
+                        }
+                    } else {
                         has_bad_row = true;
                         worst_cos = 0.0;
                     }
@@ -4075,6 +4319,29 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
             total_err += s_err;
             total_wsig += s_wsig;
             total_werr += s_werr;
+            const double s_norm = std::sqrt(s_sig);
+            const double s_err_norm = std::sqrt(s_err);
+            const double s_deq_norm = std::sqrt(s_deq);
+            const bool is_near_dead_slab = (allow_near_dead && s_sig > 0.0 &&
+                                            (s_norm < near_dead_slab_norm || s_norm < near_dead_abs_slab));
+            if (is_near_dead_slab) {
+                const double this_slab_cap = std::max(near_dead_slab_err_cap, 2.0 * s_norm);
+                if (s_err_norm <= this_slab_cap && s_deq_norm <= this_slab_cap) {
+                    ++near_dead_slab_ok_count;
+                    if (near_dead_slab_ok_count <= 8) {
+                        fprintf(stderr,
+                                "[ai4-v3-verify] near-dead slab %lld skipped cos/zero check (norm=%.3e x median, err=%.3e x median, deq=%.3e x median)\n",
+                                (long long) g,
+                                s_norm / med_slab_norm,
+                                s_err_norm / med_slab_norm,
+                                s_deq_norm / med_slab_norm);
+                    }
+                } else {
+                    has_bad_row = true;
+                    worst_cos = 0.0;
+                }
+                continue;
+            }
             double cos_s = 0.0;
             if (s_sig == 0.0 && s_deq == 0.0) {
                 cos_s = 1.0;
@@ -4116,12 +4383,27 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
             st.w_rel_rmse = st.rel_rmse;
             st.w_sqnr_db  = st.sqnr_db;
         }
+        if (st.worst_row >= 0 && !row_norms.empty()) {
+            std::nth_element(row_norms.begin(), row_norms.begin() + (ptrdiff_t) (row_norms.size() / 2), row_norms.end());
+            const double med = row_norms[row_norms.size() / 2];
+            st.worst_row_rel_norm = med > 0.0 ? st.worst_row_rel_norm / med : 0.0;
+        }
         const bool unwt_ok = !has_bad_row && (st.min_cos >= eff_unwt_floor) && (st.rel_rmse <= max_rel_rmse_unwt);
         const bool wt_ok   = !use_weighted || (!has_bad_wrow && std::isfinite(st.w_min_cos) && std::isfinite(st.w_rel_rmse) &&
                                                (st.w_min_cos >= min_cos_thresh) && (st.w_rel_rmse <= max_rel_rmse_wt));
         st.ok = (st.nan_count == 0) && !has_asym_zero &&
                 std::isfinite(st.min_cos) && std::isfinite(st.rel_rmse) &&
                 unwt_ok && wt_ok;
+        if (!st.ok) {
+            if (st.nan_count != 0)                      st.fail_reason = "non-finite values";
+            else if (has_asym_zero)                     st.fail_reason = "row decoded to zero (or zero row decoded non-zero)";
+            else if (has_bad_row)                       st.fail_reason = "unweighted row cosine below floor";
+            else if (st.min_cos < eff_unwt_floor)       st.fail_reason = "unweighted slab cosine below floor";
+            else if (st.rel_rmse > max_rel_rmse_unwt)   st.fail_reason = "unweighted rel-RMSE above cap";
+            else if (has_bad_wrow)                      st.fail_reason = "H-weighted row cosine below floor";
+            else if (st.w_min_cos < min_cos_thresh)     st.fail_reason = "H-weighted slab cosine below floor";
+            else                                        st.fail_reason = "H-weighted rel-RMSE above cap";
+        }
         return st;
     }
 

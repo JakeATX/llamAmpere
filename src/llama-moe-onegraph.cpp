@@ -423,9 +423,11 @@ llama_moe_og::~llama_moe_og() {
     }
     llama_moe_og_verify_log_summary(verify_stats);
     if (n_records.load() > 0) {
-        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags, %llu of %llu routes masked (skipped or staged)\n",
+        const uint64_t n_skip_drop = ring ? ggml_moe_og_load_acq(&ring->n_skip_dropped) : 0;
+        LLAMA_LOG_INFO("llama_moe_og: [ONEGRAPH] %llu lookups served, %llu released a waiting GPU, %llu reader lags, %llu of %llu routes masked (cross-bucket, prefetch, or skip), %llu dropped by OG skip\n",
                 (unsigned long long) n_records.load(), (unsigned long long) n_waits.load(), (unsigned long long) n_lag.load(),
-                (unsigned long long) n_masked, (unsigned long long) n_routes);
+                (unsigned long long) n_masked, (unsigned long long) n_routes,
+                (unsigned long long) n_skip_drop);
     }
     for (void * p : pinned) {
         unpin(p);

@@ -3,7 +3,7 @@
 // 2. Pre-expert-budget reservation across --latent-fmt auto|ai65nl|ai8h|bf16|off (M3/M4 strictness)
 // 3. Dimensionally sound layer-normalized ranking (reproducing G1..G4 balanced picks vs raw G2=0 / G4>70%)
 // 4. Cache-miss-aware M5 expert allocation (S4a vs 3.4, gate^2, up/down) + B2/M6/M7/M9/M11/M12/M13/M14/perf
-// 5. Production format allowlist blocking 114/117/130 everywhere while keeping 151 (AI8H) allowed (B1)
+// 5. Production format allowlist blocking retired formats while keeping 151 (AI8H) allowed (B1)
 // 6. Fail-closed CLI end-to-end regressions (B1/B3/M5/M10/M14/M15 + meaningful optional promotions)
 
 #include "amp_cal_format.h"
@@ -1981,12 +1981,12 @@ static void test_cache_miss_aware_allocator_and_adversarial_math() {
 }
 
 // -------------------------------------------------------------------------------------------------
-// 5. Production format allowlist (114/117/130 blocked by default; 151 AI8H allowed; --allow-exp-formats)
+// 5. Production format allowlist (114/130/151 allowed on aligned shapes; --allow-exp-formats)
 // -------------------------------------------------------------------------------------------------
 static void test_format_allowlist_114_117_130_vs_151() {
     // Centralized policy table:
     // - 130 (AIT4_U2_512): QUALIFIED when K % 512 == 0, DEAD when K % 512 != 0 (never degrades to 117!)
-    // - 113..121 (114 AIT5_U, 115 AIT2_U, 116 AIT3_U, 117 AIT4_U, 118 AIF25_U, 121 AIT2P_U):
+    // - 113, 115..121 (115 AIT2_U, 116 AIT3_U, 117 AIT4_U, 118 AIF25_U, 121 AIT2P_U):
     // DEAD on non-Inkling arches, EXPERIMENTAL (opt-in) on inkling2.
     // - 151 (AI8H), 131 (AI65NL), 155/156 (AIF25_V3/_128), 157/158 (AIF35_V3/_128), MXFP4: QUALIFIED.
     check(amp::amp_fmt_policy(GGML_TYPE_AIT4_U2_512, "qwen2", 4096) == amp::AMP_FMT_QUALIFIED,
@@ -2007,29 +2007,38 @@ static void test_format_allowlist_114_117_130_vs_151() {
           "133 (AIT4V_U2_512) is QUALIFIED on muse-glimmer at K=19968");
     check(amp::amp_fmt_policy(GGML_TYPE_AIT4V_U2_512, "muse-glimmer", 768) == amp::AMP_FMT_DEAD,
           "133 (AIT4V_U2_512) is DEAD at K=768 (% 512 != 0)");
-    for (ggml_type dead_t : { GGML_TYPE_AIT2P, GGML_TYPE_AIT5_U, GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U,
-                              GGML_TYPE_AIT4_U, GGML_TYPE_AIF25_U, GGML_TYPE_AIT2P_U }) {
+    for (ggml_type dead_t : { GGML_TYPE_AIT2P, GGML_TYPE_AIT2_U, GGML_TYPE_AIT3_U,
+                              GGML_TYPE_AIF25_U, GGML_TYPE_AIT2P_U }) {
         check(amp::amp_fmt_policy(dead_t, "nemochonk", 768) == amp::AMP_FMT_DEAD,
               std::string("dead format ") + ggml_type_name(dead_t) + " blocked on non-Inkling");
         check(amp::amp_fmt_policy(dead_t, "inkling2", 768) == amp::AMP_FMT_EXPERIMENTAL,
               std::string("dead format ") + ggml_type_name(dead_t) + " is Inkling-only experimental override");
     }
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT4_U, "nemochonk", 768) == amp::AMP_FMT_QUALIFIED,
+          "117 (AIT4_U) is QUALIFIED at non-512 K=768 (% 128 == 0)");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT4_U, "nemochonk", 1024) == amp::AMP_FMT_DEAD,
+          "117 (AIT4_U) stays DEAD at K=1024 (% 512 == 0) on non-Inkling");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT4_U, "inkling2", 1024) == amp::AMP_FMT_EXPERIMENTAL,
+          "117 (AIT4_U) is Inkling-only experimental override at K=1024 (% 512 == 0)");
+    check(amp::amp_fmt_policy(GGML_TYPE_AIT5_U, "", 768) == amp::AMP_FMT_QUALIFIED, "114 (AIT5_U) is QUALIFIED at K=768");
     check(amp::amp_fmt_policy(GGML_TYPE_AI8H, "nemochonk", 768) == amp::AMP_FMT_QUALIFIED, "151 (AI8H) is QUALIFIED");
     check(amp::amp_fmt_policy(GGML_TYPE_AI65NL, "nemochonk", 768) == amp::AMP_FMT_QUALIFIED, "AI65NL is QUALIFIED");
     check(amp::amp_fmt_policy(GGML_TYPE_AIF25_V3, "nemochonk", 768) == amp::AMP_FMT_QUALIFIED, "AIF25_V3 is QUALIFIED");
     check(amp::amp_fmt_policy(GGML_TYPE_MXFP4, "nemochonk", 768) == amp::AMP_FMT_QUALIFIED, "MXFP4 is QUALIFIED");
 
-    // Post-redirect policy enforcement: 115/116/117 NEVER leak on K = 768, 1152, 2304, and blocked 4-bit
-    // requests return GGML_TYPE_COUNT (fail loudly) instead of silently upsizing to AI65NL/Q6_K/Q8_0!
+    // Post-redirect policy enforcement: 115/116 NEVER leak on K = 768, 1152, 2304; 117 (AIT4_U) is the
+    // qualified non-512 4-bit rung at K % 128 == 0 && K % 512 != 0 (never silently upsizes to AI65NL/Q6_K/Q8_0).
     for (int64_t badK : { 768LL, 1152LL, 2304LL }) {
         check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT2_U2_512, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_COUNT,
               "K=" + std::to_string(badK) + " AIT2_U2_512 never leaks dead 115 (AIT2_U)");
         check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT3_U2_512, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_COUNT,
               "K=" + std::to_string(badK) + " AIT3_U2_512 never leaks dead 116 (AIT3_U)");
-        check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_COUNT,
-              "K=" + std::to_string(badK) + " AIT4_U2_512 never leaks dead 117 or silently upsizes to 6.625");
-        check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_COUNT,
-              "K=" + std::to_string(badK) + " dead AIT4_U returns GGML_TYPE_COUNT (never silently upsizes)");
+        check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_AIT4_U,
+              "K=" + std::to_string(badK) + " AIT4_U2_512 resolves to qualified non-512 AIT4_U");
+        check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4V_U2_512, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_AIT4_U,
+              "K=" + std::to_string(badK) + " AIT4V_U2_512 resolves to qualified non-512 AIT4_U");
+        check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U, badK, 3072, 1, GGML_TYPE_BF16, false, "qwen4exp") == GGML_TYPE_AIT4_U,
+              "K=" + std::to_string(badK) + " non-512 AIT4_U is qualified");
         check(amp::amp_resolve_compatible_type(GGML_TYPE_AIT4_U2_512, badK, 3072, 1, GGML_TYPE_BF16, true, "inkling2") == GGML_TYPE_AIT4_U,
               "K=" + std::to_string(badK) + " Inkling + allow_exp_formats preserves AIT4_U2_512 -> AIT4_U override");
     }
@@ -2066,7 +2075,7 @@ static void test_format_allowlist_114_117_130_vs_151() {
         check(found_mid_rung, "default ladder has a qualified rung in (3.6, 6.6) bpw (AIT4_U2_512) at K=" + std::to_string(denseK));
     }
 
-    // Verify zero dead formats 113..121 leak on K=768/1152/2304 mixed shapes under default flags
+    // Verify zero retired formats leak on K=768/1152/2304 mixed shapes under default flags
     {
         std::vector<amp::AmpAllocTensorInfo> ts;
         std::vector<amp::AmpProbeRecord> prs;
@@ -2090,7 +2099,7 @@ static void test_format_allowlist_114_117_130_vs_151() {
         check(r_prod.ok, "unaligned K=768/1152/2304 allocation succeeds with zero dead leaks");
         for (const auto & kv : r_prod.target_types) {
             const int tid = (int) kv.second;
-            check(!(tid >= 113 && tid <= 121), "no dead format 113..121 (incl. 115/116/117) leaked on " + kv.first);
+            check(!(tid >= 113 && tid <= 121 && tid != 114), "no retired format (incl. 115/116/117) leaked on " + kv.first);
         }
     }
 
@@ -2458,9 +2467,9 @@ static void test_fail_closed_guards_and_cli(const std::string & self_exe) {
         const std::string b2_txt = read_file_str(lb2);
         if (rc_b2 != 0) fprintf(stderr, "  [diag b2_prod.log rc=%d]:\n%s\n", rc_b2, b2_txt.c_str());
         check(rc_b2 == 0 &&
-              b2_txt.find("ait4_u ") == std::string::npos && b2_txt.find("ait5_u") == std::string::npos &&
+              b2_txt.find("ait4_u ") == std::string::npos &&
               b2_txt.find("ait2_u ") == std::string::npos && b2_txt.find("ait3_u ") == std::string::npos,
-              "static B2 split (--bpw 3.5 --moe-bucket-split 0.25) emits zero dead 114/115/116/117 formats (qualified AIT4_U2_512 allowed on K%512==0)");
+              "static B2 split (--bpw 3.5 --moe-bucket-split 0.25) emits zero dead 115/116/117 formats (qualified AIT4_U2_512 allowed on K%512==0)");
         check(run_cmd(Q + " -m " + q(qwen_m) + " --cal " + q(qwen_cal) +
                       " --bpw 3.5 --moe-bucket-split 0.25 --moe-bucket-hot-type ait4_u --no-fold --cpu-only -t 2 --dry-run > " + q(lb2_ov) + " 2>&1") != 0 &&
               read_file_str(lb2_ov).find("113-121") != std::string::npos,
@@ -2665,7 +2674,7 @@ static void test_fail_closed_guards_and_cli(const std::string & self_exe) {
                   "M5-R3: 2x8256 experts (b_max_steps=257 > 256 large-search branch) finds exact step-257 ceiling");
         }
 
-        // Existing AIT4_U (ID 117) source tensor MUST be blocked from verbatim passthrough on non-Inkling, and Inkling override requires --allow-exp-formats
+        // Existing AIT4_U (ID 117) source tensor at K % 512 == 0 MUST be blocked from verbatim passthrough on non-Inkling, and Inkling override requires --allow-exp-formats
         {
             const fs::path exp_src_m = work / "src_ait4u.gguf", exp_ink_m = work / "src_ait4u_ink.gguf";
             for (const auto & pair : std::vector<std::pair<fs::path, const char *>>{ { exp_src_m, "nemochonk" }, { exp_ink_m, "inkling2" } }) {
@@ -2676,16 +2685,16 @@ static void test_fail_closed_guards_and_cli(const std::string & self_exe) {
                 gguf_set_val_u32(g, (std::string(pair.second) + ".block_count").c_str(), 1u);
                 ggml_tensor * t0 = ggml_new_tensor_2d(c, GGML_TYPE_BF16, 512, 64);   ggml_set_name(t0, "token_embd.weight");          std::memset(t0->data, 0, ggml_nbytes(t0)); gguf_add_tensor(g, t0);
                 ggml_tensor * t1 = ggml_new_tensor_2d(c, GGML_TYPE_BF16, 512, 64);   ggml_set_name(t1, "output.weight");              std::memset(t1->data, 0, ggml_nbytes(t1)); gguf_add_tensor(g, t1);
-                ggml_tensor * t2 = ggml_new_tensor_2d(c, GGML_TYPE_AIT4_U, 256, 512); ggml_set_name(t2, "blk.0.ffn_latent_up.weight"); std::memset(t2->data, 0, ggml_nbytes(t2)); gguf_add_tensor(g, t2);
+                ggml_tensor * t2 = ggml_new_tensor_2d(c, GGML_TYPE_AIT4_U, 512, 512); ggml_set_name(t2, "blk.0.ffn_latent_up.weight"); std::memset(t2->data, 0, ggml_nbytes(t2)); gguf_add_tensor(g, t2);
                 gguf_write_to_file(g, pair.first.string().c_str(), /*only_meta=*/false);
                 gguf_free(g); ggml_free(c);
             }
             const fs::path l_blk = work / "b1_src117_blk.log", l_ok = work / "b1_src117_ok.log";
             check(run_cmd(Q + " -m " + q(exp_src_m) + " --no-cal --allow-unweighted --allow-flat-sens --bpw 4.5 --latent-fmt off --no-fold --cpu-only -t 2 --dry-run > " + q(l_blk) + " 2>&1") != 0 &&
                   read_file_str(l_blk).find("113-121") != std::string::npos,
-                  "existing AIT4_U (117) source tensor refused from verbatim output on non-Inkling");
+                  "existing AIT4_U (117) K=512 source tensor refused from verbatim output on non-Inkling");
             check(run_cmd(Q + " -m " + q(exp_ink_m) + " --no-cal --allow-unweighted --allow-flat-sens --bpw 4.5 --latent-fmt off --allow-exp-formats --no-fold --cpu-only -t 2 --dry-run > " + q(l_ok) + " 2>&1") == 0,
-                  "Inkling arch + --allow-exp-formats explicitly unlocks existing AIT4_U (117) source tensor");
+                  "Inkling arch + --allow-exp-formats explicitly unlocks existing AIT4_U (117) K=512 source tensor");
         }
 
         // [M4-R2 CLI] Unobserved F16 latent tensor (not in .ampcal topology!) MUST fail under --latent-fmt bf16!
@@ -2778,17 +2787,17 @@ static void test_fail_closed_guards_and_cli(const std::string & self_exe) {
               read_file_str(work / "p_dup.log").find("conflicting duplicate") != std::string::npos,
               "M14: llama-m5-plan rejects conflicting duplicate measured probes");
 
-        // Dead tiers ait4m/ait3m/ait2m refused in llama-m5-plan (--cold & --uniform-tier), and aif35 guarded unless --allow-aif35-experts
-        const fs::path p_exp = work / "p_ait4m.m5plan", l_exp1 = work / "p_ait4m_blk.log", l_aif35_blk = work / "p_aif35_blk.log", l_aif35_ok = work / "p_aif35_ok.log";
+        // Dead tiers ait3m/ait2m refused in llama-m5-plan (--cold & --uniform-tier), non-512 ait4m allowed (AIT4_U on K=768, AIT4_U2_512 on K=512), and aif35 guarded unless --allow-aif35-experts
+        const fs::path p_exp = work / "p_ait4m.m5plan", l_exp1 = work / "p_ait4m_ok.log", l_aif35_blk = work / "p_aif35_blk.log", l_aif35_ok = work / "p_aif35_ok.log";
         check(run_cmd(P + " --topk 1 -m " + q(model) + " --cal " + q(cal_ok) +
-                      " --hot mx4 --cold ait4m --expert-bits 4.22 --err-synthetic-fallback --out " + q(p_exp) + " > " + q(l_exp1) + " 2>&1") != 0 &&
-              read_file_str(l_exp1).find("113-121") != std::string::npos,
-              "llama-m5-plan refuses dead --cold ait4m (uses dead 117 AIT4_U)");
+                      " --hot mx4 --cold ait4m --expert-bits 4.22 --err-synthetic-fallback --out " + q(p_exp) + " > " + q(l_exp1) + " 2>&1") == 0,
+              "llama-m5-plan accepts qualified non-512 --cold ait4m (AIT4_U on K=768, AIT4_U2_512 on K=512)");
         check(run_cmd(P + " --topk 1 -m " + q(model) + " --cal " + q(cal_ok) +
-                      " --hot mx4 --cold ait3m --expert-bits 3.50 --err-synthetic-fallback --out " + q(work / "p_ait3m.m5plan") + " > " + q(work / "p_ait3m_blk.log") + " 2>&1") != 0,
+                      " --hot mx4 --cold ait3m --expert-bits 3.50 --err-synthetic-fallback --out " + q(work / "p_ait3m.m5plan") + " > " + q(work / "p_ait3m_blk.log") + " 2>&1") != 0 &&
+              read_file_str(work / "p_ait3m_blk.log").find("113-121") != std::string::npos,
               "llama-m5-plan refuses dead --cold ait3m (uses dead 116 AIT3_U)");
-        check(run_cmd(P + " -m " + q(model) + " --uniform-tier ait4m --uniform-plan-out " + q(work / "u_ait4m.plan") + " > " + q(work / "u_ait4m_blk.log") + " 2>&1") != 0,
-              "llama-m5-plan refuses dead --uniform-tier ait4m");
+        check(run_cmd(P + " -m " + q(model) + " --uniform-tier ait3m --uniform-plan-out " + q(work / "u_ait3m.plan") + " > " + q(work / "u_ait3m_blk.log") + " 2>&1") != 0,
+              "llama-m5-plan refuses dead --uniform-tier ait3m");
         check(run_cmd(P + " --topk 1 -m " + q(model) + " --cal " + q(cal_ok) +
                       " --hot mx4 --cold aif35 --expert-bits 3.90 --err-synthetic-fallback --out " + q(work / "p_aif35.m5plan") + " > " + q(l_aif35_blk) + " 2>&1") != 0 &&
               read_file_str(l_aif35_blk).find("--allow-aif35-experts") != std::string::npos,

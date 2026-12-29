@@ -2,6 +2,7 @@
 #include "amp_global_alloc.h"
 #include "amp_cal_engine.h"
 #include "amp_default_calib.h"
+#include "amp_floor_meter.h"
 #include "amp_graph_inspect.h"
 #include "amp_portability.h"
 #include "amp_tmask.h"
@@ -10,7 +11,12 @@
 #include "ai4_v3_encode.h"
 #include "common.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-s4g64-impl.h"
 #include "ggml-backend.h"
+#include "ggml-fa-kqpos.h"
+#include "ggml-impl.h"
+#include "ggml-pos-mask.h"
+#include "ggml-s4g64.h"
 #include "ggml-tree1seq.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -27,6 +33,9 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <mutex>
 #include <numeric>
 #include <set>
@@ -759,9 +768,9 @@ static bool dequantize_weight_rows_f32(
     out_f32.resize((size_t) n_rows * (size_t) K);
     const int nt = std::max(1, n_threads);
 
-    // Handle AmpInt+ v3 slab16 types (AIT2/2P/3/4/5, AIF25_V3, AI65NL, AI8H) via unified ggml_ai4_dequantize_slab!
-    if (ai4_v3_is_slab16_decode_type(w->type)) {
-        const size_t slab_b = ggml_ai4_slab_nbytes(w->type, K);
+    if (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64) {
+        const bool s4 = w->type == GGML_TYPE_S4G64;
+        const size_t slab_b = s4 ? ggml_s4g64_slab_nbytes(K) : ggml_ai4_slab_nbytes(w->type, K);
         if (slab_b == 0 || (M % 16) != 0) return false;
         const size_t slice_b = (size_t) (M / 16) * slab_b;
         const size_t exp_stride = (E > 1 && w->nb[2] >= slice_b) ? w->nb[2] : slice_b;
@@ -773,12 +782,16 @@ static bool dequantize_weight_rows_f32(
 
         std::vector<uint8_t> raw(read_b);
         ggml_backend_tensor_get(w, raw.data(), byte_off, read_b);
+        auto decode = [&](int64_t g, float * dst) {
+            return s4 ? ggml_s4g64_dequantize_slab(raw.data(), K, g - g0, dst)
+                      : ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, dst);
+        };
 
         const int use_t = (nt > 1 && n_slabs >= 16) ? std::min<int>(nt, (int) n_slabs) : 1;
         if (use_t == 1) {
             std::vector<float> slab_f32((size_t) 16 * (size_t) K);
             for (int64_t g = g0; g < g1; ++g) {
-                if (!ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data())) return false;
+                if (!decode(g, slab_f32.data())) return false;
                 for (int r = 0; r < 16; ++r) {
                     const int64_t gr = g * 16 + r;
                     if (gr < row_start || gr >= row_start + n_rows) continue;
@@ -798,7 +811,7 @@ static bool dequantize_weight_rows_f32(
             workers.emplace_back([&, tid, s0, s1]() {
                 std::vector<float> slab_f32((size_t) 16 * (size_t) K);
                 for (int64_t g = s0; g < s1; ++g) {
-                    if (!ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, slab_f32.data())) {
+                    if (!decode(g, slab_f32.data())) {
                         ok_flags[(size_t) tid] = 0u;
                         return;
                     }
@@ -870,6 +883,46 @@ static bool dequantize_weight_rows_f32(
             workers.emplace_back(deq_range, r0, r1);
         }
         for (auto & th : workers) th.join();
+    }
+    return true;
+}
+
+// [HILO] activation VJP of one expert slice of a row-split weight: G_in [T, K] += G_out [T, m_logical] @ W [m_logical, K],
+// where packed row p of .hi then .lo holds logical row perm[p] (-1: padding). The tiers are frozen weights: no weight gradient.
+static bool hilo_mul_mat_bwd_f32(
+        const ggml_tensor * w_hi, const ggml_tensor * w_lo, const int32_t * perm, int64_t m_logical, int64_t expert_idx,
+        const float * g_out, int64_t T, float * g_in, bool use_cuda, int n_threads) {
+    constexpr int64_t kRowBlk = 8192;
+    const int64_t K = w_hi->ne[0];
+    std::vector<float> w_blk, g_blk;
+    int64_t p_base = 0;
+    for (const ggml_tensor * w : { w_hi, w_lo }) {
+        const int64_t m = w->ne[1];
+        for (int64_t r0 = 0; r0 < m; r0 += kRowBlk) {
+            const int64_t mr = std::min<int64_t>(kRowBlk, m - r0);
+            if (!dequantize_weight_rows_f32(w, r0, mr, expert_idx, w_blk, n_threads)) return false;
+            g_blk.assign((size_t) T * (size_t) mr, 0.0f);
+            const int32_t * pp = perm + p_base + r0;
+            for (int64_t t = 0; t < T; ++t) {
+                const float * gt = g_out + (size_t) t * (size_t) m_logical;
+                float * dst = g_blk.data() + (size_t) t * (size_t) mr;
+                for (int64_t j = 0; j < mr; ++j) {
+                    if (pp[j] >= 0 && pp[j] < m_logical) dst[j] = gt[pp[j]];
+                }
+            }
+            bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+            if (use_cuda && T * mr * K >= 65536LL) {
+                gpu_ok = amp_yaqa_cuda_gemm_nn(g_blk.data(), T, mr, w_blk.data(), K, g_in, /*accumulate=*/true);
+            }
+#else
+            (void) use_cuda;
+#endif
+            if (!gpu_ok) {
+                matmul_cpu_nn(g_blk.data(), T, mr, w_blk.data(), K, g_in, /*accumulate=*/true, n_threads);
+            }
+        }
+        p_base += m;
     }
     return true;
 }
@@ -1061,13 +1114,6 @@ static inline float rope_yarn_ramp_f(float low, float high, int64_t i0) {
     return 1.0f - std::clamp(y, 0.0f, 1.0f);
 }
 
-static inline void rope_yarn_corr_dims_f(int n_dims, int n_ctx_orig, float freq_base, float beta_fast, float beta_slow, float dims[2]) {
-    const float start = std::floor((float) n_dims * std::log((float) std::max(1, n_ctx_orig) / (beta_fast * 2.0f * 3.14159265358979323846f)) / (2.0f * std::log(freq_base)));
-    const float end   = std::ceil((float) n_dims * std::log((float) std::max(1, n_ctx_orig) / (beta_slow * 2.0f * 3.14159265358979323846f)) / (2.0f * std::log(freq_base)));
-    dims[0] = std::max(0.0f, start);
-    dims[1] = std::min((float) (n_dims - 1), end);
-}
-
 static inline void rope_yarn_cs(
         float theta_extrap, float freq_scale, const float corr_dims[2], int64_t i0,
         float ext_factor, float mscale, float & c_out, float & s_out) {
@@ -1109,6 +1155,13 @@ struct TapeNode {
     std::vector<int32_t> aux_i32;   // Optional leaf tensor (e.g. ROPE pos, MUL_MAT_ID ids, GET_ROWS ids)
     std::vector<int64_t> aux_i64;   // Optional leaf tensor (e.g. SET_ROWS row indices)
 };
+
+// One actionable message for every strict-tape failure: which op, why, and what the user can do.
+static std::string amp_tape_strict_drop_msg(const std::string & op, const char * reason, size_t n_nodes = 1) {
+    return "reverse tape cannot differentiate op " + op + (reason ? std::string(" (") + reason + ")" : std::string()) +
+           " and would drop a non-zero gradient (" + std::to_string(n_nodes) + " node(s)); --yaqa does not support this "
+           "architecture yet. Encode without --yaqa, or pass --allow-partial-tape to accept partial (biased) factors";
+}
 
 template <typename Fn>
 static inline void parallel_for_range(int n_threads, int64_t n_items, int64_t min_par, Fn && fn) {
@@ -1260,6 +1313,7 @@ static inline float gelu_deriv_f(float x) {
 
 struct AmpReverseTape::Impl {
     bool                            recording           = false;
+    bool                            polish_mode         = false;
     bool                            use_cuda            = false;
     bool                            enable_gdn_grad     = true;
     bool                            strict_unhandled    = false;
@@ -1277,6 +1331,7 @@ struct AmpReverseTape::Impl {
     bool                            profile_first_seq   = false;
     int32_t                         seq_call_count      = 0;
     std::unordered_set<int>         warned_dropped_ops;
+    std::string                     first_dropped_op;    // op name + reason of the first dropped non-zero gradient
     struct CaptureProfile {
         std::vector<ggml_op> ops;
         std::vector<int64_t> nels;
@@ -1285,20 +1340,17 @@ struct AmpReverseTape::Impl {
     static constexpr uint8_t CAP_NEED_VAL = 1u;
     static constexpr uint8_t CAP_NEED_AUX = 2u;
 
-    // Attention masks larger than this many elements are NOT captured, and the FLASH_ATTN_EXT backward then runs
-    // without a mask. For a sparse-attention model (NemoChonk: top-2048 of the context, selected per query) that means a dense
-    // gradient. T queries x kv_len must stay under this, or raise it with AMP_YAQA_MAX_MASK_ELEMS (4 bytes per element host RAM
-    // per sparse layer node). Default unchanged.
+    // Bound the decoded mask, including padded query rows and head planes.
     int64_t                         max_mask_elems      = [] {
         const char * e = std::getenv("AMP_YAQA_MAX_MASK_ELEMS");
         const long long v = e ? std::atoll(e) : 0;
         return v > 0 ? (int64_t) v : (int64_t) 8388608;
     }();
-    // AMP_YAQA_REQUIRE_MASK=1 (set by llama-amp-quantize for NemoChonk): a supplied attention mask that was NOT captured
+    // AMP_YAQA_REQUIRE_MASK=1 (set by llama-amp-quantize when the model has sparse-attention indexer tensors): a supplied attention mask that was NOT captured
     // (too many elements) is an error in strict mode instead of a silent dense-attention gradient. Off by default because for plain
     // causal attention the null-mask path is exact (causality comes from pos_offset).
     bool                            require_mask        = [] { const char * e = std::getenv("AMP_YAQA_REQUIRE_MASK"); return e && e[0] == '1'; }();
-    // AMP_YAQA_M5_OPS=1: LayerNorm backward and left-pad PAD backward. Off = the exact previous behaviour (LayerNorm unhandled, PAD slices from 0).
+    // YAQA can opt into LayerNorm and left padding. Polish always uses both handlers.
     bool                            m5_ops              = [] { const char * e = std::getenv("AMP_YAQA_M5_OPS"); return e && e[0] == '1'; }();
     double                          cb_d2h_ms           = 0.0;
     int32_t                         cap_nodes_taken     = 0;
@@ -1336,6 +1388,21 @@ struct AmpReverseTape::Impl {
         return true;
     }
 
+    bool skip_projection(const TapeNode & nd) const {
+        if (!skip_lm_head_capture || (nd.op != GGML_OP_MUL_MAT && nd.op != GGML_OP_MUL_MAT_HILO) || nd.ne[0] < n_vocab) return false;
+        const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
+        if (!w) return false;
+        const auto name = GraphInspector::canonical_tensor_name(w->name);
+        return name == "output.weight" || name == "token_embd.weight" ||
+               name == "output.weight.hi" || name == "token_embd.weight.hi";
+    }
+
+    void reset_nodes() {
+        nodes.clear();
+        ptr_to_idx.clear();
+        name_to_idx.clear();
+        sched_copies_bridged = 0;
+    }
     const std::vector<float> * get_val(const ggml_tensor * p, int64_t ne_out[4]) {
         if (!p) return nullptr;
         auto it = ptr_to_idx.find(p);
@@ -1426,11 +1493,22 @@ void AmpReverseTape::clear_weight_cache() {
 #endif
 }
 
+void AmpReverseTape::set_polish_mode(bool enable) {
+    impl_->polish_mode = enable;
+    impl_->cap_profiles.clear();
+    if (enable && !std::getenv("AMP_YAQA_MAX_MASK_ELEMS")) impl_->max_mask_elems = 16777216;
+}
+
+bool AmpReverseTape::unfused_callback(struct ggml_tensor * t, bool ask, void *) {
+    return !ask || (t && t->op != GGML_OP_NONE);
+}
+
 bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user_data) {
     auto * self = reinterpret_cast<AmpReverseTape *>(user_data);
-    if (!self || !self->impl_ || !self->impl_->recording || !t) return false;
+    if (!self || !self->impl_ || !t) return false;
 
     auto & imp = *self->impl_;
+    if (!imp.recording) return imp.polish_mode && unfused_callback(t, ask, user_data);
     if (ask) {
         if (t->op == GGML_OP_NONE) return false;
         std::lock_guard<std::mutex> lock(imp.mu);
@@ -1485,17 +1563,13 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
         }
         const auto & nd = imp.nodes[idx];
         const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
-        if (imp.skip_lm_head_capture) {
-            const bool is_lm_head_out = (nd.op == GGML_OP_MUL_MAT) &&
-                ((imp.n_vocab > 0) ? (nd.ne[0] == imp.n_vocab) : (nd.ne[0] >= 32768));
-            if (is_lm_head_out) return false;
-        }
+        if (imp.skip_projection(nd)) return imp.polish_mode;
 
         if (imp.active_cap_prof &&
             idx < imp.active_cap_prof->ops.size() &&
             imp.active_cap_prof->ops[idx] == nd.op &&
             imp.active_cap_prof->nels[idx] == nel) {
-            return imp.active_cap_prof->mask[idx] != 0;
+            return imp.polish_mode || imp.active_cap_prof->mask[idx] != 0;
         }
         return true;
     }
@@ -1505,6 +1579,7 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     if (it == imp.ptr_to_idx.end()) return true;
     const size_t idx = it->second;
     auto & nd = imp.nodes[idx];
+    if (imp.skip_projection(nd)) return true;
     const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
 
     uint8_t want = Impl::CAP_NEED_VAL | Impl::CAP_NEED_AUX;
@@ -1515,6 +1590,7 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
         want = imp.active_cap_prof->mask[idx];
     }
 
+    if (!want) return true;
     const auto cb_t0 = std::chrono::steady_clock::now();
     ++imp.cap_nodes_taken;
     ggml_backend_buffer_t tbuf = tensor_backing_buffer(t);
@@ -1554,6 +1630,8 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
             if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32);
         } else if (nd.op == GGML_OP_MUL_MAT_ID && t->src[2]) {
             capture_tensor_i32(t->src[2], nd.aux_i32);
+        } else if (nd.op == GGML_OP_MUL_MAT_HILO_ID && t->src[3]) {
+            capture_tensor_i32(t->src[3], nd.aux_i32);
         } else if (nd.op == GGML_OP_GET_ROWS && t->src[1]) {
             capture_tensor_i32(t->src[1], nd.aux_i32);
         } else if (nd.op == GGML_OP_ADD_ID && t->src[2]) {
@@ -1562,9 +1640,60 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
             if (t->src[1]) capture_tensor_f32(t->src[1], nd.aux_f32);
             if (t->src[2]) capture_tensor_f32(t->src[2], nd.aux_f32_2);
         } else if (nd.op == GGML_OP_FLASH_ATTN_EXT && t->src[3]) {
-            if (ggml_nelements(t->src[3]) <= imp.max_mask_elems &&
-                (t->src[3]->type == GGML_TYPE_F32 || t->src[3]->type == GGML_TYPE_F16 || t->src[3]->type == GGML_TYPE_BF16)) {
-                capture_tensor_f32(t->src[3], nd.aux_f32);
+            const ggml_tensor * mask = t->src[3];
+            const int64_t kv = t->src[1]->ne[1];
+            if (ggml_flash_attn_ext_is_kqpos(t) || ggml_kqpos_input_is(mask)) {
+                if (kv > 0 && capture_tensor_i32(mask, nd.aux_i32) &&
+                    nd.aux_i32.size() >= (size_t) GGML_KQPOS_HDR) {
+                    ggml_pos_mask_params pm{};
+                    std::memcpy(&pm, nd.aux_i32.data(), sizeof(pm));
+                    const int64_t need_ints = (int64_t) GGML_KQPOS_HDR + ggml_pos_mask_desc_ints(pm);
+                    if (pm.n_kv == kv && pm.n_rows > 0 && pm.n_groups > 0 &&
+                        pm.n_rows <= imp.max_mask_elems / kv &&
+                        (int64_t) nd.aux_i32.size() >= need_ints) {
+                        nd.aux_f32.resize((size_t) ((int64_t) pm.n_rows * kv));
+                        ggml_pos_mask_fill_host(pm, nd.aux_i32.data() + GGML_KQPOS_HDR,
+                                                nd.aux_f32.data(), sizeof(float), /*packed=*/false);
+                    }
+                }
+            } else if (mask->type == GGML_TYPE_I32) {
+                // Packed 1-bit attention selection mask (e.g. QSA kq_mask_qsa: [n_kv/32, n_rows] I32, bit (j&31) of word (j>>5) == 1 -> 0.0f else -INFINITY).
+                const int64_t words = mask->ne[0];
+                const int64_t rows  = ggml_nrows(mask);
+                if (kv > 0 && words * 32 >= kv && rows > 0 && rows <= imp.max_mask_elems / kv &&
+                    capture_tensor_i32(mask, nd.aux_i32) && (int64_t) nd.aux_i32.size() == rows * words) {
+                    nd.aux_f32.resize((size_t) (rows * kv));
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const uint32_t * mw = reinterpret_cast<const uint32_t *>(nd.aux_i32.data() + (size_t) (r * words));
+                        float * dst = nd.aux_f32.data() + (size_t) (r * kv);
+                        for (int64_t j = 0; j < kv; ++j) {
+                            dst[(size_t) j] = ((mw[(size_t) (j >> 5)] >> (j & 31)) & 1u) ? 0.0f : -INFINITY;
+                        }
+                    }
+                    nd.aux_i32.clear();
+                    nd.aux_i32.shrink_to_fit();
+                }
+            } else {
+                const int64_t rows = ggml_nrows(mask);
+                if (kv > 0 && rows > 0 && rows <= imp.max_mask_elems / kv) {
+                    if (mask->type == GGML_TYPE_I32 && mask->ne[0] == (kv + 31) / 32 && capture_tensor_i32(mask, nd.aux_i32)) {
+                        nd.aux_f32.resize((size_t) (rows * kv));
+                        for (int64_t r = 0; r < rows; ++r) {
+                            for (int64_t j = 0; j < kv; ++j) {
+                                const uint32_t bits = (uint32_t) nd.aux_i32[(size_t) (r * mask->ne[0] + j / 32)];
+                                nd.aux_f32[(size_t) (r * kv + j)] = ((bits >> (j % 32)) & 1u) ? 0.0f : -INFINITY;
+                            }
+                        }
+                    } else if (mask->type == GGML_TYPE_I64 && mask->ne[0] == 1 && capture_tensor_i64(mask, nd.aux_i64)) {
+                        nd.aux_f32.assign((size_t) (rows * kv), -INFINITY);
+                        for (int64_t r = 0; r < rows; ++r) {
+                            const int64_t n = std::clamp<int64_t>(nd.aux_i64[(size_t) r], 0, kv);
+                            std::fill_n(nd.aux_f32.data() + r * kv, n, 0.0f);
+                        }
+                    } else if (mask->ne[0] == kv) {
+                        capture_tensor_f32(mask, nd.aux_f32, imp.max_mask_elems);
+                    }
+                }
             }
         } else if (nd.op == GGML_OP_SSM_CONV && t->src[1]) {
             if (ggml_nelements(t->src[1]) <= 8388608LL &&
@@ -1575,6 +1704,27 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     }
     imp.cb_d2h_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cb_t0).count();
     return true;
+}
+
+void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n) {
+    if (ops.empty()) return;
+    for (int64_t i = 0; i < n; ++i) {
+        // walk the chain backwards from the output value, recovering each op's input
+        double v = logits[i];
+        double m = 1.0;
+        for (size_t k = ops.size(); k-- > 0;) {
+            const AmpLogitPostOp & op = ops[k];
+            if (op.is_tanh) {
+                const double y = std::clamp(v, -1.0, 1.0);
+                m *= 1.0 - y * y;
+                v = std::atanh(std::clamp(y, -1.0 + 1e-15, 1.0 - 1e-15));
+            } else {
+                m *= (double) op.scale;
+                v = (op.scale != 0.0f) ? (v - (double) op.bias) / (double) op.scale : 0.0;
+            }
+        }
+        g[i] = (float) ((double) g[i] * m);
+    }
 }
 
 double AmpReverseTape::run_sequence_backward(
@@ -1614,10 +1764,7 @@ double AmpReverseTape::run_sequence_backward_draws(
 
     auto & imp = *impl_;
     const auto seq_t0 = std::chrono::steady_clock::now();
-    imp.nodes.clear();
-    imp.ptr_to_idx.clear();
-    imp.name_to_idx.clear();
-    imp.sched_copies_bridged = 0;
+    imp.reset_nodes();
     imp.small_weight_cache.clear();
     imp.pos_offset = 0;
     imp.cb_d2h_ms  = 0.0;
@@ -1689,14 +1836,27 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.used_mask.assign(imp.nodes.size(), 0u);
     ms_fwd = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
 
-    // Locate final lm_head MUL_MAT node (weight has ne[1] == n_vocab, or last MUL_MAT with ne[0] == n_vocab).
+    // Some heads compute a padded row count and retain only the first n_vocab logits.
     int lm_head_idx = -1;
-    const ggml_tensor * lm_head_w = nullptr;
+    const ggml_tensor * lm_head_w  = nullptr;
+    const ggml_tensor * lm_head_lo = nullptr;   // [HILO] row-split head: lm_head_w is its .hi tier
+    std::vector<int32_t> lm_head_perm;
     for (int i = (int) imp.nodes.size() - 1; i >= 0; --i) {
         const auto & nd = imp.nodes[(size_t) i];
-        if (nd.op == GGML_OP_MUL_MAT && nd.ne[0] == n_vocab && nd.ne[1] == n_tok) {
+        if (nd.op == GGML_OP_MUL_MAT_HILO && nd.ne[0] >= n_vocab && nd.ne[1] == n_tok) {
+            const ggml_tensor * hi = unwrap_weight_tensor(nd.src[0]);
+            const ggml_tensor * lo = unwrap_weight_tensor(nd.src[1]);
+            if (hi && lo && hi->ne[2] == 1 && hi->ne[3] == 1 && nd.src[3] && capture_tensor_i32(nd.src[3], lm_head_perm) &&
+                (int64_t) lm_head_perm.size() >= hi->ne[1] + lo->ne[1]) {
+                lm_head_idx = i;
+                lm_head_w   = hi;
+                lm_head_lo  = lo;
+                break;
+            }
+        }
+        if (nd.op == GGML_OP_MUL_MAT && nd.ne[0] >= n_vocab && nd.ne[1] == n_tok && nd.src[0] && !nd.src[0]->view_offs) {
             const ggml_tensor * w = unwrap_weight_tensor(nd.src[0]);
-            if (w && w->ne[1] == n_vocab) {
+            if (w && w->ne[1] >= nd.ne[0] && (nd.ne[0] == n_vocab || GraphInspector::canonical_tensor_name(w->name) == "output.weight")) {
                 lm_head_idx = i;
                 lm_head_w   = w;
                 break;
@@ -1708,6 +1868,61 @@ double AmpReverseTape::run_sequence_backward_draws(
         return -1.0;
     }
 
+    // The loss sees the post-processed logits but the streamed head VJP needs a gradient at the raw projection.
+    std::vector<AmpLogitPostOp> post_chain;
+    {
+        const ggml_tensor * cur = imp.nodes[(size_t) lm_head_idx].ptr;
+        for (size_t i = (size_t) lm_head_idx + 1; i < imp.nodes.size(); ++i) {
+            const auto & nd = imp.nodes[i];
+            bool reads_cur = false;
+            for (int s = 0; s < 10; ++s) reads_cur = reads_cur || (nd.src[s] == cur);
+            if (!reads_cur) continue;
+            const bool same_shape = nd.ne[0] == cur->ne[0] && nd.ne[1] * nd.ne[2] * nd.ne[3] == n_tok;
+            if (nd.src[0] == cur && ((same_shape && nd.op == GGML_OP_CONT) ||
+                    (nd.op == GGML_OP_VIEW && nd.view_offs == 0 && nd.ne[0] == n_vocab && nd.ne[1] == n_tok &&
+                     nd.nb[0] == cur->nb[0] && nd.nb[1] == cur->nb[1]))) {
+                cur = nd.ptr;
+                continue;
+            }
+            if (same_shape && nd.src[0] == cur && (nd.op == GGML_OP_MUL || nd.op == GGML_OP_ADD) &&
+                    nd.src[1] && ggml_is_scalar(nd.src[1])) {
+                int64_t shape[4];
+                const auto * scalar = imp.get_val(nd.src[1], shape);
+                if (!scalar || scalar->size() != 1) {
+                    if (err_out) *err_out = "missing scalar in logit post-processing";
+                    return -1.0;
+                }
+                AmpLogitPostOp op;
+                if (nd.op == GGML_OP_MUL) op.scale = scalar->front();
+                else op.bias = scalar->front();
+                post_chain.push_back(op);
+            } else if (same_shape && nd.op == GGML_OP_SCALE && nd.src[0] == cur) {
+                AmpLogitPostOp op;
+                std::memcpy(&op.scale, &nd.op_params[0], sizeof(float));
+                std::memcpy(&op.bias,  &nd.op_params[1], sizeof(float));
+                post_chain.push_back(op);
+            } else if (same_shape && nd.op == GGML_OP_UNARY && nd.src[0] == cur &&
+                       (ggml_unary_op) nd.op_params[0] == GGML_UNARY_OP_TANH) {
+                AmpLogitPostOp op;
+                op.is_tanh = true;
+                post_chain.push_back(op);
+            } else {
+                const std::string msg = std::string("unsupported op ") + ggml_op_name(nd.op) + " between lm_head and logits";
+                if (imp.strict_unhandled) {
+                    if (err_out) *err_out = msg;
+                    return -1.0;
+                }
+                if (imp.warned_dropped_ops.insert(-1).second) fprintf(stderr, "[amp-tape] WARNING: %s\n", msg.c_str());
+                break;
+            }
+            cur = nd.ptr;
+        }
+        if (cur->ne[0] != n_vocab) {
+            if (err_out) *err_out = "padded lm_head missing a prefix vocabulary view";
+            return -1.0;
+        }
+        if (!post_chain.empty() && std::getenv("AMP_TAPE_SKIP_POST_CHAIN")) post_chain.clear();
+    }
     // Optional early-stop index: when target_weights is non-empty, find earliest node referencing any target weight!
     int min_stop_idx = 0;
     if (!imp.target_weights.empty()) {
@@ -1741,7 +1956,7 @@ double AmpReverseTape::run_sequence_backward_draws(
     double total_loss_sum = 0.0;
     ggml_backend_buffer_t lm_buf = tensor_backing_buffer(lm_head_w);
     (void) lm_buf; // read only in CUDA builds
-    const ggml_tensor * lm_src1 = imp.nodes[(size_t) lm_head_idx].src[1];
+    const ggml_tensor * lm_src1 = imp.nodes[(size_t) lm_head_idx].src[lm_head_lo ? 2 : 1];
 
     for (int32_t draw_idx = 0; draw_idx < eff_draws; ++draw_idx) {
         const auto lm_t0 = std::chrono::steady_clock::now();
@@ -1750,7 +1965,7 @@ double AmpReverseTape::run_sequence_backward_draws(
 
         bool fused_gpu_lm_done = false;
 #ifdef GGML_USE_CUDA
-        if (eff_draws == 1 && imp.use_cuda && imp.cuda_targets_fn && lm_head_w->data && lm_buf) {
+        if (eff_draws == 1 && lm_head_w->ne[1] == n_vocab && post_chain.empty() && imp.use_cuda && imp.cuda_targets_fn && !lm_head_lo && lm_head_w->data && lm_buf) {
             AmpReverseTape::CudaLogitTargets ctargets;
             if (imp.cuda_targets_fn(n_tok, n_vocab, ctargets)) {
                 fused_gpu_lm_done = amp_yaqa_cuda_logit_grad_and_lm_head(
@@ -1806,10 +2021,41 @@ double AmpReverseTape::run_sequence_backward_draws(
                 }
             }
 
+            if (!post_chain.empty()) {
+                parallel_for_range(imp.n_threads, n_tok, 1, [&](int64_t t0, int64_t t1) {
+                    for (int64_t t = t0; t < t1; ++t) {
+                        amp_logit_post_chain_backward(post_chain, logit_ptrs[(size_t) t],
+                                                      G_z_all.data() + (size_t) t * (size_t) n_vocab, n_vocab);
+                    }
+                });
+            }
+
+            // Fire on_linear hook for lm_head when explicitly targeted (e.g. Stage-1 trace-only Fisher sensitivity).
+            if (hooks.on_linear && lm_src1 && !lm_head_lo) {
+                const std::string lm_wn = GraphInspector::canonical_tensor_name(lm_head_w->name);
+                if (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u) {
+                    const float * x_lm_ptr = nullptr;
+                    for (int ni = lm_head_idx - 1; ni >= 0; --ni) {
+                        if (imp.nodes[(size_t) ni].ptr == lm_src1 && imp.nodes[(size_t) ni].has_val &&
+                            imp.nodes[(size_t) ni].val_f32.size() >= (size_t) n_tok * (size_t) K_embd) {
+                            x_lm_ptr = imp.nodes[(size_t) ni].val_f32.data();
+                            break;
+                        }
+                    }
+                    if (x_lm_ptr) {
+                        hooks.on_linear(lm_wn, lm_head_w, x_lm_ptr, nullptr, G_z_all.data(), n_tok, n_vocab, K_embd);
+                    }
+                }
+            }
             // Stream lm_head backward: G_embd [T, K] += G_z_blk [T, mr] @ W_out_blk [mr, K]
             constexpr int64_t kVocabBlk = 8192;
             std::vector<float> W_blk, Gz_blk;
-            for (int64_t v0 = 0; v0 < n_vocab; v0 += kVocabBlk) {
+            if (lm_head_lo && !hilo_mul_mat_bwd_f32(lm_head_w, lm_head_lo, lm_head_perm.data(), n_vocab, 0, G_z_all.data(), n_tok,
+                                                    G_embd.data(), imp.use_cuda, imp.n_threads)) {
+                if (err_out) *err_out = "failed dequantizing HiLo lm_head tiers";
+                return -1.0;
+            }
+            for (int64_t v0 = 0; !lm_head_lo && v0 < n_vocab; v0 += kVocabBlk) {   // a HiLo head ran above
                 const int64_t mr = std::min<int64_t>(kVocabBlk, n_vocab - v0);
                 if (!dequantize_weight_rows_f32(lm_head_w, v0, mr, 0, W_blk, imp.n_threads)) {
                     if (err_out) *err_out = "failed dequantizing lm_head block";
@@ -1885,10 +2131,7 @@ bool AmpReverseTape::eval_cgraph_backward(
     }
 
     auto & imp = *impl_;
-    imp.nodes.clear();
-    imp.ptr_to_idx.clear();
-    imp.name_to_idx.clear();
-    imp.sched_copies_bridged = 0;
+    imp.reset_nodes();
     imp.small_weight_cache.clear();
     imp.pos_offset = 0;
     imp.cb_d2h_ms = 0.0;
@@ -1945,6 +2188,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         double gn2 = 0.0;
         for (float v : g_out) gn2 += (double) v * (double) v;
         if (!std::isfinite(gn2) || gn2 > 0.0) {
+            if (imp.n_dropped_ops == 0) imp.first_dropped_op = std::string(ggml_op_name(op)) + " (" + reason + ")";
             ++imp.n_dropped_ops;
             if (imp.warned_dropped_ops.insert((int) op).second) {
                 fprintf(stderr, "[amp-tape] WARNING: %s %s dropped non-zero backward gradient (nel=%lld, norm=%.3e)\n",
@@ -1964,53 +2208,55 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             if (!nd.aux_i64.empty() && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
             const ggml_tensor * b_src = nd.src[0];
             const ggml_tensor * a_dst = nd.src[2];
-            // Unwrap contiguous reshape/view on a_dst if grads landed on underlying KV tensor
-            const ggml_tensor * a_base = a_dst;
-            size_t a_byte_off = 0;
-            while (a_base && a_base->view_src && grads.find(a_base) == grads.end()) {
-                a_byte_off += a_base->view_offs;
-                a_base = a_base->view_src;
+            auto direct = grads.find(nd.ptr);
+            if (direct != grads.end()) {
+                auto g = std::move(direct->second);
+                grads.erase(direct);
+                accum_move_or_add(grads, a_dst, a_dst->ne, std::move(g), imp.n_threads);
             }
-            auto agit = grads.find(a_base);
-            if (agit == grads.end() || agit->second.empty()) {
-                agit = grads.find(nd.ptr);
-                a_byte_off = 0;
-            }
-            if (agit != grads.end() && !agit->second.empty() && !nd.aux_i64.empty()) {
-                auto & ag = agit->second;
-                const int64_t row_w  = b_src->ne[0];
-                const int64_t n_rows = b_src->ne[1];
-                const int64_t b2     = b_src->ne[2];
-                const int64_t b3     = b_src->ne[3];
-                const int64_t c1     = std::max<int64_t>(1, nd.src[1]->ne[1]);
-                const int64_t c2     = std::max<int64_t>(1, nd.src[1]->ne[2]);
-                const int64_t a_rows = a_dst->ne[1];
-                const size_t  f_off  = a_byte_off / sizeof(float);
-                const int64_t b_nel  = row_w * n_rows * b2 * b3;
-                if (b_nel > 0 && row_w == a_dst->ne[0] && (int64_t) nd.aux_i64.size() >= n_rows) {
-                    std::vector<float> gb((size_t) b_nel, 0.0f);
-                    for (int64_t i3 = 0; i3 < b3; ++i3) {
-                        for (int64_t i2 = 0; i2 < b2; ++i2) {
-                            for (int64_t i1 = 0; i1 < n_rows; ++i1) {
-                                const size_t cidx = (size_t) (((i3 % c2) * c1 + (i2 % c1)) * n_rows + i1);
-                                if (cidx >= nd.aux_i64.size()) continue;
-                                const int64_t rdst = nd.aux_i64[cidx];
-                                if (rdst < 0 || rdst >= a_rows) continue;
-                                const size_t a_pos = f_off + (size_t) (((i3 * b2 + i2) * a_rows + rdst) * row_w);
-                                const size_t b_pos = (size_t) (((i3 * b2 + i2) * n_rows + i1) * row_w);
-                                if (a_pos + (size_t) row_w <= ag.size()) {
-                                    for (int64_t c = 0; c < row_w; ++c) {
-                                        gb[b_pos + (size_t) c] += ag[a_pos + (size_t) c];
-                                        ag[a_pos + (size_t) c]  = 0.0f; // Overwritten by SET_ROWS
-                                    }
+            if (!grads.count(a_dst) && (!a_dst->view_src || !grads.count(a_dst->view_src))) continue;
+            const int64_t row_w = b_src->ne[0], n_rows = b_src->ne[1];
+            const int64_t c1 = nd.src[1]->ne[1], c2 = nd.src[1]->ne[2];
+            if (!ggml_is_quantized(a_dst->type) && c1 > 0 && c2 > 0 &&
+                    (int64_t) nd.aux_i64.size() == ggml_nelements(nd.src[1])) {
+                const size_t elem = ggml_element_size(a_dst);
+                std::vector<float> gb((size_t) ggml_nelements(b_src), 0.0f);
+                for (int64_t i3 = 0; i3 < b_src->ne[3]; ++i3) {
+                    for (int64_t i2 = 0; i2 < b_src->ne[2]; ++i2) {
+                        for (int64_t i1 = n_rows; i1-- > 0;) {
+                            const size_t cidx = (size_t) (((i3 % c2) * c1 + (i2 % c1)) * n_rows + i1);
+                            const int64_t rdst = nd.aux_i64[cidx];
+                            if (rdst < 0 || rdst >= a_dst->ne[1]) continue;
+                            const size_t b_pos = (size_t) (((i3 * b_src->ne[2] + i2) * n_rows + i1) * row_w);
+                            // A reader can use the SET_ROWS result or alias the cache through another view.
+                            auto gather = [&](const ggml_tensor * a, size_t off) {
+                                const auto it = grads.find(a);
+                                if (it == grads.end()) return;
+                                auto & ag = it->second;
+                                if (off > ag.size() || (size_t) row_w > ag.size() - off) return;
+                                for (int64_t c = 0; c < row_w; ++c) {
+                                    gb[b_pos + c] += ag[off + c];
+                                    ag[off + c] = 0.0f;
                                 }
+                            };
+                            gather(a_dst, (size_t) (((i3 * a_dst->ne[2] + i2) * a_dst->ne[1] + rdst) * row_w));
+                            if (a_dst->view_src) {
+                                gather(a_dst->view_src, (a_dst->view_offs + i3*a_dst->nb[3] + i2*a_dst->nb[2] + rdst*a_dst->nb[1]) / elem);
                             }
                         }
                     }
-                    accum_broadcast(grads, b_src, b_src->ne, gb.data(), b_src->ne, 1.0f);
                 }
+                accum_move_or_add(grads, b_src, b_src->ne, std::move(gb), imp.n_threads);
+            } else if (imp.strict_unhandled) {
+                if (err_out) {
+                    *err_out = "SET_ROWS missing indices or unsupported quantized cache (node='" + nd.name +
+                               "' dst='" + std::string(a_dst->name) + "' dst_type=" + ggml_type_name(a_dst->type) +
+                               " idx='" + std::string(nd.src[1]->name) + "' idx_type=" + ggml_type_name(nd.src[1]->type) +
+                               " aux=" + std::to_string(nd.aux_i64.size()) + " ne=" + std::to_string((long long) ggml_nelements(nd.src[1])) +
+                               " c1=" + std::to_string((long long) c1) + " c2=" + std::to_string((long long) c2) + ")";
+                }
+                return false;
             }
-            grads.erase(nd.ptr);
             continue;
         }
 
@@ -2038,7 +2284,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     base_view_off += cbase->view_offs;
                     cbase = cbase->view_src;
                 }
-                if (cbase && cbase != cdst && cbase->type == GGML_TYPE_F32) {
+                if (cbase && cbase != cdst && !ggml_is_quantized(cbase->type)) {
                     auto git_b = grads.find(cbase);
                     if (git_b != grads.end() && !git_b->second.empty() && snel > 0) {
                         auto & bg = git_b->second;
@@ -2051,7 +2297,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         const size_t boff = base_view_off + (size_t) i3 * cdst->nb[3] +
                                                             (size_t) i2 * cdst->nb[2] + (size_t) i1 * cdst->nb[1] +
                                                             (size_t) i0 * cdst->nb[0];
-                                        const size_t fi = boff / sizeof(float);
+                                        const size_t fi = boff / ggml_element_size(cbase);
                                         if (pos < gs.size() && fi < bg.size()) {
                                             gs[pos] = bg[fi];
                                             bg[fi]  = 0.0f;
@@ -2139,7 +2385,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 // Fast path A: [s0, rows] * 1D [s0] (every RMSNorm / LayerNorm weight multiply!)
                 if (nd.src[0] && nd.src[1] && v0 && v1 && s0_eq && s1_1d) {
                     const ggml_tensor * w1 = unwrap_weight_tensor(nd.src[1]);
-                    const bool is_norm_w1 = (hooks.on_norm_weight && w1 && imp.is_model_weight(w1) && w1->ne[1] == 1 && w1->ne[2] == 1 && w1->ne[0] == s0);
+                    const bool is_norm_w1 = ((hooks.on_norm_weight || hooks.on_norm_rows) && w1 && imp.is_model_weight(w1) && ggml_is_vector(w1) && w1->ne[0] == s0);
                     std::vector<float> g0((size_t) nel);
                     std::vector<float> gw((size_t) s0, 0.0f);
                     const float * x0p = v0->data();
@@ -2192,7 +2438,11 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(g0), imp.n_threads);
                     if (is_norm_w1) {
                         const std::string wn = GraphInspector::canonical_tensor_name(w1->name);
-                        hooks.on_norm_weight(wn, w1, gw.data(), w1->ne[0]);
+                        if (hooks.on_norm_rows && wn.find("norm") != std::string::npos) {
+                            hooks.on_norm_rows(wn, w1, x0p, gop, n_rows, s0);
+                        } else if (hooks.on_norm_weight) {
+                            hooks.on_norm_weight(wn, w1, gw.data(), w1->ne[0]);
+                        }
                     } else {
                         accum_broadcast(grads, nd.src[1], nd.src[1]->ne, gw.data(), n1, 1.0f, imp.n_threads);
                     }
@@ -2372,10 +2622,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 break;
             }
             case GGML_OP_NORM: {
-                if (!imp.m5_ops) { // previous behaviour: no handler
+                if (!imp.m5_ops && !imp.polish_mode) {
                     record_drop(nd.op, g_out, nel, "unhandled op");
                     if (imp.strict_unhandled) {
-                        if (err_out) *err_out = std::string("unhandled op in reverse tape: ") + ggml_op_name(nd.op);
+                        if (err_out) *err_out = amp_tape_strict_drop_msg(ggml_op_name(nd.op), "unhandled op");
                         return false;
                     }
                     break;
@@ -2710,12 +2960,12 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             if (w->data && w_buf &&
                                 (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
                                  w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
-                                 ai4_v3_is_slab16_decode_type(w->type))) {
+                                 w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type))) {
                                 mm_done = amp_yaqa_cuda_direct_mul_mat_bwd(
                                     (int) w->type, w->data, g_out.data(), T, M, K, G_in_tmp.data());
                                 if (mm_done) ++imp.gpu_direct_hits;
                             }
-                            if (!mm_done && imp.row_mul_fn && ai4_v3_is_slab16_decode_type(w->type)) {
+                            if (!mm_done && imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64)) {
                                 const float * rmul = imp.row_mul_fn(wn, M);
                                 if (amp_yaqa_cuda_wcache_has(w)) {
                                     mm_done = amp_yaqa_cuda_wcache_mul_mat_bwd(
@@ -2737,7 +2987,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 bool gpu_ok = false;
 #ifdef GGML_USE_CUDA
                                 if (imp.use_cuda && (int64_t) T * M * K >= 65536LL) {
-                                    if (imp.row_mul_fn && ai4_v3_is_slab16_decode_type(w->type) && imp.seq_call_count == 1) {
+                                    if (imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64) && imp.seq_call_count == 1) {
                                         (void) amp_yaqa_cuda_wcache_put_f32_as_fp16(w, W_tmp.data(), M, K);
                                     }
                                     gpu_ok = amp_yaqa_cuda_gemm_nn(g_out.data(), T, M, W_tmp.data(), K, G_in_tmp.data(), false);
@@ -2963,7 +3213,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             w->data && w_buf &&
                             (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
                              w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
-                             ai4_v3_is_slab16_decode_type(w->type))) {
+                             w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type))) {
                             const auto gt0 = std::chrono::steady_clock::now();
                             mmid_done = amp_yaqa_cuda_direct_mul_mat_id_bwd(
                                 (int) w->type, w->data, M, K, E, w->nb[2],
@@ -3060,6 +3310,99 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 }
                 break;
             }
+            case GGML_OP_MUL_MAT_HILO: {
+                const ggml_tensor * w_hi = unwrap_weight_tensor(nd.src[0]);
+                const ggml_tensor * w_lo = unwrap_weight_tensor(nd.src[1]);
+                const ggml_tensor * x    = nd.src[2];
+                std::vector<int32_t> perm;
+                if (!w_hi || !w_lo || !x || !nd.src[3] || w_hi->ne[2] != 1 || w_hi->ne[3] != 1 || !capture_tensor_i32(nd.src[3], perm)) break;
+                const int64_t K = w_hi->ne[0];
+                const int64_t T = nd.ne[1] * nd.ne[2] * nd.ne[3];
+                if (K != x->ne[0] || T != x->ne[1] * x->ne[2] * x->ne[3] || (int64_t) perm.size() < w_hi->ne[1] + w_lo->ne[1]) break;
+                G_in_tmp.assign((size_t) T * (size_t) K, 0.0f);
+                const auto gt0 = std::chrono::steady_clock::now();
+                if (hilo_mul_mat_bwd_f32(w_hi, w_lo, perm.data(), nd.ne[0], 0, g_out.data(), T, G_in_tmp.data(), imp.use_cuda, imp.n_threads)) {
+                    imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
+                    accum_broadcast(grads, x, x->ne, G_in_tmp.data(), x->ne, 1.0f, imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
+            case GGML_OP_MUL_MAT_HILO_ID: {
+                const ggml_tensor * w_hi = unwrap_weight_tensor(nd.src[0]);
+                const ggml_tensor * w_lo = unwrap_weight_tensor(nd.src[1]);
+                const ggml_tensor * x    = nd.src[2];
+                const ggml_tensor * ids  = nd.src[3];
+                if (!w_hi || !w_lo || !x || !ids || !nd.src[4]) break;
+                if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                auto iit = imp.ptr_to_idx.find(ids);
+                if (iit != imp.ptr_to_idx.end() && iit->second < imp.used_mask.size()) imp.used_mask[iit->second] |= Impl::CAP_NEED_VAL;
+                std::vector<int32_t> fallback_ids, perm;
+                const std::vector<int32_t> * id_ptr = !nd.aux_i32.empty() ? &nd.aux_i32
+                    : ((iit != imp.ptr_to_idx.end() && !imp.nodes[iit->second].val_i32.empty())
+                       ? &imp.nodes[iit->second].val_i32 : nullptr);
+                if (!id_ptr && ids->op == GGML_OP_NONE && capture_tensor_i32(ids, fallback_ids)) {
+                    id_ptr = &fallback_ids;
+                }
+                const int64_t K = w_hi->ne[0], E = w_hi->ne[2], m_logical = nd.ne[0];
+                const int64_t n_used = ids->ne[0], T = ids->ne[1], x_ne1 = x->ne[1];
+                const int64_t m_packed = w_hi->ne[1] + w_lo->ne[1];
+                if (!id_ptr || (int64_t) id_ptr->size() < n_used * T) {
+                    record_drop(nd.op, g_out, nel, "missing or truncated routing IDs in");
+                    if (err_out) *err_out = "MUL_MAT_HILO_ID missing or truncated routing IDs tensor";
+                    return false;
+                }
+                if (nd.ne[1] != n_used || nd.ne[2] != T || K != x->ne[0] || x_ne1 <= 0 || !capture_tensor_i32(nd.src[4], perm) ||
+                    (int64_t) perm.size() < m_packed) {
+                    break;
+                }
+                const bool per_expert_map = E > 1 && (int64_t) perm.size() >= m_packed * E && nd.src[4]->ne[1] == E;
+                std::map<int32_t, std::vector<std::pair<int64_t, int64_t>>> by_exp;
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t rk = 0; rk < n_used; ++rk) {
+                        const int32_t ex = (*id_ptr)[(size_t) (t * n_used + rk)];
+                        if (ex < 0) continue;
+                        if (ex >= E) {
+                            record_drop(nd.op, g_out, nel, "out-of-range expert index in");
+                            if (err_out) *err_out = "MUL_MAT_HILO_ID out-of-range expert index";
+                            return false;
+                        }
+                        by_exp[ex].push_back({ t, rk });
+                    }
+                }
+                std::vector<float> gx((size_t) (x->ne[0] * x->ne[1] * x->ne[2] * x->ne[3]), 0.0f);
+                std::vector<float> g_ex, gin_ex;
+                bool ok_all = true;
+                const auto gt0 = std::chrono::steady_clock::now();
+                for (const auto & kv : by_exp) {
+                    const int64_t ns = (int64_t) kv.second.size();
+                    g_ex.resize((size_t) ns * (size_t) m_logical);
+                    for (int64_t s = 0; s < ns; ++s) {
+                        const auto & sl = kv.second[(size_t) s];
+                        std::memcpy(g_ex.data() + (size_t) s * (size_t) m_logical,
+                                    g_out.data() + (size_t) ((sl.first * n_used + sl.second) * m_logical),
+                                    (size_t) m_logical * sizeof(float));
+                    }
+                    gin_ex.assign((size_t) ns * (size_t) K, 0.0f);
+                    const int32_t * pe = perm.data() + (per_expert_map ? (size_t) kv.first * (size_t) m_packed : 0u);
+                    if (!hilo_mul_mat_bwd_f32(w_hi, w_lo, pe, m_logical, kv.first, g_ex.data(), ns, gin_ex.data(), imp.use_cuda, imp.n_threads)) {
+                        ok_all = false;
+                        break;
+                    }
+                    for (int64_t s = 0; s < ns; ++s) {
+                        const auto & sl = kv.second[(size_t) s];
+                        float * dst = gx.data() + (size_t) ((sl.first * x_ne1 + sl.second % x_ne1) * K);
+                        const float * src = gin_ex.data() + (size_t) s * (size_t) K;
+                        for (int64_t c = 0; c < K; ++c) dst[c] += src[c];
+                    }
+                }
+                imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
+                if (ok_all) {
+                    accum_move_or_add(grads, x, x->ne, std::move(gx), imp.n_threads);
+                    op_handled = true;
+                }
+                break;
+            }
             case GGML_OP_FLASH_ATTN_EXT: {
                 // Exact causal scaled dot-product attention VJP on Q [d, T, n_h], K [d, kv_len, n_h_kv], V [dv, kv_len, n_h_kv]
                 // Output is [dv, n_h, T] (permuted in llama.cpp flash_attn_ext!).
@@ -3075,82 +3418,104 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const int64_t T = qn[1], kv_len = kn[1];
                     const int64_t n_h = qn[2], n_h_kv = kn[2];
                     const int64_t gqa = n_h / n_h_kv;
-                    if (T <= kv_len && T <= 1024 && nd.ne[0] == dv && nd.ne[1] == n_h && nd.ne[2] == T) {
-                        float scale = 1.0f / std::sqrt((float) d);
-                        std::memcpy(&scale, &nd.op_params[0], sizeof(float));
-                        if (!std::isfinite(scale) || scale <= 0.0f) scale = 1.0f / std::sqrt((float) d);
+                    // Allow optional QSA selected-row acceleration hint on src[8] when the full F16/F32 or packed I32 mask is on src[3].
+                    const bool qsa_hint_only = (nd.src[8] != nullptr) && (nd.src[3] != nullptr) &&
+                            (nd.src[3]->type == GGML_TYPE_F16 || nd.src[3]->type == GGML_TYPE_F32 || nd.src[3]->type == GGML_TYPE_I32);
+                    if (vn[1] == kv_len && qn[3] == 1 && kn[3] == 1 && vn[3] == 1 &&
+                            nd.ne[0] == dv && nd.ne[1] == n_h && nd.ne[2] == T && nd.ne[3] == 1 &&
+                            !nd.src[5] && !nd.src[6] && !nd.src[7] && (!nd.src[8] || qsa_hint_only) && !nd.src[9]) {
+                        float scale, max_bias, softcap;
+                        std::memcpy(&scale,    &nd.op_params[0], sizeof(float));
+                        std::memcpy(&max_bias, &nd.op_params[1], sizeof(float));
+                        std::memcpy(&softcap,  &nd.op_params[2], sizeof(float));
+                        const int64_t h_pow2 = 1LL << (int) std::floor(std::log2((double) n_h));
+                        int64_t sn[4] = {};
+                        const auto * sinks = imp.get_val(nd.src[4], sn);
+                        if (nd.src[4] && (!sinks || (int64_t) sinks->size() != n_h)) break;
 
                         const auto ft0 = std::chrono::steady_clock::now();
                         std::vector<float> gq(qv->size(), 0.0f);
                         std::vector<float> gk(kv->size(), 0.0f);
                         std::vector<float> gv(vv->size(), 0.0f);
 
-                        const bool has_mask = (nd.src[3] && (int64_t) nd.aux_f32.size() >= T * kv_len &&
-                                               nd.src[3]->ne[0] == kv_len && nd.src[3]->ne[1] >= T);
-                        if (nd.src[3] && has_mask && imp.require_mask && (nd.src[3]->ne[2] != 1 || nd.src[3]->ne[3] != 1)) {
-                            record_drop(nd.op, g_out, nel, "attention mask layout unsupported on");
-                            if (imp.strict_unhandled) {
-                                if (err_out) *err_out = "FLASH_ATTN_EXT mask has per-head or per-sequence planes ([kv, T, " + std::to_string((long long) nd.src[3]->ne[2]) + ", " +
-                                                        std::to_string((long long) nd.src[3]->ne[3]) + "]); the backward indexes one [kv, T] plane, so it cannot apply distinct head masks";
-                                return false;
-                            }
-                            break;
-                        }
-                        if (nd.src[3] && !has_mask && imp.require_mask) {
+                        const ggml_tensor * mask = nd.src[3];
+                        const bool is_kqpos = mask && !nd.src[6] &&
+                                ((nd.op_params[GGML_FA_KQPOS_PARAM] & GGML_FA_KQPOS_BIT) != 0 || ggml_kqpos_input_is(mask));
+                        const int64_t mask_heads = (mask && !is_kqpos) ? mask->ne[2] : 1;
+                        const bool mask_bad = mask && (is_kqpos
+                                ? (kv_len <= 0 || (int64_t) nd.aux_f32.size() < kv_len * T || ((int64_t) nd.aux_f32.size() % kv_len) != 0)
+                                : (mask->ne[1] < T || mask->ne[3] != 1 || mask_heads <= 0 || n_h % mask_heads != 0 ||
+                                   (int64_t) nd.aux_f32.size() != kv_len * ggml_nrows(mask)));
+                        if (mask_bad) {
                             record_drop(nd.op, g_out, nel, "attention mask not captured on");
                             if (imp.strict_unhandled) {
-                                if (err_out) {
-                                    *err_out = "FLASH_ATTN_EXT mask not captured: " + std::to_string((long long) ggml_nelements(nd.src[3])) +
-                                               " elements (T x kv_len) over the cap " + std::to_string((long long) imp.max_mask_elems) +
-                                               "; raise AMP_YAQA_MAX_MASK_ELEMS or shorten the YAQA prefix (a sparse mask would otherwise become dense)";
-                                }
+                                if (err_out) *err_out = "FLASH_ATTN_EXT mask not captured (check layout and AMP_YAQA_MAX_MASK_ELEMS)";
                                 return false;
                             }
                             break;
                         }
-                        if (has_mask && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
-                        const int64_t pos_off = (int64_t) std::max<int32_t>(0, imp.pos_offset);
+                        const int64_t mask_rows_per_head = is_kqpos ? ((int64_t) nd.aux_f32.size() / kv_len) : (mask ? mask->ne[1] : 0);
+                        if (mask) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
+                        const bool input_cast = mask && mask->op == GGML_OP_CPY && mask->src[0] && mask->src[0]->op == GGML_OP_NONE;
+                        // Hard discrete top-k sparse selection masks (e.g. QSA kq_mask_qsa / indexer_sel built from
+                        // SET_ROWS of constant 0.0f / -INFINITY) have zero differentiable dependence on weights.
+                        const bool discrete_sel_mask = mask &&
+                                (std::strncmp(mask->name, "kq_mask_qsa", 11) == 0 ||
+                                 std::strncmp(mask->name, "indexer_sel", 11) == 0 ||
+                                 mask->op == GGML_OP_SET_ROWS);
+                        const bool mask_grad = mask && mask->op != GGML_OP_NONE && !input_cast && !discrete_sel_mask &&
+                                (mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32 || mask->type == GGML_TYPE_BF16);
+                        std::vector<float> gm(mask_grad ? nd.aux_f32.size() : 0, 0.0f);
 
+                        // The mask and SET_ROWS IDs use physical KV slots. A wrapped window need not start at slot pos_offset.
                         bool fa_gpu_ok = false;
 #ifdef GGML_USE_CUDA
-                        if (imp.use_cuda && d <= 256 && dv <= 256) {
+                        if (imp.use_cuda && d <= 256 && dv <= 256 && mask && mask_heads == 1 && !mask_grad && !sinks) {
                             fa_gpu_ok = amp_yaqa_cuda_flash_attn_bwd(
                                 qv->data(), kv->data(), vv->data(),
-                                has_mask ? nd.aux_f32.data() : nullptr,
+                                nd.aux_f32.data(),
                                 g_out.data(),
-                                T, kv_len, n_h, n_h_kv, d, dv, scale, pos_off,
-                                gq.data(), gk.data(), gv.data());
+                                T, kv_len, n_h, n_h_kv, d, dv, scale, 0,
+                                gq.data(), gk.data(), gv.data(), softcap, max_bias);
                             if (fa_gpu_ok) ++gpu_flash_hits;
                         }
 #endif
                         if (!fa_gpu_ok) {
                             auto run_kv_head_range = [&](int64_t hkv0, int64_t hkv1) {
-                                std::vector<float> p_row((size_t) kv_len), dp_row((size_t) kv_len);
+                                std::vector<float> p_row((size_t) kv_len), dp_row((size_t) kv_len), dcap((size_t) kv_len, 1.0f);
                                 for (int64_t hkv = hkv0; hkv < hkv1; ++hkv) {
                                     for (int64_t g = 0; g < gqa; ++g) {
                                         const int64_t h = hkv * gqa + g;
+                                        const float slope = max_bias <= 0.0f ? 1.0f : std::exp2(-max_bias / h_pow2 *
+                                                (h < h_pow2 ? (float) (h + 1) : (float) (h - h_pow2) + 0.5f));
                                         for (int64_t qi = 0; qi < T; ++qi) {
                                             const float * q_vec = qv->data() + (size_t) ((h * T + qi) * d);
                                             const float * do_vec = g_out.data() + (size_t) ((qi * n_h + h) * dv);
-                                            const int64_t kj_end = std::min<int64_t>(kv_len - 1, pos_off + qi);
-                                            const float * m_row = has_mask ? (nd.aux_f32.data() + (size_t) (qi * kv_len)) : nullptr;
-
-                                            float mx = -1e30f;
-                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
-                                                if (m_row && (!std::isfinite(m_row[kj]) || m_row[kj] < -1e4f)) {
-                                                    p_row[(size_t) kj] = -1e30f;
+                                            const size_t offset = mask ? (size_t) (((h % mask_heads) * mask_rows_per_head + qi) * kv_len) : 0;
+                                            const float * m_row = mask ? nd.aux_f32.data() + offset : nullptr;
+                                            float mx = sinks ? (*sinks)[(size_t) h] : -INFINITY;
+                                            for (int64_t kj = 0; kj < kv_len; ++kj) {
+                                                if (m_row && m_row[kj] == -INFINITY) {
+                                                    p_row[(size_t) kj] = -INFINITY;
                                                     continue;
                                                 }
                                                 const float * k_vec = kv->data() + (size_t) ((hkv * kv_len + kj) * d);
                                                 float dot = 0.0f;
                                                 for (int64_t c = 0; c < d; ++c) dot += q_vec[c] * k_vec[c];
-                                                const float sc = dot * scale + (m_row ? m_row[kj] : 0.0f);
+                                                float sc = dot * scale;
+                                                if (softcap != 0.0f) {
+                                                    const float z = std::tanh(sc / softcap);
+                                                    sc = softcap * z;
+                                                    dcap[(size_t) kj] = 1.0f - z * z;
+                                                }
+                                                if (m_row) sc += slope * m_row[kj];
                                                 p_row[(size_t) kj] = sc;
                                                 if (sc > mx) mx = sc;
                                             }
-                                            double se = 0.0;
-                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
-                                                if (p_row[(size_t) kj] <= -1e29f) {
+                                            if (mx == -INFINITY) continue;
+                                            double se = sinks ? std::exp((*sinks)[(size_t) h] - mx) : 0.0;
+                                            for (int64_t kj = 0; kj < kv_len; ++kj) {
+                                                if (p_row[(size_t) kj] == -INFINITY) {
                                                     p_row[(size_t) kj] = 0.0f;
                                                     continue;
                                                 }
@@ -3158,41 +3523,35 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                                 se += (double) p_row[(size_t) kj];
                                             }
                                             const float inv_se = (float) (1.0 / std::max(se, 1e-30));
-                                            for (int64_t kj = 0; kj <= kj_end; ++kj) p_row[(size_t) kj] *= inv_se;
+                                            for (int64_t kj = 0; kj < kv_len; ++kj) p_row[(size_t) kj] *= inv_se;
 
                                             double p_dp = 0.0;
-                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                                            for (int64_t kj = 0; kj < kv_len; ++kj) {
                                                 const float pj = p_row[(size_t) kj];
                                                 if (pj == 0.0f) { dp_row[(size_t) kj] = 0.0f; continue; }
                                                 const float * v_vec = vv->data() + (size_t) ((hkv * kv_len + kj) * dv);
                                                 float dp = 0.0f;
-                                                if (kj >= pos_off) {
-                                                    float * gv_vec = gv.data() + (size_t) ((hkv * kv_len + kj) * dv);
-                                                    for (int64_t c = 0; c < dv; ++c) {
-                                                        dp += do_vec[c] * v_vec[c];
-                                                        gv_vec[c] += pj * do_vec[c];
-                                                    }
-                                                } else {
-                                                    for (int64_t c = 0; c < dv; ++c) dp += do_vec[c] * v_vec[c];
+                                                float * gv_vec = gv.data() + (size_t) ((hkv * kv_len + kj) * dv);
+                                                for (int64_t c = 0; c < dv; ++c) {
+                                                    dp += do_vec[c] * v_vec[c];
+                                                    gv_vec[c] += pj * do_vec[c];
                                                 }
                                                 dp_row[(size_t) kj] = dp;
                                                 p_dp += (double) pj * (double) dp;
                                             }
 
                                             float * gq_vec = gq.data() + (size_t) ((h * T + qi) * d);
-                                            for (int64_t kj = 0; kj <= kj_end; ++kj) {
+                                            for (int64_t kj = 0; kj < kv_len; ++kj) {
                                                 const float pj = p_row[(size_t) kj];
                                                 if (pj == 0.0f) continue;
-                                                const float ds = pj * (dp_row[(size_t) kj] - (float) p_dp) * scale;
+                                                const float dz = pj * (dp_row[(size_t) kj] - (float) p_dp);
+                                                if (mask_grad) gm[offset + (size_t) kj] += slope * dz;
+                                                const float ds = dz * dcap[(size_t) kj] * scale;
                                                 const float * k_vec = kv->data() + (size_t) ((hkv * kv_len + kj) * d);
-                                                if (kj >= pos_off) {
-                                                    float * gk_vec = gk.data() + (size_t) ((hkv * kv_len + kj) * d);
-                                                    for (int64_t c = 0; c < d; ++c) {
-                                                        gq_vec[c] += ds * k_vec[c];
-                                                        gk_vec[c] += ds * q_vec[c];
-                                                    }
-                                                } else {
-                                                    for (int64_t c = 0; c < d; ++c) gq_vec[c] += ds * k_vec[c];
+                                                float * gk_vec = gk.data() + (size_t) ((hkv * kv_len + kj) * d);
+                                                for (int64_t c = 0; c < d; ++c) {
+                                                    gq_vec[c] += ds * k_vec[c];
+                                                    gk_vec[c] += ds * q_vec[c];
                                                 }
                                             }
                                         }
@@ -3200,7 +3559,8 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 }
                             };
 
-                            const int use_t = (imp.n_threads > 1 && n_h_kv > 1) ? std::min<int>(imp.n_threads, (int) n_h_kv) : 1;
+                            // A broadcast differentiable mask would otherwise have multiple writers per head.
+                            const int use_t = (imp.n_threads > 1 && n_h_kv > 1 && (!mask_grad || mask_heads == n_h)) ? std::min<int>(imp.n_threads, (int) n_h_kv) : 1;
                             if (use_t <= 1) {
                                 run_kv_head_range(0, n_h_kv);
                             } else {
@@ -3218,6 +3578,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         accum_broadcast(grads, q, q->ne, gq.data(), qn, 1.0f);
                         accum_broadcast(grads, k, k->ne, gk.data(), kn, 1.0f);
                         accum_broadcast(grads, v, v->ne, gv.data(), vn, 1.0f);
+                        if (mask_grad) accum_move_or_add(grads, mask, mask->ne, std::move(gm), imp.n_threads);
                         op_handled = true;
                     }
                 }
@@ -3228,7 +3589,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 if (nd.src[0] && nd.has_val && (int64_t) nd.val_f32.size() == nel) {
                     float scale = 1.0f;
                     std::memcpy(&scale, &nd.op_params[0], sizeof(float));
-                    if (!std::isfinite(scale) || scale == 0.0f) scale = 1.0f;
+                    if (!std::isfinite(scale)) break;
                     const int64_t K = nd.ne[0];
                     const int64_t nr = nel / K;
                     std::vector<float> gx((size_t) nel);
@@ -3311,20 +3672,22 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const bool is_neox  = (mode & GGML_ROPE_TYPE_NEOX)  != 0;
                     const bool is_mrope = (mode & GGML_ROPE_TYPE_MROPE) != 0;
                     const bool use_neox_pair = is_neox || is_mrope;
-                    const int eff_dims = std::min<int>((int) ne0, (n_dims > 0 ? n_dims : (int) ne0)) & ~1;
+                    const int offset = nd.op_params[15];
+                    const int eff_dims = mode == GGML_ROPE_TYPE_VISION ? (int) ne0 : n_dims;
+                    if (offset < 0 || eff_dims < 0 || (eff_dims & 1) != 0 || offset + (int64_t) eff_dims > ne0) break;
 
                     if (eff_dims > 0 && !nd.aux_i32.empty() && (int64_t) nd.aux_i32.size() >= ne2) {
                         if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_AUX;
                         float corr_dims[2] = { 0.0f, 0.0f };
                         if (ext_factor != 0.0f) {
-                            rope_yarn_corr_dims_f(eff_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+                            ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(nd.ptr), corr_dims);
                         }
-                        const float theta_scale = std::pow(std::max(freq_base, 1.0f), -2.0f / (float) eff_dims);
+                        const float theta_scale = std::pow(freq_base, -2.0f / (float) n_dims);
                         const int half = eff_dims / 2;
                         const int sec0 = nd.op_params[11], sec1 = nd.op_params[12], sec2 = nd.op_params[13], sec3 = nd.op_params[14];
                         const int sect_sum = sec0 + sec1 + sec2 + sec3;
 
-                        std::vector<float> gx = g_out; // Copies dims >= eff_dims as exact identity
+                        std::vector<float> gx = g_out;
                         parallel_for_range(imp.n_threads, ne2, (nel >= 131072LL ? 32LL : ne2 + 1), [&](int64_t t0, int64_t t1) {
                             std::vector<float> c_tab((size_t) half), s_tab((size_t) half);
                             for (int64_t i3 = 0; i3 < ne3; ++i3) {
@@ -3334,9 +3697,15 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         int32_t pos = nd.aux_i32[(size_t) i2];
                                         if (is_mrope && sect_sum > 0 && (int64_t) nd.aux_i32.size() >= 4 * ne2) {
                                             const int sec = k % sect_sum;
-                                            if (sec >= sec0 && sec < sec0 + sec1) pos = nd.aux_i32[(size_t) (ne2 + i2)];
-                                            else if (sec >= sec0 + sec1 && sec < sec0 + sec1 + sec2) pos = nd.aux_i32[(size_t) (2 * ne2 + i2)];
-                                            else if (sec >= sec0 + sec1 + sec2) pos = nd.aux_i32[(size_t) (3 * ne2 + i2)];
+                                            int plane = sec < sec0 ? 0 : sec < sec0 + sec1 ? 1 : sec < sec0 + sec1 + sec2 ? 2 : 3;
+                                            if (mode == GGML_ROPE_TYPE_IMROPE) {
+                                                plane = sec % 3;
+                                                if (sec >= 3 * nd.op_params[11 + plane]) plane = 3;
+                                            } else if (mode == GGML_ROPE_TYPE_VISION &&
+                                                    (sec == 0 || sec == sec0 || sec == sec0 + sec1 || sec == sec0 + sec1 + sec2)) {
+                                                theta_pow = 1.0f;
+                                            }
+                                            pos = nd.aux_i32[(size_t) (plane * ne2 + i2)];
                                         }
                                         const float ff = (k < (int) nd.aux_f32.size() && nd.aux_f32[(size_t) k] != 0.0f) ? nd.aux_f32[(size_t) k] : 1.0f;
                                         const float theta_extrap = (float) pos * theta_pow / ff;
@@ -3346,8 +3715,8 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     }
                                     for (int64_t i1 = 0; i1 < ne1; ++i1) {
                                         const size_t base = (size_t) (((i3 * ne2 + i2) * ne1 + i1) * ne0);
-                                        const float * gy = g_out.data() + base;
-                                        float *       dx = gx.data() + base;
+                                        const float * gy = g_out.data() + base + offset;
+                                        float *       dx = gx.data() + base + offset;
                                         if (use_neox_pair) {
                                             for (int k = 0; k < half; ++k) {
                                                 const float c = c_tab[(size_t) k], s = s_tab[(size_t) k];
@@ -3399,7 +3768,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         }
                         const double denom2  = std::max(s2, (double) eps * (double) eps);
                         const double inv_n   = 1.0 / std::sqrt(denom2);
-                        const double coef    = inv_n * dot / denom2;
+                        const double coef    = s2 < denom2 ? 0.0 : inv_n * dot / denom2;
                         for (int64_t c = 0; c < K; ++c) {
                             dx[c] = (float) (inv_n * (double) gr[c] - coef * (double) xr[c]);
                         }
@@ -3460,10 +3829,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
                     // left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
                     // along the update axis). Circular padding is not a plain slice: leave it unhandled so strict mode says so.
-                    // Without AMP_YAQA_M5_OPS this is exactly the previous code: right padding only, left pads read as zero.
-                    const int64_t lp[4] = { imp.m5_ops ? nd.op_params[0] : 0, imp.m5_ops ? nd.op_params[2] : 0,
-                                            imp.m5_ops ? nd.op_params[4] : 0, imp.m5_ops ? nd.op_params[6] : 0 };
-                    const bool lp_ok = (!imp.m5_ops || nd.op_params[8] == 0) &&
+                    const bool use_left_pad = imp.m5_ops || imp.polish_mode;
+                    const int64_t lp[4] = { use_left_pad ? nd.op_params[0] : 0, use_left_pad ? nd.op_params[2] : 0,
+                                            use_left_pad ? nd.op_params[4] : 0, use_left_pad ? nd.op_params[6] : 0 };
+                    const bool lp_ok = (!use_left_pad || nd.op_params[8] == 0) &&
                                        lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
                                        lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
                                        lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
@@ -3496,14 +3865,15 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         op_handled = true;
                         break;
                     }
-                    const bool is_contig_f32 = (nd.nb[0] == sizeof(float) &&
+                    const size_t elem = ggml_element_size(base);
+                    const bool contiguous = (!ggml_is_quantized(base->type) && nd.nb[0] == elem &&
                         nd.nb[1] == (size_t) nd.ne[0] * nd.nb[0] &&
                         nd.nb[2] == (size_t) nd.ne[1] * nd.nb[1] &&
                         nd.nb[3] == (size_t) nd.ne[2] * nd.nb[2]);
-                    if (bnel == nel && tot_view_offs == 0 && is_contig_f32) {
+                    if (bnel == nel && tot_view_offs == 0 && contiguous) {
                         accum_broadcast(grads, base, base->ne, g_out.data(), base->ne, 1.0f, imp.n_threads);
                         op_handled = true;
-                    } else if (base->type == GGML_TYPE_F32 && (tot_view_offs % sizeof(float)) == 0 && bnel > 0) {
+                    } else if (!ggml_is_quantized(base->type) && (tot_view_offs % elem) == 0 && bnel > 0) {
                         auto & bg = grads[base];
                         if ((int64_t) bg.size() != bnel) bg.assign((size_t) bnel, 0.0f);
                         size_t pos = 0;
@@ -3514,7 +3884,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         const size_t boff = tot_view_offs + (size_t) i3 * nd.nb[3] +
                                                             (size_t) i2 * nd.nb[2] + (size_t) i1 * nd.nb[1] +
                                                             (size_t) i0 * nd.nb[0];
-                                        const size_t fi = boff / sizeof(float);
+                                        const size_t fi = boff / elem;
                                         if (fi < bg.size()) bg[fi] += g_out[pos];
                                         ++pos;
                                     }
@@ -3604,6 +3974,67 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     }
                     op_handled = (id_ptr != nullptr);
                 }
+                break;
+            }
+            case GGML_OP_FILL:
+                op_handled = true;
+                break;
+            case GGML_OP_DEPTH_MIX: {
+                int64_t cn[4] = {}, qn[4] = {}, sn[4] = {};
+                const auto * cur = imp.get_val(nd.src[0], cn);
+                const auto * query = imp.get_val(nd.src[1], qn);
+                const auto * stack = imp.get_val(nd.src[2], sn);
+                if (!cur || !query || (nd.src[2] && !stack)) break;
+                float eps, scale;
+                std::memcpy(&eps,   &nd.op_params[0], sizeof(float));
+                std::memcpy(&scale, &nd.op_params[1], sizeof(float));
+                const int64_t n = cn[0], T = cn[1], nq = qn[1], k = sn[1];
+                std::vector<float> gc(cur->size()), gs(stack ? stack->size() : 0), gq(query->size());
+                std::vector<double> prob(k + 1), dp(k + 1);
+                std::vector<float> norm(n);
+                for (int64_t t = 0; t < T; ++t) {
+                    const float * x = cur->data() + t*n;
+                    float * dx = gc.data() + t*n;
+                    double ss = 0.0;
+                    for (int64_t i = 0; i < n; ++i) ss += (double) x[i] * x[i];
+                    const double inv = 1.0 / std::sqrt(ss / n + eps);
+                    for (int64_t i = 0; i < n; ++i) norm[i] = (float) (x[i] * inv);
+                    auto state = [&](int64_t j) { return j == k ? norm.data() : stack->data() + (t*k + j)*n; };
+                    for (int64_t q = 0; q < nq; ++q) {
+                        const float * w = query->data() + q*n;
+                        const float * go = g_out.data() + (t*nq + q)*n;
+                        double mx = -INFINITY;
+                        for (int64_t j = 0; j <= k; ++j) {
+                            const float * v = state(j);
+                            prob[j] = scale * std::inner_product(v, v + n, w, 0.0);
+                            dp[j] = std::inner_product(v, v + n, go, 0.0);
+                            mx = std::max(mx, prob[j]);
+                        }
+                        double sum = 0.0;
+                        for (double & p : prob) {
+                            p = std::exp(p - mx);
+                            sum += p;
+                        }
+                        const double mean = std::inner_product(prob.begin(), prob.end(), dp.begin(), 0.0) / sum;
+                        for (int64_t j = 0; j <= k; ++j) {
+                            const float * v = state(j);
+                            float * dv = j == k ? dx : gs.data() + (t*k + j)*n;
+                            const float p = (float) (prob[j] / sum);
+                            const float ds = (float) (scale * p * (dp[j] - mean));
+                            for (int64_t i = 0; i < n; ++i) {
+                                dv[i] += p * go[i] + ds * w[i];
+                                gq[q*n + i] += ds * v[i];
+                            }
+                        }
+                    }
+                    // Only the current state is normalized inside DEPTH_MIX.
+                    const double dot = std::inner_product(norm.begin(), norm.end(), dx, 0.0) / n;
+                    for (int64_t i = 0; i < n; ++i) dx[i] = (float) (inv * (dx[i] - norm[i] * dot));
+                }
+                accum_move_or_add(grads, nd.src[0], cn, std::move(gc), imp.n_threads);
+                if (stack) accum_move_or_add(grads, nd.src[2], sn, std::move(gs), imp.n_threads);
+                if (!imp.is_model_weight(nd.src[1])) accum_move_or_add(grads, nd.src[1], qn, std::move(gq), imp.n_threads);
+                op_handled = true;
                 break;
             }
             case GGML_OP_QWEN4_ATTN_GATE_MUL: {
@@ -4203,7 +4634,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             default: {
                 record_drop(nd.op, g_out, nel, "unhandled op");
                 if (imp.strict_unhandled) {
-                    if (err_out) *err_out = std::string("unhandled op in reverse tape: ") + ggml_op_name(nd.op);
+                    if (err_out) *err_out = amp_tape_strict_drop_msg(ggml_op_name(nd.op), "unhandled op");
                     return false;
                 }
                 break;
@@ -4218,8 +4649,20 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         }
     }
 
+    // A transformed norm (e.g. SCALE before MUL) reaches its leaf through the ordinary VJP instead of the direct MUL hook.
+    if (imp.polish_mode && hooks.on_norm_weight) {
+        for (const auto & kv : grads) {
+            const ggml_tensor * w = kv.first;
+            if (w && ggml_is_vector(w) && imp.is_model_weight(w) && (int64_t) kv.second.size() == w->ne[0]) {
+                const std::string name = GraphInspector::canonical_tensor_name(w->name);
+                if (name.find("norm") != std::string::npos && name.find("bias") == std::string::npos) {
+                    hooks.on_norm_weight(name, w, kv.second.data(), w->ne[0]);
+                }
+            }
+        }
+    }
     if (imp.strict_unhandled && imp.n_dropped_ops > 0) {
-        if (err_out) *err_out = "reverse tape dropped non-zero gradient under strict mode";
+        if (err_out) *err_out = amp_tape_strict_drop_msg(imp.first_dropped_op, nullptr, imp.n_dropped_ops);
         return false;
     }
     return true;
@@ -5039,7 +5482,9 @@ void amp_yaqa_finalize_moe_diag_rows(
         int32_t hits_per_event,
         std::vector<float> * expert_trace_out,
         std::vector<float> * expert_freq_out,
-        const std::vector<uint64_t> * freq_hits_override) {
+        const std::vector<uint64_t> * freq_hits_override,
+        const std::vector<double> * expert_w_sum,
+        const std::vector<double> * expert_w2_sum) {
     if (E <= 0 || M <= 0) {
         out_em.clear();
         if (expert_trace_out) expert_trace_out->clear();
@@ -5060,6 +5505,7 @@ void amp_yaqa_finalize_moe_diag_rows(
     std::vector<double> ex_raw_trace((size_t) E, 0.0);
     std::vector<float>  tmp_row((size_t) M);
     uint64_t total_valid_hits   = 0;
+    double   total_valid_w      = 0.0;
     uint64_t total_routing_hits = 0;
     const std::vector<uint64_t> & freq_src = freq_hits_override ? *freq_hits_override : expert_hits;
     double global_trace_num = 0.0;
@@ -5076,11 +5522,18 @@ void amp_yaqa_finalize_moe_diag_rows(
         }
         if (!(rsum > 1e-30) || !std::isfinite(rsum)) continue;
 
+        const double w1 = (expert_w_sum && (size_t) ex < expert_w_sum->size() && (*expert_w_sum)[(size_t) ex] > 0.0 &&
+                           std::isfinite((*expert_w_sum)[(size_t) ex]))
+            ? (*expert_w_sum)[(size_t) ex]
+            : (double) hcnt;
+
         normalize_diag_vec_f64_to_f32(src, M, tmp_row);
         std::memcpy(raw_norm_em.data() + (size_t) ex * (size_t) M, tmp_row.data(), (size_t) M * sizeof(float));
         valid_ex[(size_t) ex] = 1u;
         total_valid_hits += hcnt;
-        ex_raw_trace[(size_t) ex] = rsum / ((double) M * (double) hcnt);
+        total_valid_w    += w1;
+        // P0-3: divide by actual weight sum w1 (not raw unweighted hit count hcnt)
+        ex_raw_trace[(size_t) ex] = rsum / ((double) M * w1);
         global_trace_num += rsum / (double) M;
         if (align_outputs) {
             const double hw = (double) hcnt;
@@ -5095,8 +5548,8 @@ void amp_yaqa_finalize_moe_diag_rows(
         normalize_diag_vec_f64_to_f32(pooled_acc.data(), M, prior_prof);
     }
 
-    const double mean_trace = (total_valid_hits > 0u && global_trace_num > 0.0)
-        ? (global_trace_num / (double) total_valid_hits)
+    const double mean_trace = (total_valid_w > 0.0 && global_trace_num > 0.0)
+        ? (global_trace_num / total_valid_w)
         : 1.0;
     const double inv_mean_trace = (mean_trace > 1e-30 && std::isfinite(mean_trace)) ? (1.0 / mean_trace) : 1.0;
 
@@ -5104,7 +5557,16 @@ void amp_yaqa_finalize_moe_diag_rows(
     for (int64_t ex = 0; ex < E; ++ex) {
         const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
         const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
-        const double n_eff  = (double) hcnt / draws_div;
+        // P0-3: Kish effective sample size n_eff = (sum w)^2 / (sum w^2 * draws_div) when weight sums are supplied
+        double n_eff = (double) hcnt / draws_div;
+        if (expert_w_sum && expert_w2_sum &&
+            (size_t) ex < expert_w_sum->size() && (size_t) ex < expert_w2_sum->size()) {
+            const double w1 = (*expert_w_sum)[(size_t) ex];
+            const double w2 = (*expert_w2_sum)[(size_t) ex];
+            if (w1 > 0.0 && w2 > 0.0 && std::isfinite(w1) && std::isfinite(w2)) {
+                n_eff = (w1 * w1) / (w2 * draws_div);
+            }
+        }
         const double alpha  = (!valid_ex[(size_t) ex]) ? 0.0
                             : ((tau > 0.0) ? (n_eff / (n_eff + tau)) : 1.0);
 
@@ -5133,6 +5595,91 @@ void amp_yaqa_finalize_moe_diag_rows(
                 : (1.0f / (float) E);
         }
     }
+}
+
+bool amp_yaqa_finalize_moe_shared_full_a(
+        int64_t E,
+        int64_t M,
+        std::vector<double> & A_acc_io,
+        const std::vector<double> & expert_trace_acc,
+        const std::vector<uint64_t> & expert_hits,
+        double prior_weight,
+        int32_t hits_per_event,
+        std::vector<float> * expert_trace_out,
+        std::vector<float> * expert_freq_out,
+        const std::vector<uint64_t> * freq_hits_override) {
+    if (E <= 0 || M <= 0 || A_acc_io.size() != (size_t) M * (size_t) M) {
+        if (expert_trace_out) expert_trace_out->clear();
+        if (expert_freq_out)  expert_freq_out->clear();
+        return false;
+    }
+    if (expert_trace_out) expert_trace_out->assign((size_t) E, 1.0f);
+    if (expert_freq_out)  expert_freq_out->assign((size_t) E, 1.0f / (float) E);
+
+    double tr = 0.0;
+    for (int64_t r = 0; r < M; ++r) {
+        const double d = A_acc_io[(size_t) r * (size_t) M + (size_t) r];
+        if (!std::isfinite(d)) return false;
+        tr += std::max(0.0, d);
+    }
+    const double mean_d = tr / (double) M;
+    if (!(mean_d > 1e-30) || !std::isfinite(mean_d)) return false;
+    const double inv = 1.0 / mean_d;
+    for (int64_t r = 0; r < M; ++r) {
+        for (int64_t c = r; c < M; ++c) {
+            const double a_rc = A_acc_io[(size_t) r * (size_t) M + (size_t) c];
+            const double a_cr = A_acc_io[(size_t) c * (size_t) M + (size_t) r];
+            if (!std::isfinite(a_rc) || !std::isfinite(a_cr)) return false;
+            const double v = 0.5 * (a_rc + a_cr) * inv;
+            A_acc_io[(size_t) r * (size_t) M + (size_t) c] = v;
+            A_acc_io[(size_t) c * (size_t) M + (size_t) r] = v;
+        }
+        if (A_acc_io[(size_t) r * (size_t) M + (size_t) r] < 0.0) {
+            A_acc_io[(size_t) r * (size_t) M + (size_t) r] = 0.0;
+        }
+    }
+
+    const double draws_div = (double) std::max<int32_t>(1, hits_per_event);
+    const double tau = std::max(0.0, prior_weight);
+    const std::vector<uint64_t> & freq_src = freq_hits_override ? *freq_hits_override : expert_hits;
+    uint64_t total_valid_hits   = 0;
+    uint64_t total_routing_hits = 0;
+    double global_trace_num = 0.0;
+    std::vector<double> ex_raw_trace((size_t) E, 0.0);
+    std::vector<uint8_t> valid_ex((size_t) E, 0u);
+    for (int64_t ex = 0; ex < E; ++ex) {
+        const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
+        total_routing_hits += fcnt;
+        const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
+        const double tsum   = ((size_t) ex < expert_trace_acc.size()) ? expert_trace_acc[(size_t) ex] : 0.0;
+        if (hcnt == 0u || !std::isfinite(tsum) || !(tsum > 0.0)) continue;
+        valid_ex[(size_t) ex] = 1u;
+        total_valid_hits += hcnt;
+        ex_raw_trace[(size_t) ex] = tsum / ((double) M * (double) hcnt);
+        global_trace_num += tsum / (double) M;
+    }
+    const double mean_trace = (total_valid_hits > 0u && global_trace_num > 0.0)
+        ? (global_trace_num / (double) total_valid_hits)
+        : 1.0;
+    const double inv_mean_trace = (mean_trace > 1e-30 && std::isfinite(mean_trace)) ? (1.0 / mean_trace) : 1.0;
+    for (int64_t ex = 0; ex < E; ++ex) {
+        const uint64_t hcnt = ((size_t) ex < expert_hits.size()) ? expert_hits[(size_t) ex] : 0u;
+        const uint64_t fcnt = ((size_t) ex < freq_src.size()) ? freq_src[(size_t) ex] : 0u;
+        const double n_eff  = (double) hcnt / draws_div;
+        const double alpha  = (!valid_ex[(size_t) ex]) ? 0.0
+                            : ((tau > 0.0) ? (n_eff / (n_eff + tau)) : 1.0);
+        if (expert_trace_out) {
+            const double rel_tr = valid_ex[(size_t) ex] ? (ex_raw_trace[(size_t) ex] * inv_mean_trace) : 1.0;
+            const double st = alpha * rel_tr + (1.0 - alpha) * 1.0;
+            (*expert_trace_out)[(size_t) ex] = (std::isfinite(st) && st > 0.0) ? (float) st : 1.0f;
+        }
+        if (expert_freq_out) {
+            (*expert_freq_out)[(size_t) ex] = (total_routing_hits > 0u)
+                ? (float) ((double) fcnt / (double) total_routing_hits)
+                : (1.0f / (float) E);
+        }
+    }
+    return true;
 }
 
 AmpYaqaReader::~AmpYaqaReader() { close(); }
@@ -5222,8 +5769,9 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
             return false;
         }
         if (e.M <= 0 || e.K <= 0 || e.M > AMPCAL_MAX_K || e.K > AMPCAL_MAX_K ||
-            e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 2u ||
+            e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 3u ||
             (hdr.version == AMPYAQ_VERSION_V1 && e.a_is_diag > 1u) ||
+            (hdr.version < AMPYAQ_VERSION && e.a_is_diag > 2u) ||
             (e.a_is_diag == 0u && e.E != 1) ||
             !std::isfinite(e.raw_trace) || e.raw_trace < 0.0 ||
             e.file_off < sizeof(YaqaFileHdr) || e.byte_size > file_size_ ||
@@ -5231,10 +5779,18 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
             e.file_off + e.byte_size > hdr.toc_off) {
             return false;
         }
+        const size_t n_a_e = (e.a_is_diag == 3u)
+            ? ((size_t) e.M * (size_t) (e.M + 1) / 2u)
+            : ((e.a_is_diag == 2u)
+                ? ((size_t) e.E * (size_t) e.M)
+                : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
+        const size_t n_meta_e = (hdr.version >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
+        const uint64_t a_bytes_e = (uint64_t) (n_a_e + n_meta_e) * sizeof(float);
+        e.has_b = (e.byte_size > a_bytes_e);
         if (!name_to_idx_.emplace(e.name, toc_.size()).second) return false;
         toc_.push_back(std::move(e));
     }
-    if (hdr.version >= AMPYAQ_VERSION) {
+    if (hdr.version >= AMPYAQ_VERSION_V4) {
         if (!rd(&ple_file_size_, 8) || !rd(ple_sha256_.data(), 32)) return false;
     } else {
         ple_file_size_ = 0;
@@ -5257,19 +5813,31 @@ bool AmpYaqaReader::has_tensor(const std::string & name) const {
 bool AmpYaqaReader::tensor_has_full_a(const std::string & name) const {
     auto it = name_to_idx_.find(name);
     if (it == name_to_idx_.end()) return false;
-    return toc_[it->second].a_is_diag == 0u;
+    return toc_[it->second].a_is_diag == 0u || toc_[it->second].a_is_diag == 3u;
 }
 
 bool AmpYaqaReader::tensor_has_diag_a(const std::string & name) const {
     auto it = name_to_idx_.find(name);
     if (it == name_to_idx_.end()) return false;
-    return toc_[it->second].a_is_diag != 0u;
+    return toc_[it->second].a_is_diag == 1u || toc_[it->second].a_is_diag == 2u;
 }
 
 bool AmpYaqaReader::tensor_has_moe_diag_a(const std::string & name) const {
     auto it = name_to_idx_.find(name);
     if (it == name_to_idx_.end()) return false;
     return toc_[it->second].a_is_diag == 2u;
+}
+
+bool AmpYaqaReader::tensor_has_moe_shared_full_a(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].a_is_diag == 3u;
+}
+
+bool AmpYaqaReader::tensor_has_b(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return false;
+    return toc_[it->second].has_b;
 }
 
 int64_t AmpYaqaReader::tensor_n_experts(const std::string & name) const {
@@ -5316,10 +5884,12 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         return false;
     }
 
-    const size_t n_a = (e.a_is_diag == 2u)
-        ? ((size_t) e.E * (size_t) e.M)
-        : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u));
-    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && e.a_is_diag == 2u) ? (2u * (size_t) e.E) : 0u;
+    const size_t n_a = (e.a_is_diag == 3u)
+        ? ((size_t) e.M * (size_t) (e.M + 1) / 2u)
+        : ((e.a_is_diag == 2u)
+            ? ((size_t) e.E * (size_t) e.M)
+            : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
+    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
     const size_t n_a_tot = n_a + n_moe_meta;
     const size_t n_b = (size_t) e.K * (size_t) (e.K + 1) / 2u;
     const size_t expect_ab = (n_a_tot + n_b) * sizeof(float);
@@ -5328,12 +5898,13 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         if (err) *err = "size mismatch on YAQA factor " + name;
         return false;
     }
-    out.tensor_name   = e.name;
-    out.M             = e.M;
-    out.K             = e.K;
-    out.E             = e.E;
-    out.a_is_diag     = (e.a_is_diag != 0u);
-    out.a_is_moe_diag = (e.a_is_diag == 2u);
+    out.tensor_name          = e.name;
+    out.M                    = e.M;
+    out.K                    = e.K;
+    out.E                    = e.E;
+    out.a_is_diag            = (e.a_is_diag == 1u || e.a_is_diag == 2u);
+    out.a_is_moe_diag        = (e.a_is_diag == 2u);
+    out.a_is_moe_shared_full = (e.a_is_diag == 3u);
     out.raw_trace     = e.raw_trace;
     out.A_triu_f32.resize(n_a);
     std::memcpy(out.A_triu_f32.data(), raw.data(), n_a * sizeof(float));
@@ -5351,6 +5922,22 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         std::memcpy(out.B_triu_f32.data(), raw.data() + n_a_tot * sizeof(float), n_b * sizeof(float));
     } else {
         out.B_triu_f32.clear();
+    }
+    auto valid_factor = [](const std::vector<float> & data, int64_t dim, bool diagonal) {
+        size_t next = 0;
+        for (size_t i = 0; i < data.size(); ++i) {
+            if (!std::isfinite(data[i])) return false;
+            if (i == next) {
+                if (data[i] < 0.0f) return false;
+                next += diagonal ? 1 : (size_t) dim;
+                if (!diagonal) --dim;
+            }
+        }
+        return true;
+    };
+    if (!valid_factor(out.A_triu_f32, out.M, out.a_is_diag) || !valid_factor(out.B_triu_f32, out.K, false)) {
+        if (err) *err = "invalid curvature in YAQA factor " + name;
+        return false;
     }
     return true;
 }
@@ -5371,7 +5958,7 @@ std::string amp_compute_yaqa_cache_hex(
         const std::array<uint8_t, 32> & cal_toc_sha,
         const AmpYaqaOptions & opts) {
     Sha256 ysha;
-    ysha.update_str("amp-autoyaqa-v7");
+    ysha.update_str("amp-autoyaqa-v8");
     ysha.update(model_sha.data(), 32);
     ysha.update(cal_toc_sha.data(), 32);
     if (!opts.ple_path.empty()) {
@@ -5452,20 +6039,363 @@ std::string amp_compute_yaqa_cache_hex(
     return Sha256::to_hex(ysha.finish());
 }
 
+static double compute_tensor_mean_w2(const ggml_tensor * w) {
+    if (!w) return 0.0;
+    const int64_t K = w->ne[0];
+    const int64_t total_rows = w->ne[1] * std::max<int64_t>(1, w->ne[2]) * std::max<int64_t>(1, w->ne[3]);
+    if (K <= 0 || total_rows <= 0) return 0.0;
+    const ggml_type_traits * tr = ggml_get_type_traits(w->type);
+    const bool is_f32 = (w->type == GGML_TYPE_F32);
+    if (!is_f32 && (!tr || !tr->to_float)) return 0.0;
+    const size_t row_bytes = ggml_row_size(w->type, K);
+    if (row_bytes == 0) return 0.0;
+    const int64_t max_chunk_rows = std::max<int64_t>(1, std::min<int64_t>(total_rows, (int64_t) ((8ULL << 20) / std::max<size_t>(1, row_bytes))));
+    std::vector<uint8_t> raw_buf((size_t) max_chunk_rows * row_bytes);
+    std::vector<float> f32_row((size_t) K);
+    double sum_sq = 0.0;
+    int64_t done = 0;
+    while (done < total_rows) {
+        const int64_t nr = std::min<int64_t>(max_chunk_rows, total_rows - done);
+        const size_t off = (size_t) done * row_bytes;
+        const size_t nbytes = (size_t) nr * row_bytes;
+        if (w->buffer) {
+            ggml_backend_tensor_get(w, raw_buf.data(), off, nbytes);
+        } else if (w->data) {
+            std::memcpy(raw_buf.data(), reinterpret_cast<const uint8_t *>(w->data) + off, nbytes);
+        } else {
+            return 0.0;
+        }
+        for (int64_t r = 0; r < nr; ++r) {
+            const uint8_t * rp = raw_buf.data() + (size_t) r * row_bytes;
+            const float * fp = nullptr;
+            if (is_f32) {
+                fp = reinterpret_cast<const float *>(rp);
+            } else {
+                tr->to_float(rp, f32_row.data(), K);
+                fp = f32_row.data();
+            }
+            double row_sq = 0.0;
+            for (int64_t c = 0; c < K; ++c) {
+                const double v = (double) fp[c];
+                row_sq += v * v;
+            }
+            sum_sq += row_sq;
+        }
+        done += nr;
+    }
+    const double n_elem = (double) K * (double) total_rows;
+    return (n_elem > 0.0 && std::isfinite(sum_sq)) ? (sum_sq / n_elem) : 0.0;
+}
+
+// Multi-threaded L1-blocked weighted outer product: acc_full_f64 [D, D] += sum_t w_t * x_t * x_t^T.
+static void weighted_syrk_f64_cpu(
+        const float * X,
+        const float * w,
+        int64_t T, int64_t D,
+        double * acc_full_f64,
+        int n_threads) {
+    if (!X || !acc_full_f64 || T <= 0 || D <= 0) return;
+    std::vector<float> Xw((size_t) T * (size_t) D);
+    for (int64_t t = 0; t < T; ++t) {
+        const float wt = w ? std::max(0.0f, w[t]) : 1.0f;
+        const float sw = std::sqrt(wt);
+        const float * src = X + (size_t) t * (size_t) D;
+        float *       dst = Xw.data() + (size_t) t * (size_t) D;
+        for (int64_t c = 0; c < D; ++c) dst[c] = src[c] * sw;
+    }
+    constexpr int64_t BLK = 64;
+    const int64_t nb = (D + BLK - 1) / BLK;
+    // Build upper-triangle block list (ib <= jb) so parallel_for_dynamic distributes work evenly without write races.
+    std::vector<std::pair<int64_t, int64_t>> blocks;
+    blocks.reserve((size_t) (nb * (nb + 1) / 2));
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        for (int64_t jb = ib; jb < nb; ++jb) blocks.emplace_back(ib, jb);
+    }
+    parallel_for_dynamic(n_threads, (int64_t) blocks.size(), [&](int64_t bidx) {
+        const int64_t ib = blocks[(size_t) bidx].first;
+        const int64_t jb = blocks[(size_t) bidx].second;
+        const int64_t i0 = ib * BLK, i1 = std::min<int64_t>(D, i0 + BLK);
+        const int64_t j0 = jb * BLK, j1 = std::min<int64_t>(D, j0 + BLK);
+        const int64_t mi = i1 - i0, mj = j1 - j0;
+        double tile[BLK][BLK] = {};
+        if (ib == jb) {
+            for (int64_t t = 0; t < T; ++t) {
+                const float * xt = Xw.data() + (size_t) t * (size_t) D + (size_t) i0;
+                for (int64_t di = 0; di < mi; ++di) {
+                    const double xi = (double) xt[di];
+                    if (xi == 0.0) continue;
+                    double * tr = tile[di];
+                    for (int64_t dj = di; dj < mj; ++dj) tr[dj] += xi * (double) xt[dj];
+                }
+            }
+            for (int64_t di = 0; di < mi; ++di) {
+                double * dst = acc_full_f64 + (size_t) (i0 + di) * (size_t) D + (size_t) i0;
+                for (int64_t dj = di; dj < mj; ++dj) dst[dj] += tile[di][dj];
+            }
+            for (int64_t dj = 0; dj < mj; ++dj) {
+                double * dst = acc_full_f64 + (size_t) (i0 + dj) * (size_t) D + (size_t) i0;
+                for (int64_t di = 0; di < dj; ++di) dst[di] += tile[di][dj];
+            }
+        } else {
+            for (int64_t t = 0; t < T; ++t) {
+                const float * xi_p = Xw.data() + (size_t) t * (size_t) D + (size_t) i0;
+                const float * xj_p = Xw.data() + (size_t) t * (size_t) D + (size_t) j0;
+                for (int64_t di = 0; di < mi; ++di) {
+                    const double xi = (double) xi_p[di];
+                    if (xi == 0.0) continue;
+                    double * tr = tile[di];
+                    for (int64_t dj = 0; dj < mj; ++dj) tr[dj] += xi * (double) xj_p[dj];
+                }
+            }
+            for (int64_t di = 0; di < mi; ++di) {
+                double * dst = acc_full_f64 + (size_t) (i0 + di) * (size_t) D + (size_t) j0;
+                for (int64_t dj = 0; dj < mj; ++dj) dst[dj] += tile[di][dj];
+            }
+            for (int64_t dj = 0; dj < mj; ++dj) {
+                double * dst = acc_full_f64 + (size_t) (j0 + dj) * (size_t) D + (size_t) i0;
+                for (int64_t di = 0; di < mi; ++di) dst[di] += tile[di][dj];
+            }
+        }
+    });
+}
+
+static constexpr char     kYaqaCkptMagic[8] = { 'Y','A','Q','C','K','P','T','1' };
+static constexpr uint32_t kYaqaCkptVersion  = 1u;
+
+static void ckpt_push(std::vector<uint8_t> & buf, const void * p, size_t n) {
+    const size_t o = buf.size();
+    buf.resize(o + n);
+    if (n > 0) std::memcpy(buf.data() + o, p, n);
+}
+
+static bool ckpt_pop(const uint8_t * data, size_t len, size_t & pos, void * out, size_t n) {
+    if (n > len - pos) return false;
+    if (n > 0) std::memcpy(out, data + pos, n);
+    pos += n;
+    return true;
+}
+
+bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptState & st, std::string * err) {
+    if (ckpt_path.empty()) {
+        if (err) *err = "empty YAQA checkpoint path";
+        return false;
+    }
+    std::vector<uint8_t> payload;
+    const uint32_t cfg_len = (uint32_t) st.cfg_hex.size();
+    ckpt_push(payload, &cfg_len, 4);
+    if (cfg_len > 0) ckpt_push(payload, st.cfg_hex.data(), cfg_len);
+    ckpt_push(payload, &st.n_slices, 4);
+    ckpt_push(payload, &st.next_slice, 4);
+    ckpt_push(payload, &st.cursor, 8);
+    ckpt_push(payload, &st.worst_rel, 8);
+    ckpt_push(payload, &st.n_tensors, 4);
+    ckpt_push(payload, &st.n_full_a, 4);
+    ckpt_push(payload, &st.n_moe_shared_full_a, 4);
+    ckpt_push(payload, &st.n_diag_a, 4);
+    ckpt_push(payload, &st.n_moe_diag_a, 4);
+    ckpt_push(payload, &st.n_zero_grad, 4);
+    ckpt_push(payload, &st.n_spike_clamped, 8);
+    ckpt_push(payload, &st.max_spike_ratio, 8);
+    ckpt_push(payload, &st.n_tok_capped, 8);
+    ckpt_push(payload, &st.max_top1_share, 8);
+    const uint64_t n_neff = (uint64_t) st.tok_n_eff_all.size();
+    ckpt_push(payload, &n_neff, 8);
+    if (n_neff > 0) ckpt_push(payload, st.tok_n_eff_all.data(), (size_t) n_neff * sizeof(double));
+    const uint64_t n_toc = (uint64_t) st.toc.size();
+    ckpt_push(payload, &n_toc, 8);
+    for (const auto & e : st.toc) {
+        const uint32_t nl = (uint32_t) e.name.size();
+        ckpt_push(payload, &nl, 4);
+        if (nl > 0) ckpt_push(payload, e.name.data(), nl);
+        ckpt_push(payload, &e.M, 8);
+        ckpt_push(payload, &e.K, 8);
+        ckpt_push(payload, &e.E, 8);
+        ckpt_push(payload, &e.a_is_diag, 1);
+        ckpt_push(payload, &e.raw_trace, 8);
+        ckpt_push(payload, &e.off, 8);
+        ckpt_push(payload, &e.size, 8);
+        ckpt_push(payload, e.sha.data(), 32);
+    }
+
+    Sha256 sh;
+    sh.update(payload.data(), payload.size());
+    const auto dig = sh.finish();
+    const uint64_t pay_sz = (uint64_t) payload.size();
+
+    const fs::path dst_p(ckpt_path);
+    const fs::path tmp_p = make_unique_tmp_path(dst_p);
+    FILE * f = std::fopen(tmp_p.string().c_str(), "wb");
+    if (!f) {
+        if (err) *err = "cannot open temp YAQA checkpoint file: " + tmp_p.string();
+        return false;
+    }
+    bool ok = (std::fwrite(kYaqaCkptMagic, 1, 8, f) == 8) &&
+              (std::fwrite(&kYaqaCkptVersion, 4, 1, f) == 1) &&
+              (std::fwrite(&pay_sz, 8, 1, f) == 1) &&
+              (std::fwrite(dig.data(), 1, 32, f) == 32) &&
+              (payload.empty() || std::fwrite(payload.data(), 1, payload.size(), f) == payload.size()) &&
+              (std::fflush(f) == 0);
+#if !defined(_WIN32)
+    if (ok) ok = (::fsync(fileno(f)) == 0);
+#endif
+    const bool closed = (std::fclose(f) == 0);
+    if (!ok || !closed || !atomic_replace_file(tmp_p, dst_p)) {
+        std::error_code ec;
+        fs::remove(tmp_p, ec);
+        if (err) *err = "failed finalizing YAQA checkpoint: " + ckpt_path;
+        return false;
+    }
+    return true;
+}
+
+bool amp_yaqa_ckpt_load(
+        const std::string & ckpt_path, const std::string & expect_cfg_hex, int32_t expect_n_slices,
+        AmpYaqaCkptState & out, std::string * err) {
+    out = {};
+    std::ifstream ifs(ckpt_path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        if (err) *err = "cannot open YAQA checkpoint";
+        return false;
+    }
+    const std::streamoff fsz = ifs.tellg();
+    if (fsz < 52) {
+        if (err) *err = "YAQA checkpoint truncated header";
+        return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    char magic[8];
+    uint32_t ver = 0;
+    uint64_t pay_sz = 0;
+    std::array<uint8_t, 32> want_dig{};
+    ifs.read(magic, 8);
+    ifs.read(reinterpret_cast<char *>(&ver), 4);
+    ifs.read(reinterpret_cast<char *>(&pay_sz), 8);
+    ifs.read(reinterpret_cast<char *>(want_dig.data()), 32);
+    if (!ifs.good() || std::memcmp(magic, kYaqaCkptMagic, 8) != 0 || ver != kYaqaCkptVersion ||
+        (uint64_t) fsz != 52u + pay_sz || pay_sz > (512ULL << 20)) {
+        if (err) *err = "YAQA checkpoint magic/version/size mismatch";
+        return false;
+    }
+    std::vector<uint8_t> payload((size_t) pay_sz);
+    if (pay_sz > 0) ifs.read(reinterpret_cast<char *>(payload.data()), (std::streamsize) pay_sz);
+    if (!ifs.good()) {
+        if (err) *err = "YAQA checkpoint payload read error";
+        return false;
+    }
+    Sha256 sh;
+    sh.update(payload.data(), payload.size());
+    if (sh.finish() != want_dig) {
+        if (err) *err = "YAQA checkpoint SHA-256 mismatch";
+        return false;
+    }
+
+    size_t pos = 0;
+    uint32_t cfg_len = 0;
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &cfg_len, 4) || cfg_len > 256u) {
+        if (err) *err = "YAQA checkpoint corrupt cfg_len";
+        return false;
+    }
+    out.cfg_hex.resize(cfg_len);
+    if (cfg_len > 0 && !ckpt_pop(payload.data(), payload.size(), pos, out.cfg_hex.data(), cfg_len)) {
+        if (err) *err = "YAQA checkpoint corrupt cfg_hex";
+        return false;
+    }
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &out.n_slices, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.next_slice, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.cursor, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.worst_rel, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_tensors, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_full_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_moe_shared_full_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_diag_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_moe_diag_a, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_zero_grad, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_spike_clamped, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.max_spike_ratio, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_tok_capped, 8) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.max_top1_share, 8)) {
+        if (err) *err = "YAQA checkpoint corrupt header counters";
+        return false;
+    }
+    uint64_t n_neff = 0, n_toc = 0;
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &n_neff, 8) || n_neff > (1ULL << 20)) {
+        if (err) *err = "YAQA checkpoint corrupt n_eff count";
+        return false;
+    }
+    out.tok_n_eff_all.resize((size_t) n_neff);
+    if (n_neff > 0 && !ckpt_pop(payload.data(), payload.size(), pos, out.tok_n_eff_all.data(), (size_t) n_neff * sizeof(double))) {
+        if (err) *err = "YAQA checkpoint corrupt n_eff data";
+        return false;
+    }
+    if (!ckpt_pop(payload.data(), payload.size(), pos, &n_toc, 8) || n_toc > (1ULL << 20)) {
+        if (err) *err = "YAQA checkpoint corrupt toc count";
+        return false;
+    }
+    out.toc.reserve((size_t) n_toc);
+    for (uint64_t i = 0; i < n_toc; ++i) {
+        AmpYaqaCkptTocEntry e;
+        uint32_t nl = 0;
+        if (!ckpt_pop(payload.data(), payload.size(), pos, &nl, 4) || nl > 4096u) {
+            if (err) *err = "YAQA checkpoint corrupt toc name len";
+            return false;
+        }
+        e.name.resize(nl);
+        if ((nl > 0 && !ckpt_pop(payload.data(), payload.size(), pos, e.name.data(), nl)) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.M, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.K, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.E, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.a_is_diag, 1) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.raw_trace, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.off, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, &e.size, 8) ||
+            !ckpt_pop(payload.data(), payload.size(), pos, e.sha.data(), 32)) {
+            if (err) *err = "YAQA checkpoint corrupt toc entry";
+            return false;
+        }
+        out.toc.push_back(std::move(e));
+    }
+    if (pos != payload.size()) {
+        if (err) *err = "YAQA checkpoint trailing bytes";
+        return false;
+    }
+    if (!expect_cfg_hex.empty() && out.cfg_hex != expect_cfg_hex) {
+        if (err) *err = "YAQA checkpoint config hash mismatch";
+        return false;
+    }
+    if (expect_n_slices > 0 && out.n_slices != expect_n_slices) {
+        if (err) *err = "YAQA checkpoint slice count mismatch";
+        return false;
+    }
+    if (out.next_slice < 0 || out.next_slice > out.n_slices || out.cursor < sizeof(YaqaFileHdr)) {
+        if (err) *err = "YAQA checkpoint slice/cursor out of bounds";
+        return false;
+    }
+    return true;
+}
+
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     AmpYaqaSummary sum;
     const auto t0 = std::chrono::steady_clock::now();
+    const bool trace_only = opts.trace_only;
+    const bool write_yaqa_file = !opts.out_path.empty();
 
-    if (opts.model_path.empty() || opts.cal_path.empty() || opts.out_path.empty()) {
+    if (opts.model_path.empty()) {
+        sum.error_msg = "model_path is required for YAQA";
+        return sum;
+    }
+    if (!trace_only && (opts.cal_path.empty() || opts.out_path.empty())) {
         sum.error_msg = "model_path, cal_path, and out_path are required for YAQA";
         return sum;
     }
 
     AmpCalReader cal;
-    std::string cerr;
-    if (!cal.open(opts.cal_path, &cerr)) {
-        sum.error_msg = "failed opening .ampcal for YAQA: " + cerr;
-        return sum;
+    const bool have_cal_file = !opts.cal_path.empty();
+    if (have_cal_file) {
+        std::string cerr;
+        if (!cal.open(opts.cal_path, &cerr)) {
+            sum.error_msg = "failed opening .ampcal for YAQA: " + cerr;
+            return sum;
+        }
     }
 
     AmpModelSource model_src;
@@ -5477,40 +6407,60 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
     std::array<uint8_t, 32> model_sha{}, ple_sha{};
     uint64_t model_sz = 0, ple_sz = 0;
-    if (!compute_model_source_fingerprint(opts.model_path, opts.ple_path, model_sha, model_sz, ple_sha, ple_sz)) {
-        sum.error_msg = "failed fingerprinting model/PLE sources";
-        return sum;
-    }
-    if (model_sha != cal.meta().model_sha256 || model_sz != cal.meta().model_file_size) {
-        std::string xnote, xerr;
-        if (!opts.allow_cross_precision_cal) {
-            sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (cross-precision reuse needs explicit --allow-cross-precision-cal)";
+    if (have_cal_file || write_yaqa_file) {
+        if (!compute_model_source_fingerprint(opts.model_path, opts.ple_path, model_sha, model_sz, ple_sha, ple_sz)) {
+            sum.error_msg = "failed fingerprinting model/PLE sources";
             return sum;
         }
-        if (!amp_cal_accepts_cross_precision(cal.meta(), opts.model_path, opts.ple_path, &xnote, &xerr)) {
-            sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (" + xerr + ")";
+    }
+    if (have_cal_file) {
+        if (model_sha != cal.meta().model_sha256 || model_sz != cal.meta().model_file_size) {
+            std::string xnote, xerr;
+            if (!opts.allow_cross_precision_cal) {
+                sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (cross-precision reuse needs explicit --allow-cross-precision-cal)";
+                return sum;
+            }
+            if (!amp_cal_accepts_cross_precision(cal.meta(), opts.model_path, opts.ple_path, &xnote, &xerr)) {
+                sum.error_msg = "YAQA .ampcal fingerprint mismatch with input model (" + xerr + ")";
+                return sum;
+            }
+            std::fprintf(stderr, "[yaqa] .ampcal accepted across precisions: %s\n", xnote.c_str());
+        }
+        if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION_V3) &&
+            (ple_sha != cal.meta().ple_sha256 || ple_sz != cal.meta().ple_file_size)) {
+            sum.error_msg = "YAQA .ampcal external PLE fingerprint mismatch (recalibrate with current --ple)";
             return sum;
         }
-        std::fprintf(stderr, "[yaqa] .ampcal accepted across precisions: %s\n", xnote.c_str());
-    }
-    if ((!opts.ple_path.empty() || cal.version() >= AMPCAL_VERSION_V3) &&
-        (ple_sha != cal.meta().ple_sha256 || ple_sz != cal.meta().ple_file_size)) {
-        sum.error_msg = "YAQA .ampcal external PLE fingerprint mismatch (recalibrate with current --ple)";
-        return sum;
     }
 
-    // Populate allowed_names from all model GGUF sources (base splits + optional external PLE!)
+    // Populate allowed_names (and GGUF tensor inventory for standalone trace_only mode without .ampcal)
     std::unordered_set<std::string> allowed_names;
+    std::vector<AmpTensorRecord> gguf_linear_tensors;
     for (const auto & lp : model_src.split_paths) {
-        struct gguf_init_params gp = { true, nullptr };
+        struct ggml_context * gctx = nullptr;
+        struct gguf_init_params gp = { true, &gctx };
         struct gguf_context * gf_inv = gguf_init_from_file(lp.c_str(), gp);
         if (gf_inv) {
             const int64_t nt = gguf_get_n_tensors(gf_inv);
             for (int64_t i = 0; i < nt; ++i) {
                 const char * nm = gguf_get_tensor_name(gf_inv, i);
-                if (nm && nm[0]) allowed_names.insert(nm);
+                if (!nm || !nm[0]) continue;
+                allowed_names.insert(nm);
+                if (!have_cal_file && gctx) {
+                    const ggml_tensor * gt = ggml_get_tensor(gctx, nm);
+                    if (!gt || gt->ne[0] <= 1 || gt->ne[1] <= 1) continue;
+                    AmpTensorRecord tr;
+                    tr.name = nm;
+                    for (int d = 0; d < 4; ++d) tr.ne[d] = gt->ne[d];
+                    tr.ggml_type = (int32_t) gt->type;
+                    tr.layer_idx = amp_parse_layer_idx(tr.name);
+                    tr.is_moe_3d = (gt->ne[2] > 1) ? 1u : 0u;
+                    tr.role_flags = amp_classify_tensor_role(tr.name, gt->ne[0], gt->ne[1], gt->ne[2]);
+                    gguf_linear_tensors.push_back(std::move(tr));
+                }
             }
             gguf_free(gf_inv);
+            if (gctx) ggml_free(gctx);
         }
     }
 
@@ -5536,16 +6486,22 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
     }
 
-    // Collect eligible 2D linear trunk tensors AND 3D MoE experts (optional lightweight [E, M] diag(H_out))
+    // Collect eligible 2D linear trunk tensors AND 3D MoE experts
+    const std::vector<AmpTensorRecord> & src_tensors = have_cal_file ? cal.meta().topology.tensors : gguf_linear_tensors;
     std::vector<AmpTensorRecord> active_tensors;
     std::set<int32_t> layer_set;
-    for (const auto & tr : cal.meta().topology.tensors) {
+    const bool keep_head = trace_only || opts.include_output_head;
+    for (const auto & tr : src_tensors) {
         allowed_names.insert(tr.name);
         if (have_layer_range && (tr.layer_idx < layer_lo || tr.layer_idx > layer_hi)) continue;
         const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
         if (is_moe && (!opts.include_moe_diag || tr.ne[2] <= 1 || tr.ne[2] > AMPCAL_MAX_EXPS)) continue;
-        if (tr.role_flags & (AMP_ROLE_EMBED | AMP_ROLE_STRUCTURAL | AMP_ROLE_MOE_ROUTER | AMP_ROLE_OUTPUT)) continue;
-        if ((tr.ne[0] % 128) != 0 || (tr.ne[1] % 16) != 0) continue;
+        if (tr.role_flags & AMP_ROLE_EMBED) continue;
+        if (!trace_only && (tr.role_flags & (AMP_ROLE_STRUCTURAL | AMP_ROLE_MOE_ROUTER))) continue;
+        if (!keep_head && (tr.role_flags & AMP_ROLE_OUTPUT)) continue;
+        if (trace_only && amp_is_named_structural_tensor(tr.name) && !(tr.role_flags & AMP_ROLE_MOE_ROUTER)) continue;
+        if (!trace_only && ((tr.ne[0] % 128) != 0 || (tr.ne[1] % 16) != 0)) continue;
+        if (tr.ne[0] <= 1 || tr.ne[1] <= 1) continue;
         active_tensors.push_back(tr);
         layer_set.insert(tr.layer_idx);
     }
@@ -5594,31 +6550,49 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                        : 0.0));
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = eff_ngl;
-    mparams.load_mode    = LLAMA_LOAD_MODE_MMAP;
+    mparams.n_gpu_layers    = eff_ngl;
+    mparams.load_mode       = LLAMA_LOAD_MODE_MMAP;
+    mparams.use_extra_bufts = false; // Keep raw unrepacked weights: CPU_REPACK iface.get_tensor is nullptr and SIGSEGVs tape dequant on MXFP4/MoE CPU layers
 
     // Check O(1) TOC metadata: fixed-cal-B 1-pass A-only mode requires every active 2D tensor to have a full .ampcal Hessian.
     // 3D MoE tensors use per-expert diagonal H_out + per-expert B_diag_norm from .ampcal without forcing coupled-ALS.
+    // In trace_only mode, ALWAYS bypass coupled-ALS and dense A/B allocation (even with compact/missing .ampcal).
     std::unordered_map<uint32_t, const AmpHessTocEntry *> gid_to_toc;
-    for (const auto & te : cal.meta().hess_toc) gid_to_toc[te.group_id] = &te;
+    if (have_cal_file) {
+        for (const auto & te : cal.meta().hess_toc) gid_to_toc[te.group_id] = &te;
+    }
     uint32_t n_missing_full_cal_h = 0;
     size_t n_dense_active = 0;
-    for (const auto & tr : active_tensors) {
-        if (tr.is_moe_3d != 0u || tr.ne[2] > 1) continue;
-        ++n_dense_active;
-        const uint32_t gid = cal.find_group_for_tensor(tr.name);
-        auto tit = gid_to_toc.find(gid);
-        const bool has_full = (gid != UINT32_MAX && tit != gid_to_toc.end() &&
-                               tit->second->K == tr.ne[0] &&
-                               tit->second->kind != AMP_HESS_NONE &&
-                               tit->second->kind != AMP_HESS_DIAG_ONLY);
-        if (!has_full) ++n_missing_full_cal_h;
+    std::unordered_set<std::string> full_cal_names;
+    if (!trace_only) {
+        for (const auto & tr : active_tensors) {
+            if (tr.is_moe_3d != 0u || tr.ne[2] > 1) continue;
+            ++n_dense_active;
+            const uint32_t gid = cal.find_group_for_tensor(tr.name);
+            auto tit = gid_to_toc.find(gid);
+            const bool has_full = (gid != UINT32_MAX && tit != gid_to_toc.end() &&
+                                   tit->second->K == tr.ne[0] &&
+                                   tit->second->kind != AMP_HESS_NONE &&
+                                   tit->second->kind != AMP_HESS_DIAG_ONLY);
+            if (has_full) full_cal_names.insert(tr.name);
+            else ++n_missing_full_cal_h;
+        }
     }
-    const bool fixed_cal_b_fast = opts.keep_cal_b && (opts.level == AMP_YAQA_TOKEN) && (n_missing_full_cal_h == 0);
-    if (opts.keep_cal_b && (opts.level == AMP_YAQA_TOKEN) && n_missing_full_cal_h > 0) {
-        printf("[amp-yaqa] Note: %u/%zu dense active tensors lack a full .ampcal Hessian (diagonal-only/missing); "
-               "using coupled-ALS mode to supply full B factors\n",
-               n_missing_full_cal_h, n_dense_active);
+    const bool partial_ram_demoted = have_cal_file &&
+                                     n_dense_active > 0 && n_missing_full_cal_h > 0 && n_missing_full_cal_h < n_dense_active;
+    const bool fixed_cal_b_fast = trace_only ||
+                                  (opts.keep_cal_b && (opts.level == AMP_YAQA_TOKEN) &&
+                                   (n_missing_full_cal_h == 0 || partial_ram_demoted));
+    if (!trace_only && opts.keep_cal_b && (opts.level == AMP_YAQA_TOKEN) && n_missing_full_cal_h > 0) {
+        if (partial_ram_demoted) {
+            printf("[amp-yaqa] Note: %u/%zu dense active tensors use diagonal .ampcal B (RAM-demoted); "
+                   "keeping fixed-cal-B-1pass mode (full B where available, calibrated diag B on demoted tensors)\n",
+                   n_missing_full_cal_h, n_dense_active);
+        } else {
+            printf("[amp-yaqa] Note: %u/%zu dense active tensors lack a full .ampcal Hessian (diagonal-only/missing); "
+                   "using coupled-ALS mode to supply full B factors\n",
+                   n_missing_full_cal_h, n_dense_active);
+        }
     }
 
     const int32_t yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
@@ -5632,7 +6606,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
            opts.ple_path.empty() ? "" : opts.ple_path.c_str(),
            eff_ngl,
            opts.level == AMP_YAQA_TOKEN ? "token" : "seq",
-           fixed_cal_b_fast ? "fixed-cal-B-1pass" : "coupled-ALS",
+           trace_only ? "trace-only-fisher-1pass" : (fixed_cal_b_fast ? "fixed-cal-B-1pass" : "coupled-ALS"),
            fixed_cal_b_fast ? 1 : opts.iters, (long long) opts.n_tokens, opts.seq_len,
            yaqa_draws, opts.include_moe_diag ? "ON" : "OFF",
            opts.enable_gdn_grad ? "ON" : "OFF", active_tensors.size());
@@ -5833,6 +6807,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     tape.set_enable_gdn_grad(opts.enable_gdn_grad);
     tape.set_strict_unhandled(opts.strict_tape);
     tape.set_parallel_logit_grad(true);
+    tape.set_profile_first_seq(true);
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx             = (uint32_t) (depth_wins.empty() ? seq_len : depth_ctx);
@@ -5878,26 +6853,34 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         const uint64_t M = (uint64_t) tr.ne[1];
         const bool is_moe = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
         const uint64_t E = is_moe ? (uint64_t) std::max<int64_t>(1, tr.ne[2]) : 1u;
-        const bool diag_a = is_moe || (tr.ne[1] > eff_max_yaqa_m);
+        const bool use_moe_shared_a = is_moe && !trace_only && amp_moe_use_shared_full_a(tr.name, tr.ne[1], eff_max_yaqa_m);
+        const bool diag_a = !use_moe_shared_a && (is_moe || (tr.ne[1] > eff_max_yaqa_m));
         const bool is_unaligned = is_moe && amp_is_unaligned_moe_name(tr.name);
         if (fixed_cal_b_fast || is_unaligned) {
-            if (is_moe) {
+            const uint64_t b_need = full_cal_names.count(tr.name) ? (K * K * 4u) : (K * 4u);
+            if (use_moe_shared_a) {
+                layer_bytes[tr.layer_idx] += (2u * M * M * 8u + M * M * 4u) + E * (K * 4u + 16u);
+            } else if (is_moe) {
                 layer_bytes[tr.layer_idx] += E * (M * 8u + K * 4u + 8u);
             } else if (diag_a) {
-                layer_bytes[tr.layer_idx] += (M * 8u + K * K * 4u);
+                layer_bytes[tr.layer_idx] += (M * 8u + b_need);
             } else {
-                layer_bytes[tr.layer_idx] += (M * M * 8u + K * K * 4u);
+                layer_bytes[tr.layer_idx] += (M * M * 8u + b_need);
             }
         } else {
-            const uint64_t a_b = is_moe ? (2u * E * M * 8u + E * 8u)
-                                        : (diag_a ? (2u * M * 8u) : (2u * M * M * 8u + M * M * 4u));
+            const uint64_t a_b = use_moe_shared_a ? (2u * M * M * 8u + M * M * 4u + E * 16u)
+                               : (is_moe ? (2u * E * M * 8u + E * 8u)
+                                         : (diag_a ? (2u * M * 8u) : (2u * M * M * 8u + M * M * 4u)));
             const uint64_t b_b = 2u * K * K * 8u + K * K * 4u;
             layer_bytes[tr.layer_idx] += (a_b + b_b);
         }
     }
 
     std::vector<std::vector<int32_t>> layer_slices;
-    {
+    if (trace_only) {
+        // Trace-only mode stores only O(1) scalars per tensor -> run ALL layers in 1 single pass!
+        if (!layers.empty()) layer_slices.push_back(layers);
+    } else {
         std::vector<int32_t> cur;
         uint64_t cur_b = 0;
         for (int32_t L : layers) {
@@ -5912,52 +6895,110 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
         if (!cur.empty()) layer_slices.push_back(std::move(cur));
     }
-    printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, max_yaqa_m=%lld)\n",
+    printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, max_yaqa_m=%lld%s)\n",
            layers.size(), layer_slices.size(),
            (double) yaqa_ram_budget / (1024.0 * 1024.0 * 1024.0),
-           (long long) eff_max_yaqa_m);
+           (long long) eff_max_yaqa_m,
+           trace_only ? ", trace-only scalar mode" : "");
     fflush(stdout);
 
-    // Atomic output writer
+    // Atomic output writer with optional per-slice resumable checkpointing (.part + .yaqackpt)
     const fs::path out_p(opts.out_path);
-    const fs::path tmp_p = make_unique_tmp_path(out_p);
-    std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        llama_free(lctx);
-        llama_model_free(model);
-        sum.error_msg = "cannot open temp .ampyaqa file";
-        return sum;
-    }
+    const fs::path ckpt_p = write_yaqa_file
+        ? (opts.ckpt_path.empty() ? fs::path(opts.out_path + ".yaqackpt") : fs::path(opts.ckpt_path))
+        : fs::path();
+    const bool use_ckpt = write_yaqa_file && opts.auto_resume;
+    const fs::path tmp_p = write_yaqa_file
+        ? (use_ckpt ? fs::path(opts.out_path + ".part") : make_unique_tmp_path(out_p))
+        : fs::path();
+    const std::string ckpt_cfg_hex = use_ckpt
+        ? amp_compute_yaqa_cache_hex(model_sha, cal.meta_toc_sha256(), opts)
+        : std::string();
+
+    std::ofstream ofs;
     YaqaFileHdr hdr{};
-    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
     uint64_t cursor = sizeof(hdr);
-
-    struct OutToc {
-        std::string             name;
-        int64_t                 M = 0, K = 0, E = 1;
-        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M]
-        double                  raw_trace = 0.0;
-        uint64_t                off = 0, size = 0;
-        std::array<uint8_t, 32> sha{};
-    };
+    using OutToc = AmpYaqaCkptTocEntry;
     std::vector<OutToc> out_toc;
-
     const int32_t n_slices = (int32_t) layer_slices.size();
+    int32_t start_slice = 0;
     double worst_rel = 0.0;
     std::vector<double> tok_n_eff_all;
 
-    for (int32_t si = 0; si < n_slices; ++si) {
+    if (use_ckpt && !ckpt_cfg_hex.empty() && fs::exists(ckpt_p) && fs::exists(tmp_p)) {
+        AmpYaqaCkptState cst;
+        std::string cerr;
+        std::error_code ec;
+        const uint64_t part_sz = fs::file_size(tmp_p, ec);
+        if (!ec && amp_yaqa_ckpt_load(ckpt_p.string(), ckpt_cfg_hex, n_slices, cst, &cerr) && part_sz >= cst.cursor) {
+            if (part_sz > cst.cursor) {
+                fs::resize_file(tmp_p, cst.cursor, ec);
+            }
+            if (!ec) {
+                start_slice             = cst.next_slice;
+                cursor                  = cst.cursor;
+                worst_rel               = cst.worst_rel;
+                sum.n_tensors           = cst.n_tensors;
+                sum.n_full_a            = cst.n_full_a;
+                sum.n_moe_shared_full_a = cst.n_moe_shared_full_a;
+                sum.n_diag_a            = cst.n_diag_a;
+                sum.n_moe_diag_a        = cst.n_moe_diag_a;
+                sum.n_zero_grad         = cst.n_zero_grad;
+                sum.n_spike_clamped     = cst.n_spike_clamped;
+                sum.max_spike_ratio     = cst.max_spike_ratio;
+                sum.n_tok_capped        = cst.n_tok_capped;
+                sum.max_top1_share      = cst.max_top1_share;
+                tok_n_eff_all           = std::move(cst.tok_n_eff_all);
+                out_toc                 = std::move(cst.toc);
+                printf("[amp-yaqa] Resuming from checkpoint '%s' at slice %d/%d (%zu tensors, %.2f GiB on disk)\n",
+                       ckpt_p.string().c_str(), start_slice + 1, n_slices, out_toc.size(),
+                       (double) cursor / (1024.0 * 1024.0 * 1024.0));
+                fflush(stdout);
+            }
+        } else if (!cerr.empty()) {
+            fprintf(stderr, "[amp-yaqa] Ignoring checkpoint '%s': %s\n", ckpt_p.string().c_str(), cerr.c_str());
+        }
+    }
+
+    if (write_yaqa_file) {
+        if (start_slice > 0) {
+            ofs.open(tmp_p, std::ios::in | std::ios::out | std::ios::binary);
+            if (!ofs) {
+                llama_free(lctx);
+                llama_model_free(model);
+                sum.error_msg = "cannot reopen partial .ampyaqa file for resume";
+                return sum;
+            }
+            ofs.seekp((std::streamoff) cursor, std::ios::beg);
+        } else {
+            ofs.open(tmp_p, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                llama_free(lctx);
+                llama_model_free(model);
+                sum.error_msg = "cannot open temp .ampyaqa file";
+                return sum;
+            }
+            ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        }
+    }
+
+    for (int32_t si = start_slice; si < n_slices; ++si) {
         std::unordered_set<int32_t> slice_layers(layer_slices[(size_t) si].begin(), layer_slices[(size_t) si].end());
 
         struct TensorKronState {
             std::string           name;
+            int32_t               layer            = -1;
             int64_t               M = 0, K = 0, E = 1;
-            bool                  a_is_diag        = false;
-            bool                  is_moe           = false;
-            bool                  unaligned_moe_b  = false;
-            bool                  single_pass_only = false;
+            bool                  a_is_diag            = false;
+            bool                  a_is_moe_shared_full = false;
+            bool                  is_moe               = false;
+            bool                  unaligned_moe_b      = false;
+            bool                  single_pass_only     = false;
+            bool                  have_mean_w2         = false;
+            double                mean_w2              = 0.0;
             std::vector<double>   A_cur; // [M*M], [M], or [E*M]
             std::vector<double>   B_cur; // [K*K]
+            std::vector<double>   expert_trace_acc; // [E] per-expert scalar sum ws * ||g_s||^2 (v5 shared full A)
             std::vector<float>    expert_trace_f32; // [E]
             std::vector<float>    expert_freq_f32;  // [E]
             std::vector<float>    A_cur_f32; // Cached FP32 copy refreshed once per pass for GPU GEMM
@@ -5967,6 +7008,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             std::vector<double>   B_acc;
             std::vector<uint64_t> expert_hits;
             std::vector<uint64_t> expert_seq_hits;
+            std::vector<double>   expert_w_sum;   // P0-3: sum(w_s) per expert (after winsorization)
+            std::vector<double>   expert_w2_sum;  // P0-3: sum(w_s^2) per expert for Kish n_eff
             double                b_raw_mean           = 1.0;
             double                emp_fisher_trace_sum = 0.0;
             double                raw_trace            = 0.0;
@@ -6044,6 +7087,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         wt *= inv_k;
                     } else {
                         for (int64_t c = 0; c < K; ++c) wt += (double) xt[c] * (double) zt[c];
+                        wt *= inv_k; // P1-6: match INV & diag fallback 1/K scaling
                     }
                     w[(size_t) t] = (float) std::max(0.0, wt);
                 }
@@ -6097,16 +7141,28 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             if (!slice_layers.count(tr.layer_idx)) continue;
             TensorKronState ts;
             ts.name            = tr.name;
+            ts.layer           = tr.layer_idx;
             ts.K               = tr.ne[0];
             ts.M               = tr.ne[1];
-            ts.is_moe          = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
-            ts.E               = ts.is_moe ? std::max<int64_t>(1, tr.ne[2]) : 1;
-            ts.a_is_diag       = ts.is_moe || (ts.M > eff_max_yaqa_m);
-            ts.unaligned_moe_b = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
+            ts.is_moe               = (tr.is_moe_3d != 0u || tr.ne[2] > 1);
+            ts.E                    = ts.is_moe ? std::max<int64_t>(1, tr.ne[2]) : 1;
+            ts.a_is_moe_shared_full = ts.is_moe && !trace_only && amp_moe_use_shared_full_a(ts.name, ts.M, eff_max_yaqa_m);
+            ts.a_is_diag            = trace_only || (!ts.a_is_moe_shared_full && (ts.is_moe || (ts.M > eff_max_yaqa_m)));
+            ts.unaligned_moe_b      = ts.is_moe && amp_is_unaligned_moe_name(ts.name);
             ts.expert_hits.assign((size_t) ts.E, 0u);
             ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+            ts.expert_w_sum.assign((size_t) ts.E, 0.0);
+            ts.expert_w2_sum.assign((size_t) ts.E, 0.0);
+            if (ts.a_is_moe_shared_full) ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
             ts.spike_cap.cap_mult = opts.spike_cap_mult;
             ts.tok_cap.cap_mult   = ccfg.tok_cap;
+
+            if (trace_only) {
+                ts.single_pass_only = true;
+                slice_names.push_back(tr.name);
+                st_map[tr.name] = std::move(ts);
+                continue;
+            }
 
             const uint32_t gid = cal.find_group_for_tensor(tr.name);
             AmpHessGroupData hg;
@@ -6170,8 +7226,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         }
                     }
                 } else if (hg_ok && ts.is_moe && !ts.unaligned_moe_b) {
-                    // Aligned MoE input (e.g. ffn_gate/up_exps): reconstruct shared .ampcal input Hessian if available.
-                    if (AmpCalReader::reconstruct_slice_hess(hg, 0, h_full, h_diag)) {
+                    // P1-7: seed shared MoE B_cur from pooled (-1), never expert 0 (avoids cold/outlier tilt)
+                    if (AmpCalReader::reconstruct_slice_hess(hg, -1, h_full, h_diag)) {
                         if ((int64_t) h_full.size() == ts.K * ts.K) {
                             ts.B_cur = std::move(h_full);
                         } else if ((int64_t) h_diag.size() == ts.K) {
@@ -6205,7 +7261,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 }
 
                 // Seed A_cur = Identity (iteration 0 will measure exact pass-0 output Fisher, then passes 1..iters refine coupled A x B!)
-                if (ts.is_moe) {
+                if (ts.a_is_moe_shared_full) {
+                    ts.A_cur.assign((size_t) ts.M * (size_t) ts.M, 0.0);
+                    for (int64_t r = 0; r < ts.M; ++r) ts.A_cur[(size_t) r * (size_t) ts.M + (size_t) r] = 1.0;
+                } else if (ts.is_moe) {
                     ts.A_cur.assign((size_t) ts.E * (size_t) ts.M, 1.0);
                 } else if (ts.a_is_diag) {
                     ts.A_cur.assign((size_t) ts.M, 1.0);
@@ -6228,18 +7287,25 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         std::vector<llama_token> seq_toks((size_t) seq_len);
         for (int32_t pass = 0; pass < total_passes; ++pass) {
             const auto pass_t0 = std::chrono::steady_clock::now();
+            double last_beat_s = 0.0;
             for (auto & kv : st_map) {
                 auto & ts = kv.second;
                 if (ts.single_pass_only && pass > 0) continue;
                 ts.hits = 0;
                 ts.expert_hits.assign((size_t) ts.E, 0u);
                 ts.expert_seq_hits.assign((size_t) ts.E, 0u);
+                ts.expert_w_sum.assign((size_t) ts.E, 0.0);
+                ts.expert_w2_sum.assign((size_t) ts.E, 0.0);
                 if (pass == 0) {
                     ts.grad_norm_sq = 0.0;
                     ts.emp_fisher_trace_sum = 0.0;
                     ts.raw_trace = 0.0;
                 }
-                if (ts.is_moe) {
+                if (trace_only) continue;
+                if (ts.a_is_moe_shared_full) {
+                    ts.A_acc.assign((size_t) ts.M * (size_t) ts.M, 0.0);
+                    ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
+                } else if (ts.is_moe) {
                     ts.A_acc.assign((size_t) ts.E * (size_t) ts.M, 0.0);
                 } else if (ts.a_is_diag) {
                     ts.A_acc.assign((size_t) ts.M, 0.0);
@@ -6313,7 +7379,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 };
 
                 AmpBackwardHooks hooks;
-                hooks.on_linear = [&](const std::string & wname, const ggml_tensor *,
+                hooks.on_linear = [&](const std::string & wname, const ggml_tensor * w_tensor,
                                       const float * X, const float *, const float * G_raw,
                                       int64_t T, int64_t M, int64_t K) {
                     auto it = st_map.find(wname);
@@ -6322,6 +7388,29 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     if (ts.is_moe || ts.M != M || ts.K != K || !X || !G_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
                     ts.hits += 1u;
+                    if (trace_only) {
+                        if (!ts.have_mean_w2 && w_tensor) {
+                            ts.mean_w2 = compute_tensor_mean_w2(w_tensor);
+                            ts.have_mean_w2 = true;
+                        }
+                        if (pass == 0) {
+                            double g2_sum = 0.0;
+                            double emp_tr = 0.0;
+                            for (int64_t t = 0; t < T; ++t) {
+                                const float * gt = G_raw + (size_t) t * (size_t) M;
+                                const float * xt = X + (size_t) t * (size_t) K;
+                                double g2t = 0.0;
+                                for (int64_t r = 0; r < M; ++r) g2t += (double) gt[r] * (double) gt[r];
+                                g2_sum += g2t;
+                                double x2t = 0.0;
+                                for (int64_t c = 0; c < K; ++c) x2t += (double) xt[c] * (double) xt[c];
+                                emp_tr += g2t * x2t;
+                            }
+                            ts.grad_norm_sq += g2_sum;
+                            ts.emp_fisher_trace_sum += emp_tr;
+                        }
+                        return;
+                    }
                     // Token level single pass and pass 0 weight each token and winsorize w_t ||g_t||^2 per token;
                     // seq level, ALS passes and a disabled per-token cap keep the whole-sequence cap.
                     const bool tok_path    = (opts.level == AMP_YAQA_TOKEN) && (ts.single_pass_only || pass == 0);
@@ -6363,23 +7452,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         if (!opts.cpu_only) {
                             const bool unit_w = !weighted && !use_tok_cap;
                             syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G, unit_w ? nullptr : w_f32.data(), T, M, ts.A_acc.data());
+                            if (!syrk_ok) {
+                                static std::atomic<bool> warned_syrk_fb{ false };
+                                if (!warned_syrk_fb.exchange(true)) {
+                                    fprintf(stderr, "[amp-yaqa] WARNING: CUDA weighted SYRK failed on '%s' (T=%lld, M=%lld); falling back to multi-threaded CPU SYRK\n",
+                                            ts.name.c_str(), (long long) T, (long long) M);
+                                }
+                            }
                         }
 #endif
                         if (!syrk_ok) {
-                            for (int64_t t = 0; t < T; ++t) {
-                                const double wt = (double) w_f32[(size_t) t];
-                                if (wt <= 0.0) continue;
-                                const float * gt = G + (size_t) t * (size_t) M;
-                                for (int64_t i = 0; i < M; ++i) {
-                                    const double wg = wt * (double) gt[i];
-                                    if (wg == 0.0) continue;
-                                    for (int64_t j = i; j < M; ++j) {
-                                        const double prod = wg * (double) gt[j];
-                                        ts.A_acc[(size_t) i * (size_t) M + (size_t) j] += prod;
-                                        if (i != j) ts.A_acc[(size_t) j * (size_t) M + (size_t) i] += prod;
-                                    }
-                                }
-                            }
+                            weighted_syrk_f64_cpu(G, w_f32.data(), T, M, ts.A_acc.data(), nt);
                         }
                         return;
                     }
@@ -6460,19 +7543,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         }
 #endif
                         if (!gpu_ok) {
-                            for (int64_t t = 0; t < T; ++t) {
-                                const double vt = (double) v_f32[(size_t) t];
-                                if (vt <= 0.0) continue;
-                                const float * xt = X + (size_t) t * (size_t) K;
-                                for (int64_t i = 0; i < K; ++i) {
-                                    const double vx = vt * (double) xt[i];
-                                    for (int64_t j = i; j < K; ++j) {
-                                        const double prod = vx * (double) xt[j];
-                                        ts.B_acc[(size_t) i * (size_t) K + (size_t) j] += prod;
-                                        if (i != j) ts.B_acc[(size_t) j * (size_t) K + (size_t) i] += prod;
-                                    }
-                                }
-                            }
+                            weighted_syrk_f64_cpu(X, v_f32.data(), T, K, ts.B_acc.data(), nt);
                         }
                     } else if (opts.level == AMP_YAQA_TOKEN && !opts.cpu_only) {
 #ifdef GGML_USE_CUDA
@@ -6491,35 +7562,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                             }
                             const bool ok3 = amp_yaqa_cuda_weighted_syrk_f64(G, w_f32.data(), T, M, ts.A_acc.data());
                             if (!ok3) {
-                                for (int64_t t = 0; t < T; ++t) {
-                                    const double wt = (double) w_f32[(size_t) t];
-                                    if (wt <= 0.0) continue;
-                                    const float * gt = G + (size_t) t * (size_t) M;
-                                    for (int64_t i = 0; i < M; ++i) {
-                                        const double wg = wt * (double) gt[i];
-                                        for (int64_t j = i; j < M; ++j) {
-                                            const double prod = wg * (double) gt[j];
-                                            ts.A_acc[(size_t) i * (size_t) M + (size_t) j] += prod;
-                                            if (i != j) ts.A_acc[(size_t) j * (size_t) M + (size_t) i] += prod;
-                                        }
-                                    }
-                                }
+                                weighted_syrk_f64_cpu(G, w_f32.data(), T, M, ts.A_acc.data(), nt);
                             }
                             const bool ok4 = amp_yaqa_cuda_weighted_syrk_f64(X, v_f32.data(), T, K, ts.B_acc.data());
                             if (!ok4) {
-                                for (int64_t t = 0; t < T; ++t) {
-                                    const double vt = (double) v_f32[(size_t) t];
-                                    if (vt <= 0.0) continue;
-                                    const float * xt = X + (size_t) t * (size_t) K;
-                                    for (int64_t i = 0; i < K; ++i) {
-                                        const double vx = vt * (double) xt[i];
-                                        for (int64_t j = i; j < K; ++j) {
-                                            const double prod = vx * (double) xt[j];
-                                            ts.B_acc[(size_t) i * (size_t) K + (size_t) j] += prod;
-                                            if (i != j) ts.B_acc[(size_t) j * (size_t) K + (size_t) i] += prod;
-                                        }
-                                    }
-                                }
+                                weighted_syrk_f64_cpu(X, v_f32.data(), T, K, ts.B_acc.data(), nt);
                             }
                             return;
                         }
@@ -6532,7 +7579,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
                 };
 
-                hooks.on_moe_linear = [&](const std::string & wname, const ggml_tensor *,
+                hooks.on_moe_linear = [&](const std::string & wname, const ggml_tensor * w_tensor,
                                           int32_t expert_idx, const float * X_ex, const float *,
                                           const float * G_ex_raw, int64_t ns, int64_t M, int64_t K) {
                     auto it = st_map.find(wname);
@@ -6543,12 +7590,35 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     ts.hits += (uint64_t) ns;
                     ts.expert_hits[(size_t) expert_idx] += (uint64_t) ns;
                     ts.expert_seq_hits[(size_t) expert_idx] += 1u;
+                    if (trace_only) {
+                        if (!ts.have_mean_w2 && w_tensor) {
+                            ts.mean_w2 = compute_tensor_mean_w2(w_tensor);
+                            ts.have_mean_w2 = true;
+                        }
+                        if (pass == 0) {
+                            double g2_sum = 0.0;
+                            double emp_tr = 0.0;
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const float * gs = G_ex_raw + (size_t) s * (size_t) M;
+                                const float * xs = X_ex + (size_t) s * (size_t) K;
+                                double g2s = 0.0;
+                                for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
+                                g2_sum += g2s;
+                                double x2s = 0.0;
+                                for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
+                                emp_tr += g2s * x2s;
+                            }
+                            ts.grad_norm_sq += g2_sum;
+                            ts.emp_fisher_trace_sum += emp_tr;
+                        }
+                        return;
+                    }
                     const bool tok_path    = (opts.level == AMP_YAQA_TOKEN) && (ts.single_pass_only || pass == 0);
                     const bool use_tok_cap = tok_path && ts.tok_cap.cap_mult > 1.0;
                     std::vector<float> G_ex_cap_buf;
                     const float * G_ex = use_tok_cap ? G_ex_raw : amp_apply_grad_spike_cap(ts.spike_cap, G_ex_raw, ns, M, G_ex_cap_buf);
 
-                    double * a_row = ts.A_acc.data() + (size_t) expert_idx * (size_t) M;
+                    double * a_row = ts.a_is_moe_shared_full ? nullptr : (ts.A_acc.data() + (size_t) expert_idx * (size_t) M);
                     if (tok_path) {
                         const bool weighted = ts.single_pass_only || ccfg.weight == AMP_YAQA_WEIGHT_INV;
                         std::vector<float> w_raw;
@@ -6567,9 +7637,34 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         // Cap off (<= 1) leaves w unchanged and only records the n_eff / top1 diagnostics.
                         (void) amp_yaqa_winsorize_tok_weights(ts.tok_cap, G_ex, ns, M, w_f32.data());
                         if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
+                        if (ts.a_is_moe_shared_full) {
+                            double t_acc = 0.0;
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const double ws = (double) w_f32[(size_t) s];
+                                if (!(ws > 0.0)) continue;
+                                const float * gs = G_ex + (size_t) s * (size_t) M;
+                                double g2 = 0.0;
+                                for (int64_t r = 0; r < M; ++r) g2 += (double) gs[r] * (double) gs[r];
+                                t_acc += ws * g2;
+                            }
+                            ts.expert_trace_acc[(size_t) expert_idx] += t_acc;
+                            bool syrk_ok = false;
+#ifdef GGML_USE_CUDA
+                            if (!opts.cpu_only && ns >= 16) {
+                                const bool unit_w = !weighted && !use_tok_cap;
+                                syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G_ex, unit_w ? nullptr : w_f32.data(), ns, M, ts.A_acc.data());
+                            }
+#endif
+                            if (!syrk_ok) {
+                                weighted_syrk_f64_cpu(G_ex, w_f32.data(), ns, M, ts.A_acc.data(), nt);
+                            }
+                            return;
+                        }
                         for (int64_t s = 0; s < ns; ++s) {
                             const double ws = (double) w_f32[(size_t) s];
                             if (!(ws > 0.0)) continue;
+                            ts.expert_w_sum[(size_t) expert_idx]  += ws;
+                            ts.expert_w2_sum[(size_t) expert_idx] += ws * ws;
                             const float * gs = G_ex + (size_t) s * (size_t) M;
                             for (int64_t r = 0; r < M; ++r) {
                                 a_row[(size_t) r] += ws * (double) gs[r] * (double) gs[r];
@@ -6580,6 +7675,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
                     // Seq level (any pass 0 or single pass) keeps the legacy accumulation.
                     if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                    if (ts.a_is_moe_shared_full) {
+                        double t_acc = 0.0;
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const float * gs = G_ex + (size_t) s * (size_t) M;
+                            double g2 = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2 += (double) gs[r] * (double) gs[r];
+                            t_acc += g2;
+                        }
+                        ts.expert_trace_acc[(size_t) expert_idx] += t_acc;
+                        weighted_syrk_f64_cpu(G_ex, nullptr, ns, M, ts.A_acc.data(), nt);
+                        return;
+                    }
                     if (ts.single_pass_only || pass == 0) {
                         const float * b_diag = (ts.single_pass_only && (int64_t) ts.B_diag_norm_f32.size() >= (expert_idx + 1) * K)
                             ? (ts.B_diag_norm_f32.data() + (size_t) expert_idx * (size_t) K)
@@ -6652,20 +7759,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
 #endif
                     if (!syrk_ok) {
-                        for (int64_t s = 0; s < ns; ++s) {
-                            const double vs = (double) v_f32[(size_t) s];
-                            if (!(vs > 0.0)) continue;
-                            const float * xs = X_ex + (size_t) s * (size_t) K;
-                            for (int64_t i = 0; i < K; ++i) {
-                                const double vx = vs * (double) xs[i];
-                                if (vx == 0.0) continue;
-                                for (int64_t j = i; j < K; ++j) {
-                                    const double prod = vx * (double) xs[j];
-                                    ts.B_acc[(size_t) i * (size_t) K + (size_t) j] += prod;
-                                    if (i != j) ts.B_acc[(size_t) j * (size_t) K + (size_t) i] += prod;
-                                }
-                            }
-                        }
+                        weighted_syrk_f64_cpu(X_ex, v_f32.data(), ns, K, ts.B_acc.data(), nt);
                     }
                 };
 
@@ -6686,8 +7780,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 const double nll = tape.run_sequence_backward_draws(
                     lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr, dpre, n_dpre);
                 if (nll < 0.0) {
-                    ofs.close();
-                    std::error_code ec; fs::remove(tmp_p, ec);
+                    if (write_yaqa_file) {
+                        ofs.close();
+                        std::error_code ec; fs::remove(tmp_p, ec);
+                    }
                     llama_free(lctx);
                     llama_model_free(model);
                     sum.error_msg = "YAQA backward pass failed: " + terr;
@@ -6696,6 +7792,20 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 if (sq == 0 && tape.n_dropped_ops() > 0) {
                     fprintf(stderr, "[amp-yaqa] WARNING: slice %d/%d pass %d reverse tape dropped %zu non-zero gradient nodes\n",
                             si + 1, n_slices, pass, tape.n_dropped_ops());
+                }
+                {
+                    // Heartbeat: a slice pass can take many minutes; print seq progress + ETA every ~30 s.
+                    const auto now = std::chrono::steady_clock::now();
+                    const double el = std::chrono::duration<double>(now - pass_t0).count();
+                    if (el - last_beat_s >= 30.0 && sq + 1 < n_seqs) {
+                        last_beat_s = el;
+                        const double done = (double) (sq + 1);
+                        const double eta = el / done * (double) (n_seqs - sq - 1);
+                        printf("[amp-yaqa] slice %d/%d pass %d: seq %lld/%lld, %.0f tok/s, elapsed %.0fs, eta %.0fs\n",
+                               si + 1, n_slices, pass, (long long) (sq + 1), (long long) n_seqs,
+                               done * (double) seq_len / std::max(1e-9, el), el, eta);
+                        fflush(stdout);
+                    }
                 }
             }
 
@@ -6709,9 +7819,14 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 if (ts.hits == 0) continue;
 
                 if (pass == 0) {
+                    const double norm_den = trace_only ? total_tok_draws : emp_denom;
                     ts.raw_trace = (std::isfinite(ts.emp_fisher_trace_sum) && ts.emp_fisher_trace_sum > 0.0)
-                        ? (ts.emp_fisher_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * emp_denom))
+                        ? (ts.emp_fisher_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * norm_den))
                         : 0.0;
+                }
+                if (trace_only) {
+                    ts.a_valid = std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
+                    continue;
                 }
 
                 double n_samples = 0.0;
@@ -6730,12 +7845,23 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     (opts.level == AMP_YAQA_SEQ) ? &ts.expert_hits : nullptr;
 
                 if (ts.single_pass_only) {
-                    if (ts.is_moe) {
+                    if (ts.a_is_moe_shared_full) {
+                        const bool ok_sh = amp_yaqa_finalize_moe_shared_full_a(
+                            ts.E, ts.M, ts.A_acc, ts.expert_trace_acc, moe_shrink_hits,
+                            64.0, yaqa_draws, &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                        ts.a_valid = ok_sh && std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
+                        if (!ok_sh) {
+                            fprintf(stderr, "[amp-yaqa] WARNING: MoE shared full-A tensor '%s' produced degenerate output Fisher; skipping\n",
+                                    ts.name.c_str());
+                        }
+                    } else if (ts.is_moe) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
                             amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
-                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
                         ts.A_cur.resize(moe_em.size());
                         for (size_t i = 0; i < moe_em.size(); ++i) ts.A_cur[i] = (double) moe_em[i];
                         ts.a_valid = std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
@@ -6783,7 +7909,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
                             amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
-                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
                         for (size_t i = 0; i < moe_em.size(); ++i) ts.A_cur[i] = (double) moe_em[i];
                     } else if (ts.a_is_diag) {
                         double mean_d = 0.0;
@@ -6822,7 +7950,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
                             amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
-                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
+                            opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
                         std::vector<double> A_new(moe_em.size());
                         for (size_t i = 0; i < moe_em.size(); ++i) A_new[i] = (double) moe_em[i];
                         if (na > 0.0 && s_prev > 0.0 && n_samples > 0.0 && std::isfinite(s_prev)) {
@@ -6935,9 +8065,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         nonfinite_grad_names.size(), slice_names.size(), si + 1, sample.c_str());
             }
             fflush(stdout);
-            if (pass == 0 && (slice_hits == 0 || (opts.strict_tape && (!zero_grad_names.empty() || !nonfinite_grad_names.empty())))) {
-                ofs.close();
-                std::error_code ec; fs::remove(tmp_p, ec);
+            if (pass == 0 && (slice_hits == 0 || (!trace_only && opts.strict_tape && (!zero_grad_names.empty() || !nonfinite_grad_names.empty())))) {
+                if (write_yaqa_file) {
+                    ofs.close();
+                    std::error_code ec; fs::remove(tmp_p, ec);
+                }
                 llama_free(lctx);
                 llama_model_free(model);
                 sum.error_msg = (slice_hits == 0)
@@ -6946,6 +8078,32 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                        " active tensors in slice " + std::to_string(si + 1) + " missed backward gradient (pass --allow-partial-tape to override)");
                 return sum;
             }
+        }
+
+        if (trace_only) {
+            for (const auto & nm : slice_names) {
+                const auto & ts = st_map[nm];
+                if (ts.hits == 0 || !std::isfinite(ts.raw_trace) || !(ts.raw_trace > 0.0)) continue;
+                const double N_i = (double) ts.E * (double) ts.M * (double) ts.K;
+                const double mw2 = (ts.have_mean_w2 && std::isfinite(ts.mean_w2) && ts.mean_w2 > 0.0) ? ts.mean_w2 : 1.0;
+                // R_i = raw_trace * N_i; first-order isotropic proxy L_i(f) = 0.5 * R_i * mean(W_i^2) * d_i(f)
+                const double total_s = 0.5 * ts.raw_trace * N_i * mw2;
+                AmpFisherTraceEntry fe;
+                fe.name       = ts.name;
+                fe.group      = amp_floor_group(ts.name);
+                fe.layer      = ts.layer;
+                fe.M          = ts.M;
+                fe.K          = ts.K;
+                fe.E          = ts.E;
+                fe.hits       = ts.hits;
+                fe.raw_trace  = ts.raw_trace;
+                fe.mean_w2    = mw2;
+                fe.total_sens = total_s;
+                fe.per_weight_sens = total_s / N_i;
+                sum.trace_entries.push_back(std::move(fe));
+                ++sum.n_tensors;
+            }
+            continue;
         }
 
         // Stream slice factors to .ampyaqa and free RAM immediately!
@@ -6962,7 +8120,19 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             if (ts.single_pass_only && !ts.a_valid) continue;
             std::vector<float> a_out, b_out;
             uint8_t mode_flag = 0u;
-            if (ts.is_moe) {
+            if (ts.a_is_moe_shared_full) {
+                std::vector<float> a_triu;
+                pack_full_to_triu_f32(ts.A_acc.data(), ts.M, a_triu);
+                const size_t n_triu = a_triu.size();
+                a_out.resize(n_triu + 2u * (size_t) ts.E);
+                std::memcpy(a_out.data(), a_triu.data(), n_triu * sizeof(float));
+                for (size_t e = 0; e < (size_t) ts.E; ++e) {
+                    a_out[n_triu + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
+                    a_out[n_triu + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                }
+                mode_flag = 3u;
+                ++sum.n_moe_shared_full_a;
+            } else if (ts.is_moe) {
                 a_out.resize((size_t) ts.E * (size_t) ts.M + 2u * (size_t) ts.E);
                 const size_t n_em = (size_t) ts.E * (size_t) ts.M;
                 for (size_t i = 0; i < n_em; ++i) a_out[i] = (float) ts.A_cur[i];
@@ -7010,10 +8180,90 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             out_toc.push_back(std::move(te));
             ++sum.n_tensors;
         }
+
+        // Persist atomic per-slice checkpoint immediately so crash/preemption resumes cleanly at si + 1.
+        if (use_ckpt && !ckpt_cfg_hex.empty() && ofs.good()) {
+            ofs.flush();
+            AmpYaqaCkptState cst;
+            cst.cfg_hex             = ckpt_cfg_hex;
+            cst.n_slices            = n_slices;
+            cst.next_slice          = si + 1;
+            cst.cursor              = cursor;
+            cst.worst_rel           = worst_rel;
+            cst.n_tensors           = sum.n_tensors;
+            cst.n_full_a            = sum.n_full_a;
+            cst.n_moe_shared_full_a = sum.n_moe_shared_full_a;
+            cst.n_diag_a            = sum.n_diag_a;
+            cst.n_moe_diag_a        = sum.n_moe_diag_a;
+            cst.n_zero_grad         = sum.n_zero_grad;
+            cst.n_spike_clamped     = sum.n_spike_clamped;
+            cst.max_spike_ratio     = sum.max_spike_ratio;
+            cst.n_tok_capped        = sum.n_tok_capped;
+            cst.max_top1_share      = sum.max_top1_share;
+            cst.tok_n_eff_all       = tok_n_eff_all;
+            cst.toc                 = out_toc;
+            std::string cerr;
+            if (!amp_yaqa_ckpt_save_atomic(ckpt_p.string(), cst, &cerr)) {
+                fprintf(stderr, "[amp-yaqa] WARNING: failed saving slice checkpoint '%s': %s\n",
+                        ckpt_p.string().c_str(), cerr.c_str());
+            } else {
+                printf("[amp-yaqa] Checkpoint saved: slice %d/%d -> '%s'\n",
+                       si + 1, n_slices, ckpt_p.string().c_str());
+                fflush(stdout);
+            }
+        }
     }
 
     llama_free(lctx);
     llama_model_free(model);
+
+    if (trace_only) {
+        if (sum.trace_entries.empty()) {
+            sum.error_msg = "trace-only Fisher pass recorded 0 tensors with positive trace";
+            return sum;
+        }
+        std::vector<AmpFloorSensRow> rows;
+        rows.reserve(sum.trace_entries.size());
+        int32_t max_layer = -1;
+        for (const auto & fe : sum.trace_entries) {
+            AmpFloorSensRow r;
+            r.name                = fe.name;
+            r.group               = fe.group;
+            r.layer               = fe.layer;
+            r.params              = (double) fe.E * (double) fe.M * (double) fe.K;
+            r.total_sens          = fe.total_sens;
+            r.raw_per_weight_sens = fe.per_weight_sens;
+            rows.push_back(std::move(r));
+            max_layer = std::max(max_layer, fe.layer);
+        }
+        std::string serr;
+        if (!amp_floor_normalize_sens(rows, &serr)) {
+            sum.error_msg = "trace-only Fisher normalization failed: " + serr;
+            return sum;
+        }
+        for (size_t i = 0; i < sum.trace_entries.size(); ++i) {
+            sum.trace_entries[i].per_weight_sens = rows[i].sens;
+        }
+        amp_floor_print_sens_summary(rows, max_layer + 1, 4, stdout, "fisher-sens");
+        if (!opts.sens_out_path.empty()) {
+            char hdr_buf[512];
+            std::snprintf(hdr_buf, sizeof(hdr_buf),
+                          "Stage-1 trace-only Fisher downstream sensitivities\n"
+                          "model=%s tokens=%lld seq_len=%d draws=%d tensors=%zu",
+                          opts.model_path.c_str(), (long long) (n_seqs * (int64_t) seq_len),
+                          seq_len, yaqa_draws, rows.size());
+            if (!amp_floor_write_sens_rows(opts.sens_out_path, rows, hdr_buf, &serr)) {
+                sum.error_msg = "failed writing Fisher sensitivity file: " + serr;
+                return sum;
+            }
+            printf("[amp-yaqa] Trace-only Fisher sensitivities (%zu tensors) -> %s\n",
+                   rows.size(), opts.sens_out_path.c_str());
+            fflush(stdout);
+        }
+        sum.ok          = true;
+        sum.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        return sum;
+    }
 
     // Serialize TOC and backpatch header atomically
     std::vector<char> toc_bytes;
@@ -7060,9 +8310,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const bool ok_w = ofs.good();
     ofs.close();
     if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
-        std::error_code ec; fs::remove(tmp_p, ec);
+        if (!use_ckpt) { std::error_code ec; fs::remove(tmp_p, ec); }
         sum.error_msg = "failed finalizing .ampyaqa file";
         return sum;
+    }
+    if (use_ckpt) {
+        std::error_code ec;
+        fs::remove(ckpt_p, ec);
     }
 
     sum.ok             = true;
@@ -7077,7 +8331,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             for (const std::string & nm : sr.tensor_names()) {
                 const double rt = sr.tensor_raw_trace(nm);
                 if (!(rt > 0.0) || !std::isfinite(rt)) continue;
-                if (sr.tensor_has_moe_diag_a(nm)) {
+                if (sr.tensor_has_moe_diag_a(nm) || sr.tensor_has_moe_shared_full_a(nm)) {
                     AmpYaqaFactor fac;
                     if (sr.load_factor(nm, fac) && !fac.expert_trace_f32.empty()) {
                         for (size_t e = 0; e < fac.expert_trace_f32.size(); ++e) {

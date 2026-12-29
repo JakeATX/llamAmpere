@@ -445,6 +445,36 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_AIT2V] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait2v.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT25V] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait25v.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT3V] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait3v.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT35V] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait35v.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT175V] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait175v.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_AIF175_U2] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // host slab decode only
