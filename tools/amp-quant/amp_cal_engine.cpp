@@ -2356,8 +2356,10 @@ bool amp_cal_accepts_cross_precision(
 
 llama_model * amp_load_model_with_sources(
         const AmpModelSource & src,
-        const llama_model_params & mparams) {
+        const llama_model_params & params) {
     if (src.split_paths.empty()) return nullptr;
+    llama_model_params mparams = params;
+    mparams.moe_keep_on_gpu = false; // the tools size their own buffers with the experts in host storage
     if (src.split_paths.size() == 1) {
         return llama_model_load_from_file(src.split_paths[0].c_str(), mparams);
     }
