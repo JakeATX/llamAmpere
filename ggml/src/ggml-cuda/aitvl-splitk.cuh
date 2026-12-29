@@ -9,7 +9,8 @@
 //   - Kill switches:
 //       GGML_CUDA_AITVL_SPLITK=0     (default 1 = ON where verified faster on GPU)
 //       GGML_CUDA_AITVL_KSPLIT=<n>   (default 0 = auto structural heuristic; >0 forces exact ksplit)
-//       GGML_CUDA_AITVL_FUSED_PREP=0/1 (default -1 = auto per-format/N policy)
+//       GGML_CUDA_AITVL_FUSED_PREP=0/1 (default 0 = OFF; separate prep + prep-cache is faster)
+//       GGML_CUDA_AITVL_V0961_OPT=0/1  (default 1 = ON; v0.9.6.1 TC-factored / cp.async.ef / 1w-prep)
 // =================================================================================================
 
 #include "common.cuh"
@@ -20,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <vector>
@@ -60,6 +62,54 @@ inline int env_fused_prep_mode() {
         return 0;
     }();
     return v;
+}
+
+inline bool v0961_fast_enabled() {
+    static const bool v = []() {
+        const char * e = std::getenv("GGML_CUDA_AITVL_V0961_OPT");
+        if (e && e[0] != '\0') {
+            return std::atoi(e) != 0;
+        }
+        const char * d = std::getenv("LLAMA_DEFAULTS");
+        return !(d && std::strcmp(d, "legacy") == 0);
+    }();
+    return v;
+}
+
+// Smallest shared-memory carveout that preserves maximum CTAs/SM (keeps remainder as L1 cache for __ldg).
+template <typename KernelT>
+inline void set_l1_preserving_carveout(KernelT kern, int threads, std::atomic<uint32_t> & done_mask, cudaStream_t stream) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 32) {
+        return;
+    }
+    const uint32_t bit = 1u << (unsigned) dev;
+    if ((done_mask.load(std::memory_order_acquire) & bit) != 0u) {
+        return;
+    }
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const void * fn = reinterpret_cast<const void *>(kern);
+    (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+    cudaFuncAttributes attr{};
+    int ctas_max = 0, smem_sm = 0, reserved = 0;
+    if (cudaFuncGetAttributes(&attr, fn) == cudaSuccess &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas_max, kern, threads, 0) == cudaSuccess &&
+            cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&reserved, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess) {
+        const int64_t need = (int64_t) ctas_max * ((int64_t) attr.sharedSizeBytes + (int64_t) reserved);
+        if (smem_sm > 0 && need < smem_sm) {
+            const int pct = (int) ((need * 100 + smem_sm - 1) / smem_sm);
+            (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, pct);
+            int ctas = 0;
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kern, threads, 0) == cudaSuccess && ctas < ctas_max) {
+                (void) cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared);
+            }
+        }
+    }
+    done_mask.fetch_or(bit, std::memory_order_release);
 }
 
 inline int get_dev_sm_count(int dev) {
@@ -262,8 +312,49 @@ inline int prepare_launch(
                                 stream, out_partials, out_locks, out_dev);
 }
 
-// ---- Device helpers: L2-coherent loads/stores, acq_rel arrival, fused warp H256 FP32->INT8 ----
+// ---- Device helpers: L2-coherent loads/stores, evict-first hints, acq_rel arrival, fused warp H256 ----
 #if defined(__CUDA_ARCH__)
+
+static __device__ __forceinline__ uint64_t l2_evict_first_pol() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+static __device__ __forceinline__ void cp_cg16_ef(uint32_t sm_addr, const void * src, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
+                 :: "r"(sm_addr), "l"(src), "l"(pol) : "memory");
+#else
+    (void) sm_addr; (void) src; (void) pol;
+#endif
+}
+
+static __device__ __forceinline__ uint4 ld_cs_u4_ef(const void * ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    return *reinterpret_cast<const uint4 *>(ptr);
+#endif
+}
+
+static __device__ __forceinline__ uint32_t ld_cs_u32_ef(const void * ptr, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t v;
+    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
+                 : "=r"(v) : "l"(ptr), "l"(pol));
+    return v;
+#else
+    return *reinterpret_cast<const uint32_t *>(ptr);
+#endif
+}
 
 static __device__ __forceinline__ void st_cg_f32(float * p, float v) {
 #if __CUDA_ARCH__ >= 800
@@ -402,5 +493,99 @@ static __device__ __forceinline__ void h256_warp_f32_to_q8(
 }
 
 #endif // __CUDA_ARCH__
+
+static __device__ __forceinline__ uint32_t default_sign_word(int idx) {
+    switch (idx & 7) {
+        case 0: return 0x9e3779b9u;
+        case 1: return 0x7f4a7c15u;
+        case 2: return 0xf39cc060u;
+        case 3: return 0x5ced2a1bu;
+        case 4: return 0x6a09e667u;
+        case 5: return 0xbb67ae85u;
+        case 6: return 0x3c6ef372u;
+        default: return 0xa54ff53au;
+    }
+}
+
+// 0-SMEM 1-warp-per-CTA H256 FP32 -> INT8 prep for small N (lights up 56-78 SMs on K=14336..19968).
+static __global__ void __launch_bounds__(32) k_prep_h256_f32_q8_1w(
+        const float * __restrict__ X,
+        int8_t * __restrict__ Xq,
+        float * __restrict__ Xd,
+        float * __restrict__ Xs,
+        int K) {
+#if defined(__CUDA_ARCH__)
+    const int lane = threadIdx.x;
+    const int n_h256 = K >> 8;
+    const int hb = blockIdx.x;
+    if (hb >= n_h256) return;
+    const int64_t row = (int64_t) blockIdx.y * K + (hb << 8);
+    const int64_t job = (int64_t) blockIdx.y * n_h256 + hb;
+    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(X + row + (lane << 3)));
+    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(X + row + (lane << 3) + 4));
+    const uint32_t sw = default_sign_word(lane >> 2);
+    const int sb = (lane & 3) << 3;
+    constexpr float nrm = 0.0625f;
+    float v[8] = {
+        f0.x * (((sw >> (sb + 0)) & 1u) ? -nrm : nrm),
+        f0.y * (((sw >> (sb + 1)) & 1u) ? -nrm : nrm),
+        f0.z * (((sw >> (sb + 2)) & 1u) ? -nrm : nrm),
+        f0.w * (((sw >> (sb + 3)) & 1u) ? -nrm : nrm),
+        f1.x * (((sw >> (sb + 4)) & 1u) ? -nrm : nrm),
+        f1.y * (((sw >> (sb + 5)) & 1u) ? -nrm : nrm),
+        f1.z * (((sw >> (sb + 6)) & 1u) ? -nrm : nrm),
+        f1.w * (((sw >> (sb + 7)) & 1u) ? -nrm : nrm)
+    };
+    float t0, t1;
+    t0=v[0]+v[1];t1=v[0]-v[1];v[0]=t0;v[1]=t1; t0=v[2]+v[3];t1=v[2]-v[3];v[2]=t0;v[3]=t1;
+    t0=v[4]+v[5];t1=v[4]-v[5];v[4]=t0;v[5]=t1; t0=v[6]+v[7];t1=v[6]-v[7];v[6]=t0;v[7]=t1;
+    t0=v[0]+v[2];t1=v[0]-v[2];v[0]=t0;v[2]=t1; t0=v[1]+v[3];t1=v[1]-v[3];v[1]=t0;v[3]=t1;
+    t0=v[4]+v[6];t1=v[4]-v[6];v[4]=t0;v[6]=t1; t0=v[5]+v[7];t1=v[5]-v[7];v[5]=t0;v[7]=t1;
+    t0=v[0]+v[4];t1=v[0]-v[4];v[0]=t0;v[4]=t1; t0=v[1]+v[5];t1=v[1]-v[5];v[1]=t0;v[5]=t1;
+    t0=v[2]+v[6];t1=v[2]-v[6];v[2]=t0;v[6]=t1; t0=v[3]+v[7];t1=v[3]-v[7];v[3]=t0;v[7]=t1;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[k], mask);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                       fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+    }
+    const float d_x = amax * (1.0f / 127.0f);
+    const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int sum_q = 0;
+    uint32_t q0 = 0u, q1 = 0u;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int qi = max(-127, min(127, __float2int_rn(v[k] * inv_s)));
+        sum_q += qi;
+        q0 |= ((uint32_t) (uint8_t) (int8_t) qi) << (k << 3);
+    }
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int qi = max(-127, min(127, __float2int_rn(v[k + 4] * inv_s)));
+        sum_q += qi;
+        q1 |= ((uint32_t) (uint8_t) (int8_t) qi) << (k << 3);
+    }
+    *reinterpret_cast<uint2 *>(Xq + row + (lane << 3)) = make_uint2(q0, q1);
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, mask);
+    }
+    if (lane == 0) {
+        Xd[job] = d_x;
+        Xs[job] = (float) sum_q * d_x;
+    }
+#else
+    (void) X; (void) Xq; (void) Xd; (void) Xs; (void) K;
+#endif
+}
 
 } // namespace aitvl_sk
