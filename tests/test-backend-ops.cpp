@@ -30536,6 +30536,67 @@ static std::vector<uint64_t> tree1seq_make_anc(int64_t n_cols) {
     return anc;
 }
 
+// GGML_TEST_GQA32_READER=1: the GQA 32 pair cases with the single-pass reader on. The packed reader is chosen by shape, and
+// the comparison with the CPU passes just as well when another kernel took the node: its log lines show that it ran
+struct tbo_gqa32_reader {
+    bool on = false;
+    std::mutex mutex;
+    std::string log;
+
+    static tbo_gqa32_reader & get() {
+        static tbo_gqa32_reader r;
+        return r;
+    }
+    static void log_line(enum ggml_log_level /*level*/, const char * text, void * data) {
+        auto * r = static_cast<tbo_gqa32_reader *>(data);
+        std::lock_guard<std::mutex> lock(r->mutex);
+        r->log += text;
+        fputs(text, stderr);
+    }
+    void start() {
+        on = true;
+        // as the defaults table of Muse Glimmer sets them. INK_SJ_D128=0: from 9 rows on that kernel takes the node first
+        // A switch set from outside stays: with GGML_SJKVARN_GQA16H_F16V=0 the check at the end has to fail
+        for (const auto & kv : std::vector<std::pair<const char *, const char *>>{ { "GGML_SJKVARN_GQA16H", "1" }, { "GGML_SJKVARN_GQA16H_F16V", "1" },
+                { "GGML_SJKVARN_DIRECT_GQA_SPLIT", "1" }, { "GGML_CUDA_INK_SJ_D128", "0" } }) {
+#ifdef _WIN32
+            if (!getenv(kv.first)) { _putenv_s(kv.first, kv.second); }
+#else
+            setenv(kv.first, kv.second, 0);
+#endif
+        }
+        for (const char * name : { "GGML_SJKVARN_GQA16H", "GGML_SJKVARN_GQA16H_F16V", "GGML_SJKVARN_DIRECT_GQA_SPLIT", "GGML_CUDA_INK_SJ_D128", "LLAMA_DEFAULTS" }) {
+            const char * e = getenv(name);
+            printf("GGML_TEST_GQA32_READER: %s=%s\n", name, e ? e : "(not set)");
+        }
+        ggml_log_set(log_line, this);
+    }
+    // after a case of n_q rows: ends the run at the first one that the packed reader should have taken and did not
+    void check_case(int64_t n_q) {
+        if (!on || n_q < 7 || n_q > 16) {
+            return;
+        }
+        const std::string line = "SJKVARN GQA16H-F16V ENGAGED: NT=" + std::to_string(n_q <= 8 ? n_q : n_q <= 12 ? 12 : 16) + " ";
+        std::lock_guard<std::mutex> lock(mutex);
+        if (log.find(line) == std::string::npos) {
+            printf("\nGGML_TEST_GQA32_READER: a case of %d rows ran without \"%s\", the kernel is not tested: FAIL, run ended\n", (int) n_q, line.c_str());
+            fflush(stdout);
+            std::_Exit(1);
+        }
+    }
+    bool launched() {
+        std::lock_guard<std::mutex> lock(mutex);
+        bool ok = true;
+        for (const char * line : { "SJKVARN GQA16H ENGAGED: ", "SJKVARN GQA16H-F16V ENGAGED: NT=7 ", "SJKVARN GQA16H-F16V ENGAGED: NT=8 ",
+                "SJKVARN GQA16H-F16V ENGAGED: NT=12 ", "SJKVARN GQA16H-F16V ENGAGED: NT=16 " }) {
+            const bool seen = log.find(line) != std::string::npos;
+            printf("reader line \"%s\": %s\n", line, seen ? "seen" : "MISSING, the kernel was not tested: FAIL");
+            ok = ok && seen;
+        }
+        return ok;
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT
 // GGML_OP_FLASH_ATTN_EXT over a SJ-KVaRN cache: exact f16 sink [0,S) and ring (p >= B) rows plus sealed 4-bit body
 // records for [S,B). The body is filled with random codes and plausible fp16 metadata (no sealing involved), the
@@ -30759,6 +30820,9 @@ struct test_flash_attn_ext_sj_kvarn : public test_case {
         const double e = err_sj(a, b, n);
         if (route_tag) {
             printf("SJROUTE %s %s nmse=%.9f nmse_e=%.9e\n", route_tag, vars().c_str(), e, e);
+            if (strcmp(route_tag, "gqa32") == 0) {
+                tbo_gqa32_reader::get().check_case(n_q);
+            }
         }
         return e;
     }
@@ -55330,7 +55394,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // SJKV128 pairs at GQA 32 (Muse Glimmer 1.5, unsplit pair node): the single-pass readers of GGML_SJKVARN_GQA16H=1, among
     // them the packed one for 7 to 16 rows; short and deep bodies (one and several KV splits), flat and peaky softmax.
     // GGML_TEST_GQA32_READER=1 runs only these, with that reader on, and fails when it was never launched
-    for (int64_t n_q : {1, 2, 5, 6, 7, 8, 9, 12, 16}) {
+    for (int64_t n_q : {7, 8, 12, 16, 9, 1, 2, 5, 6}) { // the widths of the packed reader first
         for (const auto & dr : std::vector<std::pair<int64_t, int64_t>>{ { 2, 130 }, { 12, 517 }, { 128, 517 }, { 780, 1100 } }) {
             for (float qm : {1.0f, 8.0f}) {
                 auto * t = new test_flash_attn_ext_sj_kvarn(n_q, 64, 2, dr.first, dr.second, false, false, GGML_TYPE_TQ6_0, 128,
@@ -67064,47 +67128,6 @@ static int run_q8p_check() {
     return fails ? 1 : 0;
 }
 
-// GGML_TEST_GQA32_READER=1: the GQA 32 pair cases with the single-pass reader on. The packed reader is chosen by shape, and
-// the comparison with the CPU passes just as well when another kernel took the node: its log lines show that it ran
-struct tbo_gqa32_reader {
-    bool on = false;
-    std::mutex mutex;
-    std::string log;
-
-    static tbo_gqa32_reader & get() {
-        static tbo_gqa32_reader r;
-        return r;
-    }
-    static void log_line(enum ggml_log_level /*level*/, const char * text, void * data) {
-        auto * r = static_cast<tbo_gqa32_reader *>(data);
-        std::lock_guard<std::mutex> lock(r->mutex);
-        r->log += text;
-        fputs(text, stderr);
-    }
-    void start() {
-        on = true;
-#ifdef _WIN32
-        if (!getenv("GGML_SJKVARN_GQA16H"))      { _putenv_s("GGML_SJKVARN_GQA16H", "1"); }
-        if (!getenv("GGML_SJKVARN_GQA16H_F16V")) { _putenv_s("GGML_SJKVARN_GQA16H_F16V", "1"); }
-#else
-        setenv("GGML_SJKVARN_GQA16H", "1", 0); // set to 0 from outside: the check at the end has to fail
-        setenv("GGML_SJKVARN_GQA16H_F16V", "1", 0);
-#endif
-        ggml_log_set(log_line, this);
-    }
-    bool launched() {
-        std::lock_guard<std::mutex> lock(mutex);
-        bool ok = true;
-        for (const char * line : { "SJKVARN GQA16H ENGAGED: ", "SJKVARN GQA16H-F16V ENGAGED: NT=7 ", "SJKVARN GQA16H-F16V ENGAGED: NT=8 ",
-                "SJKVARN GQA16H-F16V ENGAGED: NT=12 ", "SJKVARN GQA16H-F16V ENGAGED: NT=16 " }) {
-            const bool seen = log.find(line) != std::string::npos;
-            printf("reader line \"%s\": %s\n", line, seen ? "seen" : "MISSING, the kernel was not tested: FAIL");
-            ok = ok && seen;
-        }
-        return ok;
-    }
-};
-
 int main(int argc, char ** argv) {
 #ifndef _WIN32
     g_tbo_self_exe = nano_q8mv_resolve_self_exe(argc > 0 ? argv[0] : nullptr);
@@ -67296,6 +67319,15 @@ int main(int argc, char ** argv) {
             op_names_filter  = "FLASH_ATTN_EXT";
             params_filter    = "route=gqa32";
             parallel_workers = 1;
+            const std::regex wanted(params_filter);
+            size_t n = 0;
+            for (const auto & c : make_test_cases_eval()) {
+                n += std::regex_search(c->vars(), wanted);
+            }
+            printf("GGML_TEST_GQA32_READER: %zu cases selected\n", n);
+            if (n == 0) {
+                return 1;
+            }
         }
     }
 
