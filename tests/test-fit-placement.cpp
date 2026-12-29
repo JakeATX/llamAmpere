@@ -336,6 +336,8 @@ static void check(test_case & c) {
         if (!says("own draft layer is in host RAM too") && !says("cold drafter experts")) {
             c.error = "the draft layer is not on the card and the start does not say why" + draft_names.substr(0, 200);
         }
+    } else if (says("own draft layer is in host RAM too")) {
+        c.error = "the start says that the draft layer is in host RAM, but it is on the card";
     }
     // (2)
     const int ctx_preset = c.args.find("8qwen4") != std::string::npos ? 212992 : c.args.find("10qwen4") != std::string::npos ||
@@ -395,6 +397,7 @@ int main(int argc, char ** argv) {
         add("qwen4-q4k",   12, 0,      "-np 1" + mtp);
         add("qwen4-24gb",  24, 0,      "-np 1");
         add("qwen4-24gb",  24, screen, "-np 4" + mtp);
+        add("nano",         8, 0,      "-np 4" + mtp); // layer by layer, no room for the draft layer at the smallest context: the start says so
         add("nano",        16, 0,      "-np 1" + mtp);
         add("nano",        24, screen, "-np 1");
         add("nano",        24, 0,      "-np 4" + mtp);

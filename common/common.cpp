@@ -3452,9 +3452,8 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
                     kv_gpu_ok &&
                     cparams.n_ctx >= min_auto_ctx;
             }
-            if (moe_placement.n_cpu_moe > 0) {
-                moe_placement.log();
-            } else if (ncmoe_auto) {
+            moe_placement.log();
+            if (moe_placement.n_cpu_moe == 0 && ncmoe_auto) {
                 int n_cpu_layers = 0;
                 for (const auto & tbo : params.tensor_buft_overrides) {
                     if (tbo.pattern == nullptr) {
