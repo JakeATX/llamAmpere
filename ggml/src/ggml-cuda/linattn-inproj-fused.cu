@@ -1128,8 +1128,8 @@ static bool linattn_leaves_to_amp(const int device, const ggml_tensor * w, const
     }
     if (x->ne[1] > 1) {
         return (ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(device, w, x)) ||
-            (ggml_cuda_amp_mq8_group_on() && ggml_cuda_amp_mq8_can(device, w, x, false)) || // Q8_0, both off by default
-            ggml_cuda_amp_mq8n_can(device, w, x, true);
+            (ggml_cuda_amp_mq8_group_on() && ggml_cuda_amp_mq8_can(device, w, x, false)) || // Q8_0, 3 rows and more
+            ggml_cuda_amp_mq8n_can(device, w, x, true); // off by default
     }
     return ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) != GGML_CUDA_AMP_FMT_NONE &&
         w->ne[0] % ggml_cuda_amp_mv_unit(w->type) == 0 &&
