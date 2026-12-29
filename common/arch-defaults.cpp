@@ -426,6 +426,7 @@ R"ARCHJSON(
     {
       "name": "Muse Glimmer 1.5 30B (UD-IQ4_XS, INT4-Q4_K, 5bpw S4G64 mix)",
       "arch": ["muse-glimmer"],
+      "shape": {"n_layer": 52, "n_embd": 6656},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 2048,
              "why": "G15 lane E HP1 12-25 (HOME 3090 Ti 350 W, 95.6K plain prefill, ABBA, 2 reps per arm): ladder ceiling 2048 vs 4096: 5bpw trellis f16 1,723 -> 1,841 tok/s (+6.8%, 4/4 reps above), SJ 4/4 1,684 -> 1,785 (+6.0%), INT4-Q4_K f16 1,434 -> 1,499 (+4.5%), 3072 in between (1,807); at the same 347 W the 4096 rows run at ~1,385 MHz vs ~1,565, peak VRAM -1.2 GiB. Ladder still steps down when 2048 does not fit; LLAMA_UB_CEILING=4096 restores the old ceiling"},
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
@@ -483,7 +484,7 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_VGEMV_EXP",         "why": "MoE routed experts only: Glimmer is dense, no-op"},
         {"env": "LLAMA_SAMPLER_RESERVE_KEEP",  "why": "changes sched_reserve calls at startup/request start only (6 vs 5), no decode effect on Glimmer"}
       ],
-      "best": {"24g": null, "small": null},
+      "best": {"24g": "24glim", "small": "10glim"},
       "best_note": "not frozen: HOME 3090 Ti 350 W 5bpw 95.6K 6-seed ABBA, pass 1+2 vs base: f16 KV 78.72 -> 88.23 tok/s, SJ 4/4 74.38 -> 85.43 (with the 64K shortlist + hot tail); wave 2 vs 05e8a036c same protocol: f16 92.69 -> 93.61 (AI8H KV_FUSE, identical tokens), sjkvarn4 67.22 -> 91.66 (SJ global-only/half/GQA stack now auto on 4/4, KLD vs F16 0.001412 -> 0.000883)"
     },
 )ARCHJSON",

@@ -56,6 +56,47 @@ static void test_sjkvarn_lost_by() {
     std::filesystem::remove(path);
 }
 
+// 10glim: the LSA map only when its file is beside the model; the user's values win over the preset's
+static void test_glim_presets() {
+    const auto dir = std::filesystem::temp_directory_path() / ("glim-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string model = (dir / "m.gguf").string();
+    const std::string map   = (dir / "lsa-muse-glimmer-1.5-pca64.gguf").string();
+    const auto unset = [] {
+        for (const char * k : { "LLAMA_LSA_MODE", "LLAMA_LSA_MAP" }) {
+#ifdef _WIN32
+            _putenv_s(k, "");
+#else
+            unsetenv(k);
+#endif
+        }
+    };
+    const auto parse = [&](std::vector<std::string> extra) {
+        std::vector<std::string> argv = { "binary_name", "--preset", "10glim", "-m", model };
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        std::vector<char *> av;
+        for (auto & a : argv) {
+            av.push_back(const_cast<char *>(a.data()));
+        }
+        common_params p;
+        assert(common_params_parse(av.size(), av.data(), p, LLAMA_EXAMPLE_SERVER));
+        return p;
+    };
+    unset();
+    assert(parse({}).n_ctx == 250112);
+    assert(parse({ "-c", "65536" }).n_ctx == 65536);
+    common_params p = parse({});
+    unset();
+    common_card_preset_apply_env(p);
+    assert(!std::getenv("LLAMA_LSA_MODE") && !std::getenv("LLAMA_LSA_MAP"));
+    std::ofstream(map) << "x";
+    unset();
+    common_card_preset_apply_env(p);
+    assert(std::getenv("LLAMA_LSA_MODE") && std::string(std::getenv("LLAMA_LSA_MAP")) == map);
+    unset();
+    std::filesystem::remove_all(dir);
+}
+
 // the SJ-KVaRN default: which GGUF shapes it takes (common_sjkvarn_unfit_reason)
 static void test_sjkvarn_unfit() {
     const std::string path = (std::filesystem::temp_directory_path() / ("sjfit-" + std::to_string(std::random_device{}()) + ".gguf")).string();
@@ -539,6 +580,16 @@ static void test(void) {
             common_set_env("LLAMA_SPEC_DRAFT_P_MIN", saved);
         }
         // --preset auto: size class and family -> preset name (pure part), and the errors of the resolver
+        // Muse Glimmer: the 10 and 24 GB classes only; other cards get no preset
+        assert(common_card_preset_auto_pick("glim", 24576) == "24glim");
+        assert(common_card_preset_auto_pick("glim", 49152) == "24glim");
+        assert(common_card_preset_auto_pick("glim", 10240) == "10glim");
+        assert(common_card_preset_auto_pick("glim", 8192).empty());
+        assert(common_card_preset_auto_pick("glim", 12288).empty());
+        assert(common_card_preset_auto_pick("glim", 16384).empty());
+        assert(common_card_preset_get("10glim").options.front().second == "250112");
+        assert(common_card_preset_get("24glim").options.front().second == "131072");
+        assert(common_card_preset_supports_multiuser("10glim") && common_card_preset_supports_multiuser("24glim"));
         assert(common_card_preset_auto_pick("ink", 24576) == "24ink");
         assert(common_card_preset_auto_pick("ink", 23552) == "24ink");
         assert(common_card_preset_auto_pick("ink", 16384) == "12ink"); // no 16ink: the next smaller class
@@ -3685,6 +3736,7 @@ int main(void) {
     try {
         test_sjkvarn_unfit();
         test_sjkvarn_lost_by();
+        test_glim_presets();
         test();
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());

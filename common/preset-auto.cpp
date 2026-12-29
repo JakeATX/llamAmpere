@@ -16,6 +16,14 @@
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib) {
     // class floors in MiB: 24 GB as the arch table's 24 GB class (23,552); the others 768 MiB under the nominal size,
     // covering CUDA driver/context reserves (325-379+ MiB observed on real 8/10/12 GB cards) with zero class overlap
+    // Muse Glimmer has presets for the 10 and 24 GB classes only; a card of another class gets no preset (empty), not the
+    // next smaller one
+    if (family == "glim") {
+        if (gpu_total_mib >= 23552) {
+            return "24glim";
+        }
+        return gpu_total_mib >= 9472 && gpu_total_mib < 11520 ? "10glim" : "";
+    }
     static const struct { int gb; size_t floor_mib; } classes[] = {
         {24, 23552}, {16, 15616}, {12, 11520}, {10, 9472}, {8, 7424},
     };
@@ -74,6 +82,10 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
                 " MiB); name the card(s) to use with --device (see --list-devices), or name the card preset");
     }
     const std::string name = common_card_preset_auto_pick(family, lo);
+    if (name.empty() && family == "glim") {
+        why = "no " + row_name + " preset for a card of " + std::to_string(lo) + " MiB (presets: 10 and 24 GB)";
+        return {};
+    }
     if (name.empty()) {
         throw std::invalid_argument("--preset auto: the smallest GPU in use has " + std::to_string(lo) +
                                     " MiB, below the 8 GB class; no card preset fits");
