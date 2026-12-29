@@ -474,6 +474,18 @@ std::string common_card_preset_lsa_map_missing() {
     return std::filesystem::is_regular_file(map, ec) ? std::string() : std::string(map);
 }
 
+// The LSA map the dense presets name, and a public repository that holds it
+static const char * const LSA_MAP_FILE = "lsa-qwen38-27b-d2048.gguf";
+static const char * const LSA_MAP_REPO = "jakeatx/qwen3.8-27b-Swift1.5-Uncensored-ATX-AI3";
+
+std::string common_card_preset_lsa_map_hint(const std::string & missing) {
+    if (std::filesystem::path(missing).filename() != LSA_MAP_FILE) {
+        return "the LSA map " + missing + " is missing. Without it the preset may not hold its full context on the GPU. Put the file there, or fix LLAMA_LSA_MAP";
+    }
+    return std::string(LSA_MAP_FILE) + " is missing in the model's folder. Without it the preset may not hold its full context on the GPU. "
+        "Download it from https://huggingface.co/" + LSA_MAP_REPO + " and put it beside the model (looked for " + missing + ")";
+}
+
 std::string common_card_preset_apply_env(const common_params & params) {
     std::string applied;
     if (params.card_preset.empty()) {
