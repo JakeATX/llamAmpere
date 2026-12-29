@@ -6720,6 +6720,27 @@ private:
             ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
         }
 
+        if (spec && spec_hybrid_ngram_max > 0 && common_spec_hybrid_ngram_params::deep_cap_enabled()) {
+            size_t card_mib = 0; // the smallest card of the target
+            for (int i = 0; i < llama_model_n_devices(model_tgt); ++i) {
+                ggml_backend_dev_t dev = llama_model_get_device(model_tgt, i);
+                if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                size_t free = 0, total = 0;
+                ggml_backend_dev_memory(dev, &free, &total);
+                card_mib = card_mib == 0 ? total >> 20 : std::min(card_mib, total >> 20);
+            }
+            const int32_t span = common_spec_hybrid_ngram_params::deep_cap(spec_hybrid_ngram_max, true,
+                    common_spec_hybrid_ngram_params::env_is_set("LLAMA_SPEC_HYBRID_NGRAM_MAX"),
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS, n_ctx_slot(), card_mib);
+            if (span < spec_hybrid_ngram_max) {
+                SRV_INF("n-gram copy spans of up to %d tokens instead of %d: %d tokens per slot on a card of %zu MiB (LLAMA_SPEC_HYBRID_NGRAM_MAX decides)\n",
+                        span, spec_hybrid_ngram_max, n_ctx_slot(), card_mib);
+                spec_hybrid_ngram_max = span;
+            }
+        }
+
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
