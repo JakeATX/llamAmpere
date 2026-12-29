@@ -9721,8 +9721,8 @@ static size_t llama_moe_cache_total_expert_bytes(const llama_model & model) {
     size_t total = 0;
     std::vector<std::vector<ggml_tensor *>> seen;
     for (const auto & layer : model.layers) {
-        for (int b = 0; b < (layer.has_moe_bucket_split() ? 2 : 1); ++b) {
-            auto experts = llama_moe_cache_layer_experts_bucket(layer, b == 1);
+        for (int b = 0; b < (layer.has_moe_bucket_split() ? layer.bucket_count() : 1); ++b) {
+            auto experts = llama_moe_cache_layer_experts_bucket(layer, b);
             if (experts.empty() || std::find(seen.begin(), seen.end(), experts) != seen.end()) {
                 continue;
             }
