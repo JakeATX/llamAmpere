@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -395,7 +396,11 @@ static void run_glimmer_real_weights(const char * gguf_path) {
 
     FILE * fp = std::fopen(gguf_path, "rb");
     if (!fp) return;
-    if (std::fseek(fp, (long) data_off, SEEK_SET) != 0) { std::fclose(fp); return; }
+#if defined(_WIN32)
+    if ((uint64_t) data_off > (uint64_t) INT64_MAX || _fseeki64(fp, (int64_t) data_off, SEEK_SET) != 0) { std::fclose(fp); return; }
+#else
+    if ((uint64_t) data_off > (uint64_t) INT64_MAX || fseeko(fp, (off_t) data_off, SEEK_SET) != 0) { std::fclose(fp); return; }
+#endif
     std::vector<float> W((size_t) pM * (size_t) pK);
     if (src_type == GGML_TYPE_BF16) {
         std::vector<uint16_t> raw((size_t) pM * (size_t) pK);

@@ -31,6 +31,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -337,6 +339,37 @@ static bool encode_tier_buffer(const float * tier_f32, int64_t rows, int64_t K, 
     return written == nb;
 }
 
+static bool fseek64(FILE * fp, uint64_t off, int whence) {
+    if (off > (uint64_t) INT64_MAX) return false;
+#if defined(_WIN32)
+    return _fseeki64(fp, (int64_t) off, whence) == 0;
+#else
+    return fseeko(fp, (off_t) off, whence) == 0;
+#endif
+}
+
+static bool same_file_path(const std::string & a, const std::string & b) {
+    std::error_code e1, e2, e3;
+    const std::filesystem::path pa(a), pb(b);
+    if (std::filesystem::exists(pa, e1) && std::filesystem::exists(pb, e2) &&
+        !e1 && !e2 && std::filesystem::equivalent(pa, pb, e3) && !e3) {
+        return true;
+    }
+    const auto ca = std::filesystem::weakly_canonical(pa, e1);
+    const auto cb = std::filesystem::weakly_canonical(pb, e2);
+    return !e1 && !e2 && ca == cb;
+}
+
+static bool replace_file_atomic(const std::string & tmp_path, const std::string & dst_path) {
+    std::error_code ec;
+#if defined(_WIN32)
+    std::filesystem::remove(dst_path, ec);
+    ec.clear();
+#endif
+    std::filesystem::rename(tmp_path, dst_path, ec);
+    return !ec;
+}
+
 static bool write_padded(FILE * fp, const void * data, size_t nbytes, size_t align) {
     if (nbytes > 0 && std::fwrite(data, 1, nbytes, fp) != nbytes) return false;
     const size_t pad = GGML_PAD(nbytes, align) - nbytes;
@@ -384,6 +417,10 @@ int main(int argc, char ** argv) {
     }
     if (tiers_spec.empty() || (count_files.empty() && !balanced_vocab)) {
         print_usage(argv[0]);
+        return 2;
+    }
+    if (!dry_run && same_file_path(in_path, out_path)) {
+        fprintf(stderr, "ERROR: input and output path refer to the same file ('%s')\n", out_path.c_str());
         return 2;
     }
 
@@ -523,7 +560,7 @@ int main(int argc, char ** argv) {
     const size_t  head_nb  = gguf_get_tensor_size(gf_in, head_tid);
 
     std::vector<uint8_t> head_raw(head_nb);
-    if (std::fseek(fin, (long) head_off, SEEK_SET) != 0 || std::fread(head_raw.data(), 1, head_nb, fin) != head_nb) {
+    if (!fseek64(fin, (uint64_t) head_off, SEEK_SET) || std::fread(head_raw.data(), 1, head_nb, fin) != head_nb) {
         fprintf(stderr, "ERROR: failed to read output.weight payload\n");
         std::fclose(fin);
         gguf_free(gf_in);
@@ -642,8 +679,12 @@ int main(int argc, char ** argv) {
         gguf_add_tensor(gf_out, mt);
     }
 
-    if (!gguf_write_to_file(gf_out, out_path.c_str(), /*only_meta=*/true)) {
-        fprintf(stderr, "ERROR: failed to write GGUF metadata to '%s'\n", out_path.c_str());
+    const std::string tmp_out_path = out_path + "." +
+        std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp";
+    if (!gguf_write_to_file(gf_out, tmp_out_path.c_str(), /*only_meta=*/true)) {
+        fprintf(stderr, "ERROR: failed to write GGUF metadata to '%s'\n", tmp_out_path.c_str());
+        std::error_code ec;
+        std::filesystem::remove(tmp_out_path, ec);
         std::fclose(fin);
         gguf_free(gf_out);
         ggml_free(ggml_new);
@@ -652,9 +693,11 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    FILE * fout = std::fopen(out_path.c_str(), "ab");
+    FILE * fout = std::fopen(tmp_out_path.c_str(), "ab");
     if (!fout) {
-        fprintf(stderr, "ERROR: failed to open '%s' for payload append\n", out_path.c_str());
+        fprintf(stderr, "ERROR: failed to open '%s' for payload append\n", tmp_out_path.c_str());
+        std::error_code ec;
+        std::filesystem::remove(tmp_out_path, ec);
         std::fclose(fin);
         gguf_free(gf_out);
         ggml_free(ggml_new);
@@ -668,7 +711,7 @@ int main(int argc, char ** argv) {
     for (int64_t tid : keep_tids) {
         const size_t off = data_off + gguf_get_tensor_offset(gf_in, tid);
         const size_t nb  = gguf_get_tensor_size(gf_in, tid);
-        if (std::fseek(fin, (long) off, SEEK_SET) != 0) { write_ok = false; break; }
+        if (!fseek64(fin, (uint64_t) off, SEEK_SET)) { write_ok = false; break; }
         size_t rem = nb;
         while (rem > 0) {
             const size_t chunk = std::min(rem, copy_buf.size());
@@ -693,7 +736,8 @@ int main(int argc, char ** argv) {
         write_ok = write_padded(fout, tmap.data(), map_bytes, align_out);
     }
 
-    std::fclose(fout);
+    if (std::fflush(fout) != 0) write_ok = false;
+    if (std::fclose(fout) != 0) write_ok = false;
     std::fclose(fin);
     gguf_free(gf_out);
     ggml_free(ggml_new);
@@ -701,7 +745,15 @@ int main(int argc, char ** argv) {
     ggml_free(ggml_in);
 
     if (!write_ok) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_out_path, ec);
         fprintf(stderr, "ERROR: I/O error writing '%s'\n", out_path.c_str());
+        return 1;
+    }
+    if (!replace_file_atomic(tmp_out_path, out_path)) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_out_path, ec);
+        fprintf(stderr, "ERROR: failed finalizing '%s'\n", out_path.c_str());
         return 1;
     }
     printf("wrote %s\n", out_path.c_str());

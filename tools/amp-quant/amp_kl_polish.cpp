@@ -1675,11 +1675,15 @@ struct ScaleHeaderPatch {
     std::vector<uint32_t> d_new_f32_bits; // AIT35V only: [n_slabs * 16] patched FP32 tail scales
 };
 
-static bool patch_gguf_tensors_atomic(
+static bool patch_gguf_tensors_stage(
         const std::string & gguf_path,
         const std::unordered_map<std::string, std::vector<uint8_t>> & patched_norms,
         const std::unordered_map<std::string, ScaleHeaderPatch> & patched_scales,
+        fs::path * out_tmp_path,
+        bool * out_changed,
         std::string * err) {
+    if (out_tmp_path) out_tmp_path->clear();
+    if (out_changed) *out_changed = false;
     if (patched_norms.empty() && patched_scales.empty()) return true;
 
     struct ggml_context * ggml_in = nullptr;
@@ -1823,12 +1827,102 @@ static bool patch_gguf_tensors_atomic(
     fio.flush();
     const bool ok = fio.good();
     fio.close();
-    if (!ok || !atomic_replace_file(tmp_p, dst_p)) {
+    if (!ok) {
         fs::remove(tmp_p, ec);
-        if (err) *err = "failed atomic replace after KL-polish";
+        if (err) *err = "failed flushing staged KL-polish patch: " + gguf_path;
         return false;
     }
+    if (out_tmp_path) *out_tmp_path = tmp_p;
+    if (out_changed) *out_changed = true;
     return true;
+}
+
+static bool patch_gguf_splits_atomic(
+        const std::vector<std::string> & split_targets,
+        const std::unordered_map<std::string, std::vector<uint8_t>> & patched_norms,
+        const std::unordered_map<std::string, ScaleHeaderPatch> & patched_scales,
+        std::string * err) {
+    struct StagedShard {
+        fs::path dst;
+        fs::path tmp;
+        fs::path bak;
+        bool     backed_up = false;
+        bool     replaced  = false;
+    };
+    std::vector<StagedShard> staged;
+    staged.reserve(split_targets.size());
+    auto cleanup_tmps = [&]() {
+        for (const auto & s : staged) {
+            std::error_code ec;
+            if (!s.tmp.empty()) fs::remove(s.tmp, ec);
+        }
+    };
+    for (const std::string & split_path : split_targets) {
+        fs::path tmp_p;
+        bool changed = false;
+        if (!patch_gguf_tensors_stage(split_path, patched_norms, patched_scales, &tmp_p, &changed, err)) {
+            cleanup_tmps();
+            return false;
+        }
+        if (changed) {
+            staged.push_back({ fs::path(split_path), tmp_p, make_unique_tmp_path(fs::path(split_path).string() + ".bak"), false, false });
+        }
+    }
+    if (staged.empty()) {
+        return true;
+    }
+    // Phase 2: move originals aside to backups (only needed when >1 shard) and rename all staged files in place.
+    auto rollback = [&]() {
+        for (auto it = staged.rbegin(); it != staged.rend(); ++it) {
+            std::error_code ec;
+            if (it->replaced && it->backed_up) {
+                atomic_replace_file(it->bak, it->dst);
+            } else if (it->backed_up && !it->replaced) {
+                fs::rename(it->bak, it->dst, ec);
+            }
+            if (!it->tmp.empty()) fs::remove(it->tmp, ec);
+            if (!it->bak.empty()) fs::remove(it->bak, ec);
+        }
+    };
+    if (staged.size() == 1) {
+        if (!atomic_replace_file(staged[0].tmp, staged[0].dst)) {
+            cleanup_tmps();
+            if (err) *err = "failed atomic replace after KL-polish";
+            return false;
+        }
+        return true;
+    }
+    for (auto & s : staged) {
+        std::error_code ec;
+        fs::rename(s.dst, s.bak, ec);
+        if (ec) {
+            rollback();
+            if (err) *err = "failed backing up shard before multi-shard KL-polish commit: " + s.dst.string() + ": " + ec.message();
+            return false;
+        }
+        s.backed_up = true;
+    }
+    for (auto & s : staged) {
+        if (!atomic_replace_file(s.tmp, s.dst)) {
+            rollback();
+            if (err) *err = "failed committing staged KL-polish shard (rolled back all shards): " + s.dst.string();
+            return false;
+        }
+        s.replaced = true;
+    }
+    for (const auto & s : staged) {
+        std::error_code ec;
+        fs::remove(s.bak, ec);
+    }
+    return true;
+}
+
+static bool patch_gguf_tensors_atomic(
+        const std::string & gguf_path,
+        const std::unordered_map<std::string, std::vector<uint8_t>> & patched_norms,
+        const std::unordered_map<std::string, ScaleHeaderPatch> & patched_scales,
+        std::string * err) {
+    return patch_gguf_splits_atomic({ gguf_path }, patched_norms, patched_scales, err);
 }
 
 } // namespace
@@ -4170,12 +4264,10 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         const std::vector<std::string> & split_targets = s_src.base_split_paths.empty()
             ? std::vector<std::string>{ opts.student_gguf_path }
             : s_src.base_split_paths;
-        for (const std::string & split_path : split_targets) {
-            std::string perr;
-            if (!patch_gguf_tensors_atomic(split_path, patched_norms, patched_scales, &perr)) {
-                sum.error_msg = perr;
-                return sum;
-            }
+        std::string perr;
+        if (!patch_gguf_splits_atomic(split_targets, patched_norms, patched_scales, &perr)) {
+            sum.error_msg = perr;
+            return sum;
         }
         sum.applied = true;
         if (use_ckpt) {

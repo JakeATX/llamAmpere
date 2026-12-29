@@ -1009,18 +1009,19 @@ static void launch_moeglu(
                         }
                     }
                     const int32_t * ids32 = (const int32_t *) ids_ptr;
-                    auto run_fast = [&](auto fm_tag, auto ef_tag) {
+                    auto run_fast = [&](auto mw_t, auto fm_tag, auto ef_tag) {
+                        constexpr int MW_FAST = decltype(mw_t)::value;
                         constexpr int FM = decltype(fm_tag)::value;
                         constexpr bool EF = decltype(ef_tag)::value;
-                        k_q4f_ai4_moeglu_fast<LAY, FM, EF, MW><<<grid, 128, smem, stream>>>(
+                        k_q4f_ai4_moeglu_fast<LAY, FM, EF, MW_FAST><<<grid, 128, smem, stream>>>(
                             W_gate, W_up, Xq, Xs, Y_glu, M, nb02, ids32, ids_s1, n_used, n_expert);
                     };
                     if (fast_m == 2) {
-                        if (fmode == 2) run_fast(std::integral_constant<int, 2>{}, std::true_type{});
-                        else            run_fast(std::integral_constant<int, 1>{}, std::true_type{});
+                        if (fmode == 2) run_fast(mw_tag, std::integral_constant<int, 2>{}, std::true_type{});
+                        else            run_fast(mw_tag, std::integral_constant<int, 1>{}, std::true_type{});
                     } else {
-                        if (fmode == 2) run_fast(std::integral_constant<int, 2>{}, std::false_type{});
-                        else            run_fast(std::integral_constant<int, 1>{}, std::false_type{});
+                        if (fmode == 2) run_fast(mw_tag, std::integral_constant<int, 2>{}, std::false_type{});
+                        else            run_fast(mw_tag, std::integral_constant<int, 1>{}, std::false_type{});
                     }
                     CUDA_CHECK(cudaGetLastError());
                     return;
