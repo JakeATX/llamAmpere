@@ -2631,6 +2631,382 @@ static __device__ __forceinline__ uint32_t ait175v_dev_coarse(uint32_t st) {
     return (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (__umulhi(a, AIT175V_K1) & 0x0F0F0F0Fu);
 }
 
+// Safe per-launch VRAM budget derived from live cudaMemGetInfo headroom.
+// Reserves max(512 MiB, total/8) and uses at most 75% of the remaining free VRAM, capped at cap_bytes.
+static size_t aitvl_safe_vram_budget_bytes(size_t cap_bytes) {
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) {
+        return std::min<size_t>(cap_bytes, 256ULL << 20);
+    }
+    const size_t reserve = std::max<size_t>(512ULL << 20, total_b / 8u);
+    if (free_b <= reserve) {
+        return 0u;
+    }
+    const size_t usable = ((free_b - reserve) / 4u) * 3u;
+    return std::min(cap_bytes, usable);
+}
+
+// Fast pruned-beam backward-stepping AIT1.75V (L=20) encoder with exact 17-bit state deduplication.
+// Dynamic SMEM: st_cur[M_BEAM], st_nxt[M_BEAM], co_cur[M_BEAM], co_nxt[M_BEAM],
+//               cand_c[NC], cand_st[NC], s_seen[4096], cand_p[NC], cand_b[NC]
+//   M_BEAM=256, T_PER_P=4 -> 31,744 B (default 48 KiB SMEM)
+//   M_BEAM=512, T_PER_P=4 -> 47,104 B (default 48 KiB SMEM, 2 CTAs/SM on sm_86)
+//   M_BEAM=1024, T_PER_P=4 -> 77,824 B (opt-in dynamic SMEM on sm_86)
+template <int M_BEAM, int T_PER_P, int ITERS_THR>
+static __global__ void __launch_bounds__(256) k_ait175v_enc_beam(
+        const float * __restrict__ X,
+        const float * __restrict__ col_w,
+        const float * __restrict__ d_in,
+        uint8_t     * __restrict__ W_base,
+        uint16_t    * __restrict__ bp_p_buf,
+        uint8_t     * __restrict__ bp_s_buf,
+        int M, int K, int row_off) {
+    constexpr int L       = AIT175V_L_BITS;
+    constexpr int S       = 1 << (L - 3); // 131,072
+    constexpr uint32_t MASK   = AIT175V_MASK;
+    constexpr uint32_t MASK_G = (uint32_t) (S - 1);
+    constexpr uint32_t STRIDE = (uint32_t) (S / M_BEAM);
+    constexpr int NC      = M_BEAM * T_PER_P;
+    constexpr int BLOCK   = 256;
+    static_assert(S % M_BEAM == 0, "M_BEAM must divide 131072");
+    static_assert(T_PER_P >= 1 && T_PER_P <= 8, "T_PER_P must be in [1, 8]");
+
+    extern __shared__ uint8_t dyn_smem[];
+    uint32_t * st_cur  = reinterpret_cast<uint32_t *>(dyn_smem);
+    uint32_t * st_nxt  = st_cur + M_BEAM;
+    float    * co_cur  = reinterpret_cast<float *>(st_nxt + M_BEAM);
+    float    * co_nxt  = co_cur + M_BEAM;
+    float    * cand_c  = co_nxt + M_BEAM;
+    uint32_t * cand_st = reinterpret_cast<uint32_t *>(cand_c + NC);
+    uint32_t * s_seen  = cand_st + NC; // 4096 uint32_t = exact 131,072-bit state set (16 KiB)
+    uint16_t * cand_p  = reinterpret_cast<uint16_t *>(s_seen + 4096);
+    uint8_t  * cand_b  = reinterpret_cast<uint8_t *>(cand_p + NC);
+
+    __shared__ float s_mn[8], s_mx[8], thr_lo, thr_hi, s_base_c;
+    __shared__ int   s_cnt, s_out, s_n_cur;
+    __shared__ uint32_t s_best_slot;
+
+    const int lr  = blockIdx.x;
+    const int row = row_off + lr;
+    if (row >= M) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int n_blk   = K / 256;
+    const int n_steps = K / 4;
+    const size_t pay_b  = (size_t) n_blk * AIT175V_BLOCK_BYTES;
+    const size_t slab_b = pay_b + AITVL_SLAB_ROWS * AIT175V_ROW_META_B;
+    const int slab = row >> 4;
+    const int r_in = row & 15;
+    uint8_t  * W_slab = W_base + (size_t) slab * slab_b;
+    uint32_t * W_tail = reinterpret_cast<uint32_t *>(W_slab + pay_b);
+    __half   * D_row  = reinterpret_cast<__half   *>(W_slab + pay_b + AITVL_SLAB_ROWS * 4u);
+
+    const float g = d_in[row];
+    if (g <= 0.0f) {
+        if (tid == 0) {
+            W_tail[r_in] = 0u;
+            D_row[r_in]  = __float2half_rn(0.0f);
+        }
+        return;
+    }
+
+    const float * xr = X + (size_t) row * (size_t) K;
+    uint16_t * bp_p  = bp_p_buf + (size_t) lr * (size_t) n_steps * (size_t) M_BEAM;
+    uint8_t  * bp_s  = bp_s_buf + (size_t) lr * (size_t) n_steps * (size_t) M_BEAM;
+    const float hd   = 0.5f * (float) AIT175V_DELTA * g;
+
+    for (int i = tid; i < M_BEAM; i += BLOCK) {
+        st_cur[i] = ((uint32_t) i * STRIDE) & MASK_G;
+        co_cur[i] = 0.0f;
+    }
+    if (tid == 0) s_n_cur = M_BEAM;
+    __syncthreads();
+
+    for (int t = 0; t < n_steps; ++t) {
+        const int s = (n_steps - 1) - t;
+        const int n_cur = s_n_cur;
+        const int n_cand = n_cur * T_PER_P;
+
+        float lbase = 1e30f;
+        for (int i = tid; i < n_cur; i += BLOCK) lbase = fminf(lbase, co_cur[i]);
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) lbase = fminf(lbase, __shfl_xor_sync(0xFFFFFFFFu, lbase, d));
+        if (lane == 0) s_mn[warp] = lbase;
+        __syncthreads();
+        if (tid == 0) {
+            float bc = s_mn[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) bc = fminf(bc, s_mn[w]);
+            s_base_c = bc;
+        }
+        __syncthreads();
+
+        const float y0 = xr[s * 4 + 0], y1 = xr[s * 4 + 1], y2 = xr[s * 4 + 2], y3 = xr[s * 4 + 3];
+        const float w0 = col_w ? col_w[s * 4 + 0] : 1.0f;
+        const float w1 = col_w ? col_w[s * 4 + 1] : 1.0f;
+        const float w2 = col_w ? col_w[s * 4 + 2] : 1.0f;
+        const float w3 = col_w ? col_w[s * 4 + 3] : 1.0f;
+        const float base_c = s_base_c;
+
+        for (int p = tid; p < n_cur; p += BLOCK) {
+            const uint32_t pg_sh = st_cur[p] << 3;
+            const float pc = co_cur[p] - base_c;
+            float best_c[T_PER_P];
+            uint32_t best_st[T_PER_P];
+            uint8_t  best_sy[T_PER_P];
+            #pragma unroll
+            for (int k = 0; k < T_PER_P; ++k) {
+                best_c[k]  = 1e30f;
+                best_st[k] = 0u;
+                best_sy[k] = 0u;
+            }
+            #pragma unroll
+            for (uint32_t sym = 0; sym < 8u; ++sym) {
+                const uint32_t st = (pg_sh | sym) & MASK;
+                const uint32_t q4 = ait175v_dev_coarse(st);
+                const float e0 = fabsf(y0 - ((float) ( q4        & 0xFFu) - AIT175V_COARSE_CTR) * g) - hd;
+                const float e1 = fabsf(y1 - ((float) ((q4 >>  8) & 0xFFu) - AIT175V_COARSE_CTR) * g) - hd;
+                const float e2 = fabsf(y2 - ((float) ((q4 >> 16) & 0xFFu) - AIT175V_COARSE_CTR) * g) - hd;
+                const float e3 = fabsf(y3 - ((float) ((q4 >> 24) & 0xFFu) - AIT175V_COARSE_CTR) * g) - hd;
+                const float c  = fmaf(w3 * e3, e3, fmaf(w2 * e2, e2, fmaf(w1 * e1, e1, fmaf(w0 * e0, e0, pc))));
+                if (c < best_c[T_PER_P - 1]) {
+                    int pos = T_PER_P - 1;
+                    while (pos > 0 && c < best_c[pos - 1]) {
+                        best_c[pos]  = best_c[pos - 1];
+                        best_st[pos] = best_st[pos - 1];
+                        best_sy[pos] = best_sy[pos - 1];
+                        --pos;
+                    }
+                    best_c[pos]  = c;
+                    best_st[pos] = st & MASK_G;
+                    best_sy[pos] = (uint8_t) sym;
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < T_PER_P; ++k) {
+                const int idx = p * T_PER_P + k;
+                cand_c[idx]  = best_c[k];
+                cand_st[idx] = best_st[k];
+                cand_p[idx]  = (uint16_t) p;
+                cand_b[idx]  = best_sy[k];
+            }
+        }
+        for (int i = tid; i < 4096; i += BLOCK) s_seen[i] = 0u;
+        __syncthreads();
+
+        float lmn = 1e30f, lmx = -1e30f;
+        for (int i = tid; i < n_cand; i += BLOCK) {
+            const float v = cand_c[i];
+            lmn = fminf(lmn, v);
+            lmx = fmaxf(lmx, v);
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            lmn = fminf(lmn, __shfl_xor_sync(0xFFFFFFFFu, lmn, d));
+            lmx = fmaxf(lmx, __shfl_xor_sync(0xFFFFFFFFu, lmx, d));
+        }
+        if (lane == 0) { s_mn[warp] = lmn; s_mx[warp] = lmx; }
+        __syncthreads();
+        if (tid == 0) {
+            float mn = s_mn[0], mx = s_mx[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) { mn = fminf(mn, s_mn[w]); mx = fmaxf(mx, s_mx[w]); }
+            thr_lo = mn;
+            thr_hi = mx;
+            s_base_c = mn;
+        }
+        __syncthreads();
+        const float mn_all = s_base_c;
+        const float mx_all = thr_hi;
+
+        if (n_cand > M_BEAM) {
+            for (int it = 0; it < ITERS_THR; ++it) {
+                if (tid == 0) s_cnt = 0;
+                __syncthreads();
+                const float mid = 0.5f * (thr_lo + thr_hi);
+                int lc = 0;
+                for (int i = tid; i < n_cand; i += BLOCK) lc += (cand_c[i] <= mid);
+                #pragma unroll
+                for (int d = 16; d > 0; d >>= 1) lc += __shfl_xor_sync(0xFFFFFFFFu, lc, d);
+                if (lane == 0 && lc) atomicAdd(&s_cnt, lc);
+                __syncthreads();
+                if (tid == 0) { if (s_cnt >= M_BEAM) thr_hi = mid; else thr_lo = mid; }
+                __syncthreads();
+            }
+        }
+        const float cut1 = thr_hi;
+        if (tid == 0) s_out = 0;
+        __syncthreads();
+
+        // Emit deduplicated candidates in 4 ascending cost quartiles within [mn_all, cut1]
+        // so cheaper paths win 17-bit state collisions.
+        for (int band = 0; band < 4; ++band) {
+            if (s_out >= M_BEAM) break;
+            const float lo_b = mn_all + (cut1 - mn_all) * (0.25f * (float) band);
+            const float hi_b = (band == 3) ? cut1 : (mn_all + (cut1 - mn_all) * (0.25f * (float) (band + 1)));
+            for (int i = tid; i < n_cand; i += BLOCK) {
+                const float cv = cand_c[i];
+                const bool in_band = (band == 0) ? (cv <= hi_b) : ((cv > lo_b) && (cv <= hi_b));
+                if (in_band) {
+                    const uint32_t nst = cand_st[i];
+                    const uint32_t mask = 1u << (nst & 31u);
+                    if ((atomicOr(&s_seen[nst >> 5], mask) & mask) == 0u) {
+                        const int pos = atomicAdd(&s_out, 1);
+                        if (pos < M_BEAM) {
+                            st_nxt[pos] = nst;
+                            co_nxt[pos] = cv;
+                            bp_p[(size_t) t * (size_t) M_BEAM + (size_t) pos] = cand_p[i];
+                            bp_s[(size_t) t * (size_t) M_BEAM + (size_t) pos] = cand_b[i];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (s_out < M_BEAM && cut1 < mx_all) {
+            const float mid_hi = 0.5f * (cut1 + mx_all);
+            for (int band = 0; band < 2; ++band) {
+                if (s_out >= M_BEAM) break;
+                const float lo_b = (band == 0) ? cut1 : mid_hi;
+                const float hi_b = (band == 0) ? mid_hi : mx_all;
+                for (int i = tid; i < n_cand; i += BLOCK) {
+                    const float cv = cand_c[i];
+                    if (cv > lo_b && cv <= hi_b) {
+                        const uint32_t nst = cand_st[i];
+                        const uint32_t mask = 1u << (nst & 31u);
+                        if ((atomicOr(&s_seen[nst >> 5], mask) & mask) == 0u) {
+                            const int pos = atomicAdd(&s_out, 1);
+                            if (pos < M_BEAM) {
+                                st_nxt[pos] = nst;
+                                co_nxt[pos] = cv;
+                                bp_p[(size_t) t * (size_t) M_BEAM + (size_t) pos] = cand_p[i];
+                                bp_s[(size_t) t * (size_t) M_BEAM + (size_t) pos] = cand_b[i];
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        const int n_next = min(s_out, M_BEAM);
+        for (int i = tid; i < n_next; i += BLOCK) {
+            st_cur[i] = st_nxt[i];
+            co_cur[i] = co_nxt[i];
+        }
+        if (tid == 0) s_n_cur = n_next;
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int n_fin = s_n_cur;
+        int best = 0;
+        float bc = co_cur[0];
+        for (int i = 1; i < n_fin; ++i) {
+            if (co_cur[i] < bc) { bc = co_cur[i]; best = i; }
+        }
+        s_best_slot = (uint32_t) best;
+
+        int cur = (int) s_best_slot;
+        uint32_t cw[6] = { 0, 0, 0, 0, 0, 0 };
+        for (int s = 0; s < n_steps; ++s) {
+            const int t = (n_steps - 1) - s;
+            const int blk = s >> 6, ls = s & 63, bit = ls * 3, wi = bit >> 5, sh = bit & 31;
+            const uint32_t sym = (uint32_t) bp_s[(size_t) t * (size_t) M_BEAM + (size_t) cur] & 7u;
+            cw[wi] |= (sym << sh);
+            if (sh > 29 && wi + 1 < 6) cw[wi + 1] |= (sym >> (32 - sh));
+            if (ls == 63) {
+                uint32_t * cw_out = reinterpret_cast<uint32_t *>(W_slab + (size_t) blk * AIT175V_BLOCK_BYTES);
+                #pragma unroll
+                for (int w = 0; w < 6; ++w) { cw_out[w * AITVL_SLAB_ROWS + r_in] = cw[w]; cw[w] = 0u; }
+            }
+            cur = (int) bp_p[(size_t) t * (size_t) M_BEAM + (size_t) cur];
+        }
+        const uint32_t tail_v = ((uint32_t) cur * STRIDE) & MASK_G;
+        W_tail[r_in] = tail_v;
+
+        double num = 0.0, den = 0.0;
+        for (int blk = 0; blk < n_blk; ++blk) {
+            uint8_t * bp_out = W_slab + (size_t) blk * AIT175V_BLOCK_BYTES;
+            const uint32_t * cw_in = reinterpret_cast<const uint32_t *>(bp_out);
+            uint32_t * fw_out = reinterpret_cast<uint32_t *>(bp_out + AIT175V_COARSE_BYTES);
+            uint32_t c6[6];
+            #pragma unroll
+            for (int w = 0; w < 6; ++w) c6[w] = cw_in[w * AITVL_SLAB_ROWS + r_in];
+            const uint32_t nxt = (blk + 1 < n_blk)
+                ? reinterpret_cast<const uint32_t *>(bp_out + AIT175V_BLOCK_BYTES)[r_in]
+                : tail_v;
+            uint32_t fw[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            for (int ls = 0; ls < 64; ++ls) {
+                const int bit = ls * 3, wi = bit >> 5, sh = bit & 31;
+                const uint32_t lo = c6[wi];
+                const uint32_t hi = (wi + 1 < 6) ? c6[wi + 1] : nxt;
+                const uint32_t st = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & MASK;
+                const uint32_t c4 = ait175v_dev_coarse(st);
+                const int m = ls & 7, fi = ls >> 3, base_k = blk * 256 + ls * 4;
+                uint32_t fm = 0u;
+                #pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t cb = (c4 >> (8 * l)) & 0xFFu;
+                    const float xval = xr[base_k + l];
+                    const float wt = col_w ? col_w[base_k + l] : 1.0f;
+                    const int fbit = (xval >= ((float) cb - AIT175V_COARSE_CTR) * g) ? 1 : 0;
+                    if (fbit) fm |= (1u << (8 * l));
+                    const float qv = (float) (cb + (uint32_t) fbit * AIT175V_DELTA) - AIT175V_CENTRE;
+                    num += (double) wt * (double) qv * (double) xval;
+                    den += (double) wt * (double) qv * (double) qv;
+                }
+                fw[fi] |= (fm << m);
+            }
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) fw_out[w * AITVL_SLAB_ROWS + r_in] = fw[w];
+        }
+        const float df = (den > 1e-18 && num > 0.0) ? (float) (num / den) : g;
+        __half dh = __float2half_rn(df);
+        const float dfh = __half2float(dh);
+        if (!isfinite(dfh) || dfh <= 0.0f) dh = __float2half_rn(g);
+        D_row[r_in] = dh;
+    }
+}
+
+static size_t ait175v_beam_smem_bytes(int m_beam) {
+    constexpr int T_PER_P = 4;
+    const int nc = m_beam * T_PER_P;
+    return (size_t) m_beam * 16u + (size_t) nc * 8u + 4096u * 4u + (size_t) nc * 3u;
+}
+
+static int ait175v_resolve_beam_width() {
+    if (const char * eb = std::getenv("AMP_AIT175V_BEAM")) {
+        const int v = std::atoi(eb);
+        if (v <= 256 && v > 0) return 256;
+        if (v >= 1024) return 1024;
+        if (v >= 512) return 512;
+    }
+    return 512;
+}
+
+static bool ait175v_use_exact_viterbi() {
+    const char * e = std::getenv("AMP_AIT175V_EXACT");
+    return e && e[0] != '\0' && std::atoi(e) != 0;
+}
+
+static size_t aitvl_bp_bytes_per_row(ggml_type type, int64_t K) {
+    if (type == GGML_TYPE_AIT2V) {
+        return (size_t) (K / 4) * 256u * 3u;
+    } else if (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT35V) {
+        const int R = ggml_aitvl_ring_k(K);
+        return (size_t) (K / R) * (size_t) (R / 2) * 2048u;
+    } else if (type == GGML_TYPE_AIT3V) {
+        const int R = ggml_aitvl_ring_k(K);
+        return (size_t) (K / R) * (size_t) (R / 4) * 256u * 3u;
+    } else if (type == GGML_TYPE_AIT175V) {
+        if (ait175v_use_exact_viterbi()) {
+            constexpr size_t S = 1u << (AIT175V_L_BITS - 3);
+            return (size_t) (K / 4) * S + 2u * S * sizeof(float);
+        }
+        return (size_t) (K / 4) * (size_t) ait175v_resolve_beam_width() * 3u;
+    }
+    return 0u;
+}
+
 static __global__ void __launch_bounds__(256) k_ait175v_enc_lin(
         const float * __restrict__ X,
         const float * __restrict__ col_w,
@@ -3101,7 +3477,10 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 constexpr int NC = M_BEAM * T_PER_P;
                 const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
                 const int n_steps = (int) (K / 4);
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / ((int64_t) n_steps * M_BEAM * 3)) & ~15LL));
+                const size_t bp_per_row = (size_t) n_steps * M_BEAM * 3u;
+                const size_t vram_budget = aitvl_safe_vram_budget_bytes(512ULL << 20);
+                const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
+                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                 if (c.ensure_bp_p((size_t) chunk * n_steps * M_BEAM * sizeof(uint16_t)) &&
                     c.ensure_bp_b((size_t) chunk * n_steps * M_BEAM * sizeof(uint8_t))) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
@@ -3115,7 +3494,10 @@ static int aitvl_cuda_encode_tensor_ex_impl(
             } else if (type == GGML_TYPE_AIT25V) {
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const size_t bp_per_row = (size_t) n_blk * (size_t) steps * 2048u;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / (int64_t) bp_per_row) & ~15LL));
+                const size_t bp_per_row = (size_t) n_blk * (size_t) steps * 2048u;
+                const size_t vram_budget = aitvl_safe_vram_budget_bytes(512ULL << 20);
+                const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
+                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                 if (c.ensure_bp((size_t) chunk * bp_per_row)) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
@@ -3137,7 +3519,9 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
                 const int R = B_blk, n_blk = (int) (K / R), n_steps = R / 4;
                 const size_t bp_per_row = (size_t) n_blk * (size_t) n_steps * M_BEAM * 3u;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / (int64_t) bp_per_row) & ~15LL));
+                const size_t vram_budget = aitvl_safe_vram_budget_bytes(512ULL << 20);
+                const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
+                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                 if (c.ensure_bp_p((size_t) chunk * n_blk * n_steps * M_BEAM * sizeof(uint16_t)) &&
                     c.ensure_bp_b((size_t) chunk * n_blk * n_steps * M_BEAM * sizeof(uint8_t))) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
@@ -3160,7 +3544,10 @@ static int aitvl_cuda_encode_tensor_ex_impl(
             } else if (type == GGML_TYPE_AIT35V) {
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const size_t bp_per_row = (size_t) n_blk * (size_t) steps * 2048u;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / (int64_t) bp_per_row) & ~15LL));
+                const size_t bp_per_row = (size_t) n_blk * (size_t) steps * 2048u;
+                const size_t vram_budget = aitvl_safe_vram_budget_bytes(512ULL << 20);
+                const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
+                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                 if (c.ensure_bp((size_t) chunk * bp_per_row)) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
@@ -3242,21 +3629,49 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                     }
                 } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT175V) {
-                constexpr size_t S = 1u << (AIT175V_L_BITS - 3);
                 const size_t n_steps = (size_t) (K / 4);
-                const size_t bp_per_row = n_steps * S;
-                const size_t dp_per_row = 2u * S * sizeof(float);
-                const size_t row_scratch = bp_per_row + dp_per_row;
-                const int64_t budget = 2048LL << 20;
-                if ((int64_t) row_scratch > budget) {
-                    rc = -20;
+                if (ait175v_use_exact_viterbi()) {
+                    constexpr size_t S = 1u << (AIT175V_L_BITS - 3);
+                    const size_t bp_per_row = n_steps * S;
+                    const size_t dp_per_row = 2u * S * sizeof(float);
+                    const size_t row_scratch = bp_per_row + dp_per_row;
+                    const size_t budget = aitvl_safe_vram_budget_bytes(2048ULL << 20);
+                    if (row_scratch > budget && budget > 0) {
+                        rc = -20;
+                    } else {
+                        const int64_t max_r = (budget > 0 && row_scratch > 0) ? (int64_t) (budget / row_scratch) : 1;
+                        const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(M, max_r));
+                        if (c.ensure_bp((size_t) chunk * bp_per_row) &&
+                            c.ensure_dp((size_t) chunk * dp_per_row)) {
+                            for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
+                                const int nr = (int) std::min<int64_t>(chunk, M - r0);
+                                k_ait175v_enc_lin<<<nr, 256>>>(d_x, d_cw, d_sc, d_w, c.d_bp, c.d_dp, (int) M, (int) K, (int) r0);
+                                if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
+                            }
+                        } else { rc = -10; }
+                    }
                 } else {
-                    const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(M, budget / (int64_t) row_scratch));
-                    if (c.ensure_bp((size_t) chunk * bp_per_row) &&
-                        c.ensure_dp((size_t) chunk * dp_per_row)) {
+                    const int m_beam = ait175v_resolve_beam_width();
+                    const size_t smem = ait175v_beam_smem_bytes(m_beam);
+                    const size_t bp_per_row = n_steps * (size_t) m_beam * 3u;
+                    const size_t budget = aitvl_safe_vram_budget_bytes(512ULL << 20);
+                    const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (budget / bp_per_row) : 16;
+                    const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                    if (m_beam == 1024) {
+                        cudaFuncSetAttribute(k_ait175v_enc_beam<1024, 4, 12>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                    }
+                    if (c.ensure_bp_p((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint16_t)) &&
+                        c.ensure_bp_b((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint8_t))) {
                         for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                             const int nr = (int) std::min<int64_t>(chunk, M - r0);
-                            k_ait175v_enc_lin<<<nr, 256>>>(d_x, d_cw, d_sc, d_w, c.d_bp, c.d_dp, (int) M, (int) K, (int) r0);
+                            if (m_beam == 256) {
+                                k_ait175v_enc_beam<256, 4, 12><<<nr, 256, smem>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
+                            } else if (m_beam == 1024) {
+                                k_ait175v_enc_beam<1024, 4, 12><<<nr, 256, smem>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
+                            } else {
+                                k_ait175v_enc_beam<512, 4, 12><<<nr, 256, smem>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
+                            }
                             if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
                         }
                     } else { rc = -10; }
@@ -3397,18 +3812,57 @@ int aitvl_cuda_encode_twosided(
             xr[c] = pis_host ? wr[c] * ((pis_host[c] != 0.0f) ? (1.0f / pis_host[c]) : 1.0f) : wr[c];
         }
     }
-    const int64_t br = std::max<int64_t>(AITVL_SLAB_ROWS, (row_plan->br / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS);
+    const int64_t plan_br = std::max<int64_t>(AITVL_SLAB_ROWS, (row_plan->br / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS);
+    int64_t max_br = plan_br;
+    if (const char * eb = std::getenv("AMP_AITVL_MAX_BR")) {
+        const int64_t v = std::atoll(eb);
+        if (v >= AITVL_SLAB_ROWS) max_br = (std::min<int64_t>(256, v) / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS;
+    }
+    max_br = std::max<int64_t>(AITVL_SLAB_ROWS, std::min<int64_t>(256, std::min<int64_t>(max_br, M)));
+    max_br = (max_br / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS;
+
     float * d_X = nullptr, * d_Uo = nullptr, * d_E = nullptr;
     int rc = 0;
     float total_ms = 0.0f;
     std::vector<float> X_blk, Q;
     AitvlEncCache enc_cache;
+    int64_t br = AITVL_SLAB_ROWS;
     if (cudaMalloc(&d_X, (size_t) M * (size_t) K * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess ||
-        cudaMemcpy(d_X, W_s.data(), (size_t) M * (size_t) K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(d_Uo, row_plan->U_O.data(), (size_t) M * (size_t) M * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)) != cudaSuccess) {
         rc = 10;
+    } else {
+        // Dynamically clamp br (16..max_br, <=256) from post-allocation free VRAM so 8/10 GB cards never OOM
+        // and 24 GB+ cards saturate SMs cleanly without hardcoded unconditional 4 GiB / 8 GiB caps.
+        const bool allow_href = (std::getenv("AMP_AITVL_NO_HREFINE") == nullptr || std::atoi(std::getenv("AMP_AITVL_NO_HREFINE")) == 0);
+        const bool has_h = allow_href && opts.use_ldlq && col_plan != nullptr && !col_plan->S_ch.empty();
+        const int B_blk = (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) ? 256 : ggml_aitvl_ring_k(K);
+        const int n_seg = (type == GGML_TYPE_AIT25V) ? ggml_ait25v_n_seg(K) : 1;
+        const size_t fixed_cache_b = (col_plan ? (size_t) K * sizeof(float) : 0u)
+                                   + (has_h ? (size_t) (K / B_blk) * (size_t) B_blk * (size_t) B_blk * sizeof(float) : 0u)
+                                   + ((has_h && !col_plan->is_diag_only && (int64_t) col_plan->U_rot.size() == K * K) ? (size_t) K * (size_t) K * sizeof(float) : 0u);
+        const size_t per_row_cache_b = (size_t) K * sizeof(float) * (has_h ? 3u : 1u)
+                                     + (has_h ? (size_t) B_blk * sizeof(float) * 2u : 0u)
+                                     + (size_t) n_seg * (sizeof(float) * (has_h ? 2u : 1u) + sizeof(double) * (has_h ? 2u : 0u))
+                                     + sb / AITVL_SLAB_ROWS
+                                     + (size_t) K * sizeof(float)
+                                     + aitvl_bp_bytes_per_row(type, K);
+        const size_t avail_b = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+        if (avail_b > fixed_cache_b && per_row_cache_b > 0) {
+            const int64_t fit_rows = (int64_t) ((avail_b - fixed_cache_b) / per_row_cache_b);
+            br = std::max<int64_t>(AITVL_SLAB_ROWS, std::min<int64_t>(max_br, (fit_rows / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS));
+        } else {
+            br = AITVL_SLAB_ROWS;
+        }
+        if (std::getenv("AMP_AITVL_DEBUG")) {
+            fprintf(stderr, "[aitvl] twosided %s %lldx%lld: max_br=%lld -> br=%lld (avail_budget=%.1f MiB, per_row=%.2f MiB)\n",
+                    ggml_type_name(type), (long long) M, (long long) K, (long long) max_br, (long long) br,
+                    (double) avail_b / (1024.0 * 1024.0), (double) per_row_cache_b / (1024.0 * 1024.0));
+        }
+        if (cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess ||
+            cudaMemcpy(d_X, W_s.data(), (size_t) M * (size_t) K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(d_Uo, row_plan->U_O.data(), (size_t) M * (size_t) M * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            rc = 10;
+        }
     }
     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += br) {
         const int64_t nr = std::min<int64_t>(br, M - r0);

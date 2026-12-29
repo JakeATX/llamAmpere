@@ -10,6 +10,7 @@
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
+#include "ggml-aitvl.h"
 #include "ggml-s4g64-impl.h"
 #include "ggml-cuda/ai4.cuh"
 
@@ -924,6 +925,196 @@ static __global__ void __launch_bounds__(512) amp_ai8h_to_f32_kernel(
     amp_warp_unrot_and_store<RB>(v, dst, K, u, r, l, (int64_t) blockIdx.y, live);
 }
 
+// GPU dequant + H256 inverse rotation kernels for all 5 Vernier formats (16 warps/slab, 0 register spills).
+static __global__ void __launch_bounds__(512) amp_ait175v_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256 = (int64_t) blockIdx.x;
+    const int64_t u = b256 * 2 + (l >> 4);
+    const int64_t n_blk = K / 256;
+    const size_t pay_b  = (size_t) n_blk * AIT175V_BLOCK_BYTES;
+    const size_t slab_b = pay_b + AITVL_SLAB_ROWS * AIT175V_ROW_META_B;
+    const uint8_t * slab = src + (size_t) blockIdx.y * slab_b;
+    const uint8_t * bp   = slab + (size_t) b256 * AIT175V_BLOCK_BYTES;
+    const uint32_t * cw  = reinterpret_cast<const uint32_t *>(bp);
+    const uint32_t * fw  = reinterpret_cast<const uint32_t *>(bp + AIT175V_COARSE_BYTES);
+    const uint32_t nxt   = (b256 + 1 < n_blk)
+        ? reinterpret_cast<const uint32_t *>(bp + AIT175V_BLOCK_BYTES)[r]
+        : reinterpret_cast<const uint32_t *>(slab + pay_b)[r];
+    const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t *>(slab + pay_b + AITVL_SLAB_ROWS * 4u)[r]));
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int s = l * 2 + i;
+        const int bit = s * 3, wi = bit >> 5, sh = bit & 31;
+        const uint32_t lo = cw[wi * AITVL_SLAB_ROWS + r];
+        const uint32_t hi = (wi + 1 < 6) ? cw[(wi + 1) * AITVL_SLAB_ROWS + r] : nxt;
+        const uint32_t st = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT175V_MASK;
+        const uint32_t a  = st * AIT175V_K0;
+        const uint32_t c4 = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (__umulhi(a, AIT175V_K1) & 0x0F0F0F0Fu);
+        const uint32_t f4 = (fw[(s >> 3) * AITVL_SLAB_ROWS + r] >> (s & 7)) & 0x01010101u;
+        const uint32_t q4 = c4 + f4 * AIT175V_DELTA;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[4 * i + j] = d * ((float) ((q4 >> (8 * j)) & 0xFFu) - AIT175V_CENTRE);
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
+static __global__ void __launch_bounds__(512) amp_ait2v_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256 = (int64_t) blockIdx.x;
+    const int64_t u = b256 * 2 + (l >> 4);
+    const int64_t n_steps = K / 4;
+    const size_t pay_b  = (size_t) AITVL_SLAB_ROWS * (size_t) n_steps;
+    const size_t slab_b = pay_b + 96u;
+    const uint8_t * slab = src + (size_t) blockIdx.y * slab_b;
+    const uint8_t * wr   = slab + (size_t) r * (size_t) n_steps;
+    const uint32_t tl    = reinterpret_cast<const uint32_t *>(slab + pay_b)[r];
+    const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t *>(slab + pay_b + AITVL_SLAB_ROWS * 4u)[r]));
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int64_t s = b256 * 64 + l * 2 + i;
+        const uint32_t b0 = wr[s];
+        const uint32_t b1 = (s + 1 < n_steps) ? wr[s + 1] : ((tl >> (8 * (s + 1 - n_steps))) & 0xFFu);
+        const uint32_t b2 = (s + 2 < n_steps) ? wr[s + 2] : ((tl >> (8 * (s + 2 - n_steps))) & 0xFFu);
+        const uint32_t b3 = (s + 3 < n_steps) ? wr[s + 3] : ((tl >> (8 * (s + 3 - n_steps))) & 0xFFu);
+        const uint32_t st = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        const uint32_t a  = st * AIT2V_K0;
+        const uint32_t rt = __funnelshift_r(a, a, 16);
+        const uint32_t b  = rt * AIT2V_K1;
+        const uint32_t q  = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[4 * i + j] = d * ((float) ((q >> (8 * j)) & 0xFFu) - AIT2V_CENTRE);
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
+template <int RING_K>
+static __global__ void __launch_bounds__(512) amp_ait25v_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    constexpr int STEPS = RING_K / 2;
+    constexpr int WORDS = (RING_K == 512) ? 40 : 20;
+    constexpr int NBITS = STEPS * 5;
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256 = (int64_t) blockIdx.x;
+    const int64_t u = b256 * 2 + (l >> 4);
+    const int64_t n_blk = K / RING_K;
+    const int n_seg = ggml_ait25v_n_seg(K);
+    const size_t pay_b  = (size_t) n_blk * (size_t) WORDS * 64u;
+    const size_t slab_b = pay_b + (size_t) 32u * (size_t) n_seg;
+    const uint8_t * slab = src + (size_t) blockIdx.y * slab_b;
+    const int64_t blk = (RING_K == 512) ? (b256 >> 1) : b256;
+    const int st_off  = (RING_K == 512) ? ((int) (b256 & 1) * 128) : 0;
+    const int seg     = (int) ((blk * RING_K) / AIT25V_K_SEG);
+    const uint32_t * wb = reinterpret_cast<const uint32_t *>(slab) + (size_t) blk * (size_t) (WORDS * AITVL_SLAB_ROWS);
+    const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t *>(slab + pay_b)[(size_t) r * (size_t) n_seg + (size_t) seg]));
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int st = st_off + l * 4 + i;
+        const int start = (st * 5 - (AIT25V_L_BITS - 5) + NBITS) % NBITS;
+        const int wi = start >> 5, sh = start & 31;
+        const uint32_t lo = wb[wi * AITVL_SLAB_ROWS + r];
+        const uint32_t hi = wb[((wi + 1 == WORDS) ? 0 : (wi + 1)) * AITVL_SLAB_ROWS + r];
+        const uint32_t sL = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT25V_MASK;
+        const uint32_t p  = sL * AIT25V_K_MULT;
+        const uint32_t sr = p - 15u * ((p >> 4) & 0x0F0F0F0Fu);
+        v[2 * i + 0] = d * ((float) ((int) (sr & 0xFFu) + (int) ((sr >> 8) & 0xFFu)) - AIT25V_CENTRE);
+        v[2 * i + 1] = d * ((float) ((int) ((sr >> 16) & 0xFFu) + (int) (sr >> 24)) - AIT25V_CENTRE);
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
+template <int RING_K>
+static __global__ void __launch_bounds__(512) amp_ait3v_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    constexpr int N_STEPS  = RING_K / 4;
+    constexpr int MASK_S   = N_STEPS - 1;
+    constexpr int CW_WORDS = RING_K / 16;
+    constexpr int FW_WORDS = RING_K / 32;
+    constexpr int CW_BYTES = AITVL_SLAB_ROWS * CW_WORDS * 4;
+    constexpr int BLK_B    = (RING_K / 256) * 1536;
+    constexpr uint32_t k0[4] = { AIT3V_K0_0, AIT3V_K0_1, AIT3V_K0_2, AIT3V_K0_3 };
+    constexpr uint32_t k1[4] = { AIT3V_K1_0, AIT3V_K1_1, AIT3V_K1_2, AIT3V_K1_3 };
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256 = (int64_t) blockIdx.x;
+    const int64_t u = b256 * 2 + (l >> 4);
+    const int64_t n_blk = K / RING_K;
+    const size_t pay_b  = (size_t) n_blk * (size_t) BLK_B;
+    const uint8_t * slab = src + (size_t) blockIdx.y * (pay_b + 32u);
+    const int64_t blk = (RING_K == 512) ? (b256 >> 1) : b256;
+    const int st_off  = (RING_K == 512) ? ((int) (b256 & 1) * 64) : 0;
+    const uint8_t * bp  = slab + (size_t) blk * (size_t) BLK_B;
+    const uint8_t * sb  = bp + (size_t) r * (size_t) CW_WORDS * 4u;
+    const uint32_t * fw = reinterpret_cast<const uint32_t *>(bp + CW_BYTES) + (size_t) r * (size_t) FW_WORDS;
+    const float d = __half2float(__ushort_as_half(reinterpret_cast<const uint16_t *>(slab + pay_b)[r]));
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int s = st_off + l * 2 + i;
+        const uint32_t st = ((uint32_t) sb[(s - 3) & MASK_S] << 24)
+                          | ((uint32_t) sb[(s - 2) & MASK_S] << 16)
+                          | ((uint32_t) sb[(s - 1) & MASK_S] << 8)
+                          |  (uint32_t) sb[s];
+        const int ph = s & 3;
+        const uint32_t a  = st * k0[ph];
+        const uint32_t b  = st * k1[ph];
+        const uint32_t c4 = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+        const uint32_t f4 = (fw[s >> 3] >> (s & 7)) & 0x01010101u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t ci = (c4 >> (8 * j)) & 0xFFu;
+            const uint32_t fi = (f4 >> (8 * j)) & 0x01u;
+            v[4 * i + j] = d * ((float) (AIT3V_SC * ci + AIT3V_DELTA * fi) - AIT3V_CENTRE);
+        }
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
+template <int RING_K>
+static __global__ void __launch_bounds__(512) amp_ait35v_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    constexpr int N_PAIRS   = RING_K / 2;
+    constexpr int ROW_WORDS = (RING_K == 512) ? 56 : 28;
+    constexpr int ROW_BYTES = ROW_WORDS * 4;
+    constexpr int BLK_B     = AITVL_SLAB_ROWS * ROW_BYTES;
+    constexpr uint32_t ka[4] = { AIT35V_KA_0, AIT35V_KA_1, AIT35V_KA_2, AIT35V_KA_3 };
+    constexpr uint32_t kb[4] = { AIT35V_KB_0, AIT35V_KB_1, AIT35V_KB_2, AIT35V_KB_3 };
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256 = (int64_t) blockIdx.x;
+    const int64_t u = b256 * 2 + (l >> 4);
+    const int64_t n_blk = K / RING_K;
+    const size_t pay_b  = (size_t) n_blk * (size_t) BLK_B;
+    const uint8_t * slab = src + (size_t) blockIdx.y * (pay_b + 64u);
+    const int64_t blk = (RING_K == 512) ? (b256 >> 1) : b256;
+    const int p_off   = (RING_K == 512) ? ((int) (b256 & 1) * 128) : 0;
+    const uint32_t * rw = reinterpret_cast<const uint32_t *>(slab + (size_t) blk * (size_t) BLK_B + (size_t) r * (size_t) ROW_BYTES);
+    const float d = reinterpret_cast<const float *>(slab + pay_b)[r];
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int p = p_off + l * 4 + i;
+        const int bit = p * 7, wi = bit >> 5, sh = bit & 31;
+        const uint32_t lo = rw[wi];
+        const uint32_t hi = rw[(wi + 1 == ROW_WORDS) ? 0 : (wi + 1)];
+        const uint32_t s  = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT35V_MASK;
+        const int ph = ((N_PAIRS - 1) - p) & 3;
+        const uint32_t a = s * ka[ph];
+        const uint32_t b = s * kb[ph];
+        const uint32_t q = (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+        v[2 * i + 0] = d * ((float) ((q >> 16) & 0xFFu) - AIT35V_CENTRE);
+        v[2 * i + 1] = d * ((float) ((q >> 24) & 0xFFu) - AIT35V_CENTRE);
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
 static bool launch_gpu_dequant_rows_to_f32(
         int ggml_type_id,
         const void * dev_w_ptr,
@@ -956,7 +1147,7 @@ static bool launch_gpu_dequant_rows_to_f32(
         amp_q8_0_to_f32_kernel<<<blocks, threads>>>(src, d_out, n_rows * row_blks);
         return cudaGetLastError() == cudaSuccess;
     }
-    if (ai4_v3_is_slab16_decode_type(wt) || wt == GGML_TYPE_S4G64) {
+    if (ai4_v3_is_slab16_decode_type(wt) || wt == GGML_TYPE_S4G64 || ggml_is_aitvl(wt)) {
         if (row_start < 0 || n_rows <= 0 || K <= 0 || (row_start % 16) != 0 || (n_rows % 16) != 0) return false;
         if (amp_exact_tensor_nbytes(wt, K, n_rows, 1) == 0) return false;
         const size_t slab_b = amp_exact_tensor_nbytes(wt, K, 16, 1);
@@ -1006,6 +1197,16 @@ static bool launch_gpu_dequant_rows_to_f32(
                 const dim3 grid(gx, (unsigned) ng);
                 if ((K % 256) == 0) amp_ai8h_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K);
                 else                amp_ai8h_to_f32_kernel<128><<<grid, 512>>>(src_g, dst_g, K);
+            } else if (ggml_is_aitvl(wt)) {
+                if ((K % 256) != 0) return false;
+                const dim3 grid((unsigned) (K / 256), (unsigned) ng);
+                const bool r512 = (K % 512) == 0;
+                if (wt == GGML_TYPE_AIT175V)     amp_ait175v_to_f32_kernel<<<grid, 512>>>(src_g, dst_g, K);
+                else if (wt == GGML_TYPE_AIT2V)  amp_ait2v_to_f32_kernel<<<grid, 512>>>(src_g, dst_g, K);
+                else if (wt == GGML_TYPE_AIT25V) { if (r512) amp_ait25v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K); else amp_ait25v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
+                else if (wt == GGML_TYPE_AIT3V)  { if (r512) amp_ait3v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K);  else amp_ait3v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
+                else if (wt == GGML_TYPE_AIT35V) { if (r512) amp_ait35v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K); else amp_ait35v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
+                else return false;
             } else {
                 return false;
             }
@@ -1596,14 +1797,19 @@ bool amp_yaqa_cuda_wcache_mul_mat_bwd(
 }
 
 static bool is_supported_direct_bwd_type(int ggml_type_id) {
+    const ggml_type wt = (ggml_type) ggml_type_id;
     return ggml_type_id == GGML_TYPE_Q8_0 || ggml_type_id == GGML_TYPE_F16 ||
            ggml_type_id == GGML_TYPE_BF16 || ggml_type_id == GGML_TYPE_F32 ||
            ggml_type_id == GGML_TYPE_S4G64 ||
-           ai4_v3_is_slab16_decode_type((ggml_type) ggml_type_id);
+           ai4_v3_is_slab16_decode_type(wt) ||
+           ggml_is_aitvl(wt);
 }
 
 static size_t direct_slice_offset_bytes(int ggml_type_id, int64_t row_start, int64_t K) {
     const ggml_type wt = (ggml_type) ggml_type_id;
+    if (ggml_is_aitvl(wt)) {
+        return (size_t) (row_start / 16) * ggml_aitvl_slab_nbytes(wt, K);
+    }
     if (ai4_v3_is_slab16_decode_type(wt)) {
         return (size_t) (row_start / 16) * ggml_ai4_slab_nbytes(wt, K);
     }

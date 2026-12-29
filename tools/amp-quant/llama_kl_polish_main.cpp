@@ -49,7 +49,7 @@ static void print_usage(const char * prog) {
            "  --val-every <N>       Validation cadence in steps (default: 8)\n"
            "  --seq-len <N>         Window length (default: 512)\n"
            "  --train-tokens <N>    Train token pool (default: 98304)\n"
-           "  --val-tokens <N>      Held-out validation tokens (default: 4096)\n"
+           "  --val-tokens <N>      Held-out validation tokens (default: 8192 = 16 seqs @ 512)\n"
            "  --lr-norms <float>    LR for 1D norms (default: 1.8e-3)\n"
            "  --lr-scales <float>   LR for FP16 row scales (default: 1.5e-3)\n"
            "  --max-scale-delta <f> Max abs log-scale delta (default: 0.25)\n"
@@ -105,7 +105,7 @@ int main(int argc, char ** argv) {
     amp::AmpKlPolishOptions opts;
     opts.n_steps = 48;
     opts.train_tokens = 98304;
-    opts.val_tokens = 4096;
+    opts.val_tokens = 8192;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

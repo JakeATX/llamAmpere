@@ -212,7 +212,7 @@ static void print_usage(const char * prog) {
            "  --sampler-min-p <float>    Runtime sampler min-p (default: 0.0)\n"
            "  --compact-cal              Use compact diagonal calibration if auto-calibrating\n"
            "  --max-acc-ram <GiB>        Max host RAM budget for calibration accumulators (default: auto)\n"
-           "  --yaqa-max-m <M>           Dense M x M YAQA output Fisher up to this output dim; wider tensors use a diagonal (default 4096; 6656 covers ffn_down/attn_output on 6656-wide models)\n"
+           "  --yaqa-max-m <M>           Dense M x M YAQA output Fisher up to this output dim; wider tensors use a diagonal (default: auto from free host RAM; >=16384 when >=64 GiB free)\n"
            "  --vram-budget <GiB>        Optional VRAM cap per GPU during auto-ngl\n"
            "  --hess-down-full <a[,b..]> [HESSDOWN] subset .ampcal overlays (llama-amp-cal --hessdown-select): selected ffn_down_exps experts are\n"
            "  --hess-down-allow-hot      [HESSDOWN] also apply full-H overlay to hot-tier v3-encoded experts in 2-bucket MoE layers (default: cold-tier only)\n"
@@ -257,7 +257,7 @@ static void print_usage(const char * prog) {
            "  --kl-polish-min-layer <N>  First trainable layer (default: 0)\n"
            "  --kl-polish-steps <N>      AdamW steps for post-encode polishing (default: 96)\n"
            "  --kl-polish-tokens <N>     Training tokens for post-encode polishing (default: 196608)\n"
-           "  --polish-val-tokens <N>    Validation tokens for post-encode polishing (default: 4096)\n"
+           "  --polish-val-tokens <N>    Validation tokens for post-encode polishing (default: 8192 = 16 seqs @ 512)\n"
            "  --polish-seqs-per-step <N> Sequences per AdamW step for polishing (default: 4)\n"
            "  --polish-seq-len <N>       Sequence length per polish backward pass (32..512, default: 512)\n"
            "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.0)\n"
@@ -311,6 +311,7 @@ static void print_usage(const char * prog) {
            "  --allow-exp-formats        Allow experimental formats (and Inkling-only legacy formats 113 and 115-121 when arch=inkling2)\n"
            "  --allow-aif35-experts      Allow AIF35_V3/_128 on routed experts even when runtime expert caching is active\n"
            "  --allow-yaqa-a-drop        Allow dropping a YAQA A-factor row plan if Cholesky/unpack fails (default: fail; marks output non-release)\n"
+           "  --no-auto-promote          Disable automatic promotion of single extreme outlier tensors failing <4-bit cosine verification to ait4v_u2_512/ait4_u\n"
            "  --allow-yaqa-noop          Allow proceeding when >5%% of YAQA-eligible slices would be silent no-ops (default: fail exit 2; marks output non-release)\n"
            "  --allow-flat-sens          Allow role-prior/flat sensitivity when --cal lacks probe records (default: fail closed)\n"
            "  --allow-unweighted         Permit encoding without a calibration file (--no-cal)\n"
@@ -1780,6 +1781,7 @@ int main(int argc, char ** argv) {
     bool        expert_cache_target = false; // --expert-cache-target (also auto-on for <=16 GB VRAM or M5)
     bool        allow_aif35_experts = false; // --allow-aif35-experts
     bool        allow_yaqa_a_drop   = false; // --allow-yaqa-a-drop (fail closed on YAQA A-factor row-plan drop by default)
+    bool        auto_promote_outliers = true; // --no-auto-promote disables <4-bit extreme outlier auto-promotion to ait4v_u2_512/ait4_u
     bool        allow_yaqa_noop     = false; // --allow-yaqa-noop (fail closed if >5% of YAQA-eligible slices are silent no-ops)
     bool        allow_flat_sens   = false; // --allow-flat-sens (missing probes fail closed by default)
     bool        quant_unobserved = true; // Default ON: never waste GiBs leaving unobserved MTP weights in BF16 (disable via --no-quant-unobserved)
@@ -1884,7 +1886,7 @@ int main(int argc, char ** argv) {
     amp::AmpPolishLoss polish_loss = amp::AMP_POLISH_KL;
     int32_t     kl_steps      = 96;
     int64_t     kl_tokens     = 196608;
-    int64_t     kl_val_tokens = 4096;
+    int64_t     kl_val_tokens = 8192;
     int32_t     kl_sps        = 4;
     int32_t     kl_seq_len    = 512;
     bool        has_kl_seq_len = false;
@@ -2029,6 +2031,7 @@ int main(int argc, char ** argv) {
         else if (a == "--expert-cache-target")                      expert_cache_target = true;
         else if (a == "--allow-aif35-experts")                      allow_aif35_experts = true;
         else if (a == "--allow-yaqa-a-drop")                        allow_yaqa_a_drop   = true;
+        else if (a == "--no-auto-promote")                          auto_promote_outliers = false;
         else if (a == "--allow-yaqa-noop")                          allow_yaqa_noop     = true;
         else if (a == "--allow-flat-sens")                          allow_flat_sens   = true;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
@@ -3769,7 +3772,7 @@ int main(int argc, char ** argv) {
             yopts.n_gpu_layers    = ngl;
             yopts.vram_budget_gib = vram_budget;
             yopts.max_acc_ram_gib = max_acc_ram;
-            if (yaqa_max_m > 0) yopts.max_yaqa_m = yaqa_max_m;
+            yopts.max_yaqa_m      = (yaqa_max_m > 0) ? yaqa_max_m : amp::amp_auto_max_yaqa_m(amp::get_available_host_ram_bytes());
             yopts.n_threads       = n_threads;
             yopts.cpu_only        = cpu_only;
             yopts.keep_cal_b      = yaqa_keep_cal_b;
@@ -6305,6 +6308,51 @@ int main(int argc, char ** argv) {
     }
 
     // 5. Prepare Output GGUF Metadata (including exact AIT format-2 metadata contract!)
+    std::unordered_map<std::string, ggml_type> auto_promoted_types;
+    uint64_t auto_promote_extra_bytes = 0;
+    const size_t auto_promote_limit = std::max<size_t>(4u, (size_t) (alloc_inputs.size() / 20u));
+    bool promo_reassembly = false;
+    auto is_lt4_promotable_type = [](ggml_type dt) -> bool {
+        switch (dt) {
+            case GGML_TYPE_AIT175V:
+            case GGML_TYPE_AIT2V:
+            case GGML_TYPE_AIT25V:
+            case GGML_TYPE_AIT3V:
+            case GGML_TYPE_AIT35V:
+            case GGML_TYPE_AIF175_U2:
+            case GGML_TYPE_AIT2_U:
+            case GGML_TYPE_AIT2_U2:
+            case GGML_TYPE_AIT2_U2_512:
+            case GGML_TYPE_AIF25_V3:
+            case GGML_TYPE_AIF25_V3_128:
+            case GGML_TYPE_AIT3_U:
+            case GGML_TYPE_AIT3_U2:
+            case GGML_TYPE_AIT3_U2_512:
+            case GGML_TYPE_AIF35_V3:
+            case GGML_TYPE_AIF35_V3_128:
+                return true;
+            default:
+                return false;
+        }
+    };
+    auto auto_promote_target_type = [&](ggml_type src_dt, int64_t K_d, int64_t M_d, int64_t E_d) -> ggml_type {
+        if (!is_lt4_promotable_type(src_dt)) return src_dt;
+        const ggml_type cands[2] = {
+            (ggml_is_aitvl(src_dt) && (K_d % 512) == 0) ? GGML_TYPE_AIT4V_U2_512 : GGML_TYPE_AIT4_U,
+            (ggml_is_aitvl(src_dt) && (K_d % 512) == 0) ? GGML_TYPE_AIT4_U       : GGML_TYPE_AIT4V_U2_512
+        };
+        for (ggml_type cand : cands) {
+            if (amp::amp_is_type_compatible_for_shape(cand, K_d, M_d, E_d) &&
+                amp::amp_fmt_is_allowed(cand, arch, K_d, allow_exp_formats)) {
+                return cand;
+            }
+        }
+        return src_dt;
+    };
+
+auto_promote_retry:
+    bool new_promotions_this_pass = false;
+    const bool eff_do_resume = do_resume || promo_reassembly;
     struct gguf_context * gf_out = gguf_init_empty();
     gguf_set_kv(gf_out, gf_in);
     const size_t align_out = gguf_get_alignment(gf_out);
@@ -6923,6 +6971,8 @@ int main(int argc, char ** argv) {
                 damp_ladder.push_back({ init_d, -1.0, false });
                 if (init_d < 0.099) damp_ladder.push_back({ 0.10, -1.0, false });
                 if (init_d < 0.249) damp_ladder.push_back({ 0.25, -1.0, false });
+                if (init_d < 0.499) damp_ladder.push_back({ 0.50, -1.0, false });
+                if (init_d < 0.999) damp_ladder.push_back({ 1.00, -1.0, false });
             } else if (yaqa_row_ptr) {
                 damp_ladder.push_back({ init_d, ydo, false });
                 if (init_d < 0.099) damp_ladder.push_back({ 0.10, std::max(0.15, ydo * 3.0), false });
@@ -6930,14 +6980,20 @@ int main(int argc, char ** argv) {
                 damp_ladder.push_back({ init_d, -1.0, false });
                 if (init_d < 0.099) damp_ladder.push_back({ 0.10, -1.0, false });
                 if (init_d < 0.249) damp_ladder.push_back({ 0.25, -1.0, false });
+                if (init_d < 0.499) damp_ladder.push_back({ 0.50, -1.0, false });
+                if (init_d < 0.999) damp_ladder.push_back({ 1.00, -1.0, false });
             } else {
                 damp_ladder.push_back({ init_d, -1.0, have_rw });
                 if (init_d < 0.099) damp_ladder.push_back({ 0.10, -1.0, have_rw });
                 if (init_d < 0.249) damp_ladder.push_back({ 0.25, -1.0, have_rw });
+                if (init_d < 0.499) damp_ladder.push_back({ 0.50, -1.0, have_rw });
+                if (init_d < 0.999) damp_ladder.push_back({ 1.00, -1.0, have_rw });
                 if (have_rw) {
                     damp_ladder.push_back({ init_d, -1.0, false });
                     if (init_d < 0.099) damp_ladder.push_back({ 0.10, -1.0, false });
                     if (init_d < 0.249) damp_ladder.push_back({ 0.25, -1.0, false });
+                    if (init_d < 0.499) damp_ladder.push_back({ 0.50, -1.0, false });
+                    if (init_d < 0.999) damp_ladder.push_back({ 1.00, -1.0, false });
                 }
             }
         }
@@ -7315,6 +7371,26 @@ int main(int argc, char ** argv) {
     // Longest-Processing-Time-first (LPT) shard assignment across workers (assembly still walks tid 0..n_in-1 in exact order -> bit-identical bytes).
     // HiLo splits cost nothing here: they have no shard format, so the assembling pass encodes them.
     std::vector<int> lpt_worker_of_tid;
+    if (new_promotions_this_pass && shard_worker_m == 0) {
+        printf("[llama-amp-quantize] AUTO-PROMOTE: rebuilding GGUF header and reassembling from shards (%zu tensor(s), +%.2f MiB total)...\n",
+               auto_promoted_types.size(), (double) auto_promote_extra_bytes / (1024.0 * 1024.0));
+        fflush(stdout);
+        if (fout.is_open()) fout.close();
+        { std::error_code ec; fs::remove(tmp_out_path, ec); }
+        for (auto & sf : shard_fins) if (sf.is_open()) sf.close();
+        if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+        gguf_free(gf_out);
+        for (const auto & kv : auto_promoted_types) {
+            alloc.target_types[kv.first] = kv.second;
+        }
+        promo_reassembly = true;
+        goto auto_promote_retry;
+    }
+    if (!auto_promoted_types.empty()) {
+        printf("[llama-amp-quantize] AUTO-PROMOTE summary: promoted %zu outlier tensor(s) (+%.2f MiB total)\n",
+               auto_promoted_types.size(), (double) auto_promote_extra_bytes / (1024.0 * 1024.0));
+    }
+
     if (shard_worker_m > 0) {
         std::vector<uint64_t> costs((size_t) n_in, 0u);
         for (int64_t j = 0; j < n_in; ++j) {
@@ -7408,13 +7484,13 @@ int main(int argc, char ** argv) {
                 return true;
             };
 
-            if (do_resume) {
+            if (eff_do_resume) {
                 HiloShardMeta hmeta{};
                 std::vector<int32_t> resumed_perm;
                 std::vector<uint8_t> resumed_hi, resumed_lo;
                 if (try_load_hilo_shard(hilo_shard_p, hp.type_hi, hp.type_lo, K, M, E, hp.m_hi, m_packed, hp.per_expert,
                                         hi_bytes, lo_bytes, hilo_cfg_bound, hmeta, resumed_perm, resumed_hi, resumed_lo)) {
-                    if (shard_worker_m == 0) {
+                    if (shard_worker_m == 0 && !new_promotions_this_pass) {
                         if (!write_hilo_blob("hi", resumed_hi.data(), resumed_hi.size()) ||
                             !write_hilo_blob("lo", resumed_lo.data(), resumed_lo.size()) ||
                             !write_hilo_blob("row_perm", resumed_perm.data(), resumed_perm.size() * sizeof(int32_t))) {
@@ -7655,7 +7731,7 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "WARNING: failed saving HiLo resume shard for '%s'\n", info.name.c_str());
             }
 
-            if (shard_worker_m == 0) {
+            if (shard_worker_m == 0 && !new_promotions_this_pass) {
                 if (!write_hilo_blob("hi", enc_hi.data(), enc_hi.size()) ||
                     !write_hilo_blob("lo", enc_lo.data(), enc_lo.size()) ||
                     !write_hilo_blob("row_perm", part.row_perm.data(), part.row_perm.size() * sizeof(int32_t))) {
@@ -7822,7 +7898,7 @@ int main(int argc, char ** argv) {
             if (b2_use_yaqa) ++yaqa_tensors_eligible;
             bool b2_resume_hd_ok = true;
             std::set<std::pair<std::string, int32_t>> b2_resumed_hd;
-            if (do_resume && !m5_src_only &&
+            if (eff_do_resume && !m5_src_only &&
                 (m5_shard ? try_load_m5_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, b2_cfg_bound, encoded_hot, encoded_cold,
                                               m5_scale_hot, m5_scale_cold, m5_rows_txt)
                           : try_load_bucket_shard(b2_shard_p, bm.t_hot, bm.t_cold, K, M, E, hot_total_bytes, cold_total_bytes, b2_cfg_bound,
@@ -7830,7 +7906,7 @@ int main(int argc, char ** argv) {
                 if (b2_need_hd) b2_resume_hd_ok = hd_applied_read(b2_shard_p, info.name, b2_resumed_hd);
                 if (b2_resume_hd_ok) {
                     hd_applied.insert(b2_resumed_hd.begin(), b2_resumed_hd.end());
-                    if (shard_worker_m == 0 && !write_b2_payload()) {   // a worker has no output file
+                    if (shard_worker_m == 0 && !new_promotions_this_pass && !write_b2_payload()) {   // a worker has no output file
                         return fail_write("B2 resumed GGUF write/offset mismatch on " + info.name);
                     }
                     ++n_resumed;
@@ -8012,7 +8088,7 @@ int main(int argc, char ** argv) {
                 m5_rows_written += (uint64_t) std::count(m5_rows_txt.begin(), m5_rows_txt.end(), '\n');
                 if (m5_report) m5_report << m5_rows_txt;
             }
-            if (shard_worker_m == 0 && !write_b2_payload()) {   // a worker has no output file: its result is the shard saved above
+            if (shard_worker_m == 0 && !new_promotions_this_pass && !write_b2_payload()) {   // a worker has no output file: its result is the shard saved above
                 return fail_write("B2 GGUF write/offset mismatch on " + info.name);
             }
             ++n_encoded;
@@ -8064,12 +8140,12 @@ int main(int argc, char ** argv) {
         }
         const std::array<uint8_t, 32> shard_cfg_bound = amp::amp_bind_shard_identity(shard_cfg_sha, info.name, src_t_sha);
 
-        if (do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_bound, encoded_all)) {
+        if (eff_do_resume && try_load_shard(shard_p, dst_type, K, M, E, expected_out_bytes, shard_cfg_bound, encoded_all)) {
             std::set<std::pair<std::string, int32_t>> std_resumed_hd;
             const bool std_resume_hd_ok = !std_need_hd || hd_applied_read(shard_p, info.name, std_resumed_hd);
             if (std_resume_hd_ok) {
                 hd_applied.insert(std_resumed_hd.begin(), std_resumed_hd.end());
-                if (shard_worker_m == 0) {
+                if (shard_worker_m == 0 && !new_promotions_this_pass) {
                     const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
                     if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
                         return fail_write("offset mismatch on resumed tensor " + info.name);
@@ -8134,6 +8210,9 @@ int main(int argc, char ** argv) {
         }
         TensorTimerTotals std_timers;
         const auto t_std_0 = std::chrono::steady_clock::now();
+        ggml_type eff_dst_type = dst_type;
+        size_t eff_out_bytes = expected_out_bytes;
+        std::array<uint8_t, 32> eff_cfg_bound = shard_cfg_bound;
         expert_progress progress{info.name, E, E};
         for (int64_t e = 0; e < E; ++e) {
             uint8_t * dst_slice = encoded_all.data() + (size_t) e * slice_out_bytes;
@@ -8145,7 +8224,82 @@ int main(int argc, char ** argv) {
                     use_yaqa_tensor, yf, yop.A_full, yop.A_raw_norm, yop.rho, yop.row_plan, yop.row_ptr, yop.built_row_damp, yop.built_row_rho,
                     sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, tensor_yaqa_a_dropped,
                     std_need_hd ? &std_hd_applied_ids : nullptr, serr, &std_timers)) {
-                return fail_write(serr);
+                const bool zero_nans = (serr.find("NaNs=0,") != std::string::npos);
+                const ggml_type promo_type = (auto_promote_outliers && zero_nans &&
+                                              auto_promoted_types.count(info.name) == 0 &&
+                                              auto_promoted_types.size() < auto_promote_limit)
+                                             ? auto_promote_target_type(dst_type, K, M, E)
+                                             : dst_type;
+                if (promo_type == dst_type) {
+                    if (auto_promote_outliers && zero_nans && is_lt4_promotable_type(dst_type) &&
+                        auto_promoted_types.size() >= auto_promote_limit) {
+                        serr += " [auto-promote limit reached: " + std::to_string(auto_promoted_types.size()) + "/" + std::to_string(auto_promote_limit) + "]";
+                    }
+                    return fail_write(serr);
+                }
+                const size_t promo_total_bytes = amp::amp_exact_tensor_nbytes(promo_type, K, M, E);
+                const size_t promo_slice_bytes = promo_total_bytes / (size_t) E;
+                std::vector<uint8_t> promo_all(promo_total_bytes);
+                YaqaOutputPlan promo_yop;
+                cur_tensor_yaqa_pr_damp = -1.0;
+                bool promo_yaqa_dropped = false;
+                if (use_yaqa_tensor && yaqa_factor_has_full_a(yf)) {
+                    std::string pyerr;
+                    if (!amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, promo_yop.A_full)) promo_yop.A_full.clear();
+                    if (!build_yaqa_output_plan(info.name, M, promo_type, row_mul_ptr, promo_yop, promo_yaqa_dropped, pyerr)) {
+                        return fail_write(pyerr);
+                    }
+                    cur_tensor_yaqa_pr_damp = promo_yop.pr_damp;
+                }
+                double promo_sum_sqnr = 0.0, promo_min_cos = 1.0;
+                uint64_t promo_esc = 0, promo_rare = 0;
+                size_t promo_max_rung = 0;
+                std::vector<int32_t> promo_hd_ids;
+                std::string perr;
+                bool promo_ok = true;
+                for (int64_t pe = 0; pe < E && promo_ok; ++pe) {
+                    promo_ok = prepare_and_encode_slice(
+                        info, t, raw_in.data() + (size_t) pe * slice_in_bytes, pe, E, M, K,
+                        promo_type, promo_all.data() + (size_t) pe * promo_slice_bytes, promo_slice_bytes,
+                        has_group_h, true, has_col_div, has_row_mul, row_mul_ptr,
+                        use_yaqa_tensor, yf, promo_yop.A_full, promo_yop.A_raw_norm, promo_yop.rho,
+                        promo_yop.row_plan, promo_yop.row_ptr, promo_yop.built_row_damp, promo_yop.built_row_rho,
+                        promo_sum_sqnr, promo_min_cos, promo_esc, promo_rare, promo_max_rung, promo_yaqa_dropped,
+                        std_need_hd ? &promo_hd_ids : nullptr, perr, &std_timers);
+                }
+                if (!promo_ok) {
+                    return fail_write(serr + " | AUTO-PROMOTE to " + ggml_type_name(promo_type) + " also failed: " + perr);
+                }
+                const std::array<uint8_t, 32> promo_cfg_sha = compute_shard_config_sha256(
+                    model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
+                    use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
+                    yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
+                    enable_fold, col_div_ptr, row_mul_ptr,
+                    quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
+                    enc_opts, allow_unwt, promo_type);
+                eff_cfg_bound = amp::amp_bind_shard_identity(promo_cfg_sha, info.name, src_t_sha);
+                const uint64_t delta_b = (promo_total_bytes > expected_out_bytes) ? (uint64_t) (promo_total_bytes - expected_out_bytes) : 0u;
+                fprintf(stderr,
+                        "[llama-amp-quantize] AUTO-PROMOTE: '%s' [%lld x %lld x %lld] %s -> %s (outlier failed cosine verification with NaNs=0; +%.2f MiB; promoted cos=%.4f; pass --no-auto-promote to disable)\n",
+                        info.name.c_str(), (long long) K, (long long) M, (long long) E,
+                        ggml_type_name(dst_type), ggml_type_name(promo_type),
+                        (double) delta_b / (1024.0 * 1024.0), promo_min_cos);
+                fflush(stderr);
+                auto_promoted_types[info.name] = promo_type;
+                auto_promote_extra_bytes += delta_b;
+                new_promotions_this_pass = true;
+                encoded_all = std::move(promo_all);
+                eff_dst_type = promo_type;
+                eff_out_bytes = promo_total_bytes;
+                sum_sqnr = promo_sum_sqnr;
+                min_cos_all = promo_min_cos;
+                tensor_escalated = promo_esc;
+                tensor_rare_adapted = promo_rare;
+                tensor_max_rung = promo_max_rung;
+                tensor_yaqa_a_dropped = promo_yaqa_dropped;
+                std_hd_applied_ids = std::move(promo_hd_ids);
+                progress.finish(true);
+                break;
             }
             progress.finish(true);
         }
@@ -8160,9 +8314,9 @@ int main(int argc, char ** argv) {
             return fail_write("could not write .hdapplied ledger for '" + info.name + "'");
         }
         // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
-        if (!save_shard_atomic(shard_p, dst_type, K, M, E, shard_cfg_bound, encoded_all)) {
+        if (!save_shard_atomic(shard_p, eff_dst_type, K, M, E, eff_cfg_bound, encoded_all)) {
             ++fb_cnt.shard_save_failures;
-            if (shard_worker_m > 0 || do_resume) {
+            if (shard_worker_m > 0 || eff_do_resume) {
                 return fail_write("could not save resume shard for '" + info.name + "' (disk full or I/O error)");
             }
             fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
@@ -8173,7 +8327,7 @@ int main(int argc, char ** argv) {
             yaqa_marker_touch(shard_p);
         }
 
-        if (shard_worker_m == 0) {
+        if (shard_worker_m == 0 && !new_promotions_this_pass) {
             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
             if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
                 return fail_write("GGUF payload offset mismatch on " + info.name);
@@ -8183,6 +8337,7 @@ int main(int argc, char ** argv) {
             if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + info.name);
             out_cursor += encoded_all.size() + pad;
         }
+        (void) eff_out_bytes;
         ++n_encoded;
 
         if (progress_cb) {
@@ -8230,6 +8385,26 @@ int main(int argc, char ** argv) {
                (unsigned long long) damp_tel.moe_rare_adapted, (unsigned long long) damp_tel.moe_rare_escalated,
                damp_tel.moe_max_rung);
         fflush(stdout);
+    }
+
+    if (new_promotions_this_pass && shard_worker_m == 0) {
+        printf("[llama-amp-quantize] AUTO-PROMOTE: rebuilding GGUF header and reassembling from shards (%zu tensor(s), +%.2f MiB total)...\n",
+               auto_promoted_types.size(), (double) auto_promote_extra_bytes / (1024.0 * 1024.0));
+        fflush(stdout);
+        if (fout.is_open()) fout.close();
+        { std::error_code ec; fs::remove(tmp_out_path, ec); }
+        for (auto & sf : shard_fins) if (sf.is_open()) sf.close();
+        if (ggml_bucket_meta) ggml_free(ggml_bucket_meta);
+        gguf_free(gf_out);
+        for (const auto & kv : auto_promoted_types) {
+            alloc.target_types[kv.first] = kv.second;
+        }
+        promo_reassembly = true;
+        goto auto_promote_retry;
+    }
+    if (!auto_promoted_types.empty()) {
+        printf("[llama-amp-quantize] AUTO-PROMOTE summary: promoted %zu outlier tensor(s) (+%.2f MiB total)\n",
+               auto_promoted_types.size(), (double) auto_promote_extra_bytes / (1024.0 * 1024.0));
     }
 
     if (shard_worker_m > 0) {

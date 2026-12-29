@@ -15114,9 +15114,19 @@ static void test_vernier_polish_scales() {
             }
             const double tol = (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2) ? 1e-6 : 2e-3;
             AMP_CHECK(max_rel < tol, "vernier scaled row values match mul[r]");
+            AMP_CHECK(amp::amp_exact_tensor_nbytes(t, K, M, E) == bytes, "vernier amp_exact_tensor_nbytes matches slab size");
             AMP_CHECK(!ai4_v3_supports_row_w(t), "vernier per-row-scale reports row_w unsupported");
         }
     }
+    // Check AIT175V non-multiple slab/type_size regression (6144x2048) and dynamic max_yaqa_m RAM scaling
+    AMP_CHECK(amp::amp_exact_tensor_nbytes(GGML_TYPE_AIT175V, 2048, 6144, 1) == (size_t) (6144 / 16) * ggml_aitvl_slab_nbytes(GGML_TYPE_AIT175V, 2048),
+              "AIT175V 6144x2048 exact nbytes matches slab count");
+    const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(16ULL * gib) == 4096, "auto max_yaqa_m < 24 GiB");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(32ULL * gib) == 8192, "auto max_yaqa_m 24..64 GiB");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(64ULL * gib) == 16384, "auto max_yaqa_m >= 64 GiB");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(125ULL * gib) == 16384, "auto max_yaqa_m 125 GiB covers M=10496");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(256ULL * gib) == 24576, "auto max_yaqa_m >= 192 GiB");
 }
 
 static void test_glimmer_polish() {
@@ -15662,7 +15672,9 @@ static bool check_direct_bwd(ggml_type type, const uint8_t * raw, const void * d
     } else {
         for (int64_t g = 0; g < E * M / 16; ++g) {
             float * out = w.data() + (size_t) g * 16 * K;
-            if (!(type == GGML_TYPE_S4G64 ? ggml_s4g64_dequantize_slab(raw, K, g, out) : ggml_ai4_dequantize_slab(type, raw, K, g, out))) return false;
+            if (!(type == GGML_TYPE_S4G64 ? ggml_s4g64_dequantize_slab(raw, K, g, out)
+                : ggml_is_aitvl(type)      ? ggml_aitvl_dequantize_slab(type, raw, K, g, out)
+                                           : ggml_ai4_dequantize_slab(type, raw, K, g, out))) return false;
         }
     }
     constexpr int T = 4;
@@ -15708,7 +15720,7 @@ static int run_directbwd_check(const char * path) {
     bool ok = true;
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf) && ok; ++i) {
         const auto type = gguf_get_tensor_type(gguf, i);
-        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64) || checked.count(type)) continue;
+        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64 && !ggml_is_aitvl(type)) || checked.count(type)) continue;
         const auto * t = ggml_get_tensor(meta, gguf_get_tensor_name(gguf, i));
         if (!t || t->ne[1] < 16 || t->ne[1] % 16 || t->ne[0] <= 0 || t->ne[0] > 65536) continue;
         const int64_t K = t->ne[0], M = std::min<int64_t>(t->ne[1], std::min<int64_t>(4112, (1 << 25) / K / 16 * 16));

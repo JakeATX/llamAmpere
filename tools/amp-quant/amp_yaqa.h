@@ -289,6 +289,16 @@ inline bool amp_is_moe_aligned_output_name(const std::string & name) {
 
 // True when a 3D MoE aligned-output tensor (e.g. ffn_down_exps) should collect a single shared full [M, M]
 // output curvature matrix (v5 mode 3). Kill switch: AMP_YAQA_MOE_SHARED_A=0.
+// Dynamic default max output dimension M for dense M x M YAQA Fisher based on free host RAM.
+// Avoids silently downgrading wide dense MLP layers (e.g. M=10,496) on 64+ GiB machines.
+inline int64_t amp_auto_max_yaqa_m(uint64_t avail_ram_bytes) {
+    const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+    if (avail_ram_bytes >= 192ULL * gib) return 24576;
+    if (avail_ram_bytes >= 64ULL * gib)  return 16384;
+    if (avail_ram_bytes >= 24ULL * gib)  return 8192;
+    return 4096;
+}
+
 inline bool amp_moe_use_shared_full_a(const std::string & name, int64_t M, int64_t eff_max_yaqa_m) {
     static const bool enabled = [] {
         const char * v = getenv("AMP_YAQA_MOE_SHARED_A");
@@ -321,7 +331,7 @@ struct AmpYaqaOptions {
     int32_t       seq_len         = 256;    // Sequence length per backward pass
     int32_t       yaqa_draws      = 2;      // Stochastic softmax label draws per token [1..4] (2 halves variance at zero bias)
     bool          include_moe_diag = true;  // Collect [E, M] per-expert diag(H_out) for 3D MoE experts
-    int64_t       max_yaqa_m      = 8192;  // Above this M (e.g. wide MLP up/gate 14336+, lm_head), store diagonal A (env AMP_YAQA_MAX_M)
+    int64_t       max_yaqa_m      = 0;     // 0 = auto-scale with free host RAM (>=16384 when >=64 GiB free); override via --yaqa-max-m / AMP_YAQA_MAX_M
     int32_t       layers_per_pass = 8;     // Max layers per slice (auto-shrunk to fit host RAM budget!)
     double        max_acc_ram_gib = 0.0;   // Host RAM budget for YAQA accumulators (0 = auto: min(avail/3, 8 GiB))
     int32_t       n_gpu_layers    = -1;

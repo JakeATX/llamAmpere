@@ -569,7 +569,7 @@ int main(int argc, char ** argv) {
     if (has_full_h || has_diag_h) {
         damp_ladder.push_back(opts.ldlq_damp);
         if (opts.auto_damp) {
-            for (double d_step : { 0.10, 0.20, 0.40, 0.80 }) {
+            for (double d_step : { 0.10, 0.20, 0.40, 0.50, 0.80, 1.00 }) {
                 if (d_step > opts.ldlq_damp + 1e-6) damp_ladder.push_back(d_step);
             }
             if (allow_unweighted) {
