@@ -42,6 +42,12 @@ struct q4p_ew_conv_win_arg {
     int             s_idx      = 0;
 };
 
+// Outputs of the check mode. They live from one node to a later one, so they cannot come from the pool, which takes memory back only in reverse order.
+struct ggml_cuda_q4p_ew_device_free {
+    void operator()(float * p) const { cudaFree(p); }
+};
+using ggml_cuda_q4p_ew_check_mem = std::unique_ptr<float, ggml_cuda_q4p_ew_device_free>;
+
 struct q4p_ew_conv_entry {
     // Kernel parameters
     bool                direct_state     = false;
@@ -75,10 +81,10 @@ struct q4p_ew_conv_entry {
     bool check_started = false;
     bool check_done    = false;
     bool check_wins_ok = false;
-    std::unique_ptr<ggml_cuda_pool_alloc<float>> chk_mixed;
-    std::unique_ptr<ggml_cuda_pool_alloc<float>> chk_q;
-    std::unique_ptr<ggml_cuda_pool_alloc<float>> chk_k;
-    std::unique_ptr<ggml_cuda_pool_alloc<float>> chk_win[Q4P_EW_CONV_MAX_WIN];
+    ggml_cuda_q4p_ew_check_mem chk_mixed;
+    ggml_cuda_q4p_ew_check_mem chk_q;
+    ggml_cuda_q4p_ew_check_mem chk_k;
+    ggml_cuda_q4p_ew_check_mem chk_win[Q4P_EW_CONV_MAX_WIN];
 };
 
 struct ggml_cuda_q4p_ew_conv_plan {
