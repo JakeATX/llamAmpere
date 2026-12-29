@@ -423,6 +423,48 @@ uint32_t common_fit_ctx_binary_search(
     return best;
 }
 
+uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t step, const std::function<int64_t(uint32_t)> & left) {
+    step  = std::max<uint32_t>(1, step);
+    n_min = std::max(step, (n_min + step - 1) / step * step);
+    std::map<uint32_t, int64_t> seen;
+    const auto at = [&](uint32_t n) {
+        const auto it = seen.find(n);
+        return it != seen.end() ? it->second : seen[n] = left(n);
+    };
+    // halve until all layers stay
+    uint32_t hi = n_asked;
+    uint32_t lo = 0;
+    while (lo == 0) {
+        const uint32_t n = std::max(n_min, hi / 2 / step * step);
+        if (n >= hi) {
+            return 0;
+        }
+        if (at(n) >= 0) {
+            lo = n;
+        } else {
+            hi = n;
+        }
+    }
+    // a cache grows evenly with the context: a second measurement below gives the bytes for each token, and with them the place to look
+    const uint32_t lo2   = std::max(n_min, lo / 2 / step * step);
+    const double   slope = lo2 < lo && at(lo2) > at(lo) ? double(at(lo2) - at(lo)) / (lo - lo2) : 0.0;
+    return common_fit_ctx_binary_search(lo, hi, step, [&](uint32_t n) { return at(n) >= 0; }, /*hi_known_fail=*/true, [&](uint32_t n) -> int64_t {
+        const auto it = seen.find(n);
+        if (it != seen.end() && it->second >= 0) {
+            return it->second;
+        }
+        return slope > 0 ? int64_t(double(at(lo)) - slope * (double(n) - lo)) : INT64_MIN; // how much was missing is not measured
+    });
+}
+
+std::string common_fit_layers_off_text(uint32_t n_ctx, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep) {
+    // the output layer counts as one, as in "offloaded 33/61 layers to GPU"
+    const std::string what = n_layer > 0 && n_gpu_layers >= 0 && (uint32_t) n_gpu_layers <= n_layer
+        ? string_format("only %d of %u layers fit on the GPU", n_gpu_layers, n_layer + 1)
+        : std::string("a part of the layers does not fit on the GPU");
+    return string_format("fit: at -c %u %s: replies will be much slower. -c %u or less keeps all layers on the GPU\n", n_ctx, what.c_str(), n_ctx_keep);
+}
+
 struct common_moe_cache_fit_pool {
     ggml_type type = GGML_TYPE_COUNT;
     size_t expert_size = 0;
@@ -4160,6 +4202,27 @@ void common_fit_moe_placement::log() const {
 }
 
 static thread_local std::string g_fit_last_error;
+
+common_fit_kept_state::common_fit_kept_state() :
+        pct_user(g_elastic_mu_pct_user), pct_written(g_elastic_mu_pct_written),
+        keep_user(g_elastic_keep_mib_user), keep_written(g_elastic_keep_mib_written),
+        last_error(g_fit_last_error), nextn_layers(g_fit_nextn_layers.load()) {
+    std::lock_guard<std::mutex> lk(g_fit_slow_mu);
+    slow_warning = g_fit_slow_warning;
+    slow_last    = g_fit_slow_last;
+}
+
+common_fit_kept_state::~common_fit_kept_state() {
+    g_elastic_mu_pct_user      = pct_user;
+    g_elastic_mu_pct_written   = pct_written;
+    g_elastic_keep_mib_user    = keep_user;
+    g_elastic_keep_mib_written = keep_written;
+    g_fit_last_error           = last_error;
+    g_fit_nextn_layers.store(nextn_layers);
+    std::lock_guard<std::mutex> lk(g_fit_slow_mu);
+    g_fit_slow_warning = slow_warning;
+    g_fit_slow_last    = slow_last;
+}
 
 const char * common_fit_last_error() {
     return g_fit_last_error.c_str();

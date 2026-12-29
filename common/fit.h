@@ -161,6 +161,24 @@ uint32_t common_fit_ctx_binary_search(
         const std::function<int64_t(uint32_t)> & left = {},
         uint32_t guess = 0);
 
+// The largest context below n_asked, in steps of step, at which every layer stays on the card. left(n): bytes left over there (0 and up),
+// negative: a layer had to leave. n_asked is known to be too large. 0 = no context from n_min on keeps them: the context is not the reason.
+uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t step, const std::function<int64_t(uint32_t)> & left);
+
+// The line for a start at n_ctx that left layers in system memory; n_ctx_keep: the largest context that keeps all of them on the card.
+std::string common_fit_layers_off_text(uint32_t n_ctx, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep);
+
+// What the fit keeps between its runs beside the environment. A run that only answers a question puts it back.
+struct common_fit_kept_state {
+    common_fit_kept_state();
+    ~common_fit_kept_state();
+    common_fit_kept_state(const common_fit_kept_state &) = delete;
+    common_fit_kept_state & operator=(const common_fit_kept_state &) = delete;
+private:
+    std::string slow_warning, slow_last, pct_user, pct_written, keep_user, keep_written, last_error;
+    uint32_t    nextn_layers;
+};
+
 // While one lives, the fit keeps the models and the memory measurements it makes (LLAMA_FIT_PROBE_CACHE, fit.cpp). End it before the real load.
 struct common_fit_probe_scope {
     common_fit_probe_scope();
