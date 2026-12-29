@@ -156,7 +156,8 @@ The drafter sizes are estimates. If you know the real ones, pass `--draft-weight
 | `it-1m`, `it-4m` | Italian | `italian` |
 | `ar-1m`, `ar-4m` | Arabic | `arabic`, `arb` |
 
-- **Recommended English mix (`-f <calib.txt>`):** 32% code, 22% STEM, 12% agentic, 8% RAG, 9% fiction, 5% web, 4% wiki, 4% Chinese, 4% Japanese.
+- **Recommended default English/balanced mix (`tools/amp-quant/build_balanced_cal_corpus.py`):** 35% coding / agentic / RAG, 30% Wikipedia / fiction / web / STEM prose, 20% model-native chat-template / reasoning turns (kept off the raw Pass-2 probe tail), 15% multilingual (pulled from clean 10-language packs). Built-in overlap checker verifies 0% document/n-gram overlap against E21, 7-Domain, and LiveCodeBench v6.
+- **Built-in native chat-template mix in `llama-amp-cal`:** When calibrating from an external raw-text corpus on a chat-templated model, `llama-amp-cal` automatically interleaves a ~20% share of model-native chat/reasoning turns rendered via the model's own `chat_template` — capped at **262,144 tokens on dense models (1M default)** and **524,288 tokens on routed MoE models (4M default)**. Set `AMP_CAL_NO_CHAT_MIX=1` to disable. Synthetic chat docs stay off the raw `tokens` tail so Pass-2 probes always score held-out user text.
 - **All 10 non-English presets:** 54% primary language, 28% coding and tools, 18% English technical text. The 54% is 16% tech and wiki, 11% STEM and math, 9% long-document RAG, 9% JSON and tool calling, 9% general prose.
 
 ```bash
@@ -197,9 +198,9 @@ The calculator outputs `calibration_methods` and `recommended_calibration` so yo
 
 | Model size | Typical calibration hardware | Recommended starting recipe |
 |---|---|---|
-| **3B-14B dense** | 1x RTX 3090 (24 GB; BF16 up to ~10B, Q8_0 copy for 12B-14B) | Full 1M `.ampcal` + `--yaqa` + score unpolished first -> KL polish (optionally scout bit-rates with `--coarse-cal` + `--scalar-sketch`) |
-| **27B-35B dense or MoE** | 2x RTX 3090 (Q8_0 copy + `--allow-cross-precision-cal`) or 1x 48-80 GB GPU (BF16) | Dense: 1M `.ampcal`; MoE: 4M `.ampcal` + `--yaqa` + score unpolished first -> KL polish; encode across 1-4x RTX 3090 |
-| **70B-95B+ MoE** | 1-2x 80-96 GB GPU or 4-6x RTX 3090 (Q8_0 copy; routed experts must stay in VRAM) | Reuse a published Hugging Face map first if available; otherwise full 4M `.ampcal` + `--yaqa` + score unpolished first -> KL polish; encode on multi-3090 (`--gpus`) |
+| **3B-14B dense** | 1x RTX 3090 (24 GB; BF16 up to ~10B, Q8_0 copy for 12B-14B) | Full 1M `.ampcal` (full double-sided Hessian + 20% native chat mix up to 262K) + `--yaqa` + balanced 35/30/20/15 corpus + score unpolished first -> KL polish |
+| **27B-35B dense or MoE** | 2x RTX 3090 (Q8_0 copy + `--allow-cross-precision-cal`) or 1x 48-80 GB GPU (BF16) | Dense: 1M `.ampcal` + `--yaqa` (20% chat up to 262K); MoE: 4M `.ampcal` + shared full-A `--yaqa` (20% chat up to 524K) + balanced 35/30/20/15 corpus + score unpolished first -> KL polish; encode across 1-4x RTX 3090 |
+| **70B-95B+ MoE** | 1-2x 80-96 GB GPU or 4-6x RTX 3090 (Q8_0 copy; routed experts must stay in VRAM) | Reuse a published Hugging Face map first if available; otherwise full 4M `.ampcal` + shared full-A `--yaqa` (20% chat up to 524K) + balanced 35/30/20/15 corpus + score unpolished first -> KL polish; encode on multi-3090 (`--gpus`) |
 
 ## (g) Encode in three stages
 

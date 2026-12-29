@@ -2787,6 +2787,9 @@ std::string amp_compute_cal_cache_hex(
     const char * no_chat_ck = std::getenv("AMP_CAL_NO_CHAT_MIX");
     const uint8_t no_chat_b = (no_chat_ck && std::strcmp(no_chat_ck, "1") == 0) ? 1u : 0u;
     s.update_pod(no_chat_b); // P1-2: include AMP_CAL_NO_CHAT_MIX in calibration cache key
+    if (!no_chat_b) {
+        s.update_str("chat20-cap-262k-524k"); // invalidate pre-v0.9.6 64K-capped native-chat caches
+    }
     const uint32_t pm = (uint32_t) opts.probe_metric;
     s.update_pod(pm);
     s.update_pod(opts.probe_tokens);
@@ -3635,7 +3638,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                                        chat_tmpl && chat_tmpl[0] &&
                                        !(no_chat_env && std::strcmp(no_chat_env, "1") == 0);
         if (want_builtin_chat && !short_docs.empty()) {
-            const int64_t chat_tok_budget = std::min<int64_t>(std::max<int64_t>(4096, opts.n_tokens / 5), 65536);
+            const bool is_moe_chat = amp_model_has_routed_experts(model);
+            const int64_t chat_tok_cap = is_moe_chat ? 524288 : 262144; // 20% share: up to 262,144 dense / 524,288 MoE
+            const int64_t chat_tok_budget = std::min<int64_t>(std::max<int64_t>(4096, opts.n_tokens / 5), chat_tok_cap);
             AmpCalibMixRecipe chat_rec;
             chat_rec.frac_deep_100k = 0.0;
             const auto chat_segs = build_calibration_segments((size_t) chat_tok_budget * 5u, chat_rec);
@@ -3665,8 +3670,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                     interleaved.push_back(std::move(native_chat_docs[ci++]));
                 }
                 short_docs = std::move(interleaved);
-                printf("[llama-amp-cal] Built-in native-chat mix: +%zu templated docs (+%lld tokens, ~20%% chat/tool format; kept off Pass-2 probe tail; AMP_CAL_NO_CHAT_MIX=1 disables)\n",
-                       ci, (long long) chat_toks_added);
+                printf("[llama-amp-cal] Built-in native-chat mix: +%zu templated docs (+%lld tokens, target ~20%% chat/reasoning, cap %lld [%s]; kept off Pass-2 probe tail; AMP_CAL_NO_CHAT_MIX=1 disables)\n",
+                       ci, (long long) chat_toks_added, (long long) chat_tok_cap, is_moe_chat ? "moe" : "dense");
                 fflush(stdout);
             }
         }

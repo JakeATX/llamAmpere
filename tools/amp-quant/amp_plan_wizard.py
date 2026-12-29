@@ -178,11 +178,12 @@ CAL_LANGUAGES: dict[str, tuple[str, tuple[str, ...]]] = {
 CAL_SIZES = {"1m": (1048576, "standard", 262144), "4m": (4194304, "moe4m", 1048576)}
 
 CUSTOM_MIX_GUIDANCE = [
-    "Keep 50-55% target domain and language, 25-30% coding, tools and structured reasoning, 15-20% general text with an English anchor.",
-    "Example (medical + German + C++): 52% German text with medical papers and guidelines, 29% C++ code, diffs and tool calls, 19% general English.",
-    "Separate documents with <|endoftext|> and include a few documents of 16K tokens or more.",
-    "Remove every evaluation text from the corpus. Overlap makes the KLD score look better than the model is.",
-    "Do not calibrate only on chain-of-thought or benchmark-style text: general and out-of-domain quality drops.",
+    "Recommended balanced mix (tools/amp-quant/build_balanced_cal_corpus.py): 35% coding/agentic/RAG, 30% Wikipedia/fiction/web/STEM prose, 20% model-native chat/reasoning turns (kept off raw Pass-2 probe tail), 15% multilingual.",
+    "Built-in native chat mix in llama-amp-cal defaults to a ~20% share (up to 262,144 tokens on 1M dense / 524,288 tokens on 4M MoE; AMP_CAL_NO_CHAT_MIX=1 disables).",
+    "For domain/language-specific mixes keep 50-55% target domain and language, 25-30% coding, tools and structured reasoning, 15-20% general text with an English anchor.",
+    "Separate documents with <|endoftext|> or \\n\\n\\n and include a few documents of 16K tokens or more.",
+    "Remove every evaluation text from the corpus (E21, 7-Domain, LiveCodeBench v6). Overlap makes the KLD score look better than the model is.",
+    "Do not calibrate only on raw text or only on chain-of-thought/benchmark text: balanced prose + code + native chat + multilingual prevents format and out-of-domain drift.",
 ]
 
 CALIBRATION_METHODS: list[dict] = [
@@ -247,19 +248,19 @@ CALIBRATION_STARTER_PROFILES: list[dict] = [
     {
         "model_class": "3B-14B dense",
         "typical_cal_hardware": "1x RTX 3090 (24 GB); BF16 fits up to ~10B, Q8_0 copy fits 12B-14B",
-        "starting_recipe": "Full 1M .ampcal (--cal-tier standard) + --yaqa + score unpolished first -> KL polish",
+        "starting_recipe": "Full 1M .ampcal (full double-sided Hessian + 20% native chat mix up to 262K) + --yaqa + balanced 35/30/20/15 corpus + score unpolished first -> KL polish",
         "optional_fast_scout": "Stage-1 --coarse-cal + --scalar-sketch if sweeping multiple target sizes first",
     },
     {
         "model_class": "27B-35B dense or MoE",
         "typical_cal_hardware": "2x RTX 3090 (Q8_0 copy + --allow-cross-precision-cal) or 1x 48-80 GB cal GPU (BF16 direct)",
-        "starting_recipe": "Dense: 1M .ampcal; MoE: 4M .ampcal (--cal-tier moe4m) + --yaqa + score unpolished first -> KL polish (encode on 1-4x RTX 3090)",
+        "starting_recipe": "Dense: 1M .ampcal + --yaqa (20% chat up to 262K); MoE: 4M .ampcal + shared full-A --yaqa (20% chat up to 524K) + balanced 35/30/20/15 corpus + score unpolished first -> KL polish (encode on 1-4x RTX 3090)",
         "optional_fast_scout": "Check jakeatx/AmpInteger-Plus-Calibration for a published map or run --coarse-cal first",
     },
     {
         "model_class": "70B-95B+ MoE",
         "typical_cal_hardware": "1-2x 80-96 GB cal GPU (or 4-6x RTX 3090 with Q8_0 copy; routed experts must stay in VRAM)",
-        "starting_recipe": "Full 4M .ampcal (--cal-tier moe4m) + --yaqa + score unpolished first -> KL polish (encode on multi-3090 --gpus 0,1,...)",
+        "starting_recipe": "Full 4M .ampcal + shared full-A --yaqa (20% chat up to 524K) + balanced 35/30/20/15 corpus + score unpolished first -> KL polish (encode on multi-3090 --gpus 0,1,...)",
         "optional_fast_scout": "Reuse published 1M/4M maps on Hugging Face when available before paying for full calibration",
     },
 ]
