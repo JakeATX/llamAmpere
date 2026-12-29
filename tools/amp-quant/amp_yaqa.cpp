@@ -6088,6 +6088,7 @@ static double compute_tensor_mean_w2(const ggml_tensor * w) {
 }
 
 // Multi-threaded L1-blocked weighted outer product: acc_full_f64 [D, D] += sum_t w_t * x_t * x_t^T.
+static constexpr int64_t kSyrkBlk = 64;
 static void weighted_syrk_f64_cpu(
         const float * X,
         const float * w,
@@ -6103,8 +6104,7 @@ static void weighted_syrk_f64_cpu(
         float *       dst = Xw.data() + (size_t) t * (size_t) D;
         for (int64_t c = 0; c < D; ++c) dst[c] = src[c] * sw;
     }
-    constexpr int64_t BLK = 64;
-    const int64_t nb = (D + BLK - 1) / BLK;
+    const int64_t nb = (D + kSyrkBlk - 1) / kSyrkBlk;
     // Build upper-triangle block list (ib <= jb) so parallel_for_dynamic distributes work evenly without write races.
     std::vector<std::pair<int64_t, int64_t>> blocks;
     blocks.reserve((size_t) (nb * (nb + 1) / 2));
@@ -6114,10 +6114,10 @@ static void weighted_syrk_f64_cpu(
     parallel_for_dynamic(n_threads, (int64_t) blocks.size(), [&](int64_t bidx) {
         const int64_t ib = blocks[(size_t) bidx].first;
         const int64_t jb = blocks[(size_t) bidx].second;
-        const int64_t i0 = ib * BLK, i1 = std::min<int64_t>(D, i0 + BLK);
-        const int64_t j0 = jb * BLK, j1 = std::min<int64_t>(D, j0 + BLK);
+        const int64_t i0 = ib * kSyrkBlk, i1 = std::min<int64_t>(D, i0 + kSyrkBlk);
+        const int64_t j0 = jb * kSyrkBlk, j1 = std::min<int64_t>(D, j0 + kSyrkBlk);
         const int64_t mi = i1 - i0, mj = j1 - j0;
-        double tile[BLK][BLK] = {};
+        double tile[kSyrkBlk][kSyrkBlk] = {};
         if (ib == jb) {
             for (int64_t t = 0; t < T; ++t) {
                 const float * xt = Xw.data() + (size_t) t * (size_t) D + (size_t) i0;
