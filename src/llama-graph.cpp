@@ -33,6 +33,7 @@
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
+#include "llama-slot-gap.h"
 #include "llama-kv-tier.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
@@ -6883,7 +6884,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     const bool sj_has_streams = sj_kvarn_pending.body != nullptr && sj_kvarn_pending.n_kv_streams != nullptr &&
                                 !sj_kvarn_pending.n_kv_streams->empty();
     const bool sj_multi = sj_has_streams && sj_kvarn_pending.n_kv_streams->size() > 1;
-    const auto n_stream = kv_rows ? kv_rows->ne[1] : (sj_has_streams ? (int64_t) sj_kvarn_pending.n_kv_streams->size() : k->ne[3]);
+    // [SLOT_GAP] a plain cache and busy slots that are not neighbours: K/V hold every stream from the first busy one to the
+    // last, kv_strm is the place of each busy one among them
+    std::vector<int64_t> kv_strm;
+    if (llama_slot_gap_mode() >= 2 && kv_rows == nullptr && sj_kvarn_pending.body == nullptr && ubatch.n_seqs_unq > 1 &&
+            k->ne[3] > (int64_t) ubatch.n_seqs_unq && v->ne[3] == k->ne[3]) {
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            kv_strm.push_back(ubatch.seq_id_unq[s] - ubatch.seq_id_unq[0]);
+            GGML_ASSERT(s == 0 || kv_strm[s] > kv_strm[s - 1]);
+        }
+        GGML_ASSERT(kv_strm.back() == k->ne[3] - 1 && cparams.flash_attn && kq_b == nullptr);
+    }
+    const auto n_stream = kv_rows ? kv_rows->ne[1] : sj_has_streams ? (int64_t) sj_kvarn_pending.n_kv_streams->size() :
+                          !kv_strm.empty() ? (int64_t) kv_strm.size() : k->ne[3];
 
     // the stream dim steps over one stream's worth of dim-2 (tokens): (ne[2]/n_stream) rows of stride nb[2].
     // q->nb[3]/n_stream only equals that for a contiguous q; nope-only MLA (glm5-next) passes a permuted
@@ -7098,8 +7111,52 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         const bool rag_split = ragged && sj_kvarn_pending.body == nullptr && fa_sel_rows == nullptr &&
             !llama_verify_ragged_dev_ok(ctx0, q, k, v, kq_mask, sinks, n_kv_max, kq_scale, max_bias, softcap, lsa_lse_req,
                     rag_groups, il);
+        // [SLOT_GAP] sequences [first, second) whose streams lie at one distance from each other take one node
+        const auto kv_strided = [&](ggml_tensor * t, int64_t s0, int64_t s1) {
+            const int64_t step = s1 - s0 > 1 ? kv_strm[s0 + 1] - kv_strm[s0] : 1;
+            return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], s1 - s0, t->nb[1], t->nb[2], step*t->nb[3],
+                    kv_strm[s0]*t->nb[3]);
+        };
+        std::vector<std::pair<int64_t, int64_t>> gap_runs;
+        for (int64_t s0 = 0, ns = (int64_t) kv_strm.size(); s0 < ns;) {
+            int64_t s1 = std::min(s0 + 2, ns);
+            while (s1 < ns && kv_strm[s1] - kv_strm[s1 - 1] == kv_strm[s0 + 1] - kv_strm[s0]) {
+                s1++;
+            }
+            gap_runs.push_back({s0, s1});
+            s0 = s1;
+        }
+        if (!gap_runs.empty()) {
+            GGML_ASSERT(!ragged && !tree_mask && fa_sel_rows == nullptr && fa_kv_rows_counts == nullptr && !lsa_lse_req &&
+                    lsa_fa_sel == nullptr && kq_mask && kq_mask->ne[3] == n_stream && q->ne[3] == n_stream);
+            static std::atomic<int> gap_logged{0};
+            if (gap_logged.exchange(1) == 0) {
+                LLAMA_LOG_INFO("[SLOT_GAP] window cache: busy slots around an idle one share a ubatch, %d attention node(s) a layer "
+                        "(LLAMA_SLOT_GAP=0 or 1 turns it off)\n", (int) gap_runs.size());
+            }
+        }
+        if (gap_runs.size() == 1) {
+            k = kv_strided(k, 0, n_stream);
+            v = kv_strided(v, 0, n_stream);
+        }
         ggml_tensor * fa_node = nullptr;
-        if (rag_split) {
+        if (gap_runs.size() > 1) {
+            cur = nullptr;
+            for (const auto & r : gap_runs) {
+                const int64_t s0 = r.first;
+                const int64_t ns = r.second - r.first;
+                ggml_tensor * q_s = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2], ns, q->nb[1], q->nb[2], q->nb[3], s0*q->nb[3]);
+                ggml_tensor * m_s = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], kq_mask->ne[1], kq_mask->ne[2], ns,
+                        kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], s0*kq_mask->nb[3]);
+                ggml_tensor * c = ggml_flash_attn_ext(ctx0, q_s, kv_strided(k, s0, r.second), kv_strided(v, s0, r.second), m_s,
+                        kq_scale, max_bias, softcap);
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, c, il});
+                ggml_flash_attn_ext_set_sinks(c, sinks);
+                ggml_flash_attn_ext_set_n_kv_max(c, static_cast<int32_t>(n_kv_max));
+                ggml_prec_set_acc(c, GGML_PREC_F32);
+                cur = cur ? ggml_concat(ctx0, cur, c, 3) : c;
+            }
+        } else if (rag_split) {
             GGML_ASSERT(lsa_fa_sel == nullptr && lsa_spec_sel == nullptr);
             ggml_tensor * out = nullptr;
             ggml_tensor * lse_all = nullptr;
@@ -13895,6 +13952,10 @@ ggml_tensor * llm_graph_context::build_attn_sj_pair(
     sj_kvarn_pending.n_kv         = mctx_cur->get_n_kv();
     sj_kvarn_pending.inksj        = fused_rot; // the marker needs un-rotated Q (ggml-inksj.h)
     sj_kvarn_pending.kunrot       = mctx_cur->sj_kvarn_kunrot(); // INKKV candidate A (fused node: marker; else no Q WHT)
+    const std::vector<uint32_t> streams = mctx_cur->get_active_streams(); // [SLOT_GAP] build_attn_mha clears it again
+    if (!streams.empty() && streams.back() - streams.front() + 1 != streams.size()) {
+        sj_kvarn_pending.stream_ids = &streams;
+    }
 
     lsa_lse_req = lse_out != nullptr;
     ggml_tensor * cur = build_attn_mha(q, mctx_cur->get_k(ctx0, il), mctx_cur->get_v(ctx0, il), nullptr, kq_mask, nullptr, sinks,

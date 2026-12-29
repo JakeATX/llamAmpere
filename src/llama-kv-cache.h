@@ -503,6 +503,8 @@ public:
     bool is_hydra_active() const;
     // SJMTP: a shared-cell cache (Gemma 4 assistant drafter) over an SJ-KVaRN cache: the source cache, else null
     const llama_kv_cache * get_sj_src() const { return other && other->is_sj_kvarn() ? other : nullptr; }
+    // [SLOT_GAP] can a ubatch hold streams of this cache that are not neighbours (one half of a window cache, one card)
+    bool slot_gap_half_ok() const;
     const llama_sj_kvarn_config & get_sj_kvarn() const { return sj_kvarn; }
     void set_pad_peer(const llama_kv_cache * peer) { pad_peer = peer; }
     // SJSWAPLAIN: the bounded SJ-KVaRN sliding-window cache (identity slots, plain rotated rows, no sealed body)

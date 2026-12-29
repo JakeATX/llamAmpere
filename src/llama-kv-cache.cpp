@@ -10323,6 +10323,19 @@ bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
            llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
 }
 
+bool llama_kv_cache::slot_gap_half_ok() const {
+    if (n_stream <= 1 || model.devices.size() > 1 || other != nullptr || tree1seq_has_any() ||
+            llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+        return false;
+    }
+    if (sj_kvarn.enabled()) {
+        return sj_nonseq_enabled(); // several streams: one node a stream by the list of streams, the window half as well
+    }
+    // build_attn_mha takes the K/V views with a stride: flash attention over plain rows
+    const auto plain = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0; };
+    return !v_trans && plain(type_k()) && plain(type_v());
+}
+
 bool llama_kv_cache::is_hydra_active() const {
     return llama_hydra_active(model);
 }

@@ -9,10 +9,16 @@
 // different shape taking turns, none ever reused, each built, split and allocated again.
 //  - a plain SJ-KVaRN cache takes all of them into one ubatch, as hybrid memories do (LLAMA_SJ_NONSEQ)
 //  - where the step still has to be split, every part keeps its graph
-static inline bool llama_slot_gap_enabled() {
-    static const bool on = [] {
+//  - window caches (LLAMA_SLOT_GAP=2, off by default): one ubatch, too. The attention node of a plain cache half takes K/V
+//    views with the distance between the busy streams as the stride, {0, 1, 3} is two nodes
+static inline int llama_slot_gap_mode() {
+    static const int mode = [] {
         const char * e = getenv("LLAMA_SLOT_GAP");
-        return e != nullptr && *e != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
+        return e != nullptr && *e != '\0' ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
     }();
-    return on;
+    return mode;
+}
+
+static inline bool llama_slot_gap_enabled() {
+    return llama_slot_gap_mode() > 0;
 }
