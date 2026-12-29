@@ -259,6 +259,8 @@ static llama_context_ptr make_ctx(
     cparams.op_offload      = is_gpu;
     cparams.no_perf         = true;
 
+    // replay with one state a sequence (the default) refuses trees: the replay cases here are about the layout with two
+    scoped_env env_one("LLAMA_GDN_REPLAY_ONE", gdn_replay ? "0" : nullptr);
     llama_context_ptr ctx(llama_init_from_model(model, cparams));
     CHECK(ctx != nullptr);
     return ctx;
@@ -723,7 +725,13 @@ static void run_cpu_bit_exact_suite(llama_model * model) {
             const int32_t cell_r = seq0_cell(mr_r);
             const uint32_t K = n_rs + 1;
             const uint32_t check_planes = (uint32_t) (n + 5); // n accepted + all 5 preserved prefix planes
-            CHECK(mr_t->rs_valid[0] == (uint32_t) std::min<uint32_t>(n_rs, 4u + (uint32_t) n));
+            // the older states it may go back to: as many as after a chain of the accepted tokens alone. ctx_r has one less,
+            // its 12 - n padding tokens pushed the state before the first token out of the ring
+            auto ctx_p = make_ctx(model, false, n_rs, false);
+            CHECK(decode_seq_batch(ctx_p.get(), prefix_toks, 0, false));
+            CHECK(decode_seq_batch(ctx_p.get(), path_toks, 5, true));
+            CHECK(get_hybrid(ctx_p.get())->get_mem_recr()->rs_valid[0] == 5u + (uint32_t) n);
+            CHECK(mr_t->rs_valid[0] == 5u + (uint32_t) n);
             CHECK(mr_r->rs_idx[0] == (uint32_t) (12 - n));
 
             for (size_t il = 0; il < mr_t->s_l.size(); ++il) {

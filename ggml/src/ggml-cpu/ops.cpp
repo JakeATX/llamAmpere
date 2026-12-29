@@ -11419,7 +11419,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                 const float * s_row = s + (size_t) i1 * ncs;
                 const float * c_row = c_base + (size_t) i1 * w_stride;
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s_row[i0 * dil] * c_row[i0];
+                    sumf = fmaf(s_row[i0 * dil], c_row[i0], sumf); // as the chain: the same bits
                 }
                 x[i1] = sumf;
             }
@@ -11436,7 +11436,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                     const float * s_row = s_base + (size_t) i1 * ncs;
                     const float * c_row = c_base + (size_t) i1 * w_stride;
                     for (int i0 = 0; i0 < nc; ++i0) {
-                        sumf += s_row[taps[i0]] * c_row[i0];
+                        sumf = fmaf(s_row[taps[i0]], c_row[i0], sumf);
                     }
                     x[i1] = sumf;
                 }
@@ -11458,7 +11458,7 @@ static void ggml_compute_forward_ssm_conv_tree_f32(
                             }
                         }
                         const int32_t tap = cur >= 0 ? (base + cur) : (base - above);
-                        sumf += s_row[tap] * c_row[i0];
+                        sumf = fmaf(s_row[tap], c_row[i0], sumf);
                     }
                     x[i1] = sumf;
                 }
