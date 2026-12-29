@@ -1,4 +1,5 @@
 #include "llama-kv-cache-iswa.h"
+#include "llama-slot-gap.h"
 #include "llama-verify-ragged.h"
 
 #include "llama-io.h"
@@ -777,6 +778,9 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
             ? std::max(kv_base->tree1seq_armed_cols(), kv_swa->tree1seq_armed_cols())
             : 0u;
     const uint32_t tree_keep_tail = (tree_cols_max > 0 && tree_cols_max < n_ubatch) ? tree_cols_max : 0u;
+    // [SLOT_GAP] busy slots around an idle one in one ubatch
+    const bool allow_seq_gap = llama_slot_gap_mode() >= 2 && !unified && !embd_all && !kv_swa_mid && compat == nullptr &&
+            kv_base->slot_gap_half_ok() && kv_swa->slot_gap_half_ok();
 
     // if it fails, try equal split
     do {
@@ -787,7 +791,7 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         balloc.set_split_ragged(0, 0);
         while (true) {
             auto ubatch = embd_all ? (kv_base->nc_seq_group_on() ? balloc.split_seq_group(n_ubatch) : balloc.split_seq(n_ubatch))
-                                    : balloc.split_equal(n_ubatch, !unified, tree_keep_tail, compat);
+                                    : balloc.split_equal(n_ubatch, !unified, tree_keep_tail, compat, nullptr, 0, nullptr, allow_seq_gap);
 
             if (ubatch.n_tokens == 0) {
                 break;

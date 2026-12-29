@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-slot-gap.h"
 #include "llama-ext.h"
 #include "llama-hydra.h"
 #include "../ggml/src/ggml-backend-impl.h" // ggml_backend_buft_is_meta (as llama-context.cpp)
@@ -5625,7 +5626,8 @@ llama_memory_context_ptr llama_kv_cache::init_batch(
         balloc.split_reset();
         balloc.set_split_pos_grid(sj_kvarn_split_grid); // [#197] full grid mode only
 
-        const bool allow_seq_gap = llama_hydra_active(model) && n_stream > 1 && is_sj_kvarn_nonseq_ok();
+        const bool allow_seq_gap = is_sj_kvarn_nonseq_ok() &&
+                (llama_hydra_active(model) || (llama_slot_gap_enabled() && model.devices.size() <= 1));
         std::vector<uint32_t> tree_seq_n;
         const llama_batch_allocr::seq_compat_fn tree_compat = (n_stream > 1 && !embd_all)
                 ? tree1seq_mix_compat(balloc, n_ubatch, tree_seq_n)
@@ -10319,6 +10321,19 @@ static bool sj_nonseq_enabled() {
 bool llama_kv_cache::is_sj_kvarn_nonseq_ok() const {
     return sj_kvarn.enabled() && !sj_kvarn_swa && n_stream > 1 &&
            llama_lsa_cfg().mode == llama_lsa_config::OFF && sj_nonseq_enabled();
+}
+
+bool llama_kv_cache::slot_gap_half_ok() const {
+    if (n_stream <= 1 || model.devices.size() > 1 || other != nullptr || tree1seq_has_any() ||
+            llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+        return false;
+    }
+    if (sj_kvarn.enabled()) {
+        return sj_nonseq_enabled(); // several streams: one node a stream by the list of streams, the window half as well
+    }
+    // build_attn_mha takes the K/V views with a stride: flash attention over plain rows
+    const auto plain = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0; };
+    return !v_trans && plain(type_k()) && plain(type_v());
 }
 
 bool llama_kv_cache::is_hydra_active() const {
