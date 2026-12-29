@@ -15039,6 +15039,60 @@ struct test_nano_q8mv_neg_align : public test_case {
     }
 };
 
+// An activation that starts 4 bytes behind a multiple of 16: kernels that read it 4 values at a time must leave it to the others. n_expert > 0: MUL_MAT_ID
+struct test_mul_mat_x_off4 : public test_case {
+    const ggml_type type;
+    const int64_t m;
+    const int64_t k;
+    const int64_t n;
+    const int64_t n_expert;
+
+    test_mul_mat_x_off4(ggml_type type, int64_t m, int64_t k, int64_t n, int64_t n_expert) : type(type), m(m), k(k), n(n), n_expert(n_expert) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return n_expert > 0 ? "MUL_MAT_ID" : "MUL_MAT";
+    }
+    std::string vars() override { return "x_off4," + VARS_TO_STR5(type, m, k, n, n_expert); }
+    double max_nmse_err() override { return 5e-4; }
+    bool use_weight_context() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        return build_graph(ctx, ctx);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*n + 1);
+        ggml_set_name(base, "x_base");
+        if (n_expert == 0) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx_weights, type, k, m);
+            ggml_set_name(w, "w");
+            return ggml_mul_mat(ctx, w, ggml_view_2d(ctx, base, k, n, k*sizeof(float), sizeof(float)));
+        }
+        ggml_tensor * w = ggml_new_tensor_3d(ctx_weights, type, k, m, n_expert);
+        ggml_set_name(w, "w");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert/2, n);
+        ggml_set_name(ids, "ids");
+        return ggml_mul_mat_id(ctx, w, ggml_view_3d(ctx, base, k, 1, n, k*sizeof(float), k*sizeof(float), sizeof(float)), ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(t->ne[0]);
+                for (int64_t r = 0; r < t->ne[1]; ++r) { // every second expert, from another one on in each row
+                    for (int64_t i = 0; i < t->ne[0]; ++i) {
+                        ids[i] = (int32_t) ((2*i + r) % n_expert);
+                    }
+                    ggml_backend_tensor_set(t, ids.data(), r*t->nb[1], t->ne[0]*sizeof(int32_t));
+                }
+            } else if (t->op == GGML_OP_NONE && t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_nano_q8mv_neg_q8p_view : public test_case {
     const int64_t m;
     const int64_t k;
@@ -19285,6 +19339,14 @@ static void add_nano_q8mv_cases(std::vector<std::unique_ptr<test_case>> & cases,
         /*mark_nano=*/true,  /*force_compute_buf=*/false, /*expect_engage=*/false, "neg_padded_stride"));
     cases.emplace_back(new test_nano_q8mv_neg_align(1024, 3072, /*misalign_weight=*/true));
     cases.emplace_back(new test_nano_q8mv_neg_align(1024, 3072, /*misalign_weight=*/false));
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 }) {
+        for (int64_t n : { 1, 4, 20, 200 }) {
+            cases.emplace_back(new test_mul_mat_x_off4(type, 2048, 2048, n, 0));
+        }
+        for (int64_t n : { 1, 4, 64 }) {
+            cases.emplace_back(new test_mul_mat_x_off4(type, 768, 2048, n, 16));
+        }
+    }
     cases.emplace_back(new test_nano_q8mv_concat3(512, 768, 256, 3072, /*mark_nano=*/false));
     cases.emplace_back(new test_nano_q8mv_concat3(512, 768, 256, 3072, /*mark_nano=*/true, /*mark_as_head=*/true));
     cases.emplace_back(new test_nano_q8mv_group_views(512, 128, 128, 768, /*mark_nano=*/false));

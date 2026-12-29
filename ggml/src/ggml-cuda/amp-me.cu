@@ -43,7 +43,8 @@ bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[1] <= GGML_CUDA_AMP_ME_TOKENS && ids->ne[2] == 1 && ids->ne[3] == 1 &&
         (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
         w->ne[0] % (w->type == GGML_TYPE_Q8_0 && !n32 ? 256 : ggml_cuda_amp_mv_unit(w->type)) == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
-        w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
+        w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0 &&
+        (uintptr_t) x->data % 16 == 0;
 }
 
 static amp_me_args amp_me_mk(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const char * act) {

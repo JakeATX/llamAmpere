@@ -112,7 +112,7 @@ bool ggml_cuda_amp_mv_can(const ggml_backend_cuda_context & ctx, const ggml_tens
     return x->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[0] == sizeof(float) &&
         w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % ggml_cuda_amp_mv_unit(w->type) == 0 && w->ne[0] <= (1 << 20) &&
         w->ne[1] > 0 && w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 &&
-        (uintptr_t) w->data % (align < 4 ? 4 : align) == 0;
+        (uintptr_t) w->data % (align < 4 ? 4 : align) == 0 && (uintptr_t) x->data % 16 == 0; // the activation is read 4 values at a time
 }
 
 static int64_t amp_act_tag(ggml_cuda_amp_fmt fmt, int64_t K, int64_t n) {

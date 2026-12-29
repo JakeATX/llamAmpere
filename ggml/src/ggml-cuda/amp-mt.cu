@@ -48,7 +48,8 @@ bool ggml_cuda_amp_mt_can(int device, const ggml_tensor * w, const ggml_tensor *
     const size_t align = w->type == GGML_TYPE_Q6_K ? 2 : 16;
     return x->type == GGML_TYPE_F32 && x->ne[1] >= min_cols && x->ne[1] <= AMP_MT_COLS && x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x) &&
         w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == x->ne[0] && w->ne[0] % 256 == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 32 &&
-        w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && (uintptr_t) w->data % (align == 2 ? 4 : 16) == 0;
+        w->ne[1] < (1 << 28) && w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && (uintptr_t) w->data % (align == 2 ? 4 : 16) == 0 &&
+        (uintptr_t) x->data % 16 == 0;
 }
 
 // Blocks of 16 rows and 8 warps. MB = 2: two of them on every SM, so the end of one is covered by the middle of the other.
