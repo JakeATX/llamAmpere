@@ -14,11 +14,24 @@ struct ggml_cuda_amp_fa_records {
     const int32_t * desc;
     int64_t         n_kv;
 };
-bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr, const ggml_cuda_amp_fa_records * rec = nullptr);
+// part: K, V and the mask are one range of the cells. dst only gives the shape, the undivided sums of the range go to part: segs sets (the range is cut into
+// that many pieces, each a block of its own) of [D, heads, T] sums and [heads, T] pairs of the largest exponent (base 2) and the sum of P
+struct ggml_cuda_amp_fa_part {
+    float  * sums;
+    float2 * ml;
+    int      segs;
+};
+bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj = nullptr, const ggml_cuda_amp_fa_records * rec = nullptr,
+        const ggml_cuda_amp_fa_part * part = nullptr);
+// adds the sums of a range to acc and acc_ml, rows = T*heads of 256 values; first: they hold nothing yet (amp-fa-chunk.cu)
+void ggml_cuda_amp_fa_chunk_add(const ggml_cuda_amp_fa_part & p, float * acc, float2 * acc_ml, int64_t rows, bool first, cudaStream_t stream);
 
 // Batches of T tokens for which the sealed cells are not written out as F16 first. GGML_CUDA_AMP_FA_REC: sum of 1 = less than 128 tokens, 2 = less than 384, 4 = more,
-// 8 = any batch if the F16 rows of not even one pair of heads fit their memory (no_room); default 3. Needs GGML_CUDA_AMP_SJP_FUSE
+// 8 = any batch if neither the F16 rows nor the int8 keys of one pair of heads fit their memory (no_room); default 3. Needs GGML_CUDA_AMP_SJP_FUSE
 bool ggml_cuda_amp_fa_rec_on(int device, int64_t T, bool no_room = false);
+// GGML_CUDA_AMP_FA_REC has 8: long prompts on pairs of 128-wide heads. The reserve of a node with a one-bit mask may then grow to the F16 rows of one pair of heads,
+// the int8 launch takes such a mask, and the records are read where neither fits
+bool ggml_cuda_amp_fa_long(int device);
 
 // Fewest tokens of a batch that ggml_cuda_amp_fa_try takes if several query heads share a KV head: GGML_CUDA_AMP_FA_FEW, default 9, in caches of up to 8,192 cells
 // (sliding windows) 4, 0 = 96. The tiles of 128 rows then hold the tokens of all these heads one head after the other (amp-fa-few.cu), so that they are full and K and V are read as many times less.

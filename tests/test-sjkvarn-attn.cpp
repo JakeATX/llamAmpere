@@ -7,6 +7,7 @@
 //   test-sjkvarn-attn n_q N n_groups cap [nh hkv]
 //   test-sjkvarn-attn --resident   CUDA resident/RAM body parity and byte round trips
 //   test-sjkvarn-attn --resident-tq6   same CUDA parity with TQ6 staging and an independent F16 sink
+//   test-sjkvarn-attn --chunks 0|1   the card reads the cache in chunks of cells (a budget of 4 MiB), 1 = with F32 sums (GGML_CUDA_AMP_SJP_CHUNK)
 //   test-sjkvarn-attn --seq-rm [out.gguf]   seq_rm against the sealed boundary on a generated CPU model
 
 #include "ggml.h"
@@ -24,6 +25,7 @@
 #include "../src/llama-arch.h"
 #include "test-gguf-kv.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -203,7 +205,68 @@ static int run_resident_graph(ggml_tensor * source, int n_groups, size_t record_
     return failures;
 }
 
-static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_TYPE_F16, bool f16_sink = false, bool resident = false) {
+// The last line [SJP_CHUNK] of the card: it says that the cache was read in chunks, and with which sums
+static std::string chunk_line;
+
+static void chunk_log(ggml_log_level level, const char * text, void *) {
+    if (strstr(text, "[SJP_CHUNK]") != nullptr) {
+        chunk_line = text;
+    } else if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+// The packed node on the first card against the plain node of the CPU. Kernel and budget come from the environment, see main
+static int run_chunked_node(ggml_tensor * source, const ggml_tensor * ref) {
+    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    if (backend == nullptr) {
+        fprintf(stderr, "FAIL: no card\n");
+        return 1;
+    }
+    ggml_context * ctx = ggml_init({ 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+    ggml_tensor * in[7] = {};
+    for (int i : { 0, 1, 2, 3, 5, 6 }) {
+        GGML_ASSERT(ggml_is_contiguous(source->src[i]));
+        in[i] = ggml_dup_tensor(ctx, source->src[i]);
+    }
+    ggml_tensor * out = ggml_flash_attn_ext(ctx, in[0], in[1], in[2], in[3], 1.0f/sqrtf((float) in[0]->ne[0]), 0.0f, 0.0f);
+    ggml_flash_attn_ext_set_sj_kvarn(out, in[5], in[6], 4, 4, ggml_get_op_params_i32(source, 6));
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buffer != nullptr);
+    for (int i : { 0, 1, 2, 3, 5, 6 }) {
+        ggml_backend_tensor_set(in[i], source->src[i]->data, 0, ggml_nbytes(in[i]));
+    }
+    const bool ran = ggml_backend_supports_op(backend, out) && ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS;
+    std::vector<float> a(ggml_nelements(out));
+    ggml_backend_tensor_get(out, a.data(), 0, a.size()*sizeof(float));
+    const float * b = (const float *) ref->data;
+    double se = 0.0, sb = 0.0, maxabs = 0.0;
+    bool finite = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = (double) a[i] - (double) b[i];
+        finite = finite && std::isfinite(a[i]);
+        se += d*d;
+        sb += (double) b[i]*b[i];
+        maxabs = std::max(maxabs, fabs(d));
+    }
+    const char * want = atoi(getenv("GGML_CUDA_AMP_SJP_CHUNK")) != 0 ? "F32 sums" : "F16 sums";
+    const bool chunks = chunk_line.find(want) != std::string::npos;
+    const bool ok = ran && finite && chunks && se/sb < 1e-4 && maxabs < 5e-2;
+    printf("    on the card: nmse=%.9f maxabs=%.9f%s%s %s\n", se/sb, maxabs, finite ? "" : ", not finite", chunks ? "" : ", the kernel in question did not run",
+            ok ? "OK" : "FAIL");
+    if (!chunk_line.empty()) {
+        printf("    %s", chunk_line.c_str());
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    return ok ? 0 : 1;
+}
+
+static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_TYPE_F16, bool f16_sink = false, bool resident = false, bool chunks = false) {
     const int D = 256, S = 128, G = 128;
     const int nh = c.nh, hkv = c.hkv, n_q = c.n_q, N = c.N, cap = c.cap;
     const int B = S + c.n_groups*G;
@@ -340,8 +403,16 @@ static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, ref);
-    ggml_build_forward_expand(gf, out);
+    if (!chunks) {
+        ggml_build_forward_expand(gf, out);
+    }
     ggml_graph_compute_with_ctx(ctx, gf, 4);
+    if (chunks) { // the packed node runs on the card only, the CPU takes minutes for it at these sizes
+        printf("  n_q=%d N=%d B=%d cap=%d nh=%d hkv=%d:\n", n_q, N, B, cap, nh, hkv);
+        const int failures = run_chunked_node(out, ref);
+        ggml_free(ctx);
+        return failures;
+    }
 
     // compare: out/ref are [D, nh, n_q]
     const float * a = (const float *) out->data;
@@ -1141,7 +1212,24 @@ int main(int argc, char ** argv) {
     const bool resident = resident_tq6 || (argc == 2 && strcmp(argv[1], "--resident") == 0);
     const bool f16_sink = resident_tq6 || (argc == 2 && strcmp(argv[1], "--tq6-f16-sink") == 0);
     const bool tq6_attn = f16_sink || (argc == 2 && strcmp(argv[1], "--tq6-attn") == 0);
-    if (resident) {
+    const bool chunks = argc == 3 && strcmp(argv[1], "--chunks") == 0;
+    if (chunks) {
+#ifdef _WIN32
+        _putenv_s("GGML_SJKVARN_PREFILL_MIB", "4");
+        _putenv_s("GGML_CUDA_AMP_SJP_CHUNK", argv[2]);
+#else
+        setenv("GGML_SJKVARN_PREFILL_MIB", "4", 1);
+        setenv("GGML_CUDA_AMP_SJP_CHUNK", argv[2], 1);
+#endif
+        ggml_log_set(chunk_log, nullptr);
+        ggml_backend_load_all();
+        cases = {
+            {  512,  5000,  30, 2048, 16, 2 }, // body and wrapped ring, chunks end inside both
+            {  256,  5000,  38,  128, 32, 4 }, // nearly all sealed
+            { 1024,  9000,  60, 2048, 16, 8 }, // two query heads a KV head
+            {  130, 20000, 150, 2048, 16, 2 }, // an odd batch
+        };
+    } else if (resident) {
         cases = {
             { 1, 1379, 8, 384, 24, 2 },
             { 5, 1379, 8, 384, 24, 2 },
@@ -1169,7 +1257,7 @@ int main(int argc, char ** argv) {
         };
     }
     int fails = 0;
-    for (size_t i = 0; i < cases.size(); ++i) fails += run_case(cases[i], 1234 + (uint32_t) i, tq6_attn ? GGML_TYPE_TQ6_0 : GGML_TYPE_F16, f16_sink, resident);
+    for (size_t i = 0; i < cases.size(); ++i) fails += run_case(cases[i], 1234 + (uint32_t) i, tq6_attn ? GGML_TYPE_TQ6_0 : GGML_TYPE_F16, f16_sink, resident, chunks);
     printf("%s: %d/%zu cases passed\n", fails ? "FAIL" : "OK", (int) (cases.size() - fails), cases.size());
     if (argc == 1 && run_seq_rm(nullptr) != 0) {
         return 1; // the built-in run (ctest) also gates seq_rm on the generated CPU model

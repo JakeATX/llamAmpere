@@ -2368,6 +2368,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             ok = ok && (lsa_c.mode == llama_lsa_config::OFF || lsa_c.packed || lsa_auto_packed);
             cparams.kq_mask_packed        = ok && all;
             cparams.kq_mask_packed_prompt = !ok || all || !prompt ? 0 : kv_dense ? 2 : 1; // SJ-KVaRN: nodes of several streams read F16
+            cparams.kq_mask_packed_window = cparams.kq_mask_packed_prompt != 0 && env_pb ? std::max(0, atoi(env_pb) - 1) : 0;
             if (env || (lsa_auto_packed && ok)) {
                 LLAMA_LOG_INFO("%s: packed KQ mask       = %s%s\n", __func__, ok ? "on" : "off",
                         lsa_auto_packed && ok ? " (auto: single-stream LSA prefill)" : "");

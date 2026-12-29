@@ -2,9 +2,10 @@
 
 #include "fattn-i8qk.cuh"
 #include "convert.cuh"
-#include "ggml-defaults.h"
 #include "turbo-quant.cuh"
+#include "ggml-defaults.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -461,20 +462,62 @@ static __device__ __forceinline__ uint32_t i8qk_pack_s8(const int a, const int b
 // ---------------------------------------------------------------------------------------------------------------------
 // K smoothing + quantization
 
+// GGML_CUDA_FA_I8QK_OWN_MEAN=1 (default 0): the offset of the int8 keys is the mean of the cells that the last query sees, not of all cells up to n_kv. n_kv is a
+// multiple of 256, so the cells behind the last token hold what an older chat left there: masked, but they moved the offset, and the same prompt had other rounding
+// in a slot that was used before than in a fresh one. Any offset is exact before rounding, the softmax cancels it. The sums are integers in units of 2^-24, the
+// smallest step of F16: they have no rounding, so n_kv, which follows the longest chat of all users and sets the chunks, does not move the offset either
+static bool i8qk_own_mean() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_FA_I8QK_OWN_MEAN");
+        return !ggml_defaults_legacy() && e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+static __device__ __forceinline__ float2 i8qk_mask_pair_safe(const half * mask, const int64_t stride, const int q, const int k, const int n_kv);
+
+static __device__ __forceinline__ long long i8qk_fixed(const float v) {
+    return isfinite(v) ? __float2ll_rn(v*16777216.0f) : 0;
+}
+
 // Partial per-channel sums of f16 K over a token chunk. grid (nchunks, heads), block D/2.
-template <int D>
+// own: only the cells that query q sees, as 64-bit integers in partial (twice its size); their number goes to counts [head][chunk]
+template <int D, bool own = false>
 static __global__ void i8qk_k_mean_partial(const half * __restrict__ K, const int64_t s_tok, const int64_t s_head,
-                                           const int n_kv, const int chunk, float * __restrict__ partial) {
+                                           const int n_kv, const int chunk, float * __restrict__ partial,
+                                           const half * __restrict__ mask, const int64_t mask_s1, const int q, float * __restrict__ counts) {
     const int c2   = threadIdx.x; // channel pair
     const int head = blockIdx.y;
     const int t0   = blockIdx.x*chunk;
     const int t1   = min(n_kv, t0 + chunk);
     const half2 * Kh = (const half2 *) (K + head*s_head);
-    float2 sum = make_float2(0.0f, 0.0f);
+    float2    sum = make_float2(0.0f, 0.0f);
+    long long fx  = 0, fy = 0;
+    int       n   = 0;
     for (int t = t0; t < t1; ++t) {
+        if constexpr (own) {
+            if (i8qk_mask_pair_safe(mask, mask_s1, q, t, t + 1).x == -INFINITY) {
+                continue;
+            }
+            ++n;
+        }
         const float2 v = __half22float2(Kh[(t*s_tok)/2 + c2]);
-        sum.x += v.x;
-        sum.y += v.y;
+        if constexpr (own) {
+            fx += i8qk_fixed(v.x);
+            fy += i8qk_fixed(v.y);
+        } else {
+            sum.x += v.x;
+            sum.y += v.y;
+        }
+    }
+    if constexpr (own) {
+        if (c2 == 0) {
+            counts[(size_t) head*gridDim.x + blockIdx.x] = n;
+        }
+        long long * f = (long long *) partial + ((size_t) head*gridDim.x + blockIdx.x)*D;
+        f[2*c2 + 0] = fx;
+        f[2*c2 + 1] = fy;
+        return;
     }
     float * p = partial + ((size_t) head*gridDim.x + blockIdx.x)*D;
     p[2*c2 + 0] = sum.x;
@@ -484,14 +527,24 @@ static __global__ void i8qk_k_mean_partial(const half * __restrict__ K, const in
 // Ordered (deterministic) reduction of the chunk sums. grid heads, block D.
 template <int D>
 static __global__ void i8qk_k_mean_final(const float * __restrict__ partial, const int nchunks, const int n_kv,
-                                         float * __restrict__ mean) {
+                                         float * __restrict__ mean, const float * __restrict__ counts = nullptr) {
     const int c    = threadIdx.x;
     const int head = blockIdx.x;
-    float sum = 0.0f;
-    for (int i = 0; i < nchunks; ++i) {
-        sum += partial[((size_t) head*nchunks + i)*D + c];
+    float m;
+    if (counts != nullptr) { // of i8qk_k_mean_partial with own
+        long long sum = 0, n = 0;
+        for (int i = 0; i < nchunks; ++i) {
+            sum += ((const long long *) partial)[((size_t) head*nchunks + i)*D + c];
+            n   += (long long) counts[(size_t) head*nchunks + i];
+        }
+        m = n > 0 ? (float) ((double) sum/16777216.0/(double) n) : 0.0f;
+    } else {
+        float sum = 0.0f;
+        for (int i = 0; i < nchunks; ++i) {
+            sum += partial[((size_t) head*nchunks + i)*D + c];
+        }
+        m = sum / n_kv;
     }
-    const float m = sum / n_kv;
     mean[head*D + c] = isfinite(m) ? m : 0.0f; // a non-finite padding row must not poison every key of the head
 }
 
@@ -590,18 +643,27 @@ static __global__ void i8qk_k_quant(const half * __restrict__ K, const int64_t s
 }
 
 // [I8QK v2] KCB (#152): partial per-channel sums of a tq5_0 / tq6_0 K straight from the codes (no f16 staging).
-// grid (nchunks, heads), block D/2 (one channel pair per thread); feeds i8qk_k_mean_final.
-template <int D, ggml_type type>
+// grid (nchunks, heads), block D/2 (one channel pair per thread); feeds i8qk_k_mean_final. own: as in i8qk_k_mean_partial
+template <int D, ggml_type type, bool own = false>
 static __global__ void i8qk_k_cb_mean_partial(const char * __restrict__ K, const int64_t nb1, const int64_t nb2,
-                                              const int n_kv, const int chunk, float * __restrict__ partial) {
+                                              const int n_kv, const int chunk, float * __restrict__ partial,
+                                              const half * __restrict__ mask, const int64_t mask_s1, const int q, float * __restrict__ counts) {
     const int c  = 2*threadIdx.x; // first channel of the pair
     const int b  = c/128;
     const int jj = c%128;
     const int head = blockIdx.y;
     const int t0   = blockIdx.x*chunk;
     const int t1   = min(n_kv, t0 + chunk);
-    float2 sum = make_float2(0.0f, 0.0f);
+    float2    sum = make_float2(0.0f, 0.0f);
+    long long fx  = 0, fy = 0;
+    int       n   = 0;
     for (int t = t0; t < t1; ++t) {
+        if constexpr (own) {
+            if (i8qk_mask_pair_safe(mask, mask_s1, q, t, t + 1).x == -INFINITY) {
+                continue;
+            }
+            ++n;
+        }
         const char * row = K + head*nb2 + t*nb1;
         float2 v;
         if constexpr (type == GGML_TYPE_TQ5_0) {
@@ -613,8 +675,22 @@ static __global__ void i8qk_k_cb_mean_partial(const char * __restrict__ K, const
             const float norm = __half2float(x->norm);
             v = make_float2(tq6_dequant_element(x, jj, norm), tq6_dequant_element(x, jj + 1, norm));
         }
-        sum.x += v.x;
-        sum.y += v.y;
+        if constexpr (own) {
+            fx += i8qk_fixed(v.x);
+            fy += i8qk_fixed(v.y);
+        } else {
+            sum.x += v.x;
+            sum.y += v.y;
+        }
+    }
+    if constexpr (own) {
+        if (c == 0) {
+            counts[(size_t) head*gridDim.x + blockIdx.x] = n;
+        }
+        long long * f = (long long *) partial + ((size_t) head*gridDim.x + blockIdx.x)*D;
+        f[c + 0] = fx;
+        f[c + 1] = fy;
+        return;
     }
     float * p = partial + ((size_t) head*gridDim.x + blockIdx.x)*D;
     p[c + 0] = sum.x;
@@ -1342,7 +1418,6 @@ static void i8qk_launch_attn(const ggml_tensor * dst, const char * Qp, const int
     CUDA_CHECK(cudaGetLastError());
 }
 
-#include "ggml-defaults.h"
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh" // amp_fa_merge
 #include "fattn-i8qk-pp.cuh" // [#210] GGML_CUDA_FA_I8QK_PP (default on, =0 off)
@@ -1392,11 +1467,22 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
     ggml_cuda_pool_alloc<float>   ksc(pool, (size_t) n_kv_pad*heads*ns);
     ggml_cuda_pool_alloc<float>   kmean_part(pool);
     ggml_cuda_pool_alloc<float>   kmean(pool);
+    // the cells that the last query sees: one mask for all heads
+    const bool own = kblk < 0 && i8qk_own_mean() && mask != nullptr && mask_ne2 == 1 && mask->ne[3] == 1 &&
+        (mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
     if (kblk < 0) {
-        kmean_part.alloc((size_t) nchunks*heads*D);
+        kmean_part.alloc((size_t) nchunks*heads*(own ? 2*D + 1 : D));
     }
     if (kblk < 0 || !kcb) {
         kmean.alloc((size_t) heads*nblk*D);
+    }
+    float *       own_n  = own ? kmean_part.ptr + (size_t) nchunks*heads*2*D : nullptr;
+    const half *  own_m  = own ? (const half *) mask->data : nullptr;
+    const int64_t own_s1 = !own ? 0 : mask->type == GGML_TYPE_I32 ? -int64_t(mask->nb[1]/sizeof(uint32_t)) : int64_t(mask->nb[1]/sizeof(half));
+    static std::atomic_flag own_told = ATOMIC_FLAG_INIT;
+    if (own && !own_told.test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[I8QK_OWN_MEAN] int8 keys: offset over the cells that the last query sees (%d queries, %d cells, %s); GGML_CUDA_FA_I8QK_OWN_MEAN=0 turns it off\n",
+            n_q, n_kv, ggml_type_name(K->type));
     }
     // always allocated (flag on too): warmup and CUDA graph capture keep the same pool high-water mark
     ggml_cuda_pool_alloc<uint8_t> flags(pool, (size_t) mask_ne2*n_qtiles*n_ktiles);
@@ -1408,11 +1494,23 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         const float * mu = nullptr;
         if (kblk < 0) {
             if (K->type == GGML_TYPE_TQ5_0) {
-                i8qk_k_cb_mean_partial<D, GGML_TYPE_TQ5_0><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kp, K->nb[1], K->nb[2], n_kv, chunk, kmean_part.ptr);
+                if (own) {
+                    i8qk_k_cb_mean_partial<D, GGML_TYPE_TQ5_0, true><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kp, K->nb[1], K->nb[2], n_kv, chunk, kmean_part.ptr,
+                                                                                                             own_m, own_s1, n_q - 1, own_n);
+                } else {
+                    i8qk_k_cb_mean_partial<D, GGML_TYPE_TQ5_0><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kp, K->nb[1], K->nb[2], n_kv, chunk, kmean_part.ptr,
+                                                                                                       nullptr, 0, 0, nullptr);
+                }
             } else {
-                i8qk_k_cb_mean_partial<D, GGML_TYPE_TQ6_0><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kp, K->nb[1], K->nb[2], n_kv, chunk, kmean_part.ptr);
+                if (own) {
+                    i8qk_k_cb_mean_partial<D, GGML_TYPE_TQ6_0, true><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kp, K->nb[1], K->nb[2], n_kv, chunk, kmean_part.ptr,
+                                                                                                             own_m, own_s1, n_q - 1, own_n);
+                } else {
+                    i8qk_k_cb_mean_partial<D, GGML_TYPE_TQ6_0><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kp, K->nb[1], K->nb[2], n_kv, chunk, kmean_part.ptr,
+                                                                                                       nullptr, 0, 0, nullptr);
+                }
             }
-            i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(kmean_part.ptr, nchunks, n_kv, kmean.ptr);
+            i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(kmean_part.ptr, nchunks, n_kv, kmean.ptr, own_n);
             mu = kmean.ptr;
         }
         if (K->type == GGML_TYPE_TQ5_0) {
@@ -1444,8 +1542,13 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         // 2. per-channel mean (v1: two deterministic passes over all n_kv; KBLK: per block, or none),
         // 3. smoothed int8 K + per-token scales
         if (kblk < 0) {
-            i8qk_k_mean_partial<D><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kh, k_s_tok, k_s_head, n_kv, chunk, kmean_part.ptr);
-            i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(kmean_part.ptr, nchunks, n_kv, kmean.ptr);
+            if (own) {
+                i8qk_k_mean_partial<D, true><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kh, k_s_tok, k_s_head, n_kv, chunk, kmean_part.ptr,
+                                                                                       own_m, own_s1, n_q - 1, own_n);
+            } else {
+                i8qk_k_mean_partial<D><<<dim3(nchunks, heads), D/2, 0, stream>>>(Kh, k_s_tok, k_s_head, n_kv, chunk, kmean_part.ptr, nullptr, 0, 0, nullptr);
+            }
+            i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(kmean_part.ptr, nchunks, n_kv, kmean.ptr, own_n);
         } else if (kblk == 0) {
             CUDA_CHECK(cudaMemsetAsync(kmean.ptr, 0, (size_t) heads*D*sizeof(float), stream));
         } else {
@@ -1503,8 +1606,8 @@ static void ggml_cuda_flash_attn_ext_i8qk_impl(ggml_backend_cuda_context & ctx, 
         const int64_t s_tok  = v_nb1/(int64_t) sizeof(half);
         const int64_t s_head = v_nb2/(int64_t) sizeof(half);
         i8qk_k_mean_partial<D><<<dim3(nchunks, heads), D/2, 0, stream>>>((const half *) Vp, s_tok, s_head, n_kv, chunk,
-                                                                         vmean_part.ptr);
-        i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(vmean_part.ptr, nchunks, n_kv, vmean.ptr);
+                                                                         vmean_part.ptr, nullptr, 0, 0, nullptr);
+        i8qk_k_mean_final<D><<<heads, D, 0, stream>>>(vmean_part.ptr, nchunks, n_kv, vmean.ptr, nullptr);
         i8qk_v_quant<D><<<dim3(n_ktiles, heads), i8qk_nthreads, 0, stream>>>((const half *) Vp, s_tok, s_head, vmean.ptr,
                                                                              n_kv, n_ktiles, vq.ptr, vsc.ptr);
         CUDA_CHECK(cudaGetLastError());

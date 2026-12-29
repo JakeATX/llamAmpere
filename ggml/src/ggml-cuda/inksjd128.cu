@@ -26,10 +26,22 @@
 #include "inkgqa.cuh"
 #include "inkgqa-direct.cuh"
 #include "qsa-resident.cuh"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdlib>
+
+// GGML_CUDA_INK_SJ_D128_I8QK_FROM=<cells>: from this many cells on a prompt batch takes the int8 launch where the joined F16 launch would fit too (default: never)
+static int ink_sj_d128_i8qk_from() {
+    static const int from = [] {
+        const char * e = getenv("GGML_CUDA_INK_SJ_D128_I8QK_FROM");
+        const int n = e != nullptr && !ggml_defaults_legacy() ? atoi(e) : 0;
+        return n > 0 ? n : INT_MAX;
+    }();
+    return from;
+}
 
 // SJKV128-PF GGML_CUDA_INK_SJ_D128_GQA=1 (opt-in, default off): the D = 128 MMA attention of each head group runs the GQA
 // variants of the same kernel (ncols2 = 8, 4 or 2, the largest that divides g; 64 columns per tile either way) instead of
@@ -342,11 +354,23 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const size_t pool_cap = size_t(256) << 20;
     const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
     const bool can_rec    = one && basis128 && (uintptr_t) body % 16 == 0;
-    // Long caches: the F16 rows of one packed head (n_kv KiB) fit neither behind dst nor into the pool beside the queries and results, and the node would be left to
-    // slower kernels. The records need no such rows
+    // Fused basis128 I8QK stores Vs (n_kv*256*2 B) + Kq (n_kv*256 B) + Ksc (2*n_kv*4 B) per packed head = ~0.76x kv_head_bytes!
+    const size_t fused_kv_head_bytes = GGML_PAD((size_t) n_kv*256*sizeof(half), 128) +
+        GGML_PAD((size_t) n_kv*256*sizeof(int8_t), 128) + GGML_PAD((size_t) 2*n_kv*sizeof(float), 128);
+    // the int8 launch below takes what this function declines when it is called with raw, and the caller then calls it for the attention node alone
+    const bool i8qk_takes = basis128 && !mpk && !snk && !lse && ggml_cuda_ink_sj_d128_i8qk_enabled() && T >= ggml_cuda_fattn_i8qk_min_q() &&
+        T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr && (mask->type == GGML_TYPE_F16 || ggml_cuda_amp_fa_long(ctx.device)) &&
+        mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
+    // Long caches: the rows of one packed head (F16: n_kv KiB, int8 keys: three quarters of it) fit neither behind dst nor into the pool beside the queries and
+    // results, and the node would be left to the 256-wide kernels. The records need no such rows. Where only the int8 rows fit, that launch is the faster one
+    const bool i8 = i8qk_takes && (avail_r >= fused_kv_head_bytes ||
+        qu_bytes + GGML_PAD((size_t) 2*g*T*128*sizeof(float), 128) + GGML_PAD(fused_kv_head_bytes, 128) <= pool_cap);
+    if (one && i8 && n_kv >= ink_sj_d128_i8qk_from()) {
+        return false; // the caller comes again with the attention node alone
+    }
     const bool no_room = can_rec && [&] {
-        const size_t head = (size_t) n_kv*256*2*sizeof(half);
-        const bool behind = avail_r >= head;
+        const size_t head   = (size_t) n_kv*256*2*sizeof(half);
+        const bool   behind = avail_r >= head;
         const auto need = [&](const int heads, const int results) {
             return qu_bytes + GGML_PAD((size_t) 2*g*results*T*128*sizeof(float), 128) + (behind ? 0 : GGML_PAD((size_t) heads*head, 128));
         };
@@ -354,7 +378,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         while (n >= 1 && need(n, n) > pool_cap) {
             --n;
         }
-        return n < 1 || (n < P && need(n, P) > pool_cap); // several groups: all results wait in the pool, see late
+        return !i8 && (n < 1 || (n < P && need(n, P) > pool_cap)); // several groups: all results wait in the pool, see late
     }();
     // it may take the sealed cells from the records: then only the others are written out, into the pool
     const bool rec = can_rec && ggml_cuda_amp_fa_rec_on(ctx.device, T, no_room);
@@ -378,15 +402,9 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // skips writing F16 K and skips the K-mean/K-quant passes when basis128 is active and no sinks/LSE/packed-mask block it.
     const bool sj = ggml_cuda_fattn_i8qk_sj_enabled();
     // the kernels of ggml_cuda_amp_fa_try come first (one launch with both rotations, one-bit masks, sealed cells from the records); this one takes what they leave
-    const bool fused_i8qk_cand = basis128 && !one && !rec && !bits && !direct && !mpk && !snk && !lse &&
-        ggml_cuda_ink_sj_d128_i8qk_enabled() && T >= ggml_cuda_fattn_i8qk_min_q() &&
-        T <= int64_t(65535)*128 && n_head <= 65535 &&
-        mask != nullptr && mask->type == GGML_TYPE_F16 && mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
+    const bool fused_i8qk_cand = i8qk_takes && !one && !rec && !direct;
     bool try_i8qk_ref = !fused_i8qk_cand && !bits && !rec && ggml_cuda_fattn_i8qk_enabled() && (ggml_cuda_fattn_i8qk_f16_enabled() || sj) &&
         T >= ggml_cuda_fattn_i8qk_min_q() && ((!snk && !lse) || ggml_cuda_fattn_i8qk_ext_enabled() || sj);
-    // Fused basis128 I8QK stores Vs (n_kv*256*2 B) + Kq (n_kv*256 B) + Ksc (2*n_kv*4 B) per packed head = ~0.76x kv_head_bytes!
-    const size_t fused_kv_head_bytes = GGML_PAD((size_t) n_kv*256*sizeof(half), 128) +
-        GGML_PAD((size_t) n_kv*256*sizeof(int8_t), 128) + GGML_PAD((size_t) 2*n_kv*sizeof(float), 128);
     const size_t head_kv_stride = fused_i8qk_cand ? fused_kv_head_bytes : kv_head_bytes;
     const bool reserved_eff = !rec && avail_r >= head_kv_stride;
     // the pool part (Q, the group's output and LSE, K/V unless reserved, and i8qk Kq when enabled) stays within pool_cap:
@@ -418,7 +436,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (rec && no_room) {
         static std::atomic<int> told{-1};
         if (ggml_log_once(told)) {
-            GGML_LOG_WARN("[AMP_FA_REC] %d cells: %d MiB of F16 keys and values of one pair of heads do not fit, prompt attention of %d tokens reads the records itself; "
+            GGML_LOG_WARN("[AMP_FA_REC] %d cells: %d MiB of keys and values of one pair of heads do not fit, prompt attention of %d tokens reads the records itself; "
                 "GGML_CUDA_AMP_FA_REC=3 turns it off\n", n_kv, n_kv/1024, T);
         }
     }
