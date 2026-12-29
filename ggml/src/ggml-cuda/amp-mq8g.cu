@@ -2,13 +2,14 @@
 #include "amp-mq8.cuh"
 #include "amp-mt.cuh"
 #include "amp-mv.cuh"
+#include "ggml-defaults.h"
 #include "amp-mq8-kernel.cuh"
 
 #include <atomic>
 #include <cstdlib>
 
 bool ggml_cuda_amp_mq8_group_on() {
-    static const bool value = [] { const char * e = getenv("GGML_CUDA_AMP_MQ8_GROUP"); return e && *e && atoi(e) != 0; }(); // off until measured
+    static const bool value = [] { const char * e = getenv("GGML_CUDA_AMP_MQ8_GROUP"); return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     return value;
 }
 

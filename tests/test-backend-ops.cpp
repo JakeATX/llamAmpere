@@ -26262,7 +26262,7 @@ struct test_router_f32 : public test_case {
 };
 
 struct test_moe_reduce_par : public test_case {
-    const int64_t n_embd, n_used, T; const bool two_banks, scaled; // scaled: a factor per expert ahead of the router weight (GGML_CUDA_MOE_REDUCE_SCALE=1)
+    const int64_t n_embd, n_used, T; const bool two_banks, scaled; // scaled: a factor per expert ahead of the router weight (GGML_CUDA_MOE_REDUCE_SCALE)
     ggml_tensor * a {}; ggml_tensor * b {}; ggml_tensor * w {}; ggml_tensor * q {};
     test_moe_reduce_par(int64_t n_embd, int64_t n_used, int64_t T, bool two_banks, bool scaled = false) :
         n_embd(n_embd), n_used(n_used), T(T), two_banks(two_banks), scaled(scaled) {}
@@ -26276,7 +26276,9 @@ struct test_moe_reduce_par : public test_case {
         if (moe_small_require("GGML_TEST_REQUIRE_GRAPH_REPLAY")) {
             return "cuda_graph_replays";
         }
-        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") && (!scaled || getenv("GGML_CUDA_MOE_REDUCE_SCALE")) ? "moe_reduce_par" : nullptr;
+        const char * scale = getenv("GGML_CUDA_MOE_REDUCE_SCALE");
+        const bool   takes = !scaled || !scale || !*scale || atoi(scale) != 0;
+        return moe_small_require("GGML_CUDA_MOE_REDUCE_PAR") && takes ? "moe_reduce_par" : nullptr;
     }
     bool dump_hash() override { return true; }
     ggml_tensor * build_graph(ggml_context * ctx) override {

@@ -1657,9 +1657,9 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJ", amp, 1);
             setenv("GGML_CUDA_AMP_MTN", "0", 1);
             setenv("GGML_CUDA_FATTN_Q8_TC", amp, 1);
-            // off by default, but the caller may have set them for the other child
+            // the caller may have set them for the other child
             for (const char * e : { "GGML_CUDA_AMP_Q8V", "GGML_CUDA_AMP_ATTN_MLA", "GGML_CUDA_AMP_ATTN_WIDE", "GGML_CUDA_AMP_MLA_BACK", "GGML_CUDA_AMP_MLA_FRONT", "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_PLE", "GGML_CUDA_AMP_QKV_F32",
-                    "GGML_CUDA_FATTN_WINDOW" }) {
+                    "GGML_CUDA_FATTN_WINDOW", "GGML_CUDA_AMP_RMS", "GGML_CUDA_AMP_MQ8_GROUP", "GGML_CUDA_ROUTER_AHEAD" }) {
                 setenv(e, amp, 1);
             }
         } else {
