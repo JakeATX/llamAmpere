@@ -8,6 +8,9 @@
 //   (2) a card preset keeps its context on 8 to 12 GB: the expert cache gives way, then the draft layer;
 //   (3) experts leave the card in whole layers, the count of tensors is that of the layers, and both are what the start printed. Where the
 //       fit places layer by layer instead (it prints no such count), the layer at the edge may be split: one, not more.
+//   (4) LLAMA_FIT_KEEP_CTX (a dense model without -c): a start that has all layers on the card without it is the same with it; where layers
+//       leave, the context stays at 32,768 tokens and, with 1, the cache is in system memory before a layer is;
+//       with 3 the 4-bit cache of all layers stays on the card.
 // Each case runs in its own process: a start leaves settings in the environment.
 //
 //   test-fit-placement          the standing set: each card size, each preset, each kind of file, one and four users
@@ -38,6 +41,8 @@ int main() { return 0; } // calls internals that the DLLs do not export
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -250,6 +255,7 @@ static int run_start(int argc, char ** argv) {
     int n_off_ex = 0; // the expert tensors among these
     int n_host   = 0; // expert tensors of the other layers in system memory
     std::map<int, std::array<int, 2>> experts; // layer: expert tensors, those in system memory
+    std::set<int> cpu_layers; // layers with a tensor in system memory
     std::string off;
     for (const auto & [name, t] : model->tensors_by_name) {
         int il = -1;
@@ -257,6 +263,9 @@ static int run_start(int argc, char ** argv) {
             continue;
         }
         const bool on_card = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) == &card_dev;
+        if (!on_card) {
+            cpu_layers.insert(il);
+        }
         if (il >= n_trunk) {
             n_draft++;
             if (!on_card) {
@@ -277,6 +286,7 @@ static int run_start(int argc, char ** argv) {
         n_part  += n[1] > 0 && n[1] < n[0];
     }
     const int per_layer = experts.empty() ? 0 : experts.begin()->second[0];
+    printf("\nLAYERS %zu off the card, cache in system memory %d, SJ-KVaRN %d\n", cpu_layers.size(), params.no_kv_offload, params.sj_kvarn_bits_k > 0);
     printf("\nPLACED draft %d off %d host %d whole %d part %d layers %zu each %d offex %d ctx %d ngl %d :%s\n",
             n_draft, n_off, n_host, n_whole, n_part, experts.size(), per_layer, n_off_ex, params.n_ctx, params.n_gpu_layers, off.c_str());
     return 0;
@@ -308,6 +318,41 @@ static std::string run(const std::string & cmd) {
     }
     pclose(f);
     return out;
+}
+
+// (4) out = the start without the switch, kept = the same with it
+static void check_dense(test_case & c, const std::string & kept, int mode) {
+    const auto layers = [](const std::string & out, int & n_cpu, int & host_cache, int & sj) {
+        const size_t at = out.rfind("\nLAYERS ");
+        return at != std::string::npos && sscanf(out.c_str() + at, "\nLAYERS %d off the card, cache in system memory %d, SJ-KVaRN %d", &n_cpu, &host_cache, &sj) == 3;
+    };
+    int cpu0, host0, sj0, cpu1, host1, sj1;
+    if (!layers(c.out, cpu0, host0, sj0) || !layers(kept, cpu1, host1, sj1)) {
+        c.error = "a start failed";
+        c.out  += kept;
+        return;
+    }
+    c.note = string_format("%d layers off the card, with the switch %d%s", cpu0, cpu1, host1 ? " and the cache in system memory" : sj1 ? ", 4-bit cache on the card" : "");
+    if (cpu0 == 0) {
+        // times and process numbers differ from start to start
+        const std::regex vary("(^|\n)[0-9.]+ |[0-9.]+ (seconds|ms|s)\\b|0x[0-9a-f]+");
+        if (std::regex_replace(c.out, vary, "$1") != std::regex_replace(kept, vary, "$1")) {
+            c.error = "all layers fit without the switch, but the start is another one with it";
+        }
+        return;
+    }
+    int ctx = 0;
+    if (const size_t at = kept.rfind("fit: context "); at != std::string::npos) {
+        sscanf(kept.c_str() + at, "fit: context %d instead of", &ctx);
+    }
+    c.note += string_format(", context %d", ctx);
+    if (ctx < 32768) {
+        c.error = "the context is below 32,768 tokens";
+    } else if (mode == 3 && !sj1 && c.args.find("-ctk") == std::string::npos) {
+        c.error = "the 4-bit cache was given up";
+    } else if (mode == 1 ? !host1 || cpu1 > cpu0 : host1) {
+        c.error = mode == 1 ? "the cache has to leave the card before a layer" : "the cache has to stay with its layers";
+    }
 }
 
 static void check(test_case & c) {
@@ -378,6 +423,7 @@ int main(int argc, char ** argv) {
     write_model(qwen4_small, dir + "/qwen4-q4k.gguf", GGML_TYPE_Q4_K);
     write_model(qwen4_ngram, dir + "/ngram.gguf");
     write_model(nano,        dir + "/nano.gguf");
+    write_model(qwen25_7b,   dir + "/dense.gguf");
     if (only_write) {
         return 0;
     }
@@ -407,6 +453,15 @@ int main(int argc, char ** argv) {
         add("nano",        24, screen, "-np 1");
         add("nano",        24, 0,      "-np 4" + mtp);
     }
+    for (int used = 0; used <= 3000; used += all ? 100 : 500) {
+        for (const char * keep : { "1", "2", "3" }) {
+            add("dense", 8, used, "-np 1 -lv 4", std::string("LLAMA_FIT_KEEP_CTX=") + keep);
+            if (all) {
+                add("dense", 8, used, "-np 4 -lv 4",           std::string("LLAMA_FIT_KEEP_CTX=") + keep);
+                add("dense", 8, used, "-np 1 -ctk q8_0 -ctv q8_0 -lv 4", std::string("LLAMA_FIT_KEEP_CTX=") + keep);
+            }
+        }
+    }
     for (const int used : { 0, screen }) {
         for (const char * model : { "qwen4-small", "qwen4-24gb", "qwen4-q4k", "nano" }) {
             for (const int gb : { 8, 10, 12, 16, 24 }) {
@@ -434,9 +489,15 @@ int main(int argc, char ** argv) {
         workers.emplace_back([&] {
             for (size_t i; (i = next++) < cases.size(); ) {
                 auto & c = cases[i];
-                c.out = run(c.env + " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
-                        (c.model == "nano" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1");
-                check(c);
+                const std::string start = " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
+                        (c.model == "nano" || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
+                if (c.model == "dense") {
+                    c.out = run(start);
+                    check_dense(c, run(c.env + start), c.env.back() - '0');
+                } else {
+                    c.out = run(c.env + start);
+                    check(c);
+                }
                 std::lock_guard<std::mutex> lock(print);
                 n_fail += !c.error.empty();
                 printf("%s %s: %s%s%s\n", c.error.empty() ? "ok  " : "FAIL", c.name.c_str(), c.note.c_str(), c.error.empty() || c.note.empty() ? "" : "; ", c.error.c_str());

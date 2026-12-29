@@ -2754,6 +2754,18 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: [SWAGROW] off for the other context (a context attached to it)\n", __func__);
         }
 
+        // A layer's cache lives where its weights do. LLAMA_SJKV_ON_GPU=1: with one GPU the SJ-KVaRN cache of a layer in system memory stays on
+        // the card all the same, and its attention with it; on the CPU that attention unpacks the cache at every step (20 times F16's time).
+        ggml_backend_dev_t kv_dev = draft_one_card_dev;
+        if (kv_dev == nullptr && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.offload_kqv && params.sj_kvarn_bits_k > 0 &&
+                params.sj_kvarn_bits_v > 0 && model.devices.size() == 1 && ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            const char * e = getenv("LLAMA_SJKV_ON_GPU");
+            if (e != nullptr && atoi(e) == 1) {
+                kv_dev = model.devices[0].dev;
+                LLAMA_LOG_INFO("%s: the SJ-KVaRN cache of every layer is on %s (LLAMA_SJKV_ON_GPU)\n", __func__, ggml_backend_dev_name(kv_dev));
+            }
+        }
+
         llama_memory_params params_mem = {
             /*.type_k                =*/params.type_k,
             /*.type_v                =*/params.type_v,
@@ -2785,7 +2797,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 /*.draft       =*/ cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP,
             },
             /*.no_alloc              =*/model.no_alloc(),
-            /*.dev_override          =*/draft_one_card_dev,
+            /*.dev_override          =*/kv_dev,
         };
 
         // fork (UBLOAN, LLAMA_UBLOAN=1): the SJ-KVaRN ring and the window cache are created for the decode-size rows

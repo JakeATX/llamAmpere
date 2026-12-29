@@ -65,6 +65,16 @@ static void test_sjkvarn_unfit() {
     assert(common_sjkvarn_kv_on_cpu(28, 28));
     assert(common_sjkvarn_kv_on_cpu(20, 28));
     assert(common_sjkvarn_kv_on_cpu(0, 28));
+
+    // the context below which the fit moves the cache or layers instead (LLAMA_FIT_KEEP_CTX)
+    assert(common_fit_ctx_floor("qwen2",    8192,  131072,  1) == 32768);
+    assert(common_fit_ctx_floor("qwen2",    8192,  8192,    1) == 8192);   // trained for less
+    assert(common_fit_ctx_floor("qwen2",    8192,  131072,  3) == 33024);  // a multiple of 256 a user, never below
+    assert(common_fit_ctx_floor("inkling2", 8192,  1048576, 1) == 204800); // the small-card floors
+    assert(common_fit_ctx_floor("qwen4exp", 10240, 1048576, 4) >= 250000);
+    assert(common_fit_ctx_floor("qwen4exp", 12288, 1048576, 1) >= 250000);
+    assert(common_fit_ctx_floor("qwen4exp", 24576, 1048576, 1) == 32768);
+    assert(common_fit_ctx_floor("qwen4exp", 0,     1048576, 1) == 32768);  // no GPU found
 }
 
 static void test(void) {
