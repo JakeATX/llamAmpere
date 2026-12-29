@@ -1066,7 +1066,11 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback, prec_src1, has_fusion>();
 
     extern __shared__ int data_mul_mat_q[];
+#ifdef GGML_CUDA_MMQ_TAB
+    int * tile_y = data_mul_mat_q + mmq_tab_bytes(type)/sizeof(int) + J;
+#else
     int * tile_y = data_mul_mat_q + J;
+#endif // GGML_CUDA_MMQ_TAB
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -1183,7 +1187,12 @@ static __global__ void mul_mat_q(
     // Initialize the ids for writing back data with just the index.
     // For regular matrix multiplications this is never changed.
     // For MoE the correct indices are loaded from ids_dst.
+#ifdef GGML_CUDA_MMQ_TAB
+    int * ids_dst_shared = (int *) mmq_tab + mmq_tab_bytes(type)/sizeof(int); // behind the codebook
+    mmq_tab_fill<type>();
+#else
     extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
+#endif // GGML_CUDA_MMQ_TAB
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += nwarps*warp_size) {
         const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
@@ -1640,7 +1649,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
+#ifdef GGML_CUDA_MMQ_TAB
+    const int nbytes_shared = mmq_get_nbytes_shared(config, cc) + mmq_tab_bytes(type);
+#else
     const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
+#endif // GGML_CUDA_MMQ_TAB
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
