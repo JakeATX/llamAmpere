@@ -6,6 +6,27 @@
 
 #include "mmq.cuh"
 
+// The codebook of the IQ2 and IQ3 types: in the memory of the module, in mmq-tab.cu at the beginning of shared memory
+#ifdef GGML_CUDA_MMQ_TAB
+#define MMQ_GRID(T, grid) ((const T *) mmq_tab)
+
+extern __shared__ uint64_t mmq_tab[];
+
+static constexpr __host__ __device__ int mmq_tab_bytes(const ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS ? 256*8 : type == GGML_TYPE_IQ2_XS ? 512*8 : type == GGML_TYPE_IQ2_S ? 1024*8 : type == GGML_TYPE_IQ3_XXS ? 256*4 : type == GGML_TYPE_IQ3_S ? 512*4 : 0;
+}
+
+template <ggml_type type> static __device__ __forceinline__ void mmq_tab_fill() { // the caller synchronizes
+    const uint32_t * grid = type == GGML_TYPE_IQ2_XXS ? (const uint32_t *) iq2xxs_grid : type == GGML_TYPE_IQ2_XS ? (const uint32_t *) iq2xs_grid :
+        type == GGML_TYPE_IQ2_S ? (const uint32_t *) iq2s_grid : type == GGML_TYPE_IQ3_XXS ? iq3xxs_grid : iq3s_grid;
+    for (int i = threadIdx.y*blockDim.x + threadIdx.x; i < mmq_tab_bytes(type)/4; i += blockDim.y*blockDim.x) {
+        ((uint32_t *) mmq_tab)[i] = grid[i];
+    }
+}
+#else
+#define MMQ_GRID(T, grid) ((const T *) grid)
+#endif
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q1_0(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
@@ -1578,7 +1599,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int l = 0; l < QR2_XXS; ++l) {
-            const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[l]];
+            const uint2 grid_pos = MMQ_GRID(uint2, iq2xxs_grid)[aux8[l]];
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l));
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1643,7 +1664,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     #pragma unroll
         for (int l = 0; l < QR2_XS; ++l) {
-            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
+            const uint2 grid_pos = MMQ_GRID(uint2, iq2xs_grid)[q2[l] & 0x1FF];
             const uint32_t signs = unpack_ksigns(q2[l] >> 9);
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1714,7 +1735,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
-            const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
+            const int * grid_pos = (const int *)(MMQ_GRID(uint64_t, iq2s_grid) + (qs[l] | ((qh << (8-2*l)) & 0x300)));
 
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
@@ -1781,7 +1802,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int l = 0; l < QR3_XXS; ++l) {
-            const int2 grid_pos = make_int2(iq3xxs_grid[q3[2*l+0]], iq3xxs_grid[q3[2*l+1]]);
+            const int2 grid_pos = make_int2(MMQ_GRID(uint32_t, iq3xxs_grid)[q3[2*l+0]], MMQ_GRID(uint32_t, iq3xxs_grid)[q3[2*l+1]]);
             const uint32_t signs = unpack_ksigns(aux32 >> (7*l));
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
@@ -1852,8 +1873,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
         for (int l = 0; l < QR3_S; ++l) {
             const int2 grid_pos = make_int2(
-                iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
-                iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+                MMQ_GRID(uint32_t, iq3s_grid)[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
+                MMQ_GRID(uint32_t, iq3s_grid)[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
 
             const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
             const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
