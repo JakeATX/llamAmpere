@@ -3877,6 +3877,23 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     }
 }
 
+// Latent attention: V is the first part of each K row, in the same memory. The MMA kernel for K of 576 reads only K.
+static bool ggml_cuda_fattn_v_is_start_of_k(const ggml_tensor * K, const ggml_tensor * V) {
+    const ggml_tensor * root_k = K->view_src ? K->view_src : K;
+    const ggml_tensor * root_v = V->view_src ? V->view_src : V;
+    const size_t        offs_k = K->view_src ? K->view_offs : 0;
+    const size_t        offs_v = V->view_src ? V->view_offs : 0;
+    if (root_k != root_v || offs_k != offs_v || K->type != V->type) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        if (K->nb[i] != V->nb[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
     GGML_UNUSED(device); GGML_UNUSED(dst);
@@ -4030,6 +4047,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
              Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512) &&
             (logit_softcap == 0.0f || Q->ne[0] == 128 || Q->ne[0] == 256 || Q->ne[0] == 512);
         return mma_rows_ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+    }
+
+    // The MMA kernel for K of 576 takes V out of K; the tile kernel reads V by itself.
+    if (K->ne[0] == 576 && !ggml_cuda_fattn_v_is_start_of_k(K, V)) {
+        return BEST_FATTN_KERNEL_TILE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
