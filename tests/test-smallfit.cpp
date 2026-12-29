@@ -416,6 +416,9 @@ int main() {
         CHECK((common_fit_moe_room_rows(nullptr, nullptr, 2048) == rows{2048, 1024, 0}));
         CHECK((common_fit_moe_room_rows(nullptr, nullptr, 512)  == rows{0}));
         CHECK((common_fit_moe_room_rows(nullptr, "512",   4096) == rows{0}));
+        CHECK((common_fit_moe_room_rows(nullptr, nullptr, 4096, true) == rows{0})); // LLAMA_DEFAULTS=legacy, and a value still counts
+        CHECK((common_fit_moe_room_rows("2048",  nullptr, 4096, true) == rows{2048, 1024, 0}));
+        CHECK(common_fit_moe_tries({0}, nullptr, true).size() == 1 && common_fit_moe_tries({0}, "1", true).size() == 2);
         CHECK((common_fit_moe_room_rows("0",     nullptr, 4096) == rows{0}));
         CHECK((common_fit_moe_room_rows("512",   nullptr, 4096) == rows{0}));
         CHECK((common_fit_moe_room_rows("4096",  nullptr, 4096) == rows{4096, 2048, 1024, 0}));

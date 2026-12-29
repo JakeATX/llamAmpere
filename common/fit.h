@@ -299,8 +299,8 @@ enum common_fit_moe_partial_choice {
 // Prompts copy every expert that stays in host RAM to the card once per prompt batch, so larger batches read much faster, but their
 // compute buffer then takes the room of expert layers. LLAMA_MOEPLACE_UB=<rows> (default 4096, 0 = off): keep room for batches
 // of up to that many rows, then place the expert layers. The sizes to try in order, 0 = the normal 512-row reserve, always last;
-// only that one when LLAMA_UB_FIT_ROWS sets the reserve.
-std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch);
+// only that one when LLAMA_UB_FIT_ROWS sets the reserve. legacy = LLAMA_DEFAULTS=legacy: off when room_env is not set, also below.
+std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch, bool legacy = false);
 // A tiered KV cache takes its memory as the context fills, so the fit sees only its first part. Expert layers placed in the rest push
 // the oldest cells to host memory later, and every reply after that is slow. So first look for a
 // placement that leaves room for all of it. LLAMA_MOEPLACE_CTX=0 turns this off.
@@ -309,7 +309,7 @@ struct common_fit_moe_try {
     bool     full_ctx  = false; // leave room for the whole context
 };
 // The rules to try in order; {0, false}, the plain placement, is always the last one.
-std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env);
+std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env, bool legacy = false);
 // The free memory a placement must leave: the margin, and with full_ctx also what the KV cache still grows by, above the line
 // where it starts to move cells away (spill_line). kv_growth 0 (the whole cache is counted already) = the margin alone.
 size_t common_fit_moe_need(size_t margin, size_t kv_growth, size_t spill_line, bool full_ctx);

@@ -3,6 +3,7 @@
 #include "arch-defaults.h"
 #include "common.h"
 #include "ggml-aif25v3.h"
+#include "ggml-defaults.h"
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
@@ -2581,8 +2582,9 @@ static void common_params_fit_impl(
             // is not worth it: the next one.
             const bool cache_off = moe_cache && moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF;
             const auto tries = all_host ? std::vector<common_fit_moe_try>{{}} : common_fit_moe_tries(
-                    common_fit_moe_room_rows(std::getenv("LLAMA_MOEPLACE_UB"), std::getenv("LLAMA_UB_FIT_ROWS"), std::min(cparams->n_ubatch, cparams->n_batch)),
-                    std::getenv("LLAMA_MOEPLACE_CTX"));
+                    common_fit_moe_room_rows(std::getenv("LLAMA_MOEPLACE_UB"), std::getenv("LLAMA_UB_FIT_ROWS"), std::min(cparams->n_ubatch, cparams->n_batch),
+                            ggml_defaults_legacy()),
+                    std::getenv("LLAMA_MOEPLACE_CTX"), ggml_defaults_legacy());
             // slow CPU experts behind the cache: no layer is worth leaving on the CPU path, only try all of them
             const size_t first_prefix = all_host ? std::min<size_t>(last_prefix, n_expert_main) : 1;
             // VRAM use is monotone across prefixes, and only an added expert layer changes placement.
@@ -4202,9 +4204,9 @@ common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint
     return explicit_auto || n_host < n_layers ? COMMON_FIT_MOE_PARTIAL_CACHE_OFF : COMMON_FIT_MOE_PARTIAL_CACHE_ON;
 }
 
-std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch) {
+std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch, bool legacy) {
     std::vector<uint32_t> rows;
-    const long most = fit_rows_env && *fit_rows_env ? 0 : room_env && *room_env ? std::strtol(room_env, nullptr, 10) : 4096;
+    const long most = fit_rows_env && *fit_rows_env ? 0 : room_env && *room_env ? std::strtol(room_env, nullptr, 10) : legacy ? 0 : 4096;
     for (uint32_t r = 4096; r > 512; r /= 2) {
         if (most >= long(r) && n_ubatch >= r) {
             rows.push_back(r);
@@ -4214,9 +4216,9 @@ std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char
     return rows;
 }
 
-std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env) {
+std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env, bool legacy) {
     std::vector<common_fit_moe_try> tries;
-    if (!ctx_env || !*ctx_env || std::atoi(ctx_env) != 0) {
+    if (ctx_env && *ctx_env ? std::atoi(ctx_env) != 0 : !legacy) {
         for (const uint32_t room : room_rows) {
             tries.push_back({room, true});
         }
