@@ -41,9 +41,6 @@ struct common_lattice_cost {
     std::vector<uint32_t> ema_count;      // per-entry observation counts matching pts
     uint32_t              draft_ema_count = 0;
     uint32_t              cold_skips      = 0;
-    bool                  has_pending_seed = false;
-    int32_t               pending_seed_rows = 0;
-    float                 pending_seed_ms   = 0.0f;
 
     void observe(int32_t verify_rows, float obs_verify_ms, float obs_draft_ms = -1.0f) {
         if (!ema_enabled) {
@@ -54,23 +51,10 @@ struct common_lattice_cost {
             const int32_t target_max = std::max<int32_t>(16, verify_rows);
             if (!ema_seeded) {
                 const float pred  = verify_ms(verify_rows);
-                // Only reject an initial reading as a cold CUDA graph capture spike when the
-                // second reading drops sharply (obs1 > 1.4x obs2). Steady slower-GPU timings
-                // (e.g. split multi-GPU boxes above 1.4x the single-card prior) seed cleanly by round 2.
-                if (pred > 1.0f && obs_verify_ms > 1.4f * pred && !has_pending_seed) {
-                    has_pending_seed  = true;
-                    pending_seed_rows = verify_rows;
-                    pending_seed_ms   = obs_verify_ms;
+                // Ignore a one-off cold CUDA graph capture spike (>1.4x prior) before seeding the curve.
+                if (pred > 1.0f && obs_verify_ms > 1.4f * pred && cold_skips < 2) {
                     cold_skips++;
                     return;
-                }
-                if (has_pending_seed) {
-                    const bool first_was_spike = (pending_seed_ms > 1.4f * obs_verify_ms);
-                    has_pending_seed = false;
-                    if (!first_was_spike) {
-                        // First sample matched steady state; keep obs_verify_ms (or blend cleanly).
-                        cold_skips = 0;
-                    }
                 }
                 const float scale = std::max(0.2f, std::min(5.0f, obs_verify_ms / std::max(pred, 0.1f)));
                 std::vector<std::pair<int32_t, float>> dense;
