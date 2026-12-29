@@ -797,6 +797,47 @@ static void test_rs_wide_disabled_and_nemochonk_default() {
     printf("  test_rs_wide_disabled_and_nemochonk_default OK\n");
 }
 
+static void test_deep_cap() {
+    using P = common_spec_hybrid_ngram_params;
+    const int32_t deep = P::DEEP_CAP_CTX + 1;
+    assert(P::deep_cap(31, true,  false, false, deep, 24576) == 15);
+    assert(P::deep_cap(31, true,  false, false, deep, 24110) == 15);
+    assert(P::deep_cap(31, true,  false, false, 786432, 12288) == 15);
+    assert(P::deep_cap(31, false, false, false, deep, 24576) == 31);              // off
+    assert(P::deep_cap(31, true,  true,  false, deep, 24576) == 31);              // LLAMA_SPEC_HYBRID_NGRAM_MAX set
+    assert(P::deep_cap(31, true,  false, true,  deep, 24576) == 31);              // recurrent target
+    assert(P::deep_cap(31, true,  false, false, P::DEEP_CAP_CTX, 24576) == 31);   // not deeper
+    assert(P::deep_cap(31, true,  false, false, 110592, 24576) == 31);
+    assert(P::deep_cap(31, true,  false, false, deep, 32768) == 31);              // larger card
+    assert(P::deep_cap(31, true,  false, false, deep, 0) == 31);                  // no card
+    assert(P::deep_cap(7,  true,  false, false, deep, 24576) == 7);               // never raises
+    assert(P::deep_cap(0,  true,  false, false, deep, 24576) == 0);
+
+    // with the cap a long copy stops at 16 rows, without it it goes on to 32
+    for (const int32_t cap : { 15, 31 }) {
+        std::vector<llama_token> hist;
+        for (int r = 0; r < 2; ++r) {
+            for (int i = 0; i < 400; ++i) {
+                hist.push_back(1000 + i);
+            }
+        }
+        P cfg;
+        cfg.enabled = true;
+        common_spec_hybrid_ngram_state st;
+        int32_t n = 440, widest = 0;
+        for (int round = 0; round < 8 && n + 40 < (int32_t) hist.size(); ++round) {
+            const auto span = st.propose(cfg, hist.data(), n, hist[n], cap);
+            assert((int32_t) span.size() <= cap);
+            widest = std::max(widest, (int32_t) span.size());
+            st.active_n = (int32_t) span.size(); // as the caller records a round
+            st.on_accept(cfg, (int32_t) span.size());
+            n += (int32_t) span.size() + 1;
+        }
+        assert(widest == cap);
+    }
+    printf("  test_deep_cap OK\n");
+}
+
 int main(void) {
     printf("test-spec-hybrid-ngram: running...\n");
     test_index_correctness_and_edge_cases();
@@ -805,6 +846,7 @@ int main(void) {
     test_deep_context_dflash_cold_min();
     test_500k_scaling_and_latency();
     test_spec_max_helper();
+    test_deep_cap();
     test_rs_wide_disabled_and_nemochonk_default();
     printf("test-spec-hybrid-ngram: ALL TESTS PASSED\n");
     return 0;

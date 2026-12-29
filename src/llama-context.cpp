@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-dev-rows.h"
 #include "llama-ub-rows.h"
 #include "llama-hydra.h"
 #include "llama-head-tiers.h"
@@ -8962,6 +8963,10 @@ void llama_context::layer_inp_dev_alloc() {
     // fall back to a 64-row decode-only buffer only if the full buffer does not fit VRAM headroom.
     const int64_t full_rows    = (int64_t) cparams.n_batch;
     const int64_t compact_rows = (dspine_pipe_mode() > 0 && full_rows > 64) ? 64 : 0;
+    // LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS=1 (default 0): between the two, one ubatch of rows (or N > 64 rows with =N) under the headroom rule of the full buffer.
+    // Only calls of at most that many tokens keep the features on the card; the server cuts its prompt chunks to it (common/dev-rows.h).
+    const char *  ub_rows_e = std::getenv("LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS");
+    const int64_t ub_rows   = llama_dev_rows_ubatch(ub_rows_e != nullptr ? std::atoi(ub_rows_e) : 0, dspine_pipe_mode(), full_rows, cparams.n_ubatch);
 
     auto try_alloc_rows = [&](int64_t rows, int default_headroom_mib, bool log_skip) -> bool {
         ctx_layer_inp_dev.reset();
@@ -9020,7 +9025,12 @@ void llama_context::layer_inp_dev_alloc() {
         return true;
     };
 
-    if (!try_alloc_rows(full_rows, 512, compact_rows == 0)) {
+    if (try_alloc_rows(full_rows, 512, compact_rows == 0)) {
+        // the whole batch
+    } else if (ub_rows > 0 && try_alloc_rows(ub_rows, 512, false)) {
+        LLAMA_LOG_INFO("%s: no room for %" PRId64 " rows, layer_inp_dev holds %" PRId64 " (LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS)\n",
+                __func__, full_rows, ub_rows);
+    } else {
         if (compact_rows == 0 || !try_alloc_rows(compact_rows, 64, true)) {
             cparams.embeddings_layer_inp_dev = false;
             layer_inp_dev     = nullptr;

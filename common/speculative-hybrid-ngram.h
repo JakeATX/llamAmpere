@@ -101,6 +101,21 @@ struct common_spec_hybrid_ngram_params {
         return env_int("LLAMA_SPEC_HYBRID_NGRAM_MAX", 31, 1, SPAN_MAX);
     }
 
+    // Longest span of a server whose slots are deeper than DEEP_CAP_CTX tokens on a card of up to DEEP_CAP_MIB: 15, a verify batch of 16 rows.
+    // LLAMA_SPEC_HYBRID_NGRAM_DEEP_CAP=1 (default 0). The limit is a context length because no scratch belongs to the rounds of 24 and 32 rows alone:
+    // on an SJ-KVaRN 4/4 cache they take the attention route of prompts and its memory. Reported once, near 750K tokens on a 24 GB card under Windows.
+    // Not for recurrent targets (they have limits of their own) and not when LLAMA_SPEC_HYBRID_NGRAM_MAX is set.
+    static constexpr int32_t DEEP_CAP_CTX  = 524288;
+    static constexpr size_t  DEEP_CAP_MIB  = 24576;
+    static constexpr int32_t DEEP_CAP_SPAN = 15;
+    static int32_t deep_cap(int32_t k_max, bool on, bool max_is_set, bool recurrent, int32_t n_ctx_slot, size_t card_mib) {
+        const bool cap = on && !max_is_set && !recurrent && n_ctx_slot > DEEP_CAP_CTX && card_mib > 0 && card_mib <= DEEP_CAP_MIB;
+        return cap ? std::min(k_max, DEEP_CAP_SPAN) : k_max;
+    }
+    static bool deep_cap_enabled() {
+        return env_bool("LLAMA_SPEC_HYBRID_NGRAM_DEEP_CAP", false);
+    }
+
     static bool rs_wide_enabled() {
         return env_bool("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", true);
     }

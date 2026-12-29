@@ -11,6 +11,7 @@ free; `LLAMA_DSPARK_DEV_INJECT=1` skips that check. Both are existing settings.
 | variable | default | what it does |
 |---|---|---|
 | `LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM` | 0 | on a card with at least 23,552 MiB, the headroom is 4x the buffer size, at least 128 MiB and at most the flat 512 MiB, so a small buffer (a few hundred prompt rows) is allocated where the flat rule refused it. Smaller cards, and an explicit `LLAMA_DSPARK_DEV_INJECT_MIN_FREE_MIB`, keep the flat rule |
+| `LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS` | 0 | when the full buffer (`-b` rows) is refused, `1` tries one ubatch of rows (`-ub`) and a number above 64 tries that many rows under the same headroom rule before the 64 rows that only serve decode steps, and the server cuts its prompt chunks to the rows it got. Nothing changes when the full buffer fits, when `1` is set and `-ub` equals `-b` (the default of Muse Glimmer), or with `LLAMA_DSPINE_PIPE=0`. An image or a decision that needs a larger call goes through host copies as before |
 
 It is off by default for every model. The per-architecture defaults table turns it on for `muse-glimmer` (row "Muse
 Glimmer 1.5 30B"); `LLAMA_DSPARK_DEV_INJECT_SCALED_HEADROOM=0` turns it off there, and `LLAMA_ARCH_DEFAULTS=0` drops the
