@@ -10,6 +10,7 @@
 #include "aitvl-mmid-igemm.cuh"
 #include "aitvl-prep-cache.cuh"
 #include "aitvl-splitk.cuh"
+#include "aitvl-verify-3stage.cuh"
 
 #include <cstdint>
 
@@ -75,6 +76,9 @@ void ggml_cuda_aitvl_mul_mat_f32_ex(
         void * scratch, size_t scratch_bytes,
         const aitvl_pc::cache_key * cache_key, cudaStream_t stream) {
     if (ggml_cuda_aitvl_igemm_mul_mat_f32(type, W, X, Y, M, N, K, ldy, scratch, scratch_bytes, /*respect_env=*/true, stream)) {
+        return;
+    }
+    if (ggml_cuda_aitvl_v3s_try_mul_mat_f32(type, W, X, Y, M, N, K, ldy, scratch, scratch_bytes, cache_key, stream)) {
         return;
     }
     switch (type) {
