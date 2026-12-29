@@ -9,7 +9,7 @@
 // the decode MoE expert sum (n_tokens 1..8) in one launch.
 // Matches, as consecutive graph nodes,
 //   [ADD(bank0, bank1)] -> MUL(experts, router weights [1, K, T]) -> PERMUTE(1,0,2,3) -> CONT -> SUM_ROWS -> RESHAPE
-// (the B2 hot/cold bucket form of build_moe_ffn has the ADD; the plain form starts at the MUL; with GGML_CUDA_MOE_REDUCE_SCALE=1
+// (the B2 hot/cold bucket form of build_moe_ffn has the ADD; the plain form starts at the MUL; unless GGML_CUDA_MOE_REDUCE_SCALE=0
 // it may start at a MUL(experts, scale of each expert [1, K, T]) ahead of that one). One thread owns 4
 // output channels of one token and issues all K 16-byte loads of both banks before any arithmetic. Each product is
 // rounded as the MUL kernel rounds it, and the K products are added in the tree reduce_rows_f32 uses with its 32-thread

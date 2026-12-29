@@ -5,6 +5,7 @@
 #include "amp-qkp.cuh"
 #include "amp-rot.cuh"
 #include "ggml-impl.h"
+#include "ggml-defaults.h"
 #include "q8p.cuh"
 
 #include <atomic>
@@ -118,8 +119,8 @@ static __global__ void amp_sjpw_kernel(const amp_sjpw_args a) {
 
 bool ggml_cuda_amp_sjp_wide_on(const int device) {
     static const bool on = [] {
-        const char * e = getenv("GGML_CUDA_AMP_SJP_WIDE"); // off until measured
-        return e && (atoi(e) & 1) != 0;
+        const char * e = getenv("GGML_CUDA_AMP_SJP_WIDE");
+        return e && *e ? (atoi(e) & 1) != 0 : !ggml_defaults_legacy();
     }();
     return on && ggml_cuda_amp_sjp_on(device);
 }
@@ -127,7 +128,7 @@ bool ggml_cuda_amp_sjp_wide_on(const int device) {
 bool ggml_cuda_amp_sjp_wide_query() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_WIDE");
-        return e && (atoi(e) & 2) != 0;
+        return e && *e ? (atoi(e) & 2) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }
