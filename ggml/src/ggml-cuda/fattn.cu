@@ -4049,9 +4049,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return mma_rows_ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
-    // The MMA kernel for K of 576 takes V out of K; the tile kernel reads V by itself.
+    // The MMA kernel for K of 576 takes V out of K; the tile kernel reads V by itself, but only for 4n query heads per KV head.
     if (K->ne[0] == 576 && !ggml_cuda_fattn_v_is_start_of_k(K, V)) {
-        return BEST_FATTN_KERNEL_TILE;
+        return gqa_ratio % 4 == 0 ? BEST_FATTN_KERNEL_TILE : BEST_FATTN_KERNEL_NONE;
     }
 
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
@@ -5921,7 +5921,8 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         }
         return ggml_cuda_flash_attn_ext_sj_kvarn_supported(cc, dst);
     }
-    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+    // one query token on a latent KV head: that launch reads V by itself for any number of query heads
+    return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE || ggml_cuda_amp_attn_mla_fits(device, dst);
 }
 
 namespace {
