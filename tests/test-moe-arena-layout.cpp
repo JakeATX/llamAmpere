@@ -1,5 +1,6 @@
 // Which expert layouts the loader takes into the page-locked expert arena, and what it stores there.
 // A tiny file per case: gate + up + down, gate_up (merged) + down, a file that mixes both, and the sets that stay out.
+// Then where the experts go when the caller's flags put them on a GPU: they stay there when they fit.
 // Without a card nothing can be locked: the load must then report the experts as unlocked and leave them in file pages.
 #include "../src/llama-model-loader.h"
 #include "../src/llama-moe-arena.h"
@@ -36,12 +37,11 @@ static ggml_tensor * new_expert(ggml_context * ctx, const char * proj, int layer
     return t;
 }
 
-static void run(const layout_case & c) {
-    FILE * file = tmpfile();
-    require(file != nullptr, "no temporary file");
-    struct closer { FILE * f; ~closer() { fclose(f); } } close_file{ file };
+struct closer { FILE * f; ~closer() { fclose(f); } };
 
-    ggml_context_ptr src(ggml_init({ 1u << 20, nullptr, false }));
+// writes the experts of the case and returns their size, the tensors stay in src
+static size_t write_file(const layout_case & c, FILE * file, ggml_context_ptr & src) {
+    src.reset(ggml_init({ 1u << 20, nullptr, false }));
     gguf_context_ptr meta(gguf_init_empty());
     gguf_set_val_str(meta.get(), "general.architecture", c.arch);
     gguf_set_val_u32(meta.get(), (std::string(c.arch) + ".block_count").c_str(), (uint32_t) c.layers.size());
@@ -61,6 +61,15 @@ static void run(const layout_case & c) {
     require(gguf_write_to_file_ptr(meta.get(), file, false), "cannot write the file");
     fflush(file);
     rewind(file);
+    return expert_bytes;
+}
+
+static void run(const layout_case & c) {
+    FILE * file = tmpfile();
+    require(file != nullptr, "no temporary file");
+    closer close_file{ file };
+    ggml_context_ptr src;
+    const size_t expert_bytes = write_file(c, file, src);
 
     std::vector<std::string> splits;
     llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_MMAP, false, false, false, nullptr, nullptr);
@@ -132,10 +141,49 @@ static void test_names_and_order() {
     require(!A::order_layer(uneven), "different expert counts");
 }
 
+struct place_case {
+    const char * name;
+    int ngl;                       // of 4 layers and the output
+    std::vector<size_t> gpu_free;  // empty: no GPU
+    std::vector<float> split;      // empty: by free memory
+    const char * to_host;          // override pattern to host memory, or null
+    std::vector<int> in_arena;     // the layers whose experts the arena takes
+};
+
+static void test_place(const place_case & p, bool merged) {
+    const std::vector<const char *> a = { "gate", "up", "down" }, b = { "gate_up", "down" };
+    const layout_case c = { p.name, "gemma4", merged ? std::vector<std::vector<const char *>>{ b, b, b, b } :
+                                                       std::vector<std::vector<const char *>>{ a, a, a, a }, true };
+    FILE * file = tmpfile();
+    require(file != nullptr, "no temporary file");
+    closer close_file{ file };
+    ggml_context_ptr src;
+    write_file(c, file, src);
+
+    const llama_model_tensor_buft_override overrides[] = { { p.to_host, ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
+    std::vector<std::string> splits;
+    // no mapping asked for: the arena turns it on and has to give the choice back
+    llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_NONE, false, false, false, nullptr,
+            p.to_host ? overrides : nullptr);
+    require(loader.use_moe_arena && loader.use_mmap, "no arena to begin with");
+    loader.keep_experts_on_gpu(4, p.ngl, p.gpu_free, p.split.empty() ? nullptr : p.split.data());
+
+    std::vector<int> got;
+    for (int il = 0; il < 4; ++il) {
+        const std::string blk = "blk." + std::to_string(il) + ".ffn_";
+        const bool down  = loader.arena_takes((blk + "down_exps.weight").c_str());
+        const bool other = loader.arena_takes((blk + (merged ? "gate_up_exps.weight" : "gate_exps.weight")).c_str());
+        require(down == other, "a layer is split between the GPU and the arena");
+        if (down) { got.push_back(il); }
+    }
+    require(got == p.in_arena, "wrong layers in the arena");
+    require(loader.use_moe_arena == !p.in_arena.empty() && loader.use_mmap == loader.use_moe_arena, "arena or mapping not switched back");
+}
+
 int main() {
     // the defaults decide: no switch from the caller's environment
 #ifndef _WIN32
-    for (const char * name : { "LLAMA_MOE_ARENA", "LLAMA_MOE_RAM_MIB", "GGML_MOE_CACHE_MTP_SHARED", "GGML_MOE_CACHE_DEVICE" }) { unsetenv(name); }
+    for (const char * name : { "LLAMA_MOE_ARENA", "LLAMA_MOEPLACE", "LLAMA_MOE_RAM_MIB", "GGML_MOE_CACHE_MTP_SHARED", "GGML_MOE_CACHE_DEVICE" }) { unsetenv(name); }
 #endif
     ggml_backend_cpu_reg();
     const std::vector<const char *> three = { "gate", "up", "down" }, merged = { "gate_up", "down" };
@@ -158,6 +206,39 @@ int main() {
     for (const auto & c : cases) {
         try { run(c); } catch (const std::exception & e) { printf("FAIL %s: %s\n", c.name, e.what()); ++failed; }
     }
-    printf("expert arena layouts: %s\n", failed ? "FAIL" : "OK");
+    const size_t GiB = 1ull << 30, room = 3*GiB, none = GiB; // 2 GiB stay free for the context
+    const std::vector<int> all = { 0, 1, 2, 3 };
+    const std::vector<place_case> places = {
+        { "all on the GPU, fits",             99, { room },       {},       nullptr,               {} },
+        { "all on the GPU, exact -ngl",        5, { room },       {},       nullptr,               {} },
+        { "all on the GPU, does not fit",     99, { none },       {},       nullptr,               all },
+        { "no GPU",                           99, {},             {},       nullptr,               all },
+        { "-ngl 0",                            0, { room },       {},       nullptr,               all },
+        { "-ngl 3, fits",                      3, { room },       {},       nullptr,               { 0, 1 } },
+        { "experts sent to host memory",      99, { room },       {},       "ffn_.*_exps",         all },
+        { "experts of two layers to host",    99, { room },       {},       "blk\\.[01]\\.ffn_.*_exps", { 0, 1 } },
+        { "one projection to host",           99, { room },       {},       "blk\\.2\\.ffn_down_exps", { 2 } },
+        { "two GPUs, fits",                   99, { room, room }, {},       nullptr,               {} },
+        { "two GPUs, second one full",        99, { room, none }, { 1, 1 }, nullptr,               all },
+        { "two GPUs, second one not used",    99, { room, none }, { 1, 0 }, nullptr,               {} },
+    };
+    for (const auto & p : places) {
+        for (bool m : { false, true }) {
+            try { test_place(p, m); } catch (const std::exception & e) {
+                printf("FAIL %s (%s): %s\n", p.name, m ? "merged" : "three tensors", e.what()); ++failed;
+            }
+        }
+    }
+#ifndef _WIN32
+    for (const char * off : { "LLAMA_MOE_ARENA=on", "LLAMA_MOEPLACE=0" }) { // both keep the arena as it was
+        const std::string s = off;
+        const std::string name = s.substr(0, s.find('='));
+        setenv(name.c_str(), s.substr(s.find('=') + 1).c_str(), 1);
+        try { test_place({ off, 99, { room }, {}, nullptr, all }, false); } catch (const std::exception & e) { printf("FAIL %s: %s\n", off, e.what()); ++failed; }
+        unsetenv(name.c_str());
+    }
+#endif
+    if (!llama_model_default_params().moe_keep_on_gpu) { printf("FAIL the default does not keep experts on the GPU\n"); ++failed; }
+    printf("expert arena layouts and placement: %s\n", failed ? "FAIL" : "OK");
     return failed ? 1 : 0;
 }

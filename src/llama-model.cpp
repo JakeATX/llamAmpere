@@ -3846,6 +3846,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
+    if (params.moe_keep_on_gpu && ml.use_moe_arena) {
+        std::vector<size_t> gpu_free;
+        for (const auto & dev : devices) {
+            if (ggml_backend_dev_type(dev.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                gpu_free.clear();
+                break;
+            }
+            size_t free, total;
+            ggml_backend_dev_memory(dev.dev, &free, &total);
+            gpu_free.push_back(free);
+        }
+        ml.keep_experts_on_gpu(n_layer_all, n_gpu_layers, gpu_free, tensor_split);
+    }
+
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
@@ -7833,6 +7847,7 @@ llama_model_params llama_model_default_params() {
         /*.sjkv_heads_veto             =*/ false,
         /*.moe_cache_expected          =*/ false,
         /*.compact_draft_moe_mode      =*/ 0,
+        /*.moe_keep_on_gpu             =*/ true,
     };
 
     return result;
