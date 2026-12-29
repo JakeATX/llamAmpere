@@ -409,10 +409,13 @@ int main() {
         CHECK(common_fit_moe_partial_cache(40, 40, false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
         CHECK(common_fit_moe_partial_cache(1, 1, true) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF); // --n-cpu-moe auto
     }
-    { // room for larger prompt batches: off by default, largest size first, the normal reserve always last
+    { // room for larger prompt batches: on by default, largest size first, the normal reserve always last
         using rows = std::vector<uint32_t>;
-        CHECK((common_fit_moe_room_rows(nullptr, nullptr, 4096) == rows{0}));
-        CHECK((common_fit_moe_room_rows("",      nullptr, 4096) == rows{0}));
+        CHECK((common_fit_moe_room_rows(nullptr, nullptr, 4096) == rows{4096, 2048, 1024, 0}));
+        CHECK((common_fit_moe_room_rows("",      nullptr, 4096) == rows{4096, 2048, 1024, 0}));
+        CHECK((common_fit_moe_room_rows(nullptr, nullptr, 2048) == rows{2048, 1024, 0}));
+        CHECK((common_fit_moe_room_rows(nullptr, nullptr, 512)  == rows{0}));
+        CHECK((common_fit_moe_room_rows(nullptr, "512",   4096) == rows{0}));
         CHECK((common_fit_moe_room_rows("0",     nullptr, 4096) == rows{0}));
         CHECK((common_fit_moe_room_rows("512",   nullptr, 4096) == rows{0}));
         CHECK((common_fit_moe_room_rows("4096",  nullptr, 4096) == rows{4096, 2048, 1024, 0}));
@@ -426,9 +429,9 @@ int main() {
         CHECK(llama_context_default_params().n_ubatch_reserve == 0);
     }
     { // room for the whole context beside the expert layers: which rules, in which order
-        const auto off = common_fit_moe_tries({4096, 0}, nullptr), on = common_fit_moe_tries({4096, 0}, "1");
+        const auto off = common_fit_moe_tries({4096, 0}, "0"), on = common_fit_moe_tries({4096, 0}, nullptr);
         CHECK(off.size() == 2 && off[0].room_rows == 4096 && !off[0].full_ctx && off[1].room_rows == 0 && !off[1].full_ctx);
-        CHECK(common_fit_moe_tries({0}, "0").size() == 1 && common_fit_moe_tries({0}, "").size() == 1);
+        CHECK(common_fit_moe_tries({0}, "0").size() == 1 && common_fit_moe_tries({0}, "").size() == 2 && common_fit_moe_tries({0}, "1").size() == 2);
         CHECK(on.size() == 4 && on[0].full_ctx && on[0].room_rows == 4096 && on[1].full_ctx && on[1].room_rows == 0);
         CHECK(!on[2].full_ctx && on[2].room_rows == 4096 && !on[3].full_ctx && on[3].room_rows == 0);
         CHECK(common_fit_moe_need(500, 441, 815, false) == 500);
@@ -451,8 +454,8 @@ int main() {
 
         // Qwen3 30B Q4_K_M with 7,536 MiB free and 40,960 cells: 35 of 48 layers in host RAM leave 738 MiB, the cache still grows by 441
         const card seen = {7536, 784 + 1143 + 217, 358, 441};
-        CHECK(place(seen, nullptr).prefix == 35 && left(seen, 35) == 738 && kept(seen, 35) == 0);
-        CHECK(place(seen, "1").prefix == 37 && place(seen, "1").rule.full_ctx && kept(seen, 37) == 441);
+        CHECK(place(seen, "0").prefix == 35 && left(seen, 35) == 738 && kept(seen, 35) == 0);
+        CHECK(place(seen, nullptr).prefix == 37 && place(seen, nullptr).rule.full_ctx && kept(seen, 37) == 441);
 
         int same = 0, more = 0, plain = 0;
         for (size_t free = 1000; free <= 24000; free += 97) {
@@ -460,25 +463,25 @@ int main() {
                 card c = seen;
                 c.free = free;
                 c.growth = growth;
-                const auto today = place(c, nullptr), with = place(c, "1");
-                CHECK((today.prefix > 0) == (with.prefix > 0));    // it starts wherever it starts today
-                CHECK(with.prefix >= today.prefix);                // only expert layers give way
-                if (today.prefix == 0) {
+                const auto without = place(c, "0"), with = place(c, nullptr);
+                CHECK((without.prefix > 0) == (with.prefix > 0));    // it starts wherever it starts without the rule
+                CHECK(with.prefix >= without.prefix);                // only expert layers give way
+                if (without.prefix == 0) {
                     continue;
                 }
-                CHECK(kept(c, with.prefix) >= kept(c, today.prefix)); // never less of the context on the card
+                CHECK(kept(c, with.prefix) >= kept(c, without.prefix)); // never less of the context on the card
                 if (with.rule.full_ctx) {
                     CHECK(kept(c, with.prefix) == int64_t(growth) || growth == 0);
                     CHECK(with.prefix < c.n_layers);
                 } else {
-                    CHECK(with.prefix == today.prefix);            // no room for all of it: as today
+                    CHECK(with.prefix == without.prefix);            // no room for all of it: the plain placement
                     plain++;
                 }
-                if (growth == 0 || kept(c, today.prefix) == int64_t(growth)) {
-                    CHECK(with.prefix == today.prefix);            // it fits already: the same placement
+                if (growth == 0 || kept(c, without.prefix) == int64_t(growth)) {
+                    CHECK(with.prefix == without.prefix);            // it fits already: the same placement
                     same++;
                 }
-                more += with.prefix > today.prefix;
+                more += with.prefix > without.prefix;
             }
         }
         CHECK(same > 0 && more > 0 && plain > 0);
