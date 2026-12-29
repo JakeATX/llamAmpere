@@ -2139,21 +2139,114 @@ static __global__ void __launch_bounds__(256) k_ait175v_enc_lin(
     }
 }
 
-int aitvl_cuda_encode_tensor_ex(
+struct AitvlEncCache {
+    bool initialized = false;
+    bool has_cw = false;
+    bool allow_href = true;
+    bool has_h_ldlq = false;
+    bool has_full_U = false;
+    int64_t cap_M = 0;
+    int64_t K = 0;
+    int B_blk = 0;
+    int n_blk_h = 0;
+    int n_seg = 1;
+    size_t sb = 0;
+    size_t h_blk_floats = 0;
+    std::vector<float> col_w;
+    std::vector<float> h_blocks;
+
+    float * d_x = nullptr, * d_cw = nullptr, * d_sc = nullptr;
+    float * d_H = nullptr, * d_H_all = nullptr, * d_U = nullptr, * d_E = nullptr;
+    float * d_Yfull = nullptr, * d_blk_buf = nullptr, * d_sc_fb = nullptr, * d_yblk = nullptr;
+    double * d_num = nullptr, * d_den = nullptr;
+    uint8_t * d_w = nullptr;
+
+    uint16_t * d_bp_p = nullptr; size_t bp_p_bytes = 0;
+    uint8_t  * d_bp_b = nullptr; size_t bp_b_bytes = 0;
+    uint8_t  * d_bp   = nullptr; size_t bp_bytes   = 0;
+    float    * d_dp   = nullptr; size_t dp_bytes   = 0;
+
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+
+    ~AitvlEncCache() {
+        if (ev0) cudaEventDestroy(ev0);
+        if (ev1) cudaEventDestroy(ev1);
+        cudaFree(d_x); cudaFree(d_cw); cudaFree(d_sc); cudaFree(d_w);
+        cudaFree(d_H); cudaFree(d_H_all); cudaFree(d_U); cudaFree(d_E);
+        cudaFree(d_Yfull); cudaFree(d_blk_buf); cudaFree(d_sc_fb); cudaFree(d_yblk);
+        cudaFree(d_num); cudaFree(d_den);
+        cudaFree(d_bp_p); cudaFree(d_bp_b); cudaFree(d_bp); cudaFree(d_dp);
+    }
+
+    bool ensure_bp_p(size_t bytes) {
+        if (bytes <= bp_p_bytes) return true;
+        cudaFree(d_bp_p); d_bp_p = nullptr; bp_p_bytes = 0;
+        if (cudaMalloc(&d_bp_p, bytes) != cudaSuccess) return false;
+        bp_p_bytes = bytes; return true;
+    }
+    bool ensure_bp_b(size_t bytes) {
+        if (bytes <= bp_b_bytes) return true;
+        cudaFree(d_bp_b); d_bp_b = nullptr; bp_b_bytes = 0;
+        if (cudaMalloc(&d_bp_b, bytes) != cudaSuccess) return false;
+        bp_b_bytes = bytes; return true;
+    }
+    bool ensure_bp(size_t bytes) {
+        if (bytes <= bp_bytes) return true;
+        cudaFree(d_bp); d_bp = nullptr; bp_bytes = 0;
+        if (cudaMalloc(&d_bp, bytes) != cudaSuccess) return false;
+        bp_bytes = bytes; return true;
+    }
+    bool ensure_dp(size_t bytes) {
+        if (bytes <= dp_bytes) return true;
+        cudaFree(d_dp); d_dp = nullptr; dp_bytes = 0;
+        if (cudaMalloc(&d_dp, bytes) != cudaSuccess) return false;
+        dp_bytes = bytes; return true;
+    }
+};
+
+static int aitvl_cuda_encode_tensor_ex_impl(
         ggml_type type,
         const float * W_host, int64_t M, int64_t K,
         const ai4_v3_hess_plan * plan,
         const float * pis_host,
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
-        float * elapsed_ms) {
+        float * elapsed_ms,
+        AitvlEncCache * cache) {
     const size_t sb = ggml_aitvl_slab_nbytes(type, K);
     if (!W_host || !dst_host || sb == 0 || M <= 0 || (M % AITVL_SLAB_ROWS) != 0) return 1;
     if (dst_nbytes != (size_t) (M / AITVL_SLAB_ROWS) * sb) return 2;
 
-    std::vector<float> col_w;
-    const bool has_cw = aitvl_extract_col_weights(plan, K, col_w);
-    const float * cw_h = has_cw ? col_w.data() : nullptr;
+    const int fmt_id = (type == GGML_TYPE_AIT175V) ? 0
+                     : (type == GGML_TYPE_AIT2V)   ? 1
+                     : (type == GGML_TYPE_AIT25V)  ? 2
+                     : (type == GGML_TYPE_AIT3V)   ? 3
+                     : (type == GGML_TYPE_AIT35V)  ? 4 : -1;
+    if (fmt_id < 0) return -1;
+
+    const int n_seg = (type == GGML_TYPE_AIT25V) ? ggml_ait25v_n_seg(K) : 1;
+    const int B_blk = (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) ? 256 : ggml_aitvl_ring_k(K);
+    const int n_blk_h = (int) (K / B_blk);
+
+    AitvlEncCache local_cache;
+    AitvlEncCache & c = cache ? *cache : local_cache;
+    if (!c.initialized) {
+        c.K = K;
+        c.B_blk = B_blk;
+        c.n_blk_h = n_blk_h;
+        c.n_seg = n_seg;
+        c.sb = sb;
+        c.h_blk_floats = (size_t) B_blk * (size_t) B_blk;
+        c.has_cw = aitvl_extract_col_weights(plan, K, c.col_w);
+        c.allow_href = (std::getenv("AMP_AITVL_NO_HREFINE") == nullptr || std::atoi(std::getenv("AMP_AITVL_NO_HREFINE")) == 0);
+        c.has_h_ldlq = c.allow_href && opts.use_ldlq && plan != nullptr && aitvl_build_h_blocks(plan, K, B_blk, c.h_blocks);
+        c.has_full_U = c.has_h_ldlq && !plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K && n_blk_h > 1;
+        c.initialized = true;
+    }
+    const float * cw_h = c.has_cw ? c.col_w.data() : nullptr;
+    const bool has_h_ldlq = c.has_h_ldlq && c.allow_href && opts.use_ldlq;
+    const bool has_full_U = has_h_ldlq && c.has_full_U;
+    const bool is_ring_fmt = (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V);
 
     // Rotate input matrix on host (fast OpenMP-friendly FWHT256).
     std::vector<float> x_rot((size_t) M * (size_t) K);
@@ -2163,15 +2256,14 @@ int aitvl_cuda_encode_tensor_ex(
         float tmp[256];
         for (int64_t b = 0; b < K / 256; ++b) {
             for (int i = 0; i < 256; ++i) {
-                const int64_t c = b * 256 + i;
-                tmp[i] = pis_host ? wr[c] * ((pis_host[c] != 0.0f) ? (1.0f / pis_host[c]) : 1.0f) : wr[c];
+                const int64_t col = b * 256 + i;
+                tmp[i] = pis_host ? wr[col] * ((pis_host[col] != 0.0f) ? (1.0f / pis_host[col]) : 1.0f) : wr[col];
             }
             aitvl_enc_rot256_h(tmp, xr + b * 256);
         }
     }
 
     // Build initial scales (per-row for AIT2V/AIT3V/AIT35V, per-2048-segment for AIT25V).
-    const int n_seg = (type == GGML_TYPE_AIT25V) ? ggml_ait25v_n_seg(K) : 1;
     std::vector<float> d_init((size_t) M * (size_t) n_seg, 0.0f);
     const float def_unit = (type == GGML_TYPE_AIT2V)  ? AIT2V_DEFAULT_UNIT
                          : (type == GGML_TYPE_AIT25V) ? AIT25V_DEFAULT_UNIT
@@ -2192,75 +2284,101 @@ int aitvl_cuda_encode_tensor_ex(
         }
     }
 
-    const int fmt_id = (type == GGML_TYPE_AIT175V) ? 0
-                     : (type == GGML_TYPE_AIT2V)   ? 1
-                     : (type == GGML_TYPE_AIT25V)  ? 2
-                     : (type == GGML_TYPE_AIT3V)   ? 3
-                     : (type == GGML_TYPE_AIT35V)  ? 4 : -1;
-    if (fmt_id < 0) return -1;
-
-    const int B_blk = (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) ? 256 : ggml_aitvl_ring_k(K);
-    const int n_blk_h = (int) (K / B_blk);
-    std::vector<float> h_blocks;
-    const bool allow_href = (std::getenv("AMP_AITVL_NO_HREFINE") == nullptr || std::atoi(std::getenv("AMP_AITVL_NO_HREFINE")) == 0);
-    const bool has_h_ldlq = allow_href && opts.use_ldlq && plan != nullptr && aitvl_build_h_blocks(plan, K, B_blk, h_blocks);
-    const bool has_full_U = has_h_ldlq && !plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K && n_blk_h > 1;
-    const bool is_ring_fmt = (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V);
-
-    cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0); cudaEventCreate(&ev1);
-    cudaEventRecord(ev0);
-
-    float * d_x = nullptr, * d_cw = nullptr, * d_sc = nullptr;
-    float * d_H = nullptr, * d_U = nullptr, * d_E = nullptr, * d_Yfull = nullptr, * d_blk_buf = nullptr, * d_sc_fb = nullptr;
-    double * d_num = nullptr, * d_den = nullptr;
-    uint8_t * d_w = nullptr;
     int rc = 0;
-    const size_t h_blk_floats = (size_t) B_blk * (size_t) B_blk;
+    const size_t h_blk_floats = c.h_blk_floats;
     const int64_t mb = M * (int64_t) B_blk;
-    float * d_yblk = nullptr;
     auto cu_ok = [&](cudaError_t e) { if (e != cudaSuccess) { rc = -10; return false; } return true; };
 
-    if (!cu_ok(cudaMalloc(&d_x, x_rot.size() * sizeof(float))) ||
-        !cu_ok(cudaMalloc(&d_sc, d_init.size() * sizeof(float))) ||
-        !cu_ok(cudaMalloc(&d_w, dst_nbytes)) ||
-        !cu_ok(cudaMemset(d_w, 0, dst_nbytes)) ||
-        !cu_ok(cudaMemcpy(d_x, x_rot.data(), x_rot.size() * sizeof(float), cudaMemcpyHostToDevice)) ||
-        !cu_ok(cudaMemcpy(d_sc, d_init.data(), d_init.size() * sizeof(float), cudaMemcpyHostToDevice))) {
-        goto done;
+    float * d_x = nullptr, * d_cw = nullptr, * d_sc = nullptr;
+    float * d_U = nullptr, * d_E = nullptr, * d_Yfull = nullptr, * d_blk_buf = nullptr, * d_sc_fb = nullptr;
+    double * d_num = nullptr, * d_den = nullptr;
+    uint8_t * d_w = nullptr;
+    float * d_yblk = nullptr;
+
+    if (!c.ev0) { if (!cu_ok(cudaEventCreate(&c.ev0)) || !cu_ok(cudaEventCreate(&c.ev1))) goto done; }
+    cudaEventRecord(c.ev0);
+
+    if (c.cap_M < M) {
+        const size_t cap_x = (size_t) M * (size_t) K;
+        const size_t cap_sc = (size_t) M * (size_t) n_seg;
+        const size_t cap_w = (size_t) (M / AITVL_SLAB_ROWS) * sb;
+        cudaFree(c.d_x); c.d_x = nullptr;
+        cudaFree(c.d_sc); c.d_sc = nullptr;
+        cudaFree(c.d_w); c.d_w = nullptr;
+        if (!cu_ok(cudaMalloc(&c.d_x, cap_x * sizeof(float))) ||
+            !cu_ok(cudaMalloc(&c.d_sc, cap_sc * sizeof(float))) ||
+            !cu_ok(cudaMalloc(&c.d_w, cap_w))) {
+            goto done;
+        }
+        if (has_h_ldlq) {
+            cudaFree(c.d_Yfull); c.d_Yfull = nullptr;
+            cudaFree(c.d_blk_buf); c.d_blk_buf = nullptr;
+            cudaFree(c.d_sc_fb); c.d_sc_fb = nullptr;
+            cudaFree(c.d_num); c.d_num = nullptr;
+            cudaFree(c.d_den); c.d_den = nullptr;
+            cudaFree(c.d_yblk); c.d_yblk = nullptr;
+            if (!cu_ok(cudaMalloc(&c.d_Yfull, cap_x * sizeof(float))) ||
+                !cu_ok(cudaMalloc(&c.d_blk_buf, (size_t) M * (size_t) B_blk * sizeof(float))) ||
+                !cu_ok(cudaMalloc(&c.d_sc_fb, cap_sc * sizeof(float))) ||
+                !cu_ok(cudaMalloc(&c.d_num, cap_sc * sizeof(double))) ||
+                !cu_ok(cudaMalloc(&c.d_den, cap_sc * sizeof(double))) ||
+                !cu_ok(cudaMalloc(&c.d_yblk, (size_t) M * (size_t) B_blk * sizeof(float)))) {
+                goto done;
+            }
+            if (has_full_U) {
+                cudaFree(c.d_E); c.d_E = nullptr;
+                if (!cu_ok(cudaMalloc(&c.d_E, cap_x * sizeof(float)))) {
+                    goto done;
+                }
+            }
+        }
+        c.cap_M = M;
     }
-    if (cw_h) {
-        if (!cu_ok(cudaMalloc(&d_cw, (size_t) K * sizeof(float))) ||
-            !cu_ok(cudaMemcpy(d_cw, cw_h, (size_t) K * sizeof(float), cudaMemcpyHostToDevice))) {
+    if (cw_h && !c.d_cw) {
+        if (!cu_ok(cudaMalloc(&c.d_cw, (size_t) K * sizeof(float))) ||
+            !cu_ok(cudaMemcpy(c.d_cw, cw_h, (size_t) K * sizeof(float), cudaMemcpyHostToDevice))) {
+            goto done;
+        }
+    }
+    if (has_h_ldlq && !c.d_H_all) {
+        if (!cu_ok(cudaMalloc(&c.d_H_all, c.h_blocks.size() * sizeof(float))) ||
+            !cu_ok(cudaMemcpy(c.d_H_all, c.h_blocks.data(), c.h_blocks.size() * sizeof(float), cudaMemcpyHostToDevice))) {
+            goto done;
+        }
+    }
+    if (has_full_U && !c.d_U) {
+        if (!cu_ok(cudaMalloc(&c.d_U, (size_t) K * (size_t) K * sizeof(float))) ||
+            !cu_ok(cudaMemcpy(c.d_U, plan->U_rot.data(), (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice))) {
             goto done;
         }
     }
 
+    if (!cu_ok(cudaMemset(c.d_w, 0, dst_nbytes)) ||
+        !cu_ok(cudaMemcpy(c.d_x, x_rot.data(), x_rot.size() * sizeof(float), cudaMemcpyHostToDevice)) ||
+        !cu_ok(cudaMemcpy(c.d_sc, d_init.data(), d_init.size() * sizeof(float), cudaMemcpyHostToDevice))) {
+        goto done;
+    }
     if (has_h_ldlq) {
-        const size_t h_blk_floats = (size_t) B_blk * (size_t) B_blk;
-        if (!cu_ok(cudaMalloc(&d_H, h_blk_floats * sizeof(float))) ||
-            !cu_ok(cudaMalloc(&d_Yfull, x_rot.size() * sizeof(float))) ||
-            !cu_ok(cudaMalloc(&d_blk_buf, (size_t) M * (size_t) B_blk * sizeof(float))) ||
-            !cu_ok(cudaMalloc(&d_sc_fb, d_init.size() * sizeof(float))) ||
-            !cu_ok(cudaMalloc(&d_num, d_init.size() * sizeof(double))) ||
-            !cu_ok(cudaMalloc(&d_den, d_init.size() * sizeof(double))) ||
-            !cu_ok(cudaMemcpy(d_Yfull, d_x, x_rot.size() * sizeof(float), cudaMemcpyDeviceToDevice)) ||
-            !cu_ok(cudaMemcpy(d_sc_fb, d_sc, d_init.size() * sizeof(float), cudaMemcpyDeviceToDevice))) {
+        if (!cu_ok(cudaMemcpy(c.d_Yfull, c.d_x, x_rot.size() * sizeof(float), cudaMemcpyDeviceToDevice)) ||
+            !cu_ok(cudaMemcpy(c.d_sc_fb, c.d_sc, d_init.size() * sizeof(float), cudaMemcpyDeviceToDevice))) {
             goto done;
         }
-        if (has_full_U) {
-            if (!cu_ok(cudaMalloc(&d_U, (size_t) K * (size_t) K * sizeof(float))) ||
-                !cu_ok(cudaMalloc(&d_E, x_rot.size() * sizeof(float))) ||
-                !cu_ok(cudaMemset(d_E, 0, x_rot.size() * sizeof(float))) ||
-                !cu_ok(cudaMemcpy(d_U, plan->U_rot.data(), (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice))) {
-                goto done;
-            }
+        if (has_full_U && !cu_ok(cudaMemset(c.d_E, 0, x_rot.size() * sizeof(float)))) {
+            goto done;
         }
     }
+
+    d_x = c.d_x; d_cw = c.d_cw; d_sc = c.d_sc;
+    d_U = c.d_U; d_E = c.d_E; d_Yfull = c.d_Yfull; d_blk_buf = c.d_blk_buf; d_sc_fb = c.d_sc_fb;
+    d_num = c.d_num; d_den = c.d_den;
+    d_w = c.d_w;
+    d_yblk = c.d_yblk;
 
     // Helper lambdas for H-refinement, decoding a block, and exact H-weighted scale refit.
     {
+        auto h_blk_ptr = [&](int blk) -> const float * { return c.d_H_all + (size_t) blk * h_blk_floats; };
         auto launch_h_refine = [&](int blk, const float * d_Yb, int n_sweeps) -> bool {
+            const float * d_H = h_blk_ptr(blk);
             if (fmt_id == 0) {
                 k_ait175v_h_refine_blk<<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
             } else if (fmt_id == 1) {
@@ -2301,31 +2419,28 @@ int aitvl_cuda_encode_tensor_ex(
                 const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
                 const int n_steps = (int) (K / 4);
                 const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / ((int64_t) n_steps * M_BEAM * 3)) & ~15LL));
-                uint16_t * d_bp_p = nullptr; uint8_t * d_bp_b = nullptr;
-                if (cu_ok(cudaMalloc(&d_bp_p, (size_t) chunk * n_steps * M_BEAM * sizeof(uint16_t))) &&
-                    cu_ok(cudaMalloc(&d_bp_b, (size_t) chunk * n_steps * M_BEAM * sizeof(uint8_t)))) {
+                if (c.ensure_bp_p((size_t) chunk * n_steps * M_BEAM * sizeof(uint16_t)) &&
+                    c.ensure_bp_b((size_t) chunk * n_steps * M_BEAM * sizeof(uint8_t))) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nr, 256, smem>>>(
-                            d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, nr, (int) K, d_bp_p, d_bp_b);
+                            d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, nr, (int) K, c.d_bp_p, c.d_bp_b);
                         if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
                     }
-                }
-                cudaFree(d_bp_p); cudaFree(d_bp_b);
+                } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT25V) {
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const size_t bp_per_row = (size_t) n_blk * (size_t) steps * 2048u;
                 const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / (int64_t) bp_per_row) & ~15LL));
-                uint8_t * d_bp = nullptr;
-                if (cu_ok(cudaMalloc(&d_bp, (size_t) chunk * bp_per_row))) {
+                if (c.ensure_bp((size_t) chunk * bp_per_row)) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         if (R == 512) {
-                            k_ait25v_enc_tb<512><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, d_bp, nr, (int) K, n_seg, only_blk);
+                            k_ait25v_enc_tb<512><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, c.d_bp, nr, (int) K, n_seg, only_blk);
                         } else {
-                            k_ait25v_enc_tb<256><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, d_bp, nr, (int) K, n_seg, only_blk);
+                            k_ait25v_enc_tb<256><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, c.d_bp, nr, (int) K, n_seg, only_blk);
                         }
                         if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
                     }
@@ -2333,26 +2448,24 @@ int aitvl_cuda_encode_tensor_ex(
                         k_ait25v_refit_scales<<<(int) ((M * n_seg + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K, n_seg);
                         cu_ok(cudaGetLastError());
                     }
-                }
-                cudaFree(d_bp);
+                } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT3V) {
                 constexpr int M_BEAM = 256, T_PER_P = 4, NC = M_BEAM * T_PER_P;
                 const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
                 const int R = B_blk, n_blk = (int) (K / R), n_steps = R / 4;
                 const size_t bp_per_row = (size_t) n_blk * (size_t) n_steps * M_BEAM * 3u;
                 const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / (int64_t) bp_per_row) & ~15LL));
-                uint16_t * d_bp_p = nullptr; uint8_t * d_bp_b = nullptr;
-                if (cu_ok(cudaMalloc(&d_bp_p, (size_t) chunk * n_blk * n_steps * M_BEAM * sizeof(uint16_t))) &&
-                    cu_ok(cudaMalloc(&d_bp_b, (size_t) chunk * n_blk * n_steps * M_BEAM * sizeof(uint8_t)))) {
+                if (c.ensure_bp_p((size_t) chunk * n_blk * n_steps * M_BEAM * sizeof(uint16_t)) &&
+                    c.ensure_bp_b((size_t) chunk * n_blk * n_steps * M_BEAM * sizeof(uint8_t))) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         if (R == 512) {
                             k_ait3v_enc_tb<512, M_BEAM, T_PER_P><<<nr * n_blk, 256, smem>>>(
-                                d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, d_bp_p, d_bp_b, nr, (int) K, only_blk);
+                                d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K, only_blk);
                         } else {
                             k_ait3v_enc_tb<256, M_BEAM, T_PER_P><<<nr * n_blk, 256, smem>>>(
-                                d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, d_bp_p, d_bp_b, nr, (int) K, only_blk);
+                                d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K, only_blk);
                         }
                         if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
                     }
@@ -2360,21 +2473,19 @@ int aitvl_cuda_encode_tensor_ex(
                         k_ait3v_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
                         cu_ok(cudaGetLastError());
                     }
-                }
-                cudaFree(d_bp_p); cudaFree(d_bp_b);
+                } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT35V) {
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const size_t bp_per_row = (size_t) n_blk * (size_t) steps * 2048u;
                 const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, ((512LL << 20) / (int64_t) bp_per_row) & ~15LL));
-                uint8_t * d_bp = nullptr;
-                if (cu_ok(cudaMalloc(&d_bp, (size_t) chunk * bp_per_row))) {
+                if (c.ensure_bp((size_t) chunk * bp_per_row)) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         if (R == 512) {
-                            k_ait35v_enc_tb<512><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, d_bp, nr, (int) K, only_blk);
+                            k_ait35v_enc_tb<512><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp, nr, (int) K, only_blk);
                         } else {
-                            k_ait35v_enc_tb<256><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, d_bp, nr, (int) K, only_blk);
+                            k_ait35v_enc_tb<256><<<nr * n_blk, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp, nr, (int) K, only_blk);
                         }
                         if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
                     }
@@ -2382,8 +2493,7 @@ int aitvl_cuda_encode_tensor_ex(
                         k_ait35v_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
                         cu_ok(cudaGetLastError());
                     }
-                }
-                cudaFree(d_bp);
+                } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT175V) {
                 constexpr size_t S = 1u << (AIT175V_L_BITS - 3);
                 const size_t n_steps = (size_t) (K / 4);
@@ -2395,18 +2505,14 @@ int aitvl_cuda_encode_tensor_ex(
                     rc = -20;
                 } else {
                     const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(M, budget / (int64_t) row_scratch));
-                    uint8_t * d_bp = nullptr;
-                    float   * d_dp = nullptr;
-                    if (cu_ok(cudaMalloc(&d_bp, (size_t) chunk * bp_per_row)) &&
-                        cu_ok(cudaMalloc(&d_dp, (size_t) chunk * dp_per_row))) {
+                    if (c.ensure_bp((size_t) chunk * bp_per_row) &&
+                        c.ensure_dp((size_t) chunk * dp_per_row)) {
                         for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                             const int nr = (int) std::min<int64_t>(chunk, M - r0);
-                            k_ait175v_enc_lin<<<nr, 256>>>(d_x, d_cw, d_sc, d_w, d_bp, d_dp, (int) M, (int) K, (int) r0);
+                            k_ait175v_enc_lin<<<nr, 256>>>(d_x, d_cw, d_sc, d_w, c.d_bp, c.d_dp, (int) M, (int) K, (int) r0);
                             if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
                         }
-                    }
-                    cudaFree(d_bp);
-                    cudaFree(d_dp);
+                    } else { rc = -10; }
                 }
             }
             return rc == 0;
@@ -2415,8 +2521,6 @@ int aitvl_cuda_encode_tensor_ex(
         if (!has_h_ldlq) {
             launch_init_encode(-1);
         } else {
-            if (!cu_ok(cudaMalloc(&d_yblk, (size_t) mb * sizeof(float)))) goto done;
-
             // For linear streams or diag-only rings, run full initial Viterbi first.
             if (!is_ring_fmt || !has_full_U) {
                 if (!launch_init_encode(-1)) { goto done; }
@@ -2430,7 +2534,6 @@ int aitvl_cuda_encode_tensor_ex(
             // Outer block-LDLQ loop (exact inter-block U_rot feedback + intra-block H_b trellis refinement).
             for (int blk = 0; blk < n_blk_h && rc == 0; ++blk) {
                 const int k0 = blk * B_blk;
-                if (!cu_ok(cudaMemcpy(d_H, h_blocks.data() + (size_t) blk * h_blk_floats, h_blk_floats * sizeof(float), cudaMemcpyHostToDevice))) break;
                 if (has_full_U && blk > 0) {
                     const dim3 fb_g((unsigned) ((B_blk + 15) / 16), (unsigned) ((M + 15) / 16));
                     const dim3 fb_b(16, 16);
@@ -2464,11 +2567,10 @@ int aitvl_cuda_encode_tensor_ex(
                 for (int blk = 0; blk < n_blk_h && rc == 0; ++blk) {
                     const int k0 = blk * B_blk;
                     const int seg = (type == GGML_TYPE_AIT25V) ? (k0 / AIT25V_K_SEG) : 0;
-                    if (!cu_ok(cudaMemcpy(d_H, h_blocks.data() + (size_t) blk * h_blk_floats, h_blk_floats * sizeof(float), cudaMemcpyHostToDevice))) break;
                     if (!launch_dec_blk(blk, /*scaled=*/false)) break;
                     k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_Yfull, d_yblk, (int) M, (int) K, k0, B_blk);
                     if (!cu_ok(cudaGetLastError())) break;
-                    k_aitvl_h_scale_acc<<<(int) M, 256>>>(d_blk_buf, d_yblk, d_H, d_num, d_den, (int) M, B_blk, seg, n_seg);
+                    k_aitvl_h_scale_acc<<<(int) M, 256>>>(d_blk_buf, d_yblk, h_blk_ptr(blk), d_num, d_den, (int) M, B_blk, seg, n_seg);
                     if (!cu_ok(cudaGetLastError())) break;
                 }
                 if (rc != 0) break;
@@ -2477,7 +2579,6 @@ int aitvl_cuda_encode_tensor_ex(
                 if (pr == 0) {
                     for (int blk = 0; blk < n_blk_h && rc == 0; ++blk) {
                         const int k0 = blk * B_blk;
-                        if (!cu_ok(cudaMemcpy(d_H, h_blocks.data() + (size_t) blk * h_blk_floats, h_blk_floats * sizeof(float), cudaMemcpyHostToDevice))) break;
                         if (has_full_U && blk > 0) {
                             const dim3 fb_g((unsigned) ((B_blk + 15) / 16), (unsigned) ((M + 15) / 16));
                             const dim3 fb_b(16, 16);
@@ -2498,8 +2599,6 @@ int aitvl_cuda_encode_tensor_ex(
                     }
                 }
             }
-            cudaFree(d_yblk);
-            d_yblk = nullptr;
         }
     }
 
@@ -2508,15 +2607,23 @@ int aitvl_cuda_encode_tensor_ex(
     }
 
 done:
-    cudaFree(d_yblk);
-    cudaEventRecord(ev1);
-    cudaEventSynchronize(ev1);
-    if (elapsed_ms) cudaEventElapsedTime(elapsed_ms, ev0, ev1);
-    cudaEventDestroy(ev0); cudaEventDestroy(ev1);
-    cudaFree(d_x); cudaFree(d_cw); cudaFree(d_sc); cudaFree(d_w);
-    cudaFree(d_H); cudaFree(d_U); cudaFree(d_E); cudaFree(d_Yfull); cudaFree(d_blk_buf); cudaFree(d_sc_fb);
-    cudaFree(d_num); cudaFree(d_den);
+    if (c.ev0 && c.ev1) {
+        cudaEventRecord(c.ev1);
+        cudaEventSynchronize(c.ev1);
+        if (elapsed_ms) cudaEventElapsedTime(elapsed_ms, c.ev0, c.ev1);
+    }
     return rc;
+}
+
+int aitvl_cuda_encode_tensor_ex(
+        ggml_type type,
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms) {
+    return aitvl_cuda_encode_tensor_ex_impl(type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, nullptr);
 }
 
 int aitvl_cuda_encode_twosided(
@@ -2548,6 +2655,7 @@ int aitvl_cuda_encode_twosided(
     int rc = 0;
     float total_ms = 0.0f;
     std::vector<float> X_blk, Q;
+    AitvlEncCache enc_cache;
     if (cudaMalloc(&d_X, (size_t) M * (size_t) K * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess ||
@@ -2572,8 +2680,8 @@ int aitvl_cuda_encode_twosided(
             sub_opts.row_w_len = 0;
         }
         float blk_ms = 0.0f;
-        rc = aitvl_cuda_encode_tensor_ex(type, X_blk.data(), nr, K, col_plan, nullptr, sub_opts,
-                                         dst_blk, (size_t) (nr / AITVL_SLAB_ROWS) * sb, &blk_ms);
+        rc = aitvl_cuda_encode_tensor_ex_impl(type, X_blk.data(), nr, K, col_plan, nullptr, sub_opts,
+                                              dst_blk, (size_t) (nr / AITVL_SLAB_ROWS) * sb, &blk_ms, &enc_cache);
         total_ms += blk_ms;
         if (rc != 0 || r_next >= M) break;
         Q.resize((size_t) nr * (size_t) K);
