@@ -183,6 +183,34 @@ int main() {
     }
 
     {
+        // 28 layers of 512 experts in tiers, the first tier with 2 experts per layer in a type that no other tier has: 56 experts, a pool needs 64
+        const std::vector<common_moe_cache_fit_device_input> devices = {
+            {0, 860, 20*1024*(int64_t)MiB, 4*1024*MiB},
+        };
+        std::vector<common_moe_cache_fit_shape_input> tiers;
+        for (int il = 0; il < 28; ++il) {
+            tiers.push_back(shape(GGML_TYPE_MXFP4, 2*MiB,   2*2*MiB, MiB/2, 64*2*MiB));
+            tiers.push_back(shape(GGML_TYPE_AIT3V,   MiB, 300*MiB,   MiB/4, 64*MiB));
+            tiers.push_back(shape(GGML_TYPE_AIT2V,   MiB, 210*MiB,   MiB/4, 64*MiB));
+        }
+        const common_moe_cache_fit_result result = common_moe_cache_plan_fit(devices, tiers, 0, 0, 1);
+        expect(result.feasible, "a tier with too few experts for a pool must fall out of the cache, not the model");
+        expect(result.minimum_device_bytes == 128*MiB + MiB/4, "a tier outside the cache needs no pool and no scratch");
+        expect(result.expert_bytes == (size_t) 28*514*MiB, "a tier outside the cache still counts as expert weights");
+
+        std::vector<common_moe_cache_fit_shape_input> unsupported = tiers;
+        unsupported[0].cacheable = false;
+        expect(!common_moe_cache_plan_fit(devices, unsupported, 0, 0, 1).feasible, "a type the cache cannot hold still rejects the placement");
+
+        // the small pool is a large part of the experts: refused as before
+        const std::vector<common_moe_cache_fit_shape_input> half = {
+            shape(GGML_TYPE_MXFP4, 2*MiB,  60*2*MiB, MiB/2, 64*2*MiB),
+            shape(GGML_TYPE_AIT3V,   MiB, 128*MiB,   MiB/4, 64*MiB),
+        };
+        expect(!common_moe_cache_plan_fit(devices, half, 0, 0, 1).feasible, "a large part of the experts outside the cache rejects the placement");
+    }
+
+    {
         const std::vector<common_moe_cache_fit_device_input> devices = {
             {0, 860, 16*(int64_t)MiB, MiB},
         };

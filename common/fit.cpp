@@ -574,8 +574,10 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
 
     size_t scratch_bytes = 0;
     size_t supported_bytes = 0;
+    size_t small_bytes = 0; // pools with fewer experts than the cache needs slots
     for (const common_moe_cache_fit_pool & pool : pools) {
         if (pool.tensor_bytes < pool.pool_bytes) {
+            small_bytes += pool.tensor_bytes;
             continue;
         }
         supported_bytes += pool.tensor_bytes;
@@ -585,6 +587,12 @@ common_moe_cache_fit_result common_moe_cache_plan_fit(
         result.reason = "no routed expert shape is cacheable";
         LOG_INF("%s: MoE cache fit: %s\n", __func__, result.reason.c_str());
         return result;
+    }
+    // The cache leaves out such a pool alone. A few experts (a small tier of a type of its own) must not cost the others their cache
+    if (small_bytes > 0 && small_bytes <= result.expert_bytes/20) {
+        LOG_INF("%s: MoE cache fit: %.1f MiB of routed experts in types with too few experts for a pool stay out of the cache\n",
+                __func__, small_bytes/1048576.0);
+        supported_bytes += small_bytes;
     }
     if (supported_bytes != result.expert_bytes) {
         result.reason = "some routed expert weights would remain permanently uncached";
