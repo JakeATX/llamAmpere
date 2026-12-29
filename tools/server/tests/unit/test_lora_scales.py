@@ -90,8 +90,8 @@ def same(a, b):
     return a["content"] == b["content"] and all(abs(x - y) < 1e-2 for x, y in zip(probs(a), probs(b)))
 
 
-def action(server, name, slot=0):
-    return server.make_request("POST", f"/slots/{slot}?action={name}", data={"filename": "chat.bin"})
+def action(server, name, slot=0, file="chat.bin"):
+    return server.make_request("POST", f"/slots/{slot}?action={name}", data={"filename": file})
 
 
 def scales(server, scale):
@@ -163,7 +163,7 @@ def test_slot_file_of_another_server(make, saved, own, name, tmp_path):
     assert res.status_code == 400 and f"another {name}" in res.body["error"]["message"]
     assert ask(server)["timings"]["cache_n"] > 0  # the slot kept its chat
     # an older version's file: restored, with a warning
-    (tmp_path / "chat.bin.id").unlink()
+    (tmp_path / "chat.bin..id").unlink()
     assert action(server, "restore").status_code == 200
     assert "not checked that the slot file belongs to this model" in (tmp_path / "server.log").read_text(errors="replace")
 
@@ -172,7 +172,7 @@ def test_slot_file_of_another_model(make, tmp_path):
     server = make()
     ask(server)
     assert action(server, "save").status_code == 200
-    path = tmp_path / "chat.bin.id"
+    path = tmp_path / "chat.bin..id"
     text = path.read_text()
     size = json.loads(text)["model"]
     path.write_text(text.replace(size, size[:-1] + ("0" if size[-1] != "0" else "1")))
@@ -180,3 +180,23 @@ def test_slot_file_of_another_model(make, tmp_path):
     assert res.status_code == 400 and "another model" in res.body["error"]["message"]
     path.write_text(text)
     assert action(server, "restore", 1).status_code == 200
+
+
+def test_identity_does_not_overwrite_another_slot_file(make, tmp_path):
+    server = make()
+    ask(server)
+    # a chat of the user whose name is the one of another chat with an ending
+    for file in ("chat.bin.id", "chat.bin.id.id"):
+        assert action(server, "save", file=file).status_code == 200
+    before = (tmp_path / "chat.bin.id").read_bytes()
+    assert action(server, "save").status_code == 200
+    assert (tmp_path / "chat.bin.id").read_bytes() == before
+    for file in ("chat.bin", "chat.bin.id", "chat.bin.id.id"):
+        assert action(server, "restore", 1, file).status_code == 200
+        assert ask(server, slot=1)["timings"]["cache_n"] > 0
+    assert "not checked that the slot file belongs" not in (tmp_path / "server.log").read_text(errors="replace")
+    # the name of an identity file is no name for a slot file
+    before = (tmp_path / "chat.bin..id").read_bytes()
+    for name in ("save", "restore"):
+        assert action(server, name, file="chat.bin..id").status_code == 400
+    assert (tmp_path / "chat.bin..id").read_bytes() == before

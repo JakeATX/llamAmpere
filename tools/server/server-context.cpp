@@ -10715,7 +10715,12 @@ private:
         return ok;
     }
 
-    // <slot file>.id: what the cells of a slot file were computed with. The file itself has only tokens and cells, which any
+    // no slot file can have this name: fs_validate_filename() refuses ".."
+    static std::string slot_file_identity_path(const std::string & filepath) {
+        return filepath + "..id";
+    }
+
+    // <slot file>..id: what the cells of a slot file were computed with. The file itself has only tokens and cells, which any
     // server of the same shape loads. A file without it, or with one of another file under this name, is an older version's
     json slot_file_identity(const server_slot & slot) const {
         json loras = json::array();
@@ -10744,7 +10749,7 @@ private:
     }
 
     void slot_file_identity_save(const server_slot & slot, const std::string & filepath, const std::array<uint8_t, SHA256_DIGEST_SIZE> & digest) const {
-        const std::string path = filepath + ".id";
+        const std::string path = slot_file_identity_path(filepath);
         std::remove(path.c_str());
         try {
             json id = slot_file_identity(slot);
@@ -10766,7 +10771,7 @@ private:
         json own;
         json id;
         try {
-            std::ifstream f(filepath + ".id", std::ios::binary);
+            std::ifstream f(slot_file_identity_path(filepath), std::ios::binary);
             if (f) {
                 id = json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
             }
