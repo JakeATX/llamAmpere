@@ -9332,23 +9332,19 @@ private:
 
         // fork (ELASTICMEM): N7 admission plugs in here (LLAMA_ADMIT_WAIT_MS -> 503); N7's /slots capacity hint
         // (SERVER_TASK_TYPE_SLOT_GET) must report guar_i - held_i per slot so a retrying client knows what fits (B3).
-        // process per-request lora adapters
-        if (!task.params.lora.empty()) {
-            auto task_loras = construct_lora_list(task.params.lora);
-            if (!are_lora_equal(task_loras, slot.lora)) {
-                // if lora has changed, check to see if the cache should be cleared
-                if (lora_should_clear_cache(slot.lora, task_loras)) {
-                    SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
-                    slot.prompt.clear();
-                    slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
-                    slot.bump_prompt_state();
-                } else {
-                    SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
-                }
-                slot.lora = task_loras;
+        // the adapter scales of this request: its own or the ones of the server, which /lora-adapters can change
+        const auto task_loras = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        if (!are_lora_equal(task_loras, slot.lora)) {
+            // the cells of the slot were computed with other scales: check to see if the cache should be cleared
+            if (lora_should_clear_cache(slot.lora, task_loras)) {
+                SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task_loras.size());
+                slot.prompt.clear();
+                slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
+                slot.bump_prompt_state();
+            } else {
+                SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
-        } else {
-            slot.lora = params_base.lora_adapters;
+            slot.lora = task_loras;
         }
 
         // if using alora, make sure it's only a single one requested and active
