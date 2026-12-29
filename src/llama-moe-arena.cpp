@@ -326,14 +326,42 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
 #endif
 }
 
-bool llama_moe_arena::is_expert(const char * name) {
-    const char * suffixes[] = { ".ffn_gate_exps.weight", ".ffn_up_exps.weight", ".ffn_down_exps.weight" };
+llama_moe_arena::expert_role llama_moe_arena::role(const char * name) {
+    const struct { const char * suffix; expert_role role; } known[] = {
+        { ".ffn_gate_exps.weight",    ROLE_GATE    },
+        { ".ffn_up_exps.weight",      ROLE_UP      },
+        { ".ffn_down_exps.weight",    ROLE_DOWN    },
+        { ".ffn_gate_up_exps.weight", ROLE_GATE_UP },
+    };
     const size_t length = strlen(name);
-    for (const char * suffix : suffixes) {
-        const size_t n = strlen(suffix);
-        if (length >= n && strcmp(name + length - n, suffix) == 0) { return true; }
+    for (const auto & k : known) {
+        const size_t n = strlen(k.suffix);
+        if (length >= n && strcmp(name + length - n, k.suffix) == 0) { return k.role; }
     }
-    return false;
+    return ROLE_NONE;
+}
+
+bool llama_moe_arena::is_expert(const char * name) {
+    return role(name) != ROLE_NONE;
+}
+
+bool llama_moe_arena::is_complete_layer(uint32_t roles, size_t n_tensors) {
+    return (n_tensors == 3 && roles == (uint32_t) (ROLE_GATE | ROLE_UP | ROLE_DOWN)) ||
+           (n_tensors == 2 && roles == (uint32_t) (ROLE_GATE_UP | ROLE_DOWN));
+}
+
+bool llama_moe_arena::order_layer(std::vector<ggml_tensor *> & tensors) {
+    uint32_t roles = 0;
+    for (const auto * t : tensors) { roles |= role(t->name); }
+    if (!is_complete_layer(roles, tensors.size())) { return false; }
+    std::sort(tensors.begin(), tensors.end(), [](const auto * a, const auto * b) {
+        auto rank = [](const char * n) { const auto r = role(n); return r == ROLE_DOWN ? 2 : r == ROLE_UP ? 1 : 0; };
+        return rank(a->name) < rank(b->name);
+    });
+    for (const auto * t : tensors) {
+        if (!ggml_is_contiguous(t) || t->ne[2] != tensors[0]->ne[2]) { return false; }
+    }
+    return true;
 }
 
 bool llama_moe_arena::is_trunk_expert(const char * name, uint32_t trunk_layers) {

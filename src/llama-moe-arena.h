@@ -71,6 +71,16 @@ void llama_moe_arena_apply_flashnext_defaults();
 struct llama_moe_arena {
     static bool is_expert(const char * name);
     static bool is_trunk_expert(const char * name, uint32_t trunk_layers);
+    // The projections of one layer's experts. A file holds gate and up as two tensors or merged into one; layers of
+    // one file may differ.
+    enum expert_role { ROLE_NONE = 0, ROLE_GATE = 1, ROLE_UP = 2, ROLE_DOWN = 4, ROLE_GATE_UP = 8 };
+    static expert_role role(const char * name);
+    // roles: the layer's roles or-ed together, n_tensors: how many tensors they came from.
+    // True for gate + up + down and for gate_up + down, false for every other set (gate-less experts, a mix of both).
+    static bool is_complete_layer(uint32_t roles, size_t n_tensors);
+    // Sort one layer's tensors into the order they are stored per expert (gate or gate_up, up, down).
+    // False when the set is not complete or the expert counts or layouts do not match.
+    static bool order_layer(std::vector<ggml_tensor *> & tensors);
     // RAM we can really use, in bytes (0 when unknown; 1 when a group limit is reached). The single reader for
     // every RAM gate: min(MemAvailable, cgroup headroom), where the headroom is the smallest of
     // limit - memory.current + inactive_file + active_file over our group and all its parents
