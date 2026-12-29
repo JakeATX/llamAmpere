@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-ext.h"
 
 #include "ggml-cpp.h"
 
@@ -13,6 +14,8 @@
 //
 // llama_adapter_cvec
 //
+
+struct llama_ubatch;
 
 struct llama_adapter_cvec {
     ggml_tensor * tensor_for(int il) const;
@@ -78,6 +81,22 @@ private:
 };
 
 using llama_adapter_cvec_ptr = std::shared_ptr<llama_adapter_cvec>;
+
+// which rows the control vector acts on
+enum llama_cvec_rows_mode : int8_t {
+    LLAMA_CVEC_ROWS_ALL  = 0, // every row (also: no limit set, or no vector loaded)
+    LLAMA_CVEC_ROWS_NONE = 1, // no row of this ubatch: the graph has no node of the vector
+    LLAMA_CVEC_ROWS_SOME = 2, // chosen per row, by a graph input
+};
+
+struct llama_adapter_cvec_rows {
+    bool limited = false; // false: the vector acts on every row
+    std::vector<llama_cvec_row_range> ranges;
+
+    bool steers(llama_seq_id seq_id, llama_pos pos) const;
+
+    enum llama_cvec_rows_mode mode_of(const llama_ubatch & ubatch) const;
+};
 
 //
 // llama_adapter_lora

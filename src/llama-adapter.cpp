@@ -142,6 +142,27 @@ int32_t llama_adapter_cvec::orthonormalize_layer(
     return n_valid;
 }
 
+bool llama_adapter_cvec_rows::steers(llama_seq_id seq_id, llama_pos pos) const {
+    return !limited || std::any_of(ranges.begin(), ranges.end(), [&](const llama_cvec_row_range & r) {
+        return r.seq_id == seq_id && r.p0 <= pos && pos < r.p1;
+    });
+}
+
+enum llama_cvec_rows_mode llama_adapter_cvec_rows::mode_of(const llama_ubatch & ubatch) const {
+    if (!limited) {
+        return LLAMA_CVEC_ROWS_ALL;
+    }
+    if (!ubatch.pos || !ubatch.seq_id || ubatch.n_tokens == 0 || ubatch.seq_id[0] == nullptr) {
+        // a reserve: the largest of the three graphs
+        return ubatch.n_tokens > 1 ? LLAMA_CVEC_ROWS_SOME : LLAMA_CVEC_ROWS_ALL;
+    }
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        n += steers(ubatch.seq_id[i][0], ubatch.pos[i]);
+    }
+    return n == 0 ? LLAMA_CVEC_ROWS_NONE : n == ubatch.n_tokens ? LLAMA_CVEC_ROWS_ALL : LLAMA_CVEC_ROWS_SOME;
+}
+
 ggml_tensor * llama_adapter_cvec::apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const {
     ggml_tensor * layer_dir = tensor_for(il);
     if (layer_dir == nullptr) {

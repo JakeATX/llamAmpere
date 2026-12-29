@@ -255,7 +255,7 @@ llama_model_gemma3n::graph::graph(const llm_graph_params & params) :
             corrected         = ggml_concat(ctx0, slice_first, tmp, 2);        // [n_embd, n_tokens, n_altup]
         }
         cur = corrected;                                                       // [n_embd, n_tokens, n_altup]
-        cur = build_cvec(cur, il);
+        cur = build_cvec(cur, il, /*row_dim=*/1);
         cb(cur, "l_out", il);
 
         // input for next layer

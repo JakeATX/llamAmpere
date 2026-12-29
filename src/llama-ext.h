@@ -675,6 +675,16 @@ struct llama_logit_filter_row_view {
     const float   * logits    = nullptr;
 };
 
+// The rows a loaded control vector acts on: with limited, only those whose first sequence and position are in one of the
+// ranges, until the next call. limited = false (the default): every row. A batch without such a row runs the graph of a
+// context without a vector. The caller sets the ranges before each llama_decode that needs other ones.
+struct llama_cvec_row_range {
+    llama_seq_id seq_id;
+    llama_pos    p0; // first position
+    llama_pos    p1; // one behind the last
+};
+LLAMA_API void llama_set_adapter_cvec_rows(struct llama_context * ctx, bool limited, const struct llama_cvec_row_range * ranges, size_t n_ranges);
+
 // after a failed decode: its compute buffers may be gone, so the next decode reserves them again
 LLAMA_API void llama_reserve_again(struct llama_context * ctx);
 

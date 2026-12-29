@@ -192,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --ckpt-restore           Check checkpoint reuse and save/erase/restore against a cold read, bit for bit (CPU only)\n");
+    LOG("  --cvec-rows              Check a control vector that acts on some rows only against all rows and none, bit for bit\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -3134,6 +3135,181 @@ static int test_ckpt_restore_exact(const std::string & arch_filter, const size_t
     return n_fail;
 }
 
+// a control vector limited to some rows: two sequences in one batch, whose rows must equal, bit for bit, the same rows of
+// a batch without the vector and of a batch where it acts on every row
+static int test_cvec_rows(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    typedef std::vector<llama_cvec_row_range> ranges_t;
+    typedef std::vector<std::vector<float>>   rows_t; // logits of sequence 0, then of sequence 1
+
+    const llama_pos n     = 12;
+    const llama_pos first = 5;
+    const llama_pos last  = 9;
+    const std::vector<llama_token> tokens = get_tokens(2*n, 128, seed);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+
+    // errors only
+    std::pair<ggml_log_callback, void *> log_old;
+    llama_log_get(&log_old.first, &log_old.second);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * old = (const std::pair<ggml_log_callback, void *> *) user_data;
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            old->first(level, text, old->second);
+        }
+    }, &log_old);
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) ||
+                arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT ||
+                arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA ||
+                arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1) {
+            continue;
+        }
+        for (bool moe : {false, true}) {
+            if (moe ? !moe_implemented(arch) : moe_mandatory(arch)) {
+                continue;
+            }
+            const std::string name = std::string(llama_arch_name(arch)) + (moe ? " MoE" : " dense");
+            std::string  bad;
+            const char * note = "";
+            try {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+                llama_model_ptr  model;
+                try {
+                    model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+                } catch (const std::exception &) {
+                    LOG("%-32s SKIP (this test has no loadable model of it)\n", name.c_str());
+                    continue;
+                }
+
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.n_ctx           = 0;
+                ctx_params.n_threads       = 4;
+                ctx_params.n_threads_batch = 4;
+                ctx_params.n_ubatch        = 64;
+                ctx_params.n_seq_max       = 2;
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                if (!lctx) {
+                    LOG("%-32s SKIP (context)\n", name.c_str());
+                    continue;
+                }
+                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+                // positions [p0, p1) of the sequences; with last_only one output row for each
+                const auto decode = [&](std::vector<llama_seq_id> seqs, llama_pos p0, llama_pos p1, bool last_only, rows_t & dst) {
+                    common_batch batch(lctx.get());
+                    for (llama_seq_id s : seqs) {
+                        for (llama_pos p = p0; p < p1; ++p) {
+                            batch.add(tokens[s*n + p], p, s, !last_only || p == p1 - 1);
+                        }
+                    }
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                        throw std::runtime_error("failed to decode batch");
+                    }
+                    for (int32_t i = 0; i < (int32_t) seqs.size()*(p1 - p0); ++i) {
+                        if (!last_only || (i + 1)%(p1 - p0) == 0) {
+                            const float * l = llama_get_logits_ith(lctx.get(), i);
+                            dst.emplace_back(l, l + n_vocab);
+                        }
+                    }
+                };
+                const auto run = [&](bool limited, const ranges_t & ranges, bool last_only = false) {
+                    llama_memory_clear(llama_get_memory(lctx.get()), true);
+                    llama_set_adapter_cvec_rows(lctx.get(), limited, ranges.data(), ranges.size());
+                    rows_t res;
+                    decode({ 0, 1 }, 0, n, last_only, res);
+                    return res;
+                };
+                const auto same = [](const rows_t & a, const rows_t & b, size_t i0, size_t i1) {
+                    for (size_t i = i0; i < i1; ++i) {
+                        if (memcmp(a[i].data(), b[i].data(), a[i].size()*sizeof(float)) != 0) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                const auto check = [&](bool ok, const char * what) {
+                    if (!ok) {
+                        bad += std::string(bad.empty() ? "" : ", ") + what;
+                    }
+                };
+
+                const rows_t plain      = run(false, {});
+                const rows_t plain_last = run(false, {}, true);
+                // a model type that ignores which rows are wanted returns the first ones: nothing to compare then
+                const bool last_ok = nmse(plain[n - 1], plain_last[0]) < 1e-4 && nmse(plain[2*n - 1], plain_last[1]) < 1e-4;
+                note = last_ok ? "" : " (returns the wrong rows when not all are wanted, also without a vector)";
+                const rows_t unset      = run(true,  { { 0, 0, n } }); // no vector loaded: the limit has nothing to act on
+                check(same(unset, plain, 0, 2*n), "limit without a vector");
+
+                const int32_t n_embd = llama_model_n_embd(model.get());
+                std::vector<float> data((size_t) n_embd*llama_model_n_layer(model.get()));
+                std::mt19937 rng(seed);
+                std::normal_distribution<float> dist(0.0f, 0.5f);
+                for (float & x : data) {
+                    x = dist(rng);
+                }
+
+                for (const auto mode : { LLAMA_CVEC_MODE_ADD, LLAMA_CVEC_MODE_PROJECT }) {
+                    if (llama_set_adapter_cvec_ex(lctx.get(), data.data(), data.size(), n_embd, 1, 1, llama_model_n_layer(model.get()), mode, 1.0f) != 0) {
+                        throw std::runtime_error("vector not accepted");
+                    }
+                    const rows_t all      = run(false, {});
+                    const rows_t all_last = run(false, {}, true);
+                    if (same(all, plain, 0, 2*n)) {
+                        bad = "SKIP";
+                        break;
+                    }
+                    check(same(run(true, {}),                             plain, 0, 2*n), "no row");
+                    check(same(run(true, { { 0, 0, n }, { 1, 0, n } }),   all,   0, 2*n), "every row");
+                    const rows_t one = run(true, { { 0, 0, n } });
+                    check(same(one, all, 0, n) && same(one, plain, n, 2*n), "one of two sequences");
+                    const rows_t one_last = run(true, { { 0, 0, n } }, true);
+                    check(!last_ok || (same(one_last, all_last, 0, 1) && same(one_last, plain_last, 1, 2)), "one of two sequences, output rows only");
+                    const rows_t part = run(true, { { 1, first, last } });
+                    check(same(part, plain, 0, n + first) && !same(part, plain, n + first, n + first + 1), "some rows of a sequence");
+                    check(same(run(false, {}), all, 0, 2*n), "limit taken away");
+
+                    // the change inside one batch against a batch that ends at each change
+                    llama_set_adapter_cvec_rows(lctx.get(), true, ranges_t{ { 1, first, last } }.data(), 1);
+                    rows_t joint;
+                    rows_t split;
+                    llama_memory_clear(llama_get_memory(lctx.get()), true);
+                    decode({ 1 }, 0, n, false, joint);
+                    llama_memory_clear(llama_get_memory(lctx.get()), true);
+                    decode({ 1 }, 0, first, false, split);
+                    decode({ 1 }, first, last, false, split);
+                    decode({ 1 }, last, n, false, split);
+                    double worst = 0.0;
+                    for (llama_pos p = 0; p < n; ++p) {
+                        worst = std::max(worst, nmse(joint[p], split[p]));
+                    }
+                    if (!(worst < 1e-4)) {
+                        check(false, ("one batch against three, nmse " + std::to_string(worst)).c_str());
+                    }
+                }
+            } catch (const std::exception & err) {
+                bad += std::string(bad.empty() ? "" : ", ") + err.what();
+            }
+            if (bad == "SKIP") {
+                LOG("%-32s SKIP (no effect of the vector)\n", name.c_str());
+                continue;
+            }
+            n_tests++;
+            n_failed += !bad.empty();
+            LOG("%-32s %s%s\n", name.c_str(), bad.empty() ? "OK" : ("FAIL: " + bad).c_str(), note);
+        }
+    }
+    llama_log_set(log_old.first, log_old.second);
+    LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    return n_failed == 0 && n_tests > 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -3149,6 +3325,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool ckpt_restore = false;
+    bool cvec_rows = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3220,6 +3397,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--ckpt-restore") == 0) {
             ckpt_restore = true;
+        } else if (strcmp(argv[i], "--cvec-rows") == 0) {
+            cvec_rows = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -3243,6 +3422,9 @@ int main(int argc, char ** argv) {
         }
         if (ckpt_restore) {
             return test_ckpt_restore_exact(arch_filter, seed, stdev);
+        }
+        if (cvec_rows) {
+            return test_cvec_rows(arch_filter, seed, stdev, target_backend);
         }
         int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {

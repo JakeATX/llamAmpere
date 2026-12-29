@@ -1622,7 +1622,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
-        if (cvec && cvec->tensor_for(il) != nullptr) {
+        if (cvec && cvec_rows_mode != LLAMA_CVEC_ROWS_NONE && cvec->tensor_for(il) != nullptr) {
             // streams is [n_stream, n_embd * n_tokens]; project each stream along n_embd then restore layout
             auto * s_in   = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
             auto * s3     = ggml_reshape_3d(ctx0, s_in, n_stream, n_embd, n_tokens);

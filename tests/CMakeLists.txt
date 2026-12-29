@@ -541,6 +541,9 @@ endif()
 if (GGML_CPU)
     llama_test(test-llama-archs NAME test-ckpt-restore-exact LABEL "main behavior backend"
         ARGS --ckpt-restore -s 1)
+    # a control vector limited to some rows of a batch
+    llama_test(test-llama-archs NAME test-cvec-rows LABEL "main behavior backend"
+        ARGS --cvec-rows -s 1)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
