@@ -1497,7 +1497,7 @@ std::string llama_lsa_shared_hint(uint32_t n_seq_max) {
     off += c.spec_recall           ? " LLAMA_LSA_SPEC_RECALL" : "";
     off += c.j3 && !c.j3_lead      ? " LLAMA_LSA_J3"          : "";
     return "sparse attention works only while a single user is active: " + std::to_string(n_seq_max) +
-        " sequences share one index, and as soon as a second one takes a step all run dense until a chat starts anew. "
+        " sequences share one index. It belongs to the chat that started last; when another one goes on, all run dense until a chat starts anew. "
         "LLAMA_LSA_MULTI=1 gives each its own index" + (off.empty() ? std::string() : " (not together with" + off + ")");
 }
 
