@@ -357,9 +357,14 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // Fused basis128 I8QK stores Vs (n_kv*256*2 B) + Kq (n_kv*256 B) + Ksc (2*n_kv*4 B) per packed head = ~0.76x kv_head_bytes!
     const size_t fused_kv_head_bytes = GGML_PAD((size_t) n_kv*256*sizeof(half), 128) +
         GGML_PAD((size_t) n_kv*256*sizeof(int8_t), 128) + GGML_PAD((size_t) 2*n_kv*sizeof(float), 128);
+    // F16 rows of one pair of heads: behind dst or in the pool, beside the queries and results
+    const size_t f16_head = (size_t) n_kv*256*2*sizeof(half);
+    const bool f16_fits   = qu_bytes + GGML_PAD((size_t) 2*g*T*128*sizeof(float), 128) + (avail_r >= f16_head ? 0 : GGML_PAD(f16_head, 128)) <= pool_cap;
+    const bool long_pair  = ggml_cuda_amp_fa_long(ctx.device, dst);
     // the int8 launch below takes what this function declines when it is called with raw, and the caller then calls it for the attention node alone
     const bool i8qk_takes = basis128 && !mpk && !snk && !lse && ggml_cuda_ink_sj_d128_i8qk_enabled() && T >= ggml_cuda_fattn_i8qk_min_q() &&
-        T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr && (mask->type == GGML_TYPE_F16 || ggml_cuda_amp_fa_long(ctx.device)) &&
+        T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr &&
+        (mask->type == GGML_TYPE_F16 || (long_pair && (!f16_fits || n_kv >= ink_sj_d128_i8qk_from()))) &&
         mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
     // Long caches: the rows of one packed head (F16: n_kv KiB, int8 keys: three quarters of it) fit neither behind dst nor into the pool beside the queries and
     // results, and the node would be left to the 256-wide kernels. The records need no such rows. Where only the int8 rows fit, that launch is the faster one
@@ -368,18 +373,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (one && i8 && n_kv >= ink_sj_d128_i8qk_from()) {
         return false; // the caller comes again with the attention node alone
     }
-    const bool no_room = can_rec && [&] {
-        const size_t head   = (size_t) n_kv*256*2*sizeof(half);
-        const bool   behind = avail_r >= head;
-        const auto need = [&](const int heads, const int results) {
-            return qu_bytes + GGML_PAD((size_t) 2*g*results*T*128*sizeof(float), 128) + (behind ? 0 : GGML_PAD((size_t) heads*head, 128));
-        };
-        int n = (int) std::min<size_t>(P, (behind ? avail_r : pool_cap)/head);
-        while (n >= 1 && need(n, n) > pool_cap) {
-            --n;
-        }
-        return !i8 && (n < 1 || (n < P && need(n, P) > pool_cap)); // several groups: all results wait in the pool, see late
-    }();
+    const bool no_room = can_rec && long_pair && !i8 && !f16_fits;
     // it may take the sealed cells from the records: then only the others are written out, into the pool
     const bool rec = can_rec && ggml_cuda_amp_fa_rec_on(ctx.device, T, no_room);
     const int  n_rows = rec ? (int) std::min<int64_t>(n_kv, GGML_PAD(K->ne[1], 64)) : n_kv;
@@ -495,6 +489,8 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     for (int i = 1; gqa_ok && i < GGML_MAX_DIMS; ++i) {
         gqa_ok = mask->nb[i] % 16 == 0;
     }
+    // the expand launches leave out what an F16 mask hides, for bodies with a resident map only (these were declined above); they cannot read one bit per cell
+    const char * look = mask->type == GGML_TYPE_F16 ? (const char *) mask->data : nullptr;
     int tile_share = 1; // what the last group ran: 1/2/4/8 = MMA ncols2, 0 = int8 Q.K, 100 = amp-fa, -1 = INKGQA, -2 = direct
     for (int hp0 = 0; hp0 < P; hp0 += G) {
         const int Gc = std::min(G, P - hp0);
@@ -504,14 +500,14 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             ggml_cuda_ink_sj_d128_expand_i8qk(
                 (const char *) K->data, (const char *) V->data, body, (const int32_t *) dst->src[6]->data,
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2], Kq_f, Ksc_f, (half2 *) Vs, n_kv, hp0, Gc,
-                (const char *) mask->data, mask->nb[1], T, stream);
+                look, mask->nb[1], T, stream);
         } else if (!direct) {
             const ggml_cuda_kernel_launch_params lp(dim3(n_rows/16, Gc, 1), dim3(32, 8, 1), 2*16*128*sizeof(half2), stream);
             ggml_cuda_kernel_launch(rec ? k_ink_sj_d128_expand<true, false, true> : basis128 ? k_ink_sj_d128_expand<true, false> :
                 kunrot ? k_ink_sj_d128_expand<true, true> : k_ink_sj_d128_expand<false, true>, lp,
                 (const char *) K->data, (const char *) V->data, body, (const int32_t *) dst->src[6]->data,
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2], (half2 *) Ks, (half2 *) Vs, n_rows, hp0,
-                (const char *) mask->data, mask->nb[1], T);
+                look, mask->nb[1], T);
             CUDA_CHECK(cudaGetLastError());
         }
 

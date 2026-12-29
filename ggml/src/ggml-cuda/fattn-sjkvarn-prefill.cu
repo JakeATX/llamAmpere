@@ -182,9 +182,7 @@ static size_t fattn_sj_kvarn_prefill_solo_cap(const int device, const ggml_tenso
         return v;
     }();
     const bool big = device >= 0 && device < GGML_CUDA_MAX_DEVICES && vram[device] >= (size_t(20) << 30);
-    const bool pair_bits = dst->src[3] != nullptr && ggml_flash_attn_ext_mask_packed(dst->src[3]) &&
-        ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) && ggml_cuda_amp_fa_long(device);
-    const size_t pair = pair_bits ? std::min<size_t>(size_t(ggml_get_op_params_i32(dst, 6)) << 10, size_t(1024) << 20) : 0;
+    const size_t pair = ggml_cuda_amp_fa_long(device, dst) ? std::min<size_t>(size_t(ggml_get_op_params_i32(dst, 6)) << 10, size_t(1024) << 20) : 0;
     return auto_on && big ? std::max(size_t(384) << 20, pair) : 0;
 }
 
