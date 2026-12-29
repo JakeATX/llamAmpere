@@ -4270,8 +4270,10 @@ static void test_cuda_margin_gives_way(const cuda_tier_procs & p) {
     ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
     CHECK(buf != nullptr);
+    for (const int64_t ceil : { 0, 32768 }) // --kv-gpu-tokens
     for (const bool veto : { true, false }) { // host RAM too full for the move, or enough of it
         bool dropped = false;
+        int  n_pass[2] = {};
         for (int64_t base = 200; base <= 1200; base += 100) {
             for (int64_t now = 100; now <= base; now += 50) { // free after other memory was taken
                 bool ok[2] = {}, off = false;
@@ -4279,27 +4281,33 @@ static void test_cuda_margin_gives_way(const cuda_tier_procs & p) {
                 for (int on = 0; on < 2; on++) {
                     llama_kv_tier_set_test_margin(on);
                     llama_kv_tier_runtime rt;
-                    CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128, /*hot_ceiling_cells=*/0,
-                            /*has_hot_ceiling=*/false, /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
-                            llama_kv_tier_ceiling_kind::auto_soft));
+                    CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128, /*hot_ceiling_cells=*/ceil,
+                            /*has_hot_ceiling=*/ceil > 0, /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
+                            ceil > 0 ? llama_kv_tier_ceiling_kind::user_explicit : llama_kv_tier_ceiling_kind::auto_soft));
                     const int64_t host = veto ? 1 * GiB : 48 * GiB;
-                    rt.set_test_overrides(0, 8192, host, false, base * MiB);
+                    rt.set_test_overrides(ceil, 8192, host, ceil > 0, base * MiB);
                     CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 120, 128, 1, 2048, 128, 4864));
                     res[on] = rt.get_entries()[0].synced_hard_reserve;
-                    rt.set_test_overrides(0, 8192, host, false, now * MiB);
-                    ok[on] = rt.evaluate(int64_t(n_records) * 128, 32322, 217, 256, 1, 2048, 128, 4864);
+                    rt.set_test_overrides(ceil, 8192, host, ceil > 0, now * MiB);
+                    ok[on] = ceil > 0 ? rt.evaluate(int64_t(n_records) * 128, 33280, 256, 260, 1, 8192, 128, 4864)
+                                      : rt.evaluate(int64_t(n_records) * 128, 32322, 217, 256, 1, 2048, 128, 4864);
+                    n_pass[on] += ok[on];
                     off    = rt.get_entries()[0].margin_off;
                     CHECK(rt.reset(128));
                     CHECK(!rt.get_entries()[0].margin_off);
                 }
                 CHECK(res[1] >= res[0]);
                 if (ok[0] && !ok[1]) {
-                    printf("  free %lld then %lld MiB, veto %d: passes without the margin only\n", (long long) base, (long long) now, veto);
+                    printf("  free %lld then %lld MiB, veto %d, ceiling %lld: passes without the margin only\n", (long long) base, (long long) now,
+                            veto, (long long) ceil);
                 }
                 CHECK(ok[1] || !ok[0]);
                 dropped |= off;
             }
         }
+        printf("  ceiling %lld, veto %d: %d starts pass without the margin, %d with it, given up in some: %d\n", (long long) ceil, veto,
+                n_pass[0], n_pass[1], dropped);
+        CHECK(n_pass[0] > 0 || veto);
         CHECK(dropped || !veto);
     }
     llama_kv_tier_set_test_margin(-1);
