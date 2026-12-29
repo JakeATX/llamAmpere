@@ -5150,16 +5150,20 @@ static void test_yaqa_v2_moe_diag_and_kld_diag_cli(const std::string & self_exe)
 
 static int run_cmd_capture_output(const std::string & cmd, std::string & out_text) {
     out_text.clear();
+#if defined(_WIN32)
+    FILE * pipe = _popen((std::string("\"") + cmd + " 2>&1\"").c_str(), "r");
+#else
     FILE * pipe = popen((cmd + " 2>&1").c_str(), "r");
+#endif
     if (!pipe) return -1;
     char buf[1024];
     while (fgets(buf, sizeof(buf), pipe) != nullptr) {
         out_text += buf;
     }
-    const int st = pclose(pipe);
 #if defined(_WIN32)
-    return st;
+    return _pclose(pipe);
 #else
+    const int st = pclose(pipe);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 #endif
 }
