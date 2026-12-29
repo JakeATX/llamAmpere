@@ -8,7 +8,7 @@ template <typename C> // amp-me-iq-*.cu
 void amp_me_iq(const amp_me_args & a, uint32_t tokens, int gate_rows, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream);
 
 // GGML_CUDA_AMP_ME_IQ, off until measured: 1 one token, 2 two to eight tokens
-// GGML_CUDA_AMP_ME_IQ_ROWS: rows per block of products with a gate, 2, 4 or 8
+// GGML_CUDA_AMP_ME_IQ_ROWS: rows per block of products with a gate, 2 (default), 4 or 8
 static int amp_me_iq_env(const char * name, const int def) {
     const char * e = getenv(name);
     return e && *e ? atoi(e) : def;
@@ -31,7 +31,7 @@ bool ggml_cuda_amp_me_iq_takes(const ggml_type type, const int64_t tokens) {
 }
 
 void ggml_cuda_amp_me_iq_launch(const ggml_type type, const amp_me_args & a, const int64_t tokens, const ggml_glu_op glu_op, const float glu_limit, cudaStream_t stream) {
-    static const int gate_rows = amp_me_iq_env("GGML_CUDA_AMP_ME_IQ_ROWS", 4);
+    static const int gate_rows = amp_me_iq_env("GGML_CUDA_AMP_ME_IQ_ROWS", 2);
     switch (type) {
         case GGML_TYPE_IQ2_XXS: amp_me_iq<amp_iq2_xxs>(a, tokens, gate_rows, glu_op, glu_limit, stream); break;
         case GGML_TYPE_IQ2_XS:  amp_me_iq<amp_iq2_xs>(a, tokens, gate_rows, glu_op, glu_limit, stream); break;
