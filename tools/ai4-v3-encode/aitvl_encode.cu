@@ -873,6 +873,7 @@ __global__ void k_ait35v_refit_scales(
     d_row[r_loc] = (den > 1e-18 && num > 0.0) ? (float) (num / den) : fb;
 }
 
+
 // -------------------------------------------------------------------------------------------------
 // 5. AIT3V2 GPU Seam-Free 2-Pass Tail-Biting Viterbi (V=1, k=3, L=18, S=32768, [0..252], R=512/256)
 // -------------------------------------------------------------------------------------------------
@@ -1270,6 +1271,204 @@ __global__ void k_ait35v2_refit_scales(
             const uint32_t s = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT35V2_MASK;
             const double q0 = (double) dev_ait35v2_u8(s * AIT35V2_KA) - (double) AIT35V2_CENTRE;
             const double q1 = (double) dev_ait35v2_u8(s * AIT35V2_KB) - (double) AIT35V2_CENTRE;
+            const int i0 = blk * R + 2 * p, i1 = i0 + 1;
+            const double w0 = col_w ? (double) col_w[i0] : 1.0;
+            const double w1 = col_w ? (double) col_w[i1] : 1.0;
+            num += w0 * q0 * (double) x_rot[(size_t) row * K + i0] + w1 * q1 * (double) x_rot[(size_t) row * K + i1];
+            den += w0 * q0 * q0 + w1 * q1 * q1;
+        }
+    }
+    const float fb = d_in[row];
+    d_row[r_loc] = (den > 1e-18 && num > 0.0) ? (float) (num / den) : fb;
+}
+
+// -------------------------------------------------------------------------------------------------
+// 7. AIT25V2 GPU Seam-Free 2-Pass Tail-Biting Viterbi (V=2, k=5, L=20, S=32768, IH4_ALT, SOA-16)
+// -------------------------------------------------------------------------------------------------
+template <int R>
+__global__ void __launch_bounds__(256) k_ait25v2_enc_tb(
+        const float * __restrict__ x_rot,
+        const float * __restrict__ col_w,
+        const float * __restrict__ d_in,
+        uint8_t     * __restrict__ w_out,
+        uint8_t     * __restrict__ bt_buf,
+        half        * __restrict__ g_cost,
+        int M, int K, int row_off, int blk_off, int blk_chunk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int L = AIT25V2_L_BITS, k = 5, O = L - k, S = 1 << O; // L=20, O=15, S=32768
+    constexpr int STEPS = R / 2, MID = STEPS / 2;
+    constexpr int ROW_WORDS = (R == 512) ? 40 : 20, BLKB = 16 * ROW_WORDS * 4;
+    constexpr uint32_t P_STEP = AIT25V2_K_MULT << O;
+
+    const int job = blockIdx.x;
+    const int lr  = job / blk_chunk;
+    const int lb  = job - lr * blk_chunk;
+    const int row = row_off + lr;
+    const int blk = blk_off + lb;
+    const int n_blk = K / R;
+    if (row >= M || blk >= n_blk) return;
+
+    const int tid = threadIdx.x;
+    const float unit = d_in[row];
+    const size_t pay_b = (size_t) n_blk * BLKB;
+    const int slab = row >> 4, r_loc = row & 15;
+    uint8_t * slab_ptr = w_out + (size_t) slab * (pay_b + 64u);
+    uint32_t * bw_soa = reinterpret_cast<uint32_t *>(slab_ptr + (size_t) blk * BLKB);
+    if (unit <= 1e-12f) {
+        if (tid < ROW_WORDS) bw_soa[tid * 16 + r_loc] = 0u;
+        return;
+    }
+    const float inv_u = 1.0f / unit, u2 = unit * unit;
+
+    half * s_h0 = g_cost + (size_t) job * 2u * S;
+    half * s_h1 = s_h0 + S;
+    __shared__ uint8_t s_syms[STEPS];
+    __shared__ int s_anchor;
+    __shared__ uint32_t s_min_key;
+    __shared__ half s_min_val;
+    __shared__ half s_wmin[8];
+    __shared__ uint32_t s_wk[8];
+
+    const float * xb = x_rot + (size_t) row * K + (size_t) blk * R;
+    const float * cw = col_w ? (col_w + (size_t) blk * R) : nullptr;
+    uint8_t * bt = bt_buf + (size_t) job * (size_t) STEPS * S;
+
+    auto argmin_all = [&](const half * cur) -> int {
+        uint32_t best = 0x7C00FFFFu;
+        for (int s = tid; s < S; s += 256) {
+            const uint32_t key = ((uint32_t) __half_as_ushort(cur[s]) << 16) | (uint32_t) s;
+            if (key < best) best = key;
+        }
+        best = __reduce_min_sync(0xFFFFFFFFu, best);
+        if ((tid & 31) == 0) s_wk[tid >> 5] = best;
+        __syncthreads();
+        if (tid < 32) {
+            uint32_t v = (tid < 8) ? s_wk[tid] : 0x7C00FFFFu;
+            v = __reduce_min_sync(0xFFFFFFFFu, v);
+            if (tid == 0) s_min_key = v;
+        }
+        __syncthreads();
+        return (int) (s_min_key & 0xFFFFu);
+    };
+    auto renorm = [&](half * cur) {
+        uint32_t best = 0x7C00u;
+        for (int s = tid; s < S; s += 256) {
+            const uint32_t v = (uint32_t) __half_as_ushort(cur[s]);
+            if (v < best) best = v;
+        }
+        best = __reduce_min_sync(0xFFFFFFFFu, best);
+        if ((tid & 31) == 0) s_wmin[tid >> 5] = __ushort_as_half((uint16_t) best);
+        __syncthreads();
+        if (tid < 32) {
+            uint32_t v = (tid < 8) ? (uint32_t) __half_as_ushort(s_wmin[tid]) : 0x7C00u;
+            v = __reduce_min_sync(0xFFFFFFFFu, v);
+            if (tid == 0) s_min_val = __ushort_as_half((uint16_t) v);
+        }
+        __syncthreads();
+        const float mv = __half2float(s_min_val);
+        for (int s = tid; s < S; s += 256) cur[s] = __float2half(__half2float(cur[s]) - mv);
+        __syncthreads();
+    };
+    auto run_fwd = [&](int roll, int pre_state) {
+        half * cur = s_h0, * nxt_buf = s_h1;
+        for (int step = 0; step < STEPS; ++step) {
+            const int ri = (step + roll) & (STEPS - 1);
+            const int p  = (STEPS - 1) - ri;
+            const float tx0 = xb[2 * p + 0] * inv_u + AIT25V2_CENTRE;
+            const float tx1 = xb[2 * p + 1] * inv_u + AIT25V2_CENTRE;
+            const float w0  = cw ? cw[2 * p + 0] : 1.0f;
+            const float w1  = cw ? cw[2 * p + 1] : 1.0f;
+            uint8_t * btr = bt + (size_t) ri * S;
+            for (int nxt = tid; nxt < S; nxt += 256) {
+                const int base = nxt >> k;
+                uint32_t prod = (uint32_t) nxt * AIT25V2_K_MULT;
+                float best = 1e30f; int bhi = 0;
+                #pragma unroll 4
+                for (int hi = 0; hi < 32; ++hi) {
+                    const int prev = (hi << (O - k)) | base;
+                    const uint32_t d = prod - 15u * ((prod >> 4) & 0x0F0F0F0Fu);
+                    prod += P_STEP;
+                    const float d0 = tx0 - (float) ((d & 0xFFu) + ((d >> 16) & 0xFFu));
+                    const float d1 = tx1 - (float) (((d >> 8) & 0xFFu) + (d >> 24));
+                    const float ec = (w0 * d0 * d0 + w1 * d1 * d1) * u2;
+                    const float m = (step == 0)
+                        ? ((pre_state < 0 || prev == pre_state) ? ec : 60000.0f)
+                        : (__half2float(cur[prev]) + ec);
+                    if (m < best) { best = m; bhi = hi; }
+                }
+                nxt_buf[nxt] = __float2half(fminf(best, 60000.0f));
+                if (pre_state >= 0 || ri < MID) btr[nxt] = (uint8_t) bhi;
+            }
+            half * tmp = cur; cur = nxt_buf; nxt_buf = tmp;
+            __syncthreads();
+            if ((step & 63) == 63) renorm(cur);
+        }
+    };
+
+    run_fwd(MID, -1);
+    const int best_s = argmin_all(((STEPS & 1) == 0) ? s_h0 : s_h1);
+    if (tid == 0) {
+        int st = best_s;
+        for (int step = STEPS - 1; step >= 0; --step) {
+            const int ri = (step + MID) & (STEPS - 1);
+            st = ((int) bt[(size_t) ri * S + st] << (O - k)) | (st >> k);
+            if (ri == 0) break;
+        }
+        s_anchor = st;
+    }
+    __syncthreads();
+    const int anchor = s_anchor;
+    run_fwd(0, anchor);
+    if (tid == 0) {
+        int st = anchor;
+        for (int step = STEPS - 1; step >= 0; --step) {
+            s_syms[(STEPS - 1) - step] = (uint8_t) (st & 31);
+            st = ((int) bt[(size_t) step * S + st] << (O - k)) | (st >> k);
+        }
+        uint32_t tmp_w[ROW_WORDS];
+        for (int i = 0; i < ROW_WORDS; ++i) tmp_w[i] = 0u;
+        for (int p = 0; p < STEPS; ++p) {
+            const uint32_t sym = s_syms[p];
+            const int bit = p * 5, wi = bit >> 5, sh = bit & 31;
+            tmp_w[wi] |= sym << sh;
+            if (sh > 27) tmp_w[(wi + 1 == ROW_WORDS) ? 0 : (wi + 1)] |= sym >> (32 - sh);
+        }
+        for (int i = 0; i < ROW_WORDS; ++i) bw_soa[i * 16 + r_loc] = tmp_w[i];
+    }
+#else
+    (void) x_rot; (void) col_w; (void) d_in; (void) w_out; (void) bt_buf; (void) g_cost;
+    (void) M; (void) K; (void) row_off; (void) blk_off; (void) blk_chunk;
+#endif
+}
+
+__global__ void k_ait25v2_refit_scales(
+        const float * __restrict__ x_rot,
+        const float * __restrict__ col_w,
+        const float * __restrict__ d_in,
+        uint8_t * __restrict__ w_out,
+        int M, int K) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M) return;
+    const int R = (K % 512 == 0) ? 512 : 256;
+    const int n_blk = K / R, n_pairs = R / 2;
+    const int row_words = (R == 512) ? 40 : 20, blk_b = 16 * row_words * 4;
+    const int slab = row >> 4, r_loc = row & 15;
+    const size_t pay_b = (size_t) n_blk * (size_t) blk_b;
+    uint8_t * slab_ptr = w_out + (size_t) slab * (pay_b + 64u);
+    float * d_row = reinterpret_cast<float *>(slab_ptr + pay_b);
+
+    double num = 0.0, den = 0.0;
+    for (int blk = 0; blk < n_blk; ++blk) {
+        const uint32_t * bw_soa = reinterpret_cast<const uint32_t *>(slab_ptr + (size_t) blk * blk_b);
+        for (int p = 0; p < n_pairs; ++p) {
+            const int bit = p * 5, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = bw_soa[wi * 16 + r_loc];
+            const uint32_t hi = bw_soa[((wi + 1 == row_words) ? 0 : (wi + 1)) * 16 + r_loc];
+            const uint32_t s = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT25V2_MASK;
+            const uint32_t pr = s * AIT25V2_K_MULT;
+            const uint32_t dd = pr - 15u * ((pr >> 4) & 0x0F0F0F0Fu);
+            const double q0 = (double) ((dd & 0xFFu) + ((dd >> 16) & 0xFFu)) - (double) AIT25V2_CENTRE;
+            const double q1 = (double) (((dd >> 8) & 0xFFu) + (dd >> 24)) - (double) AIT25V2_CENTRE;
             const int i0 = blk * R + 2 * p, i1 = i0 + 1;
             const double w0 = col_w ? (double) col_w[i0] : 1.0;
             const double w1 = col_w ? (double) col_w[i1] : 1.0;
@@ -2450,6 +2649,21 @@ __global__ void __launch_bounds__(256) k_aitvl_decode_blk(
             dst[2 * p + 0] = ((float) dev_ait35v2_u8(s * AIT35V2_KA) - AIT35V2_CENTRE) * d;
             dst[2 * p + 1] = ((float) dev_ait35v2_u8(s * AIT35V2_KB) - AIT35V2_CENTRE) * d;
         }
+    } else if constexpr (FMT == 7) { // AIT25V2, B = 256/512, SOA-16
+        constexpr int N_PAIRS = B / 2, ROW_WORDS = (B == 512) ? 40 : 20, BLK_B = 16 * ROW_WORDS * 4;
+        const int n_blk = K / B;
+        const size_t pay_b = (size_t) n_blk * BLK_B, slab_b = pay_b + 64u;
+        const uint32_t * bw_soa = reinterpret_cast<const uint32_t *>(w_out + (size_t) slab * slab_b + (size_t) blk * BLK_B);
+        for (int p = tid; p < N_PAIRS; p += 256) {
+            const int bit = p * 5, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = bw_soa[wi * 16 + r_loc];
+            const uint32_t hi = bw_soa[((wi + 1 == ROW_WORDS) ? 0 : (wi + 1)) * 16 + r_loc];
+            const uint32_t s  = ((sh == 0) ? lo : ((lo >> sh) | (hi << (32 - sh)))) & AIT25V2_MASK;
+            const uint32_t pr = s * AIT25V2_K_MULT;
+            const uint32_t dd = pr - 15u * ((pr >> 4) & 0x0F0F0F0Fu);
+            dst[2 * p + 0] = ((float) ((dd & 0xFFu) + ((dd >> 16) & 0xFFu)) - AIT25V2_CENTRE) * d;
+            dst[2 * p + 1] = ((float) (((dd >> 8) & 0xFFu) + (dd >> 24)) - AIT25V2_CENTRE) * d;
+        }
     } else { // AIT35V, B = 256/512
         constexpr int N_PAIRS = B / 2, ROW_WORDS = (B == 512) ? 56 : 28, ROW_BYTES = ROW_WORDS * 4, BLK_B = 16 * ROW_BYTES;
         const int n_blk = K / B;
@@ -2521,10 +2735,11 @@ __global__ void k_aitvl_write_h_scales(
     const float fb = d_fallback[idx];
     const float df = (den[idx] > 1e-18 && num[idx] > 0.0) ? (float) (num[idx] / den[idx]) : fb;
     float out_f = fb;
-    if (fmt == 4 || fmt == 6) { // AIT35V / AIT35V2 use FP32 scales
+    if (fmt == 4 || fmt == 6 || fmt == 7) { // AIT35V / AIT35V2 / AIT25V2 use FP32 scales
         out_f = (isfinite(df) && df > 0.0f) ? df : fb;
         const int R = (K % 512 == 0) ? 512 : 256;
-        const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1792u);
+        const size_t blk_sz = (fmt == 7) ? 1280u : 1792u;
+        const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * blk_sz);
         reinterpret_cast<float *>(w_out + (size_t) (row >> 4) * (pay_b + 64u) + pay_b)[row & 15] = out_f;
     } else {
         half dh = __float2half_rn(df);
@@ -3584,7 +3799,8 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                      : (type == GGML_TYPE_AIT3V)   ? 3
                      : (type == GGML_TYPE_AIT35V)  ? 4
                      : (type == GGML_TYPE_AIT3V2)  ? 5
-                     : (type == GGML_TYPE_AIT35V2) ? 6 : -1;
+                     : (type == GGML_TYPE_AIT35V2) ? 6
+                     : (type == GGML_TYPE_AIT25V2) ? 7 : -1;
     if (fmt_id < 0) return -1;
 
     const int n_seg = (type == GGML_TYPE_AIT25V) ? ggml_ait25v_n_seg(K) : 1;
@@ -3610,7 +3826,7 @@ static int aitvl_cuda_encode_tensor_ex_impl(
     const bool has_h_ldlq = c.has_h_ldlq && c.allow_href && opts.use_ldlq;
     const bool has_full_U = has_h_ldlq && c.has_full_U;
     const bool is_ring_fmt = (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V ||
-                              type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2);
+                              type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2);
 
     // Rotate input matrix on host (fast OpenMP-friendly FWHT256).
     std::vector<float> x_rot((size_t) M * (size_t) K);
@@ -3635,6 +3851,7 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                          : (type == GGML_TYPE_AIT35V)  ? AIT35V_DEFAULT_UNIT
                          : (type == GGML_TYPE_AIT3V2)  ? AIT3V2_DEFAULT_UNIT
                          : (type == GGML_TYPE_AIT35V2) ? AIT35V2_DEFAULT_UNIT
+                         : (type == GGML_TYPE_AIT25V2) ? AIT25V2_DEFAULT_UNIT
                          :                               AIT175V_DEFAULT_UNIT;
     for (int64_t r = 0; r < M; ++r) {
         if (type == GGML_TYPE_AIT25V) {
@@ -3761,6 +3978,8 @@ static int aitvl_cuda_encode_tensor_ex_impl(
             } else if (fmt_id == 6) {
                 if (B_blk == 512) k_ait35v2_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
                 else              k_ait35v2_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+            } else if (fmt_id == 7) {
+                return true; // AIT25V2 L=20 tail-biting Viterbi already optimal; skip H_b sweep
             } else {
                 if (B_blk == 512) k_ait35v_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
                 else              k_ait35v_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
@@ -3784,6 +4003,9 @@ static int aitvl_cuda_encode_tensor_ex_impl(
             } else if (fmt_id == 6) {
                 if (B_blk == 512) k_aitvl_decode_blk<6, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
                 else              k_aitvl_decode_blk<6, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+            } else if (fmt_id == 7) {
+                if (B_blk == 512) k_aitvl_decode_blk<7, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<7, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else {
                 if (B_blk == 512) k_aitvl_decode_blk<4, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
                 else              k_aitvl_decode_blk<4, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
@@ -3942,6 +4164,37 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                     }
                     if (rc == 0 && !has_h_ldlq) {
                         k_ait35v2_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                        cu_ok(cudaGetLastError());
+                    }
+                } else { rc = -10; }
+            } else if (type == GGML_TYPE_AIT25V2) {
+                constexpr size_t S = 1u << (AIT25V2_L_BITS - 5); // 32768
+                const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
+                const size_t bp_per_job = (size_t) steps * S;
+                const int max_jobs = std::max(1, (int) ((512ULL << 20) / bp_per_job));
+                const int blk_start0 = (only_blk >= 0) ? only_blk : 0;
+                const int blk_end0   = (only_blk >= 0) ? (only_blk + 1) : n_blk;
+                const int blk_total  = blk_end0 - blk_start0;
+                const int blk_chunk  = std::max(1, std::min(blk_total, max_jobs));
+                const int row_chunk  = std::max(1, std::min<int>((int) M, max_jobs / blk_chunk));
+                const int alloc_jobs = row_chunk * blk_chunk;
+                if (c.ensure_bp((size_t) alloc_jobs * bp_per_job) && c.ensure_cost((size_t) alloc_jobs * 2u * S)) {
+                    const float * src_x = d_Yfull ? d_Yfull : d_x;
+                    for (int64_t r0 = 0; r0 < M && rc == 0; r0 += row_chunk) {
+                        const int nr = (int) std::min<int64_t>(row_chunk, M - r0);
+                        for (int bs = blk_start0; bs < blk_end0 && rc == 0; bs += blk_chunk) {
+                            const int bc = std::min(blk_chunk, blk_end0 - bs);
+                            const int jobs = nr * bc;
+                            if (R == 512) {
+                                k_ait25v2_enc_tb<512><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc);
+                            } else {
+                                k_ait25v2_enc_tb<256><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc);
+                            }
+                            if (!cu_ok(cudaGetLastError()) || !cu_ok(cudaDeviceSynchronize())) break;
+                        }
+                    }
+                    if (rc == 0 && !has_h_ldlq) {
+                        k_ait25v2_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
                         cu_ok(cudaGetLastError());
                     }
                 } else { rc = -10; }

@@ -318,6 +318,11 @@ static bool test_mmid_format(enum ggml_type type, const char * name, int K) {
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
                 float * df = reinterpret_cast<float *>(sl + pay);
                 for (int r = 0; r < 16; ++r) df[r] = 0.03125f;
+            } else if (type == GGML_TYPE_AIT25V2) {
+                const int R = ggml_aitvl_ring_k(K);
+                const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+                float * df = reinterpret_cast<float *>(sl + pay);
+                for (int r = 0; r < 16; ++r) df[r] = 0.03125f;
             }
         }
     }
@@ -548,6 +553,7 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
                         case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT25V2: ggml_cuda_ait25v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         default: break;
                     }
                 }
@@ -566,6 +572,7 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
                         case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT25V2: ggml_cuda_ait25v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         default: break;
                     }
                 }
@@ -895,6 +902,7 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_AIT35V,  "AIT35V"  },
         { GGML_TYPE_AIT3V2,  "AIT3V2"  },
         { GGML_TYPE_AIT35V2, "AIT35V2" },
+        { GGML_TYPE_AIT25V2, "AIT25V2" },
     };
     bool ok = true;
     if (only_mmid_ig) {

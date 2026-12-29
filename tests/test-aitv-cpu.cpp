@@ -119,7 +119,7 @@ int main() {
         ggml_backend_cpu_set_n_threads(be, threads);
         for (ggml_type type : { GGML_TYPE_AIT4V_U2_512, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT175V, GGML_TYPE_AIT2V,
                                 GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V,
-                                GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2 }) {
+                                GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2, GGML_TYPE_AIT25V2 }) {
             for (int64_t K : { 256, 512, 1536 }) {
                 if (K % 512 != 0 && !ggml_is_aitvl(type)) {
                     continue;

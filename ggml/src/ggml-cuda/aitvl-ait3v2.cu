@@ -49,11 +49,6 @@ static __device__ __forceinline__ uint64_t l2_evict_first_pol() {
 static __device__ __forceinline__ void cp_cg16_ef(uint32_t sm, const void * src, uint64_t pol) {
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" :: "r"(sm), "l"(src), "l"(pol) : "memory");
 }
-static __device__ __forceinline__ uint32_t ld_nc_ef_u32(const uint32_t * p, uint64_t pol) {
-    uint32_t v;
-    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
-    return v;
-}
 static __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> static __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory"); }
 
@@ -255,7 +250,6 @@ static __global__ void __launch_bounds__(128, 6) k_ait3v2_t1_direct_sk(
     const size_t slab_b = pay_b + 32u;
     const uint8_t * my_slab = W + (size_t) slab * slab_b;
 
-    const uint64_t l2_pol = l2_evict_first_pol();
     if constexpr (RING_K == 512) {
         const int r_row = warp * 4 + (lane >> 3);
         const int sub = lane & 7;
@@ -272,9 +266,10 @@ static __global__ void __launch_bounds__(128, 6) k_ait3v2_t1_direct_sk(
             const float xd = __ldg(Xd + h_idx);
             const float cc = charge_c ? (__ldg(Xs + h_idx) * NEG_C) : 0.0f;
             const uint32_t * rw = reinterpret_cast<const uint32_t *>(my_slab + (size_t) blk * BLKB + (size_t) r_row * RW * 4);
-            const uint32_t u0 = ld_nc_ef_u32(rw + wb + 0, l2_pol), u1 = ld_nc_ef_u32(rw + wb + 1, l2_pol), u2 = ld_nc_ef_u32(rw + wb + 2, l2_pol);
-            const uint32_t u3 = ld_nc_ef_u32(rw + wb + 3, l2_pol), u4 = ld_nc_ef_u32(rw + wb + 4, l2_pol), u5 = ld_nc_ef_u32(rw + wb + 5, l2_pol);
-            const uint32_t uw = ld_nc_ef_u32(rw + ww, l2_pol);
+            // Plain __ldg() preserves L1 coalescing across each lane's 7 contiguous scalar u32 reads (stride 24 B).
+            const uint32_t u0 = __ldg(rw + wb + 0), u1 = __ldg(rw + wb + 1), u2 = __ldg(rw + wb + 2);
+            const uint32_t u3 = __ldg(rw + wb + 3), u4 = __ldg(rw + wb + 4), u5 = __ldg(rw + wb + 5);
+            const uint32_t uw = __ldg(rw + ww);
             acc += fmaf((float) dot_64_3v2(u0, u1, u2, u3, u4, u5, uw, x0, x1, x2, x3), xd, cc);
         }
         acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
@@ -636,7 +631,10 @@ void ggml_cuda_ait3v2_mul_mat_f32_ex(
 
     if (N <= 16) {
         const int n_pad = (N <= 8) ? 8 : 16;
-        const int target_k = (n_slabs >= 256 && n_blk >= 24) ? ((N >= 9) ? 4 : 2) : ((n_slabs >= 128 && n_blk >= 16) ? 2 : 1);
+        // Phase 1 verified 3090 SMEM Split-K: N=4..8 -> ks=4 (6656x19968) / ks=2 (4096x14336); N=9..16 -> ks=2.
+        const int target_k = (N <= 8)
+            ? ((n_slabs >= 384 && n_blk >= 32) ? 4 : ((n_slabs >= 128 && n_blk >= 16) ? 2 : 1))
+            : ((n_slabs >= 128 && n_blk >= 16) ? 2 : 1);
         float * parts = nullptr; uint32_t * locks = nullptr; int dev = 0;
         const int ks = aitvl_sk::prepare_launch_exact(n_slabs, 16, n_pad, n_blk, target_k, scr_base, scratch_bytes, base_b, stream, parts, locks, dev);
         static std::atomic<uint32_t> c512_1{0}, c256_1{0}, c512_2{0}, c256_2{0};

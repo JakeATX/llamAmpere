@@ -488,6 +488,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_AIT25V2] = {
+        .from_float               = NULL,
+        .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait25v2.cu
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_AIF175_U2] = {
         .from_float               = NULL,
         .vec_dot                  = NULL, // host slab decode only
