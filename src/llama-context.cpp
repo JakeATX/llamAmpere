@@ -2321,7 +2321,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     !ggml_defaults_legacy() && !cparams.no_lsa &&
                     lsa_c.mode != llama_lsa_config::OFF && !lsa_c.multi && cparams.n_seq_max == 1;
             const bool all = (env && atoi(env) != 0) || lsa_auto_packed;
-            // prompt batches on by default where the card's prompt kernels read the bits: LLAMA_KQ_MASK_PROMPT_BITS=0 (or LLAMA_DEFAULTS=legacy) = F16
+            // prompt batches on by default where the card's prompt kernels read the bits. LLAMA_KQ_MASK_PROMPT_BITS: 2 (default) = also the layers without a
+            // window of a window cache with pairs of 128-wide heads, 3 = all such layers, 1 = none of them, 0 (or LLAMA_DEFAULTS=legacy) = F16 everywhere
             const char * env_pb = getenv("LLAMA_KQ_MASK_PROMPT_BITS");
             const bool kv_dense = params.type_k == params.type_v && (params.type_k == GGML_TYPE_F16 || params.type_k == GGML_TYPE_Q8_0) &&
                 params.sj_kvarn_bits_k == 0 && params.sj_kvarn_bits_v == 0;
@@ -2368,7 +2369,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             ok = ok && (lsa_c.mode == llama_lsa_config::OFF || lsa_c.packed || lsa_auto_packed);
             cparams.kq_mask_packed        = ok && all;
             cparams.kq_mask_packed_prompt = !ok || all || !prompt ? 0 : kv_dense ? 2 : 1; // SJ-KVaRN: nodes of several streams read F16
-            cparams.kq_mask_packed_window = cparams.kq_mask_packed_prompt != 0 && env_pb ? std::max(0, atoi(env_pb) - 1) : 0;
+            cparams.kq_mask_packed_window = cparams.kq_mask_packed_prompt == 0 ? 0 : env_pb && env_pb[0] ? std::max(0, atoi(env_pb) - 1) : 1;
             if (env || (lsa_auto_packed && ok)) {
                 LLAMA_LOG_INFO("%s: packed KQ mask       = %s%s\n", __func__, ok ? "on" : "off",
                         lsa_auto_packed && ok ? " (auto: single-stream LSA prefill)" : "");

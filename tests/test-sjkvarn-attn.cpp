@@ -6,6 +6,7 @@
 //   test-sjkvarn-attn            runs the built-in cases, then the seq_rm gate
 //   test-sjkvarn-attn n_q N n_groups cap [nh hkv]
 //   test-sjkvarn-attn --resident   CUDA resident/RAM body parity and byte round trips
+//   test-sjkvarn-attn --resident-pair   pairs of 128-wide heads: a mask of one bit per cell on a body with a resident map against the F16 mask on a plain body
 //   test-sjkvarn-attn --resident-tq6   same CUDA parity with TQ6 staging and an independent F16 sink
 //   test-sjkvarn-attn --chunks 0|1   the card reads the cache in chunks of cells (a budget of 4 MiB), 1 = with F32 sums (GGML_CUDA_AMP_SJP_CHUNK)
 //   test-sjkvarn-attn --seq-rm [out.gguf]   seq_rm against the sealed boundary on a generated CPU model
@@ -14,6 +15,8 @@
 #include "ggml-cpu.h"
 #include "ggml-sjkvarn-fp32.h"
 #include "ggml-quants.h"
+#include "ggml-inksj.h"
+#include "ggml-inksjd128.h"
 #include "ggml-backend.h"
 #include "llama.h"
 
@@ -205,6 +208,113 @@ static int run_resident_graph(ggml_tensor * source, int n_groups, size_t record_
     return failures;
 }
 
+static bool pair_int8 = false, pair_other = false; // the launches of 128-wide pairs (inksjd128.cu logs each change): the int8 one, another one
+
+static void pair_log(ggml_log_level level, const char * text, void *) {
+    if (const char * branch = strstr(text, "attention branch ")) {
+        (atoi(branch + strlen("attention branch ")) == -3 ? pair_int8 : pair_other) = true;
+    }
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        fputs(text, stderr);
+    }
+}
+
+// Four nodes on the first card: body plain or with a resident map, mask of F16 or of one bit per cell. The int8 launch takes the plain bodies (main sets the switch)
+// and must not take a mapped one together with a one-bit mask: what it leaves out by the mask it reads as F16
+static int run_resident_pair(ggml_tensor * source, int n_groups, size_t record_bytes) {
+    using resident_buft_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, size_t, uint32_t);
+    ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr);
+    ggml_backend_dev_t device = backend ? ggml_backend_get_device(backend) : nullptr;
+    auto resident_buft = device ? reinterpret_cast<resident_buft_fn>(ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(device), "ggml_backend_cuda_qsa_resident_buffer_type")) : nullptr;
+    if (!resident_buft) {
+        fprintf(stderr, "FAIL: no card with resident buffers\n");
+        return 1;
+    }
+    const size_t group_bytes = record_bytes*source->src[1]->ne[2];
+    int failures = 0;
+    for (const uint32_t capacity : { 3u, (uint32_t) n_groups }) {
+        ggml_context * ctx = ggml_init({ 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+        ggml_context * body_ctx = ggml_init({ ggml_tensor_overhead(), nullptr, true });
+        ggml_tensor * in[7] = {};
+        for (int i : { 0, 1, 2, 3, 5, 6 }) {
+            GGML_ASSERT(ggml_is_contiguous(source->src[i]));
+            in[i] = ggml_dup_tensor(ctx, source->src[i]);
+        }
+        const int64_t n_kv = in[3]->ne[0], rows = in[3]->ne[1];
+        ggml_tensor * bits = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_kv/32, rows, 1, 1);
+        bits->op_params[0] = (int32_t) n_kv;
+        ggml_tensor * mapped = ggml_dup_tensor(body_ctx, source->src[5]);
+        const char * names[4] = { "plain body, F16 mask", "plain body, one bit", "resident map, F16 mask", "resident map, one bit" };
+        ggml_tensor * out[4];
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        for (int i = 0; i < 4; ++i) {
+            out[i] = ggml_flash_attn_ext(ctx, in[0], in[1], in[2], i % 2 ? bits : in[3], 1.0f/sqrtf((float) in[0]->ne[0]), 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_sj_kvarn(out[i], i < 2 ? in[5] : mapped, in[6], 4, 4, ggml_get_op_params_i32(source, 6));
+            ggml_prec_set_acc(out[i], GGML_PREC_F32);
+            ggml_flash_attn_ext_set_inksj(out[i]);
+            ggml_flash_attn_ext_set_ink_sj_d128(out[i]);
+            ggml_flash_attn_ext_set_ink_sj_d128_basis128(out[i]);
+            ggml_build_forward_expand(graph, out[i]);
+        }
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_buffer_type_t buft = resident_buft(device, group_bytes, capacity);
+        ggml_backend_buffer_t body_buffer = buft ? ggml_backend_alloc_ctx_tensors_from_buft(body_ctx, buft) : nullptr;
+        GGML_ASSERT(buffer && body_buffer);
+        for (int i : { 0, 1, 2, 5, 6 }) {
+            ggml_backend_tensor_set(in[i], source->src[i]->data, 0, ggml_nbytes(in[i]));
+        }
+        ggml_backend_tensor_set(mapped, source->src[5]->data, 0, ggml_nbytes(mapped));
+        const int32_t * desc = (const int32_t *) source->src[6]->data;
+        const ggml_fp16_t hidden = ggml_fp32_to_fp16(-INFINITY);
+        for (int turn = 0; turn < 3; ++turn) { // all sealed groups, then two of them
+            std::vector<ggml_fp16_t> f16(n_kv*rows);
+            std::vector<uint32_t>    words(n_kv/32*rows, 0);
+            for (int64_t i = 0; i < n_kv*rows; ++i) {
+                const int64_t p = i % n_kv, g = (p - desc[GGML_SJKVARN_DESC_S])/desc[GGML_SJKVARN_DESC_G];
+                const bool seen = ((const ggml_fp16_t *) source->src[3]->data)[i] != hidden &&
+                    (turn == 0 || p < desc[GGML_SJKVARN_DESC_S] || p >= desc[GGML_SJKVARN_DESC_B] || g == turn || g == n_groups - turn);
+                f16[i] = seen ? 0 : hidden;
+                words[i/32] |= (uint32_t) seen << (i % 32);
+            }
+            ggml_backend_tensor_set(in[3], f16.data(), 0, ggml_nbytes(in[3]));
+            ggml_backend_tensor_set(bits, words.data(), 0, ggml_nbytes(bits));
+            if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+                fprintf(stderr, "FAIL: the graph did not run\n");
+                ++failures;
+                break;
+            }
+            const int64_t D = out[0]->ne[0], nh = out[0]->ne[1], n = ggml_nelements(out[0]);
+            const int r = (int) (nh/in[1]->ne[2]);
+            std::vector<float> a(n), b(n);
+            ggml_backend_tensor_get(out[0], a.data(), 0, n*sizeof(float));
+            for (int i = 1; i < 4; ++i) {
+                ggml_backend_tensor_get(out[i], b.data(), 0, n*sizeof(float));
+                double se = 0.0, sa = 0.0;
+                for (int64_t j = 0; j < n; ++j) {
+                    if ((j % D)/128 == ggml_inksj_half((int) (j/D % nh), r)) { // the half of the pair this head reads
+                        se += ((double) b[j] - a[j])*((double) b[j] - a[j]);
+                        sa += (double) a[j]*a[j];
+                    }
+                }
+                const bool ok = sa > 0.0 && se/sa < 1e-3; // false for a NaN as well
+                printf("  resident=%u turn=%d %s: nmse=%.9f %s\n", capacity, turn, names[i], se/sa, ok ? "OK" : "FAIL");
+                failures += !ok;
+            }
+        }
+        ggml_backend_buffer_free(body_buffer);
+        ggml_backend_buffer_free(buffer);
+        ggml_free(body_ctx);
+        ggml_free(ctx);
+    }
+    if (!pair_int8 || pair_other) {
+        printf("  the int8 launch did not take every plain body: FAIL\n");
+        ++failures;
+    }
+    ggml_backend_free(backend);
+    return failures;
+}
+
 // The last line [SJP_CHUNK] of the card: it says that the cache was read in chunks, and with which sums
 static std::string chunk_line;
 
@@ -266,7 +376,7 @@ static int run_chunked_node(ggml_tensor * source, const ggml_tensor * ref) {
     return ok ? 0 : 1;
 }
 
-static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_TYPE_F16, bool f16_sink = false, bool resident = false, bool chunks = false) {
+static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_TYPE_F16, bool f16_sink = false, bool resident = false, bool chunks = false, bool pair = false) {
     const int D = 256, S = 128, G = 128;
     const int nh = c.nh, hkv = c.hkv, n_q = c.n_q, N = c.N, cap = c.cap;
     const int B = S + c.n_groups*G;
@@ -311,6 +421,11 @@ static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_
 
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, nh, 1);
     for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = uni(-1.0f, 1.0f);
+    for (int64_t i = 0; pair && i < ggml_nelements(q); ++i) { // two 128-wide heads in one: a query has values in the half it reads
+        if ((i % D)/128 != ggml_inksj_half((int) (i/D/n_q), nh/hkv)) {
+            ((float *) q->data)[i] = 0.0f;
+        }
+    }
 
     // plain reference: k/v [D, n_kv_pad, hkv]; rows >= N are zero (masked anyway)
     ggml_tensor * kp = ggml_new_tensor_4d(ctx, reference_type, D, n_kv_pad, hkv, 1);
@@ -428,7 +543,7 @@ static int run_case(const cfg & c, uint32_t seed, ggml_type staging_type = GGML_
     const bool ok = nmse < 1e-4 && maxabs < 5e-2;
     printf("  staging=%s sink=%s n_q=%d N=%d B=%d cap=%d nh=%d hkv=%d qpos0=%d: nmse=%.3e maxabs=%.3e (q %ld head %ld pos %d) %s\n",
            ggml_type_name(staging_type), f16_sink ? "f16" : "staging", n_q, N, B, cap, nh, hkv, qpos0, nmse, maxabs, (long) w_q, (long) w_head, qpos0 + (int) w_q, ok ? "OK" : "FAIL");
-    const int resident_failures = resident ? run_resident_graph(out, c.n_groups, l.bytes) : 0;
+    const int resident_failures = pair ? run_resident_pair(out, c.n_groups, l.bytes) : resident ? run_resident_graph(out, c.n_groups, l.bytes) : 0;
     ggml_free(ctx);
     return ok && resident_failures == 0 ? 0 : 1;
 }
@@ -1213,6 +1328,7 @@ int main(int argc, char ** argv) {
     const bool f16_sink = resident_tq6 || (argc == 2 && strcmp(argv[1], "--tq6-f16-sink") == 0);
     const bool tq6_attn = f16_sink || (argc == 2 && strcmp(argv[1], "--tq6-attn") == 0);
     const bool chunks = argc == 3 && strcmp(argv[1], "--chunks") == 0;
+    const bool pair = argc == 2 && strcmp(argv[1], "--resident-pair") == 0;
     if (chunks) {
 #ifdef _WIN32
         _putenv_s("GGML_SJKVARN_PREFILL_MIB", "4");
@@ -1228,6 +1344,18 @@ int main(int argc, char ** argv) {
             {  256,  5000,  38,  128, 32, 4 }, // nearly all sealed
             { 1024,  9000,  60, 2048, 16, 8 }, // two query heads a KV head
             {  130, 20000, 150, 2048, 16, 2 }, // an odd batch
+        };
+    } else if (pair) {
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_INK_SJ_D128_I8QK_FROM", "1");
+#else
+        setenv("GGML_CUDA_INK_SJ_D128_I8QK_FROM", "1", 1); // the int8 launch from the first cell on
+#endif
+        ggml_log_set(pair_log, nullptr);
+        ggml_backend_load_all();
+        cases = {
+            { 256, 1400, 8, 384, 32, 1 }, // one pair of KV heads, 16 query heads each
+            { 130, 2600, 18, 384, 12, 1 },
         };
     } else if (resident) {
         cases = {
@@ -1257,7 +1385,7 @@ int main(int argc, char ** argv) {
         };
     }
     int fails = 0;
-    for (size_t i = 0; i < cases.size(); ++i) fails += run_case(cases[i], 1234 + (uint32_t) i, tq6_attn ? GGML_TYPE_TQ6_0 : GGML_TYPE_F16, f16_sink, resident, chunks);
+    for (size_t i = 0; i < cases.size(); ++i) fails += run_case(cases[i], 1234 + (uint32_t) i, tq6_attn ? GGML_TYPE_TQ6_0 : GGML_TYPE_F16, f16_sink, resident, chunks, pair);
     printf("%s: %d/%zu cases passed\n", fails ? "FAIL" : "OK", (int) (cases.size() - fails), cases.size());
     if (argc == 1 && run_seq_rm(nullptr) != 0) {
         return 1; // the built-in run (ctest) also gates seq_rm on the generated CPU model

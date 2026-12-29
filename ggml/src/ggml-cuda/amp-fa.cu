@@ -7,6 +7,7 @@
 #include "mmvq.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
+#include "ggml-inksjd128.h"
 
 #include <algorithm>
 #include <atomic>
@@ -297,13 +298,14 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
 static int amp_fa_rec_which() {
     static const int which = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_REC");
-        return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : 3;
+        return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : 11;
     }();
     return which;
 }
 
-bool ggml_cuda_amp_fa_long(const int device) {
-    return (amp_fa_rec_which() & 8) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc);
+bool ggml_cuda_amp_fa_long(const int device, const ggml_tensor * dst) {
+    return (amp_fa_rec_which() & 8) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && dst->src[6] != nullptr && dst->src[1]->ne[2] == 1 &&
+        dst->src[3] != nullptr && ggml_flash_attn_ext_mask_packed(dst->src[3]) && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst);
 }
 
 bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T, const bool no_room) {
