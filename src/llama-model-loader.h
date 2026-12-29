@@ -108,6 +108,14 @@ struct llama_model_loader {
     uint8_t compact_draft_moe_mode = 0; // 0 = off, 1 = built-in MTP routed experts to host RAM, 2 = all routed experts to host RAM (-md drafter)
     bool use_moe_arena = false;
     uint32_t moe_arena_layers = 0;
+    std::set<int> moe_gpu_layers;            // layers whose experts stay on the GPU while the arena takes the others
+    bool use_mmap_before_arena = false;      // the caller's choice, the arena needs the mapping
+    // Decide before the first tensor is created: experts that -ngl and the overrides put on the GPU stay there when all
+    // weights meant for the GPUs fit in their free memory (one entry per GPU, tensor_split as in llama_model_params).
+    // Otherwise, and with LLAMA_MOE_ARENA set or LLAMA_MOEPLACE=0, the arena takes every expert.
+    void keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free, const float * tensor_split);
+    // true when the arena stores this tensor
+    bool arena_takes(const char * name) const;
     uint32_t n_phys_trunk_layers = UINT32_MAX;
     // fork (FNFALLBACK): set when load_moe_arena refused to pin the experts (0 = pinned or no arena model)
     size_t moe_unpinned_bytes = 0;  // expert bytes left in model file pages

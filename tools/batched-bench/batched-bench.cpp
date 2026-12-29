@@ -45,6 +45,8 @@ int llama_batched_bench(int argc, char ** argv) {
     // initialize the model
 
     llama_model_params model_params = common_model_params_to_llama(params);
+    // no fit here: experts stay on the GPU when they fit, unless an expert cache is asked for
+    model_params.moe_keep_on_gpu = params.moe_cache.mode != COMMON_MOE_CACHE_MODE_ON && params.moe_cache.mode != COMMON_MOE_CACHE_MODE_SOFT;
 
     // fork DEFSYNC: the arch defaults table's env values before the model load (common_init does this elsewhere)
     // Pass the true max sequence count so single_slot levers stay off on multi-sequence runs.

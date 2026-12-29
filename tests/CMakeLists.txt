@@ -1193,6 +1193,7 @@ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-model-mmap.cpp)
+    llama_build_and_test(test-moe-arena-layout.cpp) # which experts stay on the GPU and which go to host memory (no model)
 endif()
 
 if (BUILD_SHARED_LIBS AND NOT WIN32) # llama-mmap.cpp calls llama_moe_arena, which a Windows DLL does not export
