@@ -66,13 +66,125 @@ static void cpu_ref_h256_mm(
 static bool check_err(const char * tag, const std::vector<float> & got, const std::vector<float> & ref) {
     double ma = 0.0, num = 0.0, den = 0.0; int nf = 0;
     for (size_t i = 0; i < got.size(); ++i) {
-        if (!std::isfinite(got[i])) { ++nf; continue; }
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { ++nf; continue; }
         double d = std::fabs((double) got[i] - (double) ref[i]);
         ma = std::max(ma, d); num += d * d; den += (double) ref[i] * (double) ref[i];
     }
-    double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
-    bool ok = (nf == 0 && ma < 5e-4 && rel < 1e-4);
-    printf("  [%s] %-36s max_abs=%.3e rel_L2=%.3e nf=%d\n", ok ? "PASS" : "FAIL", tag, ma, rel, nf);
+    double rel = den > 0.0 ? std::sqrt(num / den) : (num > 0.0 ? INFINITY : 0.0);
+    const char * rel_env = std::getenv("BENCH_AITVL_REL_ONLY");
+    const bool strict_ma = !(rel_env && rel_env[0] != '\0' && std::atoi(rel_env) != 0);
+    bool ok = (nf == 0 && rel < 1e-4 && ((!strict_ma && den > 0.0) || ma < 5e-4));
+    printf("  [%s] %-46s max_abs=%.3e rel_L2=%.3e nf=%d\n", ok ? "PASS" : "FAIL", tag, ma, rel, nf);
+    return ok;
+}
+
+static uint16_t f32_to_f16_exact_pow2(float v) {
+    // Converts finite positive exact binary float in [2^-7, 1) to IEEE FP16 bits.
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    const int exp = (int) ((bits >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = (bits >> 13) & 0x3FFu;
+    return (uint16_t) (((uint32_t) exp << 10) | mant);
+}
+
+static void init_synth_scales(enum ggml_type type, std::vector<uint8_t> & hW, int M, int K) {
+    auto synth_s = [](int g, int r, int seg) -> float {
+        return (float) (8 + ((g * 7 + r * 3 + seg * 5) & 15)) * (1.0f / 512.0f); // exact in FP16 & FP32: [0.015625, 0.044921875]
+    };
+    for (int g = 0; g < M / 16; ++g) {
+        uint8_t * sl = hW.data() + (size_t) g * ggml_aitvl_slab_nbytes(type, K);
+        if (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) {
+            const size_t pay = (type == GGML_TYPE_AIT175V) ? (size_t) (K / 256) * AIT175V_BLOCK_BYTES : (size_t) 16 * (K / 4);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay + 64u)[r] = f32_to_f16_exact_pow2(synth_s(g, r, 0));
+        } else if (type == GGML_TYPE_AIT25V) {
+            const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            for (int r = 0; r < 16; ++r) {
+                for (int seg = 0; seg < n_seg; ++seg) {
+                    reinterpret_cast<uint16_t *>(sl + pay)[r * n_seg + seg] = f32_to_f16_exact_pow2(synth_s(g, r, seg));
+                }
+            }
+        } else if (type == GGML_TYPE_AIT3V) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay)[r] = f32_to_f16_exact_pow2(synth_s(g, r, 0));
+        } else {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<float *>(sl + pay)[r] = synth_s(g, r, 0);
+        }
+    }
+}
+
+static bool test_igemm_edge(enum ggml_type type, const char * name, int M, int K, int N, int ldy_pad = 0) {
+    constexpr size_t GUARD = 4096;
+    const int ldy = M + ldy_pad;
+    const size_t y_elems = (size_t) N * (size_t) ldy;
+    const size_t wb = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    std::mt19937 rng(20261231u + (uint32_t) type * 173u + (uint32_t) M * 19u + (uint32_t) K + (uint32_t) N + (uint32_t) ldy_pad);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+    std::vector<uint8_t> hW(wb);
+    for (auto & v : hW) v = (uint8_t) rng();
+    init_synth_scales(type, hW, M, K);
+    std::vector<float> X((size_t) N * K);
+    for (auto & v : X) v = nd(rng) * 25.0f;
+
+    uint8_t *dWg = nullptr, *dXg = nullptr, *dYg = nullptr;
+    ck(cudaMalloc(&dWg, wb + 2 * GUARD), "emw");
+    ck(cudaMemset(dWg, 0xFF, wb + 2 * GUARD), "efw");
+    ck(cudaMemcpy(dWg + GUARD, hW.data(), wb, cudaMemcpyHostToDevice), "ecw");
+    ck(cudaMalloc(&dXg, X.size() * 4 + 2 * GUARD), "emx");
+    ck(cudaMemset(dXg, 0xFF, X.size() * 4 + 2 * GUARD), "efx");
+    ck(cudaMemcpy(dXg + GUARD, X.data(), X.size() * 4, cudaMemcpyHostToDevice), "ecx");
+    ck(cudaMalloc(&dYg, y_elems * 4 + 2 * GUARD), "emy");
+    ck(cudaMemset(dYg, 0xFF, y_elems * 4 + 2 * GUARD), "efy");
+
+    // Allocate strictly igemm_scratch_bytes (no extra 48 MiB margin in on-the-fly mode).
+    const size_t sb = ggml_cuda_aitvl_igemm_scratch_bytes(M, N, K);
+    void * d_scr = nullptr;
+    ck(cudaMalloc(&d_scr, sb), "ems");
+
+    // Verify 1-byte-short minimum scratch is rejected without launching.
+    // Note: in legacy strip mode, sb may cover multiple 128-row strips while the minimum accepted is prep + 128*K.
+    const size_t min_sb = ggml_cuda_aitvl_igemm_onthefly_for(N)
+        ? sb : ggml_cuda_aitvl_igemm_scratch_bytes(128, N, K);
+    const bool short_rej = !ggml_cuda_aitvl_igemm_mul_mat_f32(
+        type, dWg + GUARD, reinterpret_cast<const float *>(dXg + GUARD),
+        reinterpret_cast<float *>(dYg + GUARD), M, N, K, ldy, d_scr, min_sb > 0 ? min_sb - 1 : 0, false, nullptr);
+
+    const bool launched = ggml_cuda_aitvl_igemm_mul_mat_f32(
+        type, dWg + GUARD, reinterpret_cast<const float *>(dXg + GUARD),
+        reinterpret_cast<float *>(dYg + GUARD), M, N, K, ldy, d_scr, sb, false, nullptr);
+    ck(cudaGetLastError(), "elaunch");
+    ck(cudaDeviceSynchronize(), "esync");
+
+    bool ok = launched && short_rej;
+    if (!short_rej) printf("  [FAIL] 1-byte-short scratch was NOT rejected: %s M=%d K=%d N=%d\n", name, M, K, N);
+    if (!launched)  printf("  [FAIL] IGEMM edge did not launch: %s M=%d K=%d N=%d sb=%.2fMiB\n", name, M, K, N, sb / (1024.0 * 1024.0));
+
+    std::vector<float> hY_raw(y_elems), hY((size_t) N * M), hRef;
+    ck(cudaMemcpy(hY_raw.data(), dYg + GUARD, y_elems * 4, cudaMemcpyDeviceToHost), "ecy");
+    std::vector<uint8_t> gchk(GUARD);
+    bool g_ok = true;
+    ck(cudaMemcpy(gchk.data(), dYg, GUARD, cudaMemcpyDeviceToHost), "eg0");
+    for (auto b : gchk) if (b != 0xFFu) g_ok = false;
+    ck(cudaMemcpy(gchk.data(), dYg + GUARD + y_elems * 4, GUARD, cudaMemcpyDeviceToHost), "eg1");
+    for (auto b : gchk) if (b != 0xFFu) g_ok = false;
+    for (int n = 0; n < N; ++n) {
+        std::copy(hY_raw.begin() + (size_t) n * ldy, hY_raw.begin() + (size_t) n * ldy + M, hY.begin() + (size_t) n * M);
+        for (int r = M; r < ldy; ++r) {
+            uint32_t bits = 0; std::memcpy(&bits, &hY_raw[(size_t) n * ldy + r], sizeof(bits));
+            if (bits != 0xFFFFFFFFu) g_ok = false;
+        }
+    }
+    if (!g_ok) { printf("  [FAIL] GUARD/PAD BAND CORRUPTED on EDGE %s M=%d K=%d N=%d ldy=%d\n", name, M, K, N, ldy); ok = false; }
+
+    cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef);
+    char tag[96];
+    snprintf(tag, sizeof(tag), "EDGE %s M=%d K=%d N=%d ldy=%d sb=%.2fMiB", name, M, K, N, ldy, sb / (1024.0 * 1024.0));
+    ok &= check_err(tag, hY, hRef);
+
+    cudaFree(d_scr); cudaFree(dWg); cudaFree(dXg); cudaFree(dYg);
     return ok;
 }
 
@@ -128,7 +240,9 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
 
     bool all_ok = true;
     for (int N : Ns) {
-        const size_t sb = ggml_cuda_aitvl_mm_scratch_bytes(type, M, N, K);
+        const size_t sb = (N >= 97)
+            ? std::max(ggml_cuda_aitvl_mm_scratch_bytes(type, M, N, K), ggml_cuda_aitvl_igemm_scratch_bytes(M, N, K))
+            : ggml_cuda_aitvl_mm_scratch_bytes(type, M, N, K);
         void * d_scr = nullptr;
         ck(cudaMalloc(&d_scr, sb), "ms");
         ck(cudaMemset(dYg, 0xFF, (size_t) N_MAX * M * 4 + 2 * GUARD), "fy");
@@ -466,9 +580,68 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
     cudaFree(d_scr); cudaFree(dW); cudaFree(dX); cudaFree(dY);
 }
 
+static void bench_prefill_shapes(enum ggml_type type, const char * name, int M, int K, int reps, int n_bufs) {
+    const int Ns[] = { 128, 256, 512 };
+    const size_t wb = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    std::vector<uint8_t> hW(wb, 0x33u);
+    init_synth_scales(type, hW, M, K);
+
+    std::vector<uint8_t *> dWs(n_bufs, nullptr);
+    for (int b = 0; b < n_bufs; ++b) {
+        ck(cudaMalloc(&dWs[b], wb), "pmw");
+        ck(cudaMemcpy(dWs[b], hW.data(), wb, cudaMemcpyHostToDevice), "pcw");
+    }
+    float * dX = nullptr, * dY = nullptr;
+    ck(cudaMalloc(&dX, (size_t) 512 * K * 4), "pmx");
+    ck(cudaMemset(dX, 0x3C, (size_t) 512 * K * 4), "pfx");
+    ck(cudaMalloc(&dY, (size_t) 512 * M * 4), "pmy");
+
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "pe0"); ck(cudaEventCreate(&e1), "pe1");
+
+    // Uses rotating weight allocations (bufs=4 >> 6 MiB L2 for cold-weight measurement; bufs=1 for hot-weight reuse).
+    for (int N : Ns) {
+        const bool otf_on = ggml_cuda_aitvl_igemm_onthefly_for(N);
+        const size_t sb = ggml_cuda_aitvl_igemm_scratch_bytes(M, N, K);
+        void * d_scr = nullptr;
+        ck(cudaMalloc(&d_scr, sb), "pms");
+
+        for (int w = 0; w < 5; ++w) {
+            const bool ok = ggml_cuda_aitvl_igemm_mul_mat_f32(type, dWs[w % n_bufs], dX, dY, M, N, K, M, d_scr, sb, false, nullptr);
+            if (!ok) { fprintf(stderr, "IGEMM launch failed %s %dx%d N=%d\n", name, M, K, N); std::exit(1); }
+        }
+        ck(cudaDeviceSynchronize(), "pws");
+
+        std::vector<float> times(reps);
+        for (int r = 0; r < reps; ++r) {
+            ck(cudaEventRecord(e0), "pr0");
+            ggml_cuda_aitvl_igemm_mul_mat_f32(type, dWs[r % n_bufs], dX, dY, M, N, K, M, d_scr, sb, false, nullptr);
+            ck(cudaEventRecord(e1), "pr1");
+            ck(cudaEventSynchronize(e1), "prs");
+            ck(cudaEventElapsedTime(&times[r], e0, e1), "pet");
+        }
+        std::sort(times.begin(), times.end());
+        const float med_ms = (reps & 1) ? times[reps / 2] : 0.5f * (times[reps / 2 - 1] + times[reps / 2]);
+        double sum = 0.0; for (float t : times) sum += t;
+        const double mean_ms = sum / reps;
+        const double tops = (2.0 * M * N * K) / (med_ms * 1e9);
+        const double w_gbs = (double) wb / (med_ms * 1e6);
+        const double x_mib = ((double) N * K * 4.0) / (1024.0 * 1024.0);
+        printf("  [PREF-AB] otf=%d %-7s M=%d K=%-5d N=%-3d bufs=%d sb=%.2fMiB x=%.1fMiB med=%.4fms mean=%.4fms min=%.4fms max=%.4fms (%.1f TOPS, %.1f GB/s W)\n",
+               otf_on ? 1 : 0, name, M, K, N, n_bufs, sb / (1024.0 * 1024.0), x_mib,
+               med_ms, mean_ms, times.front(), times.back(), tops, w_gbs);
+        cudaFree(d_scr);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    for (auto * p : dWs) cudaFree(p);
+    cudaFree(dX); cudaFree(dY);
+}
+
 int main(int argc, char ** argv) {
     const bool only_spike = (argc > 1 && std::strcmp(argv[1], "--spike") == 0);
     const bool only_perf  = (argc > 1 && std::strcmp(argv[1], "--perf") == 0);
+    const bool only_pab   = (argc > 1 && std::strcmp(argv[1], "--prefill-ab") == 0);
+    const bool only_par   = (argc > 1 && std::strcmp(argv[1], "--parity-igemm") == 0);
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "prop");
     printf("=== bench-aitvl parity on %s (SM %d.%d) ===\n", prop.name, prop.major, prop.minor);
@@ -482,11 +655,47 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_AIT35V,  "AIT35V"  },
     };
     bool ok = true;
+    if (only_pab) {
+        int reps = 20;
+        if (argc > 2) reps = std::max(3, std::atoi(argv[2]));
+        int bufs = 4;
+        if (argc > 3) bufs = std::max(1, std::atoi(argv[3]));
+        printf("=== Prefill A/B (onthefly_enabled=%d, min_n=%d, reps=%d, bufs=%d) ===\n",
+               ggml_cuda_aitvl_igemm_onthefly_enabled() ? 1 : 0, ggml_cuda_aitvl_igemm_min_n(), reps, bufs);
+        for (const auto & f : fmts) {
+            bench_prefill_shapes(f.t, f.n, 6656, 19968, reps, bufs);
+            bench_prefill_shapes(f.t, f.n, 4096, 14336, reps, bufs);
+        }
+        return 0;
+    }
+    if (only_par) {
+        printf("=== IGEMM On-the-Fly Parity & Edge Suite (onthefly_enabled=%d) ===\n",
+               ggml_cuda_aitvl_igemm_onthefly_enabled() ? 1 : 0);
+        for (const auto & f : fmts) {
+            ok &= test_igemm_edge(f.t, f.n,  16,   256,   1);     // raw launcher N=1, partial M-tile, min K (nk=2)
+            ok &= test_igemm_edge(f.t, f.n,  64,   256, 128, 32); // min K (nk=2), partial M-tile, padded ldy
+            ok &= test_igemm_edge(f.t, f.n, 144,   768, 129, 16); // multi M-tile partial tail, R=256, partial N-tile (>BN)
+            ok &= test_igemm_edge(f.t, f.n, 128,  1536, 256);     // R=512, 2 N-tiles (evict_normal)
+            ok &= test_igemm_edge(f.t, f.n,  64,  2304, 130);     // n_seg=2 boundary, R=256, partial N-tile
+            ok &= test_igemm_edge(f.t, f.n,  16, 12288, 255);     // X = 11.95 MiB (below 12 MiB threshold)
+            ok &= test_igemm_edge(f.t, f.n,  16, 12288, 256);     // X = 12.00 MiB (at 12 MiB threshold -> ld.global.cs)
+            ok &= test_igemm_edge(f.t, f.n,  16, 12288, 257);     // X = 12.05 MiB (above 12 MiB threshold -> ld.global.cs)
+            ok &= test_igemm_edge(f.t, f.n,  16, 19968, 128);     // production K=19968, 10 distinct AIT25V segments
+            ok &= test_format(f.t, f.n, 768,  true);
+            ok &= test_format(f.t, f.n, 1536, true);
+            if (f.t == GGML_TYPE_AIT25V) ok &= test_format(f.t, f.n, 2304, true);
+        }
+        printf("\nRESULT: %s\n", ok ? "ALL PASS" : "FAILURES PRESENT");
+        return ok ? 0 : 1;
+    }
     if (!only_spike && !only_perf) {
         for (const auto & f : fmts) {
             ok &= test_format(f.t, f.n, 768,  true); // R=256 (Nano up-proj width!)
             ok &= test_format(f.t, f.n, 1536, true); // R=512
             if (f.t == GGML_TYPE_AIT25V) ok &= test_format(f.t, f.n, 2304, true); // n_seg=2 boundary!
+            ok &= test_igemm_edge(f.t, f.n,  64,   256, 128); // min K (nk=2), partial M-tile, single N-tile
+            ok &= test_igemm_edge(f.t, f.n, 144,   768, 129); // multi M-tile partial tail, R=256, partial N-tile
+            ok &= test_igemm_edge(f.t, f.n,  16, 12288, 256); // X = 12.0 MiB (ld.global.cs EVICT_X=true!)
             ok &= test_mmid_format(f.t, f.n, 768);   // Fused MoE MUL_MAT_ID + CUDA graph, K=768 (R=256)
             ok &= test_mmid_format(f.t, f.n, 4096);  // Fused MoE MUL_MAT_ID + CUDA graph, K=4096 (R=512)
         }
