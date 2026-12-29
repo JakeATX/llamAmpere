@@ -1193,6 +1193,7 @@ llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-model-mmap.cpp)
+    llama_build_and_test(test-moe-arena-layout.cpp) # which experts stay on the GPU and which go to host memory (no model)
 endif()
 
 if (BUILD_SHARED_LIBS AND NOT WIN32) # llama-mmap.cpp calls llama_moe_arena, which a Windows DLL does not export
@@ -1387,6 +1388,8 @@ target_include_directories(test-graph-share-class PRIVATE ${PROJECT_SOURCE_DIR}/
 llama_build_and_test(test-head-topk-match.cpp)   # [HEADTOPK] LM-head -> top-k graph matcher (CPU only)
 target_include_directories(test-head-topk-match PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 llama_build_and_test(test-ai65nl-cpu.cpp)
+# AIT4V and AIT5V weights in host memory: MUL_MAT and MUL_MAT_ID against the decoded weights
+llama_build_and_test(test-aitv-cpu.cpp)
 llama_build_and_test(test-gguf-deprecated-ai.cpp)
 llama_build_and_test(test-gguf-typemap.cpp)   # [TYPEMAP] upstream on-disk type IDs mapped at load (CPU only)
 

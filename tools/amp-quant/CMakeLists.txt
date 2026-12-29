@@ -7,6 +7,7 @@
 
 set(AMP_QUANT_CORE_SRCS
     amp_cal_format.cpp
+    amp_cal_preset.cpp
     amp_graph_inspect.cpp
     amp_default_calib.cpp
     amp_depth_sched.cpp
@@ -25,8 +26,10 @@ set(AMP_QUANT_CORE_SRCS
     amp_kl_polish.cpp
     amp_tmask.cpp
     amp_tui.cpp
+    amp_multigpu.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode_cpu.cpp
+    ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/aitvl_encode_cpu.cpp
 )
 
 if (GGML_CUDA)
@@ -35,9 +38,11 @@ if (GGML_CUDA)
     list(APPEND AMP_QUANT_CORE_SRCS
         amp_cal_cuda.cu
         amp_yaqa_cuda.cu
+        amp_aif175_cuda.cu
         s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode.cu
+        ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/aitvl_encode.cu
     )
     if (GGML_OPENMP)
         find_package(OpenMP)
@@ -104,6 +109,13 @@ if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-quantize RUNTIME)
 endif()
 
+add_executable(llama-kl-polish llama_kl_polish_main.cpp)
+target_link_libraries(llama-kl-polish PRIVATE amp-quant-core)
+target_compile_features(llama-kl-polish PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-kl-polish RUNTIME)
+endif()
+
 if (GGML_CUDA)
     add_executable(llama-s4g64-quantize llama_s4g64_quantize_main.cpp)
     target_link_libraries(llama-s4g64-quantize PRIVATE amp-quant-core)
@@ -134,6 +146,14 @@ if (GGML_CUDA)
         set_target_properties(bench-ait4v PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
     endif()
     set_target_properties(bench-ait4v PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
+
+    add_executable(bench-aitvl bench_aitvl.cu)
+    target_link_libraries(bench-aitvl PRIVATE amp-quant-core CUDA::cudart)
+    target_compile_features(bench-aitvl PRIVATE cxx_std_17)
+    if (AMP_QUANT_CUDA_ARCHS)
+        set_target_properties(bench-aitvl PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+    endif()
+    set_target_properties(bench-aitvl PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
 endif()
 
 add_executable(llama-amp-floor-meter llama_amp_floor_meter_main.cpp)
@@ -141,6 +161,14 @@ target_link_libraries(llama-amp-floor-meter PRIVATE amp-quant-core)
 target_compile_features(llama-amp-floor-meter PRIVATE cxx_std_17)
 if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-floor-meter RUNTIME)
+endif()
+
+# [HEADTIERS] Fast native C++/CUDA frequency-tiered output head splitter (supports scalar + AIT4_U2_512 / AIF175_U2 slab tiers)
+add_executable(llama-head-tiers-split llama_head_tiers_split_main.cpp)
+target_link_libraries(llama-head-tiers-split PRIVATE amp-quant-core)
+target_compile_features(llama-head-tiers-split PRIVATE cxx_std_17)
+if (LLAMA_TOOLS_INSTALL)
+    install(TARGETS llama-head-tiers-split RUNTIME)
 endif()
 
 add_executable(test-amp-quant test_amp_quant.cpp)
@@ -237,6 +265,15 @@ target_link_libraries(test-dkl-alloc PRIVATE amp-quant-core)
 target_compile_features(test-dkl-alloc PRIVATE cxx_std_17)
 if (BUILD_TESTING)
     add_test(NAME test-dkl-alloc COMMAND test-dkl-alloc)
+endif()
+
+# Multi-GPU encode orchestration: GPU selection, LPT sharding, child argv, process runner (CPU only; re-runs itself as mock workers)
+add_executable(test-amp-multigpu test_amp_multigpu.cpp)
+target_link_libraries(test-amp-multigpu PRIVATE amp-quant-core)
+target_compile_features(test-amp-multigpu PRIVATE cxx_std_17)
+add_dependencies(test-amp-multigpu llama-amp-quantize)
+if (BUILD_TESTING)
+    add_test(NAME test-amp-multigpu COMMAND test-amp-multigpu)
 endif()
 
 add_executable(test-hessdown test_hessdown.cpp)

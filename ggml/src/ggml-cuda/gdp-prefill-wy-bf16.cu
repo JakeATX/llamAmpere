@@ -714,9 +714,9 @@ static void bw_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int
 
     const int64_t n_chunks = (t_end + BW_CT - 1) / BW_CT;
 
-    // One wave of Stage 1 output lives in the pool between the two launches; size it to a fixed budget.
-    const size_t  vram   = ggml_cuda_info().devices[ctx.device].total_vram;
-    const int64_t budget = vram >= (20ull << 30) ? (48ll << 20) : vram >= (10ull << 30) ? (32ll << 20) : (16ll << 20);
+    // One wave of Stage 1 output lives in the pool between the two launches; keep fixed 16 MiB budget until larger
+    // budgets are fit-accounted and benchmarked (GGML_CUDA_GDP_WY_WAVE overrides wave count explicitly).
+    const int64_t budget = 16ll << 20;
     const int64_t col_bytes = W::CHUNK * (int64_t) sizeof(uint4) * H * S;
     int64_t wave = std::max<int64_t>(1, std::min<int64_t>(64, budget / col_bytes));
     if (const char * we = std::getenv("GGML_CUDA_GDP_WY_WAVE"); we != nullptr && we[0] != '\0') {

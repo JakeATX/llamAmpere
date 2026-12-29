@@ -128,17 +128,17 @@ inline std::string amp_find_path_alias(const std::vector<AmpPathRole> & outputs,
 
 } // namespace amp
 
-// ---- items 26 / 27: NemoChonk reverse-mode policy and polish sequence length ------------------------------------
+// ---- items 26 / 27: ungated-expert reverse-mode policy and polish sequence length ------------------------------------
 // The square's backward needs the activation [ff, n_used, seq] captured on the reverse tape, and the tape's capture limit is
 // 16,777,216 elements (review #27). Largest sequence length that fits for a given expert layout; 0 when it cannot fit at all.
 namespace amp {
-inline int32_t amp_nemochonk_max_polish_seq(int64_t ff, int64_t n_used, int64_t capture_limit = 16777216) {
+inline int32_t amp_expert_tape_max_polish_seq(int64_t ff, int64_t n_used, int64_t capture_limit = 16777216) {
     if (ff <= 0 || n_used <= 0) return 0;
     return (int32_t) std::min<int64_t>(capture_limit / (ff * n_used), 1 << 20);
 }
-// Default Nano polish length: the 256-token default the review asks for, lowered if even that does not fit.
-inline int32_t amp_nemochonk_default_polish_seq(int64_t ff, int64_t n_used) {
-    return std::min<int32_t>(256, amp_nemochonk_max_polish_seq(ff, n_used));
+// Default polish length: 256 tokens, lowered if even that does not fit.
+inline int32_t amp_expert_tape_default_polish_seq(int64_t ff, int64_t n_used) {
+    return std::min<int32_t>(256, amp_expert_tape_max_polish_seq(ff, n_used));
 }
 } // namespace amp
 

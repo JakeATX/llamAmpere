@@ -1707,7 +1707,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return axis == 0 ? 256 : 1;
         }
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
-                type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AI65NL) {
+                type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AI65NL ||
+                type == GGML_TYPE_AIT2V || type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V ||
+                type == GGML_TYPE_AIT175V) {
             if (axis == 1) {
                 return 16;
             }
@@ -2926,7 +2928,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 void llama_model::init_moe_bucket_splits(bool no_alloc) {
     std::vector<size_t> split_layers;
     for (size_t il = 0; il < layers.size(); ++il) {
-        if (layers[il].ffn_exps_perm != nullptr) {
+        if (layers[il].has_moe_bucket_split()) {
             split_layers.push_back(il);
         }
     }
@@ -2936,140 +2938,187 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
 
     if (hydra.on) {
         throw std::runtime_error(
-            "moe-bucket: LLAMA_TSPLIT_HYDRA is not supported with static 2-bucket split MoE models; unset LLAMA_TSPLIT_HYDRA");
+            "moe-bucket: LLAMA_TSPLIT_HYDRA is not supported with static bucket split MoE models; unset LLAMA_TSPLIT_HYDRA");
     }
 
-    struct pending_map {
-        size_t               il;
-        ggml_tensor        * hot_map  = nullptr;
-        ggml_tensor        * cold_map = nullptr;
-        std::vector<float>   hot_vals;
-        std::vector<float>   cold_vals;
+    struct pending_map_n {
+        size_t                          il = 0;
+        int                             n_buckets = 2;
+        bool                            is_up = false;
+        ggml_tensor *                   maps[LLAMA_MOE_MAX_BUCKETS] = {};
+        std::vector<std::vector<float>> vals;
     };
 
-    struct perm_map_key {
-        const ggml_tensor          * perm_t;
-        ggml_backend_buffer_type_t   buft;
-        int64_t                      n_hot;
-        int64_t                      n_cold;
-        bool operator==(const perm_map_key & o) const {
-            return perm_t == o.perm_t && buft == o.buft && n_hot == o.n_hot && n_cold == o.n_cold;
+    struct perm_map_key_n {
+        const ggml_tensor        * perm_t;
+        ggml_backend_buffer_type_t buft;
+        int                        n_buckets;
+        bool                       legacy_b2;
+        int64_t                    counts[LLAMA_MOE_MAX_BUCKETS];
+        bool operator==(const perm_map_key_n & o) const {
+            if (perm_t != o.perm_t || buft != o.buft || n_buckets != o.n_buckets || legacy_b2 != o.legacy_b2) return false;
+            for (int b = 0; b < n_buckets; ++b) if (counts[b] != o.counts[b]) return false;
+            return true;
         }
     };
-    struct perm_map_key_hash {
-        size_t operator()(const perm_map_key & k) const {
+    struct perm_map_key_n_hash {
+        size_t operator()(const perm_map_key_n & k) const {
             size_t h = std::hash<const void *>{}(k.perm_t);
             h ^= std::hash<const void *>{}(k.buft) + 0x9e3779b9u + (h << 6) + (h >> 2);
-            h ^= std::hash<int64_t>{}(k.n_hot)     + 0x9e3779b9u + (h << 6) + (h >> 2);
-            h ^= std::hash<int64_t>{}(k.n_cold)    + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<int>{}(k.n_buckets * 2 + (k.legacy_b2 ? 1 : 0)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            for (int b = 0; b < k.n_buckets; ++b) {
+                h ^= std::hash<int64_t>{}(k.counts[b]) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            }
             return h;
         }
     };
 
     std::unordered_map<ggml_backend_buffer_type_t, ggml_context_ptr> buft_ctxs;
-    std::unordered_map<ggml_backend_buffer_type_t, std::vector<pending_map>> buft_maps;
-    std::unordered_map<perm_map_key, std::pair<ggml_tensor *, ggml_tensor *>, perm_map_key_hash> shared_perm_maps;
+    std::unordered_map<ggml_backend_buffer_type_t, std::vector<pending_map_n>> buft_maps;
+    std::unordered_map<perm_map_key_n, std::array<ggml_tensor *, LLAMA_MOE_MAX_BUCKETS>, perm_map_key_n_hash> shared_perm_maps;
 
     size_t n_unique = 0;
+    int max_b = 2;
     for (size_t il : split_layers) {
         auto & layer = layers[il];
-        ggml_tensor * perm_t = layer.ffn_exps_perm;
-        if (perm_t->type != GGML_TYPE_I16 || ggml_n_dims(perm_t) != 1 || perm_t->ne[0] <= 0) {
-            throw std::runtime_error(format("moe-bucket: layer %zu: ffn_exps_perm must be 1D I16 [n_expert]", il));
+        const bool is_n_mode = (layer.ffn_exps_n_buckets >= 2 && layer.ffn_down_exps_bk[0] != nullptr);
+        const bool legacy_b2 = !is_n_mode;
+        const int  n_b       = is_n_mode ? layer.ffn_exps_n_buckets : 2;
+        if (n_b < 2 || n_b > LLAMA_MOE_MAX_BUCKETS) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: invalid bucket count %d", il, n_b));
         }
-        if (!layer.ffn_down_exps_hot || !layer.ffn_down_exps_cold) {
-            throw std::runtime_error(format("moe-bucket: layer %zu: missing ffn_down_exps_hot or ffn_down_exps_cold", il));
-        }
-        const int64_t n_expert = perm_t->ne[0];
-        const int64_t n_hot    = layer.ffn_down_exps_hot->ne[2];
-        const int64_t n_cold   = layer.ffn_down_exps_cold->ne[2];
+        max_b = std::max(max_b, n_b);
 
-        const bool has_split_gu  = layer.ffn_gate_exps_hot && layer.ffn_up_exps_hot &&
-                                   layer.ffn_gate_exps_cold && layer.ffn_up_exps_cold;
-        const bool has_merged_gu = layer.ffn_gate_up_exps_hot && layer.ffn_gate_up_exps_cold;
-        // [M5-PORT] ungated experts (NemoChonk: up, clamped squared ReLU, down) keep only the up projection per bucket
-        const bool has_up_only   = !layer.ffn_gate_exps_hot && !layer.ffn_gate_exps_cold &&
-                                   !layer.ffn_gate_up_exps_hot && !layer.ffn_gate_up_exps_cold &&
-                                   layer.ffn_up_exps_hot && layer.ffn_up_exps_cold;
-        if (!has_split_gu && !has_merged_gu && !has_up_only) {
-            throw std::runtime_error(format("moe-bucket: layer %zu: incomplete hot/cold gate/up expert tensors", il));
+        ggml_tensor * perm_dn = layer.ffn_exps_perm_down ? layer.ffn_exps_perm_down : layer.ffn_exps_perm;
+        ggml_tensor * perm_up = layer.ffn_exps_perm_up;
+        if (!perm_dn || perm_dn->type != GGML_TYPE_I16 || ggml_n_dims(perm_dn) != 1 || perm_dn->ne[0] <= 0) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: ffn_exps_perm(_down) must be 1D I16 [n_expert]", il));
         }
-        if (has_up_only && (layer.ffn_up_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
-            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold up expert counts mismatch down", il));
+        if (perm_up && (perm_up->type != GGML_TYPE_I16 || ggml_n_dims(perm_up) != 1 || perm_up->ne[0] != perm_dn->ne[0])) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: ffn_exps_perm_up must match ffn_exps_perm_down shape", il));
         }
-        if (has_split_gu && (layer.ffn_gate_exps_hot->ne[2] != n_hot || layer.ffn_up_exps_hot->ne[2] != n_hot ||
-                             layer.ffn_gate_exps_cold->ne[2] != n_cold || layer.ffn_up_exps_cold->ne[2] != n_cold)) {
-            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold gate/up expert counts mismatch down", il));
+        const int64_t n_expert = perm_dn->ne[0];
+
+        int64_t counts_dn[LLAMA_MOE_MAX_BUCKETS] = {};
+        int64_t counts_up[LLAMA_MOE_MAX_BUCKETS] = {};
+        int64_t sum_dn = 0;
+        for (int b = 0; b < n_b; ++b) {
+            ggml_tensor * dn = layer.bucket_down(b);
+            if (!dn) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: missing down tensor for bucket %d", il, b));
+            }
+            counts_dn[b] = dn->ne[2];
+            sum_dn += dn->ne[2];
+
+            ggml_tensor * g  = layer.bucket_gate(b);
+            ggml_tensor * u  = layer.bucket_up(b);
+            ggml_tensor * gu = layer.bucket_gate_up(b);
+            const bool has_split_gu  = (g != nullptr && u != nullptr);
+            const bool has_merged_gu = (gu != nullptr);
+            const bool has_up_only   = (g == nullptr && gu == nullptr && u != nullptr);
+            if (!has_split_gu && !has_merged_gu && !has_up_only) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: incomplete gate/up expert tensors for bucket %d", il, b));
+            }
+            counts_up[b] = has_merged_gu ? gu->ne[2] : u->ne[2];
+            if (has_split_gu && g->ne[2] != u->ne[2]) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: bucket %d gate/up expert counts mismatch", il, b));
+            }
+            if (!perm_up && counts_up[b] != counts_dn[b]) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: bucket %d up/down counts mismatch without ffn_exps_perm_up", il, b));
+            }
         }
-        if (has_merged_gu && (layer.ffn_gate_up_exps_hot->ne[2] != n_hot || layer.ffn_gate_up_exps_cold->ne[2] != n_cold)) {
-            throw std::runtime_error(format("moe-bucket: layer %zu: hot/cold gate_up expert counts mismatch down", il));
+        if (sum_dn != n_expert) {
+            throw std::runtime_error(format("moe-bucket: layer %zu: down bucket counts sum to %lld != %lld",
+                    il, (long long) sum_dn, (long long) n_expert));
         }
 
-        // Allocate derived F32 maps on the layer's actual compute device (prefer non-host expert or router buffer
-        // rather than I16 perm_t which CUDA GET_ROWS places on CPU; under EP2 router ffn_gate_inp is on meta backend).
         ggml_backend_buffer_type_t buft = nullptr;
-        for (const ggml_tensor * cand : { layer.ffn_down_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_gate_up_exps_hot,
-                                          layer.ffn_down_exps_cold, layer.ffn_gate_inp }) {
-            if (cand != nullptr && cand->buffer != nullptr) {
-                ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(cand->buffer);
-                if (cb != nullptr && !ggml_backend_buft_is_host(cb)) {
-                    buft = cb;
-                    break;
+        for (int b = 0; b < n_b && buft == nullptr; ++b) {
+            for (const ggml_tensor * cand : { layer.bucket_down(b), layer.bucket_gate(b), layer.bucket_gate_up(b), layer.bucket_up(b) }) {
+                if (cand != nullptr && cand->buffer != nullptr) {
+                    ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(cand->buffer);
+                    if (cb != nullptr && !ggml_backend_buft_is_host(cb)) { buft = cb; break; }
                 }
             }
+        }
+        if (buft == nullptr && layer.ffn_gate_inp != nullptr && layer.ffn_gate_inp->buffer != nullptr) {
+            ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(layer.ffn_gate_inp->buffer);
+            if (cb != nullptr && !ggml_backend_buft_is_host(cb)) buft = cb;
         }
         if (buft == nullptr) {
             buft = ggml_backend_cpu_buffer_type();
         }
 
-        const perm_map_key key { perm_t, buft, n_hot, n_cold };
-        auto shared_it = shared_perm_maps.find(key);
-        if (shared_it != shared_perm_maps.end()) {
-            layer.ffn_exps_bucket_hot_map  = shared_it->second.first;
-            layer.ffn_exps_bucket_cold_map = shared_it->second.second;
-            continue;
-        }
-
-        std::vector<uint16_t> perm;
-        if (!no_alloc) {
-            perm.resize((size_t) n_expert);
-            ggml_backend_tensor_get(perm_t, perm.data(), 0, (size_t) n_expert * sizeof(uint16_t));
-            std::string err;
-            if (!llama_moe_bucket_validate_perm(perm.data(), n_expert, n_hot, n_cold, &err)) {
-                throw std::runtime_error(format("moe-bucket: layer %zu: invalid ffn_exps_perm: %s", il, err.c_str()));
+        auto build_or_reuse_maps = [&](ggml_tensor * perm_t, const int64_t * counts, bool is_up) -> std::array<ggml_tensor *, LLAMA_MOE_MAX_BUCKETS> {
+            perm_map_key_n key{};
+            key.perm_t    = perm_t;
+            key.buft      = buft;
+            key.n_buckets = n_b;
+            key.legacy_b2 = legacy_b2;
+            for (int b = 0; b < n_b; ++b) key.counts[b] = counts[b];
+            auto sit = shared_perm_maps.find(key);
+            if (sit != shared_perm_maps.end()) {
+                return sit->second;
             }
-        }
-
-        auto & ctx_ptr = buft_ctxs[buft];
-        if (!ctx_ptr) {
-            const size_t max_tensors = 2 * split_layers.size() + 4;
-            ggml_init_params ip = {
-                /*.mem_size   =*/ max_tensors * ggml_tensor_overhead(),
-                /*.mem_buffer =*/ nullptr,
-                /*.no_alloc   =*/ true,
-            };
-            ctx_ptr.reset(ggml_init(ip));
+            std::vector<uint16_t> perm;
+            if (!no_alloc) {
+                perm.resize((size_t) n_expert);
+                ggml_backend_tensor_get(perm_t, perm.data(), 0, (size_t) n_expert * sizeof(uint16_t));
+                std::string err;
+                if (!llama_moe_bucket_validate_perm_n(perm.data(), n_expert, counts, n_b, legacy_b2, &err)) {
+                    throw std::runtime_error(format("moe-bucket: layer %zu: invalid %s: %s",
+                            il, is_up ? "ffn_exps_perm_up" : "ffn_exps_perm(_down)", err.c_str()));
+                }
+            }
+            auto & ctx_ptr = buft_ctxs[buft];
             if (!ctx_ptr) {
-                throw std::runtime_error("moe-bucket: failed to allocate ggml context for derived bucket maps");
+                const size_t max_tensors = 2 * LLAMA_MOE_MAX_BUCKETS * split_layers.size() + 8;
+                ggml_init_params ip = { max_tensors * ggml_tensor_overhead(), nullptr, true };
+                ctx_ptr.reset(ggml_init(ip));
+                if (!ctx_ptr) {
+                    throw std::runtime_error("moe-bucket: failed to allocate ggml context for derived bucket maps");
+                }
+            }
+            pending_map_n pm;
+            pm.il        = il;
+            pm.n_buckets = n_b;
+            pm.is_up     = is_up;
+            std::array<ggml_tensor *, LLAMA_MOE_MAX_BUCKETS> out{};
+            for (int b = 0; b < n_b; ++b) {
+                ggml_tensor * mt = ggml_new_tensor_1d(ctx_ptr.get(), GGML_TYPE_F32, n_expert + 1);
+                if (legacy_b2 && !is_up) {
+                    ggml_format_name(mt, b == 0 ? "blk.%zu.ffn_exps_bucket_hot_map" : "blk.%zu.ffn_exps_bucket_cold_map", il);
+                } else {
+                    ggml_format_name(mt, is_up ? "blk.%zu.ffn_exps_bucket_up_map_b%d" : "blk.%zu.ffn_exps_bucket_map_b%d", il, b);
+                }
+                pm.maps[b] = mt;
+                out[(size_t) b] = mt;
+            }
+            if (!no_alloc) {
+                llama_moe_bucket_expand_maps_n(perm.data(), n_expert, n_b, legacy_b2, pm.vals);
+            }
+            shared_perm_maps[key] = out;
+            buft_maps[buft].push_back(std::move(pm));
+            if (!is_up) ++n_unique;
+            return out;
+        };
+
+        const auto dn_maps = build_or_reuse_maps(perm_dn, counts_dn, false);
+        for (int b = 0; b < n_b; ++b) {
+            layer.ffn_exps_bucket_map_bk[b] = dn_maps[(size_t) b];
+        }
+        if (legacy_b2) {
+            layer.ffn_exps_bucket_hot_map  = dn_maps[0];
+            layer.ffn_exps_bucket_cold_map = dn_maps[1];
+        }
+        layer.ffn_exps_n_buckets = n_b;
+        layer.ffn_exps_legacy_b2 = legacy_b2;
+        if (perm_up) {
+            const auto up_maps = build_or_reuse_maps(perm_up, counts_up, true);
+            for (int b = 0; b < n_b; ++b) {
+                layer.ffn_exps_bucket_map_up_bk[b] = up_maps[(size_t) b];
             }
         }
-
-        pending_map pm;
-        pm.il       = il;
-        // Allocate n_expert + 1 entries so index n_expert acts as -1.0f sentinel for masked negative input routes (EP2).
-        pm.hot_map  = ggml_new_tensor_1d(ctx_ptr.get(), GGML_TYPE_F32, n_expert + 1);
-        pm.cold_map = ggml_new_tensor_1d(ctx_ptr.get(), GGML_TYPE_F32, n_expert + 1);
-        ggml_format_name(pm.hot_map,  "blk.%zu.ffn_exps_bucket_hot_map",  il);
-        ggml_format_name(pm.cold_map, "blk.%zu.ffn_exps_bucket_cold_map", il);
-        if (!no_alloc) {
-            llama_moe_bucket_expand_maps(perm.data(), n_expert, pm.hot_vals, pm.cold_vals);
-        }
-
-        layer.ffn_exps_bucket_hot_map  = pm.hot_map;
-        layer.ffn_exps_bucket_cold_map = pm.cold_map;
-        shared_perm_maps[key] = { pm.hot_map, pm.cold_map };
-        buft_maps[buft].push_back(std::move(pm));
-        ++n_unique;
     }
 
     for (auto & [buft, ctx_ptr] : buft_ctxs) {
@@ -3081,8 +3130,9 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
             }
             ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             for (const auto & pm : buft_maps[buft]) {
-                pm.hot_map->buffer  = buf.get();
-                pm.cold_map->buffer = buf.get();
+                for (int b = 0; b < pm.n_buckets; ++b) {
+                    pm.maps[b]->buffer = buf.get();
+                }
             }
         } else {
             buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft));
@@ -3091,8 +3141,9 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
             }
             ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             for (const auto & pm : buft_maps[buft]) {
-                ggml_backend_tensor_set(pm.hot_map,  pm.hot_vals.data(),  0, pm.hot_vals.size()  * sizeof(float));
-                ggml_backend_tensor_set(pm.cold_map, pm.cold_vals.data(), 0, pm.cold_vals.size() * sizeof(float));
+                for (int b = 0; b < pm.n_buckets; ++b) {
+                    ggml_backend_tensor_set(pm.maps[b], pm.vals[(size_t) b].data(), 0, pm.vals[(size_t) b].size() * sizeof(float));
+                }
             }
         }
         std::vector<ggml_backend_buffer_ptr> bufs;
@@ -3103,9 +3154,10 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
     if (!no_alloc) {
         if (!has_moe_bucket_splits) {
             has_moe_bucket_splits = true;
+            moe_bucket_max_count  = max_b;
             ggml_moe_bucket_split_add_ref(+1);
         }
-        LLAMA_LOG_INFO("[moe-bucket] loaded %zu static 2-bucket fixed-stride MoE layers\n", n_unique);
+        LLAMA_LOG_INFO("[moe-bucket] loaded %zu static %d-bucket fixed-stride MoE layers\n", n_unique, max_b);
     }
 }
 
@@ -3793,6 +3845,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool use_mmap_buffer = true;
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
+
+    if (params.moe_keep_on_gpu && ml.use_moe_arena) {
+        std::vector<size_t> gpu_free;
+        for (const auto & dev : devices) {
+            if (ggml_backend_dev_type(dev.dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                gpu_free.clear();
+                break;
+            }
+            size_t free, total;
+            ggml_backend_dev_memory(dev.dev, &free, &total);
+            gpu_free.push_back(free);
+        }
+        ml.keep_experts_on_gpu(n_layer_all, n_gpu_layers, gpu_free, tensor_split);
+    }
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
@@ -7778,6 +7844,7 @@ llama_model_params llama_model_default_params() {
         /*.sjkv_heads_veto             =*/ false,
         /*.moe_cache_expected          =*/ false,
         /*.compact_draft_moe_mode      =*/ 0,
+        /*.moe_keep_on_gpu             =*/ true,
     };
 
     return result;
@@ -8382,6 +8449,18 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
+ggml_tensor * llama_model_get_weight_tensor(const llama_model * model, const char * name) {
+    if (model == nullptr || name == nullptr) {
+        return nullptr;
+    }
+    for (const auto & entry : model->tensors_by_name) {
+        if (entry.first == name) {
+            return entry.second;
+        }
+    }
+    return nullptr;
 }
 
 size_t llama_model_get_moe_tensor_info(

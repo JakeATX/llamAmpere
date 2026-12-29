@@ -65,7 +65,7 @@ static __global__ void k_amp_moe_diag_acc(
         int64_t n_tok,
         int64_t ids_nb1_i,
         int64_t n_experts,
-        float * __restrict__ d_diag,
+        double * __restrict__ d_diag,
         uint32_t * __restrict__ d_counts) {
     const int64_t item = (int64_t) blockIdx.x;
     if (item >= n_tok * n_top_k) return;
@@ -75,16 +75,28 @@ static __global__ void k_amp_moe_diag_acc(
     const int32_t ex = ids[tok * ids_nb1_i + rk];
     if (ex < 0 || ex >= n_experts) return;
 
+    const int64_t i11 = rk % src1_ne1;
+    const float * x = src1 + i11 * src1_nb1_f + tok * src1_nb2_f;
+
+    // P0-1: skip any non-finite activation row before incrementing expert counts or poisoning FP64 diagonal.
+    __shared__ int s_bad;
+    if (threadIdx.x == 0) s_bad = 0;
+    __syncthreads();
+    int local_bad = 0;
+    for (int64_t k = (int64_t) threadIdx.x; k < K; k += (int64_t) blockDim.x) {
+        if (!isfinite(x[k])) { local_bad = 1; break; }
+    }
+    if (local_bad) atomicOr(&s_bad, 1);
+    __syncthreads();
+    if (s_bad) return;
+
     if (threadIdx.x == 0) {
         atomicAdd(&d_counts[ex], 1u);
     }
 
-    const int64_t i11 = rk % src1_ne1;
-    const float * x = src1 + i11 * src1_nb1_f + tok * src1_nb2_f;
-    float * dst = d_diag + (int64_t) ex * K;
-
+    double * dst = d_diag + (int64_t) ex * K;
     for (int64_t k = (int64_t) threadIdx.x; k < K; k += (int64_t) blockDim.x) {
-        const float v = x[k];
+        const double v = (double) x[k];
         atomicAdd(&dst[k], v * v);
     }
 }
@@ -657,7 +669,7 @@ bool AmpCalCudaCtx::ensure_moe_diag_scratch(DevState & ds, size_t n_experts, siz
     const size_t need_d = n_experts * K;
     if (need_d > ds.d_moe_diag_cap) {
         if (ds.d_moe_diag) { cudaFree(ds.d_moe_diag); ds.d_moe_diag = nullptr; ds.d_moe_diag_cap = 0; }
-        if (!cu_ok(cudaMalloc(&ds.d_moe_diag, need_d * sizeof(float)), "malloc d_moe_diag")) return false;
+        if (!cu_ok(cudaMalloc(&ds.d_moe_diag, need_d * sizeof(double)), "malloc d_moe_diag")) return false;
         ds.d_moe_diag_cap = need_d;
     }
     if (n_experts > ds.d_moe_cnt_cap) {
@@ -908,7 +920,7 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
         eff_ids_nb1 = n_top_k;
     }
 
-    if (!cu_ok(cudaMemset(ds->d_moe_diag, 0, (size_t) n_experts * (size_t) K * sizeof(float)), "memset d_moe_diag") ||
+    if (!cu_ok(cudaMemset(ds->d_moe_diag, 0, (size_t) n_experts * (size_t) K * sizeof(double)), "memset d_moe_diag") ||
         !cu_ok(cudaMemset(ds->d_moe_cnt, 0, (size_t) n_experts * sizeof(uint32_t)), "memset d_moe_cnt")) {
         return false;
     }
@@ -923,9 +935,9 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
     if (g_syrk_t.on) { cudaDeviceSynchronize(); }
     const double t_kern = dck.lap_delta();
 
-    std::vector<float> h_diag((size_t) n_experts * (size_t) K);
+    std::vector<double> h_diag((size_t) n_experts * (size_t) K);
     std::vector<uint32_t> h_cnt((size_t) n_experts);
-    if (!cu_ok(cudaMemcpy(h_diag.data(), ds->d_moe_diag, h_diag.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H moe diag") ||
+    if (!cu_ok(cudaMemcpy(h_diag.data(), ds->d_moe_diag, h_diag.size() * sizeof(double), cudaMemcpyDeviceToHost), "D2H moe diag") ||
         !cu_ok(cudaMemcpy(h_cnt.data(), ds->d_moe_cnt, h_cnt.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H moe cnt")) {
         return false;
     }
@@ -935,8 +947,8 @@ bool AmpCalCudaCtx::accumulate_moe_diag(
         counts_acc[e] += (uint64_t) h_cnt[(size_t) e];
         if (h_cnt[(size_t) e] == 0) continue;
         double * dst = diag_acc_f64 + (size_t) e * (size_t) K;
-        const float * src = h_diag.data() + (size_t) e * (size_t) K;
-        acc_f32_to_f64(dst, src, (size_t) K);
+        const double * src = h_diag.data() + (size_t) e * (size_t) K;
+        for (int64_t k = 0; k < K; ++k) dst[(size_t) k] += src[(size_t) k];
     }
     if (g_syrk_t.on) {
         const double t_add = dck.lap_delta();

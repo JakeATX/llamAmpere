@@ -57,6 +57,7 @@ jobs:
             llama-amp-dkl \
             llama-amp-tmask \
             llama-kld-depth \
+            llama-kl-polish \
             ai4-v3-encode \
             amp_train_cpu \
             test-amp-train \
@@ -69,7 +70,8 @@ jobs:
             test-cal-ckpt \
             test-dkl-alloc \
             test-hessdown \
-            test-kld-topk
+            test-kld-topk \
+            test-amp-multigpu
 
       - name: Check Python encoder & train scripts syntax
         run: |
@@ -82,7 +84,7 @@ jobs:
       - name: Run encoder CPU tests
         run: |
           ctest --test-dir build-tools --output-on-failure --no-tests=error \
-            -R "^(test-amp-quant-cpu|test-enc-v2|test-encfix-a|test-encfix-b|test-encfix-c|test-v3-encoder-cpu|test-cal-ckpt|test-dkl-alloc|test-hessdown|test-kld-topk|test-amp-train-cpu)$"
+            -R "^(test-amp-quant-cpu|test-enc-v2|test-encfix-a|test-encfix-b|test-encfix-c|test-v3-encoder-cpu|test-cal-ckpt|test-dkl-alloc|test-hessdown|test-kld-topk|test-amp-train-cpu|test-amp-multigpu)$"
 
   tools-linux-cuda:
     name: linux-cuda-encoder-tools (compile-only, sm_86, GGML_BACKEND_DL=OFF)
@@ -130,6 +132,7 @@ jobs:
             llama-amp-dkl \
             llama-amp-tmask \
             llama-kld-depth \
+            llama-kl-polish \
             llama-s4g64-quantize \
             ai4-v3-encode \
             ai4-v3-slice-bench \
@@ -168,6 +171,7 @@ jobs:
             llama-amp-dkl ^
             llama-amp-tmask ^
             llama-kld-depth ^
+            llama-kl-polish ^
             ai4-v3-encode ^
             amp_train_cpu ^
             test-amp-train ^
@@ -180,7 +184,8 @@ jobs:
             test-cal-ckpt ^
             test-dkl-alloc ^
             test-hessdown ^
-            test-kld-topk
+            test-kld-topk ^
+            test-amp-multigpu
 
       - name: Check Python encoder & train scripts syntax
         shell: cmd
@@ -193,4 +198,4 @@ jobs:
         shell: cmd
         run: |
           ctest --test-dir build-tools --output-on-failure --no-tests=error ^
-            -R "^(test-amp-quant-cpu|test-enc-v2|test-encfix-a|test-encfix-b|test-encfix-c|test-v3-encoder-cpu|test-cal-ckpt|test-dkl-alloc|test-hessdown|test-kld-topk|test-amp-train-cpu)$"
+            -R "^(test-amp-quant-cpu|test-enc-v2|test-encfix-a|test-encfix-b|test-encfix-c|test-v3-encoder-cpu|test-cal-ckpt|test-dkl-alloc|test-hessdown|test-kld-topk|test-amp-train-cpu|test-amp-multigpu)$"

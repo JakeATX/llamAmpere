@@ -77,6 +77,18 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
 // frees and grows nothing. ggml_gallocr_reserve_planned then backs the plan (same result as ggml_gallocr_reserve_n,
 // without planning the graph a second time).
 GGML_API bool ggml_gallocr_plan_fits(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids);
+// Dry-run plan for buffer_id under hypothetical external chunk capacities without binding or allocating buffers.
+// Restores the allocator's chunk limits afterwards. Returns true when every tensor fits in <= n_chunks chunks within chunk_limits.
+GGML_API bool ggml_gallocr_plan_fits_limits(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    int buffer_id,
+    const size_t * chunk_limits,
+    int n_chunks,
+    size_t * chunk_used,
+    int * n_chunks_used);
 GGML_API bool ggml_gallocr_reserve_planned(ggml_gallocr_t galloc);
 
 // Let galloc adopt the donor's compute buffers when they are large enough instead of allocating its own.

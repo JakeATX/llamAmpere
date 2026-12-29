@@ -169,7 +169,8 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan(size_t bytes, size_t large
 // chunk with its own capacity, so the sizes may differ; anything that does not fit fails the reserve (caught, next
 // rung). Picks the fewest owned bytes, then the fewest chunks. Owned bytes stay within owned_budget (free - headroom).
 static inline llama_ub_loan_plan_t llama_ub_loan_plan_mixed(size_t bytes, size_t largest, size_t alignment,
-        const std::vector<size_t> & tails, size_t owned_budget, size_t max_chunks = 16, size_t slack = 2) {
+        const std::vector<size_t> & tails, size_t owned_budget, size_t max_chunks = 16, size_t slack = 2,
+        size_t min_owned = 0) {
     llama_ub_loan_plan_t best;
     best.mixed = true;
     for (size_t t : tails) {
@@ -179,7 +180,7 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan_mixed(size_t bytes, size_t
         best.why = bytes == 0 || largest == 0 ? "empty compute graph" : "no unused KV tail";
         return best;
     }
-    const size_t big = llama_ub_align_up(largest + (largest >> 2), alignment);
+    const size_t big = llama_ub_align_up(std::max(largest + (largest >> 2), min_owned), alignment);
     size_t best_owned = SIZE_MAX;
     bool any_kv = false;
     for (size_t t : tails) {
@@ -220,9 +221,29 @@ static inline llama_ub_loan_plan_t llama_ub_loan_plan_mixed(size_t bytes, size_t
         }
     }
     if (!best.ok) {
-        best.why = !any_kv ? "no KV chunk needed or held" : "the owned chunk (1.25x largest tensor or the rest) is over the owned budget";
+        best.why = !any_kv ? "no KV chunk needed or held" : "the owned chunk (largest live tensors or the rest) is over the owned budget";
     }
     return best;
+}
+
+// Raise a mixed plan's owned chunk floor (`big` and `owned_chunk`) after a dry-run allocation reports that
+// `owned_need` bytes are required in the owned chunk. Keeps `regrade` from shrinking below `owned_need`.
+// Returns false when the aligned requirement exceeds `owned_budget`.
+static inline bool llama_ub_loan_mixed_fit_owned(llama_ub_loan_plan_t & p, size_t owned_need, size_t alignment,
+        size_t owned_budget) {
+    if (!p.ok || !p.mixed) {
+        return p.ok;
+    }
+    // one unit to spare: a chunk filled to its last byte loses its last free block, and the allocator then searches it differently
+    const size_t aligned = llama_ub_align_up(owned_need, alignment) + alignment;
+    const size_t next_big = std::max(p.big, aligned);
+    const size_t next_owned = std::max(p.owned_chunk, next_big);
+    if (next_owned > owned_budget) {
+        return false;
+    }
+    p.big = next_big;
+    p.owned_chunk = next_owned;
+    return true;
 }
 
 // After scratch_borrow gave `got` KV chunks: re-fit the owned part. Equal plan: the missing chunks become owned chunks of

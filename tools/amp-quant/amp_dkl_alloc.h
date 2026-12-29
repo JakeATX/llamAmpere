@@ -168,7 +168,7 @@ bool amp_dkl_lookup_ggml_type(const std::string & fmt_name, ggml_type & out);
 // Return canonical descending format ladders for supported AI+ presets.
 //   is_expert: true for routed MoE expert units, false for 2D non-expert units.
 //   include_ggml_fallbacks: appends q6_k/iq3_s/iq3_xxs (fp16_standard) where useful.
-//   allow_exp_formats: includes retired ait5_u only when explicitly opted in.
+//   allow_exp_formats: opts into the optional ait5_u rung for these presets.
 std::vector<AmpDklFormatSpec> amp_dkl_preset_ladder(
         AmpDklLadderPreset preset,
         bool is_expert,

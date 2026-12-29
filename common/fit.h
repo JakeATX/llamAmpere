@@ -203,6 +203,7 @@ struct common_fit_moe_placement {
     bool kept_default_ctx = false;
     size_t host_expert_bytes = 0; // routed-expert bytes residing on host RAM under the verified placement
     bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
+    bool draft_in_host = false; // the experts of the model's own draft layers had to go to host RAM as well
 
     void log() const;
 };
@@ -228,6 +229,40 @@ enum common_fit_moe_partial_choice {
     COMMON_FIT_MOE_PARTIAL_CACHE_ON,  // every expert in host RAM, context kept, expert cache from what is left
 };
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
+// Pure policy helpers for keeping built-in MTP (nextn) expert blocks GPU-resident during partial-MoE placement.
+// Per-layer blk.<N>.ffn_*_exps.* CPU overrides bypass llama_ot_skipped_for_kept_mtp(), so fit must exclude nextn
+// blocks unless MTP is unloaded, compact-draft-on-host is active, LLAMA_MTP_KEEP_GPU=0, or GGML_MOE_CACHE_MTP_SHARED=1.
+struct llama_moe_tensor_info;
+
+static constexpr uint64_t COMMON_FIT_MTP_GPU_MAX_EXPERT_BYTES = 512ull << 20; // #308: keep compact MTP (e.g. Qwen4 246 MiB) on GPU; allow huge draft layers (e.g. Nano 1.4 GiB) to spill unless LLAMA_MTP_KEEP_GPU=1
+
+bool common_fit_moe_keep_mtp_gpu_policy(bool load_mtp, int compact_draft_moe_mode, const char * keep_env, const char * shared_env);
+bool common_fit_moe_keep_mtp_gpu_for_size(bool load_mtp, int compact_draft_moe_mode, uint64_t draft_expert_bytes, const char * keep_env, const char * shared_env);
+bool common_fit_moe_keep_mtp_gpu(bool load_mtp, int compact_draft_moe_mode);
+uint64_t common_fit_moe_draft_expert_bytes(const std::vector<llama_moe_tensor_info> & moe_tensors, uint32_t n_trunk_layers, uint32_t hp_ngl);
+std::vector<uint32_t> common_fit_moe_eligible_expert_layers(
+        const std::vector<llama_moe_tensor_info> & moe_tensors,
+        uint32_t hp_ngl,
+        uint32_t n_trunk_layers,
+        bool keep_mtp_gpu);
+std::vector<uint32_t> common_fit_moe_evictable_layers(
+        const std::vector<int64_t> & layer_bytes,
+        uint32_t n_trunk_layers,
+        bool keep_mtp_gpu);
+// Off (the default): a fit that needs the draft layers in host RAM as well does not take that placement, it only notes that this one
+// would have fitted (common_fit_draft_needs_host, of the last fit on this thread), so that a smaller draft window can be tried first.
+void common_fit_set_draft_may_leave(bool may_leave);
+bool common_fit_draft_needs_host();
+// How many of the sorted expert layers move before the draft layers do (all of them when these are not kept).
+uint32_t common_fit_moe_main_layers(const std::vector<uint32_t> & expert_layers, uint32_t n_trunk_layers, bool keep_mtp_gpu);
+// Soft-mode eviction order placing trunk layers first (by ascending bytes) and draft layers last (when draft_may_leave is true),
+// excluding the output sentinel (>= hp_ngl). When draft_may_leave is false, draft layers are excluded entirely.
+std::vector<uint32_t> common_fit_moe_evictable_layers_draft_last(
+        const std::vector<int64_t> & layer_bytes,
+        uint32_t n_trunk_layers,
+        uint32_t hp_ngl,
+        bool keep_mtp_gpu,
+        bool draft_may_leave);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

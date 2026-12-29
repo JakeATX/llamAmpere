@@ -153,7 +153,7 @@ private:
         size_t     d_triu_cap       = 0;       // floats per slot (<= AMP_CAL_TRIU_SLOT_FLOATS)
         int32_t *  d_ids_scratch    = nullptr;
         size_t     d_ids_cap        = 0;
-        float *    d_moe_diag       = nullptr;
+        double *   d_moe_diag       = nullptr;
         size_t     d_moe_diag_cap   = 0;
         uint32_t * d_moe_cnt        = nullptr;
         size_t     d_moe_cnt_cap    = 0;

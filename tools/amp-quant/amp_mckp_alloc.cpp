@@ -1,4 +1,5 @@
 #include "amp_mckp_alloc.h"
+#include "amp_floor_meter.h"
 #include "amp_yaqa.h"
 #include "ai4_v3_encode.h"
 #include "ggml-ai4-decode.h"
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <set>
 #include <unordered_set>
@@ -177,6 +179,8 @@ static bool gguf_kv_i64_array(struct gguf_context * gf, const std::string & key,
 
 } // namespace
 
+bool amp_is_indexer_name(const std::string & name) { return is_indexer_name(name); }
+
 AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t target_ctx) {
     AmpKvCacheProfile prof;
     if (!gf) return prof;
@@ -322,7 +326,7 @@ AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t
 
 size_t amp_exact_tensor_nbytes(ggml_type type, int64_t K, int64_t M, int64_t E) {
     if (K <= 0 || M <= 0 || E <= 0) return 0;
-    if (type == GGML_TYPE_AI8H && (M % 16) != 0) return 0; // AI8H requires 16-row slabs
+    if ((type == GGML_TYPE_AI8H || type == GGML_TYPE_AIF175_U2) && (M % 16) != 0) return 0; // 16-row slabs
     if (ai4_v3_is_slab16_decode_type(type)) {
         if (M % 16 != 0) return 0;
         // Guard K before ggml_ai4_slab_nbytes to prevent any internal slab byte wrap.
@@ -347,6 +351,7 @@ size_t amp_exact_tensor_nbytes(ggml_type type, int64_t K, int64_t M, int64_t E) 
 
 double amp_format_eff_bpw(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_AIF175_U2:    return 1.78125;
         case GGML_TYPE_AIT2_U2:      return 2.0250;
         case GGML_TYPE_AIT2_U2_512:  return 2.03125;
         case GGML_TYPE_AIT2_U:       return 2.1250;
@@ -424,8 +429,20 @@ bool amp_is_type_compatible_for_shape(ggml_type type, int64_t K, int64_t M, int6
 AmpFmtPolicy amp_fmt_policy(ggml_type type, const std::string & arch, int64_t K) {
     const int tid = (int) type;
     const bool is_inkling = (arch == "inkling2" || arch == "inkling" || arch == "inkling2_loop");
-    // Retired / dead range 113..121 (AIT2P, AIT5_U, AIT2_U, AIT3_U, AIT4_U, AIF25_U, AIT2P_U):
-    // blocked unconditionally on non-Inkling models; explicit Inkling-only override via --allow-exp-formats.
+    if (type == GGML_TYPE_AIT5_U) {
+        return K > 0 && K % 128 != 0 ? AMP_FMT_DEAD : AMP_FMT_QUALIFIED;
+    }
+    if (type == GGML_TYPE_AIT4_U) {
+        // Qualified for non-512-aligned K (K % 128 == 0 && K % 512 != 0), e.g. K=10496 or K=768,
+        // so non-512 body matrices have a fast Ampere 4-bit trellis rung instead of cliff-dropping
+        // from 5.125 bpw (AIT5_U) to 3.5625 bpw (AIF35_V3). When K % 512 == 0, AIT4V_U2_512 / AIT4_U2_512
+        // is strictly preferred and AIT4_U stays retired on non-Inkling arches.
+        if (K > 0 && (K % 128) == 0 && (K % 512) != 0) {
+            return AMP_FMT_QUALIFIED;
+        }
+        return is_inkling ? AMP_FMT_EXPERIMENTAL : AMP_FMT_DEAD;
+    }
+    // The other legacy unit formats remain restricted.
     if (tid >= 113 && tid <= 121) {
         return is_inkling ? AMP_FMT_EXPERIMENTAL : AMP_FMT_DEAD;
     }
@@ -456,9 +473,11 @@ bool amp_fmt_is_allowed(ggml_type type, const std::string & arch, int64_t K, boo
     }
     if (reason_out) {
         const int tid = (int) type;
-        if (tid >= 113 && tid <= 121) {
+        if (type == GGML_TYPE_AIT5_U) {
+            *reason_out = "ait5_u requires K % 128 == 0";
+        } else if (tid >= 113 && tid <= 121) {
             *reason_out = std::string("format '") + ggml_type_name(type) + "' (type id " + std::to_string(tid) +
-                          ") is retired/blocked (dead format set 113-121; Inkling-only override requires arch='inkling'/'inkling2'/'inkling2_loop' and --allow-exp-formats)";
+                          ") is retired/blocked (dead format set 113-121 except 114 and non-512 117; Inkling-only override requires arch='inkling'/'inkling2'/'inkling2_loop' and --allow-exp-formats)";
         } else {
             *reason_out = std::string("format '") + ggml_type_name(type) + "' (type id " + std::to_string(tid) +
                           ") requires K % 512 == 0 (got K=" + std::to_string((long long) K) + ") and will not degrade to retired _U formats 115-117";
@@ -488,14 +507,14 @@ ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64
         req = target_u;
     }
 
-    // U2_512 (128/129/130) when K % 512 != 0: NEVER degrade to dead _U (115/116/117) unless
-    // policy explicitly permits it (arch == "inkling2" && allow_exp_formats).
+    // U2_512 (128/129/130/133) when K % 512 != 0: AIT4_U2_512 / AIT4V_U2_512 resolve to qualified
+    // AIT4_U (4.125 bpw, K % 128 == 0); AIT2/AIT3 never degrade to dead 115/116 unless Inkling override permits it.
     if (is_u2_512_type(req) && (K % 512) != 0) {
         if ((K % 128) == 0) {
             ggml_type target_u = GGML_TYPE_COUNT;
             if      (req == GGML_TYPE_AIT2_U2_512) target_u = GGML_TYPE_AIT2_U;
             else if (req == GGML_TYPE_AIT3_U2_512) target_u = GGML_TYPE_AIT3_U;
-            else if (req == GGML_TYPE_AIT4_U2_512) target_u = GGML_TYPE_AIT4_U;
+            else if (req == GGML_TYPE_AIT4_U2_512 || req == GGML_TYPE_AIT4V_U2_512) target_u = GGML_TYPE_AIT4_U;
             if (target_u != GGML_TYPE_COUNT && amp_fmt_is_allowed(target_u, arch, K, allow_exp_formats)) {
                 req = target_u;
             } else {
@@ -526,7 +545,7 @@ ggml_type amp_resolve_compatible_type(ggml_type req, int64_t K, int64_t M, int64
     }
 
     // Never silently upsize a <=4.5 bpw request to Q6_K/Q8_0/AI65NL when shape-incompatible.
-    if (amp_format_eff_bpw(req) <= 4.5) {
+    if (req == GGML_TYPE_AIT5_U || amp_format_eff_bpw(req) <= 4.5) {
         return GGML_TYPE_COUNT;
     }
 
@@ -586,25 +605,6 @@ uint64_t amp_compute_vram_weight_budget(
     return usable_bytes - kv_bytes - compute_margin;
 }
 
-double amp_mckp_role_gamma(const AmpAllocTensorInfo & ti) {
-    if ((ti.role_flags & (AMP_ROLE_OUTPUT | AMP_ROLE_SSM_GDN | AMP_ROLE_MOE_BOTTLENECK)) != 0u ||
-        ti.name.find("attn_output") != std::string::npos) {
-        return 1.12;
-    }
-    if ((ti.role_flags & AMP_ROLE_SHARED_EXP) != 0u ||
-        ti.name.find("_shexp") != std::string::npos) {
-        return 1.00;
-    }
-    if (ti.name.find("ffn_down") != std::string::npos) {
-        return 1.12;
-    }
-    if (ti.name.find("ffn_gate") != std::string::npos ||
-        ti.name.find("ffn_up") != std::string::npos) {
-        return 0.88;
-    }
-    return 1.00;
-}
-
 AmpAllocResult amp_allocate_mixed_precision(
         const std::vector<AmpAllocTensorInfo> & tensors_in,
         const AmpTopology * topology_opt,
@@ -617,23 +617,30 @@ AmpAllocResult amp_allocate_mixed_precision(
         return res;
     }
 
-    // Centralize effective role normalization once after topology merge:
-    // - When latent_fmt == OFF: strip AMP_ROLE_MOE_BOTTLENECK and restore legacy size-derived (<2M) STRUCTURAL
-    // so classification, role priors, gamma, and ladder match the parent exactly.
-    // - Otherwise: clear size-derived AMP_ROLE_STRUCTURAL from bottlenecks (preserving named structural tensors).
+    // Only old topologies that explicitly marked a small projection structural can lack its probe.
+    std::unordered_set<std::string> legacy_projections;
+    std::unordered_map<std::string, const AmpTensorRecord *> legacy_flags;
+    if (topology_opt) {
+        for (const auto & tr : topology_opt->tensors) {
+            if (tr.role_flags & AMP_ROLE_STRUCTURAL) legacy_flags.emplace(tr.name, &tr);
+        }
+    }
     std::vector<AmpAllocTensorInfo> tensors = tensors_in;
     for (auto & t : tensors) {
-        const int64_t k0 = t.ne[0];
-        const int64_t d1 = std::max<int64_t>(1, t.ne[1]);
-        const int64_t d2 = std::max<int64_t>(1, t.ne[2]);
-        const bool small_elems = (k0 > 0) &&
-                                 (k0 < 2000000LL) && (d1 < 2000000LL) && (d2 < 2000000LL) &&
-                                 ((uint64_t) k0 <= 1999999ULL / (uint64_t) d1) &&
-                                 ((uint64_t) k0 * (uint64_t) d1 <= 1999999ULL / (uint64_t) d2);
+        const bool small_elems = amp_is_small_tensor(t.ne[0], t.ne[1], t.ne[2]);
         const bool routed_3d = t.is_moe_3d || (t.ne[2] > 1 && t.name.find("_exps") != std::string::npos);
+        const bool projection = t.ne[0] > 1 && t.ne[1] > 1 && amp_is_attention_projection(t.name);
+        if (projection && small_elems) {
+            const auto it = legacy_flags.find(t.name);
+            if ((t.role_flags & AMP_ROLE_STRUCTURAL) || (it != legacy_flags.end() &&
+                it->second->layer_idx == t.layer_idx && std::equal(t.ne, t.ne + 4, it->second->ne))) {
+                legacy_projections.insert(t.name);
+                t.role_flags &= ~AMP_ROLE_STRUCTURAL;
+            }
+        }
         if (opts.latent_fmt == AMP_LATENT_FMT_OFF) {
             t.role_flags &= ~AMP_ROLE_MOE_BOTTLENECK;
-            if (small_elems && !routed_3d && !(t.role_flags & (AMP_ROLE_OUTPUT | AMP_ROLE_EMBED))) {
+            if (small_elems && !projection && !routed_3d && !(t.role_flags & (AMP_ROLE_OUTPUT | AMP_ROLE_EMBED))) {
                 t.role_flags |= AMP_ROLE_STRUCTURAL;
             }
         } else if ((t.role_flags & AMP_ROLE_MOE_BOTTLENECK) != 0u && !amp_is_named_structural_tensor(t.name)) {
@@ -649,14 +656,15 @@ AmpAllocResult amp_allocate_mixed_precision(
     std::unordered_map<std::string, AmpProbeRecord> probe_by_name;
     if (probes_opt) {
         for (const auto & pr : *probes_opt) {
+            legacy_projections.erase(pr.tensor_name);
             if (!pr.has_status_record()) continue;
             const auto key = std::make_pair(pr.tensor_name, pr.layer_idx);
             if (pr.is_measured_ok()) {
-                if (!std::isfinite(pr.delta_kld) || !(pr.delta_kld > 0.0)) continue;
+                if (!std::isfinite(pr.delta_kld) || pr.delta_kld < 0.0 || !std::isfinite(pr.probe_rel_mse) || pr.probe_rel_mse < 0.0) continue;
                 auto nit = probe_by_name.find(pr.tensor_name);
                 if (nit != probe_by_name.end()) {
                     const bool diff_val = std::fabs(nit->second.delta_kld - pr.delta_kld) > 1e-12 * std::max(1.0, std::fabs(nit->second.delta_kld));
-                    if (diff_val || nit->second.layer_idx != pr.layer_idx) {
+                    if (diff_val || nit->second.layer_idx != pr.layer_idx || nit->second.probe_rel_mse != pr.probe_rel_mse || nit->second.is_measured != pr.is_measured) {
                         res.error_msg = "conflicting duplicate measured probe records for tensor '" + pr.tensor_name + "'";
                         return res;
                     }
@@ -743,7 +751,10 @@ AmpAllocResult amp_allocate_mixed_precision(
 
     auto add_fixed_aligned = [&](uint64_t raw_nb, const std::string & nm) -> bool {
         uint64_t al = 0, next = 0;
-        if (!checked_align32_u64(raw_nb, al) || !checked_add_u64(fixed_bytes, al, next)) {
+        const bool host = amp_is_host_table(nm, opts.host_embd);
+        if (!checked_align32_u64(raw_nb, al) ||
+            (host && !checked_add_u64(res.host_bytes, al, res.host_bytes)) ||
+            !checked_add_u64(fixed_bytes, host && !opts.target_total_bytes ? 0 : al, next)) {
             res.error_msg = "byte budget overflow accumulating fixed tensor '" + nm + "'";
             return false;
         }
@@ -799,9 +810,14 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
 
         // Guardrail 2: Embeddings -> NEVER slab16; default Q8_0 (or Q6_K via --embd-q6k, or KEEP if requested / incompatible)
-        if (ti.role_flags & AMP_ROLE_EMBED) {
+        if ((ti.role_flags & AMP_ROLE_EMBED) || amp_is_host_table(ti.name, true)) {
             ggml_type et = ti.src_type;
-            if (opts.embd_q6k && (K % 256) == 0 && amp_format_eff_bpw(ti.src_type) > 6.5625) {
+            if (opts.embd_bf16 && ti.name == "token_embd.weight") {
+                if (ti.src_type != GGML_TYPE_BF16) {
+                    res.error_msg = "--embd-fmt bf16 requires a BF16 source token_embd.weight";
+                    return res;
+                }
+            } else if (opts.embd_q6k && (K % 256) == 0 && amp_format_eff_bpw(ti.src_type) > 6.5625) {
                 et = GGML_TYPE_Q6_K;
             } else if (opts.embd_q8 && (K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) {
                 et = GGML_TYPE_Q8_0;
@@ -985,17 +1001,50 @@ AmpAllocResult amp_allocate_mixed_precision(
         alloc_param_count += (double) K * (double) M * (double) E;
     }
 
-    // Probe-evidence contract: fail ONLY on observed allocatable tensors with NO probe record at all
-    // (or unmeasured=0); accept reason-coded records (below_floor, skipped_stride, skipped_ram, perturb_fail)
-    // and print a summary of counts by reason code.
+    auto lookup_sens_override = [&](const AmpAllocTensorInfo & ti, double & total_sens_out) -> bool {
+        if (opts.sens_override.empty()) return false;
+        auto it = opts.sens_override.find(ti.name);
+        if (it == opts.sens_override.end()) {
+            it = opts.sens_override.find(amp_floor_group(ti.name));
+        }
+        if (it == opts.sens_override.end() || !std::isfinite(it->second) || !(it->second > 0.0)) return false;
+        const int64_t E3 = std::max<int64_t>(1, ti.ne[2]) * std::max<int64_t>(1, ti.ne[3]);
+        const double n_params = (double) std::max<int64_t>(1, ti.ne[0]) * (double) std::max<int64_t>(1, ti.ne[1]) * (double) E3;
+        total_sens_out = it->second * n_params;
+        return std::isfinite(total_sens_out) && total_sens_out > 0.0;
+    };
+
+    std::unordered_map<std::string, double> params;
+    std::vector<AmpFloorProbe> observations;
+    for (const auto & t : tensors) {
+        params[t.name] = (double) t.ne[0] * t.ne[1] * t.ne[2];
+        const auto it = probe_map.find({ t.name, t.layer_idx });
+        if (it == probe_map.end()) continue;
+        observations.push_back(amp_floor_probe(it->second));
+    }
+    std::vector<AmpFloorProbeSens> sensitivities;
+    double ref = 0.0;
+    std::unordered_map<std::string, double> slopes;
+    if (amp_floor_sens_from_probes(observations, params, sensitivities, nullptr, &ref)) {
+        for (const auto & s : sensitivities) slopes[s.name] = s.sens * s.params * ref;
+    }
+
+    // Require evidence for every observed allocatable tensor except newly eligible legacy projections
+    // (external Stage-1 sensitivity overrides via --sens-file also satisfy the evidence contract).
     if (opts.require_measured_probes && !opts.allow_flat_sens) {
-        size_t n_obs_alloc = 0;
+        size_t n_obs_alloc = 0, n_legacy = 0;
         size_t n_recorded = 0;
-        size_t cnt_measured = 0, cnt_floor = 0, cnt_ram = 0, cnt_stride = 0, cnt_fail = 0;
+        size_t cnt_measured = 0, cnt_floor = 0, cnt_ram = 0, cnt_stride = 0, cnt_fail = 0, cnt_ext = 0;
         std::string first_missing;
         for (size_t i = 0; i < tensors.size(); ++i) {
             if (is_fixed[i] || !tensors[i].observed) continue;
             ++n_obs_alloc;
+            double ov_s = 0.0;
+            if (lookup_sens_override(tensors[i], ov_s)) {
+                ++n_recorded;
+                ++cnt_ext;
+                continue;
+            }
             auto sit = probe_status_map.find(std::make_pair(tensors[i].name, tensors[i].layer_idx));
             if (sit != probe_status_map.end()) {
                 ++n_recorded;
@@ -1007,20 +1056,23 @@ AmpAllocResult amp_allocate_mixed_precision(
                     case AMP_PROBE_PERTURB_FAIL:   ++cnt_fail;     break;
                     default: break;
                 }
+            } else if (legacy_projections.count(tensors[i].name) && !slopes.empty()) {
+                ++n_legacy;
             } else if (first_missing.empty()) {
                 first_missing = tensors[i].name;
             }
         }
-        if (n_obs_alloc > 0 && n_recorded < n_obs_alloc) {
+        if (n_legacy) printf("[amp-mckp] %zu small attention projections absent from legacy probes, using calibrated priors\n", n_legacy);
+        if (n_obs_alloc > 0 && n_recorded + n_legacy < n_obs_alloc) {
             res.error_msg = "incomplete sensitivity probe records: " + std::to_string(n_recorded) +
                             " of " + std::to_string(n_obs_alloc) +
                             " allocatable observed tensor(s) have a probe record (first missing: '" + first_missing +
                             "'); refusing silent flat/role-prior fallback (re-run calibration with probes or pass --allow-flat-sens)";
             return res;
         }
-        if (n_obs_alloc > 0 && (cnt_floor > 0 || cnt_ram > 0 || cnt_stride > 0 || cnt_fail > 0)) {
-            printf("[amp-mckp] probe-evidence summary (%zu allocatable tensors): measured=%zu below_floor=%zu skipped_stride=%zu skipped_ram=%zu perturb_fail=%zu\n",
-                   n_obs_alloc, cnt_measured, cnt_floor, cnt_stride, cnt_ram, cnt_fail);
+        if (n_obs_alloc > 0 && (cnt_floor > 0 || cnt_ram > 0 || cnt_stride > 0 || cnt_fail > 0 || cnt_ext > 0)) {
+            printf("[amp-mckp] probe-evidence summary (%zu allocatable tensors): measured=%zu ext_sens=%zu below_floor=%zu skipped_stride=%zu skipped_ram=%zu perturb_fail=%zu\n",
+                   n_obs_alloc, cnt_measured, cnt_ext, cnt_floor, cnt_stride, cnt_ram, cnt_fail);
         }
     }
 
@@ -1082,19 +1134,10 @@ AmpAllocResult amp_allocate_mixed_precision(
         : opts.target_bpw;
 
     // Build candidate format ladder for each allocatable MCKP item.
-    std::vector<ggml_type> base_ladder = {
-        GGML_TYPE_AIT2_U2_512,
-        GGML_TYPE_AIF25_V3,
-        GGML_TYPE_AIT3_U2_512,
-        GGML_TYPE_AIF35_V3,
-        GGML_TYPE_AIT4_U2_512,
-        GGML_TYPE_AIT5V_U2_512,
-        GGML_TYPE_AIT5_U,
-        GGML_TYPE_AI65NL,
-    };
-    if (opts.allow_ait4v) {
-        // same bytes as AIT4_U2_512; the equal-bytes dedup below keeps whichever has the lower predicted KLD
-        base_ladder.insert(std::find(base_ladder.begin(), base_ladder.end(), GGML_TYPE_AIT5V_U2_512), GGML_TYPE_AIT4V_U2_512);
+    std::vector<ggml_type> base_ladder(std::begin(kRungs), std::end(kRungs));
+    if (!opts.allow_ait4v) {
+        // AIT4V has the bytes of AIT4_U2_512; the equal-bytes dedup below keeps whichever predicts the lower KLD
+        base_ladder.erase(std::remove(base_ladder.begin(), base_ladder.end(), GGML_TYPE_AIT4V_U2_512), base_ladder.end());
     }
     if (!opts.allow_aif25) {
         base_ladder.erase(std::remove(base_ladder.begin(), base_ladder.end(), GGML_TYPE_AIF25_V3), base_ladder.end());
@@ -1116,16 +1159,15 @@ AmpAllocResult amp_allocate_mixed_precision(
         }),
         base_ladder.end());
     bool logged_aif35_cache_guard = false;
-
-    // [M5] NemoChonk: layers that own ssm_* tensors are linear-attention layers; their attn_* are the mixer.
+    // [M5] layers that own ssm_* tensors are linear-attention layers; their attn_* are the mixer.
     std::unordered_set<int32_t> m5_ssm_layers;
-    if (opts.m5_nemochonk) {
+    if (opts.m5_ssm_attn_mixer) {
         for (const auto & t : tensors) {
             if (t.layer_idx >= 0 && t.name.find("ssm_") != std::string::npos) m5_ssm_layers.insert(t.layer_idx);
         }
     }
     auto yaqa_role_bucket = [&](const AmpAllocTensorInfo & ti) -> int {
-        if (opts.m5_nemochonk &&
+        if (opts.m5_ssm_attn_mixer &&
             ((ti.role_flags & AMP_ROLE_OUTPUT) != 0u || ti.name.find("ffn_latent_") != std::string::npos ||
              ti.name.find("ffn_gate_inp") != std::string::npos ||
              (ti.layer_idx >= 0 && m5_ssm_layers.count(ti.layer_idx) && ti.name.find(".attn_") != std::string::npos))) {
@@ -1158,104 +1200,41 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
     }
 
-    auto fallback_sens_with_yaqa = [&](const AmpAllocTensorInfo & ti) -> double {
-        double fb = fallback_role_sensitivity(ti, n_layers_trunk, opts.protect_early_moe);
-        if (yaqa_opt) {
-            const double rt = yaqa_opt->tensor_raw_trace(ti.name);
-            auto mit = yaqa_role_median.find(yaqa_role_bucket(ti));
-            if (rt > 1e-30 && std::isfinite(rt) && mit != yaqa_role_median.end() && mit->second > 1e-30) {
-                const double ratio = std::clamp(rt / mit->second, 0.35, 3.0);
-                fb *= ratio;
-            }
+    auto yaqa_ratio = [&](const AmpAllocTensorInfo & ti) -> double {
+        if (!yaqa_opt) return 1.0;
+        const double rt = yaqa_opt->tensor_raw_trace(ti.name);
+        auto mit = yaqa_role_median.find(yaqa_role_bucket(ti));
+        if (rt > 1e-30 && std::isfinite(rt) && mit != yaqa_role_median.end() && mit->second > 1e-30) {
+            return std::clamp(rt / mit->second, 0.35, 3.0);
         }
-        return fb;
+        return 1.0;
     };
-
-    // Calibrate fallback_role_sensitivity onto the EXACT same unit scale as measured probe KLD
-    // whenever a partial probe table is present (prevents unprobed tensors from dominating probed ones!).
-    double fallback_scale = 1.0;
-    if (!probe_map.empty()) {
-        std::vector<double> ratios;
-        ratios.reserve(probe_map.size());
-        for (const auto & ti : tensors) {
-            auto pit = probe_map.find(std::make_pair(ti.name, ti.layer_idx));
-            if (pit == probe_map.end()) continue;
-            const double fb = fallback_sens_with_yaqa(ti);
-            if (fb > 1e-12 && pit->second.delta_kld > 0.0) {
-                ratios.push_back(pit->second.delta_kld / fb);
-            }
-        }
-        if (!ratios.empty()) {
-            std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
-            fallback_scale = ratios[ratios.size() / 2];
-        }
-    }
+    auto fallback_sens_with_yaqa = [&](const AmpAllocTensorInfo & ti) -> double {
+        return fallback_role_sensitivity(ti, n_layers_trunk, opts.protect_early_moe) * yaqa_ratio(ti);
+    };
 
     const double bpw_ai65nl = amp_format_eff_bpw(GGML_TYPE_AI65NL);
-
-    // Empirically anchored per-format relative distortion curve around b_ref = 3.5 bpw (normalized = 1.0 at 3.5 bpw),
-    // with role-specific rate exponent (residual/output bottlenecks suffer steeper low-rate knees than SwiGLU gate/up).
-    // Strictly decreasing with bpw across all candidate rungs so Pareto sorting holds monotonically for every role.
-    // NOTE: Initial rung constants are anchored to Gaussian H-LDLQ SQNR ratios and require E21 KLD recalibration in GPU gates.
-    auto empirical_rung_rel = [&](ggml_type t, const AmpAllocTensorInfo & ti) -> double {
-        double base_rel = 0.0;
-        switch (t) {
-            case GGML_TYPE_AIT2_U2:
-            case GGML_TYPE_AIT2_U2_512:  base_rel = 9.20; break;
-            case GGML_TYPE_AIT2_U:       base_rel = 8.20; break;
-            case GGML_TYPE_AIF25_V3:     base_rel = 3.65; break;
-            case GGML_TYPE_AIF25_V3_128: base_rel = 3.40; break;
-            case GGML_TYPE_AIT3_U2:
-            case GGML_TYPE_AIT3_U2_512:  base_rel = 1.85; break;
-            case GGML_TYPE_AIT3_U:       base_rel = 1.68; break;
-            case GGML_TYPE_AIF35_V3:     base_rel = 0.92; break;
-            case GGML_TYPE_AIF35_V3_128: base_rel = 0.88; break;
-            case GGML_TYPE_AIT4_U2:
-            case GGML_TYPE_AIT4_U2_512:  base_rel = 0.46; break;
-            case GGML_TYPE_AIT4_U:       base_rel = 0.42; break;
-            case GGML_TYPE_AIT5V_U2_512: base_rel = 0.110; break;
-            case GGML_TYPE_AIT4V_U2_512: base_rel = 0.43; break;
-            case GGML_TYPE_AIT5_U:       base_rel = 0.115; break;
-            case GGML_TYPE_Q6_K:         base_rel = 0.036; break;
-            case GGML_TYPE_AI65NL:       base_rel = 0.024; break;
-            case GGML_TYPE_AI8H:         base_rel = 0.0055; break;
-            case GGML_TYPE_Q8_0:         base_rel = 0.0050; break;
-            default:                     base_rel = std::pow(2.0, -1.74 * (amp_format_eff_bpw(t) - 3.5)); break;
-        }
-        const double gamma = amp_mckp_role_gamma(ti);
-        return std::pow(base_rel, gamma);
-    };
-
-    const bool use_empirical_curve = (std::fabs(opts.power_law_alpha - 1.74) <= 1e-6);
+    // --sens-file values and role priors are per weight with gate/up = 1; probe slopes are total KLD per unit rel_mse.
+    // ref (KLD per weight per unit rel_mse of the reference group) puts all three on one scale.
+    const double sens_unit = ref > 0.0 ? ref : 1.0;
     auto tensor_base_sensitivity = [&](const AmpAllocTensorInfo & ti) -> double {
-        auto pit = probe_map.find(std::make_pair(ti.name, ti.layer_idx));
-        if (pit != probe_map.end()) {
-            // For 3D MoE experts, refine single-pass probe with low-variance YAQA token-coverage Fisher trace when present.
-            double scale = pit->second.delta_kld;
-            if (yaqa_opt && (ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && ti.ne[2] > 1))) {
-                const double rt = yaqa_opt->tensor_raw_trace(ti.name);
-                auto mit = yaqa_role_median.find(yaqa_role_bucket(ti));
-                if (rt > 1e-30 && std::isfinite(rt) && mit != yaqa_role_median.end() && mit->second > 1e-30) {
-                    scale *= std::sqrt(std::clamp(rt / mit->second, 0.35, 3.0));
-                }
-            }
-            return scale;
+        double ov_s = 0.0;
+        if (lookup_sens_override(ti, ov_s)) {
+            return ov_s * sens_unit;
         }
-        return fallback_sens_with_yaqa(ti) * fallback_scale;
+        const auto it = slopes.find(ti.name);
+        if (it != slopes.end()) return it->second;
+        if (ref > 0.0 || !opts.sens_override.empty()) {
+            return sens_unit * params.at(ti.name) * amp_floor_prior(ti.name, amp_floor_group(ti.name), params) * yaqa_ratio(ti);
+        }
+        return fallback_sens_with_yaqa(ti);
     };
-
-    auto tensor_sensitivity_at_bpw = [&](const AmpAllocTensorInfo & ti, double bpw) -> double {
-        return tensor_base_sensitivity(ti) * std::pow(2.0, -opts.power_law_alpha * (bpw - 3.5));
-    };
-
     auto tensor_choice_kld = [&](const AmpAllocTensorInfo & ti, ggml_type resolved) -> double {
-        if (!use_empirical_curve) {
-            if (resolved == GGML_TYPE_AI8H && ti.observed) {
-                return tensor_sensitivity_at_bpw(ti, bpw_ai65nl) * 0.23;
-            }
-            return tensor_sensitivity_at_bpw(ti, amp_format_eff_bpw(resolved));
+        if (resolved == ti.src_type &&
+            (ti.src_type == GGML_TYPE_BF16 || ti.src_type == GGML_TYPE_F16 || ti.src_type == GGML_TYPE_Q8_0)) {
+            return 0.0;
         }
-        return tensor_base_sensitivity(ti) * empirical_rung_rel(resolved, ti);
+        return tensor_base_sensitivity(ti) * amp_floor_rel_mse(resolved);
     };
 
     const bool unpair_hi_active = opts.unpair_swiglu_hi && est_target_bpw >= 4.0;
@@ -1273,23 +1252,35 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
     }
 
+    const double attention_floor = est_target_bpw >= 3.8 ? 4.0 : est_target_bpw >= 3.0 ? 3.0 : 2.5;
     auto min_bpw_floor_for = [&](size_t idx) -> double {
         const auto & ti = tensors[idx];
         double fl = 2.0;
-        // Guardrail 4: Output head & MTP head >= 5.0 (<3.2), >= 6.5 (AI65NL/Q6_K at 3.2..4.5), >= 8.0 (AI8H/Q8_0 at >= 4.5 bpw)
+        // Guardrail 4: Output head & MTP head protection.
+        // On small / large-vocab models where output.weight is a substantial fraction of allocatable weights (>= 6%),
+        // hard-pinning output.weight to AI8H (8.25 bpw) starves the entire transformer body when measured sensitivity
+        // is low. Let the joint Lagrangian allocate measured large-share output heads freely from >= 4.0 bpw (3.0 at <3.8).
+        // On large models (output < 6% of weights), preserve >= 6.5 bpw (at >= 3.2) and >= 8.0 bpw (at >= 4.5).
         if (opts.protect_head && (ti.role_flags & AMP_ROLE_OUTPUT)) {
+            const double wt_share = (alloc_param_count > 0.0)
+                ? ((double) ti.ne[0] * (double) std::max<int64_t>(1, ti.ne[1]) * (double) std::max<int64_t>(1, ti.ne[2]) / alloc_param_count)
+                : 0.0;
+            double ov_tmp = 0.0;
+            const bool head_measured = (slopes.find(ti.name) != slopes.end()) || lookup_sens_override(ti, ov_tmp);
+            if (head_measured && wt_share >= 0.06) {
+                fl = std::max(fl, est_target_bpw >= 3.8 ? 4.0 : 3.0);
+                return fl;
+            }
             fl = std::max(fl, 5.0);
-            if (est_target_bpw >= 3.2) {
+            if (est_target_bpw >= 3.2 && wt_share < 0.06) {
                 fl = std::max(fl, 6.5);
             }
-            if (est_target_bpw >= 4.5) {
+            if (est_target_bpw >= 4.5 && wt_share < 0.06) {
                 fl = std::max(fl, 8.0);
             }
             return fl;
         }
-        // Guardrail 5: Early layers (blk.0 .. min(7, n_layers_trunk-1)) protected >= 4-bit down to 3.2 bpw!
-        // Decouple blk.0..7 3D routed MoE experts from protect_early across all tiers (down to 2.5 at <3.7, >=3.0 at >=3.7)
-        // unless --protect-early-moe is set, shifting bits to deep reasoning layers and ffn_down_exps.
+        // Scale dense early protection with the available bits. Preserve the separate routed expert policy.
         const bool is_routed_moe_3d = ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && ti.ne[2] > 1);
         const bool exempt_early_moe = (!opts.protect_early_moe && is_routed_moe_3d);
         if (opts.protect_early && ti.layer_idx >= 0) {
@@ -1298,10 +1289,10 @@ AmpAllocResult amp_allocate_mixed_precision(
                     fl = std::max(fl, 2.5);
                 }
             } else {
-                if (ti.layer_idx == 0) {
-                    fl = std::max(fl, (est_target_bpw >= 3.2) ? 4.0 : 3.0);
-                } else if (ti.layer_idx < early_layer_cap && est_target_bpw >= 3.2) {
-                    fl = std::max(fl, 4.0);
+                if (ti.layer_idx < early_layer_cap && !has_moe_trunk) {
+                    fl = std::max(fl, attention_floor);
+                } else if (ti.layer_idx < early_layer_cap && (est_target_bpw >= 3.2 || ti.layer_idx == 0)) {
+                    fl = std::max(fl, est_target_bpw >= 3.2 ? 4.0 : 3.0);
                 }
             }
         }
@@ -1315,7 +1306,7 @@ AmpAllocResult amp_allocate_mixed_precision(
                                            ti.name.find("ssm_out") != std::string::npos);
                 fl = std::max(fl, is_final_out ? 6.5 : 5.0);
             } else if (est_target_bpw >= 3.2) {
-                fl = std::max(fl, 4.0);
+                fl = std::max(fl, !has_moe_trunk && (ti.role_flags & AMP_ROLE_ATTN) ? attention_floor : 4.0);
             }
         }
         // Guardrail 5c: Compounding-drift protection for recurrent/GDN projections & MoE QSA/shared-experts (--agentic-protect)
@@ -1323,8 +1314,8 @@ AmpAllocResult amp_allocate_mixed_precision(
             const bool is_gdn_proj = ((ti.role_flags & AMP_ROLE_SSM_GDN) != 0u) ||
                 (ti.layer_idx >= 0 && ssm_layers.count(ti.layer_idx) &&
                  (ti.name.find("attn_qkv") != std::string::npos || ti.name.find("attn_gate") != std::string::npos ||
-                  (opts.m5_nemochonk && (
-                  // NemoChonk linear-attention layers carry their mixer as separate attn_q / attn_k / attn_v / attn_out;
+                  (opts.m5_ssm_attn_mixer && (
+                  // Linear-attention layers that carry their mixer as separate attn_q / attn_k / attn_v / attn_out:
                   // in a layer that also owns ssm_* tensors every attn_* weight belongs to the recurrent mixer.
                   ti.name.find(".attn_q.") != std::string::npos || ti.name.find(".attn_k.") != std::string::npos ||
                   ti.name.find(".attn_v.") != std::string::npos || ti.name.find(".attn_output.") != std::string::npos))));
@@ -1334,9 +1325,10 @@ AmpAllocResult amp_allocate_mixed_precision(
                 fl = std::max(fl, (est_target_bpw >= 4.0) ? 6.5 : 5.0);
             }
         }
-        // Guardrail 5d: Never crush attention or recurrent/GDN projections below 4-bit (tiny byte cost, high KLD sensitivity).
-        if (!is_routed_moe_3d && (ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SSM_GDN)) != 0u) {
-            fl = std::max(fl, 4.0);
+        // Preserve a conservative lower bound for keys, values and recurrent state even on short probes.
+        if (!is_routed_moe_3d && (ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SSM_GDN))) {
+            const bool kv = has_suffix(ti.name, ".attn_k.weight") || has_suffix(ti.name, ".attn_v.weight");
+            fl = std::max(fl, kv || (ti.role_flags & AMP_ROLE_SSM_GDN) ? 4.0 : attention_floor);
         }
         // Guardrail 5e : Shared MoE bottleneck projections (entering routed fan-out or leaving routed reduction)
         // carry a mandatory >= 6.5 bpw safe floor unless explicitly disabled (--latent-fmt off).
@@ -1364,9 +1356,9 @@ AmpAllocResult amp_allocate_mixed_precision(
             res.fixed_tensors.insert(tensors[i].name);
         }
     }
-    // Pre-validate complete, non-fixed, observed non-MTP B2 FFN layouts before building MCKP items.
+    // Complete, non-fixed, observed non-MTP routed-expert FFN layouts that the runtime can split into hot/cold banks.
     std::unordered_set<int32_t> valid_auto_bucket_layers;
-    if (opts.moe_bucket_auto) {
+    {
         struct AutoB2LayerCheck {
             int64_t n_exp   = -1;
             int64_t k_in    = -1;
@@ -1410,10 +1402,12 @@ AmpAllocResult amp_allocate_mixed_precision(
             const auto & ck = kv.second;
             const bool sep_ok = (ck.n_gate == 1 && ck.n_up == 1 && ck.n_gu == 0 && ck.n_down == 1);
             const bool mrg_ok = (ck.n_gate == 0 && ck.n_up == 0 && ck.n_gu == 1 && ck.n_down == 1);
-            if (!ck.bad && (sep_ok || mrg_ok)) {
-                valid_auto_bucket_layers.insert(kv.first);
+            const bool up_ok  = (ck.n_gate == 0 && ck.n_up == 1 && ck.n_gu == 0 && ck.n_down == 1); // ungated experts
+            if (!ck.bad && (sep_ok || mrg_ok || up_ok)) {
+                res.bucket_layers.insert(kv.first);
             }
         }
+        if (opts.moe_bucket_auto) valid_auto_bucket_layers = res.bucket_layers;
     }
 
     for (size_t i = 0; i < tensors.size(); ++i) {
@@ -1490,19 +1484,30 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
         static const std::vector<ggml_type> always_on_ladder = { GGML_TYPE_AI65NL, GGML_TYPE_AI8H };
         std::vector<ggml_type> custom_ladder;
-        const bool is_single_output = (item.tensor_indices.size() == 1u) &&
-            ((tensors[item.tensor_indices[0]].role_flags & AMP_ROLE_OUTPUT) != 0u);
+        const bool offer_ai8h = item_all_experts ? opts.experts_ai8h : true;
+        ggml_type src_fp16_rung = GGML_TYPE_COUNT;
+        if (!item_all_experts && !item_always_on && !item.tensor_indices.empty()) {
+            const ggml_type st0 = tensors[item.tensor_indices[0]].src_type;
+            if (st0 == GGML_TYPE_BF16 || st0 == GGML_TYPE_F16) {
+                bool all_match = true;
+                for (size_t idx : item.tensor_indices) {
+                    if (tensors[idx].src_type != st0) { all_match = false; break; }
+                }
+                if (all_match) src_fp16_rung = st0;
+            }
+        }
         const bool is_single_bottleneck = (item.tensor_indices.size() == 1u) &&
             ((tensors[item.tensor_indices[0]].role_flags & AMP_ROLE_MOE_BOTTLENECK) != 0u) &&
             opts.latent_fmt == AMP_LATENT_FMT_AUTO;
         const std::vector<ggml_type> * ladder_ptr = (item_always_on || is_single_bottleneck) ? &always_on_ladder : &base_ladder;
-        if (opts.experts_ai8h && item_all_experts && item_ai8h_compat) {
+        if (ladder_ptr == &base_ladder && ((item_ai8h_compat && offer_ai8h) || src_fp16_rung != GGML_TYPE_COUNT)) {
             custom_ladder = base_ladder;
-            custom_ladder.push_back(GGML_TYPE_AI8H);
-            ladder_ptr = &custom_ladder;
-        } else if (!item_always_on && !is_single_bottleneck && is_single_output) {
-            custom_ladder = base_ladder;
-            custom_ladder.push_back(GGML_TYPE_AI8H);
+            if (item_ai8h_compat && offer_ai8h) {
+                custom_ladder.push_back(GGML_TYPE_AI8H);
+            }
+            if (src_fp16_rung != GGML_TYPE_COUNT) {
+                custom_ladder.push_back(src_fp16_rung);
+            }
             ladder_ptr = &custom_ladder;
         }
         const std::vector<ggml_type> & ladder_used = *ladder_ptr;
@@ -1708,7 +1713,7 @@ AmpAllocResult amp_allocate_mixed_precision(
                 ch.bytes = next_b;
                 const bool zero_err_fp4 = opts.mckp_allow_passthrough_fp4 &&
                     (ti.src_type == GGML_TYPE_NVFP4 || ti.src_type == GGML_TYPE_MXFP4);
-                ch.kld   += zero_err_fp4 ? 0.0 : (tensor_sensitivity_at_bpw(ti, b) * 0.85); // Zero error vs native FP4 teacher or slight bonus for zero re-quantization loss
+                ch.kld   += zero_err_fp4 ? 0.0 : tensor_choice_kld(ti, ti.src_type) * (weight_experts ? opts.expert_kld_weight : 1.0);
                 const double pcnt = (double) K * (double) M * (double) E;
                 bpw_num += b * pcnt;
                 bpw_den += pcnt;
@@ -1738,7 +1743,7 @@ AmpAllocResult amp_allocate_mixed_precision(
                     }
                     ch.types.push_back(rt);
                     ch.bytes = next_b;
-                    ch.kld   += tensor_sensitivity_at_bpw(ti, amp_format_eff_bpw(rt));
+                    ch.kld   += tensor_choice_kld(ti, rt);
                 }
                 if (ok_ch) { ch.bpw = amp_format_eff_bpw(fb); raw_choices.push_back(std::move(ch)); }
             }
@@ -1975,6 +1980,38 @@ AmpAllocResult amp_allocate_mixed_precision(
                 res.format_counts[ggml_type_name(dt)] += 1u;
             }
         }
+    }
+
+    res.alloc_budget_bytes = alloc_budget;
+    res.items.reserve(items.size());
+    for (const auto & it : items) {
+        AmpAllocItem ex;
+        ex.chosen = it.chosen;
+        ex.chosen_bytes = it.choices[it.chosen].bytes;
+        for (size_t idx : it.tensor_indices) ex.names.push_back(tensors[idx].name);
+        for (const auto & ch : it.choices) ex.bucket_split |= ch.is_bucket_split;
+        if (!ex.bucket_split) {
+            // per-tensor share of each candidate's KLD (the item KLD may carry the routed-expert weight)
+            ex.base_sens.assign(it.tensor_indices.size(), 0.0);
+            for (const auto & ch : it.choices) {
+                std::vector<double> kt(it.tensor_indices.size(), 0.0);
+                double sum = 0.0;
+                for (size_t k = 0; k < it.tensor_indices.size(); ++k) {
+                    kt[k] = tensor_choice_kld(tensors[it.tensor_indices[k]], ch.types[k]);
+                    sum  += kt[k];
+                }
+                const double scale = (sum > 0.0 && std::isfinite(sum)) ? ch.kld / sum : 0.0;
+                for (size_t k = 0; k < kt.size(); ++k) {
+                    kt[k] *= scale;
+                    const double rel = amp_floor_rel_mse(ch.types[k]);
+                    if (rel > 0.0 && kt[k] > 0.0) ex.base_sens[k] = std::max(ex.base_sens[k], kt[k] / rel);
+                }
+                ex.types.push_back(ch.types);
+                ex.kld.push_back(std::move(kt));
+                ex.bytes.push_back(ch.bytes);
+            }
+        }
+        res.items.push_back(std::move(ex));
     }
 
     uint64_t final_total_b = 0;

@@ -410,7 +410,51 @@ struct llama_layer {
     struct ggml_tensor * ffn_exps_perm            = nullptr; // I16 [n_expert] from GGUF
     struct ggml_tensor * ffn_exps_bucket_hot_map  = nullptr; // derived F32 [n_expert + 1]: hot slot or -1 (sentinel [n_expert] = -1)
     struct ggml_tensor * ffn_exps_bucket_cold_map = nullptr; // derived F32 [n_expert + 1]: cold slot or -1 (sentinel [n_expert] = -1)
-    bool has_moe_bucket_split() const { return ffn_exps_perm != nullptr; }
+    // [N-BUCKET] Generalization up to 8 buckets (3-bit bucket + 13-bit slot in I16 [n_expert]); legacy _hot/_cold keep legacy_b2=true.
+    int                  ffn_exps_n_buckets          = 0;
+    bool                 ffn_exps_legacy_b2          = false;
+    struct ggml_tensor * ffn_gate_exps_bk[8]         = {};
+    struct ggml_tensor * ffn_up_exps_bk[8]           = {};
+    struct ggml_tensor * ffn_down_exps_bk[8]         = {};
+    struct ggml_tensor * ffn_gate_up_exps_bk[8]      = {};
+    struct ggml_tensor * ffn_exps_perm_up            = nullptr; // optional independent up/gate perm I16 [n_expert]
+    struct ggml_tensor * ffn_exps_perm_down          = nullptr; // optional independent down perm I16 [n_expert]
+    struct ggml_tensor * ffn_exps_bucket_map_bk[8]   = {};      // derived F32 [n_expert + 1]
+    struct ggml_tensor * ffn_exps_bucket_map_up_bk[8]= {};      // optional derived F32 [n_expert + 1] for independent up perm
+    bool has_moe_bucket_split() const { return ffn_exps_perm != nullptr || ffn_exps_perm_down != nullptr; }
+    int  bucket_count() const {
+        if (ffn_exps_n_buckets >= 2) return ffn_exps_n_buckets;
+        return has_moe_bucket_split() ? 2 : 0;
+    }
+    struct ggml_tensor * bucket_gate(int b) const {
+        if (b < 0 || b >= 8) return nullptr;
+        if (ffn_exps_n_buckets >= 2 && ffn_down_exps_bk[0] != nullptr) return ffn_gate_exps_bk[b];
+        return b == 0 ? ffn_gate_exps_hot : (b == 1 ? ffn_gate_exps_cold : nullptr);
+    }
+    struct ggml_tensor * bucket_up(int b) const {
+        if (b < 0 || b >= 8) return nullptr;
+        if (ffn_exps_n_buckets >= 2 && ffn_down_exps_bk[0] != nullptr) return ffn_up_exps_bk[b];
+        return b == 0 ? ffn_up_exps_hot : (b == 1 ? ffn_up_exps_cold : nullptr);
+    }
+    struct ggml_tensor * bucket_gate_up(int b) const {
+        if (b < 0 || b >= 8) return nullptr;
+        if (ffn_exps_n_buckets >= 2 && ffn_down_exps_bk[0] != nullptr) return ffn_gate_up_exps_bk[b];
+        return b == 0 ? ffn_gate_up_exps_hot : (b == 1 ? ffn_gate_up_exps_cold : nullptr);
+    }
+    struct ggml_tensor * bucket_down(int b) const {
+        if (b < 0 || b >= 8) return nullptr;
+        if (ffn_exps_n_buckets >= 2 && ffn_down_exps_bk[0] != nullptr) return ffn_down_exps_bk[b];
+        return b == 0 ? ffn_down_exps_hot : (b == 1 ? ffn_down_exps_cold : nullptr);
+    }
+    struct ggml_tensor * bucket_map(int b) const {
+        if (b < 0 || b >= 8) return nullptr;
+        if (ffn_exps_bucket_map_bk[b] != nullptr) return ffn_exps_bucket_map_bk[b];
+        return b == 0 ? ffn_exps_bucket_hot_map : (b == 1 ? ffn_exps_bucket_cold_map : nullptr);
+    }
+    struct ggml_tensor * bucket_map_up(int b) const {
+        if (b < 0 || b >= 8) return nullptr;
+        return ffn_exps_bucket_map_up_bk[b] != nullptr ? ffn_exps_bucket_map_up_bk[b] : bucket_map(b);
+    }
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1280,6 +1324,8 @@ struct llama_model {
     int64_t t_start_us = 0;
 
     bool has_moe_bucket_splits = false;
+    int  moe_bucket_max_count  = 0;
+    int  max_moe_buckets() const { return moe_bucket_max_count >= 2 ? moe_bucket_max_count : (has_moe_bucket_splits ? 2 : 1); }
 
     bool nano_og_auto = false; // fork (NANOOG): the loader chose the anonymous load for this model, so ONEGRAPH defaults on (per model, not per process)
     void init_moe_bucket_splits(bool no_alloc = false);

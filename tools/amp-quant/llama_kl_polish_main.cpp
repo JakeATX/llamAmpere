@@ -1,0 +1,268 @@
+#include "amp_depth_sched.h"
+#include "amp_encode_provenance.h"
+#include "amp_kl_polish.h"
+#include "amp_log_filter.h"
+
+#include <charconv>
+#include <climits>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+static void print_usage(const char * prog) {
+    printf("Usage: %s --teacher <bf16.gguf> --student <quant.gguf> [options]\n\n"
+           "Standalone post-encode whole-model KL polish (1D norms + zero-byte-overhead FP16 slab row scales).\n"
+           "Supports S4G64, AI65NL, AI8H, AITk, AIF25_V3, AIF35_V3; patches student atomically ONLY if val improves.\n\n"
+           "Options:\n"
+           "  --teacher <path>      Teacher BF16/F16/exact-parent GGUF (required)\n"
+           "  --student <path>      Student GGUF to polish in-place atomically (required)\n"
+           "  --ple <path>          Optional external per-layer embedding GGUF\n"
+           "  -f, --calib <path>    Optional calibration text file (else four-domain built-in snippets)\n"
+           "                        Separate distinct documents with <|endoftext|> or three newlines.\n"
+           "  --calib-chat <path>   Optional model-native chat-template / reasoning traces file\n"
+           "  --chat-mix-frac <f>   Fraction [0, 0.50] of sequences from --calib-chat (default: 0.20)\n"
+           "  --guard-text <path>   Extra full-vocabulary KL rollback corpus (default tolerance 0%%)\n"
+           "  --guard-tokens <N>    Guard tokens (default: 2048)\n"
+           "  --guard-max-regress-pct <f>  Allowed guard regression in percent\n"
+           "  --polish-norm-mode <m> mult (default) or add\n"
+           "  --loss <name>         kl (default) | sym-kl | kl-mass | ear100 | ear50 | sampler-kl | soft-ear20 | kl-p999 | kl-ear100\n"
+           "  --rev-kl-w <w>        Reverse-KL weight in [0, 1] for --loss sym-kl (default: 0.5)\n"
+           "  --kl-topk <K>         Top-K cap for kl-mass (1..1024, default: 100)\n"
+           "  --kl-mass <p>         Cumulative mass target in (0, 1] for kl-mass (default: 0.99)\n"
+           "  --hybrid-ear-w <f>    EAR@100 weight inside kl-ear100 (default: 1.0)\n"
+           "  --margin-w <f>        Top-1 margin hinge weight (default: 0 = off)\n"
+           "  --tmask               --calib is masked agent sessions; score model-written positions only\n"
+           "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0)\n"
+           "  --deep-ctx <N>        Max prefix + window length for --deep-frac (default: 4608)\n"
+           "  --depth-sample <MIN:MAX>  Take polish windows from positions [MIN, MAX) of long documents\n"
+           "  --l2-anchor <f>       L2 pull toward the pre-polish parameters (default: 5e-4)\n"
+           "  --polish-biases       Also polish 1D F32/F16/BF16 bias tensors\n"
+           "  --polish-bias-pattern <p>  Comma-separated substring filter for --polish-biases\n"
+           "  --skip-ssm            Freeze recurrent SSM parameters\n"
+           "  --guard-val-kl-tol <f>  Require validation KL256+tail <= baseline * (1 + f)\n"
+           "  --vram-cap-gib <f>    Peak VRAM cap for streamed weights (default: 20.0)\n"
+           "  --no-gdn-grad         Drop the GDN + SSM_CONV backward (diagnostic)\n"
+           "  --steps <N>           Adam steps (default: 48)\n"
+           "  --seqs-per-step <N>   Sequences per step (default: 4)\n"
+           "  --val-every <N>       Validation cadence in steps (default: 8)\n"
+           "  --seq-len <N>         Window length (default: 512)\n"
+           "  --train-tokens <N>    Train token pool (default: 98304)\n"
+           "  --val-tokens <N>      Held-out validation tokens (default: 4096)\n"
+           "  --lr-norms <float>    LR for 1D norms (default: 1.8e-3)\n"
+           "  --lr-scales <float>   LR for FP16 row scales (default: 1.5e-3)\n"
+           "  --max-scale-delta <f> Max abs log-scale delta (default: 0.25)\n"
+           "  --warmup-steps <N>    Linear LR warmup over the first N steps (default: 4)\n"
+           "  --min-layer <N>       Polish only blk.N.* with N >= this (plus output_norm) (default: 0 = all)\n"
+           "  --fd-check <N>        Check the tape gradients against central finite differences on N val seqs,\n"
+           "                        print one row per parameter group and exit (student file is not modified)\n"
+           "  --fd-no-fa            Disable flash attention in both FD forwards to isolate K/V casts\n"
+           "  --fd-eps-scale <f>    FD step on row log-scales (default: 0.004)\n"
+           "  --fd-eps-norm <f>     FD relative step on norm weights (default: 0.002)\n"
+           "  --norms-only          Polish 1D norms only (skip row scales)\n"
+           "  --scales-only         Polish row scales only (skip 1D norms)\n"
+           "  --ffn-only            Polish token-local FFN blocks only\n"
+           "  --freeze-output-norm  Keep final output_norm.weight fixed\n"
+           "  --guard-val-kl        Require validation KL <= pre-polish KL\n"
+           "  --no-strict-tape      Do not abort on dropped non-zero grads\n"
+           "  -ngl <N>              GPU layers (-1 = auto VRAM fit)\n"
+           "  -t <N>                CPU threads (0 = auto)\n"
+           "  --cpu-only            Disable CUDA\n"
+           "  --ckpt <path>         Atomically checkpoint best validated state here for resume after interruption\n"
+           "  --no-resume           Ignore any existing --ckpt file and start fresh (still overwrites --ckpt)\n"
+           "  -v, --verbose         Verbose per-step logging\n",
+           prog);
+}
+
+static bool parse_f64(const char * s, double & out) {
+    char * end = nullptr;
+    out = std::strtod(s, &end);
+    return end != s && *end == '\0' && std::isfinite(out);
+}
+
+static bool parse_i64(const char * s, int64_t & out) {
+    const char * end = s + std::strlen(s);
+    const auto parsed = std::from_chars(s, end, out);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+static bool parse_loss(const std::string & s, amp::AmpPolishLoss & out) {
+    if (s == "kl")         { out = amp::AMP_POLISH_KL; return true; }
+    if (s == "sym-kl")     { out = amp::AMP_POLISH_SYM_KL; return true; }
+    if (s == "kl-mass")    { out = amp::AMP_POLISH_KL_TOPK_MASS; return true; }
+    if (s == "ear100")     { out = amp::AMP_POLISH_EAR100; return true; }
+    if (s == "ear50")      { out = amp::AMP_POLISH_EAR50; return true; }
+    if (s == "sampler-kl") { out = amp::AMP_POLISH_SAMPLER_KL; return true; }
+    if (s == "soft-ear20") { out = amp::AMP_POLISH_SOFT_EAR20; return true; }
+    if (s == "kl-p999")    { out = amp::AMP_POLISH_KL_P999; return true; }
+    if (s == "kl-ear100")  { out = amp::AMP_POLISH_KL_EAR100; return true; }
+    return false;
+}
+
+int main(int argc, char ** argv) {
+    amp::amp_install_log_filter(argc, argv);
+    amp::AmpKlPolishOptions opts;
+    opts.n_steps = 48;
+    opts.train_tokens = 98304;
+    opts.val_tokens = 4096;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-h" || a == "--help") { print_usage(argv[0]); return 0; }
+        else if (a == "--teacher" && i + 1 < argc) opts.teacher_model_path = argv[++i];
+        else if (a == "--ple" && i + 1 < argc) opts.ple_path = argv[++i];
+        else if (a == "--student" && i + 1 < argc) opts.student_gguf_path = argv[++i];
+        else if ((a == "-f" || a == "--calib") && i + 1 < argc) opts.calib_text_path = argv[++i];
+        else if (a == "--calib-chat" && i + 1 < argc) opts.calib_chat_path = argv[++i];
+        else if (a == "--loss" && i + 1 < argc) {
+            if (!parse_loss(argv[++i], opts.loss_type)) {
+                fprintf(stderr, "ERROR: invalid --loss\n");
+                return 2;
+            }
+        }
+        else if (a == "--polish-norm-mode" && i + 1 < argc) {
+            const std::string mode = argv[++i];
+            if (mode == "add") opts.norm_mode = amp::AMP_POLISH_NORM_ADD;
+            else if (mode == "mult") opts.norm_mode = amp::AMP_POLISH_NORM_MULT;
+            else { fprintf(stderr, "ERROR: expected add or mult\n"); return 2; }
+        }
+        else if (a == "--guard-text" && i + 1 < argc) opts.guard_text_path = argv[++i];
+        else if (a == "--guard-tokens" && i + 1 < argc) opts.guard_tokens = std::atoll(argv[++i]);
+        else if (a == "--guard-max-regress-pct" && i + 1 < argc) opts.guard_max_regress_pct = std::atof(argv[++i]);
+        else if (a == "--steps" && i + 1 < argc) opts.n_steps = std::atoi(argv[++i]);
+        else if (a == "--seqs-per-step" && i + 1 < argc) opts.seqs_per_step = std::atoi(argv[++i]);
+        else if (a == "--val-every" && i + 1 < argc) opts.val_every = std::atoi(argv[++i]);
+        else if (a == "--seq-len" && i + 1 < argc) opts.seq_len = std::atoi(argv[++i]);
+        else if (a == "--train-tokens" && i + 1 < argc) opts.train_tokens = std::atoll(argv[++i]);
+        else if (a == "--val-tokens" && i + 1 < argc) opts.val_tokens = std::atoll(argv[++i]);
+        else if (a == "--lr-norms" && i + 1 < argc) opts.lr_norms = std::atof(argv[++i]);
+        else if (a == "--lr-scales" && i + 1 < argc) opts.lr_scales = std::atof(argv[++i]);
+        else if (a == "--max-scale-delta" && i + 1 < argc) opts.max_scale_delta = std::atof(argv[++i]);
+        else if (a == "--warmup-steps" && i + 1 < argc) opts.warmup_steps = std::atoi(argv[++i]);
+        else if (a == "--min-layer" && i + 1 < argc) opts.min_layer = std::atoi(argv[++i]);
+        else if (a == "--fd-check" && i + 1 < argc) {
+            const char * value = argv[++i];
+            const char * end = value + std::strlen(value);
+            const auto parsed = std::from_chars(value, end, opts.fd_check_seqs);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || opts.fd_check_seqs <= 0) {
+                fprintf(stderr, "ERROR: --fd-check requires a positive sequence count\n");
+                return 2;
+            }
+        }
+        else if (a == "--fd-no-fa") opts.fd_no_fa = true;
+        else if (a == "--fd-eps-scale" && i + 1 < argc) opts.fd_check_eps_scale = std::atof(argv[++i]);
+        else if (a == "--fd-eps-norm" && i + 1 < argc) opts.fd_check_eps_norm = std::atof(argv[++i]);
+        else if (a == "--norms-only") { opts.polish_norms = true; opts.polish_row_scales = false; }
+        else if (a == "--scales-only") { opts.polish_norms = false; opts.polish_row_scales = true; }
+        else if (a == "--ffn-only") opts.ffn_only = true;
+        else if (a == "--freeze-output-norm") opts.freeze_output_norm = true;
+        else if (a == "--guard-val-kl") opts.guard_val_kl = true;
+        else if ((a == "--rev-kl-w" || a == "--chat-mix-frac" || a == "--kl-mass" || a == "--hybrid-ear-w" || a == "--margin-w" || a == "--deep-frac" ||
+                  a == "--l2-anchor" || a == "--guard-val-kl-tol" || a == "--vram-cap-gib") && i + 1 < argc) {
+            double v = 0.0;
+            if (!parse_f64(argv[++i], v)) {
+                fprintf(stderr, "ERROR: %s expects a finite number\n", a.c_str());
+                return 2;
+            }
+            if (a == "--rev-kl-w") {
+                if (!(v >= 0.0 && v <= 1.0)) { fprintf(stderr, "ERROR: --rev-kl-w must be in [0, 1]\n"); return 2; }
+                opts.rev_kl_w = v;
+            } else if (a == "--chat-mix-frac") {
+                if (!(v >= 0.0 && v <= 0.50)) { fprintf(stderr, "ERROR: --chat-mix-frac must be in [0, 0.50]\n"); return 2; }
+                opts.chat_mix_frac = v;
+            } else if (a == "--kl-mass") {
+                if (!(v > 0.0 && v <= 1.0)) { fprintf(stderr, "ERROR: --kl-mass must be in (0, 1]\n"); return 2; }
+                opts.kl_mass = v;
+            } else if (a == "--hybrid-ear-w") {
+                opts.hybrid_ear_w = v;
+            } else if (a == "--margin-w") {
+                if (v < 0.0) { fprintf(stderr, "ERROR: --margin-w must be >= 0\n"); return 2; }
+                opts.margin_w = v;
+            } else if (a == "--deep-frac") {
+                if (!(v >= 0.0 && v <= 0.75)) { fprintf(stderr, "ERROR: --deep-frac must be in [0, 0.75]\n"); return 2; }
+                opts.deep_frac = v;
+            } else if (a == "--l2-anchor") {
+                opts.l2_anchor = v;
+            } else if (a == "--guard-val-kl-tol") {
+                if (v < 0.0) { fprintf(stderr, "ERROR: --guard-val-kl-tol must be >= 0\n"); return 2; }
+                opts.guard_val_kl = true;
+                opts.guard_val_kl_tol = v;
+            } else {
+                opts.polish_vram_cap_gib = v;
+            }
+        }
+        else if ((a == "--kl-topk" || a == "--deep-ctx") && i + 1 < argc) {
+            int64_t v = 0;
+            if (!parse_i64(argv[++i], v) || v <= 0 || v > INT32_MAX) {
+                fprintf(stderr, "ERROR: %s expects a positive integer\n", a.c_str());
+                return 2;
+            }
+            if (a == "--kl-topk") {
+                if (v > 1024) { fprintf(stderr, "ERROR: --kl-topk must be in [1, 1024]\n"); return 2; }
+                opts.kl_topk = (int32_t) v;
+            } else {
+                opts.deep_ctx = (int32_t) v;
+            }
+        }
+        else if (a == "--depth-sample" && i + 1 < argc) {
+            std::string err;
+            if (!amp::amp_parse_depth_schedule(argv[++i], opts.depth_sched, &err)) {
+                fprintf(stderr, "ERROR: %s\n", err.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--tmask") opts.tmask = true;
+        else if (a == "--polish-biases") opts.polish_biases = true;
+        else if (a == "--polish-bias-pattern" && i + 1 < argc) { opts.polish_bias_pattern = argv[++i]; opts.polish_biases = true; }
+        else if (a == "--skip-ssm") opts.skip_ssm_layers = true;
+        else if (a == "--no-gdn-grad") opts.enable_gdn_grad = false;
+        else if (a == "--no-strict-tape") opts.strict_tape = false;
+        else if (a == "-ngl" && i + 1 < argc) opts.n_gpu_layers = std::atoi(argv[++i]);
+        else if (a == "-t" && i + 1 < argc) opts.n_threads = std::atoi(argv[++i]);
+        else if (a == "--cpu-only") opts.cpu_only = true;
+        else if (a == "--ckpt" && i + 1 < argc) opts.ckpt_path = argv[++i];
+        else if (a == "--no-resume") opts.ckpt_resume = false;
+        else if (a == "-v" || a == "--verbose") opts.verbose = true;
+        else {
+            fprintf(stderr, "ERROR: unknown argument '%s'\n", a.c_str());
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+    if (opts.teacher_model_path.empty() || opts.student_gguf_path.empty()) {
+        fprintf(stderr, "ERROR: --teacher and --student are required\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    const auto sum = amp::amp_run_kl_polish(opts);
+    printf("[llama-kl-polish] ok=%d applied=%d val_loss=%.6f->%.6f val_kl=%.6f->%.6f trim1=%.6f->%.6f "
+           "flip90=%.3f%%->%.3f%% red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) elapsed=%.1fs\n",
+           sum.ok ? 1 : 0, sum.applied ? 1 : 0,
+           sum.val_loss_before, sum.val_loss_after,
+           sum.val_kl_before, sum.val_kl_after,
+           sum.val_trim1_kl_before, sum.val_trim1_kl_after,
+           sum.val_flip_p90_before * 100.0, sum.val_flip_p90_after * 100.0,
+           sum.kl_reduction_pct,
+           sum.n_norms_patched, sum.n_norms_captured, sum.n_norms_requested,
+           sum.n_tensors_scaled, sum.n_scales_captured, sum.n_scales_requested, sum.n_scales_updated,
+           sum.elapsed_sec);
+    if (!sum.ok) {
+        fprintf(stderr, "ERROR: %s\n", sum.error_msg.c_str());
+        return 2;
+    }
+    if (sum.applied && opts.fd_check_seqs <= 0) {
+        const int pu = amp::amp_provenance_update_polish(opts.student_gguf_path, amp::AMP_POLISH_STATE_APPLIED);
+        if (pu < 0) {
+            fprintf(stderr, "ERROR: encode provenance keys are malformed or could not be updated after KL polish; file metadata is stale\n");
+            return 4;
+        }
+        if (pu == 0) {
+            fprintf(stderr, "WARNING: student has no encode provenance keys; the polished file is not release-eligible\n");
+        } else {
+            printf("[llama-kl-polish] updated encode provenance: polish=applied\n");
+        }
+    }
+    return 0;
+}

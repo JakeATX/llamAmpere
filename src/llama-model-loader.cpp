@@ -3,6 +3,7 @@
 #include "llama-ait-format.h"
 
 #include "ggml-alloc.h"
+#include "ggml-aitvl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
@@ -37,6 +38,13 @@
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
+
+static bool validate_tensor_data(const ggml_tensor * t, const void * data, size_t nbytes) {
+    if (ggml_is_aitvl(t->type)) {
+        return ggml_aitvl_validate_data(t->type, data, nbytes, t->ne[0]);
+    }
+    return ggml_validate_row_data(t->type, data, nbytes);
+}
 
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
@@ -1668,6 +1676,11 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT4_U2_512:
             case GGML_TYPE_AIT5V_U2_512:
             case GGML_TYPE_AIT4V_U2_512:
+            case GGML_TYPE_AIT2V:
+            case GGML_TYPE_AIT25V:
+            case GGML_TYPE_AIT3V:
+            case GGML_TYPE_AIT35V:
+            case GGML_TYPE_AIT175V:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:
@@ -1844,6 +1857,7 @@ llama_model_loader::llama_model_loader(
         use_moe_arena = supported && bytes && llama_mmap::SUPPORTED;
         const bool can_pin = use_moe_arena && available > reserve && bytes <= available - reserve &&
             llama_moe_arena::pin_supported();
+        use_mmap_before_arena = use_mmap;
         if (use_moe_arena && !no_alloc) {
             use_mmap = true; // also permits a late fallback after other startup allocations
         }
@@ -2711,7 +2725,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
                 buft = ggml_backend_dev_buffer_type(dev);
             }
-        } else if (use_moe_arena && llama_moe_arena::is_trunk_expert(t_meta->name, moe_arena_layers)) {
+        } else if (arena_takes(t_meta->name)) {
             buft = lazy_read::buft();
         }
 
@@ -3468,7 +3482,7 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
         file->read_raw(buf, size);
     }
 
-    if (check_tensors && !ggml_validate_row_data(w.tensor->type, data, size)) {
+    if (check_tensors && !validate_tensor_data(w.tensor, data, size)) {
         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(w.tensor)));
     }
 
@@ -3885,7 +3899,7 @@ bool llama_model_loader::load_all_data(
 
             if (check_tensors && tensor_source == nullptr) {
                 validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                    return std::make_pair(cur, validate_tensor_data(cur, data, n_size));
                 }));
             }
 
@@ -3932,7 +3946,7 @@ bool llama_model_loader::load_all_data(
                     tensor_source->load(cur, true);
                 } else if (check_tensors) {
                     validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
-                        return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        return std::make_pair(cur, validate_tensor_data(cur, cur->data, n_size));
                     }));
                 }
             } else {
@@ -4035,7 +4049,7 @@ bool llama_model_loader::load_all_data(
 
                     const uint8_t * data = read_dst + pad;
                     ggml_backend_tensor_set(cur, data, 0, n_size);
-                    if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
+                    if (check_tensors && !validate_tensor_data(cur, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
                     }
                 }
@@ -4188,6 +4202,79 @@ void llama_model_loader::print_info() const {
     }
 }
 
+bool llama_model_loader::arena_takes(const char * name) const {
+    if (!use_moe_arena || !llama_moe_arena::is_trunk_expert(name, moe_arena_layers)) { return false; }
+    int layer = -1;
+    return moe_gpu_layers.empty() || (sscanf(name, "blk.%d.", &layer) == 1 && moe_gpu_layers.count(layer) == 0);
+}
+
+void llama_model_loader::keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free,
+        const float * tensor_split) {
+    const char * place = getenv("LLAMA_MOEPLACE");
+    if (!use_moe_arena || no_alloc || gpu_free.empty() || n_gpu_layers <= 0 || getenv("LLAMA_MOE_ARENA") ||
+            (place && strcmp(place, "0") == 0)) {
+        return;
+    }
+    // left free on each GPU for the context and the compute buffers, whose size is not known yet
+    constexpr size_t margin = 2ull << 30;
+
+    std::vector<std::pair<std::regex, bool>> overrides; // pattern, on the GPU
+    for (const auto * o = tensor_buft_overrides; o != nullptr && o->pattern != nullptr; ++o) {
+        overrides.emplace_back(std::regex(o->pattern), !ggml_backend_buft_is_host(o->buft));
+    }
+    // the output layer counts as one layer, as in load_tensors
+    const int first_gpu_layer = std::max(n_layer_all + 1 - n_gpu_layers, 0);
+
+    std::set<int> on_gpu, on_host; // layers by the place of their experts
+    std::map<int, size_t> layer_bytes;
+    size_t need = 0;
+    for (const auto & entry : weights_map) {
+        const auto * t = entry.second.tensor;
+        int layer = -1;
+        const bool in_layer = sscanf(t->name, "blk.%d.", &layer) == 1;
+        if (in_layer && !load_mtp && (uint32_t) layer >= n_phys_trunk_layers) { continue; } // not loaded
+        bool gpu = !in_layer || layer >= first_gpu_layer;
+        const std::string name = nc_override_match_name(llm_kv.arch, entry.first);
+        for (const auto & o : overrides) {
+            if (std::regex_search(name, o.first)) { gpu = o.second; break; }
+        }
+        if (llama_moe_arena::is_trunk_expert(t->name, moe_arena_layers)) { (gpu ? on_gpu : on_host).insert(layer); }
+        if (!gpu) { continue; }
+        need += ggml_nbytes(t);
+        if (in_layer) { layer_bytes[layer] += ggml_nbytes(t); }
+    }
+    // the arena stores whole layers
+    for (int layer : on_host) { on_gpu.erase(layer); }
+    if (on_gpu.empty()) { return; }
+
+    size_t largest_layer = 0;
+    for (const auto & entry : layer_bytes) { largest_layer = std::max(largest_layer, entry.second); }
+    // each GPU gets its share by tensor_split, or by free memory without one; the cut falls between two layers
+    const size_t n_gpu = gpu_free.size();
+    const bool by_free = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_gpu, [](float x) { return x == 0.0f; });
+    double sum = 0;
+    for (size_t i = 0; i < n_gpu; ++i) { sum += by_free ? (double) gpu_free[i] : (double) tensor_split[i]; }
+    for (size_t i = 0; i < n_gpu; ++i) {
+        const double share = sum > 0 ? (by_free ? (double) gpu_free[i] : (double) tensor_split[i]) / sum : 1.0 / n_gpu;
+        if (share <= 0) { continue; }
+        const double want = need * share + (n_gpu > 1 ? largest_layer : 0) + margin;
+        if (want > (double) gpu_free[i]) {
+            LLAMA_LOG_INFO("%s: GPU %zu has %.2f GiB free, the weights meant for it need %.2f GiB with %.2f GiB left for the context: "
+                    "experts go to host memory\n", __func__, i, gpu_free[i] / double(GiB), want / double(GiB), margin / double(GiB));
+            return;
+        }
+    }
+    if (on_host.empty()) {
+        use_moe_arena = false;
+        use_mmap      = use_mmap_before_arena;
+        LLAMA_LOG_INFO("%s: all weights fit on the GPU (%.2f GiB): experts stay there, expert arena off\n", __func__, need / double(GiB));
+    } else {
+        moe_gpu_layers = std::move(on_gpu);
+        LLAMA_LOG_INFO("%s: experts of %zu layers stay on the GPU, the expert arena takes the other %zu\n", __func__,
+                moe_gpu_layers.size(), on_host.size());
+    }
+}
+
 std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progress_callback callback, void * user_data, bool fit_ram,
         bool fit_ram_full_arena) {
     if (!use_moe_arena || no_alloc) { return nullptr; }
@@ -4195,7 +4282,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
     for (const auto & entry : ctx_map) {
         for (auto * t = ggml_get_first_tensor(entry.second.get()); t; t = ggml_get_next_tensor(entry.second.get(), t)) {
             int layer = -1;
-            if (llama_moe_arena::is_trunk_expert(t->name, moe_arena_layers) && sscanf(t->name, "blk.%d.", &layer) == 1) {
+            if (arena_takes(t->name) && sscanf(t->name, "blk.%d.", &layer) == 1) {
                 layers[layer].push_back(t);
             }
         }
@@ -4372,7 +4459,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
             const size_t bytes = t->nb[2];
             if (check_tensors) {
                 for (int64_t e = 0; e < t->ne[2]; ++e) {
-                    if (!ggml_validate_row_data(t->type, (char *) arena->data + p.offset + (size_t) e * p.stride, bytes)) {
+                    if (!validate_tensor_data(t, (char *) arena->data + p.offset + (size_t) e * p.stride, bytes)) {
                         throw std::runtime_error(format("expert arena tensor '%s' has invalid data", t->name));
                     }
                 }
@@ -4449,7 +4536,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
                 void * dst = (char *) arena->data + base + role_offset + (size_t) e * stride;
                 const void * src = load_data_range(w, (size_t) e * bytes, bytes, dst);
                 if (src != dst) { memcpy(dst, src, bytes); }
-                if (check_tensors && !ggml_validate_row_data(t->type, dst, bytes)) {
+                if (check_tensors && !validate_tensor_data(t, dst, bytes)) {
                     throw std::runtime_error(format("expert arena tensor '%s' has invalid data", t->name));
                 }
                 // Bound live file pages without leaving one mapped boundary

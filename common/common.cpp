@@ -2551,10 +2551,10 @@ common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & f
     return COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
 }
 
-void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
+// draft_needs_host: the last fit of the pass did not take a placement that fits only with the model's own draft layer in host RAM
+static void common_fit_apply_pass(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
         size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out,
-        common_fit_outcome * outcome_out) {
-    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+        common_fit_outcome * outcome_out, bool & draft_needs_host) {
     if (force_moe_arena_off_out != nullptr) {
         *force_moe_arena_off_out = false;
     }
@@ -2682,7 +2682,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
             common_fit_draft_extra_state draft_state;
             const auto * draft_extra = common_fit_build_draft_extra(params, /*force_single_parallel_dft=*/false, draft_state);
 
-            return common_fit_params(
+            const common_params_fit_status status = common_fit_params(
                 params.model.get_paths(), &mparams, &cparams,
                 params.tensor_split,
                 params.tensor_buft_overrides.data(),
@@ -2700,6 +2700,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
                 &verified_free_min, draft_state.active ? &extra_device_bytes : nullptr,
                 allow_kv_share_stepdown, skip_partial_moe ? COMMON_FIT_MOE_EXPLICIT : moe_mode, &moe_placement, params.kv_gpu_tokens_explicit, params.op_offload_explicit,
                 &verified_full_kv_past_margin, draft_state.active ? &extra_device_bytes_by_name : nullptr);
+            draft_needs_host = common_fit_draft_needs_host();
+            return status;
         };
         // fork (KVGPU, COORD 12-04): Qwen4 with SJ-KVaRN 4/4 QSA KV. The default --kv-gpu-tokens 32768 seals older QSA cells
         // into pinned host RAM even when the whole body fits on the card; decode attention then reads host pages in the
@@ -3182,6 +3184,49 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.speculative.draft.attn_window = old;
         params.draft_window_ladder.clear();
     }
+}
+
+void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams, bool * verify_compact_fit_safe,
+        size_t * verified_free_min_out, bool * auto_dflash2_fit_ok_out, bool * force_moe_arena_off_out,
+        common_fit_outcome * outcome_out) {
+    std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
+    const common_params        params_before  = params;
+    const llama_model_params   mparams_before = mparams;
+    const llama_context_params cparams_before = cparams;
+    common_fit_env_snapshot env_before;
+    env_before.save();
+    bool draft_needs_host = false;
+    const auto pass = [&](bool draft_may_leave) {
+        struct may_leave_scope {
+            explicit may_leave_scope(bool on) { common_fit_set_draft_may_leave(on); }
+            ~may_leave_scope() { common_fit_set_draft_may_leave(false); }
+        } scope(draft_may_leave);
+        draft_needs_host = false;
+        common_fit_apply_pass(params, mparams, cparams, verify_compact_fit_safe, verified_free_min_out, auto_dflash2_fit_ok_out,
+                force_moe_arena_off_out, outcome_out, draft_needs_host);
+    };
+    try {
+        pass(false);
+    } catch (const std::exception &) {
+        if (!draft_needs_host) {
+            throw;
+        }
+    }
+    if (!draft_needs_host) {
+        return;
+    }
+    // #308: no draft window leaves room for the model's own draft layer. Preserve the requested context (e.g. >= 200K on a
+    // nearly-full 8 GB card) by retrying from the start with the draft layer allowed to spill to host RAM last.
+    params  = params_before;
+    mparams = mparams_before;
+    cparams = cparams_before;
+    mparams.tensor_split          = params.tensor_split;
+    mparams.tensor_buft_overrides = params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data();
+    mparams.kv_overrides          = params.kv_overrides.empty() ? nullptr : params.kv_overrides.data();
+    mparams.devices               = params.devices.empty() ? mparams.devices : params.devices.data();
+    env_before.restore();
+    common_fit_set_elastic_keep_mib(common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB"));
+    pass(true);
 }
 
 // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail
@@ -4807,6 +4852,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     // fork: the launcher can budget host RAM while keeping device auto-fit off (LLAMA_LAUNCHER_FIT_RAM=1)
     mparams.fit_ram         = params.fit_params || params.fit_ram_only;
     mparams.fit_ram_full_arena = params.fit_ram_only;
+    mparams.moe_keep_on_gpu = false; // the start decides the expert placement itself (--fit, or the check under --fit off)
     mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
     if (params.speculative.draft.compact_moe && !params.speculative.has_dft()) {
         mparams.compact_draft_moe_mode = params.speculative.draft.compact_moe_load_mode;

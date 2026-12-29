@@ -686,7 +686,41 @@ enum llm_tensor {
     LLM_TENSOR_FFN_UP_EXPS_COLD,     // [B2] static 2-bucket fixed-stride cold experts
     LLM_TENSOR_FFN_GATE_UP_EXPS_COLD,
     LLM_TENSOR_FFN_DOWN_EXPS_COLD,
-    LLM_TENSOR_FFN_EXPS_PERM,        // [B2] I16 [n_expert]: u16 bit15=is_cold, bits0..14=slot
+    LLM_TENSOR_FFN_EXPS_PERM,        // [B2] I16 [n_expert]: u16 bit15=is_cold, bits0..14=slot (or N-bucket: bits13..15=bucket, bits0..12=slot)
+    LLM_TENSOR_FFN_EXPS_PERM_UP,     // [N-BUCKET] optional independent up/gate perm I16 [n_expert]
+    LLM_TENSOR_FFN_EXPS_PERM_DOWN,   // [N-BUCKET] optional independent down perm I16 [n_expert]
+    LLM_TENSOR_FFN_GATE_EXPS_B0,     // [N-BUCKET] static N-bucket (up to 8 tiers) fixed-stride experts
+    LLM_TENSOR_FFN_GATE_EXPS_B1,
+    LLM_TENSOR_FFN_GATE_EXPS_B2,
+    LLM_TENSOR_FFN_GATE_EXPS_B3,
+    LLM_TENSOR_FFN_GATE_EXPS_B4,
+    LLM_TENSOR_FFN_GATE_EXPS_B5,
+    LLM_TENSOR_FFN_GATE_EXPS_B6,
+    LLM_TENSOR_FFN_GATE_EXPS_B7,
+    LLM_TENSOR_FFN_UP_EXPS_B0,
+    LLM_TENSOR_FFN_UP_EXPS_B1,
+    LLM_TENSOR_FFN_UP_EXPS_B2,
+    LLM_TENSOR_FFN_UP_EXPS_B3,
+    LLM_TENSOR_FFN_UP_EXPS_B4,
+    LLM_TENSOR_FFN_UP_EXPS_B5,
+    LLM_TENSOR_FFN_UP_EXPS_B6,
+    LLM_TENSOR_FFN_UP_EXPS_B7,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B0,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B1,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B2,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B3,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B4,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B5,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B6,
+    LLM_TENSOR_FFN_GATE_UP_EXPS_B7,
+    LLM_TENSOR_FFN_DOWN_EXPS_B0,
+    LLM_TENSOR_FFN_DOWN_EXPS_B1,
+    LLM_TENSOR_FFN_DOWN_EXPS_B2,
+    LLM_TENSOR_FFN_DOWN_EXPS_B3,
+    LLM_TENSOR_FFN_DOWN_EXPS_B4,
+    LLM_TENSOR_FFN_DOWN_EXPS_B5,
+    LLM_TENSOR_FFN_DOWN_EXPS_B6,
+    LLM_TENSOR_FFN_DOWN_EXPS_B7,
     LLM_TENSOR_FFN_EXPS_COLD_SLOT, // F32 [n_expert]: slot in the cold bank, -1 if hot (EXPMIX)
     LLM_TENSOR_FFN_EXPS_COLD_MAP, // F32 [n_expert]: expert id used on the cold bank (hot experts -> a cold stand-in)
     LLM_TENSOR_FFN_DOWN_SHEXP,

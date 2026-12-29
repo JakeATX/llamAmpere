@@ -252,6 +252,26 @@ int32_t amp_parse_layer_idx(const std::string & name) {
     return val;
 }
 
+bool amp_is_host_table(const std::string & name, bool host_embd) {
+    return (host_embd && name == "token_embd.weight") ||
+           name == "per_layer_token_embd.weight" || name == "per_layer_tok_embd.weight";
+}
+
+bool amp_is_small_tensor(int64_t ne0, int64_t ne1, int64_t ne2) {
+    return ne0 > 0 && ne0 <= 1999999 / std::max<int64_t>(1, ne1) / std::max<int64_t>(1, ne2);
+}
+
+bool amp_is_attention_projection(const std::string & name) {
+    if (name.size() <= 7 || !has_suffix(name, ".weight") || amp_is_named_structural_tensor(name)) return false;
+    const size_t end = name.size() - 7;
+    const size_t dot = name.rfind('.', end - 1);
+    const size_t start = dot == std::string::npos ? 0 : dot + 1;
+    const std::string proj = name.substr(start, end - start);
+    return proj == "attn_q" || proj == "attn_k" || proj == "attn_v" || proj == "attn_output" ||
+           proj == "attn_gate" || proj == "attn_qkv" || proj == "attn_qkv_gate" ||
+           proj == "attn_q_a" || proj == "attn_q_b" || proj == "attn_kv_a_mqa" || proj == "attn_kv_b";
+}
+
 bool amp_is_named_structural_tensor(const std::string & name) {
     return has_substr(name, "ffn_gate_inp") || has_substr(name, "router") ||
            has_substr(name, "hc_") || has_substr(name, "index_") || has_substr(name, "indexer_") ||
@@ -302,16 +322,10 @@ uint32_t amp_classify_tensor_role(const std::string & name, int64_t ne0, int64_t
     if (has_substr(name, "ssm_")) {
         r |= AMP_ROLE_SSM_GDN;
     }
-    // Overflow-safe check for < 2,000,000 elements (avoids signed int64 multiplication overflow).
-    const int64_t d1 = std::max<int64_t>(1, ne1);
-    const int64_t d2 = std::max<int64_t>(1, ne2);
-    const bool small_elems = (ne0 > 0) &&
-                             (ne0 < 2000000LL) && (d1 < 2000000LL) && (d2 < 2000000LL) &&
-                             ((uint64_t) ne0 <= 1999999ULL / (uint64_t) d1) &&
-                             ((uint64_t) ne0 * (uint64_t) d1 <= 1999999ULL / (uint64_t) d2);
+    const bool small_elems = amp_is_small_tensor(ne0, ne1, ne2);
     // A routed-expert 3D tensor or shared MoE bottleneck is never a "tiny structural" tensor.
     const bool routed_experts_3d = ne2 > 1 && has_substr(name, "_exps");
-    if (small_elems && !routed_experts_3d &&
+    if (small_elems && !routed_experts_3d && !(ne0 > 1 && ne1 > 1 && amp_is_attention_projection(name)) &&
         !(r & (AMP_ROLE_OUTPUT | AMP_ROLE_EMBED | AMP_ROLE_MOE_BOTTLENECK))) {
         r |= AMP_ROLE_STRUCTURAL;
     }
@@ -1394,7 +1408,7 @@ static double extract_triu_diag_into(const float * triu, int64_t K, std::vector<
     double sum = 0.0;
     for (int64_t r = 0; r < K; ++r) {
         const float raw = triu[pos];
-        const double v = (std::isfinite(raw) && raw > 0.0f) ? (double) raw : 0.0;
+        const double v = (double) raw;
         d_out[(size_t) r] = v;
         sum += v;
         pos += (size_t) (K - r);
@@ -1768,7 +1782,8 @@ bool AmpCalReader::reconstruct_slice_diag(
             h_diag_out = g.diag_f64;
             return true;
         }
-        if (!g.shared_triu_f32.empty()) {
+        size_t n_tri = 0;
+        if (compute_triu_len_checked(K, n_tri) && g.shared_triu_f32.size() >= n_tri) {
             extract_triu_diag_into(g.shared_triu_f32.data(), K, h_diag_out);
             if (!validate_diag_slice(h_diag_out.data(), K)) {
                 h_diag_out.clear();
@@ -2145,11 +2160,13 @@ bool AmpCalReader::reconstruct_subset_full(
         int64_t expert_idx,
         double shrink_alpha,
         std::vector<double> & H_full_out,
-        std::vector<double> & h_diag_out) {
+        std::vector<double> & h_diag_out,
+        double ridge_rel) {
     H_full_out.clear();
     h_diag_out.clear();
     const int64_t K = g.K;
-    if (K <= 0 || K > AMPCAL_MAX_K || !(shrink_alpha >= 0.0) || !std::isfinite(shrink_alpha)) return false;
+    if (K <= 0 || K > AMPCAL_MAX_K || !(shrink_alpha >= 0.0) || !std::isfinite(shrink_alpha) ||
+        !(ridge_rel >= 0.0) || !std::isfinite(ridge_rel)) return false;
     const int64_t slot = subset_slot(g, expert_idx);
     if (slot < 0 || (size_t) expert_idx >= g.expert_counts.size()) return false;
     size_t n_tri = 0;
@@ -2158,7 +2175,12 @@ bool AmpCalReader::reconstruct_subset_full(
     if (cnt_u == 0u) return false;
     if (!unpack_triu_to_f64(g.expert_triu_f32.data() + (size_t) slot * n_tri, K, H_full_out)) return false;
     h_diag_out.resize((size_t) K);
-    for (int64_t c = 0; c < K; ++c) h_diag_out[(size_t) c] = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+    double diag_sum = 0.0;
+    for (int64_t c = 0; c < K; ++c) {
+        const double dv = H_full_out[(size_t) c * (size_t) K + (size_t) c];
+        h_diag_out[(size_t) c] = dv;
+        diag_sum += dv;
+    }
     if (!validate_diag_slice(h_diag_out.data(), K)) {
         H_full_out.clear();
         h_diag_out.clear();
@@ -2166,10 +2188,15 @@ bool AmpCalReader::reconstruct_subset_full(
     }
     const double n = (double) cnt_u;
     const double w = (shrink_alpha > 0.0) ? n / (n + shrink_alpha * (double) K) : 1.0;
+    const double ridge_add = (ridge_rel > 0.0) ? (ridge_rel * (diag_sum / (double) K)) : 0.0;
     for (int64_t r = 0; r < K; ++r) {
         double * row = H_full_out.data() + (size_t) r * (size_t) K;
         for (int64_t c = 0; c < K; ++c) {
             if (c != r) row[c] *= w;
+            else if (ridge_add > 0.0) {
+                row[c] += ridge_add;
+                h_diag_out[(size_t) r] = row[c];
+            }
             if (!std::isfinite(row[c])) {
                 H_full_out.clear();
                 h_diag_out.clear();
@@ -2178,6 +2205,75 @@ bool AmpCalReader::reconstruct_subset_full(
         }
     }
     return true;
+}
+
+double amp_matrix_participation_ratio(const double * H, int64_t D) {
+    if (!H || D <= 0) return 0.0;
+    double tr = 0.0;
+    double frob2 = 0.0;
+    for (int64_t r = 0; r < D; ++r) {
+        const double * row = H + (size_t) r * (size_t) D;
+        const double diag = row[r];
+        if (!std::isfinite(diag)) return 0.0;
+        tr += std::max(0.0, diag);
+        for (int64_t c = 0; c < D; ++c) {
+            const double v = row[c];
+            if (!std::isfinite(v)) return 0.0;
+            frob2 += v * v;
+        }
+    }
+    if (!(tr > 0.0) || !(frob2 > 0.0) || !std::isfinite(tr) || !std::isfinite(frob2)) return 0.0;
+    return std::clamp((tr * tr) / frob2, 1.0, (double) D);
+}
+
+AmpExpertHessEligibility amp_check_expert_full_h_eligibility(
+        uint64_t n_eff,
+        int64_t K,
+        double pr_ratio,
+        uint32_t n_docs,
+        double max_doc_share,
+        bool is_aligned) {
+    AmpExpertHessEligibility res;
+    if (K <= 0 || n_eff == 0u) {
+        res.action = AMP_EXPERT_HESS_PRIOR;
+        res.allow_individual_full = false;
+        res.offdiag_shrink_w = 0.0;
+        res.reason = is_aligned ? "zero observations: use layer-pooled prior"
+                                : "zero observations: use isotropic diagonal prior";
+        return res;
+    }
+    const double n_d = (double) n_eff;
+    const double k_d = (double) K;
+    res.offdiag_shrink_w = n_d / (n_d + k_d);
+    if (n_eff < (uint64_t) K) {
+        res.action = AMP_EXPERT_HESS_RANK_DEFICIENT;
+        res.allow_individual_full = false;
+        res.reason = "n_eff < K (rank-deficient): reject individual full H";
+        return res;
+    }
+    if (n_eff < 4u * (uint64_t) K) {
+        res.action = AMP_EXPERT_HESS_SHRUNK_OR_POOL;
+        res.allow_individual_full = false;
+        res.reason = is_aligned ? "K <= n_eff < 4K: use layer-pooled shared H with expert diagonal rescaling"
+                                : "K <= n_eff < 4K: use shrunk diagonal H";
+        return res;
+    }
+    if (pr_ratio >= 0.0 && std::isfinite(pr_ratio) && pr_ratio < 0.10) {
+        res.action = AMP_EXPERT_HESS_LOW_PR;
+        res.allow_individual_full = false;
+        res.reason = "PR(H)/K < 0.10 (spectrally concentrated): retain cheaper estimator unless validated";
+        return res;
+    }
+    if (n_docs > 0u && (n_docs < 32u || (std::isfinite(max_doc_share) && max_doc_share > 0.10))) {
+        res.action = AMP_EXPERT_HESS_LOW_DOC_DIV;
+        res.allow_individual_full = false;
+        res.reason = "low document diversity (< 32 docs or single doc > 10% weight): reject automatic full-H promotion";
+        return res;
+    }
+    res.action = AMP_EXPERT_HESS_ELIGIBLE_FULL;
+    res.allow_individual_full = true;
+    res.reason = "eligible for individual full H (n_eff >= 4K, spectral & document checks passed)";
+    return res;
 }
 
 double amp_moe_expert_init_damp(double base_init_d, uint64_t expert_count, int64_t K, bool enable_rare_damp) {

@@ -448,6 +448,9 @@ extern "C" {
     GGML_API bool                       ggml_backend_sched_set_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t buffer);
     // Up to 16 borrowed chunks; no tensor spans chunks. A zero count restores normal allocation.
     GGML_API bool                       ggml_backend_sched_set_buffers(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_backend_buffer_t * buffers, int n_buffers);
+    // Dry-run the last split graph (after ggml_backend_sched_reserve_size) under hypothetical chunk capacities for backend
+    // without modifying bindings or allocating memory.
+    GGML_API bool                       ggml_backend_sched_plan_fits_buffers(ggml_backend_sched_t sched, ggml_backend_t backend, const size_t * chunk_limits, int n_chunks, size_t * chunk_used, int * n_chunks_used);
     // Changes when a recipient scheduler grew this scheduler's compute buffers (see ggml_gallocr_get_epoch): a graph
     // allocated under an older value must go through ggml_backend_sched_alloc_graph again before it is computed
     GGML_API uint64_t                   ggml_backend_sched_get_alloc_epoch(ggml_backend_sched_t sched);

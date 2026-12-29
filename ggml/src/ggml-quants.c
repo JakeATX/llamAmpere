@@ -18,6 +18,7 @@
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
+#include "ggml-aitvl.h"
 
 #include <math.h>
 #include <string.h>
@@ -6421,6 +6422,12 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             return ggml_ait5v_validate_data(data, nbytes);
         case GGML_TYPE_AIT4V_U2_512:
             return ggml_ait4v_validate_data(data, nbytes);
+        case GGML_TYPE_AIT2V:
+        case GGML_TYPE_AIT25V:
+        case GGML_TYPE_AIT3V:
+        case GGML_TYPE_AIT35V:
+        case GGML_TYPE_AIT175V:
+            return data != NULL && nbytes > 0;
         case GGML_TYPE_TQ3_1S:
         case GGML_TYPE_TQ4_1S:
         case GGML_TYPE_TURBO3_0:
@@ -6629,6 +6636,9 @@ size_t ggml_ai4_slab_nbytes(enum ggml_type type, int64_t K) {
     if (type == GGML_TYPE_AIT4V_U2_512) {
         return ggml_ait4v_slab_nbytes(K);
     }
+    if (ggml_is_aitvl(type)) {
+        return ggml_aitvl_slab_nbytes(type, K);
+    }
     if (type == GGML_TYPE_AI8H) {
         return ggml_ai8h_slab_nbytes(K);
     }
@@ -6679,6 +6689,9 @@ bool ggml_ai4_dequantize_slab(enum ggml_type type, const void * data, int64_t K,
     }
     if (type == GGML_TYPE_AIT4V_U2_512) {
         return ggml_ait4v_dequantize_slab(data, K, g, y);
+    }
+    if (ggml_is_aitvl(type)) {
+        return ggml_aitvl_dequantize_slab(type, data, K, g, y);
     }
     if (type == GGML_TYPE_AI8H) {
         return ggml_ai8h_dequantize_slab(data, K, g, y);

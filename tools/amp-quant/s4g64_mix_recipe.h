@@ -27,6 +27,7 @@ enum class MixFmt {
     AIT2_U2_512,
     AIT3_U2_512,
     AIT4_U2_512,
+    AIF175_U2,
     AIF25_V3,
     AIF25_V3_128,
     AIF35_V3,
@@ -65,6 +66,7 @@ inline MixFmt parse_fmt_name(const std::string & raw) {
     if (s == "ait2_u2_512" || s == "ait2u2_512")   return MixFmt::AIT2_U2_512;
     if (s == "ait3_u2_512" || s == "ait3u2_512")   return MixFmt::AIT3_U2_512;
     if (s == "ait4_u2_512" || s == "ait4u2_512")   return MixFmt::AIT4_U2_512;
+    if (s == "aif175_u2" || s == "aif175u2")       return MixFmt::AIF175_U2;
     if (s == "aif25_v3" || s == "aif25v3")         return MixFmt::AIF25_V3;
     if (s == "aif25_v3_128" || s == "aif25v3_128") return MixFmt::AIF25_V3_128;
     if (s == "aif35_v3" || s == "aif35v3")         return MixFmt::AIF35_V3;
@@ -88,6 +90,7 @@ inline const char * fmt_name(MixFmt f) {
         case MixFmt::AIT2_U2_512:  return "ait2_u2_512";
         case MixFmt::AIT3_U2_512:  return "ait3_u2_512";
         case MixFmt::AIT4_U2_512:  return "ait4_u2_512";
+        case MixFmt::AIF175_U2:    return "aif175_u2";
         case MixFmt::AIF25_V3:     return "aif25_v3";
         case MixFmt::AIF25_V3_128: return "aif25_v3_128";
         case MixFmt::AIF35_V3:     return "aif35_v3";
@@ -113,6 +116,7 @@ inline ggml_type fmt_to_ggml_type(MixFmt f, ggml_type src_type) {
         case MixFmt::AIT2_U2_512:  return GGML_TYPE_AIT2_U2_512;
         case MixFmt::AIT3_U2_512:  return GGML_TYPE_AIT3_U2_512;
         case MixFmt::AIT4_U2_512:  return GGML_TYPE_AIT4_U2_512;
+        case MixFmt::AIF175_U2:    return GGML_TYPE_AIF175_U2;
         case MixFmt::AIF25_V3:     return GGML_TYPE_AIF25_V3;
         case MixFmt::AIF25_V3_128: return GGML_TYPE_AIF25_V3_128;
         case MixFmt::AIF35_V3:     return GGML_TYPE_AIF35_V3;
@@ -137,6 +141,7 @@ inline MixFmt ggml_type_to_fmt(ggml_type t) {
         case GGML_TYPE_AIT2_U2_512:  return MixFmt::AIT2_U2_512;
         case GGML_TYPE_AIT3_U2_512:  return MixFmt::AIT3_U2_512;
         case GGML_TYPE_AIT4_U2_512:  return MixFmt::AIT4_U2_512;
+        case GGML_TYPE_AIF175_U2:    return MixFmt::AIF175_U2;
         case GGML_TYPE_AIF25_V3:     return MixFmt::AIF25_V3;
         case GGML_TYPE_AIF25_V3_128: return MixFmt::AIF25_V3_128;
         case GGML_TYPE_AIF35_V3:     return MixFmt::AIF35_V3;
@@ -175,6 +180,9 @@ inline size_t exact_tensor_nbytes(MixFmt fmt, int64_t K, int64_t M, int64_t E) {
         case MixFmt::AIT4_U2_512:
             if ((K % 512) != 0 || (M % 16) != 0) return 0;
             return (size_t) E * (size_t) (M / 16) * (size_t) (K / 512) * 4128u;
+        case MixFmt::AIF175_U2:
+            if ((K % 512) != 0 || (M % 16) != 0) return 0;
+            return (size_t) E * (size_t) (M / 16) * (size_t) (K / 512) * 1824u;
         case MixFmt::AIF25_V3:
             if ((K % 256) != 0 || (M % 16) != 0) return 0;
             return (size_t) E * (size_t) (M / 16) * (size_t) (K / 256) * 1312u;
@@ -230,7 +238,8 @@ inline bool validate_shape(MixFmt fmt, int64_t K, int64_t M, int64_t E, std::str
             case MixFmt::AIF35_V3:     oss << " (requires K % 256 == 0 and M % 16 == 0)"; break;
             case MixFmt::AIT2_U2_512:
             case MixFmt::AIT3_U2_512:
-            case MixFmt::AIT4_U2_512:  oss << " (requires K % 512 == 0 and M % 16 == 0)"; break;
+            case MixFmt::AIT4_U2_512:
+            case MixFmt::AIF175_U2:    oss << " (requires K % 512 == 0 and M % 16 == 0)"; break;
             case MixFmt::Q8_0:
             case MixFmt::Q4_0:         oss << " (requires K % 32 == 0)"; break;
             case MixFmt::Q6_K:         oss << " (requires K % 256 == 0)"; break;

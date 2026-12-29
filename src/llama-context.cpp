@@ -15675,6 +15675,12 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
         if (why) { *why = !cache ? "no single attention KV cache to lend from" : "empty compute graph"; }
         return false;
     }
+    // The loan is planned from the last graph measured. With two graphs that is the several-sequence one, and the
+    // one-sequence graph (its far mask is [n_kv, rows]) may need a chunk the plan does not have. Own memory only.
+    if (inkkv_dual_reserve(rows, cparams.n_seq_max)) {
+        if (why) { *why = "several slots with the near/far window split: two graphs to size, no loan"; }
+        return false;
+    }
     auto * backend = backend_ptrs[gpu];
     auto * buft = backend_buft[gpu];
     size_t chunk_bytes = 0;
@@ -15815,21 +15821,84 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
     if (!plan.ok) {
         return false;
     }
+    size_t fit_c = 0;
+    for (size_t u : tails) { fit_c += u / plan.chunk; }
+    const size_t max_kv = max_chunks >= 3 ? std::min(fit_c, max_chunks - 2) : 0;
+    const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
     // fork (Q4ARCH-G4): Qwen4 keeps res_hc (128 MiB) live beside ffn_down_exps (256 MiB); size the owned chunk up to
     // owned_budget and borrow all available KV tails (0 extra VRAM) so mixed-chunk packing never overflows.
-    size_t desired_owned = plan.owned_chunk;
+    size_t desired_owned = 0;
     if (q4_mix_fill && plan.mixed) {
-        size_t fit_c = 0;
-        for (size_t u : tails) { fit_c += u / plan.chunk; }
-        const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
         const size_t big_floor = llama_ub_align_up(2 * largest + (largest >> 1), alignment);
         if (owned_cap >= plan.owned_chunk) {
             desired_owned = std::min(owned_cap, std::max(plan.owned_chunk, big_floor));
             plan.owned_chunk = desired_owned;
         }
-        plan.n_kv = std::min(fit_c, max_chunks - 2);
+        plan.n_kv = max_kv;
         plan.n_total = plan.n_kv + 1;
     }
+    // Dry-run the exact graph allocator before borrowing KV tails or releasing the current compute buffer.
+    // A mixed plan can carry multiple simultaneously live tensors larger than a KV chunk (e.g. multi-stream
+    // masks and flash-attn solo reserves), which must all coexist inside the single owned chunk.
+    // The planned owned size goes first: a loan that fits as planned stays as it is. Otherwise the whole budget tells
+    // what the owned chunk needs, and the size taken is planned once more, so the reserve sees limits that passed.
+    // A reserve that measures two graphs never gets here (ub_loan_begin).
+    size_t owned_need = 0;
+    int used_n = 0;
+    auto dry_run_mixed = [&](size_t n_kv, size_t owned) -> bool {
+        owned_need = 0;
+        used_n = 0;
+        if (n_kv == 0) {
+            return false;
+        }
+        std::vector<size_t> limits(n_kv, plan.chunk);
+        limits.push_back(owned);
+        std::vector<size_t> used(limits.size(), 0);
+        const bool ok = ggml_backend_sched_plan_fits_buffers(sched.get(), backend, limits.data(), (int) limits.size(), used.data(), &used_n);
+        owned_need = used.back();
+        return ok;
+    };
+    auto fit_mixed = [&]() -> bool {
+        if (dry_run_mixed(plan.n_kv, plan.owned_chunk)) {
+            plan.big = std::max(plan.big, plan.owned_chunk); // regrade must not go below the size that passed
+            return true;
+        }
+        return dry_run_mixed(plan.n_kv, owned_cap) &&
+                llama_ub_loan_mixed_fit_owned(plan, owned_need, alignment, owned_budget) &&
+                dry_run_mixed(plan.n_kv, plan.owned_chunk);
+    };
+    if (sched) {
+        if (plan.mixed) {
+            bool fits = fit_mixed();
+            if (!fits && plan.n_kv < max_kv) {
+                plan.n_kv = max_kv;
+                plan.n_total = max_kv + 1;
+                fits = fit_mixed();
+            }
+            if (!fits) {
+                if (why) {
+                    snprintf(buf, sizeof(buf), "mixed plan does not fit in dry-run allocator (%d chunks vs %zu, %zu KV x %.0f MiB, owned need %.0f MiB vs budget %.0f MiB)",
+                            used_n, plan.n_total, plan.n_kv, plan.chunk / 1048576.0, owned_need / 1048576.0, owned_budget / 1048576.0);
+                    *why = buf;
+                }
+                return false;
+            }
+        } else {
+            std::vector<size_t> limits(plan.n_total, plan.chunk);
+            std::vector<size_t> used(limits.size(), 0);
+            int used_n = 0;
+            if (!ggml_backend_sched_plan_fits_buffers(sched.get(), backend, limits.data(), (int) limits.size(), used.data(), &used_n)) {
+                if (why) {
+                    snprintf(buf, sizeof(buf), "equal plan does not fit in dry-run allocator (%d chunks vs %zu of %.0f MiB)",
+                            used_n, plan.n_total, plan.chunk / 1048576.0);
+                    *why = buf;
+                }
+                return false;
+            }
+        }
+    }
+    const size_t checked_kv = plan.n_kv;
+    const size_t checked_owned = plan.owned_chunk;
     const size_t want_kv = plan.mixed ? plan.n_kv : plan.n_total;
     auto cancel_cb = [](void * user) { static_cast<llama_context *>(user)->ub_loan_end(); };
     auto views = cache->scratch_borrow(buft, plan.chunk, want_kv, 0, guard, cancel_cb, this);
@@ -15853,9 +15922,20 @@ bool llama_context::ub_loan_begin_fine(uint32_t rows, llama_kv_cache * cache, gg
         return false;
     }
     if (q4_mix_fill && plan.mixed) {
-        const size_t owned_cap = llama_ub_align_down(owned_budget, alignment);
         if (owned_cap >= plan.owned_chunk) {
             plan.owned_chunk = std::min(owned_cap, std::max(plan.owned_chunk, desired_owned));
+        }
+    }
+    if (sched && plan.mixed && (plan.n_kv != checked_kv || plan.owned_chunk != checked_owned)) {
+        if (!fit_mixed()) {
+            if (main_borrowed) { cache->scratch_release(); }
+            if (peer_borrowed) { peer_cache->scratch_release(); }
+            if (why) {
+                snprintf(buf, sizeof(buf), "regraded mixed plan does not fit (%zu of %zu KV x %.0f MiB, %d chunks vs %zu, owned need %.0f MiB vs budget %.0f MiB)",
+                        plan.n_kv, planned_kv, plan.chunk / 1048576.0, used_n, plan.n_total, owned_need / 1048576.0, owned_budget / 1048576.0);
+                *why = buf;
+            }
+            return false;
         }
     }
     const size_t n_kv = plan.n_kv;
@@ -18499,35 +18579,41 @@ static void ubatch_prepare_reserve(
     }
 }
 
+// INKKV v2 (near/far window split) with several sequences: graph_reserve sizes two graphs
+bool llama_context::inkkv_dual_reserve(uint32_t n_tokens, uint32_t n_seqs) const {
+    if (n_seqs <= 1 || n_tokens <= n_seqs) {
+        return false;
+    }
+    const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
+    if (!iswa) {
+        if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+            iswa = hyb->get_mem_attn();
+        }
+    }
+    return iswa && iswa->inkkv_near_copy() && iswa->get_base()->is_sj_kvarn();
+}
+
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     pp_plan_gen++; // fork PPLAN: a reserve replaces the scheduler's plan
     // INKKV v2 with several sequences: a one-sequence prompt ubatch takes the far/near split (its [n_kv, T] far mask)
     // and a several-sequence one the row-chunked dense path; size the buffers for both (the larger per backend)
-    if (n_seqs > 1 && n_tokens > n_seqs && !inkkv_dual_reserve_busy) {
-        const llama_kv_cache_iswa * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
-        if (!iswa) {
-            if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
-                iswa = hyb->get_mem_attn();
+    if (!inkkv_dual_reserve_busy && inkkv_dual_reserve(n_tokens, n_seqs)) {
+        struct busy_guard { bool & b; ~busy_guard() { b = false; } } guard{inkkv_dual_reserve_busy};
+        inkkv_dual_reserve_busy = true;
+        std::vector<size_t> s1(sizes ? backend_ptrs.size() : 0, 0);
+        // the one-sequence graph on a one-stream view (a full-cache context covers every stream)
+        const auto mctx1 = memory->init_full_single_seq();
+        ggml_cgraph * g1 = graph_reserve(n_tokens, 1, std::min(n_outputs, n_tokens), mctx1.get(), split_only, sizes ? s1.data() : nullptr);
+        // several-sequence ubatches carry at most inkkv_mix_max() tokens per sequence (llama_kv_cache_iswa::init_batch)
+        const uint32_t n_mix = std::min(n_tokens, n_seqs*llama_kv_cache_iswa::inkkv_mix_max());
+        ggml_cgraph * gn = g1 ? graph_reserve(n_mix, n_seqs, std::min(n_outputs, n_mix), mctx, split_only, sizes) : nullptr;
+        if (gn && sizes) {
+            for (size_t i = 0; i < s1.size(); ++i) {
+                sizes[i] = std::max(sizes[i], s1[i]);
             }
         }
-        if (iswa && iswa->inkkv_near_copy() && iswa->get_base()->is_sj_kvarn()) {
-            struct busy_guard { bool & b; ~busy_guard() { b = false; } } guard{inkkv_dual_reserve_busy};
-            inkkv_dual_reserve_busy = true;
-            std::vector<size_t> s1(sizes ? backend_ptrs.size() : 0, 0);
-            // the one-sequence graph on a one-stream view (a full-cache context covers every stream)
-            const auto mctx1 = memory->init_full_single_seq();
-            ggml_cgraph * g1 = graph_reserve(n_tokens, 1, std::min(n_outputs, n_tokens), mctx1.get(), split_only, sizes ? s1.data() : nullptr);
-            // several-sequence ubatches carry at most inkkv_mix_max() tokens per sequence (llama_kv_cache_iswa::init_batch)
-            const uint32_t n_mix = std::min(n_tokens, n_seqs*llama_kv_cache_iswa::inkkv_mix_max());
-            ggml_cgraph * gn = g1 ? graph_reserve(n_mix, n_seqs, std::min(n_outputs, n_mix), mctx, split_only, sizes) : nullptr;
-            if (gn && sizes) {
-                for (size_t i = 0; i < s1.size(); ++i) {
-                    sizes[i] = std::max(sizes[i], s1[i]);
-                }
-            }
-            return gn;
-        }
+        return gn;
     }
     const bool qwen_chain = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain;
     if (qwen_chain) {

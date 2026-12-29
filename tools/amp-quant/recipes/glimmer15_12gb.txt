@@ -1,0 +1,30 @@
+# Muse Glimmer 1.5-30B — 12 GB Headed Small-Card Trellis Recipe (11,264 MiB cap; 11,788 MiB headless)
+# Pair with [HEADTIERS] (llama-head-tiers-split --tiers AIT4_U2_512:65536,AIF175_U2 --balanced-vocab -> 403.3 MiB)
+# and approved 2.0b DFlash-2 drafter (745.0 MiB) + 256K LSA KV (Q4_0 idx, Q8_0 SWA-2048 & 4,864 tail).
+# Exact byte budget (verified against Muse-Glimmer-1.5-30B GGUF headers):
+#   - Trunk (25.164B, 2.826 bpw): 8,476.7 MiB (8.278 GiB)
+#   - Output head (tiered AIT4_U2_512:65536,AIF175_U2 + map): 403.3 MiB (uniform AIF25_V3 fallback: 410.8 MiB)
+#   - 1D norms (F32): 5.4 MiB
+#   - Host RAM token_embd (Q8_0, --embd-host): 1,362.7 MiB (0 MiB VRAM)
+#   - DFlash-2 2.0b drafter (745.0 MiB) + 256K LSA KV + Q4 idx + draft KV (461.2 MiB): 1,206.2 MiB
+#   - Total 12 GB headed VRAM: ~10,092 MiB -> +1,172 MiB (1.15 GiB) headroom under 11,264 MiB cap!
+
+_norm\.weight$                                                               f32
+^token_embd\.weight$                                                         q8_0
+^output\.weight$                                                             aif25_v3
+
+# All 52 K/V projections protected at AI8H
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             ai8h
+
+# Full-attention Q/O (13 layers): AIT4_U2_512; early SWA (L0-7): AIF35_V3; remaining SWA: AIT3_U2_512
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output)\.weight$       ait4_u2_512
+^blk\.[0-7]\.attn_(q|output)\.weight$                                        aif35_v3
+^blk\.[0-9]+\.attn_(q|output)\.weight$                                       ait3_u2_512
+
+# Attention gates: full-attn AIT3_U2_512; SWA AIF25_V3
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_gate\.weight$             ait3_u2_512
+^blk\.[0-9]+\.attn_gate\.weight$                                             aif25_v3
+
+# Dense FFN: ffn_down at AIT3_U2_512 (3.03 bpw); ffn_gate/up at AIF25_V3 (2.56 bpw)
+^blk\.[0-9]+\.ffn_down\.weight$                                              ait3_u2_512
+^blk\.[0-9]+\.ffn_(gate|up)\.weight$                                         aif25_v3

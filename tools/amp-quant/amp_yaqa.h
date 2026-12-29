@@ -123,7 +123,21 @@ struct AmpBackwardHooks {
     // Only differentiable GGML_OP_ADD paths fire this hook (never faked through hard top-k/argsort).
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * grad_b, int64_t K)> on_bias;
+
+    // Replaces on_norm_weight for a 1D norm broadcast. Rows are in token-major, then head-major order.
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * x, const float * grad_out, int64_t n_rows, int64_t K)> on_norm_rows;
 };
+
+// Elementwise op between the lm_head MUL_MAT and the returned logits (logit scale, tanh softcap).
+struct AmpLogitPostOp {
+    bool  is_tanh = false; // true: y = tanh(x); false: y = scale * x + bias
+    float scale   = 1.0f;
+    float bias    = 0.0f;
+};
+
+// g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order), using only the final logits.
+void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n);
 
 // Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
 // `amp_tape_attach_context`), seeding final logit gradients via `logit_grad_fn(t, logits, n_vocab, g_z_out)`.
@@ -169,10 +183,15 @@ public:
     void clear_weight_cache();
 
     // Optional GPU-fused logit loss+grad + lm_head backward callback (skips host G_z_all & CPU vocab loops).
+    // Teacher bucket floor inside log(q / p) for reverse KL, shared by the CPU loss and the CUDA kernels.
+    static constexpr double REV_KL_P_FLOOR = 1e-12;
+
     struct CudaLogitTargets {
         int32_t              n_tok      = 0;
         int32_t              n_vocab    = 0;
-        int32_t              mode         = 0;  // 0 = tail-lumped KL, 1 = tail-lumped smooth Charbonnier EAR, 2 = hybrid KL-p999 + w * EAR100
+        int32_t              mode         = 0;  // 0 = tail-lumped KL, 1 = tail-lumped smooth Charbonnier EAR, 2 = hybrid KL-p999 + w * EAR100,
+                                                 // 3 = (1 - rev_kl_w) * KL(p || q) + rev_kl_w * KL(q || p) on the mode-0 buckets
+        double               rev_kl_w     = 0.0; // Reverse-KL weight in [0, 1] when mode == 3
         double               inv_temp     = 1.0;
         double               smooth_eps   = 1e-4;
         double               hybrid_ear_w = 1.0; // Weight on EAR100 term when mode == 2
@@ -189,6 +208,10 @@ public:
 
     // ggml cb_eval hook to attach to llama_context_params before llama_init_from_model.
     static bool eval_callback(struct ggml_tensor * t, bool ask, void * user_data);
+    // Keep the same scheduler graph boundaries for teacher, validation, FD and every capture profile.
+    static bool unfused_callback(struct ggml_tensor * t, bool ask, void * user_data);
+    // Enable fixed graph boundaries, LayerNorm and left padding in the polishing context.
+    void set_polish_mode(bool enable);
 
     // Run forward pass + exact backward sweep calling `hooks`.
     // Optional `prefix_toks` (length `n_prefix`) are prefilled without recording to populate long-context KV/SSM state
@@ -243,8 +266,9 @@ struct AmpYaqaFactor {
     int64_t            M             = 0;
     int64_t            K             = 0;
     int64_t            E             = 1;
-    bool               a_is_diag     = false; // True when diagonal A (2D M > max_yaqa_m OR 3D MoE [E, M])
-    bool               a_is_moe_diag = false; // True when A_triu_f32 stores [E, M] per-expert diag(H_out)
+    bool               a_is_diag            = false; // True when diagonal A (2D M > max_yaqa_m OR 3D MoE [E, M])
+    bool               a_is_moe_diag        = false; // True when A_triu_f32 stores [E, M] per-expert diag(H_out)
+    bool               a_is_moe_shared_full = false; // True when A_triu_f32 stores shared full triu(A_shared [M,M]) (v5 mode 3)
     double             raw_trace     = 0.0;   // Unnormalized expected per-parameter Fisher trace tr(F_W)/(E*M*K) (0 if legacy v1/v2)
     std::vector<float> A_triu_f32;          // M*(M+1)/2 upper-tri, M diag, or E*M MoE diag (unit mean)
     std::vector<float> B_triu_f32;          // K*(K+1)/2 upper-tri (empty if using .ampcal B)
@@ -261,6 +285,16 @@ inline bool amp_is_moe_aligned_output_name(const std::string & name) {
            name.find("ffn_down_exp.") != std::string::npos ||
            name.find(".down_exps.")   != std::string::npos ||
            name.find(".w2_exps.")     != std::string::npos;
+}
+
+// True when a 3D MoE aligned-output tensor (e.g. ffn_down_exps) should collect a single shared full [M, M]
+// output curvature matrix (v5 mode 3). Kill switch: AMP_YAQA_MOE_SHARED_A=0.
+inline bool amp_moe_use_shared_full_a(const std::string & name, int64_t M, int64_t eff_max_yaqa_m) {
+    static const bool enabled = [] {
+        const char * v = getenv("AMP_YAQA_MOE_SHARED_A");
+        return !(v && v[0] == '0');
+    }();
+    return enabled && amp_is_moe_aligned_output_name(name) && M > 0 && M <= eff_max_yaqa_m;
 }
 
 enum AmpYaqaTarget : uint32_t {
@@ -306,6 +340,63 @@ struct AmpYaqaOptions {
     AmpProgressCb progress_cb;
     bool          tmask           = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); output
                                            // Fisher seeded only at model-written positions, normalized per target token
+    // Stage-1 scalable trace-only Fisher downstream sensitivity mode (bypasses coupled-ALS & dense A/B allocation):
+    // accumulates scalar R_i = (1/(D*T)) sum ||g||^2 ||x||^2 and per-weight sensitivity s_i = R_i * mean(W_i^2) / (2 * N_i)
+    // across all layers in a single pass with O(n_tensors) accumulator memory.
+    bool          trace_only      = false;
+    bool          include_output_head = false; // Also include output.weight (always on when trace_only == true)
+    // Atomic per-slice resumable checkpointing for Pass-2 .ampyaqa collection (--yaqa-only / --yaqa):
+    bool          auto_resume     = true;  // Resume from <out_path>.yaqackpt + <out_path>.part when config hash matches
+    std::string   ckpt_path;               // Optional explicit checkpoint path (default: <out_path>.yaqackpt)
+    int32_t       ckpt_every_min  = 0;     // 0 = checkpoint after every completed slice (recommended, <1 ms overhead)
+};
+
+struct AmpYaqaCkptTocEntry {
+    std::string             name;
+    int64_t                 M = 0, K = 0, E = 1;
+    uint8_t                 a_is_diag = 0;
+    double                  raw_trace = 0.0;
+    uint64_t                off = 0, size = 0;
+    std::array<uint8_t, 32> sha{};
+};
+
+struct AmpYaqaCkptState {
+    std::string cfg_hex;
+    int32_t     n_slices            = 0;
+    int32_t     next_slice          = 0;
+    uint64_t    cursor              = 0;
+    double      worst_rel           = 0.0;
+    uint32_t    n_tensors           = 0;
+    uint32_t    n_full_a            = 0;
+    uint32_t    n_moe_shared_full_a = 0;
+    uint32_t    n_diag_a            = 0;
+    uint32_t    n_moe_diag_a        = 0;
+    uint32_t    n_zero_grad         = 0;
+    uint64_t    n_spike_clamped     = 0;
+    double      max_spike_ratio     = 1.0;
+    uint64_t    n_tok_capped        = 0;
+    double      max_top1_share      = 0.0;
+    std::vector<double>              tok_n_eff_all;
+    std::vector<AmpYaqaCkptTocEntry> toc;
+};
+
+// Atomic temp -> fsync -> rename checkpoint save/load for Pass-2 YAQA collection.
+bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptState & st, std::string * err = nullptr);
+bool amp_yaqa_ckpt_load(const std::string & ckpt_path, const std::string & expect_cfg_hex, int32_t expect_n_slices,
+                        AmpYaqaCkptState & out, std::string * err = nullptr);
+
+struct AmpFisherTraceEntry {
+    std::string name;
+    std::string group;
+    int32_t     layer           = -1;
+    int64_t     M               = 0;
+    int64_t     K               = 0;
+    int64_t     E               = 1;
+    uint64_t    hits            = 0;
+    double      raw_trace       = 0.0; // R_i / N_i = (1 / (D * T * N_i)) * sum ||g||^2 ||x||^2
+    double      mean_w2         = 0.0; // mean(W_i^2)
+    double      total_sens      = 0.0; // 0.5 * R_i * mean(W_i^2) (first-order isotropic dKL at unit relative MSE)
+    double      per_weight_sens = 0.0; // normalized per-weight sensitivity (ffn_gate/ffn_up param-weighted mean = 1.0)
 };
 
 // Score estimator for the sampled output Fisher E[s s^T] = diag(p) - p p^T.
@@ -336,9 +427,10 @@ std::string       amp_yaqa_collect_tag(const AmpYaqaCollectCfg & cfg);
 struct AmpYaqaSummary {
     bool        ok              = false;
     uint32_t    n_tensors       = 0;
-    uint32_t    n_full_a        = 0;
-    uint32_t    n_diag_a        = 0;
-    uint32_t    n_moe_diag_a    = 0;
+    uint32_t    n_full_a            = 0;
+    uint32_t    n_moe_shared_full_a = 0;
+    uint32_t    n_diag_a            = 0;
+    uint32_t    n_moe_diag_a        = 0;
     uint32_t    n_zero_grad     = 0;
     uint64_t    n_spike_clamped = 0;
     double      max_spike_ratio = 1.0;
@@ -349,6 +441,7 @@ struct AmpYaqaSummary {
     double      max_rel_change  = 0.0;
     double      elapsed_sec     = 0.0;
     std::string error_msg;
+    std::vector<AmpFisherTraceEntry> trace_entries; // populated in trace_only mode (and whenever raw_trace is measured)
 };
 
 // Per-tensor microbatch gradient-energy spike cap (default 25x running median after 4 warmup samples).
@@ -484,6 +577,22 @@ void amp_yaqa_finalize_moe_diag_rows(
         int32_t hits_per_event = 1,
         std::vector<float> * expert_trace_out = nullptr,
         std::vector<float> * expert_freq_out = nullptr,
+        const std::vector<uint64_t> * freq_hits_override = nullptr,
+        const std::vector<double> * expert_w_sum = nullptr,
+        const std::vector<double> * expert_w2_sum = nullptr);
+
+// Finalize v5 MoE shared full [M, M] output curvature matrix (symmetrize + unit mean diagonal)
+// alongside empirical-Bayes shrunk per-expert trace and normalized routing hit frequency.
+bool amp_yaqa_finalize_moe_shared_full_a(
+        int64_t E,
+        int64_t M,
+        std::vector<double> & A_acc_io,
+        const std::vector<double> & expert_trace_acc,
+        const std::vector<uint64_t> & expert_hits,
+        double prior_weight,
+        int32_t hits_per_event,
+        std::vector<float> * expert_trace_out = nullptr,
+        std::vector<float> * expert_freq_out = nullptr,
         const std::vector<uint64_t> * freq_hits_override = nullptr);
 
 AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts);
@@ -500,7 +609,8 @@ std::string amp_compute_yaqa_cache_hex(
 static constexpr uint32_t AMPYAQ_VERSION_V1 = 1u;
 static constexpr uint32_t AMPYAQ_VERSION_V2 = 2u; // v2 adds int64_t E + a_is_diag mode 2 ([E, M] MoE diag H_out)
 static constexpr uint32_t AMPYAQ_VERSION_V3 = 3u; // v3 adds TOC raw_trace + MoE [E] expert_trace & [E] expert_freq
-static constexpr uint32_t AMPYAQ_VERSION    = 4u; // v4 appends combined external PLE SHA-256 + byte size to TOC
+static constexpr uint32_t AMPYAQ_VERSION_V4 = 4u; // v4 appends combined external PLE SHA-256 + byte size to TOC
+static constexpr uint32_t AMPYAQ_VERSION    = 5u; // v5 adds a_is_diag mode 3 (MoE shared full triu(A_shared [M,M]) + [E] trace/freq)
 
 class AmpYaqaReader {
 public:
@@ -520,6 +630,8 @@ public:
     bool tensor_has_full_a(const std::string & name) const;
     bool tensor_has_diag_a(const std::string & name) const;
     bool tensor_has_moe_diag_a(const std::string & name) const;
+    bool tensor_has_moe_shared_full_a(const std::string & name) const;
+    bool tensor_has_b(const std::string & name) const;
     int64_t tensor_n_experts(const std::string & name) const;
     double tensor_raw_trace(const std::string & name) const;
     std::vector<std::string> tensor_names() const;
@@ -531,7 +643,8 @@ private:
         int64_t                 M         = 0;
         int64_t                 K         = 0;
         int64_t                 E         = 1;
-        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M]
+        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M], 3=3D MoE shared full [M,M]+meta
+        bool                    has_b     = false;
         double                  raw_trace = 0.0;
         uint64_t                file_off  = 0;
         uint64_t                byte_size = 0;
@@ -629,7 +742,8 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         float * G_embd_host,          // [T, K_embd] row-major
         double * loss_sum_out);
 
-// Exact on-GPU causal FLASH_ATTN_EXT backward (supports arbitrary kv_len, optional kq_mask, and pos_off).
+// A supplied mask defines visibility in physical KV order. Without one, use causal visibility through pos_off + qi.
+// Keys and values before pos_off are constant. For wrapped caches pass 0 and gather writable slots via SET_ROWS.
 bool amp_yaqa_cuda_flash_attn_bwd(
         const float * Q_host,         // [n_h, T, d]
         const float * K_host,         // [n_h_kv, kv_len, d]
@@ -643,7 +757,9 @@ bool amp_yaqa_cuda_flash_attn_bwd(
         int64_t pos_off,
         float * gq_host,
         float * gk_host,
-        float * gv_host);
+        float * gv_host,
+        float softcap = 0.0f,
+        float max_bias = 0.0f);
 
 // GPU Pass-A teacher top-K extraction: computes exact FP64 max/lse + collects <= max_cand top-logit candidates per token.
 // Returns false on CUDA error; sets overflow_out[t]=1 on rare pathological flat distributions for exact CPU fallback.

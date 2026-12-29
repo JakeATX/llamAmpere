@@ -1,8 +1,11 @@
 #include "ai4_v3_encode.h"
+#include "amp_aif175.h"
 #include "amp_cal_format.h"
+#include "amp_log_filter.h"
 #include "amp_fold.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "ggml-s4g64-impl.h"
 #include "s4g64_gptq_cuda.h"
 #include "s4g64_mix_recipe.h"
 
@@ -24,6 +27,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,7 +44,7 @@ static void print_usage(const char * prog) {
            "  nvfp4-rtn    : Fair NVFP4 (4.50 bpw + F32 scalar .scale) RTN\n\n"
            "Options:\n"
            "  --cal <file.ampcal>      Precomputed .ampcal calibration file (repeatable or comma-separated for layer shards)\n"
-           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|ait2_u2_512|ait3_u2_512|ait4_u2_512|aif25_v3[_128]|aif35_v3[_128]|nvfp4|q8_0|q6_k|q4_0|f16|bf16|f32|keep>)\n"
+           "  --mix-recipe <file>      Opt-in regex mix recipe (<regex> <s4g64|ai65nl|ai8h|ait2_u2_512|ait3_u2_512|ait4_u2_512|aif175_u2|aif25_v3[_128]|aif35_v3[_128]|nvfp4|q8_0|q6_k|q4_0|f16|bf16|f32|keep>)\n"
            "  --sym7                   Use [-7, 7] instead of [-8, 7] for S4G64 (G4 A/B)\n"
            "  --damp <float>           Relative trace damping (default: 0.01)\n"
            "  --damp-floor <float>     Opt-in floor applied to relative trace damping: eff_damp = max(damp, damp_floor) (default: 0)\n"
@@ -61,6 +65,12 @@ static void print_usage(const char * prog) {
            "  --drafter-gib <float>    Drafter VRAM footprint for --dry-run-budget (default: 1.755)\n"
            "  --vram-gib <float>       Usable GPU VRAM budget for --dry-run-budget (default: 23.0)\n"
            "  --allow-unweighted       Allow *-gptq without --cal (falls back to RTN)\n"
+           "  --ai4-refine-passes <N>  Scale+Viterbi refine passes for AITk/AIF25 (1 or 2, default: 2)\n"
+           "  --ai4-mm-iters <N>       MM-Viterbi proximal iterations for AITk/AIF25 (0..4, default: 2)\n"
+           "  --ai4-no-psp             Disable per-survivor intra-8 prefix carry in AITk/AIF25\n"
+           "  --ai4-cta-cap <N>        AITk GPU Viterbi CTAs in flight, all k (0 = auto: 256 for k=2, 164 for k=3, 1 per SM for k=4/5;\n"
+           "                           env AI4_V3_AITK_CTA_CAP). Output is identical for every value; only speed changes\n"
+           "  --only-tensor <substr>   Smoke-encode matching trunk tensor(s) only, print timing + FNV-64 hash, discard output\n"
            "  --cpu-only               Run pure CPU path without CUDA\n"
            "  -v, --verbose            Verbose per-tensor stats\n"
            "  -h, --help               Show help\n",
@@ -190,6 +200,7 @@ static std::string make_scale_tensor_name(const std::string & wname) {
 } // namespace
 
 int main(int argc, char ** argv) {
+    amp::amp_install_log_filter(argc, argv);
     const auto t_start = std::chrono::steady_clock::now();
 
     std::string model_path;
@@ -208,6 +219,11 @@ int main(int argc, char ** argv) {
     bool cpu_only       = false;
     bool verbose        = false;
     bool dry_run_budget = false;
+    int  ai4_refine_passes = 2;
+    int  ai4_mm_iters      = 2;
+    bool ai4_use_psp       = true;
+    int  ai4_cta_cap       = 0;
+    std::string only_tensor;
     double damp         = 0.01;
     double damp_floor   = 0.0;
     s4q_mix::BudgetParams bparams;
@@ -247,6 +263,11 @@ int main(int argc, char ** argv) {
         else if (a == "--embd-fmt" && i + 1 < argc)   embd_fmt = argv[++i];
         else if (a == "--output-fmt" && i + 1 < argc) out_fmt  = argv[++i];
         else if (a == "--allow-unweighted")     allow_unwt = true;
+        else if (a == "--ai4-refine-passes" && i + 1 < argc) ai4_refine_passes = std::atoi(argv[++i]);
+        else if (a == "--ai4-mm-iters" && i + 1 < argc)      ai4_mm_iters      = std::atoi(argv[++i]);
+        else if (a == "--ai4-no-psp")           ai4_use_psp = false;
+        else if (a == "--ai4-cta-cap" && i + 1 < argc)       ai4_cta_cap       = std::atoi(argv[++i]);
+        else if (a == "--only-tensor" && i + 1 < argc)       only_tensor       = argv[++i];
         else if (a == "--cpu-only")             cpu_only = true;
         else if (a == "-v" || a == "--verbose") verbose = true;
         else {
@@ -258,6 +279,14 @@ int main(int argc, char ** argv) {
 
     if (damp_floor < 0.0 || !std::isfinite(damp_floor) || !std::isfinite(damp) || damp < 0.0) {
         fprintf(stderr, "ERROR: --damp and --damp-floor must be finite and >= 0\n");
+        return 2;
+    }
+    if (ai4_cta_cap < 0 || ai4_cta_cap > 1024) {
+        fprintf(stderr, "ERROR: --ai4-cta-cap must be 0..1024 (0 = auto)\n");
+        return 2;
+    }
+    if (ai4_refine_passes < 1 || ai4_refine_passes > 2 || ai4_mm_iters < 0 || ai4_mm_iters > 4) {
+        fprintf(stderr, "ERROR: --ai4-refine-passes must be 1..2 and --ai4-mm-iters must be 0..4\n");
         return 2;
     }
     const double eff_damp = std::max(damp, damp_floor);
@@ -409,6 +438,10 @@ int main(int argc, char ** argv) {
                 gguf_free(gf_in); ggml_free(ggml_in);
                 return 2;
             }
+            std::unordered_set<uint32_t> shard_gids;
+            for (const auto & te : reader->meta().hess_toc) {
+                shard_gids.insert(te.group_id);
+            }
             for (const auto & r : reader->meta().topology.tensors) {
                 auto it = cal_topo.find(r.name);
                 if (it == cal_topo.end() ||
@@ -416,7 +449,7 @@ int main(int argc, char ** argv) {
                     cal_topo[r.name] = r;
                 }
                 const uint32_t gid = reader->find_group_for_tensor(r.name);
-                if (gid != UINT32_MAX) {
+                if (gid != UINT32_MAX && shard_gids.count(gid)) {
                     auto oit = tensor_cal_owner.find(r.name);
                     if (oit != tensor_cal_owner.end() && oit->second.first != (uint32_t) si) {
                         fprintf(stderr, "ERROR: duplicate Hessian group for tensor '%s' across --cal shards '%s' and '%s'\n",
@@ -609,6 +642,12 @@ int main(int argc, char ** argv) {
         gguf_set_val_u32(gf_out, "general.alignment", (uint32_t) align_out);
     }
     gguf_set_val_u32(gf_out, "general.quantization_version", GGML_QNT_VERSION);
+    for (const auto & kv : target_types) {
+        if (kv.second == GGML_TYPE_AIF175_U2) {
+            gguf_set_val_str(gf_out, "ait.fractional.175.contract", AIF175_CONTRACT);
+            break;
+        }
+    }
     gguf_remove_key(gf_out, "split.no");
     gguf_remove_key(gf_out, "split.count");
     gguf_remove_key(gf_out, "split.tensors.count");
@@ -725,8 +764,12 @@ int main(int argc, char ** argv) {
         const bool has_norm_ov = (fold_plan.norm_overrides_f32.count(name) > 0);
         const bool has_col_div = (fold_plan.col_div_by_tensor.count(name) > 0);
         const bool has_row_mul = (fold_plan.row_mul_by_tensor.count(name) > 0);
+        if (!only_tensor.empty() && name.find(only_tensor) == std::string::npos) {
+            continue;
+        }
 
         if (dt == t->type && !has_norm_ov && !has_col_div && !has_row_mul) {
+            if (!only_tensor.empty()) continue;
             raw_in.resize(raw_bytes);
             fin.seekg((std::streamoff) in_off, std::ios::beg);
             fin.read(reinterpret_cast<char *>(raw_in.data()), (std::streamsize) raw_bytes);
@@ -783,8 +826,9 @@ int main(int argc, char ** argv) {
 
         const bool is_s4_target = (dt == GGML_TYPE_S4G64 || dt == GGML_TYPE_NVFP4);
         const bool is_ai_target = ai4_v3_is_v3_type(dt);
-        const bool is_trunk_target = is_s4_target || is_ai_target;
-        if (use_gptq && is_trunk_target && have_cal && !has_group_h && !allow_unwt) {
+        const bool is_aif175    = (dt == GGML_TYPE_AIF175_U2);
+        const bool is_trunk_target = is_s4_target || is_ai_target || is_aif175;
+        if (use_gptq && (is_s4_target || is_ai_target) && have_cal && !has_group_h && !allow_unwt) {
             return fail_write("missing Hessian in .ampcal for '" + name + "'");
         }
 
@@ -811,12 +855,13 @@ int main(int argc, char ** argv) {
             const s4g64_hess_plan * cached_plan_ptr = nullptr;
             const ai4_v3_hess_plan * cached_ai_plan_ptr = nullptr;
             const bool dt_is_nvfp4 = (dt == GGML_TYPE_NVFP4);
+            const bool dt_unrot_hess = (dt == GGML_TYPE_NVFP4);
             const int ai_rb = is_ai_target ? ai4_v3_rot_size(dt, K) : 0;
             if (is_s4_target && use_gptq && has_group_h) {
                 for (size_t ci = 0; ci < plan_cache.size(); ++ci) {
                     const auto & ce = plan_cache[ci];
                     if (ce.shard_idx == shard_idx && ce.gid == gid && ce.exp == (E > 1 ? e : -1) &&
-                        ce.is_nvfp4 == dt_is_nvfp4 && ce.K == K && ce.pcol == cur_pcol) {
+                        ce.is_nvfp4 == dt_unrot_hess && ce.K == K && ce.pcol == cur_pcol) {
                         cached_plan_ptr = &ce.plan;
                         break;
                     }
@@ -869,6 +914,29 @@ int main(int argc, char ** argv) {
                 continue;
             }
 
+            if (is_aif175) {
+                amp::Aif175Stats ast;
+                bool ok175 = false;
+#ifdef GGML_USE_CUDA
+                ok175 = cpu_only
+                    ? amp::aif175_encode_matrix_cpu(W_slice.data(), M, K, dst_slice, slice_out_bytes, &ast)
+                    : amp::aif175_encode_matrix(W_slice.data(), M, K, dst_slice, slice_out_bytes, &ast);
+#else
+                ok175 = amp::aif175_encode_matrix_cpu(W_slice.data(), M, K, dst_slice, slice_out_bytes, &ast);
+#endif
+                if (!ok175 || ast.min_cos_all < 0.85) {
+                    return fail_write("aif175 encode failed on '" + name + "' (cos=" + std::to_string(ast.min_cos_all) + ")");
+                }
+                min_cos_all = std::min(min_cos_all, ast.min_cos);
+                sum_cos += ast.min_cos;
+                ++n_trunk;
+                printf("  [%3lld/%3lld] %-36s [%5lld x %5lld] -> aif175_u2 (%s %.1f ms) | cos=%.4f all_slab_min=%.4f\n",
+                       (long long) (tid + 1), (long long) n_in, name.c_str(), (long long) K, (long long) M,
+                       ast.used_cuda ? "cuda" : "cpu", ast.elapsed_ms, ast.min_cos, ast.min_cos_all);
+                fflush(stdout);
+                continue;
+            }
+
             if (is_ai_target) {
                 const ai4_v3_hess_plan * ai_plan_ptr = cached_ai_plan_ptr;
                 if (use_gptq && !plan_cache_hit && (!H_full.empty() || !h_diag.empty())) {
@@ -897,12 +965,17 @@ int main(int argc, char ** argv) {
                 const double min_cos_req = (ai4_v3_is_aitk_type(dt) && ai4_v3_aitk_k(dt) <= 2) ? 0.80 :
                                            (dt == GGML_TYPE_AIF25_V3 || dt == GGML_TYPE_AIF25_V3_128) ? 0.85 : 0.90;
                 ai4_v3_encode_opts aopts;
-                aopts.use_ldlq   = use_gptq && (ai_plan_ptr != nullptr);
-                aopts.ldlq_damp  = eff_damp;
-                aopts.auto_damp  = true;
-                aopts.verify_cpu = false;
-                aopts.min_cos    = min_cos_req;
+                aopts.use_ldlq      = use_gptq && (ai_plan_ptr != nullptr);
+                aopts.ldlq_damp     = eff_damp;
+                aopts.auto_damp     = true;
+                aopts.refine_passes = ai4_refine_passes;
+                aopts.mm_iters      = ai4_mm_iters;
+                aopts.use_psp       = ai4_use_psp;
+                aopts.aitk_cta_cap  = ai4_cta_cap;
+                aopts.verify_cpu    = false;
+                aopts.min_cos       = min_cos_req;
 
+                const auto t_ai0 = std::chrono::steady_clock::now();
                 bool enc_ok = false;
 #ifdef GGML_USE_CUDA
                 if (!cpu_only) {
@@ -915,6 +988,7 @@ int main(int argc, char ** argv) {
                     enc_ok = ai4_v3_cpu_encode_tensor_ex(dt, W_slice.data(), M, K, ai_plan_ptr, nullptr, aopts,
                                                          dst_slice, slice_out_bytes);
                 }
+                const double ai_elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ai0).count();
                 if (!enc_ok) {
                     return fail_write("ai4_v3 encode failed on '" + name + "' -> " + ggml_type_name(dt));
                 }
@@ -931,7 +1005,16 @@ int main(int argc, char ** argv) {
                 if (e == 0 && ai_plan_ptr) {
                     h_ratios.push_back({ ai_plan_ptr->h_diag_max_over_med, name });
                 }
-                if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
+                if (!only_tensor.empty()) {
+                    uint64_t h = 14695981039346656037ULL;
+                    for (size_t bi = 0; bi < slice_out_bytes; ++bi) { h ^= dst_slice[bi]; h *= 1099511628211ULL; }
+                    printf("ONLY_TENSOR_DONE name=%s dt=%s K=%lld M=%lld bytes=%zu elapsed_s=%.3f refine=%d mm=%d psp=%d cos=%.6f rmse=%.6f damp=%.4f fnv64=%016llx\n",
+                           name.c_str(), ggml_type_name(dt), (long long) K, (long long) M, slice_out_bytes,
+                           ai_elapsed_s, ai4_refine_passes, ai4_mm_iters, ai4_use_psp ? 1 : 0,
+                           vst.min_cos, vst.rel_rmse, ai_plan_ptr ? ai_plan_ptr->damp_used : 0.0,
+                           (unsigned long long) h);
+                    fflush(stdout);
+                } else if (verbose || (n_trunk <= 8 || (n_trunk % 64) == 0)) {
                     printf("  [%3lld/%3lld] %-36s [%5lld x %5lld] -> %-6s | cos=%.4f rmse=%.4f damp=%.3f\n",
                            (long long) (tid + 1), (long long) n_in, name.c_str(), (long long) K, (long long) M,
                            ggml_type_name(dt), vst.min_cos, vst.rel_rmse, ai_plan_ptr ? ai_plan_ptr->damp_used : 0.0);
@@ -943,11 +1026,11 @@ int main(int argc, char ** argv) {
             const s4g64_hess_plan * plan_ptr = cached_plan_ptr;
             if (use_gptq && !plan_cache_hit && !H_full.empty()) {
                 s4g64_hess_plan new_plan;
-                if (!s4g64_build_hess_plan(H_full.data(), K, dt_is_nvfp4, eff_damp, cpu_only, new_plan)) {
+                if (!s4g64_build_hess_plan(H_full.data(), K, dt_unrot_hess, eff_damp, cpu_only, new_plan)) {
                     return fail_write("Cholesky/Hessian factorization failed on '" + name + "'");
                 }
                 if (plan_cache.size() >= 4u) plan_cache.erase(plan_cache.begin());
-                plan_cache.push_back({ shard_idx, gid, (E > 1 ? e : -1), dt_is_nvfp4, K, std::move(cur_pcol), std::move(new_plan) });
+                plan_cache.push_back({ shard_idx, gid, (E > 1 ? e : -1), dt_unrot_hess, K, std::move(cur_pcol), std::move(new_plan) });
                 plan_ptr = &plan_cache.back().plan;
             }
 
@@ -987,12 +1070,29 @@ int main(int argc, char ** argv) {
             }
         }
 
+        if (!only_tensor.empty()) continue;
         const int64_t out_tid = gguf_find_tensor(gf_out, name.c_str());
         if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) return fail_write("offset mismatch on " + name);
         const size_t pad = GGML_PAD(enc_all.size(), align_out) - enc_all.size();
         fout.write(reinterpret_cast<const char *>(enc_all.data()), (std::streamsize) enc_all.size());
         if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + name);
         out_cursor += enc_all.size() + pad;
+    }
+
+    if (!only_tensor.empty()) {
+        fout.close();
+        std::error_code ec;
+        fs::remove(tmp_out_p, ec);
+        gguf_free(gf_out);
+        ggml_free(ggml_scale_ctx);
+        gguf_free(gf_in);
+        ggml_free(ggml_in);
+        s4g64_release_cuda_cache();
+#ifdef GGML_USE_CUDA
+        ai4_v3_cuda_release_thread_cache();
+#endif
+        printf("[llama-s4g64-quantize] ONLY_TENSOR smoke complete: matched=%lld\n", (long long) n_trunk);
+        return n_trunk > 0 ? 0 : 2;
     }
 
     // Write appended NVFP4 .scale tensors in exact GGUF declaration order

@@ -710,6 +710,7 @@ public:
     bool     moe_verify_commit(llama_seq_id seq_id, uint64_t token, int32_t n_accepted_rows);
 
 private:
+    bool inkkv_dual_reserve(uint32_t n_tokens, uint32_t n_seqs) const; // graph_reserve sizes a one- and a several-sequence graph
     bool inkkv_dual_reserve_busy = false; // graph_reserve: INKKV v2 one- + several-sequence reserve in progress
     // Declared before moe_cache: ONEGRAPH's destructor synchronizes these backends.
     std::vector<ggml_backend_ptr> backends;

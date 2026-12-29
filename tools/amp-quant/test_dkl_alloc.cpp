@@ -259,8 +259,8 @@ static void test_ladders_policy_io_and_m5plan() {
     pol.target_bytes = 50;
     pol.check_fmt_policy = true;
     pol.arch = "nemochonk";
-    std::vector<amp::AmpDklEdge> ret = { mk_edge("blk.0.ffn_up.weight", "ai65nl", "ait5_u", 100, 50, 0.01) };
-    CHECK(!amp::amp_dkl_allocate(ret, pol).ok, "retired ait5_u must be blocked on nemochonk without allow_exp_formats");
+    std::vector<amp::AmpDklEdge> ret = { mk_edge("blk.0.ffn_up.weight", "ai65nl", "ait4_u", 100, 50, 0.01) };
+    CHECK(!amp::amp_dkl_allocate(ret, pol).ok, "retired ait4_u must be blocked on nemochonk without allow_exp_formats");
 
     // Custom S4G64 symbolic ladder
     amp::AmpDklOptions cust;
@@ -364,8 +364,8 @@ static void test_ladders_policy_io_and_m5plan() {
         }
         CHECK(n_data == 1, "expected 1 plan-file tensor line");
     }
-    // P0-3: reject unsupported --plan-file target types (mxfp4, iq3_s, s4g64, retired ait5_u).
-    for (const char * bad_t : { "mxfp4", "iq3_s", "s4g64", "ait5_u" }) {
+    // P0-3: reject unsupported --plan-file target types (mxfp4, iq3_s, s4g64, retired ait4_u).
+    for (const char * bad_t : { "mxfp4", "iq3_s", "s4g64", "ait4_u" }) {
         amp::AmpDklOptions bo;
         bo.target_bytes = 50;
         bo.allow_custom_formats = true;

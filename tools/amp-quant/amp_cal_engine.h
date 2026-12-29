@@ -76,6 +76,7 @@ struct AmpCalOptions {
     int32_t     n_threads       = 0;       // 0 = auto CPU threads
     bool        cpu_only        = false;   // Force pure CPU (zero CUDA init)
     bool        compact_cal     = false;   // Store diagonal-only Hessians (tiny disk footprint)
+    bool        moe_pool_aligned = true;   // Default ON: layer-pool aligned MoE input Hessians (ffn_up/ffn_gate -> MOE_SHARED_PLUS_DIAG) while keeping private ffn_down_exps separate (DIAG_ONLY); disable via --no-moe-pool-aligned
     int64_t     max_full_k      = 32768;   // Max K for dense full H (above falls back to diag)
     int64_t     moe_small_k_cap = 1024;    // Max K for per-expert full H in MoE MUL_MAT_ID
     double      max_acc_ram_gib = 0.0;     // Host RAM budget for Pass 1 accumulators (0 = auto 60% avail RAM, [4, 96] GiB)
@@ -94,9 +95,18 @@ struct AmpCalOptions {
     double         sampler_min_p   = 0.0;     // Runtime sampler min_p for AMP_PROBE_SAMPLER_EAR
     int64_t        probe_tokens    = 4096;    // Probe sequence tokens (e.g. 16 x 256 across domains)
     int32_t     probe_chunk     = 256;     // Tokens per probe chunk
+    int32_t     probe_long_ctx  = 2048;    // Continuous probe window from a single document
+    double      probe_long_frac = 0.0;     // Share of scored positions drawn from the long window
     int32_t     probe_stride    = 4;       // Score every N-th position in probe
+    int64_t     probe_max_positions = 512; // Max scored probe positions (default 512; liftable up to RAM budget)
     double      probe_rel_mse   = 0.015;   // Reference noise level (~3.5-bit) for sensitivity probe
-    int32_t     probe_max_count = 0;       // 0 = probe all eligible tensors; >0 = stride-sample and interpolate
+    double      probe_diff_mult = 0.0;     // > 1: differenced probe. Each tensor is probed at probe_rel_mse and at mult x probe_rel_mse
+                                           // (same noise direction) and the recorded delta is the slope times probe_rel_mse. This cancels
+                                           // the KLD floor that rounding in the forward pass adds to any perturbation (activations rounded
+                                           // to bf16/q8 for the matmul, quantized KV): that floor is the same at both strengths.
+    int32_t     probe_max_count = 0;       // 0 = probe all eligible tensors; >0 = stride/stratified sample
+    bool        probe_stratified = false;  // Stratified panel across depth bands x projection roles (up/gate/down/attn/router/shared/ssm/output)
+    int32_t     probe_bands      = 4;      // Number of depth bands for --probe-stratified (default 4)
     double      structural_token_weight = 1.0; // >1.0 (e.g. 4.0): boost Hessian & probe weight on tool/JSON/code/<think> tokens
     double      high_entropy_weight     = 1.0; // >1.0 (e.g. 3.0): boost probe weight on high-entropy branching tokens
     double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
@@ -261,7 +271,15 @@ bool amp_cal_perturb_raw_tensor(
         const std::vector<uint8_t> & clean_bytes,
         const std::vector<double> * h_diag_opt,
         double rel_mse,
-        std::vector<uint8_t> & noisy_out);
+        std::vector<uint8_t> & noisy_out,
+        int n_threads = 1,
+        double * realized_rel_mse = nullptr);
+
+double amp_probe_slope(double delta_lo, double delta_hi, double realized_lo, double realized_hi, double reference);
+// Smallest differenced slope distinguishable from the forward-pass floor: the floor over the realized strength gap
+// (in units of the reference strength). Infinite when the gap is not positive.
+double amp_probe_slope_floor(double noise_floor, double lever);
+double amp_probe_retry_strength(double slope, double noise_floor, double high_strength);
 
 // Gather an arbitrarily strided/permuted F32 tensor [K=ne0, ne1, ne2, ne3] with byte strides nb[0..3]
 // into a contiguous row-major [ne1 * ne2 * ne3, K] float buffer for exact SYRK accumulation.
@@ -364,7 +382,7 @@ struct AmpCalibDocSplit {
 // Split a calibration corpus string into cohesive documents using `<|endoftext|>`, `\n\n\n`,
 // or paragraph chunking fallback when a custom file has few explicit document markers.
 std::vector<std::string> amp_split_calib_text_docs(const std::string & text);
-std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::string & text);
+std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::string & text, bool split_paragraphs = true);
 
 // Tokenize split calibration documents with `parse_special=true` while preserving recognized trailing control markers.
 void amp_tokenize_calib_docs_preserving_controls(
@@ -382,10 +400,11 @@ std::vector<std::vector<llama_token>> amp_pack_deep_context_sequences(
         const std::function<bool(llama_token)> & is_control_fn = nullptr,
         size_t max_seqs = 0);
 
-// Plan Pass-2 probe scored positions across chunks enforcing a hard global quota <= max_pos_budget (<= 512).
+// Plan Pass-2 probe scored positions across chunks enforcing a hard global quota <= max_pos_budget (<= 16384).
 struct AmpProbeSchedule {
     std::vector<size_t>               chunk_starts;
     std::vector<std::vector<int32_t>> chunk_positions;
+    std::vector<int32_t>              long_positions;
     int64_t                           total_positions = 0;
 };
 AmpProbeSchedule amp_plan_probe_schedule(
@@ -393,7 +412,18 @@ AmpProbeSchedule amp_plan_probe_schedule(
         int32_t chunk_len,
         size_t pool_end_off,
         int32_t min_stride,
-        int64_t max_pos_budget);
+        int64_t max_pos_budget,
+        int32_t long_ctx = 0,
+        double long_frac = 0.0);
+
+// Select a balanced stratified panel of probe candidate indices covering all `n_bands` depth bands
+// and all projection roles (ffn_up, ffn_gate, ffn_down, attn_*, router, shared_exp, ssm_gdn, output).
+// Returns sorted subset of `cand_indices` of size <= max_count (or all when max_count <= 0 or >= cand_indices.size()).
+std::vector<size_t> amp_select_stratified_probe_indices(
+        const std::vector<AmpTensorRecord> & tensors,
+        const std::vector<size_t> & cand_indices,
+        int32_t n_bands,
+        int32_t max_count);
 
 // Pure periodic checkpoint trigger decision (exposed for unit testing).
 // Default policy: wall-clock interval (--ckpt-every-min, default 30 min) with an automatic <=5% I/O overhead floor

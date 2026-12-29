@@ -217,7 +217,7 @@ AmpProbeSchedule amp_plan_probe_schedule_masked(
         const std::vector<uint8_t> & logit_mask) {
     AmpProbeSchedule sched;
     if (chunk_starts.empty() || chunk_len < 4 || max_pos_budget <= 0) return sched;
-    const int64_t hard_budget = std::min<int64_t>(512LL, max_pos_budget);
+    const int64_t hard_budget = std::min<int64_t>(16384LL, max_pos_budget);
     const int32_t stride_eff  = std::max<int32_t>(1, min_stride);
 
     // Per chunk: target positions, thinned greedily to >= stride_eff apart.

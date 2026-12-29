@@ -5,6 +5,7 @@
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
+#include "ggml-aitvl.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
@@ -31,7 +32,7 @@ static bool ink_stream_host_weight(const ggml_tensor * t) {
 
 static bool ink_stream_supports_interleaved_nb2(const ggml_tensor * t) {
     return ggml_ai4_rate(t->type) != 0 ||
-            t->type == GGML_TYPE_AI65NL || t->type == GGML_TYPE_S4G64 || ggml_is_aif25_v3(t->type) || ggml_is_aif35_v3(t->type) || ggml_is_aitv(t->type);
+            t->type == GGML_TYPE_AI65NL || t->type == GGML_TYPE_S4G64 || ggml_is_aif25_v3(t->type) || ggml_is_aif35_v3(t->type) || ggml_is_aitv(t->type) || ggml_is_aitvl(t->type);
 }
 
 static size_t ink_stream_packed_bytes(const ggml_tensor * t) {

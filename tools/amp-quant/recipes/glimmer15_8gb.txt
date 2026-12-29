@@ -1,0 +1,30 @@
+# Muse Glimmer 1.5-30B — 8 GB Headed Small-Card Trellis Recipe (7,168 MiB cap; 7,692 MiB headless)
+# Unlocked by CUDA AIF175_U2 (1.78125 bpw) + [HEADTIERS] (403.3 MiB tiered output head).
+# Exact byte budget (verified against Muse-Glimmer-1.5-30B GGUF headers, K in {4096,6656,19968} all % 512 == 0):
+#   - Trunk (25.164B, 1.851 bpw): 5,553.6 MiB (5.423 GiB)
+#   - Output head (tiered AIT4_U2_512:65536,AIF175_U2 + map): 403.3 MiB (uniform AIF25_V3 fallback: 410.8 MiB)
+#   - 1D norms (F32): 5.4 MiB
+#   - Host RAM token_embd (Q8_0, --embd-host): 1,362.7 MiB (0 MiB VRAM)
+#   - 200K LSA KV (20% on-card resident strips, Q8_0 SWA-2048 & 4,864 tail, Q4_0 LSA idx): ~380 MiB
+#   - Total 8 GB headed VRAM (no drafter): ~6,342 MiB -> +826 MiB headroom under 7,168 MiB cap!
+#   - Total 8 GB headless VRAM (with approved 745.0 MiB 2.0b DFlash-2 + 32 MiB draft KV): ~7,119 MiB -> +573 MiB headroom!
+
+_norm\.weight$                                                               f32
+^token_embd\.weight$                                                         q8_0
+^output\.weight$                                                             aif25_v3
+
+# Full-attention K/V (13 layers): AI8H; SWA K/V (39 layers): AIF35_V3
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_[kv]\.weight$             ai8h
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             aif35_v3
+
+# Full-attention Q/O (13 layers): AIF25_V3; SWA Q/O: AIT2_U2_512
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output)\.weight$       aif25_v3
+^blk\.[0-9]+\.attn_(q|output)\.weight$                                       ait2_u2_512
+
+# Attention gates: full-attn AIT2_U2_512; SWA AIF175_U2
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_gate\.weight$             ait2_u2_512
+^blk\.[0-9]+\.attn_gate\.weight$                                             aif175_u2
+
+# Outlier ffn_down (L2, L4): AIT2_U2_512; bulk FFN: AIF175_U2
+^blk\.(2|4)\.ffn_down\.weight$                                               ait2_u2_512
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                    aif175_u2

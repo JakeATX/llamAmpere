@@ -138,6 +138,28 @@ Use only one tensor unlock at a time.
 
 Full release notes, contributors, and downloads: **[Releases](https://github.com/JakeATX/llamAmpere/releases)** · **[WHATS_NEW.md](WHATS_NEW.md)** · **[docs/CHANGELOG.md](docs/CHANGELOG.md)**.
 
+## Encoding (AmpInteger+ Encoder, Sizing Wizard & Agent Setup Guide)
+
+Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet):
+
+- **Start with the Sizing Wizard:** [`tools/amp-quant/amp_plan_wizard.py`](tools/amp-quant/amp_plan_wizard.py) inspects your GGUF header (or Hugging Face `config.json`) without using the GPU and computes the exact VRAM budget, target bit-rate, calibration method recommendation, and ready-to-run commands for 8 / 10 / 12 / 16 / 24+ GB cards (including multi-GPU encoding and small-card MoE streaming).
+- **Agent Setup Guide & Skill:** Point a coding agent at [`tools/amp-quant/AGENT_SETUP_GUIDE.md`](tools/amp-quant/AGENT_SETUP_GUIDE.md) or install [`tools/amp-quant/skills/amp-quant-advisor/SKILL.md`](tools/amp-quant/skills/amp-quant-advisor/SKILL.md) to walk through sizing, calibration, encoding, and verification step by step.
+- **How the Encoder Works:** See [`docs/amperinteger-encoder.md`](docs/amperinteger-encoder.md) and [`tools/amp-quant/README.md`](tools/amp-quant/README.md) for the full pipeline — reusable `.ampcal` calibration maps (auto-defaulting routed MoE models to the 4M-token calibration tier), global cross-layer bit allocation with High/Low row splits, two-sided curvature weighting (`--yaqa`), zero-byte KL-guarded polish (`llama-kl-polish`), first-class multi-GPU encoding (`--gpus` / `--auto-multi-gpu`), and atomic resumable checkpoints for High/Low shards and polish runs.
+- **10-Language Calibration Packs:** Download 20 ready-to-use `1M` and `4M`-token calibration packs (with `SHA256SUMS.txt`, verified fail-closed via `--cal-preset <lang>-1m|4m`) covering Mandarin, Cantonese, Spanish, Russian, Japanese, Korean, French, German, Italian, and Arabic at [jakeatx/AmpInteger-Plus-Calibration (`corpora/multilingual`)](https://huggingface.co/datasets/jakeatx/AmpInteger-Plus-Calibration/tree/main/corpora/multilingual).
+
+```bash
+# 1. Size the model for your GPU (CPU-only, no GPU memory used)
+python3 tools/amp-quant/amp_plan_wizard.py --inspect-gguf model-bf16.gguf --vram 24g --ctx 256k
+
+# 2. Or run interactively with guided questions
+python3 tools/amp-quant/amp_plan_wizard.py --interactive
+
+# 3. Calibrate once (optional --cal-preset <lang>-1m|4m for non-English), dry-run, and encode
+llama-amp-cal -m model-bf16.gguf -f calib.txt -o model.ampcal
+llama-amp-quantize -m model-bf16.gguf --cal model.ampcal --bpw 4.6 --dry-run
+llama-amp-quantize -m model-bf16.gguf --cal model.ampcal --bpw 4.6 --yaqa --kl-polish --quality standard -o model-ai46.gguf
+```
+
 ## License, Community & Credits
 
 llamAmpere is MIT licensed (see [LICENSE](LICENSE)), based on mainline [llama.cpp](https://github.com/ggml-org/llama.cpp), includes TheTom's TurboQuant KV-cache work, `EXL3-KFC` support, native `.safetensors` directory loading & repack cache ported from [spiritbuun/buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp) (MIT, complementing llamAmpere's existing `exllamav3` MIT `EXL3` kernels), and succeeds [llama-cpp-qwen-ampere](https://github.com/JakeATX/llama-cpp-qwen-ampere). See [CREDITS.md](CREDITS.md) and [CONTRIBUTING.md](CONTRIBUTING.md).

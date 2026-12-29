@@ -1,9 +1,14 @@
 #include "amp_floor_meter.h"
 
 #include "amp_mckp_alloc.h"
+#include "amp_portability.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -19,6 +24,7 @@ AmpFloorFmt amp_floor_fmt(ggml_type type) {
     f.bpw = amp_format_eff_bpw(type);
     auto set = [&](double db, bool trellis) { f.sqnr_db = db; f.measured = true; f.trellis = trellis; };
     switch (type) {
+        case GGML_TYPE_AIF175_U2:    set(10.05, true); break; // Gaussian 32x1024 cos~0.9493 -> ~10.05 dB (1.78125 bpw)
         case GGML_TYPE_AIT2_U2_512:  set(11.62, true); break;
         case GGML_TYPE_AIT2_U2:      set(11.62, true); break; // same trellis, 640-K header
         case GGML_TYPE_AIT2_U:       set(11.95, true); f.measured = false; break;
@@ -32,8 +38,8 @@ AmpFloorFmt amp_floor_fmt(ggml_type type) {
         case GGML_TYPE_AIT4_U2_512:  set(23.41, true); break;
         case GGML_TYPE_AIT4_U2:      set(23.41, true); break;
         case GGML_TYPE_AIT4_U:       set(23.80, true); f.measured = false; break;
-        case GGML_TYPE_AIT5V_U2_512: set(29.63, true); break;
-        case GGML_TYPE_AIT4V_U2_512: set(23.66, true); break; // -10*log10(0.00430), Gaussian screen estimate
+        case GGML_TYPE_AIT5V_U2_512: set(29.59, true); break; // rel MSE 0.0011013 (CPU) / 0.0010976 (CUDA), starts=1 keep=1024
+        case GGML_TYPE_AIT4V_U2_512: set(23.62, true); break; // rel MSE 0.0043442, starts=1 keep=1024
         case GGML_TYPE_AIT5_U:       set(29.53, true); break;
         case GGML_TYPE_AI65NL:       set(36.32, false); break;
         case GGML_TYPE_AI8H:         set(45.62, false); break;
@@ -103,12 +109,13 @@ static std::string floor_type_name(ggml_type t) {
 std::string amp_floor_type_str(const AmpFloorTensor & t) {
     if (!amp_floor_is_hilo(t)) return floor_type_name(t.type);
     char buf[160];
-    snprintf(buf, sizeof buf, "hilo(%s:%s@%d%%)", floor_type_name(t.type).c_str(), floor_type_name(t.type_lo).c_str(), (int) std::lround(100.0 * hilo_frac(t)));
+    snprintf(buf, sizeof buf, "%s(%s:%s@%d%%)", t.expert_split ? "b2" : "hilo", floor_type_name(t.type).c_str(), floor_type_name(t.type_lo).c_str(), (int) std::lround(100.0 * hilo_frac(t)));
     return buf;
 }
 
 std::string amp_floor_group(const std::string & name) {
     if (name == "output.weight") return "output";
+    if (amp_is_host_table(name, false)) return "per_layer_token_embd";
     if (name.rfind("token_embd", 0) == 0) return "token_embd";
     const size_t b = name.rfind(".weight");
     std::string stem = (b == std::string::npos) ? name : name.substr(0, b);
@@ -118,7 +125,7 @@ std::string amp_floor_group(const std::string & name) {
     if (proj.rfind("ssm_", 0) == 0) return "ssm";
     if (proj.empty()) return "other";
     static const char * known[] = {
-        "ffn_up", "ffn_gate", "ffn_down", "attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "attn_qkv",
+        "ffn_up", "ffn_gate", "ffn_down", "attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "attn_qkv", "attn_qkv_gate",
         "ffn_up_exps", "ffn_gate_exps", "ffn_down_exps", "ffn_up_shexp", "ffn_gate_shexp", "ffn_down_shexp",
         "attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_kv_b", "ffn_gate_up_exps",
     };
@@ -137,11 +144,23 @@ double amp_floor_default_sens(const std::string & group) {
         group == "ffn_gate_up_exps" || group == "ffn_up_shexp" || group == "ffn_gate_shexp") return 1.0;
     if (group == "ffn_down" || group == "ffn_down_exps" || group == "ffn_down_shexp") return 2.0;
     if (group == "attn_q" || group == "attn_gate" || group == "attn_q_a" || group == "attn_q_b") return 2.0;
-    if (group == "attn_output" || group == "attn_k" || group == "attn_v" || group == "attn_qkv" ||
+    if (group == "attn_output" || group == "attn_k" || group == "attn_v" || group == "attn_qkv" || group == "attn_qkv_gate" ||
         group == "attn_kv_a_mqa" || group == "attn_kv_b") return 14.0;
     if (group == "output") return 1.4;
     if (group == "token_embd") return 0.2;
     return 2.0;
+}
+
+double amp_floor_prior(const std::string & name, const std::string & group,
+                       const std::unordered_map<std::string, double> & params) {
+    const double prior = amp_floor_default_sens(group);
+    if (group != "attn_k" && group != "attn_v") return prior;
+    // A shared key or value feeds multiple query heads. Estimate fan-out from the paired projection sizes when probes are absent.
+    const auto kv = params.find(name);
+    const size_t pos = name.rfind(group);
+    if (kv == params.end() || kv->second <= 0.0 || pos == std::string::npos) return prior;
+    const auto q = params.find(std::string(name).replace(pos, group.size(), "attn_q"));
+    return q == params.end() ? prior : prior * std::max(1.0, q->second / kv->second);
 }
 
 ggml_type amp_scalar_sketch_twin(ggml_type type, int64_t K) {
@@ -209,22 +228,21 @@ std::string fmt_types(const std::map<std::string, int> & m) {
     return s;
 }
 
-// Qualified (non-retired, Ampere) rungs the planner can pick for a dense 2D linear.
-const double kRungs[] = { 2.03125, 2.5625, 3.03125, 3.5625, 4.03125, 5.03125, 6.5625, 6.625, 8.25 };
-
 } // namespace
 
 AmpFloorReport amp_floor_meter(const std::vector<AmpFloorTensor> & tensors_in, const AmpFloorOptions & opts) {
     AmpFloorReport rep;
+    std::unordered_map<std::string, double> params;
+    for (const auto & t : tensors_in) params[t.name] = t.params;
     for (const auto & t0 : tensors_in) {
         AmpFloorTensor t = t0;
         if (t.group.empty()) t.group = amp_floor_group(t.name);
-        if (opts.skip_token_embd && t.group == "token_embd") continue;
+        if (opts.skip_token_embd && (t.group == "token_embd" || amp_is_host_table(t.name, true))) continue;
         if (t.params <= 0.0 || t.type == GGML_TYPE_COUNT) continue;
         if (t.sens < 0.0) {
             auto it = opts.sens_override.find(t.name);
             if (it == opts.sens_override.end()) it = opts.sens_override.find(t.group);
-            t.sens = (it != opts.sens_override.end()) ? it->second : amp_floor_default_sens(t.group);
+            t.sens = (it != opts.sens_override.end()) ? it->second : amp_floor_prior(t.name, t.group, params);
         }
         if (t.bytes <= 0.0) t.bytes = t.params * amp_floor_tensor_bpw(t) / 8.0;
         rep.tensors.push_back(t);
@@ -321,7 +339,8 @@ AmpFloorReport amp_floor_meter(const std::vector<AmpFloorTensor> & tensors_in, c
     }
     // Warning 2: water-filled rate lands in a hole of the qualified rung ladder. Any rate the plan already uses counts
     // as an available rung (a plan that carries a 5-bit type has no 5-bit hole).
-    std::vector<double> rungs(std::begin(kRungs), std::end(kRungs));
+    std::vector<double> rungs = { amp_format_eff_bpw(GGML_TYPE_Q6_K), amp_format_eff_bpw(GGML_TYPE_AI8H), amp_format_eff_bpw(GGML_TYPE_F16) };
+    for (ggml_type t : kRungs) rungs.push_back(amp_format_eff_bpw(t));
     for (const auto & r : rep.groups) { rungs.push_back(r.min_bpw); rungs.push_back(r.max_bpw); }
     for (const auto & r : rep.groups) {
         if (r.params < opts.big_group_frac * rep.params) continue;
@@ -349,7 +368,7 @@ double amp_floor_plan_ratio(const std::vector<AmpFloorTensor> & a, const std::ve
 void amp_floor_print(const AmpFloorReport & rep, FILE * out, bool per_tensor, const char * tag) {
     if (!out) return;
     const double GiB = 1024.0 * 1024.0 * 1024.0;
-    fprintf(out, "[%s] %zu tensors, %.3f B weights, %.3f GiB, %.3f bpw (token_embd excluded). Error units are relative "
+    fprintf(out, "[%s] %zu tensors, %.3f B weights, %.3f GiB, %.3f bpw. Error units are relative "
                  "(s * N * D): shares and ratios only%s.\n",
             tag, rep.tensors.size(), rep.params / 1e9, rep.bytes / GiB, rep.bpw,
             rep.unit_scale > 0.0 ? "; absolute KLD scaled to the measured total" : "");
@@ -406,6 +425,249 @@ bool amp_floor_load_sens(const std::string & path, std::unordered_map<std::strin
         out[name] = v;
     }
     return true;
+}
+
+AmpFloorProbe amp_floor_probe(const AmpProbeRecord & p) {
+    // Older records without a strength used the uniform reference probe.
+    return { p.tensor_name, p.layer_idx, p.delta_kld, p.probe_rel_mse == 0.0 ? 0.015 : p.probe_rel_mse,
+             p.is_measured == AMP_PROBE_BELOW_FLOOR };
+}
+
+bool amp_floor_sens_from_probes(const std::vector<AmpFloorProbe> & probes,
+                                const std::unordered_map<std::string, double> & params,
+                                std::vector<AmpFloorProbeSens> & out, std::string * err, double * ref_out) {
+    out.clear();
+    if (ref_out) *ref_out = 0.0;
+    for (const auto & p : probes) {
+        const auto it = params.find(p.name);
+        if (it == params.end() || !(it->second > 0.0)) continue;
+        if (!(p.rel_mse > 0.0) || !std::isfinite(p.rel_mse) || !std::isfinite(p.delta_kld)) continue;
+        AmpFloorProbeSens s;
+        s.name      = p.name;
+        s.group     = amp_floor_group(p.name);
+        s.layer     = p.layer;
+        s.params    = it->second;
+        s.delta_kld = std::max(0.0, p.delta_kld);
+        s.sens      = s.delta_kld / (p.rel_mse * s.params);
+        if (!std::isfinite(s.sens)) continue;
+        s.below_floor = p.below_floor || s.delta_kld <= 1e-9;
+        out.push_back(s);
+    }
+    if (out.empty()) { if (err) *err = "no measured probe matches a tensor of this model"; return false; }
+    auto reference = [&]() {
+        double sw[3] = {}, n[3] = {};
+        for (const auto & s : out) {
+            if (s.below_floor) continue;
+            const auto & g = s.group;
+            const int i = (g == "ffn_gate" || g == "ffn_up") ? 0 :
+                          (g == "ffn_gate_exps" || g == "ffn_up_exps" || g == "ffn_gate_up_exps") ? 1 : 2;
+            sw[i] += s.sens * s.params;
+            n[i] += s.params;
+        }
+        for (int i = 0; i < 3; ++i) if (sw[i] > 0.0) return sw[i] / n[i];
+        return 0.0;
+    };
+    const double ref = reference();
+    if (!(ref > 0.0) || !std::isfinite(ref)) {
+        if (err) *err = "no probe above the measurement floor";
+        return false;
+    }
+    if (ref_out) *ref_out = ref;
+    std::unordered_map<std::string, std::vector<double>> by_group;
+    for (auto & s : out) {
+        s.sens /= ref;
+        s.below_floor |= s.sens <= 1e-4;
+        if (!s.below_floor) by_group[s.group].push_back(s.sens);
+    }
+    for (auto & kv : by_group) std::sort(kv.second.begin(), kv.second.end());
+    for (auto & s : out) {
+        if (!s.below_floor) continue;
+        const auto & v = by_group[s.group];
+        const double median = v.empty() ? amp_floor_prior(s.name, s.group, params)
+                                        : 0.5 * (v[(v.size() - 1) / 2] + v[v.size() / 2]);
+        s.sens = std::max(s.sens, 0.30 * median);
+    }
+    return true;
+}
+
+bool amp_floor_write_sens(const std::string & path, const std::vector<AmpFloorProbeSens> & sens,
+                          const std::string & header, std::string * err) {
+    const std::filesystem::path dst(path), tmp(path + ".tmp");
+    {
+        FILE * f = fopen(tmp.string().c_str(), "w");
+        if (!f) { if (err) *err = "cannot write '" + tmp.string() + "'"; return false; }
+        std::istringstream hs(header);
+        std::string hl;
+        while (std::getline(hs, hl)) fprintf(f, "# %s\n", hl.c_str());
+        fprintf(f, "# <tensor> <per-weight sensitivity, ffn_gate/ffn_up mean = 1>  # layer group params probe_delta_kld\n");
+        for (const auto & s : sens) {
+            fprintf(f, "%s %.9g  # %d %s %.0f %.9g\n", s.name.c_str(), s.sens, s.layer, s.group.c_str(), s.params, s.delta_kld);
+        }
+        const bool ok = fflush(f) == 0 && !ferror(f);
+        fclose(f);
+        if (!ok) { if (err) *err = "short write '" + tmp.string() + "'"; return false; }
+    }
+    if (!atomic_replace_file(tmp, dst, err)) return false;
+    return true;
+}
+
+void amp_floor_print_sens_map(const std::vector<AmpFloorProbeSens> & sens, int32_t n_layers, int32_t n_bands, FILE * out,
+                              const char * tag) {
+    if (sens.empty() || !out) return;
+    if (n_layers <= 0) for (const auto & s : sens) n_layers = std::max(n_layers, s.layer + 1);
+    n_bands = std::max(1, std::min(n_bands, std::max(1, n_layers)));
+    double total = 0.0;
+    for (const auto & s : sens) total += s.delta_kld;
+    if (!(total > 0.0)) total = 1.0;
+    struct G { double dk = 0.0, sw = 0.0, n = 0.0; int cnt = 0; };
+    std::map<std::string, G> groups;
+    for (const auto & s : sens) { auto & g = groups[s.group]; g.dk += s.delta_kld; g.sw += s.sens * s.params; g.n += s.params; ++g.cnt; }
+    std::vector<std::pair<std::string, G>> gv(groups.begin(), groups.end());
+    std::sort(gv.begin(), gv.end(), [](const auto & a, const auto & b) { return a.second.dk > b.second.dk; });
+    fprintf(out, "[%s] %zu probed tensors, %d layers; shares of summed probe dKLD at equal relative noise\n", tag, sens.size(), n_layers);
+    fprintf(out, "[%s] %-16s %4s %8s %10s\n", tag, "group", "n", "share%", "s/weight");
+    for (const auto & [name, g] : gv) {
+        fprintf(out, "[%s] %-16s %4d %7.2f%% %10.4f\n", tag, name.c_str(), g.cnt, 100.0 * g.dk / total, g.n > 0 ? g.sw / g.n : 0.0);
+    }
+    std::vector<double> band(n_bands, 0.0), band_n(n_bands, 0.0);
+    double nonlayer = 0.0;
+    for (const auto & s : sens) {
+        if (s.layer < 0 || s.layer >= n_layers) { nonlayer += s.delta_kld; continue; }
+        const int b = std::min(n_bands - 1, (int) ((int64_t) s.layer * n_bands / n_layers));
+        band[b] += s.delta_kld;
+    }
+    for (int b = 0; b < n_bands; ++b) {
+        const int l0 = (int) ((int64_t) b * n_layers / n_bands), l1 = (int) ((int64_t) (b + 1) * n_layers / n_bands) - 1;
+        band_n[b] = std::max(1, l1 - l0 + 1);
+        fprintf(out, "[%s] layers %3d..%-3d %7.2f%%  per layer %.3f%%\n", tag, l0, l1, 100.0 * band[b] / total, 100.0 * band[b] / total / band_n[b]);
+    }
+    if (nonlayer > 0.0) fprintf(out, "[%s] non-layer (output head etc.) %.2f%%\n", tag, 100.0 * nonlayer / total);
+    fflush(out);
+}
+
+bool amp_floor_normalize_sens(std::vector<AmpFloorSensRow> & rows, std::string * err) {
+    if (rows.empty()) {
+        if (err) *err = "no sensitivity rows to normalize";
+        return false;
+    }
+    for (auto & r : rows) {
+        if (r.group.empty()) r.group = amp_floor_group(r.name);
+        if (!(r.raw_per_weight_sens > 0.0) && r.total_sens > 0.0 && r.params > 0.0) {
+            r.raw_per_weight_sens = r.total_sens / r.params;
+        }
+        if (!std::isfinite(r.raw_per_weight_sens) || r.raw_per_weight_sens < 0.0) r.raw_per_weight_sens = 0.0;
+    }
+    auto ref_mean = [&](bool (*pick)(const std::string &)) -> double {
+        double sw = 0.0, n = 0.0;
+        for (const auto & r : rows) {
+            if (r.params > 0.0 && pick(r.group)) {
+                sw += r.raw_per_weight_sens * r.params;
+                n  += r.params;
+            }
+        }
+        return (n > 0.0 && sw > 0.0) ? (sw / n) : 0.0;
+    };
+    double ref = ref_mean([](const std::string & g) { return g == "ffn_gate" || g == "ffn_up"; });
+    if (ref <= 0.0) ref = ref_mean([](const std::string & g) { return g == "ffn_gate_exps" || g == "ffn_up_exps" || g == "ffn_gate_up_exps"; });
+    if (ref <= 0.0) ref = ref_mean([](const std::string &) { return true; });
+    if (!(ref > 0.0) || !std::isfinite(ref)) {
+        if (err) *err = "all sensitivity rows have zero or non-finite sensitivity";
+        return false;
+    }
+    for (auto & r : rows) {
+        r.sens = std::max(r.raw_per_weight_sens / ref, 1e-4);
+    }
+    return true;
+}
+
+bool amp_floor_write_sens_rows(const std::string & path, const std::vector<AmpFloorSensRow> & rows,
+                               const std::string & header, std::string * err) {
+    const std::filesystem::path dst(path);
+    const std::filesystem::path tmp = make_unique_tmp_path(dst);
+    {
+        FILE * f = std::fopen(tmp.string().c_str(), "w");
+        if (!f) {
+            if (err) *err = "cannot open temp sensitivity file '" + tmp.string() + "'";
+            return false;
+        }
+        std::istringstream hs(header);
+        std::string hl;
+        while (std::getline(hs, hl)) std::fprintf(f, "# %s\n", hl.c_str());
+        std::fprintf(f, "# <tensor> <per-weight sensitivity, ffn_gate/ffn_up mean = 1>  # layer group params total_sens\n");
+        for (const auto & r : rows) {
+            const std::string grp = r.group.empty() ? amp_floor_group(r.name) : r.group;
+            std::fprintf(f, "%s %.9g  # %d %s %.0f %.9g\n",
+                         r.name.c_str(), r.sens, r.layer, grp.c_str(), r.params, r.total_sens);
+        }
+        const bool ok = (std::fflush(f) == 0 && !std::ferror(f));
+        std::fclose(f);
+        if (!ok) {
+            std::error_code ec; std::filesystem::remove(tmp, ec);
+            if (err) *err = "short write on '" + tmp.string() + "'";
+            return false;
+        }
+    }
+    if (!atomic_replace_file(tmp, dst, err)) {
+        std::error_code ec; std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+void amp_floor_print_sens_summary(const std::vector<AmpFloorSensRow> & rows, int32_t n_layers, int32_t n_bands,
+                                  FILE * out, const char * tag) {
+    if (rows.empty() || !out) return;
+    if (n_layers <= 0) {
+        for (const auto & r : rows) n_layers = std::max(n_layers, r.layer + 1);
+    }
+    n_bands = std::max(1, std::min(n_bands, std::max(1, n_layers)));
+    double total = 0.0;
+    for (const auto & r : rows) total += std::max(0.0, r.total_sens);
+    if (!(total > 0.0)) total = 1.0;
+
+    struct G { double ts = 0.0, sw = 0.0, n = 0.0; int cnt = 0; };
+    std::map<std::string, G> groups;
+    for (const auto & r : rows) {
+        const std::string grp = r.group.empty() ? amp_floor_group(r.name) : r.group;
+        auto & g = groups[grp];
+        g.ts += std::max(0.0, r.total_sens);
+        g.sw += r.sens * r.params;
+        g.n  += r.params;
+        ++g.cnt;
+    }
+    std::vector<std::pair<std::string, G>> gv(groups.begin(), groups.end());
+    std::sort(gv.begin(), gv.end(), [](const auto & a, const auto & b) { return a.second.ts > b.second.ts; });
+    std::fprintf(out, "[%s] %zu tensors, %d layers; shares of downstream sensitivity at equal relative MSE\n",
+                 tag, rows.size(), n_layers);
+    std::fprintf(out, "[%s] %-16s %4s %8s %10s\n", tag, "group", "n", "share%", "s/weight");
+    for (const auto & kv : gv) {
+        const auto & g = kv.second;
+        std::fprintf(out, "[%s] %-16s %4d %7.2f%% %10.4f\n",
+                     tag, kv.first.c_str(), g.cnt, 100.0 * g.ts / total, g.n > 0.0 ? g.sw / g.n : 0.0);
+    }
+    std::vector<double> band(n_bands, 0.0);
+    std::vector<int> band_n(n_bands, 1);
+    double nonlayer = 0.0;
+    for (const auto & r : rows) {
+        if (r.layer < 0 || r.layer >= n_layers) { nonlayer += std::max(0.0, r.total_sens); continue; }
+        const int b = std::min(n_bands - 1, (int) ((int64_t) r.layer * n_bands / n_layers));
+        band[b] += std::max(0.0, r.total_sens);
+    }
+    double b0_per_layer = 0.0;
+    for (int b = 0; b < n_bands; ++b) {
+        const int l0 = (int) ((int64_t) b * n_layers / n_bands);
+        const int l1 = (int) ((int64_t) (b + 1) * n_layers / n_bands) - 1;
+        band_n[b] = std::max(1, l1 - l0 + 1);
+        const double per_layer = 100.0 * band[b] / total / (double) band_n[b];
+        if (b == 0) b0_per_layer = per_layer;
+        const double rel_amp = (b0_per_layer > 1e-12) ? (per_layer / b0_per_layer) : 1.0;
+        std::fprintf(out, "[%s] layers %3d..%-3d %7.2f%%  per layer %.3f%%  (%.2fx vs band 0)\n",
+                     tag, l0, l1, 100.0 * band[b] / total, per_layer, rel_amp);
+    }
+    if (nonlayer > 0.0) {
+        std::fprintf(out, "[%s] non-layer (output head etc.) %.2f%%\n", tag, 100.0 * nonlayer / total);
+    }
+    std::fflush(out);
 }
 
 } // namespace amp

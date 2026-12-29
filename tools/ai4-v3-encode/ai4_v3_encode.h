@@ -50,12 +50,18 @@ struct ai4_v3_encode_opts {
     bool              hess_scale      = true;   // Exact Hessian-weighted optimal scale & full-row polish
     int               refine_passes   = 2;      // Scale + Viterbi refinement passes per span (1 or 2)
     bool              use_psp         = true;   // Full-tile Per-Survivor Processing (per-survivor intra-8 causal prefix carry in AITk Viterbi)
+    int               aitk_cta_cap    = 0;      // AITk GPU Viterbi CTAs in flight (0 = auto, see ai4_v3_aitk_cta_cap); output does not depend on it
     bool              use_pis         = false;  // driver policy (see above)
     bool              verify_cpu      = true;   // driver policy (see above)
     bool              verify_all_slabs = true;  // driver policy: audit all slabs by default (unified across tools)
     double            min_cos         = 0.93;   // driver policy (see above)
     bool              live_only_ridge = false;  // plan-build policy: apply damping ridge on live columns only (requires dead_col_mask)
     const uint8_t *   dead_col_mask   = nullptr;// optional [K] mask (1 = verified exact-zero reference column)
+    float             sink_cap        = 0.0f;   // optional bounded nullspace error-sinking cap |Delta_{r,c}| <= sink_cap * rms(W_r) (0 = off)
+    int64_t           sink_n_obs      = 0;      // observed calibration token count for this expert/slice
+    int64_t           sink_min_obs    = 256;    // minimum observations before dead-column error sinking is allowed
+    float             dead_row_eps    = 1e-6f;  // dead-row threshold for non-AITk row_w masking
+    uint64_t *        sink_count_out  = nullptr;// optional telemetry counter for sunk dead columns
     int               n_threads       = 0;
     const float *     row_w           = nullptr; // Optional [M] per-row output importance weights (diag(H_out) for MoE / 2D diag-A)
     int64_t           row_w_len       = 0;       // Safety length check (must equal M when row_w != nullptr)
@@ -72,6 +78,14 @@ struct ai4_v3_verify_stats {
     double  w_rel_rmse           = 0.0;
     double  w_min_cos            = 1.0;
     bool    used_weighted_verify = false;
+    // Diagnostics for a failed verify (V3 slab path): the row with the lowest unweighted / weighted cosine, its cosine,
+    // its norm relative to the median non-tiny row norm, and the first check that failed (static string, never null).
+    int64_t     worst_row          = -1;
+    double      worst_row_cos      = 1.0;
+    int64_t     worst_wrow         = -1;
+    double      worst_wrow_cos     = 1.0;
+    double      worst_row_rel_norm = 0.0;
+    const char * fail_reason       = "none";
 };
 
 // Precomputed FP64 Hessian-LDLQ plan (supports BOTH full H = X^T X and zero-storage diagonal imatrix h_I).
@@ -93,6 +107,7 @@ struct ai4_v3_hess_plan {
 
     // Per-128-chunk exact Schur complements S_ch [(K/128) * 128 * 128] in rotated column order
     std::vector<float> S_ch;
+    std::vector<double> S_512; // Conditional metrics before eliminating each group of four chunks (AIT5V only).
     std::vector<float> S_lam_max;          // [K/128] max eigenvalue of S_ch (for guaranteed MM-Viterbi descent)
     std::vector<float> intra_gain_db;      // [K/128] exact theoretical intra-128 sub-blk16 gain (dB)
     std::vector<float> intra_gain_blk8_db; // [K/128] exact theoretical intra-128 blk8 tile-LDLQ gain (dB)
@@ -156,6 +171,14 @@ bool ai4_v3_row_plan_row_weights(const ai4_v3_row_hess_plan & plan, std::vector<
 ggml_type ai4_v3_parse_type(const char * name);
 bool      ai4_v3_is_v3_type(ggml_type type);
 bool      ai4_v3_is_aitk_type(ggml_type type);
+// Single source of truth: true when positive diagonal row_w genuinely alters active-row quantization
+// (i.e. 16 rows share a slab scale). Independent per-row-scale formats (AIF25_V3/AIF35_V3/AIT4V/AIT5V/AI65NL/AI8H)
+// are mathematically scale-invariant to positive row_w[r] > 0; they benefit from full two-sided U_O row plans
+// (including v5 MoE shared full A) and use row_w only for dead-row masking.
+bool      ai4_v3_supports_row_w(ggml_type type);
+inline bool ai4_v3_row_w_is_scale_coupled(ggml_type type) {
+    return ai4_v3_supports_row_w(type);
+}
 inline bool ai4_v3_is_aitk_decode_type(ggml_type type) {
     return ai4_v3_is_aitk_type(type) || type == GGML_TYPE_AIT2P_U;
 }
@@ -165,8 +188,36 @@ inline bool ai4_v3_is_slab16_decode_type(ggml_type type) {
 int       ai4_v3_aitk_k(ggml_type type);
 int       ai4_v3_aitk_units(ggml_type type);
 uint32_t  ai4_v3_aitk_mul(ggml_type type);
+// CTAs in flight for the AITk GPU Viterbi. requested > 0 wins; else AI4_V3_AITK_CTA_CAP, else AI4_V3_AIT2_CTA_CAP (k=2 only),
+// else a per-k default: 256 for k=2, 164 for k=3, one CTA per SM for k=4/5 (AIT4 on RTX 3090: 82 CTAs 39.7 s vs 41 73.4 s
+// vs 256 48.0 s per 133M-param tensor, same output). Clamped to [1, 1024].
+int       ai4_v3_aitk_cta_cap(int kbits, int sm_count, int requested);
 int       ai4_v3_rot_size(ggml_type type, int64_t K);
 size_t    ai4_v3_tensor_nbytes(ggml_type type, int64_t M, int64_t K);
+
+// Clean-room conservative dead-neuron mask builder for ReLU^2 MoE experts.
+// Never masks any column unless n_obs >= min_obs AND H_down_diag[c] == 0.0 (strictly dead on calibration).
+// If W_up is provided, optionally requires ||W_up[c,:]||_2 < tau_w * median(||W_up||_2) when tau_w > 0.
+size_t ai4_v3_build_dead_neuron_mask(
+        const float * W_up, int64_t M_up, int64_t K_up,
+        const double * H_down_diag, int64_t K_down,
+        int64_t n_obs, int64_t min_obs,
+        std::vector<uint8_t> & mask_out,
+        double tau_w = 0.0);
+
+// Clean-room single orthogonal projection step for bounded dead-column nullspace error sinking:
+// Given rotated target y_orig [rb], current quantized rotated vector q_cur [rb], and dead pre-rotation
+// column mask dead_col [rb], projects residual (q_cur - y_orig) back via R^T onto dead columns ONLY,
+// clamps each Delta_j to [-abs_cap, +abs_cap], and returns y_new = y_orig + Delta_D * R_D^T.
+// Guarantees zero change on active columns and exact 0.0 calibration output drift when x_D == 0.
+bool ai4_v3_nullspace_sink_step_cpu(
+        const float * y_orig,
+        const float * q_cur,
+        int rb,
+        const uint8_t * dead_col,
+        float abs_cap,
+        float * y_new_out,
+        float * delta_out = nullptr);
 
 // Exact Hadamard rotation (sign-flip + normalized FWHT, rb = 128 or 256) on [M, K] row-major FP32.
 void ai4_v3_rotate_matrix_cpu(const float * W, float * Y, int64_t M, int64_t K, int rb, const float * pis_inv = nullptr);
@@ -177,6 +228,9 @@ bool ai4_v3_compute_pis(
         const float * W, int64_t M, int64_t K,
         const float * h_I_diag, const float * h_O_diag,
         float * pis_out);
+
+// Reference for input damping in the folded, pre-Walsh basis. Returns a negative value on invalid input.
+double ai4_v3_input_damp_reference(const double * diag, int64_t n, int64_t stride, bool bound, double * max_over_med = nullptr);
 
 // Legacy compatibility wrapper: exact FP64 Block Reverse Cholesky U_rot [K, K].
 bool ai4_v3_compute_ldlq_u_fp64(

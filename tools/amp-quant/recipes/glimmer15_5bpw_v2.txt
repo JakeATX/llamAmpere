@@ -1,0 +1,30 @@
+# Muse Glimmer 1.5-30B ~5.0 bpw Trellis v2 (DRAFT — finalize after inspecting fresh .ampcal sensitivity!)
+# Upgrades vs v1:
+#   - token_embd.weight in host RAM as untouched BF16 (0 B VRAM, 2.505 GiB RAM; load w/ --embd-host or -ot CPU)
+#   - ALL 52 attn_k/attn_v protected at AI8H
+#   - Early attn_gate/attn_output (L0-7) protected at AI8H
+#   - L2 and L4 ffn_down promoted to AI65NL (top Hessian outlier layers!)
+#   - Upper-half ffn_up (L32-39) and ffn_down (L32-51) sensitivity check candidates
+
+_norm\.weight$                                                               f32
+^token_embd\.weight$                                                         bf16
+^output\.weight$                                                             q8_0
+
+# All K/V projections (0.170 GiB total at AI8H): protect 1M recall
+^blk\.[0-9]+\.attn_[kv]\.weight$                                             ai8h
+
+# Full-attention layers (3,7,11,...,51): AI8H on Q/O/gate
+^blk\.(3|7|11|15|19|23|27|31|35|39|43|47|51)\.attn_(q|output|gate)\.weight$  ai8h
+
+# Early layers (0-7): protect attn_gate and attn_output at AI8H
+^blk\.[0-7]\.attn_(output|gate)\.weight$                                     ai8h
+
+# Remaining sliding-window layers: AI6.5NL on Q/O, S4G64 on gate
+^blk\.[0-9]+\.attn_(q|output)\.weight$                                       ai65nl
+^blk\.[0-9]+\.attn_gate\.weight$                                             s4g64
+
+# FFN down: promote L2, L4, edge (0,1,50,51), and full-attention layers to AI6.5NL
+^blk\.(0|1|2|3|4|7|11|15|19|23|27|31|35|39|43|47|50|51)\.ffn_down\.weight$   ai65nl
+
+# Remaining bulk FFN matrices: fast native S4G64 (4.25 bpw)
+^blk\.[0-9]+\.ffn_(gate|up|down)\.weight$                                    s4g64
