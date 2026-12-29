@@ -5,7 +5,8 @@
 // A draft layer in system memory makes every draft step several times slower, so:
 //   (1) every tensor of the draft layer is on the card, or the start says why it is not (or why there is no drafter);
 //   (2) a card preset keeps its context on 8 to 12 GB: the expert cache gives way, then the draft layer;
-//   (3) experts leave the card in whole layers, the count of tensors is that of the layers, and both are what the start printed.
+//   (3) experts leave the card in whole layers, the count of tensors is that of the layers, and both are what the start printed. Where the
+//       fit places layer by layer instead (it prints no such count), the layer at the edge may be split: one, not more.
 // Each case runs in its own process: a start leaves settings in the environment.
 //
 //   test-fit-placement          the standing set: each card size, each preset, each kind of file, one and four users
@@ -343,7 +344,8 @@ static void check(test_case & c) {
         c.error += string_format(" context %d instead of %d", n_ctx, ctx_preset);
     }
     // (3)
-    if (n_part > 0 || n_host != (n_whole + n_part)*per_layer) {
+    const int n_edge = says("MoE placement: partial: experts of ") ? 0 : 1;
+    if (n_part > n_edge || n_host < n_whole*per_layer || n_host - n_whole*per_layer > n_part*(per_layer - 1)) {
         c.error += string_format(" %d expert tensors in system memory are not %d whole layers of %d", n_host, n_whole, per_layer);
     }
     int said = 0;
