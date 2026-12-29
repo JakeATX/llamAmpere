@@ -423,7 +423,8 @@ uint32_t common_fit_ctx_binary_search(
     return best;
 }
 
-uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t step, const std::function<int64_t(uint32_t)> & left) {
+uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t step, const std::function<int64_t(uint32_t)> & left,
+        const std::function<bool(bool refined)> & enough) {
     step  = std::max<uint32_t>(1, step);
     n_min = std::max(step, (n_min + step - 1) / step * step);
     std::map<uint32_t, int64_t> seen;
@@ -436,7 +437,7 @@ uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t st
     uint32_t lo = 0;
     while (lo == 0) {
         const uint32_t n = std::max(n_min, hi / 2 / step * step);
-        if (n >= hi) {
+        if (n >= hi || (enough && enough(false))) {
             return 0;
         }
         if (at(n) >= 0) {
@@ -447,8 +448,17 @@ uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t st
     }
     // a cache grows evenly with the context: a second measurement below gives the bytes for each token, and with them the place to look
     const uint32_t lo2   = std::max(n_min, lo / 2 / step * step);
-    const double   slope = lo2 < lo && at(lo2) > at(lo) ? double(at(lo2) - at(lo)) / (lo - lo2) : 0.0;
-    return common_fit_ctx_binary_search(lo, hi, step, [&](uint32_t n) { return at(n) >= 0; }, /*hi_known_fail=*/true, [&](uint32_t n) -> int64_t {
+    const double   slope = lo2 < lo && !(enough && enough(false)) && at(lo2) > at(lo) ? double(at(lo2) - at(lo)) / (lo - lo2) : 0.0;
+    bool refined = false;
+    const auto fits = [&](uint32_t n) {
+        if (seen.count(n) == 0 && enough && enough(refined)) {
+            return false; // not measured: the best one so far stands
+        }
+        const bool ok = at(n) >= 0;
+        refined |= ok && n > lo;
+        return ok;
+    };
+    return common_fit_ctx_binary_search(lo, hi, step, fits, /*hi_known_fail=*/true, [&](uint32_t n) -> int64_t {
         const auto it = seen.find(n);
         if (it != seen.end() && it->second >= 0) {
             return it->second;
@@ -457,12 +467,13 @@ uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t st
     });
 }
 
-std::string common_fit_layers_off_text(uint32_t n_ctx, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep) {
+std::string common_fit_layers_off_text(uint32_t n_ctx, bool full, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep) {
     // the output layer counts as one, as in "offloaded 33/61 layers to GPU"
     const std::string what = n_layer > 0 && n_gpu_layers >= 0 && (uint32_t) n_gpu_layers <= n_layer
         ? string_format("only %d of %u layers fit on the GPU", n_gpu_layers, n_layer + 1)
         : std::string("a part of the layers does not fit on the GPU");
-    return string_format("fit: at -c %u %s: replies will be much slower. -c %u or less keeps all layers on the GPU\n", n_ctx, what.c_str(), n_ctx_keep);
+    return string_format("fit: at %s %u %s: replies will be much slower. -c %u or less keeps all layers on the GPU\n",
+            full ? "the full context of" : "-c", n_ctx, what.c_str(), n_ctx_keep);
 }
 
 struct common_moe_cache_fit_pool {

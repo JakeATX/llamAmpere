@@ -3558,6 +3558,7 @@ static void common_fit_warn_layers_off(
     const uint32_t n_slot = std::max<uint32_t>(1, cparams.n_seq_max);
     uint32_t keep   = 0;
     int      n_fits = 0;
+    bool     limited = false;
     {
         const struct restore_state {
             common_fit_kept_state   kept;
@@ -3607,14 +3608,20 @@ static void common_fit_warn_layers_off(
             }
             return common_fit_outcome_clean(o, n, asked.n_gpu_layers, common_fit_tbo_count(asked.tensor_buft_overrides)) ? (int64_t) bytes : -1;
         };
-        keep = common_fit_ctx_all_layers(n_ctx, 4096 * n_slot, 1024 * n_slot, left);
+        // one fit takes about 1 to 2 s: none is begun after 4 s when the search is past its first halving, and none after 8 s
+        keep = common_fit_ctx_all_layers(n_ctx, 4096 * n_slot, 1024 * n_slot, left, [&](bool refined) {
+            const bool stop = llama_time_us() - t0 > (refined ? 4000000 : 8000000);
+            limited |= stop;
+            return stop;
+        });
     }
-    COM_TRC("fit: largest context with all layers on the GPU: %u, %d fits in %.1f s\n", keep, n_fits, (llama_time_us() - t0) / 1e6);
+    COM_TRC("fit: largest context with all layers on the GPU: %u%s, %d fits in %.2f s\n", keep, limited ? " (time limit)" : "", n_fits,
+            (llama_time_us() - t0) / 1e6);
     if (keep == 0) {
         return;
     }
     const uint32_t n_layer = common_get_gguf_info(settled.model.path).n_layer;
-    COM_WRN("%s", common_fit_layers_off_text(n_ctx, mparams.n_gpu_layers, n_layer, keep).c_str());
+    COM_WRN("%s", common_fit_layers_off_text(n_ctx, asked.n_ctx == 0, mparams.n_gpu_layers, n_layer, keep).c_str());
 }
 
 // SJTAIL (Jake 11-28): Gemma 4 keeps its 50 SWA layers wholly in the SJ-KVaRN tail, so it defaults to a q8_0 tail

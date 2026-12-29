@@ -1621,10 +1621,25 @@ static void test_ctx_all_layers() {
         }
     }
     expect(run(9000, room + 1, 262144, 1024) == 0 && n_fits <= 8, "too large at every context: no number");
-    const std::string text = common_fit_layers_off_text(227328, 33, 60, 225280);
+    for (int most = 0; most <= 6; most++) { // stopped after so many measurements: a smaller context, never one that was not measured
+        int n = 0;
+        std::vector<uint32_t> good;
+        const uint32_t found = common_fit_ctx_all_layers(262144, 4096, 1024, [&](uint32_t c) -> int64_t {
+            n++;
+            const int64_t left = room - (6000ll << 20) - 61000ll * c;
+            if (left >= 0) {
+                good.push_back(c);
+            }
+            return left < 0 ? -1 : left;
+        }, [&](bool) { return n >= most; });
+        expect(n <= most, "no measurement after the limit");
+        expect(found == 0 ? good.empty() : found == *std::max_element(good.begin(), good.end()), "the best measured context is named");
+    }
+    expect(common_fit_layers_off_text(262144, true, 33, 60, 225280).find("at the full context of 262144 only 33") != std::string::npos, "-c 0 names no -c");
+    const std::string text = common_fit_layers_off_text(227328, false, 33, 60, 225280);
     expect(text == "fit: at -c 227328 only 33 of 61 layers fit on the GPU: replies will be much slower. -c 225280 or less keeps all layers on the GPU\n",
             "the line names the layers and the context");
-    expect(common_fit_layers_off_text(8192, -1, 60, 4096).find("a part of the layers") != std::string::npos, "no layer count: no numbers");
+    expect(common_fit_layers_off_text(8192, false, -1, 60, 4096).find("a part of the layers") != std::string::npos, "no layer count: no numbers");
 
     common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", "");
     common_fit_set_elastic_keep_mib("");

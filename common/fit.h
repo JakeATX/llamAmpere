@@ -163,10 +163,13 @@ uint32_t common_fit_ctx_binary_search(
 
 // The largest context below n_asked, in steps of step, at which every layer stays on the card. left(n): bytes left over there (0 and up),
 // negative: a layer had to leave. n_asked is known to be too large. 0 = no context from n_min on keeps them: the context is not the reason.
-uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t step, const std::function<int64_t(uint32_t)> & left);
+// enough(refined): asked before each further measurement, true = take the best context found so far; refined: the search is past its first halving.
+uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t step, const std::function<int64_t(uint32_t)> & left,
+        const std::function<bool(bool refined)> & enough = {});
 
-// The line for a start at n_ctx that left layers in system memory; n_ctx_keep: the largest context that keeps all of them on the card.
-std::string common_fit_layers_off_text(uint32_t n_ctx, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep);
+// The line for a start at n_ctx that left layers in system memory; n_ctx_keep: the largest context found that keeps all of them on the card;
+// full: n_ctx is the full context of -c 0, not a number the user gave.
+std::string common_fit_layers_off_text(uint32_t n_ctx, bool full, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep);
 
 // What the fit keeps between its runs beside the environment. A run that only answers a question puts it back.
 struct common_fit_kept_state {
