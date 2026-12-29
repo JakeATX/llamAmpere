@@ -10,7 +10,7 @@
 //   - Q: quantized to int8 per (query, head) row inside the kernel, softmax scale folded into the row scale;
 //   - QK^T on IMMA m16n8k32 s8 with int32 accumulation, dequantized by the outer product of the row/token scales;
 //   - online softmax in f32, P in f16, PV on f16 MMA m16n8k16 with f16 accumulation by default (V stays f16).
-// GGML_CUDA_FA_I8QK_PV16 and GGML_CUDA_FA_I8QK_KCB default to 1; =0 disables each (PV16=0 uses f32 P.V accumulation).
+// GGML_CUDA_FA_I8QK_KCB defaults to 1, =0 disables it. GGML_CUDA_FA_I8QK_PV16 defaults to 0 = f32 P.V accumulation; 1 = f16 sums, faster but wrong on long chats.
 // Opt-in variants (fattn-i8qk.cu, i8qk_modes): GGML_CUDA_FA_I8QK_QH=1 (Q scale per 128-dim half),
 // GGML_CUDA_FA_I8QK_Q2L=1 (two-limb Q), GGML_CUDA_FA_I8QK_KBLK=0|n (no K smoothing / block-frozen K offsets).
 // GGML_CUDA_FA_I8QK_FLAGCACHE=1 reuses read-only mask classes within one graph evaluation (main stream, outside capture).
