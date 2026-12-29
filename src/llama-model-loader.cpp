@@ -4311,11 +4311,18 @@ void llama_model_loader::keep_placed_merged_experts(int n_layer_all, int n_gpu_l
         const char * name = entry.second.tensor->name;
         return llama_moe_arena::role(name) == llama_moe_arena::ROLE_GATE_UP && llama_moe_arena::is_trunk_expert(name, moe_arena_layers);
     });
-    if (!merged) { return; }
     std::set<int> on_gpu, on_host;
     std::map<int, size_t> layer_bytes;
     expert_places(n_layer_all, n_gpu_layers, on_gpu, on_host, layer_bytes);
     if (on_gpu.empty() || on_host.empty()) { return; }
+    if (!merged) {
+        if (!no_alloc) {
+            LLAMA_LOG_INFO("%s: the expert arena keeps the experts of all %zu layers in host memory, also those of the %zu layers placed "
+                    "on the GPU; --moe-arena off (LLAMA_MOE_ARENA=off) keeps the placement\n", __func__,
+                    on_gpu.size() + on_host.size(), on_gpu.size());
+        }
+        return;
+    }
     moe_gpu_layers = std::move(on_gpu);
     if (!no_alloc) {
         LLAMA_LOG_INFO("%s: experts of %zu layers stay on the GPU as placed, the expert arena takes the other %zu\n", __func__,
