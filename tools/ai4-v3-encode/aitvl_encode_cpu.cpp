@@ -96,8 +96,9 @@ bool aitvl_cpu_encode_tensor_ex(
     const bool has_cw = aitvl_extract_col_weights(plan, K, col_w);
     const float * cw_base = has_cw ? col_w.data() : nullptr;
 
-    std::vector<float> row_s((size_t) K), x_rot((size_t) K), q_rot((size_t) K), cw_eff((size_t) K);
-    int keep2 = 64, keep3 = 64;
+    std::vector<float> row_s((size_t) K), x_rot((size_t) K), q_rot((size_t) K);
+    int keep175 = 64, keep2 = 64, keep3 = 64;
+    if (const char * e = std::getenv("AMP_AIT175V_KEEP")) { const int v = std::atoi(e); if (v > 0) keep175 = v; }
     if (const char * e = std::getenv("AMP_AIT2V_KEEP")) { const int v = std::atoi(e); if (v > 0) keep2 = v; }
     if (const char * e = std::getenv("AMP_AIT3V_KEEP")) { const int v = std::atoi(e); if (v > 0) keep3 = v; }
 
@@ -192,6 +193,18 @@ bool aitvl_cpu_encode_tensor_ex(
                     ok = ggml_ait35v_encode_ring_rotated_cpu(x_rot.data() + blk * R, R, cw ? (cw + blk * R) : nullptr, df, rw_p, q_rot.data() + blk * R);
                 }
                 d_row[r] = refit_w_f32(q_rot.data(), x_rot.data(), cw, K, df);
+            } else if (type == GGML_TYPE_AIT175V) {
+                const int n_blk = (int) (K / 256);
+                const size_t pay_b = (size_t) n_blk * AIT175V_BLOCK_BYTES;
+                uint32_t * tails = (uint32_t *) (slab + pay_b);
+                uint16_t * d_row = (uint16_t *) (slab + pay_b + AITVL_SLAB_ROWS * 4u);
+                const float rms = row_w_rms(x_rot.data(), cw, K);
+                if (rms <= 1e-12f) { d_row[r] = 0; tails[r] = 0; continue; }
+                uint16_t dh = aitvl_enc_f32_to_f16(rms * AIT175V_DEFAULT_UNIT);
+                if (!aitvl_enc_f16_fin(dh) || aitvl_enc_f16_to_f32(dh) <= 0.0f) dh = 0x0001u;
+                ok = ggml_ait175v_encode_row_rotated_cpu(x_rot.data(), K, cw, aitvl_enc_f16_to_f32(dh), keep175,
+                                                         slab, r, &tails[r], q_rot.data());
+                d_row[r] = refit_w_f16(q_rot.data(), x_rot.data(), cw, K, dh);
             }
             if (!ok) return false;
         }

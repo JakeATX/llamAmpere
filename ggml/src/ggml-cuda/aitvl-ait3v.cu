@@ -400,3 +400,152 @@ void ggml_cuda_ait3v_mul_mat_f32(
         }
     }
 }
+
+namespace ait3v_kern {
+
+// Fused, CUDA-graph-safe MoE MUL_MAT_ID kernel for R=512 (K=4096) and R=256 (K=768).
+template <int RING_K>
+static __global__ void __launch_bounds__(128, 4) k_ait3v_mmid(
+        const uint8_t * __restrict__ W_base, const int8_t * __restrict__ Xq_base,
+        const float * __restrict__ Xd_base, const float * __restrict__ Xs_base,
+        const uint8_t * __restrict__ ids_raw, float * __restrict__ Y_base,
+        int M, int K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t tok0, int64_t ids_nb0, int64_t ids_nb1,
+        int64_t y_nb1_f, int64_t y_nb2_f) {
+#if __CUDA_ARCH__ >= 800
+    using G = Geom3v<RING_K>;
+    const int slab = blockIdx.x;
+    if (slab * 16 >= M) return;
+    const int64_t s   = (int64_t) blockIdx.y;
+    const int64_t tok = tok0 + (int64_t) blockIdx.z;
+    float * Y_out = Y_base + tok * y_nb2_f + s * y_nb1_f;
+    const int32_t ex = *reinterpret_cast<const int32_t *>(ids_raw + tok * ids_nb1 + s * ids_nb0);
+    if (ex < 0 || ex >= n_expert) {
+        if (threadIdx.x < 16) Y_out[slab * 16 + threadIdx.x] = 0.0f;
+        return;
+    }
+    const int n_h256 = K >> 8;
+    const int64_t x_row = tok * ne11 + ((ne11 == 1) ? 0 : s);
+    const uint8_t * W  = W_base  + (size_t) ex * exp_bytes;
+    const int8_t  * Xq = Xq_base + x_row * K;
+    const float   * Xd = Xd_base + x_row * n_h256;
+    const float   * Xs = Xs_base + x_row * n_h256;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row = lane & 15, half = lane >> 4;
+    const int n_blk = K / RING_K;
+    const size_t pay_b  = (size_t) n_blk * (size_t) G::BLK_B;
+    const size_t slab_b = pay_b + 32u;
+    const uint8_t * slab_ptr = W + (size_t) slab * slab_b;
+    const __half * d_row = reinterpret_cast<const __half *>(slab_ptr + pay_b);
+    const uint32_t * xq_tok = reinterpret_cast<const uint32_t *>(Xq);
+
+    __shared__ __align__(16) uint8_t s_ring[2][G::SMEM_B];
+    const int w_loc = (RING_K == 512) ? warp : (warp & 1);
+    const int bg    = (RING_K == 512) ? 0    : (warp >> 1);
+    const int u     = (RING_K == 512) ? (half * 4 + w_loc) : (half * 2 + w_loc);
+    const int o_cwp = G::cw_word(row, (4 * u - 1) & (G::CW_WORDS - 1));
+    const int o_cw  = G::cw_word(row, 4 * u);
+    const int o_fw  = G::fw_word(row, 2 * u);
+    constexpr float neg_c = -AIT3V_CENTRE;
+
+    float acc = 0.0f;
+    int buf = 0;
+    if (n_blk > 0) { stage_blk_3v<RING_K>((uint32_t) __cvta_generic_to_shared(s_ring[0]), slab_ptr, tid); cp_commit(); }
+    for (int blk = 0; blk < n_blk; ++blk) {
+        const bool active = (RING_K == 512) || (bg == 0);
+        const int h_loc = (RING_K == 512) ? half : 0;
+        const int h_idx = blk * G::H_PER_BLK + h_loc;
+        const uint32_t * xq_u = xq_tok + (blk * RING_K + u * 64) / 4;
+        uint4 xa[2], xb[2];
+        if (active) {
+            xa[0] = __ldg(reinterpret_cast<const uint4 *>(xq_u + 0));
+            xb[0] = __ldg(reinterpret_cast<const uint4 *>(xq_u + 4));
+            xa[1] = __ldg(reinterpret_cast<const uint4 *>(xq_u + 8));
+            xb[1] = __ldg(reinterpret_cast<const uint4 *>(xq_u + 12));
+        }
+        const float xd = active ? __ldg(Xd + h_idx) : 0.0f;
+        const float c_corr = (active && w_loc == 0 && (RING_K == 512 || half == 0)) ? (__ldg(Xs + h_idx) * neg_c) : 0.0f;
+        cp_wait<0>(); __syncthreads();
+        if (blk + 1 < n_blk) {
+            stage_blk_3v<RING_K>((uint32_t) __cvta_generic_to_shared(s_ring[buf ^ 1]), slab_ptr + (size_t) (blk + 1) * G::BLK_B, tid);
+            cp_commit();
+        }
+        if (active) {
+            const uint32_t * img = reinterpret_cast<const uint32_t *>(s_ring[buf]);
+            const uint32_t w_prev = img[o_cwp];
+            const uint4 cw = *reinterpret_cast<const uint4 *>(img + o_cw);
+            const uint2 fw = *reinterpret_cast<const uint2 *>(img + o_fw);
+            int dp0 = 0, dp1 = 0;
+            #pragma unroll
+            for (int ph = 0; ph < 4; ++ph) {
+                const uint32_t xva = (ph==0)?xa[0].x:(ph==1)?xa[0].y:(ph==2)?xa[0].z:xa[0].w;
+                const uint32_t xvb = (ph==0)?xb[0].x:(ph==1)?xb[0].y:(ph==2)?xb[0].z:xb[0].w;
+                dp0 = dp4a_u8s8(decode_q_step(ph,     w_prev, cw.x, cw.y, fw.x), xva, dp0);
+                dp1 = dp4a_u8s8(decode_q_step(ph + 4, w_prev, cw.x, cw.y, fw.x), xvb, dp1);
+            }
+            #pragma unroll
+            for (int ph = 0; ph < 4; ++ph) {
+                const uint32_t xva = (ph==0)?xa[1].x:(ph==1)?xa[1].y:(ph==2)?xa[1].z:xa[1].w;
+                const uint32_t xvb = (ph==0)?xb[1].x:(ph==1)?xb[1].y:(ph==2)?xb[1].z:xb[1].w;
+                dp0 = dp4a_u8s8(decode_q_step(ph,     cw.y, cw.z, cw.w, fw.y), xva, dp0);
+                dp1 = dp4a_u8s8(decode_q_step(ph + 4, cw.y, cw.z, cw.w, fw.y), xvb, dp1);
+            }
+            acc += fmaf((float) (dp0 + dp1), xd, c_corr);
+        }
+        buf ^= 1;
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 16);
+    __syncthreads();
+    float * s_red = reinterpret_cast<float *>(s_ring);
+    if (half == 0) s_red[warp * 16 + row] = acc;
+    __syncthreads();
+    if (warp == 0 && half == 0) {
+        Y_out[slab * 16 + row] = __half2float(__ldg(d_row + row))
+                               * (s_red[row] + s_red[16 + row] + s_red[32 + row] + s_red[48 + row]);
+    }
+#endif
+}
+
+} // namespace ait3v_kern
+
+void ggml_cuda_ait3v_mul_mat_id_f32(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
+    GGML_ASSERT((M % 16) == 0 && (K % 256) == 0 && n_tok > 0 && n_used > 0 && ne11 > 0);
+    const bool r512 = (K % 512 == 0);
+    const int64_t n_h256 = K >> 8;
+    const int64_t n_x    = ne11 * n_tok;
+    const size_t xq_b = ((size_t) n_x * (size_t) K + 255u) & ~255u;
+    const size_t xd_b = ((size_t) n_x * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
+    GGML_ASSERT(scratch != nullptr && scratch_bytes >= xq_b + 2u * xd_b);
+
+    uint8_t * base = static_cast<uint8_t *>(scratch);
+    int8_t  * Xq   = reinterpret_cast<int8_t *>(base);
+    float   * Xd   = reinterpret_cast<float  *>(base + xq_b);
+    float   * Xs   = reinterpret_cast<float  *>(base + xq_b + xd_b);
+
+    for (int64_t y0 = 0; y0 < n_x; y0 += 65535) {
+        const int ny = (int) std::min<int64_t>(65535, n_x - y0);
+        ait3v_kern::k_prep_q8<<<dim3((unsigned) ((n_h256 + 3) / 4), (unsigned) ny), 128, 0, stream>>>(
+            X + y0 * K, Xq + y0 * K, Xd + y0 * n_h256, Xs + y0 * n_h256, (int) K);
+    }
+
+    const int n_slabs = (int) (M >> 4);
+    for (int64_t tok0 = 0; tok0 < n_tok; tok0 += 65535) {
+        const int nt = (int) std::min<int64_t>(65535, n_tok - tok0);
+        const dim3 g((unsigned) n_slabs, (unsigned) n_used, (unsigned) nt);
+        if (r512) {
+            ait3v_kern::k_ait3v_mmid<512><<<g, 128, 0, stream>>>(
+                W, Xq, Xd, Xs, ids_raw, Y, (int) M, (int) K, n_expert, exp_bytes,
+                ne11, tok0, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f);
+        } else {
+            ait3v_kern::k_ait3v_mmid<256><<<g, 128, 0, stream>>>(
+                W, Xq, Xd, Xs, ids_raw, Y, (int) M, (int) K, n_expert, exp_bytes,
+                ne11, tok0, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f);
+        }
+    }
+}

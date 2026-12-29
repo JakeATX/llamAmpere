@@ -5,6 +5,7 @@
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
+#include "ggml-aitvl.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-nvme.h"

@@ -551,3 +551,263 @@ void ggml_cuda_ait2v_mul_mat_f32(
         }
     }
 }
+
+namespace ait2v_kern {
+
+// Fused, CUDA-graph-safe MoE MUL_MAT_ID kernel for K % 256 == 0 (handles K=768, K=4096, etc.).
+template <int WARPS, int SPLIT_K>
+static __global__ void __launch_bounds__(WARPS * 32) k_ait2v_mmid_256(
+        const uint8_t * __restrict__ W_base, const int8_t * __restrict__ Xq_base,
+        const float * __restrict__ Xd_base, const float * __restrict__ Xs_base,
+        const uint8_t * __restrict__ ids_raw, float * __restrict__ Y_base,
+        int M, int K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t tok0, int64_t ids_nb0, int64_t ids_nb1,
+        int64_t y_nb1_f, int64_t y_nb2_f) {
+#if __CUDA_ARCH__ >= 800
+    const int64_t s   = (int64_t) blockIdx.y;
+    const int64_t tok = tok0 + (int64_t) blockIdx.z;
+    const int rows_per_cta = (WARPS / SPLIT_K) * 8;
+    const int row_base = blockIdx.x * rows_per_cta;
+    float * Y_out = Y_base + tok * y_nb2_f + s * y_nb1_f;
+    const int32_t ex = *reinterpret_cast<const int32_t *>(ids_raw + tok * ids_nb1 + s * ids_nb0);
+    if (ex < 0 || ex >= n_expert) {
+        if ((int) threadIdx.x < rows_per_cta) {
+            const int rr = row_base + (int) threadIdx.x;
+            if (rr < M) Y_out[rr] = 0.0f;
+        }
+        return;
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int grp = lane >> 2, t = lane & 3;
+    const int k_id = warp % SPLIT_K, r_grp = warp / SPLIT_K;
+    const int row = row_base + r_grp * 8 + grp;
+    if (row >= M) return;
+
+    const int n_h256 = K >> 8;
+    const int64_t x_row = tok * ne11 + ((ne11 == 1) ? 0 : s);
+    const uint8_t * W  = W_base  + (size_t) ex * exp_bytes;
+    const int8_t  * Xq = Xq_base + x_row * K;
+    const float   * Xd = Xd_base + x_row * n_h256;
+    const float   * Xs = Xs_base + x_row * n_h256;
+
+    const int slab  = row >> 4;
+    const int r_loc = row & 15;
+    const size_t pay_b  = (size_t) 16 * (size_t) (K >> 2);
+    const size_t slab_b = pay_b + 96u;
+    const uint8_t  * slab_ptr = W + (size_t) slab * slab_b;
+    const uint32_t * tails    = reinterpret_cast<const uint32_t *>(slab_ptr + pay_b);
+    const half     * d_row    = reinterpret_cast<const half     *>(slab_ptr + pay_b + 64u);
+    const uint4 * W_row = reinterpret_cast<const uint4 *>(slab_ptr + (size_t) r_loc * (size_t) (K >> 2));
+    const uint4 * X_all = reinterpret_cast<const uint4 *>(Xq);
+
+    const int per_k = (n_h256 + SPLIT_K - 1) / SPLIT_K;
+    const int b0 = k_id * per_k, b1 = min(n_h256, b0 + per_k);
+    const int lane0 = grp << 2, next_lane = lane0 | ((t + 1) & 3);
+    constexpr float NEG_C = -AIT2V_CENTRE;
+    float acc = 0.0f;
+
+    if (b0 < b1) {
+        uint32_t seam_word = 0u;
+        if (t == 3) {
+            seam_word = (b1 < n_h256)
+                ? __ldg(reinterpret_cast<const uint32_t *>(W_row + b1 * 4))
+                : __ldg(tails + r_loc);
+        }
+        uint4 wv = ld_cs_u4(W_row + b0 * 4 + t);
+        for (int b = b0; b < b1; ++b) {
+            const bool has_next = (b + 1 < b1);
+            uint4 wv_next;
+            if (has_next) wv_next = ld_cs_u4(W_row + (b + 1) * 4 + t);
+            const uint4 * Xb = X_all + b * 16 + t * 4;
+            const uint4 x0 = __ldg(Xb + 0), x1 = __ldg(Xb + 1), x2 = __ldg(Xb + 2), x3 = __ldg(Xb + 3);
+            int dp = 0;
+            dp = dp4a_u8s8(decode_q4(wv.x),                            x0.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.x, wv.y,  8)), x0.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.x, wv.y, 16)), x0.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.x, wv.y, 24)), x0.w, dp);
+            dp = dp4a_u8s8(decode_q4(wv.y),                            x1.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.y, wv.z,  8)), x1.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.y, wv.z, 16)), x1.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.y, wv.z, 24)), x1.w, dp);
+            dp = dp4a_u8s8(decode_q4(wv.z),                            x2.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.z, wv.w,  8)), x2.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.z, wv.w, 16)), x2.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.z, wv.w, 24)), x2.w, dp);
+            const uint32_t w_shfl  = __shfl_sync(0xFFFFFFFFu, wv.x, next_lane);
+            const uint32_t w_nxt0  = __shfl_sync(0xFFFFFFFFu, has_next ? wv_next.x : seam_word, lane0);
+            const uint32_t w_after = (t < 3) ? w_shfl : (has_next ? w_nxt0 : seam_word);
+            dp = dp4a_u8s8(decode_q4(wv.w),                               x3.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.w, w_after,  8)), x3.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.w, w_after, 16)), x3.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.w, w_after, 24)), x3.w, dp);
+            acc = fmaf((float) dp, __ldg(Xd + b), acc);
+            if (t == 0) acc = fmaf(__ldg(Xs + b), NEG_C, acc);
+            wv = wv_next;
+        }
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    __shared__ float s_p[WARPS / SPLIT_K][SPLIT_K][8];
+    if (t == 0) s_p[r_grp][k_id][grp] = acc;
+    __syncthreads();
+    if (k_id == 0 && t == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < SPLIT_K; ++k) tot += s_p[r_grp][k][grp];
+        Y_out[row] = tot * __half2float(__ldg(d_row + r_loc));
+    }
+#endif
+}
+
+template <int WARPS, int SPLIT_K>
+static __global__ void __launch_bounds__(WARPS * 32) k_ait2v_mmid_512(
+        const uint8_t * __restrict__ W_base, const int8_t * __restrict__ Xq_base,
+        const float * __restrict__ Xd_base, const float * __restrict__ Xs_base,
+        const uint8_t * __restrict__ ids_raw, float * __restrict__ Y_base,
+        int M, int K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t tok0, int64_t ids_nb0, int64_t ids_nb1,
+        int64_t y_nb1_f, int64_t y_nb2_f) {
+#if __CUDA_ARCH__ >= 800
+    const int64_t s   = (int64_t) blockIdx.y;
+    const int64_t tok = tok0 + (int64_t) blockIdx.z;
+    const int rows_per_cta = (WARPS / SPLIT_K) * 4;
+    const int row_base = blockIdx.x * rows_per_cta;
+    float * Y_out = Y_base + tok * y_nb2_f + s * y_nb1_f;
+    const int32_t ex = *reinterpret_cast<const int32_t *>(ids_raw + tok * ids_nb1 + s * ids_nb0);
+    if (ex < 0 || ex >= n_expert) {
+        if ((int) threadIdx.x < rows_per_cta) {
+            const int rr = row_base + (int) threadIdx.x;
+            if (rr < M) Y_out[rr] = 0.0f;
+        }
+        return;
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int grp = lane >> 3, t = lane & 7;
+    const int k_id = warp % SPLIT_K, r_grp = warp / SPLIT_K;
+    const int row = row_base + r_grp * 4 + grp;
+    if (row >= M) return;
+
+    const int n_blk  = K >> 9;
+    const int n_h256 = K >> 8;
+    const int64_t x_row = tok * ne11 + ((ne11 == 1) ? 0 : s);
+    const uint8_t * W  = W_base  + (size_t) ex * exp_bytes;
+    const int8_t  * Xq = Xq_base + x_row * K;
+    const float   * Xd = Xd_base + x_row * n_h256;
+    const float   * Xs = Xs_base + x_row * n_h256;
+
+    const int slab  = row >> 4;
+    const int r_loc = row & 15;
+    const size_t pay_b  = (size_t) 16 * (size_t) (K >> 2);
+    const size_t slab_b = pay_b + 96u;
+    const uint8_t  * slab_ptr = W + (size_t) slab * slab_b;
+    const uint32_t * tails    = reinterpret_cast<const uint32_t *>(slab_ptr + pay_b);
+    const half     * d_row    = reinterpret_cast<const half     *>(slab_ptr + pay_b + 64u);
+    const uint4 * W_row = reinterpret_cast<const uint4 *>(slab_ptr + (size_t) r_loc * (size_t) (K >> 2));
+    const uint4 * X_all = reinterpret_cast<const uint4 *>(Xq);
+
+    const int per_k = (n_blk + SPLIT_K - 1) / SPLIT_K;
+    const int b0 = k_id * per_k, b1 = min(n_blk, b0 + per_k);
+    const int lane0 = grp << 3, next_lane = lane0 | ((t + 1) & 7);
+    constexpr float NEG_C = -AIT2V_CENTRE;
+    float acc = 0.0f;
+
+    if (b0 < b1) {
+        uint32_t seam_word = 0u;
+        if (t == 7) {
+            seam_word = (b1 < n_blk)
+                ? __ldg(reinterpret_cast<const uint32_t *>(W_row + b1 * 8))
+                : __ldg(tails + r_loc);
+        }
+        uint4 wv = ld_cs_u4(W_row + b0 * 8 + t);
+        for (int b = b0; b < b1; ++b) {
+            const bool has_next = (b + 1 < b1);
+            uint4 wv_next;
+            if (has_next) wv_next = ld_cs_u4(W_row + (b + 1) * 8 + t);
+            const uint4 * Xb = X_all + b * 32 + t * 4;
+            const uint4 x0 = __ldg(Xb + 0), x1 = __ldg(Xb + 1), x2 = __ldg(Xb + 2), x3 = __ldg(Xb + 3);
+            int dp = 0;
+            dp = dp4a_u8s8(decode_q4(wv.x),                            x0.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.x, wv.y,  8)), x0.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.x, wv.y, 16)), x0.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.x, wv.y, 24)), x0.w, dp);
+            dp = dp4a_u8s8(decode_q4(wv.y),                            x1.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.y, wv.z,  8)), x1.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.y, wv.z, 16)), x1.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.y, wv.z, 24)), x1.w, dp);
+            dp = dp4a_u8s8(decode_q4(wv.z),                            x2.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.z, wv.w,  8)), x2.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.z, wv.w, 16)), x2.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.z, wv.w, 24)), x2.w, dp);
+            const uint32_t w_shfl  = __shfl_sync(0xFFFFFFFFu, wv.x, next_lane);
+            const uint32_t w_nxt0  = __shfl_sync(0xFFFFFFFFu, has_next ? wv_next.x : seam_word, lane0);
+            const uint32_t w_after = (t < 7) ? w_shfl : (has_next ? w_nxt0 : seam_word);
+            dp = dp4a_u8s8(decode_q4(wv.w),                               x3.x, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.w, w_after,  8)), x3.y, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.w, w_after, 16)), x3.z, dp);
+            dp = dp4a_u8s8(decode_q4(__funnelshift_r(wv.w, w_after, 24)), x3.w, dp);
+            const int hi = b * 2 + (t >> 2);
+            acc = fmaf((float) dp, __ldg(Xd + hi), acc);
+            if ((t & 3) == 0 && hi < n_h256) acc = fmaf(__ldg(Xs + hi), NEG_C, acc);
+            wv = wv_next;
+        }
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    __shared__ float s_p[WARPS / SPLIT_K][SPLIT_K][4];
+    if (t == 0) s_p[r_grp][k_id][grp] = acc;
+    __syncthreads();
+    if (k_id == 0 && t == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < SPLIT_K; ++k) tot += s_p[r_grp][k][grp];
+        Y_out[row] = tot * __half2float(__ldg(d_row + r_loc));
+    }
+#endif
+}
+
+} // namespace ait2v_kern
+
+void ggml_cuda_ait2v_mul_mat_id_f32(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
+    GGML_ASSERT((M % 16) == 0 && (K % 256) == 0 && n_tok > 0 && n_used > 0 && ne11 > 0);
+    const int64_t n_h256 = K >> 8;
+    const int64_t n_x    = ne11 * n_tok;
+    const size_t xq_b = ((size_t) n_x * (size_t) K + 255u) & ~255u;
+    const size_t xd_b = ((size_t) n_x * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
+    GGML_ASSERT(scratch != nullptr && scratch_bytes >= xq_b + 2u * xd_b);
+
+    uint8_t * base = static_cast<uint8_t *>(scratch);
+    int8_t  * Xq   = reinterpret_cast<int8_t *>(base);
+    float   * Xd   = reinterpret_cast<float  *>(base + xq_b);
+    float   * Xs   = reinterpret_cast<float  *>(base + xq_b + xd_b);
+
+    for (int64_t y0 = 0; y0 < n_x; y0 += 65535) {
+        const int ny = (int) std::min<int64_t>(65535, n_x - y0);
+        const dim3 pg((unsigned) ((n_h256 + 3) / 4), (unsigned) ny);
+        ait2v_kern::k_prep_h256_f32_q8<<<pg, 128, 0, stream>>>(
+            X + y0 * K, Xq + y0 * K, Xd + y0 * n_h256, Xs + y0 * n_h256, (int) K);
+    }
+
+    constexpr int WARPS = 4, SPLIT_K = 2;
+    for (int64_t tok0 = 0; tok0 < n_tok; tok0 += 65535) {
+        const int nt = (int) std::min<int64_t>(65535, n_tok - tok0);
+        if ((K & 511) == 0) {
+            const int rows_per_cta = (WARPS / SPLIT_K) * 4;
+            const dim3 g((unsigned) ((M + rows_per_cta - 1) / rows_per_cta), (unsigned) n_used, (unsigned) nt);
+            ait2v_kern::k_ait2v_mmid_512<WARPS, SPLIT_K><<<g, WARPS * 32, 0, stream>>>(
+                W, Xq, Xd, Xs, ids_raw, Y, (int) M, (int) K, n_expert, exp_bytes,
+                ne11, tok0, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f);
+        } else {
+            const int rows_per_cta = (WARPS / SPLIT_K) * 8;
+            const dim3 g((unsigned) ((M + rows_per_cta - 1) / rows_per_cta), (unsigned) n_used, (unsigned) nt);
+            ait2v_kern::k_ait2v_mmid_256<WARPS, SPLIT_K><<<g, WARPS * 32, 0, stream>>>(
+                W, Xq, Xd, Xs, ids_raw, Y, (int) M, (int) K, n_expert, exp_bytes,
+                ne11, tok0, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f);
+        }
+    }
+}

@@ -69,6 +69,12 @@ bool ggml_aitvl_validate_data(enum ggml_type type, const void * data, size_t nby
             for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
                 if (!isfinite(df[r])) return false;
             }
+        } else if (type == GGML_TYPE_AIT175V) {
+            const size_t pay_b = (size_t) (K / 256) * AIT175V_BLOCK_BYTES;
+            const uint16_t * dh = (const uint16_t *) (slab + pay_b + AITVL_SLAB_ROWS * 4u);
+            for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
+                if (!aitvl_f16_finite(dh[r])) return false;
+            }
         } else {
             return false;
         }
@@ -200,6 +206,35 @@ bool ggml_aitvl_dequantize_slab_rotated(enum ggml_type type, const void * data, 
                     ait35v_decode_pair_c(rw, p, AIT35V_L_BITS, R, &q0, &q1);
                     out[blk * R + 2 * p + 0] = d * ((float) q0 - AIT35V_CENTRE);
                     out[blk * R + 2 * p + 1] = d * ((float) q1 - AIT35V_CENTRE);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (type == GGML_TYPE_AIT175V) {
+        const int n_blk = (int) (K / 256);
+        const size_t pay_b = (size_t) n_blk * AIT175V_BLOCK_BYTES;
+        const uint32_t * tails = (const uint32_t *) (slab + pay_b);
+        const uint16_t * d_row = (const uint16_t *) (slab + pay_b + AITVL_SLAB_ROWS * 4u);
+        for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
+            const float d = aitvl_f16_to_f32(d_row[r]);
+            float * out = y_rot + (size_t) r * (size_t) K;
+            for (int blk = 0; blk < n_blk; ++blk) {
+                const uint8_t  * bp = slab + (size_t) blk * AIT175V_BLOCK_BYTES;
+                const uint32_t * cw = (const uint32_t *) bp;
+                const uint32_t * fw = (const uint32_t *) (bp + AIT175V_COARSE_BYTES);
+                uint32_t cw6[6], fw8[8];
+                for (int w = 0; w < 6; ++w) cw6[w] = cw[w * AITVL_SLAB_ROWS + r];
+                for (int w = 0; w < 8; ++w) fw8[w] = fw[w * AITVL_SLAB_ROWS + r];
+                const uint32_t nxt = (blk + 1 < n_blk)
+                    ? ((const uint32_t *) (bp + AIT175V_BLOCK_BYTES))[r]
+                    : tails[r];
+                for (int s = 0; s < 64; ++s) {
+                    const uint32_t q4 = ait175v_decode_q4_c(cw6, nxt, fw8, s);
+                    for (int l = 0; l < 4; ++l) {
+                        out[blk * 256 + s * 4 + l] = d * ((float) ((q4 >> (8 * l)) & 0xFFu) - AIT175V_CENTRE);
+                    }
                 }
             }
         }
@@ -399,7 +434,7 @@ bool ggml_ait25v_encode_ring_rotated_cpu(
     const int mid = n_steps / 2;
 
     for (int pass = 0; pass < 2; ++pass) {
-        const int roll = (pass == 0) ? mid : 0;
+        const int roll = mid;
         for (int s = 0; s < S; ++s) dp_cur[s] = (pass == 0 || s == (int) anchor) ? 0.0f : 1e30f;
 
         for (int t = 0; t < n_steps; ++t) {
@@ -414,31 +449,34 @@ bool ggml_ait25v_encode_ring_rotated_cpu(
                 e0[q] = w0 * d0 * d0;
                 e1[q] = w1 * d1 * d1;
             }
-            for (int ns = 0; ns < S; ++ns) dp_nxt[ns] = 1e30f;
             uint8_t * btr = bt + (size_t) t * (size_t) S;
-            for (int ps = 0; ps < S; ++ps) {
-                const float base = dp_cur[ps];
-                if (base >= 1e29f) continue;
-                const uint32_t st_sh = ((uint32_t) ps << 5) & MASK;
-                for (int sym = 0; sym < 32; ++sym) {
-                    const uint32_t full = st_sh | (uint32_t) sym;
-                    const uint32_t p = full * AIT25V_K_MULT;
-                    const uint32_t s4 = p - 15u * ((p >> 4) & 0x0F0F0F0Fu);
+            for (int ns = 0; ns < S; ++ns) {
+                const int base = (ns << 5) & (S - 1);
+                const uint32_t edge_hi = (uint32_t) ns << 5;
+                float best = 1e30f;
+                int best_p = 0;
+                for (int p = 0; p < 32; ++p) {
+                    const float prev_c = dp_cur[base | p];
+                    if (prev_c >= 1e29f) continue;
+                    const uint32_t full = (edge_hi | (uint32_t) p) & MASK;
+                    const uint32_t prod = full * AIT25V_K_MULT;
+                    const uint32_t s4 = prod - 15u * ((prod >> 4) & 0x0F0F0F0Fu);
                     const int q0 = (int) (s4 & 0xFFu) + (int) ((s4 >> 8) & 0xFFu);
                     const int q1 = (int) ((s4 >> 16) & 0xFFu) + (int) (s4 >> 24);
-                    const float c = base + e0[q0] + e1[q1];
-                    const int ns = (int) (full & (uint32_t) (S - 1));
-                    if (c < dp_nxt[ns]) {
-                        dp_nxt[ns] = c;
-                        btr[ns] = (uint8_t) ((ps >> (L - 10)) & 0x1Fu); // wait: store full prev via high bits?
+                    const float c = prev_c + e0[q0] + e1[q1];
+                    if (c < best) {
+                        best = c;
+                        best_p = p;
                     }
                 }
+                dp_nxt[ns] = best;
+                btr[ns] = (uint8_t) best_p;
             }
-            // Note: prev_state = (ps_hi5 << (L-5)) | (ns >> 5).
             float * tmp = dp_cur; dp_cur = dp_nxt; dp_nxt = tmp;
         }
 
-        // Backtrack
+        // Backtrack: state s holds bits [st*5-6 .. st*5+4], so sym[st] = (s >> 6) & 31 and
+        // prev_state = ((s << 5) & (S-1)) | bt[t*S + s].
         int best_s = (pass == 0) ? 0 : (int) anchor;
         if (pass == 0) {
             for (int s = 1; s < S; ++s) if (dp_cur[s] < dp_cur[best_s]) best_s = s;
@@ -446,10 +484,10 @@ bool ggml_ait25v_encode_ring_rotated_cpu(
         int cur = best_s;
         for (int t = n_steps - 1; t >= 0; --t) {
             const int st = (t + roll) % n_steps;
-            const uint8_t hi5 = bt[(size_t) t * (size_t) S + (size_t) cur];
-            if (pass == 0 && t == mid - 1) anchor = (uint32_t) cur;
-            syms[st] = (uint8_t) (cur & 31);
-            cur = ((int) hi5 << (L - 10)) | (cur >> 5);
+            if (pass == 0 && t == n_steps - 1) anchor = (uint32_t) cur;
+            const uint8_t p = bt[(size_t) t * (size_t) S + (size_t) cur];
+            syms[st] = (uint8_t) ((cur >> 6) & 31);
+            cur = ((cur << 5) & (S - 1)) | (int) p;
         }
     }
 
@@ -723,6 +761,133 @@ bool ggml_ait35v_encode_ring_rotated_cpu(
     return true;
 }
 
+// AIT1.75V (IH3_4BIT_D16, gen_id=0, L=20) backward-stepping linear-stream beam Viterbi.
+// Shared packed layout matches GPU exact-Viterbi encoder identically (bit 0..16 in W_tail).
+bool ggml_ait175v_encode_row_rotated_cpu(
+        const float * x_rot, int64_t K, const float * col_w, float d_f32, int keep,
+        uint8_t * out_w_pay_base, int r_in, uint32_t * out_tail, float * out_q) {
+    if (!x_rot || !out_w_pay_base || !out_tail || K <= 0 || (K % 256) != 0 || r_in < 0 || r_in >= AITVL_SLAB_ROWS) {
+        return false;
+    }
+    if (keep <= 0) keep = 128;
+    const int n_blk   = (int) (K / 256);
+    const int n_steps = (int) (K / 4);
+    const uint32_t mask_g = (1u << (AIT175V_L_BITS - 3)) - 1u; // 17 bits
+    const float hd = 0.5f * (float) AIT175V_DELTA * d_f32;
+
+    aitvl_slot_t * beam  = (aitvl_slot_t *) malloc((size_t) keep * sizeof(aitvl_slot_t));
+    aitvl_cand_t * cands = (aitvl_cand_t *) malloc((size_t) keep * 8u * sizeof(aitvl_cand_t));
+    uint32_t * hist_s    = (uint32_t *) malloc((size_t) n_steps * (size_t) keep * sizeof(uint32_t));
+    int32_t  * hist_p    = (int32_t  *) malloc((size_t) n_steps * (size_t) keep * sizeof(int32_t));
+    if (!beam || !cands || !hist_s || !hist_p) {
+        free(beam); free(cands); free(hist_s); free(hist_p);
+        return false;
+    }
+
+    const int n_seed = (keep < 16) ? keep : 16;
+    uint32_t init_g[16];
+    for (int i = 0; i < n_seed; ++i) {
+        beam[i].cost = 0.0f;
+        beam[i].g    = (uint32_t) (i * 0x1111u) & mask_g;
+        init_g[i]    = beam[i].g;
+    }
+    int n_beam = n_seed;
+
+    for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
+        const int s = (n_steps - 1) - step_idx;
+        const float y0 = x_rot[4 * s + 0], y1 = x_rot[4 * s + 1], y2 = x_rot[4 * s + 2], y3 = x_rot[4 * s + 3];
+        const float w0 = col_w ? col_w[4 * s + 0] : 1.0f;
+        const float w1 = col_w ? col_w[4 * s + 1] : 1.0f;
+        const float w2 = col_w ? col_w[4 * s + 2] : 1.0f;
+        const float w3 = col_w ? col_w[4 * s + 3] : 1.0f;
+
+        int n_cand = 0;
+        for (int bi = 0; bi < n_beam; ++bi) {
+            const float base = beam[bi].cost;
+            const uint32_t st_sh = beam[bi].g << 3;
+            for (int sym = 0; sym < 8; ++sym) {
+                const uint32_t st = (st_sh | (uint32_t) sym) & AIT175V_MASK;
+                const uint32_t q4 = ait175v_coarse_q4_c(st);
+                const float e0 = fabsf(y0 - ((float) ( q4        & 0xFFu) - AIT175V_COARSE_CTR) * d_f32) - hd;
+                const float e1 = fabsf(y1 - ((float) ((q4 >>  8) & 0xFFu) - AIT175V_COARSE_CTR) * d_f32) - hd;
+                const float e2 = fabsf(y2 - ((float) ((q4 >> 16) & 0xFFu) - AIT175V_COARSE_CTR) * d_f32) - hd;
+                const float e3 = fabsf(y3 - ((float) ((q4 >> 24) & 0xFFu) - AIT175V_COARSE_CTR) * d_f32) - hd;
+                cands[n_cand].cost = base + w0 * e0 * e0 + w1 * e1 * e1 + w2 * e2 * e2 + w3 * e3 * e3;
+                cands[n_cand].s    = (uint32_t) sym;
+                cands[n_cand].g    = st & mask_g;
+                cands[n_cand].prev = bi;
+                ++n_cand;
+            }
+        }
+        qsort(cands, (size_t) n_cand, sizeof(aitvl_cand_t), aitvl_cmp_g_cost);
+        int n_uniq = 0;
+        for (int i = 0; i < n_cand; ++i) {
+            if (n_uniq > 0 && cands[i].g == cands[n_uniq - 1].g) continue;
+            cands[n_uniq++] = cands[i];
+        }
+        qsort(cands, (size_t) n_uniq, sizeof(aitvl_cand_t), aitvl_cmp_cost);
+        const int new_beam = (n_uniq < keep) ? n_uniq : keep;
+        for (int i = 0; i < new_beam; ++i) {
+            beam[i].cost = cands[i].cost;
+            beam[i].g    = cands[i].g;
+            hist_s[(size_t) step_idx * (size_t) keep + (size_t) i] = cands[i].s;
+            hist_p[(size_t) step_idx * (size_t) keep + (size_t) i] = cands[i].prev;
+        }
+        n_beam = new_beam;
+    }
+
+    int cur = 0;
+    uint32_t cw[6] = { 0, 0, 0, 0, 0, 0 };
+    for (int s = 0; s < n_steps; ++s) {
+        const int step_idx = (n_steps - 1) - s;
+        const uint32_t sym = hist_s[(size_t) step_idx * (size_t) keep + (size_t) cur] & 7u;
+        cur = hist_p[(size_t) step_idx * (size_t) keep + (size_t) cur];
+        const int blk = s >> 6, ls = s & 63, bit = ls * 3, wi = bit >> 5, sh = bit & 31;
+        cw[wi] |= (sym << sh);
+        if (sh > 29 && wi + 1 < 6) cw[wi + 1] |= (sym >> (32 - sh));
+        if (ls == 63) {
+            uint32_t * cw_out = (uint32_t *) (out_w_pay_base + (size_t) blk * AIT175V_BLOCK_BYTES);
+            for (int w = 0; w < 6; ++w) {
+                cw_out[w * AITVL_SLAB_ROWS + r_in] = cw[w];
+                cw[w] = 0u;
+            }
+        }
+    }
+    *out_tail = init_g[(cur >= 0 && cur < n_seed) ? cur : 0] & mask_g;
+
+    for (int blk = 0; blk < n_blk; ++blk) {
+        uint8_t * bp = out_w_pay_base + (size_t) blk * AIT175V_BLOCK_BYTES;
+        const uint32_t * cw_in = (const uint32_t *) bp;
+        uint32_t * fw_out = (uint32_t *) (bp + AIT175V_COARSE_BYTES);
+        uint32_t cw6[6];
+        for (int w = 0; w < 6; ++w) cw6[w] = cw_in[w * AITVL_SLAB_ROWS + r_in];
+        const uint32_t nxt = (blk + 1 < n_blk)
+            ? ((const uint32_t *) (bp + AIT175V_BLOCK_BYTES))[r_in]
+            : *out_tail;
+        uint32_t fw8[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        for (int ls = 0; ls < 64; ++ls) {
+            const uint32_t st = ait175v_lin_state_c(cw6, nxt, ls);
+            const uint32_t c4 = ait175v_coarse_q4_c(st);
+            const int m = ls & 7, fi = ls >> 3, base_k = blk * 256 + ls * 4;
+            uint32_t fm = 0u;
+            for (int l = 0; l < 4; ++l) {
+                const float cq = ((float) ((c4 >> (8 * l)) & 0xFFu) - AIT175V_COARSE_CTR) * d_f32;
+                const int fbit = (x_rot[base_k + l] >= cq) ? 1 : 0;
+                if (fbit) fm |= (1u << (8 * l));
+                if (out_q) {
+                    const float qv = (float) (((c4 >> (8 * l)) & 0xFFu) + (uint32_t) fbit * AIT175V_DELTA) - AIT175V_CENTRE;
+                    out_q[base_k + l] = qv;
+                }
+            }
+            fw8[fi] |= (fm << m);
+        }
+        for (int w = 0; w < 8; ++w) fw_out[w * AITVL_SLAB_ROWS + r_in] = fw8[w];
+    }
+
+    free(beam); free(cands); free(hist_s); free(hist_p);
+    return true;
+}
+
 // =================================================================================================
 // Slab & Chunk Reference Quantizers (ggml_quantize_chunk hooks)
 // =================================================================================================
@@ -835,6 +1000,17 @@ bool ggml_aitvl_quantize_slab_cpu(
                 ok = ggml_ait35v_encode_ring_rotated_cpu(x_rot + blk * R, R, NULL, df, rw, q_rot + blk * R);
             }
             d_row[r] = aitvl_refit_scale_f32(q_rot, x_rot, K, df);
+        } else if (type == GGML_TYPE_AIT175V) {
+            const int n_blk = (int) (K / 256);
+            const size_t pay_b = (size_t) n_blk * AIT175V_BLOCK_BYTES;
+            uint32_t * tails = (uint32_t *) (slab + pay_b);
+            uint16_t * d_row = (uint16_t *) (slab + pay_b + AITVL_SLAB_ROWS * 4u);
+            const float rms = aitvl_row_rms(x_rot, K);
+            if (rms <= 1e-12f) { d_row[r] = 0; tails[r] = 0; continue; }
+            uint16_t dh = aitvl_f32_to_f16(rms * AIT175V_DEFAULT_UNIT);
+            if (!aitvl_f16_finite(dh) || aitvl_f16_to_f32(dh) <= 0.0f) dh = 0x0001u;
+            ok = ggml_ait175v_encode_row_rotated_cpu(x_rot, K, NULL, aitvl_f16_to_f32(dh), 64, slab, r, &tails[r], q_rot);
+            d_row[r] = aitvl_refit_scale_f16(q_rot, x_rot, K, dh);
         } else {
             ok = false;
         }
@@ -864,4 +1040,5 @@ static size_t aitvl_quantize_chunk(enum ggml_type type, const float * src, void 
 size_t quantize_ait2v (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT2V,  src, dst, nrows, n_per_row); }
 size_t quantize_ait25v(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT25V, src, dst, nrows, n_per_row); }
 size_t quantize_ait3v (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT3V,  src, dst, nrows, n_per_row); }
-size_t quantize_ait35v(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT35V, src, dst, nrows, n_per_row); }
+size_t quantize_ait35v (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT35V,  src, dst, nrows, n_per_row); }
+size_t quantize_ait175v(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT175V, src, dst, nrows, n_per_row); }

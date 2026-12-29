@@ -49,6 +49,7 @@ ggml_type ai4_v3_parse_type(const char * name) {
         strcasecmp(name, "ait5v") == 0)                                              return GGML_TYPE_AIT5V_U2_512;
     if (strcasecmp(name, "ait4v_u2_512") == 0 || strcasecmp(name, "ait4vu2_512") == 0 ||
         strcasecmp(name, "ait4v") == 0)                                              return GGML_TYPE_AIT4V_U2_512;
+    if (strcasecmp(name, "ait175v") == 0 || strcasecmp(name, "ait1.75v") == 0)       return GGML_TYPE_AIT175V;
     if (strcasecmp(name, "ait2v") == 0)                                              return GGML_TYPE_AIT2V;
     if (strcasecmp(name, "ait25v") == 0 || strcasecmp(name, "ait2.5v") == 0)         return GGML_TYPE_AIT25V;
     if (strcasecmp(name, "ait3v") == 0)                                              return GGML_TYPE_AIT3V;

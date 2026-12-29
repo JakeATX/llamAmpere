@@ -1,4 +1,5 @@
-// Poisoned-tail CPU + CUDA parity & encoder roundtrip verifier for AIT2V / AIT25V / AIT3V / AIT35V.
+// Poisoned-tail CPU + CUDA parity, fused MUL_MAT_ID, CUDA graph capture & encoder roundtrip verifier
+// for AIT175V / AIT2V / AIT25V / AIT3V / AIT35V.
 #include "ai4_v3_encode.h"
 #include "aitvl_encode.h"
 #include "ggml-aitvl.h"
@@ -136,10 +137,11 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
         float         * Yd = reinterpret_cast<float *>(dYg + GUARD);
 
         switch (type) {
-            case GGML_TYPE_AIT2V:  ggml_cuda_ait2v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT25V: ggml_cuda_ait25v_mul_mat_f32(Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT3V:  ggml_cuda_ait3v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT35V: ggml_cuda_ait35v_mul_mat_f32(Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_f32(Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_f32  (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
             default: break;
         }
         ck(cudaGetLastError(), "launch");
@@ -167,6 +169,125 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
     return all_ok;
 }
 
+static bool test_mmid_format(enum ggml_type type, const char * name, int K) {
+    const int M = 64, n_expert = 4, n_used = 3, n_tok = 4, ne11 = 1;
+    constexpr size_t GUARD = 4096;
+    const size_t exp_b = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    const size_t wb = exp_b * (size_t) n_expert;
+
+    std::mt19937 rng(20261229u + (uint32_t) type * 197u + (uint32_t) K);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+    std::vector<uint8_t> hW(wb);
+    for (auto & v : hW) v = (uint8_t) rng();
+    // Ensure all FP16/FP32 scales are finite small numbers.
+    for (int ex = 0; ex < n_expert; ++ex) {
+        uint8_t * eptr = hW.data() + (size_t) ex * exp_b;
+        for (int g = 0; g < M / 16; ++g) {
+            uint8_t * sl = eptr + (size_t) g * ggml_aitvl_slab_nbytes(type, K);
+            if (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) {
+                const size_t pay = (type == GGML_TYPE_AIT175V) ? (size_t) (K / 256) * AIT175V_BLOCK_BYTES : (size_t) 16 * (K / 4);
+                uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay + 64u);
+                for (int r = 0; r < 16; ++r) dh[r] = 0x2800u; // ~0.03125
+            } else if (type == GGML_TYPE_AIT25V) {
+                const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
+                const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+                uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay);
+                for (int i = 0; i < 16 * n_seg; ++i) dh[i] = 0x2800u;
+            } else if (type == GGML_TYPE_AIT3V) {
+                const int R = ggml_aitvl_ring_k(K);
+                const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
+                uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay);
+                for (int r = 0; r < 16; ++r) dh[r] = 0x2800u;
+            } else if (type == GGML_TYPE_AIT35V) {
+                const int R = ggml_aitvl_ring_k(K);
+                const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+                float * df = reinterpret_cast<float *>(sl + pay);
+                for (int r = 0; r < 16; ++r) df[r] = 0.03125f;
+            }
+        }
+    }
+
+    std::vector<float> X((size_t) n_tok * ne11 * K);
+    for (auto & v : X) v = nd(rng) * 25.0f;
+    // Include masked (-1), out-of-range (99), duplicate (2,2), and valid indices across tokens.
+    const int32_t h_ids[n_tok * n_used] = {
+        0, -1, 2,
+        2,  2, 1,
+        3, 99, 0,
+       -1,  1, 3,
+    };
+    const int64_t ids_nb0 = (int64_t) sizeof(int32_t);
+    const int64_t ids_nb1 = (int64_t) n_used * ids_nb0;
+    const int64_t y_nb1_f = M;
+    const int64_t y_nb2_f = (int64_t) n_used * M;
+    const size_t y_elems  = (size_t) n_tok * n_used * M;
+
+    uint8_t *dWg = nullptr, *dXg = nullptr, *dYg = nullptr, *dIds = nullptr;
+    ck(cudaMalloc(&dWg, wb + 2 * GUARD), "mw");
+    ck(cudaMemset(dWg, 0xFF, wb + 2 * GUARD), "fw");
+    ck(cudaMemcpy(dWg + GUARD, hW.data(), wb, cudaMemcpyHostToDevice), "cw");
+    ck(cudaMalloc(&dXg, X.size() * 4 + 2 * GUARD), "mx");
+    ck(cudaMemset(dXg, 0xFF, X.size() * 4 + 2 * GUARD), "fx");
+    ck(cudaMemcpy(dXg + GUARD, X.data(), X.size() * 4, cudaMemcpyHostToDevice), "cx");
+    ck(cudaMalloc(&dIds, sizeof(h_ids)), "mi");
+    ck(cudaMemcpy(dIds, h_ids, sizeof(h_ids), cudaMemcpyHostToDevice), "ci");
+    ck(cudaMalloc(&dYg, y_elems * 4 + 2 * GUARD), "my");
+    ck(cudaMemset(dYg, 0xFF, y_elems * 4 + 2 * GUARD), "fy");
+
+    const size_t sb = ggml_cuda_aitvl_scratch_bytes(type, n_tok * ne11, K);
+    void * d_scr = nullptr;
+    ck(cudaMalloc(&d_scr, sb), "ms");
+
+    cudaStream_t stream = nullptr;
+    ck(cudaStreamCreate(&stream), "cs");
+    // Capture & replay inside a real CUDA graph to prove 0 D2H syncs / 100% graph-safety!
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "cap_beg");
+    ggml_cuda_aitvl_mul_mat_id_f32(
+        type, dWg + GUARD, reinterpret_cast<const float *>(dXg + GUARD), dIds,
+        reinterpret_cast<float *>(dYg + GUARD),
+        M, K, n_expert, exp_b, ne11, n_tok, n_used,
+        ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr, sb, stream);
+    ck(cudaStreamEndCapture(stream, &graph), "cap_end");
+    ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "ginst");
+    ck(cudaGraphLaunch(exec, stream), "glaunch");
+    ck(cudaStreamSynchronize(stream), "gsync");
+
+    std::vector<float> hY(y_elems), hRef(y_elems, 0.0f);
+    ck(cudaMemcpy(hY.data(), dYg + GUARD, y_elems * 4, cudaMemcpyDeviceToHost), "cy");
+
+    std::vector<uint8_t> gchk(GUARD);
+    bool g_ok = true;
+    ck(cudaMemcpy(gchk.data(), dYg, GUARD, cudaMemcpyDeviceToHost), "g0");
+    for (auto b : gchk) if (b != 0xFFu) g_ok = false;
+    ck(cudaMemcpy(gchk.data(), dYg + GUARD + y_elems * 4, GUARD, cudaMemcpyDeviceToHost), "g1");
+    for (auto b : gchk) if (b != 0xFFu) g_ok = false;
+
+    for (int tok = 0; tok < n_tok; ++tok) {
+        for (int s = 0; s < n_used; ++s) {
+            const int32_t ex = h_ids[tok * n_used + s];
+            float * out = hRef.data() + tok * y_nb2_f + s * y_nb1_f;
+            if (ex < 0 || ex >= n_expert) {
+                std::fill(out, out + M, 0.0f);
+                continue;
+            }
+            std::vector<float> ref_slot;
+            cpu_ref_h256_mm(type, hW.data() + (size_t) ex * exp_b, M, K, 1, X.data() + (size_t) tok * K, ref_slot);
+            std::copy(ref_slot.begin(), ref_slot.end(), out);
+        }
+    }
+
+    char tag[80];
+    snprintf(tag, sizeof(tag), "MMID+GRAPH %s K=%d R=%d", name, K, ggml_aitvl_ring_k(K));
+    bool ok = g_ok && check_err(tag, hY, hRef);
+    if (!g_ok) printf("  [FAIL] GUARD BAND CORRUPTED on %s\n", tag);
+
+    cudaGraphExecDestroy(exec); cudaGraphDestroy(graph); cudaStreamDestroy(stream);
+    cudaFree(d_scr); cudaFree(dWg); cudaFree(dXg); cudaFree(dYg); cudaFree(dIds);
+    return ok;
+}
+
 int main() {
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "prop");
@@ -174,15 +295,18 @@ int main() {
 
     struct Fmt { ggml_type t; const char * n; };
     const Fmt fmts[] = {
-        { GGML_TYPE_AIT2V,  "AIT2V"  },
-        { GGML_TYPE_AIT25V, "AIT25V" },
-        { GGML_TYPE_AIT3V,  "AIT3V"  },
-        { GGML_TYPE_AIT35V, "AIT35V" },
+        { GGML_TYPE_AIT175V, "AIT175V" },
+        { GGML_TYPE_AIT2V,   "AIT2V"   },
+        { GGML_TYPE_AIT25V,  "AIT25V"  },
+        { GGML_TYPE_AIT3V,   "AIT3V"   },
+        { GGML_TYPE_AIT35V,  "AIT35V"  },
     };
     bool ok = true;
     for (const auto & f : fmts) {
         ok &= test_format(f.t, f.n, 768,  true); // R=256 (Nano up-proj width!)
         ok &= test_format(f.t, f.n, 1536, true); // R=512
+        ok &= test_mmid_format(f.t, f.n, 768);   // Fused MoE MUL_MAT_ID + CUDA graph, K=768 (R=256)
+        ok &= test_mmid_format(f.t, f.n, 4096);  // Fused MoE MUL_MAT_ID + CUDA graph, K=4096 (R=512)
     }
     printf("\nRESULT: %s\n", ok ? "ALL PASS" : "FAILURES PRESENT");
     return ok ? 0 : 1;

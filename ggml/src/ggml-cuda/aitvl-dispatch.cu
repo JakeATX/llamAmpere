@@ -1,7 +1,7 @@
 // =================================================================================================
-// Dispatch for GGML_TYPE_AIT2V (134), AIT25V (135), AIT3V (136), AIT35V (137)
+// Dispatch for GGML_TYPE_AIT175V (138), AIT2V (134), AIT25V (135), AIT3V (136), AIT35V (137)
 //   - Dense MUL_MAT (any N >= 1, chunked by 16 for prefill / KLD scoring)
-//   - 3D MoE MUL_MAT_ID (per-expert launch over N=1 slots)
+//   - Fused, CUDA-graph-safe 3D MoE MUL_MAT_ID (0 D2H syncs, 0 stream syncs)
 //   - Ampere+ (SM >= 8.0) check; zero competitor names.
 // =================================================================================================
 
@@ -41,14 +41,16 @@ bool ggml_cuda_aitvl_supported(const ggml_tensor * op, int cc) {
 
 bool ggml_cuda_aitvl_id_needs_sync(int cc, enum ggml_type type) {
     (void) cc;
-    return ggml_is_aitvl(type);
+    (void) type;
+    return false; // Fused device-ID MUL_MAT_ID kernels are 100% CUDA-graph-safe (0 D2H syncs).
 }
 
 size_t ggml_cuda_aitvl_scratch_bytes(enum ggml_type type, int64_t N, int64_t K) {
     const int64_t n_h256 = K >> 8;
+    const size_t n_pad = (size_t) ((N + 15) & ~15);
     const size_t xq_mult = (type == GGML_TYPE_AIT25V) ? 2u : 1u;
-    const size_t xq_b = ((size_t) N * (size_t) K * xq_mult + 255u) & ~255u;
-    const size_t xd_b = ((size_t) N * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
+    const size_t xq_b = (n_pad * (size_t) K * xq_mult + 255u) & ~255u;
+    const size_t xd_b = (n_pad * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
     return xq_b + 2u * xd_b;
 }
 
@@ -57,10 +59,38 @@ static void launch_aitvl_raw(
         int64_t M, int64_t N, int64_t K, int64_t ldy,
         void * scratch, size_t scratch_bytes, cudaStream_t stream) {
     switch (type) {
-        case GGML_TYPE_AIT2V:  ggml_cuda_ait2v_mul_mat_f32 (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
-        case GGML_TYPE_AIT25V: ggml_cuda_ait25v_mul_mat_f32(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
-        case GGML_TYPE_AIT3V:  ggml_cuda_ait3v_mul_mat_f32 (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
-        case GGML_TYPE_AIT35V: ggml_cuda_ait35v_mul_mat_f32(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
+        case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_f32(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
+        case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_f32  (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
+        case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
+        case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
+        case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
+        default: GGML_ABORT("unsupported AITVL type");
+    }
+}
+
+void ggml_cuda_aitvl_mul_mat_id_f32(
+        enum ggml_type type,
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
+    switch (type) {
+        case GGML_TYPE_AIT175V:
+            ggml_cuda_ait175v_mul_mat_id_f32(W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, stream);
+            break;
+        case GGML_TYPE_AIT2V:
+            ggml_cuda_ait2v_mul_mat_id_f32  (W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, stream);
+            break;
+        case GGML_TYPE_AIT25V:
+            ggml_cuda_ait25v_mul_mat_id_f32 (W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, stream);
+            break;
+        case GGML_TYPE_AIT3V:
+            ggml_cuda_ait3v_mul_mat_id_f32  (W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, stream);
+            break;
+        case GGML_TYPE_AIT35V:
+            ggml_cuda_ait35v_mul_mat_id_f32 (W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, stream);
+            break;
         default: GGML_ABORT("unsupported AITVL type");
     }
 }
@@ -95,35 +125,23 @@ void ggml_cuda_op_mul_mat_id_aitvl(
     GGML_ASSERT(ggml_is_aitvl(src0->type));
     GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
 
-    const int64_t K      = src0->ne[0];
-    const int64_t M      = src0->ne[1];
-    const int64_t ne11   = src1->ne[1];
-    const int64_t n_tok  = src1->ne[2];
-    const int64_t n_used = ids->ne[0];
-    const int64_t ldy    = dst->nb[1] / sizeof(float);
-    const size_t exp_b   = src0->nb[2];
-
-    const size_t sb = ggml_cuda_aitvl_scratch_bytes(src0->type, 1, K);
+    const int64_t K       = src0->ne[0];
+    const int64_t M       = src0->ne[1];
+    const int64_t ne11    = src1->ne[1];
+    const int64_t n_tok   = src1->ne[2];
+    const int64_t n_used  = ids->ne[0];
+    const int64_t n_x     = ne11 * n_tok;
+    const size_t sb = ggml_cuda_aitvl_scratch_bytes(src0->type, n_x, K);
     ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), sb);
-    cudaStream_t stream = ctx.stream();
-
-    std::vector<uint8_t> h_ids((size_t) (ids->nb[1] * n_tok));
-    CUDA_CHECK(cudaMemcpyAsync(h_ids.data(), ids->data, h_ids.size(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    const uint8_t * W_base = static_cast<const uint8_t *>(src0->data);
-    const float   * X_base = static_cast<const float   *>(src1->data);
-    float         * Y_base = static_cast<float         *>(dst->data);
-
-    for (int64_t tok = 0; tok < n_tok; ++tok) {
-        for (int64_t s = 0; s < n_used; ++s) {
-            const int32_t ex = *reinterpret_cast<const int32_t *>(h_ids.data() + tok * ids->nb[1] + s * ids->nb[0]);
-            if (ex < 0 || ex >= src0->ne[2]) continue;
-            const int64_t x_slot = (ne11 == 1) ? 0 : s;
-            const uint8_t * W_ex = W_base + (size_t) ex * exp_b;
-            const float   * X_in = X_base + (tok * ne11 + x_slot) * K;
-            float         * Y_out = Y_base + tok * (dst->nb[2] / sizeof(float)) + s * ldy;
-            launch_aitvl_raw(src0->type, W_ex, X_in, Y_out, M, 1, K, ldy, tmp.get(), sb, stream);
-        }
-    }
+    ggml_cuda_aitvl_mul_mat_id_f32(
+        src0->type,
+        static_cast<const uint8_t *>(src0->data),
+        static_cast<const float   *>(src1->data),
+        static_cast<const uint8_t *>(ids->data),
+        static_cast<float         *>(dst->data),
+        M, K, src0->ne[2], src0->nb[2],
+        ne11, n_tok, n_used,
+        (int64_t) ids->nb[0], (int64_t) ids->nb[1],
+        (int64_t) (dst->nb[1] / sizeof(float)), (int64_t) (dst->nb[2] / sizeof(float)),
+        tmp.get(), sb, ctx.stream());
 }

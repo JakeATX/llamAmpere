@@ -62,7 +62,7 @@ static __global__ void __launch_bounds__(128) k_prep_q8(
     const int n_h256 = K >> 8, hb = blockIdx.x * 4 + warp;
     if (hb >= n_h256) return;
     const int tok = blockIdx.y;
-    const int64_t job = WRITE_DUP ? hb : ((int64_t) hb * N_PAD + tok);
+    const int64_t job = WRITE_DUP ? ((int64_t) tok * n_h256 + hb) : ((int64_t) hb * N_PAD + tok);
     if (tok >= N_TOK) {
         if constexpr (!WRITE_DUP) {
             const size_t base = (size_t) ((hb << 6) + (lane << 1)) * N_PAD + tok;
@@ -363,6 +363,151 @@ void ggml_cuda_ait25v_mul_mat_f32(
             } else {
                 ait25v_kern::k_ait25v_mma<256, 2, 4><<<n_slabs, 128, 0, stream>>>(W, Xq, Xd, Xs, Y_c, (int) M, nc, (int) K, ldy, n_seg);
             }
+        }
+    }
+}
+
+namespace ait25v_kern {
+
+#define AIT25V_SHIFT_BASE 21
+#define STJ(j) shfr( \
+    ((AIT25V_SHIFT_BASE+5*(j))>>5)==0?w0:((AIT25V_SHIFT_BASE+5*(j))>>5)==1?w1:((AIT25V_SHIFT_BASE+5*(j))>>5)==2?w2:((AIT25V_SHIFT_BASE+5*(j))>>5)==3?w3:((AIT25V_SHIFT_BASE+5*(j))>>5)==4?w4r:w5, \
+    ((AIT25V_SHIFT_BASE+5*(j))>>5)==0?w1:((AIT25V_SHIFT_BASE+5*(j))>>5)==1?w2:((AIT25V_SHIFT_BASE+5*(j))>>5)==2?w3:((AIT25V_SHIFT_BASE+5*(j))>>5)==3?w4r:w5, \
+    (AIT25V_SHIFT_BASE+5*(j))&31)
+
+// Fused, CUDA-graph-safe MoE MUL_MAT_ID kernel for R=512 (K=4096) and R=256 (K=768).
+template <int RING_K>
+static __global__ void __launch_bounds__(RING_K == 512 ? 256 : 128, 4) k_ait25v_mmid(
+        const uint8_t * __restrict__ W_base, const uint32_t * __restrict__ Xq_dup_base,
+        const float * __restrict__ Xd_base, const float * __restrict__ Xs_base,
+        const uint8_t * __restrict__ ids_raw, float * __restrict__ Y_base,
+        int M, int K, int n_seg, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t tok0, int64_t ids_nb0, int64_t ids_nb1,
+        int64_t y_nb1_f, int64_t y_nb2_f) {
+#if __CUDA_ARCH__ >= 800
+    const int slab = blockIdx.x;
+    if (slab * 16 >= M) return;
+    const int64_t s   = (int64_t) blockIdx.y;
+    const int64_t tok = tok0 + (int64_t) blockIdx.z;
+    float * Y_out = Y_base + tok * y_nb2_f + s * y_nb1_f;
+    const int32_t ex = *reinterpret_cast<const int32_t *>(ids_raw + tok * ids_nb1 + s * ids_nb0);
+    if (ex < 0 || ex >= n_expert) {
+        if (threadIdx.x < 16) Y_out[slab * 16 + threadIdx.x] = 0.0f;
+        return;
+    }
+    constexpr int C_PER_BLK = (RING_K == 512) ? 8 : 4;
+    constexpr int WORDS_ROW = (RING_K == 512) ? 40 : 20;
+    constexpr int WORDS_BLK = WORDS_ROW * 16;
+    constexpr int H_PER_BLK = (RING_K == 512) ? 2 : 1;
+    constexpr int X_PER_BLK = (RING_K == 512) ? 256 : 128;
+    constexpr int BG        = 2;
+
+    const int n_h256 = K >> 8;
+    const int64_t x_row = tok * ne11 + ((ne11 == 1) ? 0 : s);
+    const uint8_t  * W_raw  = W_base      + (size_t) ex * exp_bytes;
+    const uint32_t * Xq_dup = Xq_dup_base + (size_t) x_row * (size_t) (K >> 1);
+    const float    * Xd     = Xd_base     + x_row * n_h256;
+    const float    * Xs     = Xs_base     + x_row * n_h256;
+
+    const int tid = threadIdx.x, row = tid & 15, sub = tid >> 4;
+    const int c = sub & (C_PER_BLK - 1), bg = sub / C_PER_BLK;
+    const int n_blk = K / RING_K;
+    const size_t pay_b  = (size_t) n_blk * (size_t) WORDS_BLK * 4u;
+    const size_t slab_b = pay_b + (size_t) 16 * (size_t) n_seg * 2u;
+    const uint32_t * W  = reinterpret_cast<const uint32_t *>(W_raw + (size_t) slab * slab_b);
+    const half * Scales = reinterpret_cast<const half     *>(W_raw + (size_t) slab * slab_b + pay_b);
+    const int wi = (c == 0) ? (WORDS_ROW - 1) : (5 * c - 1);
+    const int h  = (RING_K == 512) ? (c >> 2) : 0;
+
+    const uint32_t * W_p0 = W + (size_t) bg * WORDS_BLK + wi * 16 + row;
+    const uint32_t * W_p1 = W + (size_t) bg * WORDS_BLK + (5 * c) * 16 + row;
+    const uint32_t * xp   = Xq_dup + (bg * X_PER_BLK + c * 32);
+    const float * xdp     = Xd + (bg * H_PER_BLK + h);
+    const float * xsp     = Xs + (bg * H_PER_BLK);
+    const half  * scp     = Scales + (size_t) row * n_seg;
+
+    float acc = 0.0f, xs_sum = 0.0f;
+    for (int blk = bg; blk < n_blk; blk += BG) {
+        const uint32_t w0 = ld_cs(W_p0), w1 = ld_cs(W_p1 + 0), w2 = ld_cs(W_p1 + 16);
+        const uint32_t w3 = ld_cs(W_p1 + 32), w4r = ld_cs(W_p1 + 48), w5 = ld_cs(W_p1 + 64);
+        int dp0 = 0, dp1 = 0;
+        auto sf = [&](uint32_t st, uint32_t x, int & dp) { dp = dp4a_u8s8(ih4_s4(st), x, dp); };
+        uint4 x0 = __ldg(reinterpret_cast<const uint4 *>(xp + 0)),  x1 = __ldg(reinterpret_cast<const uint4 *>(xp + 4));
+        sf(STJ(0),x0.x,dp0); sf(STJ(1),x0.y,dp1); sf(STJ(2),x0.z,dp0); sf(STJ(3),x0.w,dp1);
+        sf(STJ(4),x1.x,dp0); sf(STJ(5),x1.y,dp1); sf(STJ(6),x1.z,dp0); sf(STJ(7),x1.w,dp1);
+        uint4 x2 = __ldg(reinterpret_cast<const uint4 *>(xp + 8)),  x3 = __ldg(reinterpret_cast<const uint4 *>(xp + 12));
+        sf(STJ(8),x2.x,dp0); sf(STJ(9),x2.y,dp1); sf(STJ(10),x2.z,dp0); sf(STJ(11),x2.w,dp1);
+        sf(STJ(12),x3.x,dp0); sf(STJ(13),x3.y,dp1); sf(STJ(14),x3.z,dp0); sf(STJ(15),x3.w,dp1);
+        uint4 x4 = __ldg(reinterpret_cast<const uint4 *>(xp + 16)), x5 = __ldg(reinterpret_cast<const uint4 *>(xp + 20));
+        sf(STJ(16),x4.x,dp0); sf(STJ(17),x4.y,dp1); sf(STJ(18),x4.z,dp0); sf(STJ(19),x4.w,dp1);
+        sf(STJ(20),x5.x,dp0); sf(STJ(21),x5.y,dp1); sf(STJ(22),x5.z,dp0); sf(STJ(23),x5.w,dp1);
+        uint4 x6 = __ldg(reinterpret_cast<const uint4 *>(xp + 24)), x7 = __ldg(reinterpret_cast<const uint4 *>(xp + 28));
+        sf(STJ(24),x6.x,dp0); sf(STJ(25),x6.y,dp1); sf(STJ(26),x6.z,dp0); sf(STJ(27),x6.w,dp1);
+        sf(STJ(28),x7.x,dp0); sf(STJ(29),x7.y,dp1); sf(STJ(30),x7.z,dp0); sf(STJ(31),x7.w,dp1);
+        const int seg = (RING_K == 512) ? (blk >> 2) : (blk >> 3);
+        const float rs = __half2float(__ldg(scp + seg));
+        acc = fmaf(rs * (float) (dp0 + dp1), __ldg(xdp), acc);
+        if (c == 0) {
+            const float xss = (RING_K == 512) ? (__ldg(xsp) + __ldg(xsp + 1)) : __ldg(xsp);
+            xs_sum = fmaf(rs, xss, xs_sum);
+        }
+        W_p0 += WORDS_BLK * BG; W_p1 += WORDS_BLK * BG; xp += X_PER_BLK * BG; xdp += H_PER_BLK * BG; xsp += H_PER_BLK * BG;
+    }
+    if (c == 0) acc = fmaf(xs_sum, -AIT25V_CENTRE, acc);
+    __shared__ float red[C_PER_BLK * BG][16];
+    red[sub][row] = acc;
+    __syncthreads();
+    if (sub == 0) {
+        float s_tot = red[0][row];
+        #pragma unroll
+        for (int i = 1; i < C_PER_BLK * BG; ++i) s_tot += red[i][row];
+        Y_out[slab * 16 + row] = s_tot;
+    }
+#endif
+}
+#undef STJ
+#undef AIT25V_SHIFT_BASE
+
+} // namespace ait25v_kern
+
+void ggml_cuda_ait25v_mul_mat_id_f32(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream) {
+    GGML_ASSERT((M % 16) == 0 && (K % 256) == 0 && n_tok > 0 && n_used > 0 && ne11 > 0);
+    const bool r512 = (K % 512 == 0);
+    const int n_seg = ggml_ait25v_n_seg(K);
+    const int64_t n_h256 = K >> 8;
+    const int64_t n_x    = ne11 * n_tok;
+    const size_t xq_b = ((size_t) n_x * (size_t) K * 2u + 255u) & ~255u;
+    const size_t xd_b = ((size_t) n_x * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
+    GGML_ASSERT(scratch != nullptr && scratch_bytes >= xq_b + 2u * xd_b);
+
+    uint8_t  * base = static_cast<uint8_t *>(scratch);
+    uint32_t * Xq   = reinterpret_cast<uint32_t *>(base);
+    float    * Xd   = reinterpret_cast<float    *>(base + xq_b);
+    float    * Xs   = reinterpret_cast<float    *>(base + xq_b + xd_b);
+
+    for (int64_t y0 = 0; y0 < n_x; y0 += 65535) {
+        const int ny = (int) std::min<int64_t>(65535, n_x - y0);
+        ait25v_kern::k_prep_q8<true><<<dim3((unsigned) ((n_h256 + 3) / 4), (unsigned) ny), 128, 0, stream>>>(
+            X + y0 * K, Xq + (size_t) y0 * (size_t) (K >> 1), Xd + y0 * n_h256, Xs + y0 * n_h256, (int) K, ny, ny);
+    }
+
+    const int n_slabs = (int) (M >> 4);
+    for (int64_t tok0 = 0; tok0 < n_tok; tok0 += 65535) {
+        const int nt = (int) std::min<int64_t>(65535, n_tok - tok0);
+        const dim3 g((unsigned) n_slabs, (unsigned) n_used, (unsigned) nt);
+        if (r512) {
+            ait25v_kern::k_ait25v_mmid<512><<<g, 256, 0, stream>>>(
+                W, Xq, Xd, Xs, ids_raw, Y, (int) M, (int) K, n_seg, n_expert, exp_bytes,
+                ne11, tok0, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f);
+        } else {
+            ait25v_kern::k_ait25v_mmid<256><<<g, 128, 0, stream>>>(
+                W, Xq, Xd, Xs, ids_raw, Y, (int) M, (int) K, n_seg, n_expert, exp_bytes,
+                ne11, tok0, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f);
         }
     }
 }

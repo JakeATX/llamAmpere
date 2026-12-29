@@ -976,6 +976,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = NULL,
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_AIT175V] = {
+        .type_name                = "ait175v",
+        .blck_size                = 256,
+        .type_size                = 56,   // payload/256; exact row_size = 7K/32 + 6 B via ggml_aitvl_row_size
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_AIT4_U2] = {
         .type_name                = "ait4_u2",
         .blck_size                = 640,
@@ -2106,7 +2114,9 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         }
     }
     else {
-        nbytes = tensor->ne[0]*tensor->nb[0]/blck_size;
+        nbytes = ggml_is_aitvl(tensor->type)
+            ? ggml_aitvl_row_size(tensor->type, tensor->ne[0])
+            : tensor->ne[0]*tensor->nb[0]/blck_size;
         for (int i = 1; i < GGML_MAX_DIMS; ++i) {
             nbytes += (tensor->ne[i] - 1)*tensor->nb[i];
         }
@@ -2424,7 +2434,9 @@ static bool ggml_is_contiguous_m_n(const struct ggml_tensor * tensor, int m, int
     if (tensor->ne[0] != ggml_blck_size(tensor->type) && tensor->nb[0] != next_nb) {
         return false;
     }
-    next_nb *= tensor->ne[0]/ggml_blck_size(tensor->type);
+    next_nb = ggml_is_aitvl(tensor->type)
+        ? ggml_aitvl_row_size(tensor->type, tensor->ne[0])
+        : next_nb * (tensor->ne[0]/ggml_blck_size(tensor->type));
     for (int i = 1; i < n; i++) {
         if (i > m) {
             if (tensor->ne[i] != 1 && tensor->nb[i] != next_nb) {
@@ -2797,7 +2809,7 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         }
     } else {
         result->nb[0] = ggml_type_size(type);
-        result->nb[1] = result->nb[0]*(result->ne[0]/ggml_blck_size(type));
+        result->nb[1] = ggml_is_aitvl(type) ? ggml_aitvl_row_size(type, result->ne[0]) : result->nb[0]*(result->ne[0]/ggml_blck_size(type));
         for (int i = 2; i < GGML_MAX_DIMS; i++) {
             result->nb[i] = result->nb[i - 1]*result->ne[i - 1];
         }
@@ -11665,7 +11677,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_AIT2V:        result = quantize_ait2v (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT25V:       result = quantize_ait25v(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT3V:        result = quantize_ait3v (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
-        case GGML_TYPE_AIT35V:       result = quantize_ait35v(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT35V:       result = quantize_ait35v (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT175V:      result = quantize_ait175v(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);
