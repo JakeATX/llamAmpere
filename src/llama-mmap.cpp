@@ -895,10 +895,12 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+        // Only what this mapping still holds: a part given back earlier may belong to another allocation by now.
+        for (const auto & frag : mapped_fragments) {
+            const size_t beg = std::max(first, frag.first), end = std::min(last, frag.second);
+            if (beg < end && munmap((uint8_t *) addr + beg, end - beg)) {
+                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+            }
         }
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
