@@ -14739,12 +14739,12 @@ static void test_global_alloc_cli_topologies(const std::string & self_exe) {
             AMP_CHECK(rc != 0, "--max-expert-codes accepts 1 or 2 only");
             rc = run_cmd((base + " --preset balanced46 > \"" + log.string() + "\" 2>&1").c_str());
             l = read_all(log);
-            AMP_CHECK(rc == 0 && l.find("yaqa=ON kl_polish=ON polish_deep=0.15 guard=built-in") != std::string::npos,
+            AMP_CHECK(rc == 0 && l.find("yaqa=ON kl_polish=ON polish_deep=0.35 guard=built-in") != std::string::npos,
                       "--preset turns on YAQA, KL polish, deep polish sequences and the built-in guard text (dry-run, no GPU, no files)");
             rc = run_cmd((base + " --preset balanced46 --no-yaqa --no-kl-polish > \"" + log.string() + "\" 2>&1").c_str());
             AMP_CHECK(rc == 0 && read_all(log).find("yaqa=OFF kl_polish=OFF") != std::string::npos, "--no-yaqa / --no-kl-polish beat the preset");
             rc = run_cmd((base + " --preset hq65 --draft-encode > \"" + log.string() + "\" 2>&1").c_str());
-            AMP_CHECK(rc == 0 && read_all(log).find("yaqa=OFF kl_polish=OFF polish_deep=0.00 guard=off") != std::string::npos,
+            AMP_CHECK(rc == 0 && read_all(log).find("yaqa=OFF kl_polish=OFF polish_deep=0.35 guard=off") != std::string::npos,
                       "--draft-encode keeps the preset to its formats");
         }
     }

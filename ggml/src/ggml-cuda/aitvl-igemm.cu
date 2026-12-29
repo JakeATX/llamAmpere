@@ -2,9 +2,9 @@
 //   AIT175V (138), AIT2V (134), AIT25V (135), AIT3V (136), AIT35V (137) on Ampere SM 8.0 / 8.6.
 //
 // Default auto path (GGML_CUDA_AITVL_IGEMM_ONTHEFLY unset):
-//   - N <= 256 (1-2 N-tiles): 2-kernel on-the-fly path, zero 48 MiB DRAM decode strip (1.11x-3.20x faster).
-//   - N > 256 (e.g. N=512):   3-kernel pre-decode strip path (avoids 4x redundant tile decode; 0% regression).
-//   - Override: GGML_CUDA_AITVL_IGEMM_ONTHEFLY=1 forces OTF for all N; =0 forces strip for all N.
+//   - N <= 256, or N <= 512 with K >= 16384: 2-kernel on-the-fly path, zero 48 MiB DRAM decode strip (1.11x-3.20x faster; +4.4% to +16.0% at N=512).
+//   - Otherwise:                              3-kernel pre-decode strip path (avoids redundant tile decode where strip wins).
+//   - Override: GGML_CUDA_AITVL_IGEMM_ONTHEFLY=1 forces OTF for all N; =0 forces strip for all N (LLAMA_DEFAULTS=legacy also forces 0).
 //   1. k_aitvl_prep_x: H256-rotate and INT8-quantize X [N, K] -> natural-order Xq [N, K], Xd/Xs [N, n_h256].
 //      Uses ld.global.cs streaming loads when N * K * sizeof(float) >= 12 MiB so large X does not thrash L2.
 //   2. k_aitvl_igemm_otf: CTA 128 rows x 128 tokens, 8 warps (2 M x 4 N).
@@ -1525,7 +1525,7 @@ bool ggml_cuda_aitvl_igemm_enabled() {
 }
 
 static int aitvl_igemm_otf_mode() {
-    // 0 = forced strip, 1 = forced on-the-fly (all N), 2 = auto (on-the-fly for N <= 256, strip for N > 256).
+    // 0 = forced strip, 1 = forced on-the-fly (all N), 2 = auto (on-the-fly for N <= 256 or (N <= 512 && K >= 16384)).
     static const int v = []() {
         const char * e = std::getenv("GGML_CUDA_AITVL_IGEMM_ONTHEFLY");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0 ? 1 : 0;
@@ -1538,10 +1538,10 @@ bool ggml_cuda_aitvl_igemm_onthefly_enabled() {
     return aitvl_igemm_otf_mode() != 0;
 }
 
-bool ggml_cuda_aitvl_igemm_onthefly_for(int64_t N) {
+bool ggml_cuda_aitvl_igemm_onthefly_for(int64_t N, int64_t K) {
     const int m = aitvl_igemm_otf_mode();
     if (m == 1) return true;
-    if (m == 2) return N <= 256;
+    if (m == 2) return N <= 256 || (N <= 512 && K >= 16384);
     return false;
 }
 
@@ -1559,7 +1559,7 @@ int ggml_cuda_aitvl_igemm_min_n() {
 size_t ggml_cuda_aitvl_igemm_scratch_bytes(int64_t M, int64_t N, int64_t K) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const size_t pb = aitvl_ig::prep_bytes(N, K);
-    if (ggml_cuda_aitvl_igemm_onthefly_for(N)) {
+    if (ggml_cuda_aitvl_igemm_onthefly_for(N, K)) {
         return pb;
     }
     static const size_t cap = []() {
@@ -1596,7 +1596,7 @@ bool ggml_cuda_aitvl_igemm_mul_mat_f32(
         return false;
     }
 
-    const bool onthefly = ggml_cuda_aitvl_igemm_onthefly_for(N);
+    const bool onthefly = ggml_cuda_aitvl_igemm_onthefly_for(N, K);
     size_t xq_b = 0, xd_b = 0, pb = 0;
     if (!aitvl_ig::checked_prep_layout(N, K, xq_b, xd_b, pb)) return false;
     const size_t min_dec = (size_t) 128 * (size_t) K;

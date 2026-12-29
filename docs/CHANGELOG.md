@@ -2,6 +2,26 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md) and [WHATS_NEW.md](../WHATS_NEW.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.9.6 & v0.9.6.1
+
+- **Unified `2.5 / 3.0 / 3.5`-bit `IH4_ALT` Codecs:** Unified `IH4_ALT` trellis layouts (`91.5%` / `91.5%` / `90.9%` of math ceiling, `-29 W` to `-49 W` power headroom on RTX 3090) with fast shared-memory activation verify kernels (`bench_aitvl` `AIT25V2` FP32 scale init fixed).
+- **On-the-Fly Integer Tensor-Core Prefill Default:** Auto mode covers `N <= 256` and `N <= 512 && K >= 16384` (`+4.4%` to `+16.0%` at `N=512`, avoiding the 48 MiB DRAM decode strip).
+- **35% Long-Context Coding Polish Default & Calibration Guard:** Defaults `deep_frac` / `kl_deep_frac` to `0.35` (`4,608`-tok cap, preserving explicit `0` opt-out) and warns explicitly on `stderr` when a custom calibration file contains no documents meeting the long-context threshold.
+- **4 Accuracy & Server Bugfixes:** F32 accumulation default for int8 prompt attention; prompt-cache keys include control-vector layer ranges; requests without LoRA scales no longer reuse cells from other requests; single-user tree-or-chain selection counts branch tokens accurately.
+- **CLI Warning Fix:** Replaced stale `--load-mode none` messages with `--no-mmap`.
+- **Prebuilt Linux Encoder Package:** `llamampere-v0.9.6.1-linux-x86_64-cuda12-encoder.tar` bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide so Linux users do not need to build from source.
+
+## What's new in v0.9.5
+
+- **4-Bit (`AIT4V`) Ampere Kernel Speedups (isolated single-tensor):** Tuned small-batch (`N=1..16`) kernels and `/256` scale cadence (`N>=257`) on integer-GEMM prefill (`801–837 GB/s` at `N=1`, `+44.7%` to `+72.8%` at `N=8`, `+66.9%` to `+109.2%` at `N=16`, `+19.9%` to `+20.9%` at `N=2048` on RTX 3090, bit-identical, `0` spills).
+- **Multi-User Memory Safety & CUDA Stability:** Linux `cgroup` v2 limits for tiered KV sizing, bounded `F16` attention-cache copies across streams, per-context CUDA counter slot cleanup, and sliding-window dry-run cell restore.
+- **Resilient Streaming Chat & Upstream Sync (`b13209`–`b13741`):** Responses/Messages API stream block fix, graceful plain-text fallback on malformed chat replies, upstream fixes, and embedded Web UI pinned to `b13741`.
+
+## What's new in v0.9.4 & v0.9.4.1
+
+- **Exact Structured-Output Drafting & Tiered Memory (`v0.9.4.1`):** Exact probabilistic draft verification under grammars/tool calls, 2–4 user recurrent rollback fixes, 4-bit `SJ-KVaRN` checkpoint trailer fix (`#297`), Muse Glimmer 1.5 default 4-bit `SJ-KVaRN` global KV, and hardened aux-stream overlap on Mistral 5 Nano (`+7.4%` mean decode at 100K, `0 B` spills).
+- **10 GB Dynamic Tiered Memory + LSA (`v0.9.4`):** Muse Glimmer 1.5 on 10 GB RTX 3080 (`45.4 / 41.5 / 38.6 tok/s` decode across `50K / 100K / 250K`), bit-exact MoE/Nano/Glimmer speedups, 540×–600× faster incremental PEG parser, on-demand vision projector, `AmpInteger+` encoder/polish stack, and 12 community PRs (`#259, #261, #269, #272, #284, #285, #286, #288, #290, #291, #292, #293`).
+
 ## What's new in v0.9.0.2 – v0.9.0.5
 
 - **`v0.9.0.5` Reliability Rollup:** Added `--kv-tier auto|on|off` (keeping standard all-VRAM KV untouched whenever the requested context fits comfortably and engaging Dynamic Tiered KV spillover only when context exceeds VRAM or a sub-context GPU ceiling is active), fixed Windows 11 12 GB + 32 GB RAM >32K / >128K spillover (#233), auto-detected headless Linux GPUs and honored explicit full-context `--kv-gpu-tokens` (#230), enabled disk prompt-cache `< 25%` shared-prefix hits via saved checkpoints (#143), media prompt disk caching (#209), LRU disk eviction with `--cache-disk-max-age` (#210), and 17 community CUDA kernel, test-suite, and CI fixes (#200–#202, #204–#205, #211, #216–#224, #226, #229).

@@ -105,6 +105,10 @@ static void init_synth_scales(enum ggml_type type, std::vector<uint8_t> & hW, in
                     reinterpret_cast<uint16_t *>(sl + pay)[r * n_seg + seg] = f32_to_f16_exact_pow2(synth_s(g, r, seg));
                 }
             }
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<float *>(sl + pay)[r] = synth_s(g, r, 0);
         } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
@@ -147,7 +151,7 @@ static bool test_igemm_edge(enum ggml_type type, const char * name, int M, int K
 
     // Verify 1-byte-short minimum scratch is rejected without launching.
     // Note: in legacy strip mode, sb may cover multiple 128-row strips while the minimum accepted is prep + 128*K.
-    const size_t min_sb = ggml_cuda_aitvl_igemm_onthefly_for(N)
+    const size_t min_sb = ggml_cuda_aitvl_igemm_onthefly_for(N, K)
         ? sb : ggml_cuda_aitvl_igemm_scratch_bytes(128, N, K);
     const bool short_rej = !ggml_cuda_aitvl_igemm_mul_mat_f32(
         type, dWg + GUARD, reinterpret_cast<const float *>(dXg + GUARD),
@@ -516,6 +520,10 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
             const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
             for (int i = 0; i < 16 * n_seg; ++i) reinterpret_cast<uint16_t *>(sl + pay)[i] = 0x2800u;
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<float *>(sl + pay)[r] = 0.03125f;
         } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
@@ -613,7 +621,7 @@ static void bench_prefill_shapes(enum ggml_type type, const char * name, int M, 
 
     // Uses rotating weight allocations (bufs=4 >> 6 MiB L2 for cold-weight measurement; bufs=1 for hot-weight reuse).
     for (int N : Ns) {
-        const bool otf_on = ggml_cuda_aitvl_igemm_onthefly_for(N);
+        const bool otf_on = ggml_cuda_aitvl_igemm_onthefly_for(N, K);
         const size_t sb = ggml_cuda_aitvl_igemm_scratch_bytes(M, N, K);
         void * d_scr = nullptr;
         ck(cudaMalloc(&d_scr, sb), "pms");

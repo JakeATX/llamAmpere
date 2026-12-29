@@ -1,3 +1,41 @@
+# llamAmpere v0.9.6.1
+
+Unified **AmpInteger+** `2.5 / 3.0 / 3.5`-bit `IH4_ALT` codecs (`91.5%` / `91.5%` / `90.9%` of math ceiling, `-29 W` to `-49 W` power headroom), faster on-the-fly integer tensor-core prefill by default (`+4.4%` to `+16.0%` at `N=512`), `35%` long-context (`4,608`-tok) KL-polish default with a loud short-corpus calibration warning, 4 accuracy/server bugfixes, and `--no-mmap` warning cleanup across Linux and Windows.
+
+---
+
+### Bottom Line: What's New in v0.9.6 & v0.9.6.1
+
+- **Unified `2.5 / 3.0 / 3.5`-bit `IH4_ALT` Codecs:** Upgrades `AIT3V2` / `AIT35V2` and adds `AIT25V2` on unified `IH4_ALT` layouts with fast shared-memory activation verify kernels (`91.5%` / `91.5%` / `90.9%` efficiency, `-29 W` to `-49 W` power headroom on RTX 3090).
+- **On-the-Fly Integer Tensor-Core Prefill Default:** Auto mode now uses the 2-kernel on-the-fly path for `N <= 256` and for wide `N <= 512` matrices with `K >= 16384` (`+4.4%` to `+16.0%` faster `N=512` prompt reading without the 48 MiB DRAM decode strip).
+- **35% Long-Context Coding Polish Default & Calibration Guard:** Defaults post-encode KL polishing to `35%` long-context windows (`4,608`-tok cap; pass `--polish-deep-frac 0` / `--deep-frac 0` to opt out), and prints an explicit `stderr` warning when a custom calibration file lacks real long documents meeting the deep-context threshold.
+- **4 Accuracy & Server Bugfixes:**
+  - F32 accumulation enabled by default for int8 prompt attention.
+  - Disk prompt-cache keys now include the layer range of any active control vector.
+  - Requests without their own LoRA scales no longer reuse cached cells from other requests.
+  - Single-user speculative tree-or-chain selection counts tokens won on a branch accurately.
+- **Bugfix & Tooling Polish:** Updates stale `--load-mode none` warning text to `--no-mmap` (`llama-model-loader.cpp`, `llama-model.cpp`, `llama-moe-onegraph.cpp`) and fixes synthetic FP32 scale initialization for `AIT25V2` in `bench_aitvl`.
+- **Prebuilt Linux Encoder Package:** Adds `llamampere-v0.9.6.1-linux-x86_64-cuda12-encoder.tar` bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide so Linux users no longer need to compile the encoder from source.
+
+### AmpInteger+ vs. Other Quantization Formats (RTX 3090, 300 W, 6656×19968)
+
+| Metric | AmpInteger+ Advantage | Format Breakdown |
+|---|---|---|
+| **Spec Decode (`4+8` tok)** | **`+17.6%`** vs. Trellis Avg | **`+15.9%`** vs. ExLlamaV3 · **`+28.9%`** vs. EXLR8 16-bit · **`+8.1%`** vs. FITQ 2.0 · **`+54.7%`** vs. llama.cpp IQ · **`+40.7%`** vs. llama.cpp K `2–5b` |
+| **`8+16` tok (`2–4` parallel specDecode)** | **`+21.6%`** vs. Trellis Avg | **`+10.5%`** vs. ExLlamaV3 · **`+52.6%`** vs. EXLR8 16-bit · **`+1.8%`** vs. FITQ 2.0 |
+| **Prompt Read (`512` tok)** | **`1.47×`** vs. Trellis Avg | **`1.99×`** vs. ExLlamaV3 · **`1.17×`** vs. FITQ 2.0 · **`1.39×`** vs. llama.cpp IQ · **`1.58×`** vs. llama.cpp K `2–5b` |
+| **Compression Quality (`1.75–5b`)** | Up to **`93.1%`** of math ceiling (`89.6%` full-packed / `90.9%` payload avg) | Cuts remaining gap to `100%` by **`+16%`** vs. Trellis Avg (**`+13%`** vs. ExLlamaV3/EXLR8 · **`+22%`** vs. FITQ 2.0 · **`+84%`** vs. llama.cpp IQ/K `2–5b`) |
+
+Paper: [AmpInteger+ Interactive Paper](https://huggingface.co/spaces/jakeatx/ampinteger-plus-paper) · Public Calibration Maps: [AmpInteger-Plus-Calibration](https://huggingface.co/datasets/jakeatx/AmpInteger-Plus-Calibration).
+
+---
+
+### Previous Release History
+
+For `v0.9.5`, `v0.9.4.1`, `v0.9.4`, and earlier releases, see [docs/CHANGELOG.md](docs/CHANGELOG.md).
+
+---
+
 # llamAmpere v0.9.2.1
 
 Major **Mistral 5 Nano (NemoChonk)** Ampere (`sm_86`) prefill, single-card decode, and 2-card P2P performance release — bringing **3,003 tok/s** 96K cold prefill on 1× RTX 3090, **109.2 tok/s** default single-card decode (**117.4 tok/s** fast opt-in), and **129.7 tok/s** (1-user) / **251.6 tok/s** (4-user) on 2× RTX 3090 P2P — building directly on `v0.9.2` across Linux, Windows, and Docker.

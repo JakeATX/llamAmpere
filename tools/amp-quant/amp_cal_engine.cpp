@@ -3622,6 +3622,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         // If custom file had only shorter documents, compose coherent deep-context sequences without wrapping/repeating.
         // (Not with a depth schedule: packed unrelated docs are not a coherent deep session.)
         if (want_deep && !depth_on && deep_docs.empty() && !short_docs.empty() && tokens.size() >= 32768u) {
+            fprintf(stderr, "[llama-amp-cal] WARNING: custom calibration file contains no documents >= %d tokens; falling back to stitched short chunks (pools_share_source=1). Include real long documents for full long-context calibration.\n", deep_doc_thresh);
             const size_t target_len = (size_t) std::clamp<int32_t>(opts.deep_ctx_len, 8192, 131072);
             const llama_token eos_sep = llama_vocab_eos(vocab);
             auto is_ctrl_fn = [&](llama_token tk) { return llama_vocab_is_control(vocab, tk); };

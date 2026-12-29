@@ -34,7 +34,7 @@ static void print_usage(const char * prog) {
            "  --hybrid-ear-w <f>    EAR@100 weight inside kl-ear100 (default: 1.0)\n"
            "  --margin-w <f>        Top-1 margin hinge weight (default: 0 = off)\n"
            "  --tmask               --calib is masked agent sessions; score model-written positions only\n"
-           "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0)\n"
+           "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
            "  --deep-ctx <N>        Max prefix + window length for --deep-frac (default: 4608)\n"
            "  --depth-sample <MIN:MAX>  Take polish windows from positions [MIN, MAX) of long documents\n"
            "  --l2-anchor <f>       L2 pull toward the pre-polish parameters (default: 5e-4)\n"

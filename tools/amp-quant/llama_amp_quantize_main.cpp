@@ -260,7 +260,7 @@ static void print_usage(const char * prog) {
            "  --polish-val-tokens <N>    Validation tokens for post-encode polishing (default: 8192 = 16 seqs @ 512)\n"
            "  --polish-seqs-per-step <N> Sequences per AdamW step for polishing (default: 4)\n"
            "  --polish-seq-len <N>       Sequence length per polish backward pass (32..512, default: 512)\n"
-           "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.0)\n"
+           "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
            "  --polish-deep-ctx <N>      Max total context length for long-context polish windows (1024..8192, default: 4608)\n"
            "  --kl-polish-lr <float>     Base learning rate for post-encode polishing (default: 0.0015)\n"
            "  --polish-l2 <float>        L2 anchor weight toward pre-polish params (default: 0.0005)\n"
@@ -1892,7 +1892,7 @@ int main(int argc, char ** argv) {
     int32_t     kl_sps        = 4;
     int32_t     kl_seq_len    = 512;
     bool        has_kl_seq_len = false;
-    double      kl_deep_frac  = 0.0;
+    double      kl_deep_frac  = 0.35;
     bool        has_kl_deep_frac = false;
     int32_t     kl_deep_ctx   = 4608;
     int32_t     kl_warmup     = 4;
@@ -2623,7 +2623,7 @@ int main(int argc, char ** argv) {
         if (preset_full) {
             if (!no_yaqa_flag)     enable_yaqa   = true;
             if (!no_kl_pol_flag)   enable_kl_pol = true;
-            if (!has_kl_deep_frac) kl_deep_frac  = 0.15;
+            if (!has_kl_deep_frac) kl_deep_frac  = 0.35;
             kl_guard_kl = true;
             kl_guard_builtin = kl_guard_text.empty();
         }

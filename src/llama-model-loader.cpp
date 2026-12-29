@@ -2634,7 +2634,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         if (use_mmap) {
                             static std::atomic<int> once{-1};
                             if (llama_log_once(once)) {
-                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
+                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --no-mmap for better performance\n");
                             }
                         }
                     } else {
@@ -2652,7 +2652,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // [EMBD_HOST] Default ON (disable with --embd-gpu / --no-embd-host / LLAMA_EMBD_HOST=0):
         // keep untied token_embd.weight in plain host RAM on CUDA when no explicit -ot override matched
-        // (avoids CUDA_Host under --load-mode none so load_tensors can pin it for zero-copy CUDA GET_ROWS).
+        // (avoids CUDA_Host under --no-mmap so load_tensors can pin it for zero-copy CUDA GET_ROWS).
         // Never touch tied embeddings (no separate output.weight / output_tier_map) or TENSOR_DUPLICATED output heads.
         if (!buft && embd_host_enabled() &&
                 tn.tensor == LLM_TENSOR_TOKEN_EMBD && tn.bid == -1 && !(flags & TENSOR_DUPLICATED) &&

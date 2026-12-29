@@ -5013,7 +5013,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 } else {
                     LLAMA_LOG_WARN("%s: [EMBD_HOST] failed to pin %s (%.1f MiB); falling back to CPU GET_ROWS%s\n",
                             __func__, tok_embd->name, bytes / 1048576.0,
-                            ml.use_mmap ? " (try --load-mode none if driver rejects file-backed mmap)" : "");
+                            ml.use_mmap ? " (try --no-mmap if driver rejects file-backed mmap)" : "");
                 }
             }
         }
