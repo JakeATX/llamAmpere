@@ -1120,6 +1120,16 @@ bool ggml_cuda_linattn_fuse6_enabled() {
     return linattn_fuse6_mode() != 0;
 }
 
+// Products of two to this many rows stay in the fused launch, unless their weights are Q8_0: a step of a few users was 0.5 %
+// faster that way on 7B Q4_K_M and Nemotron 3.5 E4B, four users. 0 (default until measured by itself): none
+static int64_t linattn_few_rows() {
+    static const int64_t rows = [] {
+        const char * e = std::getenv("GGML_CUDA_LINATTN_FEW");
+        return e != nullptr ? (int64_t) std::atoi(e) : (int64_t) 0;
+    }();
+    return rows;
+}
+
 // Whether the product of weight w with x belongs to a launch that does more than the products. Q, K and V of one token
 // bring their norms, the rotation and the cache writes along there, and Q4_K, Q5_K and Q6_K have tensor-core kernels
 // from two rows. A launch of the products alone, tried before those, cost Qwen3-30B-A3B Q4_K_M 9 % of its reply speed.
@@ -1128,6 +1138,9 @@ static bool linattn_leaves_to_amp(const int device, const ggml_tensor * w, const
         return false;
     }
     if (x->ne[1] > 1) {
+        if (x->ne[1] <= linattn_few_rows() && w->type != GGML_TYPE_Q8_0) {
+            return false;
+        }
         return (ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(device, w, x)) ||
             (ggml_cuda_amp_mq8_group_on() && ggml_cuda_amp_mq8_can(device, w, x, false)) || // Q8_0, 3 rows and more
             ggml_cuda_amp_mq8n_can(device, w, x, true); // off by default
