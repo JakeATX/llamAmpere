@@ -3032,6 +3032,25 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
                     il, (long long) sum_dn, (long long) n_expert));
         }
 
+        // the graph looks up the slot of an expert once and uses it for its up and its down matrix, so the two tables have to agree
+        if (perm_up) {
+            bool same = true;
+            for (int b = 0; b < n_b; ++b) {
+                same = same && counts_up[b] == counts_dn[b];
+            }
+            if (same && !no_alloc) {
+                std::vector<uint16_t> pu((size_t) n_expert);
+                std::vector<uint16_t> pd((size_t) n_expert);
+                ggml_backend_tensor_get(perm_up, pu.data(), 0, pu.size() * sizeof(uint16_t));
+                ggml_backend_tensor_get(perm_dn, pd.data(), 0, pd.size() * sizeof(uint16_t));
+                same = pu == pd;
+            }
+            if (!same) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: the up and the down experts are sorted into tiers differently "
+                        "(ffn_exps_perm_up and ffn_exps_perm_down differ), which this version cannot run", il));
+            }
+        }
+
         ggml_backend_buffer_type_t buft = nullptr;
         for (int b = 0; b < n_b && buft == nullptr; ++b) {
             for (const ggml_tensor * cand : { layer.bucket_down(b), layer.bucket_gate(b), layer.bucket_gate_up(b), layer.bucket_up(b) }) {
