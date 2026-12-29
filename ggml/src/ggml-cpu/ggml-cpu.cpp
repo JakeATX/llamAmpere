@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "ggml-tree1seq.h"
+#include "ggml-aitvl.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
@@ -571,6 +572,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             if (ggml_ait_rate(src0->type) != 0) {
                 return false;   // AI+ tile layout: CUDA only
             }
+            if (ggml_is_aitvl(src0->type)) {
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       src0->ne[2] == 1 && src0->ne[3] == 1 &&
+                       src0->ne[0] > 0 && src0->ne[0] % 256 == 0 && src0->ne[1] % AITVL_SLAB_ROWS == 0;
+            }
             if (ggml_is_aitv(src0->type)) {
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                        src0->ne[2] == 1 && src0->ne[3] == 1 &&
@@ -629,6 +635,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 // opt-in EXL3 expert matmul (GGML_CPU_EXL3=1)
                 return ggml_cpu_exl3_enabled() && ggml_cpu_exl3_supported(op);
             }
+            if (ggml_is_aitvl(src0->type)) {
+                const struct ggml_tensor * ids = op->src[2];
+                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                       ids != nullptr && ids->type == GGML_TYPE_I32 && src0->ne[3] == 1 &&
+                       src0->ne[0] > 0 && src0->ne[0] % 256 == 0 && src0->ne[1] % AITVL_SLAB_ROWS == 0;
+            }
             if (ggml_is_aitv(src0->type)) {
                 const struct ggml_tensor * ids = op->src[2];
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
@@ -664,6 +676,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src0->type == GGML_TYPE_F32 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
         case GGML_OP_MOE_OG_SLOTS:
             return false; // fork (ONEGRAPH): CUDA only
+        case GGML_OP_GET_ROWS:
+            // formats stored as blocks of several rows have no row decoder
+            return !ggml_is_quantized(src0->type) || ggml_get_type_traits(src0->type)->to_float != nullptr;
         case GGML_OP_GET_ROWS_BACK:
             return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
         case GGML_OP_OUT_PROD:

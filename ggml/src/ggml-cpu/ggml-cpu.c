@@ -17,6 +17,7 @@
 #include "ggml.h"
 #include "ggml-tree1seq.h"
 #include "common.h"
+#include "ggml-aitvl.h"
 #include "ggml-ai4.h"
 #include "ggml-ai4-decode.h"
 #include "ai4-avx2.h"
@@ -1785,7 +1786,7 @@ static inline void ggml_slab_dequantize_f32(enum ggml_type type, const void * da
     } else if (type == GGML_TYPE_S4G64) {
         const bool ok = ggml_s4g64_dequantize_slab(data, K, g, wbuf);
         GGML_ASSERT(ok);
-    } else if (ggml_is_aitv(type)) {
+    } else if (ggml_is_aitv(type) || ggml_is_aitvl(type)) {
         const bool ok = ggml_ai4_dequantize_slab(type, data, K, g, wbuf);
         GGML_ASSERT(ok);
     } else {
@@ -2054,7 +2055,7 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif35v3_mul_mat(params, dst);
         return;
     }
-    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_S4G64 || src0->type == GGML_TYPE_AI65NL || ggml_is_aitv(src0->type)) {
+    if (ggml_ai4_rate(src0->type) != 0 || src0->type == GGML_TYPE_AI8H || src0->type == GGML_TYPE_S4G64 || src0->type == GGML_TYPE_AI65NL || ggml_is_aitv(src0->type) || ggml_is_aitvl(src0->type)) {
         ggml_compute_forward_mul_mat_ai4(params, dst);
         return;
     }
@@ -2865,7 +2866,7 @@ static void ggml_compute_forward_mul_mat_id(
         ggml_cpu_aif35v3_mul_mat_id(params, dst);
         return;
     }
-    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_S4G64 || dst->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aitv(dst->src[0]->type)) {
+    if (ggml_ai4_rate(dst->src[0]->type) != 0 || dst->src[0]->type == GGML_TYPE_AI8H || dst->src[0]->type == GGML_TYPE_S4G64 || dst->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aitv(dst->src[0]->type) || ggml_is_aitvl(dst->src[0]->type)) {
         ggml_compute_forward_mul_mat_id_ai4(params, dst);
         return;
     }
@@ -4188,7 +4189,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aitv(node->src[0]->type)) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aitv(node->src[0]->type) || ggml_is_aitvl(node->src[0]->type)) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // default on, GGML_CPU_AI4_AVX2=0 off: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4231,7 +4232,7 @@ struct ggml_cplan ggml_graph_plan(
                             cur = ggml_cpu_aif35v3_work_size(node, n_tasks);
                             break;
                         }
-                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aitv(node->src[0]->type)) {
+                        if (ggml_ai4_rate(node->src[0]->type) != 0 || node->src[0]->type == GGML_TYPE_AI8H || node->src[0]->type == GGML_TYPE_S4G64 || node->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aitv(node->src[0]->type) || ggml_is_aitvl(node->src[0]->type)) {
                             cur = (size_t) n_tasks * 16 * node->src[0]->ne[0] * sizeof(float);
                             if (ggml_cpu_ai4_avx2_use(node)) {   // default on, GGML_CPU_AI4_AVX2=0 off: + rotated activations
                                 cur = ggml_cpu_ai4_avx2_work_size(node, n_tasks);
@@ -4487,7 +4488,7 @@ static bool ggml_moe_cache_can_fuse(
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI8H ||
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_S4G64 ||
              cgraph->nodes[node_n]->src[0]->type == GGML_TYPE_AI65NL ||
-             ggml_is_aitv(cgraph->nodes[node_n]->src[0]->type))) {
+             ggml_is_aitv(cgraph->nodes[node_n]->src[0]->type) || ggml_is_aitvl(cgraph->nodes[node_n]->src[0]->type))) {
         return false;
     }
 
