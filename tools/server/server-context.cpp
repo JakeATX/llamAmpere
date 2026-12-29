@@ -1080,6 +1080,28 @@ static const char * slot_state_name(int state) {
 
 struct server_slot; // forward declaration
 
+// --cvec-think: a request that wants it gets the rules for its thinking block, with the tags of its chat template
+static void server_cvec_think_task(server_task & task, const common_params & params, bool required) {
+    if (!task.params.cvec_think) {
+        return;
+    }
+    if (params.control_vector_think_start < 0) {
+        throw std::invalid_argument("cvec_think needs a server started with --cvec-think");
+    }
+    auto rules = std::make_shared<common_think_steer_params>();
+    if (!task.params.sampling.reasoning_budget_start.empty()) {
+        rules->start.push_back(task.params.sampling.reasoning_budget_start);
+    }
+    rules->end        = task.params.sampling.reasoning_budget_end;
+    rules->n_start    = params.control_vector_think_start;
+    rules->n_deadline = params.control_vector_think_deadline;
+    if (rules->valid()) {
+        task.tokens.set_steer(std::move(rules));
+    } else if (required) {
+        throw std::invalid_argument("cvec_think: this request has no thinking tags (a chat template without a thinking block, or a raw prompt)");
+    }
+}
+
 struct server_batch {
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
 
@@ -5517,6 +5539,19 @@ private:
         common_arch_defaults_apply(params);
         common_arch_defaults_sync_spec(params);
 
+        if (params.control_vector_think_start >= 0) {
+            const char * why = params.control_vectors.empty() ? "needs --control-vector or --control-vector-scaled"
+                    : !params.eval_cache_path.empty()         ? "does not work with --eval-cache: its files do not say what the vector acted on"
+                    : nullptr;
+            if (why) {
+                SRV_ERR("--cvec-think %s\n", why);
+                return false;
+            }
+            SRV_INF("control vector: acts inside the thinking block only, behind its first %d tokens%s, %s\n", params.control_vector_think_start,
+                    params.control_vector_think_deadline < 0 ? "" : string_format(" and up to token %d", params.control_vector_think_deadline).c_str(),
+                    params.control_vector_think_all ? "for every request" : "for requests with \"cvec_think\": true");
+        }
+
         common_speculative_resolve_copy(params, /*log=*/true);
         const char * cow = std::getenv("LLAMA_Q4_KV_COW");
         if (cow && std::atoi(cow) != 0 && std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
@@ -5552,6 +5587,8 @@ private:
                 why = "not with a multimodal projector";
             } else if (params.speculative.has_synth()) {
                 why = "not with synthetic acceptance";
+            } else if (params.control_vector_think_start >= 0) {
+                why = "not with --cvec-think";
             }
             if (why) {
                 SRV_WRN("tree verify (LLAMA_SPEC_TREE=%d, xtree %d) refused: %s; drafts stay chains\n", common_spec_tree_paths(),
@@ -5603,6 +5640,8 @@ private:
                 why = "not with a multimodal projector";
             } else if (params.speculative.has_synth()) {
                 why = "not with synthetic acceptance";
+            } else if (params.control_vector_think_start >= 0) {
+                why = "not with --cvec-think";
             }
             if (why) {
                 SRV_WRN("light tree verify (LLAMA_SPEC_TREE_LIGHT=1) refused: %s; drafts stay chains\n", why);
@@ -5633,6 +5672,8 @@ private:
                 why = "not with a multimodal projector";
             } else if (params.speculative.has_synth()) {
                 why = "not with synthetic acceptance";
+            } else if (params.control_vector_think_start >= 0) {
+                why = "not with --cvec-think";
             }
             if (why) {
                 SRV_WRN("[%s] refused: %s; drafts stay chains\n",
@@ -7114,6 +7155,10 @@ private:
         }
         std::string disk_cache_key, eval_cache_key;
         bool disk_cache_enabled = params_base.cache_disk && params_base.cache_disk_mib != 0;
+        if (params_base.control_vector_think_start >= 0 && disk_cache_enabled) {
+            SRV_WRN("%s", "prompt cache disk tier off: its files do not say which chats the control vector acted on (--cvec-think)\n");
+            disk_cache_enabled = false;
+        }
         if (!prompt_cache && disk_cache_enabled) {
             SRV_WRN("%s", "prompt cache disk tier disabled because RAM tier is 0 MiB (--cache-ram 0 or insufficient free RAM); set a positive --cache-ram N (e.g. --cache-ram 512) to enable disk prompt caching\n");
         }
@@ -8055,6 +8100,7 @@ private:
             }
             // Keep the server projector flag so a later media turn on this slot preserves mtmd invariants.
             borrowed.tokens = server_tokens(std::move(prefix), receiver.mctx != nullptr);
+            borrowed.tokens.set_steer(donor->prompt.tokens.get_steer());
             for (const auto * c : xfer) { // [XFER] earlier rollback points first, as in the donor's list
                 borrowed.checkpoints.push_back(*c);
             }
@@ -8180,6 +8226,7 @@ private:
             }
             // Keep the server projector flag so a later media turn on this slot preserves mtmd invariants.
             receiver.prompt.tokens = server_tokens(std::move(prefix), receiver.mctx != nullptr);
+            receiver.prompt.tokens.set_steer(donor->prompt.tokens.get_steer());
             receiver.note_kv_state();
             receiver.lora = requested_lora;
             counts.engaged += 1;
@@ -12945,6 +12992,42 @@ private:
     }
 
     // the drafter does not have all tokens of these slots: they go on without drafts, their requests do not end
+    // --cvec-think: names the rows of the batch view [off, off + n) the control vector acts on. A row's state follows from the
+    // tokens of its chat up to it, so drafted rows get the one they have if they are kept
+    void cvec_think_rows(int32_t off, int32_t n) {
+        std::vector<llama_cvec_row_range> ranges;
+        llama_tokens           rows;
+        std::vector<llama_pos> pos;
+        for (auto & slot : slots) {
+            if (!slot.prompt.tokens.get_steer()) {
+                continue;
+            }
+            rows.clear();
+            pos.clear();
+            for (int32_t i = off; i < off + n; ++i) {
+                const auto & t = batch.tokens[i];
+                if (t.id_slot == slot.id) {
+                    rows.push_back(t.i_embd >= 0 ? LLAMA_TOKEN_NULL : t.token);
+                    pos.push_back(t.pos[0]);
+                }
+            }
+            if (rows.empty()) {
+                continue;
+            }
+            const std::vector<bool> on = slot.prompt.tokens.steered_rows(slot.prompt.tokens.size_up_to_pos(pos[0]), rows);
+            for (size_t i = 0; i < on.size(); ++i) {
+                if (!on[i]) {
+                    continue;
+                }
+                if (ranges.empty() || ranges.back().seq_id != slot.id || ranges.back().p1 != pos[i]) {
+                    ranges.push_back({ slot.id, pos[i], pos[i] });
+                }
+                ranges.back().p1 = pos[i] + 1;
+            }
+        }
+        llama_set_adapter_cvec_rows(ctx_tgt, true, ranges.data(), ranges.size());
+    }
+
     void spec_drop_view(const common_batch & view) {
         for (const auto & t : view.tokens) {
             if (t.seq_id >= 0 && t.seq_id < (llama_seq_id) slots.size()) {
@@ -14051,6 +14134,7 @@ private:
                         // exactly [sampled, draft...]: the drafter may return placeholders that the verify decode replaces
                         common_speculative_get_draft_params(spec.get(), slot.id).prestage =
                             common_speculative_verify_prestage_enabled() && slots.size() == 1 && draft_budget[slot.id] < 0 &&
+                            params_base.control_vector_think_start < 0 && // it has to see the drafted tokens before the decode
                             spec_tree_n == 0 && !spec_q4s_tree && slot.spec_replay_prefix.empty() && !slot.prompt.tokens.has_mtmd &&
                             params_base.speculative.copy_tail <= 0 &&
                             !params_base.speculative.draft.sj_kvarn; // plain drafter KV: its seq_rm during the draft is bookkeeping only
@@ -14671,6 +14755,7 @@ private:
 
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    params_base.control_vector_think_start < 0 && // a moved chunk may have been read inside another thinking block
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
@@ -15035,6 +15120,7 @@ private:
                         }
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.prompt.tokens.set_steer(input_tokens.get_steer()); // the kept tokens have the same state under both rules
                         if (server_keepthink_enabled() && slot.keepthink_id >= 0) {
                             keepthink_revalidate(slot); // [KEEPTHINK] a new prompt cut the cache: drop what it no longer holds
                         }
@@ -16936,6 +17022,9 @@ private:
                                     batch.view.tokens[0].id, slot.spec_draft.data(), n_d, pq_ptr);
                         }
                     }
+                }
+                if (params_base.control_vector_think_start >= 0) {
+                    cvec_think_rows(off, n_view);
                 }
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
                 if (keep_next_armed) {
@@ -20058,6 +20147,7 @@ void server_routes::warm_build_and_post(const json & body, const json & reply, i
     task.index  = 0;
     task.tokens = server_tokens(prefix, false);
     task.params = server_schema::eval_llama_cmpl_schema(ctx_server.vocab, params, meta->logit_bias_eog, parsed_first);
+    server_cvec_think_task(task, params, false);
 
     task.apply_chat_session(session_first);
 
@@ -20175,6 +20265,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     params,
                     meta->logit_bias_eog,
                     data);
+            server_cvec_think_task(task, params, json_value(data, "cvec_think", false));
 
             task.apply_chat_session(chat_session);
             if (server_ckpt_fureuse_on()) {
@@ -20977,6 +21068,10 @@ void server_routes::init_routes() {
         auto res = create_response();
         if (params.slot_save_path.empty()) {
             res->error(format_error_response("This server does not support slots action. Start it with `--slot-save-path`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        if (params.control_vector_think_start >= 0) {
+            res->error(format_error_response("Slot files do not say what the control vector acted on: no slots action with `--cvec-think`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
 

@@ -833,10 +833,54 @@ llama_tokens server_tokens::get_text_tokens(size_t n_max) const {
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;
+    steer_reset(pos);
+}
+
+void server_tokens::set_steer(steer_rules rules) {
+    steer         = std::move(rules);
+    steer_state   = steer ? common_think_steer(*steer) : common_think_steer();
+    n_steer_state = 0;
+}
+
+std::vector<bool> server_tokens::steered_rows(size_t n, const llama_tokens & rows) {
+    std::vector<bool> res(rows.size(), false);
+    if (!steer) {
+        return res;
+    }
+    GGML_ASSERT(n <= tokens.size());
+    steer_reset(n);
+    while (n_steer_state < n) {
+        steer_state.accept(tokens[n_steer_state++]);
+    }
+    common_think_steer state = steer_state; // the rows of a draft may be dropped again
+    for (size_t i = 0; i < rows.size(); ++i) {
+        state.accept(rows[i]);
+        res[i] = state.steered();
+    }
+    return res;
+}
+
+size_t server_tokens::steer_common(const server_tokens & b, size_t n) const {
+    if (steer == b.steer || (steer && b.steer && *steer == *b.steer)) {
+        return n;
+    }
+    for (const auto & rules : { steer, b.steer }) {
+        if (rules) {
+            common_think_steer state(*rules);
+            for (size_t i = 0; i < n; ++i) {
+                state.accept(tokens[i]);
+                if (state.steered()) {
+                    n = i;
+                }
+            }
+        }
+    }
+    return n;
 }
 
 void server_tokens::keep_first(size_t n) {
     GGML_ASSERT(n <= tokens.size());
+    steer_reset(n);
     if (has_mtmd) {
         if (n == tokens.size()) {
             return; // nothing to do
@@ -888,10 +932,10 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
                 continue;
             }
 
-            return i;
+            return steer_common(b, i);
         }
 
-        return max_idx;
+        return steer_common(b, max_idx);
     }
 
     for (size_t i = 0; i < max_idx; ++i) {
@@ -916,17 +960,17 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
                 continue;
             }
 
-            return i;
+            return steer_common(b, i);
         }
 
         if (ai == bi) {
             continue;
         }
 
-        return i;
+        return steer_common(b, i);
     }
 
-    return max_idx; // all tokens are equal
+    return steer_common(b, max_idx); // all tokens are equal
 }
 
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
@@ -991,6 +1035,7 @@ server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
+    res.set_steer(steer);
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
@@ -1003,6 +1048,7 @@ server_tokens server_tokens::clone_placeholders() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
+    res.set_steer(steer);
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;

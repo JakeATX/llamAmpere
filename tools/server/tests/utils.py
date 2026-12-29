@@ -103,6 +103,9 @@ class ServerProcess:
     models_preset: str | None = None
     no_models_autoload: bool | None = None
     lora_files: List[str] | None = None
+    control_vector: str | None = None
+    cvec_think: str | None = None  # START[:DEADLINE]
+    cvec_think_all: bool = False
     enable_ctx_shift: int | None = False
     spec_type: str | None = None
     spec_draft_n_min: int | None = None
@@ -325,6 +328,12 @@ class ServerProcess:
             server_args.extend(["--chat-template", self.chat_template])
         if self.chat_template_file:
             server_args.extend(["--chat-template-file", self.chat_template_file])
+        if self.control_vector:
+            server_args.extend(["--control-vector", self.control_vector])
+        if self.cvec_think:
+            server_args.extend(["--cvec-think", self.cvec_think])
+        if self.cvec_think_all:
+            server_args.append("--cvec-think-all")
         if self.mmproj_url:
             server_args.extend(["--mmproj-url", self.mmproj_url])
         if self.no_mmproj:

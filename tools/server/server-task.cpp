@@ -2554,6 +2554,12 @@ std::unordered_map<uint64_t, size_t> server_prompt_cache::radix_lcp(const server
     const int64_t t_walk   = ggml_time_us() - t_start;
     std::unordered_map<uint64_t, size_t> res(hits.begin(), hits.end());
     n_radix_lookups++;
+    for (const auto & s : states) {
+        const auto it = res.find(s.uid);
+        if (it != res.end()) {
+            it->second = s.prompt.tokens.steer_common(tokens, it->second);
+        }
+    }
 
     size_t n_bad = 0;
     if (server_prefix_radix_verify()) {

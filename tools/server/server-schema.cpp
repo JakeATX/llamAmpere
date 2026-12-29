@@ -33,6 +33,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("cache_prompt", params.cache_prompt))
         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
 
+    add((new field_bool("cvec_think", params.cvec_think))
+        ->set_desc("Server started with --cvec-think: the control vector acts inside the thinking block of this request (default: off, on with --cvec-think-all)"));
+
     add((new field_bool("pit", params.pit))
         ->set_desc("Served-distribution calibration gate (server started with LLAMA_SERVER_PIT=1): add a `pit` object to the final response with one randomized probability-integral-transform value per generated token, computed from the target model's own distribution (the request's stateless sampler chain) at the position the token was emitted from. Uniform on [0,1) when the server samples exactly.  Reads the rows the sampler used (full rows or GPU top-K candidate rows) and changes no verify path; the response says which. It checks the sampler/acceptance pipeline given the rows, not the rows themselves"));
 
@@ -530,6 +533,7 @@ task_params eval_llama_cmpl_schema(
     params.n_predict     = params_base.n_predict;
     params.n_cache_reuse = params_base.n_cache_reuse;
     params.cache_prompt  = params_base.cache_prompt;
+    params.cvec_think    = params_base.control_vector_think_start >= 0 && params_base.control_vector_think_all;
     params.antiprompt    = params_base.antiprompt;
     params.sse_ping_interval = params_base.sse_ping_interval;
 

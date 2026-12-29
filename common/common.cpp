@@ -5118,6 +5118,10 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
         if (err) {
             return res;
         }
+        if (params.control_vector_think_start >= 0) {
+            // before the buffers are reserved; the server names the rows for every batch
+            llama_set_adapter_cvec_rows(lctx, true, nullptr, 0);
+        }
         if (!params.decensor_spec.empty()) {
             COM_WRN("%s", "decensor: explicit --control-vector supplied; skipping --decensor\n");
         }
