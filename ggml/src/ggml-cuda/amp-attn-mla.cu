@@ -332,17 +332,18 @@ static __global__ void amp_attn_mla_kernel(const amp_mla_args a) {
     });
 }
 
-static bool amp_attn_mla_on() {
-    static const bool on = [] {
+// 0 off, 1 any number of streams, 2 from two streams on (one stream is faster in the generic kernel: its tiles share the blocks better)
+static int amp_attn_mla_mode() {
+    static const int m = [] {
         const char * e = getenv("GGML_CUDA_AMP_ATTN_MLA");
-        return e && *e ? atoi(e) != 0 : false;
+        return e && *e ? atoi(e) : 0;
     }();
-    return on;
+    return m;
 }
 
 bool ggml_cuda_amp_attn_mla_fits(const int device, const ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!amp_attn_mla_on() || !ampere_mma_available(cc) || cc < 800 || cc >= 890) {
+    if (amp_attn_mla_mode() <= 0 || (amp_attn_mla_mode() == 2 && dst->src[0]->ne[3] < 2) || !ampere_mma_available(cc) || cc < 800 || cc >= 890) {
         return false;
     }
     const ggml_tensor * Q = dst->src[0];

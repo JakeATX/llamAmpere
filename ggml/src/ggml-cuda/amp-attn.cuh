@@ -11,7 +11,7 @@ bool ggml_cuda_amp_attn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // the same for F16 caches of 256- and 512-wide heads and Q8_0 caches of 256-wide ones (GGML_CUDA_AMP_ATTN_WIDE, bits 1, 2 and 4; off by default)
 bool ggml_cuda_amp_attn_wide_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst);
-// and for the F16 cache of a multi-head latent attention, one KV head for all query heads (GGML_CUDA_AMP_ATTN_MLA; off by default)
+// and for the F16 cache of a multi-head latent attention, one KV head for all query heads (GGML_CUDA_AMP_ATTN_MLA: 1, 2 = from two streams on; off by default)
 bool ggml_cuda_amp_attn_mla_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_amp_attn_mla_run(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, float * out); // where _fits says yes; the result goes to `out`
 bool ggml_cuda_amp_attn_mla_fits(const int device, const ggml_tensor * dst);

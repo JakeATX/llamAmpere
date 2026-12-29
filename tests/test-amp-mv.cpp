@@ -681,13 +681,17 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "mla", GGML_TYPE_F16, 576, t[1], 0, false, GGML_TYPE_COUNT, 1, t[0], (int) (m++ % 4), t[3], t[2], (int) (m % 3 != 0), GGML_TYPE_COUNT, loud });
         }
     }
-    // what comes before that attention: K, query heads, channels of a head that K_B takes, rows of x
+    // what comes before that attention: K, query heads, channels of a head that K_B takes, rows of x; mask 1: the product of the latent K ran before K_B's
     for (const auto & t : { std::array<int, 4>{ 2048, 20, 192, 1 }, { 2048, 20, 192, 2 }, { 2048, 20, 192, 3 }, { 2048, 20, 192, 4 }, { 2048, 20, 192, 8 }, { 1536, 16, 128, 1 }, { 1536, 12, 128, 5 }, { 2560, 40, 192, 1 }, { 2016, 7, 256, 1 }, { 5120, 33, 128, 2 } }) {
-        out.push_back({ "mlaf", GGML_TYPE_Q8_0, t[0], 512, GGML_ROPE_TYPE_NORMAL, false, GGML_TYPE_COUNT, 1, t[1], 0, t[3], 1, t[2] });
+        for (int first : { 0, 1 }) {
+            out.push_back({ "mlaf", GGML_TYPE_Q8_0, t[0], 512, GGML_ROPE_TYPE_NORMAL, false, GGML_TYPE_COUNT, 1, t[1], first, t[3], 1, t[2] });
+        }
     }
     // and what comes behind it: query heads, cells, users, channels of a head that V_B gives
     for (const auto & t : { std::array<int, 4>{ 20, 7168, 1, 256 }, { 20, 1024, 4, 256 }, { 20, 512, 2, 256 }, { 16, 2048, 1, 128 }, { 32, 1024, 3, 256 }, { 20, 512, 8, 256 } }) {
-        out.push_back({ "mlab", GGML_TYPE_Q8_0, 576, t[1], 0, false, GGML_TYPE_Q4_K, 1, t[0], 0, 1, t[2], t[3] });
+        for (int64_t K : { 576, 544 }) { // 544 channels of K: the generic attention
+            out.push_back({ "mlab", GGML_TYPE_Q8_0, K, t[1], 0, false, GGML_TYPE_Q4_K, 1, t[0], 0, 1, t[2], t[3] });
+        }
     }
     // Q8_0 products of one token on F32 values: odd numbers of rows, rows of 66 and 87 blocks, one, two and three rows; gate and up with GEGLU
     for (const auto & t : { std::array<int, 2>{ 2816, 2048 }, { 4096, 2816 }, { 2112, 2816 }, { 2784, 1023 }, { 32, 3 }, { 64, 2 }, { 2816, 1 } }) {
@@ -1032,6 +1036,9 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
         const auto rot = [&](ggml_tensor * t) { return ggml_rope_ext(cg, t, pos, nullptr, R, c.rope, 32768, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f); };
         ggml_tensor * q = ggml_reshape_3d(cg, ggml_mul_mat(cg, weight("wq", c.K, (NO + R)*H), x), NO + R, H, n);
         ggml_tensor * a = ggml_mul_mat(cg, weight("wa", c.K, L + R), x);
+        if (c.mask == 1) {
+            ggml_build_forward_expand(gf, a);
+        }
         ggml_tensor * k = ggml_mul(cg, ggml_rms_norm(cg, ggml_view_2d(cg, a, L, n, a->nb[1], 0), 1e-5f), vec("gk", L, 0.2f, 1.0f));
         ggml_tensor * kp = rot(ggml_view_3d(cg, a, R, 1, n, a->nb[1], a->nb[1], L*sizeof(float)));
         ggml_tensor * qo = ggml_view_3d(cg, q, NO, H, n, q->nb[1], q->nb[2], 0);
@@ -1635,7 +1642,8 @@ enum : int64_t { SEEN_ROTATION = 1, SEEN_EXPERT_SUM = 2, SEEN_HEADS = 4, SEEN_EX
 using seen_t = unsigned __int128;
 static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen_t) 1 << 65, SEEN_MLA_FRONT = (seen_t) 1 << 66, SEEN_MLA_BACK = (seen_t) 1 << 67,
     SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72, SEEN_NORM_HALVES = (seen_t) 1 << 73, SEEN_NORM_FACTOR = (seen_t) 1 << 74, SEEN_ME_IQ = (seen_t) 1 << 76, SEEN_MX_IQ = (seen_t) 1 << 77,
-    SEEN_ORDER_Q8 = (seen_t) 1 << 79, SEEN_ATTN_WIDE_Q8 = (seen_t) 1 << 80, SEEN_MQ8N = (seen_t) 1 << 83, SEEN_MQ8N_GROUP = (seen_t) 1 << 84;
+    SEEN_ORDER_Q8 = (seen_t) 1 << 79, SEEN_ATTN_WIDE_Q8 = (seen_t) 1 << 80, SEEN_MQ8N = (seen_t) 1 << 83, SEEN_MQ8N_GROUP = (seen_t) 1 << 84,
+    SEEN_MLA_FRONT_LATE = (seen_t) 1 << 85, SEEN_MLA_BACK_LATE = (seen_t) 1 << 86;
 // products of one activation in a launch that knows nothing of what follows them
 static constexpr seen_t SEEN_ALONE = (seen_t) 1 << 90, SEEN_ALONE_Q8 = (seen_t) 1 << 91;
 static int64_t users_bit(const int family, const int n) {
@@ -1665,7 +1673,7 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
         ++g_engaged;
         g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "two halves") ? SEEN_NORM_HALVES : 0) |
             (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_ME_IQ]") ? SEEN_ME_IQ : 0) | (strstr(text, "[AMP_MQ8N]") ? strstr(text, "in one launch") ? SEEN_MQ8N_GROUP : SEEN_MQ8N : 0) | (strstr(text, "[AMP_MX_IQ]") ? SEEN_MX_IQ : 0) |
-            (strstr(text, "[AMP_ORDER_Q8]") ? SEEN_ORDER_Q8 : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? strstr(text, "on a q8_0 cache") ? SEEN_ATTN_WIDE_Q8 : SEEN_ATTN_WIDE : (seen_t) 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
+            (strstr(text, "[AMP_ORDER_Q8]") ? SEEN_ORDER_Q8 : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "in one launch behind the product of the latent K") ? SEEN_MLA_FRONT_LATE : strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? strstr(text, "behind the generic") ? SEEN_MLA_BACK_LATE : SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? strstr(text, "on a q8_0 cache") ? SEEN_ATTN_WIDE_Q8 : SEEN_ATTN_WIDE : (seen_t) 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
@@ -2044,9 +2052,11 @@ int main(int argc, char ** argv) {
     must(SEEN_FA_FEW, "the attention of a few tokens did not run with several heads in a tile", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.r > 1 && c.cols > 16 && c.cols <= 64; });
     must(SEEN_FA_FEW_SJ, "the attention of a few tokens on an SJ-KVaRN cache did not run as a prompt", [](const test_def & c) { return c.kind == "sj" && c.streams == 1 && c.r*c.cols > 128 && c.cols < 128; });
     must(SEEN_WINDOW, "no attention on the ring of a sliding window looked for the visible cells first", [](const test_def & c) { return c.arc != 0 && (c.kind == "attn" || c.kind == "kvq"); });
-    must(SEEN_MLA_FRONT, "Q and the cache row of a latent KV head did not come from one launch", [](const test_def & c) { return c.kind == "mlaf"; });
-    must(SEEN_MLA_BACK, "the product behind the attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab"; });
-    must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return (c.kind == "mla" || c.kind == "mlab") && c.cols == 1; });
+    must(SEEN_MLA_FRONT, "Q and the cache row of a latent KV head did not come from one launch", [](const test_def & c) { return c.kind == "mlaf" && c.mask == 0; });
+    must(SEEN_MLA_FRONT_LATE, "Q and the cache row of a latent KV head did not come from one launch behind the product of the latent K", [](const test_def & c) { return c.kind == "mlaf" && c.mask == 1; });
+    must(SEEN_MLA_BACK, "the product behind the attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab" && c.K == 576; });
+    must(SEEN_MLA_BACK_LATE, "the product behind the generic attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab" && c.K != 576; });
+    must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return (c.kind == "mla" || c.kind == "mlab") && c.K == 576 && c.cols == 1; });
     must(SEEN_ATTN_WIDE, "a decode step on an F16 cache of 256- or 512-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.K >= 256 && c.cols == 1; });
     must(SEEN_ATTN_WIDE_Q8, "a decode step on a Q8_0 cache of 256-wide heads did not run in one launch", [](const test_def & c) {
         return c.kind == "attn" && c.type == GGML_TYPE_Q8_0 && c.K == 256 && c.cols == 1 && (c.arc ? c.arc : c.rows) <= 2048; });

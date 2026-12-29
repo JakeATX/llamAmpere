@@ -25892,6 +25892,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n_mla > 0) {
             return n_mla;
         }
+        const int n_mlb = ggml_cuda_amp_mla_back_try(*cuda_ctx, cgraph, i);
+        if (n_mlb > 0) {
+            return n_mlb;
+        }
         const int n_mt_glu = ggml_cuda_try_fuse_amp_mt_glu(*cuda_ctx, cgraph, i);
         if (n_mt_glu > 0) {
             return n_mt_glu;
@@ -30772,6 +30776,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         if (ggml_cuda_amp_sjp_wide_on(cuda_ctx->device)) {
             ggml_cuda_amp_sjp_rows_reorder(cgraph, cuda_ctx->device, 256);
         }
+    }
+
+    if (!disable_fusion) {
+        ggml_cuda_amp_mla_back_keep(cgraph, params);
     }
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
