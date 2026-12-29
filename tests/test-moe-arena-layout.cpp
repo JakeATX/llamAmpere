@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -180,10 +182,110 @@ static void test_place(const place_case & p, bool merged) {
     require(loader.use_moe_arena == !p.in_arena.empty() && loader.use_mmap == loader.use_moe_arena, "arena or mapping not switched back");
 }
 
+// The caller has placed whole layers in host memory and switched the arena off. Without a card nothing can be locked: the
+// start has to stay as it was. The RAM rule and the places are checked without one.
+static void test_lock_host() {
+    constexpr size_t GiB = 1ull << 30;
+    constexpr size_t keep = llama_model_loader::ARENA_HOST_RESERVE;
+    const auto fits = llama_model_loader::host_lock_fits;
+    require(keep == 4*GiB, "4 GiB have to stay available");
+    require( fits(12*GiB, 16*GiB,     -1, keep), "refused with exactly 4 GiB left");
+    require(!fits(12*GiB, 16*GiB - 1, -1, keep), "locked with less than 4 GiB left");
+    require(!fits(1, 0, -1, keep) && !fits(1, 4*GiB, -1, keep), "locked without knowing of free RAM");
+    require( fits(12*GiB, 64*GiB, 16*1024, keep) && !fits(12*GiB, 64*GiB, 15*1024, keep) && !fits(1, 64*GiB, 0, keep), "commit limit not kept");
+
+#ifndef _WIN32
+    setenv("LLAMA_MOE_ARENA", "off", 1);
+    FILE * file = tmpfile();
+    require(file != nullptr, "no temporary file");
+    closer close_file{ file };
+    ggml_context_ptr src;
+    write_file({ "partial placement", "qwen3moe", std::vector<std::vector<const char *>>(4, { "gate", "up", "down" }), true }, file, src);
+    const llama_model_tensor_buft_override overrides[] = { { "blk\\.[01]\\.ffn_.*_exps", ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
+    std::vector<std::string> splits;
+    llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_NONE, false, false, false, nullptr, overrides);
+    unsetenv("LLAMA_MOE_ARENA");
+    require(!loader.use_moe_arena && !loader.use_mmap, "the arena is on although it was switched off");
+    require(loader.scan_experts(true) > 0, "the experts are not recognised");
+    std::set<int> on_gpu, on_host;
+    std::map<int, size_t> layer_bytes;
+    loader.expert_places(4, 99, on_gpu, on_host, layer_bytes);
+    require(on_host == std::set<int>({ 0, 1 }) && on_gpu == std::set<int>({ 2, 3 }), "wrong places");
+    loader.lock_host_experts(4, 99);
+    if (!llama_moe_arena::host_pin_available()) {
+        require(!loader.use_moe_arena && !loader.use_mmap && !loader.arena_takes("blk.0.ffn_down_exps.weight"), "changed without a card");
+    } else if (loader.use_moe_arena) {
+        require(loader.arena_takes("blk.0.ffn_down_exps.weight") && !loader.arena_takes("blk.2.ffn_down_exps.weight"), "wrong layers in the arena");
+    }
+#endif
+}
+
+#ifndef _WIN32
+// Other programs take RAM while the experts of a partial placement are being copied, or the system refuses the lock: the
+// load goes on with the experts in file pages, as if nothing had been tried. An arena for all experts still stops there.
+static int ram_reads_left; // how often there is enough RAM
+static int n_pinned;
+
+static void test_ram_shortage(int reads, bool can_lock, bool fast, bool partial, bool in_arena) {
+    const layout_case c = { "shortage", "gemma4", std::vector<std::vector<const char *>>(3, { "gate", "up", "down" }), true };
+    FILE * file = tmpfile();
+    require(file != nullptr, "no temporary file");
+    closer close_file{ file };
+    ggml_context_ptr src;
+    const size_t expert_bytes = write_file(c, file, src);
+    std::vector<std::string> splits;
+    llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_MMAP, false, false, false, nullptr, nullptr);
+    require(loader.use_moe_arena, "no arena to begin with");
+    loader.moe_lock_host = partial; // as lock_host_experts() leaves it
+    ram_reads_left = reads;
+    n_pinned = 0;
+    loader.arena_sys.available = []() { return (size_t) (ram_reads_left-- > 0 ? 64 : 1) << 30; };
+    loader.arena_sys.can_pin   = [](bool) { return true; };
+    loader.arena_sys.pin       = [](llama_moe_arena &) { ++n_pinned; };
+    if (!can_lock) { loader.arena_sys.pin = [](llama_moe_arena &) { throw std::runtime_error("refused"); }; }
+
+    ggml_context_ptr dst(ggml_init({ 1u << 20, nullptr, true }));
+    std::vector<ggml_tensor *> tensors;
+    for (size_t il = 0; il < c.layers.size(); ++il) {
+        for (const char * proj : c.layers[il]) { tensors.push_back(new_expert(dst.get(), proj, (int) il)); }
+    }
+    llama_model_loader::ctx_key key{};
+    key.buft = ggml_backend_cpu_buffer_type();
+    key.lazy = false;
+    loader.ctx_map.emplace(key, std::move(dst));
+    loader.init_mappings(false, nullptr, false);
+
+    if (fast) { setenv("LLAMA_MOE_ARENA_FASTLOAD", "1", 1); }
+    std::unique_ptr<llama_moe_arena> arena;
+    bool stopped = false;
+    try { arena = loader.load_moe_arena(nullptr, nullptr); } catch (const std::exception &) { stopped = true; }
+    unsetenv("LLAMA_MOE_ARENA_FASTLOAD");
+    require(stopped == (!partial && !in_arena), stopped ? "the load stopped" : "the load went on");
+    if (stopped) { return; }
+    require((arena != nullptr) == in_arena, in_arena ? "no arena" : "the arena was kept");
+    require(!in_arena || n_pinned == 1, "not locked once");
+    require(loader.arena_tensors.size() == (in_arena ? tensors.size() : 0) && loader.moe_unpinned_bytes == (in_arena ? 0 : expert_bytes),
+            "wrong account of the experts");
+    require(loader.size_done == (in_arena ? expert_bytes : 0), "wrong progress");
+    for (const auto * t : tensors) {
+        const auto * want  = ggml_get_tensor(src.get(), t->name);
+        const size_t bytes = want->nb[2];
+        require((t->data != nullptr) == in_arena && ggml_is_contiguous(t) != in_arena, std::string(t->name) + " was left half changed");
+        const auto & w = loader.require_weight(t->name);
+        for (int64_t e = 0; e < N_EXPERT; ++e) {
+            // without the arena the whole file has to be mapped still
+            const char * got = in_arena ? (const char *) t->data + e * t->nb[2] :
+                                          (const char *) loader.mappings.at(w.idx)->addr() + w.offs + e * bytes;
+            require(memcmp(got, (const char *) want->data + e * bytes, bytes) == 0, std::string(t->name) + ": wrong bytes");
+        }
+    }
+}
+#endif
+
 int main() {
     // the defaults decide: no switch from the caller's environment
 #ifndef _WIN32
-    for (const char * name : { "LLAMA_MOE_ARENA", "LLAMA_MOEPLACE", "LLAMA_MOE_RAM_MIB", "GGML_MOE_CACHE_MTP_SHARED", "GGML_MOE_CACHE_DEVICE" }) { unsetenv(name); }
+    for (const char * name : { "LLAMA_MOE_ARENA", "LLAMA_MOEPLACE", "LLAMA_MOE_RAM_MIB", "LLAMA_MOE_RAM_HEADROOM", "LLAMA_MOE_RAM_HEADROOM_MIB", "LLAMA_MOE_ARENA_FASTLOAD", "LLAMA_MOE_ARENA_PIN_EARLY", "GGML_MOE_CACHE_MTP_SHARED", "GGML_MOE_CACHE_DEVICE" }) { unsetenv(name); }
 #endif
     ggml_backend_cpu_reg();
     const std::vector<const char *> three = { "gate", "up", "down" }, merged = { "gate_up", "down" };
@@ -238,6 +340,39 @@ int main() {
         unsetenv(name.c_str());
     }
 #endif
+    try { test_lock_host(); } catch (const std::exception & e) { printf("FAIL experts of a partial placement: %s\n", e.what()); ++failed; }
+#ifndef _WIN32
+    const int always = 1 << 20;
+    const struct { const char * name; int reads; bool can_lock, fast, partial, in_arena; } shortages[] = {
+        { "enough RAM",                             always, true,  false, true,  true  },
+        { "short at the second tensor",              2,      true,  false, true,  false },
+        { "short in the second layer",              6,      true,  false, true,  false },
+        { "the system refuses the lock",            always, false, false, true,  false },
+        { "all experts, enough RAM",                always, true,  false, false, true  },
+        { "all experts, short in the second layer", 6,      true,  false, false, false },
+        { "all experts, lock refused",              always, false, false, false, false },
+#ifdef __linux__
+        { "fast load, enough RAM",                  always, true,  true,  true,  true  },
+        { "fast load, short",                       1,      true,  true,  true,  false },
+        { "fast load, lock refused",                always, false, true,  true,  false },
+        { "fast load, all experts, short",          1,      true,  true,  false, false },
+#endif
+    };
+    for (const auto & s : shortages) {
+        try { test_ram_shortage(s.reads, s.can_lock, s.fast, s.partial, s.in_arena); } catch (const std::exception & e) {
+            printf("FAIL %s: %s\n", s.name, e.what()); ++failed;
+        }
+    }
+    // the RAM runs out at every point of the load once: it either goes through or goes on without the arena
+    for (int reads = 1; reads < 40; ++reads) {
+        bool ok = false;
+        for (bool in_arena : { false, true }) {
+            try { test_ram_shortage(reads, true, false, true, in_arena); ok = true; } catch (const std::exception &) {}
+        }
+        if (!ok) { printf("FAIL short of RAM after %d reads\n", reads); ++failed; }
+    }
+#endif
+    if (llama_model_default_params().moe_lock_host_experts) { printf("FAIL locking is on by default\n"); ++failed; }
     if (!llama_model_default_params().moe_keep_on_gpu) { printf("FAIL the default does not keep experts on the GPU\n"); ++failed; }
     printf("expert arena layouts and placement: %s\n", failed ? "FAIL" : "OK");
     return failed ? 1 : 0;

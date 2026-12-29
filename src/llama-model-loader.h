@@ -114,6 +114,29 @@ struct llama_model_loader {
     // weights meant for the GPUs fit in their free memory (one entry per GPU, tensor_split as in llama_model_params).
     // Otherwise, and with LLAMA_MOE_ARENA set or LLAMA_MOEPLACE=0, the arena takes every expert.
     void keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free, const float * tensor_split);
+    // the bytes of all experts an arena can hold, 0 when it cannot; sets moe_arena_layers
+    size_t scan_experts(bool with_draft_layers);
+    // sorts the layers by the place that -ngl and the overrides give their experts; returns the bytes of all weights meant for the GPU
+    size_t expert_places(int n_layer_all, int n_gpu_layers, std::set<int> & on_gpu, std::set<int> & on_host,
+            std::map<int, size_t> & layer_bytes) const;
+    // Also before the first tensor is created, for a caller that has placed the experts itself and switched the arena off:
+    // the arena takes the layers whose experts the overrides or -ngl put in host memory, the others stay on the GPU.
+    // Without RAM for it (ARENA_HOST_RESERVE) nothing changes, one line says so.
+    // When the RAM goes away during the load (ARENA_HOST_FLOOR), load_moe_arena() gives the arena back and the load goes on.
+    void lock_host_experts(int n_layer_all, int n_gpu_layers);
+    static constexpr size_t ARENA_HOST_RESERVE = 4ull << 30; // must stay available after locking
+    static constexpr size_t ARENA_HOST_FLOOR   = 2ull << 30; // below this while loading, the arena is given back
+    // what load_moe_arena() asks of the system; tests put in their own
+    struct arena_system {
+        size_t (*available)() = llama_moe_arena::available_memory;
+        bool (*can_pin)(bool host_only) = [](bool host_only) {
+            return host_only ? llama_moe_arena::host_pin_available() : llama_moe_arena::pin_supported();
+        };
+        void (*pin)(llama_moe_arena & arena) = [](llama_moe_arena & arena) { arena.pin(); };
+    } arena_sys;
+    bool moe_lock_host = false;              // lock_host_experts() switched the arena on
+    // pure decision behind lock_host_experts(): available == 0 means unknown, commit_mib < 0 means no commit limit is known
+    static bool host_lock_fits(size_t bytes, size_t available, int64_t commit_mib, size_t reserve);
     // true when the arena stores this tensor
     bool arena_takes(const char * name) const;
     uint32_t n_phys_trunk_layers = UINT32_MAX;

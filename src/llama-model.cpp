@@ -3859,6 +3859,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         ml.keep_experts_on_gpu(n_layer_all, n_gpu_layers, gpu_free, tensor_split);
     }
+    if (params.moe_lock_host_experts) {
+        ml.lock_host_experts(n_layer_all, n_gpu_layers);
+    }
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
         for (const auto & dev : devices) {
@@ -7848,6 +7851,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_cache_expected          =*/ false,
         /*.compact_draft_moe_mode      =*/ 0,
         /*.moe_keep_on_gpu             =*/ true,
+        /*.moe_lock_host_experts       =*/ false,
     };
 
     return result;

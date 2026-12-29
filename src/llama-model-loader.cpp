@@ -1826,45 +1826,7 @@ llama_model_loader::llama_model_loader(
         use_mmap = true;
     }
     if (!files.empty() && !ram_tier_explicit && (!arena || strcmp(arena, "off") != 0)) {
-        size_t bytes = 0;
-        bool supported = true;
-        struct layer_roles { uint32_t roles = 0; size_t n = 0; };
-        std::map<int, layer_roles> roles;
-        // These families place experts with merged gate and up in host memory by their own path, which the arena would replace.
-        const bool merged_has_own_path = llm_kv.arch == LLM_ARCH_INKLING2 || llm_kv.arch == LLM_ARCH_INKLING2_LOOP ||
-                llm_kv.arch == LLM_ARCH_QWEN4EXP;
-        uint32_t n_layers = 0, n_nextn = 0;
-        get_key(LLM_KV_BLOCK_COUNT, n_layers, false);
-        get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
-        moe_arena_layers = n_nextn <= n_layers ? n_layers - n_nextn : 0;
-        const char * shared_mtp = getenv("GGML_MOE_CACHE_MTP_SHARED");
-        const bool compact_mtp_host = compact_draft_moe_mode == 1 || compact_draft_moe_mode == 5;
-        const bool compact_ext_host = compact_draft_moe_mode == 2 || compact_draft_moe_mode == 6;
-        if (((load_mtp && ((shared_mtp && strcmp(shared_mtp, "1") == 0) || compact_mtp_host)) ||
-                compact_ext_host) && n_nextn <= n_layers) {
-            // fork: give the shared or compact MoE drafter the same pinned expert storage as the target.
-            moe_arena_layers = n_layers;
-        }
-        for (const auto & entry : weights_map) {
-            const auto * t = entry.second.tensor;
-            if (!llama_moe_arena::is_expert(t->name)) { continue; }
-            int layer = -1;
-            if (sscanf(t->name, "blk.%d.", &layer) != 1 || layer < 0 || n_nextn > n_layers) { supported = false; break; }
-            if (!llama_moe_arena::is_trunk_expert(t->name, moe_arena_layers)) { continue; }
-            const auto role = llama_moe_arena::role(t->name);
-            if (role == llama_moe_arena::ROLE_GATE_UP && merged_has_own_path) { supported = false; break; }
-            roles[layer].roles |= role;
-            roles[layer].n++;
-            if (!ggml_moe_cache_wtype_supported(t->type)) { supported = false; break; }
-            if (t->ne[2] <= 1 || t->ne[3] != 1 || ggml_nbytes(t) > SIZE_MAX - bytes) {
-                supported = false;
-                break;
-            }
-            bytes += ggml_nbytes(t);
-        }
-        for (const auto & entry : roles) {
-            supported = supported && llama_moe_arena::is_complete_layer(entry.second.roles, entry.second.n);
-        }
+        const size_t bytes = scan_experts(false);
         const size_t available = llama_moe_arena::available_memory();
         // Owner floor is 7 GiB. RAMSAFE (opt-in): LLAMA_MOE_RAM_HEADROOM=auto scales it with host RAM (one sixth,
         // 8..16 GiB) and LLAMA_MOE_RAM_HEADROOM_MIB overrides it; with neither set it stays 7 GiB.
@@ -1872,7 +1834,7 @@ llama_model_loader::llama_model_loader(
         const size_t reserve = llama_moe_arena::ram_headroom();
         // Keep host placement and defaults when pinning is unsafe. The existing mmap
         // loader can supply the unchanged experts as reclaimable, unpinned file pages.
-        use_moe_arena = supported && bytes && llama_mmap::SUPPORTED;
+        use_moe_arena = bytes && llama_mmap::SUPPORTED;
         const bool can_pin = use_moe_arena && available > reserve && bytes <= available - reserve &&
             llama_moe_arena::pin_supported();
         use_mmap_before_arena = use_mmap;
@@ -4220,22 +4182,60 @@ void llama_model_loader::print_info() const {
     }
 }
 
+size_t llama_model_loader::scan_experts(bool with_draft_layers) {
+    size_t bytes = 0;
+    bool supported = true;
+    struct layer_roles { uint32_t roles = 0; size_t n = 0; };
+    std::map<int, layer_roles> roles;
+    // These families place experts with merged gate and up in host memory by their own path, which the arena would replace.
+    const bool merged_has_own_path = llm_kv.arch == LLM_ARCH_INKLING2 || llm_kv.arch == LLM_ARCH_INKLING2_LOOP ||
+            llm_kv.arch == LLM_ARCH_QWEN4EXP;
+    uint32_t n_layers = 0, n_nextn = 0;
+    get_key(LLM_KV_BLOCK_COUNT, n_layers, false);
+    get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
+    moe_arena_layers = n_nextn <= n_layers ? n_layers - n_nextn : 0;
+    const char * shared_mtp = getenv("GGML_MOE_CACHE_MTP_SHARED");
+    const bool compact_mtp_host = compact_draft_moe_mode == 1 || compact_draft_moe_mode == 5;
+    const bool compact_ext_host = compact_draft_moe_mode == 2 || compact_draft_moe_mode == 6;
+    if (((load_mtp && ((shared_mtp && strcmp(shared_mtp, "1") == 0) || compact_mtp_host)) ||
+            compact_ext_host) && n_nextn <= n_layers) {
+        // fork: give the shared or compact MoE drafter the same pinned expert storage as the target.
+        moe_arena_layers = n_layers;
+    }
+    if (with_draft_layers && load_mtp && n_nextn <= n_layers) {
+        moe_arena_layers = n_layers;
+    }
+    for (const auto & entry : weights_map) {
+        const auto * t = entry.second.tensor;
+        if (!llama_moe_arena::is_expert(t->name)) { continue; }
+        int layer = -1;
+        if (sscanf(t->name, "blk.%d.", &layer) != 1 || layer < 0 || n_nextn > n_layers) { supported = false; break; }
+        if (!llama_moe_arena::is_trunk_expert(t->name, moe_arena_layers)) { continue; }
+        const auto role = llama_moe_arena::role(t->name);
+        if (role == llama_moe_arena::ROLE_GATE_UP && merged_has_own_path) { supported = false; break; }
+        roles[layer].roles |= role;
+        roles[layer].n++;
+        if (!ggml_moe_cache_wtype_supported(t->type)) { supported = false; break; }
+        if (t->ne[2] <= 1 || t->ne[3] != 1 || ggml_nbytes(t) > SIZE_MAX - bytes) {
+            supported = false;
+            break;
+        }
+        bytes += ggml_nbytes(t);
+    }
+    for (const auto & entry : roles) {
+        supported = supported && llama_moe_arena::is_complete_layer(entry.second.roles, entry.second.n);
+    }
+    return supported ? bytes : 0;
+}
+
 bool llama_model_loader::arena_takes(const char * name) const {
     if (!use_moe_arena || !llama_moe_arena::is_trunk_expert(name, moe_arena_layers)) { return false; }
     int layer = -1;
     return moe_gpu_layers.empty() || (sscanf(name, "blk.%d.", &layer) == 1 && moe_gpu_layers.count(layer) == 0);
 }
 
-void llama_model_loader::keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free,
-        const float * tensor_split) {
-    const char * place = getenv("LLAMA_MOEPLACE");
-    if (!use_moe_arena || no_alloc || gpu_free.empty() || n_gpu_layers <= 0 || getenv("LLAMA_MOE_ARENA") ||
-            (place && strcmp(place, "0") == 0)) {
-        return;
-    }
-    // left free on each GPU for the context and the compute buffers, whose size is not known yet
-    constexpr size_t margin = 2ull << 30;
-
+size_t llama_model_loader::expert_places(int n_layer_all, int n_gpu_layers, std::set<int> & on_gpu, std::set<int> & on_host,
+        std::map<int, size_t> & layer_bytes) const {
     std::vector<std::pair<std::regex, bool>> overrides; // pattern, on the GPU
     for (const auto * o = tensor_buft_overrides; o != nullptr && o->pattern != nullptr; ++o) {
         overrides.emplace_back(std::regex(o->pattern), !ggml_backend_buft_is_host(o->buft));
@@ -4243,8 +4243,6 @@ void llama_model_loader::keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, 
     // the output layer counts as one layer, as in load_tensors
     const int first_gpu_layer = std::max(n_layer_all + 1 - n_gpu_layers, 0);
 
-    std::set<int> on_gpu, on_host; // layers by the place of their experts
-    std::map<int, size_t> layer_bytes;
     size_t need = 0;
     for (const auto & entry : weights_map) {
         const auto * t = entry.second.tensor;
@@ -4263,6 +4261,63 @@ void llama_model_loader::keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, 
     }
     // the arena stores whole layers
     for (int layer : on_host) { on_gpu.erase(layer); }
+    return need;
+}
+
+bool llama_model_loader::host_lock_fits(size_t bytes, size_t available, int64_t commit_mib, size_t reserve) {
+    if (commit_mib >= 0) { available = (size_t) std::min<uint64_t>(available, (uint64_t) commit_mib << 20); }
+    return available > reserve && bytes <= available - reserve;
+}
+
+void llama_model_loader::lock_host_experts(int n_layer_all, int n_gpu_layers) {
+    if (use_moe_arena || no_alloc || files.empty() || !llama_mmap::SUPPORTED || llama_moe_ram_tier_explicit()) { return; }
+    // the model's own draft layer may be in host memory as well; when its experts have another form, take the others
+    if (!scan_experts(true) && !scan_experts(false)) { return; }
+    std::set<int> on_gpu, on_host;
+    std::map<int, size_t> layer_bytes;
+    expert_places(n_layer_all, n_gpu_layers, on_gpu, on_host, layer_bytes);
+    if (on_host.empty()) { return; }
+    size_t bytes = 0;
+    for (const auto & entry : weights_map) {
+        int layer = -1;
+        const auto * t = entry.second.tensor;
+        if (llama_moe_arena::is_trunk_expert(t->name, moe_arena_layers) && sscanf(t->name, "blk.%d.", &layer) == 1 && on_host.count(layer)) {
+            bytes += ggml_nbytes(t);
+        }
+    }
+    const size_t  available = llama_moe_arena::available_memory();
+    const int64_t commit    = llama_moe_arena::commit_headroom_mib();
+    const size_t  reserve   = llama_moe_arena::ram_headroom_custom() ? llama_moe_arena::ram_headroom() : ARENA_HOST_RESERVE;
+    const bool    can_lock  = llama_moe_arena::host_pin_available();
+    if (!can_lock || !host_lock_fits(bytes, available, commit, reserve) || !llama_moe_arena::commit_room(bytes, 2000)) {
+        LLAMA_LOG_WARN("%s: experts of %zu layers (%.2f GiB) stay in host memory without page-locking: %s\n", __func__, on_host.size(),
+                bytes / double(GiB), can_lock ? format("%.2f GiB of RAM usable, %.2f GiB have to stay free",
+                (commit >= 0 ? std::min<uint64_t>(available, (uint64_t) commit << 20) : available) / double(GiB),
+                reserve / double(GiB)).c_str() : "not supported on this system");
+        return;
+    }
+    LLAMA_LOG_INFO("%s: page-locking the experts of %zu layers in host memory (%.2f GiB), those of %zu layers stay on the GPU\n",
+            __func__, on_host.size(), bytes / double(GiB), on_gpu.size());
+    moe_gpu_layers        = std::move(on_gpu);
+    moe_lock_host         = true;
+    use_moe_arena         = true;
+    use_mmap_before_arena = use_mmap;
+    use_mmap              = true; // the arena copies out of the mapping
+}
+
+void llama_model_loader::keep_experts_on_gpu(int n_layer_all, int n_gpu_layers, const std::vector<size_t> & gpu_free,
+        const float * tensor_split) {
+    const char * place = getenv("LLAMA_MOEPLACE");
+    if (!use_moe_arena || no_alloc || gpu_free.empty() || n_gpu_layers <= 0 || getenv("LLAMA_MOE_ARENA") ||
+            (place && strcmp(place, "0") == 0)) {
+        return;
+    }
+    // left free on each GPU for the context and the compute buffers, whose size is not known yet
+    constexpr size_t margin = 2ull << 30;
+
+    std::set<int> on_gpu, on_host;
+    std::map<int, size_t> layer_bytes;
+    const size_t need = expert_places(n_layer_all, n_gpu_layers, on_gpu, on_host, layer_bytes);
     if (on_gpu.empty()) { return; }
 
     size_t largest_layer = 0;
@@ -4324,34 +4379,35 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
     }
     // RAMSAFE (opt-in): 7 GiB unless LLAMA_MOE_RAM_HEADROOM / LLAMA_MOE_RAM_HEADROOM_MIB is set.
     const bool custom_headroom = llama_moe_arena::ram_headroom_custom();
-    size_t reserve = llama_moe_arena::ram_headroom();
+    size_t reserve = moe_lock_host && !custom_headroom ? ARENA_HOST_RESERVE : llama_moe_arena::ram_headroom();
+    const size_t ram_floor = moe_lock_host ? ARENA_HOST_FLOOR : 5ull << 30; // the load stops below it
     const size_t ram_target = reserve;
     const char * const func = __func__; // the lambda's own __func__ would read "operator()"
     const auto warn_ram_target = [&]() {
-        const size_t now = llama_moe_arena::available_memory();
+        const size_t now = arena_sys.available();
         if (now >= ram_target) { return; }
         if (!custom_headroom) {
-            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target 7 GiB, stop below 5 GiB)\n", func,
-                    now / double(GiB));
+            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target %d GiB, stop below %d GiB)\n", func,
+                    now / double(GiB), (int) (ram_target >> 30), (int) (ram_floor >> 30));
         } else {
-            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target %.2f GiB, stop below 5 GiB)\n", func,
-                    now / double(GiB), ram_target / double(GiB));
+            LLAMA_LOG_WARN("%s: RAM target missed: %.2f GiB MemAvailable after pinning (target %.2f GiB, stop below %d GiB)\n", func,
+                    now / double(GiB), ram_target / double(GiB), (int) (ram_floor >> 30));
         }
     };
     const char * shared_mtp = getenv("GGML_MOE_CACHE_MTP_SHARED");
-    if (shared_mtp && strcmp(shared_mtp, "1") == 0) {
+    if (shared_mtp && strcmp(shared_mtp, "1") == 0 && !moe_lock_host) {
         // fork: Keep one expert layer and the device mapper's 2 GiB margin available after full-arena pinning.
         const size_t mapping_margin = 2ull << 30;
         if (largest_layer > SIZE_MAX - reserve - mapping_margin) { return nullptr; }
         reserve += largest_layer + mapping_margin;
     }
-    const size_t available = llama_moe_arena::available_memory();
+    const size_t available = arena_sys.available();
     const bool explicit_arena = getenv("LLAMA_MOE_ARENA") != nullptr;
     // fork: under the launcher RAM-only fit (LLAMA_LAUNCHER_FIT_RAM=1) keep the full arena when RAM covers a 5 GiB floor
     // plus the headroom; otherwise the usual --fit RAM share decides
     const bool full_if_safe = fit_ram && fit_ram_full_arena && !explicit_arena &&
             llama_moe_arena::fits_full_ram_budget(total, available, reserve);
-    const bool quota_ok = full_if_safe || llama_moe_arena::fits_ram_budget(total, available, fit_ram, explicit_arena);
+    const bool quota_ok = full_if_safe || moe_lock_host || llama_moe_arena::fits_ram_budget(total, available, fit_ram, explicit_arena);
     if (fit_ram && fit_ram_full_arena) {
         // available_memory() honours a cgroup MemoryMax: a capped scope can take another branch than an uncapped host
         LLAMA_LOG_INFO("[FIT-RAM] launcher RAM fit: experts %.2f GiB, available %.2f GiB, headroom %.2f GiB -> %s\n",
@@ -4360,7 +4416,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
                 full_if_safe ? "branch full-arena (kept whole)" :
                 quota_ok ? "branch fit-share (arena within the --fit RAM share)" : "branch unpinned (over the --fit RAM share)");
     }
-    const bool pin_ok = llama_moe_arena::pin_supported();
+    const bool pin_ok = arena_sys.can_pin(moe_lock_host);
     if (available < reserve || total > available - reserve || !pin_ok || !quota_ok) {
         if (!quota_ok) {
             LLAMA_LOG_INFO("RAM fit: pinned expert storage disabled because %.2f GiB exceeds its %.2f GiB RAM share; using unpinned model pages to leave 5 GiB free and room for other caches\n",
@@ -4419,12 +4475,52 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         LLAMA_LOG_INFO("RAM fit: launcher keeps full %.2f GiB expert arena; %.2f GiB available covers a 5 GiB floor plus %.2f GiB headroom\n",
                 total / double(GiB), available / double(GiB), reserve / double(GiB));
     }
-    auto arena = std::make_unique<llama_moe_arena>(total);
+    // The experts of a partial placement run from the model file's pages all the same. When their arena cannot be had,
+    // because other programs took the RAM meanwhile or the system refuses to lock this much, all of it is given back and
+    // that start goes on without it. An arena for all experts stops the load, as before. Until bind_all() no tensor
+    // points into the arena and the file stays mapped, so there is nothing to undo.
+    const size_t size_done_before = size_done;
+    std::unique_ptr<llama_moe_arena> arena;
+    const auto give_back = [&](const char * why) {
+        arena.reset();
+        size_done          = size_done_before;
+        moe_unpinned_bytes = total;
+        moe_unpinned_need  = total + reserve;
+        moe_unpinned_avail = arena_sys.available();
+        LLAMA_LOG_WARN("%s: %.2f GiB of experts stay in model file pages, not page-locked: %s\n", func, total / double(GiB), why);
+        return nullptr;
+    };
+    const std::string short_of_ram = format("less than %d GiB of RAM were left while loading", (int) (ram_floor >> 30));
+    try {
+        arena = std::make_unique<llama_moe_arena>(total);
+    } catch (const std::exception &) {
+        if (!moe_lock_host) { throw; }
+        return give_back("no memory for them");
+    }
+    const auto lock = [&]() {
+        try { arena_sys.pin(*arena); } catch (const std::exception &) {
+            if (!moe_lock_host) { throw; }
+            return false;
+        }
+        return true;
+    };
+    struct placed { ggml_tensor * t; const llama_tensor_weight * w; size_t offset, stride; };
+    std::vector<placed> order;
+    const auto bind_all = [&](bool unmap) {
+        for (const auto & p : order) {
+            auto * t = p.t;
+            if (unmap && use_mmap) { mappings.at(p.w->idx)->unmap_fragment(p.w->offs, p.w->offs + ggml_nbytes(t)); }
+            t->nb[2] = p.stride;
+            t->nb[3] = p.stride * (size_t) t->ne[2];
+            if (ggml_backend_tensor_alloc(arena->buffer.get(), t, (char *) arena->data + p.offset) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("expert arena tensor allocation failed");
+            }
+            arena_tensors.insert(t);
+        }
+    };
 #ifdef __linux__
     // LOADFAST: parallel direct reads (opt-in). Same arena layout and bytes as the loop below.
     if (const char * fast = getenv("LLAMA_MOE_ARENA_FASTLOAD"); fast && atoi(fast) != 0) {
-        struct placed { ggml_tensor * t; const llama_tensor_weight * w; size_t offset, stride; };
-        std::vector<placed> order;
         std::vector<llama_moe_arena_copy> copies;
         size_t fast_base = 0;
         for (const auto & entry : layers) {
@@ -4447,7 +4543,7 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
             }
             fast_base += stride * (size_t) ts[0]->ne[2];
         }
-        struct progress_state { llama_progress_callback cb; void * ud; size_t done0, size_data; } ps{ callback, user_data, size_done, size_data };
+        struct progress_state { llama_progress_callback cb; void * ud; size_t done0, size_data; bool canceled; } ps{ callback, user_data, size_done, size_data, false };
         llama_moe_arena_load_stats stats;
         // The one whole-arena CUDA registration runs beside the reads (it faults in and locks the
         // pages; the readers then fill the same pages), so its cost hides under the disk time.
@@ -4462,14 +4558,21 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         const auto pin_start = std::chrono::steady_clock::now();
         if (pin_early) {
             pinner.t = std::thread([&]() {
-                try { arena->pin(); pin_result = 1; } catch (...) { pin_result = -1; }
+                try { arena_sys.pin(*arena); pin_result = 1; } catch (...) { pin_result = -1; }
                 pin_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - pin_start).count();
             });
         }
-        llama_moe_arena_parallel_load(copies, [](size_t done, void * u) {
-            auto * p = (progress_state *) u;
-            return !p->cb || p->cb(float(p->done0 + done) / p->size_data, p->ud);
-        }, &ps, 5ull << 30, stats);
+        try {
+            llama_moe_arena_parallel_load(copies, [](size_t done, void * u) {
+                auto * p = (progress_state *) u;
+                p->canceled = p->cb && !p->cb(float(p->done0 + done) / p->size_data, p->ud);
+                return !p->canceled;
+            }, &ps, ram_floor, stats, arena_sys.available);
+        } catch (const std::exception & e) {
+            if (!moe_lock_host || ps.canceled) { throw; }
+            if (pinner.t.joinable()) { pinner.t.join(); }
+            return give_back(e.what());
+        }
         for (const auto & p : order) {
             auto * t = p.t;
             const size_t bytes = t->nb[2];
@@ -4480,32 +4583,28 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
                     }
                 }
             }
-            // the file pages were never touched; drop the mapped range like the copy loop does
-            if (use_mmap) { mappings.at(p.w->idx)->unmap_fragment(p.w->offs, p.w->offs + ggml_nbytes(t)); }
-            const size_t original_size = ggml_nbytes(t);
-            t->nb[2] = p.stride;
-            t->nb[3] = p.stride * (size_t) t->ne[2];
-            if (ggml_backend_tensor_alloc(arena->buffer.get(), t, (char *) arena->data + p.offset) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("expert arena tensor allocation failed");
-            }
-            arena_tensors.insert(t);
-            size_done += original_size;
+            size_done += ggml_nbytes(t);
         }
         LLAMA_LOG_INFO("%s: [LOADFAST] copied %.2f GiB in %.2f s (%.2f GiB/s), %d threads, %zu MiB reads, %s, read %.2f GiB, %.2f GiB MemAvailable\n",
                 __func__, total / double(GiB), stats.seconds, total / double(GiB) / std::max(stats.seconds, 1e-9), stats.threads,
                 stats.chunk >> 20, stats.direct ? "direct (page cache bypassed)" : "buffered (pages dropped after use)",
-                stats.bytes_read / double(GiB), llama_moe_arena::available_memory() / double(GiB));
+                stats.bytes_read / double(GiB), arena_sys.available() / double(GiB));
+        bool locked = false;
         if (pin_early) {
             pinner.t.join();
-            if (pin_result.load() != 1) { throw std::runtime_error("expert arena CUDA host registration failed"); }
+            if (pin_result.load() != 1 && !moe_lock_host) { throw std::runtime_error("expert arena CUDA host registration failed"); }
+            locked = pin_result.load() == 1;
         } else {
             const auto late_start = std::chrono::steady_clock::now();
-            arena->pin();
+            locked = lock();
             pin_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - late_start).count();
         }
-        if (llama_moe_arena::available_memory() < (5ull << 30)) {
-            throw std::runtime_error("expert arena pinning left less than 5 GiB MemAvailable");
+        if (arena_sys.available() < ram_floor) {
+            if (moe_lock_host) { return give_back(short_of_ram.c_str()); }
+            throw std::runtime_error(format("expert arena pinning left less than %d GiB MemAvailable", (int) (ram_floor >> 30)));
         }
+        if (!locked) { return give_back("the system refused to lock them"); }
+        bind_all(true); // the file pages were never touched
         warn_ram_target();
         arena->report_thp();
         LLAMA_LOG_INFO("%s: %.2f GiB pinned (%s, registration took %.2f s), load+pin %.2f s, gate/up/down grouped by expert, original weight blocks preserved\n",
@@ -4523,7 +4622,6 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
         for (auto * t : ts) {
             const auto & w = require_weight(t->name);
             const size_t bytes = t->nb[2];
-            const size_t original_size = ggml_nbytes(t);
             // Startup speed: the copy below is single-threaded and reads the file through page
             // faults, and the loop drops each finished group from the page cache. Ask the kernel
             // to read the next groups ahead of the copy so the disk and the copy overlap.
@@ -4563,33 +4661,33 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
                     const int64_t first_expert = e - e % release_group;
                     const size_t first = w.offs + (size_t)first_expert * bytes;
                     const size_t count = (size_t)(e - first_expert + 1) * bytes;
-                    if (use_mmap) { mappings.at(w.idx)->unmap_fragment(first, first + count); }
+                    if (use_mmap && moe_lock_host) { mappings.at(w.idx)->drop_pages(first, first + count); }
+                    else if (use_mmap) { mappings.at(w.idx)->unmap_fragment(first, first + count); }
 #ifdef __linux__
                     posix_fadvise(files.at(w.idx)->file_id(), first, count, POSIX_FADV_DONTNEED);
 #endif
 #endif
-                    if (llama_moe_arena::available_memory() < (5ull << 30)) {
-                        throw std::runtime_error("expert arena stopped: less than 5 GiB MemAvailable");
+                    if (arena_sys.available() < ram_floor) {
+                        if (moe_lock_host) { return give_back(short_of_ram.c_str()); }
+                        throw std::runtime_error(format("expert arena stopped: less than %d GiB MemAvailable", (int) (ram_floor >> 30)));
                     }
                 }
             }
-            t->nb[2] = stride;
-            t->nb[3] = stride * (size_t) t->ne[2];
-            if (ggml_backend_tensor_alloc(arena->buffer.get(), t, (char *) arena->data + base + role_offset) != GGML_STATUS_SUCCESS) {
-                throw std::runtime_error("expert arena tensor allocation failed");
-            }
-            arena_tensors.insert(t);
-            size_done += original_size;
+            order.push_back({ t, &w, base + role_offset, stride });
+            size_done += ggml_nbytes(t);
             role_offset += bytes;
         }
         base += stride * (size_t) ts[0]->ne[2];
         LLAMA_LOG_INFO("%s: layer %d copied, %.2f GiB MemAvailable\n", __func__, entry.first,
-                llama_moe_arena::available_memory() / double(GiB));
+                arena_sys.available() / double(GiB));
     }
-    arena->pin();
-    if (llama_moe_arena::available_memory() < (5ull << 30)) {
-        throw std::runtime_error("expert arena pinning left less than 5 GiB MemAvailable");
+    const bool locked = lock();
+    if (arena_sys.available() < ram_floor) {
+        if (moe_lock_host) { return give_back(short_of_ram.c_str()); }
+        throw std::runtime_error(format("expert arena pinning left less than %d GiB MemAvailable", (int) (ram_floor >> 30)));
     }
+    if (!locked) { return give_back("the system refused to lock them"); }
+    bind_all(moe_lock_host); // the others were unmapped above, group by group
     warn_ram_target();
     arena->report_thp();
     LLAMA_LOG_INFO("%s: %.2f GiB pinned, gate/up/down grouped by expert, original weight blocks preserved\n", __func__, total / double(GiB));

@@ -408,6 +408,10 @@ extern "C" {
         // free memory (default true). false = the caller has decided the expert placement itself: the page-locked host
         // storage takes all experts unless LLAMA_MOE_ARENA=off. Appended, the fields above keep their offsets
         bool moe_keep_on_gpu;
+        // fork: the caller has placed whole layers of routed experts in host memory by overrides and checked that the others
+        // fit on the GPU: page-lock those in host memory, leave the others where they are (default false). Needs 4 GiB of
+        // RAM to stay available, otherwise they stay in model file pages. LLAMA_MOE_ARENA=off does not switch this off
+        bool moe_lock_host_experts;
     };
 
     struct llama_sampler_seq_config {
