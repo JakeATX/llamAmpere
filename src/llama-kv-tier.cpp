@@ -2,6 +2,7 @@
 #include "llama-ext.h"
 
 #include "ggml-backend.h"
+#include "ggml-defaults.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-moe-arena.h"
@@ -273,9 +274,9 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
         c.headless       = llama_kv_tier_resolve_headless(hl, detect_linux_headless());
         const int64_t def_reserve_mib = c.headless ? 500 : 1024;
         c.reserve_mib    = env_i64("LLAMA_KV_TIER_RESERVE_MIB", def_reserve_mib, 256, kMaxMib);
-        // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in): leave Stage 1 only when its next growth step no longer fits above the
-        // reserve, let the cutover peak borrow half of the reserve, and shrink Stage 3 only on a real shortage.
-        c.late_cutover   = env_i64("LLAMA_KV_TIER_LATE_CUTOVER", 0, 0, 1) != 0;
+        // LLAMA_KV_TIER_LATE_CUTOVER (default 1; 0 with LLAMA_DEFAULTS=legacy): leave Stage 1 only when its next growth step no
+        // longer fits above the reserve, let the cutover peak borrow half of the reserve, shrink Stage 3 only on a real shortage.
+        c.late_cutover   = env_i64("LLAMA_KV_TIER_LATE_CUTOVER", ggml_defaults_legacy() ? 0 : 1, 0, 1) != 0;
         return c;
     }();
     return cfg;

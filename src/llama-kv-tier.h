@@ -1508,7 +1508,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const bool ceiling_exceeded = ceiling_active && (in.hot_ceiling_cells > 0) &&
                                       (proj_records > 0) &&
                                       (proj_records > in.hot_ceiling_cells / int64_t(record_cells));
-        // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in, default off): Stage 1 keeps every cell on the card at full speed, so
+        // LLAMA_KV_TIER_LATE_CUTOVER (default 1): Stage 1 keeps every cell on the card at full speed, so
         // leave it only when its next growth step no longer fits (or an explicit hot ceiling is crossed), not as soon
         // as a full cutover plan stops fitting the headroom (its peak may borrow half of the reserve, see the cutover
         // admission in llama-kv-tier.cpp), and never stay below the hard reserve itself: external pressure that takes
@@ -1710,7 +1710,7 @@ struct llama_kv_tier_config {
     int64_t  host_floor_mib   = 5120;  // LLAMA_KV_TIER_HOST_FLOOR_MIB (default 5 GiB)
     bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
-    bool     late_cutover     = false; // LLAMA_KV_TIER_LATE_CUTOVER=1 (opt-in): leave Stage 1 late, see llama_kv_tier_step
+    bool     late_cutover     = false; // LLAMA_KV_TIER_LATE_CUTOVER (default 1): leave Stage 1 late, see llama_kv_tier_step
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
 
