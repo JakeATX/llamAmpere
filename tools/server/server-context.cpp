@@ -14418,10 +14418,10 @@ private:
                             "shorter calls from here on, the drafter's features stay on the card" : "calls stay whole, the drafter's features go through the host");
                 }
             }
-            if (dev_rows_ctl.cut) {
-                const int32_t cap = server_chunkstall::prompt_cap(rows, mix_batch0);
-                dev_rows_capped = mix_prompt_cap < 0 || cap < mix_prompt_cap;
-                mix_prompt_cap  = dev_rows_capped ? cap : mix_prompt_cap;
+            dev_rows_ctl.mixed = mix_batch0 > 0;
+            if (dev_rows_ctl.cut && !dev_rows_ctl.mixed) {
+                dev_rows_capped = mix_prompt_cap < 0 || rows < mix_prompt_cap;
+                mix_prompt_cap  = dev_rows_capped ? rows : mix_prompt_cap;
             }
         }
         auto mix_capped = [&]() {
@@ -16163,7 +16163,10 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    // Several calls cut to the rows of layer_inp_dev begin within the last ubatch of a prompt: only those at the two places where whole calls
+                    // begin too (see checkpoint_offsets) count, or each of them would store a checkpoint
+                    const bool near_prompt_end = dev_rows_capped ? n_tokens_start == end_ub_spot || slot.prompt.n_tokens() == slot.task->n_tokens() :
+                            slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;

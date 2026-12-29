@@ -64,6 +64,17 @@ int main() {
     CHECK( c.seen(2048, 2048, 512) && !c.cut);
     CHECK(!c.seen(2048, 512, 512) && !c.cut);
     CHECK(!c.seen(0, 0, 512) && !c.cut);
+
+    // calls beside a writing user do not count, the ones after it do
+    c.start();
+    c.mixed = true;
+    CHECK(!c.seen(2048, 512, 512) && !c.cut);
+    CHECK(!c.seen(2048, 512, 512) && !c.cut);
+    c.mixed = false;
+    CHECK( c.seen(2048, 2048, 512) && !c.cut);
+    c.mixed = true;
+    c.start();
+    CHECK(!c.mixed);
     if (g_fail == 0) {
         std::printf("test-dev-rows: OK\n");
     }
