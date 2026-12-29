@@ -3461,8 +3461,7 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
         if (!params.card_preset.empty() && (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS || !fit_margins_verified)) {
             const std::string lsa_missing = common_card_preset_lsa_map_missing();
             throw std::runtime_error("card preset fit could not prove the memory margin; adjust -c/-ub or use -fit off" +
-                (lsa_missing.empty() ? std::string() : "; LSA map " + lsa_missing + " is missing, so LSA is off and the "
-                 "preset context needs the full-attention KV: put it beside the model (it ships with the release)"));
+                (lsa_missing.empty() ? std::string() : "; " + common_card_preset_lsa_map_hint(lsa_missing)));
         }
         if (fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
             COM_ERR("%s", "fit could not prove a viable placement; restoring the pre-fit parameters\n");
@@ -3825,9 +3824,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // FIT8: a preset LSA map not beside the model turns LSA off; say so here, not only as a later fit failure
         const std::string lsa_missing = common_card_preset_lsa_map_missing();
         if (!lsa_missing.empty()) {
-            LOG_WRN("card preset %s: LSA map %s is missing; LSA stays off and -c %d needs the full-attention KV "
-                    "(the preset fit may fail); put it beside the model, or set LLAMA_LSA_MAP= (empty) with a smaller -c\n",
-                    card.name.c_str(), lsa_missing.c_str(), params.n_ctx);
+            LOG_WRN("card preset %s: %s\n", card.name.c_str(), common_card_preset_lsa_map_hint(lsa_missing).c_str());
         }
     }
     // fork DEFPATH: the arch table's env values (LLAMA_LEAN_PROMPT per card class, ...) before anything reads them
@@ -4552,6 +4549,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         params.n_ctx = cparams.n_ctx;
         LOG_INF("card preset %s: chosen context %u, ubatch %u; fit margin %zu MiB\n",
                 params.card_preset.c_str(), cparams.n_ctx, cparams.n_ubatch, params.fit_params_target.front() >> 20);
+        if (n_ctx_asked > 0 && cparams.n_ctx < n_ctx_asked && !common_card_preset_lsa_map_missing().empty()) {
+            LOG_WRN("card preset %s: context %u instead of %u without the LSA map (the warning above says where to get it)\n",
+                    params.card_preset.c_str(), cparams.n_ctx, n_ctx_asked);
+        }
         if ((string_ends_with(params.card_preset, "ink") || params.card_preset == "24ink-mu4") && n_ctx_asked > 0 && cparams.n_ctx < n_ctx_asked) {
             LOG_WRN("card preset %s: not enough free VRAM for ctx %u with the preset margin and the expert-cache floor "
                     "(other programs use part of the card); context reduced to %u. Close other GPU programs to get it back\n",

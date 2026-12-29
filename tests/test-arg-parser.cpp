@@ -1252,6 +1252,10 @@ static void test(void) {
         assert(std::string(std::getenv("LLAMA_LSA_MAP")) == (tiny_dir / "lsa-qwen38-27b-d2048.gguf").string());
         // FIT8: the preset's LSA map is not in tiny_dir -> named as missing; present -> empty
         assert(common_card_preset_lsa_map_missing() == (tiny_dir / "lsa-qwen38-27b-d2048.gguf").string());
+        // the map of the presets comes with a link, a file of the user's own choice does not
+        assert(common_card_preset_lsa_map_hint(common_card_preset_lsa_map_missing()).find("https://huggingface.co/jakeatx/") != std::string::npos);
+        assert(common_card_preset_lsa_map_hint("/x/other.gguf").find("https://") == std::string::npos);
+        assert(common_card_preset_lsa_map_hint("/x/other.gguf").find("/x/other.gguf") != std::string::npos);
         std::ofstream((tiny_dir / "lsa-qwen38-27b-d2048.gguf").string()).put('x');
         assert(common_card_preset_lsa_map_missing().empty());
         std::filesystem::remove(tiny_dir / "lsa-qwen38-27b-d2048.gguf");
