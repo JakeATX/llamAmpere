@@ -51,6 +51,7 @@ namespace {
 
 static constexpr int LINATTN_MAX_PROJS = GGML_CUDA_LINATTN_FUSE6_MAX_PROJS;
 static constexpr int LINATTN_MAX_T     = 8;
+static constexpr int LINATTN_AMP_REACH = 16; // nodes on each side in which the products of one activation are looked for
 static constexpr int LINATTN_NWARPS    = 4;
 static constexpr int LINATTN_NT        = LINATTN_NWARPS * WARP_SIZE; // 128 threads
 
@@ -1136,6 +1137,28 @@ static bool linattn_leaves_to_amp(const int device, const ggml_tensor * w, const
         !(w->type == GGML_TYPE_Q8_0 && ggml_cuda_q8a16_enabled()); // amp-mv does not take these without a bias
 }
 
+// The launch with Q, K and V of one token needs two of its products side by side. A product that finds no second one stays here:
+// Nemotron 3.5 E4B has Q in Q5_K beside K and V in Q8_0, three launches' work in one here and in two without it.
+static bool linattn_leaves_to_amp_at(const int device, const ggml_cgraph * g, const int i, const ggml_tensor * x) {
+    const ggml_tensor * w = g->nodes[i]->src[0];
+    if (!linattn_leaves_to_amp(device, w, x)) {
+        return false;
+    }
+    if (x->ne[1] > 1) {
+        return true;
+    }
+    int n = 0, n_q8 = 0;
+    for (int j = std::max(0, i - LINATTN_AMP_REACH); j < std::min(g->n_nodes, i + LINATTN_AMP_REACH + 1); ++j) {
+        const ggml_tensor * b = g->nodes[j];
+        if (b == nullptr || b->op != GGML_OP_MUL_MAT || b->src[1] != x || b->src[0]->ne[0] != w->ne[0]) {
+            continue;
+        }
+        n    += linattn_leaves_to_amp(device, b->src[0], x);
+        n_q8 += b->src[0]->type == GGML_TYPE_Q8_0;
+    }
+    return n > 1 || n_q8 == 0;
+}
+
 int ggml_cuda_linattn_inproj_optimize(
         ggml_cgraph * g,
         ggml_cuda_linattn_barrier_fn_t is_barrier,
@@ -1233,7 +1256,7 @@ int ggml_cuda_linattn_inproj_optimize(
         // Only anchor groups on a quantized projection (never group pure F32/BF16 pairs like router+latent_down).
         const ggml_type qtype = a->src[0]->type;
         if (qtype != GGML_TYPE_AI65NL &&
-                (!linattn_type_is_std_quant(qtype) || linattn_leaves_to_amp(device, a->src[0], a->src[1]))) {
+                (!linattn_type_is_std_quant(qtype) || linattn_leaves_to_amp_at(device, g, i, a->src[1]))) {
             continue;
         }
         // Preserve {gate, up, GLU} adjacency so fused dense GLU kernels are never broken.
@@ -1267,7 +1290,7 @@ int ggml_cuda_linattn_inproj_optimize(
                 break;
             }
             if (!protected_node[j] && linattn_node_eligible_structural(k) && k->src[1] == act && k->src[0]->ne[0] == K &&
-                    !linattn_leaves_to_amp(device, k->src[0], act)) {
+                    !linattn_leaves_to_amp_at(device, g, j, act)) {
                 const ggml_type kt = k->src[0]->type;
                 bool ok_type = (kt == group_qtype || linattn_type_is_dense(kt));
                 if (!ok_type && group_qtype != GGML_TYPE_AI65NL && kt != GGML_TYPE_AI65NL) {
@@ -1591,7 +1614,7 @@ int ggml_cuda_try_linattn_inproj_fused(
     const ggml_type qtype = a->src[0]->type;
     const ggml_tensor * x = a->src[1];
     if (qtype != GGML_TYPE_AI65NL &&
-            (!linattn_type_is_std_quant(qtype) || linattn_leaves_to_amp(ctx.device, a->src[0], x))) {
+            (!linattn_type_is_std_quant(qtype) || linattn_leaves_to_amp_at(ctx.device, cgraph, node_idx, x))) {
         return 0;
     }
     if (x->ne[1] < 1 || x->ne[1] > LINATTN_MAX_T) {
@@ -1615,7 +1638,7 @@ int ggml_cuda_try_linattn_inproj_fused(
                 !linattn_node_eligible_structural(b) ||
                 b->src[1] != x ||
                 b->src[0]->ne[0] != a->src[0]->ne[0] ||
-                linattn_leaves_to_amp(ctx.device, b->src[0], x)) {
+                linattn_leaves_to_amp_at(ctx.device, cgraph, node_idx + n, x)) {
             break;
         }
         const ggml_type bt = b->src[0]->type;
