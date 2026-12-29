@@ -359,7 +359,8 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         GGML_PAD((size_t) n_kv*256*sizeof(int8_t), 128) + GGML_PAD((size_t) 2*n_kv*sizeof(float), 128);
     // the int8 launch below takes what this function declines when it is called with raw, and the caller then calls it for the attention node alone
     const bool i8qk_takes = basis128 && !mpk && !snk && !lse && ggml_cuda_ink_sj_d128_i8qk_enabled() && T >= ggml_cuda_fattn_i8qk_min_q() &&
-        T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr && mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
+        T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr && (mask->type == GGML_TYPE_F16 || ggml_cuda_amp_fa_long(ctx.device)) &&
+        mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
     // Long caches: the rows of one packed head (F16: n_kv KiB, int8 keys: three quarters of it) fit neither behind dst nor into the pool beside the queries and
     // results, and the node would be left to the 256-wide kernels. The records need no such rows. Where only the int8 rows fit, that launch is the faster one
     const bool i8 = i8qk_takes && (avail_r >= fused_kv_head_bytes ||

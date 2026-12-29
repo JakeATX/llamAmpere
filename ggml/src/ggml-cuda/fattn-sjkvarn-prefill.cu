@@ -154,8 +154,8 @@ static size_t fattn_sj_kvarn_prefill_budget() {
 // default budget the scratch may grow to what one head and its partial sums need, up to this cap (one head: about 290K cells, 256 wide, 2048
 // queries). Deterministic per device (total VRAM, never free VRAM): on cards under 20 GiB, with GGML_SJKVARN_PREFILL_MIB set, or with
 // LLAMA_DEFAULTS=legacy the cap is 0 (off: KV chunks). GGML_SJKVARN_PREFILL_SOLO_MIB=<MiB> sets it on any card (0 = off).
-// Pairs of 128-wide heads with a mask of one bit per cell: up to the F16 rows of one pair (n_kv KiB), at most 1,024 MiB = a million cells, so that the launch with
-// F32 sums over joined rows (inksjd128.cu) takes prompts of any length. An F16 mask of 1,024 rows would take twice that at any length
+// Pairs of 128-wide heads with a mask of one bit per cell, if GGML_CUDA_AMP_FA_REC has 8: up to the F16 rows of one pair (n_kv KiB), at most 1,024 MiB = a
+// million cells, so that the launch with F32 sums over joined rows (inksjd128.cu) takes prompts of any length. An F16 mask of 1,024 rows would take twice that
 static size_t fattn_sj_kvarn_prefill_solo_cap(const int device, const ggml_tensor * dst) {
     static const long env = [] {
         const char * value = getenv("GGML_SJKVARN_PREFILL_SOLO_MIB");
@@ -182,7 +182,8 @@ static size_t fattn_sj_kvarn_prefill_solo_cap(const int device, const ggml_tenso
         return v;
     }();
     const bool big = device >= 0 && device < GGML_CUDA_MAX_DEVICES && vram[device] >= (size_t(20) << 30);
-    const bool pair_bits = dst->src[3] != nullptr && ggml_flash_attn_ext_mask_packed(dst->src[3]) && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst);
+    const bool pair_bits = dst->src[3] != nullptr && ggml_flash_attn_ext_mask_packed(dst->src[3]) &&
+        ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) && ggml_cuda_amp_fa_long(device);
     const size_t pair = pair_bits ? std::min<size_t>(size_t(ggml_get_op_params_i32(dst, 6)) << 10, size_t(1024) << 20) : 0;
     return auto_on && big ? std::max(size_t(384) << 20, pair) : 0;
 }

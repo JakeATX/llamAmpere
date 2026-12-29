@@ -289,11 +289,20 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
     return amp_fa_on(ggml_cuda_info().devices[device].cc);
 }
 
-bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T, const bool no_room) {
+static int amp_fa_rec_which() {
     static const int which = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_REC");
         return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : 3;
     }();
+    return which;
+}
+
+bool ggml_cuda_amp_fa_long(const int device) {
+    return (amp_fa_rec_which() & 8) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc);
+}
+
+bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T, const bool no_room) {
+    const int which = amp_fa_rec_which();
     const int asked = (T < 128 ? 1 : T < 384 ? 2 : 4) | (no_room ? 8 : 0);
     return !g_cuda_amp_held && (which & asked) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
 }

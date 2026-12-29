@@ -4975,7 +4975,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
         d2.src[3] = &m2;
         const size_t size = ggml_cuda_flash_attn_ext_get_alloc_size(device, &d2);
         // pairs of 128-wide heads get more room with one bit per cell (fattn_sj_kvarn_prefill_solo_cap), which the F16 stand-in cannot tell
-        return dst->src[6] != nullptr && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) ?
+        return dst->src[6] != nullptr && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) && ggml_cuda_amp_fa_long(device) ?
             std::max(size, ggml_cuda_flash_attn_ext_sj_kvarn_prefill_alloc_size(device, dst)) : size;
     }
 
