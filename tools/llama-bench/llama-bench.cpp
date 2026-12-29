@@ -1471,6 +1471,8 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.use_extra_bufts = repack;
         mparams.no_host       = no_host;
+        // experts stay on the GPU when they fit, unless an expert cache is asked for by name or size
+        mparams.moe_keep_on_gpu = moe_cache == "auto" || moe_cache == "off";
         mparams.sj_kvarn      = !sj_kvarn.empty(); // mirror the attention subgraph under -sm tensor, as the server does
         // fork (SJKVG4): the Gemma 4 default head split cannot serve a KV cache off the cards: keep it replicated
         const char * sjkv_env = getenv("LLAMA_TSPLIT_SJKV_HEADS");
@@ -1518,6 +1520,7 @@ struct cmd_params_instance {
     bool equal_mparams(const cmd_params_instance & other) const {
         return model == other.model && n_gpu_layers == other.n_gpu_layers && n_cpu_moe == other.n_cpu_moe &&
                repack == other.repack &&
+               (moe_cache == "auto" || moe_cache == "off") == (other.moe_cache == "auto" || other.moe_cache == "off") && // moe_keep_on_gpu
                split_mode == other.split_mode &&
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
@@ -2708,6 +2711,7 @@ int llama_bench(int argc, char ** argv) {
             mparams.n_gpu_layers          = llama_model_default_params().n_gpu_layers;
             mparams.tensor_split          = fit_tensor_split.data();
             mparams.tensor_buft_overrides = fit_overrides.data();
+            mparams.moe_keep_on_gpu       = false; // the fit decides
             cparams.n_ctx                 = 0;
 
             std::vector<size_t> margins(llama_max_devices(), inst.fit_target * 1024 * 1024);

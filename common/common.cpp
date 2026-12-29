@@ -4852,6 +4852,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     // fork: the launcher can budget host RAM while keeping device auto-fit off (LLAMA_LAUNCHER_FIT_RAM=1)
     mparams.fit_ram         = params.fit_params || params.fit_ram_only;
     mparams.fit_ram_full_arena = params.fit_ram_only;
+    mparams.moe_keep_on_gpu = false; // the start decides the expert placement itself (--fit, or the check under --fit off)
     mparams.sj_kvarn        = params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0;
     if (params.speculative.draft.compact_moe && !params.speculative.has_dft()) {
         mparams.compact_draft_moe_mode = params.speculative.draft.compact_moe_load_mode;

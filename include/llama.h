@@ -404,6 +404,10 @@ extern "C" {
                               // serve (-nkvo, SJ edge layers, WUSH, a drafter off the -sm tensor cards): keep it replicated
         bool moe_cache_expected; // fork (NANODEF): the caller says the VRAM expert cache will be built for this load (default false = unknown); appended, offsets of the fields above unchanged
         uint8_t compact_draft_moe_mode; // 0 = off, 1/2 = MTP/ext host-tiered, 3/4 = MTP/ext in-VRAM Q2_K, 5/6 = MTP/ext host-tiered Q2_K
+        // fork: routed experts that n_gpu_layers and tensor_buft_overrides put on the GPU stay there when they fit in its
+        // free memory (default true). false = the caller has decided the expert placement itself: the page-locked host
+        // storage takes all experts unless LLAMA_MOE_ARENA=off. Appended, the fields above keep their offsets
+        bool moe_keep_on_gpu;
     };
 
     struct llama_sampler_seq_config {
