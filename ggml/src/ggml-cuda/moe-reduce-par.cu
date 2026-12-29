@@ -1,3 +1,4 @@
+#include "ggml-defaults.h"
 #include "moe-reduce-par.cuh"
 
 #include <atomic>
@@ -100,10 +101,10 @@ static bool mrp_split(const ggml_tensor * t, const ggml_tensor *& x, const ggml_
     return false;
 }
 
-// GGML_CUDA_MOE_REDUCE_SCALE=1 (off until measured): one factor per expert ahead of the router weight (files that scale the output of the experts, as Gemma 4)
+// GGML_CUDA_MOE_REDUCE_SCALE (0 = off): one factor per expert ahead of the router weight (files that scale the output of the experts, as Gemma 4)
 // joins the launch. The two products are rounded one after the other as the MUL kernel does it: the same bits
 static bool mrp_scale_on() {
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_MOE_REDUCE_SCALE"); return e && atoi(e) != 0; }();
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MOE_REDUCE_SCALE"); return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy(); }();
     return on;
 }
 

@@ -2,6 +2,7 @@
 #include "amp-norm.cuh"
 #include "amp-attn.cuh"
 #include "amp-norm-kernel.cuh"
+#include "ggml-defaults.h"
 #include "ggml-impl.h"
 
 #include <atomic>
@@ -9,8 +10,8 @@
 
 int ggml_cuda_amp_norm_mode(const int device) {
     static const int mode = [] {
-        const char * e = getenv("GGML_CUDA_AMP_NORM"); // off until measured
-        return e && e[0] ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_NORM");
+        return e && e[0] ? atoi(e) : ggml_defaults_legacy() ? 0 : 30;
     }();
     return ggml_cuda_amp_mv_on(device) ? mode : 0;
 }

@@ -1,5 +1,6 @@
 #include "router-f32.cuh"
 #include "topk-moe-device.cuh"
+#include "ggml-defaults.h"
 #include "amp-router.cuh"
 
 #include <climits>
@@ -218,11 +219,11 @@ static void router_f32_launch(const ggml_cuda_kernel_launch_params & lp, const r
     }
 }
 
-// GGML_CUDA_ROUTER_AHEAD=1: weights and rows of up to 3,072 values are asked for before the first of them is needed, same bits. Off until measured
+// GGML_CUDA_ROUTER_AHEAD (0 = off): weights and rows of up to 3,072 values are asked for before the first of them is needed, same bits
 static bool router_f32_ahead() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_ROUTER_AHEAD");
-        const bool r = e && atoi(e) != 0;
+        const bool r = e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
         if (r) {
             GGML_LOG_WARN("[ROUTER_AHEAD] the router asks for a whole row of weights before it adds; GGML_CUDA_ROUTER_AHEAD=0 turns it off\n");
         }
