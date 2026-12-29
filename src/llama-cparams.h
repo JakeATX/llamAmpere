@@ -87,7 +87,7 @@ struct llama_cparams {
 
     bool kq_mask_packed = false; // fork: opt-in binary attention masks
     int  kq_mask_packed_prompt = 0; // the same for prompt batches only (LLAMA_KQ_MASK_PROMPT_BITS): 1 = of one stream, 2 = of any number of streams
-    bool kq_mask_packed_window = false; // and for the layers without a window beside an SJ-KVaRN cache of 128-wide head pairs (LLAMA_KQ_MASK_PROMPT_BITS=2)
+    int  kq_mask_packed_window = 0; // and for the layers without a window of a window cache with SJ-KVaRN (LLAMA_KQ_MASK_PROMPT_BITS): 1 (=2) = pairs of 128-wide heads, 2 (=3) = all
     // LLAMA_PRUNE_SHARED, layers behind the last one that writes a cache: 0 = take every row, 1 = the output rows with one user,
     // 2 = with several users too (LLAMA_DEFAULTS=legacy: 1), 3 = for tests: 2 with output rows repeated up to the rows of the whole batch,
     // which must give what 0 gives. Fewer rows change the rounding of the logits, by less than another batch width does
