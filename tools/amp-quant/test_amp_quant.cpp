@@ -15059,7 +15059,7 @@ static void test_vernier_polish_scales() {
     printf("[test] Vernier per-row scale patching (AIT175V/AIT2V/AIT25V/AIT3V/AIT35V, E=2, K=768/4096)\n");
     const ggml_type types[] = {
         GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V,
-        GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2
+        GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2, GGML_TYPE_AIT25V2
     };
     const int64_t Ks[] = { 768, 4096 };
     for (ggml_type t : types) {
@@ -15091,6 +15091,10 @@ static void test_vernier_polish_scales() {
                     const int R = ggml_aitvl_ring_k(K);
                     const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
                     for (int r = 0; r < 16; ++r) { float f = 0.05f + 0.002f * (float) (e * 16 + r); std::memcpy(sl + off + r * 4, &f, 4); }
+                } else if (t == GGML_TYPE_AIT25V2) {
+                    const int R = ggml_aitvl_ring_k(K);
+                    const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+                    for (int r = 0; r < 16; ++r) { float f = 0.05f + 0.002f * (float) (e * 16 + r); std::memcpy(sl + off + r * 4, &f, 4); }
                 }
             }
             std::vector<float> y0((size_t) E * M * K), y1((size_t) E * M * K);
@@ -15112,7 +15116,7 @@ static void test_vernier_polish_scales() {
                     max_rel = std::max(max_rel, rel);
                 }
             }
-            const double tol = (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2) ? 1e-6 : 2e-3;
+            const double tol = (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2 || t == GGML_TYPE_AIT25V2) ? 1e-6 : 2e-3;
             AMP_CHECK(max_rel < tol, "vernier scaled row values match mul[r]");
             AMP_CHECK(amp::amp_exact_tensor_nbytes(t, K, M, E) == bytes, "vernier amp_exact_tensor_nbytes matches slab size");
             AMP_CHECK(!ai4_v3_supports_row_w(t), "vernier per-row-scale reports row_w unsupported");

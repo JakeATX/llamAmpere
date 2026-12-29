@@ -125,6 +125,12 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
             lay.n_sp     = 1;
             lay.hdr_kind = 5;
             lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 4u == lay.slab_b);
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            lay.n_sp     = 1;
+            lay.hdr_kind = 5;
+            lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 4u == lay.slab_b);
         }
         return lay;
     }

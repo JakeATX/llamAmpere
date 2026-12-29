@@ -336,6 +336,25 @@ bool aitvl_cpu_encode_tensor_ex(
                     ok = ggml_ait35v2_encode_ring_rotated_cpu(x_rot.data() + blk * R, R, cw ? (cw + blk * R) : nullptr, df, rw_p, q_rot.data() + blk * R);
                 }
                 d_row[r] = refit_w_f32(q_rot.data(), x_rot.data(), cw, K, df);
+            } else if (type == GGML_TYPE_AIT25V2) {
+                const int R = ggml_aitvl_ring_k(K);
+                const int n_blk = (int) (K / R);
+                const int n_words = (R == 512) ? 40 : 20;
+                const int blk_b = AITVL_SLAB_ROWS * n_words * 4;
+                float * d_row = (float *) (slab + (size_t) n_blk * (size_t) blk_b);
+                const float rms = row_w_rms(x_rot.data(), cw, K);
+                if (rms <= 1e-12f) { d_row[r] = 0.0f; continue; }
+                const float df = rms * AIT25V2_DEFAULT_UNIT;
+                ok = true;
+                uint32_t tmp_w[40];
+                for (int blk = 0; blk < n_blk && ok; ++blk) {
+                    ok = ggml_ait25v2_encode_ring_rotated_cpu(x_rot.data() + blk * R, R, cw ? (cw + blk * R) : nullptr, df, tmp_w, q_rot.data() + blk * R);
+                    if (ok) {
+                        uint32_t * bw_soa = (uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                        for (int wi = 0; wi < n_words; ++wi) bw_soa[wi * AITVL_SLAB_ROWS + r] = tmp_w[wi];
+                    }
+                }
+                d_row[r] = refit_w_f32(q_rot.data(), x_rot.data(), cw, K, df);
             }
             if (!ok) return false;
         }

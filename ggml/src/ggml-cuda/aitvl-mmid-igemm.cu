@@ -1080,7 +1080,7 @@ static bool compute_layout(
     if (P > (size_t) INT_MAX || n_x > (size_t) INT_MAX || uE > (size_t) INT_MAX) return false;
 
     const size_t n_pad = (n_x + 15u) & ~size_t(15);
-    const size_t xq_mult = (type == GGML_TYPE_AIT25V) ? 2u : 1u;
+    const size_t xq_mult = (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT25V2) ? 2u : 1u;
     size_t xq_raw = 0, xd_raw = 0, xq_b = 0, xd_b = 0, xd2 = 0;
     if (!checked_mul(n_pad, uK, xq_raw) || !checked_mul(xq_raw, xq_mult, xq_raw) || !checked_align256(xq_raw, xq_b)) return false;
     if (!checked_mul(n_pad, uK >> 8, xd_raw) || !checked_mul(xd_raw, sizeof(float), xd_raw) || !checked_align256(xd_raw, xd_b)) return false;
@@ -1197,7 +1197,7 @@ size_t ggml_cuda_aitvl_mmid_scratch_bytes(
     (void) n_expert; (void) ne11; (void) n_tok; (void) n_used; (void) K; (void) type;
     const int64_t n_x = ne11 * n_tok;
     const size_t n_pad = (size_t) ((n_x + 15) & ~int64_t(15));
-    const size_t xq_mult = (type == GGML_TYPE_AIT25V) ? 2u : 1u;
+    const size_t xq_mult = (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT25V2) ? 2u : 1u;
     const size_t xq_b = aitvl_pc::align256(n_pad * (size_t) K * xq_mult);
     const size_t xd_b = aitvl_pc::align256(n_pad * (size_t) (K >> 8) * sizeof(float));
     return xq_b + 2u * xd_b;
