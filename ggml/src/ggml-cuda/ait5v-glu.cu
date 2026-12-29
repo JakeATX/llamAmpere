@@ -698,7 +698,7 @@ static void launch_small(const grp_args & a, int n_slabs, int64_t N, int64_t K,
     if (N == 1) {
         if constexpr (!GLU) {
             static const bool use_8r = ait5v_env_on("GGML_CUDA_AIT5V_T1_8R");
-            if (use_8r && a.n == 1) {
+            if (use_8r && a.n == 1 && n_slabs <= 328) {
                 static std::atomic<uint32_t> c_8r{0};
                 set_l1_preserving_carveout(k_ait5v_t1_8r, 128, c_8r);
                 k_ait5v_t1_8r<<<n_slabs * 2, 128, 0, stream>>>(a.W[0], a.Y[0], Xq, Xd, Xs, (int) K);

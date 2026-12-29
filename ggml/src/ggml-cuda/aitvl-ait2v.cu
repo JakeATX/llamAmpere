@@ -1200,36 +1200,22 @@ static __global__ void __launch_bounds__(128, NTILES == 1 ? 8 : 6) k_ait2v_imma_
             const uint32_t nw0 = is_last_gq ? ext_nw0 : r0[cw_off + 2];
             const uint32_t nw1 = is_last_gq ? ext_nw1 : r1[cw_off + 2];
 
-            int c_ab[NTILES][4], c_h[NTILES][4];
+            int c_q[NTILES][4];
             #pragma unroll
             for (int nt = 0; nt < NTILES; ++nt) {
-                c_ab[nt][0] = c_ab[nt][1] = c_ab[nt][2] = c_ab[nt][3] = 0;
-                c_h[nt][0]  = c_h[nt][1]  = c_h[nt][2]  = c_h[nt][3]  = 0;
+                c_q[nt][0] = c_q[nt][1] = c_q[nt][2] = c_q[nt][3] = 0;
             }
 
             auto step4 = [&](uint32_t s0_a, uint32_t s1_a, uint32_t s0_b, uint32_t s1_b, int j) {
-                const uint32_t a0 = s0_a * AIT2V_K0, a1 = s1_a * AIT2V_K0;
-                const uint32_t a2 = s0_b * AIT2V_K0, a3 = s1_b * AIT2V_K0;
-                const uint32_t b0 = __funnelshift_r(a0, a0, 16) * AIT2V_K1;
-                const uint32_t b1 = __funnelshift_r(a1, a1, 16) * AIT2V_K1;
-                const uint32_t b2 = __funnelshift_r(a2, a2, 16) * AIT2V_K1;
-                const uint32_t b3 = __funnelshift_r(a3, a3, 16) * AIT2V_K1;
-                const uint32_t aa[4] = { a0, a1, a2, a3 };
-                const uint32_t bb[4] = { b0, b1, b2, b3 };
-                const uint32_t hh[4] = {
-                    ((a0 >> 4) & 0x0F0F0F0Fu) + ((b0 >> 4) & 0x0F0F0F0Fu),
-                    ((a1 >> 4) & 0x0F0F0F0Fu) + ((b1 >> 4) & 0x0F0F0F0Fu),
-                    ((a2 >> 4) & 0x0F0F0F0Fu) + ((b2 >> 4) & 0x0F0F0F0Fu),
-                    ((a3 >> 4) & 0x0F0F0F0Fu) + ((b3 >> 4) & 0x0F0F0F0Fu)
+                const uint32_t qq[4] = {
+                    decode_q4(s0_a), decode_q4(s1_a), decode_q4(s0_b), decode_q4(s1_b)
                 };
                 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
                     const uint4 & xv = (j < 2) ? xlo[nt] : xhi[nt];
                     const uint32_t bx = (j & 1) ? xv.z : xv.x;
                     const uint32_t by = (j & 1) ? xv.w : xv.y;
-                    mma_m16n8k32_u8s8(c_ab[nt], aa, bx, by);
-                    mma_m16n8k32_u8s8(c_ab[nt], bb, bx, by);
-                    mma_m16n8k32_u8s8(c_h[nt],  hh, bx, by);
+                    mma_m16n8k32_u8s8(c_q[nt], qq, bx, by);
                 }
             };
 
@@ -1248,14 +1234,14 @@ static __global__ void __launch_bounds__(128, NTILES == 1 ? 8 : 6) k_ait2v_imma_
                 if (c0 < N) {
                     const float xd0 = __ldg(Xd + (int64_t) c0 * n_h256 + h_idx);
                     const float xs0 = charge ? (__ldg(Xs + (int64_t) c0 * n_h256 + h_idx) * neg_c) : 0.0f;
-                    acc[nt][0] += fmaf((float) (c_ab[nt][0] - 15 * c_h[nt][0]), xd0, xs0);
-                    acc[nt][2] += fmaf((float) (c_ab[nt][2] - 15 * c_h[nt][2]), xd0, xs0);
+                    acc[nt][0] += fmaf((float) c_q[nt][0], xd0, xs0);
+                    acc[nt][2] += fmaf((float) c_q[nt][2], xd0, xs0);
                 }
                 if (c1 < N) {
                     const float xd1 = __ldg(Xd + (int64_t) c1 * n_h256 + h_idx);
                     const float xs1 = charge ? (__ldg(Xs + (int64_t) c1 * n_h256 + h_idx) * neg_c) : 0.0f;
-                    acc[nt][1] += fmaf((float) (c_ab[nt][1] - 15 * c_h[nt][1]), xd1, xs1);
-                    acc[nt][3] += fmaf((float) (c_ab[nt][3] - 15 * c_h[nt][3]), xd1, xs1);
+                    acc[nt][1] += fmaf((float) c_q[nt][1], xd1, xs1);
+                    acc[nt][3] += fmaf((float) c_q[nt][3], xd1, xs1);
                 }
             }
         }
@@ -1367,11 +1353,11 @@ void ggml_cuda_ait2v_mul_mat_f32_ex(
                 ait2v_kern::k_prep_h256_f32_q8<<<dim3((unsigned) ((n_h256 + 3) / 4), 1), 128, 0, stream>>>(X, Xq, Xd, Xs, (int) K);
             }
         }
-        if ((K & 511) == 0 && aitvl_sk::v0961_fast_enabled()) {
+        if ((K & 511) == 0 && aitvl_sk::v0961_fast_enabled() && ((int) ((M + 7) / 8) > 512)) {
             constexpr int WARPS = 4, SPLIT_K = 2, ROWS_CTA = (WARPS / SPLIT_K) * 4;
             const int tiles_m = (int) ((M + ROWS_CTA - 1) / ROWS_CTA);
             float * parts = nullptr; uint32_t * locks = nullptr; int dev = 0;
-            const int target_k = (tiles_m <= 512) ? 2 : 1;
+            const int target_k = (tiles_m <= 512) ? 1 : 4;
             const int ks = aitvl_sk::prepare_launch_exact(tiles_m, ROWS_CTA, 1, (int) (K >> 9), target_k, scr_base, scratch_bytes, base_b, stream, parts, locks, dev);
             ait2v_kern::k_ait2v_n1_512_v2<WARPS, SPLIT_K><<<dim3(tiles_m, 1, ks), WARPS * 32, 0, stream>>>(
                 W, Xq, Xd, Xs, parts, locks, Y, (int) M, (int) K);
@@ -1438,7 +1424,7 @@ void ggml_cuda_ait2v_mul_mat_f32_ex(
         if (aitvl_sk::v0961_fast_enabled()) {
             const bool r512 = (K & 511) == 0;
             const int n_blk_v2 = (int) (K / (r512 ? 512 : 256));
-            const int target_k_v2 = (n_slabs <= 256) ? 2 : 1;
+            const int target_k_v2 = (N <= 8) ? ((n_slabs <= 256) ? 4 : 3) : 1;
             float * parts_v2 = nullptr; uint32_t * locks_v2 = nullptr; int dev_v2 = 0;
             const int ks_v2 = aitvl_sk::prepare_launch_exact(n_slabs, 16, n_pad, n_blk_v2, target_k_v2, scr_base, scratch_bytes, base_b, stream, parts_v2, locks_v2, dev_v2);
             if (N <= 8) {

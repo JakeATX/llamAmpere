@@ -735,26 +735,21 @@ static __global__ void __launch_bounds__(128, NTILES == 1 ? 6 : 4) k_ait35v_imma
             const uint32_t u0_0=__funnelshift_r(a0,b0w,sh0), u1_0=__funnelshift_r(b0w,c0,sh0), u2_0=__funnelshift_r(c0,d0,sh0), u3_0=__funnelshift_r(d0,e0,sh0);
             const uint32_t a1=r1[w_base], b1w=r1[w_base+1], c1=r1[w_base+2], d1=r1[w_base+3], e1=r1[w4_idx];
             const uint32_t u0_1=__funnelshift_r(a1,b1w,sh0), u1_1=__funnelshift_r(b1w,c1,sh0), u2_1=__funnelshift_r(c1,d1,sh0), u3_1=__funnelshift_r(d1,e1,sh0);
-            int c_ab[NTILES][4], c_h[NTILES][4];
+            int c_q[NTILES][4];
             #pragma unroll
             for (int nt = 0; nt < NTILES; ++nt) {
-                c_ab[nt][0] = c_ab[nt][1] = c_ab[nt][2] = c_ab[nt][3] = 0;
-                c_h[nt][0]  = c_h[nt][1]  = c_h[nt][2]  = c_h[nt][3]  = 0;
+                c_q[nt][0] = c_q[nt][1] = c_q[nt][2] = c_q[nt][3] = 0;
             }
             auto step_f = [&](uint32_t f0a, uint32_t f1a, uint32_t f0b, uint32_t f1b, int j) {
-                uint32_t pa[4], pb[4], hh[4];
-                dq_fact_35v<3>(f0a, pa[0], pb[0], hh[0]);
-                dq_fact_35v<3>(f1a, pa[1], pb[1], hh[1]);
-                dq_fact_35v<1>(f0b, pa[2], pb[2], hh[2]);
-                dq_fact_35v<1>(f1b, pa[3], pb[3], hh[3]);
+                const uint32_t qq[4] = {
+                    dq_fast<3>(f0a), dq_fast<3>(f1a), dq_fast<1>(f0b), dq_fast<1>(f1b)
+                };
                 #pragma unroll
                 for (int nt = 0; nt < NTILES; ++nt) {
                     const uint4 & xv = (j < 2) ? xb_lo[nt] : xb_hi[nt];
                     const uint32_t bx = (j & 1) ? xv.z : xv.x;
                     const uint32_t by = (j & 1) ? xv.w : xv.y;
-                    mma_u8s8(c_ab[nt], pa, bx, by);
-                    mma_u8s8(c_ab[nt], pb, bx, by);
-                    mma_u8s8(c_h[nt],  hh, bx, by);
+                    mma_u8s8(c_q[nt], qq, bx, by);
                 }
             };
             step_f(u0_0, u0_1, __funnelshift_r(u0_0,u1_0,14u), __funnelshift_r(u0_1,u1_1,14u), 0);
@@ -773,14 +768,14 @@ static __global__ void __launch_bounds__(128, NTILES == 1 ? 6 : 4) k_ait35v_imma
                 if (col0 < N) {
                     const float xd0 = __ldg(Xd + (int64_t) col0 * n_h256 + h_idx);
                     const float xs0 = charge ? (__ldg(Xs + (int64_t) col0 * n_h256 + h_idx) * neg_c) : 0.0f;
-                    acc[nt][0] += fmaf((float) (c_ab[nt][0] - 15 * c_h[nt][0]), xd0, xs0);
-                    acc[nt][2] += fmaf((float) (c_ab[nt][2] - 15 * c_h[nt][2]), xd0, xs0);
+                    acc[nt][0] += fmaf((float) c_q[nt][0], xd0, xs0);
+                    acc[nt][2] += fmaf((float) c_q[nt][2], xd0, xs0);
                 }
                 if (col1 < N) {
                     const float xd1 = __ldg(Xd + (int64_t) col1 * n_h256 + h_idx);
                     const float xs1 = charge ? (__ldg(Xs + (int64_t) col1 * n_h256 + h_idx) * neg_c) : 0.0f;
-                    acc[nt][1] += fmaf((float) (c_ab[nt][1] - 15 * c_h[nt][1]), xd1, xs1);
-                    acc[nt][3] += fmaf((float) (c_ab[nt][3] - 15 * c_h[nt][3]), xd1, xs1);
+                    acc[nt][1] += fmaf((float) c_q[nt][1], xd1, xs1);
+                    acc[nt][3] += fmaf((float) c_q[nt][3], xd1, xs1);
                 }
             }
         }
@@ -934,8 +929,12 @@ void ggml_cuda_ait35v_mul_mat_f32_ex(
         float  * Xd = reinterpret_cast<float  *>(pb + xq_b);
         float  * Xs = reinterpret_cast<float  *>(pb + xq_b + xd_b);
         if (!pv.hit) ait35v_kern::k_prep_q8<<<dim3((unsigned) ((n_h256 + 3) / 4), (unsigned) N), 128, 0, stream>>>(X, Xq, Xd, Xs, (int) K);
-        if (aitvl_sk::v0961_fast_enabled()) {
-            const int tk_v2 = (n_slabs <= 256) ? 2 : ((N >= 8) ? 2 : 1);
+        static const bool use_35v_imma_v2 = []() {
+            const char * e = std::getenv("GGML_CUDA_AIT35V_IMMA_V2");
+            return e && e[0] != 0 && std::atoi(e) != 0;
+        }();
+        if (aitvl_sk::v0961_fast_enabled() && use_35v_imma_v2) {
+            const int tk_v2 = (n_slabs > 256 && N >= 9) ? 2 : 1;
             const int ks_v2 = aitvl_sk::prepare_launch_exact(n_slabs, 16, n_pad, n_blk, tk_v2, scr_base, scratch_bytes, base_b, stream, parts, locks, dev);
             if (N <= 8) {
                 if (r512) {
