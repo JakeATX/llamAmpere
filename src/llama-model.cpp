@@ -3871,6 +3871,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         ml.keep_experts_on_gpu(n_layer_all, n_gpu_layers, gpu_free, tensor_split);
+    } else {
+        ml.keep_placed_merged_experts(n_layer_all, n_gpu_layers);
     }
     if (params.moe_lock_host_experts) {
         ml.lock_host_experts(n_layer_all, n_gpu_layers);
