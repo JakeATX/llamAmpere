@@ -183,7 +183,7 @@ v0.5 builds in these defaults:
 - the fused SJ-KVaRN write path;
 - 256 MiB bounded-prefill workspaces.
 
-Current builds enable I8QK int8 QK prefill with PV16 and KCB by default (`GGML_CUDA_FA_I8QK`, `GGML_CUDA_FA_I8QK_PV16`, `GGML_CUDA_FA_I8QK_KCB`); set any one to `0` to disable that option.
+Current builds enable I8QK int8 QK prefill with KCB by default (`GGML_CUDA_FA_I8QK`, `GGML_CUDA_FA_I8QK_KCB`); set either one to `0` to disable that option. PV16 (`GGML_CUDA_FA_I8QK_PV16`) is off by default since 1.0; set it to `1` to enable it.
 
 Off by default:
 
