@@ -2563,9 +2563,7 @@ static void common_params_fit_impl(
             size_t best_kv_tier_unmapped = 0;
             dmds_t dmds_extra_best;
             std::vector<size_t> dmds_extra_unmapped_best;
-            size_t lo = 1;
-            size_t hi = 0;
-            const size_t hi_all = std::lower_bound(expert_layers.begin(), expert_layers.end(), max_prefix) - expert_layers.begin();
+            const size_t last_prefix = std::lower_bound(expert_layers.begin(), expert_layers.end(), max_prefix) - expert_layers.begin();
 
             // SPEED/VRAM CASE
             // Qwen4-35B-A3B UD-IQ4_XS on a 3090 Ti at -np 3 -c 344064 with SJ-KVaRN 4/4 had 121 MiB of stock headroom and spilled all 40 MoE layers to the arena.
@@ -2578,72 +2576,75 @@ static void common_params_fit_impl(
             // Each prefix probe re-measures the MTP draft model (~0.3 s/probe measured). Expect 5-6 probes for 40 layers (~1.5-1.8 s per fit) and ~5-12 s extra boot with DRAFTCAP's old-window and current-window refits and any KVGPU refits.
             // In the same cell, peak VRAM above 23,552 MiB, median decode below 45 tok/s/user or median prefill below 1080/2160 tok/s at -ub 512/2048 falsifies the corresponding estimate.
 
-            // Larger prompt batches first when asked for: the expert layers they push out go to host RAM, the context stays. A size
-            // that would leave no expert layer on the card, or move the model's own draft layer, is not worth it: the next smaller one.
+            // When asked for, room for larger prompt batches and for the whole context comes first: the expert layers they push out go
+            // to host RAM, the context stays. A rule that would leave no expert layer on the card, or move the model's own draft layer,
+            // is not worth it: the next one.
             const bool cache_off = moe_cache && moe_cache->mode == COMMON_MOE_CACHE_MODE_OFF;
-            for (const uint32_t room : all_host ? std::vector<uint32_t>{0} :
-                    common_fit_moe_room_rows(std::getenv("LLAMA_MOEPLACE_UB"), std::getenv("LLAMA_UB_FIT_ROWS"), std::min(cparams->n_ubatch, cparams->n_batch))) {
-                cparams->n_ubatch_reserve = room;
+            const auto tries = all_host ? std::vector<common_fit_moe_try>{{}} : common_fit_moe_tries(
+                    common_fit_moe_room_rows(std::getenv("LLAMA_MOEPLACE_UB"), std::getenv("LLAMA_UB_FIT_ROWS"), std::min(cparams->n_ubatch, cparams->n_batch)),
+                    std::getenv("LLAMA_MOEPLACE_CTX"));
+            // slow CPU experts behind the cache: no layer is worth leaving on the CPU path, only try all of them
+            const size_t first_prefix = all_host ? std::min<size_t>(last_prefix, n_expert_main) : 1;
+            // VRAM use is monotone across prefixes, and only an added expert layer changes placement.
+            const auto pick = common_fit_moe_pick_prefix(tries, first_prefix, last_prefix, [&](const common_fit_moe_try & rule) {
+                cparams->n_ubatch_reserve = rule.room_rows;
                 best = {};
-                lo = 1;
-                hi = hi_all;
-                if (all_host) {
-                    lo = std::min<size_t>(hi, n_expert_main); // slow CPU experts behind the cache: no layer is worth leaving on the CPU path, only try all of them
+            }, [&](const common_fit_moe_try & rule, size_t mid) {
+                const uint32_t n = expert_layers[mid - 1] + 1;
+                for (uint32_t layer = 0; layer < n; ++layer) {
+                    overrides[layer] = {patterns[layer].c_str(), cpu_buft};
                 }
-                // VRAM use is monotone across prefixes, and only an added expert layer changes placement.
-                while (lo <= hi) {
-                    const size_t mid = lo + (hi - lo) / 2;
-                    const uint32_t n = expert_layers[mid - 1] + 1;
-                    for (uint32_t layer = 0; layer < n; ++layer) {
-                        overrides[layer] = {patterns[layer].c_str(), cpu_buft};
-                    }
-                    overrides[n] = {nullptr, nullptr};
-                    llama_context_params cparams_cand = *cparams;
-                    apply_inkling_op_offload(candidate, cparams_cand);
-                    std::vector<ggml_backend_dev_t> candidate_devs;
-                    size_t cand_host_expert_bytes = 0;
-                    std::vector<size_t> cand_kv_tier_unmapped;
-                    dmds_t memory;
-                    try {
-                        memory = common_get_device_memory_data_impl(paths_model, &candidate, &cparams_cand, candidate_devs,
-                                hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, &cand_host_expert_bytes, &cand_kv_tier_unmapped);
-                    } catch (const std::runtime_error & e) {
-                        LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
-                        break;
-                    }
-                    if (candidate_devs != devs) {
-                        break;
-                    }
-                    dmds_extra.clear();
-                    dmds_extra_phys.clear();
-                    dmds_extra_unmapped.clear();
-                    extra_complete = true;
-                    add_extra_memory(memory, &candidate, &cand_kv_tier_unmapped);
-                    if (!extra_complete) {
-                        break;
-                    }
-                    const auto & device = memory[0];
-                    if (common_fit_vram_margin_status(device.free, device.mb.total(), margins_s[0]) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
-                        lo = mid + 1;
-                        continue;
-                    }
+                overrides[n] = {nullptr, nullptr};
+                llama_context_params cparams_cand = *cparams;
+                apply_inkling_op_offload(candidate, cparams_cand);
+                std::vector<ggml_backend_dev_t> candidate_devs;
+                size_t cand_host_expert_bytes = 0;
+                std::vector<size_t> cand_kv_tier_unmapped;
+                dmds_t memory;
+                try {
+                    memory = common_get_device_memory_data_impl(paths_model, &candidate, &cparams_cand, candidate_devs,
+                            hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, nullptr, nullptr, true, &cand_host_expert_bytes, &cand_kv_tier_unmapped);
+                } catch (const std::runtime_error & e) {
+                    LOG_TRC("%s: cannot measure CPU expert prefix %" PRIu32 ": %s\n", __func__, n, e.what());
+                    return COMMON_FIT_MOE_STOP;
+                }
+                if (candidate_devs != devs) {
+                    return COMMON_FIT_MOE_STOP;
+                }
+                dmds_extra.clear();
+                dmds_extra_phys.clear();
+                dmds_extra_unmapped.clear();
+                extra_complete = true;
+                add_extra_memory(memory, &candidate, &cand_kv_tier_unmapped);
+                if (!extra_complete) {
+                    return COMMON_FIT_MOE_STOP;
+                }
+                const auto & device = memory[0];
+                const size_t kv_growth = !cand_kv_tier_unmapped.empty() ? cand_kv_tier_unmapped[0] : 0;
+                if (common_fit_vram_margin_status(device.free, device.mb.total(), common_fit_moe_need(margins_s[0], kv_growth,
+                            llama_kv_tier_spill_line(device.total), rule.full_ctx)) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                    return COMMON_FIT_MOE_NO_ROOM;
+                }
 
-                    const size_t free_bytes = device.free - device.mb.total();
-                    const bool draft_host = mid > n_expert_main;
-                    best = {n, uint32_t(mid), draft_host ? uint32_t(expert_layers.size()) : n_expert_main, free_bytes, n_ctx_auto, cand_host_expert_bytes,
-                            /*.kv_over =*/ 0, hp_nex > 0, draft_host};
-                    best_kv_tier_unmapped = !cand_kv_tier_unmapped.empty() ? cand_kv_tier_unmapped[0] : 0;
-                    dmds_extra_best = std::move(dmds_extra);
-                    dmds_extra_unmapped_best = std::move(dmds_extra_unmapped);
-                    hi = mid - 1;
+                const size_t free_bytes = device.free - device.mb.total();
+                const bool draft_host = mid > n_expert_main;
+                best = {n, uint32_t(mid), draft_host ? uint32_t(expert_layers.size()) : n_expert_main, free_bytes, n_ctx_auto, cand_host_expert_bytes,
+                        /*.kv_over =*/ 0, hp_nex > 0, draft_host};
+                best.room_rows = rule.room_rows;
+                best.full_ctx  = rule.full_ctx;
+                best_kv_tier_unmapped = kv_growth;
+                dmds_extra_best = std::move(dmds_extra);
+                dmds_extra_unmapped_best = std::move(dmds_extra_unmapped);
+                return COMMON_FIT_MOE_FITS;
+            }, [&](const common_fit_moe_try & rule, size_t) {
+                if (!best.draft_in_host && (cache_off ||
+                        common_fit_moe_partial_cache(best.n_host, best.n_layers, explicit_auto) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF)) {
+                    return true;
                 }
-                best.room_rows = room;
-                if (room == 0 || (lo > hi && best.n_cpu_moe > 0 && !best.draft_in_host && (cache_off ||
-                        common_fit_moe_partial_cache(best.n_host, best.n_layers, explicit_auto) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF))) {
-                    break;
-                }
-                LOG_INF("%s: MoE placement: no room for prompt batches of %" PRIu32 " rows beside expert layers on the GPU\n", __func__, room);
-            }
+                LOG_INF("%s: MoE placement: no expert layer could stay on the GPU with room for prompt batches of %" PRIu32 " rows%s\n", __func__,
+                        rule.room_rows ? rule.room_rows : 512, rule.full_ctx ? " and the whole context" : "");
+                return false;
+            });
 
             if (best.draft_in_host && !g_fit_draft_may_leave) {
                 g_fit_draft_needs_host = true; // the caller tries everything else first
@@ -2651,7 +2652,7 @@ static void common_params_fit_impl(
             }
 
             // An incomplete probe leaves the minimum unverified.
-            if (lo > hi && best.n_cpu_moe > 0) {
+            if (pick.prefix > 0 && best.n_cpu_moe > 0) {
                 overrides.clear();
                 llm_add_n_cpu_ffn_overrides(best.n_cpu_moe, LLM_FFN_EXPS_REGEX, overrides);
                 std::copy(overrides.begin(), overrides.end(), tensor_buft_overrides);
@@ -4213,6 +4214,56 @@ std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char
     return rows;
 }
 
+std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env) {
+    std::vector<common_fit_moe_try> tries;
+    if (ctx_env && std::atoi(ctx_env) != 0) {
+        for (const uint32_t room : room_rows) {
+            tries.push_back({room, true});
+        }
+    }
+    for (const uint32_t room : room_rows) {
+        tries.push_back({room, false});
+    }
+    return tries;
+}
+
+size_t common_fit_moe_need(size_t margin, size_t kv_growth, size_t spill_line, bool full_ctx) {
+    if (!full_ctx || kv_growth == 0) {
+        return margin;
+    }
+    const size_t base = std::max(margin, spill_line);
+    return kv_growth > SIZE_MAX - base ? SIZE_MAX : base + kv_growth;
+}
+
+common_fit_moe_pick common_fit_moe_pick_prefix(const std::vector<common_fit_moe_try> & tries, size_t first, size_t last,
+        const std::function<void(const common_fit_moe_try &)> & begin,
+        const std::function<common_fit_moe_probe_result(const common_fit_moe_try &, size_t)> & probe,
+        const std::function<bool(const common_fit_moe_try &, size_t)> & accept) {
+    for (const auto & rule : tries) {
+        begin(rule);
+        size_t lo = first, hi = last, best = 0;
+        bool measured = true;
+        while (lo <= hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            const auto result = probe(rule, mid);
+            if (result == COMMON_FIT_MOE_STOP) {
+                measured = false;
+                break;
+            }
+            if (result == COMMON_FIT_MOE_FITS) {
+                best = mid;
+                hi   = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (measured && best > 0 && ((rule.room_rows == 0 && !rule.full_ctx) || accept(rule, best))) {
+            return {best, rule};
+        }
+    }
+    return {};
+}
+
 void common_fit_set_draft_may_leave(bool may_leave) {
     g_fit_draft_may_leave = may_leave;
 }
@@ -4250,6 +4301,9 @@ void common_fit_moe_placement::log() const {
                 kept_default_ctx ? ". Spilled experts first to keep the default context" : "");
         if (room_rows > 0) {
             LOG_INF("MoE placement: room kept for prompt batches of %" PRIu32 " rows (LLAMA_MOEPLACE_UB)\n", room_rows);
+        }
+        if (full_ctx) {
+            LOG_INF("MoE placement: the whole context has room on the GPU (LLAMA_MOEPLACE_CTX)\n");
         }
     }
     if (draft_in_host) {

@@ -281,6 +281,12 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
     return cfg;
 }
 
+size_t llama_kv_tier_spill_line(int64_t total_vram_bytes) {
+    const auto & cfg = llama_kv_tier_cfg();
+    const int64_t reserve = std::max(cfg.reserve_mib << 20, llama_kv_tier_hard_reserve(total_vram_bytes, cfg.headless));
+    return size_t(reserve + (std::max<int64_t>(0, cfg.hysteresis_mib) << 20));
+}
+
 // TEST-ONLY (off unless set): LLAMA_TEST_HOST_TOTAL_MIB replaces the reported total RAM and LLAMA_TEST_HOST_AVAIL_MIB
 // CAPS the reported MemAvailable (never raises it), so a small-RAM host can be reproduced on a big one (GH #237).
 static int64_t kv_tier_test_env_bytes(const char * name) {

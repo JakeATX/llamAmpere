@@ -249,6 +249,7 @@ struct common_fit_moe_placement {
     bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
     bool draft_in_host = false; // the experts of the model's own draft layers had to go to host RAM as well
     uint32_t room_rows = 0; // room is kept for prompt batches of this many rows (0 = the normal reserve)
+    bool full_ctx = false;  // the whole context has room on the GPU beside the expert layers (LLAMA_MOEPLACE_CTX)
     uint64_t draft_host_by_size = 0; // they are there because they are large (common_fit_moe_keep_draft_layers): their bytes
 
     void log() const;
@@ -300,6 +301,29 @@ enum common_fit_moe_partial_choice {
 // of up to that many rows, then place the expert layers. The sizes to try in order, 0 = the normal 512-row reserve, always last;
 // only that one when LLAMA_UB_FIT_ROWS sets the reserve.
 std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch);
+// A tiered KV cache takes its memory as the context fills, so the fit sees only its first part. Expert layers placed in the rest push
+// the oldest cells to host memory later, and every reply after that is slow. LLAMA_MOEPLACE_CTX=1 (off by default): first look for a
+// placement that leaves room for all of it.
+struct common_fit_moe_try {
+    uint32_t room_rows = 0;     // as common_fit_moe_room_rows
+    bool     full_ctx  = false; // leave room for the whole context
+};
+// The rules to try in order; {0, false}, the plain placement, is always the last one.
+std::vector<common_fit_moe_try> common_fit_moe_tries(const std::vector<uint32_t> & room_rows, const char * ctx_env);
+// The free memory a placement must leave: the margin, and with full_ctx also what the KV cache still grows by, above the line
+// where it starts to move cells away (spill_line). kv_growth 0 (the whole cache is counted already) = the margin alone.
+size_t common_fit_moe_need(size_t margin, size_t kv_growth, size_t spill_line, bool full_ctx);
+// The fewest expert layers (first..last) in host RAM that pass, under the first rule that has an acceptable answer. The plain
+// rule needs no acceptance. A probe that cannot be measured (STOP) leaves its rule without an answer. prefix 0 = none.
+enum common_fit_moe_probe_result { COMMON_FIT_MOE_NO_ROOM, COMMON_FIT_MOE_FITS, COMMON_FIT_MOE_STOP };
+struct common_fit_moe_pick {
+    size_t             prefix = 0;
+    common_fit_moe_try rule;
+};
+common_fit_moe_pick common_fit_moe_pick_prefix(const std::vector<common_fit_moe_try> & tries, size_t first, size_t last,
+        const std::function<void(const common_fit_moe_try &)> & begin,
+        const std::function<common_fit_moe_probe_result(const common_fit_moe_try &, size_t)> & probe,
+        const std::function<bool(const common_fit_moe_try &, size_t)> & accept);
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory

@@ -425,6 +425,70 @@ int main() {
         CHECK(llama_ub_reserve_rows(1024, 4096) == 1024);
         CHECK(llama_context_default_params().n_ubatch_reserve == 0);
     }
+    { // room for the whole context beside the expert layers: which rules, in which order
+        const auto off = common_fit_moe_tries({4096, 0}, nullptr), on = common_fit_moe_tries({4096, 0}, "1");
+        CHECK(off.size() == 2 && off[0].room_rows == 4096 && !off[0].full_ctx && off[1].room_rows == 0 && !off[1].full_ctx);
+        CHECK(common_fit_moe_tries({0}, "0").size() == 1 && common_fit_moe_tries({0}, "").size() == 1);
+        CHECK(on.size() == 4 && on[0].full_ctx && on[0].room_rows == 4096 && on[1].full_ctx && on[1].room_rows == 0);
+        CHECK(!on[2].full_ctx && on[2].room_rows == 4096 && !on[3].full_ctx && on[3].room_rows == 0);
+        CHECK(common_fit_moe_need(500, 441, 815, false) == 500);
+        CHECK(common_fit_moe_need(500, 0,   815, true)  == 500); // the whole cache is counted already
+        CHECK(common_fit_moe_need(500, 441, 815, true)  == 815 + 441);
+        CHECK(common_fit_moe_need(900, 441, 815, true)  == 900 + 441);
+        CHECK(common_fit_moe_need(900, SIZE_MAX, 815, true) == SIZE_MAX);
+    }
+    { // and the placement it gives, on a card in MiB: `fixed` + the layers on the card + the first part of the KV cache
+        struct card { size_t free, fixed, layer, growth; size_t n_layers = 48, margin = 500, line = 815; };
+        const auto left = [](const card & c, size_t host) { return int64_t(c.free) - int64_t(c.fixed + (c.n_layers - host) * c.layer); };
+        const auto place = [&](const card & c, const char * env) {
+            return common_fit_moe_pick_prefix(common_fit_moe_tries({0}, env), 1, c.n_layers, [](const common_fit_moe_try &) {},
+                [&](const common_fit_moe_try & rule, size_t host) {
+                    return left(c, host) >= int64_t(common_fit_moe_need(c.margin, c.growth, c.line, rule.full_ctx)) ? COMMON_FIT_MOE_FITS : COMMON_FIT_MOE_NO_ROOM;
+                }, [&](const common_fit_moe_try &, size_t host) { return host < c.n_layers; });
+        };
+        // cells the card holds in the end, in MiB of growth
+        const auto kept = [&](const card & c, size_t host) { return std::clamp<int64_t>(left(c, host) - int64_t(c.line), 0, int64_t(c.growth)); };
+
+        // Qwen3 30B Q4_K_M with 7,536 MiB free and 40,960 cells: 35 of 48 layers in host RAM leave 738 MiB, the cache still grows by 441
+        const card seen = {7536, 784 + 1143 + 217, 358, 441};
+        CHECK(place(seen, nullptr).prefix == 35 && left(seen, 35) == 738 && kept(seen, 35) == 0);
+        CHECK(place(seen, "1").prefix == 37 && place(seen, "1").rule.full_ctx && kept(seen, 37) == 441);
+
+        int same = 0, more = 0, plain = 0;
+        for (size_t free = 1000; free <= 24000; free += 97) {
+            for (size_t growth : {0, 100, 441, 2000, 6000, 16000}) {
+                card c = seen;
+                c.free = free;
+                c.growth = growth;
+                const auto today = place(c, nullptr), with = place(c, "1");
+                CHECK((today.prefix > 0) == (with.prefix > 0));    // it starts wherever it starts today
+                CHECK(with.prefix >= today.prefix);                // only expert layers give way
+                if (today.prefix == 0) {
+                    continue;
+                }
+                CHECK(kept(c, with.prefix) >= kept(c, today.prefix)); // never less of the context on the card
+                if (with.rule.full_ctx) {
+                    CHECK(kept(c, with.prefix) == int64_t(growth) || growth == 0);
+                    CHECK(with.prefix < c.n_layers);
+                } else {
+                    CHECK(with.prefix == today.prefix);            // no room for all of it: as today
+                    plain++;
+                }
+                if (growth == 0 || kept(c, today.prefix) == int64_t(growth)) {
+                    CHECK(with.prefix == today.prefix);            // it fits already: the same placement
+                    same++;
+                }
+                more += with.prefix > today.prefix;
+            }
+        }
+        CHECK(same > 0 && more > 0 && plain > 0);
+
+        // a probe that cannot be measured ends its rule, not the search
+        const auto broken = common_fit_moe_pick_prefix(common_fit_moe_tries({0}, "1"), 1, 48, [](const common_fit_moe_try &) {},
+            [&](const common_fit_moe_try & rule, size_t host) { return rule.full_ctx ? COMMON_FIT_MOE_STOP : host >= 35 ? COMMON_FIT_MOE_FITS : COMMON_FIT_MOE_NO_ROOM; },
+            [](const common_fit_moe_try &, size_t) { return true; });
+        CHECK(broken.prefix == 35 && !broken.rule.full_ctx);
+    }
     // experts split into hot and cold tensors count as experts; slow ones keep a defaulted context behind the cache
     {
         CHECK(common_fit_moe_partial_probe_mode(false, false, true, true)  == COMMON_FIT_MOE_PROBE_PREFIX);
