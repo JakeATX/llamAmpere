@@ -2,6 +2,7 @@
 
 #include "fattn-i8qk.cuh"
 #include "convert.cuh"
+#include "ggml-defaults.h"
 #include "turbo-quant.cuh"
 
 #include <cmath>
@@ -134,9 +135,11 @@ int ggml_cuda_fattn_i8qk_min_q() {
     return v;
 }
 
-// [I8QK v2] route variants (each read once; PV16 and KCB default on, =0 opts out; other variants stay opt-in):
-//   GGML_CUDA_FA_I8QK_PV16=1  (#151) P.V on f16 MMA with an f16 accumulator (the f16 route's own V.KQ numerics on Ampere,
-//                             twice the f32-accumulate MMA rate on GA10x), O rescaled in half2;
+// [I8QK v2] route variants (each read once; KCB default on, =0 opts out; other variants stay opt-in):
+//   GGML_CUDA_FA_I8QK_PV16=1  (#151) P.V on f16 MMA with an f16 accumulator, O rescaled in half2. Default 0 = f32 sums: an f16
+//                             sum drops what a tile of 64 keys adds once it is below 1/2048 of the total. Against
+//                             float64 (nearly even weights) the relative squared error is 0.2 at 65536 cells and 0.9
+//                             at 1M, with f32 sums 0.0000004 and 0.00009. LLAMA_DEFAULTS=legacy: 1
 //   GGML_CUDA_FA_I8QK_KCB=1   (#152) codebook-direct int8 K for tq5_0 / tq6_0 K caches: K is decoded from the codes
 //                             inside the mean pass and the quant pass (no f16 K staging, no f16 round trip), smoothed by
 //                             the per-channel mean, one f32 scale per (token, 128-value block); with KBLK=0 no mean pass
@@ -165,7 +168,7 @@ static bool i8qk_env_on(const char * name, const bool default_on = false) {
 static const i8qk_modes & ggml_cuda_fattn_i8qk_modes() {
     static const i8qk_modes m = [] {
         i8qk_modes r = {
-            i8qk_env_on("GGML_CUDA_FA_I8QK_PV16", true),
+            i8qk_env_on("GGML_CUDA_FA_I8QK_PV16", ggml_defaults_legacy()),
             i8qk_env_on("GGML_CUDA_FA_I8QK_KCB", true),
             i8qk_env_on("GGML_CUDA_FA_I8QK_QH"),
             i8qk_env_on("GGML_CUDA_FA_I8QK_Q2L"),
