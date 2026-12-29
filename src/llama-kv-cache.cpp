@@ -313,11 +313,11 @@ static thread_local bool g_kv_lsa_off = false;
 llama_kv_lsa_off_scope::llama_kv_lsa_off_scope(bool on) : prev(g_kv_lsa_off) { g_kv_lsa_off = on; }
 llama_kv_lsa_off_scope::~llama_kv_lsa_off_scope() { g_kv_lsa_off = prev; }
 
-// LLAMA_LSA_CKPT_KEEP=1 (default 0): the LSA index survives a chat that goes back to an exact checkpoint. Without it every
-// such chat stays dense until it starts at position 0 again. Read each time: a restore is rare, and the tests switch it
+// LLAMA_LSA_CKPT_KEEP (default on, 0 = off): the LSA index survives a chat that goes back to an exact checkpoint. Without it
+// every such chat stays dense until it starts at position 0 again. Read each time: a restore is rare, and the tests switch it
 static bool lsa_ckpt_keep_on() {
     const char * e = getenv("LLAMA_LSA_CKPT_KEEP");
-    return e != nullptr && atoi(e) != 0 && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().idx_cache;
+    return (e == nullptr || *e == 0 || atoi(e) != 0) && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().idx_cache;
 }
 
 // a layer of the cache being built that LSA serves (none of a drafter's)
@@ -13410,7 +13410,7 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
 //   trailer: u32 B, u32 n, u32 magic "SJCE"
 // version 2 ([SJLAZY], LLAMA_STATE_SEQ_FLAGS_SJ_LAZY): u64 life of the stream behind n_layers, and no rows: they are still
 // in the ring, or sj_rows_put() brings them back before the section is read
-// versions 3 and 4 (LLAMA_LSA_CKPT_KEEP=1): versions 1 and 2 with u64 lsa_id in front of the row sizes
+// versions 3 and 4 (LLAMA_LSA_CKPT_KEEP): versions 1 and 2 with u64 lsa_id in front of the row sizes
 //
 size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const {
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
