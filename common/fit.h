@@ -228,6 +228,22 @@ enum common_fit_moe_partial_choice {
     COMMON_FIT_MOE_PARTIAL_CACHE_ON,  // every expert in host RAM, context kept, expert cache from what is left
 };
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
+// Pure policy helpers for keeping built-in MTP (nextn) expert blocks GPU-resident during partial-MoE placement.
+// Per-layer blk.<N>.ffn_*_exps.* CPU overrides bypass llama_ot_skipped_for_kept_mtp(), so fit must exclude nextn
+// blocks unless MTP is unloaded, compact-draft-on-host is active, LLAMA_MTP_KEEP_GPU=0, or GGML_MOE_CACHE_MTP_SHARED=1.
+struct llama_moe_tensor_info;
+
+bool common_fit_moe_keep_mtp_gpu_policy(bool load_mtp, int compact_draft_moe_mode, const char * keep_env, const char * shared_env);
+bool common_fit_moe_keep_mtp_gpu(bool load_mtp, int compact_draft_moe_mode);
+std::vector<uint32_t> common_fit_moe_eligible_expert_layers(
+        const std::vector<llama_moe_tensor_info> & moe_tensors,
+        uint32_t hp_ngl,
+        uint32_t n_trunk_layers,
+        bool keep_mtp_gpu);
+std::vector<uint32_t> common_fit_moe_evictable_layers(
+        const std::vector<int64_t> & layer_bytes,
+        uint32_t n_trunk_layers,
+        bool keep_mtp_gpu);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

@@ -797,7 +797,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         llama_context * ctx_parent = nullptr,
         bool count_scratch = true,
         size_t * host_expert_bytes = nullptr,
-        std::vector<size_t> * kv_tier_unmapped_out = nullptr) {
+        std::vector<size_t> * kv_tier_unmapped_out = nullptr,
+        uint32_t * hp_n_trunk_out = nullptr) {
     common_fit_logger_guard logger_guard(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -1031,6 +1032,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
     }
     hp_ngl         = llama_model_n_layer(model.get());
+    if (hp_n_trunk_out) {
+        *hp_n_trunk_out = hp_ngl;
+    }
     if (eff_load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model.get());
     }
@@ -1316,6 +1320,7 @@ static void common_params_fit_impl(
 
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0; // hparams.n_gpu_layers
+    uint32_t hp_n_trunk = 0; // hparams.n_layer() (excludes built-in MTP nextn blocks)
     uint32_t hp_nsk = 0; // number of skipped NextN layers, counted by the model loader but not by hp_ngl
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
@@ -1653,7 +1658,8 @@ static void common_params_fit_impl(
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
     dmds_t dmds_full = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors,
+            nullptr, true, nullptr, nullptr, &hp_n_trunk);
 
     if (preset_total_margin) {
         for (size_t id = 0; id < devs.size(); ++id) {
@@ -1704,7 +1710,8 @@ static void common_params_fit_impl(
             LOG_TRC("%s: context size unset and KV cache not unified -> using %" PRIu32 " for %" PRIu32 " sequences:\n",
                 __func__, n_ctx_max, n_streams);
             dmds_full = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &moe_tensors,
+            nullptr, true, nullptr, nullptr, &hp_n_trunk);
         }
     }
 
@@ -1934,16 +1941,11 @@ static void common_params_fit_impl(
             const bool extra_complete_stock = extra_complete;
             cparams->moe_cache_mode = LLAMA_MOE_CACHE_MODE_OFF;
             cparams->moe_cache_size = SIZE_MAX;
-            std::vector<uint32_t> expert_layers;
-            for (const auto & tensor : moe_tensors) {
-                if (tensor.layer >= 0 && tensor.layer < hp_ngl) {
-                    expert_layers.push_back(tensor.layer);
-                }
-            }
-            std::sort(expert_layers.begin(), expert_layers.end());
-            expert_layers.erase(std::unique(expert_layers.begin(), expert_layers.end()), expert_layers.end());
+            const bool keep_mtp_gpu = common_fit_moe_keep_mtp_gpu(mparams->load_mtp, mparams->compact_draft_moe_mode);
+            const uint32_t expert_layer_limit = keep_mtp_gpu ? std::min(hp_ngl, hp_n_trunk) : hp_ngl;
+            std::vector<uint32_t> expert_layers = common_fit_moe_eligible_expert_layers(moe_tensors, hp_ngl, hp_n_trunk, keep_mtp_gpu);
 
-            const uint32_t max_prefix = std::min<size_t>(hp_ngl, llama_max_tensor_buft_overrides() - 1);
+            const uint32_t max_prefix = std::min<size_t>(expert_layer_limit, llama_max_tensor_buft_overrides() - 1);
             std::vector<std::string> patterns;
             patterns.reserve(max_prefix);
             for (uint32_t layer = 0; layer < max_prefix; ++layer) {
@@ -3269,16 +3271,11 @@ static void common_params_fit_impl(
                             (int64_t)tensor.n_expert * (int64_t)tensor.expert_size;
                     }
                 }
-                std::vector<int> order(total_layers);
-                for (int i = 0; i < total_layers; i++) {
-                    order[i] = i;
-                }
-                std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                    return layer_bytes[a] != layer_bytes[b]
-                        ? layer_bytes[a] < layer_bytes[b] : a < b;
-                });
+                const bool keep_mtp_gpu = common_fit_moe_keep_mtp_gpu(mparams->load_mtp, mparams->compact_draft_moe_mode);
+                const std::vector<uint32_t> order_u32 = common_fit_moe_evictable_layers(layer_bytes, hp_n_trunk, keep_mtp_gpu);
+                std::vector<int> order(order_u32.begin(), order_u32.end());
 
-                int lo = 0, hi = total_layers;
+                int lo = 0, hi = (int) order.size();
                 int best_n_evict = -1;
                 int64_t best_evicted_bytes = 0;
                 dmds_t best_memory;
@@ -3492,6 +3489,58 @@ common_fit_moe_probe common_fit_moe_partial_probe_mode(bool explicit_auto, bool 
 
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto) {
     return explicit_auto || n_host < n_layers ? COMMON_FIT_MOE_PARTIAL_CACHE_OFF : COMMON_FIT_MOE_PARTIAL_CACHE_ON;
+}
+
+bool common_fit_moe_keep_mtp_gpu_policy(bool load_mtp, int compact_draft_moe_mode, const char * keep_env, const char * shared_env) {
+    if (!load_mtp) {
+        return false;
+    }
+    const bool compact_mtp_exp_host = compact_draft_moe_mode == 1 || compact_draft_moe_mode == 5;
+    return !compact_mtp_exp_host &&
+        (!keep_env || std::atoi(keep_env) != 0) &&
+        (!shared_env || std::strcmp(shared_env, "1") != 0);
+}
+
+bool common_fit_moe_keep_mtp_gpu(bool load_mtp, int compact_draft_moe_mode) {
+    return common_fit_moe_keep_mtp_gpu_policy(
+            load_mtp,
+            compact_draft_moe_mode,
+            std::getenv("LLAMA_MTP_KEEP_GPU"),
+            std::getenv("GGML_MOE_CACHE_MTP_SHARED"));
+}
+
+std::vector<uint32_t> common_fit_moe_eligible_expert_layers(
+        const std::vector<llama_moe_tensor_info> & moe_tensors,
+        uint32_t hp_ngl,
+        uint32_t n_trunk_layers,
+        bool keep_mtp_gpu) {
+    const uint32_t layer_limit = keep_mtp_gpu ? std::min(hp_ngl, n_trunk_layers) : hp_ngl;
+    std::vector<uint32_t> expert_layers;
+    for (const auto & tensor : moe_tensors) {
+        if (tensor.layer >= 0 && (uint32_t) tensor.layer < layer_limit) {
+            expert_layers.push_back((uint32_t) tensor.layer);
+        }
+    }
+    std::sort(expert_layers.begin(), expert_layers.end());
+    expert_layers.erase(std::unique(expert_layers.begin(), expert_layers.end()), expert_layers.end());
+    return expert_layers;
+}
+
+std::vector<uint32_t> common_fit_moe_evictable_layers(
+        const std::vector<int64_t> & layer_bytes,
+        uint32_t n_trunk_layers,
+        bool keep_mtp_gpu) {
+    const size_t limit = keep_mtp_gpu ? std::min<size_t>(n_trunk_layers, layer_bytes.size()) : layer_bytes.size();
+    std::vector<uint32_t> order;
+    order.reserve(limit);
+    for (size_t i = 0; i < limit; ++i) {
+        order.push_back((uint32_t) i);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return layer_bytes[a] != layer_bytes[b]
+            ? layer_bytes[a] < layer_bytes[b] : a < b;
+    });
+    return order;
 }
 
 void common_fit_moe_placement::log() const {

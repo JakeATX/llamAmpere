@@ -1,4 +1,5 @@
 // fork (SMALLFIT, row 45v; FIT-STEP-MIN): sizing math of LLAMA_SMALLFIT + binary-halving context fit (pure, no model, no GPU)
+#include "../src/llama-ext.h"
 #include "../src/llama-smallfit.h"
 #include "common.h"
 #include "fit.h"
@@ -329,6 +330,61 @@ int main() {
         CHECK(common_fit_moe_partial_probe_mode(true,  true,  true, true)  == COMMON_FIT_MOE_PROBE_PREFIX);
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, true)  == COMMON_FIT_MOE_PROBE_ALL_HOST);
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, false) == COMMON_FIT_MOE_PROBE_NONE);
+    }
+    // GH #308: partial-MoE placement must keep built-in MTP (nextn) expert layers GPU-resident by default
+    {
+        CHECK(common_fit_moe_keep_mtp_gpu_policy(true,  0, nullptr, nullptr));
+        CHECK(common_fit_moe_keep_mtp_gpu_policy(true,  0, "1",     "0"));
+        CHECK(!common_fit_moe_keep_mtp_gpu_policy(false, 0, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_mtp_gpu_policy(true,  0, "0",     nullptr));
+        CHECK(!common_fit_moe_keep_mtp_gpu_policy(true,  0, nullptr, "1"));
+        CHECK(!common_fit_moe_keep_mtp_gpu_policy(true,  1, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_mtp_gpu_policy(true,  5, nullptr, nullptr));
+
+        // Simulate Qwen4-35B-A3B: 40 trunk layers (0..39) + 1 MTP nextn layer (40), 3 tensors each (123 total)
+        std::vector<llama_moe_tensor_info> qwen4_tensors;
+        for (int l = 0; l < 41; ++l) {
+            for (int r = 0; r < 3; ++r) {
+                llama_moe_tensor_info info = {};
+                info.layer = l;
+                qwen4_tensors.push_back(info);
+            }
+        }
+        const auto kept = common_fit_moe_eligible_expert_layers(qwen4_tensors, 41, 40, true);
+        CHECK(kept.size() == 40);
+        CHECK(kept.front() == 0);
+        CHECK(kept.back() == 39);
+        CHECK(common_fit_moe_partial_cache(uint32_t(kept.size()), uint32_t(kept.size()), false) == COMMON_FIT_MOE_PARTIAL_CACHE_ON);
+
+        const auto spilled = common_fit_moe_eligible_expert_layers(qwen4_tensors, 41, 40, false);
+        CHECK(spilled.size() == 41);
+        CHECK(spilled.back() == 40);
+
+        // Soft-mode partial eviction: MTP block (smaller bytes) must not be placed in eviction order when kept on GPU
+        std::vector<int64_t> bytes(42, 400);
+        bytes[40] = 246; // MTP nextn layer
+        bytes[41] = 0;   // output sentinel
+        const auto ev_kept = common_fit_moe_evictable_layers(bytes, 40, true);
+        CHECK(ev_kept.size() == 40);
+        for (uint32_t l : ev_kept) {
+            CHECK(l < 40);
+        }
+        const auto ev_all = common_fit_moe_evictable_layers(bytes, 40, false);
+        CHECK(ev_all.size() == 42);
+        CHECK(ev_all[0] == 41);
+        CHECK(ev_all[1] == 40);
+
+        // Multi-nextn / non-MoE layer 0: only trunk MoE layers 1..39 remain eligible (blk.40, blk.41 excluded)
+        std::vector<llama_moe_tensor_info> multi_nextn;
+        for (int l = 1; l < 42; ++l) {
+            llama_moe_tensor_info info = {};
+            info.layer = l;
+            multi_nextn.push_back(info);
+        }
+        const auto mn_kept = common_fit_moe_eligible_expert_layers(multi_nextn, 42, 40, true);
+        CHECK(mn_kept.size() == 39);
+        CHECK(mn_kept.front() == 1);
+        CHECK(mn_kept.back() == 39);
     }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
