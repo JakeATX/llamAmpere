@@ -3679,6 +3679,43 @@ static void test_ub_headroom_and_stage1_priority() {
             const auto b_trunc = llama_kv_tier_ub_headroom_batch(in_b, 100u, 164u, 500u, 164u, 0);
             CHECK(b_trunc.proactive_slack_bytes >= 256ll * MiB);
 
+            // (e) Starts whose whole cache does not fit, 128 records mapped and 32 more with each batch. The early cutover
+            // counts the mapped records as growth and asks for the rest of the cache, so the prompt batch stays at its floor
+            // with most of the card free; the late one asks for the next step and the memory of the move above the reserve,
+            // for the hysteresis at least and for the rest of the cache at most.
+            struct { int64_t free, rec, layers, records; } starts[] = {
+                {  5180ll * MiB, 70144, 48, 1916 }, // four slots of a 48-layer MoE model
+                { 19700ll * MiB, 70144 * 2, 44, 4063 }, // one slot of a 3B model with 520,064 cells
+            };
+            for (const auto & st : starts) {
+                llama_kv_tier_ub_headroom_in in_l;
+                in_l.stage                    = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+                in_l.total_vram_bytes         = total_24g;
+                in_l.baseline_free_bytes      = st.free;
+                in_l.hysteresis_bytes         = 256ll * MiB;
+                in_l.total_records            = st.records;
+                in_l.record_cells             = 128;
+                in_l.record_bytes_total       = st.layers * st.rec;
+                in_l.n_layers                 = uint32_t(st.layers);
+                in_l.vmm_mapped_bytes         = 128ll * in_l.record_bytes_total;
+                in_l.next_vmm_growth_bytes    = 96ll * MiB;
+                in_l.cutover_peak_extra_bytes = 860ll * MiB;
+                const auto early = llama_kv_tier_ub_headroom_batch(in_l, 0u, 32u, 0u, 128u, 0);
+                in_l.late_cutover = true;
+                const auto late  = llama_kv_tier_ub_headroom_batch(in_l, 0u, 32u, 0u, 128u, 0);
+                CHECK(early.min_headroom_bytes > st.free);
+                CHECK(late.min_headroom_bytes == late.eff_reserve_bytes + (96ll + 860ll) * MiB);
+                CHECK(late.full_stage1_headroom_bytes == early.full_stage1_headroom_bytes);
+                in_l.cutover_peak_extra_bytes = 115ll * MiB;
+                const auto small_move = llama_kv_tier_ub_headroom_batch(in_l, 0u, 32u, 0u, 128u, 0);
+                CHECK(small_move.min_headroom_bytes == small_move.eff_reserve_bytes + (96ll + 256ll) * MiB);
+                in_l.cutover_peak_extra_bytes = 860ll * MiB;
+                in_l.vmm_mapped_bytes         = (in_l.total_records - 100) * in_l.record_bytes_total;
+                const auto last_part = llama_kv_tier_ub_headroom_batch(in_l, 0u, 32u, 0u, 128u, 0);
+                CHECK(last_part.min_headroom_bytes < last_part.eff_reserve_bytes + (96ll + 860ll) * MiB);
+                CHECK(last_part.min_headroom_bytes <= last_part.full_stage1_headroom_bytes);
+            }
+
             // (d) Post-growth reactive hysteresis: in_place_codec=true, next_g=200 MiB, hyst=256 MiB, rem_vmm=210 MiB:
             // Both min_headroom_bytes and full_stage1_headroom_bytes MUST include eff_reserve + 200 + 256 = 1,480 MiB!
             llama_kv_tier_ub_headroom_in in_h;
@@ -4461,16 +4498,16 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
     printf("    PASS: test_cuda_boot_baseline_reconcile\n");
 }
 
-// LLAMA_KV_TIER_LATE_CUTOVER=1 (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
+// LLAMA_KV_TIER_LATE_CUTOVER (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
 // with the late policy. Each check states the decision the late policy takes.
 static void test_late_cutover_policy() {
-    printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step fits, cutover peak borrow, Stage 3 debounce\n");
+    printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step and the move fit above the reserve\n");
     auto late = [](int64_t total_mib, int64_t free_mib, int64_t kv_tokens, bool headless = false) {
         auto in = make_base_in(total_mib, free_mib, kv_tokens, headless);
         in.late_cutover = true;
         return in;
     };
-    // the switch is off by default: the early trigger (between reserve and trigger line -> cutover)
+    // without the late policy: the early trigger (between reserve and trigger line -> cutover)
     {
         auto in = make_base_in(24576, 1200, 131072);
         CHECK(!in.late_cutover);
@@ -4681,23 +4718,77 @@ static void test_late_cutover_policy() {
         CHECK(!r.urgent_evac);
         CHECK(r.evac_quantum_bytes == 256 * MiB);
     }
-    // Stage 3 shrinks only on a real shortage (free below an eighth of the reserve)
-    {
-        uint32_t streak = 0;
-        const int64_t res = 1024 * MiB;
-        CHECK(!llama_kv_tier_stage3_should_shrink(res - 64 * MiB, res, streak, true));
-        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak, true));
-        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak, true));
-        CHECK(!llama_kv_tier_stage3_should_shrink(res - 300 * MiB, res, streak, true));
-        CHECK(!llama_kv_tier_stage3_should_shrink(res / 8, res, streak, true));
-        CHECK(llama_kv_tier_stage3_should_shrink(res / 8 - 1 * MiB, res, streak, true));
-        CHECK(streak == 0u);
-        // off: the debounced rule (the second 80 MiB dip shrinks)
-        streak = 0;
-        CHECK(!llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
-        CHECK(llama_kv_tier_stage3_should_shrink(res - 80 * MiB, res, streak));
+    // The move only uses memory above the reserve, 500 MiB headless and 1,024 MiB with a screen: a cache fills in steps of
+    // 32 records until it has to move. The late policy moves later than the early one, and what the move takes (record
+    // metadata in steps of 256 records, 40 MiB for slots and staging) leaves the reserve free.
+    for (const bool headless : { true, false }) {
+        const int64_t total   = 12288 * MiB, reserve = (headless ? 500 : 1024) * MiB, room = 4000 * MiB;
+        const int64_t records = 4096, rec_bytes = 48 * 70144, meta_rec = 48 * 8 * 1200;
+        auto peak = [&](int64_t need) {
+            const auto p = ggml_kv_tier_meta_plan_layer(8, 1200, uint32_t(records), true, 0, uint32_t(need), uint32_t(need));
+            CHECK(int64_t(p.peak_bytes) * 48 >= need * meta_rec);
+            return int64_t(p.peak_bytes) * 48 + 40 * MiB;
+        };
+        int64_t moved_at[2] = { 0, 0 };
+        for (const bool late_on : { false, true }) {
+            llama_kv_tier_step_in in = make_base_in(total / MiB, (reserve + room) / MiB, records * 128, headless);
+            in.late_cutover           = late_on;
+            in.baseline_free_bytes    = reserve + room;
+            in.record_bytes_total     = rec_bytes;
+            in.unit_slot_bytes_total  = rec_bytes / 8;
+            in.n_layers               = 48;
+            in.keep_floor_cells       = 16384;
+            in.keep_cur_cells         = 16384;
+            in.window_cells           = 0;
+            for (int64_t mapped = 0; mapped + 32 <= records; mapped += 32) {
+                in.n_sealed_records         = mapped;
+                in.next_needed_records      = mapped + 32;
+                in.vmm_mapped_bytes         = mapped * rec_bytes;
+                in.free_vram_bytes          = reserve + room - mapped * rec_bytes;
+                in.next_vmm_growth_bytes    = 32 * rec_bytes;
+                in.cutover_peak_extra_bytes = peak(mapped + 32);
+                in.late_peak_bytes          = peak(std::min(records, mapped + 32 + 64));
+                in.fixed_meta_bytes_total   = in.cutover_peak_extra_bytes;
+                auto out = llama_kv_tier_step(in);
+                if (late_on) {
+                    CHECK(in.free_vram_bytes - in.next_vmm_growth_bytes >= reserve || out.action != LLAMA_KV_TIER_ACT_NONE);
+                }
+                if (out.action == LLAMA_KV_TIER_ACT_NONE) {
+                    continue;
+                }
+                CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+                CHECK(out.eff_reserve_bytes == reserve);
+                llama_kv_tier_budget_est est{};
+                est.cutover_peak_extra_bytes = size_t(in.cutover_peak_extra_bytes);
+                est.pinned_host_total_bytes  = size_t(records * rec_bytes);
+                llama_kv_tier_finalize_peak_admission(out, est, in.free_vram_bytes, in.host_avail_bytes, 0,
+                        in.host_floor_bytes, [&](llama_kv_tier_budget_est *) {});
+                CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+                CHECK(in.free_vram_bytes - in.cutover_peak_extra_bytes >= reserve);
+                moved_at[late_on] = mapped;
+                break;
+            }
+        }
+        printf("    reserve %lld MiB: the early move at %lld records, the late one at %lld of %lld that the card holds\n",
+                (long long) (reserve / MiB), (long long) moved_at[0], (long long) moved_at[1],
+                (long long) (room / rec_bytes));
+        CHECK(moved_at[1] > moved_at[0]);
+        CHECK((moved_at[1] + 32 + 256) * (rec_bytes + meta_rec) + (32 + 64) * rec_bytes + 40 * MiB > room);
     }
-    // the cutover peak may borrow half of the reserve in the final admission when the caller allows it
+    // the rest of the cache fits above the reserve, the move would not: nothing moves
+    {
+        auto in = late(24576, 1400, 131072);
+        in.vmm_mapped_bytes      = in.total_records * in.record_bytes_total - 60 * MiB;
+        in.next_vmm_growth_bytes = 32 * MiB;
+        in.late_peak_bytes       = 500 * MiB;
+        CHECK(llama_kv_tier_step(in).action == LLAMA_KV_TIER_ACT_NONE);
+        in.vmm_mapped_bytes = in.n_sealed_records * in.record_bytes_total;
+        CHECK(llama_kv_tier_step(in).action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
+        in.next_vmm_growth_bytes = 0; // nothing to grow: the cells stay
+        CHECK(llama_kv_tier_step(in).action == LLAMA_KV_TIER_ACT_NONE);
+    }
+    // the cutover peak may borrow half of the reserve in the final admission when the caller allows it (after a refused
+    // cutover only, where the prompt would fail)
     {
         auto in = make_base_in(24576, 1600, 131072, false);
         in.next_vmm_growth_bytes = 700 * MiB;
