@@ -2072,6 +2072,7 @@ struct ggml_backend_cuda_context {
         int64_t verify_mu_groups     = 0;
         int64_t verify_mmq           = 0;
         int64_t verify_mmvq          = 0;
+        int64_t verify_amp           = 0;   // products taken by amp-mt, amp-mq8 or the few-row tile kernel, which stand in front of the routes above
         int64_t nano_q8mv_single     = 0;   // [NANO-Q8MV] single-matrix batch-1 Q8_0 x F32 mat-vec launches
         int64_t nano_q8mv_group      = 0;   // [NANO-Q8MV] grouped sibling Q8_0 mat-vec launches
         int64_t nano_q8mv_concat3    = 0;   // [NANO-Q8MV] fused 3-way Q/K/V + concat launches

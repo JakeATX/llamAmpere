@@ -14804,6 +14804,7 @@ struct test_nano_q8mv : public test_mul_mat {
     const char  * expected_counter = nullptr;
     int64_t       req_before       = -1;
     int64_t       any_before       = -1;
+    int64_t       amp_before       = -1;
     bool          dev_info_ok      = false;
     bool          dev_ok           = false;
 
@@ -14909,6 +14910,7 @@ struct test_nano_q8mv : public test_mul_mat {
             nano_q8mv_cnt_fn fc = nano_q8mv_counter(backend);
             req_before = (fc && expected_counter) ? fc(backend, expected_counter) : -1;
             any_before = fc ? fc(backend, "nano_q8mv_any") : -1;
+            amp_before = fc ? fc(backend, "verify_amp") : -1;
         }
     }
 
@@ -14940,7 +14942,9 @@ struct test_nano_q8mv : public test_mul_mat {
                 return false;
             }
         } else {
-            if (!expect_engage && expected_counter && (req_before < 0 || fc(backend, expected_counter) <= req_before)) {
+            // the kernels in front of those routes (amp-mt, amp-mq8, few-row tiles) may take the product instead
+            if (!expect_engage && expected_counter && (req_before < 0 || fc(backend, expected_counter) <= req_before) &&
+                    (amp_before < 0 || fc(backend, "verify_amp") <= amp_before)) {
                 printf("[NANO_Q8MV:%s] missing verify route %s ", tag.c_str(), expected_counter);
                 return false;
             }

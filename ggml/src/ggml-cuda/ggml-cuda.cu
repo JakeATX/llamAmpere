@@ -6263,12 +6263,14 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // 2 to 8 rows of plain K-quant weights on Ampere tensor cores (amp-mt.cu, GGML_CUDA_AMP_MT=0 off)
     if (!few_first && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mt_try(ctx, src0, src1, dst, nullptr)) {
+        ctx.fusion_stats.verify_amp++;
         GGML_CUDA_PATH_FAM("amp-mt", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
     // 3 to 8 rows of plain Q8_0 weights, F16 products (amp-mq8.cu, GGML_CUDA_AMP_MQ8=0 off)
     if (!few_first && (route == GGML_CUDA_MM_ROUTE_MMVQ || route == GGML_CUDA_MM_ROUTE_MMQ_FEW || route == GGML_CUDA_MM_ROUTE_MMQ) &&
             ggml_cuda_amp_mq8_try(ctx, src0, src1, dst, nullptr)) {
+        ctx.fusion_stats.verify_amp++;
         GGML_CUDA_PATH_FAM("amp-mq8", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
         return;
     }
@@ -6314,6 +6316,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (few_default) {
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, dst);
+        ctx.fusion_stats.verify_amp++;
         static std::atomic_flag logged_default = ATOMIC_FLAG_INIT;
         if (!logged_default.test_and_set(std::memory_order_relaxed)) {
             GGML_LOG_WARN("[MMQ_FEW] tensor-core mat-mul for few rows is the default (first: %s, %lld rows, K %lld, %lld columns); GGML_CUDA_MMQ_FEW=0 turns it off\n",
@@ -33233,6 +33236,9 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "nk_dense_tc_dense") == 0) {
         return ggml_cuda_nk_dense_tc_dense_count();
+    }
+    if (strcmp(name, "verify_amp") == 0) {
+        return ctx->fusion_stats.verify_amp;
     }
     if (strcmp(name, "verify_q8a16") == 0) {
         return ctx->fusion_stats.verify_q8a16;
