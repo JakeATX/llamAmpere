@@ -117,6 +117,10 @@ void llama_moe_cache_controls::from_env(int32_t n_layer) {
             dev_mib.clear();
         }
     }
+    if (const char * v = env_str("LLAMA_MOE_CACHE_SLOT_FLOOR"); v && atoi(v) != 0 && slots == 0 && dev_mib.empty()) {
+        const char * t = env_str("LLAMA_MOE_CACHE_ROUND_TOKENS");
+        floor_tokens = std::max(1, t ? atoi(t) : 1);
+    }
     if (const char * v = env_str("LLAMA_MOE_CACHE_LAYERS")) {
         std::string err;
         if (!llama_moe_cache_parse_layers(v, n_layer, layers, err)) {
@@ -130,6 +134,48 @@ void llama_moe_cache_controls::from_env(int32_t n_layer) {
     if (const char * v = env_str("LLAMA_MOE_CACHE_BOUNDARY")) {
         boundary = atoi(v) != 0;
     }
+}
+
+bool llama_moe_cache_slot_floor(std::vector<llama_moe_cache_floor_group> & groups, const std::function<size_t(size_t ig, int32_t slots)> & bytes) {
+    size_t limit = 0; // the bytes in use now
+    size_t need  = 0; // those of the floors alone
+    size_t used  = 0; // those after the raise
+    bool   low   = false;
+    for (size_t ig = 0; ig < groups.size(); ++ig) {
+        const auto & g = groups[ig];
+        limit += bytes(ig, g.slots);
+        need  += bytes(ig, g.floor);
+        used  += bytes(ig, std::max(g.slots, g.floor));
+        low    = low || g.slots < g.floor;
+        if (g.floor > g.n_expert) {
+            return false; // out of reach even with every expert cached
+        }
+    }
+    if (!low || need > limit) {
+        return false;
+    }
+    std::vector<int32_t> now(groups.size());
+    for (size_t ig = 0; ig < groups.size(); ++ig) {
+        now[ig] = std::max(groups[ig].slots, groups[ig].floor);
+    }
+    while (used > limit) {
+        size_t from = groups.size();
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            if (now[ig] > groups[ig].floor && (from == groups.size() ||
+                    (int64_t) now[ig]*groups[from].n_expert > (int64_t) now[from]*groups[ig].n_expert)) {
+                from = ig;
+            }
+        }
+        if (from == groups.size()) {
+            return false; // not reached: the floors alone fit
+        }
+        used -= bytes(from, now[from]) - bytes(from, now[from] - 1);
+        now[from]--;
+    }
+    for (size_t ig = 0; ig < groups.size(); ++ig) {
+        groups[ig].slots = now[ig];
+    }
+    return true;
 }
 
 double llama_moe_cache_controls::dev_budget_mib(size_t id) const {

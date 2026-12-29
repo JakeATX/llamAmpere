@@ -4717,6 +4717,14 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     }
 
+    if (const char * v = std::getenv("LLAMA_MOE_CACHE_SLOT_FLOOR"); v != nullptr && std::atoi(v) != 0) {
+        static std::string written; // a value that did not come from here is the user's
+        if (const std::string old = common_get_env("LLAMA_MOE_CACHE_ROUND_TOKENS"); old.empty() || old == written) {
+            written = std::to_string(std::max(1, params.n_parallel)*params.speculative.usual_round_tokens());
+            common_set_env("LLAMA_MOE_CACHE_ROUND_TOKENS", written);
+        }
+    }
+
     llama_context * lctx = llama_init_from_model(model, cparams);
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
