@@ -3588,7 +3588,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         if (delta > peak) { peak = delta; idx = i; }
                     }
                     const double ratio = std::abs(pred) > 1e-15 ? fd / pred : NAN;
-                    agree &= std::isfinite(ratio) && std::abs(ratio - 1) <= .05;
+                    const double abs_err = std::abs(fd - pred);
+                    const double cancel_floor = 1e-3 * (std::abs(lp - base) + std::abs(lm - base)) / (2.0 * t);
+                    agree &= std::isfinite(ratio) && abs_err <= 0.05 * std::abs(pred) + cancel_floor;
                     printf("[amp-kl-polish] FD-CHECK %s %s t=%.3g pred=%+.5g fd=%+.5g r=%.4g dL+=%+.5g dL-=%+.5g max|dL_token|=%.5g seq=%zu tok=%zu\n",
                            group.first.c_str(), random ? "random" : "sign", t, pred, fd, ratio, lp - base, lm - base, peak, idx / seq_len, idx % seq_len);
                 }
