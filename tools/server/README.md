@@ -245,7 +245,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--cache-prompt, --no-cache-prompt` | whether to enable prompt caching (default: enabled)<br/>(env: LLAMA_ARG_CACHE_PROMPT) |
 | `--cache-reuse N` | min chunk size to attempt reusing from the cache via KV shifting, requires prompt caching to be enabled (default: 0)<br/>[(card)](https://ggml.ai/f0.png)<br/>(env: LLAMA_ARG_CACHE_REUSE) |
 | `--cache-admission, --no-cache-admission` | restore a context checkpoint only when all of its state can be restored at its resume position (positions, target bytes, recurrent snapshot, draft state); every refusal and miss is logged with its reason (default: disabled)<br/>(env: LLAMA_ARG_CACHE_ADMISSION) |
-| `--cache-evict {lru,value}` | eviction order of the RAM prompt cache when it is over budget: lru = oldest first, value = least prompt work saved per resident byte first, the newest entry last (default: lru)<br/>(env: LLAMA_ARG_CACHE_EVICT) |
+| `--cache-evict {lru,value}` | eviction order of the RAM prompt cache when it is over budget: lru = oldest first, value = least prompt work saved per resident byte first, the newest entry last (default: lru); which one reads less depends on the chats, see 'Eviction order of the prompt cache'<br/>(env: LLAMA_ARG_CACHE_EVICT) |
 | `--metrics` | enable prometheus compatible metrics endpoint (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_METRICS) |
 | `--expert-stats` | enable the MoE expert routing statistics endpoint; reads the router output of every MoE layer, which forces a sync per layer and disables CUDA graphs and fusion, so generation gets slower (default: disabled)<br/>(env: LLAMA_ARG_EXPERT_STATS) |
 | `--props` | enable changing global properties via POST /props (default: disabled)<br/>(env: LLAMA_ARG_ENDPOINT_PROPS) |
@@ -389,6 +389,17 @@ When `--spec-type` is not given, the server looks up the model family in a small
 - `--spec-default` is not this default. It is the upstream n-gram preset (`--spec-type ngram-mod` with `--spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 48 --spec-ngram-mod-n-max 64`) and, like any explicit `--spec-type`, it replaces the MTP drafter default rather than adding to it.
 - To run without speculative decoding, pass `--spec-type none` (or set `LLAMA_ARG_SPEC_TYPE=none`). `--spec-draft-n-max 0` also keeps the default from applying.
 - The same default applies to `llama-cli`, which runs the server in-process. Other tools (`llama-perplexity`, `llama-bench`, ...) are unaffected.
+
+### Eviction order of the prompt cache
+
+`--cache-evict` chooses which chat leaves the RAM prompt cache when it is full: `lru` the oldest one, `value` the one that saves the least prompt work per byte. Neither is better for every use. Prompt tokens read in four fixed sequences of chats (27B model, 4-bit KV cache, limit 8 GiB, one run each):
+
+| Chats | `lru` | `value` | `lru`, limit of 19 GiB: no chat dropped |
+| --- | ---: | ---: | ---: |
+| one of 100K tokens, then four of 22K to 31K in turn | 206,424 | 526,842 | 206,424 |
+| six of 28K to 36K tokens in turn | 765,720 | 504,300 | 191,310 |
+| six of 12K to 57K tokens in random order on four slots | 597,200 | 513,078 | 208,016 |
+| one of 100K tokens, left for four others of 3K to 40K and taken up again | 293,278 | 193,438 | 193,438 |
 
 ### Multimodal support
 
