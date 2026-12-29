@@ -54803,8 +54803,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int kv : { 256, 2048, }) {
             for (bool sinks : { false, true, }) {
                 test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
-                test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
-                            {0, 1, 2, 3}, true, /*v_is_view_of_k=*/true)); // latent attention: V is a view of K, the kernel reads only K
+                // latent attention: V is a view of K; a V of its own must give the right result too
+                for (bool v_is_view_of_k : { true, false, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {20, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16,
+                                {0, 1, 2, 3}, true, v_is_view_of_k));
+                }
             }
         }
     }

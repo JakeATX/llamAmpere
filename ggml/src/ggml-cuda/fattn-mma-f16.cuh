@@ -4206,7 +4206,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
     const int warp_size_host = ggml_cuda_info().devices[ctx.device].warp_size;
     const int nwarps         = nthreads / warp_size_host;
 
-    constexpr bool V_is_K_view = DKQ == 576; // Guaranteed by the kernel selection logic in fattn.cu
+    constexpr bool V_is_K_view = DKQ == 576; // ggml_cuda_get_best_fattn_kernel sends a V of its own to the tile kernel
 
     // KV tile strides must match flash_attn_ext_f16_iter / _process_tile.
     const bool swizzled     = ggml_cuda_fattn_mma_get_swizzled<preserve_cand>(DKQ, DV, ncols1, ncols2, cc);
