@@ -32,6 +32,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "dev-rows.h"
 #include "fit.h"
 #include <functional>
 #include "llama.h"
@@ -4870,6 +4871,7 @@ private:
         return spec_xtree ? common_spec_xtree_get_cfg().max_rows : common_tree1seq_cols();
     }
     bool spec_q4s_tree = false; // Q4S-TREE (LLAMA_Q4S_TREE=1): MTP 1-seq multi-leaf tree verify
+    bool    dev_rows_logged           = false; // prompt chunks cut to the rows of layer_inp_dev: said once
     int32_t spec_hybrid_ngram_max     = 0;    // cached max hybrid 4-gram span from load_model() (0 = off)
     bool    spec_hybrid_ngram_rs_wide = true; // cached LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE from load_model()
     bool    spec_leaf_on = false; // TREELITE-b: one leaf per round in the chain's sequence (LLAMA_SPEC_TREE_LIGHT, after the config checks)
@@ -14349,9 +14351,15 @@ private:
             GGML_ASSERT(batch.size() <= verify_capacity);
         }
 
-        // process in chunks of params.n_batch
-        int32_t n_batch  = llama_n_batch(ctx_tgt);
-        int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        // process in chunks of params.n_batch, or of the rows for which the target keeps the drafter's features on the card if these are fewer
+        // (LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS). What must stay in one batch may still fill all of it (n_batch_full).
+        const int32_t n_batch_full = llama_n_batch(ctx_tgt);
+        int32_t n_batch  = spec ? common_dev_rows_chunk(n_batch_full, llama_layer_inp_dev_rows(ctx_tgt)) : n_batch_full;
+        if (n_batch < n_batch_full && !dev_rows_logged) {
+            dev_rows_logged = true;
+            SRV_INF("prompt chunks of %d tokens instead of %d: the layer input buffer on the card has that many rows\n", n_batch, n_batch_full);
+        }
+        int32_t n_ubatch = std::min<int32_t>(llama_n_ubatch(ctx_tgt), n_batch); // as a context with that batch would have
         const int32_t warm_piece = warm_stagger.piece_tokens(warm_writers, n_ubatch); // off: one ubatch, as before
 
         auto & alora_scale       = batch.alora_scale;
@@ -14594,11 +14602,11 @@ private:
 
                             // the outputs of a decision are read from one batch
                             const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
-                            if (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch) {
+                            if (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch_full) {
                                 send_error(slot,
                                            string_format("the question and its options (%d tokens) are too large to process. "
                                                          "increase the batch size (current batch size: %d)",
-                                                         slot.task->n_tokens() - n_decision_first, n_batch),
+                                                         slot.task->n_tokens() - n_decision_first, n_batch_full),
                                            ERROR_TYPE_INVALID_REQUEST);
                                 slot.release();
                                 return;
@@ -15093,7 +15101,7 @@ private:
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
-                        if (batch.size() + slot.task->n_tokens() > n_batch) {
+                        if (batch.size() + slot.task->n_tokens() > n_batch_full) {
                             return;
                         }
                     }
@@ -15887,7 +15895,11 @@ private:
                     };
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    const auto fill_limit = [&]() {
+                        const bool whole = !slot.can_split() || (n_decision_first >= 0 && slot.prompt.n_tokens() >= n_decision_first);
+                        return whole ? n_batch_full : n_batch;
+                    };
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < fill_limit()) {
                         // warm prefill adds at most one ubatch per iteration, so a request that
                         // arrives meanwhile waits for at most one ubatch
                         if (slot.task->params.warm && batch.size() - n_tokens_prev >= warm_piece) {
@@ -15920,7 +15932,7 @@ private:
                         }
 
                         // the outputs of a decision are read from one batch, do not split them
-                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
+                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch_full) {
                             break;
                         }
 
