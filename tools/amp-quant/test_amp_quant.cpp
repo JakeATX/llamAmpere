@@ -15015,7 +15015,7 @@ static void test_polish_stability() {
 
 static void test_yaqa_ckpt_roundtrip() {
     printf("[test] Pass-2 YAQA atomic resumable checkpoint round-trip\n");
-    const std::string p = "/tmp/test_yaqa_ckpt_roundtrip.yaqackpt";
+    const std::string p = (fs::temp_directory_path() / "test_yaqa_ckpt_roundtrip.yaqackpt").string();
     std::remove(p.c_str());
     amp::AmpYaqaCkptState st;
     st.cfg_hex             = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -16182,7 +16182,7 @@ static void test_moe_auto_cal_tier(const std::string & self_exe) {
         const fs::path log_p = tmp_dir / (tag + ".log");
         const std::string cmd = "\"" + qbin.string() + "\" -m \"" + model.string() + "\" --dry-run --bpw 4.6 " +
                                 extra_args + " > \"" + log_p.string() + "\" 2>&1";
-        const int rc_sys = std::system(cmd.c_str());
+        const int rc_sys = run_cmd(cmd.c_str());
         (void) rc_sys;
         std::ifstream ifs(log_p);
         std::ostringstream oss;
