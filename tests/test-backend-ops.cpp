@@ -32212,7 +32212,31 @@ struct test_flash_attn_ext_implicit : public test_flash_attn_ext {
     double err(const float * a, const float * b, size_t n) override {
         const size_t row_size = 2*hsv;
         GGML_ASSERT(n%row_size == 0);
+        // GGML_CUDA_AMP_ATTN (one row) and GGML_CUDA_AMP_FA (few rows) take the explicit mask only, the prefix mask always runs
+        // on the stock kernel: two kernels do not round alike. Then each half has to be close to the CPU (b) by itself, 500 times
+        // closer than other nodes. With both switches at 0 the halves have to have equal bits, as on the CPU
+        static const bool own_kernels = [] {
+            const auto off = [](const char * name) { const char * e = getenv(name); return e != nullptr && *e != '\0' && atoi(e) == 0; };
+            return !off("GGML_CUDA_AMP_ATTN") || !off("GGML_CUDA_AMP_FA");
+        }();
+        if (own_kernels) {
+            double diff[2] = { 0.0, 0.0 }, sum = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double d = (double) a[i] - b[i];
+                diff[i%row_size >= (size_t) hsv] += d*d;
+                sum += (double) b[i]*b[i];
+            }
+            for (double d : diff) {
+                if (!(d <= 1e-6*0.5*sum)) {
+                    printf("one mask form is off by an NMSE of %.3e ", d/(0.5*sum));
+                    return INFINITY;
+                }
+            }
+        }
         for (const float * x : {a, b}) {
+            if (own_kernels && x == a) {
+                continue;
+            }
             for (size_t row = 0; row < n/row_size; ++row) {
                 if (memcmp(x + row*row_size, x + row*row_size + hsv, hsv*sizeof(float)) != 0) {
                     printf("implicit mask differs from explicit mask at row %zu ", row);
