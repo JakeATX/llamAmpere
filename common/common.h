@@ -1527,6 +1527,8 @@ std::string common_sjkvarn_unfit_reason(const std::string & fname);
 bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer);
 // GPU memory taken while the model runs that is in no buffer of the fit: kernel code and streams, and the work buffers of a prompt batch
 size_t common_fit_work_bytes(uint32_t n_ubatch, uint32_t n_users);
+// LLAMA_FIT_KEEP_CTX (0 to 3, see common_init_result): unset = 3, with LLAMA_DEFAULTS=legacy 0
+int common_fit_keep_ctx_mode(const char * env, bool defaults_legacy);
 // [FIT-ORDER] the context below which the fit moves the cache or layers instead (all users together, a multiple of 256 a user): 32,768 tokens
 // or what the model was trained for; the small-card floor for the models that have one. gpu_total_mib: the smallest GPU in use, 0 = unknown
 uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots);

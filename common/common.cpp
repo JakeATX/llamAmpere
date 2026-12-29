@@ -1484,6 +1484,13 @@ size_t common_fit_work_bytes(uint32_t n_ubatch, uint32_t n_users) {
     return (size_t(110) << 20) + (size_t(25) << 20) * n_ubatch / 512 + (size_t(12) << 20) * (std::max(n_users, 1u) - 1);
 }
 
+int common_fit_keep_ctx_mode(const char * env, bool defaults_legacy) {
+    if (env != nullptr && env[0] != '\0') {
+        return std::clamp(atoi(env), 0, 3);
+    }
+    return defaults_legacy ? 0 : 3;
+}
+
 uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots) {
     uint32_t n = 32768;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "qwen4exp") {
@@ -4012,14 +4019,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     common_fit_outcome fd_first;
     // [FIT-ORDER] A context that nobody asked for shrinks to --fit-ctx before a layer leaves, and stays that small even when the layer
     // leaves all the same: a cache that grows as it fills costs next to nothing at the start, so 32,768 -> 4,096 tokens freed 1 MiB where
-    // 88 were missing (Qwen2.5 7B Q8_0 on 8 GB). With LLAMA_FIT_KEEP_CTX the context stops at common_fit_ctx_floor in such a start, then
+    // 88 were missing (Qwen2.5 7B Q8_0 on 8 GB). So, by LLAMA_FIT_KEEP_CTX, the context stops at common_fit_ctx_floor in such a start, then
     // 1 = the cache goes to host memory and layers only after it, 2 = layers go and take their part of the cache along, 3 = layers go and the
-    // SJ-KVaRN cache of all layers stays on the card at its full size (one GPU). 0 = off (default).
-    const char * keep_env  = getenv("LLAMA_FIT_KEEP_CTX");
+    // SJ-KVaRN cache of all layers stays on the card at its full size (one GPU; default). 0 = off, also with LLAMA_DEFAULTS=legacy.
     const bool   ctx_asked = params.n_ctx != 0 || (uint32_t) params.fit_params_min_ctx == UINT32_MAX; // -c: 3 keeps the cache on the card at that size
     const int    keep_all  = params.fit_params &&
         params.n_gpu_layers == -1 && params.card_preset.empty() && !params.no_kv_offload && !params.n_cpu_moe_auto &&
-        common_params_should_fit_device_memory(params) && keep_env ? std::clamp(atoi(keep_env), 0, 3) : 0;
+        common_params_should_fit_device_memory(params) ? common_fit_keep_ctx_mode(getenv("LLAMA_FIT_KEEP_CTX"), ggml_defaults_legacy()) : 0;
     const int    keep_mode = ctx_asked ? 0 : keep_all;
     const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0;
     const common_params params_pre_df2 = snap ? params : common_params{};

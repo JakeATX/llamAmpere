@@ -492,7 +492,7 @@ int main(int argc, char ** argv) {
                 const std::string start = " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
                         (c.model == "nano" || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
                 if (c.model == "dense") {
-                    c.out = run(start);
+                    c.out = run("LLAMA_FIT_KEEP_CTX=0" + start);
                     check_dense(c, run(c.env + start), c.env.back() - '0');
                 } else {
                     c.out = run(c.env + start);

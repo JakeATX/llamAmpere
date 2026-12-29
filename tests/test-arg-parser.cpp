@@ -66,7 +66,13 @@ static void test_sjkvarn_unfit() {
     assert(common_sjkvarn_kv_on_cpu(20, 28));
     assert(common_sjkvarn_kv_on_cpu(0, 28));
 
-    // the context below which the fit moves the cache or layers instead (LLAMA_FIT_KEEP_CTX)
+    // LLAMA_FIT_KEEP_CTX: on by default, LLAMA_DEFAULTS=legacy turns it off, a value of the user wins over both
+    assert(common_fit_keep_ctx_mode(nullptr, false) == 3);
+    assert(common_fit_keep_ctx_mode("",      false) == 3);
+    assert(common_fit_keep_ctx_mode(nullptr, true)  == 0);
+    assert(common_fit_keep_ctx_mode("0",     false) == 0);
+    assert(common_fit_keep_ctx_mode("3",     true)  == 3);
+    // the context below which the fit moves the cache or layers instead
     assert(common_fit_ctx_floor("qwen2",    8192,  131072,  1) == 32768);
     assert(common_fit_ctx_floor("qwen2",    8192,  8192,    1) == 8192);   // trained for less
     assert(common_fit_ctx_floor("qwen2",    8192,  131072,  3) == 33024);  // a multiple of 256 a user, never below
