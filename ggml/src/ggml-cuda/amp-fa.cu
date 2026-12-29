@@ -280,12 +280,13 @@ bool ggml_cuda_amp_fa_mask_bits(const int device) {
     return amp_fa_on(ggml_cuda_info().devices[device].cc);
 }
 
-bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T) {
+bool ggml_cuda_amp_fa_rec_on(const int device, const int64_t T, const bool no_room) {
     static const int which = [] {
         const char * e = getenv("GGML_CUDA_AMP_FA_REC");
         return ggml_defaults_legacy() ? 0 : e && *e ? atoi(e) : 3;
     }();
-    return !g_cuda_amp_held && (which & (T < 128 ? 1 : T < 384 ? 2 : 4)) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
+    const int asked = (T < 128 ? 1 : T < 384 ? 2 : 4) | (no_room ? 8 : 0);
+    return !g_cuda_amp_held && (which & asked) != 0 && amp_fa_on(ggml_cuda_info().devices[device].cc) && !amp_fa_i8() && amp_fa_sums(device) <= 1;
 }
 
 bool ggml_cuda_amp_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const amp_sjp_row * sj, const ggml_cuda_amp_fa_records * rec) {
