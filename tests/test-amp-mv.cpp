@@ -1685,7 +1685,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_HALVES", "3", 0);
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "3", 0);
-            setenv("GGML_CUDA_AMP_NORM", "31", 0);
+            setenv("GGML_CUDA_AMP_NORM", "30", 0);
             setenv("GGML_CUDA_AMP_PLE", "3", 0);
             setenv("GGML_CUDA_AMP_QKV_F32", "1", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
@@ -1998,9 +1998,9 @@ int main(int argc, char ** argv) {
     must(SEEN_HALVES, "gate and up of one matrix did not run with their GLU in one launch", [](const test_def & c) { return (c.kind == "moe" || c.kind == "glu") && c.mask > 0 && c.cols <= 8; });
     const char * on_x = getenv("GGML_CUDA_AMP_MT_GLU"), * group = getenv("GGML_CUDA_AMP_MQ8_GROUP");
     const char * norm = getenv("GGML_CUDA_AMP_NORM");
-    must(SEEN_NORM_HALVES, "the norms of a layer's two halves did not join the next norm", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 23) == 23) && c.kind == "post" && (c.mask & 6) == 2 && c.cols == 1; });
+    must(SEEN_NORM_HALVES, "the norms of a layer's two halves did not join the next norm", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 22) == 22) && c.kind == "post" && (c.mask & 6) == 2 && c.cols == 1; });
     must(SEEN_NORM_FACTOR, "the norm a router reads did not join the norm behind a layer", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 18) == 18) && c.kind == "post" && (c.mask & 6) == 4; });
-    must(SEEN_NORM_F16, "no norm of several users wrote the F16 activation of a Q8_0 product", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 11) == 11) && c.kind == "post" && c.cols >= 3; });
+    must(SEEN_NORM_F16, "no norm of several users wrote the F16 activation of a Q8_0 product", [&](const test_def & c) { return (norm == nullptr || (atoi(norm) & 10) == 10) && c.kind == "post" && c.cols >= 3; });
     must(SEEN_MQ8_GROUP, "Q, K and V of Q8_0 for several users did not run in one launch", [&](const test_def & c) { return (group == nullptr || atoi(group) != 0) && c.kind == "qkv" && c.type == GGML_TYPE_Q8_0 && c.cols >= 3 && c.cols <= 8; });
     must(SEEN_GLU_ON_X, "gate, up and GLU of several users did not run in one launch with the result on the activation", [&](const test_def & c) { return (on_x == nullptr || (atoi(on_x) & 2) != 0) && c.kind == "glu" && c.hkv && c.mask <= 0 && c.cols >= 2 && c.cols <= 8; });
     const char * q8v = getenv("GGML_CUDA_AMP_Q8V");
