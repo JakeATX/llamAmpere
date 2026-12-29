@@ -244,6 +244,18 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
             params.cache_type_k == GGML_TYPE_COUNT ? "auto" : ggml_type_name(params.cache_type_k),
             params.cache_type_v == GGML_TYPE_COUNT ? "auto" : ggml_type_name(params.cache_type_v)));
     }
+    // defaults the user's own arguments turned off: one line for all of them, only when something was lost
+    if (!params.sj_kvarn_lost_by.empty() || params.ub_ceiling_lost > 0) {
+        std::string w;
+        if (!params.sj_kvarn_lost_by.empty()) {
+            w = params.sj_kvarn_lost_by + " turned off the default SJ-KVaRN 4/4 KV cache of this model (remove it to get the cache back)";
+        }
+        if (params.ub_ceiling_lost > 0) {
+            w += string_format("%s%s turned off the automatic ubatch ceiling of %d rows (remove -ub/-b to get it back)",
+                               w.empty() ? "" : "; ", params.ub_lost_by.c_str(), params.ub_ceiling_lost);
+        }
+        out.why_not.push_back("[FEATURE-WHY-NOT] your arguments: " + w);
+    }
     // MoE expert cache
     if (!moe) {
         row("N/A", "MoE cache", "dense model");

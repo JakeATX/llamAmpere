@@ -573,6 +573,28 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 // same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at the default F16, no SJ-KVaRN bits are set and flash
 // attention is not off. LLAMA_INK_KV44=0 (or LLAMA_DEFAULTS=legacy) = the plain F16 cache.
 static void common_ink_kv44_default(common_params & params) {
+    // would this start have taken SJ-KVaRN 4/4 without the cache type / -fa arguments? Asked on a copy, which logs nothing;
+    // a preset's own cache types are not the user's, and an SJ-KVaRN cache the user chose (any bits) is not a loss
+    const bool fa_off = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    params.sj_kvarn_lost_by.clear();
+    if ((params.kv_cache_type_explicit || fa_off) && !params.model.path.empty() && params.sj_kvarn_bits_k == 0 &&
+            params.sj_kvarn_bits_v == 0 &&
+            (params.card_preset.empty() || !params.card_preset_kv_default || !params.kv_cache_type_explicit)) {
+        common_params probe = params;
+        probe.kv_cache_type_explicit = false;
+        probe.cache_type_k = probe.cache_type_v = GGML_TYPE_F16;
+        probe.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        probe.sj_kvarn_logged = probe.model.path;
+        common_ink_kv44_default(probe);
+        if (probe.sj_kvarn_bits_k == 4 && probe.sj_kvarn_bits_v == 4) {
+            if (params.kv_cache_type_explicit) {
+                params.sj_kvarn_lost_by = std::string("-ctk/-ctv ") + ggml_type_name(params.cache_type_k) + "/" + ggml_type_name(params.cache_type_v);
+            }
+            if (fa_off) {
+                params.sj_kvarn_lost_by += params.sj_kvarn_lost_by.empty() ? "-fa off" : " -fa off";
+            }
+        }
+    }
     if (params.sj_kvarn_set_by_default && !params.kv_cache_type_explicit && common_drafter_shares_kv_of_slots(params)) {
         // the draft model came with a download (-hfd): its type was not known when the default was taken
         params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 0;
@@ -1565,7 +1587,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.kv_cache_type_explicit = sys_flags.kv_cache_type_explicit ||
                 kv_explicit("--cache-type-k") || kv_explicit("--cache-type-v") ||
                 kv_explicit("--sjkvarn-bits-k") || kv_explicit("--sjkvarn-bits-v");
-        if (!params.model.path.empty() && !params.kv_cache_type_explicit) {
+        if (!params.model.path.empty()) { // with explicit cache types it only notes what they turned off
             common_ink_kv44_default(params);
         }
         // Under -sm tensor, QSA layers sit on a Meta device and do not use single-card resident KV;

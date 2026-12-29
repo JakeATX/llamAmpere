@@ -81,6 +81,29 @@ static void test_split_reader() {
     std::filesystem::remove_all(dir);
 }
 
+// the one warning about defaults the user's arguments turned off
+static void test_lost_defaults() {
+    const auto lines = [](const common_params & p) {
+        const common_feature_eval ev = common_feature_status_eval(p, 512, false, common_feature_census{});
+        std::vector<std::string> v;
+        for (const auto & s : ev.why_not) {
+            if (s.find("your arguments") != std::string::npos) {
+                v.push_back(s);
+            }
+        }
+        return v;
+    };
+    common_params p;
+    check(lines(p).empty(), "nothing lost: no line");
+    p.sj_kvarn_lost_by = "-ctk q8_0 -ctv q8_0";
+    check(lines(p).size() == 1 && has(lines(p), "-ctk q8_0 -ctv q8_0") && has(lines(p), "SJ-KVaRN 4/4") && !has(lines(p), "ubatch"),
+          "cache types: one line, no ubatch part");
+    p.ub_ceiling_lost = 4096;
+    p.ub_lost_by      = "-ub 512";
+    check(lines(p).size() == 1 && has(lines(p), "-ctk q8_0") && has(lines(p), "-ub 512") && has(lines(p), "4096 rows"),
+          "both: still one line");
+}
+
 int main(int argc, char ** argv) {
     if (argc > 1) { // optional: census of a real model (split or not), e.g. a Flash-Next 2-file split
         const common_feature_census c = common_feature_read_census(argv[1]);
@@ -88,6 +111,7 @@ int main(int argc, char ** argv) {
         return c.ok ? 0 : 1;
     }
     test_split_reader();
+    test_lost_defaults();
 
     common_params params;
 

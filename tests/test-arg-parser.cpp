@@ -28,6 +28,34 @@
 #undef NDEBUG
 #include <cassert>
 
+// the parser notes which argument turned the SJ-KVaRN 4/4 default off (an inkling2 stub takes it without a GPU)
+static void test_sjkvarn_lost_by() {
+    const std::string path = (std::filesystem::temp_directory_path() / ("sjlost-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    gguf_context * ctx = gguf_init_empty();
+    gguf_set_val_str(ctx, "general.architecture", "inkling2");
+    gguf_set_val_u32(ctx, "inkling2.attention.key_length", 256);
+    gguf_set_val_u32(ctx, "inkling2.attention.value_length", 256);
+    gguf_set_val_u32(ctx, "inkling2.attention.head_count_kv", 4);
+    assert(gguf_write_to_file(ctx, path.c_str(), false));
+    gguf_free(ctx);
+    const auto lost = [&](std::vector<std::string> extra) {
+        std::vector<std::string> argv = { "binary_name", "-m", path };
+        argv.insert(argv.end(), extra.begin(), extra.end());
+        std::vector<char *> av;
+        for (auto & a : argv) {
+            av.push_back(const_cast<char *>(a.data()));
+        }
+        common_params p;
+        assert(common_params_parse(av.size(), av.data(), p, LLAMA_EXAMPLE_SERVER));
+        return p.sj_kvarn_lost_by;
+    };
+    assert(lost({}).empty());
+    assert(lost({ "-ctk", "q8_0", "-ctv", "q8_0" }) == "-ctk/-ctv q8_0/q8_0");
+    assert(lost({ "-fa", "off" }) == "-fa off");
+    assert(lost({ "-ub", "512" }).empty());
+    std::filesystem::remove(path);
+}
+
 // the SJ-KVaRN default: which GGUF shapes it takes (common_sjkvarn_unfit_reason)
 static void test_sjkvarn_unfit() {
     const std::string path = (std::filesystem::temp_directory_path() / ("sjfit-" + std::to_string(std::random_device{}()) + ".gguf")).string();
@@ -3656,6 +3684,7 @@ static void test(void) {
 int main(void) {
     try {
         test_sjkvarn_unfit();
+        test_sjkvarn_lost_by();
         test();
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());
