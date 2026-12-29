@@ -627,6 +627,7 @@ struct llama_kv_tier_step_in {
     int64_t  vmm_page_bytes              = 2ll << 20; // physical VMM page granularity (2 MiB)
     bool     in_place_codec              = false; // true for 128-cell low-bit (seals go directly to host_dev in Stage 2)
     bool     late_cutover                = false; // LLAMA_KV_TIER_LATE_CUTOVER: leave Stage 1 only when its next step no longer fits
+    int64_t  late_peak_bytes             = 0; // late cutover: memory the move itself takes, planned a growth step ahead
 
     // Sparsity / floor / multi-user policy
     int64_t  sinks_cells                 = 128;
@@ -779,7 +780,7 @@ struct llama_kv_tier_ub_headroom_in {
     bool     has_hot_ceiling          = false;
     bool     explicit_full_gpu_kv     = false;
     int64_t  keep_bytes               = 0; // llama_kv_tier_margin_floor
-    bool     late_cutover             = false; // as in llama_kv_tier_step_in
+    bool     late_cutover             = false; // as in llama_kv_tier_step_in; the peak above is late_peak_bytes then
 };
 
 struct llama_kv_tier_ub_headroom_out {
@@ -873,9 +874,10 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
         const int64_t raw_runway = std::max<int64_t>(g4, std::max<int64_t>(256ll << 20, growth_during_drain));
         repacked_runway = rem_valid ? std::min<int64_t>(raw_runway, raw_remaining_vmm) : raw_runway;
     }
-    // With the late cutover Stage 1 asks for its next step only (stage1_step_fits in llama_kv_tier_step): large
-    // prompt batches run until the cache needs their room, then the ladder steps down, and cells move last.
-    const int64_t proactive_slack = in.late_cutover ? next_vmm : (eff_growth > 0)
+    // With the late cutover Stage 1 asks for its next step and the room of the move (stage1_step_fits in
+    // llama_kv_tier_step), never for more than the rest of the cache: large prompt batches run until the cache needs their
+    // room, then the ladder steps down, and cells move last.
+    const int64_t proactive_slack = in.late_cutover ? sat_add(next_vmm, peak) : (eff_growth > 0)
             ? sat_add(sat_add(next_vmm, peak), repacked_runway)
             : peak;
 
@@ -885,6 +887,9 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
     out.full_stage1_headroom_bytes = has_full_stage1
             ? sat_add(eff_reserve, std::max(hyst, max_remaining_vmm))
             : 0;
+    if (in.late_cutover && has_full_stage1) {
+        out.min_headroom_bytes = std::min(out.min_headroom_bytes, out.full_stage1_headroom_bytes);
+    }
     return out;
 }
 
@@ -976,6 +981,9 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom_batch(
         if (out.full_stage1_headroom_bytes > 0) {
             out.full_stage1_headroom_bytes = sat_add(out.eff_reserve_bytes,
                     std::max(post_growth_hyst, out.max_remaining_vmm_bytes));
+            if (base_in.late_cutover) {
+                out.min_headroom_bytes = std::min(out.min_headroom_bytes, out.full_stage1_headroom_bytes);
+            }
         }
     }
     return out;
@@ -1509,12 +1517,13 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
                                       (proj_records > 0) &&
                                       (proj_records > in.hot_ceiling_cells / int64_t(record_cells));
         // LLAMA_KV_TIER_LATE_CUTOVER (default 1): Stage 1 keeps every cell on the card at full speed, so
-        // leave it only when its next growth step no longer fits (or an explicit hot ceiling is crossed), not as soon
-        // as a full cutover plan stops fitting the headroom (its peak may borrow half of the reserve, see the cutover
-        // admission in llama-kv-tier.cpp), and never stay below the hard reserve itself: external pressure that takes
-        // free VRAM under the reserve still starts the cutover even with no growth pending. Off: the early trigger.
-        const bool stage1_step_fits = in.late_cutover && (in.free_vram_bytes >= eff_reserve) &&
-                                      (in.next_vmm_growth_bytes <= headroom);
+        // leave it only when its next growth step no longer fits (or an explicit hot ceiling is crossed). The step and the
+        // memory of the move after it (late_peak_bytes) must both fit above the reserve, unless the rest of the cache does:
+        // the move never takes free VRAM below the reserve. External pressure that takes free VRAM under the reserve still
+        // starts the cutover even with no growth pending. Off: the early trigger.
+        const int64_t late_need = in.next_vmm_growth_bytes <= 0 ? 0 : full_cache_fits_stage1 ? in.next_vmm_growth_bytes :
+                in.next_vmm_growth_bytes + std::max<int64_t>(0, in.late_peak_bytes);
+        const bool stage1_step_fits = in.late_cutover && (in.free_vram_bytes >= eff_reserve) && (late_need <= headroom);
         const bool proactive = ceiling_exceeded || ((proactive_growth || proactive_peak) && !stage1_step_fits);
 
         // With the late cutover a transient dip below the trigger (prompt reading) does not end Stage 1 while no growth
@@ -1710,7 +1719,7 @@ struct llama_kv_tier_config {
     int64_t  host_floor_mib   = 5120;  // LLAMA_KV_TIER_HOST_FLOOR_MIB (default 5 GiB)
     bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
-    bool     late_cutover     = false; // LLAMA_KV_TIER_LATE_CUTOVER (default 1): leave Stage 1 late, see llama_kv_tier_step
+    uint8_t  late_cutover     = 0;     // LLAMA_KV_TIER_LATE_CUTOVER (default 1): leave Stage 1 late, see late_cutover_on
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
 };
 
@@ -1926,21 +1935,14 @@ static inline bool llama_kv_tier_slot_preserve_ok(
 static inline bool llama_kv_tier_stage3_should_shrink(
         int64_t  free_vram_bytes,
         int64_t  eff_reserve_bytes,
-        uint32_t & pressure_streak,
-        bool     late_cutover = false) {
+        uint32_t & pressure_streak) {
     if (free_vram_bytes < 0 || eff_reserve_bytes <= 0 || free_vram_bytes >= eff_reserve_bytes) {
         pressure_streak = 0;
         return false;
     }
     const int64_t deficit = eff_reserve_bytes - free_vram_bytes;
     ++pressure_streak;
-    // LLAMA_KV_TIER_LATE_CUTOVER: shrink only on a real shortage (prompt reading takes VRAM for a while and gives it
-    // back, and the late Stage 1 rides those dips without dropping cells, so Stage 3 does the same unless free VRAM
-    // falls below an eighth of the reserve). Off: the debounced rule.
-    const bool shrink = late_cutover
-            ? (free_vram_bytes < eff_reserve_bytes / 8)
-            : (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u);
-    if (shrink) {
+    if (free_vram_bytes < eff_reserve_bytes / 2 || deficit >= (256ll << 20) || pressure_streak >= 2u) {
         pressure_streak = 0;
         return true;
     }
@@ -2177,7 +2179,8 @@ public:
             bool ceiling_explicit = true, int64_t free_vram_override = INT64_MIN);
     // TEST-ONLY: -1 = LLAMA_KV_TIER_LATE_CUTOVER from the environment, 0/1 = off/on for this runtime
     void set_test_late_cutover(int v) { late_cutover_test_ = v; }
-    bool late_cutover_on() const;
+    // 1: caches whose cells are all read (no LSA or QSA layers, no hot ceiling); 2: every cache.
+    bool late_cutover_on(const entry & e) const;
 
     // GH #237: Last batch rejection reason recorded by evaluate() / ensure_groups() (cleared at each call).
     void                      clear_last_reject() { last_reject_code_ = LLAMA_KV_TIER_REJECT_NONE; last_reject_msg_.clear(); }
