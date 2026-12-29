@@ -2194,6 +2194,7 @@ int main(int argc, char ** argv) {
         else a_rest = true;
         // Split option chain to stay under MSVC C1061 nesting limit.
         if (!a_rest) continue;
+        a_rest = false;
         if (a == "--compact-cal")                              compact_cal   = true;
         else if (a == "--moe-pool-aligned")                    moe_pool_aligned = true;
         else if (a == "--no-moe-pool-aligned")                 moe_pool_aligned = false;
@@ -2289,7 +2290,11 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
-        else if (a == "--kl-polish")                                { enable_kl_pol = true; no_kl_pol_flag = false; }
+        else a_rest = true;
+        // Split option chain to stay under MSVC C1061 nesting limit.
+        if (!a_rest) continue;
+        a_rest = false;
+        if (a == "--kl-polish")                                { enable_kl_pol = true; no_kl_pol_flag = false; }
         else if (a == "--no-kl-polish")                             { enable_kl_pol = false; no_kl_pol_flag = true; }
         else if (a == "--polish-loss" && i + 1 < argc) {
             const std::string pl = argv[++i];
@@ -2378,7 +2383,10 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         }
-        else if (a == "--polish-calib-chat" && i + 1 < argc)          kl_calib_chat = argv[++i];
+        else a_rest = true;
+        // Split option chain to stay under MSVC C1061 nesting limit.
+        if (!a_rest) continue;
+        if (a == "--polish-calib-chat" && i + 1 < argc)          kl_calib_chat = argv[++i];
         else if (a == "--polish-chat-mix-frac" && i + 1 < argc) {
             const char * s = argv[++i];
             char * end = nullptr;
