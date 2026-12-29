@@ -29,6 +29,7 @@ set(AMP_QUANT_CORE_SRCS
     amp_multigpu.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode_cpu.cpp
     ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode_cpu.cpp
+    ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/aitvl_encode_cpu.cpp
 )
 
 if (GGML_CUDA)
@@ -41,6 +42,7 @@ if (GGML_CUDA)
         s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ait5v_encode.cu
+        ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/aitvl_encode.cu
     )
     if (GGML_OPENMP)
         find_package(OpenMP)
@@ -144,6 +146,14 @@ if (GGML_CUDA)
         set_target_properties(bench-ait4v PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
     endif()
     set_target_properties(bench-ait4v PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
+
+    add_executable(bench-aitvl bench_aitvl.cu)
+    target_link_libraries(bench-aitvl PRIVATE amp-quant-core CUDA::cudart)
+    target_compile_features(bench-aitvl PRIVATE cxx_std_17)
+    if (AMP_QUANT_CUDA_ARCHS)
+        set_target_properties(bench-aitvl PROPERTIES CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+    endif()
+    set_target_properties(bench-aitvl PROPERTIES CUDA_SEPARABLE_COMPILATION OFF CUDA_STANDARD 17)
 endif()
 
 add_executable(llama-amp-floor-meter llama_amp_floor_meter_main.cpp)

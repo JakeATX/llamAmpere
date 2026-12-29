@@ -7,6 +7,7 @@ add_executable(test-v3-encoder-cpu
     test_v3_encoder_cpu.cpp
     ai4_v3_encode_cpu.cpp
     ait5v_encode_cpu.cpp
+    aitvl_encode_cpu.cpp
 )
 target_link_libraries(test-v3-encoder-cpu PRIVATE ggml-base)
 target_include_directories(test-v3-encoder-cpu PRIVATE
@@ -26,11 +27,12 @@ set(AI4_V3_ENC_SRCS
     ai4_v3_encode_cli.cpp
     ai4_v3_encode_cpu.cpp
     ait5v_encode_cpu.cpp
+    aitvl_encode_cpu.cpp
 )
 if (GGML_CUDA)
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    list(APPEND AI4_V3_ENC_SRCS ai4_v3_encode.cu ait5v_encode.cu)
+    list(APPEND AI4_V3_ENC_SRCS ai4_v3_encode.cu ait5v_encode.cu aitvl_encode.cu)
 endif()
 
 add_executable(ai4-v3-encode ${AI4_V3_ENC_SRCS})
@@ -67,7 +69,7 @@ target_compile_features(ai4-v3-encode PRIVATE cxx_std_17)
 
 # Stage-timing + byte-compare harness for the GPU encoder (reads slices out of a GGUF, synthetic seeded Hessian)
 if (GGML_CUDA)
-    add_executable(ai4-v3-slice-bench ai4_v3_slice_bench.cpp ai4_v3_encode_cpu.cpp ait5v_encode_cpu.cpp ai4_v3_encode.cu ait5v_encode.cu ../amp-quant/amp_cal_format.cpp ../amp-quant/amp_hessdown.cpp)
+    add_executable(ai4-v3-slice-bench ai4_v3_slice_bench.cpp ai4_v3_encode_cpu.cpp ait5v_encode_cpu.cpp aitvl_encode_cpu.cpp ai4_v3_encode.cu ait5v_encode.cu aitvl_encode.cu ../amp-quant/amp_cal_format.cpp ../amp-quant/amp_hessdown.cpp)
     target_link_libraries(ai4-v3-slice-bench PRIVATE ggml-base CUDA::cudart CUDA::cublas)
     if (OpenMP_CXX_FOUND)
         target_link_libraries(ai4-v3-slice-bench PRIVATE OpenMP::OpenMP_CXX)

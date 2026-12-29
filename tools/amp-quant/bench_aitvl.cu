@@ -1,0 +1,189 @@
+// Poisoned-tail CPU + CUDA parity & encoder roundtrip verifier for AIT2V / AIT25V / AIT3V / AIT35V.
+#include "ai4_v3_encode.h"
+#include "aitvl_encode.h"
+#include "ggml-aitvl.h"
+#include "ggml-backend.h"
+#include "ggml-cuda.h"
+#include "../../ggml/src/ggml-cuda/aitvl.cuh"
+#include "../../ggml/src/ggml-ai4.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+static void ck(cudaError_t e, const char * m) {
+    if (e != cudaSuccess) { fprintf(stderr, "CUDA ERR %s: %s\n", m, cudaGetErrorString(e)); std::exit(1); }
+}
+
+static void rot256_f(const float * src, float * dst) {
+    const float nrm = 1.0f / 16.0f;
+    for (int i = 0; i < 256; ++i) dst[i] = src[i] * (ai4_sign_neg(i) ? -nrm : nrm);
+    ai4_fwht256(dst);
+}
+
+// Reference Q8_H256 matmul matching the exact GPU prep kernel.
+static void cpu_ref_h256_mm(
+        enum ggml_type type, const uint8_t * W, int M, int K, int N,
+        const float * X, std::vector<float> & Y_ref) {
+    std::vector<float> W_rot((size_t) M * K);
+    for (int g = 0; g < M / 16; ++g) {
+        ggml_aitvl_dequantize_slab_rotated(type, W, K, g, W_rot.data() + (size_t) g * 16 * K);
+    }
+    const int n_h256 = K / 256;
+    std::vector<float> Xq_deq((size_t) N * K);
+    for (int n = 0; n < N; ++n) {
+        for (int hb = 0; hb < n_h256; ++hb) {
+            float r[256];
+            rot256_f(X + (size_t) n * K + hb * 256, r);
+            float am = 0.0f;
+            for (int i = 0; i < 256; ++i) am = std::max(am, std::fabs(r[i]));
+            const float d = am / 127.0f, inv = am > 0.0f ? (127.0f / am) : 0.0f;
+            for (int i = 0; i < 256; ++i) {
+                int q = std::max(-127, std::min(127, (int) std::lrintf(r[i] * inv)));
+                Xq_deq[(size_t) n * K + hb * 256 + i] = (float) q * d;
+            }
+        }
+    }
+    Y_ref.assign((size_t) N * M, 0.0f);
+    for (int n = 0; n < N; ++n) {
+        for (int r = 0; r < M; ++r) {
+            double acc = 0.0;
+            for (int c = 0; c < K; ++c) acc += (double) W_rot[(size_t) r * K + c] * (double) Xq_deq[(size_t) n * K + c];
+            Y_ref[(size_t) n * M + r] = (float) acc;
+        }
+    }
+}
+
+static bool check_err(const char * tag, const std::vector<float> & got, const std::vector<float> & ref) {
+    double ma = 0.0, num = 0.0, den = 0.0; int nf = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i])) { ++nf; continue; }
+        double d = std::fabs((double) got[i] - (double) ref[i]);
+        ma = std::max(ma, d); num += d * d; den += (double) ref[i] * (double) ref[i];
+    }
+    double rel = den > 0.0 ? std::sqrt(num / den) : 0.0;
+    bool ok = (nf == 0 && ma < 5e-4 && rel < 1e-4);
+    printf("  [%s] %-36s max_abs=%.3e rel_L2=%.3e nf=%d\n", ok ? "PASS" : "FAIL", tag, ma, rel, nf);
+    return ok;
+}
+
+static bool test_format(enum ggml_type type, const char * name, int K, bool check_enc_roundtrip) {
+    const int M = 64;
+    const int Ns[] = { 1, 4, 6, 8, 16, 19 };
+    const int N_MAX = 19;
+    constexpr size_t GUARD = 4096;
+    const size_t wb = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+
+    std::mt19937 rng(20261228u + (uint32_t) type * 131u + (uint32_t) K);
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+    std::vector<float> W((size_t) M * K), X((size_t) N_MAX * K);
+    for (auto & v : W) v = nd(rng);
+    for (auto & v : X) v = nd(rng) * 25.0f;
+
+    std::vector<uint8_t> hW(wb);
+    if (check_enc_roundtrip) {
+        ai4_v3_encode_opts opts;
+        float ms = 0.0f;
+        int rc = aitvl_cuda_encode_tensor_ex(type, W.data(), M, K, nullptr, nullptr, opts, hW.data(), hW.size(), &ms);
+        if (rc != 0) {
+            printf("  [FAIL] %s K=%d CUDA encode rc=%d\n", name, K, rc);
+            return false;
+        }
+        if (!ggml_aitvl_validate_data(type, hW.data(), hW.size(), K)) {
+            printf("  [FAIL] %s K=%d validate failed\n", name, K);
+            return false;
+        }
+        // Check cosine similarity of dequantized encoded weights vs W.
+        std::vector<float> dq((size_t) M * K);
+        for (int g = 0; g < M / 16; ++g) ggml_aitvl_dequantize_slab(type, hW.data(), K, g, dq.data() + (size_t) g * 16 * K);
+        double dot = 0.0, nw = 0.0, ndq = 0.0;
+        for (size_t i = 0; i < W.size(); ++i) { dot += (double) W[i] * dq[i]; nw += (double) W[i] * W[i]; ndq += (double) dq[i] * dq[i]; }
+        const double cos_s = dot / std::sqrt(nw * ndq);
+        const double bpw = (double) wb * 8.0 / ((double) M * K);
+        printf("  [ENC ] %-7s K=%-5d R=%d bpw=%.4f cos=%.5f time=%.2fms\n", name, K, ggml_aitvl_ring_k(K), bpw, cos_s, ms);
+        if (cos_s < 0.90) { printf("  [FAIL] %s K=%d low cosine %.5f\n", name, K, cos_s); return false; }
+    } else {
+        for (auto & v : hW) v = (uint8_t) rng();
+    }
+
+    uint8_t *dWg = nullptr, *dXg = nullptr, *dYg = nullptr;
+    ck(cudaMalloc(&dWg, wb + 2 * GUARD), "mw");
+    ck(cudaMemset(dWg, 0xFF, wb + 2 * GUARD), "fw");
+    ck(cudaMemcpy(dWg + GUARD, hW.data(), wb, cudaMemcpyHostToDevice), "cw");
+
+    ck(cudaMalloc(&dXg, X.size() * 4 + 2 * GUARD), "mx");
+    ck(cudaMemset(dXg, 0xFF, X.size() * 4 + 2 * GUARD), "fx");
+    ck(cudaMemcpy(dXg + GUARD, X.data(), X.size() * 4, cudaMemcpyHostToDevice), "cx");
+
+    ck(cudaMalloc(&dYg, (size_t) N_MAX * M * 4 + 2 * GUARD), "my");
+
+    bool all_ok = true;
+    for (int N : Ns) {
+        const size_t sb = ggml_cuda_aitvl_scratch_bytes(type, N, K);
+        void * d_scr = nullptr;
+        ck(cudaMalloc(&d_scr, sb), "ms");
+        ck(cudaMemset(dYg, 0xFF, (size_t) N_MAX * M * 4 + 2 * GUARD), "fy");
+
+        const uint8_t * Wd = dWg + GUARD;
+        const float   * Xd = reinterpret_cast<const float *>(dXg + GUARD);
+        float         * Yd = reinterpret_cast<float *>(dYg + GUARD);
+
+        switch (type) {
+            case GGML_TYPE_AIT2V:  ggml_cuda_ait2v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT25V: ggml_cuda_ait25v_mul_mat_f32(Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT3V:  ggml_cuda_ait3v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            case GGML_TYPE_AIT35V: ggml_cuda_ait35v_mul_mat_f32(Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
+            default: break;
+        }
+        ck(cudaGetLastError(), "launch");
+        ck(cudaDeviceSynchronize(), "sync");
+
+        std::vector<float> hY((size_t) N * M), hRef;
+        ck(cudaMemcpy(hY.data(), Yd, hY.size() * 4, cudaMemcpyDeviceToHost), "cy");
+
+        // Verify trailing & leading guard bands untouched (0xFF).
+        std::vector<uint8_t> gchk(GUARD);
+        ck(cudaMemcpy(gchk.data(), dYg, GUARD, cudaMemcpyDeviceToHost), "g0");
+        bool g_ok = true;
+        for (auto b : gchk) if (b != 0xFFu) g_ok = false;
+        ck(cudaMemcpy(gchk.data(), dYg + GUARD + (size_t) N * M * 4, GUARD, cudaMemcpyDeviceToHost), "g1");
+        for (auto b : gchk) if (b != 0xFFu) g_ok = false;
+        if (!g_ok) { printf("  [FAIL] GUARD BAND CORRUPTED on %s K=%d N=%d\n", name, K, N); all_ok = false; }
+
+        cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef);
+        char tag[64];
+        snprintf(tag, sizeof(tag), "%s K=%d R=%d N=%d", name, K, ggml_aitvl_ring_k(K), N);
+        if (!check_err(tag, hY, hRef)) all_ok = false;
+        cudaFree(d_scr);
+    }
+    cudaFree(dWg); cudaFree(dXg); cudaFree(dYg);
+    return all_ok;
+}
+
+int main() {
+    cudaDeviceProp prop;
+    ck(cudaGetDeviceProperties(&prop, 0), "prop");
+    printf("=== bench-aitvl parity on %s (SM %d.%d) ===\n", prop.name, prop.major, prop.minor);
+
+    struct Fmt { ggml_type t; const char * n; };
+    const Fmt fmts[] = {
+        { GGML_TYPE_AIT2V,  "AIT2V"  },
+        { GGML_TYPE_AIT25V, "AIT25V" },
+        { GGML_TYPE_AIT3V,  "AIT3V"  },
+        { GGML_TYPE_AIT35V, "AIT35V" },
+    };
+    bool ok = true;
+    for (const auto & f : fmts) {
+        ok &= test_format(f.t, f.n, 768,  true); // R=256 (Nano up-proj width!)
+        ok &= test_format(f.t, f.n, 1536, true); // R=512
+    }
+    printf("\nRESULT: %s\n", ok ? "ALL PASS" : "FAILURES PRESENT");
+    return ok ? 0 : 1;
+}

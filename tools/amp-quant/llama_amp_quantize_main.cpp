@@ -27,6 +27,7 @@
 #include "ggml-aif25v3.h"
 #include "amp_aif175.h"
 #include "ggml-aif35v3.h"
+#include "ggml-aitvl.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -383,13 +384,17 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT4_U2:
             case GGML_TYPE_AIT4_U2_512:
             case GGML_TYPE_AIT4V_U2_512: return 0.9600;
+            case GGML_TYPE_AIT35V:
             case GGML_TYPE_AIF35_V3:
             case GGML_TYPE_AIF35_V3_128: return 0.9450;
+            case GGML_TYPE_AIT3V:
             case GGML_TYPE_AIT3_U:
             case GGML_TYPE_AIT3_U2:
             case GGML_TYPE_AIT3_U2_512:  return 0.9200;
+            case GGML_TYPE_AIT25V:
             case GGML_TYPE_AIF25_V3:
             case GGML_TYPE_AIF25_V3_128: return 0.9000;
+            case GGML_TYPE_AIT2V:
             case GGML_TYPE_AIT2_U:
             case GGML_TYPE_AIT2_U2:
             case GGML_TYPE_AIT2_U2_512:  return 0.8700;
@@ -406,13 +411,17 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIT4_U2:
         case GGML_TYPE_AIT4_U2_512:
         case GGML_TYPE_AIT4V_U2_512: return 0.9850;
+        case GGML_TYPE_AIT35V:
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128: return 0.9780;
+        case GGML_TYPE_AIT3V:
         case GGML_TYPE_AIT3_U:
         case GGML_TYPE_AIT3_U2:
         case GGML_TYPE_AIT3_U2_512:  return 0.9650;
+        case GGML_TYPE_AIT25V:
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128: return 0.9500;
+        case GGML_TYPE_AIT2V:        return 0.9200;
         default:                     return 0.9200;
     }
 }
@@ -7016,8 +7025,8 @@ int main(int argc, char ** argv) {
             else if (!fold_row_w.empty())  o.row_w = fold_row_w.data();
             else                           o.row_w = nullptr;
             o.row_w_len = o.row_w ? M_dim : 0;
-            // Count YAQA row weights as applied only for AITk types (row_w is a no-op on non-AITk formats); fold-only
-            // weights are not YAQA. Two-sided row plans count through cur_row_ptr.
+            // Count YAQA row weights as applied only for AITk types (row_w is a no-op on per-row-scale formats incl. Vernier);
+            // fold-only weights are not YAQA. Two-sided row plans count through cur_row_ptr.
             const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_supports_row_w(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
 
