@@ -415,6 +415,26 @@ int main() {
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, true)  == COMMON_FIT_MOE_PROBE_ALL_HOST);
         CHECK(common_fit_moe_partial_probe_mode(false, true,  true, false) == COMMON_FIT_MOE_PROBE_NONE);
     }
+    { // #308: the model's own draft layer stays on the GPU while the experts of the other layers move to host RAM
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, nullptr, nullptr));
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, "",      ""));
+        CHECK( common_fit_moe_keep_draft_layers(true,  0, "1",     "0"));
+        CHECK(!common_fit_moe_keep_draft_layers(false, 0, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  0, "0",     nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  0, nullptr, "1"));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  1, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_draft_layers(true,  5, nullptr, nullptr));
+        std::vector<uint32_t> layers; // 40 layers and one draft layer, as Qwen4 35B
+        for (uint32_t il = 0; il < 41; il++) {
+            layers.push_back(il);
+        }
+        CHECK(common_fit_moe_main_layers(layers, 40, true)  == 40);
+        CHECK(common_fit_moe_main_layers(layers, 40, false) == 41);
+        CHECK(common_fit_moe_main_layers(layers, 41, true)  == 41); // no draft layer
+        layers.erase(layers.begin()); // a dense first layer
+        CHECK(common_fit_moe_main_layers(layers, 40, true)  == 39);
+        CHECK(common_fit_moe_main_layers({ 40 }, 40, true)  == 1);  // experts in the draft layer only
+    }
     // several slots, the cache kept on the card: the need grows with the context, a step in it (compute buffers) and no fit at all
     {
         int fits = 0;

@@ -226,9 +226,19 @@ struct common_fit_moe_placement {
     size_t host_expert_bytes = 0; // routed-expert bytes residing on host RAM under the verified placement
     int64_t kv_over = 0; // one GPU: bytes of a full tiered KV cache that do not fit next to the margin (<= 0: all of it fits, minus the bytes left over)
     bool has_moe_experts = false; // true when the model has routed MoE experts (hp_nex > 0)
+    bool draft_in_host = false; // the experts of the model's own draft layers had to go to host RAM as well
 
     void log() const;
 };
+// #308: do the model's own draft (NextN) layers stay on the GPU while the experts of other layers move to host RAM? The same switches
+// as in the model loader, which does not apply its rule to layers that are named one by one
+bool common_fit_moe_keep_draft_layers(bool load_mtp, int compact_draft_moe_mode, const char * keep_env, const char * shared_env);
+// Off (the default): a fit that needs the draft layers in host RAM as well does not take that placement, it only notes that this one
+// would have fitted (common_fit_draft_needs_host, of the last fit on this thread), so that a smaller draft window can be tried first
+void common_fit_set_draft_may_leave(bool may_leave);
+bool common_fit_draft_needs_host();
+// how many of the sorted expert layers move before the draft layers do (all of them when these are not kept)
+uint32_t common_fit_moe_main_layers(const std::vector<uint32_t> & expert_layers, uint32_t n_layer_main, bool keep_draft);
 
 // The ubatch ceiling for a model whose sliding-window cache spills layers at ub_max (layers_max on the GPU). layers_at(ub)
 // is the GPU layer count of a fit at ub (negative = failed). Returns ub_max when 512 rows gain no layer.
