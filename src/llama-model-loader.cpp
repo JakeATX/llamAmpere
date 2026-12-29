@@ -1828,7 +1828,11 @@ llama_model_loader::llama_model_loader(
     if (!files.empty() && !ram_tier_explicit && (!arena || strcmp(arena, "off") != 0)) {
         size_t bytes = 0;
         bool supported = true;
-        std::map<int, int> roles;
+        struct layer_roles { uint32_t roles = 0; size_t n = 0; };
+        std::map<int, layer_roles> roles;
+        // These families place experts with merged gate and up in host memory by their own path, which the arena would replace.
+        const bool merged_has_own_path = llm_kv.arch == LLM_ARCH_INKLING2 || llm_kv.arch == LLM_ARCH_INKLING2_LOOP ||
+                llm_kv.arch == LLM_ARCH_QWEN4EXP;
         uint32_t n_layers = 0, n_nextn = 0;
         get_key(LLM_KV_BLOCK_COUNT, n_layers, false);
         get_key(LLM_KV_NEXTN_PREDICT_LAYERS, n_nextn, false);
@@ -1847,7 +1851,10 @@ llama_model_loader::llama_model_loader(
             int layer = -1;
             if (sscanf(t->name, "blk.%d.", &layer) != 1 || layer < 0 || n_nextn > n_layers) { supported = false; break; }
             if (!llama_moe_arena::is_trunk_expert(t->name, moe_arena_layers)) { continue; }
-            roles[layer]++;
+            const auto role = llama_moe_arena::role(t->name);
+            if (role == llama_moe_arena::ROLE_GATE_UP && merged_has_own_path) { supported = false; break; }
+            roles[layer].roles |= role;
+            roles[layer].n++;
             if (!ggml_moe_cache_wtype_supported(t->type)) { supported = false; break; }
             if (t->ne[2] <= 1 || t->ne[3] != 1 || ggml_nbytes(t) > SIZE_MAX - bytes) {
                 supported = false;
@@ -1855,7 +1862,9 @@ llama_model_loader::llama_model_loader(
             }
             bytes += ggml_nbytes(t);
         }
-        for (const auto & role : roles) { supported = supported && role.second == 3; }
+        for (const auto & entry : roles) {
+            supported = supported && llama_moe_arena::is_complete_layer(entry.second.roles, entry.second.n);
+        }
         const size_t available = llama_moe_arena::available_memory();
         // Owner floor is 7 GiB. RAMSAFE (opt-in): LLAMA_MOE_RAM_HEADROOM=auto scales it with host RAM (one sixth,
         // 8..16 GiB) and LLAMA_MOE_RAM_HEADROOM_MIB overrides it; with neither set it stays 7 GiB.
@@ -4226,14 +4235,12 @@ std::unique_ptr<llama_moe_arena> llama_model_loader::load_moe_arena(llama_progre
     size_t largest_layer = 0;
     for (auto & entry : layers) {
         auto & ts = entry.second;
-        if (ts.size() != 3) { throw std::runtime_error("expert arena requires gate/up/down triples"); }
-        std::sort(ts.begin(), ts.end(), [](const auto * a, const auto * b) {
-            auto role = [](const char * n) { return strstr(n, "gate") ? 0 : strstr(n, "up") ? 1 : 2; };
-            return role(a->name) < role(b->name);
-        });
+        if (!llama_moe_arena::order_layer(ts)) {
+            throw std::runtime_error("expert arena requires gate/up/down or gate_up/down with the same experts in every layer");
+        }
         size_t layer_bytes = 0;
         for (auto * t : ts) {
-            if (!ggml_is_contiguous(t) || t->ne[2] != ts[0]->ne[2] || ggml_nbytes(t) > SIZE_MAX - total) {
+            if (ggml_nbytes(t) > SIZE_MAX - total) {
                 throw std::runtime_error("unsupported expert arena layout");
             }
             total += ggml_nbytes(t);
