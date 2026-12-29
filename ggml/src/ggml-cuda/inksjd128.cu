@@ -26,10 +26,22 @@
 #include "inkgqa.cuh"
 #include "inkgqa-direct.cuh"
 #include "qsa-resident.cuh"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdlib>
+
+// GGML_CUDA_INK_SJ_D128_I8QK_FROM=<cells>: from this many cells on a prompt batch takes the int8 launch where the joined F16 launch would fit too (default: never)
+static int ink_sj_d128_i8qk_from() {
+    static const int from = [] {
+        const char * e = getenv("GGML_CUDA_INK_SJ_D128_I8QK_FROM");
+        const int n = e != nullptr && !ggml_defaults_legacy() ? atoi(e) : 0;
+        return n > 0 ? n : INT_MAX;
+    }();
+    return from;
+}
 
 // SJKV128-PF GGML_CUDA_INK_SJ_D128_GQA=1 (opt-in, default off): the D = 128 MMA attention of each head group runs the GQA
 // variants of the same kernel (ncols2 = 8, 4 or 2, the largest that divides g; 64 columns per tile either way) instead of
@@ -350,9 +362,12 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr && mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
     // Long caches: the rows of one packed head (F16: n_kv KiB, int8 keys: three quarters of it) fit neither behind dst nor into the pool beside the queries and
     // results, and the node would be left to the 256-wide kernels. The records need no such rows. Where only the int8 rows fit, that launch is the faster one
+    const bool i8 = i8qk_takes && (avail_r >= fused_kv_head_bytes ||
+        qu_bytes + GGML_PAD((size_t) 2*g*T*128*sizeof(float), 128) + GGML_PAD(fused_kv_head_bytes, 128) <= pool_cap);
+    if (one && i8 && n_kv >= ink_sj_d128_i8qk_from()) {
+        return false; // the caller comes again with the attention node alone
+    }
     const bool no_room = can_rec && [&] {
-        const bool   i8     = i8qk_takes && (avail_r >= fused_kv_head_bytes ||
-            qu_bytes + GGML_PAD((size_t) 2*g*T*128*sizeof(float), 128) + GGML_PAD(fused_kv_head_bytes, 128) <= pool_cap);
         const size_t head   = (size_t) n_kv*256*2*sizeof(half);
         const bool   behind = avail_r >= head;
         const auto need = [&](const int heads, const int results) {
