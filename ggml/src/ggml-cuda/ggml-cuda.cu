@@ -187,6 +187,7 @@
 #include "ggml-cuda/aitvl.cuh"
 #include "ggml-cuda/ampint-hilo.cuh"
 #include "ggml-cuda/ait5v-glu.cuh"
+#include "ggml-cuda/aitv-prompt-act.cuh"
 #include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/moe-sparse-down.cuh"
 #include "ggml-cuda/moe-fused-relu2-q8.cuh"
@@ -14547,32 +14548,36 @@ static void * ggml_cuda_g15_claim_q8(ggml_backend_cuda_context & ctx, const ggml
     return ggml_cuda_q8_cache_claim(ctx, act, consumer, q8_bytes, ne10_padded);
 }
 
-// RMS_NORM, MUL(post), ADD(res), RMS_NORM, MUL(gain) at nodes i..i+4; the ADD output (residual) is kept. Returns nodes to skip.
-static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
-                                      const ggml_cgraph * look_graph = nullptr,
-                                      const int look_skip_begin = -1, const int look_skip_end = -1) {
+// RMS_NORM, MUL(post), ADD(res), RMS_NORM, MUL(gain) at nodes i..i+4 = n[0..4]; the ADD output (residual) is kept
+static bool ggml_cuda_match_g15_sandwich(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, ggml_tensor * (&n)[5]) {
     if (!ggml_cuda_g15_fuse_on() || ggml_cuda_ai_fuse_act_enabled() || i + 4 >= cgraph->n_nodes) {
-        return 0;
+        return false;
     }
-    ggml_tensor * n[5] = { cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4] };
+    std::copy(cgraph->nodes + i, cgraph->nodes + i + 5, n);
     // no fork/join of concurrent streams inside the chain; no views on eliminated nodes (in-place norm of the residual)
     if (!ctx.stream_context().concurrent_events.empty()) {
-        return 0;
+        return false;
     }
     for (int k = 0; k < 4; ++k) {
         if (n[k]->view_src != nullptr) {
-            return 0;
+            return false;
         }
     }
     // an ADD on the normed output belongs to the default RMS_NORM,MUL,ADD fusion: keep that rounding
     if (i + 5 < cgraph->n_nodes && cgraph->nodes[i + 5]->op == GGML_OP_ADD &&
             (cgraph->nodes[i + 5]->src[0] == n[4] || cgraph->nodes[i + 5]->src[1] == n[4])) {
-        return 0;
+        return false;
     }
-    if (!ggml_cuda_g15_sandwich_ok(n[0], n[1], n[2], n[3], n[4])) {
-        return 0;
-    }
-    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 })) {
+    return ggml_cuda_g15_sandwich_ok(n[0], n[1], n[2], n[3], n[4]) &&
+           ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 });
+}
+
+// Returns nodes to skip.
+static int ggml_cuda_try_g15_sandwich(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i,
+                                      const ggml_cgraph * look_graph = nullptr,
+                                      const int look_skip_begin = -1, const int look_skip_end = -1) {
+    ggml_tensor * n[5];
+    if (!ggml_cuda_match_g15_sandwich(ctx, cgraph, i, n)) {
         return 0;
     }
     ggml_type q8_type = GGML_TYPE_COUNT;
@@ -16051,6 +16056,34 @@ static int ggml_cuda_ai_mmv_group_optimize(
         std::copy(order.begin(), order.end(), g->nodes);
     }
     return moved;
+}
+
+// [AITV_PROMPT_ACT] a prompt's post norm, residual and next norm from node i on, where the normed rows are read by the group of mat-muls right
+// behind them and by nobody else: norm and 8-bit activation in one launch, then the mat-muls. Returns the nodes to skip
+static int ggml_cuda_try_aitv_norm_mm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_tensor * n[5];
+    if ((ggml_cuda_aitv_prompt_act_mode() & 2) == 0 || !ggml_cuda_match_g15_sandwich(ctx, cgraph, i, n) ||
+            (n[4]->flags & GGML_TENSOR_FLAG_OUTPUT) || n[4]->view_src != nullptr || ggml_backend_sched_eval_cb_active() ||
+            ctx.curr_stream_no != 0 || ctx.scratch_borrowed) {
+        return 0;
+    }
+    int j = i + 5;
+    while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    ggml_tensor * mm[GGML_CUDA_AIT5V_GRP_MAX];
+    int n_mm = 0;
+    for (; j < cgraph->n_nodes && n_mm < GGML_CUDA_AIT5V_GRP_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->src[1] != n[4] || !ggml_cuda_ai_mmv_group_member(t) || !ggml_is_aitv(t->src[0]->type) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            break;
+        }
+        mm[n_mm++] = t;
+    }
+    if (n_mm == 0 || ggml_node_get_use_count(cgraph, i + 4) != n_mm || !ggml_cuda_aitv_norm_mm_try(ctx, n, mm, n_mm)) {
+        return 0;
+    }
+    return j - 1 - i;
 }
 
 // launch: the run of consecutive members from node i (after graph_optimize); returns the nodes to skip
@@ -24619,8 +24652,8 @@ static int ggml_cuda_try_fuse_amp_me_sum(ggml_backend_cuda_context & ctx, const 
     return reads_ok(out) && ggml_cuda_amp_me_sum_try(ctx, mm->src[0], mm->src[1], mm->src[2], bias, match.weights, nullptr, out) ? k - 1 - i : 0;
 }
 
-// The mat-mul right after the GLU of a prompt, node i, if nobody else reads the GLU and it takes 8-bit rows made for it. 0: none
-static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+// The mat-mul right after the GLU of a prompt, node i, if nobody else reads the GLU. 0: none
+static int ggml_cuda_prefill_glu_only_reader(const ggml_cgraph * cgraph, const int i) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_PREFILL_GLU_MM");
         return e == nullptr || atoi(e) != 0;
@@ -24634,10 +24667,17 @@ static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, c
     while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
         ++j;
     }
-    if (j == cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || cgraph->nodes[j]->src[1] != glu) {
+    return j == cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL_MAT || cgraph->nodes[j]->src[1] != glu ? 0 : j;
+}
+
+// That mat-mul, if it takes 8-bit rows made for it. 0: none
+static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    const int j = ggml_cuda_prefill_glu_only_reader(cgraph, i);
+    if (j == 0) {
         return 0;
     }
-    const ggml_tensor * w = cgraph->nodes[j]->src[0];
+    const ggml_tensor * glu = cgraph->nodes[i];
+    const ggml_tensor * w   = cgraph->nodes[j]->src[0];
     return (glu->ne[1] > 64 || ggml_cuda_amp_mtn_takes(ctx.device, w->type, w->ne[1], w->ne[0], glu->ne[1]) || ggml_cuda_amp_mtn_packed(ctx.device, w, glu->ne[1])) && ggml_cuda_prefill_mm_reads_act(ctx, cgraph->nodes[j]) ? j : 0;
 }
 
@@ -24645,6 +24685,13 @@ static int ggml_cuda_prefill_glu_reader(const ggml_backend_cuda_context & ctx, c
 // the MMQ kernels read, and nobody reads the F32 result, so it is not written. Both nodes run here, so the mat-mul finds that activation for
 // certain. GGML_CUDA_PREFILL_GLU_MM=0 = GLU with F32 output, then the mat-mul. Returns how many nodes after i were run.
 static int ggml_cuda_try_prefill_glu_mm(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, const int i) {
+    if (ggml_cuda_aitv_prompt_act_mode() & 1) {
+        const int j = ggml_cuda_prefill_glu_only_reader(cgraph, i);
+        if (j != 0 && ctx.curr_stream_no == 0 && !ctx.scratch_borrowed && ctx.stream_context().concurrent_events.empty() &&
+                ggml_cuda_aitv_glu_mm_try(ctx, cgraph->nodes[i], cgraph->nodes[j])) {
+            return j - i;
+        }
+    }
     const int j = ggml_cuda_prefill_glu_reader(ctx, cgraph, i);
     if (j == 0) {
         return 0;
@@ -26617,6 +26664,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const int n_post = ggml_cuda_try_amp_norm_post(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_post > 0) {
             return n_post;
+        }
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && look_graph == nullptr && look_skip_begin < 0 && ggml_nrows(node) > 16) {
+        const int n_mm = ggml_cuda_try_aitv_norm_mm(*cuda_ctx, cgraph, i);
+        if (n_mm > 0) {
+            return n_mm;
         }
     }
 
