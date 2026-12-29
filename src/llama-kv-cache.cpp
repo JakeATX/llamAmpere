@@ -40,6 +40,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <random>
 #include <string>
 #include <stdexcept>
 #include <tuple>
@@ -311,6 +312,13 @@ llama_kv_rot_drafter_scope::~llama_kv_rot_drafter_scope() { g_kv_rot_drafter = p
 static thread_local bool g_kv_lsa_off = false;
 llama_kv_lsa_off_scope::llama_kv_lsa_off_scope(bool on) : prev(g_kv_lsa_off) { g_kv_lsa_off = on; }
 llama_kv_lsa_off_scope::~llama_kv_lsa_off_scope() { g_kv_lsa_off = prev; }
+
+// LLAMA_LSA_CKPT_KEEP=1 (default 0): the LSA index survives a chat that goes back to an exact checkpoint. Without it every
+// such chat stays dense until it starts at position 0 again. Read each time: a restore is rare, and the tests switch it
+static bool lsa_ckpt_keep_on() {
+    const char * e = getenv("LLAMA_LSA_CKPT_KEEP");
+    return e != nullptr && atoi(e) != 0 && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().idx_cache;
+}
 
 // a layer of the cache being built that LSA serves (none of a drafter's)
 static bool llama_kv_lsa_map_layer(int32_t il) {
@@ -4631,13 +4639,21 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         if (!sj_kvarn_rm_plan(seq_id, p0, p1, &s_reset, &s_trunc)) {
             return false;
         }
+        for (uint32_t s = seq_id >= 0 ? seq_to_stream[seq_id] : 0; s < (seq_id >= 0 ? seq_to_stream[seq_id] + 1 : n_stream); ++s) {
+            if (!sj_kvarn_st[s].lsa_ckpts.empty()) {
+                lsa_ckpt_drop(s, sj_kvarn_cell_of(s, p0));
+            }
+        }
         for (uint32_t strm : s_trunc) {
             const uint32_t c0 = sj_kvarn_cell_of(strm, p0);
             const bool ok = sj_kvarn_truncate_body(strm, c0);
             GGML_ASSERT(ok);
             // a deep truncation below the sealed end that splits a 256-aligned block invalidates any INKLSA-SJ index
             // immediately (before can_reuse) so the next decode falls back to dense instead of scoring a partial block
-            if (c0 % 256 != 0) {
+            if (c0 % 256 != 0 && lsa_ckpt_keep_on()) {
+                const auto ks = lsa_k_tensors(); // the LSA index has one row a cell: the cells below c0 keep theirs
+                llama_inklsa_invalidate_stream(ks.data(), ks.size(), (int32_t) strm);
+            } else if (c0 % 256 != 0) {
                 lsa_idx_invalidate("seq_rm_trunc", (int32_t) strm);
             }
         }
@@ -6787,6 +6803,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             st.N = N;
             st.exact_at = -1;
+            if (!in_prepare) {
+                lsa_ckpt_drop(strm, pos0);
+            }
             if (N > sj_kvarn_cap) {
                 // position p's ring row now holds p + cap
                 st.ring_lo = std::max(st.ring_lo, N - sj_kvarn_cap);
@@ -8696,6 +8715,7 @@ void llama_kv_cache::sj_kvarn_reset_stream(uint32_t strm) {
     st.row_hi = 0;
     st.life = sj_kvarn_new_life();
     st.exact_at = -1;
+    lsa_ckpt_drop(strm, 0);
 }
 
 ggml_tensor * llama_kv_cache::build_sj_kvarn_seal(ggml_context * ctx, ggml_tensor * k_store, ggml_tensor * v_store, ggml_tensor * desc, int32_t il) const {
@@ -12560,7 +12580,9 @@ void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama
     scratch_cancel();
     // restored K bypasses the graph: LSA index cache rebuilds on the next graph. LLAMA_LSA_MULTI=1: only the restored
     // sequence's stream (its caches are keyed by the sequence id; the other slots keep theirs)
-    lsa_idx_invalidate("state_read", llama_lsa_stream_of(seq_id)); // -1 (every stream) unless LLAMA_LSA_MULTI
+    // LLAMA_LSA_CKPT_KEEP: an exact checkpoint decides that itself, it knows which cells stay as they are
+    const bool exact = sj_kvarn.enabled() && !sj_kvarn_swa && !other && (flags & LLAMA_STATE_SEQ_FLAGS_SJ_EXACT);
+    if (!exact || !lsa_ckpt_keep_on()) lsa_idx_invalidate("state_read", llama_lsa_stream_of(seq_id)); // -1 (every stream) unless LLAMA_LSA_MULTI
     if (sj_kvarn.enabled() && !sj_kvarn_swa && !other) {
         // see the matching refusal in state_read_sinfo (block KV streaming is refused at construction anyway)
         if (kv_stream_runtime.runtime != nullptr) {
@@ -13381,6 +13403,7 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
 //   trailer: u32 B, u32 n, u32 magic "SJCE"
 // version 2 ([SJLAZY], LLAMA_STATE_SEQ_FLAGS_SJ_LAZY): u64 life of the stream behind n_layers, and no rows: they are still
 // in the ring, or sj_rows_put() brings them back before the section is read
+// version 3 (LLAMA_LSA_CKPT_KEEP=1 with an LSA index): version 1 with u64 lsa_id behind n_layers
 //
 size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const {
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
@@ -13399,6 +13422,11 @@ size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_n
 }
 
 static constexpr uint32_t SJ_ROWS_SPARE = 64; // rows a draft may write past the last counted cell
+
+uint64_t llama_kv_cache::lsa_new_id() {
+    static const uint64_t run = (uint64_t) std::random_device{}() << 32;
+    return run ^ sj_kvarn_new_life();
+}
 
 uint64_t llama_kv_cache::sj_kvarn_new_life() {
     static std::atomic<uint64_t> n{0};
@@ -13522,10 +13550,19 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
     if (n > lo && (n - lo > sj_kvarn_cap || lo < std::max(st.ring_lo, S))) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: the ring no longer holds the open rows");
     }
-    const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, lazy ? 2u : 1u, n, st.B, st.B_prev, st.B_pending, st.draining ? 1u : 0u, (uint32_t) layers.size() };
+    const bool lsa = lsa_ckpt_keep_on();
+    const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, lazy ? 2u : lsa ? 3u : 1u, n, st.B, st.B_prev, st.B_pending, st.draining ? 1u : 0u, (uint32_t) layers.size() };
     io.write(hdr, sizeof(hdr));
     if (lazy) {
         io.write(&st.life, sizeof(st.life));
+    } else if (lsa) {
+        io.write(&st.lsa_id, sizeof(st.lsa_id));
+    }
+    if (lsa && std::none_of(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) { return c.n == n && c.lsa_id == st.lsa_id && c.life == st.life; })) {
+        if (st.lsa_ckpts.size() >= 1024) {
+            st.lsa_ckpts.erase(st.lsa_ckpts.begin());
+        }
+        st.lsa_ckpts.push_back({ st.lsa_id, st.life, n });
     }
     for (const auto & layer : layers) {
         const uint64_t rows[2] = { (uint64_t) layer.k->nb[1], (uint64_t) layer.v->nb[1] };
@@ -13556,11 +13593,21 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     }
     const uint32_t strm = seq_to_stream[seq_id];
     auto & st = sj_kvarn_st[strm];
+    // LLAMA_LSA_CKPT_KEEP: a restore that ends early leaves no index behind
+    struct lsa_guard {
+        const llama_kv_cache * kv;
+        int32_t strm;
+        ~lsa_guard() {
+            if (kv != nullptr) {
+                kv->lsa_idx_invalidate("state_read_sj_ckpt", strm);
+            }
+        }
+    } guard = { lsa_ckpt_keep_on() ? this : nullptr, llama_lsa_stream_of(seq_id) };
     uint32_t hdr[8];
     io.read(hdr, sizeof(hdr));
     const uint32_t n = hdr[2], B = hdr[3], B_prev = hdr[4], B_pending = hdr[5], n_layers = hdr[7];
     const uint32_t S = sj_kvarn.sink, G = sj_kvarn.group;
-    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] < 1u || hdr[1] > 2u) {
+    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] < 1u || hdr[1] > 3u) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: unknown section format");
     }
     const bool lazy = hdr[1] == 2u; // [SJLAZY] the rows are still in the ring
@@ -13568,6 +13615,13 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     if (lazy) {
         io.read(&life, sizeof(life));
     }
+    uint64_t lsa_id = 0;
+    if (hdr[1] == 3u) {
+        io.read(&lsa_id, sizeof(lsa_id));
+    }
+    const bool lsa_same = std::any_of(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) {
+        return c.n == n && (lazy ? c.life == life : c.lsa_id == lsa_id);
+    });
     if (n_layers != layers.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: saved from a cache with a different layer count");
     }
@@ -13621,7 +13675,11 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     if (sj_kvarn_paged) {
         sj_kvarn_release_groups(strm, (B - S)/G); // groups at or above B re-seal later from the restored rows
     }
-    lsa_idx_invalidate("state_read_sj_ckpt", (int32_t) strm);
+    // the cells below n are as they were when the checkpoint was made, and so are their rows of the LSA index
+    if (!guard.kv || !lsa_idx_restored(seq_id, strm, n, lsa_same)) {
+        lsa_idx_invalidate("state_read_sj_ckpt", (int32_t) strm);
+    }
+    guard.kv = nullptr;
     // ring rows still valid: [B, n) were just rewritten; below B the live rows of [ring_lo, B) survive unless one of
     // the rewritten rows held them (positions below n - cap)
     if (!lazy) {
@@ -14164,6 +14222,37 @@ void llama_kv_cache::lsa_idx_invalidate(const char * why, int32_t strm) const {
         return; // no layers here: nothing of this cache is indexed (never the global rule, see llama_lsa_idx_invalidate)
     }
     llama_lsa_idx_invalidate(ks.data(), ks.size(), why, strm);
+    for (uint32_t s = 0; s < sj_kvarn_st.size(); ++s) {
+        if (strm < 0 || (size_t) strm >= sj_kvarn_st.size() || !llama_lsa_cfg().multi || s == (uint32_t) strm) {
+            lsa_ckpt_drop(s, 0);
+        }
+    }
+}
+
+void llama_kv_cache::lsa_ckpt_drop(uint32_t strm, uint32_t c0) const {
+    auto & st = sj_kvarn_st[strm];
+    if (st.lsa_ckpts.empty()) {
+        return;
+    }
+    const auto end = std::remove_if(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) { return c.n > c0; });
+    if (end != st.lsa_ckpts.end()) {
+        st.lsa_ckpts.erase(end, st.lsa_ckpts.end());
+        st.lsa_id = lsa_new_id();
+    }
+}
+
+bool llama_kv_cache::lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32_t n, bool same) const {
+    llama_lsa_ctx_scope lsa_ctx(this);
+    const auto ks = lsa_k_tensors();
+    const int kept = llama_lsa_idx_restore_keep(ks.data(), ks.size(), seq_id, (int32_t) strm, same);
+    if (kept == 1) {
+        lsa_ckpt_drop(strm, n);
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            LLAMA_LOG_INFO("%s: the chat went back to a checkpoint at %u tokens, sparse attention stays on (LLAMA_LSA_CKPT_KEEP)\n", __func__, n);
+        }
+    }
+    return kept != 0;
 }
 
 void llama_kv_cache::lsa_idx_forget() const {

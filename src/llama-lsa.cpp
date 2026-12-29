@@ -1835,6 +1835,50 @@ void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, con
     });
 }
 
+int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, bool same) {
+    if (kcaches == nullptr || n == 0 || seq < 0 || llama_lsa_cfg().mode == llama_lsa_config::OFF || !llama_lsa_cfg().idx_cache) {
+        return 0;
+    }
+    int res = 0;
+    lsa_for_streams(llama_lsa_cfg().multi ? llama_lsa_stream_of(seq) : 0, [&] {
+        auto & s = lsa_idx();
+        std::lock_guard<std::mutex> lock(s.mtx);
+        if (s.owner < 0) {
+            return;
+        }
+        if (s.owner != seq) {
+            res = 2;
+            return;
+        }
+        if (!same) {
+            return;
+        }
+        size_t n_valid = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const auto ie = s.e.find(kcaches[i]);
+            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin)) || lsa_means().count(kcaches[i])) {
+                return;
+            }
+            n_valid += ie != s.e.end() && ie->second.t && ie->second.built == ie->second.gen;
+        }
+        if (n_valid == 0) {
+            return;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const auto ip = lsa_picks().find(kcaches[i]);
+            if (ip != lsa_picks().end()) {
+                ip->second.gen++;
+            }
+        }
+        res = 1;
+    });
+    if (res != 0) {
+        llama_inklsa_invalidate_stream(kcaches, n, strm);
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+    }
+    return res;
+}
+
 void llama_lsa_idx_forget(const ggml_tensor * const * kcaches, size_t n) {
     llama_inklsa_forget(kcaches, n);
     // a K cache is being destroyed (context freed, e.g. the server's memory-fit dry runs): drop its index/mean entries
