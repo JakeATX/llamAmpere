@@ -4171,6 +4171,7 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 constexpr size_t S = 1u << (AIT25V2_L_BITS - 5); // 32768
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const size_t bp_per_job = (size_t) steps * S;
+                const size_t cost_per_job = 2u * S * sizeof(half);
                 const int max_jobs = std::max(1, (int) ((512ULL << 20) / bp_per_job));
                 const int blk_start0 = (only_blk >= 0) ? only_blk : 0;
                 const int blk_end0   = (only_blk >= 0) ? (only_blk + 1) : n_blk;
@@ -4178,7 +4179,7 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 const int blk_chunk  = std::max(1, std::min(blk_total, max_jobs));
                 const int row_chunk  = std::max(1, std::min<int>((int) M, max_jobs / blk_chunk));
                 const int alloc_jobs = row_chunk * blk_chunk;
-                if (c.ensure_bp((size_t) alloc_jobs * bp_per_job) && c.ensure_cost((size_t) alloc_jobs * 2u * S)) {
+                if (c.ensure_bp((size_t) alloc_jobs * bp_per_job) && c.ensure_cost((size_t) alloc_jobs * cost_per_job)) {
                     const float * src_x = d_Yfull ? d_Yfull : d_x;
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += row_chunk) {
                         const int nr = (int) std::min<int64_t>(row_chunk, M - r0);
