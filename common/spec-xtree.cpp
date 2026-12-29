@@ -1297,6 +1297,25 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
 // walk
 //
 
+size_t common_spec_xtree_walk_result::n_chain_accepted(size_t n_chain) const {
+    size_t k = 0;
+    while (k < n_chain && k < cols.size() && cols[k] == (int32_t) k + 1) {
+        ++k;
+    }
+    return k;
+}
+
+void common_spec_xtree_rate::observe(int32_t n_chain, int32_t n_branch, float round_ms) {
+    const int32_t n_tokens = n_chain + n_branch;
+    if (last < 0 || n_tokens <= 0 || !(round_ms > 0.0f)) {
+        return;
+    }
+    tok[last] = tok[last] * 0.995 + (double) n_tokens;
+    ms[last]  = ms[last]  * 0.995 + (double) round_ms;
+    tpm[last] = tok[last] / ms[last];
+    n[last]  += 1;
+}
+
 common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & xt,
         const std::function<llama_token(int32_t col, const std::vector<llama_token_data> * q, llama_token d)> & emit,
         const std::function<bool(llama_token)> & stop) {

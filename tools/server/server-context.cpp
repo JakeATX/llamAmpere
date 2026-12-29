@@ -16510,14 +16510,8 @@ private:
                                 }
                             });
                         }
-                        // the leading chain columns are the chain's accepted drafts; the rest is a branch. k stops at the
-                        // chain length: in pre-order the last chain node's first fixed/prompt-match child is column L+1,
-                        // which is a branch column, not a draft.
-                        size_t k = 0;
-                        const size_t n_chain = slot.spec_draft.size();
-                        while (k < n_chain && k < w.cols.size() && w.cols[k] == (int32_t) k + 1) {
-                            ++k;
-                        }
+                        // the leading chain columns are the chain's accepted drafts; the rest is a branch
+                        const size_t k = w.n_chain_accepted(slot.spec_draft.size());
                         accepted.assign(w.tokens.begin(), w.tokens.begin() + k + 1);
                         if (k < w.cols.size()) {
                             tree_ext.assign(w.tokens.begin() + k + 1, w.tokens.end());
@@ -16990,7 +16984,9 @@ private:
                         common_speculative_observe_round_ms(spec.get(), slot.id, obs_rows,
                                 (float) t_decode_pass * 1e-3f, obs_draft_ms);
                         if (spec_xtree) {
+                            // the branch tokens join ids only further down
                             common_speculative_observe_round_tokens(spec.get(), slot.id, (int32_t) ids.size(),
+                                    tree_k >= 0 ? (int32_t) tree_ext.size() : 0,
                                     (float) (t_now - slot.t_spec_round_last) * 1e-3f);
                         }
                     } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&

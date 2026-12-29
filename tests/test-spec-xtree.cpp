@@ -8,6 +8,7 @@
 //   B  vocab 200 with the request filter temp 1.0 / top_k 64 / top_p 0.95 applied by the llama samplers, joint (t1, t2)
 //   C  prompt-match candidates that are always offered and often wrong, q sharpened and trimmed hard
 //   N  negative control: a lossy accept rule (keep the drawn token whenever p(d) > 0) must FAIL the same test
+//   S  the rate the tree-or-chain choice works with counts the tokens won on a branch, not only the chain's
 // Also: tree layout checks (chain first, pre-order, distinct siblings, <= 32 rows, drawn child per node <= 1).
 
 #include "llama.h"
@@ -155,6 +156,7 @@ struct stats {
     double chi2 = 0.0; int df = 0; double tv = 0.0; double pval = 1.0;
     double tv_ref = 0.0; // TV of an iid sample of the same size drawn straight from p (the noise floor)
     double tok_per_round = 0.0; double rows = 0.0;
+    common_spec_xtree_rate rate; double rate_ref = 0.0; long n_branch = 0; // case S
     long fixed_hits = 0, suffix_hits = 0, extra_drawn_hits = 0, rej = 0, acc = 0;
 };
 
@@ -191,6 +193,8 @@ stats run(const run_cfg & rc, uint32_t seed) {
     std::map<std::vector<llama_token>, long> counts;
     stats st;
     long n_rounds = 0, n_tok = 0, n_rows = 0;
+    double rate_w = 0.0;
+    st.rate.last = 1;
     for (int g = 0; g < rc.n_gen; ++g) {
         std::vector<llama_token> gen;
         llama_token last = start;
@@ -275,6 +279,14 @@ stats run(const run_cfg & rc, uint32_t seed) {
             st.rej += w.n_drawn_rej;
             n_rounds++;
             n_tok += (long) w.tokens.size();
+            {   // report the round as the server does: the chain's part and the branch after it, one ms a round
+                const size_t k = w.n_chain_accepted(xt.chain.size());
+                const int32_t n_branch = (int32_t) (w.cols.size() - k);
+                st.rate.observe((int32_t) k + 1, n_branch, 1.0f);
+                st.n_branch += n_branch;
+                st.rate_ref  = st.rate_ref * 0.995 + (double) w.tokens.size();
+                rate_w       = rate_w * 0.995 + 1.0;
+            }
             for (auto t : w.tokens) {
                 gen.push_back(t);
             }
@@ -285,6 +297,7 @@ stats run(const run_cfg & rc, uint32_t seed) {
         counts[gen]++;
     }
     st.tok_per_round = (double) n_tok / n_rounds;
+    st.rate_ref /= rate_w;
     st.rows = (double) n_rows / n_rounds;
 
     // exact law of the first T tokens
@@ -557,6 +570,11 @@ int main() {
         printf("%-52s n=%d chi2=%.1f df=%d p=%.4f TV=%.4f tok/r=%.3f rows=%.1f extra_drawn_hits=%ld %s\n",
                rc4.name, rc4.n_gen, s4.chi2, s4.df, s4.pval, s4.tv, s4.tok_per_round, s4.rows, s4.extra_drawn_hits, p4 ? "PASS" : "FAIL");
         ok = ok && p0 && p4;
+        // Case S: the tree-or-chain choice must be told every token of a tree round, those won on a branch too
+        const bool ps = s0.n_branch > 0 && s0.rate.n[0] == 0 && std::fabs(s0.rate.tpm[1] - s0.rate_ref) < 1e-6 * s0.rate_ref;
+        printf("%-52s branch tokens=%ld reported tok/r=%.4f committed tok/r=%.4f %s\n", "S tree rounds report all tokens to the selector",
+               s0.n_branch, s0.rate.tpm[1], s0.rate_ref, ps ? "PASS" : "FAIL");
+        ok = ok && ps;
     }
     printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
     return ok ? 0 : 1;
