@@ -8955,11 +8955,12 @@ void llama_context::layer_inp_dev_alloc() {
     // fall back to a 64-row decode-only buffer only if the full buffer does not fit VRAM headroom.
     const int64_t full_rows    = (int64_t) cparams.n_batch;
     const int64_t compact_rows = (dspine_pipe_mode() > 0 && full_rows > 64) ? 64 : 0;
-    // LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS=1 (default 0): between the two, one ubatch of rows (or N > 64 rows with =N) under the headroom rule of the full buffer.
+    // Between the two, one ubatch of rows, at most 512, under the headroom rule of the full buffer (#310).
+    // LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS: 0 (or LLAMA_DEFAULTS=legacy) = off, 1 = one ubatch whatever its size, N > 64 = N rows.
     // Only calls of at most that many tokens keep the features on the card; the server cuts its prompt calls to it where they run in ubatches that small anyway
     // (common/dev-rows.h). Never with experts: there large calls spread the copies of experts over more tokens.
     const char *  ub_rows_e = std::getenv("LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS");
-    const int64_t ub_rows   = llama_dev_rows_ubatch(ub_rows_e != nullptr ? std::atoi(ub_rows_e) : 0, dspine_pipe_mode(), full_rows, cparams.n_ubatch, model.hparams.n_expert > 0);
+    const int64_t ub_rows   = llama_dev_rows_ubatch(ub_rows_e != nullptr && *ub_rows_e ? std::max(0, std::atoi(ub_rows_e)) : ggml_defaults_legacy() ? 0 : -1, dspine_pipe_mode(), full_rows, cparams.n_ubatch, model.hparams.n_expert > 0);
 
     auto try_alloc_rows = [&](int64_t rows, int default_headroom_mib, bool log_skip) -> bool {
         ctx_layer_inp_dev.reset();

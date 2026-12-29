@@ -28,7 +28,16 @@ int main() {
     CHECK(llama_dev_rows_ubatch(512,  0, 2048, 2048) == 0);
     CHECK(llama_dev_rows_ubatch(2048, 1, 2048, 512)  == 0);
     CHECK(llama_dev_rows_ubatch(64,   1, 2048, 512)  == 0);
-    CHECK(llama_dev_rows_ubatch(-1,   1, 2048, 512)  == 0);
+
+    // not set: one ubatch, at most 512 rows
+    CHECK(llama_dev_rows_ubatch(-1, 1, 2048, 2048) == 512);
+    CHECK(llama_dev_rows_ubatch(-1, 1, 4096, 1024) == 512);
+    CHECK(llama_dev_rows_ubatch(-1, 1, 2048, 512)  == 512);
+    CHECK(llama_dev_rows_ubatch(-1, 1, 2048, 256)  == 256);
+    CHECK(llama_dev_rows_ubatch(-1, 1, 2048, 64)   == 0);
+    CHECK(llama_dev_rows_ubatch(-1, 1, 512,  512)  == 0);  // the full buffer already has these rows
+    CHECK(llama_dev_rows_ubatch(-1, 0, 2048, 2048) == 0);  // no pipeline
+    CHECK(llama_dev_rows_ubatch(-1, 1, 4096, 4096, true) == 0); // experts
 
     CHECK(llama_dev_rows_ubatch(512,  1, 2048, 2048, true) == 0); // experts: never
     CHECK(llama_dev_rows_ubatch(1,    1, 2048, 512,  true) == 0);
