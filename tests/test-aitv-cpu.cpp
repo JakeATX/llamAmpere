@@ -46,7 +46,7 @@ static bool run(ggml_backend_t be, ggml_type type, int64_t K, int64_t M, int64_t
         for (size_t o = 0; o < wd.size(); o += b.size()) {
             memcpy(&wd[o], b.data(), b.size());
             // blocks differ by the order of their row scales, where these are the last 16 F16
-            if (type == GGML_TYPE_AIT2V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT175V) {
+            if (type == GGML_TYPE_AIT2V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT175V) {
                 uint16_t h[16];
                 memcpy(h, &wd[o + b.size() - sizeof(h)], sizeof(h));
                 std::rotate(h, h + (o/b.size()) % 16, h + 16);
@@ -118,7 +118,8 @@ int main() {
     for (int threads : { 1, 3 }) {
         ggml_backend_cpu_set_n_threads(be, threads);
         for (ggml_type type : { GGML_TYPE_AIT4V_U2_512, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT175V, GGML_TYPE_AIT2V,
-                                GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V }) {
+                                GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V,
+                                GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2 }) {
             for (int64_t K : { 256, 512, 1536 }) {
                 if (K % 512 != 0 && !ggml_is_aitvl(type)) {
                     continue;

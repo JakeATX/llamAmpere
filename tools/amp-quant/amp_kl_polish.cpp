@@ -113,13 +113,13 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
             lay.n_sp     = n_seg;
             lay.hdr_kind = 4;
             lay.valid    = (lay.tail_off + (size_t) AITVL_SLAB_ROWS * (size_t) n_seg * 2u == lay.slab_b);
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             lay.n_sp     = 1;
             lay.hdr_kind = 3;
             lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 2u == lay.slab_b);
-        } else if (type == GGML_TYPE_AIT35V) {
+        } else if (type == GGML_TYPE_AIT35V || type == GGML_TYPE_AIT35V2) {
             const int R = ggml_aitvl_ring_k(K);
             lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
             lay.n_sp     = 1;

@@ -15058,7 +15058,8 @@ static void test_yaqa_ckpt_roundtrip() {
 static void test_vernier_polish_scales() {
     printf("[test] Vernier per-row scale patching (AIT175V/AIT2V/AIT25V/AIT3V/AIT35V, E=2, K=768/4096)\n");
     const ggml_type types[] = {
-        GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V
+        GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V,
+        GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2
     };
     const int64_t Ks[] = { 768, 4096 };
     for (ggml_type t : types) {
@@ -15082,11 +15083,11 @@ static void test_vernier_polish_scales() {
                         uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r) + 0.01f * (float) s);
                         std::memcpy(sl + off + (size_t) (r * n_seg + s) * 2u, &h, 2);
                     }
-                } else if (t == GGML_TYPE_AIT3V) {
+                } else if (t == GGML_TYPE_AIT3V || t == GGML_TYPE_AIT3V2) {
                     const int R = ggml_aitvl_ring_k(K);
                     const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
                     for (int r = 0; r < 16; ++r) { uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r)); std::memcpy(sl + off + r * 2, &h, 2); }
-                } else if (t == GGML_TYPE_AIT35V) {
+                } else if (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2) {
                     const int R = ggml_aitvl_ring_k(K);
                     const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
                     for (int r = 0; r < 16; ++r) { float f = 0.05f + 0.002f * (float) (e * 16 + r); std::memcpy(sl + off + r * 4, &f, 4); }
@@ -15111,7 +15112,7 @@ static void test_vernier_polish_scales() {
                     max_rel = std::max(max_rel, rel);
                 }
             }
-            const double tol = (t == GGML_TYPE_AIT35V) ? 1e-6 : 2e-3;
+            const double tol = (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2) ? 1e-6 : 2e-3;
             AMP_CHECK(max_rel < tol, "vernier scaled row values match mul[r]");
             AMP_CHECK(!ai4_v3_supports_row_w(t), "vernier per-row-scale reports row_w unsupported");
         }

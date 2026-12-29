@@ -385,9 +385,11 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT4_U2_512:
             case GGML_TYPE_AIT4V_U2_512: return 0.9600;
             case GGML_TYPE_AIT35V:
+            case GGML_TYPE_AIT35V2:
             case GGML_TYPE_AIF35_V3:
             case GGML_TYPE_AIF35_V3_128: return 0.9450;
             case GGML_TYPE_AIT3V:
+            case GGML_TYPE_AIT3V2:
             case GGML_TYPE_AIT3_U:
             case GGML_TYPE_AIT3_U2:
             case GGML_TYPE_AIT3_U2_512:  return 0.9200;
@@ -413,9 +415,11 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIT4_U2_512:
         case GGML_TYPE_AIT4V_U2_512: return 0.9850;
         case GGML_TYPE_AIT35V:
+        case GGML_TYPE_AIT35V2:
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128: return 0.9780;
         case GGML_TYPE_AIT3V:
+        case GGML_TYPE_AIT3V2:
         case GGML_TYPE_AIT3_U:
         case GGML_TYPE_AIT3_U2:
         case GGML_TYPE_AIT3_U2_512:  return 0.9650;

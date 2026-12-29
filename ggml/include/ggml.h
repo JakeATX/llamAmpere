@@ -336,6 +336,8 @@ extern "C" {
         GGML_TYPE_AIT3V  = 136, // 3.001 bpw 2+1 Vernier IH4 + 1b planar fine, R=512/256 (row_size = 3K/8 + 2 B)
         GGML_TYPE_AIT35V  = 137, // 3.502 bpw exact V=2,k=7 IH4_4b trellis, R=512/256, L=18 (row_size = 7K/16 + 4 B)
         GGML_TYPE_AIT175V = 138, // 1.752 bpw linear-stream IH3_4BIT_D16 (gen_id=0, L=20, row_size = 7K/32 + 6 B)
+        GGML_TYPE_AIT3V2  = 139, // 3.001 bpw unified V=1,k=3 full-range u8 [0..252] trellis, R=512/256, L=18 (row_size = 3K/8 + 2 B)
+        GGML_TYPE_AIT35V2 = 140, // 3.502 bpw exact V=2,k=7 IH8 [0..120] trellis, R=512/256, L=20 (row_size = 7K/16 + 4 B)
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;

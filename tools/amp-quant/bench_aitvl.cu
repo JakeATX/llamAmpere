@@ -104,7 +104,7 @@ static void init_synth_scales(enum ggml_type type, std::vector<uint8_t> & hW, in
                     reinterpret_cast<uint16_t *>(sl + pay)[r * n_seg + seg] = f32_to_f16_exact_pow2(synth_s(g, r, seg));
                 }
             }
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay)[r] = f32_to_f16_exact_pow2(synth_s(g, r, 0));
@@ -307,12 +307,12 @@ static bool test_mmid_format(enum ggml_type type, const char * name, int K) {
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
                 uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay);
                 for (int i = 0; i < 16 * n_seg; ++i) dh[i] = 0x2800u;
-            } else if (type == GGML_TYPE_AIT3V) {
+            } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
                 const int R = ggml_aitvl_ring_k(K);
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
                 uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay);
                 for (int r = 0; r < 16; ++r) dh[r] = 0x2800u;
-            } else if (type == GGML_TYPE_AIT35V) {
+            } else if (type == GGML_TYPE_AIT35V || type == GGML_TYPE_AIT35V2) {
                 const int R = ggml_aitvl_ring_k(K);
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
                 float * df = reinterpret_cast<float *>(sl + pay);
@@ -510,7 +510,7 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
             const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
             for (int i = 0; i < 16 * n_seg; ++i) reinterpret_cast<uint16_t *>(sl + pay)[i] = 0x2800u;
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay)[r] = 0x2800u;
@@ -545,6 +545,8 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
                         case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         default: break;
                     }
                 }
@@ -561,6 +563,8 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
                         case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         default: break;
                     }
                 }
@@ -653,6 +657,8 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_AIT25V,  "AIT25V"  },
         { GGML_TYPE_AIT3V,   "AIT3V"   },
         { GGML_TYPE_AIT35V,  "AIT35V"  },
+        { GGML_TYPE_AIT3V2,  "AIT3V2"  },
+        { GGML_TYPE_AIT35V2, "AIT35V2" },
     };
     bool ok = true;
     if (only_pab) {
