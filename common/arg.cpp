@@ -978,6 +978,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
 struct common_sys_config_flags {
     bool kv_cache_type_explicit = false;
+    std::set<std::string> keys; // every option the config files set
 };
 
 static void common_params_apply_system_config(common_params & params, llama_example ex, common_sys_config_flags * sys_flags) {
@@ -1014,7 +1015,11 @@ static void common_params_apply_system_config(common_params & params, llama_exam
             return;
         }
         for (const auto & kv : preset.options) {
+            for (const char * arg : kv.first.args_neg) {
+                sys_flags->keys.insert(arg);
+            }
             for (const char * arg : kv.first.args) {
+                sys_flags->keys.insert(arg);
                 if (std::strcmp(arg, "--cache-type-k") == 0 ||
                         std::strcmp(arg, "--cache-type-v") == 0 ||
                         std::strcmp(arg, "--sjkvarn-bits-k") == 0 ||
@@ -1139,7 +1144,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // fork: one launch command for every card size (opt-in value; common/preset-auto.cpp)
         const bool auto_headless = card_name != "auto";
         std::string why;
-        card_name = common_card_preset_auto(card_auto_model, card_auto_devices, why);
+        if (params.card_preset_no_auto) {
+            why = "a value of yours does not go with the preset";
+            card_name.clear();
+        } else {
+            card_name = common_card_preset_auto(card_auto_model, card_auto_devices, why);
+            params.card_preset_from_auto = !card_name.empty();
+        }
         if (card_name.empty()) {
             // a model with presets for some card sizes only: the plain start, as without --preset
             LOG_WRN("--preset auto: %s: starting without a preset\n", why.c_str());
@@ -1148,6 +1159,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             params.card_preset_auto_none = true;
         } else {
             LOG_INF("--preset auto: %s (%s)\n", card_name.c_str(), why.c_str());
+            // what a config.ini sets wins over the chosen preset, as the command line and the environment do
+            for (const auto & key : sys_flags.keys) {
+                auto found = arg_to_options.find(key);
+                if (found != arg_to_options.end()) {
+                    explicit_options.insert(found->second.first);
+                }
+            }
         }
         if (auto_headless && !card_name.empty()) {
             card_name += "-headless";
@@ -2274,6 +2292,16 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         }
         params.lr.init();
     } catch (const std::invalid_argument & ex) {
+        // --preset auto is a suggestion: what it cannot go with starts without a preset (an error of the user's own
+        // shows again there)
+        if (ctx_arg.params.card_preset_from_auto) {
+            LOG_WRN("--preset auto: %s: starting without a preset\n", ex.what());
+            common_params plain = params_org;
+            plain.card_preset_no_auto = true;
+            const bool ok = common_params_parse(argc, argv, plain, ctx_arg.ex, print_usage);
+            ctx_arg.params = ok ? plain : params_org;
+            return ok;
+        }
         fprintf(stderr, "%s\n", ex.what());
         ctx_arg.params = params_org;
         return false;

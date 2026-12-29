@@ -152,6 +152,84 @@ static void test_sjkvarn_unfit() {
     assert(common_fit_ctx_floor("qwen4exp", 0,     1048576, 1) == 32768);  // no GPU found
 }
 
+#ifdef __linux__
+// a model file that is only a header, of the shape of Inkling 2 Mini
+static std::string test_write_inkling_header(const std::filesystem::path & dir) {
+    const std::string path = (dir / "inkling-header.gguf").string();
+    gguf_context * g = gguf_init_empty();
+    int32_t n_layer = 0, n_embd = 0;
+    std::string row;
+    assert(common_arch_shape("inkling2", n_layer, n_embd, row));
+    gguf_set_val_str(g, "general.architecture", "inkling2");
+    gguf_set_val_u32(g, "inkling2.block_count", n_layer);
+    gguf_set_val_u32(g, "inkling2.embedding_length", n_embd);
+    assert(gguf_write_to_file(g, path.c_str(), false));
+    gguf_free(g);
+    return path;
+}
+
+static bool test_parse_server(std::vector<std::string> args, common_params & out) {
+    args.insert(args.begin(), "test-arg-parser");
+    std::vector<char *> argv;
+    for (auto & arg : args) {
+        argv.push_back(const_cast<char *>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    return common_params_parse((int) args.size(), argv.data(), out, LLAMA_EXAMPLE_SERVER);
+}
+
+// runs `body` with a config.ini of these lines as the user's config file
+template <typename F> static void test_with_config(const std::filesystem::path & dir, const std::string & lines, F body) {
+    std::filesystem::create_directories(dir / "llama.cpp");
+    std::ofstream(dir / "llama.cpp" / "config.ini") << "[*]\n" << lines;
+    const char * old = std::getenv("XDG_CONFIG_HOME");
+    const std::string saved = old ? old : "";
+    setenv("XDG_CONFIG_HOME", dir.string().c_str(), 1);
+    body();
+    if (old) {
+        setenv("XDG_CONFIG_HOME", saved.c_str(), 1);
+    } else {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+    std::filesystem::remove(dir / "llama.cpp" / "config.ini");
+}
+
+static void test_preset_auto_config(void) {
+    printf("test-arg-parser: --preset auto keeps what a config.ini says\n\n");
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    const auto dir = std::filesystem::temp_directory_path() / ("llama-preset-cfg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string model = test_write_inkling_header(dir);
+    common_card_preset_test_gpus({10240});
+    common_params plain;
+    assert(test_parse_server({"-m", model, "--preset", "auto"}, plain));
+    assert(plain.card_preset == "10ink" && plain.n_ctx == 262144 && plain.n_ubatch == 1024);
+    test_with_config(dir, "ctx-size = 32768\nubatch-size = 256\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        assert(ini.card_preset == "10ink" && ini.n_ctx == 32768 && ini.n_ubatch == 256);
+    });
+    test_with_config(dir, "parallel = 2\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        assert(ini.card_preset.empty() && ini.n_parallel == 2);
+    });
+    common_params two_users;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-np", "2"}, two_users));
+    assert(two_users.card_preset.empty() && two_users.n_parallel == 2);
+    common_params named;
+    assert(!test_parse_server({"-m", model, "--preset", "10ink", "-np", "2"}, named));
+    common_card_preset_test_gpus({10240, 10240});
+    common_params two;
+    assert(test_parse_server({"-m", model, "--preset", "auto"}, two));
+    assert(two.card_preset.empty());
+    common_card_preset_test_gpus({});
+    std::filesystem::remove_all(dir);
+}
+#endif
+
 static void test(void) {
     common_params params;
     {
@@ -726,12 +804,20 @@ static void test(void) {
             assert(refuses(other, "no GPU found"));
             other = dense; other.gpu_mib = {24576, 8192};
             assert(refuses(other, "the visible GPUs differ in size (8192 and 24576 MiB); name the card(s) to use with --device"));
-            other.device_given = true; // both named: the smallest named card counts
-            assert(common_card_preset_auto_resolve(other, why) == "8dense" && why.find("from --device") != std::string::npos);
+            other.device_given = true; // both named: no one-card preset
+            assert(common_card_preset_auto_resolve(other, why).empty() && why.find("2 GPUs") != std::string::npos);
             other.gpu_mib = {24576}; // --device picked the 24 GB card of the pair
             assert(common_card_preset_auto_resolve(other, why) == "24dense");
             other = dense; other.gpu_mib = {24576, 24564}; // two 24 GB cards of different make: one class, no --device needed
+            assert(common_card_preset_auto_resolve(other, why) == "24dense"); // as before from 24 GB up
+            other = dense; other.gpu_mib = {24576, 24576};
             assert(common_card_preset_auto_resolve(other, why) == "24dense");
+            for (size_t mib : {size_t(8192), size_t(10240), size_t(12288), size_t(16384)}) {
+                other = dense; other.gpu_mib = {mib, mib};
+                assert(common_card_preset_auto_resolve(other, why).empty() && why.find("2 GPUs") != std::string::npos);
+            }
+            auto q4_two = q4; q4_two.gpu_mib = {24576, 24576}; // there is no 24qwen4: as before, 16qwen4
+            assert(common_card_preset_auto_resolve(q4_two, why) == "16qwen4");
             other = dense; other.gpu_mib = {6144};
             assert(refuses(other, "6144 MiB, below the 8 GB class"));
 
@@ -3729,8 +3815,14 @@ static void test(void) {
         }
     }
 
+#ifdef __linux__
+    test_preset_auto_config();
+#endif
+
     printf("test-arg-parser: all tests OK\n\n");
 }
+
+
 
 int main(void) {
     try {

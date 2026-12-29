@@ -14,6 +14,9 @@
 // card reaches (24, 16, 12, 10, 8 GB) that has a ready preset of that family. "" = none (card below the 8 GB class).
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib);
 
+// for the CPU tests: these card sizes stand in for the GPUs that common_card_preset_auto would read ({} = the GPUs)
+void common_card_preset_test_gpus(const std::vector<size_t> & mib);
+
 // What the resolver knows about the launch (filled by common_card_preset_auto; a test fills it by hand).
 struct common_card_preset_auto_input {
     std::string         model_path;           // for messages only

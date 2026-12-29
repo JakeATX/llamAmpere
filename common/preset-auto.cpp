@@ -13,6 +13,15 @@
 #include <filesystem>
 #include <stdexcept>
 
+static std::vector<size_t> & test_gpu_mib() {
+    static std::vector<size_t> mib;
+    return mib;
+}
+
+void common_card_preset_test_gpus(const std::vector<size_t> & mib) {
+    test_gpu_mib() = mib;
+}
+
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib) {
     // class floors in MiB: 24 GB as the arch table's 24 GB class (23,552); the others 768 MiB under the nominal size,
     // covering CUDA driver/context reserves (325-379+ MiB observed on real 8/10/12 GB cards) with zero class overlap
@@ -81,6 +90,13 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
         throw std::invalid_argument("--preset auto: the visible GPUs differ in size (" + std::to_string(lo) + " and " + std::to_string(hi) +
                 " MiB); name the card(s) to use with --device (see --list-devices), or name the card preset");
     }
+    // the presets below 24 GB move parts of the model to RAM or cut the context for one small card, which several
+    // cards may not need; from 24 GB up the choice stays as before (two 24 GB cards: the 24 GB preset)
+    if (in.gpu_mib.size() > 1 && lo < 23552) {
+        why = std::to_string(in.gpu_mib.size()) + " GPUs and the " + row_name +
+              " presets below 24 GB are made for one card (--device NAME picks one)";
+        return {};
+    }
     const std::string name = common_card_preset_auto_pick(family, lo);
     if (name.empty() && family == "glim") {
         why = "no " + row_name + " preset for a card of " + std::to_string(lo) + " MiB (presets: 10 and 24 GB)";
@@ -131,7 +147,9 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
         in.gpu_mib.push_back(cap ? std::min(cap, mib) : mib);
     };
     in.device_given = !devices.empty();
-    if (in.device_given) {
+    if (!test_gpu_mib().empty()) {
+        in.gpu_mib = test_gpu_mib();
+    } else if (in.device_given) {
         for (const auto & name : string_split<std::string>(devices, ',')) {
             if (name == "none") {
                 continue; // no GPU: the resolver says so
