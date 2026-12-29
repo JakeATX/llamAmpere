@@ -5172,6 +5172,20 @@ private:
         stall_thread.join();
     }
 
+    static std::string model_identity(const std::string & path, const llama_model * model) {
+        char count[16] = {0};
+        const int n = llama_model_meta_val_str(model, "split.count", count, sizeof(count));
+        return server_prompt_cache_file_identity(path, n < 0 ? 1 : std::max(1, std::stoi(count)));
+    }
+
+    // the direction that is applied when no control vector is given, empty: none
+    std::string decensor_identity() const {
+        if (!params_base.control_vectors.empty() || !llama_init || !llama_init->decensor_applied) {
+            return "";
+        }
+        return (!llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec) + string_format("@%g", params_base.decensor_strength);
+    }
+
     // everything that decides whether a serialized slot state can be restored into this server: the model
     // (and drafter) weights, the KV / recurrent-state layout of the trunk and the drafter, and the knobs that
     // change what the stored values mean. A disk entry with any other key is never restored.
@@ -5217,11 +5231,6 @@ private:
             add("build", string_format("%d-%s", llama_build_number(), llama_commit()));
         }
 
-        auto model_identity = [](const std::string & path, const llama_model * model) {
-            char count[16] = {0};
-            const int n = llama_model_meta_val_str(model, "split.count", count, sizeof(count));
-            return server_prompt_cache_file_identity(path, n < 0 ? 1 : std::max(1, std::stoi(count)));
-        };
         {
             char desc[256] = {0};
             llama_model_desc(model_tgt, desc, sizeof(desc));
@@ -5236,9 +5245,8 @@ private:
             add("lora", server_prompt_cache_file_identity(la.path) + string_format("@%g", la.scale));
         }
         k += server_prompt_cache_cvec_key(params_base);
-        if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
-            const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
-            add("decensor", id + string_format("@%g", params_base.decensor_strength));
+        if (const std::string id = decensor_identity(); !id.empty()) {
+            add("decensor", id);
         }
 
         add_kv("", params_base);
@@ -9332,23 +9340,19 @@ private:
 
         // fork (ELASTICMEM): N7 admission plugs in here (LLAMA_ADMIT_WAIT_MS -> 503); N7's /slots capacity hint
         // (SERVER_TASK_TYPE_SLOT_GET) must report guar_i - held_i per slot so a retrying client knows what fits (B3).
-        // process per-request lora adapters
-        if (!task.params.lora.empty()) {
-            auto task_loras = construct_lora_list(task.params.lora);
-            if (!are_lora_equal(task_loras, slot.lora)) {
-                // if lora has changed, check to see if the cache should be cleared
-                if (lora_should_clear_cache(slot.lora, task_loras)) {
-                    SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
-                    slot.prompt.clear();
-                    slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
-                    slot.bump_prompt_state();
-                } else {
-                    SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
-                }
-                slot.lora = task_loras;
+        // the adapter scales of this request: its own or the ones of the server, which /lora-adapters can change
+        const auto task_loras = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        if (!are_lora_equal(task_loras, slot.lora)) {
+            // the cells of the slot were computed with other scales: check to see if the cache should be cleared
+            if (lora_should_clear_cache(slot.lora, task_loras)) {
+                SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task_loras.size());
+                slot.prompt.clear();
+                slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
+                slot.bump_prompt_state();
+            } else {
+                SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
-        } else {
-            slot.lora = params_base.lora_adapters;
+            slot.lora = task_loras;
         }
 
         // if using alora, make sure it's only a single one requested and active
@@ -10709,6 +10713,82 @@ private:
             sha256_final(&hash, digest.data());
         }
         return ok;
+    }
+
+    // no slot file can have this name: fs_validate_filename() refuses ".."
+    static std::string slot_file_identity_path(const std::string & filepath) {
+        return filepath + "..id";
+    }
+
+    // <slot file>..id: what the cells of a slot file were computed with. The file itself has only tokens and cells, which any
+    // server of the same shape loads. A file without it, or with one of another file under this name, is an older version's
+    json slot_file_identity(const server_slot & slot) const {
+        json loras = json::array();
+        for (const auto & la : params_base.lora_adapters) {
+            loras.push_back(server_prompt_cache_file_identity(la.path));
+        }
+        json scales = json::array();
+        for (const auto & la : slot.lora.empty() ? params_base.lora_adapters : slot.lora) {
+            scales.push_back(la.scale);
+        }
+        return {
+            { "version",        1 },
+            { "model",          model_identity(params_base.model.path, model_tgt) },
+            { "lora",           loras },
+            { "lora_scales",    scales },
+            { "control_vector", server_prompt_cache_cvec_key(params_base) + decensor_identity() },
+        };
+    }
+
+    static std::string digest_hex(const std::array<uint8_t, SHA256_DIGEST_SIZE> & digest) {
+        std::string hex;
+        for (const uint8_t b : digest) {
+            hex += string_format("%02x", b);
+        }
+        return hex;
+    }
+
+    void slot_file_identity_save(const server_slot & slot, const std::string & filepath, const std::array<uint8_t, SHA256_DIGEST_SIZE> & digest) const {
+        const std::string path = slot_file_identity_path(filepath);
+        std::remove(path.c_str());
+        try {
+            json id = slot_file_identity(slot);
+            id["state"] = digest_hex(digest);
+            std::ofstream f(path, std::ios::binary);
+            f << id.dump(4) << "\n";
+            f.close();
+            if (!f) {
+                std::remove(path.c_str());
+                throw std::runtime_error("cannot write " + path);
+            }
+        } catch (const std::exception & err) {
+            SLT_WRN(slot, "the slot file does not name its model, LoRA adapters and control vector: %s\n", err.what());
+        }
+    }
+
+    // throws when the file was saved with another model, LoRA adapter or control vector. Returns the adapter scales it was saved with
+    std::vector<float> slot_file_identity_check(const server_slot & slot, const std::string & filepath, const std::array<uint8_t, SHA256_DIGEST_SIZE> & digest) const {
+        json own;
+        json id;
+        try {
+            std::ifstream f(slot_file_identity_path(filepath), std::ios::binary);
+            if (f) {
+                id = json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
+            }
+            if (!id.is_object() || json_value(id, "version", 0) != 1 || json_value(id, "state", std::string()) != digest_hex(digest)) {
+                throw std::runtime_error("it does not name them (saved by an older version?)");
+            }
+            own = slot_file_identity(slot);
+        } catch (const std::exception & err) {
+            SLT_WRN(slot, "not checked that the slot file belongs to this model, its LoRA adapters and its control vector: %s\n", err.what());
+            return {};
+        }
+        for (const auto & [key, name] : { std::pair<const char *, const char *>{ "model", "model" }, { "lora", "LoRA adapters" }, { "control_vector", "control vector" } }) {
+            if (!id.contains(key) || id.at(key) != own.at(key)) {
+                throw std::runtime_error(string_format("the file was saved with another %s", name));
+            }
+        }
+        return json_value(id, "lora_scales", std::vector<float>());
     }
 
     static uint64_t checkpoint_state_limit(llama_context * ctx) {
@@ -12541,6 +12621,7 @@ private:
                         send_error(task, "Unable to save checkpoint sidecar", ERROR_TYPE_SERVER);
                         break;
                     }
+                    slot_file_identity_save(*slot, filepath, digest);
                     SLT_INF(*slot, "saved %zu context checkpoints and speculative state to sidecar\n", slot->prompt.checkpoints.size());
 
                     auto res = std::make_unique<server_task_result_slot_save_load>();
@@ -12576,6 +12657,18 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    std::array<uint8_t, SHA256_DIGEST_SIZE> digest, draft_digest = {};
+                    const bool has_digest = state_file_digest(filepath, digest);
+                    std::vector<float> lora_scales;
+                    if (has_digest) {
+                        try {
+                            lora_scales = slot_file_identity_check(*slot, filepath, digest);
+                        } catch (const std::exception & err) { // nothing is touched yet, the slot keeps its chat
+                            send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
+
                     size_t nread = 0;
                     try {
                         size_t n_packed = 0;
@@ -12610,6 +12703,11 @@ private:
                         slot->t_kv_nonempty_us = 0; slot->n_prompt_prev = 0; // fork (ELASTICMEM): file restore starts fresh age
                         slot->bump_prompt_state();
                         slot->loop_guard = {};
+                        // the next request compares its adapter scales with the ones of the restored cells
+                        slot->lora = params_base.lora_adapters;
+                        for (size_t i = 0; lora_scales.size() == slot->lora.size() && i < lora_scales.size(); ++i) {
+                            slot->lora[i].scale = lora_scales[i];
+                        }
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
@@ -12618,14 +12716,13 @@ private:
 
                     std::vector<uint8_t> spec_state;
                     std::vector<uint8_t> spec_current;
-                    std::array<uint8_t, SHA256_DIGEST_SIZE> digest, draft_digest = {};
                     const uint64_t n_embd = std::max(llama_model_n_embd_nextn(llama_get_model(ctx_tgt)), ctx_dft ? llama_model_n_embd_nextn(llama_get_model(ctx_dft)) : 0);
                     const uint64_t n_batch = std::max(llama_n_batch(ctx_tgt), ctx_dft ? llama_n_batch(ctx_dft) : 0);
                     const std::array<uint64_t, 3> limits = {
                         checkpoint_state_limit(ctx_tgt), checkpoint_state_limit(ctx_dft),
                         (n_embd*sizeof(float) + 8)*(n_batch + 1) + 64*1024,
                     };
-                    const bool has_sidecar = state_file_digest(filepath, digest) &&
+                    const bool has_sidecar = has_digest &&
                             (!ctx_dft || state_file_digest(filepath + ".dft", draft_digest)) &&
                             checkpoints_load_sidecar(slot->prompt.checkpoints, spec_state, filepath + ".ckpt", digest, draft_digest, ctx_dft != nullptr, limits, std::max(0, params_base.n_ctx_checkpoints), slot->prompt.n_tokens());
                     // saved after a failure of the draft model: the text without its draft state
