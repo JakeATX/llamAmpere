@@ -1835,13 +1835,13 @@ void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, con
     });
 }
 
-bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t strm) {
-    const int32_t one = llama_lsa_cfg().multi ? strm : -1;
+bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm) {
+    const int32_t one = llama_lsa_stream_of(seq);
     bool plain = true;
     lsa_for_streams(one, [&] {
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
-        for (size_t i = 0; i < n; ++i) {
+        for (size_t i = 0; i < n && (s.owner < 0 || s.owner == seq); ++i) { // the index of another sequence stays as it is
             const auto ie = s.e.find(kcaches[i]);
             plain = plain && !(ie != s.e.end() && (ie->second.smax || ie->second.smin)) && lsa_means().count(kcaches[i]) == 0;
         }
