@@ -289,14 +289,16 @@ struct fattn_sj_kvarn_prefill_plan {
     size_t reserve          = 0;     // 4/4: the most scratch any n_kv up to this one can ask for
 };
 
-// The generic kernel adds up a chunk of the cache in F16. With this the prompt kernel with F32 sums (amp-fa.cuh) takes the chunks. GGML_CUDA_AMP_SJP_CHUNK=1 on, 0 off (default)
+// The generic kernel adds up a chunk of the cache in F16. With this the prompt kernel with F32 sums (amp-fa.cuh) takes the chunks. GGML_CUDA_AMP_SJP_CHUNK: 1 (default) =
+// 4/4 records, 2 = the other bodies as well (trellis, not measured), 0 (or LLAMA_DEFAULTS=legacy) = off
 static bool fattn_sj_prefill_chunk_f32(const int device, const ggml_tensor * dst) {
-    static const bool on = [] {
+    static const int which = [] {
         const char * e = getenv("GGML_CUDA_AMP_SJP_CHUNK");
-        return e && atoi(e) != 0;
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
     }();
     const ggml_tensor * M = dst->src[3];
-    if (!on || M == nullptr || dst->src[4] != nullptr || (M->type != GGML_TYPE_F16 && !(M->type == GGML_TYPE_I32 && ggml_cuda_amp_fa_mask_bits(device)))) {
+    const bool records44 = ggml_get_op_params_i32(dst, 5) == ((4 << 8) | 4) && ggml_get_op_params_i32(dst, 7) == GGML_TYPE_F32;
+    if (which < (records44 ? 1 : 2) || M == nullptr || dst->src[4] != nullptr || (M->type != GGML_TYPE_F16 && !(M->type == GGML_TYPE_I32 && ggml_cuda_amp_fa_mask_bits(device)))) {
         return false;
     }
     for (int i = 7; i < GGML_MAX_SRC; ++i) {
