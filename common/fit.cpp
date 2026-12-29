@@ -2501,7 +2501,7 @@ static void common_params_fit_impl(
                 }
 
                 const size_t free_bytes = device.free - device.mb.total();
-                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto, cand_host_expert_bytes, hp_nex > 0};
+                best = {n, uint32_t(mid), uint32_t(expert_layers.size()), free_bytes, n_ctx_auto, cand_host_expert_bytes, /*.kv_over =*/ 0, hp_nex > 0};
                 best_kv_tier_unmapped = !cand_kv_tier_unmapped.empty() ? cand_kv_tier_unmapped[0] : 0;
                 dmds_extra_best = std::move(dmds_extra);
                 dmds_extra_unmapped_best = std::move(dmds_extra_unmapped);
