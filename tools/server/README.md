@@ -1371,6 +1371,8 @@ Counts include draft tokens that were later rejected, so with speculative decodi
 
 `filename`: Name of the file to restore the slot's prompt cache from. The file should be located in the directory specified by the `--slot-save-path` server parameter.
 
+A save also writes `<filename>.id`, which names the model, the LoRA adapters and the control vector of the server. A file that was saved with others is refused (status 400) and the slot keeps its chat. A file without it, saved by an older version, is restored with a warning in the server log.
+
 **Response format**
 
 ```json
