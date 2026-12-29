@@ -611,12 +611,13 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
-# layers without a cache of their own take the output rows of a batch only: same logits as with all rows, one-bit masks as F16 masks
+# a pooling type that does not exist (-1 in older saved files) counts as not set; ergo is refused by name
 llama_build(test-pooling-unset.cpp)
 add_dependencies(test-pooling-unset test-llama-archs) # the generate-models fixture runs it
 llama_test(test-pooling-unset LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")
 set_tests_properties(test-pooling-unset PROPERTIES FIXTURES_REQUIRED generate-models)
 
+# layers without a cache of their own take the output rows of a batch only: same logits as with all rows, one-bit masks as F16 masks
 llama_build(test-prune-shared.cpp)
 add_dependencies(test-prune-shared test-llama-archs) # the generate-models fixture runs it
 llama_test(test-prune-shared LABEL main ARGS -m "${MODEL_DIR}/gemma4-dense.gguf")

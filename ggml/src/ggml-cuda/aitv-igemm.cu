@@ -1,5 +1,5 @@
 // Predecoded-fragment 128x128 8-warp 3-stage cp.async IGEMM prefill for AIT4V_U2_512 (F_BITS=2) and
-// AIT5V_U2_512 (F_BITS=3) on Ampere SM 8.0 / 8.6, N >= 512.
+// AIT5V_U2_512 (F_BITS=3) on Ampere SM 8.0 / 8.6.
 //
 // Two kernels per balanced M-strip (capped at 48 MiB pool scratch):
 //   1. k_aitv_decode: 1 warp per (slab, 128-K chunk), decodes the coarse+fine vernier weights once into
@@ -7,11 +7,14 @@
 //      k_aitv_verify_imma (a0 = row g lo, a1 = row g+8 lo, a2 = row g hi, a3 = row g+8 hi).
 //   2. k_aitv_igemm: CTA 128 rows x 128 tokens, 8 warps (2 M x 4 N), warp tile 64 x 32
 //      (16 m16n8k32.u8.s8 IMMAs per kg step, 64 IMMAs per chunk), 3-stage cp.async ring of predecoded
-//      A fragments + FP16 scales + XOR-swizzled transposed natural-order Xq (99,072 B <= 101,376 B),
-//      B fragments via ldmatrix.x4. Per-chunk FP32 epilogue with the factored centre charged once per H256 half:
-//        acc += wsc * fmaf(float(p), x_d, (kc even) ? x_s * -centre : 0)
+//      A fragments + XOR-swizzled transposed natural-order Xq, plus a 2-stage buffer of FP16 scales
+//      and per-H256 Xd / Xs (100,864 B <= 101,376 B), B fragments via ldmatrix.x4.
+//      Per-H256 (256-K) FP32 epilogue: 256 elems, q <= 236 (AIT4V <= 228), |Xq| <= 127
+//      => |p| <= 7,672,832 < 2^23 < 2^24 (no int32 overflow; (float) p is bit-exact in FP32).
+//        acc = fmaf(wsc, fmaf((float) p, xd, xs * -centre), acc)
 //
 // Default ON on >= 20 GiB cards; kill switch GGML_CUDA_AITV_IGEMM=0, =1 forces on smaller cards.
+// GGML_CUDA_AITV_IGEMM_MIN_N overrides the default N cutoff (default 257, measured RTX 3090 crossover).
 
 #include "aitv-igemm.cuh"
 #include "ggml-ait5v.h"
@@ -36,10 +39,11 @@ constexpr int WN       = BN / 32;   // 4 warps along N
 constexpr int THREADS  = (SLABS / MT) * WN * 32; // 256
 constexpr int STAGES   = 3;
 constexpr int A_BYTES  = SLABS * 2048; // 16,384 B
-constexpr int SC_BYTES = SLABS * 32;   //    256 B
 constexpr int X_BYTES  = BN * 128;     // 16,384 B
-constexpr int SB       = A_BYTES + SC_BYTES + X_BYTES; // 33,024 B
-constexpr int SMEM_B   = STAGES * SB;  // 99,072 B <= 101,376 B on SM 8.6
+constexpr int SB       = A_BYTES + X_BYTES; // 32,768 B
+constexpr int SC_D     = SLABS * 32;        //    256 B (FP16 row scales)
+constexpr int SC_BYTES = SC_D + 2 * BN * 4; //  1,280 B (scales + H256 Xd, Xs)
+constexpr int SMEM_B   = STAGES * SB + 2 * SC_BYTES; // 100,864 B <= 101,376 B on SM 8.6
 static_assert(SMEM_B <= 101376, "AITV IGEMM exceeds SM 8.6 dynamic SMEM");
 
 constexpr int CW_OFF = AIT5V_SCALE_BYTES;                      // 32
@@ -78,6 +82,16 @@ static __device__ __forceinline__ void cp_async16(void * dst, const void * src, 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(sa), "l"(src), "r"(ok ? 16 : 0) : "memory");
+#else
+    (void) dst; (void) src; (void) ok;
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __device__ __forceinline__ void cp_async4(void * dst, const void * src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(sa), "l"(src), "r"(ok ? 4 : 0) : "memory");
 #else
     (void) dst; (void) src; (void) ok;
     NO_DEVICE_CODE;
@@ -261,9 +275,11 @@ k_aitv_igemm(
         x_src[r] = Xq + (x_ok[r] ? (int64_t) (n0 + c) * K : 0) + (tid & 7) * 16;
     }
     const int a_dst = (tid >> 7) * 2048 + (tid & 127) * 16;
-    const int x_dst = A_BYTES + SC_BYTES + (tid >> 3) * 128 + (((tid & 7) ^ ((tid >> 3) & 7)) * 16);
+    const int x_dst = A_BYTES + (tid >> 3) * 128 + (((tid & 7) ^ ((tid >> 3) & 7)) * 16);
     const bool sc_ok = tid < SLABS * 2 && (slab0 + (tid >> 1)) < nslab;
     const uint8_t * sc_src = W + (sc_ok ? (int64_t) (slab0 + (tid >> 1)) * slab_stride : 0) + (tid & 1) * 16;
+    const int xds_c = tid & (BN - 1);
+    const bool xds_ok = (n0 + xds_c) < N;
 
     auto load_stage = [&](int kc) {
         uint8_t * st = smem + (kc % STAGES) * SB;
@@ -275,18 +291,31 @@ k_aitv_igemm(
         for (int r = 0; r < XR; ++r) {
             cp_async16(st + x_dst + r * THREADS * 16, x_src[r] + kc * 128, x_ok[r]);
         }
-        if (tid < SLABS * 2) {
-            cp_async16(st + A_BYTES + tid * 16, sc_src + (int64_t) (kc >> 2) * BLK_B, sc_ok);
+        if ((kc & 1) == 0) {
+            const int h = kc >> 1;
+            uint8_t * sc = smem + STAGES * SB + (h & 1) * SC_BYTES;
+            if (tid < SLABS * 2) {
+                cp_async16(sc + tid * 16, sc_src + (int64_t) (kc >> 2) * BLK_B, sc_ok);
+            }
+            if (tid < BN) {
+                cp_async4(sc + SC_D + xds_c * 4, xds_ok ? Xd + (int64_t) (n0 + xds_c) * n_h256 + h : Xd, xds_ok);
+            } else {
+                cp_async4(sc + SC_D + BN * 4 + xds_c * 4, xds_ok ? Xs + (int64_t) (n0 + xds_c) * n_h256 + h : Xs, xds_ok);
+            }
         }
     };
 
+    int   p[MT][4][4];
     float acc[MT][4][4];
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[mt][nt][i] = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+                p[mt][nt][i]   = 0;
+                acc[mt][nt][i] = 0.0f;
+            }
 
 #pragma unroll
     for (int s = 0; s < STAGES - 1; ++s) {
@@ -300,14 +329,14 @@ k_aitv_igemm(
     const int lm_row = lane & 7;
     const int lm_mat = lane >> 3;
 
+    // K % 512 == 0 => nk % 4 == 0 (always even), so every H256 half spans (kc even, kc odd).
     for (int kc = 0; kc < nk; ++kc) {
         cp_async_wait<STAGES - 2>();
         __syncthreads();
 
         const uint8_t * st = smem + (kc % STAGES) * SB;
         const uint4   * sa = (const uint4 *) st + wm * MT * 128;
-        const half    * sd = (const half *) (st + A_BYTES) + wm * MT * 16;
-        const uint8_t * sx = st + A_BYTES + SC_BYTES;
+        const uint8_t * sx = st + A_BYTES;
 
         // xb[nt][j] = u32 word t of 16 B chunk j (k = 16 j + 4 t) for token column g of n-tile nt
         uint32_t xb[4][8];
@@ -318,35 +347,15 @@ k_aitv_igemm(
             ldmatrix_x4(xb[nt][4], xb[nt][5], xb[nt][6], xb[nt][7], col + (((lm_mat + 4) ^ lm_row) * 16));
         }
 
-        // Factored centre charged once per H256 half (on its first 128-K chunk)
-        const int  h_idx  = kc >> 1;
-        const bool c_once = (kc & 1) == 0;
-        float xd[4][2];
-        float ct[4][2];
-#pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-#pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                const int col = n0 + wn * 32 + nt * 8 + 2 * t + j;
-                const bool ok = col < N;
-                xd[nt][j] = ok ? __ldg(Xd + (int64_t) col * n_h256 + h_idx) : 0.0f;
-                ct[nt][j] = (ok && c_once) ? __ldg(Xs + (int64_t) col * n_h256 + h_idx) * NEG_C : 0.0f;
-            }
-        }
-
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
-            int p[4][4];
-#pragma unroll
-            for (int nt = 0; nt < 4; ++nt)
-                p[nt][0] = p[nt][1] = p[nt][2] = p[nt][3] = 0;
 #pragma unroll
             for (int kg = 0; kg < 4; ++kg) {
                 const uint4 v = sa[mt * 128 + kg * 32 + lane];
                 const uint32_t a[4] = { v.x, v.y, v.z, v.w };
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
-                    mma_u8s8(p[nt], a, xb[nt][2 * kg], xb[nt][2 * kg + 1]);
+                    mma_u8s8(p[mt][nt], a, xb[nt][2 * kg], xb[nt][2 * kg + 1]);
                 }
             }
             if (mt == 0) {
@@ -355,14 +364,35 @@ k_aitv_igemm(
                 }
                 cp_async_commit();
             }
-            const float wsc0 = __half2float(sd[mt * 16 + g]);
-            const float wsc1 = __half2float(sd[mt * 16 + g + 8]);
+        }
+
+        if (kc & 1) {
+            // End of H256 (kc >> 1): 256 elems, q <= 236, |Xq| <= 127 => |p| <= 7,672,832 < 2^23 < 2^24.
+            // Plain (float) p is bit-exact in FP32 and zero int32 overflow is possible.
+            const uint8_t * sc  = smem + STAGES * SB + ((kc >> 1) & 1) * SC_BYTES;
+            const half    * sd  = (const half *) sc + wm * MT * 16;
+            const float   * sxd = (const float *) (sc + SC_D);
+            const float   * sxs = sxd + BN;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
-                acc[mt][nt][0] += wsc0 * __fmaf_rn((float) p[nt][0], xd[nt][0], ct[nt][0]);
-                acc[mt][nt][1] += wsc0 * __fmaf_rn((float) p[nt][1], xd[nt][1], ct[nt][1]);
-                acc[mt][nt][2] += wsc1 * __fmaf_rn((float) p[nt][2], xd[nt][0], ct[nt][0]);
-                acc[mt][nt][3] += wsc1 * __fmaf_rn((float) p[nt][3], xd[nt][1], ct[nt][1]);
+                const int c = wn * 32 + nt * 8 + 2 * t;
+                const float xd0 = sxd[c];
+                const float xd1 = sxd[c + 1];
+                const float xs0 = sxs[c] * NEG_C;
+                const float xs1 = sxs[c + 1] * NEG_C;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const float wsc0 = __half2float(sd[mt * 16 + g]);
+                    const float wsc1 = __half2float(sd[mt * 16 + g + 8]);
+                    acc[mt][nt][0] = fmaf(wsc0, fmaf((float) p[mt][nt][0], xd0, xs0), acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(wsc0, fmaf((float) p[mt][nt][1], xd1, xs1), acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(wsc1, fmaf((float) p[mt][nt][2], xd0, xs0), acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(wsc1, fmaf((float) p[mt][nt][3], xd1, xs1), acc[mt][nt][3]);
+                    p[mt][nt][0] = 0;
+                    p[mt][nt][1] = 0;
+                    p[mt][nt][2] = 0;
+                    p[mt][nt][3] = 0;
+                }
             }
         }
     }
@@ -487,6 +517,17 @@ static int env_mode() {
     return v;
 }
 
+static int env_min_n() {
+    static const int v = []() {
+        const char * e = std::getenv("GGML_CUDA_AITV_IGEMM_MIN_N");
+        if (e != nullptr && e[0] != '\0') {
+            return (int) std::max<long long>(1LL, std::min<long long>(65536LL, std::strtoll(e, nullptr, 10)));
+        }
+        return 257;
+    }();
+    return v;
+}
+
 static bool vram_ok(int device) {
     static std::atomic<int> cache[GGML_CUDA_MAX_DEVICES];
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -520,7 +561,7 @@ bool ggml_cuda_aitv_igemm_try(
         cudaStream_t stream) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int mode = aitv_ig::env_mode();
-    if (mode == 0 || N < 512) {
+    if (mode == 0 || N < aitv_ig::env_min_n()) {
         return false;
     }
     if (!aitv_ig::shape_ok(w_type, W, Xq, Xd, Xs, Y, M, N, K, ldy)) {
