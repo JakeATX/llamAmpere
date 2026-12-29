@@ -72,6 +72,11 @@ static const char * server_setup_draft_device(const llama_context * ctx) {
         for (const auto * t : {layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps}) {
             cpu |= t && t->buffer && ggml_backend_buffer_is_host(t->buffer);
         }
+        for (int b = 0; b < layer.bucket_count(); ++b) { // hot and cold experts, or tiers
+            for (const auto * t : {layer.bucket_gate(b), layer.bucket_up(b), layer.bucket_down(b), layer.bucket_gate_up(b)}) {
+                cpu |= t && t->buffer && ggml_backend_buffer_is_host(t->buffer);
+            }
+        }
     }
     return gpu ? (cpu ? "mixed" : "GPU") : "CPU";
 }
