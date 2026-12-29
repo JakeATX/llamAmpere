@@ -13975,7 +13975,9 @@ private:
                         // Several users in one sliding-window cache: what this prompt does not keep leaves the cache now, not when the
                         // slot gets its turn. Until then the old end counts as the newest position, the farthest position the next
                         // token needs looks expired, and another slot may take its cell. A refused cut is dealt with below.
-                        // (SJ-KVaRN keeps a window per sequence; a recurrent state goes back only at the slot's turn.)
+                        // SJ-KVaRN keeps a window per sequence; with LLAMA_INKKV_SWA_SHARED=1 (off) it shares one, not covered here.
+                        // Not covered either: an F16 target with an SJ-KVaRN drafter, and recurrent and hybrid models, whose
+                        // state is not cut here.
                         // LLAMA_SWA_EARLY_CUT=0 = as before
                         static const bool early_cut = [] {
                             const char * e = getenv("LLAMA_SWA_EARLY_CUT");
