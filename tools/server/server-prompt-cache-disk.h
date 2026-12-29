@@ -73,6 +73,10 @@ inline bool server_prompt_disk_timing() {
 
 std::string server_prompt_cache_file_identity(const std::string & path, int split_count = 1);
 
+// The control vectors that the stored states were computed with: file, strength, mode and layer range (as resolved when the
+// model was loaded). "" without a vector.
+std::string server_prompt_cache_cvec_key(const common_params & params);
+
 std::string server_prompt_cache_routing_key(
         const common_moe_cache_params & params);
 
