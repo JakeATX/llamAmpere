@@ -3828,6 +3828,12 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         if (flat && ggml_is_contiguous(ids) && ids->ne[2] == 1 && ids->ne[3] == 1) {
             s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, w_s, 1, n_expert), ggml_reshape_1d(ctx0, ids, ggml_nelements(ids)));
             s = ggml_reshape_3d(ctx0, s, 1, ids->ne[0], ids->ne[1]);
+            static std::atomic<int> told{-1};
+            const int epoch = ggml_log_once_epoch(); // not used up by the graphs of a muted fit probe
+            if (told.exchange(epoch) != epoch) {
+                LLAMA_LOG_WARN("[MOE_SCALE_IDS] the scales of the selected experts are read with one list of ids (first: %s, %d of %d experts, %d tokens); "
+                        "LLAMA_MOE_SCALE_IDS=0 turns it off\n", w_s->name, (int) ids->ne[0], (int) n_expert, (int) n_tokens);
+            }
         } else {
             s = ggml_reshape_3d(ctx0, w_s, 1, n_expert, 1);
             s = ggml_repeat_4d(ctx0, s, 1, n_expert, n_tokens, 1);
