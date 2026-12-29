@@ -1485,6 +1485,22 @@ std::string llama_lsa_check_streams(uint32_t n_seq_max) {
     return {};
 }
 
+std::string llama_lsa_shared_hint(uint32_t n_seq_max) {
+    const auto & c = llama_lsa_cfg();
+    if (c.mode == llama_lsa_config::OFF || c.multi || n_seq_max < 2) {
+        return {};
+    }
+    // the settings llama_lsa_check_cache refuses beside LLAMA_LSA_MULTI
+    std::string off;
+    off += c.packed && !c.blk_list ? " LLAMA_LSA_PACKED"      : "";
+    off += c.blk_list              ? " LLAMA_LSA_BLKLIST"     : "";
+    off += c.spec_recall           ? " LLAMA_LSA_SPEC_RECALL" : "";
+    off += c.j3 && !c.j3_lead      ? " LLAMA_LSA_J3"          : "";
+    return "sparse attention works only while a single user is active: " + std::to_string(n_seq_max) +
+        " sequences share one index, and as soon as a second one takes a step all run dense until a chat starts anew. "
+        "LLAMA_LSA_MULTI=1 gives each its own index" + (off.empty() ? std::string() : " (not together with" + off + ")");
+}
+
 const void * llama_lsa_ctx() {
     return g_lsa_ctx;
 }

@@ -92,6 +92,16 @@ static int exercise(const std::string & dir, const std::string & mode) {
         assert(!llama_lsa_check_cache(0, 0, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16).empty());
         return 0;
     }
+    if (mode == "shared" || mode == "shared_packed") {
+        // several sequences on the one set of caches: said at start, with the way out and what stands in its way
+        setenv("LLAMA_LSA_MULTI", "0", 1);
+        setenv("LLAMA_LSA_PACKED", mode == "shared_packed" ? "1" : "0", 1);
+        const std::string two = llama_lsa_shared_hint(2);
+        assert(two.find("single user") != std::string::npos && two.find("LLAMA_LSA_MULTI=1") != std::string::npos);
+        assert((two.find("LLAMA_LSA_PACKED") != std::string::npos) == (mode == "shared_packed"));
+        assert(llama_lsa_shared_hint(1).empty());
+        return 0;
+    }
     if (mode == "batch_alone") {
         setenv("LLAMA_LSA_MULTI", "0", 1); // the batched chain is a mode of LLAMA_LSA_MULTI: alone it stays off
         setenv("LLAMA_LSA_MULTI_BATCH", "1", 1);
@@ -193,6 +203,7 @@ static int exercise(const std::string & dir, const std::string & mode) {
         assert(llama_lsa_stream_of(0) == 0 && llama_lsa_stream_of(63) == 63);
         assert(llama_lsa_stream_of(64) == -1 && llama_lsa_stream_of(-1) == -1);
         assert(llama_lsa_check_streams(64).empty() && !llama_lsa_check_streams(65).empty());
+        assert(llama_lsa_shared_hint(4).empty()); // each has its own index
         return 0;
     }
     if (mode == "lead" || mode == "lead_off") {
@@ -306,7 +317,7 @@ int main(int argc, char ** argv) {
     char dir[] = "/tmp/test-lsa-multi-XXXXXX";
     assert(mkdtemp(dir));
     make_map(std::string(dir) + "/a.gguf");
-    for (const char * mode : { "multi", "off", "refuse", "accept", "lead", "lead_off", "spec", "batch", "batch_alone", "reuse1", "reuse_alone", "reuse1_res", "reuse2_res" }) {
+    for (const char * mode : { "multi", "off", "refuse", "accept", "lead", "lead_off", "spec", "batch", "batch_alone", "shared", "shared_packed", "reuse1", "reuse_alone", "reuse1_res", "reuse2_res" }) {
         const pid_t pid = fork();
         assert(pid >= 0);
         if (pid == 0) { execl(argv[0], argv[0], dir, mode, (char *) nullptr); _exit(127); }
