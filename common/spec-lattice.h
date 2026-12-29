@@ -42,6 +42,38 @@ struct common_lattice_cost {
     uint32_t              draft_ema_count = 0;
     uint32_t              cold_skips      = 0;
 
+    // Readings more than 1.4x off a price, all on one side and in a row: how many, and the one nearest to the price.
+    struct far_off {
+        int8_t side = 0; // 1 = above the price, -1 = below, 0 = none waiting
+        int8_t n = 0;
+        float  closest = 0.0f;
+    };
+    std::vector<far_off>  held;                 // per pts entry
+    far_off               held_draft;
+
+    // One reading. More than 1.4x off the price it only waits; when n_up (above) or 2 (below) of them come in a row, the
+    // price moves to the nearest of them. So a single stall never sets a price, and a wrong price never keeps out the
+    // readings that would correct it. A width that is priced too high is not used, so not read again: it takes 3.
+    void learn(float & price, uint32_t & count, far_off & w, float obs, int8_t n_up) const {
+        const int8_t side = obs > 1.4f * price ? 1 : 1.4f * obs < price ? -1 : 0;
+        if (side == 0) {
+            w     = {};
+            price = count == 0 ? obs : (1.0f - ema_alpha) * price + ema_alpha * obs;
+            count++;
+            return;
+        }
+        if (w.side != side) {
+            w = { side, 0, obs };
+        }
+        w.n++;
+        w.closest = side > 0 ? std::min(w.closest, obs) : std::max(w.closest, obs);
+        if (w.n >= (side > 0 ? n_up : 2)) {
+            price = w.closest;
+            w     = {};
+            count++;
+        }
+    }
+
     void observe(int32_t verify_rows, float obs_verify_ms, float obs_draft_ms = -1.0f) {
         if (!ema_enabled) {
             return;
@@ -64,6 +96,7 @@ struct common_lattice_cost {
                 }
                 pts = std::move(dense);
                 ema_count.assign(pts.size(), 0);
+                held.assign(pts.size(), far_off{});
                 ema_seeded = true;
             } else if (pts.size() < (size_t) verify_rows) {
                 const float tail = pts.empty() ? obs_verify_ms : pts.back().second;
@@ -71,6 +104,7 @@ struct common_lattice_cost {
                 for (int32_t r = start_r; r <= verify_rows; ++r) {
                     pts.emplace_back(r, tail);
                     ema_count.push_back(0);
+                    held.push_back(far_off{});
                 }
             }
             size_t idx = pts.size();
@@ -91,20 +125,18 @@ struct common_lattice_cost {
                         prev = obs_verify_ms;
                         cnt  = 1;
                     }
-                } else if (cnt < 3 || (obs_verify_ms <= 5.0f * prev && obs_verify_ms >= 0.2f * prev)) {
-                    prev = (1.0f - ema_alpha) * prev + ema_alpha * obs_verify_ms;
-                    cnt++;
+                } else {
+                    learn(prev, cnt, held[idx], obs_verify_ms, 3);
                 }
             }
         }
         if (std::isfinite(obs_draft_ms) && obs_draft_ms > 0.05f && obs_draft_ms < 1000.0f) {
-            if (draft_ema_count == 0) {
-                draft_ms = obs_draft_ms;
+            if (draft_ema_count == 0 && obs_draft_ms <= draft_ms) {
+                draft_ms        = obs_draft_ms; // below the prior: no stall
                 draft_ema_count = 1;
-            } else if (draft_ema_count < 3 ||
-                    (obs_draft_ms <= 5.0f * draft_ms && obs_draft_ms >= 0.2f * draft_ms)) {
-                draft_ms = (1.0f - ema_alpha) * draft_ms + ema_alpha * obs_draft_ms;
-                draft_ema_count++;
+                held_draft       = {};
+            } else {
+                learn(draft_ms, draft_ema_count, held_draft, obs_draft_ms, 2); // the first draft is often a slow one
             }
         }
     }

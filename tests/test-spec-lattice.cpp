@@ -706,14 +706,80 @@ static void test_cost_ema() {
     CHECK(std::fabs(c.verify_ms(1) - 12.4f) < 1e-3f, "unobserved width scaled proportionally");
     CHECK(std::fabs(c.draft_ms - 2.5f) < 1e-4f, "first draft_ms exact");
 
-    // EMA updates converge smoothly and reject >5x stalls after 3 observations
-    c.observe(8, 28.2f, 4.5f); // obs 2 (alpha=0.2): 0.8*18.2 + 0.2*28.2 = 20.2
-    CHECK(std::fabs(c.verify_ms(8) - 20.2f) < 1e-3f, "ema step 2");
+    // EMA updates converge smoothly and hold back a single reading more than 1.4x off
+    c.observe(8, 23.2f, 3.0f); // obs 2 (alpha=0.2): 0.8*18.2 + 0.2*23.2 = 19.2
+    CHECK(std::fabs(c.verify_ms(8) - 19.2f) < 1e-3f, "ema step 2");
+    c.observe(8, 29.8f, 4.5f); // 1.55x and 1.7x off: waits
+    CHECK(std::fabs(c.verify_ms(8) - 19.2f) < 1e-3f && std::fabs(c.draft_ms - 2.6f) < 1e-3f, "a far reading waits");
     c.observe(8, 20.2f, 2.5f); // obs 3
     const float v8_pre_spike = c.verify_ms(8);
     const float d_pre_spike  = c.draft_ms;
     c.observe(8, 500.0f, 200.0f); // extreme stall rejected
     CHECK(c.verify_ms(8) == v8_pre_spike && c.draft_ms == d_pre_spike, "ema outlier rejected");
+}
+
+// one stalled round must not set a price, and a price must follow when the card really is slower or faster
+static void test_cost_stall() {
+    const char * prior = "1:22.0,2:24.0,8:24.8,12:27.4,16:29.0";
+    const auto fresh = [&]() {
+        common_lattice_cost c;
+        CHECK(common_lattice_cost::parse(prior, c), "parse prior");
+        c.draft_ms    = 2.8f;
+        c.ema_enabled = true;
+        return c;
+    };
+    // the first draft of a server takes 21x as long: the price must reach the real 2.9 ms
+    common_lattice_cost c = fresh();
+    c.observe(8, 24.8f, 60.9f);
+    for (int i = 0; i < 20; ++i) {
+        c.observe(8, 24.8f, 2.9f);
+    }
+    CHECK(std::fabs(c.draft_ms - 2.9f) < 0.05f, "draft price after a slow first draft: %f", c.draft_ms);
+
+    // one reading of 3x at 8 rows: the price of 8 rows, and with it the planned draft length, stays
+    const float a[7] = { 0.9f, 0.85f, 0.8f, 0.8f, 0.8f, 0.8f, 0.8f };
+    const int32_t len = common_lattice_best_len(a, 7, 0, c);
+    CHECK(len == 7, "planned length before the stall: %d", len);
+    c.observe(8, 74.4f, 2.9f);
+    CHECK(std::fabs(c.verify_ms(8) - 24.8f) < 0.5f, "price of 8 rows after one stall: %f", c.verify_ms(8));
+    CHECK(common_lattice_best_len(a, 7, 0, c) == len, "planned length after the stall");
+    c.observe(8, 24.8f, 2.9f);
+    c.observe(8, 74.4f, 2.9f); // two stalls with a normal reading between them
+    CHECK(std::fabs(c.verify_ms(8) - 24.8f) < 0.5f, "price of 8 rows after two separate stalls: %f", c.verify_ms(8));
+
+    // a stall of two rounds, equal or not, does not raise the price of a width
+    c.observe(8, 24.8f, 2.9f);
+    c.observe(8, 74.4f, 2.9f);
+    c.observe(8, 74.4f, 2.9f);
+    c.observe(8, 24.8f, 2.9f);
+    CHECK(std::fabs(c.verify_ms(8) - 24.8f) < 0.5f, "price of 8 rows after a stall of two rounds: %f", c.verify_ms(8));
+
+    // a real change: three readings in a row move a width's price up, two the draft price and any price down
+    c.observe(8, 60.0f, 8.0f);
+    c.observe(8, 900.0f, 90.0f); // the nearest one counts
+    CHECK(c.draft_ms == 8.0f, "draft price moves to the nearest far reading: %f", c.draft_ms);
+    c.observe(8, 61.0f, 8.0f);
+    CHECK(c.verify_ms(8) == 60.0f && c.draft_ms == 8.0f, "prices follow a slower card: %f %f", c.verify_ms(8), c.draft_ms);
+    c.observe(8, 25.0f, 2.9f);
+    c.observe(8, 25.0f, 2.9f);
+    CHECK(c.verify_ms(8) == 25.0f && c.draft_ms == 2.9f, "prices follow a faster card: %f %f", c.verify_ms(8), c.draft_ms);
+
+    // two slow drafts with the first normal one, below the prior, between them
+    c = fresh();
+    c.observe(8, 24.8f, 60.9f);
+    c.observe(8, 24.8f, 2.7f);
+    c.observe(8, 24.8f, 60.0f);
+    CHECK(c.draft_ms == 2.7f, "a slow draft after the first normal one waits: %f", c.draft_ms);
+
+    // the curve grows past 16 rows while a reading waits: it still counts for its own width, and for no other
+    c.observe(8, 74.4f, 2.7f);
+    c.observe(24, 40.0f, 2.7f);
+    c.observe(24, 40.0f, 2.7f);
+    const float v24 = c.verify_ms(24);
+    c.observe(8, 74.4f, 2.7f);
+    CHECK(c.pts.size() == 24 && std::fabs(c.verify_ms(8) - 24.8f) < 0.5f && c.verify_ms(24) == v24, "grown curve, two far readings");
+    c.observe(8, 74.4f, 2.7f);
+    CHECK(c.verify_ms(8) == 74.4f && c.verify_ms(24) == v24, "grown curve, third far reading: %f", c.verify_ms(8));
 }
 
 int main() {
@@ -724,6 +790,7 @@ int main() {
     test_planner_walk();
     test_dspine_adapt();
     test_cost_ema();
+    test_cost_stall();
     test_exactness();
     test_mb();
     if (n_fail) {
