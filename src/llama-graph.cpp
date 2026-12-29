@@ -7574,9 +7574,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        // with cparams.kq_mask_packed_prompt alone this mask stays F16, as measured
-        const bool iswa_sj_prefill_packed = is_iswa && cparams.kq_mask_packed && mctx_cur->is_sj_kvarn() && !mctx_cur->is_sj_kvarn_swa() &&
-                ubatch.n_tokens > (uint32_t) llama_lsa_cfg().max_rows;
+        // The layers without a window beside an SJ-KVaRN cache: prompt batches with cparams.kq_mask_packed; else (kq_mask_packed_window) only pairs of 128-wide heads,
+        // whose prompt kernels read the bits
+        const bool iswa_sj_prefill_packed = is_iswa && mctx_cur->is_sj_kvarn() && !mctx_cur->is_sj_kvarn_swa() &&
+                (cparams.kq_mask_packed ? ubatch.n_tokens > (uint32_t) llama_lsa_cfg().max_rows : cparams.kq_mask_packed_window && mctx_cur->sj_kvarn_pair128());
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams,
                 /*allow_packed=*/!is_iswa || iswa_sj_prefill_packed);
     }

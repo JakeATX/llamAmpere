@@ -154,7 +154,9 @@ static size_t fattn_sj_kvarn_prefill_budget() {
 // default budget the scratch may grow to what one head and its partial sums need, up to this cap (one head: about 290K cells, 256 wide, 2048
 // queries). Deterministic per device (total VRAM, never free VRAM): on cards under 20 GiB, with GGML_SJKVARN_PREFILL_MIB set, or with
 // LLAMA_DEFAULTS=legacy the cap is 0 (off: KV chunks). GGML_SJKVARN_PREFILL_SOLO_MIB=<MiB> sets it on any card (0 = off).
-static size_t fattn_sj_kvarn_prefill_solo_cap(const int device) {
+// Pairs of 128-wide heads with a mask of one bit per cell: up to the F16 rows of one pair (n_kv KiB) or 800 MiB, which also hold the int8 keys of a million cells
+// (inksjd128.cu). An F16 mask of 1,024 rows would take twice that at any length
+static size_t fattn_sj_kvarn_prefill_solo_cap(const int device, const ggml_tensor * dst) {
     static const long env = [] {
         const char * value = getenv("GGML_SJKVARN_PREFILL_SOLO_MIB");
         if (value == nullptr || *value == '\0') {
@@ -180,7 +182,9 @@ static size_t fattn_sj_kvarn_prefill_solo_cap(const int device) {
         return v;
     }();
     const bool big = device >= 0 && device < GGML_CUDA_MAX_DEVICES && vram[device] >= (size_t(20) << 30);
-    return auto_on && big ? size_t(384) << 20 : 0;
+    const bool pair_bits = dst->src[3] != nullptr && ggml_flash_attn_ext_mask_packed(dst->src[3]) && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst);
+    const size_t pair = pair_bits ? std::min<size_t>(size_t(ggml_get_op_params_i32(dst, 6)) << 10, size_t(800) << 20) : 0;
+    return auto_on && big ? std::max(size_t(384) << 20, pair) : 0;
 }
 
 // [TRPF] 2/3-bit trellis bodies (3/3, 3/2, 2/2 with body type I16) take the same expand-once path: the body records are
@@ -359,7 +363,7 @@ static fattn_sj_kvarn_prefill_plan fattn_sj_kvarn_prefill_make_plan(const int de
     const size_t i8qk_bytes_per_head = i8qk ? kv_elements_per_head : 0; // int8 K
     if (!trellis && budget > 0) {
         // the reserve covers every shorter n_kv of the context too: past the limit it stays at the limit
-        const size_t one_head = kv_bytes_per_head + output_bytes_per_head + i8qk_bytes_per_head + 256, limit = fattn_sj_kvarn_prefill_solo_cap(device);
+        const size_t one_head = kv_bytes_per_head + output_bytes_per_head + i8qk_bytes_per_head + 256, limit = fattn_sj_kvarn_prefill_solo_cap(device, dst);
         // the query heads of one KV head fill the card poorly: with room for up to 5 sets of partial sums their rows are split by keys
         const size_t parts = i8qk ? 5*size_t(Q->ne[1])*gqa*(256*sizeof(float) + sizeof(float2)) + 128 : 0;
         p.reserve = std::max(budget, std::min(one_head + parts, limit));
