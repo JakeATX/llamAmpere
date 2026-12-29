@@ -1237,6 +1237,7 @@ llama_build_and_test(test-moe-expert-keep.cpp) # [#215/#217] CPU-only expert kee
 llama_build_and_test(test-decode-phase.cpp)     # one-shot decode tag gates the #217 trunk keep map
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
     llama_build_and_test(test-fit-extra.cpp)
+    llama_build_and_test(test-fit-placement.cpp) # where a start puts the experts and the draft layer, on a test card (no GPU, no model)
 endif()
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)

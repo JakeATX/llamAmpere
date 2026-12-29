@@ -1,0 +1,448 @@
+// Where a server start puts the layers of a mixture-of-experts model that has its own draft layer, on cards of 8 to 24 GB, without a GPU.
+//
+// Each case is a whole start up to the loaded model: arguments, card preset, drafter default, every memory fit, loader. The card is a device of
+// this test that reports a memory size and holds nothing; the model is a file with the names, types and sizes of a released one and no data.
+// A draft layer in system memory makes every draft step several times slower, so:
+//   (1) every tensor of the draft layer is on the card, or the start says why it is not (or why there is no drafter);
+//   (2) a card preset keeps its context on 8 to 12 GB: the expert cache gives way, then the draft layer;
+//   (3) experts leave the card in whole layers, the count of tensors is that of the layers, and both are what the start printed.
+// Each case runs in its own process: a start leaves settings in the environment.
+//
+//   test-fit-placement          the standing set: each card size, each preset, each kind of file, one and four users
+//   test-fit-placement --all    every combination, with every result (many minutes)
+//   test-fit-placement --write <folder>                        only the model files
+//   test-fit-placement --start <total MiB> <used MiB> <args>   one start, with its whole log
+#ifdef _WIN32
+int main() { return 0; } // calls internals that the DLLs do not export
+#else
+#include "../ggml/src/ggml-backend-impl.h"
+#include "../src/llama-model.h"
+#include "arg.h"
+#include "common.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
+#include "log.h"
+#include "spec-defaults.h"
+#include "test-fit-placement-models.h"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+// ---- the card
+
+static size_t              card_total = 0;
+static size_t              card_free  = 0;
+static ggml_backend_device card_dev;
+static ggml_backend_reg    card_reg;
+
+static ggml_backend_buffer_t card_alloc(ggml_backend_buffer_type_t buft, size_t size) {
+    void * data = std::aligned_alloc(256, GGML_PAD(size + 256, 256));
+    if (data == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_i i = {};
+    i.free_buffer   = [](ggml_backend_buffer_t b) { std::free(b->context); };
+    i.get_base      = [](ggml_backend_buffer_t b) { return b->context; };
+    i.memset_tensor = [](ggml_backend_buffer_t, ggml_tensor * t, uint8_t v, size_t o, size_t s) { memset((char *) t->data + o, v, s); };
+    i.set_tensor    = [](ggml_backend_buffer_t, ggml_tensor * t, const void * d, size_t o, size_t s) { memcpy((char *) t->data + o, d, s); };
+    i.get_tensor    = [](ggml_backend_buffer_t, const ggml_tensor * t, void * d, size_t o, size_t s) { memcpy(d, (const char *) t->data + o, s); };
+    i.clear         = [](ggml_backend_buffer_t, uint8_t) {};
+    return ggml_backend_buffer_init(buft, i, data, size);
+}
+
+static size_t card_align(ggml_backend_buffer_type_t) { return 256; }
+static bool   card_is_host(ggml_backend_buffer_type_t) { return false; }
+
+static ggml_backend_buffer_type card_buft = {
+    { [](ggml_backend_buffer_type_t) { return "CUDA0"; }, card_alloc, nullptr, card_align, nullptr, nullptr, nullptr, card_is_host }, &card_dev, nullptr
+};
+
+// The part of a cache with old cells in system memory that stays on the card (--kv-gpu-tokens): counted by its slots, not by the whole tensor
+struct card_paged {
+    ggml_backend_buffer_type buft;
+    size_t   stride;
+    uint32_t slots;
+};
+static ggml_backend_buffer_type_t card_paged_buft(ggml_backend_dev_t dev, size_t stride, uint32_t slots) {
+    static std::map<std::pair<size_t, uint32_t>, card_paged> types;
+    auto & t = types[{ stride, slots }];
+    t.stride = stride;
+    t.slots  = slots;
+    t.buft   = { { [](ggml_backend_buffer_type_t) { return "CUDA_QSA_Resident"; }, card_alloc, nullptr, card_align, nullptr, nullptr, nullptr, card_is_host }, dev, &t };
+    return &t.buft;
+}
+static size_t card_paged_bytes(ggml_backend_buffer_type_t buft, const ggml_tensor * body) {
+    const auto * t = (const card_paged *) buft->context;
+    return std::min<size_t>(t->slots, ggml_nbytes(body)/t->stride)*(t->stride + sizeof(int32_t));
+}
+static size_t card_paged_shared(ggml_backend_buffer_type_t, const ggml_context *) { return 0; }
+
+static ggml_backend_t card_backend(ggml_backend_dev_t dev, const char *) {
+    static ggml_guid guid = { 0x74, 0x65, 0x73, 0x74, 0x63, 0x61, 0x72, 0x64 };
+    ggml_backend_i i = {};
+    i.get_name      = [](ggml_backend_t) { return "CUDA0"; };
+    i.free          = [](ggml_backend_t b) { delete b; };
+    i.graph_compute = [](ggml_backend_t, ggml_cgraph *) { return GGML_STATUS_FAILED; }; // nothing is computed here
+    return new ggml_backend { &guid, i, dev, nullptr };
+}
+
+static void card_register() {
+    auto & r = card_reg.iface;
+    card_reg.api_version = GGML_BACKEND_API_VERSION;
+    r.get_name         = [](ggml_backend_reg_t) { return "CUDA"; };
+    r.get_device_count = [](ggml_backend_reg_t) -> size_t { return 1; };
+    r.get_device       = [](ggml_backend_reg_t, size_t) -> ggml_backend_dev_t { return &card_dev; };
+    r.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+        return !strcmp(name, "ggml_backend_cuda_qsa_resident_buffer_type")  ? (void *) card_paged_buft   :
+               !strcmp(name, "ggml_backend_cuda_qsa_resident_device_bytes") ? (void *) card_paged_bytes  :
+               !strcmp(name, "ggml_backend_cuda_qsa_resident_shared_bytes") ? (void *) card_paged_shared : nullptr;
+    };
+    auto & d = card_dev.iface;
+    d.get_name        = [](ggml_backend_dev_t) { return "CUDA0"; };
+    d.get_description = [](ggml_backend_dev_t) { return "test card"; };
+    d.get_memory      = [](ggml_backend_dev_t, size_t * f, size_t * t) { *f = card_free; *t = card_total; };
+    d.get_type        = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    d.get_props       = [](ggml_backend_dev_t, ggml_backend_dev_props * p) {
+        *p = {};
+        p->name         = "CUDA0";
+        p->description  = "test card";
+        p->type         = GGML_BACKEND_DEVICE_TYPE_GPU;
+        p->memory_free  = card_free;
+        p->memory_total = card_total;
+        p->caps.async   = true;
+    };
+    d.init_backend    = card_backend;
+    d.get_buffer_type = [](ggml_backend_dev_t) -> ggml_backend_buffer_type_t { return &card_buft; };
+    d.supports_op     = [](ggml_backend_dev_t, const ggml_tensor *) { return true; };
+    d.supports_buft   = [](ggml_backend_dev_t dev, ggml_backend_buffer_type_t b) { return b->device == dev; };
+    d.offload_op      = [](ggml_backend_dev_t, const ggml_tensor *) { return false; };
+    card_dev.reg      = &card_reg;
+    ggml_backend_register(&card_reg);
+}
+
+// ---- the model files
+
+static std::vector<std::string> split(const std::string & s, char c) {
+    std::vector<std::string> v;
+    std::stringstream ss(s);
+    for (std::string x; std::getline(ss, x, c); ) {
+        v.push_back(x);
+    }
+    return v;
+}
+
+static void put_array(gguf_context * g, const char * key, const std::string & type, const std::vector<std::string> & x) {
+    std::vector<uint8_t> raw;
+    const auto fill = [&](gguf_type gt, auto conv) {
+        for (const auto & e : x) {
+            const auto y = conv(e);
+            raw.insert(raw.end(), (const uint8_t *) &y, (const uint8_t *) &y + sizeof(y));
+        }
+        gguf_set_arr_data(g, key, gt, raw.data(), x.size());
+    };
+    if      (type == "a_u32")  { fill(GGUF_TYPE_UINT32,  [](const std::string & e) { return (uint32_t) std::stoul(e);  }); }
+    else if (type == "a_i32")  { fill(GGUF_TYPE_INT32,   [](const std::string & e) { return (int32_t)  std::stol(e);   }); }
+    else if (type == "a_u64")  { fill(GGUF_TYPE_UINT64,  [](const std::string & e) { return (uint64_t) std::stoull(e); }); }
+    else if (type == "a_i64")  { fill(GGUF_TYPE_INT64,   [](const std::string & e) { return (int64_t)  std::stoll(e);  }); }
+    else if (type == "a_f32")  { fill(GGUF_TYPE_FLOAT32, [](const std::string & e) { return            std::stof(e);   }); }
+    else if (type == "a_bool") { fill(GGUF_TYPE_BOOL,    [](const std::string & e) { return (int8_t) (e == "1");       }); }
+    else { GGML_ABORT("array type %s", type.c_str()); }
+}
+
+// expert_type >= 0: the experts in that type instead (a file from a stock quantizer)
+static void write_model(const char * spec, const std::string & path, int expert_type = -1) {
+    gguf_context_ptr g(gguf_init_empty());
+    const ggml_init_params ip = { ggml_tensor_overhead()*4096, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(ip));
+    std::istringstream in(spec);
+    for (std::string line; std::getline(in, line); ) {
+        std::istringstream l(line);
+        std::string what, name, type, a, b;
+        l >> what >> name >> type >> a >> b;
+        const char * key = name.c_str();
+        if (what == "K") {
+            if      (type == "str")           { gguf_set_val_str (g.get(), key, a.c_str()); }
+            else if (type == "u32")           { gguf_set_val_u32 (g.get(), key, std::stoul(a)); }
+            else if (type == "i32")           { gguf_set_val_i32 (g.get(), key, std::stoi(a)); }
+            else if (type == "u64")           { gguf_set_val_u64 (g.get(), key, std::stoull(a)); }
+            else if (type == "f32")           { gguf_set_val_f32 (g.get(), key, std::stof(a)); }
+            else if (type == "bool")          { gguf_set_val_bool(g.get(), key, a == "1"); }
+            else if (type.rfind("a_", 0) == 0) { put_array(g.get(), key, type, split(a, ',')); }
+            else { GGML_ABORT("type %s", type.c_str()); }
+            continue;
+        }
+        std::vector<int64_t> ne;
+        for (const auto & d : split(a, 'x')) {
+            ne.push_back(std::stoll(d));
+        }
+        std::vector<int> layers;
+        for (const auto & r : split(b, ',')) {
+            int first = -1;
+            int last  = -1;
+            if (b != "-" && sscanf(r.c_str(), "%d-%d", &first, &last) < 2) {
+                last = first;
+            }
+            for (int il = first; il <= last; il++) {
+                layers.push_back(il);
+            }
+        }
+        const bool experts = name.find("_exps") != std::string::npos && ne.size() == 3;
+        for (const int il : layers) {
+            ggml_tensor * t = ggml_new_tensor(ctx.get(), (ggml_type) (experts && expert_type >= 0 ? expert_type : std::stoi(type)), ne.size(), ne.data());
+            std::string full = name;
+            if (const size_t at = full.find("%d"); at != std::string::npos) {
+                full.replace(at, 2, std::to_string(il));
+            }
+            ggml_set_name(t, full.c_str());
+            gguf_add_tensor(g.get(), t);
+        }
+    }
+    GGML_ASSERT(gguf_write_to_file(g.get(), path.c_str(), /*only_meta =*/ true));
+    size_t end = 0;
+    for (int64_t i = 0; i < gguf_get_n_tensors(g.get()); i++) {
+        end = std::max(end, gguf_get_tensor_offset(g.get(), i) + GGML_PAD(gguf_get_tensor_size(g.get(), i), gguf_get_alignment(g.get())));
+    }
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) + end); // a hole: takes no room on the disk
+}
+
+// ---- one start: <total MiB> <used MiB> <server arguments>
+
+static int run_start(int argc, char ** argv) {
+    card_total = (size_t) atoll(argv[0]) << 20;
+    card_free  = card_total - ((size_t) atoll(argv[1]) << 20);
+    card_register();
+    common_init();
+    common_params params;
+    if (!common_params_parse(argc - 1, argv + 1, params, LLAMA_EXAMPLE_SERVER)) {
+        return 1;
+    }
+    GGML_ASSERT(params.n_parallel > 0); // every case or its preset names the number of users
+    // the server does this between the arguments and the model
+    if (!common_speculative_apply_model_default(params)) {
+        return 1;
+    }
+    llama_backend_init();
+    params.no_alloc = true;
+    auto init = common_init_from_params(params, /*model_only =*/ true);
+    common_log_flush(common_log_main());
+    const llama_model * model = init ? init->model() : nullptr;
+    if (model == nullptr) {
+        return 1;
+    }
+    const int n_trunk = model->hparams.n_layer();
+    int n_draft  = 0; // tensors of the draft layer that were loaded
+    int n_off    = 0; // those of them that are not on the card
+    int n_off_ex = 0; // the expert tensors among these
+    int n_host   = 0; // expert tensors of the other layers in system memory
+    std::map<int, std::array<int, 2>> experts; // layer: expert tensors, those in system memory
+    std::string off;
+    for (const auto & [name, t] : model->tensors_by_name) {
+        int il = -1;
+        if (t->buffer == nullptr || sscanf(name.c_str(), "blk.%d.", &il) != 1) {
+            continue;
+        }
+        const bool on_card = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) == &card_dev;
+        if (il >= n_trunk) {
+            n_draft++;
+            if (!on_card) {
+                n_off++;
+                n_off_ex += name.find("_exps") != std::string::npos;
+                off += " " + name;
+            }
+        } else if (name.find("_exps") != std::string::npos && ggml_n_dims(t) == 3) {
+            experts[il][0]++;
+            experts[il][1] += !on_card;
+            n_host += !on_card;
+        }
+    }
+    int n_whole = 0;
+    int n_part  = 0;
+    for (const auto & [il, n] : experts) {
+        n_whole += n[1] == n[0];
+        n_part  += n[1] > 0 && n[1] < n[0];
+    }
+    const int per_layer = experts.empty() ? 0 : experts.begin()->second[0];
+    printf("\nPLACED draft %d off %d host %d whole %d part %d layers %zu each %d offex %d ctx %d ngl %d :%s\n",
+            n_draft, n_off, n_host, n_whole, n_part, experts.size(), per_layer, n_off_ex, params.n_ctx, params.n_gpu_layers, off.c_str());
+    return 0;
+}
+
+// ---- the cases
+
+struct test_case {
+    std::string model;
+    int         total_mib;
+    int         used_mib;
+    std::string args;
+    std::string env;
+    std::string name;
+    std::string out;
+    std::string error;
+    std::string note;
+};
+
+static std::string run(const std::string & cmd) {
+    std::string out;
+    FILE * f = popen(cmd.c_str(), "r");
+    if (f == nullptr) {
+        return out;
+    }
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0; ) {
+        out.append(buf, n);
+    }
+    pclose(f);
+    return out;
+}
+
+static void check(test_case & c) {
+    const size_t at = c.out.rfind("\nPLACED ");
+    if (at == std::string::npos) {
+        c.error = "the start failed";
+        return;
+    }
+    int n_draft, n_off, n_host, n_whole, n_part, n_layers, per_layer, n_off_ex, n_ctx;
+    if (sscanf(c.out.c_str() + at, "\nPLACED draft %d off %d host %d whole %d part %d layers %d each %d offex %d ctx %d", &n_draft, &n_off, &n_host, &n_whole, &n_part,
+                &n_layers, &per_layer, &n_off_ex, &n_ctx) != 9) {
+        c.error = "no counts";
+        return;
+    }
+    const auto says = [&](const char * text) { return c.out.find(text) != std::string::npos; };
+    const size_t names = c.out.find(':', at);
+    const std::string draft_names = c.out.substr(names, c.out.find('\n', names) - names);
+    c.note = string_format("experts of %d of %d layers in system memory", n_whole + n_part, n_layers);
+    // (1)
+    if (n_draft == 0) {
+        c.note += ", no drafter";
+        if (!says("drafter auto-disabled") && !says("drafter OFF") && !says("auto-default skipped")) {
+            c.error = "no draft layer and no word about it";
+        }
+    } else if (n_off > 0) {
+        c.note += string_format(", %d of %d tensors of the draft layer off the card", n_off, n_draft);
+        if (!says("own draft layer is in host RAM too") && !says("cold drafter experts")) {
+            c.error = "the draft layer is not on the card and the start does not say why" + draft_names.substr(0, 200);
+        }
+    }
+    // (2)
+    const int ctx_preset = c.args.find("8qwen4") != std::string::npos ? 212992 : c.args.find("10qwen4") != std::string::npos ||
+        c.args.find("12qwen4") != std::string::npos ? 262144 : 0;
+    if (n_ctx < ctx_preset) {
+        c.error += string_format(" context %d instead of %d", n_ctx, ctx_preset);
+    }
+    // (3)
+    if (n_part > 0 || n_host != (n_whole + n_part)*per_layer) {
+        c.error += string_format(" %d expert tensors in system memory are not %d whole layers of %d", n_host, n_whole, per_layer);
+    }
+    int said = 0;
+    int said_of = 0;
+    if (const size_t p = c.out.rfind("MoE placement: partial: experts of "); p != std::string::npos &&
+            sscanf(c.out.c_str() + p, "MoE placement: partial: experts of %d of %d layers", &said, &said_of) == 2 &&
+            (said != n_whole + (n_off_ex > 0) || (said_of != n_layers && said_of != n_layers + 1))) { // the draft layer may be among them
+        c.error += string_format(" the start says %d of %d layers, the loader put %d of %d there", said, said_of, n_whole + (n_off_ex > 0), n_layers);
+    }
+}
+
+int main(int argc, char ** argv) {
+    // The CUDA library of a build with it must not find a card, this test brings its own
+    setenv("CUDA_VISIBLE_DEVICES", "", 1);
+    if (argc > 3 && !strcmp(argv[1], "--start")) {
+        return run_start(argc - 2, argv + 2);
+    }
+    const bool all = argc > 1 && !strcmp(argv[1], "--all");
+    const bool only_write = argc > 2 && !strcmp(argv[1], "--write");
+    const std::string dir = only_write ? argv[2] : (std::filesystem::temp_directory_path() / ("test-fit-placement-" + std::to_string(getpid()))).string();
+    std::filesystem::create_directories(dir);
+    write_model(qwen4_small, dir + "/qwen4-small.gguf");
+    write_model(qwen4_24gb,  dir + "/qwen4-24gb.gguf");
+    write_model(qwen4_small, dir + "/qwen4-q4k.gguf", GGML_TYPE_Q4_K);
+    write_model(qwen4_ngram, dir + "/ngram.gguf");
+    write_model(nano,        dir + "/nano.gguf");
+    if (only_write) {
+        return 0;
+    }
+
+    std::vector<test_case> cases;
+    const auto add = [&](const std::string & model, int gb, int used, const std::string & args, const std::string & env = "") {
+        cases.push_back({ model, gb*1024, used, args, env, string_format("%-11s %2d GB %4d MiB used %s%s%s", model.c_str(), gb, used, args.c_str(), env.empty() ? "" : " ", env.c_str()), "", "", "" });
+    };
+    const int screen = 700; // MiB in use on a card with a screen
+    const std::string mtp = " --spec-type draft-mtp-adaptive"; // the drafter that a start leaves out by itself on up to 12 GB
+    if (!all) {
+        add("qwen4-small",  8, 0,      "--preset 8qwen4" + mtp);
+        add("qwen4-small",  8, screen, "--preset 8qwen4" + mtp);
+        add("qwen4-small",  8, 0,      "--preset 8qwen4");
+        add("qwen4-small",  8, 3700,   "--preset 8qwen4" + mtp); // room for the draft layer and hardly any expert cache: it stays on the card
+        add("qwen4-small",  8, 4000,   "--preset 8qwen4" + mtp); // no room: the default context is kept, the start says where the draft layer is
+        add("qwen4-small",  8, 0,      "--preset 8qwen4" + mtp, "LLAMA_FIT_PROBE_CACHE=1"); // the main model measured once, a drafter after it
+        add("qwen4-small", 10, screen, "--preset 10qwen4" + mtp);
+        add("qwen4-small", 12, 0,      "--preset 12qwen4" + mtp);
+        add("qwen4-24gb",  16, screen, "--preset 16qwen4" + mtp);
+        add("qwen4-q4k",   12, 0,      "-np 1" + mtp);
+        add("qwen4-24gb",  24, 0,      "-np 1");
+        add("qwen4-24gb",  24, screen, "-np 4" + mtp);
+        add("nano",        16, 0,      "-np 1" + mtp);
+        add("nano",        24, screen, "-np 1");
+        add("nano",        24, 0,      "-np 4" + mtp);
+    }
+    for (const int used : { 0, screen }) {
+        for (const char * model : { "qwen4-small", "qwen4-24gb", "qwen4-q4k", "nano" }) {
+            for (const int gb : { 8, 10, 12, 16, 24 }) {
+                if (!all) {
+                    continue;
+                }
+                for (const auto & spec : { std::string(), mtp }) {
+                    for (const char * np : { "-np 1", "-np 4" }) {
+                        add(model, gb, used, np + spec);
+                    }
+                    if (strcmp(model, "nano") != 0 && gb < 24) { // no card preset for the others
+                        add(model, gb, used, "--preset " + std::to_string(gb) + "qwen4" + spec);
+                    }
+                }
+            }
+        }
+    }
+    std::atomic<size_t> next{0};
+    std::mutex print;
+    int n_fail = 0;
+    std::vector<std::thread> workers;
+    const size_t n_workers = std::max(1u, std::min(8u, std::thread::hardware_concurrency()/2));
+    const std::string self = std::filesystem::read_symlink("/proc/self/exe").string();
+    for (size_t w = 0; w < n_workers; w++) {
+        workers.emplace_back([&] {
+            for (size_t i; (i = next++) < cases.size(); ) {
+                auto & c = cases[i];
+                c.out = run(c.env + " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
+                        (c.model == "nano" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1");
+                check(c);
+                std::lock_guard<std::mutex> lock(print);
+                n_fail += !c.error.empty();
+                printf("%s %s: %s%s%s\n", c.error.empty() ? "ok  " : "FAIL", c.name.c_str(), c.note.c_str(), c.error.empty() || c.note.empty() ? "" : "; ", c.error.c_str());
+                if (c.note.empty()) { // no model: the end of its log
+                    printf("%s\n", c.out.substr(c.out.size() > 1500 ? c.out.size() - 1500 : 0).c_str());
+                }
+                fflush(stdout);
+                c.out.clear();
+            }
+        });
+    }
+    for (auto & w : workers) {
+        w.join();
+    }
+    std::filesystem::remove_all(dir);
+    printf("test-fit-placement: %zu starts, %d failed\n", cases.size(), n_fail);
+    return n_fail > 0;
+}
+#endif
