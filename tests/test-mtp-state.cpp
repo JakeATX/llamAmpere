@@ -4993,17 +4993,23 @@ static void run_tail_chunks(llama_model * model, const cache_config & config, ui
             config.name, ub, boundary / ub, remainder, cold_error, cache_error);
 }
 
-// LLAMA_KV_EMPTY_RESTORE_CLEAR is read on every restore, so the test can switch it
-static void empty_restore_flag(bool on) {
+// LLAMA_KV_EMPTY_RESTORE_CLEAR and LLAMA_DEFAULTS are read on every restore, so the test can switch them
+static void empty_restore_env(const char * name, const char * value) {
 #ifdef _WIN32
-    _putenv_s("LLAMA_KV_EMPTY_RESTORE_CLEAR", on ? "1" : "");
+    _putenv_s(name, value ? value : "");
 #else
-    if (on) {
-        setenv("LLAMA_KV_EMPTY_RESTORE_CLEAR", "1", 1);
+    if (value) {
+        setenv(name, value, 1);
     } else {
-        unsetenv("LLAMA_KV_EMPTY_RESTORE_CLEAR");
+        unsetenv(name);
     }
 #endif
+}
+
+// on = the default (variable unset), off = 0
+static void empty_restore_flag(bool on) {
+    empty_restore_env("LLAMA_DEFAULTS", nullptr);
+    empty_restore_env("LLAMA_KV_EMPTY_RESTORE_CLEAR", on ? nullptr : "0");
 }
 
 // SJ-KVaRN 4/4 hybrid (Qwen35): an empty single-sequence state over a live sequence; device != nullptr runs it on that GPU.
@@ -5094,6 +5100,10 @@ static void run_empty_seq_restore() {
                 empty_restore_flag(false);
                 require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence, flag off");
                 require(snapshot(0) == populated && snapshot(2) == other, "flag off: empty restore leaves the cache as it was");
+                empty_restore_env("LLAMA_KV_EMPTY_RESTORE_CLEAR", nullptr);
+                empty_restore_env("LLAMA_DEFAULTS", "legacy");
+                require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence, legacy defaults");
+                require(snapshot(0) == populated && snapshot(2) == other, "legacy defaults: empty restore leaves the cache as it was");
                 empty_restore_flag(true);
                 require(llama_state_seq_set_data_ext(ctx.get(), empty.data(), empty.size(), 0, flags) == empty.size(), "load empty sequence over live destination");
                 require(llama_memory_seq_pos_min(llama_get_memory(ctx.get()), 0) == -1 &&
