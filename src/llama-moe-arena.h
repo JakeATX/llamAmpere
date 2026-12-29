@@ -56,7 +56,7 @@ struct llama_moe_arena_load_stats {
 // progress(fraction of `bytes` done) returns false to cancel. Throws on any failure.
 void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & copies,
         bool (*progress)(size_t done, void * user), void * user, size_t ram_floor,
-        llama_moe_arena_load_stats & stats);
+        llama_moe_arena_load_stats & stats, size_t (*available)() = nullptr); // null: llama_moe_arena::available_memory
 
 // fork (QWEN4DAY0): Qwen4 (tokenizer pre "qwen4") runtime switches; Flash-Next unaffected.
 void llama_qwen4exp_apply_runtime_defaults();

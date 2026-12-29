@@ -1147,6 +1147,19 @@ void llama_mmap::advise_random(size_t first, size_t last, bool enabled) const {
 #endif
 }
 
+void llama_mmap::drop_pages(size_t first, size_t last) const {
+#ifdef __linux__
+    const size_t page = sysconf(_SC_PAGESIZE);
+    first = (first + page - 1) & ~(page - 1);
+    last  = std::min(last, size()) & ~(page - 1);
+    // a hint: locked pages refuse it and stay
+    if (first < last) { (void) madvise(static_cast<char *>(addr()) + first, last - first, MADV_DONTNEED); }
+#else
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+#endif
+}
+
 bool llama_mmap::populate(size_t first, size_t last) const {
 #ifdef __linux__
 #ifndef MADV_POPULATE_READ

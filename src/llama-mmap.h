@@ -77,6 +77,8 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
     void remap_private_writable(struct llama_file * file, size_t first, size_t last);
+    // Give up the resident pages wholly inside [first, last); the range stays mapped and is read from the file again on use.
+    void drop_pages(size_t first, size_t last) const;
     // Best-effort hint over a live mapped range; false restores NORMAL.
     void advise_random(size_t first, size_t last, bool enabled) const;
     // Best-effort: map [first, last) now if it is page-cached, so its first touch does not fault.

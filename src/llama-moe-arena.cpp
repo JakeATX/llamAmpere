@@ -161,8 +161,9 @@ static size_t arena_env_size(const char * name, size_t fallback, size_t lo, size
 
 void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & copies,
         bool (*progress)(size_t done, void * user), void * user, size_t ram_floor,
-        llama_moe_arena_load_stats & stats) {
+        llama_moe_arena_load_stats & stats, size_t (*available)()) {
 #ifndef _WIN32
+    if (!available) { available = llama_moe_arena::available_memory; }
     const auto start = std::chrono::steady_clock::now();
     constexpr size_t align = 4096; // covers the logical block size of NVMe/SATA filesystems
     const size_t chunk = arena_env_size("LLAMA_MOE_ARENA_CHUNK_MIB", 8, 1, 256) << 20;
@@ -300,7 +301,7 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         if (progress && !progress(done.load(), user)) { stop_reason = "expert arena loading canceled"; stop = true; }
-        if (llama_moe_arena::available_memory() < ram_floor) {
+        if (available() < ram_floor) {
             stop_reason = "expert arena stopped: less than the RAM floor of MemAvailable"; stop = true;
         }
         if (finished || stop.load()) { break; }
@@ -321,7 +322,7 @@ void llama_moe_arena_parallel_load(const std::vector<llama_moe_arena_copy> & cop
         llama_moe_nvme_stripe_print_engaged("arena load");
     }
 #else
-    (void) copies; (void) progress; (void) user; (void) ram_floor; (void) stats;
+    (void) copies; (void) progress; (void) user; (void) ram_floor; (void) stats; (void) available;
     throw std::runtime_error("parallel expert arena load requires POSIX");
 #endif
 }
