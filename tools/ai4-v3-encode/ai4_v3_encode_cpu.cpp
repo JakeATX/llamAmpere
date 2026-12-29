@@ -4142,6 +4142,8 @@ ai4_v3_verify_stats ai4_v3_verify_dequant_cpu(
             if (!ggml_aif25_v3_validate_data(type, encoded, encoded_nbytes)) return st;
         } else if (ggml_is_aif35_v3(type)) {
             if (!ggml_aif35_v3_validate_data(type, encoded, encoded_nbytes)) return st;
+        } else if (ggml_is_aitvl(type)) {
+            if (!ggml_aitvl_validate_data(type, encoded, encoded_nbytes, K)) return st;
         } else {
             if (!ggml_validate_row_data(type, encoded, encoded_nbytes)) return st;
         }

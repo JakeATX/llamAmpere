@@ -5,6 +5,7 @@
 #include "ggml-ai4-decode.h"
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
+#include "ggml-aitvl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2548,7 +2549,87 @@ static void test_dead_neuron_sinking_and_non_aitk_row_w() {
            n_dead, (unsigned long long) sink_cnt, err_before, err_after);
 }
 
+static void test_aitvl_validate_and_verify() {
+    printf("[test-v3-encoder-cpu] Vernier validation & verify (all 5 formats, incl. AIT175V 6144x2048)...\n");
+    const ggml_type types[5] = {
+        GGML_TYPE_AIT175V,
+        GGML_TYPE_AIT2V,
+        GGML_TYPE_AIT25V,
+        GGML_TYPE_AIT3V,
+        GGML_TYPE_AIT35V,
+    };
+    std::mt19937 rng(20261229u);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    for (ggml_type t : types) {
+        const int64_t M = 16;
+        const int64_t K = 512;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+        CHECK(nb > 0, "ai4_v3_tensor_nbytes == 0 for %s", ggml_type_name(t));
+        std::vector<uint8_t> enc(nb);
+        CHECK(ai4_v3_cpu_encode_tensor(t, W.data(), M, K, nullptr, nullptr, enc.data(), nb),
+              "encode failed for %s", ggml_type_name(t));
+        CHECK(ggml_aitvl_validate_data(t, enc.data(), nb, K),
+              "ggml_aitvl_validate_data failed for %s", ggml_type_name(t));
+        CHECK(!ggml_aitvl_validate_data(t, enc.data(), nb - 1, K),
+              "ggml_aitvl_validate_data accepted truncated buffer for %s", ggml_type_name(t));
+        const ai4_v3_verify_stats st = ai4_v3_verify_dequant_cpu(t, W.data(), enc.data(), nb, M, K, 0.80, true);
+        printf("  %-10s %4lldx%-4lld | %7zu B | min_cos=%.5f | NaNs=%lld | %s\n",
+               ggml_type_name(t), (long long) M, (long long) K, nb,
+               st.min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
+        CHECK(st.ok && st.nan_count == 0, "ai4_v3_verify_dequant_cpu failed for %s (min_cos=%.5f, nan=%lld)",
+              ggml_type_name(t), st.min_cos, (long long) st.nan_count);
+    }
+
+    // Regression: AIT175V at M=6144, K=2048 has slab_nbytes that is NOT a multiple of type_size.
+    // ggml_aitvl_validate_data and ai4_v3_verify_dequant_cpu must both pass (not fall through to ggml_validate_row_data).
+    {
+        const int64_t M = 6144, K = 2048;
+        const size_t sb = ggml_aitvl_slab_nbytes(GGML_TYPE_AIT175V, K);
+        const size_t ts = ggml_type_size(GGML_TYPE_AIT175V);
+        const size_t nb = ai4_v3_tensor_nbytes(GGML_TYPE_AIT175V, M, K);
+        CHECK(sb > 0 && nb == (size_t) (M / 16) * sb, "AIT175V 6144x2048 nbytes mismatch");
+        CHECK(ts == 0 || (nb % ts) != 0 || (sb % ts) != 0,
+              "AIT175V 6144x2048 expected non-multiple slab/type_size case (sb=%zu ts=%zu nb=%zu)", sb, ts, nb);
+        std::vector<uint8_t> enc(nb, 0);
+        // Zero payload + zero FP16 scales are finite valid slabs; verify reference-zero matches cleanly.
+        CHECK(ggml_aitvl_validate_data(GGML_TYPE_AIT175V, enc.data(), nb, K),
+              "ggml_aitvl_validate_data failed for AIT175V 6144x2048");
+        // Encode a non-trivial slab at slab 0, middle, and last? Full zero-buf + exact dequant check via verify:
+        std::vector<float> W_zero((size_t) M * (size_t) K, 0.0f);
+        // Seed slab 0, mid, and last with a real encoded 16x2048 slab so verify tests non-zero decoding too.
+        std::vector<float> W_s((size_t) 16 * (size_t) K);
+        for (float & v : W_s) v = nd(rng);
+        std::vector<uint8_t> enc_s(sb);
+        CHECK(ai4_v3_cpu_encode_tensor(GGML_TYPE_AIT175V, W_s.data(), 16, K, nullptr, nullptr, enc_s.data(), sb),
+              "encode AIT175V 16x2048 failed");
+        const int64_t n_slabs = M / 16;
+        for (int64_t g : { int64_t(0), n_slabs / 2, n_slabs - 1 }) {
+            memcpy(enc.data() + (size_t) g * sb, enc_s.data(), sb);
+            memcpy(W_zero.data() + (size_t) g * 16u * (size_t) K, W_s.data(), W_s.size() * sizeof(float));
+        }
+        const ai4_v3_verify_stats st = ai4_v3_verify_dequant_cpu(
+            GGML_TYPE_AIT175V, W_zero.data(), enc.data(), nb, M, K, 0.80, false);
+        printf("  %-10s %4lldx%-4lld | %7zu B | sb=%zu ts=%zu | min_cos=%.5f | %s\n",
+               "AIT175V*", (long long) M, (long long) K, nb, sb, ts,
+               st.min_cos, st.ok ? "PASS" : "FAIL");
+        CHECK(st.ok && st.nan_count == 0, "ai4_v3_verify_dequant_cpu failed for AIT175V 6144x2048");
+
+        // Corrupt one FP16 row scale to NaN (0x7E00) in the last slab -> validator MUST reject.
+        const size_t pay_b = (size_t) (K / 256) * AIT175V_BLOCK_BYTES;
+        const size_t scale_off = (size_t) (n_slabs - 1) * sb + pay_b + AITVL_SLAB_ROWS * 4u;
+        enc[scale_off] = 0x00;
+        enc[scale_off + 1] = 0x7E;
+        CHECK(!ggml_aitvl_validate_data(GGML_TYPE_AIT175V, enc.data(), nb, K),
+              "ggml_aitvl_validate_data accepted NaN scale in AIT175V 6144x2048");
+        CHECK(!ai4_v3_verify_dequant_cpu(GGML_TYPE_AIT175V, W_zero.data(), enc.data(), nb, M, K, 0.80, false).ok,
+              "ai4_v3_verify_dequant_cpu accepted NaN scale in AIT175V 6144x2048");
+    }
+}
+
 int main() {
+    test_aitvl_validate_and_verify();
     test_dead_neuron_sinking_and_non_aitk_row_w();
     test_ait5v_conditional_metric();
     test_ait5v_dead_majority_ridge();
