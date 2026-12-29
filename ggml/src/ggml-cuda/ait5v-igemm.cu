@@ -7,6 +7,7 @@
 // sums are the plain dot products.
 
 #include "ait5v-igemm.cuh"
+#include "ait5v-igemm2.cuh"
 #include "ai4-igemm-glue.cuh"
 
 #include <algorithm>
@@ -319,6 +320,10 @@ static void run_strips(const uint8_t * W, uint4 * D, int64_t m_strip,
         const int64_t m_cur = std::min(m_strip, M - m0);
         const uint8_t * Ws = W + (m0/16)*slab_bytes;
         k_ait5v_decode_frag<<<(unsigned) ((m_cur/16)*n_blk), 128, 0, stream>>>(Ws, D);
+        if (ggml_cuda_ait5v_igemm2_on()) {
+            ggml_cuda_ait5v_igemm2_launch(Ws, D, Xq, Xd, Xs, Y + m0, ldy, (int) m_cur, (int) N, (int) K, stream);
+            continue;
+        }
         const dim3 grid((unsigned) ((N + BN - 1)/BN), (unsigned) ((m_cur/16 + SLABS - 1)/SLABS));
         k_ait5v_igemm<<<grid, THREADS, SMEM_BYTES, stream>>>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, (int) m_cur, (int) N, (int) K);
     }
