@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -180,6 +182,44 @@ static void test_place(const place_case & p, bool merged) {
     require(loader.use_moe_arena == !p.in_arena.empty() && loader.use_mmap == loader.use_moe_arena, "arena or mapping not switched back");
 }
 
+// The caller has placed whole layers in host memory and switched the arena off. Without a card nothing can be locked: the
+// start has to stay as it was. The RAM rule and the places are checked without one.
+static void test_lock_host() {
+    constexpr size_t GiB = 1ull << 30;
+    constexpr size_t keep = llama_model_loader::ARENA_HOST_RESERVE;
+    const auto fits = llama_model_loader::host_lock_fits;
+    require(keep == 4*GiB, "4 GiB have to stay available");
+    require( fits(12*GiB, 16*GiB,     -1, keep), "refused with exactly 4 GiB left");
+    require(!fits(12*GiB, 16*GiB - 1, -1, keep), "locked with less than 4 GiB left");
+    require(!fits(1, 0, -1, keep) && !fits(1, 4*GiB, -1, keep), "locked without knowing of free RAM");
+    require( fits(12*GiB, 64*GiB, 16*1024, keep) && !fits(12*GiB, 64*GiB, 15*1024, keep) && !fits(1, 64*GiB, 0, keep), "commit limit not kept");
+
+#ifndef _WIN32
+    setenv("LLAMA_MOE_ARENA", "off", 1);
+    FILE * file = tmpfile();
+    require(file != nullptr, "no temporary file");
+    closer close_file{ file };
+    ggml_context_ptr src;
+    write_file({ "partial placement", "qwen3moe", std::vector<std::vector<const char *>>(4, { "gate", "up", "down" }), true }, file, src);
+    const llama_model_tensor_buft_override overrides[] = { { "blk\\.[01]\\.ffn_.*_exps", ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
+    std::vector<std::string> splits;
+    llama_model_loader loader(nullptr, nullptr, nullptr, nullptr, "", splits, file, LLAMA_LOAD_MODE_NONE, false, false, false, nullptr, overrides);
+    unsetenv("LLAMA_MOE_ARENA");
+    require(!loader.use_moe_arena && !loader.use_mmap, "the arena is on although it was switched off");
+    require(loader.scan_experts(true) > 0, "the experts are not recognised");
+    std::set<int> on_gpu, on_host;
+    std::map<int, size_t> layer_bytes;
+    loader.expert_places(4, 99, on_gpu, on_host, layer_bytes);
+    require(on_host == std::set<int>({ 0, 1 }) && on_gpu == std::set<int>({ 2, 3 }), "wrong places");
+    loader.lock_host_experts(4, 99);
+    if (!llama_moe_arena::host_pin_available()) {
+        require(!loader.use_moe_arena && !loader.use_mmap && !loader.arena_takes("blk.0.ffn_down_exps.weight"), "changed without a card");
+    } else if (loader.use_moe_arena) {
+        require(loader.arena_takes("blk.0.ffn_down_exps.weight") && !loader.arena_takes("blk.2.ffn_down_exps.weight"), "wrong layers in the arena");
+    }
+#endif
+}
+
 int main() {
     // the defaults decide: no switch from the caller's environment
 #ifndef _WIN32
@@ -238,6 +278,8 @@ int main() {
         unsetenv(name.c_str());
     }
 #endif
+    try { test_lock_host(); } catch (const std::exception & e) { printf("FAIL experts of a partial placement: %s\n", e.what()); ++failed; }
+    if (llama_model_default_params().moe_lock_host_experts) { printf("FAIL locking is on by default\n"); ++failed; }
     if (!llama_model_default_params().moe_keep_on_gpu) { printf("FAIL the default does not keep experts on the GPU\n"); ++failed; }
     printf("expert arena layouts and placement: %s\n", failed ? "FAIL" : "OK");
     return failed ? 1 : 0;

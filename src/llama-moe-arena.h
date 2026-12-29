@@ -137,6 +137,9 @@ struct llama_moe_arena {
         return available >= floor && reserve <= available - floor && bytes <= available - floor - reserve;
     }
     static bool pin_supported();
+    // CUDA can page-lock memory of this process (every system). pin_supported() is false on Windows, where only the
+    // experts that a partial placement leaves in host memory are locked
+    static bool host_pin_available();
 
     explicit llama_moe_arena(size_t bytes);
     ~llama_moe_arena();
