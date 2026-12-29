@@ -39,6 +39,7 @@ struct llama_context::b1_warm_job {
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-msa.h"
 #include "llama-kv-cache.h"
+#include "llama-slot-gap.h"
 #include "llama-kv-stream-config.h"
 #include "ggml-pos-mask.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -12321,9 +12322,12 @@ build_graph:
     }();
     const bool dflash_split_slots = (dspine_pipe_mode() > 0 || dflash2_plan_slots_env) && is_dflash2_model;
     const int  want_slot          = dflash_split_slots ? ((ubatch.embd || ubatch.embd_row) ? 0 : 1) : (n_outputs > 0 ? 1 : 0);
-    const bool use_plan_slots = (plan_slots_env &&
+    const bool use_plan_spec = (plan_slots_env &&
         (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH) ||
          (dflash2_plan_slots_env && is_dflash2_model))) || use_vgraph;
+    // [SLOT_GAP] ubatch gap_ub of a step that was split because an idle slot lies between busy ones: slot 0, then 2, 3, 4
+    const bool use_gap_plans  = gap_ub >= 0 && !use_plan_spec;
+    const bool use_plan_slots = use_plan_spec || use_gap_plans;
     if (use_plan_slots && !graph_reuse_disable && !b1_cur.active &&
             !cparams.pipeline_parallel) {
         if (gf_res_prev_active == nullptr) {
@@ -12334,7 +12338,9 @@ build_graph:
                 model.arch == LLM_ARCH_QWEN35 && !cparams.mtp_chain &&
                 n_outputs > 0 && n_outputs < ubatch.n_tokens;
         int want = want_slot;
-        if (use_vgraph) {
+        if (use_gap_plans) {
+            want = gap_ub > 0 ? 1 + gap_ub : 0;
+        } else if (use_vgraph) {
             const bool tree_live = mctx != nullptr && mctx->tree1seq_live(&ubatch);
             const int  slot_off  = tree_live ? 32 : 0;
             const int  max_w     = std::min(vgraph_maxw, (int) LLAMA_PLAN_SLOTS_MAX - slot_off);
@@ -12411,7 +12417,13 @@ build_graph:
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && !use_vgraph ? want : -1;
-            if (dg_slot > 0 && is_dflash2_model) {
+            if (use_gap_plans) {
+                static std::atomic<int> gap_logged{-1};
+                if (dg_slot > 0 && llama_log_once(gap_logged)) {
+                    LLAMA_LOG_INFO("%s: [SLOT_GAP] an idle slot between busy ones splits every step: each part keeps its graph "
+                            "(LLAMA_SLOT_GAP=0 turns it off)\n", __func__);
+                }
+            } else if (dg_slot > 0 && is_dflash2_model) {
                 static std::atomic<int> dflash2_slots_logged{-1};
                 if (llama_log_once(dflash2_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [DFLASH2] per-width CUDA graph plan slots enabled (inject slots 2..25, draft slots 26..40)\n", __func__);
@@ -17168,6 +17180,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
+    int     n_ub_step      = 0; // ubatches of this call so far
 
     // ordering for the layer input device buffer
     layer_inp_dev_call = cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr && (int64_t) n_tokens_all <= layer_inp_dev->ne[1];
@@ -17479,8 +17492,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             pp_pipe_set_active(false, "tail chunk <= max_batch");
         }
         const int64_t t_compute0 = b1_mode == 1 ? ggml_time_us() : 0;
+        // [SLOT_GAP] a reply step, not a prompt: at most a few rows a slot. Once in use, whole steps take slot 0 again
+        if (llama_slot_gap_enabled() && model.devices.size() <= 1 && b1_mode == 0 && n_tokens_all <= 64 &&
+                ubatch.n_tokens < n_tokens_all && n_ub_step < 4) {
+            gap_plans = true;
+            gap_ub    = n_ub_step;
+        }
+        n_ub_step++;
         const auto * res = (ubatch_abort || mtp_ig_prep_fail) ? nullptr :
                 process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, single_ubatch_decode);
+        gap_ub = gap_plans ? 0 : -1;
         if (b1_mode == 1) {
             const int64_t compute_us = ggml_time_us() - t_compute0;
             b1_compute_submit_us += compute_us;

@@ -1773,4 +1773,8 @@ private:
     // so it is destroyed first; lazily created on first commit so off/chain runs allocate 0 bytes)
     ggml_backend_sched_ptr  tree_commit_sched;
     size_t                  tree_commit_sched_max_nodes = 0;
+
+    // [SLOT_GAP] which part of a split reply step the ubatch is (-1: none was split so far)
+    int  gap_ub    = -1;
+    bool gap_plans = false;
 };
