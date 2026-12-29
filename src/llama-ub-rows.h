@@ -5,6 +5,12 @@
 
 // Row decisions of llama_context::prompt_buffers_resize() that do not need the context, so they can be tested alone.
 
+// Rows of the boot reserve on the dynamic ubatch path: LLAMA_UB_FIT_ROWS when set (fit_rows_env > 0), else what the memory
+// fit kept room for (n_ubatch_reserve > 0), else 512.
+static inline uint32_t llama_ub_reserve_rows(uint32_t fit_rows_env, uint32_t n_ubatch_reserve) {
+    return fit_rows_env ? fit_rows_env : n_ubatch_reserve ? std::max(n_ubatch_reserve, 64u) : 512u;
+}
+
 // First guess for the rows a call needs, before the decode, prompt and ladder rules: the rows of the boot compute
 // reserve, so a call that needs no more than the boot reserve keeps it (and its allocated graphs). 512 before the
 // first reserve, as before.

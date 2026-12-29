@@ -318,13 +318,20 @@ static bool llama_kvmu_ub_promise_on() {
 }
 
 // fork UBDEFAULT: rows of the boot reserve (and so of the memory fit) while the dynamic ub ladder is on.
-static uint32_t llama_ub_fit_rows_cfg() {
+static uint32_t llama_ub_fit_rows_cfg(const llama_cparams & cparams) {
     static const uint32_t rows = [] {
         const char * e = getenv("LLAMA_UB_FIT_ROWS");
-        const long v = e && e[0] ? strtol(e, nullptr, 10) : 512;
-        return v >= 64 && v <= 65536 ? (uint32_t) v : 512u;
+        const long v = e && e[0] ? strtol(e, nullptr, 10) : 0;
+        return v >= 64 && v <= 65536 ? (uint32_t) v : e && e[0] ? 512u : 0u;
     }();
-    return rows;
+    return llama_ub_reserve_rows(rows, cparams.n_ubatch_reserve);
+}
+
+// device scratch per prompt row that the routed expert products take outside the compute buffer
+static double llama_moe_pool_row_bytes(const llama_hparams & hp) {
+    uint32_t ff_max = 0;
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
+    return 4.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + 2.0 * (double) ff_max);
 }
 
 // fork (PLOAN): LLAMA_INK_PLOAN=1 (off by default): a streamed prompt keeps part of the MoE cache mapped, see
@@ -1914,6 +1921,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.compact_draft_moe_cache_bytes = params.compact_draft_moe_cache_bytes;
     cparams.compact_draft_moe_mtp_only    = params.compact_draft_moe_mtp_only;
+    cparams.n_ubatch_reserve              = params.n_ubatch_reserve;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -2057,7 +2065,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 "(LLAMA_DEEPCTX_LADDER=0 off, LLAMA_UB_FIT_ROWS, LLAMA_UB_KV_LOAN=0)\n", __func__,
                 dynamic_ubatch ? "on" : "off", dynamic_ubatch ? std::min(cparams.n_ubatch, 4096u) : cparams.n_ubatch,
                 dynamic_ubatch && cparams.causal_attn && !cparams.training && !cparams.embeddings ?
-                        std::min(cparams.n_ubatch, llama_ub_fit_rows_cfg()) : cparams.n_ubatch,
+                        std::min(cparams.n_ubatch, llama_ub_fit_rows_cfg(cparams)) : cparams.n_ubatch,
                 loan && loan[0] == '0' ? "off" : "on");
     }
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
@@ -6487,7 +6495,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     // LLAMA_UB_FIT_ROWS rows (default 512, 64..n_ubatch), not at the ceiling. Prompt rows above it are borrowed at
     // prompt time (free memory or the unused KV tail) and given back before writing, so the ceiling never takes
     // KV, expert cache or context from the fit.
-    const uint32_t ub_fit_rows_env = llama_ub_fit_rows_cfg();
+    const uint32_t ub_fit_rows_env = llama_ub_fit_rows_cfg(cparams);
     if (!sched && sched_reserve_tokens == 0 && cparams.causal_attn && !cparams.training && !cparams.embeddings &&
             !kv_stream_phase_arena.configured) {
         const bool is_rotate = rotate && rotate[0] == '1';
@@ -7085,7 +7093,7 @@ bool llama_context::draft_buffer(ggml_backend_dev_t dev, size_t & need, size_t &
         return false;
     }
     // the rows of a prompt when memory is short: more rows are only taken when they fit
-    const uint32_t rows = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
+    const uint32_t rows = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(cparams), cparams.n_seq_max));
     auto it = dft->draft_pp_bytes.lower_bound(rows);
     if (it == dft->draft_pp_bytes.end()) {
         --it;
@@ -13398,7 +13406,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // (the loan part only with LLAMA_UB_KV_BOUND=1, so the default path is unchanged)
         if (ub_bound_cells || (llama_ub_bound_enabled() && ub_loan_active)) {
             if (ub_loan_active) { ub_loan_end(); }
-            sched_reserve_tokens = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
+            sched_reserve_tokens = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(cparams), cparams.n_seq_max));
             sched_need_reserve = true;
         }
         ub_bound_next_cache = nullptr;
@@ -14625,7 +14633,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
                 (b1 && (int64_t) n_tokens >= llama_b1_min_tokens(model, cparams.n_seq_max)))) {
         ub_loan_end();
     }
-    const uint32_t fit_floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(), cparams.n_seq_max));
+    const uint32_t fit_floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(cparams), cparams.n_seq_max));
     const bool exact_fit = ubdefault && dynamic_ubatch && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && sched_cache_mode == 0 &&
             !b1_ffn_scratch_active && !b1_layer_scratch_active && n_tokens > 0;
     std::vector<uint32_t> pending_seq_tokens;
@@ -15820,10 +15828,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 // Account for mul_mat_id temporary quantized activation / gathered-row scratch on the CUDA pool
                 // outside sizes[i] so promoted rungs (2048/4096) step down cleanly before OOM on 24 GB cards.
                 // Gated on moe_boot_rows_cap so LLAMA_DEFAULTS=legacy is 100% untouched.
-                const auto & hp = model.hparams;
-                uint32_t ff_max = 0;
-                for (uint32_t il = 0; il < hp.n_layer(); ++il) { ff_max = std::max(ff_max, hp.n_ff_exp(il)); }
-                const double per_row = 4.0 * (double) hp.n_expert_used_max() * ((double) hp.n_embd + 2.0 * (double) ff_max);
+                const double per_row = llama_moe_pool_row_bytes(model.hparams);
                 ink_pool_extra = (size_t) (per_row * rows);
                 floor_ink_extra = (size_t) (per_row * floor);
             } else if (moe_cache != nullptr && moe_cache->pp_direct_enabled() && rows > floor && model.hparams.n_expert > 0) {
@@ -24651,6 +24656,7 @@ llama_context_params llama_context_default_params() {
         /*.no_lsa                      =*/ false,
         /*.compact_draft_moe_cache_bytes =*/ 0,
         /*.compact_draft_moe_mtp_only    =*/ false,
+        /*.n_ubatch_reserve            =*/ 0,
     };
 
     return result;
@@ -27878,6 +27884,17 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+size_t llama_context::ub_reserve_pool_bytes() const {
+    if (!sched_reserve_ubfit || cparams.n_ubatch_reserve == 0 || sched_reserve_tokens <= 512 || model.hparams.n_expert == 0) {
+        return 0;
+    }
+    return (size_t) (llama_moe_pool_row_bytes(model.hparams) * (sched_reserve_tokens - 512));
+}
+
+size_t llama_get_ub_reserve_pool_bytes(const struct llama_context * ctx) {
+    return ctx->ub_reserve_pool_bytes();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_context::kv_tier_unmapped_growth() const {

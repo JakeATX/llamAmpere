@@ -340,6 +340,10 @@ LLAMA_API struct ggml_tensor * llama_model_get_weight_tensor(const struct llama_
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// What the prompt rows above 512 of a boot reserve that llama_context_params.n_ubatch_reserve enlarged take on the device
+// outside the compute buffer (0 = no such rows). For the memory fit.
+LLAMA_API size_t llama_get_ub_reserve_pool_bytes(const struct llama_context * ctx);
+
 // Unmapped Stage 1 Dynamic Tiered KV growth bytes per device buffer type (full Stage 1 KV minus boot-mapped pages).
 LLAMA_API std::map<ggml_backend_buffer_type_t, size_t> llama_get_kv_tier_unmapped_growth(const struct llama_context * ctx);
 

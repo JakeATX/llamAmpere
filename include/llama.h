@@ -578,6 +578,11 @@ extern "C" {
         // target-only LSA setup (e.g. LLAMA_LSA_RESIDENT) does not refuse a plain drafter cache. DFlash/DSpark/EAGLE3
         // models are exempt without it; MTP contexts keep their own rule.
         bool no_lsa;
+
+        // Dynamic ubatch: the prompt rows the first compute reserve is sized for (0 = 512, at most n_ubatch). Larger prompt
+        // batches than this run only while free memory allows it. The memory fit sets it when it keeps room for them
+        // (LLAMA_MOEPLACE_UB); LLAMA_UB_FIT_ROWS goes first when it is set.
+        uint32_t n_ubatch_reserve;
     };
 
     struct llama_model_tensor_override {
