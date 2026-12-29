@@ -148,7 +148,9 @@ static std::vector<float> compute(ggml_backend_t backend, const test_case & c) {
         std::vector<int32_t> source(c.sequences);
         for (int s = 0; s < c.sequences; ++s) { source[s] = c.in_place ? std::max(c.cell, 0)+s : 2+s; }
         ggml_backend_tensor_set(cache, history.data(), 0, ggml_nbytes(cache));
-        ggml_backend_tensor_set(ids, source.data(), 0, ggml_nbytes(ids));
+        if (!c.in_place) { // states in their own cells are read without them
+            ggml_backend_tensor_set(ids, source.data(), 0, ggml_nbytes(ids));
+        }
         ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
         ggml_backend_tensor_set(weight, w.data(), 0, ggml_nbytes(weight));
         std::vector<float> expected_cache = history;
