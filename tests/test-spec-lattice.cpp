@@ -714,6 +714,24 @@ static void test_cost_ema() {
     const float d_pre_spike  = c.draft_ms;
     c.observe(8, 500.0f, 200.0f); // extreme stall rejected
     CHECK(c.verify_ms(8) == v8_pre_spike && c.draft_ms == d_pre_spike, "ema outlier rejected");
+
+    // GH #311: steady slower/split-GPU observations (>1.4x default prior) must seed by round 2
+    common_lattice_cost slow = common_lattice_cost::defaults();
+    slow.ema_enabled = true;
+    slow.observe(8, 52.0f, 8.0f); // 52 ms > 1.4 * 36.4 ms (= 50.96 ms); held as pending
+    CHECK(!slow.ema_seeded, "slow first sample held pending confirmation");
+    slow.observe(8, 52.0f, 8.0f); // second steady sample confirms real hardware speed
+    CHECK(slow.ema_seeded && std::fabs(slow.verify_ms(8) - 52.0f) < 1e-3f && slow.cold_skips == 0,
+          "steady slower-GPU latency seeds cleanly by round 2");
+
+    // True cold-capture spike (>1.4x second sample) is discarded cleanly and seeds on second sample
+    common_lattice_cost spike = common_lattice_cost::defaults();
+    spike.ema_enabled = true;
+    spike.observe(8, 90.0f, 8.0f); // cold capture spike
+    CHECK(!spike.ema_seeded, "cold spike held pending confirmation");
+    spike.observe(8, 36.4f, 5.5f); // 90 > 1.4 * 36.4 -> confirmed spike, seed at 36.4
+    CHECK(spike.ema_seeded && std::fabs(spike.verify_ms(8) - 36.4f) < 1e-3f && spike.cold_skips == 1,
+          "cold-capture spike rejected and curve seeded from steady sample");
 }
 
 int main() {
