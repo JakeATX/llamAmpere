@@ -15408,6 +15408,10 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
     if (other) {
         return "shared-cell KV cache";
     }
+    if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
+        // the rows of a tree never reach the LSA index, so it would stay valid without the tokens that are kept
+        return "sparse attention is on (--attn-sparse / LLAMA_LSA_MODE)";
+    }
     if (vmm_pool_on()) {
         return "interleaved VMM KV pool";
     }
@@ -15446,9 +15450,6 @@ const char * llama_kv_cache::tree1seq_unsupported() const {
             return "SJ-KVaRN WUSH transform";
         }
         // M-RoPE: text only (the server refuses a tree with a projector; find_slot refuses image columns)
-        if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
-            return "SJ-KVaRN with LSA sparse attention";
-        }
         if (sj_kvarn.sink == 0 || sj_kvarn.group == 0 || sj_kvarn_cap == 0) {
             return "SJ-KVaRN invalid geometry";
         }

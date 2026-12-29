@@ -1024,6 +1024,63 @@ static void lsa_ckpt_env(const char * dir, uint32_t d_kv) {
     }
 }
 
+// Trees are refused with sparse attention on every cache: the rows of a tree never reach the index, which stayed valid without them
+static void lsa_tree_case(llama_model * model) {
+    sj_cfg plain = { "plain F16", 4, 4, GGML_TYPE_F32 };
+    plain.plain = true;
+    const sj_cfg sj = { "4/4", 4, 4, GGML_TYPE_F32 };
+    const int32_t parent[4] = { -1, 0, 1, 0 };
+    int bad = 0;
+    for (const auto & cfg : { sj, plain }) {
+        llama_context_ptr ctx(make_ctx(model, cfg)), ref(make_ctx(model, cfg));
+        require(ctx && ref, "contexts");
+        const char * why = llama_tree1seq_unsupported(ctx.get());
+        printf("%s: %s\n", cfg.name, why ? why : "trees are allowed");
+        if (why != nullptr) {
+            const bool ok = strstr(why, "sparse attention") != nullptr && !llama_tree1seq_set(ctx.get(), 0, parent, 4);
+            bad += !ok;
+            continue;
+        }
+        ++bad;
+        // what happens without the refusal: the drawn chain is kept, no row moves
+        const llama_pos n = 1000;
+        for (auto * c : { ctx.get(), ref.get() }) { decode(c, 0, n, 128); }
+        require(llama_tree1seq_set(ctx.get(), 0, parent, 4), "tree set");
+        llama_batch b = llama_batch_init(4, 0, 1);
+        b.n_tokens = 4;
+        for (int j = 0; j < 4; ++j) {
+            const llama_pos pos = n + (j < 3 ? j : 1);
+            b.token[j] = token_at(pos, j < 3 ? 0 : 9);
+            b.pos[j] = pos; b.n_seq_id[j] = 1; b.seq_id[j][0] = 0; b.logits[j] = 1;
+        }
+        const int rc = llama_decode(ctx.get(), b);
+        llama_batch_free(b);
+        require(rc == 0 && llama_tree1seq_declined(ctx.get(), 0) == nullptr, "tree decoded");
+        const int32_t path[3] = { 0, 1, 2 };
+        require(llama_tree1seq_commit(ctx.get(), 0, path, 3), "chain kept");
+        decode(ref.get(), n, n + 3, 3);
+        size_t layers = 0, valid = 0, off = 0;
+        for (size_t il = 0; il < cache_of(ctx.get())->lsa_k_tensors().size(); ++il) {
+            std::vector<uint8_t> rows[2];
+            for (int i = 0; i < 2; ++i) {
+                const llama_kv_cache * kv = cache_of(i ? ref.get() : ctx.get());
+                llama_lsa_ctx_scope scope(kv);
+                const ggml_tensor * k = kv->lsa_k_tensors()[il];
+                llama_lsa_idx_slot slot;
+                require(llama_lsa_idx_get(k, 16, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer), &slot), "index of a layer");
+                if (slot.valid) { rows[i] = tget(slot.t, n*slot.t->nb[1], 3*slot.t->nb[1]); }
+            }
+            if (rows[1].empty()) { continue; } // the view of the stream, not a layer's own tensor
+            ++layers;
+            valid += !rows[0].empty();
+            off   += !rows[0].empty() && rows[0] != rows[1];
+        }
+        require(layers == n_layer, "the chain has an index");
+        printf("  after a tree whose chain is kept: %zu layers with a valid index, %zu of them with wrong rows for the kept tokens\n", valid, off);
+    }
+    require(bad == 0, "trees with sparse attention are refused");
+}
+
 static void lsa_ckpt_case(llama_model * model, bool window) {
     const sj_cfg cfg = { "4/4 LSA checkpoint", 4, 4, GGML_TYPE_F32 };
     const llama_state_seq_flags exact = LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | (window ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT : 0);
@@ -2820,7 +2877,8 @@ int main(int argc, char ** argv) {
         setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1);
     }
     const bool lsa_window = argc > 1 && strcmp(argv[1], "--lsa-ckpt-window") == 0;
-    if (lsa_window || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
+    const bool lsa_tree = argc > 1 && strcmp(argv[1], "--lsa-tree") == 0;
+    if (lsa_window || lsa_tree || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
         int result = 0;
         setvbuf(stdout, nullptr, _IOLBF, 0);
         llama_model * m = nullptr;
@@ -2829,7 +2887,7 @@ int main(int argc, char ** argv) {
             if (lsa_window) { setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1); setenv("LLAMA_SJKV_GLIM_HALF", "1", 1); }
             m = lsa_window ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model();
             require(m != nullptr, "model");
-            lsa_ckpt_case(m, lsa_window);
+            if (lsa_tree) { lsa_tree_case(m); } else { lsa_ckpt_case(m, lsa_window); }
         } catch (const std::exception & e) {
             fprintf(stderr, "LSA checkpoint: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
             result = 1;
