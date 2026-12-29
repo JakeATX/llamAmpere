@@ -19,6 +19,8 @@
 
 #include "linattn-inproj-fused.cuh"
 #include "ai65-verify-fast.cuh"
+#include "amp-mq8.cuh"
+#include "amp-mq8n.cuh"
 #include "amp-mt.cuh"
 #include "amp-mv.cuh"
 #include "ampere-opt.cuh"
@@ -1084,8 +1086,8 @@ static void launch_linattn_ai65_imma_t(
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
 static void linattn_log_once(const char * path, ggml_type qtype, int n_proj, int n_dense, int T, int K) {
-    static struct { std::atomic<int> v{-1}; } logged[GGML_TYPE_COUNT]; // once per weight type
-    if (ggml_log_once(logged[qtype].v)) {
+    static struct { std::atomic<int> v{-1}; } logged[GGML_TYPE_COUNT][3]; // once per weight type for 1, 2 and more rows
+    if (ggml_log_once(logged[qtype][std::min(T, 3) - 1].v)) {
         GGML_LOG_WARN("[LINATTN-FUSE6] ENGAGED (%s): %d-way fused input projection (%s + %d dense, T=%d, K=%d; GGML_CUDA_LINATTN_FUSE6=0 disables)\n",
                       path, n_proj, ggml_type_name(qtype), n_dense, T, K);
     }
@@ -1125,7 +1127,9 @@ static bool linattn_leaves_to_amp(const int device, const ggml_tensor * w, const
         return false;
     }
     if (x->ne[1] > 1) {
-        return ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(device, w, x);
+        return (ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(device, w, x)) ||
+            (ggml_cuda_amp_mq8_group_on() && ggml_cuda_amp_mq8_can(device, w, x, false)) || // Q8_0, both off by default
+            ggml_cuda_amp_mq8n_can(device, w, x, true);
     }
     return ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) != GGML_CUDA_AMP_FMT_NONE &&
         w->ne[0] % ggml_cuda_amp_mv_unit(w->type) == 0 &&

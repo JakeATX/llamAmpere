@@ -1637,7 +1637,7 @@ static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen
     SEEN_Q8V = (seen_t) 1 << 68, SEEN_Q8V_GLU = (seen_t) 1 << 69, SEEN_MQ8_GROUP = (seen_t) 1 << 70, SEEN_GLU_ON_X = (seen_t) 1 << 71, SEEN_NORM_F16 = (seen_t) 1 << 72, SEEN_NORM_HALVES = (seen_t) 1 << 73, SEEN_NORM_FACTOR = (seen_t) 1 << 74, SEEN_ME_IQ = (seen_t) 1 << 76, SEEN_MX_IQ = (seen_t) 1 << 77,
     SEEN_ORDER_Q8 = (seen_t) 1 << 79, SEEN_ATTN_WIDE_Q8 = (seen_t) 1 << 80, SEEN_MQ8N = (seen_t) 1 << 83, SEEN_MQ8N_GROUP = (seen_t) 1 << 84;
 // products of one activation in a launch that knows nothing of what follows them
-static constexpr seen_t SEEN_ALONE = (seen_t) 1 << 90;
+static constexpr seen_t SEEN_ALONE = (seen_t) 1 << 90, SEEN_ALONE_Q8 = (seen_t) 1 << 91;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1655,7 +1655,9 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
         for (const char * type : { "(q8_0 +", "(q4_1 +", "(q5_0 +", "(q5_1 +" }) {
             other = other || strstr(text, type) != nullptr;
         }
-        g_seen |= other ? (seen_t) 0 : SEEN_ALONE;
+        // Q8_0 without a bias stays there for one and two rows
+        const bool few = strstr(text, "T=1,") != nullptr || strstr(text, "T=2,") != nullptr;
+        g_seen |= !other ? SEEN_ALONE : strstr(text, "(q8_0 +") && !few ? SEEN_ALONE_Q8 : (seen_t) 0;
         fputs(text, stderr);
         return;
     }
@@ -2086,6 +2088,10 @@ int main(int argc, char ** argv) {
     if (s1 & SEEN_ALONE) {
         printf("FAIL: products of one activation ran in a launch of their own, without the norms, the rotation and "
                "the cache writes behind them\n");
+        ++bad;
+    }
+    if ((s1 & SEEN_ALONE_Q8) && (group == nullptr || atoi(group) != 0) && (q8n == nullptr || (atoi(q8n) & 2) != 0)) {
+        printf("FAIL: Q8_0 products of 3 to 8 rows did not go to the launches of amp-mq8g.cu and amp-mq8n.cu\n");
         ++bad;
     }
     if (e1 == 0) { // every check above asks for a path that engaged at least once, so on an Ampere card none at all is a failure of its own
