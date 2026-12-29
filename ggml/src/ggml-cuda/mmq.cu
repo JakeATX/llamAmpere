@@ -5,6 +5,7 @@
 #include "amp-mt.cuh"
 #include "amp-hold.cuh"
 #include "mmq.cuh"
+#include "mmq-tab.cuh"
 #include "mmq-prefill.cuh"
 #include "mmq-q8pf.cuh"
 #include "mmq-sklast.cuh"
@@ -60,6 +61,9 @@ void ggml_cuda_mmq_q3k_old_case(ggml_backend_cuda_context & ctx, const mmq_args 
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     if (ggml_cuda_mul_mat_q_amp(ctx, args, stream, prec_src1)) {
+        return;
+    }
+    if (ggml_cuda_mmq_tab(ctx, args, stream)) {
         return;
     }
     switch (args.type_x) {
