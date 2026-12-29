@@ -481,6 +481,27 @@ void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * 
     }
 }
 
+static std::atomic<int> g_kv_tier_test_margin{-1};
+
+void llama_kv_tier_set_test_margin(int on) {
+    g_kv_tier_test_margin.store(on, std::memory_order_release);
+}
+
+// the reserve this cache keeps at least (llama_kv_tier_margin_floor), 0 = LLAMA_FIT_CACHE_MARGIN is off
+static int64_t kv_tier_entry_keep(const llama_kv_tier_runtime::entry & e, const llama_kv_tier_config & cfg, int64_t kv_cap_cells) {
+    static const bool env_on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
+    const int test = g_kv_tier_test_margin.load(std::memory_order_acquire);
+    if (!(test >= 0 ? test != 0 : env_on) || e.margin_off) {
+        return 0;
+    }
+    const int64_t rec    = std::max<int64_t>(1, int64_t(e.spec.record_cells));
+    const int64_t cap    = kv_cap_cells > 0 ? kv_cap_cells : int64_t(e.total_records) * rec;
+    const int64_t floor  = e.floor_cells > 0 ? e.floor_cells : cfg.floor_cells;
+    const int64_t cells  = llama_kv_tier_sat_min_cells(floor, 0, std::max<int64_t>(0, e.window_cells), cap);
+    const int64_t bytes  = (cells + rec - 1) / rec * int64_t(e.spec.record_stride) * int64_t(e.n_layers);
+    return llama_kv_tier_margin_floor(cfg.reserve_mib << 20, e.baseline_free, bytes, 128ll << 20);
+}
+
 static int64_t kv_tier_sync_entry_reserve(
         llama_kv_tier_runtime::entry & e,
         const llama_kv_tier_config & cfg,
@@ -494,7 +515,7 @@ static int64_t kv_tier_sync_entry_reserve(
     const bool full_gpu_e = e.explicit_full_gpu_kv ||
             (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_cap_cells > 0 && e.hot_ceiling_cells >= kv_cap_cells);
     int64_t eff_hyst = std::max<int64_t>(0, cfg.hysteresis_mib) << 20;
-    llama_kv_tier_calibrate_triggers(eff_res, eff_hyst, e.baseline_free, full_gpu_e, &eff_res, &eff_hyst);
+    llama_kv_tier_calibrate_triggers(eff_res, eff_hyst, e.baseline_free, full_gpu_e, &eff_res, &eff_hyst, kv_tier_entry_keep(e, cfg, kv_cap_cells));
     if (sync_backend && eff_res > 0) {
         e.synced_hard_reserve = eff_res;
         auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
@@ -507,6 +528,27 @@ static int64_t kv_tier_sync_entry_reserve(
         *eff_span_out = eff_span;
     }
     return eff_res;
+}
+
+// The next step of the cache does not fit beside the margin: give the margin up for this chat before the prompt fails or the
+// number of cells on the card goes down. True when that lowers the reserve; the backend gets the new one as well.
+static bool kv_tier_drop_margin(
+        llama_kv_tier_runtime::entry & e,
+        const llama_kv_tier_config & cfg,
+        int64_t total_vram,
+        int64_t kv_cap_cells) {
+    if (kv_tier_entry_keep(e, cfg, kv_cap_cells) == 0) {
+        return false;
+    }
+    const int64_t had = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/false);
+    e.margin_off = true;
+    const int64_t now = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/true);
+    if (now >= had) {
+        return false;
+    }
+    LLAMA_LOG_WARN("%s: [KV-TIER] this prompt needs part of the free memory margin: %.0f instead of %.0f MiB stay free until the chat is cleared "
+            "(a smaller --ctx-size or more free VRAM avoids it)\n", __func__, double(now) / (1024.0 * 1024.0), double(had) / (1024.0 * 1024.0));
+    return true;
 }
 
 static void kv_tier_reconcile_post_load_baseline(
@@ -830,6 +872,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
         in.hot_ceiling_cells        = e.hot_ceiling_cells;
         in.has_hot_ceiling          = e.has_hot_ceiling;
         in.explicit_full_gpu_kv     = e.explicit_full_gpu_kv;
+        in.keep_bytes               = kv_tier_entry_keep(e, cfg, 0);
 
         const llama_kv_tier_ub_headroom_out out = llama_kv_tier_ub_headroom_batch(
                 in, cur_sealed, proj_sealed, e.last_sealed_recs, clamped_need, e.s2_growth_rate);
@@ -922,9 +965,10 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
         const int64_t total_vram_e = dtotal > 0 ? int64_t(dtotal) : e.total_vram;
         const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
         kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), total_vram_e, kv_cap_e);
-        const int64_t eff_reserve = kv_tier_sync_entry_reserve(
-                e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false);
-        const int64_t headroom = std::max<int64_t>(0, int64_t(dfree) - eff_reserve);
+        const auto room = [&] {
+            return std::max<int64_t>(0, int64_t(dfree) - kv_tier_sync_entry_reserve(e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false));
+        };
+        int64_t headroom = room();
 
         auto est_fn = reinterpret_cast<kv_tier_estimate_bytes_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_estimate_bytes"));
@@ -936,6 +980,9 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             } else {
                 growth_bytes = int64_t(clamped - e.mapped_groups) * int64_t(e.spec.record_stride) * int64_t(e.n_layers);
             }
+        }
+        if (growth_bytes > headroom && kv_tier_drop_margin(e, cfg, total_vram_e, kv_cap_e)) {
+            headroom = room();
         }
 
         if (e.stage == LLAMA_KV_TIER_STAGE2_CUTOVER) {
@@ -992,7 +1039,8 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             }
             auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
-            if (!map_fn || !map_fn(e.buf, clamped, be)) {
+            if (!map_fn || (!map_fn(e.buf, clamped, be) &&
+                    !(kv_tier_drop_margin(e, cfg, total_vram_e, kv_cap_e) && map_fn(e.buf, clamped, be)))) {
                 LLAMA_LOG_ERROR("%s: [KV-TIER] Stage 1 VMM map to %u groups failed (OOM)\n", __func__, clamped);
                 set_last_reject(LLAMA_KV_TIER_REJECT_VRAM_CAP);
                 return false;
@@ -1214,6 +1262,7 @@ bool llama_kv_tier_runtime::evaluate(
         in.has_hot_ceiling           = e.has_hot_ceiling;
         in.hot_ceiling_explicit      = e.hot_ceiling_explicit;
         in.explicit_full_gpu_kv      = e.explicit_full_gpu_kv;
+        in.keep_bytes                = kv_tier_entry_keep(e, cfg, kv_cap_now);
         in.n_active_streams          = std::max<uint32_t>(1u, n_active_streams);
         in.quantum_bytes             = cfg.quantum_mib << 20;
         // R8-M1: Include newly sealed repacked records about to be enqueued by step_cutover() in evac_remaining_bytes
@@ -1347,7 +1396,16 @@ bool llama_kv_tier_runtime::evaluate(
         // When Stage 2 host-RAM spill is vetoed/unavailable and the ceiling came only from an auto/default soft cap
         // (hot_ceiling_explicit == false), relax the soft ceiling so Stage 1 grows within hard VRAM cap headroom!
         // Growth on the card may use the room kept for the draft model: a prompt that fits comes before drafts.
-        const int64_t headroom = std::max<int64_t>(0, dfree_all - dec.eff_reserve_bytes);
+        int64_t headroom = std::max<int64_t>(0, dfree_all - dec.eff_reserve_bytes);
+        // The margin goes first, before the draft model's room and before cells. With a ceiling set by the user the prompt also
+        // fails when the growth itself would fit, because the cells may not pass that ceiling.
+        const bool ceiling_ends_prompt = e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && e.has_hot_ceiling && e.hot_ceiling_explicit &&
+                (clamped_need > e.mapped_groups || kv_tier_exceeds_explicit_ceiling(e, clamped_need));
+        if (dec.budget_infeasible && (next_growth_bytes > headroom || ceiling_ends_prompt) &&
+                kv_tier_drop_margin(e, cfg, e.total_vram, kv_cap_now)) {
+            return evaluate(kv_size_cells, n_kv_cells, n_sealed_records, groups_needed, n_active_streams,
+                    keep_cur_cells, sinks_cells, tail_window_cells, fallback_be, lsa_window_cells);
+        }
         if (draft_room > 0 && dec.budget_infeasible && (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || next_growth_bytes > headroom)) {
             LLAMA_LOG_WARN("%s: [KV-TIER] the card is too small to keep %.0f MiB for the prompt buffer of the draft model\n",
                     __func__, double(draft_room) / (1024.0 * 1024.0));
@@ -1382,6 +1440,9 @@ bool llama_kv_tier_runtime::evaluate(
             if (clamped_need <= e.mapped_groups) {
                 return true;
             }
+            if (next_growth_bytes > headroom && kv_tier_drop_margin(e, cfg, e.total_vram, kv_cap_now)) { // host RAM veto, failed cutover
+                headroom = std::max<int64_t>(0, dfree_all - kv_tier_sync_entry_reserve(e, cfg, e.total_vram, kv_cap_now, /*sync_backend=*/false));
+            }
             const uint32_t rec_cells = std::max<uint32_t>(1u, e.spec.record_cells);
             const bool relax_soft = (allow_soft_ceiling_override || e.soft_ceiling_relaxed) &&
                     e.has_hot_ceiling && !e.hot_ceiling_explicit;
@@ -1413,7 +1474,9 @@ bool llama_kv_tier_runtime::evaluate(
             }
             auto map_fn = reinterpret_cast<kv_tier_map_groups_fn>(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_map_groups"));
-            if (map_fn && map_fn(e.buf, clamped_need, be)) {
+            // the backend reads the free memory again and may find less than was planned with: once more without the margin
+            if (map_fn && (map_fn(e.buf, clamped_need, be) ||
+                    (kv_tier_drop_margin(e, cfg, e.total_vram, kv_cap_now) && map_fn(e.buf, clamped_need, be)))) {
                 e.mapped_groups = clamped_need;
                 if (e.mapped_groups > e.boot_groups) {
                     e.boot_groups = 0;
@@ -1739,6 +1802,13 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
             kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), e.total_vram, kv_cap_e);
         }
+        // The next chat starts with the margin again, but only once the reset has its pages: they are mapped against the reserve
+        const auto margin_back = [&]() {
+            if (e.margin_off) {
+                e.margin_off = false;
+                kv_tier_sync_entry_reserve(e, cfg, e.total_vram, int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)), /*sync_backend=*/true);
+            }
+        };
         const uint32_t req_init = (e.init_groups > 0 && initial_groups > 0)
                 ? std::min(initial_groups, e.init_groups)
                 : (initial_groups > 0 ? initial_groups : e.init_groups);
@@ -1753,6 +1823,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             e.soft_ceiling_relaxed   = false;
             e.last_probe_us          = 0;
             e.last_headroom_ok       = false;
+            margin_back();
             continue;
         }
         if (e.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM || e.mapped_groups > e.boot_groups) {
@@ -1793,6 +1864,8 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             LLAMA_LOG_ERROR("%s: [KV-TIER] reset to Stage 1 (%u initial groups) failed; surviving mapped_groups=%u\n",
                     __func__, entry_init, e.mapped_groups);
             all_ok = false;
+        } else {
+            margin_back();
         }
     }
     return all_ok;

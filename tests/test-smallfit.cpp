@@ -555,6 +555,25 @@ int main() {
         CHECK(common_fit_slots_ctx(163840, -1, 65536, 1024, card) == 0);                  // nothing lacks
         CHECK(common_fit_slots_ctx(65536, 5, 65536, 1024, card) == 0);
     }
+    // LLAMA_FIT_CACHE_MARGIN: the newest cells of the cache and the prompt's work memory beside the margin
+    {
+        common_fit_outcome o;
+        CHECK(common_fit_cells_lack(o, 102400) == INT64_MAX); // no fit
+        o.success = true;
+        o.n_ctx   = 250112;
+        o.kv_grow = 832*MiB;
+        o.left    = 133*MiB; // Glimmer 30B on 10 GB, 16-bit mask: 340 MiB for 102,400 cells do not fit
+        CHECK(common_fit_cells_lack(o, 102400) > 200*MiB && common_fit_cells_lack(o, 102400) < 210*MiB);
+        o.left    = 362*MiB; // one-bit mask
+        CHECK(common_fit_cells_lack(o, 102400) < 0);
+        o.n_ctx   = 32768;   // a context below that number: the whole cache counts
+        CHECK(common_fit_cells_lack(o, 102400) == (832 - 362)*MiB);
+        CHECK(common_fit_cells_ctx_min( 8192, 1048576,  256) == 204800);
+        CHECK(common_fit_cells_ctx_min(10240, 1048576,  256) == 250112);
+        CHECK(common_fit_cells_ctx_min(12288, 1048576, 1024) >= 250112);
+        CHECK(common_fit_cells_ctx_min(24576, 1048576,  256) == 262144);
+        CHECK(common_fit_cells_ctx_min(10240, 32768,    256) == 32768); // trained for less
+    }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
     }
