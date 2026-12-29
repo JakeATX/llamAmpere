@@ -416,6 +416,8 @@ public:
     void scratch_cancel();
     void lsa_idx_invalidate(const char * why, int32_t strm = -1) const; // LSA index/mean caches of this cache's layers only
                                                                         // (strm >= 0: that LLAMA_LSA_MULTI stream only)
+    bool lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32_t n, bool same) const; // false: invalidate it
+    void lsa_ckpt_drop(uint32_t strm, uint32_t c0) const; // the cells from c0 on are gone: no index for checkpoints above it
     void lsa_idx_forget() const; // destructor: free the LSA index/mean caches of the layers this cache owns
     std::vector<const ggml_tensor *> lsa_k_tensors() const;
 
@@ -1131,6 +1133,7 @@ private:
     std::vector<int32_t> sj_kvarn_noseal_il;
     bool sj_kvarn_noseal = false;              // the switch is set (ring sized to the context), possibly with no layer
     static uint64_t sj_kvarn_new_life();
+    static uint64_t lsa_new_id(); // also unlike the ids of other runs: a checkpoint can come from a file
     // the ring rows of cells [a, b) from or into buf, which holds [from, to): per layer the K rows, then the V rows
     void sj_rows_copy(uint32_t strm, uint32_t from, uint32_t to, uint32_t a, uint32_t b, uint8_t * buf, bool put) const;
     // per-stream bookkeeping (one stream per sequence; a single-sequence cache has exactly one)
@@ -1150,6 +1153,11 @@ private:
         // [SJLAZY] sj_rows_put() wrote the rows [put_lo, put_hi) of a checkpoint of life put_life, to be loaded next
         uint64_t put_life  = 0;
         uint32_t put_lo    = 0, put_hi = 0;
+        // LLAMA_LSA_CKPT_KEEP: the exact checkpoints (their cell count n) below which no cell was removed since they were made,
+        // so the LSA index still holds their cells
+        struct lsa_ckpt { uint64_t lsa_id; uint32_t n; };
+        mutable std::vector<lsa_ckpt> lsa_ckpts;
+        mutable uint64_t lsa_id = lsa_new_id(); // another number after every removal of cells that ended one of them
         // [#240] an exact checkpoint restored the stream at this position: the next prefill_cut there keeps it as is
         int64_t  exact_at  = -1;
         // paged pool only: logical group g of this stream lives in pool record table[g] (-1: not allocated).

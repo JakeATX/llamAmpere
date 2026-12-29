@@ -19,6 +19,7 @@
 //   test-sjkvarn-state --device-bytes   CPU device-snapshot packed-byte regression
 //   test-sjkvarn-state --exact-sink   CPU exact checkpoints below and across the sink boundary
 //   test-sjkvarn-state --compact [tmp_dir]   CUDA compact attention on saved and truncated SJ state
+//   test-sjkvarn-state --lsa-ckpt [tmp_dir], --lsa-ckpt-window [tmp_dir]   CPU: sparse attention after going back to a checkpoint
 //   test-sjkvarn-state --failed-restore-clear   CPU state_clear after a restore (failed hybrid restore undo)
 
 #include "ggml.h"
@@ -32,6 +33,7 @@
 
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
+#include "../src/llama-lsa.h"
 #include "../src/llama-split-buft.h"
 #include "../src/llama-context.h"
 #include "../src/llama-io.h"
@@ -994,6 +996,245 @@ static void lazy_rows_case(llama_model * model, bool window = false) {
 
 // A failed hybrid restore (e.g. mismatched n_rs_seq in the recurrent part) undoes the attention part with
 // state_clear(seq): on SJ-KVaRN that must release the sequence without per-cell row writes.
+// LLAMA_LSA_CKPT_KEEP: a chat that goes back to an exact checkpoint keeps sparse attention (LSA) and then computes what a chat
+// that never went on from there computes: the same index rows and the same bits in every reply step, whose blocks of cells the
+// index picks. Whatever cannot be shown to hold the same cells goes dense as without the switch.
+static void lsa_ckpt_env(const char * dir, uint32_t d_kv) {
+    const std::string path = std::string(dir) + "/test-sjkvarn-state-lsa.gguf";
+    ggml_context * ctx = ggml_init({ 2*n_layer*(ggml_tensor_overhead() + 16*d_kv*sizeof(float) + 64), nullptr, false });
+    gguf_context * meta = gguf_init_empty();
+    gguf_set_val_u32(meta, "lsa.index_dim", 16);
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        std::mt19937 gen(il);
+        std::normal_distribution<float> dis(0.0f, 1.0f);
+        ggml_tensor * q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_kv, 16), * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_kv, 16);
+        for (uint32_t i = 0; i < 16*d_kv; ++i) { ((float *) q->data)[i] = ((float *) k->data)[i] = dis(gen); }
+        ggml_set_name(q, ("lsa." + std::to_string(il) + ".wq").c_str());
+        ggml_set_name(k, ("lsa." + std::to_string(il) + ".wk").c_str());
+        gguf_add_tensor(meta, q);
+        gguf_add_tensor(meta, k);
+    }
+    require(gguf_write_to_file(meta, path.c_str(), false), "write the LSA map");
+    gguf_free(meta);
+    ggml_free(ctx);
+    setenv("LLAMA_LSA_MAP", path.c_str(), 1);
+    for (const auto & v : std::vector<std::pair<const char *, const char *>>{ { "LLAMA_LSA_MODE", "key" }, { "LLAMA_LSA_IDX_CACHE", "1" }, { "LLAMA_LSA_KEEP", "256" },
+            { "LLAMA_LSA_WINDOW", "256" }, { "LLAMA_LSA_SINKS", "128" }, { "LLAMA_LSA_ADAPT", "0" }, { "LLAMA_LSA_MAX_ROWS", "16" }, { "LLAMA_LSA_CKPT_KEEP", "1" } }) {
+        setenv(v.first, v.second, 1);
+    }
+}
+
+static void lsa_ckpt_case(llama_model * model, bool window) {
+    const sj_cfg cfg = { "4/4 LSA checkpoint", 4, 4, GGML_TYPE_F32 };
+    const llama_state_seq_flags exact = LLAMA_STATE_SEQ_FLAGS_SJ_EXACT | (window ? LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_KEEP_LAYOUT : 0);
+    auto kv_of = [&](llama_context * c) { return window ? dynamic_cast<llama_kv_cache_iswa *>(llama_get_memory(c))->get_base() : cache_of(c); };
+    // the index rows of [0, n) of every layer that has a valid one; n = 0: only which are valid
+    auto index = [&](llama_context * c, int64_t n, int & valid) {
+        const llama_kv_cache * kv = kv_of(c);
+        llama_lsa_ctx_scope scope(kv);
+        std::vector<uint8_t> out;
+        valid = 0;
+        for (const ggml_tensor * k : kv->lsa_k_tensors()) {
+            llama_lsa_idx_slot slot;
+            require(llama_lsa_idx_get(k, 16, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer), &slot, kv->get_size(), 1), "index of a layer");
+            if (slot.valid) {
+                ++valid;
+                const auto rows = tget(slot.t, 0, n*slot.t->nb[1]);
+                out.insert(out.end(), rows.begin(), rows.end());
+            }
+        }
+        return out;
+    };
+    auto n_valid = [&](llama_context * c) { int v; index(c, 0, v); return v; };
+    auto back_to = [&](llama_context * c, const std::vector<uint8_t> & b, llama_pos n, llama_seq_id seq = 0) {
+        g_last_error.clear();
+        require(llama_state_seq_set_data_ext(c, b.data(), b.size(), seq, exact) == b.size(), "checkpoint loaded: " + g_last_error);
+        require(llama_memory_seq_rm(llama_get_memory(c), seq, n, -1), "cut to the checkpoint");
+    };
+    auto reply = [&](llama_context * c, llama_pos n, int salt, llama_seq_id seq = 0) { // reply steps of 1 to 8 rows, then a long message and more steps
+        std::vector<std::vector<float>> out;
+        llama_pos p = n;
+        for (int i = 0; i < 16; ++i) { const int w = 1 + (i*5) % 8; out.push_back(decode(c, p, p + w, w, salt, seq)); p += w; }
+        out.push_back(decode(c, p, p + 850, 128, salt, seq)); // the ring has 896 rows
+        p += 850;
+        for (int i = 0; i < 6; ++i) { out.push_back(decode(c, p, p + 3, 3, salt, seq)); p += 3; }
+        return out;
+    };
+    const llama_pos len = [] { llama_pos p = 0; for (int i = 0; i < 16; ++i) { p += 1 + (i*5) % 8; } return p + 868; }();
+    const char * only = getenv("SJ_TEST_CASE"); // debugging: ckpt, cut, lazy or users
+    auto run = [&](const char * name) { return only == nullptr || strcmp(only, name) == 0; };
+    int layers = 0;
+    // inside a block, on its edge, below the point where attention gets sparse
+    for (const llama_pos n : { 1337, 1280, 1408, 300 }) {
+        if (!run("ckpt")) { break; }
+        llama_context_ptr ref(make_ctx(model, cfg)), ctx(make_ctx(model, cfg));
+        require(ref && ctx, "contexts");
+        decode(ref.get(), 0, n, 128);
+        layers = n_valid(ref.get());
+        require(layers > 0, "sparse attention has an index");
+        const auto want = reply(ref.get(), n, 7);
+        int v = 0;
+        const auto want_rows = index(ref.get(), n + len, v);
+
+        decode(ctx.get(), 0, n, 128);
+        const auto saved = seq_state(ctx.get(), exact);
+        for (int salt : { 3, 5 }) { // twice to the same checkpoint
+            reply(ctx.get(), n, salt); // over the ring
+            back_to(ctx.get(), saved, n);
+            require(n_valid(ctx.get()) == layers, "the index stays valid at " + std::to_string(n));
+        }
+        const auto got = reply(ctx.get(), n, 7);
+        for (size_t i = 0; i < got.size(); ++i) {
+            require(same_logits(got[i], want[i]), "same bits as a chat that never went back, checkpoint " + std::to_string(n) + ", step " + std::to_string(i));
+        }
+        require(index(ctx.get(), n + len, v) == want_rows && v == layers, "same index rows");
+
+        // a later checkpoint, then the older one: the later one is over
+        const auto later = seq_state(ctx.get(), exact);
+        back_to(ctx.get(), saved, n);
+        require(n_valid(ctx.get()) == layers, "the older checkpoint after a later one");
+        reply(ctx.get(), n, 11);
+        back_to(ctx.get(), later, n + len);
+        require(n_valid(ctx.get()) == 0, "cells below the checkpoint were replaced: dense");
+
+        // without the switch, and dense against sparse: the comparison above can see a difference
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        decode(ctx.get(), 0, n, 128);
+        require(n_valid(ctx.get()) == layers, "a new chat has an index again");
+        const auto again = seq_state(ctx.get(), exact);
+        reply(ctx.get(), n, 3);
+        setenv("LLAMA_LSA_CKPT_KEEP", "0", 1);
+        back_to(ctx.get(), again, n);
+        require(n_valid(ctx.get()) == 0, "without the switch: dense");
+        setenv("LLAMA_LSA_CKPT_KEEP", "1", 1);
+        const auto dense = reply(ctx.get(), n, 7);
+        size_t differ = 0;
+        for (size_t i = 0; i < dense.size(); ++i) { differ += !same_logits(dense[i], want[i]); }
+        require(differ > dense.size()/4, "sparse replies differ from dense ones: " + std::to_string(differ) + " of " + std::to_string(dense.size()));
+
+        // another cache (a drafter's, or a slot file of another run) and a whole state without index rows
+        llama_context_ptr other(make_ctx(model, cfg));
+        decode(other.get(), 0, n, 128);
+        back_to(other.get(), saved, n);
+        require(n_valid(other.get()) == 0, "a checkpoint of another cache: dense");
+        require(n_valid(ref.get()) == layers, "the other cache keeps its own index");
+        const auto whole = seq_state(ref.get());
+        require(llama_state_seq_set_data_ext(ref.get(), whole.data(), whole.size(), 0, 0) == whole.size() && n_valid(ref.get()) == 0, "a whole state without index rows: dense");
+        printf("OK: checkpoint at %d%s: %d index layers, %zu reply steps with the same bits, %zu of them differ from dense\n", n, window ? ", window model" : "", layers, got.size(), differ);
+    }
+    if (window) {
+        return;
+    }
+    // back to the edge of a group without a checkpoint, then to an exact checkpoint made behind it. The server does the first when
+    // no exact checkpoint fits. 1408 is no edge of 256 cells
+    for (const llama_pos cut : { 1280, 1408 }) {
+        if (!run("cut")) { break; }
+        const llama_pos n = 1500;
+        llama_context_ptr ref(make_ctx(model, cfg)), ctx(make_ctx(model, cfg)), cold(make_ctx(model, cfg));
+        std::vector<uint8_t> saved;
+        for (auto * c : { ref.get(), ctx.get() }) {
+            decode(c, 0, n + 200, 128);
+            require(llama_memory_seq_rm(llama_get_memory(c), 0, cut, -1), "cut at the edge of a group");
+            require(n_valid(c) == (int) n_layer, "the index stays valid after a cut at " + std::to_string(cut));
+            decode(c, cut, n, 128);
+            saved = seq_state(c, exact);
+        }
+        decode(cold.get(), 0, cut, 128);
+        int v = 0;
+        require(index(cold.get(), cut, v) == index(ref.get(), cut, v), "the index rows below the cut are those of a new chat");
+        const auto want = reply(ref.get(), n, 7);
+        reply(ctx.get(), n, 5);
+        back_to(ctx.get(), saved, n);
+        require(n_valid(ctx.get()) == (int) n_layer, "exact checkpoint after a cut: the index stays valid");
+        const auto got = reply(ctx.get(), n, 7);
+        for (size_t i = 0; i < got.size(); ++i) { require(same_logits(got[i], want[i]), "exact checkpoint after a cut: same bits, step " + std::to_string(i)); }
+        printf("OK: cut at %d, then a checkpoint at %d\n", cut, n);
+    }
+    // open rows left in the ring, or put back into it
+    for (const int mode : { 0, 1, 2 }) { // 2: joined with its rows, as the server keeps one whose rows leave the ring
+        if (!run("lazy")) { break; }
+        const bool over = mode != 0;
+        const llama_pos n = 1337;
+        llama_context_ptr ref(make_ctx(model, cfg)), ctx(make_ctx(model, cfg));
+        decode(ref.get(), 0, n, 128);
+        const auto want = reply(ref.get(), n, 7);
+        decode(ctx.get(), 0, n, 128);
+        const auto light = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        uint64_t life = 0;
+        int32_t  lo = -1, hi = -1;
+        require(llama_sj_kvarn_rows_open(ctx.get(), 0, &life, &lo, &hi) && hi == n, "open rows");
+        std::vector<uint8_t> rows(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, nullptr, 0));
+        require(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, rows.data(), rows.size()) == rows.size(), "rows copied");
+        if (over) { reply(ctx.get(), n, 3); } else { decode(ctx.get(), n, n + 40, 8, 3); }
+        require((llama_sj_kvarn_rows_left(ctx.get(), 0, life, lo) < 0) == over, "rows lost only behind a long reply");
+        const llama_sj_kvarn_rows r = { lo, hi, rows.data() };
+        auto ckpt = light;
+        if (mode == 2) {
+            ckpt.resize(llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, &r, 1, nullptr, 0));
+            require(!ckpt.empty() && llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, &r, 1, ckpt.data(), ckpt.size()) == ckpt.size(), "joined");
+        }
+        require(mode != 1 || llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, hi, &r, 1), "rows put back");
+        back_to(ctx.get(), ckpt, n);
+        require(n_valid(ctx.get()) == (int) n_layer, "lazy checkpoint: the index stays valid");
+        const auto got = reply(ctx.get(), n, 7);
+        for (size_t i = 0; i < got.size(); ++i) { require(same_logits(got[i], want[i]), "lazy checkpoint: same bits, step " + std::to_string(i)); }
+        printf("OK: lazy checkpoint, rows %s\n", mode == 2 ? "joined" : over ? "put back" : "still in the ring");
+    }
+    // the index is dropped: a lazy checkpoint with another one at the same cell after a cut, and a load that fails at its end
+    if (run("lazy")) {
+        const llama_pos n = 1000;
+        llama_context_ptr ctx(make_ctx(model, cfg, 1));
+        decode(ctx.get(), 0, n, 128);
+        const auto light = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        uint64_t life = 0;
+        int32_t  lo = -1, hi = -1;
+        require(llama_sj_kvarn_rows_open(ctx.get(), 0, &life, &lo, &hi) && hi == n && lo < n - 50, "open rows");
+        std::vector<uint8_t> rows(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, nullptr, 0));
+        require(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, rows.data(), rows.size()) == rows.size(), "rows copied");
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n - 50, -1), "cut");
+        decode(ctx.get(), n - 50, n, 50, 9);
+        require(n_valid(ctx.get()) == (int) n_layer, "the index holds the other cells");
+        seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        const llama_sj_kvarn_rows r = { lo, hi, rows.data() };
+        require(llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, hi, &r, 1), "rows put back");
+        back_to(ctx.get(), light, n);
+        require(n_valid(ctx.get()) == 0, "a checkpoint of the cells before the cut drops the index");
+
+        ctx.reset(make_ctx(model, cfg, 1));
+        decode(ctx.get(), 0, n, 128);
+        auto bad = seq_state(ctx.get(), exact);
+        bad[bad.size() - 1] ^= 0xff;
+        decode(ctx.get(), n, n + 8, 8, 3);
+        require(n_valid(ctx.get()) == (int) n_layer, "index before the failed load");
+        require(llama_state_seq_set_data_ext(ctx.get(), bad.data(), bad.size(), 0, exact) == 0, "a damaged checkpoint is refused");
+        require(n_valid(ctx.get()) == 0, "a load that failed drops the index");
+        printf("OK: another checkpoint at the same cell, a load that fails\n");
+    }
+    // two users on paged groups: the index is the one of the user who started last
+    for (const bool unified : { false, true }) {
+        if (!run("users")) { break; }
+        const llama_pos n = 700;
+        llama_context_ptr ref(make_ctx(model, cfg, 2, unified)), ctx(make_ctx(model, cfg, 2, unified));
+        std::vector<uint8_t> saved[2];
+        for (auto * c : { ref.get(), ctx.get() }) {
+            for (llama_seq_id seq : { 0, 1 }) {
+                decode(c, 0, n, 128, seq, seq);
+                if (c == ctx.get()) { saved[seq] = seq_state(c, exact, seq); }
+            }
+        }
+        const int on = n_valid(ctx.get());
+        const auto want = reply(ref.get(), n, 7, 1);
+        reply(ctx.get(), n, 3, 1);
+        back_to(ctx.get(), saved[0], n, 0);
+        require(n_valid(ctx.get()) == on, "the other user's checkpoint leaves the index alone");
+        back_to(ctx.get(), saved[1], n, 1);
+        require(n_valid(ctx.get()) == on, "the own checkpoint keeps it");
+        const auto got = reply(ctx.get(), n, 7, 1);
+        for (size_t i = 0; i < got.size(); ++i) { require(same_logits(got[i], want[i]), "two users: same bits, step " + std::to_string(i)); }
+        printf("OK: two users%s: %d index layers\n", unified ? ", one pool" : "", on);
+    }
+}
+
 static void failed_restore_clear_case(llama_model * model) {
     const sj_cfg cfg = { "4/4 failed-restore clear", 4, 4, GGML_TYPE_F32 };
     llama_context_ptr src(make_ctx(model, cfg)), dst(make_ctx(model, cfg)), ref(make_ctx(model, cfg));
@@ -2576,6 +2817,25 @@ int main(int argc, char ** argv) {
     const bool window_ckpt = argc > 1 && strcmp(argv[1], "--window-ckpt") == 0;
     if (window_ckpt) {
         setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1);
+    }
+    const bool lsa_window = argc > 1 && strcmp(argv[1], "--lsa-ckpt-window") == 0;
+    if (lsa_window || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
+        int result = 0;
+        setvbuf(stdout, nullptr, _IOLBF, 0);
+        llama_model * m = nullptr;
+        try {
+            lsa_ckpt_env(argc > 2 ? argv[2] : tmp_dir, lsa_window ? 256 : 512); // before the first context: read once
+            if (lsa_window) { setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1); setenv("LLAMA_SJKV_GLIM_HALF", "1", 1); }
+            m = lsa_window ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model();
+            require(m != nullptr, "model");
+            lsa_ckpt_case(m, lsa_window);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "LSA checkpoint: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
+            result = 1;
+        }
+        llama_model_free(m);
+        llama_backend_free();
+        return result;
     }
     const bool lazy_swa = argc > 1 && strcmp(argv[1], "--lazy-rows-swa") == 0;
     if (lazy_swa) {

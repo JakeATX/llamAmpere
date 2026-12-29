@@ -27636,13 +27636,19 @@ size_t llama_sj_kvarn_ckpt_join(const uint8_t * data, size_t size, int32_t lo, i
     // the section ends in front of the indexer tail; its length follows from its layer count
     const size_t end = size - sj_kvarn_ckpt_tail_bytes(data, size);
     uint32_t hdr[8] = {};
-    size_t   off = SIZE_MAX, n_layers = 0;
-    for (size_t n = 1; H + L + n*R + T <= end; ++n) {
-        memcpy(hdr, data + end - (H + L + n*R + T), H);
-        if (hdr[0] == LLAMA_SJ_KVARN_CKPT_MAGIC && hdr[1] == 2u && hdr[7] == n) {
-            off      = end - (H + L + n*R + T);
-            n_layers = n;
-            break;
+    size_t   off = SIZE_MAX, n_layers = 0, id = 0; // id: bytes of the lsa_id (version 4), which stays
+    for (size_t n = 1; off == SIZE_MAX && H + L + n*R + T <= end; ++n) {
+        for (const size_t i : { size_t(0), sizeof(uint64_t) }) {
+            if (H + L + i + n*R + T > end) {
+                continue;
+            }
+            memcpy(hdr, data + end - (H + L + i + n*R + T), H);
+            if (hdr[0] == LLAMA_SJ_KVARN_CKPT_MAGIC && hdr[1] == (i ? 4u : 2u) && hdr[7] == n) {
+                off      = end - (H + L + i + n*R + T);
+                n_layers = n;
+                id       = i;
+                break;
+            }
         }
     }
     int32_t have = lo;
@@ -27653,7 +27659,7 @@ size_t llama_sj_kvarn_ckpt_join(const uint8_t * data, size_t size, int32_t lo, i
         return 0;
     }
     std::vector<uint64_t> row(n_layers*2); // bytes of one K and one V row per layer
-    memcpy(row.data(), data + off + H + L, n_layers*R);
+    memcpy(row.data(), data + off + H + L + id, n_layers*R);
     size_t cell = 0;
     for (const uint64_t r : row) {
         cell += (size_t) r;
@@ -27667,8 +27673,9 @@ size_t llama_sj_kvarn_ckpt_join(const uint8_t * data, size_t size, int32_t lo, i
     }
     auto put = [&](const void * src, size_t n) { memcpy(dst, src, n); dst += n; };
     put(data, off);
-    hdr[1] = 1u;
+    hdr[1] -= 1u;
     put(hdr, H);
+    put(data + off + H + L, id);
     put(row.data(), n_layers*R);
     size_t skip = 0; // bytes per cell of the parts before this one
     for (const uint64_t r : row) {

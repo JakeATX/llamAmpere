@@ -391,6 +391,12 @@ void llama_lsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch);
 // MTP drafter's restore or shift no longer marks the main model's layers stale); nullptr = every layer of every context
 // strm >= 0 (LLAMA_LSA_MULTI=1 only): that stream's caches only (a restore of one sequence); -1: every stream
 void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, const char * why = nullptr, int32_t strm = -1);
+// An exact checkpoint of sequence seq was put back into these K caches. same: no cell below it was removed since it was made.
+// The index has one row a cell, so then it stays right as it is; only the picks and the block means of INKLSA (stream strm) go.
+// 1: kept. 2: the index holds another sequence and is not touched. 0: not kept (not the same cells, nothing valid, or block
+// summaries or compensation means, which count cells behind the checkpoint): the caller has to invalidate.
+bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t strm); // cells were cut behind a cell inside a block. false, nothing done: there are block summaries or means
+int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, bool same);
 // the K caches are being destroyed: drop their index/mean entries and free the buffers
 void llama_lsa_idx_forget(const ggml_tensor * const * kcaches, size_t n);
 bool llama_lsa_idx_trace(); // LLAMA_LSA_IDX_TRACE=1: invalidate/save/restore/stale events logged at WARN
