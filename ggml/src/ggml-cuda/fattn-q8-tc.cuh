@@ -9,7 +9,7 @@
 bool ggml_cuda_fattn_q8_tc_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 // The mask of a sliding window's ring (ggml_kq_mask_window) of which a fifth or more is out of every query's sight: the decode kernels then read the cells a
-// query can see only. GGML_CUDA_FATTN_WINDOW=1
+// query can see only. GGML_CUDA_FATTN_WINDOW=0 = all cells
 bool ggml_cuda_fattn_window(const ggml_tensor * mask, int64_t n_kv);
 
 // the kernel would take this node (its mask may be a descriptor without data)

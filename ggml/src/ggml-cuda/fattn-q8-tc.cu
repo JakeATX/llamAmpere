@@ -664,7 +664,7 @@ static bool fq8_al(const void * ptr, const int64_t a, const int64_t b, const int
 bool ggml_cuda_fattn_window(const ggml_tensor * mask, const int64_t n_kv) {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_FATTN_WINDOW");
-        return e && *e && atoi(e) != 0;
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     const int64_t n = on ? ggml_kq_mask_window(mask) : 0;
     return n > 0 && n_kv >= n + std::max<int64_t>(n/4, 256);

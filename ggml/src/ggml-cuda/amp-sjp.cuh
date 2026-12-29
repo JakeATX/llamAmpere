@@ -39,7 +39,7 @@ bool ggml_cuda_amp_sjp_rows_query();
 bool ggml_cuda_amp_sjp_rows_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, int n, const ggml_cuda_amp_sjp_rows * query = nullptr);
 
 // Caches of 256-wide heads (plain 256-point rotation), prompts and decode steps, a bias stays outside: keys and values together in one launch (amp-sjp-wide.cu).
-// GGML_CUDA_AMP_SJP_WIDE: 1 = on, 2 = with 1: norm and rotations of the queries of up to 127 tokens as well; default 0.
+// GGML_CUDA_AMP_SJP_WIDE: 1 = on, 2 = with 1: norm and rotations of the queries of up to 127 tokens as well; default 3.
 bool ggml_cuda_amp_sjp_wide_on(int device);
 bool ggml_cuda_amp_sjp_wide_query();
 bool ggml_cuda_amp_sjp_wide_try(ggml_backend_cuda_context & ctx, const ggml_cuda_amp_sjp_rows * run, int n, const ggml_cuda_amp_sjp_rows * query = nullptr); // n = 1 or 2; false: nothing launched

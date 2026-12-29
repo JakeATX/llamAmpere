@@ -5,7 +5,7 @@
 // bit 2 = these, and the sum ahead of a norm, also if no product behind wants another form of the row (Q8_0 weights, which take F32 values),
 // bit 3 = bits 0 and 1 also for 2 to 8 rows whose reader is amp-mq8 (Q8_0 weights, F16 activation),
 // bit 4 = bit 1 also where the output of the layer is the sum of two normed halves (a dense net beside experts: their norms and the sum join the launch, up to 4096 values
-// a row), and where the next norm has a factor (the row a router reads); default 0.
+// a row), and where the next norm has a factor (the row a router reads); default 30.
 #include "amp-mv.cuh"
 
 struct ggml_cuda_amp_norm_post {
