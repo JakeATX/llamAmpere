@@ -385,6 +385,62 @@ int main() {
         CHECK(mn_kept.size() == 39);
         CHECK(mn_kept.front() == 1);
         CHECK(mn_kept.back() == 39);
+
+        // Normal 8 GB vs nearly-full 8 GB (>= 200K ctx preservation rule, matching #308 two-pass fit):
+        // Trunk layers 0..39 move first; MTP draft layer 40 moves last only when draft_may_leave is enabled.
+        const auto all_qwen4 = common_fit_moe_eligible_expert_layers(qwen4_tensors, 41, 40, false);
+        CHECK(common_fit_moe_main_layers(all_qwen4, 40, true)  == 40);
+        CHECK(common_fit_moe_main_layers(all_qwen4, 40, false) == 41);
+        CHECK(common_fit_moe_main_layers({ 40 }, 40, true)     == 1); // experts in draft layer only
+
+        // Soft-mode draft-last ordering excludes output sentinel (41) and places draft layer (40) last.
+        const auto ev_draft_last = common_fit_moe_evictable_layers_draft_last(bytes, 40, 41, true, true);
+        CHECK(ev_draft_last.size() == 41);
+        CHECK(ev_draft_last.back() == 40);
+        for (size_t i = 0; i < 40; ++i) {
+            CHECK(ev_draft_last[i] < 40);
+        }
+        const auto ev_draft_held = common_fit_moe_evictable_layers_draft_last(bytes, 40, 41, true, false);
+        CHECK(ev_draft_held.size() == 40);
+        for (uint32_t l : ev_draft_held) {
+            CHECK(l < 40);
+        }
+
+        // Thread-local draft-may-leave toggle defaults false and round-trips cleanly.
+        CHECK(!common_fit_draft_needs_host());
+        common_fit_set_draft_may_leave(true);
+        common_fit_set_draft_may_leave(false);
+
+        // Simulate normal 8 GB (draft stays on GPU: n_host == 40 == n_main, draft_in_host == false)
+        // vs nearly-full 8 GB (draft spills last to preserve >= 200K ctx: n_host == 41, draft_in_host == true).
+        common_fit_moe_placement normal_8gb = { 40, 40, 40, 256u << 20, true, 1024u << 20, true, false };
+        CHECK(!normal_8gb.draft_in_host);
+        CHECK(normal_8gb.kept_default_ctx);
+        common_fit_moe_placement nearly_full_8gb = { 41, 41, 41, 64u << 20, true, 1270u << 20, true, true };
+        CHECK(nearly_full_8gb.draft_in_host);
+        CHECK(nearly_full_8gb.kept_default_ctx);
+        nearly_full_8gb.log();
+
+        // Draft-layer auto-keep size cap (512 MiB):
+        // - Qwen 4 (246 MiB) stays on GPU by default (18.2 -> 16.2 ms/round win).
+        // - Mistral 5 Nano (~1.4 GiB) spills by default to protect expert cache (avoids 38-42 -> 50 ms/round regression).
+        // - Explicit LLAMA_MTP_KEEP_GPU=1 forces even Nano on GPU; LLAMA_MTP_KEEP_GPU=0 forces even Qwen 4 to host.
+        constexpr uint64_t qwen4_draft_b = 246ull << 20;
+        constexpr uint64_t nano_draft_b  = 1434ull << 20;
+        CHECK(COMMON_FIT_MTP_GPU_MAX_EXPERT_BYTES == (512ull << 20));
+        CHECK( common_fit_moe_keep_mtp_gpu_for_size(true, 0, qwen4_draft_b, nullptr, nullptr));
+        CHECK( common_fit_moe_keep_mtp_gpu_for_size(true, 0, COMMON_FIT_MTP_GPU_MAX_EXPERT_BYTES, nullptr, nullptr));
+        CHECK(!common_fit_moe_keep_mtp_gpu_for_size(true, 0, nano_draft_b,  nullptr, nullptr));
+        CHECK( common_fit_moe_keep_mtp_gpu_for_size(true, 0, nano_draft_b,  "1",     nullptr));
+        CHECK(!common_fit_moe_keep_mtp_gpu_for_size(true, 0, qwen4_draft_b, "0",     nullptr));
+        CHECK(!common_fit_moe_keep_mtp_gpu_for_size(true, 0, qwen4_draft_b, "1",     "1"));
+        CHECK(!common_fit_moe_keep_mtp_gpu_for_size(true, 1, qwen4_draft_b, "1",     nullptr));
+        std::vector<llama_moe_tensor_info> sized_tensors;
+        llama_moe_tensor_info dt = {};
+        dt.layer = 40; dt.n_expert = 128; dt.expert_size = 2u << 20; // 256 MiB
+        sized_tensors.push_back(dt);
+        CHECK(common_fit_moe_draft_expert_bytes(sized_tensors, 40, 41) == (256ull << 20));
+        CHECK(common_fit_moe_draft_expert_bytes(sized_tensors, 41, 41) == 0);
     }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
