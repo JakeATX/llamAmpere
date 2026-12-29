@@ -192,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --ckpt-restore           Check checkpoint reuse and save/erase/restore against a cold read, bit for bit (CPU only)\n");
+    LOG("  --output-rows            Check that a batch where only some rows are wanted returns the logits of those rows\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -3134,6 +3135,109 @@ static int test_ckpt_restore_exact(const std::string & arch_filter, const size_t
     return n_fail;
 }
 
+// a batch where only some rows are wanted returns those rows: they must equal the same rows of a batch where all are wanted
+static int test_output_rows(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const int32_t n = 16;
+    const std::vector<llama_token> tokens = get_tokens(n, 128, seed);
+    const std::vector<std::vector<int32_t>> wanted = { { n - 1 }, { 2, 7, 8, 13 } };
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+
+    // errors only
+    std::pair<ggml_log_callback, void *> log_old;
+    llama_log_get(&log_old.first, &log_old.second);
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const auto * old = (const std::pair<ggml_log_callback, void *> *) user_data;
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            old->first(level, text, old->second);
+        }
+    }, &log_old);
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) ||
+                arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            continue;
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        for (bool moe : {false, true}) {
+            if (moe ? !moe_implemented(arch) : moe_mandatory(arch)) {
+                continue;
+            }
+            const std::string name = std::string(llama_arch_name(arch)) + (moe ? " MoE" : " dense");
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            std::pair<llama_model_ptr, llama_context_ptr> mc;
+            try {
+                mc = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, encode);
+            } catch (const std::exception &) {
+                LOG("%-32s SKIP (this test has no loadable model of it)\n", name.c_str());
+                continue;
+            }
+            llama_context * lctx = mc.second.get();
+            const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mc.first.get()));
+            n_tests++;
+            std::string bad;
+            try {
+                const auto run = [&](const std::vector<int32_t> * rows) {
+                    if (llama_get_memory(lctx) != nullptr) {
+                        llama_memory_clear(llama_get_memory(lctx), true);
+                    }
+                    for (const bool enc : { true, false }) {
+                        if (enc && !encode) {
+                            continue;
+                        }
+                        common_batch batch(lctx);
+                        for (int32_t i = 0; i < n; ++i) {
+                            batch.add(tokens[i], i, 0, enc || rows == nullptr || std::find(rows->begin(), rows->end(), i) != rows->end());
+                        }
+                        if (llama_process(lctx, enc ? LLAMA_PROCESS_TYPE_ENCODE : LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                            throw std::runtime_error("failed to process the batch");
+                        }
+                    }
+                    std::vector<std::vector<float>> res(n);
+                    for (int32_t i = 0; i < n; ++i) {
+                        if (rows == nullptr || std::find(rows->begin(), rows->end(), i) != rows->end()) {
+                            const float * l = llama_get_logits_ith(lctx, i);
+                            if (l == nullptr) {
+                                throw std::runtime_error("no logits of a wanted row");
+                            }
+                            res[i].assign(l, l + n_vocab);
+                        }
+                    }
+                    return res;
+                };
+                const auto all = run(nullptr);
+                for (const auto & rows : wanted) {
+                    const auto some = run(&rows);
+                    for (const int32_t i : rows) {
+                        const double err = nmse(all[i], some[i]);
+                        if (!(err < 1e-6)) {
+                            bad += " row " + std::to_string(i) + " of " + std::to_string(rows.size()) + " wanted: nmse " + std::to_string(err);
+                            for (int32_t k = 0; k < n; ++k) {
+                                if (k != i && nmse(all[k], some[i]) < 1e-6) {
+                                    bad += " (it is row " + std::to_string(k) + ")";
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (const std::exception & err) {
+                bad += std::string(" ") + err.what();
+            }
+            n_failed += !bad.empty();
+            LOG("%-32s %s\n", name.c_str(), bad.empty() ? "OK" : ("FAIL:" + bad).c_str());
+        }
+    }
+    llama_log_set(log_old.first, log_old.second);
+    LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    return n_failed == 0 && n_tests > 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -3149,6 +3253,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool ckpt_restore = false;
+    bool output_rows = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3220,6 +3325,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--ckpt-restore") == 0) {
             ckpt_restore = true;
+        } else if (strcmp(argv[i], "--output-rows") == 0) {
+            output_rows = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -3243,6 +3350,9 @@ int main(int argc, char ** argv) {
         }
         if (ckpt_restore) {
             return test_ckpt_restore_exact(arch_filter, seed, stdev);
+        }
+        if (output_rows) {
+            return test_output_rows(arch_filter, seed, stdev, target_backend);
         }
         int rc = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (arch_matches(arch_filter, LLM_ARCH_NEMOCHONK)) {

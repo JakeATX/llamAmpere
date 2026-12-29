@@ -540,6 +540,9 @@ endif()
 if (GGML_CPU)
     llama_test(test-llama-archs NAME test-ckpt-restore-exact LABEL "main behavior backend"
         ARGS --ckpt-restore -s 1)
+    # a batch where only some rows are wanted, on every model type
+    llama_test(test-llama-archs NAME test-output-rows LABEL "main behavior backend"
+        ARGS --output-rows -s 1)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
