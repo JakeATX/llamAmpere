@@ -6,6 +6,7 @@
 // =================================================================================================
 
 #include "aitvl.cuh"
+#include "aitvl-igemm.cuh"
 
 #include <cstdint>
 
@@ -54,10 +55,23 @@ size_t ggml_cuda_aitvl_scratch_bytes(enum ggml_type type, int64_t N, int64_t K) 
     return xq_b + 2u * xd_b;
 }
 
-static void launch_aitvl_raw(
-        enum ggml_type type, const uint8_t * W, const float * X, float * Y,
+size_t ggml_cuda_aitvl_mm_scratch_bytes(enum ggml_type type, int64_t M, int64_t N, int64_t K) {
+    const size_t base = ggml_cuda_aitvl_scratch_bytes(type, N, K);
+    if (ggml_cuda_aitvl_igemm_enabled() && N >= ggml_cuda_aitvl_igemm_min_n()) {
+        const size_t ig = ggml_cuda_aitvl_igemm_scratch_bytes(M, N, K);
+        return ig > base ? ig : base;
+    }
+    return base;
+}
+
+void ggml_cuda_aitvl_mul_mat_f32(
+        enum ggml_type type,
+        const uint8_t * W, const float * X, float * Y,
         int64_t M, int64_t N, int64_t K, int64_t ldy,
         void * scratch, size_t scratch_bytes, cudaStream_t stream) {
+    if (ggml_cuda_aitvl_igemm_mul_mat_f32(type, W, X, Y, M, N, K, ldy, scratch, scratch_bytes, /*respect_env=*/true, stream)) {
+        return;
+    }
     switch (type) {
         case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_f32(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
         case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_f32  (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, stream); break;
@@ -106,9 +120,9 @@ void ggml_cuda_op_mul_mat_aitvl(
     const int64_t M   = src0->ne[1];
     const int64_t N   = src1->ne[1] * src1->ne[2] * src1->ne[3];
     const int64_t ldy = dst->nb[1] / sizeof(float);
-    const size_t sb   = ggml_cuda_aitvl_scratch_bytes(src0->type, N, K);
+    const size_t sb   = ggml_cuda_aitvl_mm_scratch_bytes(src0->type, M, N, K);
     ggml_cuda_pool_alloc<uint8_t> tmp(ctx.pool(), sb);
-    launch_aitvl_raw(
+    ggml_cuda_aitvl_mul_mat_f32(
         src0->type,
         static_cast<const uint8_t *>(src0->data),
         static_cast<const float *>(src1->data),

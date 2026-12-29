@@ -54,6 +54,105 @@ bool aitvl_extract_col_weights(
     return true;
 }
 
+bool aitvl_build_h_blocks(
+        const ai4_v3_hess_plan * plan,
+        int64_t K,
+        int B,
+        std::vector<float> & h_blocks_out) {
+    h_blocks_out.clear();
+    if (!plan || K <= 0 || B <= 0 || (B % 128) != 0 || (K % B) != 0) {
+        return false;
+    }
+    const int64_t n_ch  = K / 128;
+    const int64_t n_blk = K / B;
+    const int     c_per = B / 128;
+    if ((int64_t) plan->S_ch.size() < n_ch * 128 * 128) {
+        return false;
+    }
+    const bool has_full_U = (!plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K);
+    const bool has_g01    = (plan->is_diag_only && plan->rb == 256 &&
+                             (int64_t) plan->G01_diag.size() >= (K / 256) * 128 * 128);
+
+    h_blocks_out.assign((size_t) n_blk * (size_t) B * (size_t) B, 0.0f);
+    std::vector<double> U((size_t) B * (size_t) B, 0.0);
+    std::vector<double> US((size_t) B * (size_t) B, 0.0);
+    std::vector<double> H((size_t) B * (size_t) B, 0.0);
+
+    for (int64_t b = 0; b < n_blk; ++b) {
+        const int64_t c0 = b * B;
+        std::fill(U.begin(), U.end(), 0.0);
+        for (int i = 0; i < B; ++i) U[(size_t) i * B + i] = 1.0;
+
+        if (has_full_U) {
+            for (int ci = 0; ci < c_per; ++ci) {
+                for (int cj = ci + 1; cj < c_per; ++cj) {
+                    const int64_t ri0 = c0 + (int64_t) ci * 128;
+                    const int64_t rj0 = c0 + (int64_t) cj * 128;
+                    for (int r = 0; r < 128; ++r) {
+                        const float * src = plan->U_rot.data() + (size_t) (ri0 + r) * K + rj0;
+                        double * dst = U.data() + (size_t) (ci * 128 + r) * B + cj * 128;
+                        for (int c = 0; c < 128; ++c) dst[c] = (double) src[c];
+                    }
+                }
+            }
+        } else if (has_g01) {
+            for (int ci = 0; ci < c_per; ++ci) {
+                const int64_t gch = b * c_per + ci;
+                if ((gch & 1) == 0 && ci + 1 < c_per) {
+                    const float * G01 = plan->G01_diag.data() + (size_t) (gch / 2) * 128u * 128u;
+                    for (int r = 0; r < 128; ++r) {
+                        double * dst = U.data() + (size_t) (ci * 128 + r) * B + (ci + 1) * 128;
+                        for (int c = 0; c < 128; ++c) dst[c] = (double) G01[(size_t) r * 128u + c];
+                    }
+                }
+            }
+        }
+
+        // US = U * blockdiag(S_ch), exploiting block-upper-triangular U.
+        std::fill(US.begin(), US.end(), 0.0);
+        for (int cj = 0; cj < c_per; ++cj) {
+            const float * S = plan->S_ch.data() + (size_t) (b * c_per + cj) * 128u * 128u;
+            for (int ci = 0; ci <= cj; ++ci) {
+                for (int r = 0; r < 128; ++r) {
+                    const double * urow = U.data() + (size_t) (ci * 128 + r) * B + cj * 128;
+                    double * dst = US.data() + (size_t) (ci * 128 + r) * B + cj * 128;
+                    if (ci == cj) {
+                        for (int c = 0; c < 128; ++c) dst[c] = (double) S[(size_t) r * 128u + c];
+                    } else {
+                        for (int k = 0; k < 128; ++k) {
+                            const double uk = urow[k];
+                            if (uk == 0.0) continue;
+                            const float * Sk = S + (size_t) k * 128u;
+                            for (int c = 0; c < 128; ++c) dst[c] += uk * (double) Sk[c];
+                        }
+                    }
+                }
+            }
+        }
+
+        // H = US * U^T (symmetrized to FP32).
+        std::fill(H.begin(), H.end(), 0.0);
+        for (int i = 0; i < B; ++i) {
+            const int ci = i >> 7;
+            for (int j = i; j < B; ++j) {
+                const int cj = j >> 7;
+                double acc = 0.0;
+                // U[j, k] != 0 only for k >= cj * 128.
+                const int k0 = cj * 128;
+                const double * usi = US.data() + (size_t) i * B;
+                const double * uj  = U.data()  + (size_t) j * B;
+                for (int k = k0; k < B; ++k) acc += usi[k] * uj[k];
+                (void) ci;
+                H[(size_t) i * B + j] = acc;
+                H[(size_t) j * B + i] = acc;
+            }
+        }
+        float * out = h_blocks_out.data() + (size_t) b * (size_t) B * (size_t) B;
+        for (size_t idx = 0; idx < (size_t) B * (size_t) B; ++idx) out[idx] = (float) H[idx];
+    }
+    return true;
+}
+
 static float refit_w_f32(const float * q, const float * x, const float * cw, int64_t n, float fallback) {
     double num = 0.0, den = 0.0;
     for (int64_t i = 0; i < n; ++i) {

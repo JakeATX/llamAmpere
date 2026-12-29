@@ -97,5 +97,12 @@ void ggml_cuda_aitvl_mul_mat_id_f32(
         int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
         void * scratch, size_t scratch_bytes, cudaStream_t stream);
 
+void ggml_cuda_aitvl_mul_mat_f32(
+        enum ggml_type type,
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
 // Scratch bytes required for any ggml_cuda_ait*v_mul_mat[_id]_f32 call (always >= actual need).
 size_t ggml_cuda_aitvl_scratch_bytes(enum ggml_type type, int64_t N, int64_t K);
+size_t ggml_cuda_aitvl_mm_scratch_bytes(enum ggml_type type, int64_t M, int64_t N, int64_t K);

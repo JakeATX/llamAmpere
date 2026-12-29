@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "../../ggml/src/ggml-cuda/aitvl.cuh"
+#include "../../ggml/src/ggml-cuda/aitvl-igemm.cuh"
 #include "../../ggml/src/ggml-ai4.h"
 
 #include <cuda_runtime.h>
@@ -77,8 +78,8 @@ static bool check_err(const char * tag, const std::vector<float> & got, const st
 
 static bool test_format(enum ggml_type type, const char * name, int K, bool check_enc_roundtrip) {
     const int M = 64;
-    const int Ns[] = { 1, 4, 6, 8, 16, 19 };
-    const int N_MAX = 19;
+    const int Ns[] = { 1, 4, 6, 8, 16, 19, 33, 64, 128, 256, 512 };
+    const int N_MAX = 512;
     constexpr size_t GUARD = 4096;
     const size_t wb = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
 
@@ -127,7 +128,7 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
 
     bool all_ok = true;
     for (int N : Ns) {
-        const size_t sb = ggml_cuda_aitvl_scratch_bytes(type, N, K);
+        const size_t sb = ggml_cuda_aitvl_mm_scratch_bytes(type, M, N, K);
         void * d_scr = nullptr;
         ck(cudaMalloc(&d_scr, sb), "ms");
         ck(cudaMemset(dYg, 0xFF, (size_t) N_MAX * M * 4 + 2 * GUARD), "fy");
@@ -136,13 +137,12 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
         const float   * Xd = reinterpret_cast<const float *>(dXg + GUARD);
         float         * Yd = reinterpret_cast<float *>(dYg + GUARD);
 
-        switch (type) {
-            case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_f32(Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_f32  (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr); break;
-            default: break;
+        if (N >= 97) {
+            const bool launched = ggml_cuda_aitvl_igemm_mul_mat_f32(
+                type, Wd, Xd, Yd, M, N, K, M, d_scr, sb, /*respect_env=*/false, nullptr);
+            if (!launched) { printf("  [FAIL] IGEMM did not launch on %s K=%d N=%d\n", name, K, N); all_ok = false; }
+        } else {
+            ggml_cuda_aitvl_mul_mat_f32(type, Wd, Xd, Yd, M, N, K, M, d_scr, sb, nullptr);
         }
         ck(cudaGetLastError(), "launch");
         ck(cudaDeviceSynchronize(), "sync");
@@ -161,7 +161,7 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
 
         cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef);
         char tag[64];
-        snprintf(tag, sizeof(tag), "%s K=%d R=%d N=%d", name, K, ggml_aitvl_ring_k(K), N);
+        snprintf(tag, sizeof(tag), "%s K=%d R=%d N=%d%s", name, K, ggml_aitvl_ring_k(K), N, N >= 97 ? " (IGEMM)" : "");
         if (!check_err(tag, hY, hRef)) all_ok = false;
         cudaFree(d_scr);
     }
@@ -288,7 +288,187 @@ static bool test_mmid_format(enum ggml_type type, const char * name, int K) {
     return ok;
 }
 
-int main() {
+static void eval_h_metrics(
+        const std::vector<float> & W, const std::vector<float> & Q,
+        const std::vector<double> & H_orig, int M, int K,
+        double & min_wcos, double & mean_wcos, double & total_hmse) {
+    min_wcos = 1.0; mean_wcos = 0.0; total_hmse = 0.0;
+    std::vector<double> hw((size_t) K), hq((size_t) K), he((size_t) K);
+    for (int r = 0; r < M; ++r) {
+        const float * wr = W.data() + (size_t) r * K;
+        const float * qr = Q.data() + (size_t) r * K;
+        double wHw = 0.0, qHq = 0.0, wHq = 0.0, eHe = 0.0;
+        for (int i = 0; i < K; ++i) {
+            double sw = 0.0, sq = 0.0, se = 0.0;
+            const double * Hi = H_orig.data() + (size_t) i * K;
+            for (int j = 0; j < K; ++j) {
+                const double hij = Hi[j];
+                sw += hij * wr[j];
+                sq += hij * qr[j];
+                se += hij * ((double) wr[j] - (double) qr[j]);
+            }
+            wHw += (double) wr[i] * sw;
+            qHq += (double) qr[i] * sq;
+            wHq += (double) wr[i] * sq;
+            eHe += ((double) wr[i] - (double) qr[i]) * se;
+        }
+        const double wcos = (wHw > 0.0 && qHq > 0.0) ? (wHq / std::sqrt(wHw * qHq)) : 0.0;
+        min_wcos = std::min(min_wcos, wcos);
+        mean_wcos += wcos;
+        total_hmse += eHe;
+    }
+    mean_wcos /= (double) M;
+    total_hmse /= (double) M;
+}
+
+static bool test_spike_ldlq(enum ggml_type type, const char * name, int K, bool cross_block, bool diag_only) {
+    const int M = 16;
+    const size_t wb = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    std::mt19937 rng(20261299u + (uint32_t) type * 31u + (uint32_t) K + (cross_block ? 7u : 0u) + (diag_only ? 19u : 0u));
+    std::normal_distribution<float> nd(0.0f, 0.04f);
+    std::vector<float> W((size_t) M * K);
+    for (auto & v : W) v = nd(rng);
+
+    // Anisotropic spike-outlier Hessian: post-H256 diag(H_rot) is nearly flat, energy sits in off-diagonals!
+    std::vector<double> H_orig((size_t) K * K, 0.0);
+    for (int i = 0; i < K; ++i) H_orig[(size_t) i * K + i] = 1.0;
+    const double alpha = 10000.0;
+    if (cross_block && K >= 512) {
+        H_orig[0 * K + 0] += alpha;
+        H_orig[0 * K + 300] += alpha;
+        H_orig[300 * K + 0] += alpha;
+        H_orig[300 * K + 300] += alpha;
+    } else {
+        H_orig[0] += alpha;
+    }
+
+    ai4_v3_hess_plan plan;
+    bool pok = false;
+    if (diag_only) {
+        std::vector<double> h_diag((size_t) K);
+        for (int i = 0; i < K; ++i) h_diag[i] = H_orig[(size_t) i * K + i];
+        pok = ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K, 256, type, 0.01, nullptr, plan);
+    } else {
+        pok = ai4_v3_build_hess_plan_fp64(H_orig.data(), K, 256, type, 0.01, nullptr, plan);
+    }
+    if (!pok) { printf("  [FAIL] plan build failed for %s K=%d\n", name, K); return false; }
+
+    ai4_v3_encode_opts opts;
+    opts.use_ldlq = true;
+    std::vector<uint8_t> h_bef(wb), h_aft(wb);
+    std::vector<float> q_bef((size_t) M * K), q_aft((size_t) M * K);
+    float ms_b = 0.0f, ms_a = 0.0f;
+
+    setenv("AMP_AITVL_NO_HREFINE", "1", 1);
+    int rcb = aitvl_cuda_encode_tensor_ex(type, W.data(), M, K, &plan, nullptr, opts, h_bef.data(), h_bef.size(), &ms_b);
+    unsetenv("AMP_AITVL_NO_HREFINE");
+    int rca = aitvl_cuda_encode_tensor_ex(type, W.data(), M, K, &plan, nullptr, opts, h_aft.data(), h_aft.size(), &ms_a);
+    if (rcb != 0 || rca != 0) {
+        printf("  [FAIL] spike enc rc before=%d after=%d on %s K=%d\n", rcb, rca, name, K);
+        return false;
+    }
+    ggml_aitvl_dequantize_slab(type, h_bef.data(), K, 0, q_bef.data());
+    ggml_aitvl_dequantize_slab(type, h_aft.data(), K, 0, q_aft.data());
+
+    double min_b, mean_b, mse_b, min_a, mean_a, mse_a;
+    eval_h_metrics(W, q_bef, H_orig, M, K, min_b, mean_b, mse_b);
+    eval_h_metrics(W, q_aft, H_orig, M, K, min_a, mean_a, mse_a);
+    const double err_red = mse_b > 0.0 ? (100.0 * (mse_b - mse_a) / mse_b) : 0.0;
+    const char * kind = diag_only ? "diag+G01" : (cross_block ? "xblk" : "1blk");
+    const bool ok = cross_block ? (mean_a >= 0.95 && min_a >= 0.70 && mse_a < mse_b)
+                                : (mean_a >= 0.98 && min_a >= 0.94 && mse_a < mse_b);
+    printf("  [%s] SPIKE-%-8s %-7s K=%-4d R=%d  wcos: %.4f(min %.4f) -> %.4f(min %.4f)  H-MSE: %.3f->%.3f (-%.1f%%)  t=%.1fms\n",
+           ok ? "PASS" : "FAIL", kind, name, K, ggml_aitvl_ring_k(K),
+           mean_b, min_b, mean_a, min_a, mse_b, mse_a, err_red, ms_a);
+    return ok;
+}
+
+static void bench_prefill(enum ggml_type type, const char * name, int M, int K) {
+    const int Ns[] = { 64, 128, 256, 512 };
+    const size_t wb = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    std::vector<uint8_t> hW(wb, 0x33u);
+    for (int g = 0; g < M / 16; ++g) {
+        uint8_t * sl = hW.data() + (size_t) g * ggml_aitvl_slab_nbytes(type, K);
+        if (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) {
+            const size_t pay = (type == GGML_TYPE_AIT175V) ? (size_t) (K / 256) * AIT175V_BLOCK_BYTES : (size_t) 16 * (K / 4);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay + 64u)[r] = 0x2800u;
+        } else if (type == GGML_TYPE_AIT25V) {
+            const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            for (int i = 0; i < 16 * n_seg; ++i) reinterpret_cast<uint16_t *>(sl + pay)[i] = 0x2800u;
+        } else if (type == GGML_TYPE_AIT3V) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay)[r] = 0x2800u;
+        } else {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<float *>(sl + pay)[r] = 0.03125f;
+        }
+    }
+    uint8_t * dW = nullptr; float * dX = nullptr, * dY = nullptr;
+    ck(cudaMalloc(&dW, wb), "bw");
+    ck(cudaMemcpy(dW, hW.data(), wb, cudaMemcpyHostToDevice), "bcw");
+    ck(cudaMalloc(&dX, (size_t) 512 * K * 4), "bx");
+    ck(cudaMemset(dX, 0x3C, (size_t) 512 * K * 4), "bfx");
+    ck(cudaMalloc(&dY, (size_t) 512 * M * 4), "by");
+    const size_t sb_old = ggml_cuda_aitvl_scratch_bytes(type, 512, K);
+    const size_t sb_new = std::max(sb_old, ggml_cuda_aitvl_igemm_scratch_bytes(M, 512, K));
+    void * d_scr = nullptr;
+    ck(cudaMalloc(&d_scr, sb_new), "bs");
+
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "e0"); ck(cudaEventCreate(&e1), "e1");
+    for (int N : Ns) {
+        auto time_fn = [&](bool use_igemm) -> float {
+            // warmup
+            for (int w = 0; w < 3; ++w) {
+                if (use_igemm) ggml_cuda_aitvl_igemm_mul_mat_f32(type, dW, dX, dY, M, N, K, M, d_scr, sb_new, false, nullptr);
+                else {
+                    switch (type) {
+                        case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        default: break;
+                    }
+                }
+            }
+            ck(cudaDeviceSynchronize(), "ws");
+            constexpr int REPS = 20;
+            ck(cudaEventRecord(e0), "r0");
+            for (int r = 0; r < REPS; ++r) {
+                if (use_igemm) ggml_cuda_aitvl_igemm_mul_mat_f32(type, dW, dX, dY, M, N, K, M, d_scr, sb_new, false, nullptr);
+                else {
+                    switch (type) {
+                        case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        default: break;
+                    }
+                }
+            }
+            ck(cudaEventRecord(e1), "r1");
+            ck(cudaEventSynchronize(e1), "rs");
+            float ms = 0.0f; ck(cudaEventElapsedTime(&ms, e0, e1), "et");
+            return ms / REPS;
+        };
+        const float ms_old = time_fn(false);
+        const float ms_new = time_fn(true);
+        const double tflops_new = (2.0 * M * N * K) / (ms_new * 1e9);
+        printf("  [PERF] %-7s M=%d K=%-5d N=%-3d  old=%.3fms  igemm=%.3fms  speedup=%.2fx  (%.1f TOPS)\n",
+               name, M, K, N, ms_old, ms_new, ms_old / ms_new, tflops_new);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(d_scr); cudaFree(dW); cudaFree(dX); cudaFree(dY);
+}
+
+int main(int argc, char ** argv) {
+    const bool only_spike = (argc > 1 && std::strcmp(argv[1], "--spike") == 0);
+    const bool only_perf  = (argc > 1 && std::strcmp(argv[1], "--perf") == 0);
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "prop");
     printf("=== bench-aitvl parity on %s (SM %d.%d) ===\n", prop.name, prop.major, prop.minor);
@@ -302,11 +482,30 @@ int main() {
         { GGML_TYPE_AIT35V,  "AIT35V"  },
     };
     bool ok = true;
-    for (const auto & f : fmts) {
-        ok &= test_format(f.t, f.n, 768,  true); // R=256 (Nano up-proj width!)
-        ok &= test_format(f.t, f.n, 1536, true); // R=512
-        ok &= test_mmid_format(f.t, f.n, 768);   // Fused MoE MUL_MAT_ID + CUDA graph, K=768 (R=256)
-        ok &= test_mmid_format(f.t, f.n, 4096);  // Fused MoE MUL_MAT_ID + CUDA graph, K=4096 (R=512)
+    if (!only_spike && !only_perf) {
+        for (const auto & f : fmts) {
+            ok &= test_format(f.t, f.n, 768,  true); // R=256 (Nano up-proj width!)
+            ok &= test_format(f.t, f.n, 1536, true); // R=512
+            if (f.t == GGML_TYPE_AIT25V) ok &= test_format(f.t, f.n, 2304, true); // n_seg=2 boundary!
+            ok &= test_mmid_format(f.t, f.n, 768);   // Fused MoE MUL_MAT_ID + CUDA graph, K=768 (R=256)
+            ok &= test_mmid_format(f.t, f.n, 4096);  // Fused MoE MUL_MAT_ID + CUDA graph, K=4096 (R=512)
+        }
+    }
+    if (!only_perf) {
+        printf("\n=== Anisotropic Spike-Outlier Hessian LDLQ Tests ===\n");
+        for (const auto & f : fmts) {
+            ok &= test_spike_ldlq(f.t, f.n, 768,  false, false); // R=256, 1-block spike
+            ok &= test_spike_ldlq(f.t, f.n, 768,  true,  false); // R=256, cross-block spike
+            ok &= test_spike_ldlq(f.t, f.n, 512,  false, false); // R=512, 1-block spike
+            ok &= test_spike_ldlq(f.t, f.n, 768,  false, true);  // diag_only + G01_diag
+        }
+    }
+    if (!only_spike) {
+        printf("\n=== Prefill Speedup Benchmark (chunked N=16 vs IGEMM) ===\n");
+        for (const auto & f : fmts) {
+            bench_prefill(f.t, f.n, 2048, 2048);
+            bench_prefill(f.t, f.n, 2048, 10496);
+        }
     }
     printf("\nRESULT: %s\n", ok ? "ALL PASS" : "FAILURES PRESENT");
     return ok ? 0 : 1;

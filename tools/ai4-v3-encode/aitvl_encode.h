@@ -19,6 +19,15 @@ bool aitvl_extract_col_weights(
         int64_t K,
         std::vector<float> & col_w_out);
 
+// Reconstruct exact per-block SPD Hessians H_b [n_blk, B, B] in rotated H256 order
+// from plan->S_ch plus plan->U_rot (when !is_diag_only) or plan->G01_diag (when is_diag_only && rb==256).
+// Returns false if plan lacks Hessian curvature matrices.
+bool aitvl_build_h_blocks(
+        const ai4_v3_hess_plan * plan,
+        int64_t K,
+        int B,
+        std::vector<float> & h_blocks_out);
+
 bool aitvl_cpu_encode_tensor_ex(
         ggml_type type,
         const float * W, int64_t M, int64_t K,

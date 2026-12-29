@@ -325,8 +325,9 @@ void ggml_cuda_ait25v_mul_mat_f32(
     const int n_seg = ggml_ait25v_n_seg(K);
     const int64_t n_h256 = K >> 8;
     const int n_slabs = (int) (M >> 4);
-    const size_t xq_b = ((size_t) N * (size_t) K * 2u + 255u) & ~255u;
-    const size_t xd_b = ((size_t) N * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
+    const size_t n_pad_max = (size_t) ((N + 15) & ~15);
+    const size_t xq_b = (n_pad_max * (size_t) K * 2u + 255u) & ~255u;
+    const size_t xd_b = (n_pad_max * (size_t) n_h256 * sizeof(float) + 255u) & ~255u;
     GGML_ASSERT(scratch != nullptr && scratch_bytes >= xq_b + 2u * xd_b);
 
     uint8_t  * base = static_cast<uint8_t *>(scratch);
