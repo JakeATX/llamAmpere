@@ -19,12 +19,15 @@
 
 #include "linattn-inproj-fused.cuh"
 #include "ai65-verify-fast.cuh"
+#include "amp-mt.cuh"
+#include "amp-mv.cuh"
 #include "ampere-opt.cuh"
 #include "bf16-det.cuh"
 #include "g15-q4u-s4.cuh"
 #include "ggml-defaults.h"
 #include "mmvq-lowbit-vdr2.cuh"
 #include "nvfp4-planar.cuh"
+#include "q8a16.cuh"
 #include "q8p.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
@@ -1081,10 +1084,8 @@ static void launch_linattn_ai65_imma_t(
 #endif // !GGML_USE_HIP && !GGML_USE_MUSA
 
 static void linattn_log_once(const char * path, ggml_type qtype, int n_proj, int n_dense, int T, int K) {
-    static std::atomic<int> logged_ai65{-1};
-    static std::atomic<int> logged_q8{-1};
-    std::atomic<int> & latch = (qtype == GGML_TYPE_AI65NL) ? logged_ai65 : logged_q8;
-    if (ggml_log_once(latch)) {
+    static struct { std::atomic<int> v{-1}; } logged[GGML_TYPE_COUNT]; // once per weight type
+    if (ggml_log_once(logged[qtype].v)) {
         GGML_LOG_WARN("[LINATTN-FUSE6] ENGAGED (%s): %d-way fused input projection (%s + %d dense, T=%d, K=%d; GGML_CUDA_LINATTN_FUSE6=0 disables)\n",
                       path, n_proj, ggml_type_name(qtype), n_dense, T, K);
     }
@@ -1092,24 +1093,43 @@ static void linattn_log_once(const char * path, ggml_type qtype, int n_proj, int
 
 } // namespace
 
-bool ggml_cuda_linattn_fuse6_enabled() {
+// 0: off, 1: on, without the products the one-launch kernels of amp-mv.cuh and amp-mt.cuh take, 2: on for every type
+static int linattn_fuse6_mode() {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    return false;
+    return 0;
 #else
-    static const bool on = [] {
+    static const int mode = [] {
         const char * e = std::getenv("GGML_CUDA_LINATTN_FUSE6");
         if (e != nullptr && e[0] != '\0') {
-            if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
-                std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) {
-                return false;
+            if (std::strcmp(e, "on") == 0 || std::strcmp(e, "true") == 0 || std::strcmp(e, "yes") == 0) {
+                return 1;
             }
-            return std::atoi(e) != 0 || std::strcmp(e, "on") == 0 ||
-                   std::strcmp(e, "true") == 0 || std::strcmp(e, "yes") == 0;
+            const int v = std::atoi(e);
+            return v == 2 ? 2 : v != 0 ? 1 : 0;
         }
-        return !ggml_defaults_legacy();
+        return ggml_defaults_legacy() ? 0 : 1;
     }();
-    return on;
+    return mode;
 #endif
+}
+
+bool ggml_cuda_linattn_fuse6_enabled() {
+    return linattn_fuse6_mode() != 0;
+}
+
+// Whether the product of weight w with x belongs to a launch that does more than the products. Q, K and V of one token
+// bring their norms, the rotation and the cache writes along there, and Q4_K, Q5_K and Q6_K have tensor-core kernels
+// from two rows. A launch of the products alone, tried before those, cost Qwen3-30B-A3B Q4_K_M 9 % of its reply speed.
+static bool linattn_leaves_to_amp(const int device, const ggml_tensor * w, const ggml_tensor * x) {
+    if (linattn_fuse6_mode() == 2 || !linattn_type_is_std_quant(w->type) || !ggml_cuda_amp_mv_on(device)) {
+        return false;
+    }
+    if (x->ne[1] > 1) {
+        return ggml_cuda_amp_mt_group_on() && ggml_cuda_amp_mt_can(device, w, x);
+    }
+    return ggml_cuda_amp_mv_fmt(w->type, w->ne[0]) != GGML_CUDA_AMP_FMT_NONE &&
+        w->ne[0] % ggml_cuda_amp_mv_unit(w->type) == 0 &&
+        !(w->type == GGML_TYPE_Q8_0 && ggml_cuda_q8a16_enabled()); // amp-mv does not take these without a bias
 }
 
 int ggml_cuda_linattn_inproj_optimize(
@@ -1119,7 +1139,8 @@ int ggml_cuda_linattn_inproj_optimize(
     if (!ggml_cuda_linattn_fuse6_enabled() || g == nullptr || g->n_nodes < 2) {
         return 0;
     }
-    const int n = g->n_nodes;
+    const int n      = g->n_nodes;
+    const int device = ggml_cuda_get_device(); // for the generation of the card; the launch asks for its own
     // Protect ALL {gate, up, GLU} inputs (both gate and up, regardless of order) AND all GDN/shexp gate
     // projections (ssm_beta -> SIGMOID, ssm_alpha -> ADD -> SOFT_PLUS, ffn_gate_shexp -> SIGMOID) so we
     // never pull them away from fused GLU, GDN-gate, or GDN-side chains on non-Nano models.
@@ -1207,7 +1228,8 @@ int ggml_cuda_linattn_inproj_optimize(
         }
         // Only anchor groups on a quantized projection (never group pure F32/BF16 pairs like router+latent_down).
         const ggml_type qtype = a->src[0]->type;
-        if (qtype != GGML_TYPE_AI65NL && !linattn_type_is_std_quant(qtype)) {
+        if (qtype != GGML_TYPE_AI65NL &&
+                (!linattn_type_is_std_quant(qtype) || linattn_leaves_to_amp(device, a->src[0], a->src[1]))) {
             continue;
         }
         // Preserve {gate, up, GLU} adjacency so fused dense GLU kernels are never broken.
@@ -1240,7 +1262,8 @@ int ggml_cuda_linattn_inproj_optimize(
             if (k->op == GGML_OP_GLU && (k->src[0] == a || k->src[1] == a)) {
                 break;
             }
-            if (!protected_node[j] && linattn_node_eligible_structural(k) && k->src[1] == act && k->src[0]->ne[0] == K) {
+            if (!protected_node[j] && linattn_node_eligible_structural(k) && k->src[1] == act && k->src[0]->ne[0] == K &&
+                    !linattn_leaves_to_amp(device, k->src[0], act)) {
                 const ggml_type kt = k->src[0]->type;
                 bool ok_type = (kt == group_qtype || linattn_type_is_dense(kt));
                 if (!ok_type && group_qtype != GGML_TYPE_AI65NL && kt != GGML_TYPE_AI65NL) {
@@ -1562,10 +1585,11 @@ int ggml_cuda_try_linattn_inproj_fused(
         return 0;
     }
     const ggml_type qtype = a->src[0]->type;
-    if (qtype != GGML_TYPE_AI65NL && !linattn_type_is_std_quant(qtype)) {
+    const ggml_tensor * x = a->src[1];
+    if (qtype != GGML_TYPE_AI65NL &&
+            (!linattn_type_is_std_quant(qtype) || linattn_leaves_to_amp(ctx.device, a->src[0], x))) {
         return 0;
     }
-    const ggml_tensor * x = a->src[1];
     if (x->ne[1] < 1 || x->ne[1] > LINATTN_MAX_T) {
         return 0;
     }
@@ -1586,7 +1610,8 @@ int ggml_cuda_try_linattn_inproj_fused(
         if ((b->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
                 !linattn_node_eligible_structural(b) ||
                 b->src[1] != x ||
-                b->src[0]->ne[0] != a->src[0]->ne[0]) {
+                b->src[0]->ne[0] != a->src[0]->ne[0] ||
+                linattn_leaves_to_amp(ctx.device, b->src[0], x)) {
             break;
         }
         const ggml_type bt = b->src[0]->type;
