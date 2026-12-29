@@ -190,6 +190,28 @@ static void test_vram_band_and_hard_caps() {
     CHECK(eff_r == 264 * MiB && eff_h == 136 * MiB);
 }
 
+// LLAMA_FIT_CACHE_MARGIN: the reserve of a cache that starts with little free memory stays at the margin where its cells leave that much
+static void test_margin_floor() {
+    printf("[A1] reserve of a tight start\n");
+    const auto res = [](int64_t base, int64_t keep, int64_t * hyst = nullptr) {
+        int64_t r = 0, h = 0;
+        llama_kv_tier_calibrate_triggers(500 * MiB, 256 * MiB, base, false, &r, &h, keep);
+        if (hyst) { *hyst = h; }
+        return r;
+    };
+    CHECK(res(700 * MiB, 0) < 300 * MiB);               // as before
+    for (int64_t base : { 100, 300, 442, 560, 700, 755, 756, 1062, 4000 }) {
+        const int64_t keep = llama_kv_tier_margin_floor(500 * MiB, base * MiB, 200 * MiB, 128 * MiB);
+        int64_t h = 0;
+        CHECK(keep >= 0 && keep <= 500 * MiB);
+        CHECK(res(base * MiB, keep, &h) >= res(base * MiB, 0) && res(base * MiB, keep) <= 500 * MiB);
+        CHECK(h >= 0 && (keep < 500 * MiB || res(base * MiB, keep) + h < base * MiB)); // no move of cells at the start
+    }
+    CHECK(res(900 * MiB, llama_kv_tier_margin_floor(500 * MiB, 900 * MiB, 200 * MiB, 128 * MiB)) == 500 * MiB); // room for both
+    CHECK(llama_kv_tier_margin_floor(500 * MiB, 442 * MiB, 208 * MiB, 128 * MiB) == 106 * MiB);                 // the cells come first
+    CHECK(llama_kv_tier_margin_floor(500 * MiB, -1, 208 * MiB, 128 * MiB) == 0);
+}
+
 static void test_stage1_triggers_and_hysteresis() {
     printf("[A2] Stage 1 hysteresis, reactive trigger, and proactive growth trigger\n");
     // Ample headroom: stays in Stage 1 (0 pinned RAM, 0 overhead)
@@ -5140,6 +5162,7 @@ int main() {
     test_setenv("LLAMA_KV_TIER_HEADLESS", "0"); // the numbers below hold for a card with a screen, also on a machine without one
     test_meta_plan_matches_reserve();
     test_vram_band_and_hard_caps();
+    test_margin_floor();
     test_stage1_triggers_and_hysteresis();
     test_host_ram_5gib_floor_veto();
     test_host_ram_follows_memory_limit();

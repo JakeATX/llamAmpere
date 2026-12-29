@@ -1595,6 +1595,8 @@ struct common_fit_outcome {
     size_t   n_tbo           = 0;     // buffer type overrides (tensors kept off the card)
     uint32_t n_cpu_moe       = 0;     // expert layers kept in host memory by the fit's placement
     int64_t  kv_over         = 0;     // bytes of a full tiered KV cache the card cannot hold, negative: bytes left over (common_fit_moe_placement)
+    int64_t  kv_grow         = 0;     // bytes a tiered KV cache still grows by after the start (one GPU)
+    int64_t  left            = 0;     // bytes free after the start beyond the margin (one GPU)
     bool     moe             = false; // routed experts: only the GPU layer count may cost the drafter (host experts are normal)
 };
 
@@ -1607,6 +1609,14 @@ bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_ou
 // [FIT-SLOTS] the largest context (a multiple of align from n_min on, in at most five fits) whose KV cache stays on the card. n_had: the
 // context of a fit that lacks over_had > 0 bytes; over(n): bytes the card lacks at n, <= 0: left over, INT64_MAX: no fit. 0 = none
 uint32_t common_fit_slots_ctx(uint32_t n_had, int64_t over_had, uint32_t n_min, uint32_t align, const std::function<int64_t(uint32_t)> & over);
+
+// [FIT-CELLS] LLAMA_FIT_CACHE_MARGIN=1: bytes that lack for the newest `cells` cells of the KV cache and COMMON_FIT_CELLS_WORK_BYTES of
+// prompt memory beside the margin (<= 0: left over, INT64_MAX: no fit). A context nobody asked for shrinks until nothing lacks.
+static constexpr uint32_t COMMON_FIT_CELLS_ON_CARD    = 102400;
+static constexpr int64_t  COMMON_FIT_CELLS_WORK_BYTES = 256ll << 20;
+int64_t common_fit_cells_lack(const common_fit_outcome & o, uint32_t cells);
+// ... but not below this: 204,800 tokens on the 8 GB class, 250,112 on 10 and 12 GB, 262,144 above, or what the model was trained for
+uint32_t common_fit_cells_ctx_min(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t align);
 
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {

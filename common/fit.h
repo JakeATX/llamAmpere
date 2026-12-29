@@ -251,6 +251,8 @@ struct common_fit_moe_placement {
     uint32_t room_rows = 0; // room is kept for prompt batches of this many rows (0 = the normal reserve)
     bool full_ctx = false;  // the whole context has room on the GPU beside the expert layers (LLAMA_MOEPLACE_CTX)
     uint64_t draft_host_by_size = 0; // they are there because they are large (common_fit_moe_keep_draft_layers): their bytes
+    int64_t kv_grow = 0; // one GPU: bytes a tiered KV cache still grows by after the start
+    int64_t left    = 0; // one GPU: bytes free after the start beyond the margin
 
     void log() const;
 };

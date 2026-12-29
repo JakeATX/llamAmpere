@@ -481,6 +481,20 @@ void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * 
     }
 }
 
+// the reserve this cache keeps at least (llama_kv_tier_margin_floor), 0 = LLAMA_FIT_CACHE_MARGIN is off
+static int64_t kv_tier_entry_keep(const llama_kv_tier_runtime::entry & e, const llama_kv_tier_config & cfg, int64_t kv_cap_cells) {
+    static const bool on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
+    if (!on) {
+        return 0;
+    }
+    const int64_t rec    = std::max<int64_t>(1, int64_t(e.spec.record_cells));
+    const int64_t cap    = kv_cap_cells > 0 ? kv_cap_cells : int64_t(e.total_records) * rec;
+    const int64_t floor  = e.floor_cells > 0 ? e.floor_cells : cfg.floor_cells;
+    const int64_t cells  = llama_kv_tier_sat_min_cells(floor, 0, std::max<int64_t>(0, e.window_cells), cap);
+    const int64_t bytes  = (cells + rec - 1) / rec * int64_t(e.spec.record_stride) * int64_t(e.n_layers);
+    return llama_kv_tier_margin_floor(cfg.reserve_mib << 20, e.baseline_free, bytes, 128ll << 20);
+}
+
 static int64_t kv_tier_sync_entry_reserve(
         llama_kv_tier_runtime::entry & e,
         const llama_kv_tier_config & cfg,
@@ -494,7 +508,7 @@ static int64_t kv_tier_sync_entry_reserve(
     const bool full_gpu_e = e.explicit_full_gpu_kv ||
             (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_cap_cells > 0 && e.hot_ceiling_cells >= kv_cap_cells);
     int64_t eff_hyst = std::max<int64_t>(0, cfg.hysteresis_mib) << 20;
-    llama_kv_tier_calibrate_triggers(eff_res, eff_hyst, e.baseline_free, full_gpu_e, &eff_res, &eff_hyst);
+    llama_kv_tier_calibrate_triggers(eff_res, eff_hyst, e.baseline_free, full_gpu_e, &eff_res, &eff_hyst, kv_tier_entry_keep(e, cfg, kv_cap_cells));
     if (sync_backend && eff_res > 0) {
         e.synced_hard_reserve = eff_res;
         auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
@@ -830,6 +844,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
         in.hot_ceiling_cells        = e.hot_ceiling_cells;
         in.has_hot_ceiling          = e.has_hot_ceiling;
         in.explicit_full_gpu_kv     = e.explicit_full_gpu_kv;
+        in.keep_bytes               = kv_tier_entry_keep(e, cfg, 0);
 
         const llama_kv_tier_ub_headroom_out out = llama_kv_tier_ub_headroom_batch(
                 in, cur_sealed, proj_sealed, e.last_sealed_recs, clamped_need, e.s2_growth_rate);
@@ -1214,6 +1229,7 @@ bool llama_kv_tier_runtime::evaluate(
         in.has_hot_ceiling           = e.has_hot_ceiling;
         in.hot_ceiling_explicit      = e.hot_ceiling_explicit;
         in.explicit_full_gpu_kv      = e.explicit_full_gpu_kv;
+        in.keep_bytes                = kv_tier_entry_keep(e, cfg, kv_cap_now);
         in.n_active_streams          = std::max<uint32_t>(1u, n_active_streams);
         in.quantum_bytes             = cfg.quantum_mib << 20;
         // R8-M1: Include newly sealed repacked records about to be enqueued by step_cutover() in evac_remaining_bytes

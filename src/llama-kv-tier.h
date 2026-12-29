@@ -229,7 +229,8 @@ static inline void llama_kv_tier_calibrate_triggers(
         int64_t   baseline_free,
         bool      explicit_full_gpu_kv,
         int64_t * eff_reserve_out,
-        int64_t * eff_hyst_out) {
+        int64_t * eff_hyst_out,
+        int64_t   keep_bytes = 0) { // llama_kv_tier_margin_floor: the reserve is not scaled below it
     constexpr int64_t MiB           = 1ll << 20;
     constexpr int64_t k_oom_reserve = 320ll * MiB;
     constexpr int64_t k_oom_hyst    =  64ll * MiB;
@@ -251,12 +252,27 @@ static inline void llama_kv_tier_calibrate_triggers(
                     : std::min<int64_t>(256ll * MiB, baseline_free / 4);
             const int64_t tight_trig  = std::max(floor_res, baseline_free - work_slack);
             const int64_t tight_hyst  = std::min<int64_t>(eff_hyst, std::max<int64_t>(0, (tight_trig - floor_res) / 2));
+            const int64_t nominal     = eff_res;
             eff_res  = std::max(floor_res, tight_trig - tight_hyst);
             eff_hyst = tight_hyst;
+            if (std::min(keep_bytes, nominal) > eff_res) {
+                eff_res  = std::min(keep_bytes, nominal);
+                eff_hyst = std::min(eff_hyst, std::max<int64_t>(0, (baseline_free - eff_res) / 4));
+            }
         }
     }
     if (eff_reserve_out) { *eff_reserve_out = eff_res; }
     if (eff_hyst_out)    { *eff_hyst_out    = eff_hyst; }
+}
+
+// LLAMA_FIT_CACHE_MARGIN=1: a cache that starts with little free memory scales its reserve down (llama_kv_tier_calibrate_triggers) and
+// fills the card to 128 MiB, below the margin of the memory fit. With this the reserve stays at the margin, as far as the cells that have
+// to be on the card (need_bytes) and work_bytes of prompt memory leave it. Those come first: a prompt must never fail for the margin.
+static inline int64_t llama_kv_tier_margin_floor(int64_t reserve_bytes, int64_t baseline_free, int64_t need_bytes, int64_t work_bytes) {
+    if (baseline_free <= 0) {
+        return 0;
+    }
+    return std::clamp<int64_t>(baseline_free - std::max<int64_t>(0, need_bytes) - std::max<int64_t>(0, work_bytes), 0, std::max<int64_t>(0, reserve_bytes));
 }
 
 // Overflow-safe saturating cell sum clamped to [0, cap_cells] (shared by placement, reservation, and evaluation).
@@ -600,6 +616,7 @@ struct llama_kv_tier_step_in {
     int64_t  fixed_meta_bytes_total      = 0; // fixed per-record metadata + tables across all tiered layers on this card
     int64_t  vmm_page_rounding_bytes     = 0; // per-layer 2 MiB VMM rounding overhead for hot slot pool
     int64_t  cutover_peak_extra_bytes    = 0; // meta_pool + stage_buf + head VMM growth coexisting during cutover
+    int64_t  keep_bytes                  = 0; // llama_kv_tier_margin_floor
     int64_t  exact_pinned_host_bytes     = 0; // exact packed pinned host bytes (0 = derive from total_records * record_bytes_total)
     int64_t  stage_unit_bytes            = 0; // bytes of 1 unit in shared stage (1 layer)
     int64_t  stage_copies                = 1; // 1 or 2 (double-buffered shared stage)
@@ -761,6 +778,7 @@ struct llama_kv_tier_ub_headroom_in {
     int64_t  hot_ceiling_cells        = 0;
     bool     has_hot_ceiling          = false;
     bool     explicit_full_gpu_kv     = false;
+    int64_t  keep_bytes               = 0; // llama_kv_tier_margin_floor
 };
 
 struct llama_kv_tier_ub_headroom_out {
@@ -787,7 +805,7 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom(const llam
             (in.has_hot_ceiling && kv_cap_pre > 0 && in.hot_ceiling_cells >= kv_cap_pre);
     int64_t eff_hyst = std::max<int64_t>(0, in.hysteresis_bytes);
     llama_kv_tier_calibrate_triggers(eff_reserve, eff_hyst, in.baseline_free_bytes, full_gpu_req,
-            &eff_reserve, &eff_hyst);
+            &eff_reserve, &eff_hyst, in.keep_bytes);
     out.eff_reserve_bytes = eff_reserve;
 
     if (in.stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
@@ -895,7 +913,7 @@ static inline llama_kv_tier_ub_headroom_out llama_kv_tier_ub_headroom_batch(
             (base_in.has_hot_ceiling && kv_cap_b > 0 && base_in.hot_ceiling_cells >= kv_cap_b);
     int64_t hyst = std::max<int64_t>(0, base_in.hysteresis_bytes);
     llama_kv_tier_calibrate_triggers(base_res, hyst, base_in.baseline_free_bytes, full_gpu_b,
-            &base_res, &hyst);
+            &base_res, &hyst, base_in.keep_bytes);
     auto sat_add = [](int64_t a, int64_t b) -> int64_t {
         if (a <= 0) { return std::max<int64_t>(0, b); }
         if (b <= 0) { return a; }
@@ -1227,7 +1245,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
             (in.has_hot_ceiling && in.hot_ceiling_explicit && kv_cells_pre > 0 && in.hot_ceiling_cells >= kv_cells_pre);
     int64_t eff_hyst = std::max<int64_t>(0, in.hysteresis_bytes);
     llama_kv_tier_calibrate_triggers(eff_reserve, eff_hyst, in.baseline_free_bytes, full_gpu_req,
-            &eff_reserve, &eff_hyst);
+            &eff_reserve, &eff_hyst, in.keep_bytes);
     out.eff_reserve_bytes = eff_reserve;
 
     // 1. VMM availability guard (Windows / non-VMM fallback)
