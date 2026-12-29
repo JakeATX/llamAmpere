@@ -59,6 +59,37 @@ extern "C" {
 #define GGML_MOE_OG_EXACT_FLAG_PROJ_PIPE    1 // projection-level pipelining (up/gate -> ev_up_done, down -> ev_done)
 #define GGML_MOE_OG_EXACT_FLAG_SYNC_LOWERED 2 // Blocker #4: interval crossed a scheduler split -> synchronous main-stream execution
 
+// op_params[12] packing for optional joint 2-bucket OG_SKIP (leader = bucket 0, follower = bucket 1)
+#define GGML_MOE_OG_SKIP_MODE_SINGLE   0
+#define GGML_MOE_OG_SKIP_MODE_LEADER   1
+#define GGML_MOE_OG_SKIP_MODE_FOLLOWER 2
+#define GGML_MOE_OG_SKIP_MODE_MASK     0x3u
+
+#if defined(__CUDACC__)
+#define GGML_MOE_OG_HD __host__ __device__
+#else
+#define GGML_MOE_OG_HD
+#endif
+
+static inline GGML_MOE_OG_HD int32_t ggml_moe_og_skip_pack_joint(int mode, int32_t partner_row, int32_t partner_layer) {
+    const uint32_t w = ((uint32_t) mode & GGML_MOE_OG_SKIP_MODE_MASK) |
+                       (((uint32_t) partner_row & 0x3FFFu) << 2) |
+                       (((uint32_t) partner_layer & 0xFFFFu) << 16);
+    return (int32_t) w;
+}
+
+static inline GGML_MOE_OG_HD int ggml_moe_og_skip_joint_mode(int32_t word) {
+    return (int) ((uint32_t) word & GGML_MOE_OG_SKIP_MODE_MASK);
+}
+
+static inline GGML_MOE_OG_HD int32_t ggml_moe_og_skip_partner_row(int32_t word) {
+    return (int32_t) (((uint32_t) word >> 2) & 0x3FFFu);
+}
+
+static inline GGML_MOE_OG_HD int32_t ggml_moe_og_skip_partner_layer(int32_t word) {
+    return (int32_t) (((uint32_t) word >> 16) & 0xFFFFu);
+}
+
 // op_params[9] metadata encoding for GGML_MOE_OG_MODE_EXACT_VERIFY (shared dispatch predicate)
 #define GGML_MOE_OG_VERIFY_META_SKIP_MASK   0x0000FFFF
 #define GGML_MOE_OG_VERIFY_META_REPLAY_BIT  0x00010000
@@ -297,7 +328,7 @@ struct ggml_moe_og_ring {
     uint64_t exact_ext_ptr;   // optional device alias of ggml_moe_og_exact_ext (0 in legacy)
     uint64_t proto_tag;       // GGML_MOE_OG_PROTO_TAG_V2 when registered via host_alias_v2 (0 in legacy)
     uint64_t cs_ring_ptr;     // optional device alias of ggml_moe_og_cs_ring (0 when GGML_MOE_CPU_SPLIT=0)
-    uint64_t pad[1];
+    uint64_t n_skip_dropped;  // cumulative routes dropped by OG_SKIP (separate from cross-bucket -1 masks)
     struct ggml_moe_og_rec rec[GGML_MOE_OG_RING];
 };
 

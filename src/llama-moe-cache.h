@@ -192,6 +192,9 @@ public:
     bool          og_cpu_split_layer_ok(int32_t il) const;
     ggml_tensor * og_cpu_join(ggml_context * ctx, ggml_tensor * experts, int32_t il, int64_t n_expert_used) const;
     bool          og_skip_enabled() const; // fork (ONEGRAPH skip, LLAMA_MOE_OG_SKIP=1 + LLAMA_MOE_SSD_SKIP_BUDGET): the device drops low-weight cold routes
+    bool          og_joint_skip_ok(int32_t il_leader, int32_t il_partner) const;
+    bool          og_skip_set_joint_leader(ggml_tensor * leader_og, ggml_tensor * partner_ids, int32_t il_leader, int32_t il_partner) const;
+    bool          og_skip_set_joint_follower(ggml_tensor * follower_og, ggml_tensor * leader_og, int32_t follower_offset = 0) const;
     ggml_tensor * og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const;
     bool          og_prefetch_active() const;
     bool          og_idle_prefetch_active() const;

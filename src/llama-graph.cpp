@@ -4643,27 +4643,81 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
         }
     }
+    auto og_bucket_skip_safe = [&](int s) -> bool {
+        if (!moe_bucket.on() || moe_bucket.down[s] == nullptr) {
+            return false;
+        }
+        for (const ggml_tensor * w : { moe_bucket.up[s], moe_bucket.gate[s], moe_bucket.down[s], moe_bucket.gate_up[s] }) {
+            if (!w) {
+                continue;
+            }
+            if (w->type == GGML_TYPE_TQ4_1S || w->type == GGML_TYPE_TQ3_1S) {
+                return false;
+            }
+            if (loras) {
+                for (const auto & lora : *loras) {
+                    if (lora.first != nullptr && lora.first->has_weight(w)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
     if (moe_overlap) {
         const bool allow_early_og_skip = moe_cache != nullptr && moe_cache->og_skip_enabled() && moe_cache->ssd_skip_enabled() &&
                 !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
-                n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr;
+                n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens && weights != nullptr && weights->type == GGML_TYPE_F32;
         if (moe_bucket.on()) {
             const int last_b = n_moe_buckets - 1;
+            int32_t b_cil[LLAMA_MOE_MAX_BUCKETS];
             for (int s = 0; s < n_moe_buckets; ++s) {
+                b_cil[s] = -1;
                 early_ids[s] = llama_moe_bucket_remap_ids(ctx0, moe_bucket.map[s], selected_experts, n_expert);
+                const ggml_tensor * ref_w = moe_bucket.down[s] ? moe_bucket.down[s] : (moe_bucket.gate_up[s] ? moe_bucket.gate_up[s] : moe_bucket.gate[s]);
+                b_cil[s] = moe_cache ? moe_cache->layer_for_experts(ref_w, il) : -1;
+            }
+            bool use_joint_skip = allow_early_og_skip && !shared_bank && n_moe_buckets == 2 &&
+                    ggml_nelements(selected_experts) <= GGML_MOE_OG_RECORD_IDS &&
+                    ggml_nelements(weights) == ggml_nelements(selected_experts) &&
+                    moe_cache->og_joint_skip_ok(b_cil[0], b_cil[1]);
+            for (int s = 0; use_joint_skip && s < n_moe_buckets; ++s) {
+                use_joint_skip = og_bucket_skip_safe(s);
+            }
+            ggml_tensor * leader_og = nullptr;
+            for (int s = 0; s < n_moe_buckets; ++s) {
                 if (s > 0 && shared_bank) {
                     continue;
                 }
-                // [B2/N-BUCKET] the device skip runs on the last (coldest) bucket only: each bucket's lookup sees the
-                // token's full weight total, so skipping in multiple buckets would drop more than the budget.
-                const bool bucket_skip = allow_early_og_skip && s == last_b;
+                const bool is_leader   = use_joint_skip && s == 0;
+                const bool is_follower = use_joint_skip && s > 0 && leader_og != nullptr;
+                // Joint mode (2-bucket): leader ranks both buckets by w_i / bytes_i; follower applies leader's mask.
+                // Fallback (N>2 buckets, uncached hot bucket, or shared bank): skip on the sole cached/last bucket only.
+                const bool bucket_skip = is_leader ||
+                        (!use_joint_skip && allow_early_og_skip && (shared_bank ? s == 0 : s == last_b));
+                moe_og_skip_joint = {};
+                if (is_leader) {
+                    moe_og_skip_joint.mode             = GGML_MOE_OG_SKIP_MODE_LEADER;
+                    moe_og_skip_joint.partner_cache_il = b_cil[1];
+                    moe_og_skip_joint.partner_ids      = early_ids[1];
+                } else if (is_follower) {
+                    moe_og_skip_joint.mode             = GGML_MOE_OG_SKIP_MODE_FOLLOWER;
+                    moe_og_skip_joint.follower_offset  = s - 1;
+                    moe_og_skip_joint.leader_og        = leader_og;
+                }
                 const bool bucket_cs = og_cs_eligible_base && moe_bucket.gate[s] == nullptr && moe_bucket.gate_up[s] == nullptr &&
                         moe_bucket.up_s[s] == nullptr && moe_bucket.down_s[s] == nullptr;
                 const auto early_res = build_moe_cache_slots(early_ids[s], moe_bucket.up[s], moe_bucket.gate[s],
                         moe_bucket.down[s], moe_bucket.gate_up[s], false, il,
                         bucket_skip ? weights : nullptr, bucket_skip, true, bucket_cs ? cur : nullptr);
+                moe_og_skip_joint = {};
                 early_slots[s] = early_res.slots;
                 early_cs[s]    = early_res.og_cs_emitted;
+                if (is_leader && early_res.og_node != nullptr && early_res.og_node->src[6] != nullptr) {
+                    leader_og = early_res.og_node;
+                } else if (is_leader) {
+                    use_joint_skip = false;
+                }
             }
         } else {
             const bool plain_cs = og_cs_eligible_base && gate_exps == nullptr && gate_up_exps == nullptr;
@@ -4713,10 +4767,71 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * bucket_out[LLAMA_MOE_MAX_BUCKETS] = {};
         bool          bucket_ep2[LLAMA_MOE_MAX_BUCKETS] = {};
         const bool og_skip_on_b2 = moe_cache != nullptr && moe_cache->og_skip_enabled();
+        ggml_tensor * late_ids[LLAMA_MOE_MAX_BUCKETS] = {};
+        int32_t late_cil[LLAMA_MOE_MAX_BUCKETS];
         for (int s = 0; s < n_b; ++s) {
-            // [B2/N-BUCKET] host SSD-skip reconciles jointly across buckets; device OG-skip runs on coldest bucket only
-            moe_ssd_skip_weights = og_skip_on_b2 ? ((s == last_b && down_exps_b == nullptr) ? weights : nullptr) : weights;
-            ggml_tensor * b_ids = early_ids[s] ? early_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+            late_ids[s] = early_ids[s];
+            late_cil[s] = -1;
+        }
+        bool use_late_joint_skip = false;
+        if (og_skip_on_b2 && !shared_bank && n_b == 2 && !early_slots[0] && !early_slots[1] &&
+                !cparams.embeddings && !weight_before_ffn && down_exps_b == nullptr &&
+                n_tokens >= 1 && n_tokens <= 8 && n_outputs == n_tokens &&
+                weights != nullptr && weights->type == GGML_TYPE_F32 &&
+                ggml_nelements(selected_experts) <= GGML_MOE_OG_RECORD_IDS &&
+                ggml_nelements(weights) == ggml_nelements(selected_experts)) {
+            for (int s = 0; s < n_b; ++s) {
+                if (!late_ids[s]) {
+                    late_ids[s] = llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
+                }
+                const ggml_tensor * ref_w = bucket.down[s] ? bucket.down[s] : (bucket.gate_up[s] ? bucket.gate_up[s] : bucket.gate[s]);
+                late_cil[s] = moe_cache->layer_for_experts(ref_w, il);
+            }
+            use_late_joint_skip = moe_cache->og_joint_skip_ok(late_cil[0], late_cil[1]);
+            for (int s = 0; use_late_joint_skip && s < n_b; ++s) {
+                if (bucket.down[s] == nullptr) {
+                    use_late_joint_skip = false;
+                    break;
+                }
+                for (const ggml_tensor * w : { bucket.up[s], bucket.gate[s], bucket.down[s], bucket.gate_up[s] }) {
+                    if (!w) { continue; }
+                    if (w->type == GGML_TYPE_TQ4_1S || w->type == GGML_TYPE_TQ3_1S) {
+                        use_late_joint_skip = false;
+                        break;
+                    }
+                    if (loras) {
+                        for (const auto & lora : *loras) {
+                            if (lora.first != nullptr && lora.first->has_weight(w)) {
+                                use_late_joint_skip = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!use_late_joint_skip) { break; }
+                }
+            }
+        }
+        ggml_tensor * late_leader_og = nullptr;
+        for (int s = 0; s < n_b; ++s) {
+            const bool is_leader   = use_late_joint_skip && s == 0;
+            const bool is_follower = use_late_joint_skip && s > 0 && late_leader_og != nullptr;
+            // [B2/N-BUCKET] host SSD-skip reconciles jointly across buckets; device OG-skip uses leader/follower when 2-bucket eligible,
+            // falling back to coldest-bucket-only (no down bias) otherwise.
+            moe_ssd_skip_weights = og_skip_on_b2
+                ? ((is_leader || (!use_late_joint_skip && s == last_b && down_exps_b == nullptr)) ? weights : nullptr)
+                : weights;
+            moe_og_skip_joint = {};
+            if (is_leader) {
+                moe_og_skip_joint.mode             = GGML_MOE_OG_SKIP_MODE_LEADER;
+                moe_og_skip_joint.partner_cache_il = late_cil[1];
+                moe_og_skip_joint.partner_ids      = late_ids[1];
+            } else if (is_follower) {
+                moe_og_skip_joint.mode             = GGML_MOE_OG_SKIP_MODE_FOLLOWER;
+                moe_og_skip_joint.follower_offset  = s - 1;
+                moe_og_skip_joint.leader_og        = late_leader_og;
+            }
+            moe_last_og_node = nullptr;
+            ggml_tensor * b_ids = late_ids[s] ? late_ids[s] : llama_moe_bucket_remap_ids(ctx0, bucket.map[s], selected_experts, n_expert);
             moe_bucket_slots = early_slots[s];
             moe_bucket_cs    = early_cs[s];
             if (n_b == 2) {
@@ -4733,7 +4848,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     nullptr, bucket.gate_up[s],
                     bucket.up_s[s], bucket.gate_s[s], bucket.down_s[s],
                     b_ids, post_exp_norm, post_exp_norm_eps);
-            moe_defer_reduce = false;
+            moe_defer_reduce  = false;
+            moe_og_skip_joint = {};
+            if (is_leader && moe_last_og_node != nullptr && moe_last_og_node->src[6] != nullptr) {
+                late_leader_og = moe_last_og_node;
+            } else if (is_leader) {
+                use_late_joint_skip = false;
+            }
+            moe_last_og_node = nullptr;
             bucket_ep2[s]    = moe_last_ep2;
             if (s < last_b && (shared_bank || (moe_cache && moe_cache->needs_bucket_order(il)))) {
                 // fork: finish deferred bucket products before a late lookup in the next bucket can reuse their slots.
@@ -5790,9 +5912,21 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
                 }
             }
         }
-        ggml_tensor * og_w = og_skip_safe
+        const bool is_joint_follower = moe_og_skip_joint.mode == GGML_MOE_OG_SKIP_MODE_FOLLOWER && moe_og_skip_joint.leader_og != nullptr;
+        const bool is_joint_leader   = moe_og_skip_joint.mode == GGML_MOE_OG_SKIP_MODE_LEADER && moe_og_skip_joint.partner_ids != nullptr;
+        ggml_tensor * og_w = (!is_joint_follower && og_skip_safe)
             ? ggml_reshape_1d(ctx0, ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights), ggml_nelements(weights)) : nullptr; // no copy when already contiguous
         if (ggml_tensor * og = moe_cache->og_slots(ctx0, og_ids, cache_il, selected_experts->ne[1], selected_experts->ne[0], og_w, x_latent)) {
+            if (is_joint_leader) {
+                ggml_tensor * p_ids = moe_og_skip_joint.partner_ids;
+                if (!ggml_is_contiguous(p_ids)) {
+                    p_ids = ggml_cont(ctx0, p_ids);
+                }
+                ggml_tensor * p_ids_1d = ggml_reshape_1d(ctx0, p_ids, ggml_nelements(p_ids));
+                moe_cache->og_skip_set_joint_leader(og, p_ids_1d, cache_il, moe_og_skip_joint.partner_cache_il);
+            } else if (is_joint_follower) {
+                moe_cache->og_skip_set_joint_follower(og, moe_og_skip_joint.leader_og, moe_og_skip_joint.follower_offset);
+            }
             const bool cs_attached = og->src[4] != nullptr;
             if (moe_cache->needs_bucket_order(il)) {
                 og->op_params[8] = 1; // preserve bank order under concurrent graph optimization
@@ -5804,15 +5938,20 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
             if (early_only) {
                 // Keep the copy stream's inputs alive through the join, including when IDs or skip weights were made contiguous.
                 og->op_params[5] = GGML_MOE_OG_EARLY;
-                slots->src[1] = og_ids;
+                int keep_i = 1;
+                slots->src[keep_i++] = og_ids;
                 if (og_w) {
-                    slots->src[2] = og_w;
+                    slots->src[keep_i++] = og_w;
                 }
                 if (cs_attached) {
-                    slots->src[og_w ? 3 : 2] = x_latent;
+                    slots->src[keep_i++] = x_latent;
+                }
+                if (og->src[6] != nullptr) {
+                    slots->src[keep_i++] = og->src[6];
                 }
             }
-            return { slots, nullptr, cs_attached };
+            moe_last_og_node = og;
+            return { slots, nullptr, cs_attached, og };
         }
     } else if (want_verify) {
         res->moe_verify_fallback_layers++;

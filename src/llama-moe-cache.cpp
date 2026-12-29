@@ -3582,15 +3582,17 @@ struct llama_moe_cache::impl {
         }
         size_t n_hit = 0;
         auto no_cpu = [](size_t) { return (size_t) 0; };
-        const int64_t plan_tok = dev.og_ids.size() == (size_t) rec.n_ids ? (rec.n_ids / rec.n_used) : 1;
-        const int32_t plan_used = dev.og_ids.size() == (size_t) rec.n_ids ? rec.n_used : (int32_t) dev.og_ids.size();
+        // Preserve full [n_tok, n_used] batch shape (including -1 masked/skipped/CPU routes) so CRF clock aging,
+        // Belady window boundaries, heat.add_rows(), and warmboot see true token counts instead of collapsing to 1.
+        const int64_t plan_tok = rec.n_ids / rec.n_used;
+        const int32_t plan_used = rec.n_used;
         // Fallback routes come from graph outputs. Undo ordinary execution residency before crediting accepted rows.
         const bool replay_capture = submitted_verify_active.load(std::memory_order_relaxed) && submitted_verify_gen == 0;
         if (replay_capture && !g.verify_pre_snap.valid) {
             g.lru.save_policy_snapshot(g.verify_pre_snap);
         }
-        belady_note(g, il, ci, dev.og_ids.data(), plan_tok, plan_used);
-        if (!g.lru.plan(ci, dev.og_ids.data(), dev.og_ids.size(), plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd, verify ? verify_rows.data() : nullptr)) {
+        belady_note(g, il, ci, eff_ids, plan_tok, plan_used);
+        if (!g.lru.plan(ci, eff_ids, (size_t) rec.n_ids, plan_tok, plan_used, n_zero, no_cpu, dev.og_fills, dev.og_cpu, n_hit, ci == il, 0, &upd, verify ? verify_rows.data() : nullptr)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (prior_on) {
@@ -3873,6 +3875,74 @@ struct llama_moe_cache::impl {
             node = ggml_moe_og_slots_skip(ctx, node, skip_weights, ssd_skip_budget, ssd_skip_rank_floor);
         }
         return node;
+    }
+
+    size_t og_expert_bytes(int32_t il) const {
+        if (il < 0 || (size_t) il >= layers.size() || layers[il].ig < 0) {
+            return 0;
+        }
+        const group & g = groups[layers[il].ig];
+        size_t total = 0;
+        for (const ggml_tensor * b : g.banks) {
+            if (b) {
+                total += (size_t) b->nb[2];
+            }
+        }
+        return total;
+    }
+
+    bool og_joint_skip_ok(int32_t il_leader, int32_t il_partner) const {
+        if (is_suspended || !og_skip_on || !(ssd_skip_budget > 0.0f) ||
+                il_leader < 0 || il_leader >= (int32_t) layers.size() ||
+                il_partner < 0 || il_partner >= (int32_t) layers.size() ||
+                layers[il_leader].ig < 0 || layers[il_partner].ig < 0 ||
+                il_leader == il_partner) {
+            return false;
+        }
+        const group & g0 = groups[layers[il_leader].ig];
+        const group & g1 = groups[layers[il_partner].ig];
+        if (g0.id != g1.id || g0.n_slots <= 0 || g1.n_slots <= 0 ||
+                canon[il_partner] < 0 || canon[il_partner] >= 16384 || il_partner >= 65536 ||
+                og_expert_bytes(il_leader) == 0 || og_expert_bytes(il_partner) == 0) {
+            return false;
+        }
+        const llama_moe_og * dev_og = og_for_dev(g0.id);
+        return dev_og != nullptr && dev_og->active_mode() == 1 && !dev_og->exact_pf_active();
+    }
+
+    bool og_skip_set_joint_leader(ggml_tensor * leader_og, ggml_tensor * partner_ids, int32_t il_leader, int32_t il_partner) const {
+        if (!leader_og || !partner_ids || leader_og->src[3] == nullptr || leader_og->src[6] != nullptr ||
+                !og_joint_skip_ok(il_leader, il_partner) ||
+                partner_ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(partner_ids) ||
+                ggml_nelements(partner_ids) != ggml_nelements(leader_og->src[0])) {
+            return false;
+        }
+        const group & g1 = groups[layers[il_partner].ig];
+        const float self_b = (float) og_expert_bytes(il_leader);
+        const float part_b = (float) og_expert_bytes(il_partner);
+        int32_t * p = (int32_t *) leader_og->op_params;
+        p[12] = ggml_moe_og_skip_pack_joint(GGML_MOE_OG_SKIP_MODE_LEADER, canon[il_partner], il_partner);
+        p[13] = g1.n_slots;
+        memcpy(p + 14, &self_b, sizeof(self_b));
+        memcpy(p + 15, &part_b, sizeof(part_b));
+        leader_og->src[6] = partner_ids;
+        return true;
+    }
+
+    bool og_skip_set_joint_follower(ggml_tensor * follower_og, ggml_tensor * leader_og, int32_t follower_offset) const {
+        if (!follower_og || !leader_og || follower_og->src[3] != nullptr || follower_og->src[6] != nullptr ||
+                leader_og->src[6] == nullptr || follower_offset < 0 || follower_offset >= GGML_MOE_OG_PF_MAX_LAYERS ||
+                ggml_moe_og_skip_joint_mode(((const int32_t *) leader_og->op_params)[12]) != GGML_MOE_OG_SKIP_MODE_LEADER ||
+                ggml_nelements(follower_og->src[0]) != ggml_nelements(leader_og->src[0])) {
+            return false;
+        }
+        int32_t * p = (int32_t *) follower_og->op_params;
+        p[12] = ggml_moe_og_skip_pack_joint(GGML_MOE_OG_SKIP_MODE_FOLLOWER, follower_offset, 0);
+        p[13] = 0;
+        p[14] = 0;
+        p[15] = 0;
+        follower_og->src[6] = leader_og;
+        return true;
     }
 
     bool og_cpu_split_layer_ok(int32_t il) const {
@@ -9118,6 +9188,18 @@ ggml_tensor * llama_moe_cache::og_cpu_join(ggml_context * ctx, ggml_tensor * exp
 
 bool llama_moe_cache::og_skip_enabled() const {
     return pimpl->og_skip_on && pimpl->ssd_skip_budget > 0.0f;
+}
+
+bool llama_moe_cache::og_joint_skip_ok(int32_t il_leader, int32_t il_partner) const {
+    return pimpl->og_joint_skip_ok(il_leader, il_partner);
+}
+
+bool llama_moe_cache::og_skip_set_joint_leader(ggml_tensor * leader_og, ggml_tensor * partner_ids, int32_t il_leader, int32_t il_partner) const {
+    return pimpl->og_skip_set_joint_leader(leader_og, partner_ids, il_leader, il_partner);
+}
+
+bool llama_moe_cache::og_skip_set_joint_follower(ggml_tensor * follower_og, ggml_tensor * leader_og, int32_t follower_offset) const {
+    return pimpl->og_skip_set_joint_follower(follower_og, leader_og, follower_offset);
 }
 
 ggml_tensor * llama_moe_cache::og_prefetch(ggml_context * ctx, ggml_tensor * pred_ids, int32_t tgt_il) const {
