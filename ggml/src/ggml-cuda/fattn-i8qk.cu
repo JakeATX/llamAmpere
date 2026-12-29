@@ -462,14 +462,14 @@ static __device__ __forceinline__ uint32_t i8qk_pack_s8(const int a, const int b
 // ---------------------------------------------------------------------------------------------------------------------
 // K smoothing + quantization
 
-// GGML_CUDA_FA_I8QK_OWN_MEAN=1 (default 0): the offset of the int8 keys is the mean of the cells that the last query sees, not of all cells up to n_kv. n_kv is a
-// multiple of 256, so the cells behind the last token hold what an older chat left there: masked, but they moved the offset, and the same prompt had other rounding
-// in a slot that was used before than in a fresh one. Any offset is exact before rounding, the softmax cancels it. The sums are integers in units of 2^-24, the
-// smallest step of F16: they have no rounding, so n_kv, which follows the longest chat of all users and sets the chunks, does not move the offset either
+// GGML_CUDA_FA_I8QK_OWN_MEAN (default 1, 0 with LLAMA_DEFAULTS=legacy): the offset of the int8 keys is the mean of the cells that the last query sees, not of all cells
+// up to n_kv. n_kv is a multiple of 256, so the cells behind the last token hold what an older chat left there: masked, but they moved the offset, and the same prompt
+// had other rounding in a slot that was used before than in a fresh one. Any offset is exact before rounding, the softmax cancels it. The sums are integers in units of
+// 2^-24, the smallest step of F16: they have no rounding, so n_kv, which follows the longest chat of all users and sets the chunks, does not move the offset either
 static bool i8qk_own_mean() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_FA_I8QK_OWN_MEAN");
-        return !ggml_defaults_legacy() && e != nullptr && atoi(e) != 0;
+        return !ggml_defaults_legacy() && (e == nullptr || *e == '\0' || atoi(e) != 0);
     }();
     return on;
 }

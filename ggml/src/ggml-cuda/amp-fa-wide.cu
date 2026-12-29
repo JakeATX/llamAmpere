@@ -9,6 +9,7 @@
 // is the last reader of a tile of K or V and writes the next one over it. The last products of a turn go out after the token.
 #include "amp-fa.cuh"
 #include "amp-fa-kernel.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 
@@ -391,8 +392,8 @@ static void run(ggml_backend_cuda_context & ctx, const amp_fa_args & a, const in
 
 bool ggml_cuda_amp_fa_wide_takes(const int64_t DK, const int64_t DV) {
     static const int which = [] {
-        const char * e = getenv("GGML_CUDA_AMP_FA_WIDE"); // off until measured
-        return e ? atoi(e) : 0;
+        const char * e = getenv("GGML_CUDA_AMP_FA_WIDE"); // 1 = K and V of 512 (default), 2 = K of 576 with V of 512, 0 (or LLAMA_DEFAULTS=legacy) = off
+        return e && *e ? atoi(e) : ggml_defaults_legacy() ? 0 : 1;
     }();
     return DV == 512 && ((DK == 512 && (which & 1)) || (DK == 576 && (which & 2)));
 }

@@ -53,7 +53,7 @@ static inline bool ggml_cuda_amp_fa_few_takes(const int64_t T, const int64_t gqa
 }
 
 // Heads of 512 values, amp-fa-wide.cu: 64 queries per block, key tiles of 32 cells. GGML_CUDA_AMP_FA_WIDE: sum of 1 = K of 512 values, 2 = K of 576 (latent
-// attention); not set or 0: the generic kernel
+// attention); default 1. 0 (or LLAMA_DEFAULTS=legacy) = the generic kernel, which adds up in F16
 constexpr int GGML_CUDA_AMP_FA_WIDE_ROWS = 64, GGML_CUDA_AMP_FA_WIDE_KEYS = 32;
 bool ggml_cuda_amp_fa_wide_takes(int64_t DK, int64_t DV);
 
