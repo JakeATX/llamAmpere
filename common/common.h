@@ -775,6 +775,7 @@ struct common_params {
     bool feature_status_server        = false; // set by llama-server: the features block describes the prompt cache
     bool feature_status_force_visible = false; // set by llama-cli (default log level): show the features block anyway
     std::string card_preset;
+    bool card_preset_auto_none = false; // --preset auto found no preset for this card size: a plain start
     std::string card_drafter = "auto"; // fork (INKSMALL2): *ink presets: auto (8/10/12ink off, 24ink on), on, off
     std::string card_preset_flags;
     bool card_preset_kv_default = true;

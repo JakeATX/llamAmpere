@@ -6,6 +6,7 @@
 #include "speculative.h"
 
 #include <algorithm>
+#include <atomic>
 #include <fstream>
 #include <sstream>
 #include <filesystem>
@@ -310,7 +311,24 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         qwen4_12.name = "12qwen4";
         auto qwen4_16 = qwen4_12;
         qwen4_16.name = "16qwen4";
-        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4, qwen4_8, qwen4_10, qwen4_12, qwen4_16};
+        // Muse Glimmer 1.5 30B, the commands of the published model cards. No cache type here: the engine default is
+        // SJ-KVaRN 4/4 on the global layers. No slot count: -np is the user's. A card of another size has no preset.
+        common_card_preset glim24 {
+            "24glim", "2026-12-29.1", "published 24 GB command; not yet run as a preset", "", {
+                {"--ctx-size", "131072"}, {"--gpu-layers", "99"}, {"--kv-tier", "auto"},
+                {"--model-draft", "@model/dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf"}
+            }, {}
+        };
+        // 250,112 and not the 262,144 of the model card. The LSA map is used when its file is beside the model
+        // (common_card_preset_apply_env); no drafter.
+        common_card_preset glim10 {
+            "10glim", "2026-12-29.1", "published 10 GB command at 250,112; not yet run as a preset", "", {
+                {"--ctx-size", "250112"}, {"--gpu-layers", "99"}, {"--kv-tier", "auto"}
+            }, {
+                {"LLAMA_LSA_MODE", "lsa"}, {"LLAMA_LSA_MAP", "@model/lsa-muse-glimmer-1.5-pca64.gguf"}
+            }
+        };
+        std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4, qwen4_8, qwen4_10, qwen4_12, qwen4_16, glim24, glim10};
         // fork (UBALL, Jake 12-03: "make dynamic ub the default path. turned off by flag. we can have model specific peak
         // caps"): every preset runs the dynamic ub ladder from a peak cap (common_init; the boot reserve and fit stay at
         // LLAMA_UB_FIT_ROWS rows, the ladder halves the rows when they do not fit). A row in the arch table
@@ -329,7 +347,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 24ink-mu4 512 (MU100K-FIT; 1024 waits on AUDIT3 d174).
         for (auto & card : cards) {
             const std::string & n = card.name;
-            card.ub_cap    = (n == "24dense" || n == "24ink") ? 0 :
+            card.ub_cap    = (n == "24dense" || n == "24ink" || string_ends_with(n, "glim")) ? 0 :
                              (n == "16dense" || n == "8qwen4" || n == "10qwen4" || n == "12qwen4" || n == "16qwen4") ? 4096 :
                              (n == "10dense" || n == "12ink") ? 2048 :
                              (n == "8ink" || n == "10ink") ? 1024 :
@@ -377,6 +395,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             }
         }
         for (auto & card : cards) {
+            if (string_ends_with(card.name, "glim")) {
+                continue; // Glimmer presets keep their version and the model's sampling defaults
+            }
             if (string_ends_with(card.name, "qwen4")) {
                 continue; // Qwen4 small-card presets keep their own version and Qwen4 sampling defaults
             }
@@ -429,12 +450,12 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             return profile;
         }
     }
-    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, 8ink, 16qwen4, 12qwen4, 10qwen4, or 8qwen4");
+    throw std::invalid_argument("unknown card preset: expected 24dense, 16dense, 12dense, 10dense, 8dense, 24ink, 24ink-mu4, 12ink, 10ink, 8ink, 16qwen4, 12qwen4, 10qwen4, 8qwen4, 24glim, or 10glim");
 }
 
 bool common_card_preset_supports_multiuser(const std::string & preset, int32_t * max_parallel_out) {
     const std::string base = string_ends_with(preset, "-headless") ? preset.substr(0, preset.size() - 9) : preset;
-    if (base == "24dense") {
+    if (base == "24dense" || base == "24glim" || base == "10glim") {
         if (max_parallel_out) { *max_parallel_out = 0; }
         return true;
     }
@@ -451,7 +472,7 @@ std::string common_card_preset_multiuser_hint(const std::string & preset) {
     if (base.empty()) {
         return "start with -np N for N requests at once";
     }
-    if (base == "24dense") {
+    if (base == "24dense" || base == "24glim" || base == "10glim") {
         return "start with -np 2 to -np 4 for that many requests at once";
     }
     if (base == "24ink" || base == "24ink-mu4") {
@@ -494,7 +515,27 @@ std::string common_card_preset_apply_env(const common_params & params) {
     const auto & card = common_card_preset_get(params.card_preset, params.card_preset_headless);
     const bool sc_dense_mu = (card.name == "12dense" || card.name == "16dense") && params.n_parallel > 1;
     const bool sc_qwen4_mu = (card.name == "12qwen4" || card.name == "16qwen4") && params.n_parallel > 1;
+    // 10glim: without its map file the preset starts without sparse attention, and says so once. A map the user named wins.
+    bool no_glim_map = false;
+    if (card.name == "10glim" && params.card_preset_kv_default && !std::getenv("LLAMA_LSA_MAP")) {
+        for (const auto & kv : card.env) {
+            if (kv.first == "LLAMA_LSA_MAP") {
+                const std::string name = kv.second.substr(std::string("@model/").size());
+                const auto file = std::filesystem::path(params.model.path).parent_path() / name;
+                std::error_code ec;
+                no_glim_map = params.model.path.empty() || !std::filesystem::is_regular_file(file, ec);
+                static std::atomic<bool> said{false}; // this function runs more than once per start
+                if (no_glim_map && !said.exchange(true)) {
+                    LOG_WRN("card preset 10glim: %s is not beside the model: starting without sparse attention "
+                            "(put the file there, or give --attn-sparse-map)\n", name.c_str());
+                }
+            }
+        }
+    }
     for (const auto & kv : card.env) {
+        if (no_glim_map && kv.first.compare(0, 10, "LLAMA_LSA_") == 0) {
+            continue;
+        }
         if (!params.card_preset_kv_default && (kv.first.compare(0, 10, "LLAMA_LSA_") == 0 ||
             kv.first.compare(0, 14, "GGML_CUDA_LSA_") == 0 || kv.first == "GGML_SJKVARN_TILE_SKIP")) {
             continue;

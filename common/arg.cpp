@@ -1105,7 +1105,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (key == "--preset" || card_key == "24dense" || card_key == "16dense" || card_key == "12dense" ||
             card_key == "10dense" || card_key == "8dense" ||
             card_key == "24ink" || card_key == "24ink-mu4" || card_key == "12ink" || card_key == "10ink" || card_key == "8ink" ||
-            card_key == "16qwen4" || card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4") {
+            card_key == "16qwen4" || card_key == "12qwen4" || card_key == "10qwen4" || card_key == "8qwen4" ||
+            card_key == "24glim" || card_key == "10glim") {
             if (++card_selectors > 1) {
                 throw std::invalid_argument("select only one card preset");
             }
@@ -1117,8 +1118,16 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool auto_headless = card_name != "auto";
         std::string why;
         card_name = common_card_preset_auto(card_auto_model, card_auto_devices, why);
-        LOG_INF("--preset auto: %s (%s)\n", card_name.c_str(), why.c_str());
-        if (auto_headless) {
+        if (card_name.empty()) {
+            // a model with presets for some card sizes only: the plain start, as without --preset
+            LOG_WRN("--preset auto: %s: starting without a preset\n", why.c_str());
+            card_headless = card_headed = false;
+            params.card_preset.clear();
+            params.card_preset_auto_none = true;
+        } else {
+            LOG_INF("--preset auto: %s (%s)\n", card_name.c_str(), why.c_str());
+        }
+        if (auto_headless && !card_name.empty()) {
             card_name += "-headless";
         }
     }
@@ -7411,16 +7420,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
-        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|16qwen4|12qwen4|10qwen4|8qwen4",
+        {"--preset"}, "auto|24dense|16dense|12dense|10dense|8dense|24ink|12ink|10ink|8ink|16qwen4|12qwen4|10qwen4|8qwen4|24glim|10glim",
         "card profile: auto = picked from the -m file (it must be a model the presets were made for) and the memory of "
         "the smallest GPU in use (--device, else all; cards of different sizes need --device); *dense = 27B dense, *ink = Inkling 2 Mini (8/10/12ink: experts in RAM, auto-sized VRAM expert cache, "
         "4/4 KV, drafter off unless --card-drafter on; 24ink: whole model on the GPU, 262K, DSpark drafter "
-        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12/16qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU); append headless or "
+        "Inkling-2-Mini-ATX-Drafter-Q8_0.gguf from beside the model, or from the -hf repo), *qwen4 = Qwen4-35B-A3B small cards (8/10/12/16qwen4: auto-sized VRAM expert cache, 4/4 KV, built-in MTP on GPU), *glim = Muse Glimmer 1.5 (10 and 24 GB cards; auto on another size starts without a preset); append headless or "
         "-headless for a 500 MiB margin (default: 1024; 8dense: always 500); explicit flags override",
         [](common_params & params, const std::string & value) {
             if (value == "auto" || value == "auto-headless") {
                 // resolved from the command line before the handlers run; nothing else can resolve it
-                if (params.card_preset.empty()) {
+                if (params.card_preset.empty() && !params.card_preset_auto_none) {
                     throw std::invalid_argument("--preset auto works on the command line only");
                 }
                 return;
@@ -7455,6 +7464,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.card_drafter = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_CARD_DRAFTER"));
+    add_opt(common_arg({"24glim", "24glim-headless"}, "alias for --preset 24glim (Muse Glimmer 1.5, 24 GB card)",
+        [](common_params & params) { params.card_preset = "24glim"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg({"10glim", "10glim-headless"}, "alias for --preset 10glim (Muse Glimmer 1.5, 10 GB card)",
+        [](common_params & params) { params.card_preset = "10glim"; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg({"24ink", "24ink-headless"}, "alias for --preset 24ink (Inkling 2 Mini, 24 GB card, one slot, DSpark drafter; with -np 2..4 it runs 24ink-mu4)",
         [](common_params & params) { params.card_preset = "24ink"; }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
