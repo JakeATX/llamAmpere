@@ -1646,6 +1646,38 @@ static void test_skip_unresumable_restore() {
     CHECK(picked_ckpts == 1 && picked_ckpt_n == 24);
 }
 
+// states computed with another vector, strength, mode or layer range must not be found again
+static void test_cvec_key(const std::string & root) {
+    const std::string a = root + "/cvec-a.gguf";
+    const std::string b = root + "/cvec-b.gguf";
+    std::ofstream(a) << "vector a";
+    std::ofstream(b) << "vector b, longer";
+
+    common_params params;
+    params.control_vector_layer_start = 4;
+    CHECK(server_prompt_cache_cvec_key(params).empty()); // a range without a vector does nothing
+
+    params.control_vectors = {{ 1.0f, a }};
+    params.control_vector_layer_start = 1;
+    params.control_vector_layer_end   = 48;
+    const std::string base = server_prompt_cache_cvec_key(params);
+    CHECK(!base.empty() && base == server_prompt_cache_cvec_key(params));
+
+    std::vector<std::string> keys = { base };
+    auto differs = [&](common_params p) {
+        const std::string k = server_prompt_cache_cvec_key(p);
+        CHECK(std::find(keys.begin(), keys.end(), k) == keys.end());
+        keys.push_back(k);
+    };
+    common_params p = params; p.control_vector_layer_start = 2;                differs(p);
+    p = params; p.control_vector_layer_end = 47;                              differs(p);
+    p = params; p.control_vector_layer_start = 14; p.control_vector_layer_end = 8; differs(p);
+    p = params; p.control_vector_mode = LLAMA_CVEC_MODE_PROJECT;              differs(p);
+    p = params; p.control_vectors[0].strength = 0.5f;                         differs(p);
+    p = params; p.control_vectors[0].fname = b;                               differs(p);
+    p = params; p.control_vectors.push_back({ 1.0f, b });                     differs(p);
+}
+
 int main() {
     // Windows ggml_time_us() divides by the timer frequency set here; the server gets it from backend init.
     ggml_time_init();
@@ -1653,6 +1685,7 @@ int main() {
     fs::create_directories(root);
 
     test_routing_key();
+    test_cvec_key(root);
     test_split_identity(root);
     test_ram_tiers();
     test_dir_creation(root);

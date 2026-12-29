@@ -5235,12 +5235,7 @@ private:
         for (const auto & la : params_base.lora_adapters) {
             add("lora", server_prompt_cache_file_identity(la.path) + string_format("@%g", la.scale));
         }
-        for (const auto & cv : params_base.control_vectors) {
-            add("cvec", server_prompt_cache_file_identity(cv.fname) + string_format("@%g", cv.strength));
-        }
-        if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
-            add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
-        }
+        k += server_prompt_cache_cvec_key(params_base);
         if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
             const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
             add("decensor", id + string_format("@%g", params_base.decensor_strength));
