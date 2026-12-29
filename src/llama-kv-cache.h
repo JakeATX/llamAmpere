@@ -1154,8 +1154,8 @@ private:
         uint64_t put_life  = 0;
         uint32_t put_lo    = 0, put_hi = 0;
         // LLAMA_LSA_CKPT_KEEP: the exact checkpoints (their cell count n) below which no cell was removed since they were made,
-        // so the LSA index still holds their cells. A checkpoint with rows carries lsa_id, one without them life
-        struct lsa_ckpt { uint64_t lsa_id; uint64_t life; uint32_t n; };
+        // so the LSA index still holds their cells
+        struct lsa_ckpt { uint64_t lsa_id; uint32_t n; };
         mutable std::vector<lsa_ckpt> lsa_ckpts;
         mutable uint64_t lsa_id = lsa_new_id(); // another number after every removal of cells that ended one of them
         // [#240] an exact checkpoint restored the stream at this position: the next prefill_cut there keeps it as is

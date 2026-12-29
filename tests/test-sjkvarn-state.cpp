@@ -1151,8 +1151,9 @@ static void lsa_ckpt_case(llama_model * model, bool window) {
         printf("OK: cut at %d, then a checkpoint at %d\n", cut, n);
     }
     // open rows left in the ring, or put back into it
-    for (const bool over : { false, true }) {
+    for (const int mode : { 0, 1, 2 }) { // 2: joined with its rows, as the server keeps one whose rows leave the ring
         if (!run("lazy")) { break; }
+        const bool over = mode != 0;
         const llama_pos n = 1337;
         llama_context_ptr ref(make_ctx(model, cfg)), ctx(make_ctx(model, cfg));
         decode(ref.get(), 0, n, 128);
@@ -1167,12 +1168,47 @@ static void lsa_ckpt_case(llama_model * model, bool window) {
         if (over) { reply(ctx.get(), n, 3); } else { decode(ctx.get(), n, n + 40, 8, 3); }
         require((llama_sj_kvarn_rows_left(ctx.get(), 0, life, lo) < 0) == over, "rows lost only behind a long reply");
         const llama_sj_kvarn_rows r = { lo, hi, rows.data() };
-        require(!over || llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, hi, &r, 1), "rows put back");
-        back_to(ctx.get(), light, n);
+        auto ckpt = light;
+        if (mode == 2) {
+            ckpt.resize(llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, &r, 1, nullptr, 0));
+            require(!ckpt.empty() && llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, &r, 1, ckpt.data(), ckpt.size()) == ckpt.size(), "joined");
+        }
+        require(mode != 1 || llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, hi, &r, 1), "rows put back");
+        back_to(ctx.get(), ckpt, n);
         require(n_valid(ctx.get()) == (int) n_layer, "lazy checkpoint: the index stays valid");
         const auto got = reply(ctx.get(), n, 7);
         for (size_t i = 0; i < got.size(); ++i) { require(same_logits(got[i], want[i]), "lazy checkpoint: same bits, step " + std::to_string(i)); }
-        printf("OK: lazy checkpoint, rows %s\n", over ? "put back" : "still in the ring");
+        printf("OK: lazy checkpoint, rows %s\n", mode == 2 ? "joined" : over ? "put back" : "still in the ring");
+    }
+    // the index is dropped: a lazy checkpoint with another one at the same cell after a cut, and a load that fails at its end
+    if (run("lazy")) {
+        const llama_pos n = 1000;
+        llama_context_ptr ctx(make_ctx(model, cfg, 1));
+        decode(ctx.get(), 0, n, 128);
+        const auto light = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        uint64_t life = 0;
+        int32_t  lo = -1, hi = -1;
+        require(llama_sj_kvarn_rows_open(ctx.get(), 0, &life, &lo, &hi) && hi == n && lo < n - 50, "open rows");
+        std::vector<uint8_t> rows(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, nullptr, 0));
+        require(llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, rows.data(), rows.size()) == rows.size(), "rows copied");
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n - 50, -1), "cut");
+        decode(ctx.get(), n - 50, n, 50, 9);
+        require(n_valid(ctx.get()) == (int) n_layer, "the index holds the other cells");
+        seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY);
+        const llama_sj_kvarn_rows r = { lo, hi, rows.data() };
+        require(llama_sj_kvarn_rows_put(ctx.get(), 0, life, lo, hi, hi, &r, 1), "rows put back");
+        back_to(ctx.get(), light, n);
+        require(n_valid(ctx.get()) == 0, "a checkpoint of the cells before the cut drops the index");
+
+        ctx.reset(make_ctx(model, cfg, 1));
+        decode(ctx.get(), 0, n, 128);
+        auto bad = seq_state(ctx.get(), exact);
+        bad[bad.size() - 1] ^= 0xff;
+        decode(ctx.get(), n, n + 8, 8, 3);
+        require(n_valid(ctx.get()) == (int) n_layer, "index before the failed load");
+        require(llama_state_seq_set_data_ext(ctx.get(), bad.data(), bad.size(), 0, exact) == 0, "a damaged checkpoint is refused");
+        require(n_valid(ctx.get()) == 0, "a load that failed drops the index");
+        printf("OK: another checkpoint at the same cell, a load that fails\n");
     }
     // two users on paged groups: the index is the one of the user who started last
     for (const bool unified : { false, true }) {

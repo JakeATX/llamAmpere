@@ -4651,8 +4651,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             // a deep truncation below the sealed end that splits a 256-aligned block invalidates any INKLSA-SJ index
             // immediately (before can_reuse) so the next decode falls back to dense instead of scoring a partial block
             if (c0 % 256 != 0 && lsa_ckpt_keep_on()) {
+                llama_lsa_ctx_scope lsa_ctx(this);
                 const auto ks = lsa_k_tensors(); // the LSA index has one row a cell: the cells below c0 keep theirs
-                llama_inklsa_invalidate_stream(ks.data(), ks.size(), (int32_t) strm);
+                if (!llama_lsa_idx_cut_keep(ks.data(), ks.size(), (int32_t) strm)) {
+                    lsa_idx_invalidate("seq_rm_trunc", (int32_t) strm);
+                }
             } else if (c0 % 256 != 0) {
                 lsa_idx_invalidate("seq_rm_trunc", (int32_t) strm);
             }
@@ -13403,7 +13406,7 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
 //   trailer: u32 B, u32 n, u32 magic "SJCE"
 // version 2 ([SJLAZY], LLAMA_STATE_SEQ_FLAGS_SJ_LAZY): u64 life of the stream behind n_layers, and no rows: they are still
 // in the ring, or sj_rows_put() brings them back before the section is read
-// version 3 (LLAMA_LSA_CKPT_KEEP=1 with an LSA index): version 1 with u64 lsa_id behind n_layers
+// versions 3 and 4 (LLAMA_LSA_CKPT_KEEP=1): versions 1 and 2 with u64 lsa_id in front of the row sizes
 //
 size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const {
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
@@ -13551,18 +13554,20 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
         throw std::runtime_error("SJ-KVaRN exact checkpoint: the ring no longer holds the open rows");
     }
     const bool lsa = lsa_ckpt_keep_on();
-    const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, lazy ? 2u : lsa ? 3u : 1u, n, st.B, st.B_prev, st.B_pending, st.draining ? 1u : 0u, (uint32_t) layers.size() };
+    const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, (lazy ? 2u : 1u) + (lsa ? 2u : 0u), n, st.B, st.B_prev, st.B_pending, st.draining ? 1u : 0u, (uint32_t) layers.size() };
     io.write(hdr, sizeof(hdr));
     if (lazy) {
         io.write(&st.life, sizeof(st.life));
-    } else if (lsa) {
-        io.write(&st.lsa_id, sizeof(st.lsa_id));
     }
-    if (lsa && std::none_of(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) { return c.n == n && c.lsa_id == st.lsa_id && c.life == st.life; })) {
-        if (st.lsa_ckpts.size() >= 1024) {
-            st.lsa_ckpts.erase(st.lsa_ckpts.begin());
+    if (lsa) {
+        if (std::none_of(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) { return c.n == n && c.lsa_id == st.lsa_id; })) {
+            if (st.lsa_ckpts.size() >= 1024) {
+                st.lsa_ckpts.erase(st.lsa_ckpts.begin());
+                st.lsa_id = lsa_new_id(); // a cut that would have dropped only this record has to change the id, too
+            }
+            st.lsa_ckpts.push_back({ st.lsa_id, n });
         }
-        st.lsa_ckpts.push_back({ st.lsa_id, st.life, n });
+        io.write(&st.lsa_id, sizeof(st.lsa_id));
     }
     for (const auto & layer : layers) {
         const uint64_t rows[2] = { (uint64_t) layer.k->nb[1], (uint64_t) layer.v->nb[1] };
@@ -13607,20 +13612,20 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     io.read(hdr, sizeof(hdr));
     const uint32_t n = hdr[2], B = hdr[3], B_prev = hdr[4], B_pending = hdr[5], n_layers = hdr[7];
     const uint32_t S = sj_kvarn.sink, G = sj_kvarn.group;
-    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] < 1u || hdr[1] > 3u) {
+    if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] < 1u || hdr[1] > 4u) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: unknown section format");
     }
-    const bool lazy = hdr[1] == 2u; // [SJLAZY] the rows are still in the ring
+    const bool lazy = hdr[1] == 2u || hdr[1] == 4u; // [SJLAZY] the rows are still in the ring
     uint64_t life = 0;
     if (lazy) {
         io.read(&life, sizeof(life));
     }
     uint64_t lsa_id = 0;
-    if (hdr[1] == 3u) {
+    if (hdr[1] >= 3u) {
         io.read(&lsa_id, sizeof(lsa_id));
     }
-    const bool lsa_same = std::any_of(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) {
-        return c.n == n && (lazy ? c.life == life : c.lsa_id == lsa_id);
+    const bool lsa_same = hdr[1] >= 3u && std::any_of(st.lsa_ckpts.begin(), st.lsa_ckpts.end(), [&](const auto & c) {
+        return c.n == n && c.lsa_id == lsa_id;
     });
     if (n_layers != layers.size()) {
         throw std::runtime_error("SJ-KVaRN exact checkpoint: saved from a cache with a different layer count");
