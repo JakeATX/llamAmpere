@@ -261,7 +261,9 @@ static void print_usage(const char * prog) {
            "  --polish-seqs-per-step <N> Sequences per AdamW step for polishing (default: 4)\n"
            "  --polish-seq-len <N>       Sequence length per polish backward pass (32..512, default: 512)\n"
            "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
-           "  --polish-deep-ctx <N>      Max total context length for long-context polish windows (1024..8192, default: 4608)\n"
+           "  --polish-deep-ctx <N>      Max total context length for long-context polish windows (1024..16384, default: 4608; VRAM-capped)\n"
+           "  --polish-loss-start <N>    Deep-tail scoring start position (0 = score all; >0 = score abs_pos >= N)\n"
+           "  --polish-recipe <r>        Preset recipe: 'nov' (262144 train tokens, deep_ctx=12288, loss_start=8192, VRAM-capped)\n"
            "  --kl-polish-lr <float>     Base learning rate for post-encode polishing (default: 0.0015)\n"
            "  --polish-lr-moe <float>    Optional LR for 3D MoE row scales (default: 0 = inherit --kl-polish-lr)\n"
            "  --polish-ckpt <path>       Resumable KL polish checkpoint path (default: <out>.polish.ckpt)\n"
@@ -274,6 +276,7 @@ static void print_usage(const char * prog) {
            "  --polish-skip-ssm          Opt-in: freeze recurrent SSM layers during polishing (polish only FFN + full-attn)\n"
            "  --polish-ffn-only          Opt-in: polish ONLY token-local FFN blocks (ffn_* + post_attention_norm; freezes attn/SSM/output_norm)\n"
            "  --polish-val-every <N>     Evaluate validation revert guard every N polish steps (default: 8)\n"
+           "  --polish-freeze-output     Opt-in: freeze output.weight row scales (default: unfrozen when row-scale-patchable)\n"
            "  --polish-freeze-output-norm Opt-in: freeze final output_norm.weight during polishing\n"
            "  --polish-guard-kl          Opt-in: require validation KL256+tail <= baseline in early-stop/revert guard\n"
            "                             (teacher top-256 + one lumped tail bucket: a LOWER BOUND on full-vocab KL; it cannot\n"
@@ -1906,6 +1909,12 @@ int main(int argc, char ** argv) {
     double      kl_deep_frac  = 0.35;
     bool        has_kl_deep_frac = false;
     int32_t     kl_deep_ctx   = 4608;
+    bool        has_kl_deep_ctx = false;
+    int32_t     kl_loss_start = 0;
+    bool        has_kl_loss_start = false;
+    std::string kl_recipe;
+    bool        has_kl_steps  = false;
+    bool        has_kl_tokens = false;
     int32_t     kl_warmup     = 4;
     int32_t     kl_min_layer  = 0;
     double      kl_lr         = 0.0015;
@@ -1930,6 +1939,7 @@ int main(int argc, char ** argv) {
     bool        kl_ffn_only   = false;
     int32_t     kl_val_every  = 8;
     bool        kl_freeze_out = false;
+    bool        kl_freeze_out_w = false;
     bool        kl_guard_kl   = false;
     double      kl_guard_kl_tol = 0.0;
     std::string kl_guard_text;
@@ -2373,8 +2383,8 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-only" && i + 1 < argc)              { polish_only_in = argv[++i]; enable_kl_pol = true; }
         else if (a == "--kl-polish-warmup" && i + 1 < argc)         kl_warmup     = std::atoi(argv[++i]);
         else if (a == "--kl-polish-min-layer" && i + 1 < argc)      kl_min_layer  = std::atoi(argv[++i]);
-        else if (a == "--kl-polish-steps" && i + 1 < argc)          kl_steps      = std::atoi(argv[++i]);
-        else if (a == "--kl-polish-tokens" && i + 1 < argc)         kl_tokens     = std::atoll(argv[++i]);
+        else if (a == "--kl-polish-steps" && i + 1 < argc)          { kl_steps      = std::atoi(argv[++i]); has_kl_steps = true; }
+        else if (a == "--kl-polish-tokens" && i + 1 < argc)         { kl_tokens     = std::atoll(argv[++i]); has_kl_tokens = true; }
         else if (a == "--polish-val-tokens" && i + 1 < argc)        kl_val_tokens = std::atoll(argv[++i]);
         else if (a == "--polish-seqs-per-step" && i + 1 < argc)     kl_sps        = std::atoi(argv[++i]);
         else if (a == "--polish-seq-len" && i + 1 < argc) {
@@ -2393,7 +2403,25 @@ int main(int argc, char ** argv) {
             has_kl_seq_len = true;
         }
         else if (a == "--polish-deep-frac" && i + 1 < argc)         { kl_deep_frac = std::atof(argv[++i]); has_kl_deep_frac = true; }
-        else if (a == "--polish-deep-ctx" && i + 1 < argc)          kl_deep_ctx   = std::atoi(argv[++i]);
+        else if (a == "--polish-deep-ctx" && i + 1 < argc)          { kl_deep_ctx   = std::atoi(argv[++i]); has_kl_deep_ctx = true; }
+        else if (a == "--polish-loss-start" && i + 1 < argc) {
+            const char * s = argv[++i]; char * endp = nullptr; errno = 0;
+            const long v = std::strtol(s, &endp, 10);
+            if (!s[0] || !endp || *endp != '\0' || errno == ERANGE || v < 0 || v > INT32_MAX) {
+                fprintf(stderr, "ERROR: --polish-loss-start expects a non-negative integer (got '%s')\n", s);
+                return 2;
+            }
+            kl_loss_start = (int32_t) v;
+            has_kl_loss_start = true;
+        }
+        else if (a == "--polish-recipe" && i + 1 < argc) {
+            const std::string r = argv[++i];
+            if (r != "nov") {
+                fprintf(stderr, "ERROR: --polish-recipe must be 'nov' (got '%s')\n", r.c_str());
+                return 2;
+            }
+            kl_recipe = r;
+        }
         else if (a == "--kl-polish-lr" && i + 1 < argc)             kl_lr         = std::atof(argv[++i]);
         else if (a == "--polish-lr-moe" && i + 1 < argc) {
             const char * s = argv[++i]; char * endp = nullptr; errno = 0;
@@ -2437,6 +2465,7 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-skip-ssm")                          kl_skip_ssm   = true;
         else if (a == "--polish-ffn-only")                          kl_ffn_only   = true;
         else if (a == "--polish-val-every" && i + 1 < argc)         kl_val_every  = std::atoi(argv[++i]);
+        else if (a == "--polish-freeze-output")                     kl_freeze_out_w = true;
         else if (a == "--polish-freeze-output-norm")                kl_freeze_out = true;
         else if (a == "--polish-guard-kl")                          kl_guard_kl   = true;
         else if (a == "--guard-val-kl-tol" && i + 1 < argc) {
@@ -3153,9 +3182,13 @@ int main(int argc, char ** argv) {
         kopts.val_every          = kl_val_every;
         kopts.seq_len            = kl_seq_len;
         kopts.deep_frac          = kl_deep_frac;
-        kopts.deep_ctx           = kl_deep_ctx;
+        kopts.deep_ctx           = (kl_recipe == "nov" && !has_kl_deep_ctx) ? 12288 : kl_deep_ctx;
+        kopts.loss_start         = (kl_recipe == "nov" && !has_kl_loss_start) ? 8192 : kl_loss_start;
+        kopts.recipe             = kl_recipe;
+        kopts.freeze_output      = kl_freeze_out_w;
         if (depth_polish) kopts.depth_sched = depth_sched;
-        kopts.train_tokens       = kl_tokens;
+        kopts.train_tokens       = (kl_recipe == "nov" && !has_kl_tokens) ? 262144 : kl_tokens;
+        if (kl_recipe == "nov" && !has_kl_steps) kopts.n_steps = 128;
         kopts.val_tokens         = kl_val_tokens;
         kopts.lr_norms           = kl_lr * 1.2;
         kopts.lr_scales          = kl_lr;
@@ -8807,9 +8840,13 @@ auto_promote_retry:
         kopts.val_every          = kl_val_every;
         kopts.seq_len            = kl_seq_len;
         kopts.deep_frac          = kl_deep_frac;
-        kopts.deep_ctx           = kl_deep_ctx;
+        kopts.deep_ctx           = (kl_recipe == "nov" && !has_kl_deep_ctx) ? 12288 : kl_deep_ctx;
+        kopts.loss_start         = (kl_recipe == "nov" && !has_kl_loss_start) ? 8192 : kl_loss_start;
+        kopts.recipe             = kl_recipe;
+        kopts.freeze_output      = kl_freeze_out_w;
         if (depth_polish) kopts.depth_sched = depth_sched;
-        kopts.train_tokens       = kl_tokens;
+        kopts.train_tokens       = (kl_recipe == "nov" && !has_kl_tokens) ? 262144 : kl_tokens;
+        if (kl_recipe == "nov" && !has_kl_steps) kopts.n_steps = 128;
         kopts.val_tokens         = kl_val_tokens;
         kopts.lr_norms           = kl_lr * 1.2;
         kopts.lr_scales          = kl_lr;

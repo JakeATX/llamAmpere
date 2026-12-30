@@ -127,6 +127,16 @@ struct AmpBackwardHooks {
     // Replaces on_norm_weight for a 1D norm broadcast. Rows are in token-major, then head-major order.
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * x, const float * grad_out, int64_t n_rows, int64_t K)> on_norm_rows;
+
+    // Optional GPU-side norm-row accumulation callback (avoids full-tensor D2H copies of x and grad_out).
+    // Returns true if handled (including clipping telemetry); false falls back to on_norm_rows / on_norm_weight.
+    std::function<bool(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * d_x, const float * d_grad_out, int64_t tokens, int64_t heads, int64_t K)> on_norm_rows_gpu;
+
+    // Optional hook receiving pre-accumulated exact row-scale gradient for lm_head (output.weight):
+    // g_scale[r] = sum_t g_y[t, r] * y_raw[t, r]. Zero extra weight copies, zero extra GEMMs.
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * g_scale, int64_t M, int64_t K)> on_row_scale_grad;
 };
 
 // Elementwise op between the lm_head MUL_MAT and the returned logits (logit scale, tanh softcap).
@@ -190,7 +200,8 @@ public:
         int32_t              n_tok      = 0;
         int32_t              n_vocab    = 0;
         int32_t              mode         = 0;  // 0 = tail-lumped KL, 1 = tail-lumped smooth Charbonnier EAR, 2 = hybrid KL-p999 + w * EAR100,
-                                                 // 3 = (1 - rev_kl_w) * KL(p || q) + rev_kl_w * KL(q || p) on the mode-0 buckets
+                                                 // 3 = (1 - rev_kl_w) * KL(p || q) + rev_kl_w * KL(q || p) on the mode-0 buckets,
+                                                 // 4 = soft-ear20 (soft top-k EAR + cutoff margin + anti-collapse KL anchor)
         double               rev_kl_w     = 0.0; // Reverse-KL weight in [0, 1] when mode == 3
         double               inv_temp     = 1.0;
         double               smooth_eps   = 1e-4;
@@ -199,9 +210,20 @@ public:
         std::vector<int32_t> offsets;            // [n_tok + 1]
         std::vector<int32_t> kl_counts;          // [n_tok] prefix length for KL term when mode == 2
         std::vector<int32_t> ids;                // [total_targets]
-        std::vector<float>   probs;              // [total_targets] true full-vocab probs on S
+        std::vector<float>   probs;              // [total_targets] true full-vocab probs on S (or p_soft for mode == 4)
         std::vector<float>   p_tail;             // [n_tok] exact 1 - sum(probs) for primary term (KL in mode 0/2, EAR in mode 1)
         std::vector<float>   token_w;            // EXTREV-MTOKLOSS: optional [n_tok] per-token loss weight (empty = all 1, unchanged)
+        // Mode 4 (AMP_POLISH_SOFT_EAR20) parameters:
+        int32_t              soft_k              = 0;
+        double               soft_beta           = 4.0;
+        double               cutoff_margin_w     = 0.25;
+        double               anti_collapse_kl    = 0.10;
+        std::vector<float>   soft_theta_t;        // [n_tok]
+        std::vector<float>   soft_logits_shifted; // [total_targets] aligned with ids
+        std::vector<int32_t> soft_anchor_offsets; // [n_tok + 1]
+        std::vector<int32_t> soft_anchor_ids;
+        std::vector<float>   soft_anchor_probs;
+        std::vector<float>   soft_anchor_p_tail;  // [n_tok]
     };
     using AmpBuildCudaTargetsFn = std::function<bool(int32_t n_tok, int32_t n_vocab, CudaLogitTargets & out)>;
     void set_cuda_logit_targets_fn(AmpBuildCudaTargetsFn fn);
@@ -765,7 +787,8 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         const void * lm_head_dev_ptr,
         int64_t K_embd,
         float * G_embd_host,          // [T, K_embd] row-major
-        double * loss_sum_out);
+        double * loss_sum_out,
+        float * g_scale_out_host = nullptr); // Optional [V]: accumulates sum_t tw[t] * g_logit[t,r] * logit[t,r]
 
 // A supplied mask defines visibility in physical KV order. Without one, use causal visibility through pos_off + qi.
 // Keys and values before pos_off are constant. For wrapped caches pass 0 and gather writable slots via SET_ROWS.

@@ -283,6 +283,139 @@ __global__ void k_polish_mul_1d_bwd(
     if (gw) gw[c] = (float) acc;
 }
 
+// Per-token gradient L2 norm reduction matching amp_polish_accumulate_rows (heads reduced per token before squaring).
+// Grid: (tokens), Block: (256).
+__global__ void k_polish_norm_row_lengths(
+        const float * __restrict__ x, const float * __restrict__ dy,
+        int64_t tokens, int64_t heads, int64_t width,
+        double * __restrict__ lengths_out) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= tokens) return;
+    const int tid = (int) threadIdx.x;
+    __shared__ double sm_ss[256];
+    double ss = 0.0;
+    const int64_t base_t = t * heads * width;
+    for (int64_t i = tid; i < width; i += 256) {
+        double g = 0.0;
+        for (int64_t h = 0; h < heads; ++h) {
+            const int64_t off = base_t + h * width + i;
+            g += (double) x[off] * (double) dy[off];
+        }
+        ss += g * g;
+    }
+    sm_ss[tid] = ss;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm_ss[tid] += sm_ss[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) lengths_out[t] = sqrt(sm_ss[0]);
+}
+
+struct DevNormRowStats {
+    double  peak;
+    double  median;
+    int64_t index;
+    uint64_t clipped;
+    int32_t valid;
+    int32_t pad;
+};
+
+// Computes exact active-token median and per-token clip weights on GPU for tokens <= 1024 (zero intermediate D2H sync).
+__global__ void k_polish_norm_row_clip_stats(
+        const double * __restrict__ lengths,
+        int64_t tokens,
+        double cap_mult,
+        float * __restrict__ weights_out,
+        DevNormRowStats * __restrict__ stats_out) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    __shared__ double sm_act[1024];
+    double peak = 0.0;
+    int64_t idx = -1;
+    int n_act = 0;
+    for (int64_t t = 0; t < tokens; ++t) {
+        const double lv = lengths[t];
+        if (!isfinite(lv)) {
+            stats_out->peak    = 0.0;
+            stats_out->median  = 0.0;
+            stats_out->index   = -1;
+            stats_out->clipped = 0;
+            stats_out->valid   = 0;
+            for (int64_t j = 0; j < tokens; ++j) weights_out[j] = 1.0f;
+            return;
+        }
+        if (lv > 0.0) sm_act[n_act++] = lv;
+        if (lv > peak) {
+            peak = lv;
+            idx  = t;
+        }
+    }
+    double median = 0.0;
+    uint64_t clipped = 0;
+    if (n_act > 0) {
+        // Exact iterative quickselect for median index (n_act - 1) / 2 — matches std::nth_element bit-for-bit.
+        int lo = 0, hi = n_act - 1;
+        const int target = (n_act - 1) / 2;
+        while (lo < hi) {
+            const double pivot = sm_act[(lo + hi) >> 1];
+            int i = lo, j = hi;
+            while (i <= j) {
+                while (sm_act[i] < pivot) ++i;
+                while (sm_act[j] > pivot) --j;
+                if (i <= j) {
+                    const double tmp = sm_act[i];
+                    sm_act[i] = sm_act[j];
+                    sm_act[j] = tmp;
+                    ++i;
+                    --j;
+                }
+            }
+            if (target <= j) hi = j;
+            else if (target >= i) lo = i;
+            else break;
+        }
+        median = sm_act[target];
+    }
+    const double limit = cap_mult * median;
+    for (int64_t t = 0; t < tokens; ++t) {
+        const double lv = lengths[t];
+        if (limit > 0.0 && lv > limit) {
+            weights_out[t] = (float) (limit / lv);
+            ++clipped;
+        } else {
+            weights_out[t] = 1.0f;
+        }
+    }
+    stats_out->peak    = peak;
+    stats_out->median  = median;
+    stats_out->index   = idx;
+    stats_out->clipped = clipped;
+    stats_out->valid   = 1;
+    stats_out->pad     = 0;
+}
+
+// Weighted accumulation grad[i] = sum_t weights[t] * sum_h x[t,h,i] * dy[t,h,i] (weights_opt may be nullptr => 1.0).
+__global__ void k_polish_norm_rows_weighted_accum(
+        const float * __restrict__ x, const float * __restrict__ dy,
+        const float * __restrict__ weights_opt,
+        int64_t tokens, int64_t heads, int64_t width,
+        float * __restrict__ grad_out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    double acc = 0.0;
+    for (int64_t t = 0; t < tokens; ++t) {
+        const float wt = weights_opt ? weights_opt[t] : 1.0f;
+        const int64_t base_t = t * heads * width + i;
+        double g = 0.0;
+        for (int64_t h = 0; h < heads; ++h) {
+            const int64_t off = base_t + h * width;
+            g += (double) x[off] * (double) dy[off];
+        }
+        acc += (double) wt * g;
+    }
+    grad_out[i] = (float) acc;
+}
+
 __global__ void k_polish_mul_eq_bwd(
         const float * __restrict__ x0, const float * __restrict__ x1, const float * __restrict__ go,
         int64_t n, float * __restrict__ g0, float * __restrict__ g1) {
@@ -901,7 +1034,9 @@ __global__ void k_polish_moe_scatter_add(
 }
 
 // 3-pass online FP64 softmax FlashAttention backward (device-pointer-native, zero H2D/D2H).
-__global__ void k_polish_flash_attn_bwd(
+// Templated over MAX_D (256 or 512) to keep maximum occupancy for d<=256 while covering d<=512 (e.g. Gemma 4 full attention).
+template <int MAX_D>
+__global__ void k_polish_flash_attn_bwd_t(
         const float * __restrict__ Q,
         const float * __restrict__ K,
         const float * __restrict__ V,
@@ -922,17 +1057,17 @@ __global__ void k_polish_flash_attn_bwd(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float  sm_q[256];
-    __shared__ float  sm_do[256];
-    __shared__ float  sm_gq[8][256];
+    __shared__ float  sm_q[MAX_D];
+    __shared__ float  sm_do[MAX_D];
+    __shared__ float  sm_gq[8][MAX_D];
     __shared__ double sm_w_mx[8];
     __shared__ double sm_w_se[8];
     __shared__ double sm_w_pdp[8];
 
     const float * q_vec  = Q     + (size_t) ((h * T + qi) * d);
     const float * do_vec = g_out + (size_t) ((qi * n_h + h) * dv);
-    if (tid < d)  sm_q[tid]  = q_vec[tid];
-    if (tid < dv) sm_do[tid] = do_vec[tid];
+    for (int c = tid; c < (int) d;  c += blockDim.x) sm_q[c]  = q_vec[c];
+    for (int c = tid; c < (int) dv; c += blockDim.x) sm_do[c] = do_vec[c];
     for (int c = lane; c < (int) d; c += 32) sm_gq[warp][c] = 0.0f;
     __syncthreads();
 
@@ -1045,10 +1180,10 @@ __global__ void k_polish_flash_attn_bwd(
         }
     }
     __syncthreads();
-    if (tid < d) {
+    for (int c = tid; c < (int) d; c += blockDim.x) {
         float acc = 0.0f;
-        for (int w = 0; w < 8; ++w) acc += sm_gq[w][tid];
-        gq[(size_t) ((h * T + qi) * d + tid)] = acc;
+        for (int w = 0; w < 8; ++w) acc += sm_gq[w][c];
+        gq[(size_t) ((h * T + qi) * d + c)] = acc;
     }
 }
 
@@ -1101,9 +1236,18 @@ struct PolishElemScratch {
     size_t         cap_moe1    = 0;
     float *        d_moe_buf2  = nullptr;
     size_t         cap_moe2    = 0;
+    double *       d_nr_len    = nullptr;
+    size_t         cap_nr_len  = 0;
+    float *        d_nr_w      = nullptr;
+    size_t         cap_nr_w    = 0;
+    float *        d_nr_grad   = nullptr;
+    size_t         cap_nr_grad = 0;
+    DevNormRowStats * d_nr_stats = nullptr;
+    DevNormRowStats * h_nr_stats = nullptr;
 
     void release() {
         if (pin_host)   { cudaFreeHost(pin_host); pin_host = nullptr; pin_cap = 0; }
+        if (h_nr_stats) { cudaFreeHost(h_nr_stats); h_nr_stats = nullptr; }
         if (dev_a)      { cudaFree(dev_a); dev_a = nullptr; }
         if (dev_b)      { cudaFree(dev_b); dev_b = nullptr; }
         if (dev_c)      { cudaFree(dev_c); dev_c = nullptr; }
@@ -1117,6 +1261,10 @@ struct PolishElemScratch {
         if (d_aux_i64)  { cudaFree(d_aux_i64); d_aux_i64 = nullptr; cap_aux_i64 = 0; }
         if (d_moe_buf1) { cudaFree(d_moe_buf1); d_moe_buf1 = nullptr; cap_moe1 = 0; }
         if (d_moe_buf2) { cudaFree(d_moe_buf2); d_moe_buf2 = nullptr; cap_moe2 = 0; }
+        if (d_nr_len)   { cudaFree(d_nr_len); d_nr_len = nullptr; cap_nr_len = 0; }
+        if (d_nr_w)     { cudaFree(d_nr_w); d_nr_w = nullptr; cap_nr_w = 0; }
+        if (d_nr_grad)  { cudaFree(d_nr_grad); d_nr_grad = nullptr; cap_nr_grad = 0; }
+        if (d_nr_stats) { cudaFree(d_nr_stats); d_nr_stats = nullptr; }
         if (cublas)     { cublasDestroy(cublas); cublas = nullptr; }
         if (stream)     { cudaStreamDestroy(stream); stream = nullptr; }
         device = -1;
@@ -1743,6 +1891,127 @@ bool amp_polish_gpu_mul_1d_bwd(
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool amp_polish_gpu_norm_rows_accum(
+        const float * d_x, const float * d_dy,
+        int64_t tokens, int64_t heads, int64_t width,
+        double cap_mult, float * h_grad_out, AmpGpuNormRowStats * stats_out) {
+    if (!d_x || !d_dy || !h_grad_out || tokens <= 0 || heads <= 0 || width <= 0 ||
+        tokens > INT64_MAX / heads / width) {
+        return false;
+    }
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.ensure_stream()) return false;
+    const cudaStream_t st = s.stream;
+    if (!s.ensure_buf(s.d_nr_grad, s.cap_nr_grad, (size_t) width)) return false;
+
+    const int threads_w = 256;
+    const int blocks_w  = (int) ((width + threads_w - 1) / threads_w);
+
+    if (cap_mult <= 0.0) {
+        k_polish_norm_rows_weighted_accum<<<blocks_w, threads_w, 0, st>>>(
+            d_x, d_dy, nullptr, tokens, heads, width, s.d_nr_grad);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaMemcpyAsync(h_grad_out, s.d_nr_grad, (size_t) width * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            return false;
+        }
+        if (stats_out) {
+            stats_out->peak    = 0.0;
+            stats_out->median  = 0.0;
+            stats_out->index   = -1;
+            stats_out->clipped = 0;
+            stats_out->valid   = true;
+            for (int64_t i = 0; i < width; ++i) {
+                if (!std::isfinite(h_grad_out[i])) { stats_out->valid = false; break; }
+            }
+        }
+        return true;
+    }
+
+    if (!s.ensure_buf(s.d_nr_len, s.cap_nr_len, (size_t) tokens) ||
+        !s.ensure_buf(s.d_nr_w,   s.cap_nr_w,   (size_t) tokens)) {
+        return false;
+    }
+    if (!s.d_nr_stats && cudaMalloc(&s.d_nr_stats, sizeof(DevNormRowStats)) != cudaSuccess) return false;
+    if (!s.h_nr_stats && cudaMallocHost(&s.h_nr_stats, sizeof(DevNormRowStats)) != cudaSuccess) return false;
+
+    k_polish_norm_row_lengths<<<(unsigned int) tokens, 256, 0, st>>>(
+        d_x, d_dy, tokens, heads, width, s.d_nr_len);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    if (tokens <= 1024) {
+        // Fully GPU-resident exact median + clipping weights + accumulation: 1 single tiny D2H sync!
+        k_polish_norm_row_clip_stats<<<1, 1, 0, st>>>(
+            s.d_nr_len, tokens, cap_mult, s.d_nr_w, s.d_nr_stats);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        k_polish_norm_rows_weighted_accum<<<blocks_w, threads_w, 0, st>>>(
+            d_x, d_dy, s.d_nr_w, tokens, heads, width, s.d_nr_grad);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaMemcpyAsync(h_grad_out, s.d_nr_grad, (size_t) width * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(s.h_nr_stats, s.d_nr_stats, sizeof(DevNormRowStats), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            return false;
+        }
+        if (stats_out) {
+            stats_out->peak    = s.h_nr_stats->peak;
+            stats_out->median  = s.h_nr_stats->median;
+            stats_out->index   = s.h_nr_stats->index;
+            stats_out->clipped = (size_t) s.h_nr_stats->clipped;
+            stats_out->valid   = (s.h_nr_stats->valid != 0);
+        }
+        return true;
+    }
+
+    // tokens > 1024: transfer only the tiny lengths[tokens] vector to compute exact median on host.
+    std::vector<double> lengths((size_t) tokens);
+    if (cudaMemcpyAsync(lengths.data(), s.d_nr_len, (size_t) tokens * sizeof(double), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+    }
+    AmpGpuNormRowStats st_loc;
+    std::vector<double> active;
+    active.reserve((size_t) tokens);
+    for (int64_t t = 0; t < tokens; ++t) {
+        if (!std::isfinite(lengths[(size_t) t])) {
+            st_loc.valid = false;
+            if (stats_out) *stats_out = st_loc;
+            std::fill(h_grad_out, h_grad_out + width, 0.0f);
+            return true;
+        }
+        if (lengths[(size_t) t] > 0.0) active.push_back(lengths[(size_t) t]);
+        if (lengths[(size_t) t] > st_loc.peak) {
+            st_loc.peak  = lengths[(size_t) t];
+            st_loc.index = t;
+        }
+    }
+    std::vector<float> weights((size_t) tokens, 1.0f);
+    if (!active.empty()) {
+        auto mid = active.begin() + (active.size() - 1) / 2;
+        std::nth_element(active.begin(), mid, active.end());
+        st_loc.median = *mid;
+        const double limit = cap_mult * st_loc.median;
+        for (int64_t t = 0; t < tokens; ++t) {
+            if (limit > 0.0 && lengths[(size_t) t] > limit) {
+                weights[(size_t) t] = (float) (limit / lengths[(size_t) t]);
+                ++st_loc.clipped;
+            }
+        }
+    }
+    if (cudaMemcpyAsync(s.d_nr_w, weights.data(), (size_t) tokens * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+        return false;
+    }
+    k_polish_norm_rows_weighted_accum<<<blocks_w, threads_w, 0, st>>>(
+        d_x, d_dy, s.d_nr_w, tokens, heads, width, s.d_nr_grad);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (cudaMemcpyAsync(h_grad_out, s.d_nr_grad, (size_t) width * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        return false;
+    }
+    if (stats_out) *stats_out = st_loc;
+    return true;
+}
+
 bool amp_polish_gpu_mul_eq_bwd(
         const float * d_x0, const float * d_x1, const float * d_go,
         int64_t n, float * d_g0, float * d_g1) {
@@ -2079,7 +2348,7 @@ bool amp_polish_gpu_flash_attn_bwd(
         float softcap, float max_bias) {
     if (!d_Q || !d_K || !d_V || !d_go || !d_gq || !d_gk_zeroed || !d_gv_zeroed) return false;
     if (T <= 0 || kv_len <= 0 || n_h <= 0 || n_h > 65535 || n_h_kv <= 0 || (n_h % n_h_kv) != 0 ||
-        d <= 0 || dv <= 0 || d > 256 || dv > 256) return false;
+        d <= 0 || dv <= 0 || d > 512 || dv > 512) return false;
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.ensure_stream()) return false;
@@ -2094,11 +2363,19 @@ bool amp_polish_gpu_flash_attn_bwd(
         d_mask = s.d_aux_f32;
     }
     const dim3 grid((unsigned int) T, (unsigned int) n_h);
-    k_polish_flash_attn_bwd<<<grid, 256, 0, st>>>(
-        d_Q, d_K, d_V, d_mask, d_go,
-        T, kv_len, n_h, n_h_kv, d, dv,
-        scale, softcap, max_bias, pos_off,
-        d_gq, d_gk_zeroed, d_gv_zeroed);
+    if (d <= 256 && dv <= 256) {
+        k_polish_flash_attn_bwd_t<256><<<grid, 256, 0, st>>>(
+            d_Q, d_K, d_V, d_mask, d_go,
+            T, kv_len, n_h, n_h_kv, d, dv,
+            scale, softcap, max_bias, pos_off,
+            d_gq, d_gk_zeroed, d_gv_zeroed);
+    } else {
+        k_polish_flash_attn_bwd_t<512><<<grid, 256, 0, st>>>(
+            d_Q, d_K, d_V, d_mask, d_go,
+            T, kv_len, n_h, n_h_kv, d, dv,
+            scale, softcap, max_bias, pos_off,
+            d_gq, d_gk_zeroed, d_gv_zeroed);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -2611,6 +2888,139 @@ bool amp_polish_gpu_tape_self_test(double * max_err_out) {
         for (const auto & p : fa_bufs) {
             if (p.first) amp_gpu_grad_pool_release(gpool, p.first, p.second);
         }
+    }
+
+    // 4. d=512 FLASH_ATTN_EXT backward parity (Gemma 4 full-attention head dim)
+    if (ok) {
+        const int64_t fT = 3, fKV = 5, fNH = 2, fNHKV = 1, fD = 512;
+        const int64_t nq = fNH * fT * fD, nk = fNHKV * fKV * fD, no = fT * fNH * fD;
+        std::vector<float> hQ(nq), hK(nk), hV(nk), hO(no), hM(fT * fKV, 0.0f);
+        for (int64_t i = 0; i < nq; ++i) hQ[i] = 0.08f * std::sin(0.07f * (float) i);
+        for (int64_t i = 0; i < nk; ++i) { hK[i] = 0.08f * std::cos(0.05f * (float) i); hV[i] = 0.08f * std::sin(0.03f * (float) i + 0.4f); }
+        for (int64_t i = 0; i < no; ++i) hO[i] = 0.1f * std::cos(0.09f * (float) i - 0.2f);
+        for (int64_t q = 0; q < fT; ++q) for (int64_t k = q + 1; k < fKV; ++k) hM[q * fKV + k] = -INFINITY;
+        const float fscale = 1.0f / std::sqrt((float) fD);
+        std::vector<float> rq(nq, 0.0f), rk(nk, 0.0f), rv(nk, 0.0f);
+        for (int64_t h = 0; h < fNH; ++h) {
+            const int64_t hkv = h / (fNH / fNHKV);
+            for (int64_t qi = 0; qi < fT; ++qi) {
+                std::vector<double> sc(fKV, -1e30), pr(fKV, 0.0), dp(fKV, 0.0);
+                double mx = -1e30, se = 0.0;
+                for (int64_t kj = 0; kj < fKV; ++kj) {
+                    if (!std::isfinite(hM[qi * fKV + kj])) continue;
+                    double dot = 0.0;
+                    for (int64_t c = 0; c < fD; ++c) dot += hQ[(h * fT + qi) * fD + c] * hK[(hkv * fKV + kj) * fD + c];
+                    sc[kj] = dot * fscale;
+                    mx = std::max(mx, sc[kj]);
+                }
+                for (int64_t kj = 0; kj < fKV; ++kj) if (std::isfinite(hM[qi * fKV + kj])) se += (pr[kj] = std::exp(sc[kj] - mx));
+                double pdp = 0.0;
+                for (int64_t kj = 0; kj < fKV; ++kj) {
+                    if (!std::isfinite(hM[qi * fKV + kj])) continue;
+                    pr[kj] /= se;
+                    double dv = 0.0;
+                    for (int64_t c = 0; c < fD; ++c) {
+                        dv += hO[(qi * fNH + h) * fD + c] * hV[(hkv * fKV + kj) * fD + c];
+                        rv[(hkv * fKV + kj) * fD + c] += (float) (pr[kj] * hO[(qi * fNH + h) * fD + c]);
+                    }
+                    dp[kj] = dv;
+                    pdp += pr[kj] * dv;
+                }
+                for (int64_t kj = 0; kj < fKV; ++kj) {
+                    if (!std::isfinite(hM[qi * fKV + kj])) continue;
+                    const double ds = pr[kj] * (dp[kj] - pdp) * fscale;
+                    for (int64_t c = 0; c < fD; ++c) {
+                        rq[(h * fT + qi) * fD + c] += (float) (ds * hK[(hkv * fKV + kj) * fD + c]);
+                        rk[(hkv * fKV + kj) * fD + c] += (float) (ds * hQ[(h * fT + qi) * fD + c]);
+                    }
+                }
+            }
+        }
+        float * dQ = amp_gpu_grad_pool_acquire(gpool, nq);
+        float * dK = amp_gpu_grad_pool_acquire(gpool, nk);
+        float * dV = amp_gpu_grad_pool_acquire(gpool, nk);
+        float * dO = amp_gpu_grad_pool_acquire(gpool, no);
+        float * dgq = amp_gpu_grad_pool_acquire(gpool, nq);
+        float * dgk = amp_gpu_grad_pool_acquire_zeroed(gpool, nk);
+        float * dgv = amp_gpu_grad_pool_acquire_zeroed(gpool, nk);
+        std::vector<float> gq(nq), gk(nk), gv(nk);
+        ok = dQ && dK && dV && dO && dgq && dgk && dgv &&
+             amp_polish_gpu_copy_h2d(hQ.data(), dQ, nq) &&
+             amp_polish_gpu_copy_h2d(hK.data(), dK, nk) &&
+             amp_polish_gpu_copy_h2d(hV.data(), dV, nk) &&
+             amp_polish_gpu_copy_h2d(hO.data(), dO, no) &&
+             amp_polish_gpu_flash_attn_bwd(dQ, dK, dV, hM.data(), fT * fKV, dO, fT, fKV, fNH, fNHKV, fD, fD, fscale, 0, dgq, dgk, dgv, 0.0f, 0.0f) &&
+             amp_polish_gpu_copy_d2h(dgq, gq.data(), nq) &&
+             amp_polish_gpu_copy_d2h(dgk, gk.data(), nk) &&
+             amp_polish_gpu_copy_d2h(dgv, gv.data(), nk) &&
+             chk_vec(rq, gq) && chk_vec(rk, gk) && chk_vec(rv, gv);
+        const std::pair<float *, size_t> fa_bufs[] = {
+            { dQ, (size_t) nq }, { dK, (size_t) nk }, { dV, (size_t) nk },
+            { dO, (size_t) no }, { dgq, (size_t) nq }, { dgk, (size_t) nk }, { dgv, (size_t) nk }
+        };
+        for (const auto & p : fa_bufs) {
+            if (p.first) amp_gpu_grad_pool_release(gpool, p.first, p.second);
+        }
+    }
+
+    // 5. GPU norm-row clipping reduction parity (with outlier token triggering clipping)
+    if (ok) {
+        const int64_t nT = 16, nH = 3, nW = 64;
+        const int64_t tot = nT * nH * nW;
+        std::vector<float> hx(tot), hdy(tot);
+        for (int64_t i = 0; i < tot; ++i) {
+            hx[i]  = 0.5f * std::sin(0.13f * (float) i + 0.1f);
+            hdy[i] = 0.5f * std::cos(0.17f * (float) i - 0.3f);
+        }
+        // Inject strong outlier at token 5 so clipping triggers deterministically
+        for (int64_t h = 0; h < nH; ++h) {
+            for (int64_t c = 0; c < nW; ++c) {
+                hdy[(5 * nH + h) * nW + c] *= 30.0f;
+            }
+        }
+        // CPU reference matching amp_polish_accumulate_rows
+        std::vector<double> lens(nT, 0.0), act;
+        double peak = 0.0; int64_t pidx = -1;
+        for (int64_t t = 0; t < nT; ++t) {
+            double ss = 0.0;
+            for (int64_t c = 0; c < nW; ++c) {
+                double g = 0.0;
+                for (int64_t h = 0; h < nH; ++h) g += (double) hx[(t * nH + h) * nW + c] * (double) hdy[(t * nH + h) * nW + c];
+                ss += g * g;
+            }
+            lens[t] = std::sqrt(ss);
+            if (lens[t] > 0.0) act.push_back(lens[t]);
+            if (lens[t] > peak) { peak = lens[t]; pidx = t; }
+        }
+        auto mid = act.begin() + (act.size() - 1) / 2;
+        std::nth_element(act.begin(), mid, act.end());
+        const double med = *mid;
+        const double lim = 8.0 * med;
+        size_t ref_clipped = 0;
+        std::vector<float> ref_g(nW, 0.0f);
+        for (int64_t t = 0; t < nT; ++t) {
+            float wt = 1.0f;
+            if (lim > 0.0 && lens[t] > lim) { wt = (float) (lim / lens[t]); ++ref_clipped; }
+            for (int64_t c = 0; c < nW; ++c) {
+                double g = 0.0;
+                for (int64_t h = 0; h < nH; ++h) g += (double) hx[(t * nH + h) * nW + c] * (double) hdy[(t * nH + h) * nW + c];
+                ref_g[c] += (float) ((double) wt * g);
+            }
+        }
+        float * dx = amp_gpu_grad_pool_acquire(gpool, tot);
+        float * dd = amp_gpu_grad_pool_acquire(gpool, tot);
+        std::vector<float> gpu_g(nW, 0.0f);
+        AmpGpuNormRowStats st{};
+        ok = dx && dd &&
+             amp_polish_gpu_copy_h2d(hx.data(), dx, tot) &&
+             amp_polish_gpu_copy_h2d(hdy.data(), dd, tot) &&
+             amp_polish_gpu_norm_rows_accum(dx, dd, nT, nH, nW, 8.0, gpu_g.data(), &st) &&
+             st.valid && st.index == pidx && st.clipped == ref_clipped && st.clipped >= 1 &&
+             std::abs(st.peak - peak) <= 1e-4 * std::max(1.0, peak) &&
+             std::abs(st.median - med) <= 1e-4 * std::max(1.0, med) &&
+             chk_vec(ref_g, gpu_g);
+        if (dx) amp_gpu_grad_pool_release(gpool, dx, tot);
+        if (dd) amp_gpu_grad_pool_release(gpool, dd, tot);
     }
 
     amp_gpu_grad_pool_release(gpool, d_go, N);

@@ -1330,6 +1330,7 @@ struct AmpReverseTape::Impl {
     size_t                          n_dropped_ops       = 0;
     int                             n_threads           = 4;
     int32_t                         n_vocab             = 0;
+    int32_t                         n_tok_cur           = 0;
     int32_t                         pos_offset          = 0;
     int32_t                         continue_from       = -1; // EXTREV-LONGCAL one-shot (see set_continue_from)
     int64_t                         base_val_cap        = 16777216LL; // EXTREV-LONGCAL set_capture_limits
@@ -1972,6 +1973,7 @@ double AmpReverseTape::run_sequence_backward_draws(
         batch.add(toks[k], imp.pos_offset + k, 0, /*output=*/true);
     }
 
+    imp.n_tok_cur = n_tok;
     imp.recording = true;
     const int rc = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     imp.recording = false;
@@ -2110,15 +2112,27 @@ double AmpReverseTape::run_sequence_backward_draws(
         std::vector<float> G_embd((size_t) n_tok * (size_t) K_embd, 0.0f);
         double loss_sum = 0.0;
 
+        const std::string lm_wn = GraphInspector::canonical_tensor_name(lm_head_w->name);
+        const bool want_lm_scale_grad = hooks.on_row_scale_grad && !lm_head_lo && lm_wn != "token_embd.weight" &&
+                                        (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u);
+        std::vector<float> h_lm_scale_grad;
+
         bool fused_gpu_lm_done = false;
 #ifdef GGML_USE_CUDA
         if (eff_draws == 1 && lm_head_w->ne[1] == n_vocab && post_chain.empty() && imp.use_cuda && imp.cuda_targets_fn && !lm_head_lo && lm_head_w->data && lm_buf) {
             AmpReverseTape::CudaLogitTargets ctargets;
             if (imp.cuda_targets_fn(n_tok, n_vocab, ctargets)) {
+                if (want_lm_scale_grad) h_lm_scale_grad.assign((size_t) n_vocab, 0.0f);
                 fused_gpu_lm_done = amp_yaqa_cuda_logit_grad_and_lm_head(
                     logit_ptrs.data(), ctargets, (int) lm_head_w->type, lm_head_w->data,
-                    K_embd, G_embd.data(), &loss_sum);
-                if (fused_gpu_lm_done) gpu_logit_used = 1;
+                    K_embd, G_embd.data(), &loss_sum,
+                    want_lm_scale_grad ? h_lm_scale_grad.data() : nullptr);
+                if (fused_gpu_lm_done) {
+                    gpu_logit_used = 1;
+                    if (want_lm_scale_grad) {
+                        hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), n_vocab, K_embd);
+                    }
+                }
             }
         }
 #endif
@@ -2179,7 +2193,6 @@ double AmpReverseTape::run_sequence_backward_draws(
 
             // Fire on_linear hook for lm_head when explicitly targeted (e.g. Stage-1 trace-only Fisher sensitivity).
             if (hooks.on_linear && lm_src1 && !lm_head_lo) {
-                const std::string lm_wn = GraphInspector::canonical_tensor_name(lm_head_w->name);
                 if (imp.target_weights.empty() || imp.target_weights.count(lm_wn) != 0u) {
                     const float * x_lm_ptr = nullptr;
                     for (int ni = lm_head_idx - 1; ni >= 0; --ni) {
@@ -2192,6 +2205,61 @@ double AmpReverseTape::run_sequence_backward_draws(
                     if (x_lm_ptr) {
                         hooks.on_linear(lm_wn, lm_head_w, x_lm_ptr, nullptr, G_z_all.data(), n_tok, n_vocab, K_embd);
                     }
+                }
+            }
+            // Accumulate exact multiplicative row-scale gradient for output.weight: g_scale[r] = sum_t g_y[t, r] * y_raw[t, r].
+            // Direct g_logit * logit when post_chain is empty; otherwise exact inverse chain rule when cleanly invertible.
+            if (want_lm_scale_grad) {
+                bool can_compute = true;
+                bool saturated = false;
+                if (!post_chain.empty()) {
+                    for (const auto & op : post_chain) {
+                        if (!op.is_tanh && !(std::fabs(op.scale) > 1e-12f)) {
+                            can_compute = false;
+                            break;
+                        }
+                    }
+                }
+                const int64_t M_lm = lm_head_w->ne[1];
+                std::vector<double> g_acc((size_t) M_lm, 0.0);
+                std::vector<float> y_raw;
+                if (can_compute) {
+                    for (int32_t t = 0; t < n_tok; ++t) {
+                        const float * g_row = G_z_all.data() + (size_t) t * (size_t) n_vocab;
+                        const float * y_row = logit_ptrs[(size_t) t];
+                        if (!post_chain.empty()) {
+                            y_raw.assign(y_row, y_row + n_vocab);
+                            for (int oi = (int) post_chain.size() - 1; oi >= 0; --oi) {
+                                const auto & op = post_chain[(size_t) oi];
+                                if (op.is_tanh) {
+                                    for (int32_t v = 0; v < n_vocab; ++v) {
+                                        const float val = y_raw[(size_t) v];
+                                        if (!(std::fabs(val) < 0.9999f)) { saturated = true; can_compute = false; break; }
+                                        y_raw[(size_t) v] = std::atanh(val);
+                                    }
+                                } else {
+                                    const float inv_s = 1.0f / op.scale;
+                                    for (int32_t v = 0; v < n_vocab; ++v) {
+                                        y_raw[(size_t) v] = (y_raw[(size_t) v] - op.bias) * inv_s;
+                                    }
+                                }
+                                if (!can_compute) break;
+                            }
+                            if (!can_compute) break;
+                            y_row = y_raw.data();
+                        }
+                        for (int32_t v = 0; v < n_vocab; ++v) {
+                            g_acc[(size_t) v] += (double) g_row[v] * (double) y_row[v];
+                        }
+                    }
+                }
+                if (can_compute) {
+                    h_lm_scale_grad.resize((size_t) M_lm);
+                    for (int64_t r = 0; r < M_lm; ++r) h_lm_scale_grad[(size_t) r] = (float) g_acc[(size_t) r];
+                    hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), M_lm, K_embd);
+                } else if (imp.warned_dropped_ops.insert(-2).second) {
+                    fprintf(stderr, "[amp-tape] NOTE: skipping %s row-scale gradient (post-chain %s)\n",
+                            lm_wn.c_str(), saturated ? "saturated tanh softcap" : "not cleanly invertible");
                 }
             }
             // Stream lm_head backward: G_embd [T, K] += G_z_blk [T, mr] @ W_out_blk [mr, K]
@@ -2932,12 +3000,21 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     accum_gpu_move_or_add(nd.src[0], nd.src[0]->ne, d_g0, nel);
                                     if (is_norm_w1) {
                                         if (use_norm_rows) {
-                                            h_hook_a.resize((size_t) nel);
-                                            h_hook_b.resize((size_t) nel);
-                                            if (amp_polish_gpu_copy_d2h(d_v0, h_hook_a.data(), nel) &&
-                                                amp_polish_gpu_copy_d2h(d_go, h_hook_b.data(), nel)) {
-                                                imp.gpu_d2h_syncs += 2;
-                                                hooks.on_norm_rows(w1_nm, w1, h_hook_a.data(), h_hook_b.data(), n_rows, s0);
+                                            const int64_t nr_tok = (imp.n_tok_cur > 0 && n_rows % imp.n_tok_cur == 0) ? (int64_t) imp.n_tok_cur : n_rows;
+                                            const int64_t nr_hd  = n_rows / nr_tok;
+                                            bool gpu_nr_ok = false;
+                                            if (hooks.on_norm_rows_gpu) {
+                                                gpu_nr_ok = hooks.on_norm_rows_gpu(w1_nm, w1, d_v0, d_go, nr_tok, nr_hd, s0);
+                                                if (gpu_nr_ok) ++imp.gpu_d2h_syncs;
+                                            }
+                                            if (!gpu_nr_ok) {
+                                                h_hook_a.resize((size_t) nel);
+                                                h_hook_b.resize((size_t) nel);
+                                                if (amp_polish_gpu_copy_d2h(d_v0, h_hook_a.data(), nel) &&
+                                                    amp_polish_gpu_copy_d2h(d_go, h_hook_b.data(), nel)) {
+                                                    imp.gpu_d2h_syncs += 2;
+                                                    hooks.on_norm_rows(w1_nm, w1, h_hook_a.data(), h_hook_b.data(), n_rows, s0);
+                                                }
                                             }
                                         } else if (hooks.on_norm_weight && d_gw) {
                                             h_hook_a.resize((size_t) s0);
@@ -3425,7 +3502,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             const float * d_K = imp.get_gpu_val(k, kn);
                             const float * d_V = imp.get_gpu_val(v, vn);
                             if (d_Q && d_K && d_V && qn[0] == kn[0] && kn[2] == vn[2] && qn[2] > 0 && kn[2] > 0 && (qn[2] % kn[2]) == 0 &&
-                                qn[0] <= 256 && vn[0] <= 256 && vn[1] == kn[1] && qn[3] == 1 && kn[3] == 1 && vn[3] == 1 &&
+                                qn[0] <= 512 && vn[0] <= 512 && vn[1] == kn[1] && qn[3] == 1 && kn[3] == 1 && vn[3] == 1 &&
                                 nd.ne[0] == vn[0] && nd.ne[1] == qn[2] && nd.ne[2] == qn[1] && nd.ne[3] == 1) {
                                 const int64_t d = qn[0], dv = vn[0], T = qn[1], kv_len = kn[1], n_h = qn[2], n_h_kv = kn[2];
                                 const bool mask_ok = is_kqpos
@@ -4831,7 +4908,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         // The mask and SET_ROWS IDs use physical KV slots. A wrapped window need not start at slot pos_offset.
                         bool fa_gpu_ok = false;
 #ifdef GGML_USE_CUDA
-                        if (imp.use_cuda && d <= 256 && dv <= 256 && mask && mask_heads == 1 && !mask_grad && !sinks) {
+                        if (imp.use_cuda && d <= 512 && dv <= 512 && mask && mask_heads == 1 && !mask_grad && !sinks) {
                             fa_gpu_ok = amp_yaqa_cuda_flash_attn_bwd(
                                 qv->data(), kv->data(), vv->data(),
                                 nd.aux_f32.data(),

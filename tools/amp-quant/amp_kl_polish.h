@@ -58,6 +58,8 @@ struct AmpKlPolishOptions {
     double        deep_frac          = 0.35;   // Fraction [0..0.75] of polish seqs run as prefilled long-context windows (default 0.35; pass 0 to opt out)
     AmpDepthSchedule depth_sched;            // EXTREV-LONGCAL (default off): deep polish windows sit at positions [min_pos, max_pos) of long docs
     int32_t       deep_ctx           = 4608;   // Max total context length (prefix + seq_len) for long-context polish windows
+    int32_t       loss_start         = 0;      // Deep-tail scoring start position (0 = score all positions; >0 = score abs_pos >= loss_start)
+    std::string   recipe;                      // Optional recipe preset (e.g. "nov": 262144 tok, deep_ctx=12288, loss_start=8192, VRAM-capped)
     int64_t       train_tokens       = 196608; // Training token pool for polishing (96 * 4 * 512)
     int64_t       val_tokens         = 8192;   // Disjoint held-out validation tokens for strict early-stop/revert guard (16 seqs @ 512)
     double        lr_norms           = 1.8e-3; // Learning rate for 1D norm weights
@@ -77,6 +79,7 @@ struct AmpKlPolishOptions {
     std::string   polish_bias_pattern;        // Optional comma-separated substring filter for --polish-biases
     bool          skip_ssm_layers    = false; // Opt-in: freeze recurrent SSM params (ssm_*, attn_qkv, attn_gate, SSM attn_norm)
     bool          ffn_only           = false; // Opt-in: polish ONLY token-local exact-gradient FFN blocks (ffn_* + post_attention_norm)
+    bool          freeze_output      = false; // Opt-in: freeze output.weight row scales (default OFF when row-scale-patchable)
     bool          freeze_output_norm = false; // Opt-in: freeze final output_norm.weight (prevents global logit-temp sharpening)
     bool          guard_val_kl       = true;  // Require validation KL <= pre-polish KL * (1 + guard_val_kl_tol); opt out via --no-guard-val-kl
     double        guard_val_kl_tol   = 0.0;   // Allowed relative val KL256+tail tolerance (e.g. 0.02 = +2%) when guarded

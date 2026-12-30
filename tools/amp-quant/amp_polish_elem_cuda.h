@@ -269,6 +269,14 @@ inline bool amp_polish_cpu_glu_bwd(
 struct AmpGpuActSlabPool;
 struct AmpGpuGradPool;
 
+struct AmpGpuNormRowStats {
+    double  peak    = 0.0;
+    double  median  = 0.0;
+    int64_t index   = -1;
+    size_t  clipped = 0;
+    bool    valid   = true;
+};
+
 #ifdef GGML_USE_CUDA
 bool amp_polish_cuda_elem_enabled();
 bool amp_polish_gpu_tape_enabled();
@@ -329,6 +337,12 @@ bool amp_polish_gpu_add_broadcast_acc(
 bool amp_polish_gpu_mul_1d_bwd(
         const float * d_x0, const float * d_w1, const float * d_go,
         int64_t n_rows, int64_t s0, float * d_g0, float * d_gw);
+// GPU-side token-norm clipping reduction matching amp_polish_accumulate_rows without copying (x, dy) to host.
+// Transfers only the tiny [width] accumulated gradient vector (and optional scalar stats) back to host.
+bool amp_polish_gpu_norm_rows_accum(
+        const float * d_x, const float * d_dy,
+        int64_t tokens, int64_t heads, int64_t width,
+        double cap_mult, float * h_grad_out, AmpGpuNormRowStats * stats_out);
 bool amp_polish_gpu_mul_eq_bwd(
         const float * d_x0, const float * d_x1, const float * d_go,
         int64_t n, float * d_g0, float * d_g1);
@@ -457,6 +471,7 @@ inline bool amp_polish_gpu_scale_copy(float *, const float *, float, int64_t) { 
 inline bool amp_polish_gpu_add_scale_acc(float *, const float *, float, int64_t) { return false; }
 inline bool amp_polish_gpu_add_broadcast_acc(float *, const int64_t[4], const float *, const int64_t[4], float, bool) { return false; }
 inline bool amp_polish_gpu_mul_1d_bwd(const float *, const float *, const float *, int64_t, int64_t, float *, float *) { return false; }
+inline bool amp_polish_gpu_norm_rows_accum(const float *, const float *, int64_t, int64_t, int64_t, double, float *, AmpGpuNormRowStats *) { return false; }
 inline bool amp_polish_gpu_mul_eq_bwd(const float *, const float *, const float *, int64_t, float *, float *) { return false; }
 inline bool amp_polish_gpu_rms_norm_bwd(const float *, const float *, int64_t, int64_t, float, float *) { return false; }
 inline bool amp_polish_gpu_norm_bwd(const float *, const float *, int64_t, int64_t, float, float *) { return false; }
