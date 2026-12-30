@@ -1433,7 +1433,7 @@ llama_kv_cache::llama_kv_cache(
             continue;
         }
 
-        if (reuse && reuse(il) >= 0) {
+        if (reuse && reuse(il) >= 0 && llama_cal_single_kv_layer_current() >= 0) {
             LLAMA_LOG_DEBUG("%s: layer %3d: reuses layer %d (no alloc)\n", __func__, il, reuse(il));
             continue;
         }

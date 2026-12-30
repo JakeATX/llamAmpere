@@ -105,6 +105,14 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
+## Encoder and calibration additions
+
+- **Calibration startup guards:** `llama-amp-cal` detects missing document delimiters and too small short- or long-context token pools up front, and stops instead of spending hours repeating text.
+- **Streaming low-VRAM calibration:** layer-by-layer mode (`--stream-layers`) calibrates large models within tight GPU memory and host RAM budgets, with resumable per-layer checkpoints. Checkpoints of this mode written by `v0.9.6.3` are refused; start such a run again.
+- **Resumable encoder checkpoints across RAM changes:** finished layers are kept when a run resumes after free-RAM shifts or container memory-limit changes.
+- **Encoder fixes:** GPU backward-pass kernels for `MXFP4` and the v2 `2.5 / 3.0 / 3.5`-bit trellis formats, fixed v2 structure-of-arrays (`SOA-16`) CPU packing, and fused `relu²` activation support.
+- **Opt-in, off by default:** background Pass-1 checkpoint writes (`AMP_CAL_ASYNC_CKPT=1`), GPU elementwise backward kernels for KL polish (`AMP_POLISH_ELEM_CUDA=1`; rounds differently from the CPU), and pinned GPU-to-host copies (`AMP_POLISH_PINNED_D2H=1`).
+
 ## What's New in v0.9.6.2
 
 Bug fix for **Muse Glimmer 1.5 30B on two cards** with `-sm tensor`. Without `-sm tensor` nothing changes for you.
