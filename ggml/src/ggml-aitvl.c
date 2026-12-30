@@ -55,16 +55,23 @@ bool ggml_aitvl_validate_data(enum ggml_type type, const void * data, size_t nby
             for (int i = 0; i < AITVL_SLAB_ROWS * n_seg; ++i) {
                 if (!aitvl_f16_finite(dh[i])) return false;
             }
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             const uint16_t * dh = (const uint16_t *) (slab + pay_b);
             for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
                 if (!aitvl_f16_finite(dh[r])) return false;
             }
-        } else if (type == GGML_TYPE_AIT35V) {
+        } else if (type == GGML_TYPE_AIT35V || type == GGML_TYPE_AIT35V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+            const float * df = (const float *) (slab + pay_b);
+            for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
+                if (!isfinite(df[r])) return false;
+            }
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
             const float * df = (const float *) (slab + pay_b);
             for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
                 if (!isfinite(df[r])) return false;
@@ -235,6 +242,75 @@ bool ggml_aitvl_dequantize_slab_rotated(enum ggml_type type, const void * data, 
                     for (int l = 0; l < 4; ++l) {
                         out[blk * 256 + s * 4 + l] = d * ((float) ((q4 >> (8 * l)) & 0xFFu) - AIT175V_CENTRE);
                     }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (type == GGML_TYPE_AIT3V2) {
+        const int R       = ggml_aitvl_ring_k(K);
+        const int n_blk   = (int) (K / R);
+        const int n_pairs = R / 2;
+        const int n_words = (R == 512) ? 48 : 24;
+        const int blk_b   = AITVL_SLAB_ROWS * n_words * 4;
+        const uint16_t * d_row = (const uint16_t *) (slab + (size_t) n_blk * (size_t) blk_b);
+        for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
+            const float d = aitvl_f16_to_f32(d_row[r]);
+            float * out = y_rot + (size_t) r * (size_t) K;
+            for (int blk = 0; blk < n_blk; ++blk) {
+                const uint32_t * bw_soa = (const uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                for (int p = 0; p < n_pairs; ++p) {
+                    uint8_t q0 = 0, q1 = 0;
+                    ait3v2_decode_pair_soa_c(bw_soa, r, p, R, &q0, &q1);
+                    out[blk * R + 2 * p + 0] = d * ((float) q0 - AIT3V2_CENTRE);
+                    out[blk * R + 2 * p + 1] = d * ((float) q1 - AIT3V2_CENTRE);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (type == GGML_TYPE_AIT35V2) {
+        const int R       = ggml_aitvl_ring_k(K);
+        const int n_blk   = (int) (K / R);
+        const int n_pairs = R / 2;
+        const int n_words = (R == 512) ? 56 : 28;
+        const int blk_b   = AITVL_SLAB_ROWS * n_words * 4;
+        const float * d_row = (const float *) (slab + (size_t) n_blk * (size_t) blk_b);
+        for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
+            const float d = d_row[r];
+            float * out = y_rot + (size_t) r * (size_t) K;
+            for (int blk = 0; blk < n_blk; ++blk) {
+                const uint32_t * bw_soa = (const uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                for (int p = 0; p < n_pairs; ++p) {
+                    uint8_t q0 = 0, q1 = 0;
+                    ait35v2_decode_pair_soa_c(bw_soa, r, p, R, &q0, &q1);
+                    out[blk * R + 2 * p + 0] = d * ((float) q0 - AIT35V2_CENTRE);
+                    out[blk * R + 2 * p + 1] = d * ((float) q1 - AIT35V2_CENTRE);
+                }
+            }
+        }
+        return true;
+    }
+
+    if (type == GGML_TYPE_AIT25V2) {
+        const int R       = ggml_aitvl_ring_k(K);
+        const int n_blk   = (int) (K / R);
+        const int n_pairs = R / 2;
+        const int n_words = (R == 512) ? 40 : 20;
+        const int blk_b   = AITVL_SLAB_ROWS * n_words * 4;
+        const float * d_row = (const float *) (slab + (size_t) n_blk * (size_t) blk_b);
+        for (int r = 0; r < AITVL_SLAB_ROWS; ++r) {
+            const float d = d_row[r];
+            float * out = y_rot + (size_t) r * (size_t) K;
+            for (int blk = 0; blk < n_blk; ++blk) {
+                const uint32_t * bw_soa = (const uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                for (int p = 0; p < n_pairs; ++p) {
+                    uint8_t q0 = 0, q1 = 0;
+                    ait25v2_decode_pair_soa_c(bw_soa, r, p, R, &q0, &q1);
+                    out[blk * R + 2 * p + 0] = d * ((float) q0 - AIT25V2_CENTRE);
+                    out[blk * R + 2 * p + 1] = d * ((float) q1 - AIT25V2_CENTRE);
                 }
             }
         }
@@ -888,6 +964,306 @@ bool ggml_ait175v_encode_row_rotated_cpu(
     return true;
 }
 
+// AIT3V2 seam-free 2-pass exact tail-biting Viterbi (V=2, k=6, L=21 -> 32768 states, IH4_ALT) for R in {256, 512}.
+bool ggml_ait3v2_encode_ring_rotated_cpu(
+        const float * x_rot, int R, const float * col_w, float d_f32,
+        uint32_t * out_w_row, float * out_q) {
+    if (!x_rot || !out_w_row || (R != 256 && R != 512)) return false;
+    enum { L = AIT3V2_L_BITS, KBITS = 6, O = L - KBITS, S = 1 << O };
+    const int n_steps = R / 2;
+    const int mid     = n_steps / 2;
+    const int n_words = (R == 512) ? 48 : 24;
+    const uint32_t p_step = AIT3V2_K_MULT << O;
+    const float inv_u = (d_f32 > 0.0f) ? (1.0f / d_f32) : 0.0f;
+    const float u2    = d_f32 * d_f32;
+
+    float   * dp_cur = (float   *) malloc((size_t) S * sizeof(float));
+    float   * dp_nxt = (float   *) malloc((size_t) S * sizeof(float));
+    uint8_t * bt     = (uint8_t *) malloc((size_t) n_steps * (size_t) S);
+    if (!dp_cur || !dp_nxt || !bt) {
+        free(dp_cur); free(dp_nxt); free(bt);
+        return false;
+    }
+
+    int anchor = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int roll = (pass == 0) ? mid : 0;
+        for (int step = 0; step < n_steps; ++step) {
+            const int ri = (step + roll) & (n_steps - 1);
+            const int p  = (n_steps - 1) - ri;
+            const float tx0 = x_rot[2 * p + 0] * inv_u + AIT3V2_CENTRE;
+            const float tx1 = x_rot[2 * p + 1] * inv_u + AIT3V2_CENTRE;
+            const float w0  = col_w ? col_w[2 * p + 0] : 1.0f;
+            const float w1  = col_w ? col_w[2 * p + 1] : 1.0f;
+            uint8_t * btr   = bt + (size_t) ri * (size_t) S;
+            for (int nxt = 0; nxt < S; ++nxt) {
+                const int base = nxt >> KBITS;
+                uint32_t prod = (uint32_t) nxt * AIT3V2_K_MULT;
+                float best = 1e30f;
+                int   bhi  = 0;
+                for (int hi = 0; hi < 64; ++hi) {
+                    const int prev = (hi << (O - KBITS)) | base;
+                    const uint32_t d = prod - 15u * ((prod >> 4) & 0x0F0F0F0Fu);
+                    prod += p_step;
+                    const float q0 = (float) ((d & 0xFFu) + ((d >> 16) & 0xFFu));
+                    const float q1 = (float) (((d >> 8) & 0xFFu) + (d >> 24));
+                    const float d0 = tx0 - q0;
+                    const float d1 = tx1 - q1;
+                    const float ec = (w0 * d0 * d0 + w1 * d1 * d1) * u2;
+                    float m;
+                    if (step == 0) {
+                        m = (pass == 0 || prev == anchor) ? ec : 1e30f;
+                    } else {
+                        m = dp_cur[prev] + ec;
+                    }
+                    if (m < best) { best = m; bhi = hi; }
+                }
+                dp_nxt[nxt] = best;
+                if (pass == 1 || ri < mid) btr[nxt] = (uint8_t) bhi;
+            }
+            float * tmp = dp_cur; dp_cur = dp_nxt; dp_nxt = tmp;
+        }
+        if (pass == 0) {
+            int bs = 0; float bv = dp_cur[0];
+            for (int s = 1; s < S; ++s) if (dp_cur[s] < bv) { bv = dp_cur[s]; bs = s; }
+            int st = bs;
+            for (int step = n_steps - 1; step >= 0; --step) {
+                const int ri = (step + mid) & (n_steps - 1);
+                const int hi = (int) bt[(size_t) ri * (size_t) S + (size_t) st];
+                st = (hi << (O - KBITS)) | (st >> KBITS);
+                if (ri == 0) break;
+            }
+            anchor = st;
+        }
+    }
+
+    uint8_t syms[256];
+    int st = anchor;
+    for (int step = n_steps - 1; step >= 0; --step) {
+        const int p = (n_steps - 1) - step;
+        syms[p] = (uint8_t) (st & 63);
+        const int hi = (int) bt[(size_t) step * (size_t) S + (size_t) st];
+        st = (hi << (O - KBITS)) | (st >> KBITS);
+    }
+    memset(out_w_row, 0, (size_t) n_words * sizeof(uint32_t));
+    for (int p = 0; p < n_steps; ++p) {
+        const uint32_t sym = syms[p];
+        const int bit = p * 6, wi = bit >> 5, sh = bit & 31;
+        out_w_row[wi] |= sym << sh;
+        if (sh > 26) out_w_row[(wi + 1 == n_words) ? 0 : (wi + 1)] |= sym >> (32 - sh);
+    }
+    if (out_q) {
+        for (int p = 0; p < n_steps; ++p) {
+            uint8_t q0 = 0, q1 = 0;
+            ait3v2_decode_pair_row_c(out_w_row, p, R, &q0, &q1);
+            out_q[2 * p + 0] = (float) q0 - AIT3V2_CENTRE;
+            out_q[2 * p + 1] = (float) q1 - AIT3V2_CENTRE;
+        }
+    }
+    free(dp_cur); free(dp_nxt); free(bt);
+    return true;
+}
+
+// AIT35V2 seam-free 2-pass exact tail-biting Viterbi (V=2, k=7, L=22 -> 32768 states, IH4_ALT) for R in {256, 512}.
+bool ggml_ait35v2_encode_ring_rotated_cpu(
+        const float * x_rot, int R, const float * col_w, float d_f32,
+        uint32_t * out_w_row, float * out_q) {
+    if (!x_rot || !out_w_row || (R != 256 && R != 512)) return false;
+    enum { L = AIT35V2_L_BITS, KBITS = 7, O = L - KBITS, S = 1 << O };
+    const int n_steps = R / 2;
+    const int mid     = n_steps / 2;
+    const int n_words = (R == 512) ? 56 : 28;
+    const uint32_t p_step = AIT35V2_K_MULT << O;
+    const float inv_u = (d_f32 > 0.0f) ? (1.0f / d_f32) : 0.0f;
+    const float u2    = d_f32 * d_f32;
+
+    float   * dp_cur = (float   *) malloc((size_t) S * sizeof(float));
+    float   * dp_nxt = (float   *) malloc((size_t) S * sizeof(float));
+    uint8_t * bt     = (uint8_t *) malloc((size_t) n_steps * (size_t) S);
+    if (!dp_cur || !dp_nxt || !bt) {
+        free(dp_cur); free(dp_nxt); free(bt);
+        return false;
+    }
+
+    int anchor = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int roll = (pass == 0) ? mid : 0;
+        for (int step = 0; step < n_steps; ++step) {
+            const int ri = (step + roll) & (n_steps - 1);
+            const int p  = (n_steps - 1) - ri;
+            const float tx0 = x_rot[2 * p + 0] * inv_u + AIT35V2_CENTRE;
+            const float tx1 = x_rot[2 * p + 1] * inv_u + AIT35V2_CENTRE;
+            const float w0  = col_w ? col_w[2 * p + 0] : 1.0f;
+            const float w1  = col_w ? col_w[2 * p + 1] : 1.0f;
+            uint8_t * btr   = bt + (size_t) ri * (size_t) S;
+            for (int nxt = 0; nxt < S; ++nxt) {
+                const int base = nxt >> KBITS;
+                uint32_t prod = (uint32_t) nxt * AIT35V2_K_MULT;
+                float best = 1e30f;
+                int   bhi  = 0;
+                for (int hi = 0; hi < 128; ++hi) {
+                    const int prev = (hi << (O - KBITS)) | base;
+                    const uint32_t d = prod - 15u * ((prod >> 4) & 0x0F0F0F0Fu);
+                    prod += p_step;
+                    const float q0 = (float) ((d & 0xFFu) + ((d >> 16) & 0xFFu));
+                    const float q1 = (float) (((d >> 8) & 0xFFu) + (d >> 24));
+                    const float d0 = tx0 - q0;
+                    const float d1 = tx1 - q1;
+                    const float ec = (w0 * d0 * d0 + w1 * d1 * d1) * u2;
+                    float m;
+                    if (step == 0) {
+                        m = (pass == 0 || prev == anchor) ? ec : 1e30f;
+                    } else {
+                        m = dp_cur[prev] + ec;
+                    }
+                    if (m < best) { best = m; bhi = hi; }
+                }
+                dp_nxt[nxt] = best;
+                if (pass == 1 || ri < mid) btr[nxt] = (uint8_t) bhi;
+            }
+            float * tmp = dp_cur; dp_cur = dp_nxt; dp_nxt = tmp;
+        }
+        if (pass == 0) {
+            int bs = 0; float bv = dp_cur[0];
+            for (int s = 1; s < S; ++s) if (dp_cur[s] < bv) { bv = dp_cur[s]; bs = s; }
+            int st = bs;
+            for (int step = n_steps - 1; step >= 0; --step) {
+                const int ri = (step + mid) & (n_steps - 1);
+                const int hi = (int) bt[(size_t) ri * (size_t) S + (size_t) st];
+                st = (hi << (O - KBITS)) | (st >> KBITS);
+                if (ri == 0) break;
+            }
+            anchor = st;
+        }
+    }
+
+    uint8_t syms[256];
+    int st = anchor;
+    for (int step = n_steps - 1; step >= 0; --step) {
+        const int p = (n_steps - 1) - step;
+        syms[p] = (uint8_t) (st & 127);
+        const int hi = (int) bt[(size_t) step * (size_t) S + (size_t) st];
+        st = (hi << (O - KBITS)) | (st >> KBITS);
+    }
+    memset(out_w_row, 0, (size_t) n_words * sizeof(uint32_t));
+    for (int p = 0; p < n_steps; ++p) {
+        const uint32_t sym = syms[p];
+        const int bit = p * 7, wi = bit >> 5, sh = bit & 31;
+        out_w_row[wi] |= sym << sh;
+        if (sh > 25) out_w_row[(wi + 1 == n_words) ? 0 : (wi + 1)] |= sym >> (32 - sh);
+    }
+    if (out_q) {
+        for (int p = 0; p < n_steps; ++p) {
+            uint8_t q0 = 0, q1 = 0;
+            ait35v2_decode_pair_row_c(out_w_row, p, R, &q0, &q1);
+            out_q[2 * p + 0] = (float) q0 - AIT35V2_CENTRE;
+            out_q[2 * p + 1] = (float) q1 - AIT35V2_CENTRE;
+        }
+    }
+    free(dp_cur); free(dp_nxt); free(bt);
+    return true;
+}
+
+// AIT25V2 seam-free 2-pass exact tail-biting Viterbi (V=2, k=5, L=20 -> 32768 states, IH4_ALT) for R in {256, 512}.
+bool ggml_ait25v2_encode_ring_rotated_cpu(
+        const float * x_rot, int R, const float * col_w, float d_f32,
+        uint32_t * out_w_row, float * out_q) {
+    if (!x_rot || !out_w_row || (R != 256 && R != 512)) return false;
+    enum { L = AIT25V2_L_BITS, KBITS = 5, O = L - KBITS, S = 1 << O };
+    const int n_steps = R / 2;
+    const int mid     = n_steps / 2;
+    const int n_words = (R == 512) ? 40 : 20;
+    const uint32_t p_step = AIT25V2_K_MULT << O;
+    const float inv_u = (d_f32 > 0.0f) ? (1.0f / d_f32) : 0.0f;
+    const float u2    = d_f32 * d_f32;
+
+    float   * dp_cur = (float   *) malloc((size_t) S * sizeof(float));
+    float   * dp_nxt = (float   *) malloc((size_t) S * sizeof(float));
+    uint8_t * bt     = (uint8_t *) malloc((size_t) n_steps * (size_t) S);
+    if (!dp_cur || !dp_nxt || !bt) {
+        free(dp_cur); free(dp_nxt); free(bt);
+        return false;
+    }
+
+    int anchor = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const int roll = (pass == 0) ? mid : 0;
+        for (int step = 0; step < n_steps; ++step) {
+            const int ri = (step + roll) & (n_steps - 1);
+            const int p  = (n_steps - 1) - ri;
+            const float tx0 = x_rot[2 * p + 0] * inv_u + AIT25V2_CENTRE;
+            const float tx1 = x_rot[2 * p + 1] * inv_u + AIT25V2_CENTRE;
+            const float w0  = col_w ? col_w[2 * p + 0] : 1.0f;
+            const float w1  = col_w ? col_w[2 * p + 1] : 1.0f;
+            uint8_t * btr   = bt + (size_t) ri * (size_t) S;
+            for (int nxt = 0; nxt < S; ++nxt) {
+                const int base = nxt >> KBITS;
+                uint32_t prod = (uint32_t) nxt * AIT25V2_K_MULT;
+                float best = 1e30f;
+                int   bhi  = 0;
+                for (int hi = 0; hi < 32; ++hi) {
+                    const int prev = (hi << (O - KBITS)) | base;
+                    const uint32_t d = prod - 15u * ((prod >> 4) & 0x0F0F0F0Fu);
+                    prod += p_step;
+                    const float q0 = (float) ((d & 0xFFu) + ((d >> 16) & 0xFFu));
+                    const float q1 = (float) (((d >> 8) & 0xFFu) + (d >> 24));
+                    const float d0 = tx0 - q0;
+                    const float d1 = tx1 - q1;
+                    const float ec = (w0 * d0 * d0 + w1 * d1 * d1) * u2;
+                    float m;
+                    if (step == 0) {
+                        m = (pass == 0 || prev == anchor) ? ec : 1e30f;
+                    } else {
+                        m = dp_cur[prev] + ec;
+                    }
+                    if (m < best) { best = m; bhi = hi; }
+                }
+                dp_nxt[nxt] = best;
+                if (pass == 1 || ri < mid) btr[nxt] = (uint8_t) bhi;
+            }
+            float * tmp = dp_cur; dp_cur = dp_nxt; dp_nxt = tmp;
+        }
+        if (pass == 0) {
+            int bs = 0; float bv = dp_cur[0];
+            for (int s = 1; s < S; ++s) if (dp_cur[s] < bv) { bv = dp_cur[s]; bs = s; }
+            int st = bs;
+            for (int step = n_steps - 1; step >= 0; --step) {
+                const int ri = (step + mid) & (n_steps - 1);
+                const int hi = (int) bt[(size_t) ri * (size_t) S + (size_t) st];
+                st = (hi << (O - KBITS)) | (st >> KBITS);
+                if (ri == 0) break;
+            }
+            anchor = st;
+        }
+    }
+
+    uint8_t syms[256];
+    int st = anchor;
+    for (int step = n_steps - 1; step >= 0; --step) {
+        const int p = (n_steps - 1) - step;
+        syms[p] = (uint8_t) (st & 31);
+        const int hi = (int) bt[(size_t) step * (size_t) S + (size_t) st];
+        st = (hi << (O - KBITS)) | (st >> KBITS);
+    }
+    memset(out_w_row, 0, (size_t) n_words * sizeof(uint32_t));
+    for (int p = 0; p < n_steps; ++p) {
+        const uint32_t sym = syms[p];
+        const int bit = p * 5, wi = bit >> 5, sh = bit & 31;
+        out_w_row[wi] |= sym << sh;
+        if (sh > 27) out_w_row[(wi + 1 == n_words) ? 0 : (wi + 1)] |= sym >> (32 - sh);
+    }
+    if (out_q) {
+        for (int p = 0; p < n_steps; ++p) {
+            uint8_t q0 = 0, q1 = 0;
+            ait25v2_decode_pair_row_c(out_w_row, p, R, &q0, &q1);
+            out_q[2 * p + 0] = (float) q0 - AIT25V2_CENTRE;
+            out_q[2 * p + 1] = (float) q1 - AIT25V2_CENTRE;
+        }
+    }
+    free(dp_cur); free(dp_nxt); free(bt);
+    return true;
+}
+
 // =================================================================================================
 // Slab & Chunk Reference Quantizers (ggml_quantize_chunk hooks)
 // =================================================================================================
@@ -1011,6 +1387,62 @@ bool ggml_aitvl_quantize_slab_cpu(
             if (!aitvl_f16_finite(dh) || aitvl_f16_to_f32(dh) <= 0.0f) dh = 0x0001u;
             ok = ggml_ait175v_encode_row_rotated_cpu(x_rot, K, NULL, aitvl_f16_to_f32(dh), 64, slab, r, &tails[r], q_rot);
             d_row[r] = aitvl_refit_scale_f16(q_rot, x_rot, K, dh);
+        } else if (type == GGML_TYPE_AIT3V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const int n_blk = (int) (K / R);
+            const int n_words = (R == 512) ? 48 : 24;
+            const int blk_b = AITVL_SLAB_ROWS * n_words * 4;
+            uint16_t * d_row = (uint16_t *) (slab + (size_t) n_blk * (size_t) blk_b);
+            const float rms = aitvl_row_rms(x_rot, K);
+            if (rms <= 1e-12f) { d_row[r] = 0; continue; }
+            uint16_t dh = aitvl_f32_to_f16(rms * AIT3V2_DEFAULT_UNIT);
+            if (!aitvl_f16_finite(dh) || aitvl_f16_to_f32(dh) <= 0.0f) dh = 0x0001u;
+            const float df = aitvl_f16_to_f32(dh);
+            uint32_t tmp_w[48];
+            for (int blk = 0; blk < n_blk && ok; ++blk) {
+                ok = ggml_ait3v2_encode_ring_rotated_cpu(x_rot + blk * R, R, NULL, df, tmp_w, q_rot + blk * R);
+                if (ok) {
+                    uint32_t * bw_soa = (uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                    for (int wi = 0; wi < n_words; ++wi) bw_soa[wi * AITVL_SLAB_ROWS + r] = tmp_w[wi];
+                }
+            }
+            d_row[r] = aitvl_refit_scale_f16(q_rot, x_rot, K, dh);
+        } else if (type == GGML_TYPE_AIT35V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const int n_blk = (int) (K / R);
+            const int n_words = (R == 512) ? 56 : 28;
+            const int blk_b = AITVL_SLAB_ROWS * n_words * 4;
+            float * d_row = (float *) (slab + (size_t) n_blk * (size_t) blk_b);
+            const float rms = aitvl_row_rms(x_rot, K);
+            if (rms <= 1e-12f) { d_row[r] = 0.0f; continue; }
+            const float df = rms * AIT35V2_DEFAULT_UNIT;
+            uint32_t tmp_w[56];
+            for (int blk = 0; blk < n_blk && ok; ++blk) {
+                ok = ggml_ait35v2_encode_ring_rotated_cpu(x_rot + blk * R, R, NULL, df, tmp_w, q_rot + blk * R);
+                if (ok) {
+                    uint32_t * bw_soa = (uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                    for (int wi = 0; wi < n_words; ++wi) bw_soa[wi * AITVL_SLAB_ROWS + r] = tmp_w[wi];
+                }
+            }
+            d_row[r] = aitvl_refit_scale_f32(q_rot, x_rot, K, df);
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const int n_blk = (int) (K / R);
+            const int n_words = (R == 512) ? 40 : 20;
+            const int blk_b = AITVL_SLAB_ROWS * n_words * 4;
+            float * d_row = (float *) (slab + (size_t) n_blk * (size_t) blk_b);
+            const float rms = aitvl_row_rms(x_rot, K);
+            if (rms <= 1e-12f) { d_row[r] = 0.0f; continue; }
+            const float df = rms * AIT25V2_DEFAULT_UNIT;
+            uint32_t tmp_w[40];
+            for (int blk = 0; blk < n_blk && ok; ++blk) {
+                ok = ggml_ait25v2_encode_ring_rotated_cpu(x_rot + blk * R, R, NULL, df, tmp_w, q_rot + blk * R);
+                if (ok) {
+                    uint32_t * bw_soa = (uint32_t *) (slab + (size_t) blk * (size_t) blk_b);
+                    for (int wi = 0; wi < n_words; ++wi) bw_soa[wi * AITVL_SLAB_ROWS + r] = tmp_w[wi];
+                }
+            }
+            d_row[r] = aitvl_refit_scale_f32(q_rot, x_rot, K, df);
         } else {
             ok = false;
         }
@@ -1042,3 +1474,6 @@ size_t quantize_ait25v(const float * src, void * dst, int64_t nrows, int64_t n_p
 size_t quantize_ait3v (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT3V,  src, dst, nrows, n_per_row); }
 size_t quantize_ait35v (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT35V,  src, dst, nrows, n_per_row); }
 size_t quantize_ait175v(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT175V, src, dst, nrows, n_per_row); }
+size_t quantize_ait3v2 (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT3V2,  src, dst, nrows, n_per_row); }
+size_t quantize_ait35v2(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT35V2, src, dst, nrows, n_per_row); }
+size_t quantize_ait25v2(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix) { (void) imatrix; return aitvl_quantize_chunk(GGML_TYPE_AIT25V2, src, dst, nrows, n_per_row); }

@@ -34,7 +34,7 @@ static void print_usage(const char * prog) {
            "  --hybrid-ear-w <f>    EAR@100 weight inside kl-ear100 (default: 1.0)\n"
            "  --margin-w <f>        Top-1 margin hinge weight (default: 0 = off)\n"
            "  --tmask               --calib is masked agent sessions; score model-written positions only\n"
-           "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0)\n"
+           "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
            "  --deep-ctx <N>        Max prefix + window length for --deep-frac (default: 4608)\n"
            "  --depth-sample <MIN:MAX>  Take polish windows from positions [MIN, MAX) of long documents\n"
            "  --l2-anchor <f>       L2 pull toward the pre-polish parameters (default: 5e-4)\n"
@@ -49,7 +49,7 @@ static void print_usage(const char * prog) {
            "  --val-every <N>       Validation cadence in steps (default: 8)\n"
            "  --seq-len <N>         Window length (default: 512)\n"
            "  --train-tokens <N>    Train token pool (default: 98304)\n"
-           "  --val-tokens <N>      Held-out validation tokens (default: 4096)\n"
+           "  --val-tokens <N>      Held-out validation tokens (default: 8192 = 16 seqs @ 512)\n"
            "  --lr-norms <float>    LR for 1D norms (default: 1.8e-3)\n"
            "  --lr-scales <float>   LR for FP16 row scales (default: 1.5e-3)\n"
            "  --max-scale-delta <f> Max abs log-scale delta (default: 0.25)\n"
@@ -105,7 +105,7 @@ int main(int argc, char ** argv) {
     amp::AmpKlPolishOptions opts;
     opts.n_steps = 48;
     opts.train_tokens = 98304;
-    opts.val_tokens = 4096;
+    opts.val_tokens = 8192;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];

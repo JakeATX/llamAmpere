@@ -40,6 +40,7 @@ enum prep_layout : int {
     LAYOUT_DUP_U32  = 1, // Xq_dup [N, K/2] uint32 [x0,x0,x1,x1], Xd/Xs [N, n_h256]
     LAYOUT_TRANS_8  = 2, // Xq_T [K/4, 8] uint32, Xd/Xs [n_h256, 8] (N <= 8)
     LAYOUT_TRANS_16 = 3, // Chunked Xq_T [n_chunks][K/4, 16] uint32, Xd/Xs [n_chunks][n_h256, 16]
+    LAYOUT_DUP_ALT  = 4, // Xq_alt [N, K/2] uint32 [x0,x1,x0,x1], Xd/Xs [N, n_h256] (AIT25V2)
 };
 
 inline bool env_enabled() {
@@ -103,7 +104,7 @@ inline size_t layout_bytes(int layout, int64_t N, int64_t K, size_t & xq_b, size
         if (xq_b == 0 || xd_b == 0 || !checked_mul(xd_b, 2u, two_xd) || !checked_add(xq_b, two_xd, total)) return 0;
         return total;
     }
-    if (layout == LAYOUT_DUP_U32) {
+    if (layout == LAYOUT_DUP_U32 || layout == LAYOUT_DUP_ALT) {
         if (!checked_mul((size_t) N, (size_t) K, raw_xq) || !checked_mul(raw_xq, 2u, raw_xq)) return 0;
         if (!checked_mul((size_t) N, n_h256, raw_xd) || !checked_mul(raw_xd, sizeof(float), raw_xd)) return 0;
         xq_b = align256(raw_xq);

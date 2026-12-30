@@ -1689,6 +1689,9 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT3V:
             case GGML_TYPE_AIT35V:
             case GGML_TYPE_AIT175V:
+            case GGML_TYPE_AIT3V2:
+            case GGML_TYPE_AIT35V2:
+            case GGML_TYPE_AIT25V2:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:
@@ -3663,7 +3666,7 @@ bool llama_model_loader::load_all_data(
     }
 
     // fork (SWP-LOADFAST, opt-in LLAMA_LOAD_PARALLEL=N): host-buffer tensors that the loop below reads with read()
-    // (no mapping: --no-mmap and the Nano anonymous load, where the host experts are most of the file) are read by N
+    // (no mapping: --load-mode none and the Nano anonymous load, where the host experts are most of the file) are read by N
     // pread workers in the background while the loop uploads the device tensors; the loop waits for each one where it
     // used to read it. Same bytes at the same addresses; validation and progress stay in the loop. Off = old path.
     std::unique_ptr<llama_load_parallel> par_read;

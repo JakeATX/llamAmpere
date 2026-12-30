@@ -13,19 +13,19 @@
 //
 // Kill switches:
 //   GGML_CUDA_AITVL_IGEMM=0             (default ON for N >= min_n).
-//   GGML_CUDA_AITVL_IGEMM_ONTHEFLY=0|1  (default auto: ON for N <= 256, strip for N > 256 where 4x
-//                                        redundant tile decode loses to single-pass pre-decode).
+//   GGML_CUDA_AITVL_IGEMM_ONTHEFLY=0|1  (default auto: ON for N <= 256, or N <= 512 with K >= 16384;
+//                                        strip otherwise where redundant tile decode loses to pre-decode).
 // Threshold override: GGML_CUDA_AITVL_IGEMM_MIN_N (default 97, tuned on RTX 3090).
 
 bool   ggml_cuda_aitvl_igemm_enabled();
 bool   ggml_cuda_aitvl_igemm_onthefly_enabled();
-bool   ggml_cuda_aitvl_igemm_onthefly_for(int64_t N);
+bool   ggml_cuda_aitvl_igemm_onthefly_for(int64_t N, int64_t K);
 int    ggml_cuda_aitvl_igemm_min_n();
 size_t ggml_cuda_aitvl_igemm_scratch_bytes(int64_t M, int64_t N, int64_t K);
 
 // Raw launcher taking FP32 row-major X [N, K], writing FP32 column-major Y [M, N] with stride ldy.
 // Alignment requirement: W, X, and scratch must all be 16-byte aligned; M % 16 == 0, K % 256 == 0, ldy >= M.
-// On-the-fly mode (default for N <= 256, or forced via ONTHEFLY=1) requires scratch >= prep_bytes(N, K) only;
+// On-the-fly mode (default for N <= 256 or (N <= 512 && K >= 16384), or forced via ONTHEFLY=1) requires scratch >= prep_bytes(N, K) only;
 // legacy strip mode adds up to 48 MiB.
 // Returns false (no launch) if disabled, unsupported, N < min_n (when respect_env), scratch too small,
 // or mandatory dynamic shared-memory opt-in fails.

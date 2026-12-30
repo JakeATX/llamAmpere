@@ -1709,7 +1709,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
                 type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AI65NL ||
                 type == GGML_TYPE_AIT2V || type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V ||
-                type == GGML_TYPE_AIT175V) {
+                type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2) {
             if (axis == 1) {
                 return 16;
             }
@@ -3920,7 +3920,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (llama_arch_is_nano(arch, hparams.indexer_n_head) && llama_moe_og_nano_auto_wanted()) { // Nano only (Flash: 8 indexer heads): the one predicate
         const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
         const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
-        if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --no-mmap / --mlock given"; }
+        if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --load-mode none / --mlock given"; }
         else if (ml.no_alloc)                     { skip = "dry run (no_alloc, --fit)"; }
         else if (ml.use_moe_arena)                { skip = "the expert arena is on"; }
         else if (llama_moe_ram_tier_explicit())   { skip = "the RAM tier is explicit"; }

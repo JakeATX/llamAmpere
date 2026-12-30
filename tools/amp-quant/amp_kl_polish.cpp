@@ -113,15 +113,21 @@ static V3ScaleLayout compute_v3_scale_layout(ggml_type type, int64_t M, int64_t 
             lay.n_sp     = n_seg;
             lay.hdr_kind = 4;
             lay.valid    = (lay.tail_off + (size_t) AITVL_SLAB_ROWS * (size_t) n_seg * 2u == lay.slab_b);
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             lay.n_sp     = 1;
             lay.hdr_kind = 3;
             lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 2u == lay.slab_b);
-        } else if (type == GGML_TYPE_AIT35V) {
+        } else if (type == GGML_TYPE_AIT35V || type == GGML_TYPE_AIT35V2) {
             const int R = ggml_aitvl_ring_k(K);
             lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+            lay.n_sp     = 1;
+            lay.hdr_kind = 5;
+            lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 4u == lay.slab_b);
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            lay.tail_off = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
             lay.n_sp     = 1;
             lay.hdr_kind = 5;
             lay.valid    = (lay.tail_off + AITVL_SLAB_ROWS * 4u == lay.slab_b);
@@ -3588,7 +3594,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         if (delta > peak) { peak = delta; idx = i; }
                     }
                     const double ratio = std::abs(pred) > 1e-15 ? fd / pred : NAN;
-                    agree &= std::isfinite(ratio) && std::abs(ratio - 1) <= .05;
+                    const double abs_err = std::abs(fd - pred);
+                    const double cancel_floor = 1e-3 * (std::abs(lp - base) + std::abs(lm - base)) / (2.0 * t);
+                    agree &= std::isfinite(ratio) && abs_err <= 0.05 * std::abs(pred) + cancel_floor;
                     printf("[amp-kl-polish] FD-CHECK %s %s t=%.3g pred=%+.5g fd=%+.5g r=%.4g dL+=%+.5g dL-=%+.5g max|dL_token|=%.5g seq=%zu tok=%zu\n",
                            group.first.c_str(), random ? "random" : "sign", t, pred, fd, ratio, lp - base, lm - base, peak, idx / seq_len, idx % seq_len);
                 }

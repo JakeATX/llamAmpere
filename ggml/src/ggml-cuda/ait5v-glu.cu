@@ -578,11 +578,134 @@ static __global__ void __launch_bounds__(128, GLU ? (NTILES <= 2 ? 4 : 2) : (NTI
 #endif
 }
 
+// Half-slab (8 rows/CTA, 128 threads, 1 group/thread) N=1 kernel for AIT5V:
+//   - Half the SMEM (5,408 B vs 10,816 B) -> up to 12 CTAs/SM & 64 KiB L1 cache
+//   - 2x grid granularity (832 vs 416 CTAs on M=6656) cuts the 6-vs-5 slab tail imbalance in half!
+//   - Zero Split-K atomics, zero redundant DRAM reads, 1 cp.async.cg.L2::evict_first per thread.
+//   - Kill switch: GGML_CUDA_AIT5V_T1_8R=0 (respects LLAMA_DEFAULTS=legacy).
+static __global__ void __launch_bounds__(128, 8) k_ait5v_t1_8r(
+        const uint8_t * __restrict__ W,
+        float * __restrict__ Y,
+        const int8_t * __restrict__ Xq, const float * __restrict__ Xd, const float * __restrict__ Xs,
+        int K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int HALF_CW_B  = 8 * AIT5V_COARSE_ROW_WORDS * 4; // 1024 B (64 x 16 B)
+    constexpr int HALF_FW_B  = 8 * AIT5V_FINE_ROW_WORDS * 4;   // 1536 B (96 x 16 B)
+    constexpr int HALF_SC_B  = 8 * 2;                          //   16 B ( 1 x 16 B)
+    constexpr int SMEM_SC_O  = 0;
+    constexpr int SMEM_CW_O  = 16;
+    constexpr int SMEM_FW_O  = 16 + HALF_CW_B;                 // 1040 B
+    constexpr int HALF_SM_B  = SMEM_FW_O + 8 * SMEM_FW_ROW * 4; // 2704 B
+
+    const int h_slab = blockIdx.x;
+    const int slab   = h_slab >> 1;
+    const int hi     = h_slab & 1; // 0 = rows 0..7, 1 = rows 8..15
+    const int tid    = threadIdx.x;
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int row    = lane & 7;
+    const int h256   = (lane >> 3) & 1;
+    const int sub    = warp * 2 + (lane >> 4); // 0..7 within H256 half
+    const int grp    = h256 * 8 + sub;         // 0..15 within 512-col block
+    const int n_blk  = K >> 9;
+    const int64_t slab_bytes = (int64_t) n_blk * BLK_B;
+    const uint8_t * slab_ptr = W + (int64_t) slab * slab_bytes;
+    const uint32_t * xq_tok  = reinterpret_cast<const uint32_t *>(Xq);
+
+    __shared__ __align__(16) uint8_t s_ring[2][HALF_SM_B];
+    const uint64_t pol = l2_evict_first_pol();
+
+    auto stage_half = [&](int buf, int blk) {
+        const uint32_t sm = (uint32_t) __cvta_generic_to_shared(s_ring[buf]);
+        const uint8_t * bp = slab_ptr + (int64_t) blk * BLK_B;
+        if (tid < 64) {
+            const int r = tid >> 3, c = tid & 7;
+            const int swc = c ^ cw_swz(r);
+            cp_async_cg16_ef(sm + (uint32_t) (SMEM_CW_O + (r * 32 + swc * 4) * 4),
+                             bp + CW_OFF + hi * HALF_CW_B + tid * 16, pol);
+        }
+        if (tid < 96) {
+            const int r = tid / 12, c = tid % 12;
+            cp_async_cg16_ef(sm + (uint32_t) (SMEM_FW_O + (r * SMEM_FW_ROW + c * 4) * 4),
+                             bp + FW_OFF + hi * HALF_FW_B + tid * 16, pol);
+        }
+        if (tid == 0) {
+            cp_async_cg16_ef(sm + SMEM_SC_O, bp + SC_OFF + hi * HALF_SC_B, pol);
+        }
+    };
+
+    const int cw_prev_off = SMEM_CW_O / 4 + row * 32 + (((((grp * 2 - 1) & 31) >> 2) ^ cw_swz(row)) << 2) + ((grp * 2 - 1) & 3);
+    const int cw0_off     = SMEM_CW_O / 4 + row * 32 + ((((grp * 2) >> 2) ^ cw_swz(row)) << 2) + ((grp * 2) & 3);
+    const int cw1_off     = SMEM_CW_O / 4 + row * 32 + ((((grp * 2 + 1) >> 2) ^ cw_swz(row)) << 2) + ((grp * 2 + 1) & 3);
+    const int fw_off      = SMEM_FW_O / 4 + row * SMEM_FW_ROW + grp * 3;
+    constexpr float neg_c = neg_centre_eff<3, true>();
+
+    float acc = 0.0f;
+    int buf = 0;
+    if (n_blk > 0) {
+        stage_half(0, 0);
+        cp_async_commit();
+    }
+
+    for (int blk = 0; blk < n_blk; ++blk) {
+        const uint32_t * xp = xq_tok + (blk * 512 + grp * 32) / 4;
+        const uint4 xv0 = __ldg(reinterpret_cast<const uint4 *>(xp + 0));
+        const uint4 xv1 = __ldg(reinterpret_cast<const uint4 *>(xp + 4));
+        const int h_idx = blk * 2 + h256;
+        const float xd  = __ldg(Xd + h_idx);
+        const float c_corr = (sub == 0) ? (__ldg(Xs + h_idx) * neg_c) : 0.0f;
+
+        cp_async_wait<0>();
+        __syncthreads();
+        if (blk + 1 < n_blk) {
+            stage_half(buf ^ 1, blk + 1);
+            cp_async_commit();
+        }
+        const uint8_t  * cur = s_ring[buf];
+        const uint32_t * img = reinterpret_cast<const uint32_t *>(cur);
+        const uint32_t w_prev = img[cw_prev_off];
+        const uint32_t w0     = img[cw0_off];
+        const uint32_t w1     = img[cw1_off];
+        const uint32_t p0     = img[fw_off + 0];
+        const uint32_t p1     = img[fw_off + 1];
+        const uint32_t p2     = img[fw_off + 2];
+        int dp0 = 0, dp1 = 0;
+        t1_group(w_prev, w0, w1, p0, p1, p2, xv0, xv1, dp0, dp1);
+        const float part = fmaf((float) (dp0 + dp1), xd, c_corr);
+        acc = fmaf(__half2float(reinterpret_cast<const __half *>(cur + SMEM_SC_O)[row]), part, acc);
+        buf ^= 1;
+    }
+
+    // Reduce across 16 threads sharing `row` (h256=0..1, sub=0..7)
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 16);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    __syncthreads();
+    float * s_red = reinterpret_cast<float *>(s_ring);
+    if ((lane >> 3) == 0) s_red[warp * 8 + row] = acc;
+    __syncthreads();
+    if (warp == 0 && (lane >> 3) == 0) {
+        Y[slab * 16 + hi * 8 + row] = s_red[row] + s_red[8 + row] + s_red[16 + row] + s_red[24 + row];
+    }
+#else
+    (void) W; (void) Y; (void) Xq; (void) Xd; (void) Xs; (void) K;
+#endif
+}
+
 template <bool GLU>
 static void launch_small(const grp_args & a, int n_slabs, int64_t N, int64_t K,
                          const int8_t * Xq, const float * Xd, const float * Xs,
                          int glu_op, float alpha, float limit, cudaStream_t stream) {
     if (N == 1) {
+        if constexpr (!GLU) {
+            static const bool use_8r = ait5v_env_on("GGML_CUDA_AIT5V_T1_8R");
+            if (use_8r && a.n == 1 && n_slabs <= 328) {
+                static std::atomic<uint32_t> c_8r{0};
+                set_l1_preserving_carveout(k_ait5v_t1_8r, 128, c_8r);
+                k_ait5v_t1_8r<<<n_slabs * 2, 128, 0, stream>>>(a.W[0], a.Y[0], Xq, Xd, Xs, (int) K);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
         static std::atomic<uint32_t> c_t1{0};
         set_l1_preserving_carveout(k_ait5v_t1_multi<GLU>, 128, c_t1);
         k_ait5v_t1_multi<GLU><<<n_slabs, 128, 0, stream>>>(a, Xq, Xd, Xs, (int) K, glu_op, alpha, limit);

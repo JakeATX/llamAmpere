@@ -11,6 +11,7 @@
 #include "ai4_v3_encode.h"
 #include "common.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-aitvl.h"
 #include "ggml-s4g64-impl.h"
 #include "ggml-backend.h"
 #include "ggml-fa-kqpos.h"
@@ -768,9 +769,12 @@ static bool dequantize_weight_rows_f32(
     out_f32.resize((size_t) n_rows * (size_t) K);
     const int nt = std::max(1, n_threads);
 
-    if (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64) {
+    if (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64 || ggml_is_aitvl(w->type)) {
         const bool s4 = w->type == GGML_TYPE_S4G64;
-        const size_t slab_b = s4 ? ggml_s4g64_slab_nbytes(K) : ggml_ai4_slab_nbytes(w->type, K);
+        const bool vl = ggml_is_aitvl(w->type);
+        const size_t slab_b = s4 ? ggml_s4g64_slab_nbytes(K)
+                            : vl ? ggml_aitvl_slab_nbytes(w->type, K)
+                                 : ggml_ai4_slab_nbytes(w->type, K);
         if (slab_b == 0 || (M % 16) != 0) return false;
         const size_t slice_b = (size_t) (M / 16) * slab_b;
         const size_t exp_stride = (E > 1 && w->nb[2] >= slice_b) ? w->nb[2] : slice_b;
@@ -784,6 +788,7 @@ static bool dequantize_weight_rows_f32(
         ggml_backend_tensor_get(w, raw.data(), byte_off, read_b);
         auto decode = [&](int64_t g, float * dst) {
             return s4 ? ggml_s4g64_dequantize_slab(raw.data(), K, g - g0, dst)
+                 : vl ? ggml_aitvl_dequantize_slab(w->type, raw.data(), K, g - g0, dst)
                       : ggml_ai4_dequantize_slab(w->type, raw.data(), K, g - g0, dst);
         };
 
@@ -2960,12 +2965,13 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             if (w->data && w_buf &&
                                 (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
                                  w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
-                                 w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type))) {
+                                 w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type) ||
+                                 ggml_is_aitvl(w->type))) {
                                 mm_done = amp_yaqa_cuda_direct_mul_mat_bwd(
                                     (int) w->type, w->data, g_out.data(), T, M, K, G_in_tmp.data());
                                 if (mm_done) ++imp.gpu_direct_hits;
                             }
-                            if (!mm_done && imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64)) {
+                            if (!mm_done && imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64 || ggml_is_aitvl(w->type))) {
                                 const float * rmul = imp.row_mul_fn(wn, M);
                                 if (amp_yaqa_cuda_wcache_has(w)) {
                                     mm_done = amp_yaqa_cuda_wcache_mul_mat_bwd(
@@ -2987,7 +2993,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 bool gpu_ok = false;
 #ifdef GGML_USE_CUDA
                                 if (imp.use_cuda && (int64_t) T * M * K >= 65536LL) {
-                                    if (imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64) && imp.seq_call_count == 1) {
+                                    if (imp.row_mul_fn && (ai4_v3_is_slab16_decode_type(w->type) || w->type == GGML_TYPE_S4G64 || ggml_is_aitvl(w->type)) && imp.seq_call_count == 1) {
                                         (void) amp_yaqa_cuda_wcache_put_f32_as_fp16(w, W_tmp.data(), M, K);
                                     }
                                     gpu_ok = amp_yaqa_cuda_gemm_nn(g_out.data(), T, M, W_tmp.data(), K, G_in_tmp.data(), false);
@@ -3213,7 +3219,8 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             w->data && w_buf &&
                             (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
                              w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
-                             w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type))) {
+                             w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type) ||
+                             ggml_is_aitvl(w->type))) {
                             const auto gt0 = std::chrono::steady_clock::now();
                             mmid_done = amp_yaqa_cuda_direct_mul_mat_id_bwd(
                                 (int) w->type, w->data, M, K, E, w->nb[2],
@@ -6001,7 +6008,7 @@ std::string amp_compute_yaqa_cache_hex(
     ysha.update_pod(opts.n_tokens);
     ysha.update_pod(opts.seq_len);
     ysha.update_pod(opts.yaqa_draws);
-    int64_t eff_max_m = opts.max_yaqa_m;
+    int64_t eff_max_m = (opts.max_yaqa_m > 0) ? opts.max_yaqa_m : amp_auto_max_yaqa_m(get_available_host_ram_bytes());
     if (const char * em = std::getenv("AMP_YAQA_MAX_M")) {
         const long long v = std::atoll(em);
         if (v >= 16) eff_max_m = (int64_t) v;
@@ -6464,10 +6471,16 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
     }
 
-    int64_t eff_max_yaqa_m = opts.max_yaqa_m;
-    if (const char * em = std::getenv("AMP_YAQA_MAX_M")) {
-        const long long v = std::atoll(em);
-        if (v >= 16) eff_max_yaqa_m = (int64_t) v;
+    const bool max_m_env = (std::getenv("AMP_YAQA_MAX_M") && std::atoll(std::getenv("AMP_YAQA_MAX_M")) >= 16);
+    const bool max_m_auto = !max_m_env && (opts.max_yaqa_m <= 0);
+    int64_t eff_max_yaqa_m = (opts.max_yaqa_m > 0) ? opts.max_yaqa_m : amp_auto_max_yaqa_m(get_available_host_ram_bytes());
+    if (max_m_env) {
+        eff_max_yaqa_m = (int64_t) std::atoll(std::getenv("AMP_YAQA_MAX_M"));
+    }
+    if (max_m_auto) {
+        printf("[amp-yaqa] Auto-scaled max_yaqa_m=%lld from %.1f GiB free host RAM\n",
+               (long long) eff_max_yaqa_m,
+               (double) get_available_host_ram_bytes() / (1024.0 * 1024.0 * 1024.0));
     }
     bool have_layer_range = false;
     int32_t layer_lo = 0, layer_hi = INT32_MAX;
