@@ -1839,6 +1839,22 @@ static std::vector<size_t> common_fit_detect_targets(const common_params & param
             target += ec ? 0 : (size_t) (size + n_gpu - 1)/n_gpu;
         }
     }
+    // LLAMA_FIT_USERS_MARGIN=1 (off until tested): several users on cards up to 16 GB plan with 700 MiB free in place of 1,024, so that
+    // about 500 stay free under load; with a display the difference to the headless floor comes on top
+    const char * um = std::getenv("LLAMA_FIT_USERS_MARGIN");
+    if (um && std::strcmp(um, "1") == 0 && n_seq_max > 1 && params.fit_params && !params.fit_params_target_explicit &&
+            !params.card_preset_fit_target) {
+        const size_t total = common_min_gpu_total(params);
+        const size_t half  = common_fit_vram_margin_auto(0); // 500 MiB
+        const size_t plan  = (size_t(700) << 20) + (common_fit_vram_margin_auto(vram_floor) - half);
+        if (total > 0 && total <= (size_t(16) << 30) && plan < (size_t(1024) << 20)) {
+            for (size_t i = 0; i < targets.size(); i++) {
+                if (targets[i] == (size_t(1024) << 20)) { // a reserve added on top stays
+                    targets[i] = plan;
+                }
+            }
+        }
+    }
     return targets;
 }
 
@@ -4397,6 +4413,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     std::optional<common_fit_probe_scope> probe_scope(std::in_place); // one for all fits of this start, ends before the load
     std::string fub_first_err; // the first fit failed at the auto ub: the [FIT-UB] rungs below retry, else this error stands
     bool fit_ok = false; // did any fit of this start succeed
+    std::string first_fit_err;
     try {
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
@@ -4409,6 +4426,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         if (fd_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
             // the drafter may be what does not fit: the ladder below retries without it
             LOG_WRN("%s: %s\n", __func__, e.what());
+            first_fit_err = e.what();
         } else if (fub_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
             // e.g. -ngl 99 locks the layers and the auto ub does not fit: the [FIT-UB] rungs below retry at smaller ub
             LOG_WRN("%s: %s (trying a smaller auto ubatch)\n", __func__, e.what());
@@ -5016,11 +5034,19 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
-    // no fit succeeded and the last one found no place for weights the CPU cannot run: loading would only run out of memory
-    if (params.fit_params && !fit_ok && std::strstr(common_fit_last_error(), "weights the CPU cannot run") != nullptr) {
-        LOG_ERR("%s: the model does not fit on the card with these settings, not loading it; start with -np 1, or a smaller "
-                "context (-c)\n", __func__);
-        return;
+    // no fit succeeded and one found no place for weights the CPU cannot run, or no room for the users: loading would only run out of memory
+    if (params.fit_params && !fit_ok) {
+        for (const std::string & err : { first_fit_err, fub_first_err, std::string(common_fit_last_error()) }) {
+            if (err.find("weights the CPU cannot run") != std::string::npos) {
+                LOG_ERR("%s: the model does not fit on the card with these settings, not loading it; start with -np 1, or a smaller "
+                        "context (-c)\n", __func__);
+                return;
+            }
+            if (err.find("users do not fit at") != std::string::npos) {
+                LOG_ERR("%s: %s\n", __func__, err.c_str());
+                return;
+            }
+        }
     }
 
     llama_model * model = nullptr;

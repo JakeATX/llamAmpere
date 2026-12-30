@@ -4665,6 +4665,9 @@ enum common_params_fit_status common_fit_params(
                         LOG_INF("%s: %" PRIu32 " users, experts in host memory: %" PRIu32 " tokens in all instead of %" PRIu32
                                 ", the rest goes to the experts\n", __func__, cparams->n_seq_max, floor, cparams->n_ctx);
                         raise_done = true;
+                        under_ctx  = cparams->n_ctx; // if the floor has no fit, this one stands
+                        under_ngl  = mparams->n_gpu_layers < 0 ? (int32_t) hp_ngl + 1 : std::min(mparams->n_gpu_layers, (int32_t) hp_ngl + 1);
+                        under_keeps = false;
                         llama_moe_cache_set_auto_keep_free(0);
                         placement = {};
                         start_over(floor);
