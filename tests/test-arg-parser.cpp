@@ -17,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -344,6 +345,215 @@ static void test_preset_auto_config(void) {
     common_card_preset_test_gpus({});
     std::filesystem::remove_all(dir);
 }
+#endif
+
+#ifdef __linux__
+static void test_small_moe_preset(void) {
+    printf("test-arg-parser: LLAMA_SMALL_CARD_MOE_PRESET\n\n");
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    const auto dir = std::filesystem::temp_directory_path() / ("llama-small-moe-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string model = test_write_inkling_header(dir);
+    // a launch of its own: no option left in the environment by the cases above or by the machine
+    for (const auto & entry : common_small_moe_environment()) {
+        if (entry.compare(0, 6, "LLAMA_") == 0 || entry.compare(0, 5, "GGML_") == 0) {
+            unsetenv(entry.substr(0, entry.find('=')).c_str());
+        }
+    }
+
+    // the card: one Inkling card below the 16 GB class
+    {
+        std::string why, row;
+        common_card_preset_auto_input in;
+        in.arch = "inkling2";
+        assert(common_arch_shape(in.arch, in.n_layer, in.n_embd, row));
+        for (const auto & c : std::vector<std::pair<std::vector<size_t>, std::string>>{
+                {{8192}, "8ink"}, {{10240}, "10ink"}, {{12288}, "12ink"}, {{16384}, ""}, {{24576}, ""}, {{6144}, ""},
+                {{12288, 12288}, ""}}) {
+            in.gpu_mib = c.first;
+            assert(common_card_preset_small_moe(in, why) == c.second);
+        }
+        in.arch = "qwen4exp";
+        assert(common_arch_shape(in.arch, in.n_layer, in.n_embd, row));
+        in.gpu_mib = {10240};
+        assert(common_card_preset_small_moe(in, why).empty());
+    }
+
+    common_card_preset_test_gpus({10240});
+    setenv("LLAMA_SMALL_CARD_MOE_PRESET", "1", 1);
+    common_params base;
+    assert(test_parse_server({"-m", model}, base));
+    assert(base.card_preset == "10ink" && base.card_preset_plain_start && base.n_ctx == 262144 && base.n_ubatch == 1024);
+    common_params harmless;
+    assert(test_parse_server({"-m", model, "--host", "0.0.0.0", "--port", "1234", "--temp", "0.5", "--jinja", "-v"}, harmless));
+    assert(harmless.card_preset == "10ink");
+
+    // a context size alone, at or below the preset's, is kept exactly and the rest is the preset's: from each source
+    for (const std::string & ctx : {std::string("32768"), std::string("262144")}) {
+        auto check = [&](const common_params & p) {
+            assert(p.card_preset == "10ink" && p.card_preset_plain_start && p.n_ctx == std::stoi(ctx));
+            assert(!p.card_preset_ctx_default && p.n_ubatch == 1024 && p.card_preset_kv_default);
+            assert(p.card_preset_today && p.card_preset_today->n_ctx == std::stoi(ctx));
+        };
+        common_params by_cli, by_env, by_ini, more;
+        assert(test_parse_server({"-m", model, "-c", ctx}, by_cli));
+        check(by_cli);
+        setenv("LLAMA_ARG_CTX_SIZE", ctx.c_str(), 1);
+        assert(test_parse_server({"-m", model}, by_env));
+        check(by_env);
+        unsetenv("LLAMA_ARG_CTX_SIZE");
+        test_with_config(dir, "ctx-size = " + ctx + "\n", [&]() {
+            assert(test_parse_server({"-m", model}, by_ini));
+            check(by_ini);
+        });
+        assert(test_parse_server({"-m", model, "-c", ctx, "-b", "1024"}, more));
+        assert(more.card_preset.empty() && more.n_ctx == std::stoi(ctx));
+    }
+
+    // one line per option and source: each keeps today's start
+    struct row { const char * arg; const char * value; const char * ini; };
+    const std::vector<row> rows = {
+        {"--ctx-size", "0", nullptr}, {"--ctx-size", "262145", nullptr}, {"--batch-size", "1024", nullptr}, {"--ubatch-size", "256", nullptr},
+        {"--parallel", "1", nullptr}, {"--parallel", "-1", nullptr}, {"--slot-ctx", "8192", nullptr},
+        {"--kv-unified-per-slot", "8192", nullptr}, {"--kv-unified", nullptr, nullptr}, {"--gpu-layers", "10", nullptr},
+        {"--n-cpu-moe", "4", nullptr}, {"--cpu-moe", nullptr, nullptr}, {"--override-tensor", "blk=CPU", nullptr},
+        {"--moe-cache", "off", nullptr}, {"--moe-cache-mib", "512", nullptr}, {"--op-offload", nullptr, nullptr},
+        {"--cache-type-k", "q8_0", nullptr}, {"--cache-type-v", "q8_0", nullptr}, {"--no-kv-offload", nullptr, nullptr},
+        {"--fit", "off", nullptr}, {"--fit-target", "500", nullptr}, {"--fit-ctx", "4096", nullptr},
+        {"--split-mode", "none", nullptr}, {"--tensor-split", "1", nullptr}, {"--device", "none", nullptr},
+        {"--main-gpu", "0", nullptr}, {"--spec-type", "none", nullptr}, {"--model-draft", "draft.gguf", nullptr},
+        {"--spec-draft-ubatch", "32", nullptr}, {"--flash-attn", "on", nullptr}, {"--cache-ram", "0", nullptr},
+        {"--swa-full", nullptr, nullptr},
+    };
+    common_params listing;
+    const auto ctx_arg = common_params_parser_init(listing, LLAMA_EXAMPLE_SERVER);
+    // the whole allow-list, over every option there is: nothing gets in unseen
+    std::set<std::string> allowed;
+    for (const auto & opt : ctx_arg.options) {
+        for (const auto & names : {opt.args, opt.args_neg}) {
+            for (const char * arg : names) {
+                if (common_small_moe_harmless(arg)) {
+                    allowed.insert(arg);
+                }
+            }
+        }
+    }
+    std::string list;
+    for (const auto & a : allowed) {
+        list += a + " ";
+    }
+    printf("small-moe | allowed: %s\n", list.c_str());
+    fflush(stdout);
+    assert(list == "--alias --api-key --api-key-file --api-prefix --cache-disk-limit --cache-disk-path --chat-template --chat-template-file --chat-template-kwargs --frequency-penalty --host --jinja --log-colors --log-disable --log-file --log-prefix --log-timestamps --log-verbosity --metrics --min-p --model --n-predict --no-cache-disk --no-perf --path --perf --port --predict --presence-penalty --reasoning --reasoning-format --repeat-penalty --seed --slots --temp --temperature --threads --threads-batch --threads-http --timeout --top-k --top-p --verbose --verbosity --webui ");
+    int bad = 0;
+    for (const auto & r : rows) {
+        std::string env_name;
+        for (const auto & opt : ctx_arg.options) {
+            for (const auto & names : {opt.args, opt.args_neg}) {
+                for (const char * arg : names) {
+                    if (std::string(arg) == r.arg && opt.env) {
+                        env_name = opt.env;
+                        if (std::find(opt.args_neg.begin(), opt.args_neg.end(), arg) != opt.args_neg.end()) {
+                            env_name = "LLAMA_ARG_NO_" + env_name.substr(strlen("LLAMA_ARG_"));
+                        }
+                    }
+                }
+            }
+        }
+        const std::string value = r.value ? r.value : "true";
+        // 1 = today's start, 0 = the preset was taken, -1 = not accepted from this source
+        auto run = [&](std::vector<std::string> args) {
+            common_params p;
+            try {
+                if (!test_parse_server(args, p)) {
+                    return -1;
+                }
+            } catch (const std::exception &) {
+                return -1;
+            }
+            return p.card_preset.empty() && !p.card_preset_plain_start ? 1 : 0;
+        };
+        std::vector<std::string> cli = {"-m", model, r.arg};
+        if (r.value) {
+            cli.push_back(r.value);
+        }
+        const int by_cli = run(cli);
+        int by_env = -1;
+        if (!env_name.empty()) {
+            setenv(env_name.c_str(), value.c_str(), 1);
+            by_env = run({"-m", model});
+            unsetenv(env_name.c_str());
+        }
+        int by_ini = -1;
+        test_with_config(dir, std::string(r.arg + 2) + " = " + value + "\n", [&]() { by_ini = run({"-m", model}); });
+        auto text = [](int v) { return v == 1 ? "today" : v == 0 ? "PRESET" : "n/a"; };
+        printf("small-moe | %-22s %-8s | command line %-6s | environment %-6s | config.ini %-6s\n",
+                r.arg, value.c_str(), text(by_cli), text(by_env), text(by_ini));
+        bad += by_cli != 1 || by_ini != 1 || (!env_name.empty() && by_env != 1);
+        fflush(stdout);
+    }
+    assert(bad == 0);
+    setenv("LLAMA_SMALL_CARD_MOE_PRESET", "0", 1);
+    common_params off;
+    assert(test_parse_server({"-m", model}, off));
+    assert(off.card_preset.empty() && !off.card_preset_plain_start);
+    unsetenv("LLAMA_SMALL_CARD_MOE_PRESET");
+    common_card_preset_test_gpus({});
+
+    // the fallback, in this process: with the loader and the fit stood in
+    {
+        setenv("LLAMA_SMALL_CARD_MOE_PRESET", "1", 1);
+        common_card_preset_test_gpus({10240});
+        common_params chosen;
+        assert(test_parse_server({"-m", model}, chosen));
+        assert(chosen.card_preset == "10ink" && chosen.card_preset_today && chosen.card_preset_today->card_preset.empty());
+        unsetenv("LLAMA_DEEPCTX_LADDER");
+        struct kase { const char * name; bool fits; int first_load; }; // first_load: 1 loads, 0 fails, -1 throws
+        for (const auto & k : std::vector<kase>{{"does not fit", false, 1}, {"context not created", true, 0},
+                {"load throws", true, -1}, {"fits and loads", true, 1}}) {
+            common_params p = chosen;
+            std::vector<std::string> loads;
+            common_card_preset_apply_env(p); // the server sets the preset's environment before it loads
+            common_small_moe_load(p, [&](const common_params &) { return k.fits; }, [&](common_params & q) {
+                loads.push_back(q.card_preset);
+                if (!q.card_preset.empty() && k.first_load < 0) {
+                    throw std::runtime_error("stand-in failure");
+                }
+                return q.card_preset.empty() || k.first_load == 1;
+            });
+            const std::string want = !k.fits ? "," : k.first_load == 1 ? "10ink," : "10ink,,";
+            std::string got;
+            for (const auto & l : loads) {
+                got += l + ",";
+            }
+            printf("small-moe | fallback: %-20s | loads [%s] | ends with %s\n", k.name, got.c_str(),
+                    p.card_preset.empty() ? "today's start" : "the preset");
+            assert(got == want);
+            assert(p.card_preset.empty() == (got != "10ink,"));
+            assert((std::getenv("LLAMA_DEEPCTX_LADDER") == nullptr) == p.card_preset.empty());
+            unsetenv("LLAMA_DEEPCTX_LADDER");
+        }
+        // the real loader on a file that cannot load: ends on today's parameters, no throw
+        common_params real = chosen;
+        try {
+            common_init_from_params(real);
+        } catch (const std::exception &) {
+        }
+        assert(real.card_preset.empty() && !real.card_preset_today);
+        // a variable that is no option's own and may change memory keeps today's start
+        setenv("LLAMA_KV_TIER_RESERVE_MIB", "1", 1);
+        common_params raw;
+        assert(test_parse_server({"-m", model}, raw));
+        assert(raw.card_preset.empty());
+        unsetenv("LLAMA_KV_TIER_RESERVE_MIB");
+        unsetenv("LLAMA_SMALL_CARD_MOE_PRESET");
+        common_card_preset_test_gpus({});
+    }
+    std::filesystem::remove_all(dir);
+}
+
 #endif
 
 static void test(void) {
@@ -3944,6 +4154,7 @@ static void test(void) {
 #ifdef __linux__
     test_preset_config_conflict();
     test_preset_auto_config();
+    test_small_moe_preset();
 #endif
 
     printf("test-arg-parser: all tests OK\n\n");

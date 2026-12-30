@@ -1049,7 +1049,8 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     }
 }
 
-static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
+static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg,
+        const std::vector<std::string> & launch_env) {
     common_params & params = ctx_arg.params;
 
     // setup log directly from params.verbosity: see tools/cli/cli.cpp
@@ -1248,7 +1249,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         }
     }
-    if (!card_name.empty()) {
+    auto apply_card = [&]() {
+        if (card_name.empty()) {
+            return;
+        }
         const auto & card = common_card_preset_get(card_name, card_headless);
         if (card.name == "8dense" && card_headed) {
             LOG_INF("8dense is headless-only; using the same 500 MiB margin and 204800 context defaults\n");
@@ -1309,7 +1313,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // default may replace them (an env or CLI value parsed after this clears the flag again)
         params.sj_kvarn_tail_from_preset = params.sj_kvarn_staging_type_set || params.sj_kvarn_sink_type_set;
         params.card_preset_fit_target = !is_explicit("--fit-target");
-    }
+    };
+    apply_card();
 
     // handle environment variables
     params.moe_cache.parse_layer = 1;
@@ -1416,6 +1421,64 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     params.moe_cache.parse_layer = 2;
     parse_cli_args();
+
+    // fork: LLAMA_SMALL_CARD_MOE_PRESET=1 (off by default), decided here, with the model file known: see preset-auto.h
+    if (const char * env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET"); env && std::string(env) == "1" && card_selectors == 0 && !params.card_preset_no_small_moe &&
+            (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) && !params.model.path.empty()) {
+        std::string why;
+        const std::string name = common_card_preset_small_moe(params.model.path, why);
+        std::string set_by_user; // the first option the user set that touches placement or memory, from any source
+        const common_arg * user_ctx = nullptr; // a context size alone goes with the preset, see below
+        for (const auto & opt : ctx_arg.options) {
+            bool set = explicit_options.count(&opt) || opt.has_value_from_env();
+            bool harmless = false;
+            for (const auto & names : {opt.args, opt.args_neg}) {
+                for (const char * arg : names) {
+                    set = set || sys_flags.keys.count(arg);
+                    harmless = harmless || common_small_moe_harmless(arg);
+                }
+            }
+            if (set && !harmless && std::strcmp(opt.args.back(), "--ctx-size") == 0) {
+                user_ctx = &opt;
+            } else if (set && !harmless && set_by_user.empty()) {
+                set_by_user = opt.args.back();
+            }
+        }
+        if (set_by_user.empty()) {
+            std::vector<std::string> option_envs;
+            for (const auto & opt : ctx_arg.options) {
+                if (opt.env) {
+                    option_envs.emplace_back(opt.env);
+                    if (std::strncmp(opt.env, "LLAMA_ARG_", 10) == 0) {
+                        option_envs.push_back(std::string("LLAMA_ARG_NO_") + (opt.env + 10));
+                    }
+                }
+            }
+            set_by_user = common_small_moe_env_blocker(launch_env, option_envs);
+        }
+        // a context size at or below the preset's, with nothing else of the kind, is kept exactly; the rest is the preset's
+        if (!name.empty() && set_by_user.empty() && user_ctx) {
+            int preset_ctx = 0;
+            for (const auto & kv : common_card_preset_get(name).options) {
+                if (kv.first == "--ctx-size") {
+                    preset_ctx = std::atoi(kv.second.c_str());
+                }
+            }
+            if (params.n_ctx <= 0 || params.n_ctx > preset_ctx) {
+                set_by_user = "--ctx-size above the preset's";
+            } else {
+                explicit_options.insert(user_ctx);
+            }
+        }
+        if (!name.empty() && set_by_user.empty()) {
+            card_name = name;
+            apply_card();
+            params.card_preset_plain_start = true;
+        } else if (!name.empty()) {
+            LOG_INF("small card with experts in RAM: the %s preset matches, but %s is set, so it is not used (--preset %s takes it)\n",
+                    name.c_str(), set_by_user.c_str(), name.c_str());
+        }
+    }
     const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");
     params.speculative.draft.p_min_cli = p_min_opt != arg_to_options.end() && explicit_options.count(p_min_opt->second.first);
 
@@ -2297,12 +2360,14 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 
 static void common_tensor_split_aux_stream_guard(bool tensor);
 
-bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
-    auto ctx_arg = common_params_parser_init(params, ex, print_usage);
+bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex_kind, void(*print_usage)(int, char **)) {
+    auto ctx_arg = common_params_parser_init(params, ex_kind, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
 
+    const std::vector<std::string> launch_env = common_small_moe_environment(); // before parsing changes it
+
     try {
-        if (!common_params_parse_ex(argc, argv, ctx_arg)) {
+        if (!common_params_parse_ex(argc, argv, ctx_arg, launch_env)) {
             ctx_arg.params = params_org;
             return false;
         }
@@ -2367,6 +2432,29 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
     } catch (std::exception & ex) {
         fprintf(stderr, "%s\n", ex.what());
         exit(1); // for other exceptions, we exit with status code 1
+    }
+
+    // a preset nobody named keeps today's parameters beside it, for common_init_from_params
+    if (ctx_arg.params.card_preset_plain_start) {
+        common_params today = params_org;
+        today.card_preset_no_small_moe = true;
+        if (!common_params_parse(argc, argv, today, ex_kind, print_usage)) {
+            ctx_arg.params = params_org; // today's start refuses these arguments: so does this one
+            return false;
+        }
+        ctx_arg.params.card_preset_today = std::make_shared<common_params>(std::move(today));
+        // said here: the second parse opens a --log-file anew
+        LOG_INF("small card with experts in RAM: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
+                ctx_arg.params.card_preset.c_str(), ctx_arg.params.card_preset_flags.c_str());
+        // noted here: the caller may set the preset's environment before the load decides
+        ctx_arg.params.card_preset_env_added.clear();
+        for (const auto & kv : common_card_preset_get(ctx_arg.params.card_preset, ctx_arg.params.card_preset_headless).env) {
+            const std::string prefix = kv.first + "=";
+            if (std::none_of(launch_env.begin(), launch_env.end(),
+                    [&](const std::string & e) { return e.compare(0, prefix.size(), prefix) == 0; })) {
+                ctx_arg.params.card_preset_env_added.push_back(kv.first);
+            }
+        }
     }
 
     return true;

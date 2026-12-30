@@ -14983,7 +14983,7 @@ static size_t llama_ink_ploan_margin() {
 
 size_t llama_context::ink_ploan_b1_bytes(uint32_t rows, uint32_t n_tokens, llama_seq_id seq) const {
     // the INKB1 carries and kept inputs of every ubatch of the call (ink_b1_prepare's group slot, one group)
-    static const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
+    const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
     static const int64_t cap = [] { const char * e = getenv("LLAMA_INK_B1_GROUP"); return e ? atoll(e) : 0ll; }();
     const int32_t n_rows = model.ink_b1_carry_rows();
     auto * mem = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get());
@@ -15201,7 +15201,7 @@ bool llama_context::ink_stream_release(const char * why) {
 // LLAMA_INK_B1_GROUP=N caps the ubatches per group; LLAMA_INK_B1_MARGIN_MIB (default 768) is the VRAM kept free beside
 // the carries and input copies.
 int llama_context::ink_b1_prepare(llama_memory_context_i * mctx, const llama_batch_ext & batch_inp) {
-    static const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
+    const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
     if (!on || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || !ink_stream || !ink_stream->armed() ||
             (n_loop_passes > 0 && n_loop_passes != (int32_t) model.loop_passes_default())) {
         return 0;
@@ -15602,7 +15602,7 @@ bool llama_context::ink_b1_abandon(llama_memory_context_i * mctx) noexcept {
 // [INKB1] once per streamed prompt (at the streamer's release): calls, groups and visit graphs; with the INKSTREAM
 // line above (visit uploads, GiB streamed) this shows the sweeps saved
 void llama_context::ink_b1_log_prompt() {
-    static const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
+    const bool on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
     if (!on) {
         return;
     }
@@ -23632,7 +23632,7 @@ class llama_io_write_layout : public llama_io_write_i {
 // full-attention rows), else nullptr
 const llama_kv_cache * llama_context::capture_swa() const {
     // port: only with INKB1 (LLAMA_INK_B1=1); otherwise capture_mem() answers as the cand base
-    static const bool ink_b1_on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
+    const bool ink_b1_on = [] { const char * e = getenv("LLAMA_INK_B1"); return e && atoi(e) != 0; }();
     if (!ink_b1_on) {
         return nullptr;
     }
