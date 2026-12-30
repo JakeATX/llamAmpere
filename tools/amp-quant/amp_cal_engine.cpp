@@ -305,7 +305,9 @@ struct HessAccumState {
     // AMP_HESS_MOE_SUBSET_FULL (HESSDOWN): full fp32 Gram of the selected experts only, fed through per-expert row buffers
     std::vector<int32_t>  subset_ids;          // ascending ORIGINAL expert ids
     std::vector<int32_t>  subset_slot_of;      // [E] -> slot in subset_ids, -1 = not selected
-    std::vector<float>    subset_triu_f32;     // n_sel * K*(K+1)/2 (sums until normalisation)
+    std::vector<float>    subset_triu_f32;     // n_sel * K*(K+1)/2 (FP32 fallback when RAM tight or AMP_HESSDOWN_FP32=1)
+    std::vector<double>   subset_triu_f64;     // n_sel * K*(K+1)/2 (exact FP64 accumulator when RAM permits)
+    bool                  subset_use_f64 = false;
     std::vector<float>    subset_buf;          // n_sel * buf_rows * K pending rows
     std::vector<int64_t>  subset_buf_n;        // [n_sel] rows pending per slot (int64: saved in the checkpoint's diag slot)
     int32_t               subset_buf_rows = 0;
@@ -1639,9 +1641,29 @@ static bool probe_resolve_callback(struct ggml_tensor * t, bool ask, void * user
     return false; // Zero mid-graph syncs!
 }
 
-static uint64_t subset_acc_bytes(const HessAccumState & g) {
-    const uint64_t per = hd_bytes_per_expert(g.K) + (uint64_t) g.subset_buf_rows * (uint64_t) g.K * sizeof(float) + sizeof(int64_t) + sizeof(int32_t);
+static uint64_t subset_acc_bytes(const HessAccumState & g, bool use_f64) {
+    const uint64_t gram_b = hd_bytes_per_expert(g.K) * (use_f64 ? 2ull : 1ull);
+    const uint64_t per = gram_b + (uint64_t) g.subset_buf_rows * (uint64_t) g.K * sizeof(float) + sizeof(int64_t) + sizeof(int32_t);
     return per * g.subset_ids.size() + (uint64_t) g.n_experts * (sizeof(uint64_t) + sizeof(int32_t));
+}
+
+static uint64_t subset_acc_bytes(const HessAccumState & g) {
+    return subset_acc_bytes(g, g.subset_use_f64);
+}
+
+static const char * amp_find_chat_marker(const std::string & text) {
+    static const char * const k_markers[] = {
+        "<|im_start|>",
+        "<|start_header_id|>",
+        "[INST]",
+        "<|user|>",
+        "\"role\": \"user\"",
+        "\"role\":\"user\"",
+    };
+    for (const char * m : k_markers) {
+        if (text.find(m) != std::string::npos) return m;
+    }
+    return nullptr;
 }
 
 static size_t group_acc_bytes(const HessAccumState & g) {
@@ -1662,13 +1684,15 @@ static size_t group_acc_bytes(const HessAccumState & g) {
     }
 }
 
-// HESSDOWN: fold the pending rows of one selected expert (or all of them) into its fp32 Gram.
+// HESSDOWN: fold the pending rows of one selected expert (or all of them) into its FP64 (or FP32 fallback) Gram.
 static bool subset_flush_slot(HessAccumState & g, size_t slot, int n_threads) {
     const int64_t n = g.subset_buf_n[slot];
     if (n <= 0) return true;
     const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
-    const bool ok = hd_rank_update_f32(g.subset_triu_f32.data() + slot * n_tri, g.K,
-                                       g.subset_buf.data() + slot * (size_t) g.subset_buf_rows * (size_t) g.K, n, n_threads);
+    const float * rows = g.subset_buf.data() + slot * (size_t) g.subset_buf_rows * (size_t) g.K;
+    const bool ok = g.subset_use_f64
+        ? amp_cal_cpu_syrk_upper(rows, g.K, n, g.K, g.subset_triu_f64.data() + slot * n_tri, nullptr, n_threads)
+        : hd_rank_update_f32(g.subset_triu_f32.data() + slot * n_tri, g.K, rows, n, n_threads);
     g.subset_buf_n[slot] = 0;
     return ok;
 }
@@ -2930,9 +2954,14 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(bflags);
     const char * no_chat_ck = std::getenv("AMP_CAL_NO_CHAT_MIX");
     const uint8_t no_chat_b = (no_chat_ck && std::strcmp(no_chat_ck, "1") == 0) ? 1u : 0u;
+    const char * force_chat_ck = std::getenv("AMP_CAL_FORCE_CHAT_MIX");
+    const uint8_t force_chat_b = (force_chat_ck && std::strcmp(force_chat_ck, "1") == 0) ? 1u : 0u;
     s.update_pod(no_chat_b); // P1-2: include AMP_CAL_NO_CHAT_MIX in calibration cache key
     if (!no_chat_b) {
         s.update_str("chat20-cap-262k-524k"); // invalidate pre-v0.9.6 64K-capped native-chat caches
+    }
+    if (force_chat_b) {
+        s.update_str("force-chat-mix-1");
     }
     const uint32_t pm = (uint32_t) opts.probe_metric;
     s.update_pod(pm);
@@ -3807,11 +3836,21 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         // Default balanced 80/20 calibration mix: when using an external raw-text corpus on a chat-templated model,
         // interleave ~20% generic model-native chat/tool-calling turns rendered via the model's OWN chat_template
-        // (zero benchmark prompts; AMP_CAL_NO_CHAT_MIX=1 disables).
-        const char * no_chat_env = std::getenv("AMP_CAL_NO_CHAT_MIX");
+        // (zero benchmark prompts; AMP_CAL_NO_CHAT_MIX=1 disables, AMP_CAL_FORCE_CHAT_MIX=1 forces even if --file
+        // already contains chat markers).
+        const char * no_chat_env    = std::getenv("AMP_CAL_NO_CHAT_MIX");
+        const char * force_chat_env = std::getenv("AMP_CAL_FORCE_CHAT_MIX");
+        const bool no_chat_flag     = (no_chat_env && std::strcmp(no_chat_env, "1") == 0);
+        const bool force_chat_flag  = (force_chat_env && std::strcmp(force_chat_env, "1") == 0);
+        const char * chat_marker    = (!no_chat_flag && !force_chat_flag) ? amp_find_chat_marker(calib_text) : nullptr;
+        if (chat_marker) {
+            printf("[llama-amp-cal] Chat-template markers detected in --file ('%s'); skipping built-in synthetic chat-mix (set AMP_CAL_FORCE_CHAT_MIX=1 to override)\n",
+                   chat_marker);
+            fflush(stdout);
+        }
         const bool want_builtin_chat = !opts.tmask && !opts.legacy_mix && opts.n_tokens >= 16384 &&
                                        chat_tmpl && chat_tmpl[0] &&
-                                       !(no_chat_env && std::strcmp(no_chat_env, "1") == 0);
+                                       !no_chat_flag && (force_chat_flag || !chat_marker);
         if (want_builtin_chat && !short_docs.empty()) {
             const bool is_moe_chat = amp_model_has_routed_experts(model);
             const int64_t chat_tok_cap = is_moe_chat ? 524288 : 262144; // 20% share: up to 262,144 dense / 524,288 MoE
@@ -4364,6 +4403,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 g.kind = AMP_HESS_MOE_SUBSET_FULL;
                 g.subset_ids = hit->second;
                 g.subset_buf_rows = opts.hessdown_buf_rows;
+                const char * hd_fp32_env = std::getenv("AMP_HESSDOWN_FP32");
+                g.subset_use_f64 = !(hd_fp32_env && std::strcmp(hd_fp32_env, "1") == 0);
                 const uint64_t bytes = subset_acc_bytes(g);
                 if (bytes > SIZE_MAX - total_acc_bytes) {
                     llama_model_free(model);
@@ -4570,6 +4611,50 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
     }
 
+    // HESSDOWN FP64->FP32 fallback if FP64 subset accumulators exceed host RAM budget (or on resume of an FP32 ckpt).
+    if (hessdown && resuming) {
+        size_t f64_cnt = 0, f32_cnt = 0;
+        for (size_t gi = 0; gi < cb_ctx.groups.size(); ++gi) {
+            auto & g = cb_ctx.groups[gi];
+            if (g.kind != AMP_HESS_MOE_SUBSET_FULL) continue;
+            const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
+            const uint64_t f32_elems = (uint64_t) g.subset_ids.size() * (uint64_t) n_tri;
+            if (ck_in.groups[gi].n_etriu == f32_elems) {
+                g.subset_use_f64 = false;
+                ++f32_cnt;
+            } else if (ck_in.groups[gi].n_etriu == f32_elems * 2ull) {
+                g.subset_use_f64 = true;
+                ++f64_cnt;
+            }
+        }
+        total_acc_bytes = 0;
+        for (const auto & g : cb_ctx.groups) total_acc_bytes += group_acc_bytes(g);
+        if (f32_cnt > 0 || f64_cnt > 0) {
+            printf("[llama-amp-cal] HESSDOWN resume precision: %zu FP64 group(s), %zu FP32 group(s)\n", f64_cnt, f32_cnt);
+        }
+    } else if (hessdown && total_acc_bytes > (size_t) ram_budget) {
+        size_t downgraded_hd = 0;
+        for (auto & g : cb_ctx.groups) {
+            if (g.kind != AMP_HESS_MOE_SUBSET_FULL || !g.subset_use_f64) continue;
+            const size_t old_b = (size_t) subset_acc_bytes(g, true);
+            const size_t new_b = (size_t) subset_acc_bytes(g, false);
+            g.subset_use_f64 = false;
+            total_acc_bytes = (total_acc_bytes >= old_b) ? (total_acc_bytes - old_b + new_b) : new_b;
+            ++downgraded_hd;
+        }
+        if (downgraded_hd > 0) {
+            printf("[llama-amp-cal] WARNING: HESSDOWN FP64 accumulators exceeded RAM budget (%.2f GiB); fell back to FP32 on %zu group(s) -> %.2f GiB\n",
+                   (double) ram_budget / (1024.0 * 1024.0 * 1024.0), downgraded_hd, (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+    } else if (hessdown) {
+        size_t f64_cnt = 0;
+        for (const auto & g : cb_ctx.groups) if (g.kind == AMP_HESS_MOE_SUBSET_FULL && g.subset_use_f64) ++f64_cnt;
+        if (f64_cnt > 0) {
+            printf("[llama-amp-cal] HESSDOWN accumulator precision: exact FP64 on %zu group(s) (%.2f GiB / budget %.2f GiB; AMP_HESSDOWN_FP32=1 reverts to FP32)\n",
+                   f64_cnt, (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0), (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
     if (opts.max_acc_ram_gib > 0.0 && (uint64_t) total_acc_bytes > ram_budget) {
         llama_model_free(model);
         sum.error_msg = "Pass 1 accumulators require " +
@@ -4622,7 +4707,13 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             g.expert_counts.assign((size_t) g.n_experts, 0u);
             g.subset_slot_of.assign((size_t) g.n_experts, -1);
             for (size_t si = 0; si < g.subset_ids.size(); ++si) g.subset_slot_of[(size_t) g.subset_ids[si]] = (int32_t) si;
-            g.subset_triu_f32.assign(g.subset_ids.size() * n_tri, 0.0f);
+            if (g.subset_use_f64) {
+                g.subset_triu_f64.assign(g.subset_ids.size() * n_tri, 0.0);
+                g.subset_triu_f32.clear();
+            } else {
+                g.subset_triu_f32.assign(g.subset_ids.size() * n_tri, 0.0f);
+                g.subset_triu_f64.clear();
+            }
             g.subset_buf.assign(g.subset_ids.size() * (size_t) g.subset_buf_rows * (size_t) g.K, 0.0f);
             g.subset_buf_n.assign(g.subset_ids.size(), 0);
         }
@@ -4646,8 +4737,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 sp.push_back({ g.diag_f64.data(),         g.diag_f64.size()         * 8ull });
             }
             sp.push_back({ g.expert_counts.data(),    g.expert_counts.size()    * 8ull });
-            if (g.kind == AMP_HESS_MOE_SUBSET_FULL) sp.push_back({ g.subset_triu_f32.data(), g.subset_triu_f32.size() * 4ull });   // fp32 (CkptHeader::payload_bytes knows)
-            else                                    sp.push_back({ g.expert_triu_f64.data(), g.expert_triu_f64.size() * 8ull });
+            if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
+                if (g.subset_use_f64) sp.push_back({ g.subset_triu_f64.data(), g.subset_triu_f64.size() * 8ull }); // stored as 2x f32 count in CkptHeader
+                else                  sp.push_back({ g.subset_triu_f32.data(), g.subset_triu_f32.size() * 4ull });
+            } else {
+                sp.push_back({ g.expert_triu_f64.data(), g.expert_triu_f64.size() * 8ull });
+            }
             sp.push_back({ w  ? w->data()  : nullptr, w  ? w->size()  * 8ull : 0ull });
             sp.push_back({ w2 ? w2->data() : nullptr, w2 ? w2->size() * 8ull : 0ull });
         }
@@ -4667,8 +4762,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             const size_t nw  = (gi < cb_ctx.group_expert_w_sums.size())  ? cb_ctx.group_expert_w_sums[gi].size()  : 0u;
             const size_t nw2 = (gi < cb_ctx.group_expert_w2_sums.size()) ? cb_ctx.group_expert_w2_sums[gi].size() : 0u;
             const bool k5 = g.kind == AMP_HESS_MOE_SUBSET_FULL;
+            const uint64_t exp_etriu = k5 ? (g.subset_use_f64 ? g.subset_triu_f64.size() * 2ull : g.subset_triu_f32.size()) : g.expert_triu_f64.size();
             if (c.n_triu != (k5 ? g.subset_buf.size() : g.shared_triu_f64.size()) || c.n_diag != (k5 ? g.subset_buf_n.size() : g.diag_f64.size()) || c.n_counts != g.expert_counts.size() ||
-                c.n_etriu != (g.kind == AMP_HESS_MOE_SUBSET_FULL ? g.subset_triu_f32.size() : g.expert_triu_f64.size()) || c.n_w != nw || c.n_w2 != nw2) why = "group " + std::to_string(gi) + " ('" + g.rep_name + "') array sizes differ";
+                c.n_etriu != exp_etriu || c.n_w != nw || c.n_w2 != nw2) why = "group " + std::to_string(gi) + " ('" + g.rep_name + "') array sizes differ";
         }
         if (why.empty()) {
             // gate layers are created empty here and sized from the checkpoint; the payload loader then fills them
@@ -5025,7 +5121,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             if (g.kind != AMP_HESS_NONE) {
                 const bool k5 = g.kind == AMP_HESS_MOE_SUBSET_FULL;
                 c.n_triu = k5 ? g.subset_buf.size() : g.shared_triu_f64.size(); c.n_diag = k5 ? g.subset_buf_n.size() : g.diag_f64.size(); c.n_counts = g.expert_counts.size();
-                c.n_etriu = (g.kind == AMP_HESS_MOE_SUBSET_FULL) ? g.subset_triu_f32.size() : g.expert_triu_f64.size();
+                c.n_etriu = (g.kind == AMP_HESS_MOE_SUBSET_FULL) ? (g.subset_use_f64 ? g.subset_triu_f64.size() * 2ull : g.subset_triu_f32.size()) : g.expert_triu_f64.size();
                 c.n_w  = (gi < cb_ctx.group_expert_w_sums.size())  ? cb_ctx.group_expert_w_sums[gi].size()  : 0u;
                 c.n_w2 = (gi < cb_ctx.group_expert_w2_sums.size()) ? cb_ctx.group_expert_w2_sums[gi].size() : 0u;
             }
@@ -5711,9 +5807,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             for (size_t si = 0; si < g.subset_ids.size(); ++si) {
                 const double denom = expert_denom(g.subset_ids[si]);
                 if (denom <= 0.0) continue;   // never routed: stays zero, counts say 0, readers refuse it
-                const float inv = (float) (1.0 / denom);
-                float * et = g.subset_triu_f32.data() + si * n_tri;
-                for (size_t i = 0; i < n_tri; ++i) et[i] *= inv;
+                if (g.subset_use_f64) {
+                    const double inv = 1.0 / denom;
+                    double * et = g.subset_triu_f64.data() + si * n_tri;
+                    for (size_t i = 0; i < n_tri; ++i) et[i] *= inv;
+                } else {
+                    const float inv = (float) (1.0 / denom);
+                    float * et = g.subset_triu_f32.data() + si * n_tri;
+                    for (size_t i = 0; i < n_tri; ++i) et[i] *= inv;
+                }
             }
             g.subset_buf.clear(); g.subset_buf.shrink_to_fit();
         }
@@ -6770,8 +6872,16 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             }
         }
         if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
-            out_g.subset_ids      = g.subset_ids;
-            out_g.expert_triu_f32 = std::move(g.subset_triu_f32);
+            out_g.subset_ids = g.subset_ids;
+            if (g.subset_use_f64) {
+                out_g.expert_triu_f32.resize(g.subset_triu_f64.size());
+                for (size_t i = 0; i < g.subset_triu_f64.size(); ++i) {
+                    out_g.expert_triu_f32[i] = (float) g.subset_triu_f64[i];
+                }
+                g.subset_triu_f64.clear(); g.subset_triu_f64.shrink_to_fit();
+            } else {
+                out_g.expert_triu_f32 = std::move(g.subset_triu_f32);
+            }
         }
 
         if (!writer.write_hess_group(out_g, &io_err)) {
