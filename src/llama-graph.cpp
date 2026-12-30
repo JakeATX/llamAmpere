@@ -1784,6 +1784,14 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
         res &= sj_kvarn_n_kv_streams == mctx->get_base()->get_sj_kvarn_n_kv_streams();
     }
 
+    for (int h = 0; h < 2; ++h) {
+        if (sj_src_desc[h][0]) {
+            const auto * half = h ? mctx->get_swa() : mctx->get_base();
+            res &= sj_src_n_kv_streams[h] == half->get_sj_kvarn_n_kv_streams();
+            res &= sj_src_streams[h]      == half->get_active_streams();
+        }
+    }
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (plain_base_lsa) {
         plain_base_lsa->mctx = mctx->get_base();
@@ -12191,7 +12199,8 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_tensor * desc = inp->sj_src_desc[is_swa ? 1 : 0][tier];
         GGML_ASSERT(desc != nullptr && (q_cur->ne[0] == 256 || q_cur->ne[0] == 512));
         // SJSWAPLAIN: the sliding-window half reads the main SWA rows as a plain FA node too (same rule as the main model)
-        const bool swa_plain = is_swa && sj_src->is_sj_kvarn_swa() && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
+        const auto & n_kv_streams = inp->sj_src_n_kv_streams[is_swa ? 1 : 0];
+        const bool swa_plain = is_swa && n_kv_streams.size() <= 1 && sj_src->is_sj_kvarn_swa() && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
                 kq_mask && kq_mask->type == GGML_TYPE_F16 && gctx.cparams.flash_attn && llm_sj_swa_plain_enabled(UINT32_MAX) && /* no arc for the drafter */
                 llm_sj_swa_plain_type_ok(sj_src->type_k(), sj_src->type_v());
         const bool fused_rot = !swa_plain && sj_src->get_sj_kvarn().body_type != GGML_TYPE_TURBO4_0 &&
@@ -12209,6 +12218,8 @@ static ggml_tensor * build_attn_iswa_impl(
         gctx.sj_kvarn_pending.bits_v    = (int32_t) bits_v;
         gctx.sj_kvarn_pending.fused_rot = fused_rot;
         gctx.sj_kvarn_pending.n_kv      = mctx_cur->get_n_kv();
+        gctx.sj_kvarn_pending.n_kv_streams = &n_kv_streams;
+        gctx.sj_kvarn_pending.stream_ids   = &inp->sj_src_streams[is_swa ? 1 : 0];
         GGML_ASSERT(gctx.sj_kvarn_pending.body != nullptr);
         ggml_tensor * k_sj = mctx_cur->get_k(ctx0, il);
         ggml_tensor * v_sj = mctx_cur->get_v(ctx0, il);
@@ -12622,6 +12633,8 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         if (const auto * src = (h ? mctx_cur->get_swa() : mctx_cur->get_base())->get_sj_src()) {
             GGML_ASSERT(cparams.flash_attn && "SJMTP: SJ-KVaRN needs flash attention");
             inp->sj_src_desc[h][0] = src->build_input_sj_kvarn_desc(ctx0, ubatch);
+            inp->sj_src_n_kv_streams[h] = (h ? mctx_cur->get_swa() : mctx_cur->get_base())->get_sj_kvarn_n_kv_streams();
+            inp->sj_src_streams[h]      = (h ? mctx_cur->get_swa() : mctx_cur->get_base())->get_active_streams();
             if (src->has_sj_kvarn_edge_tier()) {
                 inp->sj_src_desc[h][1] = src->build_input_sj_kvarn_desc(ctx0, ubatch);
             }

@@ -148,10 +148,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         const bool other_sj = o && (o->get_base()->is_sj_kvarn() || o->get_swa()->is_sj_kvarn());
         static const bool sjmtp = [] { const char * e = getenv("LLAMA_SJMTP"); return e == nullptr || atoi(e) != 0; }();
         if (other_sj && sjmtp) {
-            if (n_seq_max != 1 || o->get_base()->get_n_stream() != 1 || o->get_swa()->get_n_stream() != 1 ||
+            // one stream per sequence on both sides: a drafter row of sequence s reads stream s, its descriptor row and its group table
+            if ((unified && n_seq_max != 1) || o->get_base()->get_n_stream() != n_seq_max || o->get_swa()->get_n_stream() != n_seq_max ||
                     o->get_swa_mid() != nullptr) {
                 throw std::runtime_error("SJ-KVaRN: a drafter that shares the main model's KV cache (Gemma 4 assistant/MTP) "
-                        "supports one sequence only (-np 1), or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
+                        "needs as many sequences as the main model, or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
             }
             // LLAMA_TSPLIT_SJKV_HEADS: a head-split main cache holds only this device's KV heads (sink + ring rows, body
             // records, descriptor head count), so the drafter must run each shared layer's attention on the same heads:
@@ -161,6 +162,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             if (o->get_base()->has_sj_kvarn_mixed_split() || o->get_swa()->has_sj_kvarn_mixed_split()) {
                 throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: shared-KV drafter is not supported over a mixed-split "
                         "SJ-KVaRN cache; set LLAMA_TSPLIT_SJKV_HEADS=0 to run replicated");
+            }
+            if ((hkv_base != 0 || hkv_swa != 0) && n_seq_max != 1) {
+                throw std::runtime_error("LLAMA_TSPLIT_SJKV_HEADS: a drafter that shares the main model's head-split SJ-KVaRN cache "
+                        "supports one sequence only (-np 1), or use a plain KV cache (e.g. -ctk q8_0 -ctv q8_0)");
             }
             if (hkv_base != 0 || hkv_swa != 0) {
                 // every way out is a named error: an unsplit, un-offloaded (-ngld 0 / partial -ngld), overridden (-ot) or

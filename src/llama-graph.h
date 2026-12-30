@@ -908,6 +908,10 @@ public:
     const llama_kv_cache_iswa_context * mctx;
 
     bool tree1seq_live = false; // TREE1SEQ: live tree ubatch (keeps chain and tree graphs distinct)
+
+    // SJMTP (sj_src_desc) with several sequences: the attended length and the number of each stream of the ubatch, per half (else empty)
+    std::vector<uint32_t> sj_src_n_kv_streams[2];
+    std::vector<uint32_t> sj_src_streams[2];
 };
 
 // Layers that read the cache of earlier layers write nothing into it: behind the last layer that writes, only the output rows of a batch are of use.

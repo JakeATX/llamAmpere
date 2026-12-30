@@ -2029,6 +2029,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         cparams.kv_unified = false;
         LLAMA_LOG_INFO("%s: SJ-KVaRN with kv_unified: per-sequence streams over one shared record pool\n", __func__);
     }
+    // a drafter without K/V of its own reads the cells of such a cache: it has the streams of that cache as well
+    const bool sj_kvarn_shared_cells = model.arch == LLM_ARCH_GEMMA4_ASSISTANT && cparams.kv_unified && params.n_seq_max > 1 &&
+        cparams.ctx_other != nullptr && !cparams.ctx_other->get_cparams().kv_unified;
+    if (sj_kvarn_shared_cells) {
+        cparams.kv_unified = false;
+    }
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -2046,7 +2052,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
-    if (cparams.kv_unified || sj_kvarn_shared_pool) {
+    if (cparams.kv_unified || sj_kvarn_shared_pool || sj_kvarn_shared_cells) {
         cparams.n_ctx_seq = cparams.n_ctx;
     } else {
         cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;

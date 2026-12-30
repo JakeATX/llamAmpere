@@ -15181,14 +15181,14 @@ const llama_kv_cache * llama_kv_cache_context::get_sj_src() const {
 }
 
 void llama_kv_cache_context::set_input_sj_src_desc(ggml_tensor * dst, const llama_ubatch * ubatch, int tier) const {
-    // one stream (the iswa ctor refuses more): the drafter's slot (its query cells) addresses the source's stream 0
+    // the drafter has the streams of the source (iswa ctor): its slot (query cells) names the source's streams
     GGML_UNUSED(ubatch); // its positions go with the drafter's window, not with that of the source: no arc ([SWA_ARC])
     kv->get_sj_src()->set_input_sj_kvarn_desc(dst, nullptr, sinfos[i_cur], tier);
 }
 
 std::vector<uint32_t> llama_kv_cache_context::get_sj_kvarn_n_kv_streams() const {
     std::vector<uint32_t> res;
-    if (!kv->is_sj_kvarn() || kv->get_n_stream() == 1) {
+    if ((!kv->is_sj_kvarn() && kv->get_sj_src() == nullptr) || kv->get_n_stream() == 1) {
         return res;
     }
     const auto & sinfo = sinfos[i_cur];
