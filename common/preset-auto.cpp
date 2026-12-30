@@ -2,7 +2,9 @@
 
 #include "arch-defaults.h"
 #include "common.h"
+#include "fit.h"
 #include "preset.h"
+#include "log.h"
 
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -13,6 +15,11 @@
 #include <map>
 #include <filesystem>
 #include <stdexcept>
+#include <memory>
+#ifndef _WIN32
+#include <unistd.h>
+extern char ** environ; // not in a macOS header
+#endif
 
 static std::vector<size_t> & test_gpu_mib() {
     static std::vector<size_t> mib;
@@ -153,14 +160,94 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
     return name;
 }
 
-std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why, bool one_card) {
+std::string common_card_preset_small_moe(const common_card_preset_auto_input & in, std::string & why) {
+    // one card below the 16 GB class (there is no 16ink to take for a 16 GB card)
+    if ((in.arch != "inkling2" && in.arch != "inkling2_loop") || in.gpu_mib.size() != 1 || in.gpu_mib[0] >= 15616) {
+        return {};
+    }
+    try {
+        return common_card_preset_auto_resolve(in, why);
+    } catch (const std::invalid_argument &) {
+        return {};
+    }
+}
+
+bool common_small_moe_harmless(const std::string & arg) {
+    static const char * const harmless[] = {
+        "--model", "--host", "--port", "--api-key", "--api-key-file", "--alias", "--api-prefix", "--path", "--timeout",
+        "--threads", "--threads-batch", "--threads-http", "--metrics", "--slots", "--webui", "--jinja",
+        "--chat-template", "--chat-template-file", "--chat-template-kwargs", "--reasoning", "--reasoning-format",
+        "--temp", "--temperature", "--top-k", "--top-p", "--min-p", "--seed", "--predict", "--n-predict",
+        "--repeat-penalty", "--presence-penalty", "--frequency-penalty", "--prompt", "--file", "--color",
+        "--verbose", "--verbosity", "--log-verbosity", "--log-file", "--log-colors", "--log-disable", "--log-prefix",
+        "--log-timestamps", "--cache-disk", "--no-cache-disk", "--cache-disk-limit", "--cache-disk-path", "--perf", "--no-perf",
+    };
+    return std::find(std::begin(harmless), std::end(harmless), arg) != std::end(harmless);
+}
+
+std::vector<std::string> common_small_moe_environment() {
+#if defined(_WIN32)
+    char ** block = _environ;
+#else
+    char ** block = environ;
+#endif
+    std::vector<std::string> env;
+    for (char ** e = block; e && *e; ++e) {
+        env.emplace_back(*e);
+    }
+    return env;
+}
+
+std::string common_small_moe_env_blocker(const std::vector<std::string> & env, const std::vector<std::string> & option_envs) {
+    for (const auto & entry : env) {
+        const std::string name = entry.substr(0, entry.find('='));
+        if ((name.compare(0, 6, "LLAMA_") != 0 && name.compare(0, 5, "GGML_") != 0) ||
+                name == "LLAMA_SMALL_CARD_MOE_PRESET" || name == "GGML_CUDA_VRAM_CAP_MIB" /* the card's size */ ||
+                name.compare(0, 9, "LLAMA_LOG") == 0 ||
+                std::find(option_envs.begin(), option_envs.end(), name) != option_envs.end()) {
+            continue; // an option's own variable is judged as that option
+        }
+        return name;
+    }
+    return {};
+}
+
+void common_small_moe_load(common_params & params, const std::function<bool(const common_params &)> & fits,
+        const std::function<bool(common_params &)> & load) {
+    const std::shared_ptr<common_params> today = params.card_preset_today;
+    const std::string name = params.card_preset;
+    const std::vector<std::string> preset_env = params.card_preset_env_added;
+    common_fit_env_snapshot fit_env; // what a fit and a load that then fails leave behind
+    fit_env.save();
+    common_card_preset_apply_env(params);
+    std::string why = "it does not fit with its memory margin";
+    try {
+        if (fits(params)) {
+            if (load(params)) {
+                return;
+            }
+            why = "the model or its context could not be created";
+        }
+    } catch (const std::exception & e) {
+        why = e.what();
+    }
+    LOG_WRN("the %s preset is not used (%s): starting without it\n", name.c_str(), why.c_str());
+    fit_env.restore();
+    common_fit_set_elastic_keep_mib(common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB"));
+    for (const auto & var : preset_env) {
+        common_set_env(var, "");
+    }
+    params = *today;
+    load(params);
+}
+
+static common_card_preset_auto_input common_card_preset_auto_read(const std::string & model_path, const std::string & devices) {
     std::error_code ec;
     if (model_path.empty() || !std::filesystem::is_regular_file(model_path, ec)) {
         throw std::invalid_argument("--preset auto needs a local model file (-m FILE) to read its architecture; "
                                     "with a download (-hf) name the card preset yourself, e.g. --preset 24dense");
     }
     common_card_preset_auto_input in;
-    in.one_card   = one_card;
     in.model_path = model_path;
     in.table_on   = common_arch_defaults_enabled();
     {
@@ -208,5 +295,19 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
             add_dev(ggml_backend_dev_get(i));
         }
     }
+    return in;
+}
+
+std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why, bool one_card) {
+    common_card_preset_auto_input in = common_card_preset_auto_read(model_path, devices);
+    in.one_card = one_card;
     return common_card_preset_auto_resolve(in, why);
+}
+
+std::string common_card_preset_small_moe(const std::string & model_path, std::string & why) {
+    try {
+        return common_card_preset_small_moe(common_card_preset_auto_read(model_path, ""), why);
+    } catch (const std::invalid_argument &) {
+        return {};
+    }
 }

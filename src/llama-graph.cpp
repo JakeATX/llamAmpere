@@ -14551,7 +14551,7 @@ ggml_tensor * llm_graph_context::build_attn_rel_chunked(
         // run. A one-visit graph (INKB1) and the first full-attention layer of a graph make that view fresh.
         // Port: LLAMA_INKMASK_ORDER=1 the new order, 0 the old order; unset follows LLAMA_INK_B1 (part of the gated
         // layer-major config), so with INKB1 off the graph is the cand base's.
-        static const bool mask_first = [] {
+        const bool mask_first = [] {
             const char * e = getenv("LLAMA_INKMASK_ORDER");
             if (e && *e) {
                 return atoi(e) != 0;
