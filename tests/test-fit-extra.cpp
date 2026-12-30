@@ -1464,6 +1464,8 @@ static void test_vram_fit_floor_own_card() {
 #endif
 
 static void test_vram_fit_floor() {
+    expect(!common_fit_display_card_on(nullptr) && !common_fit_display_card_on("") && !common_fit_display_card_on("0") && common_fit_display_card_on("1"),
+            "every output of the machine counts unless LLAMA_FIT_DISPLAY_CARD=1");
 #if !defined(_WIN32)
     test_vram_fit_floor_own_card();
 #endif

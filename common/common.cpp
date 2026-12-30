@@ -1739,9 +1739,9 @@ static std::vector<ggml_backend_dev_t> common_fit_cards(const common_params & pa
     return cards;
 }
 
-// What stays free on a card at least: more with a screen on it. A screen on another card (often the one of the board) does not
-// count, LLAMA_FIT_DISPLAY_CARD=0 counts every output as before. The KV tier reads its answer once for the whole process, so it
-// gets the one for all cards of the machine: several models in one process can be on different cards.
+// What stays free on a card at least: more with a screen on it. LLAMA_FIT_DISPLAY_CARD=1 (default 0): a screen on another card (often
+// the one of the board) does not count, otherwise every output of the machine does. The KV tier reads its answer once for the whole
+// process, so it gets the one for all cards of the machine then: several models in one process can be on different cards.
 static size_t common_fit_detect_floor(const common_params & params) {
     const bool session = !common_get_env("DISPLAY").empty() || !common_get_env("WAYLAND_DISPLAY").empty();
 #if defined(__linux__)
@@ -1749,8 +1749,7 @@ static size_t common_fit_detect_floor(const common_params & params) {
 #else
     const std::string drm_root;
 #endif
-    const char * sw = std::getenv("LLAMA_FIT_DISPLAY_CARD");
-    if (sw != nullptr && sw[0] != '\0' ? std::atoi(sw) == 0 : ggml_defaults_legacy()) {
+    if (!common_fit_display_card_on(std::getenv("LLAMA_FIT_DISPLAY_CARD"))) {
         return common_fit_vram_floor_detect(drm_root, session);
     }
     const auto   cards = common_fit_card_addresses(common_fit_cards(params));

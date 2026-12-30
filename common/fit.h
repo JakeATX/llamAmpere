@@ -42,6 +42,7 @@ size_t common_fit_vram_margin_auto(size_t floor);    // what the fit keeps free 
 // driver says (display_active: 1 = in use for a screen, 0 = not, -1 = can't tell). Can't tell = the floor for a screen. No addresses: every output counts.
 size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session,
         const std::vector<std::string> & gpus = {}, const std::function<int(const std::string &)> & display_active = {});
+bool common_fit_display_card_on(const char * value); // LLAMA_FIT_DISPLAY_CARD: only a screen on the model's own cards counts
 int common_gpu_display_active(const std::string & pci); // the driver's answer (NVML), asked once per card
 struct common_params;
 std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);

@@ -136,6 +136,10 @@ size_t common_fit_vram_margin_auto(size_t floor) {
     return std::max(floor, size_t(500) << 20);
 }
 
+bool common_fit_display_card_on(const char * value) {
+    return value != nullptr && std::atoi(value) != 0;
+}
+
 // "0000:0a:00.0" for every way to write a PCI address, "" if it is none
 static std::string common_pci_address(const std::string & text) {
     unsigned domain = 0, bus = 0, dev = 0, fn = 0;
