@@ -524,6 +524,10 @@ static void test_small_moe_preset(void) {
         assert(keyed.api_keys == std::vector<std::string>{"secret-key"});
         assert(keyed.card_preset_today && keyed.card_preset_today->card_preset.empty());
         assert(keyed.card_preset_today->api_keys == keyed.api_keys);
+        common_params back = *keyed.card_preset_today; // as the server does once -hf has named its file
+        back.model.path = model;
+        common_ink_kv44_default(back);
+        assert(back.sj_kvarn_bits_k == 4 && back.sj_kvarn_bits_v == 4);
         if (how[0] == "-hf") {
             assert(keyed.model.path.empty() && keyed.model.hf_repo == "user/inkling");
         }

@@ -572,7 +572,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 // why. Applied here, once the model path is final and before anything reads the KV settings, so the default run is the
 // same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at the default F16, no SJ-KVaRN bits are set and flash
 // attention is not off. LLAMA_INK_KV44=0 (or LLAMA_DEFAULTS=legacy) = the plain F16 cache.
-static void common_ink_kv44_default(common_params & params) {
+void common_ink_kv44_default(common_params & params) {
     // would this start have taken SJ-KVaRN 4/4 without the cache type / -fa arguments? Asked on a copy, which logs nothing;
     // a preset's own cache types are not the user's, and an SJ-KVaRN cache the user chose (any bits) is not a loss
     const bool fa_off = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -1462,7 +1462,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         // the cards are counted only for a start with nothing of the user's on placement or memory
         std::string why;
         std::string file = params.model.path;
-        if (set_by_user.empty() && file.empty()) {
+        if (set_by_user.empty() && file.empty() && common_small_moe_card()) {
             // -hf: the rule reads the model file, so resolve (download) it now, on a copy; a later download finds it
             file = common_card_preset_test_hf_file();
             if (file.empty()) {

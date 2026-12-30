@@ -22,6 +22,8 @@
 extern char ** environ; // not in a macOS header
 #endif
 
+static void count_cards(common_card_preset_auto_input & in, const std::string & devices, bool cuda_only);
+
 static std::vector<size_t> & test_gpu_mib() {
     static std::vector<size_t> mib;
     return mib;
@@ -203,6 +205,12 @@ const std::string & common_card_preset_test_hf_file() {
     return test_hf_file();
 }
 
+bool common_small_moe_card() {
+    common_card_preset_auto_input in;
+    count_cards(in, "", true);
+    return in.gpu_mib.size() == 1 && in.gpu_mib[0] < 15616;
+}
+
 std::vector<std::string> common_small_moe_environment() {
 #if defined(_WIN32)
     char ** block = _environ;
@@ -259,6 +267,45 @@ void common_small_moe_load(common_params & params, const std::function<bool(cons
     load(params);
 }
 
+// the cards of this run into in.gpu_mib (those `devices` names, else every one); a preset nobody named is for CUDA cards
+static void count_cards(common_card_preset_auto_input & in, const std::string & devices, bool cuda_only) {
+    ggml_backend_load_all();
+    const char * cap_env = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
+    const size_t cap = cap_env && std::atoll(cap_env) > 0 ? (size_t) std::atoll(cap_env) : 0;
+    auto add_dev = [&](ggml_backend_dev_t dev) {
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return;
+        }
+        // a preset nobody named is taken for CUDA cards only
+        if (cuda_only && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+            return;
+        }
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        const size_t mib = total >> 20;
+        in.gpu_mib.push_back(cap ? std::min(cap, mib) : mib);
+    };
+    in.device_given = !devices.empty();
+    if (!test_gpu_mib().empty()) {
+        in.gpu_mib = test_gpu_mib();
+    } else if (in.device_given) {
+        for (const auto & name : string_split<std::string>(devices, ',')) {
+            if (name == "none") {
+                continue; // no GPU: the resolver says so
+            }
+            auto * dev = ggml_backend_dev_by_name(name.c_str());
+            if (!dev) {
+                throw std::invalid_argument("--preset auto: unknown device '" + name + "' in --device (see --list-devices)");
+            }
+            add_dev(dev);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            add_dev(ggml_backend_dev_get(i));
+        }
+    }
+}
+
 // `only_arch`: cards are counted only for these architectures (null = for every one)
 static common_card_preset_auto_input common_card_preset_auto_read(const std::string & model_path, const std::string & devices,
         bool (*only_arch)(const std::string &) = nullptr) {
@@ -287,41 +334,7 @@ static common_card_preset_auto_input common_card_preset_auto_read(const std::str
     if (only_arch && !only_arch(in.arch)) {
         return in; // no device is touched for a model the caller has nothing for
     }
-    ggml_backend_load_all();
-    const char * cap_env = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
-    const size_t cap = cap_env && std::atoll(cap_env) > 0 ? (size_t) std::atoll(cap_env) : 0;
-    auto add_dev = [&](ggml_backend_dev_t dev) {
-        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-            return;
-        }
-        // a preset nobody named is taken for CUDA cards only
-        if (only_arch && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
-            return;
-        }
-        size_t free = 0, total = 0;
-        ggml_backend_dev_memory(dev, &free, &total);
-        const size_t mib = total >> 20;
-        in.gpu_mib.push_back(cap ? std::min(cap, mib) : mib);
-    };
-    in.device_given = !devices.empty();
-    if (!test_gpu_mib().empty()) {
-        in.gpu_mib = test_gpu_mib();
-    } else if (in.device_given) {
-        for (const auto & name : string_split<std::string>(devices, ',')) {
-            if (name == "none") {
-                continue; // no GPU: the resolver says so
-            }
-            auto * dev = ggml_backend_dev_by_name(name.c_str());
-            if (!dev) {
-                throw std::invalid_argument("--preset auto: unknown device '" + name + "' in --device (see --list-devices)");
-            }
-            add_dev(dev);
-        }
-    } else {
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            add_dev(ggml_backend_dev_get(i));
-        }
-    }
+    count_cards(in, devices, only_arch != nullptr);
     return in;
 }
 

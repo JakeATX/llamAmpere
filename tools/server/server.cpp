@@ -866,6 +866,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
             auto today = std::make_shared<common_params>(*params.card_preset_today);
             today->model  = params.model;
             today->mmproj = params.mmproj;
+            today->feature_status_server        = params.feature_status_server;
+            today->feature_status_force_visible = params.feature_status_force_visible;
+            common_ink_kv44_default(*today); // decided from the file, which -hf only now names
             params.card_preset_today = today;
         }
     }
