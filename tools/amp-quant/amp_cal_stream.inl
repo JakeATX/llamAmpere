@@ -7,7 +7,7 @@ namespace {
 
 static constexpr char     AMPSTRM_MANIFEST_MAGIC[8] = { 'A', 'M', 'P', 'S', 'T', 'R', 'M', '1' };
 static constexpr char     AMPSTRM_LAYER_MAGIC[8]    = { 'A', 'M', 'P', 'S', 'L', 'Y', 'R', '1' };
-static constexpr uint32_t AMPSTRM_VERSION           = 1u;
+static constexpr uint32_t AMPSTRM_VERSION           = 2u; // 2: h_in_layer is -1 when the hidden states were in RAM
 
 enum StreamDtype : uint32_t {
     STREAM_DTYPE_F32  = 0,
