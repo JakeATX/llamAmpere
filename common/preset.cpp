@@ -155,8 +155,10 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // 5,120-token replies, HOME 3090 Ti 350 W held to a hard 8,192 MiB card): seeds valid in both arms rag 2 / rag 5 /
                 // agentic 3 / agentic 6 = +5.2 / +0.2 / +10.9 / +9.8% (mean 60.94 -> 64.93 tok/s; replies differ at temp 1, agentic
                 // acceptance +0.03, so treat the size as rough: not slower on any seed). Peak 7,665 -> 7,663 MiB, ctx 204,800.
-                // Kill switch: LLAMA_SPEC_HYBRID_NGRAM_MAX=31.
-                {"LLAMA_SPEC_HYBRID_NGRAM_MAX", "15"}
+                // Since then 6: at ~99K tokens a round of 16 rows takes more than three times as long as one of 7 (cause not isolated), so
+                // 15 is no faster than the MTP drafter. Six pairs of replies that repeat a passage of the chat (HOME 3090 Ti 350 W held to
+                // 7,859 MiB) were all faster with 6, at the same lowest free memory. Kill switch: LLAMA_SPEC_HYBRID_NGRAM_MAX=15 (31 = no cap).
+                {"LLAMA_SPEC_HYBRID_NGRAM_MAX", "6"}
             }
         };
         tiny.fit_margin_mib = 500;
@@ -413,7 +415,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 continue; // fork (INKSMALL2): Inkling profiles keep their own version and the model's sampling defaults
             }
             // 8dense and 12dense: CUDA graphs back on (HOSTGAP08 gates, V07/HOSTGAP08/RESULT.md)
-            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-11.2" : // FIT8D-LSAMEAN
+            card.version = card.name == "16dense" ? "2026-11-28.1" : card.name == "8dense" ? "2026-12-30.1" : // FIT8D-LSAMEAN
                 card.name == "12dense" ? "2026-12-07.1" : "2026-11-17.6"; // FIT12D-250K
             card.options.insert(card.options.end(), {
                 {"--temp", "1.0"}, {"--top-k", "20"}, {"--top-p", "0.95"}, {"--min-p", "0"}

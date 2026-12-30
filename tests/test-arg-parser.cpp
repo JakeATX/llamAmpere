@@ -1796,11 +1796,11 @@ static void test(void) {
                 unsetenv(key.c_str());
             }
         }
-        { // 8D-NGRAM15 (12-11): 8dense caps the n-gram relay span at 15; a shell value (kill switch 31) wins
+        { // 8D-NGRAM15: 8dense caps the n-gram relay span at 6; a shell value (kill switch 15 or 31) wins
             common_params ngram;
             assert(parse_card({"--preset", "8dense", "-m", tiny_model}, ngram));
             common_card_preset_apply_env(ngram);
-            assert(std::string(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX")) == "15");
+            assert(std::string(std::getenv("LLAMA_SPEC_HYBRID_NGRAM_MAX")) == "6");
             for (const auto & key : env_keys) {
                 unsetenv(key.c_str());
             }
