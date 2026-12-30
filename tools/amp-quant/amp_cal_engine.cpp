@@ -6493,11 +6493,6 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         return sum;
     }
     if (!opts.ckpt_keep && probe_journal_used) { std::error_code ecj; std::filesystem::remove(opts.out_path + ".probes", ecj); }
-    if (async_ckpt.has_pending()) {
-        AmpAsyncCkptResult r_fin;
-        async_ckpt.flush(&r_fin);
-        record_ckpt_done(r_fin);
-    }
     if (!reuse_hess && ckpt_owned && opts.ckpt_enable && !opts.ckpt_keep) {
         std::error_code ec;
         if (std::filesystem::remove(ckpt_path, ec)) printf("[llama-amp-cal] final calibration written; checkpoint '%s' removed\n", ckpt_path.c_str());
