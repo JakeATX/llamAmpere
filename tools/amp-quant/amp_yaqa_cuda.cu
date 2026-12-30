@@ -241,6 +241,15 @@ bool amp_yaqa_cuda_gemm_nn(
 
 namespace {
 
+__global__ void k_yaqa_check_chol_diag_f64(
+        const double * __restrict__ d_L, int64_t K, int * __restrict__ nonfin) {
+    const int64_t i = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    if (i < K) {
+        const double d = d_L[(size_t) i * (size_t) K + (size_t) i];
+        if (!isfinite(d) || !(d > 0.0)) atomicExch(nonfin, 1);
+    }
+}
+
 __global__ void k_yaqa_init_identity_panel_f64(double * __restrict__ P, int64_t K, int64_t c0, int64_t w) {
     const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
     const int64_t total = K * w;
@@ -403,6 +412,14 @@ int amp_yaqa_cuda_chol_inverse_f64(const double * A_host, int64_t K, double * Y_
                 if (cudaMemcpy(&dev_info, s.d_chol_info, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
                 if (dev_info < 0) { rc = -1; break; }
                 if (dev_info > 0) { rc = 0; break; } // Non-SPD -> caller increases ridge
+
+                // Guard against CUDA 12.4 cusolverDnDpotrf returning dev_info==0 with NaN on the final pivot.
+                if (cudaMemsetAsync(s.d_chol_nonfin, 0, sizeof(int)) != cudaSuccess) { rc = -1; break; }
+                k_yaqa_check_chol_diag_f64<<<(unsigned int) ((K + 255) / 256), 256>>>(s.d_chol_A, K, s.d_chol_nonfin);
+                if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                int diag_bad = 0;
+                if (cudaMemcpy(&diag_bad, s.d_chol_nonfin, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                if (diag_bad != 0) { rc = 0; break; }
 
                 if (single_panel) {
                     const int64_t total = (int64_t) n2;

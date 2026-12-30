@@ -459,6 +459,15 @@ static bool v3_ensure_cusolver(V3ThreadDeviceCache & tcache) {
     return true;
 }
 
+static __global__ void k_v3_check_chol_diag_f64(
+        const double * __restrict__ d_L, int64_t N, int * __restrict__ d_bad) {
+    const int64_t i = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    if (i < N) {
+        const double d = d_L[(size_t) i * (size_t) N + (size_t) i];
+        if (!isfinite(d) || !(d > 0.0)) atomicExch(d_bad, 1);
+    }
+}
+
 static __global__ void k_v3_reverse_sym_inplace_f64(double * __restrict__ A, int64_t N) {
     const int64_t i = (int64_t) blockIdx.x;
     const int64_t half = N >> 1;
@@ -651,6 +660,14 @@ static int v3_reverse_block_chol_gpu_f64(
         if (cudaMemcpy(&dev_info, tcache.d_potrf_info, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
         if (dev_info < 0) { rc = -1; break; }
         if (dev_info > 0) { rc = 0; break; } // Non-SPD: fall back to exact block-ridge retry loop
+
+        // Guard against CUDA 12.4 cusolverDnDpotrf returning dev_info==0 with NaN on the final pivot (i == N-1).
+        if (cudaMemsetAsync(tcache.d_potrf_info, 0, sizeof(int)) != cudaSuccess) { rc = -1; break; }
+        k_v3_check_chol_diag_f64<<<(unsigned int) ((N + 255) / 256), 256>>>(tcache.d_A, N, tcache.d_potrf_info);
+        if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+        int diag_bad = 0;
+        if (cudaMemcpy(&diag_bad, tcache.d_potrf_info, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+        if (diag_bad != 0) { rc = 0; break; }
 
         const double one = 1.0, zero = 0.0;
         // 1) Compute optional 512x512 Schur complement blocks BEFORE cublasDtrsm overwrites off-diagonal panels.
