@@ -8262,6 +8262,21 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
     }
 }
 
+float llama_context::get_sampled_pick_ith(int32_t idx) {
+    output_reorder();
+
+    if (!sampling.pick.has_data()) {
+        return 0.0f;
+    }
+
+    try {
+        const int64_t row = output_resolve_row(idx);
+        return row < (int64_t) sampling.pick.size ? sampling.pick.data[row] : 0.0f;
+    } catch (const std::exception &) {
+        return 0.0f; // not a row of the last batch
+    }
+}
+
 float * llama_context::get_sampled_probs_ith(int32_t idx) {
     output_reorder();
 
@@ -18148,12 +18163,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_tensor_get_async(backend, res->t_greedy_rows,
                         sampling.sampled.data + n_outputs_prev + first,
                         first * sizeof(llama_token), count * sizeof(llama_token));
+                if (res->t_greedy_pick) {
+                    ggml_backend_t be_pick = ggml_backend_sched_get_tensor_backend(sched.get(), res->t_greedy_pick);
+                    ggml_backend_tensor_get_async(be_pick, res->t_greedy_pick,
+                            sampling.pick.data + n_outputs_prev + first,
+                            first * sizeof(float), count * sizeof(float));
+                }
             }
         }
 
         // row-block sampling: copy the sampled ids of each sequence's rows (coalescing adjacent rows)
         for (const auto & [seq_id, t_sampled_rows] : res->t_sampled_rows) {
             const auto & rows = res->sampled_rows.at(seq_id);
+            const auto it_pick = res->t_sampled_rows_pick.find(seq_id);
+            ggml_tensor * t_pick = it_pick != res->t_sampled_rows_pick.end() ? it_pick->second : nullptr;
             ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t_sampled_rows);
             if (n_outputs > 0 && !rows.empty()) {
                 pipe_tail_drain_be(backend);
@@ -18170,6 +18193,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_tensor_get_async(backend, t_sampled_rows,
                         sampling.sampled.data + n_outputs_prev + first,
                         i0 * sizeof(llama_token), count * sizeof(llama_token));
+                if (t_pick) {
+                    ggml_backend_t be_pick = ggml_backend_sched_get_tensor_backend(sched.get(), t_pick);
+                    ggml_backend_tensor_get_async(be_pick, t_pick,
+                            sampling.pick.data + n_outputs_prev + first,
+                            i0 * sizeof(float), count * sizeof(float));
+                }
             }
         }
 
@@ -18497,9 +18526,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
     const bool compact_sampling = has_sampling && std::all_of(sampling.samplers.begin(), sampling.samplers.end(),
             [](const auto & entry) { return llama_sampler_is_argmax_chain(entry.second); });
     if (compact_sampling) {
+        backend_float_count = n_outputs_max;                    // the logits of the picks
         backend_token_count = n_outputs_max;
     } else if (has_sampling) {
-        backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
+        backend_float_count = (1 + 2 * n_vocab) * n_outputs_max; // the same, logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
 
@@ -18642,6 +18672,9 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
         sampling.candidates = compact_sampling ? buffer_view<llama_token>{nullptr, 0} : buffer_view<llama_token>{(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.candidates.size * sizeof(llama_token);
 
+        sampling.pick = { (float *) (base + offset), (size_t) n_outputs_max };
+        offset += sampling.pick.size * sizeof(float);
+
         // The count vectors keep track of the actual number of logits/probs/candidates
         // copied from the backend for each output row.
 
@@ -18657,12 +18690,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
         // sit in this buffer; both steps have the same single output row, and the copy of this step overwrites it
         if (!mtp_pipe.active) {
             std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
+            std::fill_n(sampling.pick.data, sampling.pick.size, 0.0f);
         }
     } else {
         sampling.logits     = { nullptr, 0 };
         sampling.probs      = { nullptr, 0 };
         sampling.sampled    = { nullptr, 0 };
         sampling.candidates = { nullptr, 0 };
+        sampling.pick       = { nullptr, 0 };
 
         sampling.logits_count.clear();
         sampling.probs_count.clear();
@@ -18791,6 +18826,7 @@ void llama_context::output_reorder() {
             }
 
             std::swap(sampling.sampled.data[i0], sampling.sampled.data[i1]);
+            std::swap(sampling.pick.data[i0], sampling.pick.data[i1]);
             std::swap(sampling.logits_count[i0], sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
@@ -26940,6 +26976,12 @@ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize_read(); // [EXACTHEAD] reader
 
     return ctx->get_sampled_token_ith(i);
+}
+
+float llama_get_sampled_pick_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize_read(); // [EXACTHEAD] reader
+
+    return ctx->get_sampled_pick_ith(i);
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {

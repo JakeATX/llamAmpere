@@ -192,6 +192,7 @@ struct llama_context {
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
+    float         get_sampled_pick_ith (int32_t idx);
 
     float * get_sampled_logits_ith(int32_t idx);
     size_t  get_sampled_logits_count(int32_t idx);
@@ -770,6 +771,7 @@ private:
         buffer_view<llama_token> sampled    = {nullptr, 0};
         buffer_view<float>       probs      = {nullptr, 0};
         buffer_view<llama_token> candidates = {nullptr, 0};
+        buffer_view<float>       pick       = {nullptr, 0}; // the logit of `sampled`, 0 = not known
 
         std::vector<uint32_t> logits_count;
         std::vector<uint32_t> probs_count;

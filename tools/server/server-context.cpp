@@ -663,7 +663,8 @@ static bool server_reserve_no_reopen() {
 // NaN guard (LLAMA_SERVER_NAN_GUARD=0 turns it off).
 // A NaN or +inf logit on the sampled row means the forward pass produced garbage; sampling from it
 // gives junk tokens and the slot's cached state would poison later turns. O(1) per token: only the sampled candidate
-// is read (a NaN hidden state makes every logit NaN). -inf is legal (masked tokens) and is not flagged.
+// is read (a NaN hidden state makes every logit NaN), or the logit that comes with a greedy pick of the card
+// (LLAMA_PICK_CHECK). -inf is legal (masked tokens) and is not flagged.
 // LLAMA_SERVER_NAN_GUARD_INJECT=<n> (test only) trips the guard from the n-th generated token of every request.
 static bool server_nan_guard_on() {
     static const bool v = common_speculative_copy_params::env_int("LLAMA_SERVER_NAN_GUARD", 1, 0, 1) != 0;
@@ -675,19 +676,24 @@ static int32_t server_nan_guard_inject() {
     return v;
 }
 
-static bool server_sampled_logit_bad(common_sampler * smpl, int32_t n_gen_next) {
+// rows: the output rows (batch indices) the tokens of this step came from
+static bool server_sampled_logit_bad(common_sampler * smpl, llama_context * ctx, const int32_t * rows, size_t n_rows,
+        int32_t n_gen_next) {
     if (!server_nan_guard_on()) {
         return false;
     }
     if (server_nan_guard_inject() > 0 && n_gen_next >= server_nan_guard_inject()) {
         return true;
     }
+    const auto bad = [](const float logit) { return std::isnan(logit) || logit == INFINITY; };
     const llama_token_data_array * cur_p = common_sampler_get_candidates(smpl, false);
     if (cur_p == nullptr || cur_p->data == nullptr || cur_p->selected < 0 || (size_t) cur_p->selected >= cur_p->size) {
-        return false; // compact backend greedy output: no candidates to check
+        // a greedy pick of the card comes without candidates, but with its logit
+        return std::any_of(rows, rows + n_rows, [&](const int32_t row) {
+            return bad(llama_get_sampled_pick_ith(ctx, row));
+        });
     }
-    const float logit = cur_p->data[cur_p->selected].logit;
-    return std::isnan(logit) || logit == INFINITY;
+    return bad(cur_p->data[cur_p->selected].logit);
 }
 
 static int32_t server_copy_ckpt_stale() {
@@ -18214,7 +18220,7 @@ private:
             slot.i_batch = -1;
             slot.settle_moe_verify(1);
 
-            if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
+            if (server_sampled_logit_bad(slot.smpl.get(), slot.ctx_tgt, &tok_idx, 1, slot.stats.n_gen + 1)) {
                 nan_guard_abort(slot);
                 return;
             }
@@ -18550,7 +18556,8 @@ private:
                         common_spec_xtree_observe_chain(*cal, *xt, (int32_t) slot.spec_n_nat - 1);
                     }
                 }
-                if (server_sampled_logit_bad(slot.smpl.get(), slot.stats.n_gen + 1)) {
+                if (server_sampled_logit_bad(slot.smpl.get(), slot.ctx_tgt, spec_i_batch.data(),
+                        std::min(spec_i_batch.size(), accepted.size()), slot.stats.n_gen + 1)) {
                     nan_guard_abort(slot);
                     return;
                 }
