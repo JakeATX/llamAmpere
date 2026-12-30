@@ -4574,7 +4574,10 @@ enum common_params_fit_status common_fit_params(
     common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
     g_elastic_keep_mib_written = g_elastic_keep_mib_user;
     size_t fit_keep_bytes = SIZE_MAX;
-    std::string users_refusal; // set while a smaller context for several users is being tried
+    std::string users_refusal; // set while another context for several users is being tried
+    uint32_t    under_ctx  = 0;     // several users: the context under the floor that the floor attempt replaces
+    int32_t     under_ngl  = 0;     // and its layers on the card
+    bool        raise_done = false;
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     g_fit_last_error.clear();
@@ -4617,7 +4620,7 @@ enum common_params_fit_status common_fit_params(
                 const size_t drafter = size_t(std::max(0.0, drafter_env ? atof(drafter_env) : 0.0)) * MiB;
                 const int64_t left  = int64_t(memory[0].free) - int64_t(memory[0].mb.total());
                 const int64_t short_by = int64_t(margin + drafter + std::min<size_t>(1024*MiB, host_expert_bytes)) - left;
-                if (!ctx_auto || n_ctx_preset_max != 0 || n_ctx_min == UINT32_MAX || short_by <= 0 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                if (!ctx_auto || n_ctx_preset_max != 0 || n_ctx_min == UINT32_MAX || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
                     break;
                 }
                 // never under the fixed contexts, as the total of all users; the expert cache gives way instead
@@ -4627,21 +4630,45 @@ enum common_params_fit_status common_fit_params(
                 const std::string refusal = string_format("%u users do not fit at %u tokens in all; start with -np 1, "
                         "or set a smaller context yourself (-c %u -np %u)", cparams->n_seq_max, floor,
                         8192u * cparams->n_seq_max, cparams->n_seq_max);
-                if (left < 0 && cparams->n_ctx <= floor) {
-                    throw std::runtime_error(refusal);
+                // the fit itself goes down to --fit-ctx per user, under the floor: fit once more at the floor. Inkling and Qwen4
+                // keep it whatever leaves the card; another model only if no more layers leave than before (else one user would
+                // not reach it either)
+                const bool keeps_floor = common_fit_ctx_floor(info.arch, memory[0].total >> 20, info.n_ctx_train, cparams->n_seq_max) >=
+                        std::min(floor, common_fit_cells_ctx_min(memory[0].total >> 20, info.n_ctx_train, step));
+                if (under_ctx != 0 && !keeps_floor && mparams->n_gpu_layers >= 0 && mparams->n_gpu_layers < under_ngl) {
+                    LOG_INF("%s: %" PRIu32 " tokens would move layers off the card: back to %" PRIu32 "\n", __func__, floor, under_ctx);
+                    ctx_try   = under_ctx;
+                    under_ctx = 0;
+                    raise_done = true;
+                    users_refusal.clear();
+                } else if (!raise_done && cparams->n_ctx < floor) {
+                    LOG_INF("%s: %" PRIu32 " users: the fit went down to %" PRIu32 " tokens in all: fitting again at %" PRIu32
+                            " (-c sets it)\n", __func__, cparams->n_seq_max, cparams->n_ctx, floor);
+                    under_ctx  = cparams->n_ctx;
+                    under_ngl  = mparams->n_gpu_layers < 0 ? INT32_MAX : mparams->n_gpu_layers;
+                    ctx_try    = floor;
+                    raise_done = true;
+                    users_refusal = refusal;
+                } else {
+                    if (short_by <= 0) {
+                        break;
+                    }
+                    if (left < 0 && cparams->n_ctx <= floor) {
+                        throw std::runtime_error(refusal);
+                    }
+                    if (attempt >= 6 || cparams->n_ctx <= floor) {
+                        LOG_WRN("%s: %" PRIu32 " users: %zu MiB short for the expert cache at ctx %" PRIu32 "; expect slow decode "
+                                "(fewer users with -np)\n", __func__, cparams->n_seq_max, size_t(short_by) / MiB, cparams->n_ctx);
+                        break;
+                    }
+                    ctx_try = short_by >= int64_t(compute) ? floor :
+                        std::max(floor, uint32_t(double(cparams->n_ctx) * double(int64_t(compute) - short_by) / double(compute)) / step * step);
+                    LOG_INF("%s: %" PRIu32 " users: the prompt buffer (%zu MiB) leaves no room for the expert cache: fitting again at ctx %"
+                            PRIu32 " (-c sets it)\n", __func__, cparams->n_seq_max, compute / MiB, ctx_try);
+                    users_refusal = refusal;
                 }
-                if (attempt >= 6 || cparams->n_ctx <= floor) {
-                    LOG_WRN("%s: %" PRIu32 " users: %zu MiB short for the expert cache at ctx %" PRIu32 "; expect slow decode "
-                            "(fewer users with -np)\n", __func__, cparams->n_seq_max, size_t(short_by) / MiB, cparams->n_ctx);
-                    break;
-                }
-                ctx_try = short_by >= int64_t(compute) ? floor :
-                    std::max(floor, uint32_t(double(cparams->n_ctx) * double(int64_t(compute) - short_by) / double(compute)) / step * step);
-                LOG_INF("%s: %" PRIu32 " users: the prompt buffer (%zu MiB) leaves no room for the expert cache: fitting again at ctx %"
-                        PRIu32 " (-c sets it)\n", __func__, cparams->n_seq_max, compute / MiB, ctx_try);
                 llama_moe_cache_set_auto_keep_free(0);
                 placement = {};
-                users_refusal = refusal;
             }
             *mparams = mparams_in;
             *cparams = cparams_in;
