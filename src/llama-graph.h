@@ -1521,6 +1521,18 @@ bool llama_host_rows_ok(const ggml_tensor * table, int64_t packed_ne0);
 
 ggml_backend_t llama_sched_backend_for_dev(ggml_backend_sched_t sched, ggml_backend_dev_t dev);
 
+// low-rank draft head screen (LLAMA_DRAFT_HEAD_PCA=1), owned by the context, all null when off
+struct llm_draft_head_pca {
+    ggml_tensor       * basis  = nullptr; // [n_embd, rank] F16, orthonormal rows
+    ggml_tensor       * screen = nullptr; // [rank, n_vocab] Q4_0 or Q8_0, the head in that basis
+    const ggml_tensor * src    = nullptr; // the output head the screen was made from
+    int32_t             pick   = 0;       // rows of src scored exactly per draft position
+
+    bool operator==(const llm_draft_head_pca & other) const {
+        return basis == other.basis && screen == other.screen && src == other.src && pick == other.pick;
+    }
+};
+
 struct llm_graph_params {
     const llama_model * model = nullptr;
 
@@ -1647,6 +1659,8 @@ struct llm_graph_params {
 
     // [NANO-SHORTLIST] zero-copy prefix slice [0, draft_vocab_ids->ne[0]) of this head tensor via ggml_view_2d, or nullptr
     const ggml_tensor * draft_vocab_prefix_src = nullptr;
+
+    llm_draft_head_pca draft_head_pca = {};
 
     // GPU Tail Speculative Draft-Ahead (LLAMA_MTP_DRAFT_AHEAD=1): persistent private GPU scratch
     // base tensors populated by k_mtp_ahead_prep + k_mtp_ahead_fill_mask on the draft stream.
@@ -1783,6 +1797,10 @@ struct llm_graph_params {
         // [VOCABDEF #134] a bypassed shortlist builds the full-head draft graph
         if (draft_vocab_ids != other.draft_vocab_ids || draft_vocab_compact != other.draft_vocab_compact ||
             draft_vocab_prefix_src != other.draft_vocab_prefix_src) {
+            return false;
+        }
+
+        if (!(draft_head_pca == other.draft_head_pca)) {
             return false;
         }
 
@@ -2176,6 +2194,7 @@ struct llm_graph_context {
     ggml_tensor       * draft_vocab_compact;     // see llm_graph_params
     const ggml_tensor * draft_vocab_compact_src; // see llm_graph_params
     const ggml_tensor * draft_vocab_prefix_src;  // see llm_graph_params
+    const llm_draft_head_pca draft_head_pca;     // see llm_graph_params
     std::atomic<uint32_t> * draft_vocab_warned; // see llm_graph_params
     const bool is_reserve; // see llm_graph_params
     const std::vector<float> * mtp_chain_samp; // see llm_graph_params

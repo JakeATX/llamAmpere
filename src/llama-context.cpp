@@ -55,6 +55,7 @@ struct llama_context::b1_warm_job {
 #include "llama-mtp-vocab-builtin.h"
 #include "llama-draft-vocab-compact.h"
 #include "llama-nano-draft-shortlist.h"
+#include "llama-draft-head-pca.h"
 #include "llama-mtp-chain-sample.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-kvtail.h"
@@ -1518,6 +1519,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             }
         }
     }
+
+    init_draft_head_pca();
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_NONE) {
         cparams.rope_freq_scale = 1.0f; // never scale if scaling type is none
@@ -4593,6 +4596,163 @@ void llama_context::init_nano_draft_shortlist(int32_t n_hot, size_t * dry_bytes)
         LLAMA_LOG_WARN("%s: [NANO-SHORTLIST] shortlist file '%s' failed (%s); draft scores the full head\n",
                 __func__, cfg.file_path.c_str(), e.what());
     }
+}
+
+void llama_context::init_draft_head_pca() {
+    const char * env = getenv("LLAMA_DRAFT_HEAD_PCA");
+    if (env == nullptr || atoi(env) != 1 || model.arch != LLM_ARCH_DFLASH || model.dflash_selector_hidden == nullptr || model.no_alloc()) {
+        return;
+    }
+    const int64_t t_start_us = ggml_time_us();
+
+    auto skip = [](const std::string & why) {
+        LLAMA_LOG_WARN("init_draft_head_pca: LLAMA_DRAFT_HEAD_PCA=1 has no effect (%s), the draft head is unchanged\n", why.c_str());
+    };
+
+    const char * path = getenv("LLAMA_DRAFT_HEAD_PCA_BASIS");
+    if (path == nullptr || path[0] == '\0') {
+        return skip("LLAMA_DRAFT_HEAD_PCA_BASIS is not set");
+    }
+
+    // same head as the graph (llama_model_dflash::graph)
+    const llama_model * head_model = &model;
+    const ggml_tensor * head       = model.output;
+    const ggml_tensor * head_s     = model.output_s;
+    if (head == nullptr && cparams.ctx_other != nullptr) {
+        head_model = llama_get_model(cparams.ctx_other);
+        head       = cparams.output_dev   ? cparams.output_dev   : head_model->output;
+        head_s     = cparams.output_s_dev ? cparams.output_s_dev : head_model->output_s;
+    }
+    if (head == nullptr || head->buffer == nullptr || head->data == nullptr || head_model->no_alloc() || head_model->output_host_loan) {
+        return skip("the output head has no fixed place in device memory");
+    }
+    if (head->type != GGML_TYPE_Q4_K && head->type != GGML_TYPE_Q6_K && head->type != GGML_TYPE_Q8_0 && head->type != GGML_TYPE_F16) {
+        return skip(format("output head type %s", ggml_type_name(head->type)));
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(head->buffer);
+    if (ggml_backend_buft_is_meta(buft) || ggml_n_dims(head) != 2 || !ggml_is_contiguous(head)) {
+        return skip("the output head is split or not contiguous");
+    }
+    if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head) || head_model->hilo_of(head) != nullptr ||
+            (head_s != nullptr && ggml_nelements(head_s) != 1)) {
+        return skip("the output head is rotated, tiered or has a per-row scale");
+    }
+    {
+        int64_t n_hot   = 0;
+        int     hc_mode = 0;
+        using head2_reg_fn = bool (*)(const ggml_tensor *);
+        ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+        head2_reg_fn is_h2 = reg ? (head2_reg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_head2_is_registered") : nullptr;
+        if (llama_hotcold_head_map_rows(head, nullptr, 0, nullptr, &n_hot, &hc_mode) || (is_h2 != nullptr && is_h2(head))) {
+            return skip("the output head rows are rearranged");
+        }
+    }
+    const int64_t n_embd  = head->ne[0];
+    const int64_t n_vocab = head->ne[1];
+
+    llama_draft_head_pca_basis basis;
+    if (const char * why = llama_draft_head_pca_read(path, basis)) {
+        return skip(format("%s: %s", path, why));
+    }
+    const int64_t rank = basis.hdr.rank;
+    if (basis.hdr.width != n_embd) {
+        return skip(format("%s: width %u, the output head has %lld", path, basis.hdr.width, (long long) n_embd));
+    }
+
+    uint64_t ckpt_hash = LLAMA_DRAFT_HEAD_PCA_HASH_INIT;
+    const auto & layer = model.layers.at(model.hparams.n_layer() - 1);
+    for (const ggml_tensor * t : { model.output_norm, layer.attn_norm, layer.ffn_norm }) {
+        if (t == nullptr || t->buffer == nullptr || t->type != GGML_TYPE_F32) {
+            return skip("the drafter has no F32 norms to identify it by");
+        }
+        std::vector<uint8_t> raw(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+        ckpt_hash = llama_draft_head_pca_hash(ckpt_hash, raw.data(), raw.size());
+    }
+    if (ckpt_hash != basis.hdr.ckpt_hash) {
+        return skip(format("%s was made for drafter %016" PRIx64 ", this one is %016" PRIx64, path, basis.hdr.ckpt_hash, ckpt_hash));
+    }
+
+    const char * env_pick = getenv("LLAMA_DRAFT_HEAD_PCA_PICK");
+    const char * env_type = getenv("LLAMA_DRAFT_HEAD_PCA_TYPE");
+    const int32_t pick = std::min(LLAMA_DRAFT_HEAD_PCA_MAX_PICK,
+            std::max<int32_t>(env_pick ? atoi(env_pick) : 256, model.hparams.dflash_selector_top_k));
+    const ggml_type type = env_type != nullptr && std::strcmp(env_type, "q8_0") == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
+    if (pick >= n_vocab) {
+        return skip("the vocabulary is smaller than the candidate list");
+    }
+
+    ggml_context_ptr ctx(ggml_init({ 2*ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * t_basis  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_embd, rank);
+    ggml_tensor * t_screen = ggml_new_tensor_2d(ctx.get(), type, rank, n_vocab);
+    ggml_set_name(t_basis,  "draft_head_pca_basis");
+    ggml_set_name(t_screen, "draft_head_pca_screen");
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf) {
+        return skip(format("cannot allocate %.1f MiB on %s", (ggml_nbytes(t_basis) + ggml_nbytes(t_screen))/1048576.0, ggml_backend_buft_name(buft)));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (basis.hdr.dtype == LLAMA_DRAFT_HEAD_PCA_F16) {
+        ggml_backend_tensor_set(t_basis, basis.data.data(), 0, ggml_nbytes(t_basis));
+    } else {
+        std::vector<ggml_fp16_t> f16((size_t) ggml_nelements(t_basis));
+        ggml_fp32_to_fp16_row((const float *) basis.data.data(), f16.data(), (int64_t) f16.size());
+        ggml_backend_tensor_set(t_basis, f16.data(), 0, ggml_nbytes(t_basis));
+    }
+
+    // screen = head * P^T, computed where the head is: only the projected rows are read back to be quantized
+    {
+        ggml_backend_dev_t dev = ggml_backend_buft_is_host(buft) ? nullptr : ggml_backend_buft_get_device(buft);
+        if (dev == nullptr) {
+            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        }
+        const int64_t n_chunk = std::min<int64_t>(1024, n_vocab);
+
+        ggml_context_ptr gctx(ggml_init({ 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+        ggml_tensor * ids  = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_I32, n_chunk);
+        ggml_tensor * rows = ggml_get_rows(gctx.get(), const_cast<ggml_tensor *>(head), ids);
+        ggml_tensor * low  = ggml_mul_mat(gctx.get(), t_basis, rows);
+        ggml_set_input(ids);
+        ggml_set_output(low);
+        ggml_cgraph * gf = ggml_new_graph(gctx.get());
+        ggml_build_forward_expand(gf, low);
+
+        ggml_backend_ptr backend(dev != nullptr && ggml_backend_dev_supports_op(dev, rows) && ggml_backend_dev_supports_op(dev, low) ?
+                ggml_backend_dev_init(dev, nullptr) : nullptr);
+        if (!backend) {
+            return skip("the device of the output head cannot project it");
+        }
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())));
+        if (!ggml_gallocr_alloc_graph(galloc.get(), gf)) {
+            return skip("cannot allocate the projection buffers");
+        }
+
+        const size_t row_bytes = ggml_row_size(type, rank);
+        std::vector<int32_t> id_data((size_t) n_chunk);
+        std::vector<float>   low_data((size_t) (n_chunk*rank));
+        std::vector<uint8_t> screen_data((size_t) n_chunk*row_bytes);
+        for (int64_t v0 = 0; v0 < n_vocab; v0 += n_chunk) {
+            const int64_t n = std::min(n_chunk, n_vocab - v0);
+            for (int64_t i = 0; i < n_chunk; ++i) {
+                id_data[i] = (int32_t) std::min(v0 + i, n_vocab - 1);
+            }
+            ggml_backend_tensor_set(ids, id_data.data(), 0, ggml_nbytes(ids));
+            if (ggml_backend_graph_compute(backend.get(), gf) != GGML_STATUS_SUCCESS) {
+                return skip("the projection of the output head failed");
+            }
+            ggml_backend_tensor_get(low, low_data.data(), 0, (size_t) (n*rank)*sizeof(float));
+            ggml_quantize_chunk(type, low_data.data(), screen_data.data(), 0, n, rank, nullptr);
+            ggml_backend_tensor_set(t_screen, screen_data.data(), (size_t) v0*row_bytes, (size_t) n*row_bytes);
+        }
+    }
+
+    draft_head_pca.ctx   = std::move(ctx);
+    draft_head_pca.buf   = std::move(buf);
+    draft_head_pca.graph = { t_basis, t_screen, head, pick };
+
+    LLAMA_LOG_WARN("%s: low-rank draft head screen ready: rank %lld, %d of %lld rows scored exactly, %.1f MiB basis + %.1f MiB %s screen on %s (%.0f ms)\n",
+            __func__, (long long) rank, pick, (long long) n_vocab, ggml_nbytes(t_basis)/1048576.0, ggml_nbytes(t_screen)/1048576.0,
+            ggml_type_name(type), ggml_backend_buft_name(buft), (ggml_time_us() - t_start_us)/1e3);
 }
 
 void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * dry_bytes) {
@@ -21433,6 +21593,7 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.has_cb_eval  = cparams.cb_eval != nullptr;
     p.n_loop_passes = n_loop_passes;
     p.draft_vocab_prefix_src = draft_vocab.bypass ? nullptr : draft_vocab.prefix_src;
+    p.draft_head_pca = draft_head_pca.graph;
     if (mtp_ingraph.active && mtp_ingraph.cur_mode != llm_mtp_ingraph_params::MODE_OFF) {
         // fork (Q4ARCH-G4): pass per-ubatch in-graph MTP mode to qwen4exp target graph
         p.mtp_ingraph.mode = mtp_ingraph.cur_mode;
@@ -24644,6 +24805,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         } else if (draft_vocab.compact_est_bytes > 0 && draft_vocab.compact_est_buft != nullptr) {
             ret[draft_vocab.compact_est_buft].context += draft_vocab.compact_est_bytes;
         }
+    }
+    if (draft_head_pca.buf) {
+        ret[ggml_backend_buffer_get_type(draft_head_pca.buf.get())].context += ggml_backend_buffer_get_size(draft_head_pca.buf.get());
     }
     // [FOLDAHEAD] LLAMA_GDN_FOLD_AHEAD=1: the fold graph's buffer (live size once allocated, else the worst case) plus a
     // fixed allowance for the extra backend instance (its stream and pool scratch; 32 MiB, an ESTIMATE: the gate's
