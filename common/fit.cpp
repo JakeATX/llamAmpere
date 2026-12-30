@@ -4334,7 +4334,7 @@ static thread_local std::string g_fit_last_error;
 common_fit_kept_state::common_fit_kept_state() :
         pct_user(g_elastic_mu_pct_user), pct_written(g_elastic_mu_pct_written),
         keep_user(g_elastic_keep_mib_user), keep_written(g_elastic_keep_mib_written),
-        last_error(g_fit_last_error), nextn_layers(g_fit_nextn_layers.load()) {
+        last_error(g_fit_last_error), nextn_layers(g_fit_nextn_layers.load()), moe_keep_free(llama_moe_cache_get_auto_keep_free()) {
     std::lock_guard<std::mutex> lk(g_fit_slow_mu);
     slow_warning = g_fit_slow_warning;
     slow_last    = g_fit_slow_last;
@@ -4347,6 +4347,7 @@ common_fit_kept_state::~common_fit_kept_state() {
     g_elastic_keep_mib_written = keep_written;
     g_fit_last_error           = last_error;
     g_fit_nextn_layers.store(nextn_layers);
+    llama_moe_cache_set_auto_keep_free(moe_keep_free);
     std::lock_guard<std::mutex> lk(g_fit_slow_mu);
     g_fit_slow_warning = slow_warning;
     g_fit_slow_last    = slow_last;
@@ -4487,8 +4488,10 @@ enum common_params_fit_status common_fit_params(
                 if (!ctx_auto || n_ctx_min == UINT32_MAX || short_by <= 0 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
                     break;
                 }
-                // n_ctx_min is per slot where each slot has its own KV
-                const uint32_t floor = std::max<uint32_t>(n_ctx_min * (cparams->kv_unified ? 1u : cparams->n_seq_max), 8192u * cparams->n_seq_max) / step * step;
+                // never under the fixed contexts of common_fit_ctx_floor; n_ctx_min is per slot where each slot has its own KV
+                const common_gguf_info info = common_get_gguf_info(paths_model.empty() ? std::string() : paths_model.front());
+                const uint32_t floor = std::max<uint32_t>(n_ctx_min * (cparams->kv_unified ? 1u : cparams->n_seq_max),
+                        common_fit_ctx_floor(info.arch, memory[0].total >> 20, info.n_ctx_train, cparams->n_seq_max)) / step * step;
                 if (attempt >= 6 || cparams->n_ctx <= floor) {
                     LOG_WRN("%s: %" PRIu32 " users: %zu MiB short for the expert cache at ctx %" PRIu32 "; expect slow decode "
                             "(fewer users with -np)\n", __func__, cparams->n_seq_max, size_t(short_by) / MiB, cparams->n_ctx);

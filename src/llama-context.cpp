@@ -793,6 +793,10 @@ void llama_moe_cache_set_auto_keep_free(size_t bytes) {
     g_moe_cache_auto_keep_free.store(bytes);
 }
 
+size_t llama_moe_cache_get_auto_keep_free(void) {
+    return g_moe_cache_auto_keep_free.load();
+}
+
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
     cparams(),

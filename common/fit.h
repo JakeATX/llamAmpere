@@ -180,6 +180,7 @@ struct common_fit_kept_state {
 private:
     std::string slow_warning, slow_last, pct_user, pct_written, keep_user, keep_written, last_error;
     uint32_t    nextn_layers;
+    size_t      moe_keep_free; // llama_moe_cache_set_auto_keep_free
 };
 
 // While one lives, the fit keeps the models and the memory measurements it makes (LLAMA_FIT_PROBE_CACHE, fit.cpp). End it before the real load.
