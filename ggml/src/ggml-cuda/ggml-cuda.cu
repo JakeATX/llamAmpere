@@ -10,6 +10,7 @@
 #include "moe-devsort.cuh"
 #include "amp-count.cuh"
 #include "amp-hold.cuh"
+#include "amp-mew.cuh"
 #include "amp-mla-front.cuh"
 #include "amp-mm.cuh"
 #include "amp-mtn.cuh"
@@ -25236,7 +25237,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_amp_mx_sum sum; // over the experts, behind gate, up, SwiGLU and down
         ggml_cuda_moe_weighted_reduction_match red;
         ggml_cuda_moe_combine_match cm;
-        if (ggml_cuda_amp_mx_sum_on() && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
+        const bool mew = ggml_cuda_amp_mew() != 0 && node->ne[2] <= GGML_CUDA_AMP_MEW_TOKENS;
+        if ((mew ? (ggml_cuda_amp_mew() & 2) != 0 : ggml_cuda_amp_mx_sum_on()) && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
                 (cgraph->nodes[i + 3]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 3) == 1 &&
                 ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, red) && red.experts == cgraph->nodes[i + 3] && red.expert_scale == nullptr &&
                 red.bank_ids == nullptr && !ggml_cuda_match_moe_combine(cgraph, i + 4 + red.node_count - 1, cm)) {
@@ -25246,6 +25248,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 sum.dst     = red.dst;
                 sum.nodes   = red.node_count;
             }
+        }
+        const int n_mew = mew ? ggml_cuda_try_fuse_amp_mew(*cuda_ctx, cgraph, i, sum, is_local) : 0;
+        if (n_mew > 0) {
+            ggml_cuda_amp_count(GGML_CUDA_AMP_ROUTE_EXPERTS_MEW);
+            return n_mew;
         }
         const int n_mx = ggml_cuda_try_fuse_amp_mx(*cuda_ctx, cgraph, i, sum, is_local);
         if (n_mx > 0) {

@@ -13,6 +13,7 @@ enum ggml_cuda_amp_route {
     GGML_CUDA_AMP_ROUTE_EXPERTS_MX,   // products by experts, 9 or more tokens: amp-mx
     GGML_CUDA_AMP_ROUTE_EXPERTS_VAR,  // moe-prefill-var
     GGML_CUDA_AMP_ROUTE_EXPERTS_ANY,  // the general product
+    GGML_CUDA_AMP_ROUTE_EXPERTS_MEW,  // amp-mew, 9 to 32 tokens
     GGML_CUDA_AMP_ROUTES,
 };
 
@@ -24,7 +25,7 @@ inline void ggml_cuda_amp_count(const ggml_cuda_amp_route route) {
         if (on) {
             atexit([] {
                 fprintf(stderr, "[AMP_COUNT] attention of 9 to 1023 tokens on 256-wide SJ-KVaRN heads: once expanded %lld few-token kernel, %lld plain F16, %lld int8 keys; %lld by tiles | "
-                        "expert products of 9 or more tokens: %lld amp-mx, %lld prefill-var, %lld general\n", n[0].load(), n[1].load(), n[2].load(), n[3].load(), n[4].load(), n[5].load(), n[6].load());
+                        "expert products of 9 or more tokens: %lld amp-mx, %lld prefill-var, %lld general, %lld amp-mew\n", n[0].load(), n[1].load(), n[2].load(), n[3].load(), n[4].load(), n[5].load(), n[6].load(), n[7].load());
             });
         }
         return on;
