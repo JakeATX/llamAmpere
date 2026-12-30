@@ -12182,6 +12182,179 @@ build_graph:
             ink_b1_bind(res);
         }
 
+        // Layer-by-layer streaming calibration: slice gf down to EMBED, a single layer [il, il+1), or HEAD.
+        cal_slice.last_out = nullptr;
+        if (cal_slice.active()) {
+            const int32_t n_layer = (int32_t) model.hparams.n_layer();
+            auto find_node_named = [&](const std::string & target) -> ggml_tensor * {
+                const int n_nodes = ggml_graph_n_nodes(gf);
+                for (int i = 0; i < n_nodes; ++i) {
+                    ggml_tensor * nd = ggml_graph_node(gf, i);
+                    if (nd && target == nd->name) {
+                        return nd;
+                    }
+                }
+                return nullptr;
+            };
+            auto parse_blk_layer = [](const ggml_tensor * wt) -> int32_t {
+                if (!wt || std::strncmp(wt->name, "blk.", 4) != 0) {
+                    return -1;
+                }
+                char * endp = nullptr;
+                const long v = std::strtol(wt->name + 4, &endp, 10);
+                if (endp == wt->name + 4 || *endp != '.') {
+                    return -1;
+                }
+                return (int32_t) v;
+            };
+            auto find_inp_embd = [&]() -> ggml_tensor * {
+                for (const auto & inp : res->inputs) {
+                    if (auto * ei = dynamic_cast<llm_graph_input_embd *>(inp.get())) {
+                        return ei->embd;
+                    }
+                }
+                return nullptr;
+            };
+            ggml_context * gctx = res->get_ctx();
+            ggml_cgraph * gf_new = nullptr;
+            if (cal_slice.mode == LLAMA_CAL_SLICE_EMBED) {
+                ggml_tensor * t_out = (n_layer > 0) ? res->get_layer_inp(0) : nullptr;
+                if (!t_out) t_out = find_node_named("inp_scaled");
+                if (!t_out) t_out = find_node_named("embd");
+                if (!t_out) {
+                    LLAMA_LOG_ERROR("%s: cal_slice EMBED could not locate layer 0 input tensor\n", __func__);
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
+                ggml_set_output(t_out);
+                gf_new = ggml_new_graph_custom(gctx, std::max<size_t>(256, (size_t) ggml_graph_n_nodes(gf) * 2 + 64), false);
+                ggml_build_forward_expand(gf_new, t_out);
+                cal_slice.last_out = t_out;
+            } else if (cal_slice.mode == LLAMA_CAL_SLICE_LAYER || cal_slice.mode == LLAMA_CAL_SLICE_HEAD) {
+                const bool is_head = (cal_slice.mode == LLAMA_CAL_SLICE_HEAD);
+                const int32_t il = is_head ? n_layer : cal_slice.layer_idx;
+                ggml_tensor * t_in = (il >= 0 && (size_t) il < res->t_layer_inp.size()) ? res->get_layer_inp(il) : nullptr;
+                if (!t_in) {
+                    if (il == 0) {
+                        t_in = find_node_named("inp_scaled");
+                        if (!t_in) t_in = find_node_named("embd");
+                    } else if (il > 0) {
+                        t_in = find_node_named("l_out-" + std::to_string(il - 1));
+                    }
+                }
+                ggml_tensor * t_out = is_head ? res->get_logits() : find_node_named("l_out-" + std::to_string(il));
+                ggml_tensor * t_embd_in = find_inp_embd();
+                if (!t_in || !t_out || !t_embd_in) {
+                    LLAMA_LOG_ERROR("%s: cal_slice %s (il=%d) missing anchor tensor (in=%p out=%p embd=%p)\n",
+                            __func__, is_head ? "HEAD" : "LAYER", il, (void *) t_in, (void *) t_out, (void *) t_embd_in);
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
+                if (t_embd_in->ne[0] != t_in->ne[0] || t_embd_in->ne[1] != t_in->ne[1]) {
+                    LLAMA_LOG_ERROR("%s: cal_slice shape mismatch (inp_embd=[%lld,%lld] vs t_in=[%lld,%lld])\n",
+                            __func__, (long long) t_embd_in->ne[0], (long long) t_embd_in->ne[1],
+                            (long long) t_in->ne[0], (long long) t_in->ne[1]);
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
+                // Rewire slice entry from t_in -> inp_embd so earlier layers are completely disconnected.
+                // Guard: never rewrite edges inside t_in itself or from layers < il (only consumers downstream of t_in).
+                std::unordered_set<const ggml_tensor *> in_slice;
+                in_slice.insert(t_embd_in);
+                std::vector<ggml_tensor *> sinks;
+                const int orig_n_nodes = ggml_graph_n_nodes(gf);
+                for (int i = 0; i < orig_n_nodes; ++i) {
+                    ggml_tensor * n = ggml_graph_node(gf, i);
+                    if (!n || n == t_in) {
+                        continue;
+                    }
+                    bool hits_entry = (n->view_src == t_in);
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (n->src[s] == t_in) {
+                            hits_entry = true;
+                            break;
+                        }
+                    }
+                    // Determine if this node belongs to another layer via any blk.<j>.* weight source.
+                    bool other_layer = false;
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const int32_t bl = parse_blk_layer(n->src[s]);
+                        if (bl >= 0 && (is_head || bl != il)) {
+                            other_layer = true;
+                            break;
+                        }
+                    }
+                    if (other_layer) {
+                        continue;
+                    }
+                    if (hits_entry) {
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (n->src[s] == t_in) {
+                                n->src[s] = t_embd_in;
+                            }
+                        }
+                        if (n->view_src == t_in) {
+                            n->view_src = t_embd_in;
+                        }
+                    }
+                    bool reachable = (n->view_src && in_slice.count(n->view_src));
+                    if (!reachable) {
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (n->src[s] && in_slice.count(n->src[s])) {
+                                reachable = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!reachable) {
+                        continue;
+                    }
+                    if (n == t_out) {
+                        sinks.push_back(n);
+                        // Stop forward propagation past t_out so layer il+1 is never entered.
+                        continue;
+                    }
+                    in_slice.insert(n);
+                    if (!is_head && (n->op == GGML_OP_SET_ROWS || (n->op == GGML_OP_CPY && n->src[1] && n->src[1]->view_src != nullptr))) {
+                        sinks.push_back(n);
+                    }
+                }
+                if (std::find(sinks.begin(), sinks.end(), t_out) == sinks.end()) {
+                    LLAMA_LOG_ERROR("%s: cal_slice %s (il=%d) did not reach target output '%s'\n",
+                            __func__, is_head ? "HEAD" : "LAYER", il, t_out->name);
+                    ret = GGML_STATUS_FAILED;
+                    return nullptr;
+                }
+                if (!is_head) {
+                    ggml_set_output(t_out);
+                }
+                gf_new = ggml_new_graph_custom(gctx, std::max<size_t>(256, (size_t) ggml_graph_n_nodes(gf) * 2 + 64), false);
+                for (ggml_tensor * sk : sinks) {
+                    ggml_build_forward_expand(gf_new, sk);
+                }
+                // Verify zero cross-layer weight leakage in the sliced graph.
+                const int new_n_nodes = ggml_graph_n_nodes(gf_new);
+                for (int i = 0; i < new_n_nodes; ++i) {
+                    const ggml_tensor * n = ggml_graph_node(gf_new, i);
+                    if (!n) continue;
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const int32_t bl = parse_blk_layer(n->src[s]);
+                        if (bl >= 0 && (is_head || bl != il)) {
+                            LLAMA_LOG_ERROR("%s: cal_slice %s (il=%d) leaked weight '%s' from layer %d\n",
+                                    __func__, is_head ? "HEAD" : "LAYER", il, n->src[s]->name, bl);
+                            ret = GGML_STATUS_FAILED;
+                            return nullptr;
+                        }
+                    }
+                }
+                cal_slice.last_out = t_out;
+            }
+            if (gf_new) {
+                gf = gf_new;
+                res->set_gf(gf_new);
+            }
+        }
+
         if (mtp_ahead.active && compute_is_shared() && compute_peer->sched && compute_peer->sched_sync_pending) {
             // Rare graph rebuild/realloc while sharing device compute buffers with ctx_tgt: drain peer first
             // so donor buffer growth or allocator reallocation never races an in-flight target verify graph.
@@ -12242,7 +12415,7 @@ build_graph:
             }
         }
         // [B1] a layer-range graph is never reused: its carry, KV views and expert slots change every call
-        gf_res_prev_active = b1_cur.active ? nullptr : res;
+        gf_res_prev_active = (b1_cur.active || cal_slice.active()) ? nullptr : res;
         gf_res_prev_epoch  = ggml_backend_sched_get_alloc_epoch(sched.get());
         if (plan_slot >= 0) {
             plan_res[plan_slot]    = res;
@@ -12572,6 +12745,29 @@ build_graph:
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (cal_slice.active() && cal_slice.last_out != nullptr) {
+        ggml_tensor * cal_slice_out = cal_slice.last_out;
+        if (cal_slice.mode != LLAMA_CAL_SLICE_HEAD && cal_slice.h_out_buf != nullptr) {
+            ggml_backend_sched_synchronize(sched.get());
+            const size_t n_floats = (size_t) ggml_nelements(cal_slice_out);
+            if (cal_slice_out->type != GGML_TYPE_F32 || !ggml_is_contiguous(cal_slice_out) ||
+                    n_floats > cal_slice.h_out_cap_floats) {
+                LLAMA_LOG_ERROR("%s: cal_slice output capture mismatch (type=%d contig=%d elems=%zu cap=%zu)\n",
+                        __func__, (int) cal_slice_out->type, (int) ggml_is_contiguous(cal_slice_out),
+                        n_floats, cal_slice.h_out_cap_floats);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+            ggml_backend_tensor_get(cal_slice_out, cal_slice.h_out_buf, 0, n_floats * sizeof(float));
+            if (cal_slice.out_rows_written) {
+                *cal_slice.out_rows_written = (int32_t) cal_slice_out->ne[1];
+            }
+        }
+        res->t_logits = nullptr;
+        res->t_embd   = nullptr;
+        cal_slice.last_out = nullptr;
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -26927,4 +27123,56 @@ void llama_ple_prefetch_hint(llama_context * ctx, const llama_token * tokens, in
     if (ctx && tokens && n_tokens > 0) {
         ctx->ple_pf_hint(tokens, (size_t) n_tokens, pos0);
     }
+}
+
+static thread_local int32_t g_cal_single_kv_layer_tl = -1;
+
+int32_t llama_cal_single_kv_layer_current(void) {
+    return g_cal_single_kv_layer_tl;
+}
+
+struct llama_context * llama_cal_init_layer_context(
+        struct llama_model * model,
+        struct llama_context_params params,
+        int32_t kv_layer_idx) {
+    struct Guard {
+        int32_t prev;
+        explicit Guard(int32_t cur) : prev(g_cal_single_kv_layer_tl) { g_cal_single_kv_layer_tl = cur; }
+        ~Guard() { g_cal_single_kv_layer_tl = prev; }
+    } guard(kv_layer_idx);
+    return llama_init_from_model(model, params);
+}
+
+bool llama_context::set_cal_layer_slice(
+        int32_t mode,
+        int32_t layer_idx,
+        float * h_out_buf,
+        size_t  h_out_cap_floats,
+        int32_t * out_rows_written) {
+    if (mode < LLAMA_CAL_SLICE_OFF || mode > LLAMA_CAL_SLICE_HEAD) {
+        return false;
+    }
+    if (mode == LLAMA_CAL_SLICE_LAYER && (layer_idx < 0 || (uint32_t) layer_idx >= model.hparams.n_layer())) {
+        return false;
+    }
+    cal_slice.mode             = mode;
+    cal_slice.layer_idx        = layer_idx;
+    cal_slice.h_out_buf        = h_out_buf;
+    cal_slice.h_out_cap_floats = h_out_cap_floats;
+    cal_slice.out_rows_written = out_rows_written;
+    graph_reuse_disable        = (mode != LLAMA_CAL_SLICE_OFF);
+    return true;
+}
+
+bool llama_cal_set_layer_slice(
+        struct llama_context * ctx,
+        enum llama_cal_slice_mode mode,
+        int32_t layer_idx,
+        float * h_out_buf,
+        size_t  h_out_cap_floats,
+        int32_t * out_rows_written) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->set_cal_layer_slice((int32_t) mode, layer_idx, h_out_buf, h_out_cap_floats, out_rows_written);
 }

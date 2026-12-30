@@ -619,3 +619,39 @@ struct llama_logit_filter_row_view {
 LLAMA_API bool llama_logit_filter_supported(const struct llama_context * ctx);
 LLAMA_API bool llama_set_logit_filter(struct llama_context * ctx, llama_seq_id seq_id, const struct llama_logit_filter_config * cfg);
 LLAMA_API struct llama_logit_filter_row_view llama_get_logit_filter_row_ith(struct llama_context * ctx, int32_t idx);
+
+// Layer-by-layer streaming calibration API (llama-amp-cal --stream-layers).
+// Executes only the embedding step, a single Transformer layer [il, il+1), or the final norm+head
+// using cached F32 hidden states passed via llama_batch::embd, so only one layer's weights and KV
+// slice need to reside on GPU at a time (zero ABI change to llama_context_params).
+enum llama_cal_slice_mode {
+    LLAMA_CAL_SLICE_OFF   = 0,
+    LLAMA_CAL_SLICE_EMBED = 1,
+    LLAMA_CAL_SLICE_LAYER = 2,
+    LLAMA_CAL_SLICE_HEAD  = 3,
+};
+
+LLAMA_API bool llama_cal_set_layer_slice(
+        struct llama_context * ctx,
+        enum llama_cal_slice_mode mode,
+        int32_t layer_idx,
+        float * h_out_buf,
+        size_t  h_out_cap_floats,
+        int32_t * out_rows_written);
+
+// Creates a llama_context whose KV cache allocates only `kv_layer_idx` (when >= 0) to slash VRAM by n_layer x.
+// Pass kv_layer_idx = -1 for normal full-model KV allocation.
+LLAMA_API struct llama_context * llama_cal_init_layer_context(
+        struct llama_model * model,
+        struct llama_context_params params,
+        int32_t kv_layer_idx);
+
+// Collects all unique weight tensors belonging to layer `layer_idx` (or output_norm/output when layer_idx == n_layer)
+// for single-layer GPU staging during streaming calibration.
+LLAMA_API bool llama_cal_get_layer_tensors(
+        struct llama_model * model,
+        int32_t layer_idx,
+        std::vector<struct ggml_tensor *> & out);
+
+// Thread-local single-layer KV filter query (internal helper shared by llama-context.cpp and llama-model.cpp).
+LLAMA_API int32_t llama_cal_single_kv_layer_current(void);
