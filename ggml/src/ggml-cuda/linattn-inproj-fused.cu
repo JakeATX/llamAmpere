@@ -1152,12 +1152,18 @@ static bool linattn_leaves_to_amp(const int device, const ggml_tensor * w, const
 
 // The launch with Q, K and V of one token needs two of its products side by side. A product that finds no second one stays here:
 // Nemotron 3.5 E4B has Q in Q5_K beside K and V in Q8_0, three launches' work in one here and in two without it.
+// GGML_CUDA_LINATTN_LONE=1 (off until measured): this rule; 0: every product the other launches can take is left to them
+static bool linattn_lone_on() {
+    static const bool on = [] { const char * e = std::getenv("GGML_CUDA_LINATTN_LONE"); return e && *e && std::atoi(e) != 0; }();
+    return on;
+}
+
 static bool linattn_leaves_to_amp_at(const int device, const ggml_cgraph * g, const int i, const ggml_tensor * x) {
     const ggml_tensor * w = g->nodes[i]->src[0];
     if (!linattn_leaves_to_amp(device, w, x)) {
         return false;
     }
-    if (x->ne[1] > 1) {
+    if (x->ne[1] > 1 || !linattn_lone_on()) {
         return true;
     }
     int n = 0, n_q8 = 0;

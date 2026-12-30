@@ -2208,7 +2208,7 @@ struct server_slot {
     static bool save_sj_window_on() {
         static const bool on = [] {
             const char * e = getenv("LLAMA_SAVE_SJ_WINDOW");
-            return e != nullptr && *e != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
+            return e != nullptr && *e != '\0' && atoi(e) != 0; // off until measured
         }();
         return on;
     }
