@@ -154,7 +154,8 @@ bool ggml_cuda_kv_tier_is_active_strip(const ggml_tensor * body);
 int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body);
 
 // Records in strips of 16 cells of which the card holds a part (Stage 3), for a kernel that finds each strip by itself instead of asking for all of them before it
-// runs (amp-sj-kernel.cuh). GGML_CUDA_AMP_SJ_TIER: 1 the kernels of amp-sj*.cu while all records lie on the card, + 2 also afterwards; 0 turns both off.
+// runs (amp-sj-kernel.cuh). GGML_CUDA_AMP_SJ_TIER: 1 the kernels of amp-sj*.cu while all records lie on the card, + 2 also afterwards, + 4 prompts afterwards
+// as well (amp-sj-gather.cuh; needs the 2); 0 turns all off.
 struct ggml_cuda_kv_tier_strips {
     const ggml_cuda_tiered_map * map;  // device memory; null: the records lie in one piece on the card
     uint8_t *                    want; // [units] device memory: 1 = read since the last ggml_cuda_kv_tier_graph_begin that gave out slots
@@ -162,6 +163,7 @@ struct ggml_cuda_kv_tier_strips {
 };
 // heads: of a record. out: the caller launches such a kernel in ctx, the only one that then may
 bool ggml_cuda_kv_tier_strips_of(const ggml_backend_cuda_context & ctx, const ggml_tensor * body, int heads, ggml_cuda_kv_tier_strips * out);
+bool ggml_cuda_kv_tier_prompt_strips(); // + 4
 
 // Body / seal / table accessors (Stage 1 = raw VMM pointer; Stage 2/3 = tagged device_map).
 const char *    ggml_cuda_kv_tier_body(const ggml_tensor * body);

@@ -4336,6 +4336,10 @@ static void kv_tier_want_serve(ggml_backend_cuda_context & ctx, kv_tier_buffer *
     }
 }
 
+bool ggml_cuda_kv_tier_prompt_strips() {
+    return (kv_tier_strips_mode() & 4) != 0;
+}
+
 int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body) {
     while (body != nullptr && body->view_src) {
         body = body->view_src;
@@ -8156,6 +8160,7 @@ void ggml_cuda_kv_tier_refresh(ggml_backend_cuda_context &, const ggml_tensor *)
 void ggml_cuda_kv_tier_page_ahead(ggml_backend_cuda_context &, const ggml_tensor *) {}
 void ggml_cuda_kv_tier_graph_begin(ggml_backend_cuda_context &) {}
 bool ggml_cuda_kv_tier_strips_of(const ggml_backend_cuda_context &, const ggml_tensor *, int, ggml_cuda_kv_tier_strips *) { return false; }
+bool ggml_cuda_kv_tier_prompt_strips() { return false; }
 void ggml_cuda_kv_tier_capture_commit(ggml_backend_cuda_context &, const void *, size_t) {}
 void ggml_cuda_kv_tier_on_graph_launch(ggml_backend_cuda_context &, const void *, size_t) {}
 void ggml_cuda_kv_tier_on_graph_trim(const void *, size_t) {}

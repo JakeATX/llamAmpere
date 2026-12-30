@@ -104,8 +104,9 @@ static std::vector<test_def> cases() {
             out.push_back(c);
         }
     }
-    if (const char * e = getenv("TEST_AMP_MV_FROM")) { // without the first ones: new cases go to the end, so a reference file can be extended
-        out.erase(out.begin(), out.begin() + std::min<size_t>(std::max(atoi(e), 0), out.size()));
+    if (const char * e = getenv("TEST_AMP_MV_FROM")) { // without the first ones: new cases go to the end, so a reference file can be extended. -n: the last n
+        const int n = atoi(e) < 0 ? std::max(0, (int) out.size() + atoi(e)) : atoi(e);
+        out.erase(out.begin(), out.begin() + std::min<size_t>(n, out.size()));
     }
     return out;
 }
@@ -792,6 +793,15 @@ static std::vector<test_def> all_cases() {
         }
         out.push_back({ "qkv", GGML_TYPE_Q8_0, 2880, 4096, 0, true,  GGML_TYPE_COUNT, 512, 0, 0, cols });
         out.push_back({ "qkv", GGML_TYPE_Q8_0, 1056, 33,   0, false, GGML_TYPE_COUNT, 7, 0, 0, cols });
+    }
+    // prompts on such a cache (GGML_CUDA_AMP_SJ_TIER + 4): head size, KV heads, query heads per KV head, tokens, records per head, cells behind them, room in percent and runs
+    for (const auto & s : { std::array<int, 7>{ 128, 4, 8, 38, 24, 300, 1001 }, { 128, 4, 8, 72, 14, 640, 1003 }, { 128, 4, 8, 104, 12, 1400, 304 }, { 128, 4, 8, 200, 14, 640, 1001 }, { 128, 4, 8, 260, 12, 500, 503 },
+            { 128, 2, 16, 200, 20, 400, 1003 }, { 128, 2, 16, 256, 9, 1500, 104 }, { 128, 4, 8, 37, 12, 1400, 703 }, { 128, 4, 7, 140, 16, 300, 1002 }, { 256, 4, 6, 40, 20, 400, 1001 }, { 256, 4, 6, 109, 12, 130, 1003 },
+            { 256, 2, 8, 70, 12, 1100, 404 }, { 256, 4, 6, 200, 10, 1400, 1003 }, { 256, 4, 6, 512, 6, 300, 1001 } }) {
+        for (int loud : { 0, 1 }) {
+            out.push_back({ s[0] == 128 ? "sj" : "sjw", GGML_TYPE_Q8_0, s[4], s[5], 0, false, m % 2 == 0 ? GGML_TYPE_Q4_K : GGML_TYPE_COUNT, s[1], s[2], (int) (m % 3), s[3], 1, 0, GGML_TYPE_COUNT, loud, s[6] });
+            ++m;
+        }
     }
     return out;
 }
@@ -1715,6 +1725,8 @@ static constexpr seen_t SEEN_ALONE = (seen_t) 1 << 90, SEEN_ALONE_Q8 = (seen_t) 
     SEEN_MEW = (seen_t) 1 << 92, SEEN_MEW_SUM = (seen_t) 1 << 93, SEEN_MT_IQ4 = (seen_t) 1 << 94, SEEN_MT_IQ4_GLU = (seen_t) 1 << 95, SEEN_MT_IQ4_GROUP = (seen_t) 1 << 96, SEEN_MTN_IQ4 = (seen_t) 1 << 97, SEEN_MTN_IQ4_GROUP = (seen_t) 1 << 98;
 // the gate of a per-layer embedding, Q8_0 and F32 weights, with the norm in front and without it
 static constexpr seen_t SEEN_PLE_GATE = (seen_t) 1 << 100, SEEN_PLE_NORM = (seen_t) 1 << 101, SEEN_PLE_F32 = (seen_t) 1 << 102, SEEN_PLE_F32_GATE = (seen_t) 1 << 103;
+// a prompt on a cache of which the card holds a part
+static constexpr seen_t SEEN_SJ_GATHER = (seen_t) 1 << 104;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1743,13 +1755,13 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
         const bool f32 = strstr(text, ", f32,") != nullptr, norm = strstr(text, "norm, residual") != nullptr;
         g_seen |= f32 ? (norm ? SEEN_PLE_F32 : SEEN_PLE_F32_GATE) : norm ? SEEN_PLE_NORM : SEEN_PLE_GATE;
     }
-    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ORDER_Q8]") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
+    if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ORDER_Q8]") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJ_GATHER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "two halves") ? SEEN_NORM_HALVES : 0) |
             (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "norms of one row") ? SEEN_NORMS : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_ME_IQ]") ? SEEN_ME_IQ : 0) | (strstr(text, "[AMP_MTN_IQ4]") ? strstr(text, "mat-muls") ? SEEN_MTN_IQ4_GROUP : SEEN_MTN_IQ4 : 0) | (strstr(text, "[AMP_MT_IQ4]") ? strstr(text, "GLU") ? SEEN_MT_IQ4_GLU : strstr(text, "group") ? SEEN_MT_IQ4_GROUP : SEEN_MT_IQ4 : 0) | (strstr(text, "[AMP_MEW]") ? strstr(text, "weighted sum") ? SEEN_MEW_SUM : SEEN_MEW : 0) | (strstr(text, "[AMP_MQ8N]") ? strstr(text, "in one launch") ? SEEN_MQ8N_GROUP : SEEN_MQ8N : 0) | (strstr(text, "[AMP_MX_IQ]") ? SEEN_MX_IQ : 0) |
             (strstr(text, "[AMP_ORDER_Q8]") ? SEEN_ORDER_Q8 : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "in one launch behind the product of the latent K") ? SEEN_MLA_FRONT_LATE : strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? strstr(text, "behind the generic") ? SEEN_MLA_BACK_LATE : SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? strstr(text, "on a q8_0 cache") ? SEEN_ATTN_WIDE_Q8 : SEEN_ATTN_WIDE : (seen_t) 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
-                  (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
+                  (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_GATHER]") ? SEEN_SJ_GATHER : (seen_t) 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
         fputs(text, stderr);
     } else if (level == GGML_LOG_LEVEL_ERROR) {
         fputs(text, stderr);
@@ -1814,7 +1826,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_SJP_FEW", "22", 0);
             setenv("GGML_CUDA_AMP_SJP_FROM", "9", 0);
             setenv("GGML_CUDA_AMP_SJ_WIDE", "63", 0);
-            setenv("GGML_CUDA_AMP_SJ_TIER", "3", 0);
+            setenv("GGML_CUDA_AMP_SJ_TIER", "7", 0);
             setenv("GGML_CUDA_AMP_SJ_MANY_USERS", "1", 0);
             setenv("GGML_CUDA_AMP_ATTN_ROWS", "16", 0);
             setenv("GGML_CUDA_AMP_N32", "7", 0);
@@ -2113,7 +2125,8 @@ int main(int argc, char ** argv) {
     must(SEEN_MM_IQ4, "no prompt mat-mul of IQ4_XS or IQ4_NL ran on the two-group kernel", [](const test_def & c) { return c.kind == "mv" && c.cols > 256 && (c.type == GGML_TYPE_IQ4_XS || c.type == GGML_TYPE_IQ4_NL); });
     must(SEEN_HEADS, "a prompt's Q and K did not run in one launch", [](const test_def & c) { return c.kind == "heads"; });
     must(SEEN_SJ, "a decode step on an SJ-KVaRN cache did not run in one launch", [](const test_def & c) { return c.kind == "sj" && c.cols <= 8 && c.streams == 1; });
-    must(SEEN_SJ_TIER, "a decode step on an SJ-KVaRN cache of which the card holds a part did not run in one launch", [](const test_def & c) { return c.tier != 0; });
+    must(SEEN_SJ_TIER, "a decode step on an SJ-KVaRN cache of which the card holds a part did not run in one launch", [](const test_def & c) { return c.tier != 0 && c.cols <= 8; });
+    must(SEEN_SJ_GATHER, "no prompt on an SJ-KVaRN cache of which the card holds a part took its cells from the card", [](const test_def & c) { return c.tier != 0 && c.cols >= 33; });
     must(SEEN_SJ_WIDE, "a decode step on an SJ-KVaRN cache of 256-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "sjw" && c.cols == 1 && c.r <= 8; });
     // the nodes of several users stand in the graph as llama-graph.cpp puts them: all attentions, then the joins. A match that misses this order costs a launch
     // per user, and the results are right all the same

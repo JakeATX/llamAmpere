@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "amp-count.cuh"
 #include "amp-fa.cuh"
+#include "amp-sj-gather.cuh"
 #include "amp-sjp.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
@@ -567,6 +568,10 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
         }
     };
 
+    // the card holds a part of the cache: the sealed cells come from its strips there, as far as it has them
+    const ggml_cuda_amp_sj_part part = { dst->src[5], dst->src[6], (int) K->ne[2], n_kv };
+    const bool strips = !trellis && !master && ggml_get_op_params_i32(dst, 7) != GGML_TYPE_TURBO4_0 && ggml_cuda_amp_sj_part_fits(ctx, part);
+
     float * output = grouped ? (float *) (scratch_ptr + 2*kv_elements) : (float *) dst->data;
 
     if (plan.chunked) {
@@ -592,12 +597,15 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
                 (const char *) K->data, (const char *) V->data,
                 ggml_cuda_qsa_resident_body(dst->src[5]), (const int32_t *) dst->src[6]->data,
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2],
-                (half2 *) K_chunk, (half2 *) (K_chunk + elements), cn, c0, 0, trellis,
+                (half2 *) K_chunk, (half2 *) (K_chunk + elements), cn, c0, 0, trellis || strips,
                 dst->src[3] && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1 ? (const char *) dst->src[3]->data : nullptr,
                 dst->src[3] ? dst->src[3]->nb[1] : 0, Q->ne[1], dst->src[3] && dst->src[3]->type == GGML_TYPE_I32);
             CUDA_CHECK(cudaGetLastError());
             if (trellis) {
                 expand_body((half2 *) K_chunk, (half2 *) (K_chunk + elements), elements, cn, c0, heads, 0);
+            }
+            if (strips) {
+                ggml_cuda_amp_sj_part_expand(ctx, part, 0, heads, (half2 *) K_chunk, (half2 *) (K_chunk + elements), c0, cn, false);
             }
 
             ggml_tensor k = *K;
@@ -698,7 +706,7 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
             (const char *) K->data, (const char *) V->data,
             ggml_cuda_qsa_resident_body(dst->src[5]), (const int32_t *) dst->src[6]->data,
             K->nb[1], K->nb[2], V->nb[1], V->nb[2],
-            (half2 *) scratch_ptr, (half2 *) (scratch_ptr + elements), n_kv, 0, head_first, trellis,
+            (half2 *) scratch_ptr, (half2 *) (scratch_ptr + elements), n_kv, 0, head_first, trellis || strips,
             // Int8 K smoothing averages every expanded row, including masked ones.
             // Match the full-body path: zeroing resident-only masked tiles changes
             // that mean and therefore the quantization of visible keys.
@@ -707,6 +715,9 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_prefill(ggml_backend_cuda_context & ctx, 
         CUDA_CHECK(cudaGetLastError());
         if (trellis) {
             expand_body((half2 *) scratch_ptr, (half2 *) (scratch_ptr + elements), elements, n_kv, 0, heads, head_first);
+        }
+        if (strips) {
+            ggml_cuda_amp_sj_part_expand(ctx, part, head_first, heads, (half2 *) scratch_ptr, (half2 *) (scratch_ptr + elements), 0, n_kv, false);
         }
 
         ggml_tensor q = *Q;

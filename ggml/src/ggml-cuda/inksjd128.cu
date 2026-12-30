@@ -17,6 +17,7 @@
 #include "inksjd128.cuh"
 #include "amp-sjp.cuh"
 #include "amp-sjp-row.cuh"
+#include "amp-sj-gather.cuh"
 #include "amp-fa.cuh"
 #include "inksjd128-i8qk.cuh"
 #include "ggml-inksj.h" // ggml_flash_attn_ext_is_sj_kunrot (LLAMA_INKKV_KUNROT)
@@ -71,7 +72,8 @@ static bool ink_sj_d128_enabled() {
 // (no K un-rotate pass); V rows are rotated back as always.
 // vunrot = false (SJKV128 basis128, ggml-inksjd128.h): V rows are stored as read too (the cache basis is per half)
 // rest: only the cells that are not sealed, without the gap between them (GGML_CUDA_AMP_FA_REC); n_kv is the number of rows of a plane
-template <bool kunrot, bool vunrot, bool rest = false>
+// open: the rows of the sealed cells come from elsewhere (amp-sj-gather.cu)
+template <bool kunrot, bool vunrot, bool rest = false, bool open = false>
 static __global__ void k_ink_sj_d128_expand(
         const char * K, const char * V, const char * body, const int32_t * desc,
         const size_t k_row_stride, const size_t k_head_stride,
@@ -116,6 +118,9 @@ static __global__ void k_ink_sj_d128_expand(
         }
     };
 
+    if (open && p0 >= kv.S && p0 < kv.B) {
+        return;
+    }
     if (!rest && p0 >= kv.S && p0 < kv.B) {
         if ((reinterpret_cast<uintptr_t>(body) & 1) && mask) {
             bool visible = false;
@@ -316,7 +321,10 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return false;
     }
     const char * body = ggml_cuda_qsa_resident_body(dst->src[5]);
-    if (reinterpret_cast<uintptr_t>(body) & 3) {
+    // a cache that the card holds a part of: only for the launch that writes its result to raw->dst itself, see one below
+    const ggml_cuda_amp_sj_part part = { dst->src[5], dst->src[6], (int) K->ne[2], n_kv };
+    const bool strips = (reinterpret_cast<uintptr_t>(body) & 3) != 0;
+    if (strips && (raw == nullptr || !ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst) || !ggml_cuda_amp_sj_part_fits(ctx, part))) {
         return false; // QSA / LSA resident maps: the generic route
     }
     const int T      = (int) Q->ne[1];
@@ -347,13 +355,18 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int  fuse = raw == nullptr ? 0 : ggml_cuda_amp_sjp_fuse();
     const bool one  = fuse > 0 && !ggml_cuda_inkgqa_far_enabled() && apart(mask->data, ggml_nbytes(mask)) && apart(dst->src[5]->data, ggml_nbytes(dst->src[5])) &&
         apart(dst->src[6]->data, ggml_nbytes(dst->src[6])) && apart(raw->x->data, ggml_nbytes(raw->x));
+    if (strips && !one) {
+        return false;
+    }
     const size_t offset   = GGML_PAD(ggml_nbytes(dst), 128);
     const size_t alloc    = dst->buffer != nullptr && dst->view_src == nullptr && (uintptr_t) dst->data % 128 == 0 ?
         ggml_backend_buffer_get_alloc_size(dst->buffer, dst) : 0;
     const size_t avail_r  = alloc > offset ? alloc - offset : 0;
     const size_t pool_cap = size_t(256) << 20;
     const size_t qu_bytes = GGML_PAD((size_t) n_head*T*128*sizeof(float), 128);
-    const bool can_rec    = one && basis128 && (uintptr_t) body % 16 == 0;
+    // records in strips are put together in the reserve behind dst
+    const bool can_rec    = one && basis128 && (strips ? avail_r >= ggml_cuda_amp_sj_part_bytes(part, 1) &&
+        apart((const char *) dst->data + offset, avail_r) : (uintptr_t) body % 16 == 0);
     // Fused basis128 I8QK stores Vs (n_kv*256*2 B) + Kq (n_kv*256 B) + Ksc (2*n_kv*4 B) per packed head = ~0.76x kv_head_bytes!
     const size_t fused_kv_head_bytes = GGML_PAD((size_t) n_kv*256*sizeof(half), 128) +
         GGML_PAD((size_t) n_kv*256*sizeof(int8_t), 128) + GGML_PAD((size_t) 2*n_kv*sizeof(float), 128);
@@ -368,7 +381,7 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
     // Long caches: the rows of one packed head (F16: n_kv KiB, int8 keys: three quarters of it) fit neither behind dst nor into the pool beside the queries and
     // results, and the node would be left to the 256-wide kernels. The records need no such rows. Where only the int8 rows fit, that launch is the faster one
-    const bool i8 = i8qk_takes && (avail_r >= fused_kv_head_bytes ||
+    const bool i8 = !strips && i8qk_takes && (avail_r >= fused_kv_head_bytes ||
         qu_bytes + GGML_PAD((size_t) 2*g*T*128*sizeof(float), 128) + GGML_PAD(fused_kv_head_bytes, 128) <= pool_cap);
     if (one && i8 && n_kv >= ink_sj_d128_i8qk_from()) {
         return false; // the caller comes again with the attention node alone
@@ -410,6 +423,9 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             (with_i8qk ? GGML_PAD((size_t) G_*n_kv*256, 128) : 0);
     };
     int G = (int) std::min<size_t>(P, reserved_eff ? avail_r/head_kv_stride : pool_cap/head_kv_stride);
+    while (strips && rec && G > 1 && ggml_cuda_amp_sj_part_bytes(part, G) > avail_r) {
+        --G;
+    }
     if (try_i8qk_ref && G >= 1 && pool_bytes_for(1, reserved_eff, true) > pool_cap) {
         try_i8qk_ref = false;
     }
@@ -503,12 +519,16 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
                 look, mask->nb[1], T, stream);
         } else if (!direct) {
             const ggml_cuda_kernel_launch_params lp(dim3(n_rows/16, Gc, 1), dim3(32, 8, 1), 2*16*128*sizeof(half2), stream);
-            ggml_cuda_kernel_launch(rec ? k_ink_sj_d128_expand<true, false, true> : basis128 ? k_ink_sj_d128_expand<true, false> :
-                kunrot ? k_ink_sj_d128_expand<true, true> : k_ink_sj_d128_expand<false, true>, lp,
-                (const char *) K->data, (const char *) V->data, body, (const int32_t *) dst->src[6]->data,
+            const bool open = strips && !rec; // the sealed cells follow below, strip by strip
+            ggml_cuda_kernel_launch(open ? k_ink_sj_d128_expand<true, false, false, true> : rec ? k_ink_sj_d128_expand<true, false, true> :
+                basis128 ? k_ink_sj_d128_expand<true, false> : kunrot ? k_ink_sj_d128_expand<true, true> : k_ink_sj_d128_expand<false, true>, lp,
+                (const char *) K->data, (const char *) V->data, strips ? nullptr : body, (const int32_t *) dst->src[6]->data,
                 K->nb[1], K->nb[2], V->nb[1], V->nb[2], (half2 *) Ks, (half2 *) Vs, n_rows, hp0,
                 look, mask->nb[1], T);
             CUDA_CHECK(cudaGetLastError());
+            if (open) {
+                ggml_cuda_amp_sj_part_expand(ctx, part, hp0, Gc, (half2 *) Ks, (half2 *) Vs, 0, n_rows, true);
+            }
         }
 
         // D = 128 attention over the group's q heads: q head h0 + 2g*i + half*g + c reads KV plane 2i + half (GQA g)
@@ -571,7 +591,11 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             if (fuse < 2) {
                 in.x = nullptr;
             }
-            const ggml_cuda_amp_fa_records records = { body + (size_t) hp0*ggml_sj_kvarn_rec_bytes(256, 128, 4, 4), (const int32_t *) dst->src[6]->data, n_kv };
+            ggml_cuda_amp_fa_records records = { body + (size_t) hp0*ggml_sj_kvarn_rec_bytes(256, 128, 4, 4), (const int32_t *) dst->src[6]->data, n_kv };
+            if (strips && rec) {
+                records.body = (const char *) dst->data + offset;
+                records.desc = ggml_cuda_amp_sj_part_gather(ctx, part, hp0, Gc, (char *) dst->data + offset);
+            }
             fused = ggml_cuda_amp_fa_try(ctx, &o, &in, rec ? &records : nullptr);
             if (!fused && rec) {
                 GGML_ASSERT(hp0 == 0);
