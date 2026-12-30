@@ -17,6 +17,9 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // false: tensor data is kept elsewhere (on the device), llama_io_read_i::read() does not see it
+    virtual bool tensors_inline() { return true; }
+
     void write_string(const std::string & str);
 };
 

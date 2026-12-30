@@ -4658,7 +4658,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 for (llama_seq_id q = 0; seq < 0 && q < (llama_seq_id) seq_to_stream.size(); ++q) {
                     seq = seq_to_stream[q] == strm ? q : seq;
                 }
-                if (!llama_lsa_idx_cut_keep(ks.data(), ks.size(), seq, (int32_t) strm)) {
+                if (!llama_lsa_idx_cut_keep(ks.data(), ks.size(), seq, (int32_t) strm, c0)) {
                     lsa_idx_invalidate("seq_rm_trunc", llama_lsa_stream_of(seq)); // -1 without LLAMA_LSA_MULTI: the one index there is
                 }
             } else if (c0 % 256 != 0) {
@@ -13412,6 +13412,9 @@ uint32_t llama_kv_cache::state_read_sj_kvarn(llama_io_read_i & io, llama_seq_id 
 // version 2 ([SJLAZY], LLAMA_STATE_SEQ_FLAGS_SJ_LAZY): u64 life of the stream behind n_layers, and no rows: they are still
 // in the ring, or sj_rows_put() brings them back before the section is read
 // versions 3 and 4 (LLAMA_LSA_CKPT_KEEP): versions 1 and 2 with u64 lsa_id in front of the row sizes
+// With LSA block means and a checkpoint inside a block a part of its own stands in front of the section, with the rows
+// from the start of that block on out of the carry ring, from which its mean is computed when the block is full:
+//   u32 magic "SJLC", u32 n_parts, u32 first cell, u32 n, per part u64 layer, k_row, v_row, per part: K rows, V rows
 //
 size_t llama_kv_cache::get_sj_kvarn_open_bytes(llama_seq_id seq_id, uint32_t n_new) const {
     if (seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
@@ -13559,6 +13562,10 @@ void llama_kv_cache::state_write_sj_ckpt(llama_io_write_i & io, llama_seq_id seq
         throw std::runtime_error("SJ-KVaRN exact checkpoint: the ring no longer holds the open rows");
     }
     const bool lsa = lsa_ckpt_keep_on();
+    if (lsa && io.tensors_inline()) {
+        tree1seq_async_sync();
+        lsa_carry_write(io, seq_id, n);
+    }
     const uint32_t hdr[8] = { LLAMA_SJ_KVARN_CKPT_MAGIC, (lazy ? 2u : 1u) + (lsa ? 2u : 0u), n, st.B, st.B_prev, st.B_pending, st.draining ? 1u : 0u, (uint32_t) layers.size() };
     io.write(hdr, sizeof(hdr));
     if (lazy) {
@@ -13614,7 +13621,13 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
         }
     } guard = { lsa_ckpt_keep_on() ? this : nullptr, llama_lsa_stream_of(seq_id) };
     uint32_t hdr[8];
-    io.read(hdr, sizeof(hdr));
+    io.read(hdr, 2*sizeof(hdr[0]));
+    lsa_carry carry;
+    if (hdr[0] == LLAMA_SJ_KVARN_CKPT_CARRY_MAGIC) {
+        lsa_carry_read(io, hdr[1], carry);
+        io.read(hdr, 2*sizeof(hdr[0]));
+    }
+    io.read(hdr + 2, 6*sizeof(hdr[0]));
     const uint32_t n = hdr[2], B = hdr[3], B_prev = hdr[4], B_pending = hdr[5], n_layers = hdr[7];
     const uint32_t S = sj_kvarn.sink, G = sj_kvarn.group;
     if (hdr[0] != LLAMA_SJ_KVARN_CKPT_MAGIC || hdr[1] < 1u || hdr[1] > 4u) {
@@ -13688,7 +13701,7 @@ void llama_kv_cache::state_read_sj_ckpt(llama_io_read_i & io, llama_seq_id seq_i
     // the cells below n are as they were when the checkpoint was made, and so are their rows of the LSA index
     if (!guard.kv) {
         lsa_idx_invalidate("state_read_sj_ckpt", (int32_t) strm);
-    } else if (lsa_idx_restored(seq_id, strm, n, lsa_same)) {
+    } else if (lsa_idx_restored(seq_id, strm, n, lsa_same, carry)) {
         guard.kv = nullptr; // else the guard invalidates it
     }
     // ring rows still valid: [B, n) were just rewritten; below B the live rows of [ring_lo, B) survive unless one of
@@ -14252,11 +14265,99 @@ void llama_kv_cache::lsa_ckpt_drop(uint32_t strm, uint32_t c0) const {
     }
 }
 
-bool llama_kv_cache::lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32_t n, bool same) const {
+bool llama_kv_cache::lsa_carry_write(llama_io_write_i & io, llama_seq_id seq_id, uint32_t n) const {
+    llama_lsa_ctx_scope    lsa_ctx(this);
+    llama_lsa_stream_scope lsa_scope(std::max<int32_t>(0, llama_lsa_stream_of(seq_id)));
+    const uint32_t blk = n - n % (uint32_t) llama_lsa_block_cells();
+    struct part { uint32_t il; ggml_tensor * t[2]; int64_t row; };
+    std::vector<part> parts;
+    for (uint32_t il = 0; il < layers.size() && blk < n; ++il) {
+        part p = { il, { nullptr, nullptr }, 0 };
+        if (!llama_lsa_mean_carry(layers[il].k, &p.t[0], &p.t[1])) {
+            continue; // no means
+        }
+        if (!llama_lsa_mean_carry_holds(layers[il].k, seq_id, blk, n, &p.row)) {
+            return false;
+        }
+        parts.push_back(p);
+    }
+    if (parts.empty()) {
+        return false;
+    }
+    const uint32_t hdr[4] = { LLAMA_SJ_KVARN_CKPT_CARRY_MAGIC, (uint32_t) parts.size(), blk, n };
+    io.write(hdr, sizeof(hdr));
+    for (const auto & p : parts) {
+        const uint64_t e[3] = { p.il, p.t[0]->nb[1], p.t[1]->nb[1] };
+        io.write(e, sizeof(e));
+    }
+    for (const auto & p : parts) {
+        for (ggml_tensor * t : p.t) {
+            io.write_tensor(t, (size_t) p.row*t->nb[1], (size_t) (n - blk)*t->nb[1]);
+        }
+    }
+    return true;
+}
+
+void llama_kv_cache::lsa_carry_read(llama_io_read_i & io, uint32_t n_parts, lsa_carry & carry) const {
+    uint32_t at[2];
+    io.read(at, sizeof(at));
+    carry.blk = at[0];
+    carry.n   = at[1];
+    if (n_parts > layers.size() || carry.n <= carry.blk || carry.n - carry.blk > 4096u) {
+        throw std::runtime_error("SJ-KVaRN exact checkpoint: corrupt rows of the block means");
+    }
+    carry.parts.resize(n_parts);
+    size_t left = io.n_left(); // 0: not known
+    for (auto & p : carry.parts) {
+        uint64_t e[3];
+        io.read(e, sizeof(e));
+        if (e[0] >= layers.size() || e[1] > (1u << 20) || e[2] > (1u << 20)) {
+            throw std::runtime_error("SJ-KVaRN exact checkpoint: corrupt rows of the block means");
+        }
+        p.il = (uint32_t) e[0];
+        for (int v = 0; v < 2; ++v) {
+            const size_t size = (size_t) (carry.n - carry.blk)*e[1 + v];
+            if (left > 0 && size >= left) {
+                throw std::runtime_error("SJ-KVaRN exact checkpoint: corrupt rows of the block means");
+            }
+            left -= left > 0 ? size : 0;
+            p.rows[v].resize(size);
+        }
+    }
+    for (auto & p : carry.parts) {
+        for (auto & r : p.rows) {
+            io.read(r.data(), r.size());
+        }
+    }
+}
+
+bool llama_kv_cache::lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32_t n, bool same, const lsa_carry & carry) const {
     llama_lsa_ctx_scope lsa_ctx(this);
     const auto ks = lsa_k_tensors();
-    const int kept = llama_lsa_idx_restore_keep(ks.data(), ks.size(), seq_id, (int32_t) strm, same);
+    const uint32_t blk = n - n % (uint32_t) llama_lsa_block_cells();
+    struct put { ggml_tensor * t; const std::vector<uint8_t> * rows; };
+    std::vector<put> puts;
+    bool rows = true; // of the block that the checkpoint cuts, for every layer with means
+    {
+        llama_lsa_stream_scope lsa_scope(std::max<int32_t>(0, llama_lsa_stream_of(seq_id)));
+        for (uint32_t il = 0; il < layers.size() && blk < n; ++il) {
+            ggml_tensor * t[2] = { nullptr, nullptr };
+            if (!llama_lsa_mean_carry(layers[il].k, &t[0], &t[1])) {
+                continue;
+            }
+            const auto p = std::find_if(carry.parts.begin(), carry.parts.end(), [&](const auto & e) { return e.il == il; });
+            rows = rows && p != carry.parts.end() && carry.blk == blk && carry.n == n;
+            for (int v = 0; v < 2 && rows; ++v) {
+                rows = t[v] && p->rows[v].size() == (size_t) (n - blk)*t[v]->nb[1] && blk % t[v]->ne[1] + (n - blk) <= t[v]->ne[1];
+                puts.push_back({ t[v], &p->rows[v] });
+            }
+        }
+    }
+    const int kept = llama_lsa_idx_restore_keep(ks.data(), ks.size(), seq_id, (int32_t) strm, same, n, blk, rows);
     if (kept == 1) {
+        for (const auto & p : puts) {
+            ggml_backend_tensor_set(p.t, p.rows->data(), (size_t) (blk % p.t->ne[1])*p.t->nb[1], p.rows->size());
+        }
         lsa_ckpt_drop(strm, n);
         static std::atomic<bool> said{false};
         if (!said.exchange(true)) {

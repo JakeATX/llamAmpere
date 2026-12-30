@@ -57,6 +57,7 @@ ggml_type llama_kv_cache_turbo_layer_adaptive_type_v(
 // [#240] SJ-KVaRN exact checkpoint section (llama_kv_cache::state_write_sj_ckpt): header magic, trailer magic
 static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_MAGIC     = 0x4b434a53u; // "SJCK"
 static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_END_MAGIC = 0x45434a53u; // "SJCE"
+static constexpr uint32_t LLAMA_SJ_KVARN_CKPT_CARRY_MAGIC = 0x434c4a53u; // "SJLC": rows for the LSA block means, in front of the section
 // [GH171] trailer of the indexer ring tail section that may follow it: u32 section bytes, u32 magic "QIRE"
 static constexpr uint32_t LLAMA_IDX_RING_TAIL_END_MAGIC = 0x45524951u;
 
@@ -416,7 +417,14 @@ public:
     void scratch_cancel();
     void lsa_idx_invalidate(const char * why, int32_t strm = -1) const; // LSA index/mean caches of this cache's layers only
                                                                         // (strm >= 0: that LLAMA_LSA_MULTI stream only)
-    bool lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32_t n, bool same) const; // false: invalidate it
+    struct lsa_carry { // cells [blk, n) of the block that a checkpoint cuts, for the LSA block means
+        struct part { uint32_t il; std::vector<uint8_t> rows[2]; };
+        uint32_t blk = 0, n = 0;
+        std::vector<part> parts;
+    };
+    bool lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32_t n, bool same, const lsa_carry & carry) const; // false: invalidate it
+    bool lsa_carry_write(llama_io_write_i & io, llama_seq_id seq_id, uint32_t n) const; // false: nothing written
+    void lsa_carry_read(llama_io_read_i & io, uint32_t n_parts, lsa_carry & carry) const; // behind its magic and n_parts
     void lsa_ckpt_drop(uint32_t strm, uint32_t c0) const; // the cells from c0 on are gone: no index for checkpoints above it
     void lsa_idx_forget() const; // destructor: free the LSA index/mean caches of the layers this cache owns
     std::vector<const ggml_tensor *> lsa_k_tensors() const;
