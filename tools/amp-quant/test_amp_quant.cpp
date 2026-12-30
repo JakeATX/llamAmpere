@@ -15673,7 +15673,9 @@ static bool check_direct_bwd(ggml_type type, const uint8_t * raw, const void * d
     const size_t slice = amp::amp_exact_tensor_nbytes(type, K, M, 1);
     std::vector<float> w((size_t) E * M * K);
     const auto * traits = ggml_get_type_traits(type);
-    if (traits->to_float) {
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(w.data(), raw, w.size() * sizeof(float));
+    } else if (traits->to_float) {
         traits->to_float(raw, w.data(), E * M * K);
     } else {
         for (int64_t g = 0; g < E * M / 16; ++g) {
@@ -15726,9 +15728,13 @@ static int run_directbwd_check(const char * path) {
     bool ok = true;
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf) && ok; ++i) {
         const auto type = gguf_get_tensor_type(gguf, i);
-        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64 && !ggml_is_aitvl(type)) || checked.count(type)) continue;
+        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64 && !ggml_is_aitvl(type) &&
+             type != GGML_TYPE_MXFP4 && type != GGML_TYPE_Q8_0 &&
+             type != GGML_TYPE_F16 && type != GGML_TYPE_BF16 && type != GGML_TYPE_F32) || checked.count(type)) continue;
         const auto * t = ggml_get_tensor(meta, gguf_get_tensor_name(gguf, i));
-        if (!t || t->ne[1] < 16 || t->ne[1] % 16 || t->ne[0] <= 0 || t->ne[0] > 65536) continue;
+        const bool is_std_type = (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q8_0 ||
+                                  type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32);
+        if (!t || t->ne[1] < 16 || (!is_std_type && t->ne[1] % 16) || t->ne[0] <= 0 || t->ne[0] > 65536) continue;
         const int64_t K = t->ne[0], M = std::min<int64_t>(t->ne[1], std::min<int64_t>(4112, (1 << 25) / K / 16 * 16));
         const size_t bytes = amp::amp_exact_tensor_nbytes(type, K, M, 1);
         const size_t base = gguf_get_data_offset(gguf), off = gguf_get_tensor_offset(gguf, i);
@@ -15752,14 +15758,38 @@ static void test_cuda_full_depth(bool cpu_only) {
     int ndev = 0;
     if (cpu_only || cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return;
     std::mt19937 rng(34);
-    for (const auto type : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+    for (const auto type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 }) {
         constexpr int E = 3, M = 32, K = 64;
         std::vector<uint8_t> raw(amp::amp_exact_tensor_nbytes(type, K, M, E));
         std::vector<float> w(E * M * K);
         for (float & x : w) x = (int(rng() % 101) - 50) * 0.01f;
-        ggml_quantize_init(type);
-        AMP_CHECK(ggml_quantize_chunk(type, w.data(), raw.data(), 0, E * M, K, nullptr) == raw.size(), "encode standard direct weights");
+        if (type == GGML_TYPE_F32) {
+            std::memcpy(raw.data(), w.data(), raw.size());
+        } else {
+            ggml_quantize_init(type);
+            AMP_CHECK(ggml_quantize_chunk(type, w.data(), raw.data(), 0, E * M, K, nullptr) == raw.size(), "encode standard direct weights");
+        }
         AMP_CHECK(check_direct_bwd(type, raw.data(), nullptr, M, K, E), "standard dense and routed dX");
+    }
+    for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
+        const auto type = (ggml_type) id;
+        if (!ggml_is_aitvl(type)) continue;
+        constexpr int E = 3, M = 32, K = 512;
+        const size_t slab_b = ggml_aitvl_slab_nbytes(type, K);
+        const size_t total_b = (size_t) E * (size_t) (M / 16) * slab_b;
+        std::vector<float> w((size_t) E * M * K);
+        for (float & x : w) x = (int(rng() % 101) - 50) * 0.01f;
+        std::vector<uint8_t> raw(total_b);
+        bool enc_ok = true;
+        for (int64_t g = 0; g < E * M / 16 && enc_ok; ++g) {
+            enc_ok = ggml_aitvl_quantize_slab_cpu(type, w.data() + (size_t) g * 16 * K, K, raw.data() + (size_t) g * slab_b, slab_b);
+        }
+        AMP_CHECK(enc_ok, "encode aitvl vernier direct weights");
+        void * dev = nullptr;
+        if (cudaMalloc(&dev, raw.size()) != cudaSuccess) { AMP_CHECK(false, "allocate aitvl test weights"); return; }
+        AMP_CHECK(cudaMemcpy(dev, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess, "upload aitvl test weights");
+        AMP_CHECK(check_direct_bwd(type, raw.data(), dev, M, K, E), "aitvl vernier dense and routed dX match CPU");
+        cudaFree(dev);
     }
     for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
         const auto type = (ggml_type) id;
@@ -16554,6 +16584,9 @@ static void test_polish_elem_arena_and_ref(bool cpu_only) {
         double max_err = 0.0;
         const bool ok = amp::amp_polish_cuda_self_test(&max_err);
         AMP_CHECK(ok && max_err < 1e-5, ("polish_elem CUDA parity max_err=" + std::to_string(max_err)).c_str());
+        double tape_err = 0.0;
+        const bool tok = amp::amp_polish_gpu_tape_self_test(&tape_err);
+        AMP_CHECK(tok && tape_err < 1e-5, ("polish_gpu_tape CUDA chain/fanout/fallback max_err=" + std::to_string(tape_err)).c_str());
     }
 #else
     (void) cpu_only;
