@@ -1709,7 +1709,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (ggml_ai4_rate(type) != 0 || type == GGML_TYPE_AIF25_U || type == GGML_TYPE_AIF25_U2 || type == GGML_TYPE_AIF175_U2 ||
                 type == GGML_TYPE_AIF25_U2_512 || type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AI65NL ||
                 type == GGML_TYPE_AIT2V || type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V ||
-                type == GGML_TYPE_AIT175V) {
+                type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2) {
             if (axis == 1) {
                 return 16;
             }
@@ -3032,18 +3032,43 @@ void llama_model::init_moe_bucket_splits(bool no_alloc) {
                     il, (long long) sum_dn, (long long) n_expert));
         }
 
+        // the graph looks up the slot of an expert once and uses it for its up and its down matrix, so the two tables have to agree
+        if (perm_up) {
+            bool same = true;
+            for (int b = 0; b < n_b; ++b) {
+                same = same && counts_up[b] == counts_dn[b];
+            }
+            if (same && !no_alloc) {
+                std::vector<uint16_t> pu((size_t) n_expert);
+                std::vector<uint16_t> pd((size_t) n_expert);
+                ggml_backend_tensor_get(perm_up, pu.data(), 0, pu.size() * sizeof(uint16_t));
+                ggml_backend_tensor_get(perm_dn, pd.data(), 0, pd.size() * sizeof(uint16_t));
+                same = pu == pd;
+            }
+            if (!same) {
+                throw std::runtime_error(format("moe-bucket: layer %zu: the up and the down experts are sorted into tiers differently "
+                        "(ffn_exps_perm_up and ffn_exps_perm_down differ), which this version cannot run", il));
+            }
+        }
+
         ggml_backend_buffer_type_t buft = nullptr;
         for (int b = 0; b < n_b && buft == nullptr; ++b) {
             for (const ggml_tensor * cand : { layer.bucket_down(b), layer.bucket_gate(b), layer.bucket_gate_up(b), layer.bucket_up(b) }) {
                 if (cand != nullptr && cand->buffer != nullptr) {
                     ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(cand->buffer);
-                    if (cb != nullptr && !ggml_backend_buft_is_host(cb)) { buft = cb; break; }
+                    if (cb != nullptr && !ggml_backend_buft_is_host(cb)) {
+                        ggml_backend_dev_t dev = ggml_backend_buft_get_device(cb);
+                        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) { buft = cb; break; }
+                    }
                 }
             }
         }
         if (buft == nullptr && layer.ffn_gate_inp != nullptr && layer.ffn_gate_inp->buffer != nullptr) {
             ggml_backend_buffer_type_t cb = ggml_backend_buffer_get_type(layer.ffn_gate_inp->buffer);
-            if (cb != nullptr && !ggml_backend_buft_is_host(cb)) buft = cb;
+            if (cb != nullptr && !ggml_backend_buft_is_host(cb)) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(cb);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) buft = cb;
+            }
         }
         if (buft == nullptr) {
             buft = ggml_backend_cpu_buffer_type();
@@ -4988,7 +5013,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 } else {
                     LLAMA_LOG_WARN("%s: [EMBD_HOST] failed to pin %s (%.1f MiB); falling back to CPU GET_ROWS%s\n",
                             __func__, tok_embd->name, bytes / 1048576.0,
-                            ml.use_mmap ? " (try --load-mode none if driver rejects file-backed mmap)" : "");
+                            ml.use_mmap ? " (try --no-mmap if driver rejects file-backed mmap)" : "");
                 }
             }
         }

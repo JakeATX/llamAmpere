@@ -5098,15 +5098,14 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
             ffn_up->src[0]->type == GGML_TYPE_Q6_CR ||
             ffn_up->src[0]->type == GGML_TYPE_AI8H ||
             ffn_up->src[0]->type == GGML_TYPE_S4G64 ||
-            ggml_is_aif35_v3(ffn_up->src[0]->type) ||
-            ggml_is_ait4v(ffn_up->src[0]->type)) {
+            ggml_is_aif35_v3(ffn_up->src[0]->type)) {
         return false;
     }
     if (ffn_up->src[0]->type == GGML_TYPE_AI65NL && (!is_mul_mat || has_bias || has_scale)) {
         return false;
     }
     if ((ffn_up->src[0]->type == GGML_TYPE_AI65NL || ggml_is_aif25_v3(ffn_up->src[0]->type) ||
-            ffn_up->src[0]->type == GGML_TYPE_AIT5_U || ggml_is_ait5v(ffn_up->src[0]->type)) &&
+            ffn_up->src[0]->type == GGML_TYPE_AIT5_U || ggml_is_aitv(ffn_up->src[0]->type)) &&
             (!is_mul_mat || has_bias || has_scale)) {
         return false;
     }

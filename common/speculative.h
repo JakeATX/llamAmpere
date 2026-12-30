@@ -269,8 +269,9 @@ void common_speculative_observe_round_ms(common_speculative * spec, llama_seq_id
 void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_seq, int32_t rows_per_seq,
         float verify_ms, float draft_ms = -1.0f);
 
-// XTREE tree-or-chain selector: tokens committed by the round that just ended and its wall time
-void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_tokens, float round_ms);
+// XTREE tree-or-chain selector: tokens committed by the round that just ended (n_chain = accepted drafts + the next token,
+// n_branch = tokens won on a tree branch after them, 0 for a chain round) and its wall time
+void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_chain, int32_t n_branch, float round_ms);
 // XTREE multi-user lockstep selector: aggregate tokens committed across n_seq concurrent slots and round wall time
 void common_speculative_observe_round_tokens_mu(common_speculative * spec, int32_t n_seq, int32_t n_tokens_sum, float round_ms);
 // target top-1 probabilities (request-matched) of the tokens one verify round committed; feeds the CDEPTH history.

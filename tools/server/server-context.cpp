@@ -4707,12 +4707,7 @@ private:
         for (const auto & la : params_base.lora_adapters) {
             add("lora", server_prompt_cache_file_identity(la.path) + string_format("@%g", la.scale));
         }
-        for (const auto & cv : params_base.control_vectors) {
-            add("cvec", server_prompt_cache_file_identity(cv.fname) + string_format("@%g", cv.strength));
-        }
-        if (!params_base.control_vectors.empty() && params_base.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
-            add("cvec_mode", std::to_string((int) params_base.control_vector_mode));
-        }
+        k += server_prompt_cache_cvec_key(params_base);
         if (params_base.control_vectors.empty() && llama_init && llama_init->decensor_applied) {
             const std::string id = !llama_init->decensor_id.empty() ? llama_init->decensor_id : params_base.decensor_spec;
             add("decensor", id + string_format("@%g", params_base.decensor_strength));
@@ -8183,23 +8178,19 @@ private:
 
         // fork (ELASTICMEM): N7 admission plugs in here (LLAMA_ADMIT_WAIT_MS -> 503); N7's /slots capacity hint
         // (SERVER_TASK_TYPE_SLOT_GET) must report guar_i - held_i per slot so a retrying client knows what fits (B3).
-        // process per-request lora adapters
-        if (!task.params.lora.empty()) {
-            auto task_loras = construct_lora_list(task.params.lora);
-            if (!are_lora_equal(task_loras, slot.lora)) {
-                // if lora has changed, check to see if the cache should be cleared
-                if (lora_should_clear_cache(slot.lora, task_loras)) {
-                    SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task.params.lora.size());
-                    slot.prompt.clear();
-                    slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
-                    slot.bump_prompt_state();
-                } else {
-                    SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
-                }
-                slot.lora = task_loras;
+        // the adapter scales of this request: its own or the ones of the server, which /lora-adapters can change
+        const auto task_loras = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
+        if (!are_lora_equal(task_loras, slot.lora)) {
+            // the cells of the slot were computed with other scales: check to see if the cache should be cleared
+            if (lora_should_clear_cache(slot.lora, task_loras)) {
+                SLT_TRC(slot, "clearing cache for lora change. %zu loras -> %zu loras\n", slot.lora.size(), task_loras.size());
+                slot.prompt.clear();
+                slot.n_prompt_prev = 0; // fork (ELASTICMEM): LoRA change invalidates prior conversation
+                slot.bump_prompt_state();
+            } else {
+                SLT_TRC(slot, "keeping cache for alora. %zu target loras\n", task_loras.size());
             }
-        } else {
-            slot.lora = params_base.lora_adapters;
+            slot.lora = task_loras;
         }
 
         // if using alora, make sure it's only a single one requested and active
@@ -16519,14 +16510,8 @@ private:
                                 }
                             });
                         }
-                        // the leading chain columns are the chain's accepted drafts; the rest is a branch. k stops at the
-                        // chain length: in pre-order the last chain node's first fixed/prompt-match child is column L+1,
-                        // which is a branch column, not a draft.
-                        size_t k = 0;
-                        const size_t n_chain = slot.spec_draft.size();
-                        while (k < n_chain && k < w.cols.size() && w.cols[k] == (int32_t) k + 1) {
-                            ++k;
-                        }
+                        // the leading chain columns are the chain's accepted drafts; the rest is a branch
+                        const size_t k = w.n_chain_accepted(slot.spec_draft.size());
                         accepted.assign(w.tokens.begin(), w.tokens.begin() + k + 1);
                         if (k < w.cols.size()) {
                             tree_ext.assign(w.tokens.begin() + k + 1, w.tokens.end());
@@ -16999,7 +16984,9 @@ private:
                         common_speculative_observe_round_ms(spec.get(), slot.id, obs_rows,
                                 (float) t_decode_pass * 1e-3f, obs_draft_ms);
                         if (spec_xtree) {
+                            // the branch tokens join ids only further down
                             common_speculative_observe_round_tokens(spec.get(), slot.id, (int32_t) ids.size(),
+                                    tree_k >= 0 ? (int32_t) tree_ext.size() : 0,
                                     (float) (t_now - slot.t_spec_round_last) * 1e-3f);
                         }
                     } else if (t_decode_pass > 0 && !decode_pass_mu_fed && decode_pass_n_calls == 1 &&

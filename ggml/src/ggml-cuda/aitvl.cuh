@@ -55,6 +55,21 @@ void ggml_cuda_ait35v_mul_mat_f32(
         int64_t M, int64_t N, int64_t K, int64_t ldy,
         void * scratch, size_t scratch_bytes, cudaStream_t stream);
 
+void ggml_cuda_ait3v2_mul_mat_f32(
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
+void ggml_cuda_ait35v2_mul_mat_f32(
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
+void ggml_cuda_ait25v2_mul_mat_f32(
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
 // Fused, CUDA-graph-safe MoE MUL_MAT_ID entry points (0 D2H syncs, 0 stream syncs).
 // ids_raw is device memory containing int32 expert indices with byte strides ids_nb0 (slot), ids_nb1 (tok).
 // Out-of-range/negative expert indices write exact 0.0f to their output slot.
@@ -87,6 +102,27 @@ void ggml_cuda_ait3v_mul_mat_id_f32(
         void * scratch, size_t scratch_bytes, cudaStream_t stream);
 
 void ggml_cuda_ait35v_mul_mat_id_f32(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
+void ggml_cuda_ait3v2_mul_mat_id_f32(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
+void ggml_cuda_ait35v2_mul_mat_id_f32(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes, cudaStream_t stream);
+
+void ggml_cuda_ait25v2_mul_mat_id_f32(
         const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
         int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
         int64_t ne11, int64_t n_tok, int64_t n_used,
@@ -138,6 +174,24 @@ void ggml_cuda_ait35v_mul_mat_f32_ex(
         void * scratch, size_t scratch_bytes,
         const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
 
+void ggml_cuda_ait3v2_mul_mat_f32_ex(
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes,
+        const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
+
+void ggml_cuda_ait35v2_mul_mat_f32_ex(
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes,
+        const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
+
+void ggml_cuda_ait25v2_mul_mat_f32_ex(
+        const uint8_t * W, const float * X, float * Y,
+        int64_t M, int64_t N, int64_t K, int64_t ldy,
+        void * scratch, size_t scratch_bytes,
+        const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
+
 void ggml_cuda_ait175v_mul_mat_id_f32_ex(
         const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
         int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
@@ -171,6 +225,30 @@ void ggml_cuda_ait3v_mul_mat_id_f32_ex(
         const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
 
 void ggml_cuda_ait35v_mul_mat_id_f32_ex(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes,
+        const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
+
+void ggml_cuda_ait3v2_mul_mat_id_f32_ex(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes,
+        const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
+
+void ggml_cuda_ait35v2_mul_mat_id_f32_ex(
+        const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
+        int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
+        int64_t ne11, int64_t n_tok, int64_t n_used,
+        int64_t ids_nb0, int64_t ids_nb1, int64_t y_nb1_f, int64_t y_nb2_f,
+        void * scratch, size_t scratch_bytes,
+        const aitvl_pc::cache_key * cache_key, cudaStream_t stream);
+
+void ggml_cuda_ait25v2_mul_mat_id_f32_ex(
         const uint8_t * W, const float * X, const uint8_t * ids_raw, float * Y,
         int64_t M, int64_t K, int64_t n_expert, size_t exp_bytes,
         int64_t ne11, int64_t n_tok, int64_t n_used,

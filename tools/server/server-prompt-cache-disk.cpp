@@ -45,6 +45,21 @@ static std::string pc_path_str(const fs::path & p) {
 #endif
 }
 
+std::string server_prompt_cache_cvec_key(const common_params & params) {
+    std::string key;
+    if (params.control_vectors.empty()) {
+        return key;
+    }
+    for (const auto & cv : params.control_vectors) {
+        key += "cvec=" + server_prompt_cache_file_identity(cv.fname) + string_format("@%g", cv.strength) + ";";
+    }
+    if (params.control_vector_mode != LLAMA_CVEC_MODE_ADD) {
+        key += "cvec_mode=" + std::to_string((int) params.control_vector_mode) + ";";
+    }
+    // always there with a vector: an eval cache of an older build has no range in its key and may hold any
+    return key + string_format("cvec_layers=%d-%d;", params.control_vector_layer_start, params.control_vector_layer_end);
+}
+
 std::string server_prompt_cache_routing_key(
         const common_moe_cache_params & params) {
     std::string key = "moe_cache=" + std::to_string((int) params.mode) +

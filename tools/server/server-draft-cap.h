@@ -17,6 +17,7 @@
 // already hold a retained partial draft or replay keep it untouched to preserve
 // exact lossless speculative verification.
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 

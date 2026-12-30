@@ -2550,13 +2550,16 @@ static void test_dead_neuron_sinking_and_non_aitk_row_w() {
 }
 
 static void test_aitvl_validate_and_verify() {
-    printf("[test-v3-encoder-cpu] Vernier validation & verify (all 5 formats, incl. AIT175V 6144x2048)...\n");
-    const ggml_type types[5] = {
+    printf("[test-v3-encoder-cpu] Vernier validation & verify (all 8 formats, incl. AIT175V 6144x2048)...\n");
+    const ggml_type types[8] = {
         GGML_TYPE_AIT175V,
         GGML_TYPE_AIT2V,
         GGML_TYPE_AIT25V,
         GGML_TYPE_AIT3V,
         GGML_TYPE_AIT35V,
+        GGML_TYPE_AIT3V2,
+        GGML_TYPE_AIT35V2,
+        GGML_TYPE_AIT25V2,
     };
     std::mt19937 rng(20261229u);
     std::normal_distribution<float> nd(0.0f, 0.05f);

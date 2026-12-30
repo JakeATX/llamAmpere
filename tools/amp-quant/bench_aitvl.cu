@@ -7,6 +7,7 @@
 #include "ggml-cuda.h"
 #include "../../ggml/src/ggml-cuda/aitvl.cuh"
 #include "../../ggml/src/ggml-cuda/aitvl-igemm.cuh"
+#include "../../ggml/src/ggml-cuda/aitvl-mmid-igemm.cuh"
 #include "../../ggml/src/ggml-ai4.h"
 
 #include <cuda_runtime.h>
@@ -104,7 +105,11 @@ static void init_synth_scales(enum ggml_type type, std::vector<uint8_t> & hW, in
                     reinterpret_cast<uint16_t *>(sl + pay)[r * n_seg + seg] = f32_to_f16_exact_pow2(synth_s(g, r, seg));
                 }
             }
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<float *>(sl + pay)[r] = synth_s(g, r, 0);
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay)[r] = f32_to_f16_exact_pow2(synth_s(g, r, 0));
@@ -146,7 +151,7 @@ static bool test_igemm_edge(enum ggml_type type, const char * name, int M, int K
 
     // Verify 1-byte-short minimum scratch is rejected without launching.
     // Note: in legacy strip mode, sb may cover multiple 128-row strips while the minimum accepted is prep + 128*K.
-    const size_t min_sb = ggml_cuda_aitvl_igemm_onthefly_for(N)
+    const size_t min_sb = ggml_cuda_aitvl_igemm_onthefly_for(N, K)
         ? sb : ggml_cuda_aitvl_igemm_scratch_bytes(128, N, K);
     const bool short_rej = !ggml_cuda_aitvl_igemm_mul_mat_f32(
         type, dWg + GUARD, reinterpret_cast<const float *>(dXg + GUARD),
@@ -307,14 +312,19 @@ static bool test_mmid_format(enum ggml_type type, const char * name, int K) {
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
                 uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay);
                 for (int i = 0; i < 16 * n_seg; ++i) dh[i] = 0x2800u;
-            } else if (type == GGML_TYPE_AIT3V) {
+            } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
                 const int R = ggml_aitvl_ring_k(K);
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
                 uint16_t * dh = reinterpret_cast<uint16_t *>(sl + pay);
                 for (int r = 0; r < 16; ++r) dh[r] = 0x2800u;
-            } else if (type == GGML_TYPE_AIT35V) {
+            } else if (type == GGML_TYPE_AIT35V || type == GGML_TYPE_AIT35V2) {
                 const int R = ggml_aitvl_ring_k(K);
                 const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+                float * df = reinterpret_cast<float *>(sl + pay);
+                for (int r = 0; r < 16; ++r) df[r] = 0.03125f;
+            } else if (type == GGML_TYPE_AIT25V2) {
+                const int R = ggml_aitvl_ring_k(K);
+                const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
                 float * df = reinterpret_cast<float *>(sl + pay);
                 for (int r = 0; r < 16; ++r) df[r] = 0.03125f;
             }
@@ -510,7 +520,11 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
             const int R = ggml_aitvl_ring_k(K), n_seg = ggml_ait25v_n_seg(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
             for (int i = 0; i < 16 * n_seg; ++i) reinterpret_cast<uint16_t *>(sl + pay)[i] = 0x2800u;
-        } else if (type == GGML_TYPE_AIT3V) {
+        } else if (type == GGML_TYPE_AIT25V2) {
+            const int R = ggml_aitvl_ring_k(K);
+            const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
+            for (int r = 0; r < 16; ++r) reinterpret_cast<float *>(sl + pay)[r] = 0.03125f;
+        } else if (type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT3V2) {
             const int R = ggml_aitvl_ring_k(K);
             const size_t pay = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
             for (int r = 0; r < 16; ++r) reinterpret_cast<uint16_t *>(sl + pay)[r] = 0x2800u;
@@ -545,6 +559,9 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
                         case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT25V2: ggml_cuda_ait25v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         default: break;
                     }
                 }
@@ -561,6 +578,9 @@ static void bench_prefill(enum ggml_type type, const char * name, int M, int K) 
                         case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_f32  (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32 (dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
+                        case GGML_TYPE_AIT25V2: ggml_cuda_ait25v2_mul_mat_f32(dW, dX, dY, M, N, K, M, d_scr, sb_old, nullptr); break;
                         default: break;
                     }
                 }
@@ -601,7 +621,7 @@ static void bench_prefill_shapes(enum ggml_type type, const char * name, int M, 
 
     // Uses rotating weight allocations (bufs=4 >> 6 MiB L2 for cold-weight measurement; bufs=1 for hot-weight reuse).
     for (int N : Ns) {
-        const bool otf_on = ggml_cuda_aitvl_igemm_onthefly_for(N);
+        const bool otf_on = ggml_cuda_aitvl_igemm_onthefly_for(N, K);
         const size_t sb = ggml_cuda_aitvl_igemm_scratch_bytes(M, N, K);
         void * d_scr = nullptr;
         ck(cudaMalloc(&d_scr, sb), "pms");
@@ -637,11 +657,246 @@ static void bench_prefill_shapes(enum ggml_type type, const char * name, int M, 
     cudaFree(dX); cudaFree(dY);
 }
 
+static bool test_mmid_igemm_case(
+        enum ggml_type type, const char * name, const char * tag,
+        int M, int K, int E, int n_tok, int n_used, int ne11,
+        bool transposed_ids, bool pad_y, bool include_skipped, bool duplicate_ids,
+        bool skewed_hot_expert, bool test_graph) {
+    constexpr size_t GUARD = 4096;
+    const size_t exp_bytes = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    const size_t W_bytes   = (size_t) E * exp_bytes;
+    std::vector<uint8_t> hW(W_bytes);
+    std::mt19937 rng(0x5A17u ^ (uint32_t) (M * 31 + K * 7 + E * 13 + n_tok + (int) type));
+    for (size_t i = 0; i < W_bytes; ++i) hW[i] = (uint8_t) (rng() & 0xFFu);
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> tmp(hW.begin() + (size_t) e * exp_bytes, hW.begin() + (size_t) (e + 1) * exp_bytes);
+        init_synth_scales(type, tmp, M, K);
+        std::memcpy(hW.data() + (size_t) e * exp_bytes, tmp.data(), exp_bytes);
+    }
+
+    const int64_t n_x = (int64_t) ne11 * n_tok;
+    std::vector<float> hX((size_t) n_x * K);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (float & v : hX) v = nd(rng);
+
+    auto fill_ids = [&](std::vector<int32_t> & ids_buf, int seed_off) {
+        std::mt19937 ir(0x1D5u + (uint32_t) seed_off + (uint32_t) n_tok * 17u);
+        for (int tok = 0; tok < n_tok; ++tok) {
+            for (int s = 0; s < n_used; ++s) {
+                int32_t ex = (int32_t) (ir() % (uint32_t) E);
+                if (skewed_hot_expert && s == 0 && (tok % 2 == 0)) ex = 0; // force >128 tokens onto expert 0
+                if (duplicate_ids && s == 1 && n_used >= 2 && (tok % 3 == 0)) ex = E > 1 ? 1 : 0;
+                if (duplicate_ids && s == 0 && n_used >= 2 && (tok % 3 == 0)) ex = E > 1 ? 1 : 0;
+                if (include_skipped && ((tok * n_used + s) % 19 == 0)) ex = -1;
+                if (include_skipped && ((tok * n_used + s) % 23 == 0)) ex = E + 2;
+                const int64_t idx = transposed_ids ? ((int64_t) s * n_tok + tok) : ((int64_t) tok * n_used + s);
+                ids_buf[(size_t) idx] = ex;
+            }
+        }
+    };
+    std::vector<int32_t> hIds((size_t) n_tok * n_used);
+    fill_ids(hIds, 0);
+    const int64_t ids_nb0 = transposed_ids ? ((int64_t) n_tok * 4) : 4;
+    const int64_t ids_nb1 = transposed_ids ? 4 : ((int64_t) n_used * 4);
+
+    const int64_t y_nb1_f = pad_y ? (int64_t) (M + 16) : (int64_t) M;
+    const int64_t y_nb2_f = y_nb1_f * (int64_t) n_used + (pad_y ? 32 : 0);
+    const size_t  y_elems = (size_t) n_tok * (size_t) y_nb2_f;
+
+    uint8_t * dW = nullptr; float * dX = nullptr; int32_t * dIds = nullptr;
+    float * dY_ref = nullptr; float * dY_got = nullptr;
+    void * d_scr_ref = nullptr; void * d_scr_got = nullptr;
+    const size_t sb_ref = ggml_cuda_aitvl_scratch_bytes(type, n_x, K);
+    const size_t sb_got = ggml_cuda_aitvl_mmid_scratch_bytes(type, E, ne11, n_tok, n_used, K);
+    ck(cudaMalloc(&dW, W_bytes), "mw");
+    ck(cudaMalloc(&dX, hX.size() * 4), "mx");
+    ck(cudaMalloc(&dIds, hIds.size() * 4), "mi");
+    ck(cudaMalloc(&dY_ref, y_elems * 4), "myr");
+    ck(cudaMalloc(&dY_got, y_elems * 4 + 2 * GUARD), "myg");
+    ck(cudaMalloc(&d_scr_ref, sb_ref), "msr");
+    ck(cudaMalloc(&d_scr_got, sb_got), "msg");
+    ck(cudaMemcpy(dW, hW.data(), W_bytes, cudaMemcpyHostToDevice), "cw");
+    ck(cudaMemcpy(dX, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice), "cx");
+    ck(cudaMemcpy(dIds, hIds.data(), hIds.size() * 4, cudaMemcpyHostToDevice), "ci");
+    ck(cudaMemset(dY_ref, 0xFF, y_elems * 4), "fr");
+    ck(cudaMemset(dY_got, 0xFF, y_elems * 4 + 2 * GUARD), "fg");
+
+    auto run_ref = [&](cudaStream_t st) {
+        switch (type) {
+            case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_id_f32(dW, dX, (const uint8_t *) dIds, dY_ref, M, K, E, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_ref, sb_ref, st); break;
+            case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_id_f32  (dW, dX, (const uint8_t *) dIds, dY_ref, M, K, E, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_ref, sb_ref, st); break;
+            case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_id_f32 (dW, dX, (const uint8_t *) dIds, dY_ref, M, K, E, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_ref, sb_ref, st); break;
+            case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_id_f32  (dW, dX, (const uint8_t *) dIds, dY_ref, M, K, E, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_ref, sb_ref, st); break;
+            case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_id_f32 (dW, dX, (const uint8_t *) dIds, dY_ref, M, K, E, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_ref, sb_ref, st); break;
+            default: break;
+        }
+    };
+    float * dY_got_inner = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(dY_got) + GUARD);
+    bool launched = ggml_cuda_aitvl_mmid_igemm_mul_mat_id_f32(
+        type, dW, dX, (const uint8_t *) dIds, dY_got_inner, M, K, E, exp_bytes,
+        ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_got, sb_got, nullptr, nullptr);
+    run_ref(nullptr);
+    ck(cudaDeviceSynchronize(), "sync");
+
+    std::vector<float> hRef(y_elems), hGot(y_elems);
+    std::vector<uint8_t> g_pre(GUARD), g_post(GUARD);
+    ck(cudaMemcpy(hRef.data(), dY_ref, y_elems * 4, cudaMemcpyDeviceToHost), "dr");
+    ck(cudaMemcpy(hGot.data(), dY_got_inner, y_elems * 4, cudaMemcpyDeviceToHost), "dg");
+    ck(cudaMemcpy(g_pre.data(), dY_got, GUARD, cudaMemcpyDeviceToHost), "gp");
+    ck(cudaMemcpy(g_post.data(), reinterpret_cast<uint8_t *>(dY_got_inner) + y_elems * 4, GUARD, cudaMemcpyDeviceToHost), "gq");
+
+    bool guard_ok = true;
+    for (uint8_t b : g_pre)  if (b != 0xFFu) { guard_ok = false; break; }
+    for (uint8_t b : g_post) if (b != 0xFFu) { guard_ok = false; break; }
+
+    std::vector<float> cmp_ref, cmp_got;
+    cmp_ref.reserve((size_t) n_tok * n_used * M);
+    cmp_got.reserve((size_t) n_tok * n_used * M);
+    bool skip_zero_ok = true;
+    for (int tok = 0; tok < n_tok; ++tok) {
+        for (int s = 0; s < n_used; ++s) {
+            const int64_t idx = transposed_ids ? ((int64_t) s * n_tok + tok) : ((int64_t) tok * n_used + s);
+            const int32_t ex = hIds[(size_t) idx];
+            const size_t off = (size_t) tok * (size_t) y_nb2_f + (size_t) s * (size_t) y_nb1_f;
+            for (int r = 0; r < M; ++r) {
+                cmp_ref.push_back(hRef[off + r]);
+                cmp_got.push_back(hGot[off + r]);
+                if ((ex < 0 || ex >= E) && hGot[off + r] != 0.0f) skip_zero_ok = false;
+            }
+        }
+    }
+    char label[128];
+    std::snprintf(label, sizeof(label), "%s %s", name, tag);
+    bool ok = launched && guard_ok && skip_zero_ok && check_err(label, cmp_got, cmp_ref);
+    if (!launched)     printf("    ERROR: mmid-igemm declined launch for %s\n", label);
+    if (!guard_ok)     printf("    ERROR: guard bytes corrupted for %s\n", label);
+    if (!skip_zero_ok) printf("    ERROR: skipped route not exact 0.0f for %s\n", label);
+
+    if (ok && test_graph) {
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreate(&st), "sc");
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "bc");
+        const bool gl = ggml_cuda_aitvl_mmid_igemm_mul_mat_id_f32(
+            type, dW, dX, (const uint8_t *) dIds, dY_got_inner, M, K, E, exp_bytes,
+            ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, d_scr_got, sb_got, nullptr, st);
+        ck(cudaStreamEndCapture(st, &gr), "ec");
+        ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0), "gi");
+        fill_ids(hIds, 777);
+        for (float & v : hX) v = nd(rng);
+        ck(cudaMemcpyAsync(dIds, hIds.data(), hIds.size() * 4, cudaMemcpyHostToDevice, st), "ci2");
+        ck(cudaMemcpyAsync(dX, hX.data(), hX.size() * 4, cudaMemcpyHostToDevice, st), "cx2");
+        ck(cudaMemsetAsync(dY_got_inner, 0xFF, y_elems * 4, st), "fg2");
+        ck(cudaMemsetAsync(dY_ref, 0xFF, y_elems * 4, st), "fr2");
+        ck(cudaGraphLaunch(gx, st), "gl");
+        run_ref(st);
+        ck(cudaStreamSynchronize(st), "ss");
+        ck(cudaMemcpy(hRef.data(), dY_ref, y_elems * 4, cudaMemcpyDeviceToHost), "dr2");
+        ck(cudaMemcpy(hGot.data(), dY_got_inner, y_elems * 4, cudaMemcpyDeviceToHost), "dg2");
+        cmp_ref.clear(); cmp_got.clear();
+        for (int tok = 0; tok < n_tok; ++tok) {
+            for (int s = 0; s < n_used; ++s) {
+                const size_t off = (size_t) tok * (size_t) y_nb2_f + (size_t) s * (size_t) y_nb1_f;
+                for (int r = 0; r < M; ++r) { cmp_ref.push_back(hRef[off + r]); cmp_got.push_back(hGot[off + r]); }
+            }
+        }
+        char glabel[128];
+        std::snprintf(glabel, sizeof(glabel), "%s %s [CUDA graph]", name, tag);
+        ok &= gl && check_err(glabel, cmp_got, cmp_ref);
+        cudaGraphExecDestroy(gx); cudaGraphDestroy(gr); cudaStreamDestroy(st);
+    }
+
+    cudaFree(d_scr_ref); cudaFree(d_scr_got);
+    cudaFree(dY_ref); cudaFree(dY_got);
+    cudaFree(dIds); cudaFree(dX); cudaFree(dW);
+    return ok;
+}
+
+static void bench_mmid_igemm_shape(enum ggml_type type, const char * name, int M, int K, int E, int n_tok, int n_used, int ne11) {
+    const size_t exp_bytes = (size_t) (M / 16) * ggml_aitvl_slab_nbytes(type, K);
+    const size_t W_bytes   = (size_t) E * exp_bytes;
+    std::vector<uint8_t> hW(W_bytes, 0x33u);
+    for (int e = 0; e < E; ++e) {
+        std::vector<uint8_t> tmp(exp_bytes, 0x33u);
+        init_synth_scales(type, tmp, M, K);
+        std::memcpy(hW.data() + (size_t) e * exp_bytes, tmp.data(), exp_bytes);
+    }
+    const int64_t n_x = (int64_t) ne11 * n_tok;
+    std::vector<int32_t> hIds((size_t) n_tok * n_used);
+    std::mt19937 rng(0xB3E7u);
+    for (int32_t & id : hIds) id = (int32_t) (rng() % (uint32_t) E);
+
+    uint8_t * dW = nullptr; float * dX = nullptr; int32_t * dIds = nullptr; float * dY = nullptr;
+    const size_t sb_ref = ggml_cuda_aitvl_scratch_bytes(type, n_x, K);
+    const size_t sb_new = ggml_cuda_aitvl_mmid_scratch_bytes(type, E, ne11, n_tok, n_used, K);
+    void * d_scr = nullptr;
+    ck(cudaMalloc(&dW, W_bytes), "bmw");
+    ck(cudaMalloc(&dX, (size_t) n_x * K * 4), "bmx");
+    ck(cudaMalloc(&dIds, hIds.size() * 4), "bmi");
+    ck(cudaMalloc(&dY, (size_t) n_tok * n_used * M * 4), "bmy");
+    ck(cudaMalloc(&d_scr, std::max(sb_ref, sb_new)), "bms");
+    ck(cudaMemcpy(dW, hW.data(), W_bytes, cudaMemcpyHostToDevice), "bcw");
+    ck(cudaMemset(dX, 0x3C, (size_t) n_x * K * 4), "bfx");
+    ck(cudaMemcpy(dIds, hIds.data(), hIds.size() * 4, cudaMemcpyHostToDevice), "bci");
+
+    cudaEvent_t e0, e1; ck(cudaEventCreate(&e0), "be0"); ck(cudaEventCreate(&e1), "be1");
+    auto time_fn = [&](bool use_new) -> float {
+        constexpr int REPS = 20;
+        for (int w = 0; w < 5; ++w) {
+            if (use_new) {
+                ggml_cuda_aitvl_mmid_igemm_mul_mat_id_f32(
+                    type, dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes,
+                    ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_new, nullptr, nullptr);
+            } else {
+                switch (type) {
+                    case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_id_f32(dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_id_f32  (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_id_f32 (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_id_f32  (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_id_f32 (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    default: break;
+                }
+            }
+        }
+        ck(cudaDeviceSynchronize(), "bws");
+        ck(cudaEventRecord(e0), "br0");
+        for (int r = 0; r < REPS; ++r) {
+            if (use_new) {
+                ggml_cuda_aitvl_mmid_igemm_mul_mat_id_f32(
+                    type, dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes,
+                    ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_new, nullptr, nullptr);
+            } else {
+                switch (type) {
+                    case GGML_TYPE_AIT175V: ggml_cuda_ait175v_mul_mat_id_f32(dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT2V:   ggml_cuda_ait2v_mul_mat_id_f32  (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT25V:  ggml_cuda_ait25v_mul_mat_id_f32 (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT3V:   ggml_cuda_ait3v_mul_mat_id_f32  (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    case GGML_TYPE_AIT35V:  ggml_cuda_ait35v_mul_mat_id_f32 (dW, dX, (const uint8_t *) dIds, dY, M, K, E, exp_bytes, ne11, n_tok, n_used, 4, (int64_t) n_used * 4, M, (int64_t) n_used * M, d_scr, sb_ref, nullptr); break;
+                    default: break;
+                }
+            }
+        }
+        ck(cudaEventRecord(e1), "br1");
+        ck(cudaEventSynchronize(e1), "brs");
+        float ms = 0.0f; ck(cudaEventElapsedTime(&ms, e0, e1), "bet");
+        return ms / REPS;
+    };
+    const float ms_old = time_fn(false);
+    const float ms_new = time_fn(true);
+    const double tops_new = (2.0 * (double) n_tok * n_used * M * K) / (ms_new * 1e9);
+    printf("  [MMID-PERF] %-7s M=%d K=%-4d E=%-3d T=%-3d U=%d ne11=%d old=%.3fms new=%.3fms speedup=%.2fx (%.1f TOPS)\n",
+           name, M, K, E, n_tok, n_used, ne11, ms_old, ms_new, ms_old / ms_new, tops_new);
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(d_scr); cudaFree(dY); cudaFree(dIds); cudaFree(dX); cudaFree(dW);
+}
+
 int main(int argc, char ** argv) {
-    const bool only_spike = (argc > 1 && std::strcmp(argv[1], "--spike") == 0);
-    const bool only_perf  = (argc > 1 && std::strcmp(argv[1], "--perf") == 0);
-    const bool only_pab   = (argc > 1 && std::strcmp(argv[1], "--prefill-ab") == 0);
-    const bool only_par   = (argc > 1 && std::strcmp(argv[1], "--parity-igemm") == 0);
+    const bool only_spike   = (argc > 1 && std::strcmp(argv[1], "--spike") == 0);
+    const bool only_perf    = (argc > 1 && std::strcmp(argv[1], "--perf") == 0);
+    const bool only_pab     = (argc > 1 && std::strcmp(argv[1], "--prefill-ab") == 0);
+    const bool only_par     = (argc > 1 && std::strcmp(argv[1], "--parity-igemm") == 0);
+    const bool only_mmid_ig = (argc > 1 && std::strcmp(argv[1], "--mmid-igemm") == 0);
     cudaDeviceProp prop;
     ck(cudaGetDeviceProperties(&prop, 0), "prop");
     printf("=== bench-aitvl parity on %s (SM %d.%d) ===\n", prop.name, prop.major, prop.minor);
@@ -653,8 +908,31 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_AIT25V,  "AIT25V"  },
         { GGML_TYPE_AIT3V,   "AIT3V"   },
         { GGML_TYPE_AIT35V,  "AIT35V"  },
+        { GGML_TYPE_AIT3V2,  "AIT3V2"  },
+        { GGML_TYPE_AIT35V2, "AIT35V2" },
+        { GGML_TYPE_AIT25V2, "AIT25V2" },
     };
     bool ok = true;
+    if (only_mmid_ig) {
+        printf("=== MoE MUL_MAT_ID IGEMM Parity & Perf (enabled=%d min_avg=%d) ===\n",
+               ggml_cuda_aitvl_mmid_igemm_enabled() ? 1 : 0, ggml_cuda_aitvl_mmid_igemm_min_avg());
+        for (const auto & f : fmts) {
+            ok &= test_mmid_igemm_case(f.t, f.n, "E32-gu-K256",   64,  256, 32,  64,  4, 1, false, false, false, false, false, false);
+            ok &= test_mmid_igemm_case(f.t, f.n, "E32-gu-skip",  144,  768, 32, 128,  4, 1, true,  true,  true,  true,  true,  true);
+            ok &= test_mmid_igemm_case(f.t, f.n, "E32-dn-K1792", 128, 1792, 32, 512,  4, 4, false, false, true,  false, false, false);
+            ok &= test_mmid_igemm_case(f.t, f.n, "E32-gu-K2304",  64, 2304, 32, 512,  4, 1, false, false, false, false, false, true);
+            ok &= test_mmid_igemm_case(f.t, f.n, "E64-multiCTA",  64,  512, 64, 512, 10, 1, false, false, true,  false, false, false);
+            ok &= test_mmid_igemm_case(f.t, f.n, "E128-BN64",     64,  512,128, 512,  8, 1, false, false, false, false, false, false);
+        }
+        printf("\n=== LFM2.5-8B-A1B & Qwen3-30B-A3B shaped MoE pp512 benchmark ===\n");
+        for (const auto & f : fmts) {
+            bench_mmid_igemm_shape(f.t, f.n, 1792, 2048,  32, 512, 4, 1);
+            bench_mmid_igemm_shape(f.t, f.n, 2048, 1792,  32, 512, 4, 4);
+            bench_mmid_igemm_shape(f.t, f.n,  768, 2048, 128, 512, 8, 1);
+        }
+        printf("\nRESULT: %s\n", ok ? "ALL PASS" : "FAILURES PRESENT");
+        return ok ? 0 : 1;
+    }
     if (only_pab) {
         int reps = 20;
         if (argc > 2) reps = std::max(3, std::atoi(argv[2]));

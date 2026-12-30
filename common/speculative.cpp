@@ -452,7 +452,7 @@ struct common_speculative_impl {
     // Optional online verify/draft latency observation for adaptive cost models (no-op unless enabled).
     virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
     // (optional) XTREE: tokens committed by the round that just ended and its wall time (draft + verify + sampling)
-    virtual void observe_round_tokens(llama_seq_id /*seq_id*/, int32_t /*n_tokens*/, float /*round_ms*/) {}
+    virtual void observe_round_tokens(llama_seq_id /*seq_id*/, int32_t /*n_chain*/, int32_t /*n_branch*/, float /*round_ms*/) {}
     virtual void observe_round_tokens_mu(int32_t /*n_seq*/, int32_t /*n_tokens_sum*/, float /*round_ms*/) {}
 
     // [MUPLAN] verify latency of a uniform multi-sequence pass (no-op unless the impl plans multi-sequence widths)
@@ -1304,34 +1304,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // stay placeholders); mismatch = it fired on a batch that is not the armed draft; dropped = it never fired
     mutable uint64_t n_prestage_armed = 0, n_prestage_patched = 0, n_prestage_partial = 0, n_prestage_mismatch = 0, n_prestage_dropped = 0;
 
-    void observe_round_tokens(llama_seq_id seq_id, int32_t n_tokens, float round_ms) override {
-        if (!xtree_on || seq_id < 0 || seq_id >= (llama_seq_id) xtree_sel.size() || n_tokens <= 0 || !(round_ms > 0.0f)) {
-            return;
+    void observe_round_tokens(llama_seq_id seq_id, int32_t n_chain, int32_t n_branch, float round_ms) override {
+        if (xtree_on && seq_id >= 0 && seq_id < (llama_seq_id) xtree_sel.size()) {
+            xtree_sel[seq_id].observe(n_chain, n_branch, round_ms);
         }
-        auto & s = xtree_sel[seq_id];
-        if (s.last < 0) {
-            return;
-        }
-        const int m = s.last;
-        s.tok[m] = s.tok[m] * 0.995 + (double) n_tokens;
-        s.ms[m]  = s.ms[m]  * 0.995 + (double) round_ms;
-        s.tpm[m] = s.tok[m] / s.ms[m];
-        s.n[m]  += 1;
     }
 
     void observe_round_tokens_mu(int32_t n_seq_obs, int32_t n_tokens_sum, float round_ms) override {
-        if (!xtree_on || n_seq_obs < 2 || n_seq_obs >= (int32_t) xtree_sel_mu.size() || n_tokens_sum <= 0 || !(round_ms > 0.0f)) {
-            return;
+        if (xtree_on && n_seq_obs >= 2 && n_seq_obs < (int32_t) xtree_sel_mu.size()) {
+            xtree_sel_mu[(size_t) n_seq_obs].observe(n_tokens_sum, 0, round_ms); // the sum holds the branches already
         }
-        auto & s = xtree_sel_mu[(size_t) n_seq_obs];
-        if (s.last < 0) {
-            return;
-        }
-        const int m = s.last;
-        s.tok[m] = s.tok[m] * 0.995 + (double) n_tokens_sum;
-        s.ms[m]  = s.ms[m]  * 0.995 + (double) round_ms;
-        s.tpm[m] = s.tok[m] / s.ms[m];
-        s.n[m]  += 1;
     }
 
     void observe_round_ms(llama_seq_id seq_id, int32_t verify_rows, float verify_ms, float draft_ms) override {
@@ -1463,17 +1445,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // as decayed sums of tokens over decayed sums of ms (one round's token count is too noisy for a per-round average),
     // from earlier rounds only, so the choice never sees this round's draws. Alternate until both have 32 rounds; then
     // trees only while they beat the chain by 3%, with the other mode every 32nd round to keep its estimate fresh.
-    struct xtree_sel_t {
-        double   tok[2]    = { 0.0, 0.0 };
-        double   ms[2]     = { 0.0, 0.0 };
-        double   tpm[2]    = { 0.0, 0.0 };
-        uint32_t n[2]      = { 0, 0 };
-        uint64_t rounds    = 0;
-        int8_t   last      = -1;
-        uint64_t n_mode[2] = { 0, 0 };
-    };
-    std::vector<xtree_sel_t> xtree_sel;
-    std::vector<xtree_sel_t> xtree_sel_mu;
+    std::vector<common_spec_xtree_rate> xtree_sel;
+    std::vector<common_spec_xtree_rate> xtree_sel_mu;
     bool xtree_select = true;
 
     // [DSPINE-V07] verify-length planner over the lattice (LLAMA_SPEC_LATTICE_PLAN=1, default off): cost model
@@ -1729,8 +1702,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             xtree_valid.assign(n_seq, 0);
             xtree_cal.assign(n_seq, common_spec_xtree_calib{});
             xtree_sfx.assign(n_seq, common_spec_xtree_suffix{});
-            xtree_sel.assign(n_seq, xtree_sel_t{});
-            xtree_sel_mu.assign(n_seq + 1, xtree_sel_t{});
+            xtree_sel.assign(n_seq, common_spec_xtree_rate{});
+            xtree_sel_mu.assign(n_seq + 1, common_spec_xtree_rate{});
             {
                 const char * e = getenv("LLAMA_SPEC_XTREE_SELECT");
                 xtree_select = !(e != nullptr && atoi(e) == 0);
@@ -9149,11 +9122,11 @@ void common_speculative_observe_round_mu(common_speculative * spec, int32_t n_se
     }
 }
 
-void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_tokens, float round_ms) {
+void common_speculative_observe_round_tokens(common_speculative * spec, llama_seq_id seq_id, int32_t n_chain, int32_t n_branch, float round_ms) {
     if (spec == nullptr || seq_id < 0 || seq_id >= (llama_seq_id) spec->impl_last.size() || spec->impl_last[seq_id] == nullptr) {
         return;
     }
-    spec->impl_last[seq_id]->observe_round_tokens(seq_id, n_tokens, round_ms);
+    spec->impl_last[seq_id]->observe_round_tokens(seq_id, n_chain, n_branch, round_ms);
 }
 
 void common_speculative_observe_round_tokens_mu(common_speculative * spec, int32_t n_seq, int32_t n_tokens_sum, float round_ms) {

@@ -257,6 +257,27 @@ struct common_spec_xtree_walk_result {
                                        // no column, or the walk stopped on it)
     bool    stopped = false;           // stop(y) ended the walk
     int32_t n_drawn_acc = 0, n_drawn_rej = 0, n_fixed_hit = 0, n_suffix_hit = 0, n_pad_hit = 0, n_drawn_extra_hit = 0;
+
+    // How many of the chain's n_chain drafts the walk accepted. tokens[0..k] is the chain's part (those drafts + the next
+    // token), tokens[k + 1..] was won on a branch. Stops at the chain length: in pre-order the last chain node's first
+    // fixed/prompt-match child is column n_chain + 1, which is a branch column, not a draft.
+    size_t n_chain_accepted(size_t n_chain) const;
+};
+
+// Measured rate of tree rounds (index 1) and plain chain rounds (index 0) for the tree-or-chain choice: tokens per ms as
+// decayed sums of tokens over decayed sums of ms (one round's token count is too noisy for an average of rates)
+struct common_spec_xtree_rate {
+    double   tok[2]    = { 0.0, 0.0 };
+    double   ms[2]     = { 0.0, 0.0 };
+    double   tpm[2]    = { 0.0, 0.0 };
+    uint32_t n[2]      = { 0, 0 };
+    uint64_t rounds    = 0;
+    int8_t   last      = -1; // mode of the round being verified, -1 = none
+    uint64_t n_mode[2] = { 0, 0 };
+
+    // One round of mode `last`: n_chain = tokens from the chain (accepted drafts + the next token), n_branch = tokens the
+    // walk took on a branch after it. Both count: without the branch a tree looks like a chain that costs more.
+    void observe(int32_t n_chain, int32_t n_branch, float round_ms);
 };
 
 common_spec_xtree_walk_result common_spec_xtree_walk(const common_spec_xtree & xt,

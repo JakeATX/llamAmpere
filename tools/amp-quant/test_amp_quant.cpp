@@ -14739,12 +14739,12 @@ static void test_global_alloc_cli_topologies(const std::string & self_exe) {
             AMP_CHECK(rc != 0, "--max-expert-codes accepts 1 or 2 only");
             rc = run_cmd((base + " --preset balanced46 > \"" + log.string() + "\" 2>&1").c_str());
             l = read_all(log);
-            AMP_CHECK(rc == 0 && l.find("yaqa=ON kl_polish=ON polish_deep=0.15 guard=built-in") != std::string::npos,
+            AMP_CHECK(rc == 0 && l.find("yaqa=ON kl_polish=ON polish_deep=0.35 guard=built-in") != std::string::npos,
                       "--preset turns on YAQA, KL polish, deep polish sequences and the built-in guard text (dry-run, no GPU, no files)");
             rc = run_cmd((base + " --preset balanced46 --no-yaqa --no-kl-polish > \"" + log.string() + "\" 2>&1").c_str());
             AMP_CHECK(rc == 0 && read_all(log).find("yaqa=OFF kl_polish=OFF") != std::string::npos, "--no-yaqa / --no-kl-polish beat the preset");
             rc = run_cmd((base + " --preset hq65 --draft-encode > \"" + log.string() + "\" 2>&1").c_str());
-            AMP_CHECK(rc == 0 && read_all(log).find("yaqa=OFF kl_polish=OFF polish_deep=0.00 guard=off") != std::string::npos,
+            AMP_CHECK(rc == 0 && read_all(log).find("yaqa=OFF kl_polish=OFF polish_deep=0.35 guard=off") != std::string::npos,
                       "--draft-encode keeps the preset to its formats");
         }
     }
@@ -15058,7 +15058,8 @@ static void test_yaqa_ckpt_roundtrip() {
 static void test_vernier_polish_scales() {
     printf("[test] Vernier per-row scale patching (AIT175V/AIT2V/AIT25V/AIT3V/AIT35V, E=2, K=768/4096)\n");
     const ggml_type types[] = {
-        GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V
+        GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT3V, GGML_TYPE_AIT35V,
+        GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2, GGML_TYPE_AIT25V2
     };
     const int64_t Ks[] = { 768, 4096 };
     for (ggml_type t : types) {
@@ -15082,13 +15083,17 @@ static void test_vernier_polish_scales() {
                         uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r) + 0.01f * (float) s);
                         std::memcpy(sl + off + (size_t) (r * n_seg + s) * 2u, &h, 2);
                     }
-                } else if (t == GGML_TYPE_AIT3V) {
+                } else if (t == GGML_TYPE_AIT3V || t == GGML_TYPE_AIT3V2) {
                     const int R = ggml_aitvl_ring_k(K);
                     const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1536);
                     for (int r = 0; r < 16; ++r) { uint16_t h = ggml_fp32_to_fp16(0.05f + 0.002f * (float) (e * 16 + r)); std::memcpy(sl + off + r * 2, &h, 2); }
-                } else if (t == GGML_TYPE_AIT35V) {
+                } else if (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2) {
                     const int R = ggml_aitvl_ring_k(K);
                     const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1792);
+                    for (int r = 0; r < 16; ++r) { float f = 0.05f + 0.002f * (float) (e * 16 + r); std::memcpy(sl + off + r * 4, &f, 4); }
+                } else if (t == GGML_TYPE_AIT25V2) {
+                    const int R = ggml_aitvl_ring_k(K);
+                    const size_t off = (size_t) (K / R) * (size_t) ((R / 256) * 1280);
                     for (int r = 0; r < 16; ++r) { float f = 0.05f + 0.002f * (float) (e * 16 + r); std::memcpy(sl + off + r * 4, &f, 4); }
                 }
             }
@@ -15111,11 +15116,21 @@ static void test_vernier_polish_scales() {
                     max_rel = std::max(max_rel, rel);
                 }
             }
-            const double tol = (t == GGML_TYPE_AIT35V) ? 1e-6 : 2e-3;
+            const double tol = (t == GGML_TYPE_AIT35V || t == GGML_TYPE_AIT35V2 || t == GGML_TYPE_AIT25V2) ? 1e-6 : 2e-3;
             AMP_CHECK(max_rel < tol, "vernier scaled row values match mul[r]");
+            AMP_CHECK(amp::amp_exact_tensor_nbytes(t, K, M, E) == bytes, "vernier amp_exact_tensor_nbytes matches slab size");
             AMP_CHECK(!ai4_v3_supports_row_w(t), "vernier per-row-scale reports row_w unsupported");
         }
     }
+    // Check AIT175V non-multiple slab/type_size regression (6144x2048) and dynamic max_yaqa_m RAM scaling
+    AMP_CHECK(amp::amp_exact_tensor_nbytes(GGML_TYPE_AIT175V, 2048, 6144, 1) == (size_t) (6144 / 16) * ggml_aitvl_slab_nbytes(GGML_TYPE_AIT175V, 2048),
+              "AIT175V 6144x2048 exact nbytes matches slab count");
+    const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(16ULL * gib) == 4096, "auto max_yaqa_m < 24 GiB");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(32ULL * gib) == 8192, "auto max_yaqa_m 24..64 GiB");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(64ULL * gib) == 16384, "auto max_yaqa_m >= 64 GiB");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(125ULL * gib) == 16384, "auto max_yaqa_m 125 GiB covers M=10496");
+    AMP_CHECK(amp::amp_auto_max_yaqa_m(256ULL * gib) == 24576, "auto max_yaqa_m >= 192 GiB");
 }
 
 static void test_glimmer_polish() {
@@ -15661,7 +15676,9 @@ static bool check_direct_bwd(ggml_type type, const uint8_t * raw, const void * d
     } else {
         for (int64_t g = 0; g < E * M / 16; ++g) {
             float * out = w.data() + (size_t) g * 16 * K;
-            if (!(type == GGML_TYPE_S4G64 ? ggml_s4g64_dequantize_slab(raw, K, g, out) : ggml_ai4_dequantize_slab(type, raw, K, g, out))) return false;
+            if (!(type == GGML_TYPE_S4G64 ? ggml_s4g64_dequantize_slab(raw, K, g, out)
+                : ggml_is_aitvl(type)      ? ggml_aitvl_dequantize_slab(type, raw, K, g, out)
+                                           : ggml_ai4_dequantize_slab(type, raw, K, g, out))) return false;
         }
     }
     constexpr int T = 4;
@@ -15707,7 +15724,7 @@ static int run_directbwd_check(const char * path) {
     bool ok = true;
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf) && ok; ++i) {
         const auto type = gguf_get_tensor_type(gguf, i);
-        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64) || checked.count(type)) continue;
+        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64 && !ggml_is_aitvl(type)) || checked.count(type)) continue;
         const auto * t = ggml_get_tensor(meta, gguf_get_tensor_name(gguf, i));
         if (!t || t->ne[1] < 16 || t->ne[1] % 16 || t->ne[0] <= 0 || t->ne[0] > 65536) continue;
         const int64_t K = t->ne[0], M = std::min<int64_t>(t->ne[1], std::min<int64_t>(4112, (1 << 25) / K / 16 * 16));
@@ -15744,7 +15761,7 @@ static void test_cuda_full_depth(bool cpu_only) {
     }
     for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
         const auto type = (ggml_type) id;
-        if (!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64) continue;
+        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64) || ggml_is_aitvl(type)) continue;
         constexpr int E = 3, M = 32;
         const int hdr = type == GGML_TYPE_AI65NL ? 1 : (type == GGML_TYPE_AI8H ? 2 : 0);
         const int span = (int) ggml_blck_size(type);

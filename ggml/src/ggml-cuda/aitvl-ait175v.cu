@@ -1121,7 +1121,7 @@ void ggml_cuda_ait175v_mul_mat_f32_ex(
             ait175v_kern::k_prep_h256_f32_q8<true><<<dim3((unsigned) ((n_h256 + 3) / 4), 16), 128, 0, stream>>>(
                 X, Xq, Xd, Xs, (int) K, (int) N, 16);
         }
-        const int target_k = (n_slabs >= 128 && n_slabs <= 256) ? 2 : 1;
+        const int target_k = 1;
         float * parts = nullptr; uint32_t * locks = nullptr; int dev = 0;
         const int ks = aitvl_sk::prepare_launch_exact(n_slabs, 16, 16, (int) n_h256, target_k, scr_base, scratch_bytes, base_b, stream, parts, locks, dev);
         if (ks > 1) {

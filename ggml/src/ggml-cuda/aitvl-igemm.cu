@@ -2,9 +2,9 @@
 //   AIT175V (138), AIT2V (134), AIT25V (135), AIT3V (136), AIT35V (137) on Ampere SM 8.0 / 8.6.
 //
 // Default auto path (GGML_CUDA_AITVL_IGEMM_ONTHEFLY unset):
-//   - N <= 256 (1-2 N-tiles): 2-kernel on-the-fly path, zero 48 MiB DRAM decode strip (1.11x-3.20x faster).
-//   - N > 256 (e.g. N=512):   3-kernel pre-decode strip path (avoids 4x redundant tile decode; 0% regression).
-//   - Override: GGML_CUDA_AITVL_IGEMM_ONTHEFLY=1 forces OTF for all N; =0 forces strip for all N.
+//   - N <= 256, or N <= 512 with K >= 16384: 2-kernel on-the-fly path, zero 48 MiB DRAM decode strip (1.11x-3.20x faster; +4.4% to +16.0% at N=512).
+//   - Otherwise:                              3-kernel pre-decode strip path (avoids redundant tile decode where strip wins).
+//   - Override: GGML_CUDA_AITVL_IGEMM_ONTHEFLY=1 forces OTF for all N; =0 forces strip for all N (LLAMA_DEFAULTS=legacy also forces 0).
 //   1. k_aitvl_prep_x: H256-rotate and INT8-quantize X [N, K] -> natural-order Xq [N, K], Xd/Xs [N, n_h256].
 //      Uses ld.global.cs streaming loads when N * K * sizeof(float) >= 12 MiB so large X does not thrash L2.
 //   2. k_aitvl_igemm_otf: CTA 128 rows x 128 tokens, 8 warps (2 M x 4 N).
@@ -233,11 +233,13 @@ static __global__ void __launch_bounds__(128) k_aitvl_prep_x(
 }
 
 // Per-format 4-weight u8 decoders into m16n8k32 A-fragment order.
-enum fmt_id : int { FMT_175 = 0, FMT_2 = 1, FMT_25 = 2, FMT_3 = 3, FMT_35 = 4 };
+enum fmt_id : int { FMT_175 = 0, FMT_2 = 1, FMT_25 = 2, FMT_3 = 3, FMT_35 = 4, FMT_3V2 = 5, FMT_35V2 = 6, FMT_25V2 = 7 };
 
 template <int FMT> static constexpr __host__ __device__ float neg_centre() {
-    return FMT == FMT_175 ? -AIT175V_CENTRE :
-           FMT == FMT_3   ? -AIT3V_CENTRE   : -30.0f;
+    return FMT == FMT_175  ? -AIT175V_CENTRE :
+           FMT == FMT_3    ? -AIT3V_CENTRE   :
+           FMT == FMT_3V2  ? -AIT3V2_CENTRE  :
+           FMT == FMT_35V2 ? -AIT35V2_CENTRE : -30.0f;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -263,6 +265,14 @@ static __device__ __forceinline__ uint32_t dec_ait2_q4(const uint8_t * wr, uint3
     const uint32_t r  = __funnelshift_r(a, a, 16);
     const uint32_t b  = r * AIT2V_K1;
     return (a - 15u * ((a >> 4) & 0x0F0F0F0Fu)) + (b - 15u * ((b >> 4) & 0x0F0F0F0Fu));
+}
+
+static __device__ __forceinline__ uint32_t ih4_alt_25v2_q4(uint32_t st0, uint32_t st1) {
+    const uint32_t p0 = (st0 & AIT25V2_MASK) * AIT25V2_K_MULT;
+    const uint32_t d0 = p0 - 15u * ((p0 >> 4) & 0x0F0F0F0Fu);
+    const uint32_t p1 = (st1 & AIT25V2_MASK) * AIT25V2_K_MULT;
+    const uint32_t d1 = p1 - 15u * ((p1 >> 4) & 0x0F0F0F0Fu);
+    return prmt(d0, d1, 0x5410u) + prmt(d0, d1, 0x7632u);
 }
 
 template <int R>
@@ -314,6 +324,22 @@ static __device__ __forceinline__ uint32_t dec_ait35_q4(const uint32_t * rw, int
         return (q >> 16) & 0xFFFFu;
     };
     return dec_pair(p0) | (dec_pair(p0 + 1) << 16);
+}
+
+static __device__ __forceinline__ uint32_t ih4_alt_3v2_q4(uint32_t st0, uint32_t st1) {
+    const uint32_t p0 = (st0 & AIT3V2_MASK) * AIT3V2_K_MULT;
+    const uint32_t d0 = p0 - 15u * ((p0 >> 4) & 0x0F0F0F0Fu);
+    const uint32_t p1 = (st1 & AIT3V2_MASK) * AIT3V2_K_MULT;
+    const uint32_t d1 = p1 - 15u * ((p1 >> 4) & 0x0F0F0F0Fu);
+    return prmt(d0, d1, 0x5410u) + prmt(d0, d1, 0x7632u);
+}
+
+static __device__ __forceinline__ uint32_t ih4_alt_35v2_q4(uint32_t st0, uint32_t st1) {
+    const uint32_t p0 = (st0 & AIT35V2_MASK) * AIT35V2_K_MULT;
+    const uint32_t d0 = p0 - 15u * ((p0 >> 4) & 0x0F0F0F0Fu);
+    const uint32_t p1 = (st1 & AIT35V2_MASK) * AIT35V2_K_MULT;
+    const uint32_t d1 = p1 - 15u * ((p1 >> 4) & 0x0F0F0F0Fu);
+    return prmt(d0, d1, 0x5410u) + prmt(d0, d1, 0x7632u);
 }
 #endif
 
@@ -446,6 +472,72 @@ static __global__ void __launch_bounds__(256) k_aitvl_decode(
                 dec_ait35_q4<R>(rw0, p_hi),
                 dec_ait35_q4<R>(rw1, p_hi));
         }
+    } else if constexpr (FMT == FMT_3V2) {
+        constexpr int RW = (R == 512) ? 48 : 24;
+        constexpr int BLKB = 16 * RW * 4;
+        const int n_blk = K / R;
+        const size_t pay_b  = (size_t) n_blk * BLKB;
+        const size_t slab_b = pay_b + 32u;
+        const int blk = (kc * 128) / R;
+        const int p_base = ((kc * 128) % R) >> 1;
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(W + (size_t) slab * slab_b + (size_t) blk * BLKB);
+        auto dec = [&](int row, int p0) -> uint32_t {
+            const int bit = p0 * 6, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = __ldg(bw + wi * 16 + row);
+            const uint32_t hi = __ldg(bw + ((wi + 1 == RW) ? 0 : (wi + 1)) * 16 + row);
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_3v2_q4(u, u >> 6);
+        };
+#pragma unroll
+        for (int kg = 0; kg < 4; ++kg) {
+            const int p_lo = p_base + kg * 16 + 2 * t;
+            const int p_hi = p_lo + 8;
+            out[kg * 32 + lane] = make_uint4(dec(r0, p_lo), dec(r1, p_lo), dec(r0, p_hi), dec(r1, p_hi));
+        }
+    } else if constexpr (FMT == FMT_35V2) {
+        constexpr int RW = (R == 512) ? 56 : 28;
+        constexpr int BLKB = 16 * RW * 4;
+        const int n_blk = K / R;
+        const size_t pay_b  = (size_t) n_blk * BLKB;
+        const size_t slab_b = pay_b + 64u;
+        const int blk = (kc * 128) / R;
+        const int p_base = ((kc * 128) % R) >> 1;
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(W + (size_t) slab * slab_b + (size_t) blk * BLKB);
+        auto dec = [&](int row, int p0) -> uint32_t {
+            const int bit = p0 * 7, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = __ldg(bw + wi * 16 + row);
+            const uint32_t hi = __ldg(bw + ((wi + 1 == RW) ? 0 : (wi + 1)) * 16 + row);
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_35v2_q4(u, u >> 7);
+        };
+#pragma unroll
+        for (int kg = 0; kg < 4; ++kg) {
+            const int p_lo = p_base + kg * 16 + 2 * t;
+            const int p_hi = p_lo + 8;
+            out[kg * 32 + lane] = make_uint4(dec(r0, p_lo), dec(r1, p_lo), dec(r0, p_hi), dec(r1, p_hi));
+        }
+    } else if constexpr (FMT == FMT_25V2) {
+        constexpr int RW = (R == 512) ? 40 : 20;
+        constexpr int BLKB = 16 * RW * 4;
+        const int n_blk = K / R;
+        const size_t pay_b  = (size_t) n_blk * BLKB;
+        const size_t slab_b = pay_b + 64u;
+        const int blk = (kc * 128) / R;
+        const int p_base = ((kc * 128) % R) >> 1;
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(W + (size_t) slab * slab_b + (size_t) blk * BLKB);
+        auto dec = [&](int row, int p0) -> uint32_t {
+            const int bit = p0 * 5, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = __ldg(bw + wi * 16 + row);
+            const uint32_t hi = __ldg(bw + ((wi + 1 == RW) ? 0 : (wi + 1)) * 16 + row);
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_25v2_q4(u, u >> 5);
+        };
+#pragma unroll
+        for (int kg = 0; kg < 4; ++kg) {
+            const int p_lo = p_base + kg * 16 + 2 * t;
+            const int p_hi = p_lo + 8;
+            out[kg * 32 + lane] = make_uint4(dec(r0, p_lo), dec(r1, p_lo), dec(r0, p_hi), dec(r1, p_hi));
+        }
     }
 #else
     (void) W; (void) D; (void) nslab; (void) K;
@@ -469,11 +561,16 @@ static __device__ __forceinline__ float load_row_scale(const uint8_t * W, int sl
         const size_t pay_b = (size_t) n_blk * (size_t) ((R / 256) * 1280u);
         const half * d = reinterpret_cast<const half *>(W + (size_t) slab * (pay_b + (size_t) 32u * n_seg) + pay_b);
         return __half2float(__ldg(d + (int64_t) r_in * n_seg + seg));
-    } else if constexpr (FMT == FMT_3) {
+    } else if constexpr (FMT == FMT_3 || FMT == FMT_3V2) {
         const int R = (K % 512 == 0) ? 512 : 256;
         const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1536u);
         const half * d = reinterpret_cast<const half *>(W + (size_t) slab * (pay_b + 32u) + pay_b);
         return __half2float(__ldg(d + r_in));
+    } else if constexpr (FMT == FMT_25V2) {
+        const int R = (K % 512 == 0) ? 512 : 256;
+        const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1280u);
+        const float * d = reinterpret_cast<const float *>(W + (size_t) slab * (pay_b + 64u) + pay_b);
+        return __ldg(d + r_in);
     } else {
         const int R = (K % 512 == 0) ? 512 : 256;
         const size_t pay_b = (size_t) (K / R) * (size_t) ((R / 256) * 1792u);
@@ -692,6 +789,7 @@ static constexpr __host__ __device__ int otf_w_slab_bytes() {
     return FMT == FMT_175 ?  512 : // cw[4][16] (256 B) + fw[4][16] (256 B)
            FMT == FMT_2   ?  576 : // pay[16][8] (512 B) + halo[16] (64 B)
            FMT == FMT_25  ?  704 : // sw[11][16] (704 B)
+           FMT == FMT_25V2 ? 704 : // sw[11][16] (704 B)
            FMT == FMT_3   ?  832 : // cw_main[16][8] (512 B) + cw_halo[16] (64 B) + fw[16][4] (256 B)
                             1024;  // rw[16][16] (1024 B: 14 words + 1 wrap halo + 1 pad for 8B alignment)
 }
@@ -707,7 +805,10 @@ static_assert(otf_smem_bytes<FMT_175>() <= 101376, "AIT175V OTF SMEM exceeds SM 
 static_assert(otf_smem_bytes<FMT_2>()   <= 101376, "AIT2V   OTF SMEM exceeds SM 8.6");
 static_assert(otf_smem_bytes<FMT_25>()  <= 101376, "AIT25V  OTF SMEM exceeds SM 8.6");
 static_assert(otf_smem_bytes<FMT_3>()   <= 101376, "AIT3V   OTF SMEM exceeds SM 8.6");
-static_assert(otf_smem_bytes<FMT_35>()  <= 101376, "AIT35V  OTF SMEM exceeds SM 8.6");
+static_assert(otf_smem_bytes<FMT_35>()   <= 101376, "AIT35V  OTF SMEM exceeds SM 8.6");
+static_assert(otf_smem_bytes<FMT_3V2>()  <= 101376, "AIT3V2  OTF SMEM exceeds SM 8.6");
+static_assert(otf_smem_bytes<FMT_35V2>() <= 101376, "AIT35V2 OTF SMEM exceeds SM 8.6");
+static_assert(otf_smem_bytes<FMT_25V2>() <= 101376, "AIT25V2 OTF SMEM exceeds SM 8.6");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // Cooperatively loads one 16-row slab x 128-K chunk of compressed weights into SMEM (1 warp per slab).
@@ -805,6 +906,23 @@ static __device__ __forceinline__ void otf_load_w_slab(
             cp_async16_pol(w_smem + 576 + idx * 16,
                            ok ? (bp + CW_BYTES + (size_t) idx * (FW_WORDS * 4) + (s_base >> 3) * 4) : W, ok, l2_pol);
         }
+    } else if constexpr (FMT == FMT_25V2) {
+        constexpr int RW = (R == 512) ? 40 : 20;
+        constexpr int BLKB = 16 * RW * 4;
+        const int n_blk  = K / R;
+        const size_t pay_b  = (size_t) n_blk * BLKB;
+        const size_t slab_b = pay_b + 64u;
+        const int blk    = (kc * 128) / R;
+        const int sub_kc = ((kc * 128) % R) >> 7;
+        const int wi_base = sub_kc * 10;
+        const int halo_wi = (wi_base + 10 == RW) ? 0 : (wi_base + 10);
+        const uint8_t * bp = ok ? (W + (size_t) slab * slab_b + (size_t) blk * BLKB) : W;
+        cp_async16_pol(w_smem + lane * 16, ok ? (bp + (size_t) wi_base * 64u + lane * 16) : W, ok, l2_pol);
+        if (lane < 8) {
+            cp_async16_pol(w_smem + 512 + lane * 16, ok ? (bp + (size_t) (wi_base + 8) * 64u + lane * 16) : W, ok, l2_pol);
+        } else if (lane < 12) {
+            cp_async16_pol(w_smem + 640 + (lane - 8) * 16, ok ? (bp + (size_t) halo_wi * 64u + (lane - 8) * 16) : W, ok, l2_pol);
+        }
     } else if constexpr (FMT == FMT_35) {
         constexpr int ROW_WORDS = (R == 512) ? 56 : 28;
         constexpr int ROW_BYTES = ROW_WORDS * 4;
@@ -832,6 +950,40 @@ static __device__ __forceinline__ void otf_load_w_slab(
         } else {
             cp_async4_pol(w_smem + r * 64 + (7 ^ sw) * 8,
                           ok ? (bp + (size_t) r * ROW_BYTES + (size_t) halo_wi * 4u) : W, ok, l2_pol);
+        }
+    } else if constexpr (FMT == FMT_3V2) {
+        constexpr int RW = (R == 512) ? 48 : 24;
+        constexpr int BLKB = 16 * RW * 4;
+        const int n_blk  = K / R;
+        const size_t pay_b  = (size_t) n_blk * BLKB;
+        const size_t slab_b = pay_b + 32u;
+        const int blk    = (kc * 128) / R;
+        const int sub_kc = ((kc * 128) % R) >> 7;
+        const int wi_base = sub_kc * 12;
+        const int halo_wi = (wi_base + 12 == RW) ? 0 : (wi_base + 12);
+        const uint8_t * bp = ok ? (W + (size_t) slab * slab_b + (size_t) blk * BLKB) : W;
+        cp_async16_pol(w_smem + lane * 16, ok ? (bp + (size_t) wi_base * 64u + lane * 16) : W, ok, l2_pol);
+        if (lane < 16) {
+            cp_async16_pol(w_smem + 512 + lane * 16, ok ? (bp + (size_t) (wi_base + 8) * 64u + lane * 16) : W, ok, l2_pol);
+        } else if (lane < 20) {
+            cp_async16_pol(w_smem + 768 + (lane - 16) * 16, ok ? (bp + (size_t) halo_wi * 64u + (lane - 16) * 16) : W, ok, l2_pol);
+        }
+    } else if constexpr (FMT == FMT_35V2) {
+        constexpr int RW = (R == 512) ? 56 : 28;
+        constexpr int BLKB = 16 * RW * 4;
+        const int n_blk  = K / R;
+        const size_t pay_b  = (size_t) n_blk * BLKB;
+        const size_t slab_b = pay_b + 64u;
+        const int blk    = (kc * 128) / R;
+        const int sub_kc = ((kc * 128) % R) >> 7;
+        const int wi_base = sub_kc * 14;
+        const int halo_wi = (wi_base + 14 == RW) ? 0 : (wi_base + 14);
+        const uint8_t * bp = ok ? (W + (size_t) slab * slab_b + (size_t) blk * BLKB) : W;
+        cp_async16_pol(w_smem + lane * 16, ok ? (bp + (size_t) wi_base * 64u + lane * 16) : W, ok, l2_pol);
+        if (lane < 24) {
+            cp_async16_pol(w_smem + 512 + lane * 16, ok ? (bp + (size_t) (wi_base + 8) * 64u + lane * 16) : W, ok, l2_pol);
+        } else if (lane < 28) {
+            cp_async16_pol(w_smem + 896 + (lane - 24) * 16, ok ? (bp + (size_t) halo_wi * 64u + (lane - 24) * 16) : W, ok, l2_pol);
         }
     }
 }
@@ -964,6 +1116,54 @@ static __device__ __forceinline__ void otf_decode_w_kg(
         const int p_lo = kg * 16 + 2 * t;
         const int p_hi = p_lo + 8;
         a_out[kg * 32 + lane] = make_uint4(dec_quad(r0, p_lo), dec_quad(r1, p_lo), dec_quad(r0, p_hi), dec_quad(r1, p_hi));
+    } else if constexpr (FMT == FMT_25V2) {
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(w_smem);
+        auto dec_pair = [&](int r, int p0) -> uint32_t {
+            const int bit = p0 * 5, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = bw[wi * 16 + r];
+            const uint32_t hi = (sh == 0) ? 0u : bw[(wi + 1) * 16 + r];
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_25v2_q4(u, u >> 5);
+        };
+        const int p_lo = kg * 16 + 2 * t;
+        const int p_hi = p_lo + 8;
+        a_out[kg * 32 + lane] = make_uint4(dec_pair(r0, p_lo), dec_pair(r1, p_lo), dec_pair(r0, p_hi), dec_pair(r1, p_hi));
+    } else if constexpr (FMT == FMT_3V2) {
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(w_smem);
+        auto dec_pair = [&](int r, int p0) -> uint32_t {
+            const int bit = p0 * 6, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = bw[wi * 16 + r];
+            const uint32_t hi = (sh == 0) ? 0u : bw[(wi + 1) * 16 + r];
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_3v2_q4(u, u >> 6);
+        };
+        const int p_lo = kg * 16 + 2 * t;
+        const int p_hi = p_lo + 8;
+        a_out[kg * 32 + lane] = make_uint4(dec_pair(r0, p_lo), dec_pair(r1, p_lo), dec_pair(r0, p_hi), dec_pair(r1, p_hi));
+    } else if constexpr (FMT == FMT_35V2) {
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(w_smem);
+        auto dec_pair = [&](int r, int p0) -> uint32_t {
+            const int bit = p0 * 7, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = bw[wi * 16 + r];
+            const uint32_t hi = (sh == 0) ? 0u : bw[(wi + 1) * 16 + r];
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_35v2_q4(u, u >> 7);
+        };
+        const int p_lo = kg * 16 + 2 * t;
+        const int p_hi = p_lo + 8;
+        a_out[kg * 32 + lane] = make_uint4(dec_pair(r0, p_lo), dec_pair(r1, p_lo), dec_pair(r0, p_hi), dec_pair(r1, p_hi));
+    } else if constexpr (FMT == FMT_25V2) {
+        const uint32_t * bw = reinterpret_cast<const uint32_t *>(w_smem);
+        auto dec_pair = [&](int r, int p0) -> uint32_t {
+            const int bit = p0 * 5, wi = bit >> 5, sh = bit & 31;
+            const uint32_t lo = bw[wi * 16 + r];
+            const uint32_t hi = (sh == 0) ? 0u : bw[(wi + 1) * 16 + r];
+            const uint32_t u = (sh == 0) ? lo : shfr(lo, hi, (uint32_t) sh);
+            return ih4_alt_25v2_q4(u, u >> 5);
+        };
+        const int p_lo = kg * 16 + 2 * t;
+        const int p_hi = p_lo + 8;
+        a_out[kg * 32 + lane] = make_uint4(dec_pair(r0, p_lo), dec_pair(r1, p_lo), dec_pair(r0, p_hi), dec_pair(r1, p_hi));
     }
 }
 
@@ -1325,7 +1525,7 @@ bool ggml_cuda_aitvl_igemm_enabled() {
 }
 
 static int aitvl_igemm_otf_mode() {
-    // 0 = forced strip, 1 = forced on-the-fly (all N), 2 = auto (on-the-fly for N <= 256, strip for N > 256).
+    // 0 = forced strip, 1 = forced on-the-fly (all N), 2 = auto (on-the-fly for N <= 256 or (N <= 512 && K >= 16384)).
     static const int v = []() {
         const char * e = std::getenv("GGML_CUDA_AITVL_IGEMM_ONTHEFLY");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0 ? 1 : 0;
@@ -1338,10 +1538,10 @@ bool ggml_cuda_aitvl_igemm_onthefly_enabled() {
     return aitvl_igemm_otf_mode() != 0;
 }
 
-bool ggml_cuda_aitvl_igemm_onthefly_for(int64_t N) {
+bool ggml_cuda_aitvl_igemm_onthefly_for(int64_t N, int64_t K) {
     const int m = aitvl_igemm_otf_mode();
     if (m == 1) return true;
-    if (m == 2) return N <= 256;
+    if (m == 2) return N <= 256 || (N <= 512 && K >= 16384);
     return false;
 }
 
@@ -1359,7 +1559,7 @@ int ggml_cuda_aitvl_igemm_min_n() {
 size_t ggml_cuda_aitvl_igemm_scratch_bytes(int64_t M, int64_t N, int64_t K) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const size_t pb = aitvl_ig::prep_bytes(N, K);
-    if (ggml_cuda_aitvl_igemm_onthefly_for(N)) {
+    if (ggml_cuda_aitvl_igemm_onthefly_for(N, K)) {
         return pb;
     }
     static const size_t cap = []() {
@@ -1396,7 +1596,7 @@ bool ggml_cuda_aitvl_igemm_mul_mat_f32(
         return false;
     }
 
-    const bool onthefly = ggml_cuda_aitvl_igemm_onthefly_for(N);
+    const bool onthefly = ggml_cuda_aitvl_igemm_onthefly_for(N, K);
     size_t xq_b = 0, xd_b = 0, pb = 0;
     if (!aitvl_ig::checked_prep_layout(N, K, xq_b, xd_b, pb)) return false;
     const size_t min_dec = (size_t) 128 * (size_t) K;
@@ -1428,6 +1628,12 @@ bool ggml_cuda_aitvl_igemm_mul_mat_f32(
                                                    : chk(integral_constant<int, aitvl_ig::FMT_3>{},  integral_constant<int, 256>{}); break;
             case GGML_TYPE_AIT35V:  attr_ok = r512 ? chk(integral_constant<int, aitvl_ig::FMT_35>{}, integral_constant<int, 512>{})
                                                    : chk(integral_constant<int, aitvl_ig::FMT_35>{}, integral_constant<int, 256>{}); break;
+            case GGML_TYPE_AIT3V2:  attr_ok = r512 ? chk(integral_constant<int, aitvl_ig::FMT_3V2>{}, integral_constant<int, 512>{})
+                                                   : chk(integral_constant<int, aitvl_ig::FMT_3V2>{}, integral_constant<int, 256>{}); break;
+            case GGML_TYPE_AIT35V2: attr_ok = r512 ? chk(integral_constant<int, aitvl_ig::FMT_35V2>{}, integral_constant<int, 512>{})
+                                                   : chk(integral_constant<int, aitvl_ig::FMT_35V2>{}, integral_constant<int, 256>{}); break;
+            case GGML_TYPE_AIT25V2: attr_ok = r512 ? chk(integral_constant<int, aitvl_ig::FMT_25V2>{}, integral_constant<int, 512>{})
+                                                   : chk(integral_constant<int, aitvl_ig::FMT_25V2>{}, integral_constant<int, 256>{}); break;
             default: return false;
         }
     } else {
@@ -1437,6 +1643,9 @@ bool ggml_cuda_aitvl_igemm_mul_mat_f32(
             case GGML_TYPE_AIT25V:  attr_ok = aitvl_ig::ensure_strip_attr<aitvl_ig::FMT_25>(dev);  break;
             case GGML_TYPE_AIT3V:   attr_ok = aitvl_ig::ensure_strip_attr<aitvl_ig::FMT_3>(dev);   break;
             case GGML_TYPE_AIT35V:  attr_ok = aitvl_ig::ensure_strip_attr<aitvl_ig::FMT_35>(dev);  break;
+            case GGML_TYPE_AIT3V2:  attr_ok = aitvl_ig::ensure_strip_attr<aitvl_ig::FMT_3V2>(dev); break;
+            case GGML_TYPE_AIT35V2: attr_ok = aitvl_ig::ensure_strip_attr<aitvl_ig::FMT_35V2>(dev); break;
+            case GGML_TYPE_AIT25V2: attr_ok = aitvl_ig::ensure_strip_attr<aitvl_ig::FMT_25V2>(dev); break;
             default: return false;
         }
     }
@@ -1488,6 +1697,18 @@ bool ggml_cuda_aitvl_igemm_mul_mat_f32(
                 if (r512) go(integral_constant<int, aitvl_ig::FMT_35>{}, integral_constant<int, 512>{});
                 else      go(integral_constant<int, aitvl_ig::FMT_35>{}, integral_constant<int, 256>{});
                 break;
+            case GGML_TYPE_AIT3V2:
+                if (r512) go(integral_constant<int, aitvl_ig::FMT_3V2>{}, integral_constant<int, 512>{});
+                else      go(integral_constant<int, aitvl_ig::FMT_3V2>{}, integral_constant<int, 256>{});
+                break;
+            case GGML_TYPE_AIT35V2:
+                if (r512) go(integral_constant<int, aitvl_ig::FMT_35V2>{}, integral_constant<int, 512>{});
+                else      go(integral_constant<int, aitvl_ig::FMT_35V2>{}, integral_constant<int, 256>{});
+                break;
+            case GGML_TYPE_AIT25V2:
+                if (r512) go(integral_constant<int, aitvl_ig::FMT_25V2>{}, integral_constant<int, 512>{});
+                else      go(integral_constant<int, aitvl_ig::FMT_25V2>{}, integral_constant<int, 256>{});
+                break;
             default: return false;
         }
         return true;
@@ -1514,6 +1735,18 @@ bool ggml_cuda_aitvl_igemm_mul_mat_f32(
             case GGML_TYPE_AIT35V:
                 if (r512) aitvl_ig::launch_strip<aitvl_ig::FMT_35, 512>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
                 else      aitvl_ig::launch_strip<aitvl_ig::FMT_35, 256>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
+                break;
+            case GGML_TYPE_AIT3V2:
+                if (r512) aitvl_ig::launch_strip<aitvl_ig::FMT_3V2, 512>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
+                else      aitvl_ig::launch_strip<aitvl_ig::FMT_3V2, 256>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
+                break;
+            case GGML_TYPE_AIT35V2:
+                if (r512) aitvl_ig::launch_strip<aitvl_ig::FMT_35V2, 512>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
+                else      aitvl_ig::launch_strip<aitvl_ig::FMT_35V2, 256>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
+                break;
+            case GGML_TYPE_AIT25V2:
+                if (r512) aitvl_ig::launch_strip<aitvl_ig::FMT_25V2, 512>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
+                else      aitvl_ig::launch_strip<aitvl_ig::FMT_25V2, 256>(Ws, D, Xq, Xd, Xs, Y + m0, ldy, m_cur, (int) N, (int) K, stream);
                 break;
             default: return false;
         }

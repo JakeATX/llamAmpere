@@ -170,6 +170,84 @@ static __global__ void __launch_bounds__(128) k_ait5v_prep_q8(
     }
 }
 
+// 0-SMEM 1-warp-per-CTA H256 FP32 -> INT8 prep for N=1 (lights up 56-78 SMs on K=14336..19968).
+static __global__ void __launch_bounds__(32) k_ait5v_prep_q8_1w(
+        const float * __restrict__ X,
+        int8_t * __restrict__ Xq,
+        float * __restrict__ Xd,
+        float * __restrict__ Xs,
+        int K) {
+    const int lane = threadIdx.x;
+    const int n_h256 = K >> 8;
+    const int hb = blockIdx.x;
+    if (hb >= n_h256) return;
+    const int64_t row = (int64_t) blockIdx.y * K + (hb << 8);
+    const int64_t job = (int64_t) blockIdx.y * n_h256 + hb;
+    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(X + row + (lane << 3)));
+    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(X + row + (lane << 3) + 4));
+    const uint32_t sw = c_sign_bits[lane >> 2];
+    const int sb = (lane & 3) << 3;
+    constexpr float nrm = 0.0625f;
+    float v[8] = {
+        f0.x * (((sw >> (sb + 0)) & 1u) ? -nrm : nrm),
+        f0.y * (((sw >> (sb + 1)) & 1u) ? -nrm : nrm),
+        f0.z * (((sw >> (sb + 2)) & 1u) ? -nrm : nrm),
+        f0.w * (((sw >> (sb + 3)) & 1u) ? -nrm : nrm),
+        f1.x * (((sw >> (sb + 4)) & 1u) ? -nrm : nrm),
+        f1.y * (((sw >> (sb + 5)) & 1u) ? -nrm : nrm),
+        f1.z * (((sw >> (sb + 6)) & 1u) ? -nrm : nrm),
+        f1.w * (((sw >> (sb + 7)) & 1u) ? -nrm : nrm)
+    };
+    float t0, t1;
+    t0=v[0]+v[1];t1=v[0]-v[1];v[0]=t0;v[1]=t1; t0=v[2]+v[3];t1=v[2]-v[3];v[2]=t0;v[3]=t1;
+    t0=v[4]+v[5];t1=v[4]-v[5];v[4]=t0;v[5]=t1; t0=v[6]+v[7];t1=v[6]-v[7];v[6]=t0;v[7]=t1;
+    t0=v[0]+v[2];t1=v[0]-v[2];v[0]=t0;v[2]=t1; t0=v[1]+v[3];t1=v[1]-v[3];v[1]=t0;v[3]=t1;
+    t0=v[4]+v[6];t1=v[4]-v[6];v[4]=t0;v[6]=t1; t0=v[5]+v[7];t1=v[5]-v[7];v[5]=t0;v[7]=t1;
+    t0=v[0]+v[4];t1=v[0]-v[4];v[0]=t0;v[4]=t1; t0=v[1]+v[5];t1=v[1]-v[5];v[1]=t0;v[5]=t1;
+    t0=v[2]+v[6];t1=v[2]-v[6];v[2]=t0;v[6]=t1; t0=v[3]+v[7];t1=v[3]-v[7];v[3]=t0;v[7]=t1;
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[k], mask);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+    float amax = fmaxf(
+        fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+        fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, mask));
+    }
+    const float d_x   = amax * (1.0f / 127.0f);
+    const float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int sum_q = 0;
+    uint32_t p0 = 0u, p1 = 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int qi = max(-127, min(127, __float2int_rn(v[k] * inv_s)));
+        sum_q += qi;
+        p0 |= ((uint32_t)(uint8_t)(int8_t) qi) << (k << 3);
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int qi = max(-127, min(127, __float2int_rn(v[k + 4] * inv_s)));
+        sum_q += qi;
+        p1 |= ((uint32_t)(uint8_t)(int8_t) qi) << (k << 3);
+    }
+    *reinterpret_cast<uint2 *>(Xq + row + (lane << 3)) = make_uint2(p0, p1);
+#pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, mask);
+    }
+    if (lane == 0) {
+        Xd[job] = d_x;
+        Xs[job] = (float) sum_q * d_x;
+    }
+}
+
 // =================================================================================================
 // 2. T=1 Decode GEMV (Dense & Direct MoE MUL_MAT_ID) — dp4a.u32.s32 + cp.async.cg double-buffered
 // =================================================================================================
@@ -225,19 +303,16 @@ static __global__ void __launch_bounds__(128, 6) k_ait5v_decode_t1(
     const float   * xd_tok   = Xd + (int64_t) tok_in * (K >> 8);
     const float   * xs_tok   = Xs + (int64_t) tok_in * (K >> 8);
 
-    // CTA-shared 10.3 KiB double-buffered block ring (4x less SMEM -> 4 CTAs/SM = 16 warps/SM on sm_86!)
-    __shared__ __align__(16) uint8_t s_ring[2][BLK_B];
+    // Bank-conflict-free double-buffered block ring (10.8 KiB) with L2::evict_first streaming.
+    __shared__ __align__(16) uint8_t s_ring[2][SMEM_BLK_B];
 
     const uint32_t k0_0 = c_k0[0], k0_1 = c_k0[1], k0_2 = c_k0[2], k0_3 = c_k0[3];
     const uint32_t k1_0 = c_k1[0], k1_1 = c_k1[1], k1_2 = c_k1[2], k1_3 = c_k1[3];
     constexpr float neg_c = neg_centre_eff<3, USE_U8_MMA>();
+    const uint64_t pol = l2_evict_first_pol();
 
     auto stage_cta128 = [&](uint8_t * dst_sm, const uint8_t * src_gm) {
-        const uint32_t sm_base = (uint32_t) __cvta_generic_to_shared(dst_sm);
-#pragma unroll
-        for (int i = tid; i < 322; i += 128) {
-            cp_async_cg16(sm_base + (uint32_t) (i * 16), src_gm + (size_t) i * 16u);
-        }
+        stage_blk_smem((uint32_t) __cvta_generic_to_shared(dst_sm), src_gm, tid, pol);
     };
 
     float acc = 0.0f;
@@ -248,6 +323,15 @@ static __global__ void __launch_bounds__(128, 6) k_ait5v_decode_t1(
     }
 
     for (int blk = 0; blk < n_blk; ++blk) {
+        const uint32_t * xq_h = reinterpret_cast<const uint32_t *>(xq_tok + blk * 512 + half * 256);
+        uint4 xv0_a = __ldg(reinterpret_cast<const uint4 *>(xq_h + (warp * 2 + 0) * 8 + 0));
+        uint4 xv1_a = __ldg(reinterpret_cast<const uint4 *>(xq_h + (warp * 2 + 0) * 8 + 4));
+        uint4 xv0_b = __ldg(reinterpret_cast<const uint4 *>(xq_h + (warp * 2 + 1) * 8 + 0));
+        uint4 xv1_b = __ldg(reinterpret_cast<const uint4 *>(xq_h + (warp * 2 + 1) * 8 + 4));
+        const int h_idx  = blk * 2 + half;
+        const float c_corr = (warp == 0) ? (__ldg(xs_tok + h_idx) * neg_c) : 0.0f;
+        const float xd     = __ldg(xd_tok + h_idx);
+
         cp_async_wait<0>();
         __syncthreads();
         if (blk + 1 < n_blk) {
@@ -257,26 +341,24 @@ static __global__ void __launch_bounds__(128, 6) k_ait5v_decode_t1(
 
         const uint8_t  * cur  = s_ring[stage];
         const __half   * sd   = reinterpret_cast<const __half *>(cur + SC_OFF);
-        const uint32_t * cw   = reinterpret_cast<const uint32_t *>(cur + CW_OFF) + row * 32;
-        const uint32_t * fw   = reinterpret_cast<const uint32_t *>(cur + FW_OFF) + row * 48;
-        const uint32_t * xq_h = reinterpret_cast<const uint32_t *>(xq_tok + blk * 512 + half * 256);
+        const uint32_t * img  = reinterpret_cast<const uint32_t *>(cur);
 
         int dp0 = 0, dp1 = 0;
         const int g_base = half * 8 + warp * 2;
-        uint32_t w_prev = cw[(g_base * 2 - 1) & 31];
+        uint32_t w_prev = img[smem_cw_word(row, (g_base * 2 - 1) & 31)];
 
 #pragma unroll
         for (int j_loc = 0; j_loc < 2; ++j_loc) {
-            const int j   = warp * 2 + j_loc;
             const int grp = g_base + j_loc;
-            const uint32_t w0 = cw[grp * 2 + 0];
-            const uint32_t w1 = cw[grp * 2 + 1];
-            const uint32_t p0 = fw[grp * 3 + 0];
-            const uint32_t p1 = fw[grp * 3 + 1];
-            const uint32_t p2 = fw[grp * 3 + 2];
+            const uint32_t w0 = img[smem_cw_word(row, grp * 2 + 0)];
+            const uint32_t w1 = img[smem_cw_word(row, grp * 2 + 1)];
+            const int fw_base = smem_fw_word(row, grp * 3);
+            const uint32_t p0 = img[fw_base + 0];
+            const uint32_t p1 = img[fw_base + 1];
+            const uint32_t p2 = img[fw_base + 2];
 
-            const uint4 xv0 = __ldg(reinterpret_cast<const uint4 *>(xq_h + j * 8 + 0));
-            const uint4 xv1 = __ldg(reinterpret_cast<const uint4 *>(xq_h + j * 8 + 4));
+            const uint4 & xv0 = (j_loc == 0) ? xv0_a : xv0_b;
+            const uint4 & xv1 = (j_loc == 0) ? xv1_a : xv1_b;
 
             uint32_t fl, fh;
             // t = 0: steps 0 & 4
@@ -311,10 +393,8 @@ static __global__ void __launch_bounds__(128, 6) k_ait5v_decode_t1(
         }
 
         const int dp_tot = dp0 + dp1;
-        const int h_idx  = blk * 2 + half;
         // Charge factored-centre correction ONCE (warp == 0) per H256 half!
-        const float c_corr = (warp == 0) ? (__ldg(xs_tok + h_idx) * neg_c) : 0.0f;
-        const float part   = fmaf((float) dp_tot, __ldg(xd_tok + h_idx), c_corr);
+        const float part   = fmaf((float) dp_tot, xd, c_corr);
         const float other  = __shfl_xor_sync(0xFFFFFFFFu, part, 16);
         if (half == 0) {
             acc = fmaf(__half2float(sd[row]), part + other, acc);
@@ -786,9 +866,21 @@ void ggml_cuda_ait5v_prep_q8(
     const int64_t n_h256 = K >> 8;
     GGML_ASSERT(K <= INT_MAX);
     const int64_t max_y = 65535;
+    static const bool use_1w = []() {
+        const char * v = std::getenv("GGML_CUDA_AIT5V_PREP_1W");
+        if (v && v[0] != '\0') return std::atoi(v) != 0;
+        const char * d = std::getenv("LLAMA_DEFAULTS");
+        return !(d && std::strcmp(d, "legacy") == 0);
+    }();
     for (int64_t t0 = 0; t0 < N && n_h256 > 0; t0 += max_y) {
-        const dim3 grid((unsigned) ((n_h256 + PREP_WARPS - 1) / PREP_WARPS), (unsigned) std::min(N - t0, max_y));
-        k_ait5v_prep_q8<<<grid, 32*PREP_WARPS, 0, stream>>>(X + t0*K, Xq + t0*K, Xd + t0*n_h256, Xs + t0*n_h256, (int) K);
+        const int ny = (int) std::min(N - t0, max_y);
+        if (use_1w && N <= 2) {
+            k_ait5v_prep_q8_1w<<<dim3((unsigned) n_h256, (unsigned) ny), 32, 0, stream>>>(
+                X + t0*K, Xq + t0*K, Xd + t0*n_h256, Xs + t0*n_h256, (int) K);
+        } else {
+            const dim3 grid((unsigned) ((n_h256 + PREP_WARPS - 1) / PREP_WARPS), (unsigned) ny);
+            k_ait5v_prep_q8<<<grid, 32*PREP_WARPS, 0, stream>>>(X + t0*K, Xq + t0*K, Xd + t0*n_h256, Xs + t0*n_h256, (int) K);
+        }
     }
 }
 

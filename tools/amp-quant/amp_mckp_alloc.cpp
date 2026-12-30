@@ -3,6 +3,7 @@
 #include "amp_yaqa.h"
 #include "ai4_v3_encode.h"
 #include "ggml-ai4-decode.h"
+#include "ggml-aitvl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -327,11 +328,11 @@ AmpKvCacheProfile amp_inspect_gguf_kv_profile(struct gguf_context * gf, uint32_t
 size_t amp_exact_tensor_nbytes(ggml_type type, int64_t K, int64_t M, int64_t E) {
     if (K <= 0 || M <= 0 || E <= 0) return 0;
     if ((type == GGML_TYPE_AI8H || type == GGML_TYPE_AIF175_U2) && (M % 16) != 0) return 0; // 16-row slabs
-    if (ai4_v3_is_slab16_decode_type(type)) {
+    if (ai4_v3_is_slab16_decode_type(type) || ggml_is_aitvl(type)) {
         if (M % 16 != 0) return 0;
-        // Guard K before ggml_ai4_slab_nbytes to prevent any internal slab byte wrap.
+        // Guard K before slab byte helpers to prevent any internal byte wrap.
         if (K > (int64_t) (std::numeric_limits<size_t>::max() / 256u)) return 0;
-        const size_t sb = ggml_ai4_slab_nbytes(type, K);
+        const size_t sb = ggml_is_aitvl(type) ? ggml_aitvl_slab_nbytes(type, K) : ggml_ai4_slab_nbytes(type, K);
         if (sb == 0) return 0;
         size_t slabs = 0, total = 0;
         if (!checked_mul_size((size_t) E, (size_t) (M / 16), slabs) || !checked_mul_size(slabs, sb, total)) return 0;
