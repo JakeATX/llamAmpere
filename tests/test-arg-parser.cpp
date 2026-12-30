@@ -63,7 +63,7 @@ static void test_glim_presets() {
     const std::string model = (dir / "m.gguf").string();
     const std::string map   = (dir / "lsa-muse-glimmer-1.5-pca64.gguf").string();
     const auto unset = [] {
-        for (const char * k : { "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "LLAMA_LSA_IDX_CACHE", "LLAMA_LSA_IDX_Q4" }) {
+        for (const char * k : { "LLAMA_LSA_MODE", "LLAMA_LSA_MAP", "LLAMA_LSA_IDX_CACHE", "LLAMA_LSA_IDX_Q4", "LLAMA_LSA_IDX_Q8" }) {
 #ifdef _WIN32
             _putenv_s(k, "");
 #else
@@ -95,6 +95,16 @@ static void test_glim_presets() {
     assert(std::getenv("LLAMA_LSA_MODE") && std::string(std::getenv("LLAMA_LSA_MAP")) == map);
     // the default SJ-KVaRN cache refuses sparse attention without it: the server would not start
     assert(std::getenv("LLAMA_LSA_IDX_CACHE") && std::string(std::getenv("LLAMA_LSA_IDX_CACHE")) == "1");
+    assert(std::getenv("LLAMA_LSA_IDX_Q4"));
+    // a user's Q8 index stays: Q4 beside it would win
+    unset();
+#ifdef _WIN32
+    _putenv_s("LLAMA_LSA_IDX_Q8", "1");
+#else
+    setenv("LLAMA_LSA_IDX_Q8", "1", 1);
+#endif
+    common_card_preset_apply_env(p);
+    assert(std::getenv("LLAMA_LSA_IDX_CACHE") && !std::getenv("LLAMA_LSA_IDX_Q4"));
     unset();
     std::filesystem::remove_all(dir);
 }

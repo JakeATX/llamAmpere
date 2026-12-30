@@ -538,6 +538,9 @@ std::string common_card_preset_apply_env(const common_params & params) {
         if (no_glim_map && kv.first.compare(0, 10, "LLAMA_LSA_") == 0) {
             continue;
         }
+        if (card.name == "10glim" && kv.first == "LLAMA_LSA_IDX_Q4" && std::getenv("LLAMA_LSA_IDX_Q8")) {
+            continue; // the user chose the other index type (Q4 would win over it), as with --attn-sparse lsa
+        }
         if (!params.card_preset_kv_default && (kv.first.compare(0, 10, "LLAMA_LSA_") == 0 ||
             kv.first.compare(0, 14, "GGML_CUDA_LSA_") == 0 || kv.first == "GGML_SJKVARN_TILE_SKIP")) {
             continue;
