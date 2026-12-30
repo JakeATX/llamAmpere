@@ -2412,6 +2412,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_INFO("%s: LSA off for this drafter context (LSA runs on the target's cache only)\n", __func__);
         } else if (llama_lsa_cfg().mode != llama_lsa_config::OFF) {
             LLAMA_LOG_WARN("%s: LSA probe ON (lossy): %s\n", __func__, llama_lsa_describe().c_str());
+            if ((params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && !model.no_alloc()) {
+                const std::string shared = llama_lsa_shared_hint(cparams.n_seq_max);
+                if (!shared.empty()) {
+                    LLAMA_LOG_WARN("%s: %s\n", __func__, shared.c_str());
+                }
+            }
             llama_lsa_log_epoch_bump(); // one-shot graph-build lines fire again for this context
             // the SJ-KVaRN row split (CUDA, default on) stays off while LSA is on; an explicit GGML_SJKVARN_ROWSPLIT wins.
             // Set before any graph runs: the CUDA backend reads the variable once, at its first verify node.

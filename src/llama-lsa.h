@@ -502,6 +502,9 @@ void    llama_lsa_set_stream(int32_t strm); // no-op unless multi; strm outside 
 int32_t llama_lsa_stream_of(int32_t seq);
 // startup check of the sequence count: empty when served (MULTI off, or n_seq_max <= LLAMA_LSA_MAX_STREAMS)
 std::string llama_lsa_check_streams(uint32_t n_seq_max);
+// what to say at start when several sequences share the one set of side caches of an SJ-KVaRN cache (llama_lsa_seq_guard);
+// empty when LSA is off, with one sequence or under LLAMA_LSA_MULTI
+std::string llama_lsa_shared_hint(uint32_t n_seq_max);
 struct llama_lsa_stream_scope {
     int32_t prev;
     explicit llama_lsa_stream_scope(int32_t strm) : prev(llama_lsa_stream()) { llama_lsa_set_stream(strm); }
