@@ -7,7 +7,7 @@
 // Fast dense N=1 and N<=8 IMMA kernels for AIF35_V3 (SPAN=256) and AIF35_V3_128 (SPAN=128).
 // Uses algebraic nibble-sum reduction (ab - 15 * ((ab >> 4) & 0x0F0F0F0F)) and 0x0101 lane
 // folding to cut PRMT pressure by 25% and keep register count <= 64 (full 32 warps/SM on sm_86).
-// Kill switch: GGML_CUDA_AIF35_FAST_DENSE=0 (default ON = 1).
+// GGML_CUDA_AIF35_FAST_DENSE=1 turns it on (off by default).
 
 bool ggml_cuda_aif35_fast_dense_enabled();
 

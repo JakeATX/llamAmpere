@@ -15,7 +15,7 @@
 //      Eliminates the 78-register cap on N<=8 IMMA (24 -> 32 warps/SM on sm_86).
 //   4. L2::evict_first + L2::256B streaming cp.async.cg weight loads for dense decode.
 //
-// Kill switch: GGML_CUDA_AIF35_FAST_DENSE=0 (default ON = 1).
+// GGML_CUDA_AIF35_FAST_DENSE=1 turns it on (off by default).
 // =================================================================================================
 
 #include "aif35-fast-dense.cuh"
