@@ -1411,6 +1411,14 @@ bool llama_kv_tier_runtime::evaluate(
                                     est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, est_out);
                                 },
                                 peak_borrow);
+                        if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER && late_cutover_on(e) && !dec.floor_clamped) {
+                            const int64_t u_cells = std::max<int64_t>(1, e.spec.unit_cells);
+                            const int64_t kv_c    = kv_size_cells > 0 ? kv_size_cells : int64_t(e.total_records) * int64_t(e.spec.record_cells);
+                            const int64_t min_c   = llama_kv_tier_sat_min_cells(entry_floor_cells, sinks_cells, entry_window_cells, kv_c);
+                            dec.target_hot_units  = llama_kv_tier_late_trim(dec.target_hot_units, uint32_t((min_c + u_cells - 1) / u_cells),
+                                    size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes), e.n_layers);
+                            dec.target_hot_cells  = int64_t(dec.target_hot_units) * u_cells;
+                        }
                     }
                 }
             }

@@ -1659,6 +1659,22 @@ static inline uint32_t llama_kv_tier_late_ahead(uint32_t need, uint32_t mapped, 
     return uint32_t(std::min<uint64_t>(uint64_t(need) + step, total_records));
 }
 
+// What comes onto the card behind a late move (the launches for a cache in two places, their buffers, the pool that was
+// trimmed for the last prompt batch) was up to 92 MiB on a 24 GB card. The late move ends right at the reserve, so its hot
+// part gives this many bytes back in whole pages of each layer, never below min_units.
+static constexpr int64_t LLAMA_KV_TIER_LATE_BEHIND_BYTES = 128ll << 20;
+
+static inline uint32_t llama_kv_tier_late_trim(uint32_t target_units, uint32_t min_units, size_t unit_bytes, uint32_t n_layers) {
+    constexpr size_t page = size_t(2) << 20;
+    if (unit_bytes == 0 || n_layers == 0 || target_units <= min_units) {
+        return target_units;
+    }
+    const size_t pages = (size_t(target_units) * unit_bytes + page - 1) / page;
+    const size_t less  = (size_t(LLAMA_KV_TIER_LATE_BEHIND_BYTES) / page + n_layers - 1) / n_layers;
+    const size_t left  = pages > less ? (pages - less) * page / unit_bytes : 0;
+    return std::max(min_units, uint32_t(std::min<size_t>(left, target_units)));
+}
+
 // Final Pass-2 cutover admission check (M3-R3): verifies transient cutover peak fits inside live VRAM headroom
 // (trimming staging first via reest_no_stage if possible), then re-validates final mirror-inclusive pinned host RAM
 // against the 5 GiB host floor.

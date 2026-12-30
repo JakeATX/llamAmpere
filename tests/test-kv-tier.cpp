@@ -4502,6 +4502,23 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
 // with the late policy. Each check states the decision the late policy takes.
 static void test_late_cutover_policy() {
     printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step and the move fit above the reserve\n");
+    {   // the hot part of a late move gives back at least 128 MiB in whole 2 MiB pages of each layer, never below the minimum
+        constexpr size_t page = size_t(2) << 20;
+        for (const uint32_t n_layers : { 1u, 13u, 16u, 48u, 61u }) {
+            for (const size_t unit : { size_t(2) * 4384, size_t(4) * 4384, size_t(24064) }) {
+                for (const uint32_t target : { 1u, 700u, 5734u, 60000u }) {
+                    const auto     held = [&](uint32_t u) { return (size_t(u) * unit + page - 1) / page * page * n_layers; };
+                    const uint32_t cut  = llama_kv_tier_late_trim(target, 0, unit, n_layers);
+                    CHECK(cut == 0 || held(target) - held(cut) >= size_t(LLAMA_KV_TIER_LATE_BEHIND_BYTES));
+                    CHECK(cut == 0 || held(target) - held(cut) < size_t(LLAMA_KV_TIER_LATE_BEHIND_BYTES) + page * n_layers);
+                    CHECK(llama_kv_tier_late_trim(target, target, unit, n_layers) == target);
+                    CHECK(llama_kv_tier_late_trim(target, target / 2, unit, n_layers) >= target / 2);
+                }
+            }
+        }
+        CHECK(llama_kv_tier_late_trim(5734, 100, 0, 48) == 5734);
+        CHECK(llama_kv_tier_late_trim(5734, 100, 8768, 0) == 5734);
+    }
     auto late = [](int64_t total_mib, int64_t free_mib, int64_t kv_tokens, bool headless = false) {
         auto in = make_base_in(total_mib, free_mib, kv_tokens, headless);
         in.late_cutover = true;
