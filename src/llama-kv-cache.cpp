@@ -313,11 +313,12 @@ static thread_local bool g_kv_lsa_off = false;
 llama_kv_lsa_off_scope::llama_kv_lsa_off_scope(bool on) : prev(g_kv_lsa_off) { g_kv_lsa_off = on; }
 llama_kv_lsa_off_scope::~llama_kv_lsa_off_scope() { g_kv_lsa_off = prev; }
 
-// LLAMA_LSA_CKPT_KEEP (default on, 0 = off): the LSA index survives a chat that goes back to an exact checkpoint. Without it
-// every such chat stays dense until it starts at position 0 again. Read each time: a restore is rare, and the tests switch it
+// LLAMA_LSA_CKPT_KEEP (default on, 0 or LLAMA_DEFAULTS=legacy = off): the LSA index survives a chat that goes back to an
+// exact checkpoint. Without it every such chat stays dense until it starts at position 0 again. Read each time: a restore is
+// rare, and the tests switch it
 static bool lsa_ckpt_keep_on() {
     const char * e = getenv("LLAMA_LSA_CKPT_KEEP");
-    return (e == nullptr || *e == 0 || atoi(e) != 0) && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().idx_cache;
+    return (e != nullptr && *e != 0 ? atoi(e) != 0 : !ggml_defaults_legacy()) && llama_lsa_cfg().mode != llama_lsa_config::OFF && llama_lsa_cfg().idx_cache;
 }
 
 // a layer of the cache being built that LSA serves (none of a drafter's)

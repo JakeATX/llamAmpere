@@ -1112,6 +1112,16 @@ static void lsa_ckpt_case(llama_model * model, bool window) {
         for (size_t i = 0; i < dense.size(); ++i) { differ += !same_logits(dense[i], want[i]); }
         require(differ > dense.size()/4, "sparse replies differ from dense ones: " + std::to_string(differ) + " of " + std::to_string(dense.size()));
 
+        // the default: on without the variable
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        unsetenv("LLAMA_LSA_CKPT_KEEP");
+        decode(ctx.get(), 0, n, 128);
+        const auto unset = seq_state(ctx.get(), exact);
+        reply(ctx.get(), n, 3);
+        back_to(ctx.get(), unset, n);
+        require(n_valid(ctx.get()) == layers, "on by default");
+        setenv("LLAMA_LSA_CKPT_KEEP", "1", 1);
+
         // another cache (a drafter's, or a slot file of another run) and a whole state without index rows
         llama_context_ptr other(make_ctx(model, cfg));
         decode(other.get(), 0, n, 128);
