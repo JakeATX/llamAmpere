@@ -16715,10 +16715,11 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
     const uint32_t guard = (uint32_t) std::min<uint64_t>(guard64, UINT32_MAX - 1024);
     const bool q4_mtp_ub = llama_q4_mtp_ub_enabled(model) && compute_peer != nullptr &&
             compute_peer->cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP;
+    const bool second = llama_ub_step_fine_second() && !q4_mtp_ub; // the tails alone first, below
+    size_t largest_all = largest;
     if (llama_ub_step_fine_on() || q4_mtp_ub) {
         // UBSTEP: the mixed plan's owned chunk holds every tensor the KV chunks cannot. Inputs/leaves are not graph
         // nodes, but GPU consumers get a copy in this compute buffer (e.g. the KQ mask at depth), so size from them too.
-        size_t largest_all = largest;
         for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
             auto * node = ggml_graph_node(gf, i);
             if (ggml_backend_sched_get_tensor_backend(sched.get(), node) != backend) {
@@ -16731,6 +16732,8 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
                 }
             }
         }
+    }
+    if ((llama_ub_step_fine_on() && !second) || q4_mtp_ub) {
         if (!q4_mtp_ub) {
             return ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest_all, guard, owned_budget, why);
         }
@@ -16773,6 +16776,9 @@ bool llama_context::ub_loan_begin(uint32_t rows, uint32_t n_tokens, size_t gpu, 
         }
     }
     if (views.empty() || views.size() < chunks) {
+        if (second) {
+            return ub_loan_begin_fine(rows, cache, backend, buft, bytes, largest_all, guard, owned_budget, why);
+        }
         if (why) {
             // log only: the base loan needs every chunk in the KV tails (LLAMA_UB_STEP_FINE=1 tops it up)
             const char * tw = nullptr;

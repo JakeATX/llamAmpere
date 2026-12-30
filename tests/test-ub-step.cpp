@@ -156,6 +156,8 @@ int main() {
         CHECK(llama_ub_fine_max_parse(nullptr) == 1536);
         CHECK(llama_ub_fine_max_parse("") == 1536);
         CHECK(llama_ub_fine_max_parse("0") == 1536);
+        CHECK(llama_ub_fine_max_parse(nullptr, true) == 1u << 20); // second try: no cap of its own
+        CHECK(llama_ub_fine_max_parse("1024", true) == 1024);
         CHECK(llama_ub_fine_max_parse("2048") == 2048);
         CHECK(llama_ub_fine_max_parse("100") == 512);
         // a capped start walks only tested rungs

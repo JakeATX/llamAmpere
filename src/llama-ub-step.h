@@ -25,6 +25,12 @@ static inline bool llama_ub_step_mid_on() {
     static const bool on = [] { const char * e = getenv("LLAMA_UB_STEP_MID"); return e && *e && atoi(e) != 0; }();
     return on;
 }
+// LLAMA_UB_STEP_FINE=3: the loan of KV tails alone is tried first, the topped-up one when the tails cannot hold the chunks
+// (many layers with a small tail each: a plain cache of a model with many layers). No cap on the rows.
+static inline bool llama_ub_step_fine_second() {
+    static const bool second = [] { const char * e = getenv("LLAMA_UB_STEP_FINE"); return e && atoi(e) == 3; }();
+    return second;
+}
 // LLAMA_UB_STEP_FINE=2: one spare chunk instead of the base two (test arm: can reach a rung the 2-spare plan misses)
 static inline size_t llama_ub_step_fine_slack() {
     static const size_t slack = [] { const char * e = getenv("LLAMA_UB_STEP_FINE"); return e && atoi(e) == 2 ? 1u : 2u; }();
@@ -33,15 +39,15 @@ static inline size_t llama_ub_step_fine_slack() {
 
 // LLAMA_UB_STEP_FINE_MAX=<rows>: with the fine ladder on, prompt ubatch rows never exceed this (default 1536, the largest
 // size with a passing teacher KLD vs 512 rows, E21 11-26: 768 +1.7e-5, 1536 +8.6e-5, 2048 +2.4e-4 FAIL). Below 512 -> 512.
-static inline uint32_t llama_ub_fine_max_parse(const char * e) {
+static inline uint32_t llama_ub_fine_max_parse(const char * e, bool second = false) {
     long v = e && e[0] ? atol(e) : 0;
     if (v <= 0) {
-        v = 1536;
+        v = second ? 1 << 20 : 1536;
     }
     return (uint32_t) std::min<long>(std::max<long>(v, 512), 1 << 20);
 }
 static inline uint32_t llama_ub_fine_max() {
-    static const uint32_t cap = llama_ub_fine_max_parse(getenv("LLAMA_UB_STEP_FINE_MAX"));
+    static const uint32_t cap = llama_ub_fine_max_parse(getenv("LLAMA_UB_STEP_FINE_MAX"), llama_ub_step_fine_second());
     return cap;
 }
 
