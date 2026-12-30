@@ -987,14 +987,29 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     const bool one = mctx_cur->get_replay_one();
     GGML_ASSERT(!one || replay_static);
     ggml_tensor * s_ckpt = nullptr;
+    // LLAMA_GDN_REPLAY_LAZY=1 (off until measured): gather only the rows the branches below read. The graph allocator frees a
+    // tensor after its last reader, so a gather without a reader stays allocated to the end of the graph, once per layer. The
+    // reserve graph (nothing pending) read neither the checkpoint nor the ring: 162 MiB per sequence on a 48-layer 27B.
+    // The cleared row and the extra states of moved cells are written either way.
+    const auto no_rows = [](ggml_context * ctx, ggml_tensor * states, ggml_tensor *) {
+        return ggml_view_2d(ctx, states, states->ne[0], 0, states->nb[1], 0);
+    };
+    static const bool lazy = [] { const char * e = getenv("LLAMA_GDN_REPLAY_LAZY"); return e != nullptr && atoi(e) != 0; }();
+    const bool ckpt_read = !lazy || need_base || (m + n <= K ? inp->cells_moved : n < K);
+    const bool ring_read = !lazy || (replay_static ? n <= 2 * K || (one && n < 64) || !inp->replay_noprefix :
+            m + n <= K ? m > 0 : n < K || (need_base && m > 0));
     if (!replay_static) {
-        s_ckpt = build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs);
-        s_ckpt = ggml_reshape_4d(ctx0, s_ckpt, S_v, S_v, H_v, n_seqs);
+        if (ckpt_read) {
+            s_ckpt = build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs);
+            s_ckpt = ggml_reshape_4d(ctx0, s_ckpt, S_v, S_v, H_v, n_seqs);
+        } else {
+            ggml_build_forward_expand(gf, build_rs(inp, ckpt_all, hparams.n_embd_s(il), n_seqs, no_rows));
+        }
     }
 
     // the whole ring of every sequence in the ubatch, gathered (and, after seq_cp or a cell
     // move, relocated) by the same s_copy mechanism as the state itself: [ring_row, n_seqs]
-    ggml_tensor * ring = build_rs(inp, ingr_all, (int32_t) ring_row, n_seqs);
+    ggml_tensor * ring = ring_read ? build_rs(inp, ingr_all, (int32_t) ring_row, n_seqs) : build_rs(inp, ingr_all, (int32_t) ring_row, n_seqs, no_rows);
 
     // replay ring slots [first, first + count) forward from state4d in ONE batched K=1 call --
     // the slots are chronological, so the accepted prefix is a plain forward-order view -- and
