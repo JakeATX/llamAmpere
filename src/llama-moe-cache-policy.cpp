@@ -136,7 +136,9 @@ void llama_moe_cache_controls::from_env(int32_t n_layer) {
     }
 }
 
-bool llama_moe_cache_slot_floor(std::vector<llama_moe_cache_floor_group> & groups, const std::function<size_t(size_t ig, int32_t slots)> & bytes) {
+bool llama_moe_cache_slot_floor(std::vector<llama_moe_cache_floor_group> & groups, const std::function<size_t(size_t ig, int32_t slots)> & bytes_any) {
+    // a group without slots has no bank at all, so its pad and stage slots take nothing either
+    const auto bytes = [&](size_t ig, int32_t slots) { return slots > 0 ? bytes_any(ig, slots) : (size_t) 0; };
     size_t limit = 0; // the bytes in use now
     size_t need  = 0; // those of the floors alone
     size_t used  = 0; // those after the raise
