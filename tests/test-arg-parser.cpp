@@ -206,22 +206,52 @@ static void test_preset_auto_config(void) {
     common_params plain;
     assert(test_parse_server({"-m", model, "--preset", "auto"}, plain));
     assert(plain.card_preset == "10ink" && plain.n_ctx == 262144 && plain.n_ubatch == 1024);
-    test_with_config(dir, "ctx-size = 32768\nubatch-size = 256\n", [&]() {
+    // a memory or placement value the preset would set differently: no preset, the value is kept
+    for (const char * line : {"ctx-size = 32768", "cache-type-k = f16", "cache-type-v = f16", "batch-size = 1024",
+            "ubatch-size = 256", "gpu-layers = 10", "n-cpu-moe = 4", "override-tensor = blk=CPU", "moe-cache = off",
+            "fit = off", "fit-target = 500", "fit-ctx = 4096", "parallel = 2"}) {
+        test_with_config(dir, std::string(line) + "\n", [&]() {
+            common_params ini;
+            assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+            printf("preset-auto | config.ini %-26s | %s\n", line, ini.card_preset.empty() ? "no preset" : ini.card_preset.c_str());
+            fflush(stdout);
+            assert(ini.card_preset.empty());
+        });
+    }
+    // the same value as the preset's, and values that are not about memory: the preset stays
+    for (const char * line : {"ctx-size = 262144", "ubatch-size = 1024", "gpu-layers = 99", "fit = on", "port = 1234", "temp = 0.5"}) {
+        test_with_config(dir, std::string(line) + "\n", [&]() {
+            common_params ini;
+            assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+            printf("preset-auto | config.ini %-26s | %s\n", line, ini.card_preset.empty() ? "no preset" : ini.card_preset.c_str());
+            fflush(stdout);
+            assert(ini.card_preset == "10ink");
+        });
+    }
+    // the command line wins over the config.ini, and keeps the preset as before
+    test_with_config(dir, "ctx-size = 32768\n", [&]() {
         common_params ini;
-        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
-        assert(ini.card_preset == "10ink" && ini.n_ctx == 32768 && ini.n_ubatch == 256);
+        assert(test_parse_server({"-m", model, "--preset", "auto", "-c", "65536"}, ini));
+        assert(ini.card_preset == "10ink" && ini.n_ctx == 65536);
     });
+    // config.ini parallel = 2 is taken as -np 2: the multi-user row on a 24 GB card
+    common_card_preset_test_gpus({24576});
+    common_params by_cli;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-np", "2"}, by_cli));
     test_with_config(dir, "parallel = 2\n", [&]() {
         common_params ini;
         assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
-        assert(ini.card_preset.empty() && ini.n_parallel == 2);
+        assert(by_cli.card_preset == "24ink-mu4" && ini.card_preset == by_cli.card_preset && ini.n_parallel == 2);
     });
-    common_params two_users;
-    assert(test_parse_server({"-m", model, "--preset", "auto", "-np", "2"}, two_users));
-    assert(two_users.card_preset.empty() && two_users.n_parallel == 2);
-    common_params named;
-    assert(!test_parse_server({"-m", model, "--preset", "10ink", "-np", "2"}, named));
     common_card_preset_test_gpus({10240, 10240});
+    common_params one_of_two;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-sm", "none"}, one_of_two));
+    assert(one_of_two.card_preset == "10ink");
+    test_with_config(dir, "split-mode = none\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        assert(ini.card_preset == "10ink");
+    });
     common_params two;
     assert(test_parse_server({"-m", model, "--preset", "auto"}, two));
     assert(two.card_preset.empty());

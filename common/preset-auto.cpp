@@ -92,7 +92,7 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
     }
     // the presets below 24 GB move parts of the model to RAM or cut the context for one small card, which several
     // cards may not need; from 24 GB up the choice stays as before (two 24 GB cards: the 24 GB preset)
-    if (in.gpu_mib.size() > 1 && lo < 23552) {
+    if (in.gpu_mib.size() > 1 && !in.one_card && lo < 23552) {
         why = std::to_string(in.gpu_mib.size()) + " GPUs and the " + row_name +
               " presets below 24 GB are made for one card (--device NAME picks one)";
         return {};
@@ -111,13 +111,14 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
     return name;
 }
 
-std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why) {
+std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why, bool one_card) {
     std::error_code ec;
     if (model_path.empty() || !std::filesystem::is_regular_file(model_path, ec)) {
         throw std::invalid_argument("--preset auto needs a local model file (-m FILE) to read its architecture; "
                                     "with a download (-hf) name the card preset yourself, e.g. --preset 24dense");
     }
     common_card_preset_auto_input in;
+    in.one_card   = one_card;
     in.model_path = model_path;
     in.table_on   = common_arch_defaults_enabled();
     {
