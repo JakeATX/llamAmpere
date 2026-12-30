@@ -123,7 +123,7 @@ llama_moe_og * llama_moe_og::create(ggml_backend_t main, ggml_backend_buffer_typ
             void * token = pin(main, p.first, p.second, &dev_ptr);
             if (!token || dev_ptr == nullptr) {
                 LLAMA_LOG_WARN("%s: [ONEGRAPH] off: cannot page-lock the host experts (%.1f MiB at %p; a read-only file "
-                        "mapping needs a driver with read-only registration, else use --no-mmap)\n", __func__,
+                        "mapping needs a driver with read-only registration, else use --load-mode none)\n", __func__,
                         p.second/1048576.0, p.first);
                 return nullptr; // the destructor unpins the ranges pinned so far
             }

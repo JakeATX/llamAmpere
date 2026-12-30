@@ -3903,7 +3903,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (llama_arch_is_nano(arch, hparams.indexer_n_head) && llama_moe_og_nano_auto_wanted()) { // Nano only (Flash: 8 indexer heads): the one predicate
         const bool has_ot = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
         const char * skip = nullptr; // why the auto decision does not apply at all (one log line either way)
-        if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --no-mmap / --mlock given"; }
+        if (!ml.use_mmap || params.load_mode != LLAMA_LOAD_MODE_AUTO) { skip = "-lm / --load-mode given"; }
         else if (ml.no_alloc)                     { skip = "dry run (no_alloc, --fit)"; }
         else if (ml.use_moe_arena)                { skip = "the expert arena is on"; }
         else if (llama_moe_ram_tier_explicit())   { skip = "the RAM tier is explicit"; }
@@ -5044,7 +5044,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 } else {
                     LLAMA_LOG_WARN("%s: [EMBD_HOST] failed to pin %s (%.1f MiB); falling back to CPU GET_ROWS%s\n",
                             __func__, tok_embd->name, bytes / 1048576.0,
-                            ml.use_mmap ? " (try --no-mmap if driver rejects file-backed mmap)" : "");
+                            ml.use_mmap ? " (try --load-mode none if driver rejects file-backed mmap)" : "");
                 }
             }
         }

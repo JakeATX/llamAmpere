@@ -186,7 +186,7 @@ static void test_wddm_auto_pin_cap() {
     auto f = llama_ink_host_auto_fit(nc37_bytes, avail_27g, win32_real, hr_4g, true, true);
     CHECK(!f.ok && f.avail_ok && f.wddm_capped && f.wddm_cap == win32_cap);
 
-    // Post-load (--no-mmap) prepare path also enforces WDDM cap on Windows
+    // Post-load (--load-mode none) prepare path also enforces WDDM cap on Windows
     f = llama_ink_host_auto_fit(nc37_bytes, 12 * GiB, win32_real, hr_4g, false, true);
     CHECK(!f.ok && f.avail_ok && f.wddm_capped && f.wddm_cap == win32_cap);
 
