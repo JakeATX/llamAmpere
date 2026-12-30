@@ -983,10 +983,10 @@ struct common_sampler * common_sampler_init(
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             const bool coupled = common_sampler_coupled_gumbel_enabled();
             // the default seed means random: without this every unseeded reply to a prompt would be the same
-            const uint32_t key = coupled && params.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params.seed;
+            const uint32_t key = (coupled || common_sampler_shared_gumbel_enabled()) && params.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params.seed;
             samplers.push_back(greedy ? llama_sampler_init_greedy()
                                       : (coupled || common_sampler_rtb_hash_enabled() ? common_sampler_init_keyed_dist(key)
-                                         : common_sampler_shared_gumbel_enabled() ? common_sampler_init_shared_gumbel(params.seed)
+                                         : common_sampler_shared_gumbel_enabled() ? common_sampler_init_shared_gumbel(key)
                                                                                   : llama_sampler_init_dist(params.seed)));
         }
     } else if (params.mirostat == 1) {
@@ -3078,7 +3078,7 @@ bool common_sampler_id_match_only(const struct common_sampler * gsmpl) {
 
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
     uint64_t seed, n;
-    if (!gsmpl || common_sampler_get_keyed_state(gsmpl, seed, n)) {
+    if (!gsmpl || common_sampler_shared_gumbel_enabled() || common_sampler_get_keyed_state(gsmpl, seed, n)) {
         return false;
     }
     if (gsmpl->grmr && !common_sampler_pq_grammar_enabled()) {
