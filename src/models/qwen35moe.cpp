@@ -596,7 +596,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
         const char * value = getenv("LLAMA_MTP_UPDATE_KV_ONLY");
         return value == nullptr || strcmp(value, "0") != 0;
     }();
-    const bool kv_only = update_kv_only && llm_arch_mtp_rounds(model.arch) && n_outputs == 0 && !cparams.embeddings &&
+    const bool kv_only = update_kv_only && model.mtp_rounds() && n_outputs == 0 && !cparams.embeddings &&
         (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
     if (kv_only) {
         static std::atomic_flag noted = ATOMIC_FLAG_INIT;

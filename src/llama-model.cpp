@@ -8703,6 +8703,25 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
     }
 }
 
+bool llama_model::mtp_rounds() const {
+    if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP) {
+        return true;
+    }
+    if (arch != LLM_ARCH_QWEN35MOE) {
+        return false;
+    }
+    static const int env = [] {
+        const char * e = getenv("LLAMA_MTP_ROUNDS_MOE");
+        return e != nullptr && *e ? (atoi(e) == 1 ? 1 : 0) : ggml_defaults_legacy() ? 0 : -1;
+    }();
+    if (env >= 0) {
+        return env == 1;
+    }
+    const size_t il = hparams.n_layer();
+    return hparams.n_layer_nextn == 1 && il > 0 && layers.size() > il &&
+        layers[0].attn_norm != nullptr && layers[il].nextn.eh_proj != nullptr;
+}
+
 llama_model_base::nextn_flags_t llama_model_base::nextn_flags(llama_model_loader & ml, llm_tensor trunk_probe) const {
     int trunk = 0;
     int mtp   = 0;
