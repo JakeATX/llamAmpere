@@ -1851,15 +1851,49 @@ void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, con
     });
 }
 
-bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm) {
+int64_t llama_lsa_block_cells() {
+    return llama_lsa_cfg().block > 1 ? llama_lsa_cfg().block : 128;
+}
+
+bool llama_lsa_mean_carry(const ggml_tensor * kcache, ggml_tensor ** k, ggml_tensor ** v) {
+    auto & s = lsa_idx();
+    std::lock_guard<std::mutex> lock(s.mtx);
+    const auto it = lsa_means().find(kcache);
+    if (it == lsa_means().end() || it->second.built != it->second.gen) {
+        return false;
+    }
+    *k = it->second.kr;
+    *v = it->second.vr;
+    return true;
+}
+
+bool llama_lsa_mean_carry_holds(const ggml_tensor * kcache, int32_t seq, int64_t blk, int64_t n_cells, int64_t * row) {
+    auto & s = lsa_idx();
+    std::lock_guard<std::mutex> lock(s.mtx);
+    const auto it = lsa_means().find(kcache);
+    if (it == lsa_means().end() || !it->second.kr || s.owner != seq || s.ring_seq != seq) {
+        return false;
+    }
+    const int64_t n_ring = it->second.kr->ne[1];
+    *row = blk % n_ring;
+    return n_cells <= s.ring_hi && blk >= std::max<int64_t>(s.ring_hi - n_ring, s.ring_lo) && *row + (n_cells - blk) <= n_ring;
+}
+
+bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, int64_t c0) {
     const int32_t one = llama_lsa_stream_of(seq);
+    const int64_t b0  = c0 - c0 % llama_lsa_block_cells();
     bool plain = true;
     lsa_for_streams(one, [&] {
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
         for (size_t i = 0; i < n && (s.owner < 0 || s.owner == seq); ++i) { // the index of another sequence stays as it is
             const auto ie = s.e.find(kcaches[i]);
-            plain = plain && !(ie != s.e.end() && (ie->second.smax || ie->second.smin)) && lsa_means().count(kcaches[i]) == 0;
+            plain = plain && !(ie != s.e.end() && (ie->second.smax || ie->second.smin));
+            const auto im = lsa_means().find(kcaches[i]);
+            if (im != lsa_means().end()) { // means that are not valid: full attention, not sparse attention without them
+                const int64_t lo = im->second.kr ? std::max<int64_t>(s.ring_hi - im->second.kr->ne[1], s.ring_lo) : INT64_MAX;
+                plain = plain && im->second.built == im->second.gen && c0 <= s.ring_hi && (b0 == c0 || b0 >= lo); // as llama_lsa_set_mean_inputs
+            }
         }
     });
     if (!plain) {
@@ -1880,7 +1914,8 @@ bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32
     return true;
 }
 
-int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, bool same) {
+int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, bool same,
+        int64_t n_cells, int64_t blk, bool rows) {
     if (kcaches == nullptr || n == 0 || seq < 0 || llama_lsa_cfg().mode == llama_lsa_config::OFF || !llama_lsa_cfg().idx_cache) {
         return 0;
     }
@@ -1899,15 +1934,24 @@ int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, in
             return;
         }
         size_t n_valid = 0;
+        bool   means   = false;
         for (size_t i = 0; i < n; ++i) {
             const auto ie = s.e.find(kcaches[i]);
-            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin)) || lsa_means().count(kcaches[i])) {
+            const auto im = lsa_means().find(kcaches[i]);
+            const bool mv = im != lsa_means().end();
+            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin)) || (mv && (im->second.built != im->second.gen || !rows || !im->second.kr))) {
                 return;
             }
+            means = means || mv;
             n_valid += ie != s.e.end() && ie->second.t && ie->second.built == ie->second.gen;
         }
         if (n_valid == 0) {
             return;
+        }
+        if (means) {
+            s.ring_hi  = n_cells;
+            s.ring_lo  = blk;
+            s.ring_seq = seq;
         }
         for (size_t i = 0; i < n; ++i) {
             const auto ip = lsa_picks().find(kcaches[i]);
@@ -2470,6 +2514,8 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
                         "block start; compensation off until a sequence restarts at position 0\n", __func__, (long long) p0,
                         (long long) std::max<int64_t>(lo, 0), (long long) s.ring_hi);
             }
+        } else {
+            s.ring_lo = lo; // a rewind inside the ring lowers ring_hi, but the rows below lo stay overwritten
         }
         s.ring_hi  = p1;
         s.ring_seq = seq;

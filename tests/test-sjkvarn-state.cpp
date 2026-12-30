@@ -19,7 +19,8 @@
 //   test-sjkvarn-state --device-bytes   CPU device-snapshot packed-byte regression
 //   test-sjkvarn-state --exact-sink   CPU exact checkpoints below and across the sink boundary
 //   test-sjkvarn-state --compact [tmp_dir]   CUDA compact attention on saved and truncated SJ state
-//   test-sjkvarn-state --lsa-ckpt [tmp_dir], --lsa-ckpt-window [tmp_dir]   CPU: sparse attention after going back to a checkpoint
+//   test-sjkvarn-state --lsa-ckpt [tmp_dir], --lsa-ckpt-window [tmp_dir], --lsa-ckpt-means [tmp_dir]   CPU: sparse attention after going
+//                               back to a checkpoint: plain, on a cache with sliding windows, with block means. Minutes each
 //   test-sjkvarn-state --failed-restore-clear   CPU state_clear after a restore (failed hybrid restore undo)
 
 #include "ggml.h"
@@ -57,6 +58,11 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+
+#ifdef _WIN32
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+static int unsetenv(const char * name) { return _putenv_s(name, ""); }
 #endif
 
 static const uint32_t n_vocab = 128, n_embd = 512, n_layer = 4;
@@ -999,8 +1005,8 @@ static void lazy_rows_case(llama_model * model, bool window = false) {
 // LLAMA_LSA_CKPT_KEEP: a chat that goes back to an exact checkpoint keeps sparse attention (LSA) and then computes what a chat
 // that never went on from there computes: the same index rows and the same bits in every reply step, whose blocks of cells the
 // index picks. Whatever cannot be shown to hold the same cells goes dense as without the switch.
-static void lsa_ckpt_env(const char * dir, uint32_t d_kv) {
-    const std::string path = std::string(dir) + "/test-sjkvarn-state-lsa.gguf";
+static void lsa_ckpt_env(const char * dir, const char * name, uint32_t d_kv) { // name: ctest may run several of these at once
+    const std::string path = std::string(dir) + "/test-sjkvarn-state" + name + ".gguf";
     ggml_context * ctx = ggml_init({ 2*n_layer*(ggml_tensor_overhead() + 16*d_kv*sizeof(float) + 64), nullptr, false });
     gguf_context * meta = gguf_init_empty();
     gguf_set_val_u32(meta, "lsa.index_dim", 16);
@@ -1256,6 +1262,133 @@ static void lsa_tree_case(llama_model * model) {
         printf("  after a tree whose chain is kept: %zu layers with a valid index, %zu of them with wrong rows for the kept tokens\n", valid, off);
     }
     require(bad == 0, "trees with sparse attention are refused");
+}
+
+// LLAMA_LSA_COMP=2: after going back to a checkpoint the block means and the replies have the same bits as in a chat that never
+// went back, also for the block that the checkpoint cuts: the checkpoint holds its rows. Numbers of another batch split are
+// printed beside it, they show that the comparison can see a difference
+static void lsa_ckpt_means_case(llama_model * model) {
+    const llama_state_seq_flags exact = LLAMA_STATE_SEQ_FLAGS_SJ_EXACT;
+    const sj_cfg cfgs[] = { { "4/4 LSA means, 6-bit ring", 4, 4, GGML_TYPE_F32 }, { "4/4 LSA means, Q8_0 ring", 4, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0 } };
+    const auto dist = [](const std::vector<float> & a, const std::vector<float> & b) { // relative
+        require(a.size() == b.size() && !a.empty(), "sizes");
+        double d = 0.0, n = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) { d += (double) (a[i] - b[i])*(a[i] - b[i]); n += (double) a[i]*a[i]; }
+        return std::sqrt(d/std::max(n, 1e-30));
+    };
+    const char * only = getenv("SJ_TEST_CASE"); // debugging: means, or a case of lsa_ckpt_case
+    for (const auto & cfg : cfgs) {
+        if (only != nullptr && strcmp(only, "means") != 0) { break; }
+        // means of the blocks [b0, b1) of all layers, K then V
+        const auto means = [&](llama_context * c, int64_t b0, int64_t b1, int & valid) {
+            const llama_kv_cache * kv = cache_of(c);
+            llama_lsa_ctx_scope scope(kv);
+            std::vector<float> out;
+            valid = 0;
+            for (const ggml_tensor * k : kv->lsa_k_tensors()) {
+                ggml_tensor * m[2] = {}, * ring[2] = {};
+                if (k->view_src) { continue; } // a stream of a layer: no graph uses it as key here, and asking would make an entry for it
+                bool ok = false;
+                uint64_t epoch = 0;
+                require(llama_lsa_mean_get(k, k->ne[0], k->ne[0], kv->get_size()/128, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer),
+                            &m[0], &m[1], &ok, &epoch, llama_lsa_cfg().ring_rows, &ring[0], &ring[1], false), "means of a layer");
+                valid += ok;
+                for (const ggml_tensor * t : m) {
+                    const auto raw = tget(t, b0*t->nb[1], (b1 - b0)*t->nb[1]);
+                    const size_t at = out.size();
+                    out.resize(at + (b1 - b0)*t->ne[0]);
+                    ggml_get_type_traits(t->type)->to_float(raw.data(), out.data() + at, (b1 - b0)*t->ne[0]);
+                }
+            }
+            return out;
+        };
+        const auto reply = [](llama_context * c, llama_pos n, int salt) { // small steps, a long message, small steps
+            std::vector<std::vector<float>> out;
+            llama_pos p = n;
+            for (int i = 0; i < 8; ++i) { const int w = 1 + (i*5) % 8; out.push_back(decode(c, p, p + w, w, salt)); p += w; }
+            out.push_back(decode(c, p, p + 850, 128, salt));
+            p += 850;
+            for (int i = 0; i < 6; ++i) { out.push_back(decode(c, p, p + 3, 3, salt)); p += 3; }
+            return out;
+        };
+        for (const llama_pos n : { 1281, 1344, 1407, 1408 }) { // 1, 64 and 127 rows into a block, on its edge
+            llama_context_ptr ref(make_ctx(model, cfg)), other(make_ctx(model, cfg)), ctx(make_ctx(model, cfg));
+            require(ref && other && ctx, "contexts");
+            decode(ref.get(), 0, n, 128);
+            decode(other.get(), 0, n, 100);
+            decode(ctx.get(), 0, n, 128);
+            int v = 0, layers = 0;
+            means(ref.get(), 0, 1, layers);
+            require(layers > 0, "there are block means");
+            const auto ckpt = seq_state(ctx.get(), exact);
+            const auto want = reply(ref.get(), n, 7);
+            const auto alt  = reply(other.get(), n, 7);
+            for (int back = 0; back < 2; ++back) {
+                reply(ctx.get(), n, 3 + back);
+                g_last_error.clear();
+                require(llama_state_seq_set_data_ext(ctx.get(), ckpt.data(), ckpt.size(), 0, exact) == ckpt.size(), "checkpoint loaded: " + g_last_error);
+                require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n, -1), "cut to the checkpoint");
+                means(ctx.get(), 0, 1, v);
+                require(v == layers, "the means stay valid");
+            }
+            {   // the lazy form: joined with its rows it is the ordinary one, and it goes back in place
+                const auto light = seq_state(ctx.get(), exact | LLAMA_STATE_SEQ_FLAGS_SJ_LAZY), now = seq_state(ctx.get(), exact);
+                uint64_t life = 0;
+                int32_t  lo = 0, hi = 0;
+                require(llama_sj_kvarn_rows_open(ctx.get(), 0, &life, &lo, &hi), "open rows");
+                std::vector<uint8_t> open(hi > lo ? llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, nullptr, 0) : 0), whole(now.size());
+                require(open.empty() || llama_sj_kvarn_rows_get(ctx.get(), 0, life, lo, hi, open.data(), open.size()) == open.size(), "rows copied");
+                const llama_sj_kvarn_rows r = { lo, hi, open.data() };
+                require(llama_sj_kvarn_ckpt_join(light.data(), light.size(), lo, hi, &r, hi > lo, whole.data(), whole.size()) == now.size() && whole == now, "joined");
+                decode(ctx.get(), n, n + 5, 1, 9);
+                require(llama_state_seq_set_data_ext(ctx.get(), light.data(), light.size(), 0, exact) == light.size(), "lazy checkpoint loaded");
+                require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, n, -1), "cut to the lazy checkpoint");
+                means(ctx.get(), 0, 1, v);
+                require(v == layers, "the means stay valid after a lazy checkpoint");
+            }
+            const auto got = reply(ctx.get(), n, 7);
+            const int64_t b = n/128, e = (n + 870)/128;
+            const auto below = means(ref.get(), 0, b, v);
+            require(v == layers && dist(below, means(ctx.get(), 0, b, v)) == 0.0 && v == layers, "blocks below the checkpoint: same bits");
+            const double cut = dist(means(ref.get(), b, b + 1, v), means(ctx.get(), b, b + 1, v)), cut_alt = dist(means(ref.get(), b, b + 1, v), means(other.get(), b, b + 1, v));
+            const double up  = dist(means(ref.get(), b + 1, e, v), means(ctx.get(), b + 1, e, v)), up_alt  = dist(means(ref.get(), b + 1, e, v), means(other.get(), b + 1, e, v));
+            double lg = 0.0, lg_alt = 0.0;
+            for (size_t i = 0; i < want.size(); ++i) { lg = std::max(lg, dist(want[i], got[i])); lg_alt = std::max(lg_alt, dist(want[i], alt[i])); }
+            printf("%s, checkpoint at %d: the block it cuts off by %.6f (another batch split %.6f), later blocks %.6f (%.6f), logits %.6f (%.6f)\n", cfg.name, (int) n, cut, cut_alt, up, up_alt, lg, lg_alt);
+            require(cut == 0.0 && up == 0.0 && lg == 0.0, "same bits as a chat that never went back");
+            require(up_alt > 0.0 && lg_alt > 0.0, "another batch split differs");
+
+            // a checkpoint whose part for the means is damaged
+            uint32_t part[3];
+            std::memcpy(part, ckpt.data() + sizeof(uint32_t) + sizeof(llama_seq_id), sizeof(part));
+            require((part[0] == LLAMA_SJ_KVARN_CKPT_CARRY_MAGIC) == (n % 128 != 0), "rows for the means only inside a block");
+            if (n % 128 != 0) {
+                for (int w = 0; w < 2; ++w) {
+                    auto bad = ckpt;
+                    const uint32_t x = w ? 0x7fffffffu : part[2] + 128;
+                    std::memcpy(bad.data() + sizeof(uint32_t) + sizeof(llama_seq_id) + (w ? 1 : 2)*sizeof(uint32_t), &x, sizeof(x));
+                    require(llama_state_seq_set_data_ext(ctx.get(), bad.data(), bad.size(), 0, exact) == 0, "a damaged part is refused");
+                }
+            }
+        }
+        // two short cuts without a checkpoint: rows that the first text wrote over (1408 to 1455 over 1152 to 1199, ring of 256)
+        // are gone, although the chat is shorter again. The mean of block 1152 is right or there are no means
+        llama_context_ptr ref(make_ctx(model, cfg)), ctx(make_ctx(model, cfg));
+        require(ref && ctx, "contexts");
+        decode(ref.get(), 0, 1200, 128);
+        decode(ref.get(), 1200, 1290, 90, 9);
+        decode(ctx.get(), 0, 1500, 128);
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 1300, -1), "first cut");
+        decode(ctx.get(), 1300, 1350, 50, 5);
+        int v = 0;
+        means(ctx.get(), 0, 1, v);
+        require(v > 0, "the means stay valid after a cut inside the ring");
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 1200, -1), "second cut");
+        decode(ctx.get(), 1200, 1290, 90, 9);
+        const auto a = means(ref.get(), 9, 10, v), b = means(ctx.get(), 9, 10, v);
+        printf("%s, cut at 1300 and at 1200: %d layers with means, block 1152 off by %.6f\n", cfg.name, v, dist(a, b));
+        require(v == 0 || dist(a, b) < 0.01, "no mean from rows that are gone");
+    }
 }
 
 static void lsa_ckpt_case(llama_model * model, bool window) {
@@ -3066,19 +3199,23 @@ int main(int argc, char ** argv) {
     const bool lsa_window = argc > 1 && strcmp(argv[1], "--lsa-ckpt-window") == 0;
     const bool lsa_users = argc > 1 && strncmp(argv[1], "--lsa-two-users", 15) == 0; // --lsa-two-users-means: with LLAMA_LSA_COMP=2
     const bool lsa_tree = argc > 1 && strcmp(argv[1], "--lsa-tree") == 0;
-    if (lsa_window || lsa_users || lsa_tree || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
+    const bool lsa_means = argc > 1 && strcmp(argv[1], "--lsa-ckpt-means") == 0;
+    if (lsa_window || lsa_users || lsa_tree || lsa_means || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
         int result = 0;
         setvbuf(stdout, nullptr, _IOLBF, 0);
         llama_model * m = nullptr;
         try {
-            lsa_ckpt_env(argc > 2 ? argv[2] : tmp_dir, lsa_window ? 256 : 512); // before the first context: read once
+            lsa_ckpt_env(argc > 2 ? argv[2] : tmp_dir, argv[1], lsa_window ? 256 : 512); // before the first context: read once
             if (lsa_window) { setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1); setenv("LLAMA_SJKV_GLIM_HALF", "1", 1); }
             const bool means = lsa_users && strcmp(argv[1], "--lsa-two-users-means") == 0;
             if (lsa_users) { unsetenv("LLAMA_LSA_CKPT_KEEP"); }
-            if (means) { setenv("LLAMA_LSA_COMP", "2", 1); setenv("LLAMA_LSA_BLOCK", "128", 1); setenv("LLAMA_LSA_RING_ROWS", "256", 1); setenv("LLAMA_LSA_MEAN_Q8", "1", 1); }
+            if (means || lsa_means) { setenv("LLAMA_LSA_COMP", "2", 1); setenv("LLAMA_LSA_BLOCK", "128", 1); setenv("LLAMA_LSA_RING_ROWS", "256", 1); setenv("LLAMA_LSA_MEAN_Q8", "1", 1); }
             m = lsa_window ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model();
             require(m != nullptr, "model");
-            if (lsa_users) { lsa_two_users_case(m, means); } else if (lsa_tree) { lsa_tree_case(m); } else { lsa_ckpt_case(m, lsa_window); }
+            if (lsa_users) { lsa_two_users_case(m, means); } else if (lsa_tree) { lsa_tree_case(m); } else {
+                if (lsa_means) { lsa_ckpt_means_case(m); }
+                lsa_ckpt_case(m, lsa_window);
+            }
         } catch (const std::exception & e) {
             fprintf(stderr, "LSA checkpoint: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
             result = 1;

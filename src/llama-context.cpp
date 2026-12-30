@@ -22571,6 +22571,8 @@ class llama_io_write_dummy : public llama_io_write_i {
 
     size_t n_bytes() override { return size_written; }
 
+    bool tensors_inline() override { return !skip_tensors; }
+
   private:
     const bool skip_tensors;
 
@@ -23069,6 +23071,8 @@ class llama_io_write_device : public llama_io_write_i {
     }
 
     size_t n_bytes() override { return size_written; }
+
+    bool tensors_inline() override { return false; }
 
   private:
     uint8_t * ptr;

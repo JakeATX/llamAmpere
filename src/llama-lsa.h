@@ -393,10 +393,16 @@ void llama_lsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch);
 void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, const char * why = nullptr, int32_t strm = -1);
 // An exact checkpoint of sequence seq was put back into these K caches. same: no cell below it was removed since it was made.
 // The index has one row a cell, so then it stays right as it is; only the picks and the block means of INKLSA (stream strm) go.
-// 1: kept. 2: the index holds another sequence and is not touched. 0: not kept (not the same cells, nothing valid, or block
-// summaries or compensation means, which count cells behind the checkpoint): the caller has to invalidate.
-bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm); // cells of seq were cut behind a cell inside a block. false, nothing done: its index has block summaries or means
-int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, bool same);
+// The compensation means of the blocks below the checkpoint, at cell n_cells, stay right, too. The block it cuts, from cell blk
+// on, gets its mean from the carry ring when it is full; rows: the caller puts these cells back there (llama_lsa_mean_carry).
+// 1: kept. 2: the index holds another sequence and is not touched. 0: not kept (not the same cells, nothing valid, block
+// summaries, which count cells behind the checkpoint, or means without rows): the caller has to invalidate.
+bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, int64_t c0); // cells of seq were cut from c0 on, inside a block. false, nothing done: its index has block summaries, or the carry ring of the means no longer holds that block
+int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, int32_t seq, int32_t strm, bool same,
+        int64_t n_cells, int64_t blk, bool rows);
+int64_t llama_lsa_block_cells(); // cells of a block of the means
+bool llama_lsa_mean_carry(const ggml_tensor * kcache, ggml_tensor ** k, ggml_tensor ** v); // false: no valid means. Their carry rings (null: none)
+bool llama_lsa_mean_carry_holds(const ggml_tensor * kcache, int32_t seq, int64_t blk, int64_t n_cells, int64_t * row); // cells [blk, n_cells) of seq stand there, from this row on
 // the K caches are being destroyed: drop their index/mean entries and free the buffers
 void llama_lsa_idx_forget(const ggml_tensor * const * kcaches, size_t n);
 bool llama_lsa_idx_trace(); // LLAMA_LSA_IDX_TRACE=1: invalidate/save/restore/stale events logged at WARN
