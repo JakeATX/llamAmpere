@@ -2979,8 +2979,15 @@ static ggml_kv_tier_probation kv_tier_probation_layout(char * base, uint32_t n, 
 }
 
 // The rings are optional: without the VRAM for them above the hard reserve the tier runs without probation.
+static int kv_tier_strips_mode();
+
 static void kv_tier_probation_alloc(kv_tier_buffer * b, uint32_t n) {
     if (n == 0) {
+        return;
+    }
+    if (kv_tier_strips_mode() != 0) {
+        // kv_tier_want_serve assigns slots outside a resolve and saves nothing to the rings, so an entry could name a slot never written
+        GGML_LOG_WARN("[KV-TIER] no probation slots with GGML_CUDA_AMP_SJ_TIER\n");
         return;
     }
     const size_t strip_bytes = size_t(b->type->spec.heads_local) * b->type->spec.unit_head_bytes;
