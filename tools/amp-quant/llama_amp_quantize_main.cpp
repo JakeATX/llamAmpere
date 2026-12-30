@@ -99,7 +99,7 @@ static void print_usage(const char * prog) {
            "Targeting options:\n"
            "  --tui                      Launch zero-dependency interactive terminal UI wizard\n"
            "  --preset <name>            v1.0 preset: small35 (3.5 bpw), balanced46 (4.6 bpw), dense55 (5.5 bpw + AI8H non-FFN), hq65 (6.5 bpw), agentic (4.6 bpw + 4.0/3.0 token weights)\n"
-           "                             Unless --draft-encode or --scalar-sketch: also --yaqa, --kl-polish with deep sequences (0.15) and the\n"
+           "                             Unless --draft-encode or --scalar-sketch: also --yaqa, --kl-polish with deep sequences (0.35) and the\n"
            "                             KL guard on the built-in general-domain text (--guard-text overrides; --no-yaqa / --no-kl-polish opt out of a step and need --draft-encode)\n"
            "                             Presets enable quant-unobserved, agentic-protect, final-2 floor, unpair-swiglu-hi, Q8_0 token_embd, and balanced 1.5/1.5 (or 4.0/3.0 for agentic) weights (override via --no-* flags)\n"
            "  -m, --model <path>         Input BF16/F16/F32/Q8_0/NVFP4/MXFP4 GGUF model (required)\n"
@@ -263,6 +263,10 @@ static void print_usage(const char * prog) {
            "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
            "  --polish-deep-ctx <N>      Max total context length for long-context polish windows (1024..8192, default: 4608)\n"
            "  --kl-polish-lr <float>     Base learning rate for post-encode polishing (default: 0.0015)\n"
+           "  --polish-lr-moe <float>    Optional LR for 3D MoE row scales (default: 0 = inherit --kl-polish-lr)\n"
+           "  --polish-ckpt <path>       Resumable KL polish checkpoint path (default: <out>.polish.ckpt)\n"
+           "  --no-polish-resume         Ignore any existing polish checkpoint and start fresh\n"
+           "  --polish-safe-copy         Use full-file GGUF copy on polish commit instead of rollback-journal seek-patch\n"
            "  --polish-l2 <float>        L2 anchor weight toward pre-polish params (default: 0.0005)\n"
            "  --polish-max-delta <float> Max abs log-scale change for row scales (default: 0.25)\n"
            "  --polish-hybrid-ear-w <f>  Weight on EAR@100 inside --polish-loss kl-ear100 (default: 1.0)\n"
@@ -1905,6 +1909,10 @@ int main(int argc, char ** argv) {
     int32_t     kl_warmup     = 4;
     int32_t     kl_min_layer  = 0;
     double      kl_lr         = 0.0015;
+    double      kl_lr_moe     = 0.0;
+    std::string kl_ckpt_path;
+    bool        kl_ckpt_resume = true;
+    bool        kl_safe_copy   = false;
     double      kl_l2         = 5e-4;
     double      kl_max_delta  = 0.25;
     double      kl_hybrid_w   = 1.0;
@@ -2387,6 +2395,18 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-deep-frac" && i + 1 < argc)         { kl_deep_frac = std::atof(argv[++i]); has_kl_deep_frac = true; }
         else if (a == "--polish-deep-ctx" && i + 1 < argc)          kl_deep_ctx   = std::atoi(argv[++i]);
         else if (a == "--kl-polish-lr" && i + 1 < argc)             kl_lr         = std::atof(argv[++i]);
+        else if (a == "--polish-lr-moe" && i + 1 < argc) {
+            const char * s = argv[++i]; char * endp = nullptr; errno = 0;
+            const double v = std::strtod(s, &endp);
+            if (!s[0] || !endp || *endp != '\0' || errno == ERANGE || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: --polish-lr-moe must be a finite float in [0, 1] (got '%s')\n", s);
+                return 2;
+            }
+            kl_lr_moe = v;
+        }
+        else if (a == "--polish-ckpt" && i + 1 < argc)              kl_ckpt_path   = argv[++i];
+        else if (a == "--no-polish-resume")                         kl_ckpt_resume = false;
+        else if (a == "--polish-safe-copy")                         kl_safe_copy   = true;
         else if (a == "--kl-polish-warmup" && i + 1 < argc)         kl_warmup     = std::atoi(argv[++i]);
         else if (a == "--polish-l2" && i + 1 < argc)                kl_l2         = std::atof(argv[++i]);
         else if (a == "--polish-max-delta" && i + 1 < argc)         kl_max_delta  = std::atof(argv[++i]);
@@ -3172,6 +3192,11 @@ int main(int argc, char ** argv) {
         kopts.cpu_only           = cpu_only;
         kopts.verbose            = verbose;
         kopts.progress_cb        = progress_cb;
+        kopts.lr_scales_moe      = kl_lr_moe;
+        kopts.ckpt_path          = !kl_ckpt_path.empty() ? kl_ckpt_path : (out_path + ".polish.ckpt");
+        kopts.ckpt_student_key   = polish_only_in;
+        kopts.ckpt_resume        = kl_ckpt_resume;
+        kopts.safe_full_copy     = kl_safe_copy;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
         if (!ksum.ok) {
             fs::remove(tmp_pol_p, ec);
@@ -6189,9 +6214,17 @@ int main(int argc, char ** argv) {
             uint64_t moe_shared_full_slices = 0;
             uint64_t diag_rw_eff_slices     = 0;
             uint64_t b_fallback_slices      = 0;
+            uint64_t row_w_invariant_slices = 0;
             uint64_t noop_slices            = 0;
             uint64_t moe_diag_noop_slices   = 0;
             uint64_t dense_diag_noop_slices = 0;
+        };
+        auto is_row_w_invariant_fmt = [](ggml_type t) -> bool {
+            return ggml_is_aitvl(t) ||
+                   t == GGML_TYPE_AIT4V_U2_512 ||
+                   t == GGML_TYPE_AIT5V_U2_512 ||
+                   t == GGML_TYPE_AI65NL ||
+                   t == GGML_TYPE_AI8H;
         };
         AmpYaqaCoveragePlan cov;
         auto tally_slice_cov = [&](const std::string & tname, ggml_type stype, int64_t n_sl, bool is_moe, bool has_full_a, bool has_moe_shared_full_a, bool has_diag_a, bool has_cal_b_for_slice) -> bool {
@@ -6203,6 +6236,8 @@ int main(int argc, char ** argv) {
                 cov.diag_rw_eff_slices += (uint64_t) n_sl;
             } else if (!has_cal_b_for_slice && !amp::amp_is_unaligned_moe_name(tname) && yaqa_reader.tensor_has_b(tname)) {
                 cov.b_fallback_slices += (uint64_t) n_sl;
+            } else if (has_diag_a && is_row_w_invariant_fmt(stype)) {
+                cov.row_w_invariant_slices += (uint64_t) n_sl;
             } else {
                 cov.noop_slices += (uint64_t) n_sl;
                 if (is_moe) cov.moe_diag_noop_slices += (uint64_t) n_sl;
@@ -6244,10 +6279,11 @@ int main(int argc, char ** argv) {
         }
         if (cov.eligible_slices > 0) {
             const double noop_pct = 100.0 * (double) cov.noop_slices / (double) cov.eligible_slices;
-            printf("[llama-amp-quantize] YAQA startup coverage check: eligible=%llu slices (%llu tensors) | full_A=%llu (moe_shared_A=%llu) | diag_row_w=%llu | B_fallback=%llu | silent_noop=%llu (%.1f%%) [moe_diag=%llu, dense_diag=%llu]\n",
+            printf("[llama-amp-quantize] YAQA startup coverage check: eligible=%llu slices (%llu tensors) | full_A=%llu (moe_shared_A=%llu) | diag_row_w=%llu | B_fallback=%llu | row_w_invariant=%llu | silent_noop=%llu (%.1f%%) [moe_diag=%llu, dense_diag=%llu]\n",
                    (unsigned long long) cov.eligible_slices, (unsigned long long) cov.eligible_tensors,
                    (unsigned long long) cov.full_a_slices, (unsigned long long) cov.moe_shared_full_slices,
                    (unsigned long long) cov.diag_rw_eff_slices, (unsigned long long) cov.b_fallback_slices,
+                   (unsigned long long) cov.row_w_invariant_slices,
                    (unsigned long long) cov.noop_slices, noop_pct,
                    (unsigned long long) cov.moe_diag_noop_slices, (unsigned long long) cov.dense_diag_noop_slices);
             fflush(stdout);
@@ -7543,8 +7579,15 @@ auto_promote_retry:
                     label.c_str(), (long long) M, pr, 100.0 * pr / (double) M, op.pr_damp);
         }
         const double eff_row_damp = !op.A_raw_norm.empty() ? row_damp : ((op.pr_damp > 0.0) ? op.pr_damp : row_damp);
-        const int64_t eff_row_blk = op.row_blk > 0 ? op.row_blk : (!yaqa_row_blk_set && (ai4_v3_is_aitk_type(type) ||
-                                     type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512))
+        const bool is_cross_blk_fmt = ai4_v3_is_aitk_type(type) ||
+                                      type == GGML_TYPE_AIT5V_U2_512 ||
+                                      type == GGML_TYPE_AIT4V_U2_512 ||
+                                      ggml_is_aitvl(type) ||
+                                      ggml_is_aif25_v3(type) ||
+                                      ggml_is_aif35_v3(type) ||
+                                      type == GGML_TYPE_AI65NL ||
+                                      type == GGML_TYPE_AI8H;
+        const int64_t eff_row_blk = op.row_blk > 0 ? op.row_blk : (!yaqa_row_blk_set && is_cross_blk_fmt)
             ? std::min<int64_t>(M, std::max<int64_t>(yaqa_row_blk, 512))
             : yaqa_row_blk;
         bool rp_ok = false;
@@ -7895,11 +7938,17 @@ auto_promote_retry:
                         tr.yop.A_full.clear();
                         continue;
                     }
-                    // The trellis formats see A only through the feedback between row blocks, and a tier that fits one default 512-row
-                    // block has none: use four blocks there.
-                    const bool trellis = tr.type == GGML_TYPE_AIT5V_U2_512 || tr.type == GGML_TYPE_AIT4V_U2_512;
-                    if (trellis && !yaqa_row_blk_set && tr.m <= std::max<int64_t>(yaqa_row_blk, 512)) {
-                        tr.yop.row_blk = std::max<int64_t>(16, tr.m / 64 * 16);
+                    // Cross-block feedback formats (trellis, Vernier, AIF25/35_V3, AI65NL, AI8H) see A only through
+                    // feedback between row blocks, and a tier fitting one default 512-row block has none: use four blocks there.
+                    const bool cross_blk = tr.type == GGML_TYPE_AIT5V_U2_512 ||
+                                           tr.type == GGML_TYPE_AIT4V_U2_512 ||
+                                           ggml_is_aitvl(tr.type) ||
+                                           ggml_is_aif25_v3(tr.type) ||
+                                           ggml_is_aif35_v3(tr.type) ||
+                                           tr.type == GGML_TYPE_AI65NL ||
+                                           tr.type == GGML_TYPE_AI8H;
+                    if (cross_blk && !yaqa_row_blk_set && tr.m <= std::max<int64_t>(yaqa_row_blk, 512)) {
+                        tr.yop.row_blk = std::max<int64_t>(16, (tr.m / 64) * 16);
                     }
                     std::string yerr;
                     if (!build_yaqa_output_plan(label, tr.m, tr.type, tr.row_mul.empty() ? nullptr : &tr.row_mul, tr.yop, a_dropped, yerr)) return fail_write(yerr);
@@ -8797,6 +8846,11 @@ auto_promote_retry:
         kopts.cpu_only           = cpu_only;
         kopts.verbose            = verbose;
         kopts.progress_cb        = progress_cb;
+        kopts.lr_scales_moe      = kl_lr_moe;
+        kopts.ckpt_path          = !kl_ckpt_path.empty() ? kl_ckpt_path : (out_path + ".polish.ckpt");
+        kopts.ckpt_student_key   = out_path;
+        kopts.ckpt_resume        = kl_ckpt_resume;
+        kopts.safe_full_copy     = kl_safe_copy;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
         amp::AmpEncodeProvenance & prov = final_prov;
         prov.polish  = !ksum.ok ? amp::AMP_POLISH_STATE_FAILED : (ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED);

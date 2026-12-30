@@ -62,6 +62,7 @@ struct AmpKlPolishOptions {
     int64_t       val_tokens         = 8192;   // Disjoint held-out validation tokens for strict early-stop/revert guard (16 seqs @ 512)
     double        lr_norms           = 1.8e-3; // Learning rate for 1D norm weights
     double        lr_scales          = 1.5e-3; // Learning rate for per-row FP16 slab log-scales
+    double        lr_scales_moe      = 0.0;    // Optional LR for 3D MoE row scales (0.0 = inherit lr_scales)
     double        l2_anchor          = 5e-4;   // Gentle L2 anchor toward pre-polish values (prevents overfitting)
     double        max_scale_delta    = 0.25;  // Max abs log-scale change for per-row FP16 slab scales (default +/-0.25)
     double        hybrid_ear_w       = 1.0;   // Weight on smooth EAR@100 inside AMP_POLISH_KL_EAR100
@@ -77,7 +78,7 @@ struct AmpKlPolishOptions {
     bool          skip_ssm_layers    = false; // Opt-in: freeze recurrent SSM params (ssm_*, attn_qkv, attn_gate, SSM attn_norm)
     bool          ffn_only           = false; // Opt-in: polish ONLY token-local exact-gradient FFN blocks (ffn_* + post_attention_norm)
     bool          freeze_output_norm = false; // Opt-in: freeze final output_norm.weight (prevents global logit-temp sharpening)
-    bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL * (1 + guard_val_kl_tol)
+    bool          guard_val_kl       = true;  // Require validation KL <= pre-polish KL * (1 + guard_val_kl_tol); opt out via --no-guard-val-kl
     double        guard_val_kl_tol   = 0.0;   // Allowed relative val KL256+tail tolerance (e.g. 0.02 = +2%) when guarded
     std::string   guard_text_path;            // Optional general-domain text for TRUE full-vocab rollback guard
     std::string   guard_text;                 // Guard text itself, used when guard_text_path is empty
@@ -95,7 +96,9 @@ struct AmpKlPolishOptions {
     bool          tmask            = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); train loss
                                             // and validation metrics use model-written positions only
     std::string   ckpt_path;                // Optional atomic best-step checkpoint path (saved on validation updates)
+    std::string   ckpt_student_key;         // Optional stable identity hashed in ckpt config SHA when student_gguf_path is a temp copy
     bool          ckpt_resume      = true;  // Resume from ckpt_path when present and config matches
+    bool          safe_full_copy   = false; // Use full-file GGUF copy on commit instead of rollback-journal seek-patch
 };
 
 struct AmpKlPolishSummary {
@@ -300,6 +303,8 @@ struct AmpPolishCkptParam {
     int64_t            E     = 1;
     std::vector<float> best_w;
     std::vector<float> best_delta;
+    std::vector<float> m;
+    std::vector<float> v;
 };
 
 struct AmpPolishCkptState {
@@ -326,6 +331,7 @@ struct AmpPolishCkptState {
     std::vector<AmpPolishCkptParam> norms;
     std::vector<AmpPolishCkptParam> biases;
     std::vector<AmpPolishCkptParam> scales;
+    bool                            has_moments        = false;
 };
 
 bool amp_polish_ckpt_save_atomic(const std::string & path, const AmpPolishCkptState & state, std::string * err = nullptr);

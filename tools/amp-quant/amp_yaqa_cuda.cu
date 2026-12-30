@@ -735,15 +735,28 @@ __global__ void amp_patch_v3_scales_kernel(
         int64_t n_sp,
         size_t slab_b,
         size_t blk_b,
+        size_t tail_off,
         int hdr_kind) {
     const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
     const int64_t total = n_slabs * n_sp * 16;
     if (idx >= total) return;
 
-    const int r = (int) (idx & 15);
-    const int64_t span_idx = idx >> 4;
-    const int64_t g  = span_idx / n_sp;
-    const int64_t sp = span_idx - g * n_sp;
+    int64_t g = 0;
+    int64_t sp = 0;
+    int r = 0;
+    if (hdr_kind == 4) {
+        // AIT25V: row-major [g][r][s] FP16 tail scales
+        const int64_t seg_stride = n_sp * 16;
+        g = idx / seg_stride;
+        const int64_t local = idx - g * seg_stride;
+        r = (int) (local / n_sp);
+        sp = local - (int64_t) r * n_sp;
+    } else {
+        r = (int) (idx & 15);
+        const int64_t span_idx = idx >> 4;
+        g  = span_idx / n_sp;
+        sp = span_idx - g * n_sp;
+    }
 
     const uint16_t h_raw = d0_u16[idx];
     __half h_in;
@@ -760,7 +773,13 @@ __global__ void amp_patch_v3_scales_kernel(
         if ((h_out & 0x7FFFu) >= 0x7C00u) h_out = (uint16_t) ((h_out & 0x8000u) | 0x7BFFu);
     }
 
-    if (hdr_kind == 2) {
+    if (hdr_kind == 4) {
+        uint16_t * dst = reinterpret_cast<uint16_t *>(tensor_bytes + (size_t) g * slab_b + tail_off);
+        dst[(size_t) r * (size_t) n_sp + (size_t) sp] = h_out;
+    } else if (hdr_kind == 3) {
+        uint16_t * dst = reinterpret_cast<uint16_t *>(tensor_bytes + (size_t) g * slab_b + tail_off);
+        dst[r] = h_out;
+    } else if (hdr_kind == 2) {
         uint16_t * dst = reinterpret_cast<uint16_t *>(tensor_bytes + (size_t) g * slab_b + (size_t) sp * blk_b);
         dst[2 * r] = h_out;
     } else {
@@ -770,22 +789,75 @@ __global__ void amp_patch_v3_scales_kernel(
     }
 }
 
+__global__ void amp_patch_v3_scales_f32_kernel(
+        uint8_t * __restrict__ tensor_bytes,
+        const uint32_t * __restrict__ d0_f32_bits,
+        const float * __restrict__ row_mul,
+        int64_t n_slabs,
+        size_t slab_b,
+        size_t tail_off) {
+    const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    const int64_t total = n_slabs * 16;
+    if (idx >= total) return;
+
+    const int64_t g = idx >> 4;
+    const int r = (int) (idx & 15);
+    const uint32_t f_raw = d0_f32_bits[idx];
+    float v = __uint_as_float(f_raw);
+    uint32_t f_out = f_raw;
+    if (isfinite(v) && v != 0.0f) {
+        float nv = v * row_mul[idx];
+        if (!isfinite(nv)) nv = v;
+        f_out = __float_as_uint(nv);
+    }
+    uint32_t * dst = reinterpret_cast<uint32_t *>(tensor_bytes + (size_t) g * slab_b + tail_off);
+    dst[r] = f_out;
+}
+
 } // namespace
 
-bool amp_yaqa_cuda_patch_v3_scales(
+bool amp_yaqa_cuda_patch_v3_scales_ex(
         void * dev_tensor_ptr,
-        const uint16_t * d0_u16_host,
+        const void * d0_host,
         const float * row_mul_host,
         int64_t n_slabs,
         int64_t n_sp,
         size_t slab_b,
         size_t blk_b,
+        size_t tail_off,
         int hdr_kind) {
-    if (!dev_tensor_ptr || !d0_u16_host || !row_mul_host || n_slabs <= 0 || n_sp <= 0) return false;
-    const size_t header_end = hdr_kind == 1 ? 1696u : (hdr_kind == 2 ? 64u : 32u);
-    if (hdr_kind < 0 || hdr_kind > 2 || blk_b < header_end || blk_b % 2 != 0 ||
-        (uint64_t) n_sp > SIZE_MAX / blk_b || slab_b != (size_t) n_sp * blk_b ||
-        (uint64_t) n_slabs > SIZE_MAX / slab_b || n_slabs > (int64_t) INT32_MAX * 16 / n_sp) return false;
+    if (!dev_tensor_ptr || !d0_host || !row_mul_host || n_slabs <= 0 || n_sp <= 0) return false;
+    if (hdr_kind < 0 || hdr_kind > 5) return false;
+    if (hdr_kind <= 2) {
+        const size_t header_end = hdr_kind == 1 ? 1696u : (hdr_kind == 2 ? 64u : 32u);
+        if (blk_b < header_end || blk_b % 2 != 0 ||
+            (uint64_t) n_sp > SIZE_MAX / blk_b || slab_b != (size_t) n_sp * blk_b ||
+            (uint64_t) n_slabs > SIZE_MAX / slab_b || n_slabs > (int64_t) INT32_MAX * 16 / n_sp) {
+            return false;
+        }
+    } else if (hdr_kind == 3) {
+        if (n_sp != 1 || slab_b < 32u || (slab_b % 2u) != 0 || (tail_off % 2u) != 0 ||
+            tail_off > slab_b - 32u || (uint64_t) n_slabs > SIZE_MAX / slab_b ||
+            n_slabs > (int64_t) INT32_MAX * 16) {
+            return false;
+        }
+    } else if (hdr_kind == 4) {
+        if ((uint64_t) n_sp > SIZE_MAX / 32u) return false;
+        const size_t seg_b = (size_t) n_sp * 32u;
+        if (slab_b < seg_b || (slab_b % 2u) != 0 || (tail_off % 2u) != 0 ||
+            tail_off > slab_b - seg_b || (uint64_t) n_slabs > SIZE_MAX / slab_b ||
+            n_slabs > (int64_t) INT32_MAX * 16 / n_sp) {
+            return false;
+        }
+    } else { // hdr_kind == 5
+        if (n_sp != 1 || slab_b < 64u || (slab_b % 4u) != 0 || (tail_off % 4u) != 0 ||
+            tail_off > slab_b - 64u || (uint64_t) n_slabs > SIZE_MAX / slab_b ||
+            n_slabs > (int64_t) INT32_MAX * 16) {
+            return false;
+        }
+    }
+    const size_t req_align = (hdr_kind == 5) ? 4u : 2u;
+    if ((reinterpret_cast<uintptr_t>(dev_tensor_ptr) % req_align) != 0) return false;
     cudaPointerAttributes attr{};
     int cur_dev = 0;
     if (cudaGetDevice(&cur_dev) != cudaSuccess ||
@@ -799,23 +871,48 @@ bool amp_yaqa_cuda_patch_v3_scales(
     if (!s.ensure_init()) return false;
 
     const int64_t total = n_slabs * n_sp * 16;
-    const size_t d0_f32_slots = ((size_t) total * sizeof(uint16_t) + sizeof(float) - 1u) / sizeof(float);
+    const size_t d0_bytes = (size_t) total * (hdr_kind == 5 ? sizeof(uint32_t) : sizeof(uint16_t));
+    const size_t d0_f32_slots = (d0_bytes + sizeof(float) - 1u) / sizeof(float);
     const size_t mul_slots    = (size_t) (n_slabs * 16);
     if (!s.reserve(s.d_a, s.cap_a, d0_f32_slots) || !s.reserve(s.d_b, s.cap_b, mul_slots)) {
         return false;
     }
-    if (cudaMemcpy(s.d_a, d0_u16_host, (size_t) total * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+    if (cudaMemcpy(s.d_a, d0_host, d0_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(s.d_b, row_mul_host, mul_slots * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
         return false;
     }
     const int threads = 256;
     const int blocks  = (int) ((total + threads - 1) / threads);
-    amp_patch_v3_scales_kernel<<<blocks, threads>>>(
-        reinterpret_cast<uint8_t *>(dev_tensor_ptr),
-        reinterpret_cast<const uint16_t *>(s.d_a),
-        s.d_b,
-        n_slabs, n_sp, slab_b, blk_b, hdr_kind);
+    if (hdr_kind == 5) {
+        amp_patch_v3_scales_f32_kernel<<<blocks, threads>>>(
+            reinterpret_cast<uint8_t *>(dev_tensor_ptr),
+            reinterpret_cast<const uint32_t *>(s.d_a),
+            s.d_b,
+            n_slabs, slab_b, tail_off);
+    } else {
+        amp_patch_v3_scales_kernel<<<blocks, threads>>>(
+            reinterpret_cast<uint8_t *>(dev_tensor_ptr),
+            reinterpret_cast<const uint16_t *>(s.d_a),
+            s.d_b,
+            n_slabs, n_sp, slab_b, blk_b, tail_off, hdr_kind);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
     return cudaDeviceSynchronize() == cudaSuccess;
+}
+
+bool amp_yaqa_cuda_patch_v3_scales(
+        void * dev_tensor_ptr,
+        const uint16_t * d0_u16_host,
+        const float * row_mul_host,
+        int64_t n_slabs,
+        int64_t n_sp,
+        size_t slab_b,
+        size_t blk_b,
+        int hdr_kind) {
+    if (hdr_kind < 0 || hdr_kind > 2) return false;
+    return amp_yaqa_cuda_patch_v3_scales_ex(
+        dev_tensor_ptr, d0_u16_host, row_mul_host,
+        n_slabs, n_sp, slab_b, blk_b, /*tail_off=*/0u, hdr_kind);
 }
 
 namespace {

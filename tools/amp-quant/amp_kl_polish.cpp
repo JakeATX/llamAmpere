@@ -38,6 +38,11 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -1154,7 +1159,7 @@ static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(const AmpKlPolishOpti
     Sha256 s;
     s.update_str("amp-kl-polish-ckpt-v1");
     s.update_str(opts.teacher_model_path);
-    s.update_str(opts.student_gguf_path);
+    s.update_str(opts.ckpt_student_key.empty() ? opts.student_gguf_path : opts.ckpt_student_key);
     s.update_str(opts.ple_path);
     s.update_str(opts.calib_text_path);
     s.update_str(opts.calib_chat_path);
@@ -1179,6 +1184,7 @@ static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(const AmpKlPolishOpti
     s.update_pod(opts.val_tokens);
     s.update_pod(opts.lr_norms);
     s.update_pod(opts.lr_scales);
+    if (opts.lr_scales_moe > 0.0) s.update_pod(opts.lr_scales_moe);
     s.update_pod(opts.l2_anchor);
     s.update_pod(opts.max_scale_delta);
     s.update_pod(opts.hybrid_ear_w);
@@ -1226,7 +1232,7 @@ static bool ckpt_append_bytes(std::vector<uint8_t> & buf, const void * ptr, size
     return true;
 }
 
-static bool ckpt_append_param_vec(std::vector<uint8_t> & buf, const std::vector<AmpPolishCkptParam> & vec) {
+static bool ckpt_append_param_vec(std::vector<uint8_t> & buf, const std::vector<AmpPolishCkptParam> & vec, bool include_moments) {
     for (const auto & p : vec) {
         const uint32_t name_len = (uint32_t) p.name.size();
         const uint64_t nw = (uint64_t) p.best_w.size();
@@ -1241,6 +1247,14 @@ static bool ckpt_append_param_vec(std::vector<uint8_t> & buf, const std::vector<
         ckpt_append_bytes(buf, p.best_w.data(), (size_t) nw * sizeof(float));
         ckpt_append_bytes(buf, &nd, sizeof(nd));
         ckpt_append_bytes(buf, p.best_delta.data(), (size_t) nd * sizeof(float));
+        if (include_moments) {
+            const uint64_t nm = (uint64_t) p.m.size();
+            const uint64_t nv = (uint64_t) p.v.size();
+            ckpt_append_bytes(buf, &nm, sizeof(nm));
+            ckpt_append_bytes(buf, p.m.data(), (size_t) nm * sizeof(float));
+            ckpt_append_bytes(buf, &nv, sizeof(nv));
+            ckpt_append_bytes(buf, p.v.data(), (size_t) nv * sizeof(float));
+        }
     }
     return true;
 }
@@ -1252,7 +1266,7 @@ static bool ckpt_read_bytes(const std::vector<uint8_t> & buf, size_t & pos, void
     return true;
 }
 
-static bool ckpt_read_param_vec(const std::vector<uint8_t> & buf, size_t & pos, uint64_t count, std::vector<AmpPolishCkptParam> & out) {
+static bool ckpt_read_param_vec(const std::vector<uint8_t> & buf, size_t & pos, uint64_t count, bool include_moments, std::vector<AmpPolishCkptParam> & out) {
     if (count > 200000u) return false;
     out.clear();
     out.reserve((size_t) count);
@@ -1276,6 +1290,20 @@ static bool ckpt_read_param_vec(const std::vector<uint8_t> & buf, size_t & pos, 
             !safe_mul_size((size_t) nd, sizeof(float), d_bytes)) return false;
         p.best_delta.resize((size_t) nd);
         if (!ckpt_read_bytes(buf, pos, p.best_delta.data(), d_bytes)) return false;
+        if (include_moments) {
+            uint64_t nm = 0, nv = 0;
+            size_t m_bytes = 0, v_bytes = 0;
+            if (!ckpt_read_bytes(buf, pos, &nm, sizeof(nm)) || nm > (64ull << 20) ||
+                !safe_mul_size((size_t) nm, sizeof(float), m_bytes)) return false;
+            p.m.resize((size_t) nm);
+            if (!ckpt_read_bytes(buf, pos, p.m.data(), m_bytes)) return false;
+            if (!ckpt_read_bytes(buf, pos, &nv, sizeof(nv)) || nv > (64ull << 20) ||
+                !safe_mul_size((size_t) nv, sizeof(float), v_bytes)) return false;
+            p.v.resize((size_t) nv);
+            if (!ckpt_read_bytes(buf, pos, p.v.data(), v_bytes)) return false;
+            for (float x : p.m) if (!std::isfinite(x)) return false;
+            for (float x : p.v) if (!std::isfinite(x) || x < 0.0f) return false;
+        }
         out.push_back(std::move(p));
     }
     return true;
@@ -1315,13 +1343,13 @@ bool amp_polish_ckpt_save_atomic(const std::string & path, const AmpPolishCkptSt
     sc.n_scales           = (uint64_t) state.scales.size();
     ckpt_append_bytes(payload, &sc, sizeof(sc));
     ckpt_append_bytes(payload, state.loss_history.data(), state.loss_history.size() * sizeof(double));
-    ckpt_append_param_vec(payload, state.norms);
-    ckpt_append_param_vec(payload, state.biases);
-    ckpt_append_param_vec(payload, state.scales);
+    ckpt_append_param_vec(payload, state.norms, true);
+    ckpt_append_param_vec(payload, state.biases, true);
+    ckpt_append_param_vec(payload, state.scales, true);
 
     PolishCkptHeader hdr{};
     std::memcpy(hdr.magic, "AMPPOL01", 8);
-    hdr.version       = 1u;
+    hdr.version       = 2u;
     hdr.reserved      = 0u;
     hdr.payload_bytes = (uint64_t) payload.size();
     std::memcpy(hdr.cfg_sha256, state.cfg_sha.data(), 32);
@@ -1369,7 +1397,8 @@ bool amp_polish_ckpt_load(
     PolishCkptHeader hdr{};
     ifs.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
     if (ifs.gcount() != (std::streamsize) sizeof(hdr)) return fail("truncated header");
-    if (std::memcmp(hdr.magic, "AMPPOL01", 8) != 0 || hdr.version != 1u) return fail("bad magic or version");
+    if (std::memcmp(hdr.magic, "AMPPOL01", 8) != 0 || (hdr.version != 1u && hdr.version != 2u)) return fail("bad magic or version");
+    const bool has_moments = (hdr.version >= 2u);
     if (std::memcmp(hdr.cfg_sha256, expected_cfg_sha.data(), 32) != 0) return fail("config/fingerprint mismatch");
     if (hdr.payload_bytes < sizeof(PolishCkptScalars) || hdr.payload_bytes > (2ull << 30)) return fail("invalid payload size");
 
@@ -1422,9 +1451,10 @@ bool amp_polish_ckpt_load(
     if (!safe_mul_size((size_t) sc.n_loss_history, sizeof(double), lh_bytes)) return fail("loss history overflow");
     tmp.loss_history.resize((size_t) sc.n_loss_history);
     if (!ckpt_read_bytes(payload, pos, tmp.loss_history.data(), lh_bytes)) return fail("truncated loss history");
-    if (!ckpt_read_param_vec(payload, pos, sc.n_norms, tmp.norms) ||
-        !ckpt_read_param_vec(payload, pos, sc.n_biases, tmp.biases) ||
-        !ckpt_read_param_vec(payload, pos, sc.n_scales, tmp.scales)) {
+    tmp.has_moments = has_moments;
+    if (!ckpt_read_param_vec(payload, pos, sc.n_norms, has_moments, tmp.norms) ||
+        !ckpt_read_param_vec(payload, pos, sc.n_biases, has_moments, tmp.biases) ||
+        !ckpt_read_param_vec(payload, pos, sc.n_scales, has_moments, tmp.scales)) {
         return fail("corrupt parameter payload");
     }
     if (pos != payload.size()) return fail("unconsumed trailing payload bytes");
@@ -1855,11 +1885,449 @@ static bool patch_gguf_tensors_stage(
     return true;
 }
 
-static bool patch_gguf_splits_atomic(
+struct JournalPatchEntry {
+    uint64_t             offset = 0;
+    std::vector<uint8_t> old_bytes;
+    std::vector<uint8_t> new_bytes;
+};
+
+static fs::path patch_journal_path(const fs::path & dst_p) {
+    return fs::path(dst_p.string() + ".patch.journal");
+}
+
+static bool fsync_parent_dir(const fs::path & file_p) {
+#ifndef _WIN32
+    const fs::path parent = file_p.has_parent_path() ? file_p.parent_path() : fs::path(".");
+    const int dfd = ::open(parent.c_str(), O_RDONLY);
+    if (dfd < 0) return false;
+    const int rc = ::fsync(dfd);
+    ::close(dfd);
+    return rc == 0;
+#else
+    (void) file_p;
+    return true;
+#endif
+}
+
+static bool pread_exact_file(int fd, uint64_t offset, uint8_t * dst, size_t len) {
+#ifndef _WIN32
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t r = ::pread(fd, dst + done, len - done, (off_t) (offset + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += (size_t) r;
+    }
+    return true;
+#else
+    (void) fd; (void) offset; (void) dst; (void) len;
+    return false;
+#endif
+}
+
+static bool pwrite_exact_file(int fd, uint64_t offset, const uint8_t * src, size_t len) {
+#ifndef _WIN32
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t w = ::pwrite(fd, src + done, len - done, (off_t) (offset + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        done += (size_t) w;
+    }
+    return true;
+#else
+    (void) fd; (void) offset; (void) src; (void) len;
+    return false;
+#endif
+}
+
+static bool collect_gguf_patch_entries(
+        const std::string & gguf_path,
+        const std::unordered_map<std::string, std::vector<uint8_t>> & patched_norms,
+        const std::unordered_map<std::string, ScaleHeaderPatch> & patched_scales,
+        std::vector<JournalPatchEntry> & out_entries,
+        uint64_t & out_file_size,
+        std::string * err) {
+    out_entries.clear();
+    out_file_size = 0;
+    if (patched_norms.empty() && patched_scales.empty()) return true;
+
+    struct ggml_context * ggml_in = nullptr;
+    struct gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/&ggml_in };
+    struct gguf_context * gf = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gf || !ggml_in) {
+        if (gf) gguf_free(gf);
+        if (ggml_in) ggml_free(ggml_in);
+        if (err) *err = "failed reopening GGUF for atomic KL-polish patch";
+        return false;
+    }
+
+    const size_t data_off = gguf_get_data_offset(gf);
+    struct NormSpan {
+        uint64_t                     offset = 0;
+        const std::vector<uint8_t> * data   = nullptr;
+    };
+    struct ScaleTensorSpan {
+        uint64_t                 tensor_offset = 0;
+        const ScaleHeaderPatch * patch         = nullptr;
+    };
+    std::vector<NormSpan> norm_spans;
+    std::vector<ScaleTensorSpan> scale_spans;
+
+    for (const auto & kv : patched_norms) {
+        const int64_t tid = gguf_find_tensor(gf, kv.first.c_str());
+        if (tid < 0) continue;
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, kv.first.c_str());
+        if (!t || ggml_nbytes(t) != kv.second.size()) {
+            gguf_free(gf); ggml_free(ggml_in);
+            if (err) *err = "KL-polish norm patch byte size mismatch on " + kv.first;
+            return false;
+        }
+        norm_spans.push_back({ (uint64_t) data_off + (uint64_t) gguf_get_tensor_offset(gf, tid), &kv.second });
+    }
+    for (const auto & kv : patched_scales) {
+        const int64_t tid = gguf_find_tensor(gf, kv.first.c_str());
+        if (tid < 0) continue;
+        const ggml_tensor * t = ggml_get_tensor(ggml_in, kv.first.c_str());
+        const size_t expect_bytes = (size_t) kv.second.layout.n_slabs * kv.second.layout.slab_b;
+        if (!t || !kv.second.layout.valid || ggml_nbytes(t) != expect_bytes) {
+            gguf_free(gf); ggml_free(ggml_in);
+            if (err) *err = "KL-polish scale patch byte size mismatch on " + kv.first;
+            return false;
+        }
+        scale_spans.push_back({ (uint64_t) data_off + (uint64_t) gguf_get_tensor_offset(gf, tid), &kv.second });
+    }
+    gguf_free(gf);
+    ggml_free(ggml_in);
+    if (norm_spans.empty() && scale_spans.empty()) return true;
+
+    std::error_code ec;
+    const uint64_t file_sz = (uint64_t) fs::file_size(gguf_path, ec);
+    if (ec) {
+        if (err) *err = "failed reading GGUF size for journal patch: " + ec.message();
+        return false;
+    }
+    out_file_size = file_sz;
+
+    std::ifstream fin(gguf_path, std::ios::binary);
+    if (!fin) {
+        if (err) *err = "failed opening GGUF read-only for journal patch: " + gguf_path;
+        return false;
+    }
+    auto push_entry = [&](uint64_t off, const uint8_t * new_p, size_t nbytes) -> bool {
+        if (nbytes == 0) return true;
+        if (off > file_sz || nbytes > (size_t) (file_sz - off)) {
+            if (err) *err = "KL-polish patch range exceeds GGUF file size: " + gguf_path;
+            return false;
+        }
+        std::vector<uint8_t> old_b(nbytes);
+        fin.seekg((std::streamoff) off, std::ios::beg);
+        fin.read(reinterpret_cast<char *>(old_b.data()), (std::streamsize) nbytes);
+        if (!fin.good()) {
+            if (err) *err = "failed reading pre-patch bytes for rollback journal: " + gguf_path;
+            return false;
+        }
+        if (std::memcmp(old_b.data(), new_p, nbytes) == 0) return true;
+        JournalPatchEntry e;
+        e.offset = off;
+        e.old_bytes = std::move(old_b);
+        e.new_bytes.assign(new_p, new_p + nbytes);
+        out_entries.push_back(std::move(e));
+        return true;
+    };
+
+    for (const auto & sp : norm_spans) {
+        if (!push_entry(sp.offset, sp.data->data(), sp.data->size())) return false;
+    }
+    for (const auto & sp : scale_spans) {
+        const auto & lay = sp.patch->layout;
+        if (lay.hdr_kind == 4) {
+            const size_t seg_u16 = (size_t) (16 * lay.n_sp);
+            const uint16_t * hdrs = sp.patch->d_new_u16.data();
+            for (int64_t g = 0; g < lay.n_slabs; ++g) {
+                const uint64_t off = sp.tensor_offset + (uint64_t) v3_scale_header_offset(lay, g, 0);
+                if (!push_entry(off, reinterpret_cast<const uint8_t *>(hdrs + (size_t) g * seg_u16), seg_u16 * 2u)) return false;
+            }
+        } else if (lay.hdr_kind == 5) {
+            const uint32_t * hdrs = sp.patch->d_new_f32_bits.data();
+            for (int64_t g = 0; g < lay.n_slabs; ++g) {
+                const uint64_t off = sp.tensor_offset + (uint64_t) v3_scale_header_offset(lay, g, 0);
+                if (!push_entry(off, reinterpret_cast<const uint8_t *>(hdrs + (size_t) g * 16u), 64u)) return false;
+            }
+        } else {
+            const uint16_t * hdrs = sp.patch->d_new_u16.data();
+            for (int64_t g = 0; g < lay.n_slabs; ++g) {
+                for (int64_t s = 0; s < lay.n_sp; ++s) {
+                    const uint64_t off = sp.tensor_offset + (uint64_t) v3_scale_header_offset(lay, g, s);
+                    const uint16_t * dh = hdrs + (size_t) ((g * lay.n_sp + s) * 16);
+                    if (lay.hdr_kind == 2) {
+                        if (off > file_sz || 64u > (size_t) (file_sz - off)) {
+                            if (err) *err = "KL-polish AI8H patch range exceeds GGUF file size: " + gguf_path;
+                            return false;
+                        }
+                        uint32_t ds[16];
+                        fin.seekg((std::streamoff) off, std::ios::beg);
+                        fin.read(reinterpret_cast<char *>(ds), 64);
+                        if (!fin.good()) {
+                            if (err) *err = "read failed while collecting KL-polished AI8H scale headers";
+                            return false;
+                        }
+                        uint32_t ds_new[16];
+                        for (int r = 0; r < 16; ++r) ds_new[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) dh[r];
+                        if (std::memcmp(ds, ds_new, 64) != 0) {
+                            JournalPatchEntry e;
+                            e.offset = off;
+                            e.old_bytes.assign(reinterpret_cast<const uint8_t *>(ds), reinterpret_cast<const uint8_t *>(ds) + 64);
+                            e.new_bytes.assign(reinterpret_cast<const uint8_t *>(ds_new), reinterpret_cast<const uint8_t *>(ds_new) + 64);
+                            out_entries.push_back(std::move(e));
+                        }
+                    } else {
+                        if (!push_entry(off, reinterpret_cast<const uint8_t *>(dh), 32u)) return false;
+                    }
+                }
+            }
+        }
+    }
+    fin.close();
+
+    std::sort(out_entries.begin(), out_entries.end(), [](const JournalPatchEntry & a, const JournalPatchEntry & b) {
+        return a.offset < b.offset;
+    });
+    for (size_t i = 1; i < out_entries.size(); ++i) {
+        const uint64_t prev_end = out_entries[i - 1].offset + (uint64_t) out_entries[i - 1].new_bytes.size();
+        if (prev_end > out_entries[i].offset) {
+            if (err) *err = "overlapping KL-polish patch spans detected on " + gguf_path;
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool write_patch_journal_fsync(
+        const fs::path & journal_p,
+        uint64_t target_file_size,
+        const std::vector<JournalPatchEntry> & entries,
+        std::string * err) {
+    // Format: "AMPJRN01" | u32 version=1 | u32 reserved=0 | u64 target_size | u64 n_entries |
+    //         [u64 offset | u32 len | old_bytes | new_bytes]... | sha256(everything above)
+    Sha256 sha;
+    std::vector<uint8_t> buf;
+    const char magic[8] = { 'A', 'M', 'P', 'J', 'R', 'N', '0', '1' };
+    const uint32_t ver = 1u, res = 0u;
+    const uint64_t cnt = (uint64_t) entries.size();
+    ckpt_append_bytes(buf, magic, 8);
+    ckpt_append_bytes(buf, &ver, 4);
+    ckpt_append_bytes(buf, &res, 4);
+    ckpt_append_bytes(buf, &target_file_size, 8);
+    ckpt_append_bytes(buf, &cnt, 8);
+    for (const auto & e : entries) {
+        const uint32_t len = (uint32_t) e.new_bytes.size();
+        ckpt_append_bytes(buf, &e.offset, 8);
+        ckpt_append_bytes(buf, &len, 4);
+        ckpt_append_bytes(buf, e.old_bytes.data(), e.old_bytes.size());
+        ckpt_append_bytes(buf, e.new_bytes.data(), e.new_bytes.size());
+    }
+    sha.update(buf.data(), buf.size());
+    const auto dig = sha.finish();
+    ckpt_append_bytes(buf, dig.data(), dig.size());
+
+#ifndef _WIN32
+    const fs::path tmp_j = make_unique_tmp_path(journal_p);
+    const int fd = ::open(tmp_j.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        if (err) *err = "failed creating patch journal '" + tmp_j.string() + "'";
+        return false;
+    }
+    const bool wok = pwrite_exact_file(fd, 0, buf.data(), buf.size()) && (::fsync(fd) == 0);
+    ::close(fd);
+    if (!wok) {
+        std::error_code ec;
+        fs::remove(tmp_j, ec);
+        if (err) *err = "failed writing/fsyncing patch journal '" + tmp_j.string() + "'";
+        return false;
+    }
+    std::error_code ec;
+    fs::rename(tmp_j, journal_p, ec);
+    if (ec) {
+        fs::remove(tmp_j, ec);
+        if (err) *err = "failed renaming patch journal into place: " + ec.message();
+        return false;
+    }
+    (void) fsync_parent_dir(journal_p);
+    return true;
+#else
+    std::ofstream ofs(journal_p, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "failed creating patch journal '" + journal_p.string() + "'";
+        return false;
+    }
+    ofs.write(reinterpret_cast<const char *>(buf.data()), (std::streamsize) buf.size());
+    ofs.flush();
+    const bool ok = ofs.good();
+    ofs.close();
+    if (!ok && err) *err = "failed writing patch journal '" + journal_p.string() + "'";
+    return ok;
+#endif
+}
+
+static bool patch_gguf_splits_journal_atomic(
         const std::vector<std::string> & split_targets,
         const std::unordered_map<std::string, std::vector<uint8_t>> & patched_norms,
         const std::unordered_map<std::string, ScaleHeaderPatch> & patched_scales,
         std::string * err) {
+    struct ShardJob {
+        fs::path                       dst;
+        fs::path                       journal;
+        uint64_t                       file_sz = 0;
+        std::vector<JournalPatchEntry> entries;
+        size_t                         applied_count = 0;
+        bool                           journal_written = false;
+    };
+    std::vector<ShardJob> jobs;
+    jobs.reserve(split_targets.size());
+    for (const std::string & sp : split_targets) {
+        const fs::path dst_p(sp);
+        const fs::path j_p = patch_journal_path(dst_p);
+        std::error_code ec;
+        if (fs::exists(j_p, ec) && !ec) {
+            if (err) *err = "stale rollback journal exists (refusing to overwrite potential half-patched file): " + j_p.string();
+            return false;
+        }
+        ShardJob job;
+        job.dst = dst_p;
+        job.journal = j_p;
+        if (!collect_gguf_patch_entries(sp, patched_norms, patched_scales, job.entries, job.file_sz, err)) {
+            return false;
+        }
+        if (!job.entries.empty()) jobs.push_back(std::move(job));
+    }
+    if (jobs.empty()) return true;
+
+    // Phase 1: write & fsync ALL tiny rollback journals before touching any target GGUF byte.
+    for (auto & j : jobs) {
+        if (!write_patch_journal_fsync(j.journal, j.file_sz, j.entries, err)) {
+            std::error_code ec;
+            for (const auto & prev : jobs) {
+                if (prev.journal_written) fs::remove(prev.journal, ec);
+            }
+            return false;
+        }
+        j.journal_written = true;
+    }
+
+    // Phase 2: apply in-place seeks + fsync; rollback from old_bytes on any write error.
+    auto rollback_jobs = [&]() -> std::string {
+        std::string kept;
+        for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+            bool rb_ok = true;
+            if (it->applied_count > 0) {
+#ifndef _WIN32
+                const int fd = ::open(it->dst.c_str(), O_RDWR);
+                if (fd < 0) {
+                    rb_ok = false;
+                } else {
+                    for (size_t k = it->applied_count; k > 0; --k) {
+                        const auto & e = it->entries[k - 1];
+                        if (!pwrite_exact_file(fd, e.offset, e.old_bytes.data(), e.old_bytes.size())) rb_ok = false;
+                    }
+                    if (::fsync(fd) != 0) rb_ok = false;
+                    ::close(fd);
+                }
+#else
+                std::fstream fio(it->dst, std::ios::binary | std::ios::in | std::ios::out);
+                if (!fio) rb_ok = false;
+                else {
+                    for (size_t k = it->applied_count; k > 0; --k) {
+                        const auto & e = it->entries[k - 1];
+                        fio.seekp((std::streamoff) e.offset, std::ios::beg);
+                        fio.write(reinterpret_cast<const char *>(e.old_bytes.data()), (std::streamsize) e.old_bytes.size());
+                    }
+                    fio.flush();
+                    rb_ok = fio.good();
+                    fio.close();
+                }
+#endif
+            }
+            if (rb_ok) {
+                std::error_code ec;
+                fs::remove(it->journal, ec);
+                (void) fsync_parent_dir(it->journal);
+            } else {
+                kept += "; ROLLBACK FAILED, journal kept: " + it->journal.string();
+            }
+        }
+        return kept;
+    };
+
+    for (auto & j : jobs) {
+#ifndef _WIN32
+        const int fd = ::open(j.dst.c_str(), O_RDWR);
+        if (fd < 0) {
+            const std::string kept = rollback_jobs();
+            if (err) *err = "failed opening GGUF for in-place journaled patch: " + j.dst.string() + kept;
+            return false;
+        }
+        bool ok = true;
+        for (size_t k = 0; k < j.entries.size(); ++k) {
+            const auto & e = j.entries[k];
+            if (!pwrite_exact_file(fd, e.offset, e.new_bytes.data(), e.new_bytes.size())) {
+                ok = false;
+                break;
+            }
+            j.applied_count = k + 1;
+        }
+        if (ok && ::fsync(fd) != 0) ok = false;
+        ::close(fd);
+#else
+        std::fstream fio(j.dst, std::ios::binary | std::ios::in | std::ios::out);
+        if (!fio) {
+            const std::string kept = rollback_jobs();
+            if (err) *err = "failed opening GGUF for in-place journaled patch: " + j.dst.string() + kept;
+            return false;
+        }
+        bool ok = true;
+        for (size_t k = 0; k < j.entries.size(); ++k) {
+            const auto & e = j.entries[k];
+            fio.seekp((std::streamoff) e.offset, std::ios::beg);
+            fio.write(reinterpret_cast<const char *>(e.new_bytes.data()), (std::streamsize) e.new_bytes.size());
+            if (!fio.good()) { ok = false; break; }
+            j.applied_count = k + 1;
+        }
+        if (ok) { fio.flush(); ok = fio.good(); }
+        fio.close();
+#endif
+        if (!ok) {
+            const std::string kept = rollback_jobs();
+            if (err) *err = "failed applying in-place journaled KL-polish patch to " + j.dst.string() + kept;
+            return false;
+        }
+    }
+
+    // Phase 3: all shards fsync'd cleanly; remove rollback journals.
+    for (const auto & j : jobs) {
+        std::error_code ec;
+        fs::remove(j.journal, ec);
+        (void) fsync_parent_dir(j.journal);
+    }
+    return true;
+}
+
+static bool patch_gguf_splits_atomic(
+        const std::vector<std::string> & split_targets,
+        const std::unordered_map<std::string, std::vector<uint8_t>> & patched_norms,
+        const std::unordered_map<std::string, ScaleHeaderPatch> & patched_scales,
+        std::string * err,
+        bool force_full_copy = false) {
+    const char * env_full = std::getenv("AMP_POLISH_FULL_COPY");
+    const bool use_full_copy = force_full_copy || (env_full && (env_full[0] == '1' || env_full[0] == 'y' || env_full[0] == 'Y'));
+    if (!use_full_copy) {
+        return patch_gguf_splits_journal_atomic(split_targets, patched_norms, patched_scales, err);
+    }
     struct StagedShard {
         fs::path dst;
         fs::path tmp;
@@ -1971,6 +2439,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         !(opts.fd_check_eps_scale > 0 && opts.fd_check_eps_scale <= 0.25) ||
         !(opts.fd_check_eps_norm > 0 && opts.fd_check_eps_norm <= 0.25) ||
         !(opts.lr_norms >= 0 && opts.lr_norms <= 1) || !(opts.lr_scales >= 0 && opts.lr_scales <= 1) ||
+        !(opts.lr_scales_moe >= 0 && opts.lr_scales_moe <= 1) ||
         !std::isfinite(opts.max_scale_delta) || !std::isfinite(opts.l2_anchor) || opts.l2_anchor < 0 ||
         !std::isfinite(opts.guard_max_regress_pct) || opts.guard_max_regress_pct < 0 ||
         !(opts.rev_kl_w >= 0 && opts.rev_kl_w <= 1) ||
@@ -1992,6 +2461,19 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         if (!amp_inspect_model_sources(opts.student_gguf_path, opts.ple_path, s_src, &src_err, true)) {
             sum.error_msg = "student inspect failed for KL polish: " + src_err;
             return sum;
+        }
+    }
+    {
+        const std::vector<std::string> & check_splits = s_src.base_split_paths.empty()
+            ? std::vector<std::string>{ opts.student_gguf_path }
+            : s_src.base_split_paths;
+        for (const std::string & sp : check_splits) {
+            const fs::path j_p = patch_journal_path(fs::path(sp));
+            std::error_code ec;
+            if (fs::exists(j_p, ec) && !ec) {
+                fprintf(stderr, "WARNING: found existing polish rollback journal '%s' — previous in-place patch may have been interrupted; inspect/restore before overwriting.\n",
+                        j_p.string().c_str());
+            }
         }
     }
     const uint64_t t_size = t_src.total_size_bytes;
@@ -2222,7 +2704,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 }
                 const std::vector<uint8_t> no_deep;
                 if (chat_docs.size() >= 2 && amp_polish_partition_docs(chat_docs, no_deep, chat_train_docs, chat_val_docs)) {
-                    printf("[amp-kl-polish] built-in native-chat mix: train=%zu val=%zu (target mix=%.0f%%; --polish-chat-mix-frac 0 disables)\n",
+                    printf("[amp-kl-polish] built-in native-chat mix: train=%zu val=%zu (target mix=%.0f%%; --chat-mix-frac 0 disables)\n",
                            chat_train_docs.size(), chat_val_docs.size(), opts.chat_mix_frac * 100.0);
                 } else {
                     chat_docs.clear();
@@ -2704,10 +3186,18 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         return false;
     };
+    auto is_row_scale_eligible = [&](const std::string & wn, const ggml_tensor * wt, int64_t M, int64_t K) -> bool {
+        if (!opts.polish_row_scales || !wt || is_param_skipped(wn)) return false;
+        if (wn == "output.weight" || wn == "token_embd.weight") return false;
+        // [HILO] the .hi / .lo tiers of a row-split weight are frozen: the tape passes only their activation gradient
+        if (wn.size() > 3 && (wn.compare(wn.size() - 3, 3, ".hi") == 0 || wn.compare(wn.size() - 3, 3, ".lo") == 0)) return false;
+        return polish_is_row_scale_type(wt->type) && wt->ne[3] <= 1 && M > 0 && K > 0 && (M % 16) == 0;
+    };
     uint32_t static_norms_eligible  = 0;
     uint32_t static_scales_eligible = 0;
     uint32_t static_biases_eligible = 0;
     uint32_t static_non_router_biases_eligible = 0;
+    int32_t  scanned_max_blk_idx    = -1;
     std::vector<std::string> router_bias_names;
     {
         const std::vector<std::string> & scan_paths = s_src.base_split_paths.empty()
@@ -2728,6 +3218,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 const char * raw_nm = gguf_get_tensor_name(gf_s, ti);
                 if (!raw_nm || !raw_nm[0]) continue;
                 const std::string wn = GraphInspector::canonical_tensor_name(raw_nm);
+                const int32_t bi = parse_blk_idx(wn);
+                if (bi > scanned_max_blk_idx) scanned_max_blk_idx = bi;
                 if (is_param_skipped(wn)) continue;
                 const ggml_tensor * wt = ggml_get_tensor(ctx_s, raw_nm);
                 if (!wt) continue;
@@ -2746,9 +3238,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         }
                     }
                 }
-                // [HILO] the .hi / .lo tiers of a row-split weight are frozen: the tape passes only their activation gradient
-                const bool hilo_tier = wn.size() > 3 && (wn.compare(wn.size() - 3, 3, ".hi") == 0 || wn.compare(wn.size() - 3, 3, ".lo") == 0);
-                if (opts.polish_row_scales && !hilo_tier && wn != "output.weight" && wn != "token_embd.weight" && polish_is_row_scale_type(wt->type) && wt->ne[3] <= 1 && (wt->ne[1] % 16) == 0) {
+                if (is_row_scale_eligible(wn, wt, wt->ne[1], wt->ne[0])) {
                     if (seen_scale_req.insert(wn).second) ++static_scales_eligible;
                 }
             }
@@ -2756,6 +3246,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             ggml_free(ctx_s);
         }
     }
+    const int32_t scanned_n_layers = (scanned_max_blk_idx >= 0) ? (scanned_max_blk_idx + 1) : 0;
     sum.n_norms_requested  = opts.polish_norms ? static_norms_eligible : 0u;
     sum.n_biases_requested = opts.polish_biases ? static_biases_eligible : 0u;
     sum.n_scales_requested = opts.polish_row_scales ? static_scales_eligible : 0u;
@@ -2773,7 +3264,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         ? std::min(opts.vram_budget_gib, opts.polish_vram_cap_gib)
         : ((opts.vram_budget_gib > 0.0) ? opts.vram_budget_gib : opts.polish_vram_cap_gib);
     const AmpPolishStreamPlan stream_plan = amp_plan_polish_streaming(
-        s_size, 0, n_vocab, seq_len, eff_vram_budget > 0.0 ? eff_vram_budget : 20.0);
+        s_size, scanned_n_layers, n_vocab, seq_len, eff_vram_budget > 0.0 ? eff_vram_budget : 20.0);
     if (stream_plan.use_host_weight_stream) {
         printf("[amp-kl-polish] Streaming planner: model %.2f GiB exceeds %.1f GiB cap -> host-streamed weights + chunked vocab (%d tok/chunk)\n",
                (double) s_size / 1073741824.0, eff_vram_budget, stream_plan.vocab_chunk_tokens);
@@ -2825,11 +3316,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     tape.set_parallel_logit_grad(true);
     tape.set_profile_first_seq(true);
     tape.set_need_linear_y_fn([&](const std::string & wn, const ggml_tensor * wt) -> bool {
-        if (!opts.polish_row_scales || !wt || !polish_is_row_scale_type(wt->type) ||
-            wt->ne[3] > 1 || wt->ne[0] <= 0 || wt->ne[1] <= 0 || (wt->ne[1] % 16) != 0) {
+        if (!wt || !is_row_scale_eligible(wn, wt, wt->ne[1], wt->ne[0])) {
             return false;
         }
-        if (is_param_skipped(wn)) return false;
         scales_requested_names.insert(wn);
         return true;
     });
@@ -3328,10 +3817,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             const auto & mul = sp.cur_mul;
             bool patched_live = false;
 #ifdef GGML_USE_CUDA
-            if (!opts.cpu_only && sp.layout.hdr_kind <= 2 && sp.live_tensor->buffer && !ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
-                patched_live = amp_yaqa_cuda_patch_v3_scales(
-                    sp.live_tensor->data, sp.d0_u16.data(), mul.data(),
-                    sp.layout.n_slabs, sp.layout.n_sp, sp.layout.slab_b, sp.layout.blk_b, sp.layout.hdr_kind);
+            if (!opts.cpu_only && sp.layout.hdr_kind <= 5 && sp.live_tensor->buffer && !ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
+                const void * d0_ptr = (sp.layout.hdr_kind == 5)
+                    ? static_cast<const void *>(sp.d0_f32_bits.data())
+                    : static_cast<const void *>(sp.d0_u16.data());
+                patched_live = amp_yaqa_cuda_patch_v3_scales_ex(
+                    sp.live_tensor->data, d0_ptr, mul.data(),
+                    sp.layout.n_slabs, sp.layout.n_sp, sp.layout.slab_b, sp.layout.blk_b, sp.layout.tail_off, sp.layout.hdr_kind);
             }
 #endif
             if (!patched_live) {
@@ -3445,9 +3937,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 ckpt_loaded            = true;
                 best_step              = loaded.best_step;
                 start_step             = std::max<int32_t>(1, std::min<int32_t>(loaded.last_step + 1, steps + 1));
-                // P0-4(a): Adam moments m/v are not persisted in the v1 checkpoint payload, so reset
-                // moment_step to 0 to keep bias-correction denominators (1 - beta^t) consistent with zeroed m/v.
-                moment_step            = 0;
+                // v2 checkpoints persist Adam m/v alongside moment_step; v1 checkpoints lack m/v so reset moment_step to 0.
+                moment_step            = loaded.has_moments ? loaded.moment_step : 0;
                 seq_cursor             = (size_t) loaded.seq_cursor;
                 sum.steps_accepted     = loaded.steps_accepted;
                 sum.steps_rejected     = loaded.steps_rejected;
@@ -3503,13 +3994,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         st.best_sear          = best_vm.sampler_ear;
         st.loss_history       = loss_history;
         for (const auto & kv : norm_params) {
-            st.norms.push_back({ kv.second.name, (int32_t) kv.second.dtype, kv.second.K, 0, 1, kv.second.best_w, kv.second.best_delta });
+            st.norms.push_back({ kv.second.name, (int32_t) kv.second.dtype, kv.second.K, 0, 1, kv.second.best_w, kv.second.best_delta, kv.second.m, kv.second.v });
         }
         for (const auto & kv : bias_params) {
-            st.biases.push_back({ kv.second.name, (int32_t) kv.second.dtype, kv.second.K, 0, 1, kv.second.best_w, {} });
+            st.biases.push_back({ kv.second.name, (int32_t) kv.second.dtype, kv.second.K, 0, 1, kv.second.best_w, {}, kv.second.m, kv.second.v });
         }
         for (const auto & kv : scale_params) {
-            st.scales.push_back({ kv.second.name, (int32_t) kv.second.dtype, kv.second.K, kv.second.M, kv.second.E, {}, kv.second.best_delta });
+            st.scales.push_back({ kv.second.name, (int32_t) kv.second.dtype, kv.second.K, kv.second.M, kv.second.E, {}, kv.second.best_delta, kv.second.m, kv.second.v });
         }
         std::string cerr;
         if (!amp_polish_ckpt_save_atomic(opts.ckpt_path, st, &cerr)) {
@@ -3721,6 +4212,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     bool    active_finite_grad   = true;
     int32_t active_si            = 0;
     bool    active_apply_pending = false;
+    bool    any_lazy_restored    = false;
     auto accumulate_rows = [&](const std::string & wn, const float * x, const float * dy,
                                int64_t tokens, int64_t heads, int64_t width, float * grad, int expert = -1) {
         if (!grad) return;
@@ -3735,8 +4227,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
     auto get_or_init_scale_param = [&](const std::string & wn, const ggml_tensor * wt,
                                        int64_t M, int64_t K) -> RowScaleParamState * {
-        if (is_param_skipped(wn)) return nullptr;
-        if (!wt || !polish_is_row_scale_type(wt->type) || wt->ne[3] > 1 || M <= 0 || K <= 0 || (M % 16) != 0) {
+        if (!is_row_scale_eligible(wn, wt, M, K)) {
             return nullptr;
         }
         const int64_t E = std::max<int64_t>(1, wt->ne[2]);
@@ -3808,6 +4299,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         sp.delta.assign((size_t) sp.tot_rows, 0.0f);
         sp.cur_mul.assign((size_t) sp.tot_rows, 1.0f);
         sp.best_delta.assign((size_t) sp.tot_rows, 0.0f);
+        sp.grad.assign((size_t) sp.tot_rows, 0.0f);
+        sp.m.assign((size_t) sp.tot_rows, 0.0f);
+        sp.v.assign((size_t) sp.tot_rows, 0.0f);
         if (active_apply_pending) {
             auto pit = pending_scales.find(wn);
             if (pit != pending_scales.end() && pit->second.dtype == (int32_t) wt->type &&
@@ -3815,12 +4309,14 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 pit->second.best_delta.size() == (size_t) sp.tot_rows) {
                 sp.best_delta = std::move(pit->second.best_delta);
                 sp.delta      = sp.best_delta;
+                if (pit->second.m.size() == (size_t) sp.tot_rows && pit->second.v.size() == (size_t) sp.tot_rows) {
+                    sp.m = std::move(pit->second.m);
+                    sp.v = std::move(pit->second.v);
+                }
+                for (float d : sp.best_delta) { if (d != 0.0f) { any_lazy_restored = true; break; } }
                 pending_scales.erase(pit);
             }
         }
-        sp.grad.assign((size_t) sp.tot_rows, 0.0f);
-        sp.m.assign((size_t) sp.tot_rows, 0.0f);
-        sp.v.assign((size_t) sp.tot_rows, 0.0f);
         it = scale_params.emplace(wn, std::move(sp)).first;
         return &it->second;
     };
@@ -3849,6 +4345,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 if (norm_mult_mode) np.delta.assign((size_t) K, 0.0f);
                 np.best_w = np.w0;
                 np.best_delta = np.delta;
+                np.grad.assign((size_t) K, 0.0f);
+                np.m.assign((size_t) K, 0.0f);
+                np.v.assign((size_t) K, 0.0f);
                 if (active_apply_pending) {
                     auto pit = pending_norms.find(wn);
                     if (pit != pending_norms.end() && pit->second.dtype == (int32_t) wt->type &&
@@ -3858,12 +4357,14 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         np.best_delta = std::move(pit->second.best_delta);
                         np.w          = np.best_w;
                         np.delta      = np.best_delta;
+                        if (pit->second.m.size() == (size_t) K && pit->second.v.size() == (size_t) K) {
+                            np.m = std::move(pit->second.m);
+                            np.v = std::move(pit->second.v);
+                        }
+                        any_lazy_restored = true;
                         pending_norms.erase(pit);
                     }
                 }
-                np.grad.assign((size_t) K, 0.0f);
-                np.m.assign((size_t) K, 0.0f);
-                np.v.assign((size_t) K, 0.0f);
                 it = norm_params.emplace(wn, std::move(np)).first;
             }
             if (gw) {
@@ -3899,18 +4400,23 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 else ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(raw.data()), bp.w0.data(), K);
                 bp.w      = bp.w0;
                 bp.best_w = bp.w0;
+                bp.grad.assign((size_t) K, 0.0f);
+                bp.m.assign((size_t) K, 0.0f);
+                bp.v.assign((size_t) K, 0.0f);
                 if (active_apply_pending) {
                     auto pit = pending_biases.find(wn);
                     if (pit != pending_biases.end() && pit->second.dtype == (int32_t) wt->type &&
                         pit->second.K == K && pit->second.best_w.size() == (size_t) K) {
                         bp.best_w = std::move(pit->second.best_w);
                         bp.w      = bp.best_w;
+                        if (pit->second.m.size() == (size_t) K && pit->second.v.size() == (size_t) K) {
+                            bp.m = std::move(pit->second.m);
+                            bp.v = std::move(pit->second.v);
+                        }
+                        any_lazy_restored = true;
                         pending_biases.erase(pit);
                     }
                 }
-                bp.grad.assign((size_t) K, 0.0f);
-                bp.m.assign((size_t) K, 0.0f);
-                bp.v.assign((size_t) K, 0.0f);
                 it = bias_params.emplace(wn, std::move(bp)).first;
             }
             for (int64_t c = 0; c < K; ++c) it->second.grad[(size_t) c] += gb[c];
@@ -3958,16 +4464,20 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         push_params_to_live();
         if (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()) {
-            // P0-4(b): run an additional discovery scan across remaining train seqs until pending maps clear
-            // (or up to 16 seqs) so restored params are pushed to live weights BEFORE the first optimization step.
-            const size_t max_scan = std::min<size_t>(train_seqs.size(), 16u);
-            for (size_t di = 1; di < max_scan && (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()); ++di) {
+            // Scan remaining train seqs until pending maps clear (stopping early after 32 idle seqs with no new restores
+            // so permanently inactive/dead routed experts cannot stall startup on huge corpora).
+            size_t idle_seqs = 0;
+            for (size_t di = 1; di < train_seqs.size() && (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()); ++di) {
+                const size_t before_rem = pending_norms.size() + pending_biases.size() + pending_scales.size();
                 const auto & eseq = train_seqs[di];
                 const llama_token * eptoks = eseq.prefix_toks.empty() ? nullptr : eseq.prefix_toks.data();
                 std::string eerr;
                 if (tape.run_sequence_backward(sctx, eseq.toks.data(), seq_len, zero_grad, hooks, &eerr, eptoks, (int32_t) eseq.prefix_toks.size()) < 0.0) {
                     break;
                 }
+                const size_t after_rem = pending_norms.size() + pending_biases.size() + pending_scales.size();
+                idle_seqs = (after_rem < before_rem) ? 0u : (idle_seqs + 1u);
+                if (idle_seqs >= 32u) break;
             }
             push_params_to_live();
             if (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()) {
@@ -3975,7 +4485,11 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                        pending_norms.size(), pending_biases.size(), pending_scales.size());
             }
         }
+        any_lazy_restored = false;
     }
+
+    int32_t consec_train_rejects = 0;
+    int32_t consec_val_rejects   = 0;
 
     for (int32_t step = start_step; step <= steps; ++step) {
         for (auto & kv : norm_params)  std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
@@ -3988,6 +4502,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         bool cuda_targets = false;
         bool all_cuda_targets = !fd_mode;
         bool any_cpu_grad_fallback = false;
+        any_lazy_restored = false;
         for (int32_t si = 0; si < sps; ++si) {
             const auto & seq = fd_mode ? val_seqs[si] : train_seqs[seq_cursor % train_seqs.size()];
             ++seq_cursor;
@@ -4090,8 +4605,18 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
 
         // Reuse the fresh GPU backward step_kl ONLY when every sequence stayed on the GPU fused logit kernel
-        // (zero CPU grad_fn fallbacks) and batch_loss uses the same GPU softmax arithmetic.
-        if (cuda_targets && !(!any_cpu_grad_fallback && all_cuda_targets && batch_loss_gpu_ready(batch_start))) {
+        // (zero CPU grad_fn fallbacks), no deferred ckpt param was lazily restored mid-step, and batch_loss uses the same GPU softmax arithmetic.
+        if (any_lazy_restored) {
+            push_params_to_live();
+            any_lazy_restored = false;
+            step_kl = batch_loss(batch_start);
+            if (step_kl < 0) {
+                llama_free(sctx);
+                llama_model_free(smodel);
+                sum.error_msg = "could not evaluate KL polish batch after lazy checkpoint restore";
+                return sum;
+            }
+        } else if (cuda_targets && !(!any_cpu_grad_fallback && all_cuda_targets && batch_loss_gpu_ready(batch_start))) {
             step_kl = batch_loss(batch_start);
             if (step_kl < 0) {
                 llama_free(sctx);
@@ -4138,7 +4663,11 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             else propose(p, opts.lr_norms, p.w, nullptr, p.w0.data());
         }
         for (auto & kv : bias_params) propose(kv.second, opts.lr_norms, kv.second.w, nullptr, kv.second.w0.data());
-        for (auto & kv : scale_params) propose(kv.second, opts.lr_scales, kv.second.delta, nullptr, nullptr);
+        const double eff_lr_moe = (opts.lr_scales_moe > 0.0) ? opts.lr_scales_moe : opts.lr_scales;
+        for (auto & kv : scale_params) {
+            const double rate = (kv.second.E > 1) ? eff_lr_moe : opts.lr_scales;
+            propose(kv.second, rate, kv.second.delta, nullptr, nullptr);
+        }
         {
             std::vector<double> fractions;
             for (const auto & kv : predicted) fractions.push_back(kv.second);
@@ -4180,23 +4709,28 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             reset(scale_params);
         };
 
-        // Compare the same batch, including masks and prefixes, after actual FP16/BF16 rounding. Rejected proposals never seed momentum.
+        // Compare the same batch, including masks and prefixes, after actual FP16/BF16 rounding. Strict improvement avoids FP16 no-op accepts.
         double accepted = 0;
         for (double alpha = trust.trust; finite_grad && alpha >= trust.trust / 16; alpha *= .5) {
             trial(alpha);
             const double after = batch_loss(batch_start);
             if (opts.verbose) printf("[amp-kl-polish] step=%d trial=%.5g loss=%.8g -> %.8g\n", step, alpha, step_kl, after);
-            if (after >= 0 && after <= step_kl) {
+            if (after >= 0 && after < step_kl) {
                 accepted = alpha;
                 break;
             }
         }
         if (accepted > 0) {
+            consec_train_rejects = 0;
             ++sum.steps_accepted;
         } else {
             ++sum.steps_rejected;
+            ++consec_train_rejects;
             trial(0);
-            reset_moments();
+            if (!finite_grad || consec_train_rejects >= 3) {
+                reset_moments();
+                consec_train_rejects = 0;
+            }
         }
         trust.on_train_step(accepted);
         const int32_t val_ev = std::max<int32_t>(1, opts.val_every);
@@ -4205,6 +4739,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             const ValMetrics vm = eval_val_metrics();
             const bool kl_ok = amp_polish_val_kl_ok(vm.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol);
             if (vm.ok && kl_ok && vm.loss < best_vm.loss) {
+                consec_val_rejects = 0;
                 best_vm = vm;
                 best_step = step;
                 for (auto & kv : norm_params) {
@@ -4222,9 +4757,14 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 for (auto & kv : bias_params) kv.second.w = kv.second.best_w;
                 for (auto & kv : scale_params) kv.second.delta = kv.second.best_delta;
                 push_params_to_live();
-                reset_moments();
+                ++consec_val_rejects;
+                if (!vm.ok || consec_val_rejects >= 3) {
+                    reset_moments();
+                    consec_val_rejects = 0;
+                }
                 trust.on_validation_reject();
-                printf("[amp-kl-polish] restored best validation checkpoint, trust=%.5g trust_cap=%.5g\n", trust.trust, trust.trust_cap);
+                printf("[amp-kl-polish] restored best validation checkpoint, trust=%.5g trust_cap=%.5g (consec_val_rejects=%d)\n",
+                       trust.trust, trust.trust_cap, consec_val_rejects);
                 save_polish_ckpt(step);
             }
             const double red_pct = (vm_before.loss > 1e-12) ? (100.0 * (vm_before.loss - best_vm.loss) / vm_before.loss) : 0.0;
@@ -4391,7 +4931,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             ? std::vector<std::string>{ opts.student_gguf_path }
             : s_src.base_split_paths;
         std::string perr;
-        if (!patch_gguf_splits_atomic(split_targets, patched_norms, patched_scales, &perr)) {
+        if (!patch_gguf_splits_atomic(split_targets, patched_norms, patched_scales, &perr, opts.safe_full_copy)) {
             sum.error_msg = perr;
             return sum;
         }

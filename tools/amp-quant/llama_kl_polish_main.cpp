@@ -44,14 +44,15 @@ static void print_usage(const char * prog) {
            "  --guard-val-kl-tol <f>  Require validation KL256+tail <= baseline * (1 + f)\n"
            "  --vram-cap-gib <f>    Peak VRAM cap for streamed weights (default: 20.0)\n"
            "  --no-gdn-grad         Drop the GDN + SSM_CONV backward (diagnostic)\n"
-           "  --steps <N>           Adam steps (default: 48)\n"
+           "  --steps <N>           Adam steps (default: 96)\n"
            "  --seqs-per-step <N>   Sequences per step (default: 4)\n"
            "  --val-every <N>       Validation cadence in steps (default: 8)\n"
            "  --seq-len <N>         Window length (default: 512)\n"
-           "  --train-tokens <N>    Train token pool (default: 98304)\n"
+           "  --train-tokens <N>    Train token pool (default: 196608)\n"
            "  --val-tokens <N>      Held-out validation tokens (default: 8192 = 16 seqs @ 512)\n"
            "  --lr-norms <float>    LR for 1D norms (default: 1.8e-3)\n"
            "  --lr-scales <float>   LR for FP16 row scales (default: 1.5e-3)\n"
+           "  --lr-scales-moe <f>   Optional LR for 3D MoE row scales (default: 0 = inherit --lr-scales)\n"
            "  --max-scale-delta <f> Max abs log-scale delta (default: 0.25)\n"
            "  --warmup-steps <N>    Linear LR warmup over the first N steps (default: 4)\n"
            "  --min-layer <N>       Polish only blk.N.* with N >= this (plus output_norm) (default: 0 = all)\n"
@@ -64,7 +65,9 @@ static void print_usage(const char * prog) {
            "  --scales-only         Polish row scales only (skip 1D norms)\n"
            "  --ffn-only            Polish token-local FFN blocks only\n"
            "  --freeze-output-norm  Keep final output_norm.weight fixed\n"
-           "  --guard-val-kl        Require validation KL <= pre-polish KL\n"
+           "  --guard-val-kl        Require validation KL <= pre-polish KL (default: ON)\n"
+           "  --no-guard-val-kl     Disable validation KL regression guard\n"
+           "  --polish-safe-copy    Use full-file GGUF copy on commit instead of rollback-journal seek-patch\n"
            "  --no-strict-tape      Do not abort on dropped non-zero grads\n"
            "  -ngl <N>              GPU layers (-1 = auto VRAM fit)\n"
            "  -t <N>                CPU threads (0 = auto)\n"
@@ -103,8 +106,8 @@ static bool parse_loss(const std::string & s, amp::AmpPolishLoss & out) {
 int main(int argc, char ** argv) {
     amp::amp_install_log_filter(argc, argv);
     amp::AmpKlPolishOptions opts;
-    opts.n_steps = 48;
-    opts.train_tokens = 98304;
+    opts.n_steps = 96;
+    opts.train_tokens = 196608;
     opts.val_tokens = 8192;
 
     for (int i = 1; i < argc; ++i) {
@@ -138,6 +141,7 @@ int main(int argc, char ** argv) {
         else if (a == "--val-tokens" && i + 1 < argc) opts.val_tokens = std::atoll(argv[++i]);
         else if (a == "--lr-norms" && i + 1 < argc) opts.lr_norms = std::atof(argv[++i]);
         else if (a == "--lr-scales" && i + 1 < argc) opts.lr_scales = std::atof(argv[++i]);
+        else if (a == "--lr-scales-moe" && i + 1 < argc) opts.lr_scales_moe = std::atof(argv[++i]);
         else if (a == "--max-scale-delta" && i + 1 < argc) opts.max_scale_delta = std::atof(argv[++i]);
         else if (a == "--warmup-steps" && i + 1 < argc) opts.warmup_steps = std::atoi(argv[++i]);
         else if (a == "--min-layer" && i + 1 < argc) opts.min_layer = std::atoi(argv[++i]);
@@ -158,6 +162,8 @@ int main(int argc, char ** argv) {
         else if (a == "--ffn-only") opts.ffn_only = true;
         else if (a == "--freeze-output-norm") opts.freeze_output_norm = true;
         else if (a == "--guard-val-kl") opts.guard_val_kl = true;
+        else if (a == "--no-guard-val-kl") opts.guard_val_kl = false;
+        else if (a == "--polish-safe-copy" || a == "--safe-copy") opts.safe_full_copy = true;
         else if ((a == "--rev-kl-w" || a == "--chat-mix-frac" || a == "--kl-mass" || a == "--hybrid-ear-w" || a == "--margin-w" || a == "--deep-frac" ||
                   a == "--l2-anchor" || a == "--guard-val-kl-tol" || a == "--vram-cap-gib") && i + 1 < argc) {
             double v = 0.0;

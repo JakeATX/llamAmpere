@@ -698,8 +698,22 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
 // Test hook for the transactional syrk: n >= 0 fails before tile n, -1 disarms, -2 reads the current value.
 int amp_yaqa_cuda_test_syrk_fail_after(int n);
 
-// In-place CUDA FP16 scale-header patcher for AITk / AIF25_V3 / AI65NL / AI8H tensors (<1% RAM overhead!).
-// hdr_kind: 0 = standard 32B d[16] at offset 0; 1 = AI65NL alternating 1664/0; 2 = AI8H 64B uint32 ds[16] (patches low 16 bits at 4*r).
+// In-place CUDA scale-header patcher for AITk / AIF25_V3 / AIF35_V3 / AI65NL / AI8H / all 8 Vernier (AITVL) formats.
+// hdr_kind: 0 = standard 32B d[16] at offset 0; 1 = AI65NL alternating 1664/0; 2 = AI8H 64B uint32 ds[16] (low 16 bits);
+//           3 = Vernier FP16 d[16] at tail_off (AIT175V/AIT2V/AIT3V/AIT3V2, n_sp=1);
+//           4 = Vernier FP16 d[16][n_seg] row-major at tail_off (AIT25V, n_sp=n_seg);
+//           5 = Vernier FP32 d[16] at tail_off (AIT25V2/AIT35V/AIT35V2, n_sp=1).
+bool amp_yaqa_cuda_patch_v3_scales_ex(
+        void * dev_tensor_ptr,
+        const void * d0_host,         // uint16_t* for hdr_kind 0..4; uint32_t* (FP32 bits) for hdr_kind 5
+        const float * row_mul_host,   // [n_slabs * 16] per-row positive multipliers
+        int64_t n_slabs,
+        int64_t n_sp,
+        size_t slab_b,
+        size_t blk_b,
+        size_t tail_off,
+        int hdr_kind);
+
 bool amp_yaqa_cuda_patch_v3_scales(
         void * dev_tensor_ptr,
         const uint16_t * d0_u16_host, // [n_slabs * n_sp * 16] original FP16 scales
