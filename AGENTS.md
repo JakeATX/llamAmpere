@@ -79,6 +79,7 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `LLAMA_DRAFT_HEAD_PCA_BASIS` | unset  | basis file for this drafter checkpoint, made by `tools/draft-basis/draft-basis.py` |
 | `LLAMA_DRAFT_HEAD_PCA_PICK` | `256`   | vocabulary rows rescored per draft position (selector top-k to 512) |
 | `LLAMA_DRAFT_HEAD_PCA_TYPE` | `q4_0`  | type of the low-rank head, `q4_0` or `q8_0` |
+| `LLAMA_SPEC_COUPLED_GUMBEL` | `0`     | `1` keys the target's draw at temp > 0 by (seed, output index, token id) and lets the DFlash 2 drafter score its lattice with the same noise: drafts (chain, or the exact tree with `--spec-tree`) are verified by token id, so the output is the one plain decoding with the same seed and flag gives; score knobs `LLAMA_SPEC_COUPLED_LOGIT/_NOISE/_OTHER` (one value or four by depth 1, 2, 3-4, 5+), `_NUC`, `_NUC_W`, `_SFX` (`common/spec-xtree.h`) |
 
 ### Test gates (all must pass before touching quant/backend code)
 

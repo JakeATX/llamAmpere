@@ -475,6 +475,9 @@ struct common_speculative_impl {
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
+    // whether draft() reads the target's noise when dp.coupled is set; the others get no result_q then, so they draft their argmax
+    virtual bool drafts_coupled() const { return false; }
+
     // Optional online verify/draft latency observation for adaptive cost models (no-op unless enabled).
     virtual void observe_round_ms(llama_seq_id /*seq_id*/, int32_t /*verify_rows*/, float /*verify_ms*/, float /*draft_ms*/) {}
     // (optional) XTREE: tokens committed by the round that just ended and its wall time (draft + verify + sampling)
@@ -1755,6 +1758,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         "multi-sequence round, cost learned from uniform passes, probe every %d rounds\n", __func__, mu_probe_every);
             }
         }
+        if (is_dflash2 && common_sampler_coupled_gumbel_enabled()) {
+            xtree_sfx.assign(n_seq, common_spec_xtree_suffix{});
+            LOG_INF("%s: noise-coupled drafting on (LLAMA_SPEC_COUPLED_GUMBEL=1), %s\n", __func__,
+                    common_spec_xtree_on() ? "exact tree" : "chain");
+        }
         if (is_dflash2 && common_spec_xtree_on()) {
             xtree_on = true;
             xtrees.assign(n_seq, common_spec_xtree{});
@@ -2769,6 +2777,38 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         return true;
     }
 
+    bool drafts_coupled() const override { return is_dflash2; }
+
+    // noise-coupled draft without a tree: the best-scored child per depth, cut by the lattice planner when it is on
+    void coupled_chain(llama_seq_id seq_id, const common_spec_xtree_lattice & lat, const common_speculative_draft_params & dp,
+            const common_spec_xtree_params & xp, int32_t l_min, llama_tokens & result) {
+        llama_tokens       toks;
+        std::vector<float> take;
+        common_spec_coupled_chain(lat, dp.id_last, xp, toks, take);
+        int32_t n = (int32_t) (std::find_if(take.begin(), take.end(), [&](float p) { return p < params.p_min; }) - take.begin());
+        if (lattice_plan) {
+            std::vector<float> a((size_t) n);
+            for (int32_t i = 0; i < n; ++i) {
+                a[i] = std::min(1.0f, lattice_calib[seq_id].beta(i) * take[i]);
+            }
+            n = common_lattice_best_len(a.data(), n, l_min, lattice_cost);
+        }
+        if (n < params.n_min) {
+            n = 0;
+        }
+        if (lattice_plan) {
+            lattice_conf[seq_id].assign(take.begin(), take.begin() + n);
+            lattice_n_plan[std::min((size_t) n, lattice_n_plan.size() - 1)]++;
+        }
+        if (dspine_adapt) {
+            dspine_adapt_last[seq_id] = n;
+        }
+        result.insert(result.end(), toks.begin(), toks.begin() + n);
+        if (dp.result_q) {
+            dp.result_q->clear();
+        }
+    }
+
     bool can_pipe_process(int32_t n_tokens) const override {
         return is_dflash2 && !is_lilicorr && !has_rnn_context && use_dev_inject &&
                n_tokens > 0 && n_tokens <= 64 &&
@@ -3295,7 +3335,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 }
                 const auto & dps = dparams[s];
                 // sampled rounds only (a greedy request keeps the per-sequence planner)
-                if (!(params.probabilistic && dps.result_q && dps.temp > 0.0f)) {
+                if (!((params.probabilistic || dps.coupled) && dps.result_q && dps.temp > 0.0f)) {
                     ok = false;
                     break;
                 }
@@ -3358,7 +3398,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
                 // (a request at temperature <= 0 is verified by id-match, so its walk stays greedy)
-                const bool sample = is_dflash2 && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+                // noise-coupled: nothing is sampled here, the draft is scored with the target's own noise and verified by id
+                const bool coupled = is_dflash2 && dp.coupled && dp.temp > 0.0f;
+                const bool sample = is_dflash2 && params.probabilistic && dp.result_q && dp.temp > 0.0f && !coupled;
 
                 // greedy keeps temperature 1, sampling uses the target's (optionally scaled by --draft-temp-scale /
                 // LLAMA_DFLASH2_TSCALE; exact p/q rejection sampling accepts any positive finite proposal scale with zero output shift)
@@ -3458,14 +3500,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 if (xtree_on && seq_id < (llama_seq_id) xtrees.size()) {
                     xtree_valid[seq_id] = 0;
                 }
-                bool xtree_round = xtree_on && sample && n_res0 == 0 && !wp.viterbi && seq_id < (llama_seq_id) xtrees.size();
+                bool xtree_round = xtree_on && (sample || coupled) && n_res0 == 0 && !wp.viterbi && seq_id < (llama_seq_id) xtrees.size();
                 if (xtree_round) {
-                    if (mu_xtree_mode >= 0) {
+                    if (mu_xtree_mode >= 0 && !coupled) {
                         xtree_round = mu_xtree_mode == 1;
                     } else {
                         auto & s = xtree_sel[seq_id];
                         int mode = 1;
-                        if (xtree_select) {
+                        if (xtree_select && !coupled) {
                             s.rounds += 1;
                             if (s.n[0] < 32 || s.n[1] < 32) {
                                 mode = (int) (s.rounds & 1);
@@ -3481,9 +3523,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         xtree_round = mode == 1;
                     }
                 }
-                if (xtree_round) {
+                if (xtree_round || coupled) {
                     // XTREE: the drawn chain of the exact tree is this round's draft (its q rows are the chain's
-                    // proposals); the server verifies the whole tree when it can and the chain otherwise
+                    // proposals); the server verifies the whole tree when it can and the chain otherwise.
+                    // Noise-coupled: the best-scored path takes the place of the drawn chain, without q rows.
                     const auto & xc = common_spec_xtree_get_cfg();
                     common_spec_xtree_lattice lat;
                     lat.data   = lattice + (size_t) beg * n_embd_dec;
@@ -3505,15 +3548,35 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         depth = std::min(depth, xc.depth_cap);
                     }
                     const int32_t tree_max_d = has_rnn_context ? 8 : 15; // GGML_TREE1SEQ_MAX_DEPTH : GGML_TREE1SEQ_MAX_DEPTH_KV
-                    xp.max_depth = std::min<int32_t>(depth, tree_max_d);
+                    xp.max_depth = xtree_round ? std::min<int32_t>(depth, tree_max_d) : depth;
                     xp.n_past    = dp.pos0;
-                    xp.cost      = &xtree_cost;
-                    xp.calib     = xc.cal ? &xtree_cal[seq_id] : nullptr;
-                    xp.ent_ema   = (float) xtree_cal[seq_id].ent_ema;
-                    xp.round     = mu_xtree_mode == 1 ? xtree_sel_mu[(size_t) n_xtree_elig].n_mode[1] : xtree_sel[seq_id].n_mode[1];
-                    if (mu_xtree_mode == 1) {
-                        xp.min_rows_override = mu_xtree_rows;
-                        xp.max_rows_override = mu_xtree_rows;
+                    if (xtree_round) {
+                        xp.cost      = &xtree_cost;
+                        xp.calib     = xc.cal ? &xtree_cal[seq_id] : nullptr;
+                        xp.ent_ema   = (float) xtree_cal[seq_id].ent_ema;
+                        xp.round     = mu_xtree_mode == 1 ? xtree_sel_mu[(size_t) n_xtree_elig].n_mode[1] : xtree_sel[seq_id].n_mode[1];
+                        if (mu_xtree_mode == 1) {
+                            xp.min_rows_override = mu_xtree_rows;
+                            xp.max_rows_override = mu_xtree_rows;
+                        }
+                    }
+                    if (coupled) {
+                        xp.noise_seed = dp.noise_seed;
+                        xp.noise_pos  = dp.noise_pos + n_res0;
+                        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+                        xp.is_eog = [vocab](llama_token t) { return llama_vocab_is_eog(vocab, t); };
+                        if (dp.sampling) {
+                            // top_p / min_p act on the tempered law only when the temperature runs before them
+                            for (const auto type : dp.sampling->samplers) {
+                                if (type == COMMON_SAMPLER_TYPE_TEMPERATURE) {
+                                    xp.nuc_temp = dp.temp;
+                                    break;
+                                }
+                                if (type == COMMON_SAMPLER_TYPE_TOP_P || type == COMMON_SAMPLER_TYPE_MIN_P) {
+                                    break;
+                                }
+                            }
+                        }
                     }
                     if (!xc.cal) {
                         xp.ts_fixed   = dflash2_tscale;
@@ -3524,8 +3587,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         sfx.sync(dp.prompt->data(), dp.prompt->size());
                         xp.sfx = &sfx;
                     }
+                    if (!xtree_round) {
+                        coupled_chain(seq_id, lat, dp, xp, wp.l_min, result);
+                        continue;
+                    }
                     auto & xt = xtrees[seq_id];
-                    xt = common_spec_xtree_build(lat, dp.id_last, xp, dflash2_rng[seq_id]);
+                    xt = coupled ? common_spec_coupled_build(lat, dp.id_last, xp)
+                                 : common_spec_xtree_build(lat, dp.id_last, xp, dflash2_rng[seq_id]);
                     if (xt.size() >= 2 && !xt.chain.empty()) {
                         result.insert(result.end(), xt.chain.begin(), xt.chain.end());
                         if (dp.result_q) {
@@ -3543,6 +3611,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     // no tree (no lattice rows): the plain walk below
                     if (mu_xtree_mode < 0) {
                         xtree_sel[seq_id].last = 0;
+                    }
+                    if (coupled) {
+                        continue;
                     }
                 }
                 if (wp.viterbi && ++g15_select_n == 1) {
@@ -11948,7 +12019,16 @@ void common_speculative_draft(common_speculative * spec) {
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+            std::vector<std::pair<common_speculative_draft_params *, std::vector<std::vector<llama_token_data>> *>> q_hidden;
+            for (auto & dp : dparams) {
+                if (dp.drafting && dp.coupled && !impl->drafts_coupled()) {
+                    q_hidden.emplace_back(&dp, std::exchange(dp.result_q, nullptr));
+                }
+            }
             impl->draft(dparams);
+            for (auto & [dp, q] : q_hidden) {
+                dp->result_q = q;
+            }
             impl->n_call_draft++;
         }
 

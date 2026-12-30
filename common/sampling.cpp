@@ -388,7 +388,7 @@ void rtb_hash_dist_apply(struct llama_sampler * smpl, llama_token_data_array * c
             max_l = l;
         }
         const double v = (double) l + rtb::hash_gumbel(c->seed, c->n, cur_p->data[i].id);
-        if (v > best_v) {
+        if (v > best_v || (v == best_v && best >= 0 && cur_p->data[i].id < cur_p->data[best].id)) {
             best_v = v;
             best   = (int64_t) i;
         }
@@ -438,10 +438,6 @@ struct llama_sampler_i rtb_hash_dist_iface = {
     /* .backend_reset     = */ nullptr,
     /* .copy_state        = */ rtb_hash_dist_copy_state,
 };
-
-struct llama_sampler * rtb_hash_dist_init(uint32_t seed) {
-    return llama_sampler_init(&rtb_hash_dist_iface, new rtb_hash_dist_ctx { (uint64_t) seed, 0 });
-}
 
 struct llama_sampler * rtb_hash_dist_clone(const struct llama_sampler * smpl) {
     const auto * c = (const rtb_hash_dist_ctx *) smpl->ctx;
@@ -516,6 +512,36 @@ bool common_sampler_shared_gumbel_enabled() {
 
 struct llama_sampler * common_sampler_init_shared_gumbel(uint32_t seed, uint64_t start_pos, uint32_t domain) {
     return llama_sampler_init(&shared_gumbel_dist_iface, new shared_gumbel_dist_ctx { (uint64_t) seed, start_pos, domain });
+}
+
+bool common_sampler_coupled_gumbel_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_SPEC_COUPLED_GUMBEL");
+        const bool on = e && atoi(e) != 0;
+        if (on) {
+            LOG_INF("%s: noise-coupled target sampler enabled (LLAMA_SPEC_COUPLED_GUMBEL=1)\n", "common_sampler_coupled_gumbel_enabled");
+        }
+        return on;
+    }();
+    return v;
+}
+
+struct llama_sampler * common_sampler_init_keyed_dist(uint64_t seed) {
+    return llama_sampler_init(&rtb_hash_dist_iface, new rtb_hash_dist_ctx { seed, 0 });
+}
+
+bool common_sampler_chain_keyed_state(const struct llama_sampler * chain, uint64_t & seed, uint64_t & n) {
+    if (chain == nullptr) {
+        return false;
+    }
+    const llama_sampler * last = llama_sampler_chain_get(const_cast<llama_sampler *>(chain), llama_sampler_chain_n(chain) - 1);
+    if (last == nullptr || last->iface != &rtb_hash_dist_iface) {
+        return false;
+    }
+    const auto * c = (const rtb_hash_dist_ctx *) last->ctx;
+    seed = c->seed;
+    n    = c->n;
+    return true;
 }
 
 static bool common_sampler_output_enabled() {
@@ -953,10 +979,13 @@ struct common_sampler * common_sampler_init(
             const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+            const bool coupled = common_sampler_coupled_gumbel_enabled();
+            // the default seed means random: without this every unseeded reply to a prompt would be the same
+            const uint32_t key = coupled && params.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params.seed;
             samplers.push_back(greedy ? llama_sampler_init_greedy()
-                                      : (common_sampler_shared_gumbel_enabled() ? common_sampler_init_shared_gumbel(params.seed)
-                                                                                : (common_sampler_rtb_hash_enabled() ? rtb_hash_dist_init(params.seed)
-                                                                                                                     : llama_sampler_init_dist(params.seed))));
+                                      : (coupled || common_sampler_rtb_hash_enabled() ? common_sampler_init_keyed_dist(key)
+                                         : common_sampler_shared_gumbel_enabled() ? common_sampler_init_shared_gumbel(params.seed)
+                                                                                  : llama_sampler_init_dist(params.seed)));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -3000,8 +3029,18 @@ static common_sampler_pq_multi_result common_sampler_verify_pq_grammar(struct co
     return res;
 }
 
+bool common_sampler_get_keyed_state(const struct common_sampler * gsmpl, uint64_t & seed, uint64_t & n) {
+    return gsmpl && common_sampler_chain_keyed_state(gsmpl->chain, seed, n);
+}
+
+bool common_sampler_id_match_only(const struct common_sampler * gsmpl) {
+    uint64_t seed, n;
+    return common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled() || common_sampler_get_keyed_state(gsmpl, seed, n);
+}
+
 bool common_sampler_pq_supported(const struct common_sampler * gsmpl) {
-    if (!gsmpl) {
+    uint64_t seed, n;
+    if (!gsmpl || common_sampler_get_keyed_state(gsmpl, seed, n)) {
         return false;
     }
     if (gsmpl->grmr && !common_sampler_pq_grammar_enabled()) {
@@ -3476,7 +3515,7 @@ llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, stru
     const bool pq_ok = common_sampler_pq_supported(gsmpl);
     const bool have_q = q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && pq_ok;
     const bool grammar_on = grammar_should_apply(gsmpl);
-    const bool grammar_pq = have_q && common_sampler_grammar_row(gsmpl, ctx, idx); // [GRAMPQ]
+    const bool grammar_pq = have_q && !common_sampler_id_match_only(gsmpl) && common_sampler_grammar_row(gsmpl, ctx, idx); // [GRAMPQ]
     const llama_token x = grammar_pq ? common_sampler_sample_grammar_draw(gsmpl, ctx, idx, /*masked=*/false)
                                      : common_sampler_sample(gsmpl, ctx, idx, false);
     const auto & p = gsmpl->cur_p;
@@ -4470,8 +4509,8 @@ bool common_sampler_pit_supported(struct common_sampler * gsmpl, std::string * w
         if (why) { *why = "grammar or reasoning budget active"; }
         return false;
     }
-    if (common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled()) {
-        if (why) { *why = "keyed Gumbel-max draws are on (identity verification mode)"; }
+    if (common_sampler_id_match_only(gsmpl)) {
+        if (why) { *why = "keyed draws are on (LLAMA_RTB_HASHSAMPLE, LLAMA_SPEC_SHARED_GUMBEL or LLAMA_SPEC_COUPLED_GUMBEL): there is no free draw to test"; }
         return false;
     }
     return common_sampler_pit_chain_supported(gsmpl->chain, why);

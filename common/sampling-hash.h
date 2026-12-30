@@ -1,6 +1,7 @@
 #pragma once
 
-// Counter-keyed target sampler (LLAMA_RTB_HASHSAMPLE=1, a TEST mode, default off).
+// Counter-keyed target sampler, used by two opt-in modes: noise-coupled drafting (LLAMA_SPEC_COUPLED_GUMBEL=1, see
+// spec-xtree.h) and the identity check mode LLAMA_RTB_HASHSAMPLE=1, which the rest of this comment describes.
 //
 // The final draw of the sampler chain becomes a Gumbel-max whose noise is a hash of (seed, output index, token id):
 // token = argmax_i (logit_i + G(seed, n, id_i)), G = -log(-log(u)), u uniform in (0, 1) from the hash. This samples

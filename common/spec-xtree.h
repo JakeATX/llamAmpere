@@ -22,6 +22,11 @@
 // earlier rounds (a grid, argmax with a prior). The same q is used for the draw and for the rejection test.
 //
 // Unset or 0: off, nothing changes.
+//
+// Noise-coupled mode (LLAMA_SPEC_COUPLED_GUMBEL=1, with or without the tree): the target's draw at output index n is
+// argmax(logit / temp + G(seed, n, id)) with a keyed G (sampling-hash.h), so the drafter can read the noise before the
+// target runs. Every lattice candidate is scored by its log-probability plus that noise, the tree is grown best-first on
+// those scores with nothing drawn (no RNG, no q), and a node is accepted when the target emits its token.
 
 #include "llama.h"
 #include "spec-tree1seq.h"
@@ -83,6 +88,21 @@ struct common_spec_xtree_cfg {
     float   ts_extra   = 0.90f; // LLAMA_SPEC_XTREE_TS_EXTRA: proposal temperature scale for 2nd+ drawn children
     float   trim_extra = 0.01f; // LLAMA_SPEC_XTREE_TRIM_EXTRA: tail trim for 2nd+ drawn children
 };
+
+// Noise-coupled candidate score at depth bucket b (common_spec_xtree_calib::bucket):
+//   logit[b] * log p + noise[b] * temp * G, and other[b] for "the target emits a token the drafter does not list";
+// the softmax over these is the estimated chance that the target emits the candidate. The defaults are fitted on the
+// walked columns of verify traces at temperature 1 (31K rows).
+struct common_spec_coupled_cfg {
+    float logit[4] = {  0.83f,  0.81f,  0.87f,  0.85f }; // LLAMA_SPEC_COUPLED_LOGIT=a[,b,c,d]
+    float noise[4] = {  0.56f,  0.46f,  0.38f,  0.28f }; // LLAMA_SPEC_COUPLED_NOISE=a[,b,c,d]
+    float other[4] = { -1.87f, -1.00f, -0.86f, -1.16f }; // LLAMA_SPEC_COUPLED_OTHER=a[,b,c,d]
+    float nuc      = 0.5f;  // LLAMA_SPEC_COUPLED_NUC: share of a positive noise removed far outside the drafter's nucleus
+    float nuc_w    = 1.0f;  // LLAMA_SPEC_COUPLED_NUC_W: width of the nucleus edge (logits)
+    float sfx      = 1.0f;  // LLAMA_SPEC_COUPLED_SFX: scale of the trust in the prompt-match token (0 = off)
+};
+
+const common_spec_coupled_cfg & common_spec_coupled_get_cfg();
 
 // v5 fitted calibration (built-in; LLAMA_SPEC_XTREE_MODEL=path reads the same numbers, whitespace separated, in this order)
 struct common_spec_xtree_fit {
@@ -185,6 +205,11 @@ struct common_spec_xtree_params {
     int32_t min_rows_override = 0;
     int32_t max_rows_override = 0;
     int32_t max_drawn_override = -1; // < 0 = from cfg, 0 = off (single drawn child), >= 2 = cap
+    // noise-coupled mode: key of the target's draws; the token at depth d is drawn with counter noise_pos + d - 1
+    uint64_t noise_seed = 0;
+    uint64_t noise_pos  = 0;
+    float    nuc_temp   = 1.0f; // temperature at which the request's top_p / min_p act (1 when they run before it)
+    std::function<bool(llama_token)> is_eog; // tokens that end the walk get no children
 };
 
 enum common_spec_xtree_kind : uint8_t {
@@ -230,6 +255,7 @@ struct common_spec_xtree {
     int32_t n_rows_opened = 0;                    // size opened (incl. padding)
     int32_t n_pad         = 0;
     float   exp_tokens    = 0.0f;                 // estimated tokens per round
+    bool    coupled       = false;                // noise-coupled: q is empty everywhere, drawn = the best-scored child
 
     size_t size() const { return tree.size(); }
 };
@@ -238,6 +264,25 @@ struct common_spec_xtree {
 // Returns an empty tree (size 0) when the lattice has no rows.
 common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat, llama_token anchor,
         const common_spec_xtree_params & prm, std::mt19937 & rng);
+
+// Noise-coupled candidates of the children row of a node at depth crow - 1, best first (ties: lowest id)
+struct common_spec_coupled_cand {
+    llama_token id;
+    int32_t     slot;   // lattice slot, -1 = prompt-match token outside the lattice
+    float       take;   // estimated chance that the target emits it, before the online adapters
+    bool        sfx;    // the prompt-match token
+};
+void common_spec_coupled_row(const float * row, int32_t k, int32_t pred, int32_t crow, const common_spec_xtree_params & prm,
+        llama_token sfx_tok, int32_t sfx_len, std::vector<common_spec_coupled_cand> & out);
+
+// The noise-coupled tree: the best-scored path is columns 1..L. Deterministic in (lattice, params). Empty without rows.
+common_spec_xtree common_spec_coupled_build(const common_spec_xtree_lattice & lat, llama_token anchor,
+        const common_spec_xtree_params & prm);
+
+// The noise-coupled chain (no tree verify): the best-scored child at each depth, appended to out; take = one estimated
+// accept chance per token
+void common_spec_coupled_chain(const common_spec_xtree_lattice & lat, llama_token anchor, const common_spec_xtree_params & prm,
+        std::vector<llama_token> & out, std::vector<float> & take);
 
 // The proposal at a lattice row given a predecessor slot, as the builder makes it (exposed for tests and calibration)
 void common_spec_xtree_proposal(const float * row, int32_t k, int32_t pred, float temp, float ts, float trim,
@@ -311,6 +356,6 @@ void common_spec_xtree_observe(common_spec_xtree_calib & cal, const common_spec_
 void common_spec_xtree_observe_chain(common_spec_xtree_calib & cal, const common_spec_xtree & xt, int32_t n_accepted);
 
 // Feed the branch-yield model from one walk over the tree: every fixed / prompt-match child of a column the walk reached
-// was taken or not; the estimate is its reach over its parent's reach.
+// was taken or not; the estimate is its reach over its parent's reach. Noise-coupled trees also feed the accept model here.
 void common_spec_xtree_observe_walk(common_spec_xtree_calib & cal, const common_spec_xtree & xt,
         const common_spec_xtree_walk_result & w);
