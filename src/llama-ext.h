@@ -347,6 +347,13 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // outside the compute buffer (0 = no such rows). For the memory fit.
 LLAMA_API size_t llama_get_ub_reserve_pool_bytes(const struct llama_context * ctx);
 
+// LLAMA_FIT_CACHE_MARGIN=1: device memory the driver takes only behind a long text, after everything has been fitted. It is the stack
+// ("local memory") of a kernel for every thread the card can run. Measured with Muse-Glimmer 30B behind 99,460 tokens on an RTX 3090 Ti:
+// 44 MiB at the first launch of the general attention kernel (384 bytes a thread), 46 MiB in all. The cache gives up cells behind it, so only
+// what then lacks below the margin is counted here, up to the next page a layer (26 MiB). A kernel of the same
+// stack launched at the start with one thread took nothing. The memory fit and the tiered KV cache leave this much free beside their margin.
+static constexpr size_t LLAMA_LATE_DRIVER_BYTES = 48ull << 20;
+
 // A tiered KV cache that is wholly on a card of this size starts to move its oldest cells to host memory when less than this is free
 LLAMA_API size_t llama_kv_tier_spill_line(int64_t total_vram_bytes);
 

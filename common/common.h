@@ -1624,9 +1624,18 @@ uint32_t common_fit_slots_ctx(uint32_t n_had, int64_t over_had, uint32_t n_min, 
 // [FIT-CELLS] LLAMA_FIT_CACHE_MARGIN=1: bytes that lack on the card for the newest `cells` cells of the KV cache, beside the margin and
 // COMMON_FIT_CELLS_WORK_BYTES of prompt memory (<= 0: left over, INT64_MAX: no fit). A context nobody asked for shrinks until nothing lacks.
 static constexpr uint32_t COMMON_FIT_CELLS_ON_CARD    = 102400;
+// ... with a sparse attention map: the cells it always keeps on the card, 51,072 beside 8,320 at both ends, up to one 2 MiB page a layer more
+static constexpr uint32_t COMMON_FIT_CELLS_ON_CARD_MAP = 67584;
+static constexpr uint32_t COMMON_FIT_CELLS_CTX_MAP     = 262144; // and the largest context chosen then on cards up to 12 GB
 int64_t common_fit_cells_lack(const common_fit_outcome & o, uint32_t cells);
+// ... for a cache that is wholly on the card: only LLAMA_LATE_DRIVER_BYTES beside the margin (its cells and the prompt are in the fit already)
+int64_t common_fit_whole_lack(const common_fit_outcome & o);
 // ... but not below this: 204,800 tokens on the 8 GB class, 250,112 on 10 and 12 GB, 262,144 above, or what the model was trained for
 uint32_t common_fit_cells_ctx_min(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t align);
+// the largest context to look at: with a map on cards up to 12 GB COMMON_FIT_CELLS_CTX_MAP, else the one the fit had
+uint32_t common_fit_cells_ctx_most(size_t gpu_total_mib, uint32_t n_had, bool map);
+// the context to take instead of n_had: nothing may lack (lack(n) as above), at least n_min, at most n_most. n_had = keep it
+uint32_t common_fit_cells_ctx(uint32_t n_had, uint32_t n_min, uint32_t n_most, uint32_t align, const std::function<int64_t(uint32_t)> & lack);
 
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {

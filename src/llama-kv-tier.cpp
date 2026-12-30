@@ -229,15 +229,40 @@ void llama_kv_tier_get_host_short(int64_t * need, int64_t * have) {
     *have = g_kv_tier_host_have.load(std::memory_order_acquire);
 }
 
-static int64_t kv_tier_keep_extra(ggml_backend_dev_t dev, int64_t total_vram) {
-    static const bool own = [] { const char * e = std::getenv("LLAMA_KV_TIER_RESERVE_MIB"); return e != nullptr && *e; }();
-    const auto & cfg = llama_kv_tier_cfg();
-    return own ? 0 : llama_kv_tier_keep_extra(kv_tier_keep_free(dev), cfg.reserve_mib << 20, total_vram, cfg.headless);
+static bool kv_tier_margin_env() {
+    static const bool on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
 }
 
-void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total) {
+static std::atomic<int> g_kv_tier_test_margin{-1};
+
+void llama_kv_tier_set_test_margin(int on) {
+    g_kv_tier_test_margin.store(on, std::memory_order_release);
+}
+
+static bool kv_tier_margin_on() {
+    const int test = g_kv_tier_test_margin.load(std::memory_order_acquire);
+    return test >= 0 ? test != 0 : kv_tier_margin_env();
+}
+
+static bool kv_tier_reserve_by_hand() {
+    static const bool own = [] { const char * e = std::getenv("LLAMA_KV_TIER_RESERVE_MIB"); return e != nullptr && *e; }();
+    return own;
+}
+
+static int64_t kv_tier_keep_extra(ggml_backend_dev_t dev, int64_t total_vram) {
+    const auto & cfg = llama_kv_tier_cfg();
+    return kv_tier_reserve_by_hand() ? 0 : llama_kv_tier_keep_extra(kv_tier_keep_free(dev), cfg.reserve_mib << 20, total_vram, cfg.headless);
+}
+
+// LLAMA_FIT_CACHE_MARGIN: what the driver takes late stays free beside the margin, until a prompt needs that margin (kv_tier_drop_margin)
+static int64_t kv_tier_late_bytes(bool margin_off) {
+    return margin_off || !kv_tier_margin_on() || kv_tier_reserve_by_hand() ? 0 : int64_t(LLAMA_LATE_DRIVER_BYTES);
+}
+
+void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total, bool margin_off) {
     ggml_backend_dev_memory(dev, free, total);
-    *free -= std::min(*free, size_t(kv_tier_keep_extra(dev, int64_t(*total))));
+    *free -= std::min(*free, size_t(kv_tier_keep_extra(dev, int64_t(*total)) + kv_tier_late_bytes(margin_off)));
 }
 
 void llama_kv_tier_set_test_force_override(int mode) {
@@ -498,17 +523,9 @@ void llama_kv_tier_unbind_scores(ggml_backend_device * dev, const ggml_tensor * 
     }
 }
 
-static std::atomic<int> g_kv_tier_test_margin{-1};
-
-void llama_kv_tier_set_test_margin(int on) {
-    g_kv_tier_test_margin.store(on, std::memory_order_release);
-}
-
 // the reserve this cache keeps at least (llama_kv_tier_margin_floor), 0 = LLAMA_FIT_CACHE_MARGIN is off
 static int64_t kv_tier_entry_keep(const llama_kv_tier_runtime::entry & e, const llama_kv_tier_config & cfg, int64_t kv_cap_cells) {
-    static const bool env_on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
-    const int test = g_kv_tier_test_margin.load(std::memory_order_acquire);
-    if (!(test >= 0 ? test != 0 : env_on) || e.margin_off) {
+    if (!kv_tier_margin_on() || e.margin_off) {
         return 0;
     }
     const int64_t rec    = std::max<int64_t>(1, int64_t(e.spec.record_cells));
@@ -538,7 +555,7 @@ static int64_t kv_tier_sync_entry_reserve(
         auto res_fn = reinterpret_cast<kv_tier_set_reserve_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_set_hard_reserve"));
         if (res_fn) {
-            res_fn(e.buf, size_t(eff_res + kv_tier_keep_extra(e.dev, total_vram))); // the backend sees the whole card
+            res_fn(e.buf, size_t(eff_res + kv_tier_keep_extra(e.dev, total_vram) + kv_tier_late_bytes(e.margin_off))); // the backend sees the whole card
         }
     }
     if (eff_span_out) {
@@ -548,17 +565,20 @@ static int64_t kv_tier_sync_entry_reserve(
 }
 
 // The next step of the cache does not fit beside the margin: give the margin up for this chat before the prompt fails or the
-// number of cells on the card goes down. True when that lowers the reserve; the backend gets the new one as well.
+// number of cells on the card goes down. The bytes for the driver go with it: free memory read before is larger by kv_tier_late_bytes(false)
+// after this. True when more room comes of it; the backend gets the new reserve as well.
 static bool kv_tier_drop_margin(
         llama_kv_tier_runtime::entry & e,
         const llama_kv_tier_config & cfg,
         int64_t total_vram,
         int64_t kv_cap_cells) {
-    if (kv_tier_entry_keep(e, cfg, kv_cap_cells) == 0) {
+    const int64_t late = kv_tier_late_bytes(e.margin_off);
+    if (late == 0 && kv_tier_entry_keep(e, cfg, kv_cap_cells) == 0) {
         return false;
     }
-    const int64_t had = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/false);
+    const int64_t had = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/false) + late;
     e.margin_off = true;
+    e.baseline_free += e.baseline_free >= 0 ? late : 0; // as without the switch
     const int64_t now = kv_tier_sync_entry_reserve(e, cfg, total_vram, kv_cap_cells, /*sync_backend=*/true);
     if (now >= had) {
         return false;
@@ -719,6 +739,7 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
     };
     size_t extra_total = 0;
     bool any_on_dev = false;
+    int64_t late = 0;
     int64_t max_baseline_free = -1;
     int64_t max_total_vram = 0;
     for (const auto & e : entries) {
@@ -726,6 +747,7 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
             continue;
         }
         any_on_dev = true;
+        late = std::max(late, kv_tier_late_bytes(e.margin_off));
         max_baseline_free = std::max(max_baseline_free, e.baseline_free);
         max_total_vram    = std::max(max_total_vram, e.total_vram);
 
@@ -792,6 +814,8 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
             const size_t hyst_bytes = size_t(std::max<int64_t>(0, cfg.hysteresis_mib)) << 20;
             extra_total = sat_add_size(extra_total, hyst_bytes);
         }
+        // the caller compares with the whole card: what the driver takes late, as far as that margin does not cover it already
+        extra_total = sat_add_size(extra_total, size_t(std::max<int64_t>(0, late - std::max<int64_t>(0, covered - eff_res))));
     }
     return extra_total;
 }
@@ -812,11 +836,13 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
     llama_kv_tier_dev_memory(dev, &dfree, &dtotal);
 
     std::vector<llama_kv_tier_ub_dev_entry> dev_entries;
+    int64_t late = 0;
 
     for (const auto & e : entries) {
         if (e.dev != dev) {
             continue;
         }
+        late = std::max(late, kv_tier_late_bytes(e.margin_off));
 
         auto stats_fn = reinterpret_cast<kv_tier_get_stats_fn>(
                 kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_get_stats"));
@@ -909,7 +935,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
             std::max<int64_t>(0, cfg.hysteresis_mib) << 20,
             full_stage1_out, min_headroom_out, stage1_active_out);
     // the caller compares with the whole card
-    llama_kv_tier_ub_headroom_add(size_t(kv_tier_keep_extra(dev, int64_t(dtotal))), full_stage1_out, min_headroom_out);
+    llama_kv_tier_ub_headroom_add(size_t(kv_tier_keep_extra(dev, int64_t(dtotal)) + late), full_stage1_out, min_headroom_out);
     return true;
 }
 
@@ -977,15 +1003,16 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
         e.last_headroom_ok = false;
 
         size_t dfree = 0, dtotal = 0;
-        llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal);
+        llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal, e.margin_off);
         if (free_vram_override_ != INT64_MIN) {
-            dfree = size_t(std::max<int64_t>(0, free_vram_override_));
+            dfree = size_t(std::max<int64_t>(0, free_vram_override_ - kv_tier_late_bytes(e.margin_off)));
         }
         const int64_t total_vram_e = dtotal > 0 ? int64_t(dtotal) : e.total_vram;
         const int64_t kv_cap_e = int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells));
         kv_tier_reconcile_post_load_baseline(e, cfg, int64_t(dfree), total_vram_e, kv_cap_e);
-        const auto room = [&] {
-            return std::max<int64_t>(0, int64_t(dfree) - kv_tier_sync_entry_reserve(e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false));
+        const int64_t late = kv_tier_late_bytes(e.margin_off);
+        const auto room = [&] { // once the margin is given up, the bytes for the driver are free as well
+            return std::max<int64_t>(0, int64_t(dfree) + late - kv_tier_late_bytes(e.margin_off) - kv_tier_sync_entry_reserve(e, cfg, total_vram_e, kv_cap_e, /*sync_backend=*/false));
         };
         int64_t headroom = room();
 
@@ -1150,9 +1177,9 @@ bool llama_kv_tier_runtime::evaluate(
         }
 
         size_t dfree = 0, dtotal = 0;
-        llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal);
+        llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal, e.margin_off);
         if (free_vram_override_ != INT64_MIN) {
-            dfree = size_t(std::max<int64_t>(0, free_vram_override_));
+            dfree = size_t(std::max<int64_t>(0, free_vram_override_ - kv_tier_late_bytes(e.margin_off)));
         }
         // Preserve post-load steady baseline_free: do NOT ratchet baseline_free upward forever when
         // CACHELOAN / ub_fit_rows temporarily frees MoE cache or compute buffers!
@@ -1475,8 +1502,9 @@ bool llama_kv_tier_runtime::evaluate(
             if (clamped_need <= e.mapped_groups) {
                 return true;
             }
+            const int64_t late = kv_tier_late_bytes(e.margin_off);
             if (next_growth_bytes > headroom && kv_tier_drop_margin(e, cfg, e.total_vram, kv_cap_now)) { // host RAM veto, failed cutover
-                headroom = std::max<int64_t>(0, dfree_all - kv_tier_sync_entry_reserve(e, cfg, e.total_vram, kv_cap_now, /*sync_backend=*/false));
+                headroom = std::max<int64_t>(0, dfree_all + late - kv_tier_sync_entry_reserve(e, cfg, e.total_vram, kv_cap_now, /*sync_backend=*/false));
             }
             const uint32_t rec_cells = std::max<uint32_t>(1u, e.spec.record_cells);
             const bool relax_soft = (allow_soft_ceiling_override || e.soft_ceiling_relaxed) &&
@@ -1685,7 +1713,7 @@ bool llama_kv_tier_runtime::evaluate(
                     bool need_urgent = dec.urgent_evac || (n_sealed_records == 0);
                     if (!inplace && n_sealed_records > 0 && clamped_need > e.mapped_groups) {
                         size_t dfree2 = 0, dtotal2 = 0;
-                        llama_kv_tier_dev_memory(e.dev, &dfree2, &dtotal2);
+                        llama_kv_tier_dev_memory(e.dev, &dfree2, &dtotal2, e.margin_off);
                         const int64_t post_headroom = std::max<int64_t>(0, int64_t(dfree2) - dec.eff_reserve_bytes);
                         int64_t post_growth = next_growth_bytes;
                         llama_kv_tier_budget_est post_est{};
@@ -1831,7 +1859,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         // so synced_hard_reserve reflects true post-load headroom on tight cards!
         if (e.dev != nullptr && e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && e.mapped_groups <= e.boot_groups) {
             size_t dfree = 0, dtotal = 0;
-            llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal);
+            llama_kv_tier_dev_memory(e.dev, &dfree, &dtotal, e.margin_off);
             if (dtotal > 0) {
                 e.total_vram = int64_t(dtotal);
             }
@@ -1842,6 +1870,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         const auto margin_back = [&]() {
             if (e.margin_off) {
                 e.margin_off = false;
+                e.baseline_free = e.baseline_free < 0 ? e.baseline_free : std::max<int64_t>(0, e.baseline_free - kv_tier_late_bytes(false));
                 kv_tier_sync_entry_reserve(e, cfg, e.total_vram, int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)), /*sync_backend=*/true);
             }
         };
