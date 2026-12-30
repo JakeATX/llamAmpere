@@ -3306,6 +3306,8 @@ extern "C" {
     // op_params[4] bitmask flags for ggml_gated_delta_net
     #define GGML_GDN_FLAG_NO_RECORD 1
     #define GGML_GDN_FLAG_RING_FINAL 2 // fork: K=1 full state, use the destination row of a fused SET_ROWS
+    #define GGML_GDN_FLAG_OWN_ROWS   4 // fork: the input state comes from GET_ROWS of the state cache, and no sequence
+                                       // reads a row that the snapshots of ANOTHER sequence of the call are stored to
 
     // emit_mode 1 or 2 only: skip writing the K ingredient slots in the recurrence op (attention
     // output, final-state block and checkpoint block are unchanged) so an external recorder can

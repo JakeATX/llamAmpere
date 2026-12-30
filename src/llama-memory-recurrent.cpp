@@ -3731,6 +3731,22 @@ bool llama_memory_recurrent_context::get_rs_in_place() const {
     return true;
 }
 
+bool llama_memory_recurrent_context::get_rs_own_cells() const {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_GDN_STATE_READ_OWN"); // the backend's switch: without it nothing asks for the flag
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!on || is_full || mem->n_rs_seq == 0 || mem->gdn_replay || get_ubatch().n_seqs < 2 || mem->n < get_ubatch().n_seqs) {
+        return false;
+    }
+    for (uint32_t i = 0; i < get_ubatch().n_seqs; ++i) {
+        if (mem->cells[mem->head + i].src0 != (int32_t) (mem->head + i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 uint32_t llama_memory_recurrent_context::get_size() const {
     return mem->size;
 }

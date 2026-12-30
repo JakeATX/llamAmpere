@@ -879,6 +879,13 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+// the graph told the backend that no sequence reads the cell of another one (GGML_GDN_FLAG_OWN_ROWS): it has to be so
+void llm_graph_input_rs::check_own_cells(const llama_memory_recurrent_context * m, const int32_t * rows) const {
+    for (int64_t i = 0; rs_own_cells && i < s_copy_main->ne[0]; ++i) {
+        GGML_ASSERT(rows[i] >= 0 && (uint32_t) rows[i] % m->get_size() == m->get_head() + (uint32_t) i);
+    }
+}
+
 void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     // [FOLDAHEAD] counter only (flag-on graphs). Here, not in set_input: the hybrid inputs (llm_graph_input_mem_hybrid*,
     // e.g. the 27B) call fill_s_copy directly and never run llm_graph_input_rs::set_input, so their prefix-free verify
@@ -965,6 +972,7 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
             n_col_off = (uint32_t) rs_col_off->ne[0];
         }
         m->fill_conv_span(data, col_off, n_col_off);
+        check_own_cells(m, data);
         fill_s_copy_all(data);
         return;
     }
@@ -985,6 +993,7 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
         }
         m->fill_rs_ring(data, host_data(rs_wr), n_written > 0 ? rs_wr_conv_host.data() : nullptr,
                 host_data(rs_old_src), host_data(rs_old_dst));
+        check_own_cells(m, data);
         fill_s_copy_all(data);
         return;
     }
@@ -1001,6 +1010,7 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
             wr_p = (int32_t *) fast_s_wr->data;
         }
         m->fill_fast_ssm_verify(data, conv_p, wr_p);
+        check_own_cells(m, data);
         fill_s_copy_all(data);
         set_input_shift(m);
         return;
@@ -1011,6 +1021,7 @@ void llm_graph_input_rs::fill_s_copy(const llama_memory_recurrent_context * m) {
     for (int64_t i = 0; i < n_rs; ++i) {
         data[i] = m->s_copy((int) i);
     }
+    check_own_cells(m, data);
     fill_s_copy_all(data);
 
     if (rs_old_src != nullptr && rs_old_src->buffer) { // [TAG_RECURRENT_ROLLBACK_SHIFT] extra cells
@@ -1230,6 +1241,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
+    res &= rs_own_cells == mctx->get_rs_own_cells();
 
     // DRC phase 2: a nonzero (or changed) replay length needs a differently-shaped extra
     // reconstruction node in the graph, so it can't be satisfied by reusing existing topology --
@@ -2362,6 +2374,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rs_own_cells == mctx->get_recr()->get_rs_own_cells();
     res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
@@ -2415,6 +2428,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rs_own_cells == mctx->get_recr()->get_rs_own_cells();
     res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
@@ -2510,6 +2524,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rs_own_cells == mctx->get_recr()->get_rs_own_cells();
     res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
 
     // DRC phase 2: same guard as llm_graph_input_rs::can_reuse -- a changed replay length means a
@@ -2630,6 +2645,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         for (uint32_t i = 0; i < n_rs; ++i) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
+        inp_rs->check_own_cells(mctx->get_recr(), data);
         inp_rs->fill_s_copy_all(data); // [CONVGATHER]
     } else if (inp_rs->s_copy_all && inp_rs->s_copy_all->buffer) { // [CONVGATHER] all layers used build_rs_all
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy_all->buffer));
@@ -2810,6 +2826,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    res &= inp_rs->rs_own_cells == mctx->get_recr()->get_rs_own_cells();
     res &= inp_rs->keep_base == mctx->get_recr()->get_keep_base();
     res &= inp_rs->conv_span == mctx->get_recr()->get_conv_span();
     res &= inp_rs->fast_verify == mctx->get_recr()->get_fast_verify();
@@ -12750,6 +12767,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
     inp->rs_in_place = mctx_cur->get_rs_in_place();
+    inp->rs_own_cells = mctx_cur->get_rs_own_cells();
     inp->replay_len = mctx_cur->get_replay_len();
     inp->ckpt_span  = mctx_cur->get_ckpt_span();
     inp->s_stale    = mctx_cur->get_s_stale();

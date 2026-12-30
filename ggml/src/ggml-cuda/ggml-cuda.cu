@@ -10851,6 +10851,9 @@ static int ggml_cuda_try_gdn_cache_fusion(
 //    source row can be another sequence's snapshot row (find_slot cell swaps), and different blocks would race.
 //    With one sequence each thread reads its state elements before it writes the same elements of any snapshot
 //    row, so source row == snapshot row (a ring plane reused in place) is safe;
+//    [OWNROWS] the same holds for several sequences when the graph says that no sequence reads a row another one
+//    writes (GGML_GDN_FLAG_OWN_ROWS: every cell kept its place, only the rollback group differs). A block works on
+//    one sequence. GGML_CUDA_GDN_STATE_READ_OWN=1 (off until measured);
 //  - the gdn's own output (non-fused) and the fused snapshot rows never overlap the s_copy rows;
 //  - the node order is not rearranged by concurrent streams (GGML_CUDA_GRAPH_OPT): no plan is made then.
 // GGML_CUDA_GDN_STATE_READ=0 or GGML_CUDA_DISABLE_FUSION=1 turn it off.
@@ -10860,6 +10863,14 @@ static bool ggml_cuda_gdn_state_read_enabled() {
         return e == nullptr || atoi(e) != 0;
     }();
     return enabled;
+}
+
+static bool ggml_cuda_gdn_state_read_own() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_GDN_STATE_READ_OWN");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
 }
 
 static int32_t ggml_cuda_gdn_state_read_uses(const ggml_cgraph * cgraph, const ggml_tensor * t) {
@@ -11013,7 +11024,8 @@ static void ggml_cuda_gdn_state_read_plan(ggml_backend_cuda_context * cuda_ctx, 
         ggml_cuda_gated_delta_net_fused_cache fused_cache;
         const int cache_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, gi, fused_cache, cuda_ctx->device);
         if (cache_skip > 0) {
-            bool rows_conflict = n_seqs > 1;
+            const bool own_rows = ggml_cuda_gdn_state_read_own() && (gdn->op_params[4] & GGML_GDN_FLAG_OWN_ROWS) != 0;
+            bool rows_conflict = n_seqs > 1 && !own_rows;
             for (int k = 1; k <= cache_skip && !rows_conflict; ++k) {
                 const ggml_tensor * n = cgraph->nodes[gi + k];
                 if (ggml_cuda_is_view_or_noop(n)) {
@@ -11036,6 +11048,11 @@ static void ggml_cuda_gdn_state_read_plan(ggml_backend_cuda_context * cuda_ctx, 
             skip.assign(cgraph->n_nodes, 0);
         }
         skip[ri] = 1;
+        static std::atomic<bool> own_logged{false};
+        if (cache_skip > 0 && n_seqs > 1 && !own_logged.exchange(true)) {
+            GGML_LOG_WARN("[GDN_OWN_ROWS] recurrent states of %d sequences read from the cache, snapshots written there; "
+                          "GGML_CUDA_GDN_STATE_READ_OWN=0 turns it off\n", (int) n_seqs);
+        }
 
         ggml_backend_cuda_context::gdn_state_read_entry e;
         e.gdn        = gdn;

@@ -10786,6 +10786,7 @@ struct test_gated_delta_net_state_read : public test_case {
     const bool    kda;
     const int32_t emit_mode;
     const bool    expect_fusion;
+    const bool    own_rows;      // GGML_GDN_FLAG_OWN_ROWS; read in place only with GGML_CUDA_GDN_STATE_READ_OWN=1
 
     static constexpr int64_t n_cells = 4;   // cache rows per rollback plane
     static constexpr int64_t n_rows  = 20;  // 5 planes
@@ -10801,16 +10802,28 @@ struct test_gated_delta_net_state_read : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR10(head_count, head_size, n_seq_tokens, n_seqs, K, cache_write, clobber, kda, emit_mode, expect_fusion) +
+        return VARS_TO_STR11(head_count, head_size, n_seq_tokens, n_seqs, K, cache_write, clobber, kda, emit_mode,
+                             expect_fusion, own_rows) +
                ",src_rows=" + rows_str(src_rows) + ",dst_rows=" + rows_str(dst_rows);
     }
 
     test_gated_delta_net_state_read(int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs, int64_t K,
                                     int cache_write, std::vector<int32_t> src_rows, std::vector<int32_t> dst_rows,
-                                    bool clobber = false, bool kda = false, int32_t emit_mode = 0, bool expect_fusion = true)
+                                    bool clobber = false, bool kda = false, int32_t emit_mode = 0, bool expect_fusion = true,
+                                    bool own_rows = false)
         : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), K(K),
           cache_write(cache_write), src_rows(std::move(src_rows)), dst_rows(std::move(dst_rows)),
-          clobber(clobber), kda(kda), emit_mode(emit_mode), expect_fusion(expect_fusion) {}
+          clobber(clobber), kda(kda), emit_mode(emit_mode), expect_fusion(expect_fusion && (!own_rows || own_on())),
+          own_rows(own_rows) {
+        for (size_t i = 0; own_rows && i < this->dst_rows.size(); ++i) { // the promise of the flag
+            GGML_ASSERT((this->dst_rows[i] - this->src_rows[i % n_seqs]) % n_cells == 0);
+        }
+    }
+
+    static bool own_on() {
+        const char * e = getenv("GGML_CUDA_GDN_STATE_READ_OWN");
+        return e != nullptr && atoi(e) != 0;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const ggml_type type = GGML_TYPE_F32;
@@ -10857,6 +10870,9 @@ struct test_gated_delta_net_state_read : public test_case {
 
         ggml_tensor * gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, state, K, emit_mode);
         ggml_set_name(gdn, "gdn_out");
+        if (own_rows) {
+            gdn->op_params[4] |= GGML_GDN_FLAG_OWN_ROWS;
+        }
 
         if (cache_write == CW_NONE) {
             check_nodes.push_back(gdn);
@@ -57423,6 +57439,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new t(4, 64, 4, 1, 4, t::CW_NONE, { 3 }, {}, false, false, 1));
         test_cases.emplace_back(new t(4, 128, 65, 2, 4, t::CW_NONE, { 3, 0 }, {}, false, false, 1));
         test_cases.emplace_back(new t(4, 128, 65, 2, 4, t::CW_NONE, { 3, 0 }, {}, false, false, 2));
+        // several sequences, each in its own cell but on a rollback plane of its own, snapshots stored in the cache:
+        // ring with a base per sequence (the last snapshot of some lands on the source row), static planes, a head
+        // behind cell 0, one token, more tokens than snapshots, the chunked and the tensor core prompt kernels
+        const auto own = [&](int64_t H, int64_t S, int64_t T, int64_t n, int64_t K, int cw,
+                             std::vector<int32_t> src, std::vector<int32_t> dst) {
+            test_cases.emplace_back(new t(H, S, T, n, K, cw, std::move(src), std::move(dst), false, false, 0, true, true));
+        };
+        own(4,  128, 4,   4, 4, t::CW_SET_ROWS, { 4, 9, 2, 15 }, { 8, 13, 6, 19,  12, 17, 10, 3,  16, 1, 14, 7,  0, 9, 2, 11 });
+        own(16, 128, 4,   4, 4, t::CW_CPY,      { 8, 1, 14, 7 }, { 0 });
+        own(4,  128, 3,   3, 5, t::CW_SET_ROWS, { 5, 10, 3 },    { 5, 14, 7,  9, 18, 11,  13, 2, 15 });
+        own(4,  128, 2,   3, 5, t::CW_CPY,      { 17, 2, 7 },    { 1 });
+        own(4,  128, 1,   4, 1, t::CW_CPY,      { 0, 1, 2, 3 },  { 0 });
+        own(4,  128, 1,   2, 4, t::CW_SET_ROWS, { 6, 15 },       { 10, 15 });
+        own(4,  128, 7,   4, 5, t::CW_CPY,      { 12, 13, 2, 7 }, { 0 });
+        own(4,  128, 66,  4, 4, t::CW_CPY,      { 4, 9, 14, 3 }, { 0 });
+        own(4,  128, 512, 2, 1, t::CW_CPY,      { 1, 2 },        { 1 });
+        own(4,  32,  2,   2, 2, t::CW_SET_ROWS, { 3, 4 },        { 7, 8, 11, 12 });
     }
 
     // [#110] conv ring read in place (GGML_VL_SF_CONVRING=1 folds CONCAT + windows into the ssm_conv on CUDA).
