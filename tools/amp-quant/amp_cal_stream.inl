@@ -1630,6 +1630,53 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             }
         }
         cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+#ifdef GGML_USE_CUDA
+        if (cb_ctx.use_cuda && cb_ctx.cuda_ctx && cb_ctx.cuda_ctx->is_ready()) {
+            bool nonfinite = false;
+            uint64_t gate_nf = 0, diag_bad = 0;
+            if (!cb_ctx.cuda_ctx->flush_gpu_acc(/*release=*/true, &nonfinite, &gate_nf, &diag_bad) || nonfinite) {
+                llama_free(lctx);
+                stager.release();
+                llama_model_free(model);
+                sum.error_msg = nonfinite
+                    ? ("non-finite Hessian value detected on GPU in stream layer " + std::to_string(il))
+                    : ("GPU accumulator flush failed in stream layer " + std::to_string(il));
+                return sum;
+            }
+            if (diag_bad > 0) {
+                fprintf(stderr, "[llama-amp-cal] WARN: skipped %llu non-finite activation row(s) on GPU in stream layer %d\n",
+                        (unsigned long long) diag_bad, (int) il);
+                const uint64_t bad_limit = std::max<uint64_t>(64u, total_toks / 100u);
+                if (diag_bad > bad_limit) {
+                    llama_free(lctx);
+                    stager.release();
+                    llama_model_free(model);
+                    sum.error_msg = "non-finite activation rows on GPU exceeded threshold in stream layer " + std::to_string(il);
+                    return sum;
+                }
+            }
+            for (uint32_t gid : layer_gids[(size_t) il]) {
+                const auto & g = cb_ctx.groups[gid];
+                bool bad = false;
+                for (double dv : g.diag_f64) { if (!std::isfinite(dv)) { bad = true; break; } }
+                if (!bad && !g.shared_triu_f64.empty()) {
+                    size_t pos = 0;
+                    for (int64_t r = 0; r < g.K; ++r) {
+                        if (!std::isfinite(g.shared_triu_f64[pos])) { bad = true; break; }
+                        pos += (size_t) (g.K - r);
+                    }
+                }
+                if (bad) {
+                    llama_free(lctx);
+                    stager.release();
+                    llama_model_free(model);
+                    sum.error_msg = "non-finite Hessian diagonal detected after GPU flush on '" + g.rep_name + "'";
+                    return sum;
+                }
+            }
+            cb_ctx.gpu_acc_dirty_groups = false;
+        }
+#endif
         if (!hstore.flush_write(&err)) {
             llama_free(lctx);
             stager.release();
@@ -1785,6 +1832,27 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             cb_ctx.cur_batch_out_sqrt_w = nullptr;
         }
         cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+#ifdef GGML_USE_CUDA
+        if (cb_ctx.use_cuda && cb_ctx.cuda_ctx && cb_ctx.cuda_ctx->is_ready()) {
+            bool nonfinite = false;
+            uint64_t gate_nf = 0, diag_bad = 0;
+            if (!cb_ctx.cuda_ctx->flush_gpu_acc(/*release=*/true, &nonfinite, &gate_nf, &diag_bad) || nonfinite) {
+                hstore.close_files();
+                llama_free(lctx_h);
+                stager.release();
+                llama_model_free(model);
+                sum.error_msg = nonfinite
+                    ? "non-finite Hessian value detected on GPU in stream HEAD pass"
+                    : "GPU accumulator flush failed in stream HEAD pass";
+                return sum;
+            }
+            if (diag_bad > 0) {
+                fprintf(stderr, "[llama-amp-cal] WARN: skipped %llu non-finite dense diag-only row(s) on GPU in stream HEAD pass\n",
+                        (unsigned long long) diag_bad);
+            }
+            cb_ctx.gpu_acc_dirty_groups = false;
+        }
+#endif
         hstore.close_files();
         llama_free(lctx_h);
         if (ckpt_on) {
