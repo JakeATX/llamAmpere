@@ -229,10 +229,16 @@ void llama_kv_tier_get_host_short(int64_t * need, int64_t * have) {
     *have = g_kv_tier_host_have.load(std::memory_order_acquire);
 }
 
+static bool kv_tier_margin_env() {
+    static const bool on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+
 static int64_t kv_tier_keep_extra(ggml_backend_dev_t dev, int64_t total_vram) {
     static const bool own = [] { const char * e = std::getenv("LLAMA_KV_TIER_RESERVE_MIB"); return e != nullptr && *e; }();
     const auto & cfg = llama_kv_tier_cfg();
-    return own ? 0 : llama_kv_tier_keep_extra(kv_tier_keep_free(dev), cfg.reserve_mib << 20, total_vram, cfg.headless);
+    return own ? 0 : llama_kv_tier_keep_extra(kv_tier_keep_free(dev), cfg.reserve_mib << 20, total_vram, cfg.headless) +
+            (kv_tier_margin_env() ? int64_t(LLAMA_LATE_DRIVER_BYTES) : 0);
 }
 
 void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total) {
@@ -506,7 +512,7 @@ void llama_kv_tier_set_test_margin(int on) {
 
 // the reserve this cache keeps at least (llama_kv_tier_margin_floor), 0 = LLAMA_FIT_CACHE_MARGIN is off
 static int64_t kv_tier_entry_keep(const llama_kv_tier_runtime::entry & e, const llama_kv_tier_config & cfg, int64_t kv_cap_cells) {
-    static const bool env_on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
+    const bool env_on = kv_tier_margin_env();
     const int test = g_kv_tier_test_margin.load(std::memory_order_acquire);
     if (!(test >= 0 ? test != 0 : env_on) || e.margin_off) {
         return 0;
