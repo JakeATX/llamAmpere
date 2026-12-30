@@ -1619,6 +1619,7 @@ struct ggml_backend_sched {
     struct ggml_backend_sched_split * splits;
     int n_splits;
     int splits_capacity;
+    size_t graph_cache_min_sent[GGML_SCHED_MAX_BACKENDS];
 
     // pipeline parallelism support
     int n_copies;
@@ -3686,6 +3687,55 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // set ids for all splits
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
+    }
+
+    // Spilled MoE and hybrid CPU/GPU graphs split into one GPU segment per MoE layer
+    // (30-64+ segments per forward pass across decode/verify batch shapes). Raise the
+    // CUDA graph LRU cache floor so per-segment graphs stay resident
+    // instead of thrashing the default 64-entry cap (explicit GGML_CUDA_GRAPH_MAX still wins).
+    // GGML_SCHED_GRAPH_CACHE_FLOOR=1 (default off: the kept graphs take card memory that small cards planned for the cache).
+    static const bool graph_cache_floor = [] {
+        const char * e = getenv("GGML_SCHED_GRAPH_CACHE_FLOOR");
+        return e != NULL && atoi(e) != 0;
+    }();
+    if (graph_cache_floor && sched->n_splits > 1) {
+        int n_be_splits[GGML_SCHED_MAX_BACKENDS] = {};
+        for (int i = 0; i < sched->n_splits; ++i) {
+            const int bid = sched->splits[i].backend_id;
+            if (bid >= 0 && bid < sched->n_backends) {
+                n_be_splits[bid]++;
+            }
+        }
+        typedef void (*set_graph_cache_min_t)(ggml_backend_t, size_t);
+        for (int b = 0; b < sched->n_backends; ++b) {
+            if (n_be_splits[b] <= 1) {
+                continue;
+            }
+            ggml_backend_t be = sched->backends[b];
+            ggml_backend_dev_t dev = be ? ggml_backend_get_device(be) : NULL;
+            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            const size_t free_mib = total_b > 0 ? (free_b >> 20) : 8192;
+            const size_t ns = (size_t) n_be_splits[b];
+            const size_t want_graphs =
+                    (free_mib < 4096) ? std::min<size_t>(256, std::max<size_t>(192, 2 * ns)) :
+                                        std::min<size_t>(1024, std::max<size_t>(256, 4 * ns));
+            if (want_graphs > sched->graph_cache_min_sent[b]) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                if (reg != NULL) {
+                    auto fn = (set_graph_cache_min_t) ggml_backend_reg_get_proc_address(
+                        reg, "ggml_backend_cuda_set_graph_cache_min");
+                    if (fn != NULL) {
+                        fn(be, want_graphs);
+                    }
+                }
+                sched->graph_cache_min_sent[b] = want_graphs;
+                GGML_LOG_INFO("%s: GGML_SCHED_GRAPH_CACHE_FLOOR=1: %s keeps up to %zu CUDA graphs (%zu parts per pass)\n", __func__, ggml_backend_name(be), want_graphs, ns);
+            }
+        }
     }
 }
 
