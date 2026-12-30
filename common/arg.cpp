@@ -5379,7 +5379,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     {
         common_arg decensor_opt(
-            {"--auto-decensor", "--decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
+            {"--decensor", "--auto-decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
             "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)\n"
             "note: PATH.gguf and hf:REPO:FILE can also be a GLP file",
             [](common_params & params, const std::string & value) {
@@ -5396,7 +5396,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         add_opt(decensor_opt.set_env("LLAMA_ARG_DECENSOR"));
     }
     add_opt(common_arg(
-        {"--auto-decensor-dir", "--decensor-dir"}, "DIR",
+        {"--decensor-dir", "--auto-decensor-dir"}, "DIR",
         "directory for cached --decensor maps (default: platform cache dir or LLAMA_DECENSOR_CACHE)",
         [](common_params & params, const std::string & value) {
             params.decensor_dir = value;
@@ -5410,7 +5410,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_DECENSOR_REPO"));
     add_opt(common_arg(
-        {"--auto-decensor-strength", "--decensor-strength"}, "SCALE",
+        {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
         "linear projection strength for --decensor (default: 1.0, or the strength stored in a GLP file)",
         [](common_params & params, const std::string & value) {
             char * end = nullptr;

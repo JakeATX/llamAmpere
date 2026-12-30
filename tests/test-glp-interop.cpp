@@ -1323,11 +1323,11 @@ static void test_presets() {
     CHECK(m6.decensor_spec == "/path/to/glp.gguf" && !m6.decensor_strength_explicit, "m6 uses the strength of the file");
     CHECK(parse_preset(presets.at("m7")).decensor_spec.empty(), "m7");
 
-    // canonical option names
+    // written with the last name of an option, the longer one
     const std::vector<std::string> args = presets.at("m3").to_args("llama-server");
-    CHECK(std::count(args.begin(), args.end(), "--decensor") == 1 && std::count(args.begin(), args.end(), "--decensor-strength") == 1, "to_args uses the canonical names");
+    CHECK(std::count(args.begin(), args.end(), "--auto-decensor") == 1 && std::count(args.begin(), args.end(), "--auto-decensor-strength") == 1, "to_args uses the last name");
     const std::string text = presets.at("m3").to_ini();
-    CHECK(text.find("\ndecensor = /path/to/vec.gguf\n") != std::string::npos && text.find("\ndecensor-strength = 1.35\n") != std::string::npos, "to_ini uses the canonical names");
+    CHECK(text.find("\nauto-decensor = /path/to/vec.gguf\n") != std::string::npos && text.find("\nauto-decensor-strength = 1.35\n") != std::string::npos, "to_ini uses the last name");
 
     // an empty value that did not come from an INI file
     common_preset empty;
