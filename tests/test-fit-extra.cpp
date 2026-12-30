@@ -1517,8 +1517,9 @@ static void test_vram_fit_floor() {
         expect(params.fit_params_target[0] == 1024 * MiB, "automatic resolution does not overwrite the request reused by a later model load");
         for (const char * covered : {"", "960", "-1"}) { // -1: the start counts the whole cache of several users (LLAMA_FIT_COUNT_GROWTH=2)
             common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", covered);
-            const size_t several = covered[0] == '-' && floor == 300 * MiB ? 692 * MiB : 1024 * MiB;
-            expect(common_fit_vram_targets(params, floor, 2)[0] == several, "several users: 1,024 MiB, or 692 with the whole cache counted and no screen");
+            const bool whole = covered[0] == '-' && floor == 300 * MiB;
+            expect(common_fit_vram_targets(params, floor, 2)[0] == (whole ? 788 : 1024) * MiB, "two users: 1,024 MiB, or 788 with the whole cache counted and no screen");
+            expect(common_fit_vram_targets(params, floor, 4)[0] == (whole ? 884 : 1024) * MiB, "four users: 1,024 MiB, or 884 with the whole cache counted and no screen");
             expect(common_fit_vram_targets(params, floor)[0] == margin, "one user keeps the automatic margin");
         }
         common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "");

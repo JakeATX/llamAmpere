@@ -239,11 +239,11 @@ std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t
     if (n_seq_max > 1) {
         // 4u x64K SJ fit with 465 MiB left and peaked at 23,848 MiB. T88-ASYM-4U100K-24ink/u4.d100k.B.p1 fit with 529 MiB left and peaked at 23,765 MiB.
         // Leave at least 1024 MiB per device to target a peak at or below 23,552 MiB on a 24 GiB card.
-        // LLAMA_FIT_COUNT_GROWTH=2: the whole cache is counted and taken at the start. After it come only the scratch of the kernels and the
-        // driver's own (120 MiB measured with two users of a 27B, 200 in the rows above), so 192 MiB beside the line of a card without a screen do.
+        // LLAMA_FIT_COUNT_GROWTH=2: the whole cache is counted and taken at the start. What comes after the fit, beside the line of a card without
+        // a screen: 27B on an RTX 3090, all slots filled: 236 MiB with two users, 304 with four (about 55 of them during the start).
         const char * covered = std::getenv("LLAMA_FIT_COUNT_COVERED_MIB");
         if (covered != nullptr && std::atoi(covered) < 0 && floor <= common_fit_vram_floor(false)) {
-            const size_t whole = (size_t(500) + 192) << 20;
+            const size_t whole = (size_t(500) + 192 + 48*size_t(n_seq_max)) << 20;
             for (size_t & target : targets) {
                 target = target == stock_margin ? whole : std::max(target, whole);
             }

@@ -361,10 +361,11 @@ static inline size_t llama_kv_tier_fit_bytes(size_t boot_bytes, size_t least_byt
     if (covered_bytes == 0) {
         return std::max(boot_bytes, least_bytes);
     }
-    // about 50 MiB of the free memory go to the start itself, where no buffer of the fit shows them: the metadata covers that where it is larger
-    const size_t start = size_t(64) << 20;
+    // about 50 MiB of the free memory go to the start itself, where no buffer of the fit shows them, and 110 to 120 to the first prompt (27B,
+    // 9,871 MiB). Before the cache takes its line both are gone: the metadata covers them where it is larger
+    const size_t start = size_t(64) << 20, first = size_t(192) << 20;
     const size_t need  = std::max(boot_bytes, std::min(full_bytes, least_bytes + start));
-    const size_t begin = boot_bytes + std::max(meta_bytes, start) + line_bytes;
+    const size_t begin = boot_bytes + std::max(meta_bytes, first) + line_bytes;
     return begin <= covered_bytes ? need : std::max(need, std::min(full_bytes, begin - covered_bytes));
 }
 

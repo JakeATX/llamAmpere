@@ -138,7 +138,7 @@ static void test_least_bytes() {
     }
     CHECK(llama_kv_tier_fit_bytes(boot, big, table, 756 * MiB, 0, 4 * full) == big); // -c: only the cells
     CHECK(llama_kv_tier_fit_bytes(boot, 0, 0, 0, 0, full) == boot);
-    CHECK(628 * MiB + llama_kv_tier_fit_bytes(boot, 0, 8 * MiB, 756 * MiB, 628 * MiB, full) - boot == (756 + 64) * MiB); // little metadata
+    CHECK(628 * MiB + llama_kv_tier_fit_bytes(boot, 0, 8 * MiB, 756 * MiB, 628 * MiB, full) - boot == (756 + 192) * MiB); // little metadata: the start and the first prompt
     // --fit-target 2,048 without a screen: the cache never sees the 1,548 MiB beyond its reserve, they are part of its line
     const size_t extra = llama_kv_tier_keep_extra(2048 * MiB, 500 * MiB, 24126 * MiB, true);
     CHECK(extra > 0 && (2048 - 64) * MiB + llama_kv_tier_fit_bytes(boot, 0, table, 756 * MiB + extra, (2048 - 64) * MiB, 4 * full) - boot >= 756 * MiB + extra + table);
