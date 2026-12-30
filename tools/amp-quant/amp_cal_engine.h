@@ -96,11 +96,11 @@ struct AmpCalOptions {
     int64_t        probe_tokens    = 4096;    // Probe sequence tokens (e.g. 16 x 256 across domains)
     int32_t     probe_chunk     = 256;     // Tokens per probe chunk
     int32_t     probe_long_ctx  = 2048;    // Continuous probe window from a single document
-    double      probe_long_frac = 0.0;     // Share of scored positions drawn from the long window
+    double      probe_long_frac = 0.25;    // Share of scored positions drawn from the long window (default 0.25; 0 = off)
     int32_t     probe_stride    = 4;       // Score every N-th position in probe
     int64_t     probe_max_positions = 512; // Max scored probe positions (default 512; liftable up to RAM budget)
     double      probe_rel_mse   = 0.015;   // Reference noise level (~3.5-bit) for sensitivity probe
-    double      probe_diff_mult = 0.0;     // > 1: differenced probe. Each tensor is probed at probe_rel_mse and at mult x probe_rel_mse
+    double      probe_diff_mult = 10.0;    // > 1: differenced probe (default 10.0; 0 = off). Each tensor is probed at probe_rel_mse and at mult x probe_rel_mse
                                            // (same noise direction) and the recorded delta is the slope times probe_rel_mse. This cancels
                                            // the KLD floor that rounding in the forward pass adds to any perturbation (activations rounded
                                            // to bf16/q8 for the matmul, quantized KV): that floor is the same at both strengths.
