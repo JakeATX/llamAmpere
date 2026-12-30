@@ -4632,6 +4632,19 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         if (b == nullptr && tagged_auto && tag == nullptr && !ink32k && auto_size == 0) {
             b = llama_mtp_vocab_builtin_find_tagged(fp, n_vocab, arch, nullptr, n_hot);
         }
+        // a model without a list of its own takes the one of its tokenizer: which tokens are common depends on the text, not on
+        // the architecture. The target still scores the full head. LLAMA_DRAFT_LIST_TOKENIZER=1; 0 (default until measured) = the full head
+        static const bool by_tokenizer = [] {
+            const char * e = getenv("LLAMA_DRAFT_LIST_TOKENIZER");
+            return e != nullptr && atoi(e) == 1 && !ggml_defaults_legacy();
+        }();
+        if (b == nullptr && by_tokenizer && tag == nullptr && !ink32k && auto_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            b = llama_mtp_vocab_builtin_find_tokenizer(fp, n_vocab, n_hot);
+            if (b != nullptr) {
+                LLAMA_LOG_WARN("%s: [DRAFT_LIST_TOKENIZER] arch %s has no draft vocabulary of its own and takes %s of the same tokenizer, "
+                        "the last %d ids follow the chat; LLAMA_DRAFT_LIST_TOKENIZER=0 = the full head\n", __func__, arch, b->name, n_hot);
+            }
+        }
         if (b == nullptr && tag != nullptr) {
             LLAMA_LOG_WARN("%s: draft vocabulary '%s': no built-in list tagged '%s' for this tokenizer (fingerprint %016" PRIx64
                     ", %lld tokens, arch %s; tags are case-sensitive), the draft scores the full head\n",
