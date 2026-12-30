@@ -2407,9 +2407,9 @@ std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::s
         return out;
     };
 
-    std::vector<AmpCalibDocSplit> docs = split_on_delims(text, { "<|endoftext|>", "\n\n\n" });
+    std::vector<AmpCalibDocSplit> docs = split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n\n" });
     if (split_paragraphs && docs.size() < 8u && text.size() >= 8192u) {
-        std::vector<AmpCalibDocSplit> dash_docs = split_on_delims(text, { "<|endoftext|>", "\n\n---\n\n", "\n\n\n" });
+        std::vector<AmpCalibDocSplit> dash_docs = split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n---\n\n", "\n\n\n" });
         if (dash_docs.size() > docs.size()) {
             docs = std::move(dash_docs);
         }
@@ -3686,17 +3686,45 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         printf("[llama-amp-cal] Custom corpus split into %zu short + %zu deep doc(s), %zu tokens (parse_special=true, controls preserved)\n",
                short_docs.size(), deep_docs.size(), tokens.size());
         fflush(stdout);
-        // Fail fast: a --tokens request larger than the corpus (in THIS model's tokenizer) can only be met with repeated text, which the
-        // end-of-run evidence check rejects. Say so at the start, not after the whole run (a 1M-token run was lost this way on 12-18).
-        if (!opts.legacy_mix && opts.reuse_hess_path.empty() && (int64_t) tokens.size() < opts.n_tokens) {
-            const std::string why = "requested --tokens " + std::to_string((long long) opts.n_tokens) + " but the calibration corpus holds only " +
-                std::to_string(tokens.size()) + " tokens in this model's tokenizer: the run would contain repeats of the same text";
-            if (opts.allow_degraded_cal) {
-                printf("[llama-amp-cal] WARNING --allow-degraded-cal: %s\n", why.c_str());
-            } else {
-                llama_model_free(model);
-                sum.error_msg = why + " (lower --tokens to at most " + std::to_string(tokens.size()) + ", or pass --allow-degraded-cal)";
-                return sum;
+        // Fail fast: check BOTH total corpus tokens AND per-pool (short vs deep) capacity against targets.
+        // Checking total tokens alone missed corpora with enough deep docs but too few short tokens, causing
+        // hours of repeated Pass-1A tokens and checkpoint writes before failing at the end-of-run check.
+        if (!opts.legacy_mix && opts.reuse_hess_path.empty()) {
+            const int64_t est_deep_target = (want_deep && !deep_docs.empty())
+                ? (int64_t) std::llround((double) opts.n_tokens * recipe.frac_deep_100k)
+                : 0LL;
+            const int64_t est_short_target = std::max<int64_t>(0, opts.n_tokens - est_deep_target);
+            int64_t short_toks = 0;
+            for (const auto & sd : short_docs) short_toks += (int64_t) sd.size();
+            int64_t deep_toks_avail = 0;
+            for (const auto & dd : deep_docs) deep_toks_avail += (int64_t) dd.size();
+            std::string why;
+            if ((int64_t) tokens.size() < opts.n_tokens) {
+                why = "requested --tokens " + std::to_string((long long) opts.n_tokens) +
+                      " but the calibration corpus holds only " + std::to_string(tokens.size()) +
+                      " tokens in this model's tokenizer: the run would contain repeats of the same text";
+            } else if (!pools_share_source && est_short_target > 0 && short_toks < est_short_target) {
+                why = "Pass-1A short/medium pool has only " + std::to_string((long long) short_toks) +
+                      " tokens across " + std::to_string(short_docs.size()) +
+                      " doc(s) for target " + std::to_string((long long) est_short_target) +
+                      " tokens (total corpus=" + std::to_string(tokens.size()) +
+                      ", deep_docs=" + std::to_string(deep_docs.size()) +
+                      " / " + std::to_string((long long) deep_toks_avail) +
+                      " toks): Pass-1A would repeat short docs before failing at end-of-run";
+            } else if (!pools_share_source && est_deep_target > 0 && deep_toks_avail < est_deep_target) {
+                why = "Pass-1B deep pool has only " + std::to_string((long long) deep_toks_avail) +
+                      " tokens across " + std::to_string(deep_docs.size()) +
+                      " doc(s) for target " + std::to_string((long long) est_deep_target) +
+                      " tokens: Pass-1B would repeat deep docs";
+            }
+            if (!why.empty()) {
+                if (opts.allow_degraded_cal) {
+                    printf("[llama-amp-cal] WARNING --allow-degraded-cal: %s\n", why.c_str());
+                } else {
+                    llama_model_free(model);
+                    sum.error_msg = why + " (lower --tokens, fix document delimiters, or pass --allow-degraded-cal)";
+                    return sum;
+                }
             }
         }
     } else {

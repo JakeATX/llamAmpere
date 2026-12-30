@@ -606,6 +606,28 @@ __global__ void amp_q8_0_to_f32_kernel(const uint8_t * __restrict__ src, float *
     dst[idx] = d * (float) q;
 }
 
+// GGML_TYPE_MXFP4: 32 elements per block, 17 bytes = [uint8_t e8m0 scale][uint8_t qs[16]]
+// Matches dequantize_mxfp4() in ggml-cuda/dequantize.cuh bit-for-bit:
+// elements 0..15 read low nibble, elements 16..31 read high nibble, scaled by 0.5 * e8m0(e).
+static __device__ __constant__ const int8_t amp_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+__global__ void amp_mxfp4_to_f32_kernel(const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t n_blocks) {
+    const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    const int64_t b = idx >> 5;
+    if (b >= n_blocks) return;
+    const int j = (int) (idx & 31);
+    const uint8_t * blk = src + (size_t) b * 17u;
+    const uint8_t e = blk[0];
+    const uint32_t e_bits = (e == 0u) ? 0x00400000u : ((uint32_t) e << 23);
+    float d = 0.0f;
+    memcpy(&d, &e_bits, sizeof(float));
+    const uint8_t packed = blk[1 + (j & 15)];
+    const uint8_t nib = (j < 16) ? (packed & 0x0fu) : (packed >> 4);
+    dst[idx] = d * (float) amp_kvalues_mxfp4[nib] * 0.5f;
+}
+
 __global__ void amp_scale_cols_f32_kernel(float * __restrict__ A, const float * __restrict__ mul, int64_t T, int64_t M) {
     const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
     if (idx >= T * M) return;
@@ -1145,6 +1167,13 @@ static bool launch_gpu_dequant_rows_to_f32(
         const int64_t row_blks = K / 32;
         const uint8_t * src = reinterpret_cast<const uint8_t *>(dev_w_ptr) + (size_t) row_start * (size_t) row_blks * 34u;
         amp_q8_0_to_f32_kernel<<<blocks, threads>>>(src, d_out, n_rows * row_blks);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (ggml_type_id == GGML_TYPE_MXFP4) {
+        if ((K % 32) != 0) return false;
+        const int64_t row_blks = K / 32;
+        const uint8_t * src = reinterpret_cast<const uint8_t *>(dev_w_ptr) + (size_t) row_start * (size_t) row_blks * 17u;
+        amp_mxfp4_to_f32_kernel<<<blocks, threads>>>(src, d_out, n_rows * row_blks);
         return cudaGetLastError() == cudaSuccess;
     }
     if (ai4_v3_is_slab16_decode_type(wt) || wt == GGML_TYPE_S4G64 || ggml_is_aitvl(wt)) {
@@ -1800,6 +1829,7 @@ static bool is_supported_direct_bwd_type(int ggml_type_id) {
     const ggml_type wt = (ggml_type) ggml_type_id;
     return ggml_type_id == GGML_TYPE_Q8_0 || ggml_type_id == GGML_TYPE_F16 ||
            ggml_type_id == GGML_TYPE_BF16 || ggml_type_id == GGML_TYPE_F32 ||
+           ggml_type_id == GGML_TYPE_MXFP4 ||
            ggml_type_id == GGML_TYPE_S4G64 ||
            ai4_v3_is_slab16_decode_type(wt) ||
            ggml_is_aitvl(wt);
