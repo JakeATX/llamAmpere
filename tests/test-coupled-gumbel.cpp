@@ -336,7 +336,7 @@ void test_layout() {
     prm.cost = &flat;
     CHECK(common_spec_coupled_build(lat, 3, prm).size() == 32);
     prm.cost  = &steep;
-    prm.round = 32; // scheduled exploration opens one more block
+    prm.round = (uint64_t) common_spec_xtree_get_cfg().explore / 2; // scheduled exploration opens one more block
     CHECK(common_spec_coupled_build(lat, 3, prm).size() == 16);
 }
 
