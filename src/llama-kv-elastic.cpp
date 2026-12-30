@@ -15,6 +15,7 @@
 #include "llama-vram-ledger.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -31,6 +32,32 @@ static void * elastic_proc(ggml_backend_buffer_t buf, const char * name) {
 
 // fork (ELASTICMEM): true when the fit (or user) set a runtime keep line (LLAMA_ELASTIC_KV_KEEP_MIB).
 static bool elastic_has_keep_env() { const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB"); return e != nullptr && e[0] != '\0'; }
+
+// LLAMA_ELASTIC_KV_SOFT_FLOOR=0: the --fit-target margin is never used for KV growth (the call fails instead).
+static size_t elastic_soft_floor(size_t fit_floor, size_t min_keep) {
+    static const bool on = [] { const char * e = getenv("LLAMA_ELASTIC_KV_SOFT_FLOOR"); return !(e && strcmp(e, "0") == 0); }();
+    return llama_kv_elastic_soft_floor(fit_floor, min_keep, llama_vram_ledger::keep_margin_bytes(),
+            LLAMA_KV_ELASTIC_HARD_FLOOR_MIB << 20, on);
+}
+
+static void elastic_warn_soft_floor(size_t fit_floor, size_t soft) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        LLAMA_LOG_WARN("[ELASTICKV] VRAM is short: the KV cache grows into the --fit-target margin of %zu MiB, down to %zu MiB free "
+                "(LLAMA_ELASTIC_KV_SOFT_FLOOR=0 fails the request instead)\n", fit_floor >> 20, soft >> 20);
+    }
+}
+
+// The indexer's last try, below the margin. `fit` maps the cells.
+template <typename F>
+static bool elastic_idx_below_floor(ggml_backend_dev_t dev, size_t fit_floor, size_t min_keep, size_t need, size_t cushion, F fit) {
+    const size_t soft = elastic_soft_floor(fit_floor, min_keep);
+    if (soft >= min_keep || !llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(dev), soft, soft, need, cushion) || !fit()) {
+        return false;
+    }
+    elastic_warn_soft_floor(fit_floor, soft);
+    return true;
+}
 
 // fork (ELASTICMEM): read LLAMA_ELASTIC_KV_MU_PCT dynamically (default 80) so fit step-down propagates to boot.
 static long elastic_mu_pct_env() {
@@ -646,17 +673,16 @@ bool llama_kv_cache::elastic_idx_sync(const slot_info * active_sinfo, bool allow
         auto fits_cap = [&]() {
             return llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(dev), fit_floor, min_keep, need, cushion);
         };
-        if (!(fits_cap() && elastic_idx_fit_cells(want, false))) {
-            if (mr) {
-                const size_t f1 = llama_vram_ledger::dev_free(dev);
-                const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
-                mr(dev, ask);
-                if (!(fits_cap() && elastic_idx_fit_cells(want, false))) {
-                    return false;
-                }
-            } else {
-                return false;
-            }
+        bool ok = fits_cap() && elastic_idx_fit_cells(want, false);
+        if (!ok && mr) {
+            const size_t f1 = llama_vram_ledger::dev_free(dev);
+            const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
+            mr(dev, ask);
+            ok = fits_cap() && elastic_idx_fit_cells(want, false);
+        }
+        if (!ok && !elastic_idx_below_floor(dev, fit_floor, min_keep, need, cushion,
+                [&]() { return elastic_idx_fit_cells(want, false); })) {
+            return false;
         }
     }
     if (allow_unmap) {
@@ -694,15 +720,15 @@ bool llama_kv_cache::elastic_idx_ensure_stream_cells(uint32_t strm, uint32_t n_c
         auto fits_cap = [&]() {
             return llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(dev), fit_floor, min_keep, need, cushion);
         };
-        if (!(fits_cap() && elastic_idx_fit_cells(want, false))) {
-            if (mr) {
-                const size_t f1 = llama_vram_ledger::dev_free(dev);
-                const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
-                mr(dev, ask);
-                return fits_cap() && elastic_idx_fit_cells(want, false);
-            }
-            return false;
+        bool ok = fits_cap() && elastic_idx_fit_cells(want, false);
+        if (!ok && mr) {
+            const size_t f1 = llama_vram_ledger::dev_free(dev);
+            const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
+            mr(dev, ask);
+            ok = fits_cap() && elastic_idx_fit_cells(want, false);
         }
+        return ok || elastic_idx_below_floor(dev, fit_floor, min_keep, need, cushion,
+                [&]() { return elastic_idx_fit_cells(want, false); });
     }
     return true;
 }
@@ -1150,6 +1176,11 @@ void llama_kv_cache::elastic_require(uint32_t n_cells) {
         }
     }
     if (keep > min_keep && elastic_devices_fit(needs, min_keep) && elastic_fit(n_cells, false)) {
+        return;
+    }
+    const size_t soft = elastic_soft_floor(min_keep, min_keep);
+    if (soft < min_keep && elastic_devices_fit(needs, soft) && elastic_fit(n_cells, false)) {
+        elastic_warn_soft_floor(min_keep, soft);
         return;
     }
     LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u cells (%.0f MiB more)\n", __func__, n_cells, total_need/1048576.0);
@@ -1991,6 +2022,10 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                 ok = fits_cap() && idx_kv->elastic_idx_fit_cells(idx_want, false);
             }
             if (!ok) {
+                ok = elastic_idx_below_floor(idev, fit_floor, min_keep, need, cushion,
+                        [&]() { return idx_kv->elastic_idx_fit_cells(idx_want, false); });
+            }
+            if (!ok) {
                 LLAMA_LOG_ERROR("%s: [ELASTICKV-IDX] no VRAM to map indexer KV cells (%.1f MiB more)\n",
                         __func__, need / 1048576.0);
                 return false;
@@ -2247,6 +2282,14 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                     [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
                     [](size_t) { return size_t(64) << 20; });
             mapped = elastic_devices_fit(needs_with_idx(want), min_keep) && kv->elastic_fit(n_cells, false);
+        }
+        if (!mapped) {
+            // nothing else can give room: the margin of --fit-target is not worth a failed request
+            const size_t soft = elastic_soft_floor(fit_floor, min_keep);
+            if (soft < min_keep && elastic_devices_fit(needs_with_idx(want), soft) && kv->elastic_fit(n_cells, false)) {
+                elastic_warn_soft_floor(fit_floor, soft);
+                mapped = true;
+            }
         }
         if (!mapped) {
             LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u cells\n", __func__, n_cells);
