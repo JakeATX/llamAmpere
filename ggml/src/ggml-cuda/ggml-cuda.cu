@@ -11,6 +11,7 @@
 #include "moe-devsort.cuh"
 #include "amp-count.cuh"
 #include "amp-hold.cuh"
+#include "amp-mew.cuh"
 #include "amp-mla-front.cuh"
 #include "amp-mm.cuh"
 #include "amp-mtn.cuh"
@@ -6442,7 +6443,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ) {
         // [PARW] multi-slot verify widths (9..32) of IQ4_XS: int8 tensor-core matvec instead of an MMQ tile
-        if (ggml_cuda_mul_mat_iq4xs_wide_try(ctx, src0, src1, dst)) {
+        if (!ggml_cuda_amp_mtn_takes(ctx.device, src0->type, src0->ne[1], src0->ne[0], src1->ne[1]) && ggml_cuda_mul_mat_iq4xs_wide_try(ctx, src0, src1, dst)) {
             GGML_CUDA_PATH_FAM("iq4xs-wide", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
@@ -23240,7 +23241,7 @@ static bool ggml_cuda_amp_attn_reader(ggml_backend_cuda_context & ctx, const ggm
             return false;
         }
         if (ggml_nrows(x) > 1) {
-            fmt = GGML_CUDA_AMP_FMT_K64;
+            fmt = ggml_cuda_amp_mt_fmt(w->type);
             return ggml_cuda_amp_mt_can(ctx.device, w, x) && !ggml_cuda_mmq_few_default(ctx, w, x);
         }
         fmt = ggml_cuda_amp_mv_fmt(w->type, w->ne[0]);
@@ -24408,7 +24409,7 @@ static bool ggml_cuda_amp_norm_form(ggml_backend_cuda_context & ctx, const ggml_
             ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE;
         if (n > 1) {
             if (plain && ggml_cuda_amp_mt_can(ctx.device, w, mul) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
-                fmt = GGML_CUDA_AMP_FMT_K64;
+                fmt = ggml_cuda_amp_mt_fmt(w->type);
             } else if (plain && (ggml_cuda_amp_norm_mode(ctx.device) & 8)) {
                 const bool glu = j + 2 < lg->n_nodes && lg->nodes[j + 1]->op == GGML_OP_MUL_MAT && lg->nodes[j + 1]->src[1] == mul && lg->nodes[j + 2]->op == GGML_OP_GLU;
                 if (ggml_cuda_amp_mq8_can(ctx.device, w, mul, glu) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
@@ -25463,7 +25464,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         ggml_cuda_amp_mx_sum sum; // over the experts, behind gate, up, SwiGLU and down
         ggml_cuda_moe_weighted_reduction_match red;
         ggml_cuda_moe_combine_match cm;
-        if (ggml_cuda_amp_mx_sum_on() && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
+        const bool mew = ggml_cuda_amp_mew() != 0 && node->ne[2] <= GGML_CUDA_AMP_MEW_TOKENS;
+        if ((mew ? (ggml_cuda_amp_mew() & 2) != 0 : ggml_cuda_amp_mx_sum_on()) && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i + 4]->op == GGML_OP_MUL &&
                 (cgraph->nodes[i + 3]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 3) == 1 &&
                 ggml_cuda_match_moe_weighted_reduction(cgraph, i + 4, red) && red.experts == cgraph->nodes[i + 3] && red.expert_scale == nullptr &&
                 red.bank_ids == nullptr && !ggml_cuda_match_moe_combine(cgraph, i + 4 + red.node_count - 1, cm)) {
@@ -25473,6 +25475,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 sum.dst     = red.dst;
                 sum.nodes   = red.node_count;
             }
+        }
+        const int n_mew = mew ? ggml_cuda_try_fuse_amp_mew(*cuda_ctx, cgraph, i, sum, is_local) : 0;
+        if (n_mew > 0) {
+            ggml_cuda_amp_count(GGML_CUDA_AMP_ROUTE_EXPERTS_MEW);
+            return n_mew;
         }
         const int n_mx = ggml_cuda_try_fuse_amp_mx(*cuda_ctx, cgraph, i, sum, is_local);
         if (n_mx > 0) {

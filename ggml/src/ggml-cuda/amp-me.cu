@@ -14,10 +14,10 @@ static bool amp_me_flag(const char * name) {
     return e && e[0] ? atoi(e) != 0 : !ggml_defaults_legacy();
 }
 
-bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids) {
+bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * ids, const int64_t max_tokens) {
     static const bool on = amp_me_flag("GGML_CUDA_AMP_ME");
     // expert banks: slots of experts that live elsewhere point at a zero block
-    if (!on || ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_moe_bank_zero_active()) {
+    if (!on || ids->ne[1] > max_tokens || ctx.scratch_borrowed || !ggml_cuda_amp_mv_on(ctx.device) || ggml_cuda_moe_bank_zero_active()) {
         return false;
     }
     switch (w->type) {
@@ -45,7 +45,7 @@ bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         w->type == GGML_TYPE_Q3_K || (ggml_cuda_amp_me_iq_takes(w->type, ids->ne[1]) && ggml_cuda_amp_mv_fmt(w->type, 256) == GGML_CUDA_AMP_FMT_B32) ? 2 : w->type == GGML_TYPE_Q4_1 || w->type == GGML_TYPE_Q2_K ? 4 :
         w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_IQ4_NL ? 8 : 16;
     return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
-        ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[1] <= GGML_CUDA_AMP_ME_TOKENS && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
         (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
         w->ne[0] % (w->type == GGML_TYPE_Q8_0 && !n32 ? 256 : ggml_cuda_amp_mv_unit(w->type)) == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
         w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0 &&
@@ -66,6 +66,16 @@ static amp_me_args amp_me_mk(const ggml_tensor * w, const ggml_tensor * x, const
     a.K          = (int) w->ne[0];
     a.n_used     = (int) ids->ne[0];
     a.nrows      = (int) w->ne[1];
+    return a;
+}
+
+amp_me_args ggml_cuda_amp_me_args(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * x, const ggml_tensor * ids, const char * act, const ggml_tensor * dst) {
+    amp_me_args a = amp_me_mk(up, x, ids, act);
+    a.gate = (const char *) gate->data;
+    a.gb1  = gate->nb[1];
+    a.gb2  = gate->nb[2];
+    a.dst  = (float *) dst->data;
+    a.ld   = dst->ne[0];
     return a;
 }
 
@@ -183,9 +193,10 @@ bool ggml_cuda_amp_me_try(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 }
 
 bool ggml_cuda_amp_me_sum_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-                              const ggml_tensor * bias, const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst) {
+                              const ggml_tensor * bias, const ggml_tensor * weights, const ggml_tensor * residual, ggml_tensor * dst,
+                              const int64_t max_tokens) {
     static const bool on = amp_me_flag("GGML_CUDA_AMP_ME_SUM");
-    if (!on || !ggml_cuda_amp_me_can(ctx, src0, src1, ids) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != src0->ne[1] ||
+    if (!on || !ggml_cuda_amp_me_can(ctx, src0, src1, ids, max_tokens) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != src0->ne[1] ||
             !amp_me_bias_ok(bias, src0) || ggml_nrows(dst) != ids->ne[1] || weights->type != GGML_TYPE_F32 || !ggml_is_contiguous(weights) || ggml_nelements(weights) != ids->ne[0]*ids->ne[1]) {
         return false;
     }

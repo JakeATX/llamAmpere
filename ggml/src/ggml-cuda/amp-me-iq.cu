@@ -1,6 +1,8 @@
 // The selected experts of 1 to 8 tokens (amp-me.cuh) with weights of 2, 3 and 4 bits: IQ2, IQ3, IQ4_XS, IQ4_NL, Q2_K and Q3_K.
 // Their rows are short in bytes, and the codebook types copy their table into shared memory, so several rows of one expert share a block.
 #include "amp-me-kernel.cuh"
+#include "amp-me.cuh"
+#include "amp-mew.cuh"
 
 #include <cstdlib>
 
@@ -25,7 +27,7 @@ bool ggml_cuda_amp_me_iq_takes(const ggml_type type, const int64_t tokens) {
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K: return (bits & (tokens > 1 ? 2 : 1)) != 0;
+        case GGML_TYPE_Q3_K: return tokens > GGML_CUDA_AMP_ME_TOKENS ? ggml_cuda_amp_mew() != 0 : (bits & (tokens > 1 ? 2 : 1)) != 0;
         default:             return false;
     }
 }

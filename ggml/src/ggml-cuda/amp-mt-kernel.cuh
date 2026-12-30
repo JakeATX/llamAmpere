@@ -34,6 +34,7 @@ struct amp_mt_k {
     static constexpr bool q5  = C::type == GGML_TYPE_Q5_K;
     static constexpr int  bs  = C::bs;
     static constexpr bool halves = false;
+    static constexpr bool iq32   = false;
     struct row { uint4 s; uint2 h; uint2 l[4]; };
 
     static __device__ __forceinline__ void load(row & r, const char * b, const int q) {
@@ -115,6 +116,7 @@ template <bool half_cols>
 struct amp_mt_q6_k {
     static constexpr int  bs     = sizeof(block_q6_K);
     static constexpr bool halves = half_cols;
+    static constexpr bool iq32   = false;
     struct row { uint2 w[7]; };
 
     static __device__ __forceinline__ void load(row & r, const char * b, const int q) {
@@ -227,11 +229,57 @@ struct amp_mt_q6_k {
     }
 };
 
+// IQ4_XS: byte i of a group of 32 values holds values i and i + 16. Thread q takes bytes 4q .. 4q + 3, eight values that amp_iq4_xs::lut() turns into int8
+// in nibble order, and the activation layout FMT_IQ32 has its bytes in that order
+struct amp_mt_iq4_xs {
+    static constexpr int  bs     = sizeof(block_iq4_xs);
+    static constexpr bool halves = false;
+    static constexpr bool iq32   = true;
+    struct row { uint2 h; uint32_t l[8]; };
+
+    static __device__ __forceinline__ void load(row & r, const char * b, const int q) {
+        r.h = __ldg((const uint2 *) b);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            r.l[j] = __ldg((const uint32_t *) (b + 8) + 4*j + q);
+        }
+    }
+    static __device__ __forceinline__ void dot(float (*acc)[2], const row * w, const char *, const char *, const uint4 (&u)[4], const float4 (&f)[2][4],
+                                               const int, const int bias) {
+        float v[2][2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int2 a0 = amp_iq4_xs::lut(w[0].l[j]);
+            const int2 a1 = amp_iq4_xs::lut(w[1].l[j]);
+            const uint4 & y = u[j/2];
+            int s[4];
+            amp_mt_mma(s, a0.x, a1.x, a0.y, a1.y, j & 1 ? y.z : y.x, j & 1 ? y.w : y.y, bias);
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float l = amp_i2f((int) (((w[r].h.y >> (4*j)) & 15) | (((w[r].h.x >> (16 + 2*j)) & 3) << 4)) - 32 + AMP_I2F_BIAS);
+                const float o = -12582912.0f*l; // exact: 2 + 6 bits
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    v[r][c] = fmaf(fmaf(__int_as_float(s[2*r + c]), l, o), j & 1 ? f[c][j/2].y : f[c][j/2].x, v[r][c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const float d = amp_lo(w[r].h.x);
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                acc[r][c] = fmaf(d, v[r][c], acc[r][c]);
+            }
+        }
+    }
+};
+
 struct amp_mt_args {
     const char *  x;       // weights, and the gate weights of the GLU form
     const char *  gate;
     size_t        nbx, nbg;
-    const char *  act;     // FMT_K64, column c at c*act_stride
+    const char *  act;     // FMT_K64, for IQ4_XS FMT_IQ32; column c at c*act_stride
     size_t        act_stride;
     const float * bias;    // of x, or null
     const float * gate_bias;
@@ -247,8 +295,8 @@ struct amp_mt_out {
 };
 
 // The activation as a thread needs it: 8 bytes of column g for the B fragment, the scales of columns 2q and 2q + 1 for the results.
-// halves: columns 4 to 7 are 0 to 3 again, and a column has only the bytes of its half (threads q = 0, 1 or 2, 3)
-template <bool halves>
+// halves: columns 4 to 7 are 0 to 3 again, and a column has only the bytes of its half (threads q = 0, 1 or 2, 3). iq32: FMT_IQ32
+template <bool halves, bool iq32>
 struct amp_mt_act {
     const char * b;
     const char * f[2];
@@ -265,11 +313,23 @@ struct amp_mt_act {
         f[0]  = a.act + (size_t) c0*a.act_stride + a.K;
         f[1]  = a.act + (size_t) (c0 + 1)*a.act_stride + a.K;
     }
-    // group j of 64 values: { values 8q .., values 32 + 8q .. }, and { d0, d1, d0*sum0/2, d1*sum1/2 }
+    // group j of 64 values: { values 8q .., values 32 + 8q .. }, and { d0, d1, d0*sum0/2, d1*sum1/2 }. FMT_IQ32: { values 4q .. and 16 + 4q .. of the first 32,
+    // of the second 32 }, and { d0, d1, 0, 0 }
     __device__ __forceinline__ uint4 load(const int j, const int q) const {
+        if constexpr (iq32) {
+            if (!hb) {
+                return make_uint4(0, 0, 0, 0);
+            }
+            const uint2 a = __ldg((const uint2 *) b + j*8 + q), c = __ldg((const uint2 *) b + j*8 + 4 + q);
+            return make_uint4(a.x, a.y, c.x, c.y);
+        }
         return hb ? __ldg((const uint4 *) b + j*4 + q) : make_uint4(0, 0, 0, 0);
     }
     __device__ __forceinline__ float4 scale(const int c, const int j) const {
+        if constexpr (iq32) {
+            const float2 d = hf[c] ? __ldg((const float2 *) f[c] + j) : make_float2(0.0f, 0.0f);
+            return make_float4(d.x, d.y, 0.0f, 0.0f);
+        }
         return hf[c] ? __ldg((const float4 *) f[c] + j) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 };
@@ -291,7 +351,7 @@ static __device__ __forceinline__ void amp_mt_sum(float (&acc)[2*RP][2], const a
         acc[r][0] = 0.0f;
         acc[r][1] = 0.0f;
     }
-    const amp_mt_act<T::halves> y(a, g, q);
+    const amp_mt_act<T::halves, T::iq32> y(a, g, q);
     const int bias = amp_mt_bias();
     const int nb   = a.K/256;
     for (int k = warp; k < nb; k += P) {
