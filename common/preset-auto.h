@@ -66,6 +66,10 @@ std::string common_card_preset_small_moe(const std::string & model_path, std::st
 // keeps today's start
 bool common_small_moe_harmless(const std::string & arg);
 
+// for the CPU tests: the file a -hf model resolves to, so that nothing is downloaded ("" = resolve it)
+void common_card_preset_test_hf_file(const std::string & file);
+const std::string & common_card_preset_test_hf_file();
+
 // every variable of the environment, as NAME=value
 std::vector<std::string> common_small_moe_environment();
 // the first LLAMA_* / GGML_* variable of `env` that is no option's own name and may change placement or memory ("" =

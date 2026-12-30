@@ -6054,6 +6054,13 @@ private:
             today->cb_eval                          = params_base.cb_eval;
             today->cb_eval_user_data                = params_base.cb_eval_user_data;
             today->warmup_ckpt = today->n_ctx_checkpoints > 0 && server_ckpt_prefault_turn();
+            // the projector added above needs its room there as well
+            for (size_t i = 0; i < params_base.fit_params_mmproj.size() && i < today->fit_params_target.size() &&
+                    i < today->fit_params_mmproj.size(); i++) {
+                const size_t more = params_base.fit_params_mmproj[i] - today->fit_params_mmproj[i];
+                today->fit_params_target[i] += more;
+                today->fit_params_mmproj[i] += more;
+            }
             params_base.card_preset_today = today;
         }
         try {

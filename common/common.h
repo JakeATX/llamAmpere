@@ -788,7 +788,6 @@ struct common_params {
     bool card_preset_from_auto = false; // --preset auto chose it
     bool card_preset_no_auto   = false; // parse --preset auto as "no preset" (a value did not go with its choice)
     bool card_preset_plain_start = false; // the preset came from LLAMA_SMALL_CARD_MOE_PRESET, not from --preset
-    bool card_preset_no_small_moe = false; // parse without the rule, to get today's parameters
     std::shared_ptr<struct common_params> card_preset_today; // what to load if the chosen preset does not fit or load
     std::vector<std::string> card_preset_env_added; // the preset's variables that were not in the launch environment
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit

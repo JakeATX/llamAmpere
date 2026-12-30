@@ -19,6 +19,9 @@
 #include <stdexcept>
 #include <set>
 #include <string>
+#ifdef __linux__
+#include <unistd.h>
+#endif
 #include <vector>
 #include <filesystem>
 #include <fstream>
@@ -446,7 +449,7 @@ static void test_small_moe_preset(void) {
     }
     printf("small-moe | allowed: %s\n", list.c_str());
     fflush(stdout);
-    assert(list == "--alias --api-key --api-key-file --api-prefix --cache-disk-limit --cache-disk-path --chat-template --chat-template-file --chat-template-kwargs --frequency-penalty --host --jinja --log-colors --log-disable --log-file --log-prefix --log-timestamps --log-verbosity --metrics --min-p --model --n-predict --no-cache-disk --no-perf --path --perf --port --predict --presence-penalty --reasoning --reasoning-format --repeat-penalty --seed --slots --temp --temperature --threads --threads-batch --threads-http --timeout --top-k --top-p --verbose --verbosity --webui ");
+    assert(list == "--alias --api-key --api-key-file --api-prefix --cache-disk-limit --cache-disk-path --chat-template --chat-template-file --chat-template-kwargs --frequency-penalty --hf-file --hf-repo --hf-token --host --jinja --log-colors --log-disable --log-file --log-prefix --log-timestamps --log-verbosity --metrics --min-p --model --n-predict --no-cache-disk --no-perf --offline --path --perf --port --predict --presence-penalty --reasoning --reasoning-format --repeat-penalty --seed --slots --temp --temperature --threads --threads-batch --threads-http --timeout --top-k --top-p --verbose --verbosity --webui ");
     int bad = 0;
     for (const auto & r : rows) {
         std::string env_name;
@@ -503,6 +506,29 @@ static void test_small_moe_preset(void) {
     common_params by_default; // on without the variable
     assert(test_parse_server({"-m", model}, by_default));
     assert(by_default.card_preset == "10ink" && by_default.card_preset_plain_start);
+    // -hf takes the same preset from the resolved file and stays -hf; a key file that can be read once (<(...)) is
+    // read once, and the key is there both with the preset and in the parameters to fall back to
+    common_card_preset_test_hf_file(model);
+    for (const auto & how : {std::vector<std::string>{"-hf", "user/inkling"}, std::vector<std::string>{"-m", model}}) {
+        int fd[2];
+        assert(pipe(fd) == 0);
+        assert(write(fd[1], "secret-key\n", 11) == 11);
+        close(fd[1]);
+        common_params keyed;
+        std::vector<std::string> args = how;
+        args.push_back("--api-key-file");
+        args.push_back("/dev/fd/" + std::to_string(fd[0]));
+        assert(test_parse_server(args, keyed));
+        close(fd[0]);
+        assert(keyed.card_preset == "10ink" && keyed.card_preset_plain_start && keyed.n_ctx == 262144);
+        assert(keyed.api_keys == std::vector<std::string>{"secret-key"});
+        assert(keyed.card_preset_today && keyed.card_preset_today->card_preset.empty());
+        assert(keyed.card_preset_today->api_keys == keyed.api_keys);
+        if (how[0] == "-hf") {
+            assert(keyed.model.path.empty() && keyed.model.hf_repo == "user/inkling");
+        }
+    }
+    common_card_preset_test_hf_file("");
     setenv("LLAMA_DEFAULTS", "legacy", 1);
     for (const char * off_word : {"off", "false"}) {
         setenv("LLAMA_SMALL_CARD_MOE_PRESET", off_word, 1);

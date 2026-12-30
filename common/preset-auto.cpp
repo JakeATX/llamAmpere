@@ -179,7 +179,7 @@ std::string common_card_preset_small_moe(const common_card_preset_auto_input & i
 
 bool common_small_moe_harmless(const std::string & arg) {
     static const char * const harmless[] = {
-        "--model", "--host", "--port", "--api-key", "--api-key-file", "--alias", "--api-prefix", "--path", "--timeout",
+        "--model", "--hf-repo", "--hf-file", "--hf-token", "--offline", "--host", "--port", "--api-key", "--api-key-file", "--alias", "--api-prefix", "--path", "--timeout",
         "--threads", "--threads-batch", "--threads-http", "--metrics", "--slots", "--webui", "--jinja",
         "--chat-template", "--chat-template-file", "--chat-template-kwargs", "--reasoning", "--reasoning-format",
         "--temp", "--temperature", "--top-k", "--top-p", "--min-p", "--seed", "--predict", "--n-predict",
@@ -188,6 +188,19 @@ bool common_small_moe_harmless(const std::string & arg) {
         "--log-timestamps", "--cache-disk", "--no-cache-disk", "--cache-disk-limit", "--cache-disk-path", "--perf", "--no-perf",
     };
     return std::find(std::begin(harmless), std::end(harmless), arg) != std::end(harmless);
+}
+
+static std::string & test_hf_file() {
+    static std::string file;
+    return file;
+}
+
+void common_card_preset_test_hf_file(const std::string & file) {
+    test_hf_file() = file;
+}
+
+const std::string & common_card_preset_test_hf_file() {
+    return test_hf_file();
 }
 
 std::vector<std::string> common_small_moe_environment() {
@@ -207,7 +220,7 @@ std::string common_small_moe_env_blocker(const std::vector<std::string> & env, c
     for (const auto & entry : env) {
         const std::string name = entry.substr(0, entry.find('='));
         if ((name.compare(0, 6, "LLAMA_") != 0 && name.compare(0, 5, "GGML_") != 0) ||
-                name == "LLAMA_SMALL_CARD_MOE_PRESET" || name == "GGML_CUDA_VRAM_CAP_MIB" /* the card's size */ ||
+                name == "LLAMA_SMALL_CARD_MOE_PRESET" || name == "LLAMA_CACHE" /* where -hf files are */ || name == "GGML_CUDA_VRAM_CAP_MIB" /* the card's size */ ||
                 name.compare(0, 9, "LLAMA_LOG") == 0 ||
                 std::find(option_envs.begin(), option_envs.end(), name) != option_envs.end()) {
             continue; // an option's own variable is judged as that option
