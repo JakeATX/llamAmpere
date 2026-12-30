@@ -1814,12 +1814,22 @@ static size_t common_fit_detect_floor(const common_params & params) {
     return floor;
 }
 
+// LLAMA_FIT_COUNT_GROWTH: a tiered cache fills the card down to its reserve, 500 MiB on a card below 16 GiB without a screen, and a start that
+// was filled to the end had exactly those left. Drivers and kernels differ by some MiB, so 32 more. 0 = not such a start.
+static size_t common_fit_count_keep(const common_params & params, size_t vram_floor) {
+    return std::atoi(common_get_env("LLAMA_FIT_COUNT_COVERED_MIB").c_str()) > 0 && !params.fit_params_target_explicit &&
+        vram_floor <= common_fit_vram_floor(false) && common_min_gpu_total(params) < (size_t(16) << 30) ? size_t(500 + 32) << 20 : 0;
+}
+
 static std::vector<size_t> common_fit_detect_targets(const common_params & params, uint32_t n_seq_max, size_t * out_vram_floor = nullptr) {
     const size_t vram_floor = common_fit_detect_floor(params);
     if (out_vram_floor != nullptr) {
         *out_vram_floor = vram_floor;
     }
     auto targets = common_fit_vram_targets(params, vram_floor, n_seq_max);
+    for (size_t & target : targets) {
+        target = std::max(target, common_fit_count_keep(params, vram_floor));
+    }
     if (params.speculative.uses_selfdraft()) {
         // the suffix adapter is loaded after the model, beside the layers it belongs to
         std::error_code ec;
@@ -2239,6 +2249,15 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
     } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
         common_speculative_dspark_cparams(s.params_dft, s.cparams_dft);
+    }
+    // LLAMA_FIT_COUNT_GROWTH: the draft vocabulary head (67.5 MiB on a 27B file) is made after the fit; count it where the fit chooses the context
+    if (spec_mtp && llama_fit_count_growth() && params.card_preset.empty() &&
+            (params.n_ctx == 0 || !common_get_env("LLAMA_FIT_COUNT_COVERED_MIB").empty())) { // a context that a step of the fit tries
+        const auto & draft = s.params_dft.speculative.draft;
+        if (!draft.vocab_map.empty() && draft.vocab_map != "none") {
+            s.cparams_dft.draft_vocab_map = draft.vocab_map.c_str();
+            s.cparams_dft.draft_vocab_hot = draft.vocab_hot;
+        }
     }
     s.cparams_dft.n_rs_seq = 0;
     s.cparams_dft.no_lsa   = !spec_mtp; // as common_speculative_init_result: LSA is the target's only
@@ -3032,7 +3051,8 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
         // the same for a cache whose old cells go to host memory (--kv-tier): it fills the card down to its own reserve.
         // The values go to the cards in the order in which the model takes them. With one server per card each has its own
         // fit: it sets its own card and leaves the others.
-        if (!params.fit_params_target_explicit) {
+        const size_t count_keep = common_fit_count_keep(params, vram_floor);
+        if (!params.fit_params_target_explicit && count_keep == 0) {
             if (!common_fit_screen_line_on()) { // else common_fit_detect_floor() has set the cards of this model
                 llama_kv_tier_set_keep_free(nullptr, 0);
             }
@@ -3052,7 +3072,7 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
                 cards = { cards[params.main_gpu] };
             }
             for (size_t i = 0; i < std::min(cards.size(), fit_targets.size()); ++i) {
-                llama_kv_tier_set_keep_free(cards[i], fit_targets[i]);
+                llama_kv_tier_set_keep_free(cards[i], count_keep > 0 ? count_keep : fit_targets[i]);
             }
         }
         COM_TRC("%s", "fitting params to device memory ...\n");
@@ -4217,13 +4237,76 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const bool cm_map = !common_get_env("LLAMA_LSA_MAP").empty() && common_card_preset_lsa_map_missing().empty() &&
         (cm_lsa == "key" || cm_lsa == "lsa" || cm_lsa == "1" || cm_lsa == "pos" || cm_lsa == "lsa-pos" || cm_lsa == "oracle" || cm_lsa == "lsa-oracle" ||
          cm_lsa == "mass" || cm_lsa == "lsa-mass");
+    // LLAMA_FIT_COUNT_GROWTH=1 (off): the fit chooses the context, so it leaves room for what comes after the start.
+    // Every card: a tiered KV cache begins with its whole free-memory line beside the metadata of a full context (llama_kv_tier_fit_bytes); it is
+    // told what the fit leaves free anyway. On larger cards 64 MiB of that are used by the start itself, where no buffer of the fit shows them.
+    // Cards below 16 GiB: the stack of the largest attention kernel (compute units * 1,536 threads * 544 bytes: 67 MiB on an RTX 3090 Ti, 54 on a
+    // 3080, 22 on a 3060) and one step of the prompt buffer (31 MiB, 256 -> 384 rows), at least 128 MiB. The sum passes 128 MiB only above 120
+    // compute units, more than any card of this class has. Models with experts size their cache by rules of their own.
+    // LLAMA_FIT_COUNT_GROWTH=2: the same, and with several users the context is what the card holds with the whole cache on it. Cells in host
+    // memory cross the bus in every round of replies, those of all users: full slots then answer several times slower. -c allows more.
+    // That fit runs without the tier: --kv-tier auto counts at least 1 GiB beside the cache, so with small work buffers it would take over
+    // although all cells fit, and send some of them away. Not for attention that reads few cells of the host, a shared pool or a chosen --kv-tier.
+    bool late_set = false, covered_set = false;
+    const auto count_growth_end = [&]() { // the fits of other models are not concerned
+        if (late_set) {
+            common_set_env("LLAMA_FIT_COUNT_SCRATCH", "");
+        }
+        if (covered_set) {
+            common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "");
+        }
+        late_set = covered_set = false;
+    };
+    const struct at_return { // a load that ends early
+        const std::function<void()> end;
+        ~at_return() { end(); }
+    } count_growth_guard { count_growth_end };
+    const bool count_growth = llama_fit_count_growth() && params.fit_params && params.n_ctx == 0 && params.card_preset.empty() &&
+        common_params_should_fit_device_memory(params) && common_min_gpu_total(params) > 0 && common_get_gguf_info(params.model.path).n_expert == 0;
+    // With -c as well: a cache without sparse attention may give cells back down to 2,048 while its metadata grows. With the default floor of
+    // 51,072 cells it stops there, and a full context ends below the reserve.
+    bool reads_all   = false; // every round reads every cell
+    bool whole_cache = false; // LLAMA_FIT_COUNT_GROWTH=2 for this start
+    if (llama_fit_count_growth() && params.fit_params && params.card_preset.empty() && (cm_lsa.empty() || cm_lsa == "none" || cm_lsa == "off" || cm_lsa == "0")) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        reads_all = info.n_expert == 0 && info.indexer_top_k == 0 && !common_gguf_qsa_clock_capable(info);
+    }
+    if (reads_all && common_get_env("LLAMA_KV_TIER_FLOOR_CELLS").empty() && common_get_env("LLAMA_LSA_KEEP_MIN_CELLS").empty()) {
+        // stays: the cache reads it once, when the first context is made. As for every setting of the tier, that holds for all models of the process
+        common_set_env("LLAMA_KV_TIER_FLOOR_CELLS", "2048");
+    }
+    // -c 0 asks for the full context, which only the tier can hold where the card cannot
+    if (count_growth && reads_all && (uint32_t) params.fit_params_min_ctx != UINT32_MAX && params.n_parallel > 1 && !params.kv_unified &&
+            params.kv_tier_mode < 0 && common_get_env("LLAMA_KV_TIER").empty() &&
+            std::atoi(common_get_env("LLAMA_FIT_COUNT_GROWTH").c_str()) == 2) {
+        whole_cache = true;
+        params.kv_tier_mode = 2; // off
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "-1"); // the whole cache, see kv_tier_fit_estimate and common_fit_vram_targets
+        covered_set = true;
+    }
+    const auto count_covered = [&]() { // for a cache with the tier
+        const bool small = common_min_gpu_total(params) < (size_t(16) << 30);
+        if (small && common_get_env("LLAMA_FIT_COUNT_SCRATCH").empty()) {
+            common_set_env("LLAMA_FIT_COUNT_SCRATCH", "128");
+            late_set = true;
+        }
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "1"); // for common_fit_count_keep
+        const std::vector<size_t> targets = common_fit_detect_targets(params, std::max(1, params.n_parallel));
+        const int64_t target_mib = targets.empty() ? 0 : int64_t(*std::min_element(targets.begin(), targets.end()) >> 20);
+        const int64_t late_mib   = small ? std::max(0, std::atoi(common_get_env("LLAMA_FIT_COUNT_SCRATCH").c_str())) : -64;
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", std::to_string(std::max<int64_t>(1, target_mib + late_mib)));
+        covered_set = true;
+    };
+    if (count_growth && !whole_cache) {
+        count_covered();
+    }
     // [FIT-REPLAY] LLAMA_FIT_REPLAY (0, off until measured): several slots, a hybrid model. The drafter keeps one more copy of the recurrent state
     // for every token it drafts: 27B, four users, n-max 4: 2,992 instead of 598 MiB. --gdn-replay keeps one state a user and small records
     // instead (801 MiB), as the 24dense preset does with several slots. 1 = tried before a default drafter is given up, 2 = from the start.
     // Only qwen35: there one state a user is enough and users with different replays share a round (LLAMA_GDN_REPLAY_LANES, on)
     const char * fr_env = getenv("LLAMA_FIT_REPLAY");
-    const int  replay_mode  = fr_env ? atoi(fr_env) : 0;
-    const bool replay_known = params.n_parallel > 1 && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
+    const int  replay_mode  = fr_env ? atoi(fr_env) : count_growth ? 1 : 0; // with LLAMA_FIT_COUNT_GROWTH for one user as well
+    const bool replay_known = (params.n_parallel > 1 || count_growth || replay_mode == 2) && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
         !params.gdn_replay_explicit && common_arch_of_model(params.model.path) == "qwen35";
     if (replay_mode == 2 && replay_known && !params.gdn_replay) {
         params.gdn_replay = true;
@@ -4712,6 +4795,43 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             p.sj_kvarn_bits_k = p.sj_kvarn_bits_v = 0;
         }
     };
+    // LLAMA_FIT_COUNT_GROWTH: before the context gives way, the copies of the recurrent state do (one state and small records instead of a state
+    // for every token the drafter may take back; same result up to rounding)
+    // not where a step above set the context itself (LLAMA_FIT_SLOTS, LLAMA_FIT_CACHE_MARGIN)
+    if (count_growth && snap && params.n_ctx == 0 && replay_mode == 1 && replay_known && !params.gdn_replay && params.speculative.need_n_rs_seq() > 0 && cparams.n_ctx > 0 &&
+            cparams.n_ctx < common_get_gguf_info(params.model.path).n_ctx_train * (params.kv_unified ? 1u : uint32_t(std::max(1, params.n_parallel)))) {
+        const common_params settled = params;
+        const uint32_t      ctx_was = cparams.n_ctx;
+        const int32_t       ngl_was = mparams.n_gpu_layers;
+        common_params       replay  = params;
+        replay.gdn_replay = true;
+        common_fit_outcome o;
+        if (refit_settled(replay, [](common_params &) {}, &o) && o.success && mparams.n_gpu_layers == ngl_was && cparams.n_ctx > ctx_was) {
+            LOG_INF("fit: context %u instead of %u with --gdn-replay (one recurrent state a user); LLAMA_FIT_REPLAY=0 = off\n", cparams.n_ctx, ctx_was);
+        } else if (!refit_settled(settled, [](common_params &) {}, nullptr)) {
+            return;
+        }
+    }
+    // LLAMA_FIT_COUNT_GROWTH=2: a cache that stays on the card is there for speed. With 262,144 tokens a user on it the context is large either way:
+    // then it is not made smaller than the tier allows
+    if (whole_cache && snap && cparams.n_ctx/uint32_t(params.n_parallel) >= 262144 &&
+            cparams.n_ctx/uint32_t(params.n_parallel) < common_get_gguf_info(params.model.path).n_ctx_train) {
+        const common_params settled = params;
+        const uint32_t      ctx_was = cparams.n_ctx;
+        const int32_t       ngl_was = mparams.n_gpu_layers;
+        common_fit_outcome o;
+        count_covered();
+        if (refit_settled(settled, [](common_params & p) { p.kv_tier_mode = -1; }, &o) && o.success && mparams.n_gpu_layers == ngl_was && cparams.n_ctx > ctx_was) {
+            LOG_INF("fit: context %u instead of %u: old cells may go to host memory (--kv-tier off keeps all on the GPU)\n", cparams.n_ctx, ctx_was);
+        } else {
+            count_growth_end();
+            common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "-1");
+            covered_set = true;
+            if (!refit_settled(settled, [](common_params &) {}, nullptr)) {
+                return;
+            }
+        }
+    }
     // SJ-KVaRN by default only while every KV layer is on a GPU: the CPU attention of that cache is many times slower than
     // F16's. A partial layout (asked for with -ngl, or left by the fit after the steps above) is fitted again with the F16
     // cache; ubatch and drafter stay as these steps settled them.
@@ -4931,6 +5051,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         probe_scope.reset();
         model = common_model_load(params.model.get_paths(), mparams);
     }
+    count_growth_end();
     fit_env_lock.unlock();
     if (model == NULL) {
         return;

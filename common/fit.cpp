@@ -257,6 +257,16 @@ std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t
     if (n_seq_max > 1) {
         // 4u x64K SJ fit with 465 MiB left and peaked at 23,848 MiB. T88-ASYM-4U100K-24ink/u4.d100k.B.p1 fit with 529 MiB left and peaked at 23,765 MiB.
         // Leave at least 1024 MiB per device to target a peak at or below 23,552 MiB on a 24 GiB card.
+        // LLAMA_FIT_COUNT_GROWTH=2: the whole cache is counted and taken at the start. What comes after the fit, beside the line of a card without
+        // a screen: 27B on an RTX 3090, all slots filled: 236 MiB with two users, 304 with four (about 55 of them during the start).
+        const char * covered = std::getenv("LLAMA_FIT_COUNT_COVERED_MIB");
+        if (covered != nullptr && std::atoi(covered) < 0 && floor <= common_fit_vram_floor(false)) {
+            const size_t whole = (size_t(500) + 192 + 48*size_t(n_seq_max)) << 20;
+            for (size_t & target : targets) {
+                target = target == stock_margin ? whole : std::max(target, whole);
+            }
+            return targets;
+        }
         for (size_t & target : targets) {
             target = std::max(target, stock_margin);
         }
@@ -951,6 +961,11 @@ private:
     ggml_log_level min_level;
 };
 
+void common_fit_count_held(llama_device_memory_data & d, size_t held) {
+    d.mb.context += held;
+    d.free       += int64_t(held);
+}
+
 size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes) {
     if (value == nullptr || value[0] == '\0') {
         return 0;
@@ -1429,6 +1444,22 @@ static std::vector<llama_device_memory_data> common_measure_device_memory(
         devs.push_back(llama_model_get_device(model.get(), i));
     }
     fit_read_free(ret, devs);
+    if (llama_fit_count_growth()) {
+        // the parent of a drafter is alive as well: its index lowers the free memory, but it is counted with the parent
+        for (const llama_context * c : { (const llama_context *) ctx.get(), (const llama_context *) ctx_parent }) {
+            for (const auto & [buft, bytes] : llama_get_lsa_held_bytes(c)) {
+                for (size_t i = 0; i < devs.size(); i++) {
+                    if (ggml_backend_buft_get_device(buft) != devs[i]) {
+                        continue;
+                    }
+                    common_fit_count_held(ret[i], bytes);
+                    if (c != ctx.get()) {
+                        ret[i].mb.context -= bytes;
+                    }
+                }
+            }
+        }
+    }
 
     bool eff_load_mtp = mparams->load_mtp;
     if (eff_load_mtp) {

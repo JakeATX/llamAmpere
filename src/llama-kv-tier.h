@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "../ggml/src/ggml-cuda/kv-tier-meta-plan.h"
+
 struct ggml_backend;
 struct ggml_backend_buffer;
 struct ggml_backend_buffer_type;
@@ -363,6 +365,68 @@ static inline int64_t llama_kv_tier_smaller_floor(
     const int64_t rec  = std::max<int64_t>(1, int64_t(record_cells));
     const int64_t body = (budget_cells / 4 * 3 - std::max<int64_t>(0, sinks_cells) - std::max<int64_t>(0, window_cells)) / rec * rec;
     return body < floor_cells ? std::max<int64_t>(k_min_floor, body) : k_min_floor;
+}
+
+// The smallest floor a full card can end at: 2,048 cells for the default floor of a cache without sparse attention and without a ceiling
+// (evaluate() plans again with llama_kv_tier_smaller_floor), otherwise the floor itself. A QSA layer has a floor of its own, which stays.
+static inline int64_t llama_kv_tier_least_floor(int64_t floor_cells, int64_t cfg_floor_cells, bool floor_explicit, bool lsa_active, bool has_hot_ceiling) {
+    return floor_explicit || lsa_active || has_hot_ceiling || floor_cells != cfg_floor_cells ? floor_cells : std::min<int64_t>(floor_cells, 2048);
+}
+
+// Device bytes the metadata of all layers still takes until every record of the context has some, when it covers `now` records: the
+// growth itself, and the old buffer of one layer beside its last growth.
+static inline size_t llama_kv_tier_meta_later_bytes(
+        uint32_t records, uint32_t now, size_t n_layers, size_t heads, size_t meta_head_bytes, size_t page) {
+    if (meta_head_bytes == 0 || heads == 0 || page == 0 || now >= records) {
+        return 0;
+    }
+    auto bytes = [&](uint32_t cap) {
+        return cap == 0 ? size_t(0) : (ggml_kv_tier_meta_buf_bytes(heads, meta_head_bytes, cap) + page - 1) / page * page;
+    };
+    uint32_t last = now;
+    for (uint32_t cap = now; cap < records; ) {
+        last = cap;
+        cap  = ggml_kv_tier_meta_grow_cap(cap, cap + 1, records);
+    }
+    return n_layers * (bytes(records) - bytes(now)) + bytes(last);
+}
+
+// Device bytes a tiered cache holds at least once its context is full, for a fit before anything is allocated: the cells
+// that never leave the card (min_cells, whole pages a layer), the metadata of every record, and the old metadata buffer of
+// one layer beside its last growth. A cache that takes no more when all of it stays on the card (full_bytes) counts as that.
+static inline size_t llama_kv_tier_least_bytes(
+        uint32_t records, uint32_t record_cells, uint32_t unit_cells, size_t n_layers, size_t heads,
+        size_t unit_head_bytes, size_t meta_head_bytes, int64_t min_cells, size_t page, size_t full_bytes) {
+    if (records == 0 || n_layers == 0 || heads == 0 || unit_cells == 0 || page == 0) {
+        return full_bytes;
+    }
+    auto pages = [&](size_t n) { return (n + page - 1) / page * page; };
+    const uint64_t cells = std::min<uint64_t>(uint64_t(std::max<int64_t>(1, min_cells)), uint64_t(records) * record_cells);
+    const uint64_t units = (cells + unit_cells - 1) / unit_cells;
+    const size_t all  = size_t(records) * (record_cells / unit_cells);
+    const size_t meta = llama_kv_tier_meta_later_bytes(records, 0, n_layers, heads, meta_head_bytes, page);
+    // tables of kv_tier_meta_layout: 7 words a unit on the card, 20 bytes a unit and a record of the context, the page pool of 4-cell units
+    const size_t slot = pages(size_t(units) * heads * unit_head_bytes) + size_t(units) * 7u * sizeof(uint32_t) +
+        20u * (all + records) + (unit_cells == 4 ? 8u * (all + 1024u) + 2048u : 0u);
+    return std::min(full_bytes, n_layers * slot + meta);
+}
+
+// What a fit counts for a tiered cache whose context it chooses. Two things must hold when the context is full:
+//  - the cells that never leave the card and the metadata of every record fit (least_bytes)
+//  - the cache begins with its whole free-memory line (reserve and hysteresis, line_bytes) beside the metadata of every record. With less it
+//    scales its reserve down, to 128 MiB on a small card, and a full context then ends far below the reserve.
+// covered_bytes: what the fit leaves free or counts elsewhere for the time after the start; 0 = the second part is not asked for.
+// Never more than the whole cache (full_bytes): with that much all of it stays on the card and the covered bytes stay free.
+static inline size_t llama_kv_tier_fit_bytes(size_t boot_bytes, size_t least_bytes, size_t meta_bytes, size_t line_bytes, size_t covered_bytes, size_t full_bytes) {
+    if (covered_bytes == 0) {
+        return std::max(boot_bytes, least_bytes);
+    }
+    // about 50 MiB of the free memory go to the start itself, where no buffer of the fit shows them, and 110 to 120 to the first prompt (27B,
+    // 9,871 MiB). Before the cache takes its line both are gone: the metadata covers them where it is larger
+    const size_t start = size_t(64) << 20, first = size_t(192) << 20;
+    const size_t need  = std::max(boot_bytes, std::min(full_bytes, least_bytes + start));
+    const size_t begin = boot_bytes + std::max(meta_bytes, first) + line_bytes;
+    return begin <= covered_bytes ? need : std::max(need, std::min(full_bytes, begin - covered_bytes));
 }
 
 // Production per-layer floor resolver (shared by llama-kv-cache.cpp and unit tests):

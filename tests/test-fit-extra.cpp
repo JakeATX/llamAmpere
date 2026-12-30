@@ -7,6 +7,7 @@
 #include "common.h"
 #include "ngram-cache.h"
 #include "speculative.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-moe-arena.h"
 #include "../src/llama-b1.h"
 
@@ -1525,6 +1526,14 @@ static void test_vram_fit_floor() {
         expect(std::all_of(automatic.begin(), automatic.end(),
             [margin](size_t target) { return target == margin; }), "automatic fit keeps the automatic margin on every device");
         expect(params.fit_params_target[0] == 1024 * MiB, "automatic resolution does not overwrite the request reused by a later model load");
+        for (const char * covered : {"", "960", "-1"}) { // -1: the start counts the whole cache of several users (LLAMA_FIT_COUNT_GROWTH=2)
+            common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", covered);
+            const bool whole = covered[0] == '-' && floor == 300 * MiB;
+            expect(common_fit_vram_targets(params, floor, 2)[0] == (whole ? 788 : 1024) * MiB, "two users: 1,024 MiB, or 788 with the whole cache counted and no screen");
+            expect(common_fit_vram_targets(params, floor, 4)[0] == (whole ? 884 : 1024) * MiB, "four users: 1,024 MiB, or 884 with the whole cache counted and no screen");
+            expect(common_fit_vram_targets(params, floor)[0] == margin, "one user keeps the automatic margin");
+        }
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "");
         params.fit_params_target = {0, 128 * MiB, 1024 * MiB};
         params.fit_params_target_explicit = true;
         const auto explicit_targets = params.fit_params_target;
@@ -1662,6 +1671,27 @@ static void test_vram_layer_step() {
 }
 
 // FIT-SCRATCH: LLAMA_FIT_COUNT_SCRATCH value parsing (off values add nothing)
+static void test_fit_count_held() {
+    const int64_t MiB = 1024*1024;
+    // 8 GB file, 204,800 tokens: 7,669 MiB free, 192 of them go to the index of the context that is measured
+    llama_device_memory_data fresh = {};
+    fresh.total      = 7859*MiB;
+    fresh.free       = (7669 - 192)*MiB; // read while that context lives
+    fresh.mb.model   = 6495*MiB;
+    fresh.mb.context = 462*MiB;
+    fresh.mb.compute = 100*MiB;
+    const int64_t before = fresh.free - (int64_t) fresh.mb.total();
+    common_fit_count_held(fresh, 192*MiB);
+    llama_device_memory_data kept = fresh;
+    kept.free = 7669*MiB; // read again after it is gone
+    expect(fresh.mb.context == (462 + 192)*MiB, "held: the index counts as context memory");
+    expect(fresh.free == kept.free, "held: free memory as without the index");
+    expect(fresh.free - (int64_t) fresh.mb.total() == before, "held: a new measurement leaves what it left before, not counted twice");
+    expect(kept.free - (int64_t) kept.mb.total() == before, "held: a kept measurement leaves the same");
+    common_fit_count_held(fresh, 0);
+    expect(fresh.free - (int64_t) fresh.mb.total() == before, "held: no index, no change");
+}
+
 static void test_fit_scratch_bytes() {
     const size_t MiB = 1024*1024;
     expect(common_fit_scratch_bytes(nullptr, 70*MiB) == 0, "scratch: unset is off");
@@ -1741,6 +1771,7 @@ static void test_ctx_all_layers() {
 }
 
 int main() {
+    test_fit_count_held();
     test_fit_scratch_bytes();
     test_ctx_all_layers();
     test_vram_layer_step();

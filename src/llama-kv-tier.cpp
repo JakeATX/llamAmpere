@@ -229,6 +229,11 @@ void llama_kv_tier_get_host_short(int64_t * need, int64_t * have) {
     *have = g_kv_tier_host_have.load(std::memory_order_acquire);
 }
 
+bool llama_fit_count_growth() {
+    const char * v = std::getenv("LLAMA_FIT_COUNT_GROWTH");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
 static bool kv_tier_margin_env() {
     static const bool on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
     return on;

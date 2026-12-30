@@ -984,6 +984,7 @@ private:
     uint32_t kv_tier_full_groups_for(ggml_backend_buffer_type_t buft) const;
     size_t   kv_tier_mapped_estimate_groups(const ggml_context * ctx, ggml_backend_buffer_type_t buft, uint32_t groups) const;
     size_t   kv_tier_boot_mapped_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
+    size_t   kv_tier_fit_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const; // what a fit counts for the buffer
     size_t   kv_tier_unmapped_growth_estimate(const ggml_context * ctx, ggml_backend_buffer_type_t buft) const;
     llama_kv_tier_runtime kv_tier;
     struct kv_tier_pending_info {

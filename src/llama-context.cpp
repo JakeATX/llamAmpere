@@ -4978,6 +4978,9 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         *dry_bytes = 0; // dry sizing covers the in-model MTP compact head only
         return;
     }
+    if ((tiered != nullptr || hilo_head != nullptr) && head_model->no_alloc()) {
+        return; // the memory fit: the tier map has no data to read
+    }
     if (tiered != nullptr || hilo_head != nullptr) {
         const ggml_tensor * tier_w[3] = {};
         int n_tiers = 0;
@@ -28748,6 +28751,30 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_context::kv_tier_unmapped_gro
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_get_kv_tier_unmapped_growth(const struct llama_context * ctx) {
     return ctx ? ctx->kv_tier_unmapped_growth() : std::map<ggml_backend_buffer_type_t, size_t>{};
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_get_lsa_held_bytes(const struct llama_context * ctx) {
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    llama_memory_i * mem = ctx ? llama_get_memory(ctx) : nullptr;
+    if (auto * h = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        mem = h->get_mem_attn();
+    } else if (auto * hs = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        mem = hs->get_mem_attn();
+    } else if (auto * m = dynamic_cast<llama_kv_cache_msa *>(mem)) {
+        mem = m->get_base();
+    }
+    const auto * swa = dynamic_cast<llama_kv_cache_iswa *>(mem);
+    const llama_kv_cache * all[] = {
+        dynamic_cast<llama_kv_cache *>(mem), swa ? swa->get_base() : nullptr, swa ? swa->get_swa() : nullptr, swa ? swa->get_swa_mid() : nullptr,
+    };
+    for (const llama_kv_cache * kv : all) { // the index is kept by cache (llama_lsa_ctx_scope); DSA and DSV4 caches name none, theirs would not be counted
+        if (kv != nullptr) {
+            for (const auto & [buft, bytes] : llama_lsa_held_bytes(kv)) {
+                ret[buft] += bytes;
+            }
+        }
+    }
+    return ret;
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

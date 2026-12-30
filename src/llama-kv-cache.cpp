@@ -3459,7 +3459,7 @@ llama_kv_cache::llama_kv_cache(
                         }
                     }
                     const size_t card_j = llama_buft_is_kv_tier_simple(sbuft)
-                            ? kv_tier_boot_mapped_estimate(sctx.get(), sbuft)
+                            ? kv_tier_fit_estimate(sctx.get(), sbuft)
                             : ggml_backend_alloc_ctx_tensors_from_buft_size(sctx.get(), sbuft);
                     const size_t log_tot = log_mir + log_spl;
                     const size_t card_mir = (log_tot > 0 && log_mir > 0)
@@ -5259,7 +5259,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
                             ggml_set_name(tj, t->name);
                         }
                         const size_t card_j = llama_buft_is_kv_tier_simple(sbuft)
-                                ? kv_tier_boot_mapped_estimate(sctx.get(), sbuft)
+                                ? kv_tier_fit_estimate(sctx.get(), sbuft)
                                 : ggml_backend_alloc_ctx_tensors_from_buft_size(sctx.get(), sbuft);
                         max_card_bytes = std::max(max_card_bytes, card_j);
                     }
@@ -5293,7 +5293,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
                     ret[ggml_backend_cpu_buffer_type()] += total_host_bytes;
                 }
             } else if (ctxs_bufs.no_alloc) {
-                ret[dev_buft] += kv_tier_boot_mapped_estimate(ctx.get(), buft);
+                ret[dev_buft] += kv_tier_fit_estimate(ctx.get(), buft);
             } else {
                 using stats_fn_t = bool (*)(ggml_backend_buffer_t, llama_kv_tier_stats *);
                 auto * stats_fn = dev ? reinterpret_cast<stats_fn_t>(ggml_backend_reg_get_proc_address(

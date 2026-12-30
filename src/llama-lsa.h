@@ -25,6 +25,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <map>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -605,6 +606,7 @@ struct llama_lsa_stream_scope {
 const void * llama_lsa_ctx();
 void         llama_lsa_set_ctx(const void * ctx_key);
 void         llama_lsa_ctx_forget(const void * ctx_key);
+std::map<ggml_backend_buffer_type_t, size_t> llama_lsa_held_bytes(const void * ctx_key); // index, block means and picks of every stream
 struct llama_lsa_ctx_scope {
     const void * prev;
     explicit llama_lsa_ctx_scope(const void * ctx_key) : prev(llama_lsa_ctx()) { llama_lsa_set_ctx(ctx_key); }

@@ -94,6 +94,73 @@ static llama_kv_tier_step_in make_base_in(int64_t total_mib, int64_t free_mib, i
     return in;
 }
 
+// LLAMA_FIT_COUNT_GROWTH: what a full tiered cache keeps on the card, with the sizes of a 27B file (16 layers, 4 heads, records of 128
+// cells, 16-cell units of 1 KiB a cell and layer)
+static void test_least_bytes() {
+    constexpr size_t MiB = size_t(1) << 20, page = 2 * MiB;
+    const size_t full = 3532 * MiB; // 203,008 cells wholly on the card
+    auto least = [&](uint32_t records, int64_t cells, size_t f) {
+        return llama_kv_tier_least_bytes(records, 128, 16, 16, 4, 4096, 1536, cells, page, f);
+    };
+    // 1,585 records: 7,040 cells = 4 pages a layer, table 9.29 MiB = 5 pages a layer, the old table of one layer (1,280 records), the small tables
+    const size_t base = least(1585, 2048 + 128 + 4864, full);
+    CHECK(base == (16 * (8 + 10) + 8) * MiB + 16 * (440 * 28 + 20 * (1585 * 8 + 1585)));
+    // 262,144 cells: 2,048 records, 12 MiB a layer
+    const size_t big = least(2048, 2048 + 128 + 4864, 4 * full);
+    CHECK(big == (16 * (8 + 12) + 8) * MiB + 16 * (440 * 28 + 20 * (2048 * 8 + 2048)));
+    CHECK(big > base);
+    // the default floor of 51,072 cells: 28 pages a layer
+    CHECK(least(1585, 56064, full) >= 16 * (56 + 10) * MiB);
+    // a cache smaller than that stays on the card: nothing beyond it is counted
+    CHECK(least(64, 7040, 100 * MiB) == 100 * MiB);
+    CHECK(least(0, 7040, 5 * MiB) == 5 * MiB);
+    // more cells than the context has: the context
+    CHECK(least(256, 1000000, full) == least(256, 256 * 128, full));
+    // the floor behind it
+    CHECK(llama_kv_tier_least_floor(51072, 51072, false, false, false) == 2048);
+    CHECK(llama_kv_tier_least_floor(1024,  1024,  false, false, false) == 1024);
+    CHECK(llama_kv_tier_least_floor(51072, 51072, true,  false, false) == 51072);
+    CHECK(llama_kv_tier_least_floor(51072, 51072, false, true,  false) == 51072);
+    CHECK(llama_kv_tier_least_floor(51072, 51072, false, false, true)  == 51072);
+    CHECK(llama_kv_tier_least_floor(8192,  51072, false, false, false) == 8192); // QSA
+    // what the metadata still takes after a cutover with 512 of 2,048 records: 4 -> 12 MiB a layer, 8 MiB (1,280 records) beside the last growth
+    CHECK(llama_kv_tier_meta_later_bytes(2048, 512, 16, 4, 1536, page) == (16 * 8 + 8) * MiB);
+    CHECK(llama_kv_tier_meta_later_bytes(2048, 2048, 16, 4, 1536, page) == 0);
+    CHECK(llama_kv_tier_meta_later_bytes(2048, 512, 16, 4, 0, page) == 0);
+    // the cache begins with its line beside the metadata: 500 + 256 without a screen, 1,024 + 256 with one
+    const size_t boot = 32 * MiB, table = llama_kv_tier_meta_later_bytes(2048, 0, 16, 4, 1536, page);
+    CHECK(table == (16 * 12 + 8) * MiB);
+    for (const size_t line : { 756 * MiB, 1280 * MiB }) {
+        for (const size_t left : { 628 * MiB, 928 * MiB, 960 * MiB }) { // the margin and the 128 MiB of a small card; 1,024 - 64 of a larger one
+            const size_t fit = llama_kv_tier_fit_bytes(boot, big, table, line, left, 4 * full);
+            CHECK(fit >= big && left + fit - boot >= line + table);       // free after the start beside the metadata
+            CHECK(fit == big + 64 * MiB || left + fit - boot == line + table); // and no more than that (64 MiB: the start itself)
+        }
+    }
+    CHECK(llama_kv_tier_fit_bytes(boot, big, table, 756 * MiB, 0, 4 * full) == big); // -c: only the cells
+    CHECK(llama_kv_tier_fit_bytes(boot, 0, 0, 0, 0, full) == boot);
+    CHECK(628 * MiB + llama_kv_tier_fit_bytes(boot, 0, 8 * MiB, 756 * MiB, 628 * MiB, full) - boot == (756 + 192) * MiB); // little metadata: the start and the first prompt
+    // --fit-target 2,048 without a screen: the cache never sees the 1,548 MiB beyond its reserve, they are part of its line
+    const size_t extra = llama_kv_tier_keep_extra(2048 * MiB, 500 * MiB, 24126 * MiB, true);
+    CHECK(extra > 0 && (2048 - 64) * MiB + llama_kv_tier_fit_bytes(boot, 0, table, 756 * MiB + extra, (2048 - 64) * MiB, 4 * full) - boot >= 756 * MiB + extra + table);
+    // a small context: the whole cache, no more, so that no layer leaves the card for it; what is left holds the reserve
+    for (const size_t line : { 756 * MiB, 1280 * MiB }) {
+        for (const size_t left : { 628 * MiB, 960 * MiB }) {
+            for (size_t whole = boot; whole <= 512 * MiB; whole += 8 * MiB) {
+                const size_t  fit   = llama_kv_tier_fit_bytes(boot, boot, 8 * MiB, line, left, whole);
+                const int64_t begin = int64_t(left + fit - boot);
+                int64_t res = 0, hyst = 0;
+                llama_kv_tier_calibrate_triggers(int64_t(line - 256 * MiB), int64_t(256 * MiB), begin, false, &res, &hyst);
+                CHECK(fit <= whole);
+                if (begin < int64_t(line)) { // the reserve is scaled down only where the whole cache is counted
+                    CHECK(fit == whole && begin - int64_t(whole - boot) == int64_t(left));
+                    CHECK(line == 1280 * MiB || res + hyst <= int64_t(left)); // without a screen no cell moves
+                }
+            }
+        }
+    }
+}
+
 // Stage 2/3 per-record metadata: the estimate must charge the capacity the reserve allocates (same rounding), and
 // the transient peak must include the per-record buffer, old and new together during a growth.
 static void test_meta_plan_matches_reserve() {
@@ -5751,6 +5818,7 @@ static void test_margin_in_ub_headroom() {
 
 int main() {
     test_setenv("LLAMA_KV_TIER_HEADLESS", "0"); // the numbers below hold for a card with a screen, also on a machine without one
+    test_least_bytes();
     test_meta_plan_matches_reserve();
     test_compact_stage_ladder_and_demand_stats();
     test_probation_ring_and_admit_window();
