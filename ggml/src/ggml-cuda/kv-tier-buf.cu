@@ -5266,6 +5266,14 @@ void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor * scores) {
     }
 }
 
+bool ggml_cuda_kv_tier_has_score(const ggml_tensor * scores) {
+    if (scores == nullptr || g_kv_tier_score_sink_count.load(std::memory_order_acquire) == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_kv_tier_score_mutex);
+    return g_kv_tier_score_map.find(scores) != g_kv_tier_score_map.end();
+}
+
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml_tensor * scores) {
     // Zero-overhead fast path in Stage 1 or when LLAMA_KV_TIER is off (no mutex lock!)
     if (g_kv_tier_active_buffers.load(std::memory_order_acquire) == 0u ||
@@ -8162,6 +8170,7 @@ void ggml_cuda_kv_tier_lsa_prefetch_graph_end(ggml_backend_cuda_context &) {}
 void ggml_backend_cuda_kv_tier_bind_scores(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool) {}
 void ggml_backend_cuda_kv_tier_bind_qsa_scores(const ggml_tensor *, const ggml_tensor *, uint32_t, uint32_t, bool, const ggml_tensor *, const ggml_tensor *, int, uint32_t) {}
 void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor *) {}
+bool ggml_cuda_kv_tier_has_score(const ggml_tensor *) { return false; }
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context &, const ggml_tensor *) {}
 bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t, ggml_kv_tier_stats *) { return false; }
 bool ggml_backend_cuda_kv_tier_set_hard_reserve(ggml_backend_buffer_t, size_t) { return false; }

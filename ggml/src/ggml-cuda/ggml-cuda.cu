@@ -276,6 +276,7 @@ extern "C" bool ggml_cuda_wide64_verify_enabled(void);
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/sparse-prethresh-indexer.cuh"
 #include "ggml-cuda/sparse-mqa.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/inkmask.cuh"
@@ -7612,6 +7613,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_ssm_scan(ctx, dst);
             break;
         case GGML_OP_TOP_K:
+            if (dst->src[0] != nullptr && (dst->src[0]->flags & GGML_TENSOR_FLAG_FUSED_ELIDED)) {
+                ggml_cuda_sparse_prethresh_run_elided(ctx, dst);
+                break;
+            }
             ggml_cuda_op_top_k(ctx, dst);
             break;
         case GGML_OP_TOP_K_ROWS_PACKED:
@@ -7692,6 +7697,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_fill(ctx, dst);
             break;
         case GGML_OP_LIGHTNING_INDEXER:
+            if (dst->flags & GGML_TENSOR_FLAG_FUSED_ELIDED) {
+                break; // computed by its TOP_K
+            }
             ggml_cuda_lightning_indexer(ctx, dst);
             ggml_cuda_kv_tier_ingest_scores(ctx, dst);
             break;
@@ -11562,7 +11570,8 @@ static void ggml_cuda_lid_gather_plan(ggml_backend_cuda_context * cuda_ctx, cons
         const ggml_tensor * cache = G->src[0];
         const ggml_tensor * rows  = G->src[1];
         const size_t align = cache->type == GGML_TYPE_F16 ? 16 : sizeof(ggml_fp16_t);
-        if (cache->data == nullptr || rows->data == nullptr || lid->data == nullptr ||
+        if (cache->data == nullptr || rows->data == nullptr ||
+            (lid->data == nullptr && !(lid->flags & GGML_TENSOR_FLAG_FUSED_ELIDED)) ||
             ((uintptr_t) cache->data) % align != 0) {
             continue;
         }
@@ -29676,6 +29685,12 @@ static bool ggml_cuda_graph_evaluate_and_capture(
                 }
                 const ggml_cuda_debug_sync_scope debug_sync_scope{debug_sync ? cuda_ctx : nullptr, node};
 
+                // [SPARSE-PRETHRESH] LIGHTNING_INDEXER -> TOP_K runs as one pipeline at the TOP_K
+                if ((node->op == GGML_OP_LIGHTNING_INDEXER || node->op == GGML_OP_TOP_K) &&
+                        ggml_cuda_sparse_prethresh_eval(*cuda_ctx, cgraph, i, stream_ctx.concurrent_events.empty())) {
+                    continue;
+                }
+
                 if (ew_conv_plan.active) {
                     const int ew_idx = ew_conv_plan.launch_at[i];
                     if (ew_idx >= 0) {
@@ -31638,6 +31653,32 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
+
+    // [SPARSE-PRETHRESH] an indexer read only by its TOP_K is computed inside the TOP_K: it gets no memory, and its
+    // inputs stay allocated until the TOP_K ran. Not with an eval callback, which may read any node.
+    const bool spt_elide = params != nullptr && params->add_alloc_dep != nullptr && !params->has_eval_callback &&
+                           ggml_cuda_sparse_prethresh_mode() != 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * lid = cgraph->nodes[i];
+        if (lid->op != GGML_OP_LIGHTNING_INDEXER) {
+            continue;
+        }
+        lid->flags &= ~GGML_TENSOR_FLAG_FUSED_ELIDED;
+        if (!spt_elide || lid->data != nullptr || lid->buffer != nullptr) {
+            continue;
+        }
+        const int j = ggml_cuda_sparse_prethresh_match(cgraph, i, cuda_ctx->device);
+        if (j < 0) {
+            continue;
+        }
+        lid->flags |= GGML_TENSOR_FLAG_FUSED_ELIDED;
+        for (int s = 0; s < 4; ++s) {
+            params->add_alloc_dep(params->user_data, lid->src[s], cgraph->nodes[j]);
+            if (lid->src[s]->view_src != nullptr) {
+                params->add_alloc_dep(params->user_data, lid->src[s]->view_src, cgraph->nodes[j]);
+            }
+        }
+    }
 
     static bool enable_graph_optimization = [] {
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
@@ -34036,6 +34077,18 @@ bool ggml_cuda_whole_graph_has_shared_blas(ggml_backend_t backend) {
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_sparse_prethresh_set_test") == 0) {
+        return (void *) ggml_backend_cuda_sparse_prethresh_set_test;
+    }
+    if (strcmp(name, "ggml_backend_cuda_sparse_prethresh_get_stats") == 0) {
+        return (void *) ggml_backend_cuda_sparse_prethresh_get_stats;
+    }
+    if (strcmp(name, "ggml_backend_cuda_sparse_prethresh_capture_test") == 0) {
+        return (void *) ggml_backend_cuda_sparse_prethresh_capture_test;
+    }
+    if (strcmp(name, "ggml_backend_cuda_sparse_prethresh_device_ok") == 0) {
+        return (void *) ggml_backend_cuda_sparse_prethresh_device_ok;
+    }
     if (strcmp(name, "ggml_backend_cuda_whole_graph_init") == 0) {
         return (void *) ggml_backend_cuda_whole_graph_init;
     }

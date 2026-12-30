@@ -3526,6 +3526,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             return t;
         },
         /* .user_data     = */ &opt_state,
+        /* .has_eval_callback = */ sched->callback_eval != NULL,
     };
 
     for (int i = 0; i < sched->n_splits; i++) {

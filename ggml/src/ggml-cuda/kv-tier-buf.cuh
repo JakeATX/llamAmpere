@@ -211,6 +211,8 @@ void ggml_backend_cuda_kv_tier_bind_qsa_scores(const ggml_tensor * scores, const
         uint32_t n_kv_sentinel);
 void ggml_backend_cuda_kv_tier_unbind_scores(const ggml_tensor * scores);
 void ggml_cuda_kv_tier_ingest_scores(ggml_backend_cuda_context & ctx, const ggml_tensor * scores);
+// True while `scores` is bound as an importance score sink (its values must then be materialized).
+bool ggml_cuda_kv_tier_has_score(const ggml_tensor * scores);
 
 // Host-side 3-stage lifecycle control (called from llama_kv_tier_runtime / unit tests).
 bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier_stats * out);

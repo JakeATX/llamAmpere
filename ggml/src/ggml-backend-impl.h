@@ -175,6 +175,10 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+
+        // (fork) the scheduler has an eval callback, which may read any node: the backend must not give a node
+        // GGML_TENSOR_FLAG_FUSED_ELIDED (no memory) when this is set
+        bool has_eval_callback;
     };
 
     struct ggml_backend_i {
