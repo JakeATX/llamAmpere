@@ -4801,7 +4801,19 @@ static void ggml_cuda_flash_attn_ext_bounded_prefill(
         // Consumer: ggml_cuda_flash_attn_ext_mma_f16 (this file) -> ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<256, 256>
         // -> ggml_cuda_flash_attn_ext_mma_f16_case (fattn-mma-f16.cuh) -> launch_fattn (fattn-common.cuh), the same kernel
         // the unbounded route runs, with the same gqa ratio (so the same ncols2), on `heads` KV heads.
-        ggml_cuda_flash_attn_ext_mma_f16(ctx, &out, ggml_cuda_fattn_mma_cand_pair(K->type, V->type));
+        // That kernel adds up in F16, which loses accuracy from about 30K cells on. GGML_CUDA_AMP_FA_BOUNDED=1: the launch with F32 sums takes the group where it
+        // can (amp-fa.cu, from 96 queries on)
+        static const bool f32 = [] { const char * e = getenv("GGML_CUDA_AMP_FA_BOUNDED"); return !ggml_defaults_legacy() && e && atoi(e) != 0; }();
+        const bool done = f32 && out.ne[2] >= 96 && ggml_cuda_amp_fa_try(ctx, &out);
+        if (done) {
+            static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+            if (!logged.test_and_set(std::memory_order_relaxed)) {
+                GGML_LOG_WARN("[AMP_FA_BOUNDED] prompt attention over a quantized cache with F32 sums (%d of %d KV heads at a time, %d queries, %d cells); GGML_CUDA_AMP_FA_BOUNDED=0 turns it off\n",
+                        heads, p.n_head_kv, (int) out.ne[2], (int) k.ne[1]);
+            }
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16(ctx, &out, ggml_cuda_fattn_mma_cand_pair(K->type, V->type));
+        }
 
         const int64_t n = ggml_nelements(&out);
         const ggml_cuda_kernel_launch_params launch(dim3((unsigned int) ((n + 255) / 256)), dim3(256), 0, stream);
