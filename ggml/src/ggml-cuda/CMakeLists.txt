@@ -307,7 +307,7 @@ else()
 endif()
 
 # fork MOEGAP: moe-cpu-split.cpp calls the ggml-cpu dot kernels (the CPU backend is linked in when not loaded dynamically)
-# re-glob: inksjd128-i8qk.cu, fattn-sjkvarn-gqa16h-imma.cu, fattn-sjkvarn-gqa16h-f16v.cu, fattn-f16-gqa16.cu
+# re-glob: inksjd128-i8qk.cu, fattn-sjkvarn-gqa16h-imma.cu, fattn-sjkvarn-gqa16h-f16v.cu, fattn-f16-gqa16.cu, ai4_moe_mixed.cu, ai4_aif25.cu, mmvq_types_legacy.cu, mmvq_types_k.cu, mmvq_types_iq.cu, mmvq_moe.cu
 if (TARGET ggml-cuda AND TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
     target_link_libraries(ggml-cuda PRIVATE ggml-cpu)
 endif()
@@ -316,7 +316,7 @@ endif()
 # baseline split files stay at the default ISA)
 if (MSVC)
     # ai4.cu, ai4-fuse.cu, and exl3-buun.cu host stubs exceed the default COFF section limit (C1128); per-file so the other .cu objects stay cached
-    set_property(SOURCE ai4.cu ai4-fuse.cu exl3-buun.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
+    set_property(SOURCE ai4.cu ai4_moe_mixed.cu ai4-fuse.cu exl3-buun.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
     # BUILDFAST: the generated ai4 launcher parts carry ~480 kernel instances each
     file(GLOB GGML_AI4_SPLIT_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/ai4-split-*.cu")
     set_property(SOURCE ${GGML_AI4_SPLIT_SRCS} APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/bigobj")
