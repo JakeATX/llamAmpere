@@ -1651,7 +1651,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const bool ceiling_exceeded = ceiling_active && (in.hot_ceiling_cells > 0) &&
                                       (proj_records > 0) &&
                                       (proj_records > in.hot_ceiling_cells / int64_t(record_cells));
-        // LLAMA_KV_TIER_LATE_CUTOVER=1 (off by default): Stage 1 keeps every cell on the card at full speed, so
+        // LLAMA_KV_TIER_LATE_CUTOVER (default 1): Stage 1 keeps every cell on the card at full speed, so
         // leave it only when its next growth step no longer fits (or an explicit hot ceiling is crossed). The step and the
         // memory of the move after it (late_peak_bytes) must both fit above the reserve, unless the rest of the cache does:
         // the move never takes free VRAM below the reserve. External pressure that takes free VRAM under the reserve still
@@ -1878,7 +1878,7 @@ struct llama_kv_tier_config {
     int64_t  host_floor_mib   = 5120;  // LLAMA_KV_TIER_HOST_FLOOR_MIB (default 5 GiB)
     bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
-    uint8_t  late_cutover     = 0;     // LLAMA_KV_TIER_LATE_CUTOVER (default 0): leave Stage 1 late, see late_cutover_on
+    uint8_t  late_cutover     = 0;     // LLAMA_KV_TIER_LATE_CUTOVER (default 1): leave Stage 1 late, see late_cutover_on
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
     uint32_t probation_slots  = 0;     // LLAMA_KV_TIER_PROBATION_SLOTS (per layer, at most; 0 = off)
     uint32_t admit_win        = 0;     // LLAMA_KV_TIER_ADMIT_WIN (0 = unset: max(2, protect + 1))
