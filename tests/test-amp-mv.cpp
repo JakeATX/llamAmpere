@@ -697,8 +697,8 @@ static std::vector<test_def> all_cases() {
     }
     // and what comes behind it: query heads, cells, users, channels of a head that V_B gives
     for (const auto & t : { std::array<int, 4>{ 20, 7168, 1, 256 }, { 20, 1024, 4, 256 }, { 20, 512, 2, 256 }, { 16, 2048, 1, 128 }, { 32, 1024, 3, 256 }, { 20, 512, 8, 256 } }) {
-        for (int64_t K : { 576, 544 }) { // 544 channels of K: the generic attention
-            out.push_back({ "mlab", GGML_TYPE_Q8_0, K, t[1], 0, false, GGML_TYPE_Q4_K, 1, t[0], 0, 1, t[2], t[3] });
+        for (int heads : { t[0], 40 }) { // 40 query heads: more than the launch takes, the generic attention
+            out.push_back({ "mlab", GGML_TYPE_Q8_0, 576, t[1], 0, false, GGML_TYPE_Q4_K, 1, heads, 0, 1, t[2], t[3] });
         }
     }
     // Q8_0 products of one token on F32 values: odd numbers of rows, rows of 66 and 87 blocks, one, two and three rows; gate and up with GEGLU
@@ -2096,9 +2096,9 @@ int main(int argc, char ** argv) {
     must(SEEN_WINDOW, "no attention on the ring of a sliding window looked for the visible cells first", [](const test_def & c) { return c.arc != 0 && (c.kind == "attn" || c.kind == "kvq"); });
     must(SEEN_MLA_FRONT, "Q and the cache row of a latent KV head did not come from one launch", [](const test_def & c) { return c.kind == "mlaf" && c.mask == 0; });
     must(SEEN_MLA_FRONT_LATE, "Q and the cache row of a latent KV head did not come from one launch behind the product of the latent K", [](const test_def & c) { return c.kind == "mlaf" && c.mask == 1; });
-    must(SEEN_MLA_BACK, "the product behind the attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab" && c.K == 576; });
-    must(SEEN_MLA_BACK_LATE, "the product behind the generic attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab" && c.K != 576; });
-    must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return (c.kind == "mla" || c.kind == "mlab") && c.K == 576 && c.cols == 1; });
+    must(SEEN_MLA_BACK, "the product behind the attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab" && c.r <= 32; });
+    must(SEEN_MLA_BACK_LATE, "the product behind the generic attention of a latent KV head was not in one launch with its copy", [](const test_def & c) { return c.kind == "mlab" && c.r > 32; });
+    must(SEEN_ATTN_MLA, "a decode step on a latent KV head did not run in one launch", [](const test_def & c) { return (c.kind == "mla" || c.kind == "mlab") && c.r <= 32 && c.cols == 1; });
     must(SEEN_ATTN_WIDE, "a decode step on an F16 cache of 256- or 512-wide heads did not run in one launch", [](const test_def & c) { return c.kind == "attn" && c.type == GGML_TYPE_F16 && c.K >= 256 && c.cols == 1; });
     must(SEEN_ATTN_WIDE_Q8, "a decode step on a Q8_0 cache of 256-wide heads did not run in one launch", [](const test_def & c) {
         return c.kind == "attn" && c.type == GGML_TYPE_Q8_0 && c.K == 256 && c.cols == 1 && (c.arc ? c.arc : c.rows) <= 2048; });
