@@ -4424,10 +4424,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const bool draft_over = draft_ub > 512 && params.speculative.auto_file_default;
         // [FIT-REPLAY] LLAMA_FIT_REPLAY=1 (off until measured): several slots, a hybrid model. The drafter keeps one more copy of the recurrent
         // state for every token it drafts: 27B, four users, n-max 4: 2,992 instead of 598 MiB. --gdn-replay keeps one state a user and small
-        // records instead (801 MiB), as the 24dense preset does with several slots. Only where its rounds are joint and one state is enough
+        // records instead (801 MiB), as the 24dense preset does with several slots. Only qwen35: there one state a user is enough and users with different
+        // replays share a round (LLAMA_GDN_REPLAY_LANES, on)
         const char * fr_env = getenv("LLAMA_FIT_REPLAY");
         const bool replay_known = params_pre_fd.n_parallel > 1 && params_pre_fd.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
-            params.speculative.need_n_rs_seq() > 0 && common_arch_of_model(params_pre_fd.model.path) == "qwen35";
+            params.speculative.need_n_rs_seq() > 0 && !params_pre_fd.gdn_replay_explicit && common_arch_of_model(params_pre_fd.model.path) == "qwen35";
         const bool replay_rung = fr_env && atoi(fr_env) != 0 && replay_known && !params_pre_fd.gdn_replay;
         auto fd_fit = [&](common_fit_drafter_rung rung, bool redo_first = false, int32_t ub = 0) -> common_fit_outcome {
             params = params_pre_fd;
@@ -4453,7 +4454,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 }
                 if (rung == COMMON_FIT_RUNG_REPLAY) {
                     params.gdn_replay = true;
-                    params.n_ubatch   = ub > 0 ? ub : params.n_ubatch;
+                    if (ub > 0) { // priced as in try_ub_rung
+                        params.n_ubatch      = ub;
+                        params.n_ubatch_auto = false;
+                    }
                 }
                 if (rung == COMMON_FIT_RUNG_DROP) {
                     auto & spec = params.speculative;
@@ -4487,6 +4491,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 LOG_WRN("%s: %s\n", __func__, e.what());
                 o = {};
             }
+            params.n_ubatch_auto = params_pre_fd.n_ubatch_auto;
             return o;
         };
         std::string drafter_name = "drafter";
@@ -4500,7 +4505,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 common_fit_drafter_rungs(main_over || draft_over, replay_rung),
                 [&](common_fit_drafter_rung rung) {
                     common_fit_outcome o = fd_fit(rung);
-                    for (int32_t ub = params_pre_fd.n_ubatch/2; rung == COMMON_FIT_RUNG_REPLAY && fub_on && ub >= 512 &&
+                    for (int32_t ub = params_pre_fd.n_ubatch/2; rung == COMMON_FIT_RUNG_REPLAY && fub_on && !main_over && ub >= 512 &&
                             !common_fit_outcome_clean(o, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked); ub /= 2) {
                         o = fd_fit(rung, false, ub);
                     }
