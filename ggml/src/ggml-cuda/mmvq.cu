@@ -26,16 +26,13 @@ void ggml_cuda_moe_set_bank_zero_nowrite(bool on) {
 bool ggml_cuda_moe_bank_zero_active() {
     return g_moe_bank_zero_host[ggml_cuda_get_device()] != nullptr;
 }
-static const void * moe_bank_zero_cur() {
-    const int dev = ggml_cuda_get_device();
-    const void * z = g_moe_bank_zero_host[dev];
-    return z && g_moe_bank_zero_nowrite[dev] ? (const void *) ((uintptr_t) z | 1) : z;
-}
 
 namespace mmvq_detail {
 
 MMVQ_INTERNAL const void * moe_bank_zero_cur() {
-    return ::moe_bank_zero_cur();
+    const int dev = ggml_cuda_get_device();
+    const void * z = g_moe_bank_zero_host[dev];
+    return z && g_moe_bank_zero_nowrite[dev] ? (const void *) ((uintptr_t) z | 1) : z;
 }
 MMVQ_INTERNAL bool sm86_iq4_reuse() {
     static const bool value = [] {
