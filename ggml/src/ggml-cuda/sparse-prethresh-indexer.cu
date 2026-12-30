@@ -2132,6 +2132,23 @@ static bool spt_data_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * L, 
            (ge != nullptr || L->src[1]->data != nullptr);
 }
 
+// for an indexer that graph_optimize did not plan: nobody kept the inputs until the TOP_K, so its output may lie on them
+// while later chunks still read them. Keys gathered in place read the cache through a row list that is not checked here.
+static bool spt_unplanned_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * L, const ggml_tensor * T) {
+    if (spt_gather(ctx, L) != nullptr || !spt_data_ok(ctx, L, T)) {
+        return false;
+    }
+    const char * t0 = (const char *) T->data;
+    const char * t1 = t0 + ggml_nbytes(T);
+    for (int s = 0; s < 4; ++s) {
+        const char * x0 = (const char *) L->src[s]->data;
+        if (x0 < t1 && t0 < x0 + ggml_nbytes(L->src[s])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <int D, int NH>
 static void spt_launch_chunk(spt_params p, const int rt, cudaStream_t stream) {
     const int nr  = p.nr;
@@ -2415,7 +2432,7 @@ bool ggml_cuda_sparse_prethresh_eval(ggml_backend_cuda_context & ctx, const ggml
             return false;
         }
         const int j = ggml_cuda_sparse_prethresh_match(cgraph, i, ctx.device);
-        return j >= 0 && spt_data_ok(ctx, node, cgraph->nodes[j]);
+        return j >= 0 && spt_unplanned_ok(ctx, node, cgraph->nodes[j]);
     }
     if (node->op != GGML_OP_TOP_K || node->src[0] == nullptr || node->src[0]->op != GGML_OP_LIGHTNING_INDEXER) {
         return false;
@@ -2430,7 +2447,7 @@ bool ggml_cuda_sparse_prethresh_eval(ggml_backend_cuda_context & ctx, const ggml
     }
     for (int j = i - 1; j >= 0; --j) {
         if (cgraph->nodes[j] == L) {
-            if (ggml_cuda_sparse_prethresh_match(cgraph, j, ctx.device) != i || !spt_data_ok(ctx, L, node)) {
+            if (ggml_cuda_sparse_prethresh_match(cgraph, j, ctx.device) != i || !spt_unplanned_ok(ctx, L, node)) {
                 return false;
             }
             spt_run_checked(ctx, L, node, false);

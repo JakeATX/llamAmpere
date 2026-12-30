@@ -1041,7 +1041,7 @@ extern "C" {
     // (fork) set by a backend's graph_optimize on an intermediate whose only consumer computes it in the same launch
     // (e.g. a lightning indexer score matrix read only by its top-k): the graph allocator gives it no memory and its
     // data stays NULL. Never set on graph inputs, outputs or views.
-#define GGML_TENSOR_FLAG_FUSED_ELIDED (1 << 21)
+#define GGML_TENSOR_FLAG_FUSED_ELIDED (1 << 24)
 
     // [NANO-CLIMB Unit B] Provenance marker (bit 20 of tensor->flags) set by the NemoChonk Nano loader
     // only when LLAMA_NANO_FUSE_TAIL=1 is active, gating the N=1 hyper-connection write_add and dual_rms_norm

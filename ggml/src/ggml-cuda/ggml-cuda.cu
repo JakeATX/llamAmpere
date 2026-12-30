@@ -31677,6 +31677,19 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             if (lid->src[s]->view_src != nullptr) {
                 params->add_alloc_dep(params->user_data, lid->src[s]->view_src, cgraph->nodes[j]);
             }
+            // keys gathered in place: the launch reads the cache through the row list of the skipped GET_ROWS
+            ggml_tensor * t = lid->src[s];
+            while (t != nullptr && (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE)) {
+                t = t->src[0];
+            }
+            if (t != nullptr && t->op == GGML_OP_GET_ROWS) {
+                for (int k = 0; k < 2; ++k) {
+                    params->add_alloc_dep(params->user_data, t->src[k], cgraph->nodes[j]);
+                    if (t->src[k]->view_src != nullptr) {
+                        params->add_alloc_dep(params->user_data, t->src[k]->view_src, cgraph->nodes[j]);
+                    }
+                }
+            }
         }
     }
 
