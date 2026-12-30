@@ -394,6 +394,9 @@ LLAMA_API void   llama_kv_tier_set_host_short(int64_t need, int64_t have);
 LLAMA_API void   llama_kv_tier_get_host_short(int64_t * need, int64_t * have);
 
 LLAMA_API bool llama_model_supports_mtp_chain(const struct llama_model * model);
+
+// fork: the draft rounds of this model's own MTP block can keep their hidden rows on the card (see llm_arch_mtp_rounds)
+LLAMA_API bool llama_model_mtp_rounds(const struct llama_model * model);
 // a layer adds a bias to its keys: TurboQuant types lose far more on such keys
 LLAMA_API bool llama_model_attn_k_bias(const struct llama_model * model);
 

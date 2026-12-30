@@ -96,6 +96,11 @@ static void check_ordered() {
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp ^ 1, 248320, "qwen35", n_hot) == nullptr && n_hot == 0);
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248321, "qwen35", n_hot) == nullptr && n_hot == 0);
     GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "llama", n_hot) == nullptr && n_hot == 0);
+    // by the tokenizer alone: Qwen3.6-35B-A3B (qwen35moe) shares it and has no list of its own
+    GGML_ASSERT(llama_mtp_vocab_builtin_find_rm24h(fp, 248320, "qwen35moe", n_hot) == nullptr && n_hot == 0);
+    GGML_ASSERT(llama_mtp_vocab_builtin_find_tokenizer(fp, 248320, n_hot) == llama_mtp_vocab_builtin_find(fp, 248320, "qwen35", 65536) && n_hot == 2048);
+    GGML_ASSERT(llama_mtp_vocab_builtin_find_tokenizer(fp ^ 1, 248320, n_hot) == nullptr && n_hot == 0);
+    GGML_ASSERT(llama_mtp_vocab_builtin_find_tokenizer(fp, 248321, n_hot) == nullptr && n_hot == 0);
 
     // [VOCABDEF] ordered Inkling 2 list: 32,768 unique ids, the last 4,096 hot; both Inkling 2 graphs, nothing else
     {

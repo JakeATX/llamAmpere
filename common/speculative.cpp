@@ -4712,7 +4712,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
         const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
-        const bool is_qwen35   = has_arch_name && std::strcmp(arch_name, "qwen35") == 0;
+        // the dense model and, with LLAMA_MTP_ROUNDS_MOE=1, the one with experts: the same block around another feed-forward part
+        const bool is_qwen35   = has_arch_name && (std::strcmp(arch_name, "qwen35") == 0 ||
+                (std::strcmp(arch_name, "qwen35moe") == 0 && llama_model_mtp_rounds(llama_get_model(ctx_dft))));
         is_nemochonk           = has_arch_name && std::strcmp(arch_name, "nemochonk") == 0;
         llama_mtp_set_confidence(ctx_dft, head_confidence);
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;

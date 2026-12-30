@@ -147,6 +147,17 @@ const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find(uint64_t tok_fp, in
     return best;
 }
 
+const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_tokenizer(uint64_t tok_fp, int64_t n_vocab, int32_t & n_hot) {
+    for (const llama_mtp_vocab_builtin * b = k_builtins; b->name != nullptr; ++b) {
+        if (b->tok_fp == tok_fp && b->n_vocab == n_vocab && b->n_sel == 65536) {
+            n_hot = 2048;
+            return b;
+        }
+    }
+    n_hot = 0;
+    return nullptr;
+}
+
 const llama_mtp_vocab_builtin * llama_mtp_vocab_builtin_find_rm24h(uint64_t tok_fp, int64_t n_vocab, const char * arch, int32_t & n_hot) {
     const auto * b = llama_mtp_vocab_builtin_find(tok_fp, n_vocab, arch, 24576);
     n_hot = b != nullptr ? 2048 : 0;

@@ -6,6 +6,7 @@
 // --bookkeep-sampler-only emits an exact common-sampler digest for fresh-process environment comparisons.
 // --reserve-probe CTX PARALLEL [MODEL] measures production graph geometry without allocating weights or running kernels.
 // --device-feedback[-cuda]-only and --qwen4exp-chain[-cuda]-only exercise the generated Qwen4exp helper.
+// --moe-rounds[-cuda]-only: the MTP block of a model with experts under LLAMA_MTP_ROUNDS_MOE=1, catch-up passes and feedback.
 // --qwen4exp-compact[-cuda]-only additionally uses compact QSA and TQ5/TURBO4 helper KV.
 // --qwen4exp-pool-only checks incremental pool metadata with the differential validator enabled.
 // --qwen4exp-pool-store[-cuda]-only checks specialized KV-only pool inputs and full-graph continuation.
@@ -239,6 +240,12 @@ static llama_model * make_model(bool no_alloc = false, const model_geometry & g 
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, g.indexer_head_dim ? g.indexer_head_dim : g.head_dim);
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K, g.indexer_top_k);
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, std::vector<uint32_t>(g.layers, g.kpool));
+        ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, g.ff);
+        ms.add_kv(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, g.ff);
+    }
+    if (arch == LLM_ARCH_QWEN35MOE) {
         ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(4));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(2));
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, g.ff);
@@ -731,7 +738,7 @@ struct feedback_env_restore {
     }
 };
 
-static void run_device_feedback(bool cuda) {
+static void run_device_feedback(bool cuda, llm_arch arch = LLM_ARCH_QWEN4EXP) {
     prefill_env_restore prefill_env;
     prefill_env.set(false, false, false);
     feedback_env_restore feedback_env;
@@ -739,7 +746,7 @@ static void run_device_feedback(bool cuda) {
     common_set_env("LLAMA_MTP_QWEN4EXP_CHAIN", "0");
     auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
     require(!cuda || device, "feedback GPU backend is available");
-    llama_model_ptr model(make_model(false, {}, LLM_ARCH_QWEN4EXP, device));
+    llama_model_ptr model(make_model(false, {}, arch, device));
     const cache_config config { "device feedback", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
     {
         common_set_env("LLAMA_MTP_DEVICE_FEEDBACK", "0");
@@ -747,7 +754,7 @@ static void run_device_feedback(bool cuda) {
         require(!llama_mtp_device_feedback_init(reference.dft), "feedback is opt-in");
         common_set_env("LLAMA_MTP_DEVICE_FEEDBACK", "1");
         contexts feedback(model.get(), config, 8, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 8, 1, 512);
-        require(llama_mtp_device_feedback_init(feedback.dft), "Qwen4exp backend supports feedback");
+        require(llama_mtp_device_feedback_init(feedback.dft), "backend supports feedback");
         // This direct op comparison covers all vocabulary logits. The separate
         // common-driver checks below retain real backend top-k sampling.
         require(llama_set_sampler(reference.dft, 0, nullptr) && llama_set_sampler(feedback.dft, 0, nullptr),
@@ -811,7 +818,52 @@ static void run_device_feedback(bool cuda) {
     contexts resumed(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 16, 1, 512);
     restore(resumed, cached, 0);
     require_schedule(generate(resumed, 0, feedback_pos, 3, 3), expected, "feedback resumes from CPU sidecar without device carry state");
-    printf("PASS Qwen4exp %s sequential feedback: bit-identical logits, poisoned host continuation, repeated rounds, state restore, target sidecar, position guards\n", cuda ? "GPU" : "CPU");
+    printf("PASS %s %s sequential feedback: bit-identical logits, poisoned host continuation, repeated rounds, state restore, target sidecar, position guards\n",
+            arch == LLM_ARCH_QWEN4EXP ? "Qwen4exp" : llm_arch_name(arch), cuda ? "GPU" : "CPU");
+}
+
+// LLAMA_MTP_ROUNDS_MOE=1, the MTP block of a model with experts: a catch-up pass (no output row) stores the keys and values the whole
+// block stores, and a draft step behind both reads the same logits
+static void run_moe_rounds(bool cuda) {
+    auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || device, "GPU backend is available");
+    require(llm_arch_mtp_rounds(LLM_ARCH_QWEN35MOE), "LLAMA_MTP_ROUNDS_MOE=1 reaches the rule");
+    llama_model_ptr model(make_model(false, {}, LLM_ARCH_QWEN35MOE, device));
+    const cache_config config { "moe rounds", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
+    // counts the expert parts of the block that really run
+    const auto count = [](ggml_tensor * t, bool ask, void * user) {
+        if (ask && std::strncmp(t->name, "mtp_ffn_out", 11) == 0) {
+            ++*static_cast<int *>(user);
+        }
+        return !ask;
+    };
+    int n_whole = 0, n_store = 0;
+    contexts whole(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512, nullptr, nullptr, true, count, &n_whole);
+    contexts store(model.get(), config, 16, COMMON_SPECULATIVE_TYPE_DRAFT_MTP, 16, 1, 512, nullptr, nullptr, true, count, &n_store);
+    const size_t width = llama_model_n_embd_nextn(model.get());
+    std::vector<float> hidden(8*width);
+    for (size_t j = 0; j < hidden.size(); ++j) {
+        hidden[j] = float((int) (j*7 % 31) - 15) / 31.0f;
+    }
+    llama_token token[8]; llama_pos pos[8]; int32_t n_seq_id[8]; llama_seq_id seq = 0; llama_seq_id * seq_id[8]; int8_t output[8];
+    for (int round = 0, at = 0; round < 3; ++round) {
+        const int n = round == 0 ? 8 : round == 1 ? 3 : 1;
+        for (int i = 0; i < n; ++i) {
+            token[i] = token_at(at + i); pos[i] = at + i; n_seq_id[i] = 1; seq_id[i] = &seq; output[i] = 0;
+        }
+        llama_batch batch = { n, token, hidden.data(), pos, n_seq_id, seq_id, output };
+        require(llama_decode(store.dft, batch) == 0, "catch-up pass");
+        output[n - 1] = 1; // one output row = the whole block
+        require(llama_decode(whole.dft, batch) == 0, "whole block");
+        at += n;
+        require(save(whole.dft, 0) == save(store.dft, 0), "a catch-up pass leaves the drafter's cache of the whole block");
+    }
+    require(n_whole == 3 && n_store == 0, "a catch-up pass leaves the experts out, the whole block does not");
+    pos[0] = 12; token[0] = token_at(12); output[0] = 1;
+    llama_batch batch = { 1, token, hidden.data(), pos, n_seq_id, seq_id, output };
+    require(llama_decode(whole.dft, batch) == 0 && llama_decode(store.dft, batch) == 0, "draft step");
+    require(std::memcmp(llama_get_logits_ith(whole.dft, 0), llama_get_logits_ith(store.dft, 0), n_vocab*sizeof(float)) == 0, "same logits behind both");
+    printf("PASS qwen35moe %s catch-up: the cache of the whole block after 8, 3 and 1 rows, same logits behind it\n", cuda ? "GPU" : "CPU");
 }
 
 // LLAMA_GEMMA4_DEVICE_FEEDBACK=1: the Gemma 4 assistant keeps its own hidden row on the card between the draft steps of a
@@ -5663,6 +5715,14 @@ int main(int argc, char ** argv) {
         if (gemma_feedback_cuda || (argc == 2 && std::strcmp(argv[1], "--gemma4-feedback-only") == 0)) {
             run_gemma4_device_feedback(gemma_feedback_cuda);
             if (!gemma_feedback_cuda) { run_gemma4_driver_feedback(); }
+            llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strncmp(argv[1], "--moe-rounds", 12) == 0) { // --moe-rounds[-cuda]-only
+            const bool cuda = std::strcmp(argv[1], "--moe-rounds-cuda-only") == 0;
+            common_set_env("LLAMA_MTP_ROUNDS_MOE", "1");
+            run_moe_rounds(cuda);
+            run_device_feedback(cuda, LLM_ARCH_QWEN35MOE);
             llama_backend_free();
             return 0;
         }

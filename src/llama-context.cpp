@@ -4653,6 +4653,19 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         if (b == nullptr && tagged_auto && tag == nullptr && !ink32k && auto_size == 0) {
             b = llama_mtp_vocab_builtin_find_tagged(fp, n_vocab, arch, nullptr, n_hot);
         }
+        // a model without a list of its own takes the one of its tokenizer: which tokens are common depends on the text, not on
+        // the architecture. The target still scores the full head. LLAMA_DRAFT_LIST_TOKENIZER=1; 0 (default until measured) = the full head
+        static const bool by_tokenizer = [] {
+            const char * e = getenv("LLAMA_DRAFT_LIST_TOKENIZER");
+            return e != nullptr && atoi(e) == 1 && !ggml_defaults_legacy();
+        }();
+        if (b == nullptr && by_tokenizer && tag == nullptr && !ink32k && auto_size == 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            b = llama_mtp_vocab_builtin_find_tokenizer(fp, n_vocab, n_hot);
+            if (b != nullptr) {
+                LLAMA_LOG_WARN("%s: [DRAFT_LIST_TOKENIZER] arch %s has no draft vocabulary of its own and takes %s of the same tokenizer, "
+                        "the last %d ids follow the chat; LLAMA_DRAFT_LIST_TOKENIZER=0 = the full head\n", __func__, arch, b->name, n_hot);
+            }
+        }
         if (b == nullptr && tag != nullptr) {
             LLAMA_LOG_WARN("%s: draft vocabulary '%s': no built-in list tagged '%s' for this tokenizer (fingerprint %016" PRIx64
                     ", %lld tokens, arch %s; tags are case-sensitive), the draft scores the full head\n",
@@ -9812,13 +9825,13 @@ bool llama_context::mtp_handoff_init() {
     ggml_backend_dev_props props = {};
     ggml_backend_dev_get_props(model.dev_output(), &props);
     mtp_hidden.ring = !mtp_hidden.enabled && props.type != GGML_BACKEND_DEVICE_TYPE_CPU && props.caps.events &&
-        (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP) &&
+        llm_arch_mtp_rounds(model.arch) &&
         // the helper head may live in its own GGUF (n_layer_nextn 0 here); the helper checks the row width per call
         model.hparams.n_layer_nextn <= 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
         model.n_devices() <= 1 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
     LLAMA_LOG_WARN("%s: LLAMA_MTP_B1_HANDOFF=1: per-ubatch device handoff %s (staged %d, cpu %d, events %d, arch ok %d, nextn %u, type %d, devices %d)\n",
             __func__, mtp_hidden.ring ? "on" : "off", (int) mtp_hidden.enabled, (int) (props.type == GGML_BACKEND_DEVICE_TYPE_CPU),
-            (int) props.caps.events, (int) (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP),
+            (int) props.caps.events, (int) llm_arch_mtp_rounds(model.arch),
             model.hparams.n_layer_nextn, (int) cparams.ctx_type, (int) model.n_devices());
     return mtp_hidden.ring;
 }
@@ -10121,7 +10134,7 @@ bool llama_context::mtp_device_feedback_init() {
                 model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             return false;
         }
-    } else if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_QWEN35 && model.arch != LLM_ARCH_NEMOCHONK) ||
+    } else if ((!llm_arch_mtp_rounds(model.arch) && model.arch != LLM_ARCH_NEMOCHONK) ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -12455,7 +12468,7 @@ build_graph:
             // strictly opt-in for ubatch.n_seqs_unq > 1 and disjoint from catch-up slots (2..32) and slot 1.
             want = 33 + (int) n_outputs;
         } else if (llama_q4s_win_enabled() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                !cparams.mtp_chain && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35) &&
+                !cparams.mtp_chain && llm_arch_mtp_rounds(model.arch) &&
                 ubatch.n_tokens >= 1 && ubatch.n_tokens <= 16 &&
                 ((n_outputs == 1 && ubatch.data && !ubatch.data->embd_state_row.empty()) || n_outputs == 0)) {
             // [Q4S-WIN] Per-width CUDA graph plan slots on ctx_dft:
@@ -12470,7 +12483,7 @@ build_graph:
             // disjoint from sequential draft slot 1 and catch-up slots 2..32.
             want = 32 + (int) ubatch.n_tokens;
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                !cparams.mtp_chain && !(llama_q4s_win_enabled() && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35)) &&
+                !cparams.mtp_chain && !(llama_q4s_win_enabled() && llm_arch_mtp_rounds(model.arch)) &&
                 n_outputs == 0 && ubatch.n_tokens >= 2 && ubatch.n_tokens <= 32 &&
                 [] {
                     static const int env_mode = [] {
@@ -12520,7 +12533,7 @@ build_graph:
                 if (llama_log_once(dgraph_logged)) {
                     LLAMA_LOG_INFO("%s: DSpark DGRAPH ENGAGED (LLAMA_DSPARK_DGRAPH=1): one kept drafter graph per inject row count / walk depth\n", __func__);
                 }
-            } else if (llama_q4s_win_enabled() && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35) && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
+            } else if (llama_q4s_win_enabled() && llm_arch_mtp_rounds(model.arch) && dg_slot >= 2 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain) {
                 static std::atomic<int> win_dft_slots_logged{-1};
                 if (llama_log_once(win_dft_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [Q4S-WIN] MTP per-width CUDA graph plan slots enabled (slots 2..33)\n", __func__);
@@ -26835,6 +26848,10 @@ bool llama_model_supports_mtp_chain(const llama_model * model) {
         (llama_q4p_round_enabled() && !(enabled && std::strcmp(enabled, "0") == 0));
     return model != nullptr && (model->arch == LLM_ARCH_QWEN35 ||
             (model->arch == LLM_ARCH_QWEN4EXP && qwen_on));
+}
+
+bool llama_model_mtp_rounds(const llama_model * model) {
+    return model != nullptr && llm_arch_mtp_rounds(model->arch);
 }
 
 bool llama_supports_mtp_batch_draft(const llama_context * ctx) {
