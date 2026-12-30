@@ -7,6 +7,10 @@
 //                                     replaces the --moe-cache-mib total and its split
 //     LLAMA_MOE_CACHE_SLOTS=N         fixed slot count (experts) per layer group instead of a byte budget;
 //                                     wins over LLAMA_MOE_CACHE_DEV_MIB
+//     LLAMA_MOE_CACHE_SLOT_FLOOR=1    a byte budget gives every group enough slots for a round of the usual size
+//                                     (llama_moe_cache_slot_floor); the groups with the largest share give them up. Not
+//                                     with LLAMA_MOE_CACHE_SLOTS or LLAMA_MOE_CACHE_DEV_MIB
+//     LLAMA_MOE_CACHE_ROUND_TOKENS=N  the tokens of that round over all users; common sets it from the drafter and -np
 //     LLAMA_MOE_CACHE_LAYERS=0,4-20   only these layers are cached (a looped layer's visits follow its first visit)
 //     LLAMA_MOE_CACHE_REQ_STATS=1     one hit/miss/upload line per request (WARN level, so the default server log shows it) (llama_moe_cache_request_end)
 //     LLAMA_MOE_CACHE_DRAFT_MIB=N     (common/speculative.cpp) a draft model context gets its own N MiB cache
@@ -96,6 +100,7 @@ struct llama_moe_cache_controls {
     std::vector<uint8_t> layers;    // empty = every layer
     bool                 req_stats = false;
     bool                 boundary  = false;
+    int32_t              floor_tokens = 0; // 0 = no slot floor
 
     void from_env(int32_t n_layer);
     bool any() const { return !dev_mib.empty() || slots > 0 || !layers.empty(); }
@@ -103,6 +108,22 @@ struct llama_moe_cache_controls {
     // MiB for cache device id, -1 if the list is off
     double dev_budget_mib(size_t id) const;
 };
+
+// A layer reads the cache in a round only if its group has a slot for every expert the round may ask for: tokens x experts per token, at most
+// the experts of the layer (llama_moe_cache::get_slot_map). With fewer, the whole layer runs without the cache in that round.
+static inline int32_t llama_moe_cache_floor_slots(int32_t n_tokens, int32_t n_expert_used, int32_t n_lookup) {
+    return (int32_t) std::min<int64_t>((int64_t) n_tokens*n_expert_used, n_lookup);
+}
+
+// Raises the groups of one device to their floor without using more bytes than now. The slots come from the group that caches the largest
+// share of its experts, one at a time, never below its own floor. If the bytes do not cover every floor, nothing changes: a group just
+// short of its floor would gain nothing and the others would lose. Returns whether slots changed.
+struct llama_moe_cache_floor_group {
+    int32_t slots;    // now, changed here
+    int32_t floor;
+    int32_t n_expert; // experts the slots are for, over all layers of the group
+};
+bool llama_moe_cache_slot_floor(std::vector<llama_moe_cache_floor_group> & groups, const std::function<size_t(size_t ig, int32_t slots)> & bytes);
 
 // GS4: decode use rate per (layer, expert) key; key = il*n_expert + e as in moe_cache_lru
 struct llama_moe_cache_heat {

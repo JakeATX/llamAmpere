@@ -1900,6 +1900,9 @@ struct llama_moe_cache::impl {
 
         if (!compact_drafter) {
             ux.from_env((int32_t) n_model_layers); // fork (INKCACHEUX) GS1
+            if (scope == LLAMA_MOE_CACHE_SCOPE_MTP_ONLY) {
+                ux.floor_tokens = 0; // the round size is that of the main model
+            }
         }
         const char * loop_share_env = getenv("LLAMA_MOE_CACHE_LOOP_SHARE");
         const bool loop_share = loop_share_env == nullptr || strcmp(loop_share_env, "0") != 0;
@@ -2455,6 +2458,23 @@ struct llama_moe_cache::impl {
                 dev_full_alloc[(size_t) g.id] += need;
             }
         }
+        std::vector<int32_t> floor_slots; // [slot floor] per group, empty: the shares below stay as they are
+        if (ux.floor_tokens > 0 && !ep2) {
+            std::vector<int32_t> n(groups.size(), 0);
+            for (size_t ig = 0; ig < groups.size(); ++ig) { // the shares, as in the loop below
+                const group & g = groups[ig];
+                const device & d = devices[g.id];
+                const int32_t max_slots = g.n_canon*(int32_t) g.ref[0]->ne[2];
+                const size_t  budget    = dev_full_ok[(size_t) g.id] && d.budget >= dev_full_alloc[(size_t) g.id] ? alloc_size(g, max_slots) :
+                    d.host_bytes > 0 ? (size_t) ((double) d.budget*g.host_bytes/d.host_bytes) : 0;
+                while (n[ig] < max_slots && alloc_size(g, n[ig] + 1) <= budget) {
+                    n[ig]++;
+                }
+            }
+            if (apply_slot_floor(n, alloc_size, "at start")) {
+                floor_slots = std::move(n);
+            }
+        }
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -2480,6 +2500,8 @@ struct llama_moe_cache::impl {
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= b) {
                     g.n_slots++;
                 }
+            } else if (!floor_slots.empty()) {
+                g.n_slots = floor_slots[(size_t) (&g - groups.data())];
             } else {
                 while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                     g.n_slots++;
@@ -7409,6 +7431,17 @@ struct llama_moe_cache::impl {
         if (!any) {
             return false;
         }
+        if (ux.floor_tokens > 0) { // the slots that stay when the lent ones have gone back
+            std::vector<int32_t> n;
+            for (const auto & tg : t.groups) {
+                n.push_back(tg.n_floor);
+            }
+            if (apply_slot_floor(n, [&](const group & g, int32_t slots) { return group_bytes(g, slots); }, "for the part that is not lent")) {
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    t.groups[ig].n_floor = std::min(n[ig], t.groups[ig].n_slots);
+                }
+            }
+        }
         kvtail = std::move(t);
         LLAMA_LOG_WARN("%s: [KVTAIL] ENGAGED: %.0f of %.0f MiB of the MoE cache are tail slots (floor %.0f MiB, %zu KiB pages)\n", __func__,
                 kvtail.droppable()/1048576.0, cur/1048576.0, floor_bytes/1048576.0, kvtail.page/1024);
@@ -7663,6 +7696,44 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // [slot floor] LLAMA_MOE_CACHE_SLOT_FLOOR=1: llama_moe_cache_slot_floor for the groups of each device, n = slots per group
+    template<typename F>
+    bool apply_slot_floor(std::vector<int32_t> & n, F && bytes, const char * when) const {
+        if (ux.floor_tokens <= 0 || ep2) {
+            return false;
+        }
+        bool changed = false;
+        for (int32_t id = 0; id < (int32_t) devices.size(); ++id) {
+            std::vector<llama_moe_cache_floor_group> fg;
+            std::vector<size_t> at;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const group & g = groups[ig];
+                if (g.id != id || g.ref.empty()) {
+                    continue;
+                }
+                const int32_t n_expert = (int32_t) g.ref[0]->ne[2];
+                const int32_t n_lookup = n_expert + (g.has_bucket_split ? 1 : 0); // the rows of the slot map
+                fg.push_back({ n[ig], llama_moe_cache_floor_slots(ux.floor_tokens, n_expert_used, n_lookup), g.n_canon*n_expert });
+                at.push_back(ig);
+            }
+            const auto before = fg;
+            const bool moved  = llama_moe_cache_slot_floor(fg, [&](size_t i, int32_t slots) { return (size_t) bytes(groups[at[i]], slots); });
+            int32_t n_low = 0, n_raised = 0, n_given = 0;
+            for (size_t i = 0; i < fg.size(); ++i) {
+                n_low    += before[i].slots < before[i].floor;
+                n_raised += std::max(0, fg[i].slots - before[i].slots);
+                n_given  += std::max(0, before[i].slots - fg[i].slots);
+                n[at[i]]  = fg[i].slots;
+            }
+            if (n_low > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: slot floor %s, %d tokens a round: %d of %zu groups were below it, %s (%d slots more, %d fewer elsewhere)\n",
+                        when, ux.floor_tokens, n_low, fg.size(), moved ? "raised" : "the cache is too small for all of them, nothing changed", n_raised, n_given);
+            }
+            changed = changed || moved;
+        }
+        return changed;
+    }
+
     // fork (CACHELOAN): while suspended, give each group the share of `size` it has now and keep its experts with the
     // lowest eviction score (the ones victim() would take last). The banks are rebuilt, so the views change: the graphs
     // that read them must be rebuilt. One device, no CPU share (zero slots), no trace: otherwise false and nothing changes.
@@ -7711,7 +7782,10 @@ struct llama_moe_cache::impl {
                 n++;
             }
             want[ig] = n;
-            change = change || n != g.n_slots;
+        }
+        apply_slot_floor(want, [&](const group & g, int32_t n) { return group_bytes(g, n); }, "after a resize");
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            change = change || want[ig] != groups[ig].n_slots;
         }
         if (!change) {
             return true; // fork (PLOAN): a partial loan stays, resume() refills only its dropped slots

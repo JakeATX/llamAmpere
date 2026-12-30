@@ -22,6 +22,92 @@ static void set_env(const char * k, const char * v) {
 #endif
 }
 
+static void test_slot_floor() {
+    CHECK(llama_moe_cache_floor_slots(4, 10, 135) == 40);
+    CHECK(llama_moe_cache_floor_slots(16, 10, 135) == 135);
+    using group = llama_moe_cache_floor_group; // slots, floor, experts
+    const auto one = [](size_t, int32_t n) { return (size_t) n; };
+    { // two short of the floor: they come from the group with the largest share
+        std::vector<group> g = { { 38, 40, 100 }, { 60, 40, 100 }, { 60, 40, 200 } };
+        CHECK(llama_moe_cache_slot_floor(g, one));
+        CHECK(g[0].slots == 40 && g[1].slots == 58 && g[2].slots == 60);
+    }
+    { // nobody is short
+        std::vector<group> g = { { 40, 40, 100 }, { 60, 40, 100 } };
+        CHECK(!llama_moe_cache_slot_floor(g, one) && g[0].slots == 40 && g[1].slots == 60);
+    }
+    { // one slot too few for every floor: nothing changes; with that slot all are at the floor
+        std::vector<group> g = { { 20, 40, 100 }, { 59, 40, 100 } };
+        CHECK(!llama_moe_cache_slot_floor(g, one) && g[0].slots == 20 && g[1].slots == 59);
+        g[1].slots = 60;
+        CHECK(llama_moe_cache_slot_floor(g, one) && g[0].slots == 40 && g[1].slots == 40);
+    }
+    { // a floor above the experts there are
+        std::vector<group> g = { { 20, 21, 20 }, { 90, 40, 100 } };
+        CHECK(!llama_moe_cache_slot_floor(g, one) && g[0].slots == 20 && g[1].slots == 90);
+    }
+    { // slots of different size: the bytes are the limit, not the count
+        std::vector<group> g = { { 39, 40, 100 }, { 60, 40, 100 } };
+        const auto size = [](size_t ig, int32_t n) { return (size_t) n*(ig == 0 ? 5 : 2); };
+        CHECK(llama_moe_cache_slot_floor(g, size) && g[0].slots == 40 && g[1].slots == 57);
+    }
+    // Mistral 5 Nano 3.56 bpw on 16 GB, 8,226 MiB of cache: layers of the group, experts of one, slots, bytes of a slot
+    struct geom { int32_t layers, n_expert, slots; size_t slot_bytes; };
+    const std::vector<geom> nano = {
+        { 1, 135, 30, 3342336 }, { 1, 140, 31, 3342336 }, { 1, 162, 36, 3342336 }, { 3, 196, 134, 3342336 }, { 1, 161, 36, 3342336 },
+        { 1, 167, 37, 3342336 }, { 1, 341, 77, 3342336 }, { 1, 359, 81, 3342336 }, { 1, 305, 69, 3342336 }, { 1, 343, 77, 3342336 },
+        { 1, 342, 77, 3342336 }, { 1, 328, 74, 3342336 }, { 1, 331, 75, 3342336 }, { 2, 268, 122, 3342336 }, { 1, 214, 48, 3342336 },
+        { 1, 263, 59, 3342336 }, { 1, 261, 59, 3342336 }, { 1, 280, 63, 3342336 }, { 1, 275, 62, 3342336 }, { 1, 186, 41, 3342336 },
+        { 2, 188, 85, 3342336 }, { 1, 190, 42, 3342336 }, { 1, 191, 42, 3342336 }, { 1, 185, 41, 3342336 }, { 1, 377, 85, 2015232 },
+        { 1, 372, 84, 2015232 }, { 1, 350, 79, 2015232 }, { 3, 316, 217, 2015232 }, { 1, 351, 79, 2015232 }, { 1, 345, 78, 2015232 },
+        { 1, 171, 38, 2015232 }, { 1, 153, 34, 2015232 }, { 1, 207, 46, 2015232 }, { 1, 169, 37, 2015232 }, { 1, 170, 38, 2015232 },
+        { 1, 184, 41, 2015232 }, { 1, 181, 40, 2015232 }, { 2, 244, 111, 2015232 }, { 1, 298, 67, 2015232 }, { 1, 249, 56, 2015232 },
+        { 1, 251, 56, 2015232 }, { 1, 232, 52, 2015232 }, { 1, 237, 53, 2015232 }, { 1, 326, 74, 2015232 }, { 2, 324, 148, 2015232 },
+        { 1, 322, 73, 2015232 }, { 1, 321, 72, 2015232 }, { 1, 327, 74, 2015232 }
+    };
+    for (const int32_t tokens : { 3, 4, 5, 8, 16 }) {
+        std::vector<group> g;
+        size_t before = 0;
+        for (const auto & n : nano) {
+            g.push_back({ n.slots, llama_moe_cache_floor_slots(tokens, 10, n.n_expert), n.layers*n.n_expert });
+            before += n.slots*n.slot_bytes;
+        }
+        const bool changed = llama_moe_cache_slot_floor(g, [&](size_t ig, int32_t n) { return n*(nano[ig].slot_bytes); });
+        CHECK(changed == (tokens == 4 || tokens == 5)); // 3: nobody short, 8 and 16: too small for all
+        size_t  after = 0;
+        int32_t low = 0, raised = 0, given = 0;
+        for (size_t ig = 0; ig < g.size(); ++ig) {
+            after  += g[ig].slots*nano[ig].slot_bytes;
+            low    += g[ig].slots < g[ig].floor;
+            raised += std::max(0, g[ig].slots - nano[ig].slots);
+            given  += std::max(0, nano[ig].slots - g[ig].slots);
+            CHECK(changed || g[ig].slots == nano[ig].slots);
+        }
+        CHECK(after <= before && before - after < 2*1671168);
+        CHECK(!changed || low == 0);
+        if (tokens == 4) {
+            CHECK(raised == 43);
+            printf("slot floor, Nano 16 GB, 4 tokens: %d slots more, %d fewer:", raised, given);
+            for (size_t ig = 0; ig < g.size(); ++ig) {
+                if (g[ig].slots != nano[ig].slots) {
+                    printf(" %dx%d:%d>%d", nano[ig].layers, nano[ig].n_expert, nano[ig].slots, g[ig].slots);
+                }
+            }
+            printf("\n");
+        }
+    }
+    // the switch
+    set_env("LLAMA_MOE_CACHE_ROUND_TOKENS", "4");
+    { llama_moe_cache_controls c; c.from_env(4); CHECK(c.floor_tokens == 0); }
+    set_env("LLAMA_MOE_CACHE_SLOT_FLOOR", "1");
+    { llama_moe_cache_controls c; c.from_env(4); CHECK(c.floor_tokens == 4); }
+    set_env("LLAMA_MOE_CACHE_SLOTS", "64");
+    { llama_moe_cache_controls c; c.from_env(4); CHECK(c.floor_tokens == 0); }
+    set_env("LLAMA_MOE_CACHE_SLOTS", nullptr);
+    set_env("LLAMA_MOE_CACHE_SLOT_FLOOR", nullptr);
+    set_env("LLAMA_MOE_CACHE_ROUND_TOKENS", nullptr);
+}
+
 static void test_parse() {
     std::vector<uint8_t> m;
     std::string err;
@@ -387,6 +473,7 @@ int main() {
     test_verify_routes();
     test_auto_allowed();
     test_parse();
+    test_slot_floor();
     test_prior();
     test_heat();
     test_fit_minimax();

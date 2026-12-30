@@ -608,6 +608,31 @@ struct common_params_speculative {
         return copy_json;
     }
 
+    // rows one user adds to a decode round in the usual case: the sampled token and the draft. A drafter that adapts its depth starts at and
+    // mostly stays near its least depth; the n-gram drafters have no draft in most rounds
+    int32_t usual_round_tokens() const {
+        int32_t n = 0;
+        for (auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE:
+                    n = std::max(n, std::min(std::max(1, draft.n_min_adaptive), draft.n_max));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                    n = std::max(n, draft.dspark_adaptive ? std::min(std::max(1, draft.n_min_adaptive), draft.n_max) : draft.n_max);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                    n = std::max(n, draft.n_max);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return 1 + std::max(0, n);
+    }
+
     // per-token recurrent-state snapshots the target context must keep so that a partial draft
     // acceptance can roll the GDN/SSM state back in place (COMMON_CONTEXT_SEQ_RM_TYPE_RS).
     // Without them a hybrid/recurrent target falls back to a full checkpoint restore + replay
