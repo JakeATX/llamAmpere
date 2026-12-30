@@ -164,6 +164,188 @@ static void test_sjkvarn_unfit() {
     assert(common_fit_ctx_floor("qwen4exp", 0,     1048576, 1) == 32768);  // no GPU found
 }
 
+#ifdef __linux__
+// a model file that is only a header, of the shape of Inkling 2 Mini
+static std::string test_write_inkling_header(const std::filesystem::path & dir) {
+    const std::string path = (dir / "inkling-header.gguf").string();
+    gguf_context * g = gguf_init_empty();
+    int32_t n_layer = 0, n_embd = 0;
+    std::string row;
+    assert(common_arch_shape("inkling2", n_layer, n_embd, row));
+    gguf_set_val_str(g, "general.architecture", "inkling2");
+    gguf_set_val_u32(g, "inkling2.block_count", n_layer);
+    gguf_set_val_u32(g, "inkling2.embedding_length", n_embd);
+    assert(gguf_write_to_file(g, path.c_str(), false));
+    gguf_free(g);
+    return path;
+}
+
+static bool test_parse_server(std::vector<std::string> args, common_params & out) {
+    args.insert(args.begin(), "test-arg-parser");
+    std::vector<char *> argv;
+    for (auto & arg : args) {
+        argv.push_back(const_cast<char *>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    return common_params_parse((int) args.size(), argv.data(), out, LLAMA_EXAMPLE_SERVER);
+}
+
+// runs `body` with a config.ini of these lines as the user's config file
+template <typename F> static void test_with_config(const std::filesystem::path & dir, const std::string & lines, F body) {
+    std::filesystem::create_directories(dir / "llama.cpp");
+    std::ofstream(dir / "llama.cpp" / "config.ini") << "[*]\n" << lines;
+    const char * old = std::getenv("XDG_CONFIG_HOME");
+    const std::string saved = old ? old : "";
+    setenv("XDG_CONFIG_HOME", dir.string().c_str(), 1);
+    body();
+    if (old) {
+        setenv("XDG_CONFIG_HOME", saved.c_str(), 1);
+    } else {
+        unsetenv("XDG_CONFIG_HOME");
+    }
+    std::filesystem::remove(dir / "llama.cpp" / "config.ini");
+}
+
+// every option of every card preset against a config.ini that sets it: the preset's value goes with the preset, another
+// value does not, host, port, sampling and log excepted
+static void test_preset_config_conflict(void) {
+    std::string listed;
+    try {
+        common_card_preset_get("none-such");
+    } catch (const std::invalid_argument & e) {
+        listed = e.what(); // "unknown card preset: expected a, b, ..., or z"
+    }
+    listed = listed.substr(listed.find("expected ") + 9);
+    int cards = 0, options = 0;
+    std::istringstream names(listed);
+    for (std::string name; names >> name;) {
+        if (name == "or") {
+            continue;
+        }
+        if (name.back() == ',') {
+            name.pop_back();
+        }
+        const auto & card = common_card_preset_get(name);
+        if (!card.pending.empty()) {
+            continue;
+        }
+        cards++;
+        for (const bool headless : {false, true}) {
+            for (const auto & kv : card.options) {
+                const std::string same = kv.second.empty() ? "true" : kv.second;
+                const bool exempt = kv.first == "--temp" || kv.first == "--top-k" || kv.first == "--top-p" ||
+                        kv.first == "--min-p" || kv.first == "--threads" || kv.first == "--parallel" || kv.first == "--host" || kv.first == "--port";
+                std::map<std::string, std::string> config = {{kv.first, same}};
+                assert(common_card_preset_config_conflict(card, headless, config).empty());
+                config[kv.first] = kv.second.empty() ? "false" : kv.first == "--gpu-layers" ? std::string("10") : same + "7";
+                const std::string got = common_card_preset_config_conflict(card, headless, config);
+                if (got != (exempt ? "" : kv.first)) {
+                    printf("preset-conflict | %s %s: got '%s'\n", name.c_str(), kv.first.c_str(), got.c_str());
+                    fflush(stdout);
+                }
+                assert(got == (exempt ? "" : kv.first));
+                options++;
+            }
+        }
+        // a repeated default of an option the preset leaves alone is no conflict
+        for (const auto & def : std::vector<std::pair<std::string, std::string>>{
+                {"--kv-offload", "true"}, {"--n-cpu-moe", "0"}, {"--moe-cache", "auto"}, {"--fit", "on"}, {"--port", "1"}}) {
+            assert(common_card_preset_config_conflict(card, false, {def}).empty());
+        }
+    }
+    printf("preset-conflict | %d presets, %d option cases\n", cards, options);
+    assert(cards == 16);
+}
+
+static void test_preset_auto_config(void) {
+    printf("test-arg-parser: --preset auto keeps what a config.ini says\n\n");
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    const auto dir = std::filesystem::temp_directory_path() / ("llama-preset-cfg-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string model = test_write_inkling_header(dir);
+    common_card_preset_test_gpus({10240});
+    common_params plain;
+    assert(test_parse_server({"-m", model, "--preset", "auto"}, plain));
+    assert(plain.card_preset == "10ink" && plain.n_ctx == 262144 && plain.n_ubatch == 1024);
+    // a memory or placement value the preset would set differently: no preset, the value is kept
+    for (const char * line : {"ctx-size = 32768", "cache-type-k = f16", "cache-type-v = f16", "batch-size = 1024",
+            "ubatch-size = 256", "gpu-layers = 10", "n-cpu-moe = 4", "override-tensor = blk=CPU", "moe-cache = off",
+            "fit = off", "fit-target = 500", "fit-ctx = 4096", "parallel = 2", "flash-attn = off",
+            "spec-type = draft-mtp", "spec-draft-ngl = 0", "mmproj-host-weights = 0", "kv-unified = true",
+            "no-kv-offload = true", "cpu-moe = false"}) {
+        test_with_config(dir, std::string(line) + "\n", [&]() {
+            common_params ini;
+            assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+            printf("preset-auto | config.ini %-26s | %s\n", line, ini.card_preset.empty() ? "no preset" : ini.card_preset.c_str());
+            fflush(stdout);
+            assert(ini.card_preset.empty());
+        });
+    }
+    // the same value as the preset's, and values that are not about memory: the preset stays
+    for (const char * line : {"ctx-size = 262144", "ubatch-size = 1024", "gpu-layers = 99", "fit = on", "flash-attn = on", "port = 1234", "temp = 0.5", "top-k = 40", "threads = 4", "cache-ram = 0",
+            "kv-offload = true", "n-cpu-moe = 0",  "gpu-layers = 999", "moe-cache = auto"}) {
+        test_with_config(dir, std::string(line) + "\n", [&]() {
+            common_params ini;
+            assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+            printf("preset-auto | config.ini %-26s | %s\n", line, ini.card_preset.empty() ? "no preset" : ini.card_preset.c_str());
+            fflush(stdout);
+            assert(ini.card_preset == "10ink");
+        });
+    }
+    unsetenv("LLAMA_ARG_THREADS"); // left by a case above
+    common_params t3;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-t", "3"}, t3));
+    printf("preset-auto | threads: plain %d, -t 3 %d\n", plain.cpuparams.n_threads, t3.cpuparams.n_threads);
+    fflush(stdout);
+    // a config.ini that repeats the preset's own values leaves the preset's handling on: context that may shrink, its
+    // margin rule, its KV defaults
+    test_with_config(dir, "ctx-size = 262144\ncache-type-k = sjkvarn4\ncache-type-v = sjkvarn4\nfit-target = 1024\n"
+            "ubatch-size = 1024\nthreads = 3\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        printf("preset-auto | repeat: card %s threads %d ctx %d kv %d fit %d ub %d\n", ini.card_preset.c_str(), ini.cpuparams.n_threads,
+                ini.card_preset_ctx_default, ini.card_preset_kv_default, ini.card_preset_fit_target, ini.n_ubatch_auto);
+        fflush(stdout);
+        assert(ini.card_preset == "10ink" && ini.cpuparams.n_threads == 3);
+        assert(ini.card_preset_ctx_default == plain.card_preset_ctx_default && ini.card_preset_ctx_default);
+        assert(ini.card_preset_kv_default == plain.card_preset_kv_default && ini.card_preset_kv_default);
+        assert(ini.card_preset_fit_target == plain.card_preset_fit_target && ini.card_preset_fit_target);
+        assert(ini.n_ubatch_auto == plain.n_ubatch_auto);
+    });
+    // the command line wins over the config.ini, and keeps the preset as before
+    test_with_config(dir, "ctx-size = 32768\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto", "-c", "65536"}, ini));
+        assert(ini.card_preset == "10ink" && ini.n_ctx == 65536);
+    });
+    // config.ini parallel = 2 is taken as -np 2: the multi-user row on a 24 GB card
+    common_card_preset_test_gpus({24576});
+    common_params by_cli;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-np", "2"}, by_cli));
+    test_with_config(dir, "parallel = 2\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        assert(by_cli.card_preset == "24ink-mu4" && ini.card_preset == by_cli.card_preset && ini.n_parallel == 2);
+    });
+    common_card_preset_test_gpus({10240, 10240});
+    common_params one_of_two;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-sm", "none"}, one_of_two));
+    assert(one_of_two.card_preset == "10ink");
+    test_with_config(dir, "split-mode = none\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        assert(ini.card_preset == "10ink");
+    });
+    common_params two;
+    assert(test_parse_server({"-m", model, "--preset", "auto"}, two));
+    assert(two.card_preset.empty());
+    common_card_preset_test_gpus({});
+    std::filesystem::remove_all(dir);
+}
+#endif
+
 static void test(void) {
     common_params params;
     {
@@ -748,12 +930,20 @@ static void test(void) {
             assert(refuses(other, "no GPU found"));
             other = dense; other.gpu_mib = {24576, 8192};
             assert(refuses(other, "the visible GPUs differ in size (8192 and 24576 MiB); name the card(s) to use with --device"));
-            other.device_given = true; // both named: the smallest named card counts
-            assert(common_card_preset_auto_resolve(other, why) == "8dense" && why.find("from --device") != std::string::npos);
+            other.device_given = true; // both named: no one-card preset
+            assert(common_card_preset_auto_resolve(other, why).empty() && why.find("2 GPUs") != std::string::npos);
             other.gpu_mib = {24576}; // --device picked the 24 GB card of the pair
             assert(common_card_preset_auto_resolve(other, why) == "24dense");
             other = dense; other.gpu_mib = {24576, 24564}; // two 24 GB cards of different make: one class, no --device needed
+            assert(common_card_preset_auto_resolve(other, why) == "24dense"); // as before from 24 GB up
+            other = dense; other.gpu_mib = {24576, 24576};
             assert(common_card_preset_auto_resolve(other, why) == "24dense");
+            for (size_t mib : {size_t(8192), size_t(10240), size_t(12288), size_t(16384)}) {
+                other = dense; other.gpu_mib = {mib, mib};
+                assert(common_card_preset_auto_resolve(other, why).empty() && why.find("2 GPUs") != std::string::npos);
+            }
+            auto q4_two = q4; q4_two.gpu_mib = {24576, 24576}; // there is no 24qwen4: as before, 16qwen4
+            assert(common_card_preset_auto_resolve(q4_two, why) == "16qwen4");
             other = dense; other.gpu_mib = {6144};
             assert(refuses(other, "6144 MiB, below the 8 GB class"));
 
@@ -3751,8 +3941,15 @@ static void test(void) {
         }
     }
 
+#ifdef __linux__
+    test_preset_config_conflict();
+    test_preset_auto_config();
+#endif
+
     printf("test-arg-parser: all tests OK\n\n");
 }
+
+
 
 int main(void) {
     try {

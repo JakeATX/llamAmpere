@@ -10,8 +10,59 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <filesystem>
 #include <stdexcept>
+
+static std::vector<size_t> & test_gpu_mib() {
+    static std::vector<size_t> mib;
+    return mib;
+}
+
+void common_card_preset_test_gpus(const std::vector<size_t> & mib) {
+    test_gpu_mib() = mib;
+}
+
+bool common_card_preset_config_harmless(const std::string & name) {
+    static const char * const names[] = {"--host", "--port", "--temp", "--top-k", "--top-p", "--min-p", "--verbose",
+        "--verbosity", "--threads",
+        "--parallel"}; // handled as -np
+    return name.compare(0, 6, "--log-") == 0 || std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
+std::string common_card_preset_config_conflict(const common_card_preset & card, bool headless,
+        const std::map<std::string, std::string> & config) {
+    auto canon = [](const std::string & name, std::string v) { // one spelling for one effective value
+        if (v == "on" || v == "true" || v == "enabled") {
+            v = "1";
+        } else if (v == "off" || v == "false" || v == "disabled") {
+            v = "0";
+        }
+        if (name == "--gpu-layers" && (v == "all" || std::atoi(v.c_str()) >= 99)) {
+            v = "99"; // every layer
+        }
+        return v;
+    };
+    std::map<std::string, std::string> wanted = { // placement and memory options at their defaults
+        {"--kv-offload", "1"}, {"--n-cpu-moe", "0"}, {"--cpu-moe", "0"}, {"--fit", "on"}, {"--moe-cache", "auto"},
+        {"--slot-ctx", ""}, {"--kv-unified-per-slot", ""}, {"--kv-unified", ""}, {"--override-tensor", ""},
+        {"--fit-ctx", ""}, {"--spec-draft-model", ""}, {"--moe-cache-mib", ""}, {"--moe-cache-dev-mib", ""},
+        {"--moe-cache-slots", ""}, {"--moe-cache-draft-mib", ""}, {"--sjkvarn-bits-k", ""}, {"--sjkvarn-bits-v", ""},
+        {"--sjkvarn-body-type", ""}, {"--sjkvarn-staging-type", ""}, {"--sjkvarn-sink-type", ""}, {"--sjkvarn-sink", ""},
+        {"--sjkvarn-tail", ""}, {"--sjkvarn-tail-max", ""},
+    };
+    for (const auto & kv : card.options) { // the preset's own values; a flag without one is on
+        wanted[kv.first] = kv.second.empty() ? "1" : kv.second;
+    }
+    wanted["--fit-target"] = std::to_string(headless ? card.fit_margin_headless_mib : card.fit_margin_mib);
+    for (const auto & kv : wanted) {
+        auto found = config.find(kv.first);
+        if (found != config.end() && !common_card_preset_config_harmless(kv.first) && canon(kv.first, found->second) != canon(kv.first, kv.second)) {
+            return kv.first;
+        }
+    }
+    return {};
+}
 
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib) {
     // class floors in MiB: 24 GB as the arch table's 24 GB class (23,552); the others 768 MiB under the nominal size,
@@ -81,6 +132,13 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
         throw std::invalid_argument("--preset auto: the visible GPUs differ in size (" + std::to_string(lo) + " and " + std::to_string(hi) +
                 " MiB); name the card(s) to use with --device (see --list-devices), or name the card preset");
     }
+    // the presets below 24 GB move parts of the model to RAM or cut the context for one small card, which several
+    // cards may not need; from 24 GB up the choice stays as before (two 24 GB cards: the 24 GB preset)
+    if (in.gpu_mib.size() > 1 && !in.one_card && lo < 23552) {
+        why = std::to_string(in.gpu_mib.size()) + " GPUs and the " + row_name +
+              " presets below 24 GB are made for one card (--device NAME picks one)";
+        return {};
+    }
     const std::string name = common_card_preset_auto_pick(family, lo);
     if (name.empty() && family == "glim") {
         why = "no " + row_name + " preset for a card of " + std::to_string(lo) + " MiB (presets: 10 and 24 GB)";
@@ -95,13 +153,14 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
     return name;
 }
 
-std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why) {
+std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why, bool one_card) {
     std::error_code ec;
     if (model_path.empty() || !std::filesystem::is_regular_file(model_path, ec)) {
         throw std::invalid_argument("--preset auto needs a local model file (-m FILE) to read its architecture; "
                                     "with a download (-hf) name the card preset yourself, e.g. --preset 24dense");
     }
     common_card_preset_auto_input in;
+    in.one_card   = one_card;
     in.model_path = model_path;
     in.table_on   = common_arch_defaults_enabled();
     {
@@ -131,7 +190,9 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
         in.gpu_mib.push_back(cap ? std::min(cap, mib) : mib);
     };
     in.device_given = !devices.empty();
-    if (in.device_given) {
+    if (!test_gpu_mib().empty()) {
+        in.gpu_mib = test_gpu_mib();
+    } else if (in.device_given) {
         for (const auto & name : string_split<std::string>(devices, ',')) {
             if (name == "none") {
                 continue; // no GPU: the resolver says so

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,17 @@
 // card reaches (24, 16, 12, 10, 8 GB) that has a ready preset of that family. "" = none (card below the 8 GB class).
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib);
 
+// The config.ini option (long name) that --preset auto's `card` would set differently; "" = none, and the preset goes
+// with the config.ini. `config` holds the values the config.ini sets and nothing later overrides, under every name of
+// their option. Every option a preset sets counts, unless it is host, port, sampling, log or threads; so does a placement or
+// memory option the preset leaves at its default. A value equal to the preset's (or to that default) is no conflict.
+bool common_card_preset_config_harmless(const std::string & name); // host, port, sampling, log, threads, parallel
+std::string common_card_preset_config_conflict(const struct common_card_preset & card, bool headless,
+        const std::map<std::string, std::string> & config);
+
+// for the CPU tests: these card sizes stand in for the GPUs that common_card_preset_auto would read ({} = the GPUs)
+void common_card_preset_test_gpus(const std::vector<size_t> & mib);
+
 // What the resolver knows about the launch (filled by common_card_preset_auto; a test fills it by hand).
 struct common_card_preset_auto_input {
     std::string         model_path;           // for messages only
@@ -22,6 +34,7 @@ struct common_card_preset_auto_input {
     int32_t             n_embd  = 0;          // embedding_length
     std::vector<size_t> gpu_mib;              // total MiB of each GPU the run uses: the --device ones, else every GPU
     bool                device_given = false; // --device / LLAMA_ARG_DEVICE named the cards
+    bool                one_card = false;     // split mode none: the run uses one card (devices named in a config.ini go through `devices`)
     bool                table_on = true;      // false under LLAMA_ARCH_DEFAULTS=0
 };
 
@@ -34,4 +47,5 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
 // Resolve --preset auto for this launch: reads the model file's header and the GPU sizes (GGML_CUDA_VRAM_CAP_MIB, the
 // fit-test cap, counts as each card's size when set), then common_card_preset_auto_resolve. `devices` is the
 // --device value ("" = not given). Throws std::invalid_argument as above, and for a model that is not a local file.
-std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why);
+std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why,
+        bool one_card = false);

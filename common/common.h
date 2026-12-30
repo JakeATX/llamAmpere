@@ -785,6 +785,8 @@ struct common_params {
     std::vector<int32_t> draft_window_ladder;
     bool card_preset_headless = false;
     bool card_preset_fit_target = false;
+    bool card_preset_from_auto = false; // --preset auto chose it
+    bool card_preset_no_auto   = false; // parse --preset auto as "no preset" (a value did not go with its choice)
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
