@@ -36,8 +36,8 @@ static int amp_mtn_parts(const int64_t n, int & cols) {
 static bool amp_mtn_type(const int device, const ggml_type type, const int64_t n) {
     const int cc = ggml_cuda_info().devices[device].cc;
     // Q6_K with more than 48 rows needs more shared memory than an SM has, and from 41 on the generic kernels are faster
-    const int64_t most = !(amp_mtn_mode() & 4) ? AMP_MTN_MAX : type == GGML_TYPE_Q6_K ? 40 : amp_mtn::ITEMS*AMP_MTN_COLS;
-    return amp_mtn_mode() != 0 && n >= AMP_MTN_MIN && n <= most && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || (type == GGML_TYPE_Q4_0 && (amp_mtn_mode() & 16))) &&
+    const int64_t most = !(amp_mtn_mode() & 4) || type == GGML_TYPE_IQ4_XS ? AMP_MTN_MAX : type == GGML_TYPE_Q6_K ? 40 : amp_mtn::ITEMS*AMP_MTN_COLS;
+    return amp_mtn_mode() != 0 && n >= AMP_MTN_MIN && n <= most && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || (type == GGML_TYPE_Q4_0 && (amp_mtn_mode() & 16)) || (type == GGML_TYPE_IQ4_XS && (amp_mtn_mode() & 32))) &&
         GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 800 && cc < 890;
 }
 
@@ -98,6 +98,9 @@ bool ggml_cuda_amp_mtn_takes(const int device, const ggml_type type, const int64
         const int64_t size = m*K;
         return n < AMP_MTN_COLS ? size >= 1 << 23 : size >= 1 << 22 && (size <= 1 << 24 || (n <= 128 && K > 2560));
     }
+    if (type == GGML_TYPE_IQ4_XS) {
+        return m*K >= 1 << 22; // to be measured by shape
+    }
     if (n >= AMP_MTN_COLS) {
         return amp_mtn_us(device, amp_mtn_bytes(type), (double) m*K, n) < ggml_cuda_amp_mm_us(device, m, n, K);
     }
@@ -106,7 +109,7 @@ bool ggml_cuda_amp_mtn_takes(const int device, const ggml_type type, const int64
 }
 
 static bool amp_mtn_fits(const ggml_type type, const void * x, const size_t nbx, const int64_t m, const int64_t K) {
-    return m >= amp_mtn::ROWS && m <= (1 << 20) && K <= (1 << 20) && K % 256 == 0 && ((uintptr_t) x | nbx) % (type == GGML_TYPE_Q6_K ? 2 : 16) == 0;
+    return m >= amp_mtn::ROWS && m <= (1 << 20) && K <= (1 << 20) && K % 256 == 0 && ((uintptr_t) x | nbx) % (type == GGML_TYPE_Q6_K ? 2 : type == GGML_TYPE_IQ4_XS ? 8 : 16) == 0;
 }
 
 template <int N>
@@ -151,13 +154,22 @@ static void amp_mtn_launch_all(ggml_backend_cuda_context & ctx, const ggml_type 
     }
     if (packed) {
         ggml_cuda_amp_mtn_packed_launch(ctx, a, items == 1, stream);
+    } else if (type == GGML_TYPE_IQ4_XS) {
+        ggml_cuda_amp_mtn_iq4_xs_launch(ctx, a, items == 1, stream);
     } else if (items == 1) {
         amp_mtn_launch_type<1>(ctx, type, a, stream);
     } else {
         amp_mtn_launch_type<amp_mtn::ITEMS>(ctx, type, a, stream);
     }
 
-    static std::atomic_flag one = ATOMIC_FLAG_INIT, many = ATOMIC_FLAG_INIT, wide = ATOMIC_FLAG_INIT, pack = ATOMIC_FLAG_INIT;
+    static std::atomic_flag one = ATOMIC_FLAG_INIT, many = ATOMIC_FLAG_INIT, wide = ATOMIC_FLAG_INIT, pack = ATOMIC_FLAG_INIT, iq4[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (type == GGML_TYPE_IQ4_XS) {
+        if (!iq4[n > 1].test_and_set(std::memory_order_relaxed)) {
+            GGML_LOG_WARN("[AMP_MTN_IQ4] %d mat-mul%s of 9 to 32 rows on IQ4_XS weights in one launch (first: %d rows, K %d, %d columns); without 32 in GGML_CUDA_AMP_MTN they run as before\n",
+                    n, n > 1 ? "s" : "", a.it[0].m, a.K, (int) rows);
+        }
+        return;
+    }
     if (packed) {
         if (!pack.test_and_set(std::memory_order_relaxed)) {
             GGML_LOG_WARN("[AMP_MTN_PACKED] %d mat-mul%s of %d rows on packed Q4_K weights in one launch (first: %d rows, K %d); GGML_CUDA_AMP_MTN_PACKED=0 unpacks them for the prompt kernels\n",

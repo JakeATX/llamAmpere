@@ -1,5 +1,5 @@
 #pragma once
-// The launch of amp-mtn-kernel.cuh for the files with its instances: amp-mtn.cu (Q4_K, Q5_K, Q6_K) and amp-mtn-packed.cu
+// The launch of amp-mtn-kernel.cuh for the files with its instances: amp-mtn.cu (Q4_K, Q5_K, Q6_K, Q4_0), amp-mtn-packed.cu and amp-mtn-iq4.cu
 #include "common.cuh"
 #include "amp-mtn-kernel.cuh"
 #include "amp-attn.cuh"
@@ -38,3 +38,4 @@ template <typename F> static void amp_mtn_columns(const int n, F && go) {
 }
 
 void ggml_cuda_amp_mtn_packed_launch(ggml_backend_cuda_context & ctx, amp_mtn::args & a, bool one, cudaStream_t stream);
+void ggml_cuda_amp_mtn_iq4_xs_launch(ggml_backend_cuda_context & ctx, amp_mtn::args & a, bool one, cudaStream_t stream); // 9 to 32 rows

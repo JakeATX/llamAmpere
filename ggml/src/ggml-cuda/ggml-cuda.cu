@@ -6397,7 +6397,7 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     if (route == GGML_CUDA_MM_ROUTE_MMQ) {
         // [PARW] multi-slot verify widths (9..32) of IQ4_XS: int8 tensor-core matvec instead of an MMQ tile
-        if (ggml_cuda_mul_mat_iq4xs_wide_try(ctx, src0, src1, dst)) {
+        if (!ggml_cuda_amp_mtn_takes(ctx.device, src0->type, src0->ne[1], src0->ne[0], src1->ne[1]) && ggml_cuda_mul_mat_iq4xs_wide_try(ctx, src0, src1, dst)) {
             GGML_CUDA_PATH_FAM("iq4xs-wide", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
             return;
         }
