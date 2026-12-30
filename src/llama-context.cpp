@@ -4147,6 +4147,15 @@ void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
 llama_context::~llama_context() {
     gdn_fold_wait(); // [FOLDAHEAD] no fold may still write into the memory freed below
     gdn_fold_log_counts();
+    if (kept_graphs.check > 0) {
+        LLAMA_LOG_INFO("%s: [VGRAPH] %llu check passes in kept slots, %llu of them with the graph of an earlier one\n",
+                __func__,
+                (unsigned long long) kept_graphs.check, (unsigned long long) kept_graphs.check_kept);
+    }
+    if (kept_graphs.gap > 0) {
+        LLAMA_LOG_INFO("%s: [SLOT_GAP] %llu draft steps behind an idle slot, %llu of them with a kept graph\n", __func__,
+                (unsigned long long) kept_graphs.gap, (unsigned long long) kept_graphs.gap_kept);
+    }
     if (gdn_fold.galloc) { ggml_gallocr_free(gdn_fold.galloc); gdn_fold.galloc = nullptr; }
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
@@ -12776,7 +12785,7 @@ build_graph:
                 want = 1 + n_catchup;
             }
         }
-        // [SLOT_GAP] a draft step split by an idle slot: its second to fourth part (all of them on slot 1 build it every time)
+        // [SLOT_GAP] a draft step split by an idle slot: its second to fourth part (all on slot 1 build it every time)
         const bool gap_draft = gap_ub > 0 && want == 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain &&
                 llama_slot_gap_draft_enabled();
         if (gap_draft) {
@@ -12854,6 +12863,7 @@ build_graph:
 
     // a peer context that grew the shared compute buffer (ggml_gallocr donor) invalidates this context's allocated graph
     bool graph_reused = false;
+    const bool gap_plan = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && gap_ub > 0 && dg_slot > LLAMA_PLAN_SLOTS_MAX - 4;
     if (!pipe_pp_active && !graph_reuse_disable && !b1_cur.active && gf_res_prev_active == res &&
             gf_res_prev_epoch == ggml_backend_sched_get_alloc_epoch(sched.get()) &&
             res->mtp_device_input == (mtp_hidden_source != nullptr || mtp_feedback.active) &&
@@ -12881,6 +12891,8 @@ build_graph:
             vg_logged_reuse |= 1ULL << vg_slot;
             vgraph_log_vram("first reuse", vg_slot, (int) ubatch.n_tokens);
         }
+        kept_graphs.check_kept += vg_slot > 0;
+        kept_graphs.gap_kept   += gap_plan;
         llama_hostprof::mark("ctx.graph_reused");
     } else {
         LLAMA_HOSTPROF_SCOPE("ctx.graph_build");
@@ -13452,6 +13464,8 @@ build_graph:
         // Generation zero borrows the normal execution slots without taking ownership of any sequence.
         moe_cache->verify_tracker().pending_submit = { true, -1, 0, 0, 1, (int32_t) ubatch.n_tokens, true };
     }
+    kept_graphs.check += vg_slot > 0;
+    kept_graphs.gap   += gap_plan;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, cpu_lite);
     if (pp_tr) {
         pp_tr_t_sub = ggml_time_us();

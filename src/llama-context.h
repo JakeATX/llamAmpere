@@ -1850,4 +1850,7 @@ private:
     std::array<uint64_t, 32> vg_shape = {};
     std::array<uint64_t, 32> vg_used  = {};
     uint64_t                 vg_clock = 0;
+
+    // graphs run in the kept slots of check passes (LLAMA_SPEC_VGRAPH, _USERS) and of split draft steps (LLAMA_SLOT_GAP=3)
+    struct { uint64_t check = 0, check_kept = 0, gap = 0, gap_kept = 0; } kept_graphs;
 };
