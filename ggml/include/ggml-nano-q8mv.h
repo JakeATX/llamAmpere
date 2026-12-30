@@ -16,6 +16,7 @@ extern "C" {
 
 // Opt-in markers on ggml_tensor::flags (bits 0..4 are GGML_TENSOR_FLAG_*, bits 24..28 are
 // GGML_WEIGHT_ROLE_*, bits 29..30 are CUDA Q8P flags):
+//   bits 19, 20: GGML_TENSOR_FLAG_FUSED_ELIDED, GGML_TENSOR_FLAG_NANO_HC_TAIL (ggml.h)
 //   bit 21: GGML_WEIGHT_FLAG_NANO_Q8MV_HEAD  - shared Nano output head weight (insufficient alone;
 //                                              dispatch requires GGML_OP_FLAG_NANO_Q8MV_ALLOW on the
 //                                              actual MUL_MAT node so MTP, cropped wider eval, and
