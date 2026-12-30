@@ -1218,46 +1218,23 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // the preset would set differently (or not at all) means no preset, and the fit decides as usual
     if (params.card_preset_from_auto && !card_name.empty()) {
         const auto & card = common_card_preset_get(card_name, card_headless);
-        static const char * const memory[] = {"--ctx-size", "--slot-ctx", "--kv-unified-per-slot", "--batch-size", "--ubatch-size",
-            "--cache-type-k", "--cache-type-v", "--kv-offload", "--op-offload", "--gpu-layers", "--n-cpu-moe", "--cpu-moe",
-            "--override-tensor", "--spec-draft-model"};
-        static const char * const families[] = {"--moe-cache", "--sjkvarn", "--fit"};
-        auto flag = [](std::string v) { // the spellings of on and off
-            return v == "on" || v == "true" || v == "enabled" ? std::string("1") :
-                   v == "off" || v == "false" || v == "disabled" ? std::string("0") : v;
-        };
+        std::map<std::string, std::string> config; // what the config.ini sets and nothing later overrides
         for (const auto & kv : sys_flags.values) {
             auto found = arg_to_options.find(kv.first);
-            if (found == arg_to_options.end()) {
-                continue;
+            if (found != arg_to_options.end() && !found->second.first->has_value_from_env() &&
+                    !cli_options.count(found->second.first)) {
+                config.insert(kv);
             }
-            const auto * opt = found->second.first;
-            const bool touches = std::any_of(std::begin(memory), std::end(memory), [&](const char * m) { return kv.first == m; }) ||
-                    std::any_of(std::begin(families), std::end(families), [&](const char * f) { return kv.first.compare(0, strlen(f), f) == 0; });
-            if (!touches || opt->has_value_from_env() || cli_options.count(opt)) {
-                continue; // the command line and the environment win over the config.ini
-            }
-            std::string wanted; // the preset's value ("" = it sets none)
-            for (const auto & o : card.options) {
-                if (arg_to_options.at(o.first).first == opt) {
-                    wanted = o.second;
-                }
-            }
-            if (kv.first == "--fit-target") {
-                wanted = std::to_string(card_headless ? card.fit_margin_headless_mib : card.fit_margin_mib);
-            } else if (kv.first == "--fit" && wanted.empty()) {
-                wanted = "on"; // the default
-            }
-            if (flag(wanted) != flag(kv.second)) {
-                LOG_WRN("--preset auto: config.ini sets %s = %s, which the %s preset sets differently: starting without a preset\n",
-                        kv.first.c_str() + 2, kv.second.c_str(), card.name.c_str());
-                card_name.clear();
-                card_remap.clear();
-                params.card_preset.clear();
-                params.card_preset_auto_none = true;
-                params.card_preset_from_auto = false;
-                break;
-            }
+        }
+        const std::string conflict = common_card_preset_config_conflict(card, card_headless, config);
+        if (!conflict.empty()) {
+            LOG_WRN("--preset auto: config.ini sets %s = %s, which the %s preset sets differently: starting without a preset\n",
+                    conflict.c_str() + 2, config.at(conflict).c_str(), card.name.c_str());
+            card_name.clear();
+            card_remap.clear();
+            params.card_preset.clear();
+            params.card_preset_auto_none = true;
+            params.card_preset_from_auto = false;
         }
     }
     if (!card_name.empty()) {

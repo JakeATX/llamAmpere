@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <filesystem>
 #include <stdexcept>
 
@@ -20,6 +21,47 @@ static std::vector<size_t> & test_gpu_mib() {
 
 void common_card_preset_test_gpus(const std::vector<size_t> & mib) {
     test_gpu_mib() = mib;
+}
+
+std::string common_card_preset_config_conflict(const common_card_preset & card, bool headless,
+        const std::map<std::string, std::string> & config) {
+    auto canon = [](const std::string & name, std::string v) { // one spelling for one effective value
+        if (v == "on" || v == "true" || v == "enabled") {
+            v = "1";
+        } else if (v == "off" || v == "false" || v == "disabled") {
+            v = "0";
+        }
+        if (name == "--gpu-layers" && (v == "all" || std::atoi(v.c_str()) >= 99)) {
+            v = "99"; // every layer
+        }
+        return v;
+    };
+    auto harmless = [](const std::string & name) {
+        static const char * const names[] = {"--host", "--port", "--temp", "--top-k", "--top-p", "--min-p", "--verbose",
+            "--verbosity",
+            "--parallel"}; // handled as -np
+        return name.compare(0, 6, "--log-") == 0 ||
+                std::find(std::begin(names), std::end(names), name) != std::end(names);
+    };
+    std::map<std::string, std::string> wanted = { // placement and memory options at their defaults
+        {"--kv-offload", "1"}, {"--n-cpu-moe", "0"}, {"--cpu-moe", "0"}, {"--fit", "on"}, {"--moe-cache", "auto"},
+        {"--slot-ctx", ""}, {"--kv-unified-per-slot", ""}, {"--kv-unified", ""}, {"--override-tensor", ""},
+        {"--fit-ctx", ""}, {"--spec-draft-model", ""}, {"--moe-cache-mib", ""}, {"--moe-cache-dev-mib", ""},
+        {"--moe-cache-slots", ""}, {"--moe-cache-draft-mib", ""}, {"--sjkvarn-bits-k", ""}, {"--sjkvarn-bits-v", ""},
+        {"--sjkvarn-body-type", ""}, {"--sjkvarn-staging-type", ""}, {"--sjkvarn-sink-type", ""}, {"--sjkvarn-sink", ""},
+        {"--sjkvarn-tail", ""}, {"--sjkvarn-tail-max", ""},
+    };
+    for (const auto & kv : card.options) { // the preset's own values; a flag without one is on
+        wanted[kv.first] = kv.second.empty() ? "1" : kv.second;
+    }
+    wanted["--fit-target"] = std::to_string(headless ? card.fit_margin_headless_mib : card.fit_margin_mib);
+    for (const auto & kv : wanted) {
+        auto found = config.find(kv.first);
+        if (found != config.end() && !harmless(kv.first) && canon(kv.first, found->second) != canon(kv.first, kv.second)) {
+            return kv.first;
+        }
+    }
+    return {};
 }
 
 std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_total_mib) {

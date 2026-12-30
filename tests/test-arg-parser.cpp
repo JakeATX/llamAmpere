@@ -194,6 +194,57 @@ template <typename F> static void test_with_config(const std::filesystem::path &
     std::filesystem::remove(dir / "llama.cpp" / "config.ini");
 }
 
+// every option of every card preset against a config.ini that sets it: the preset's value goes with the preset, another
+// value does not, host, port, sampling and log excepted
+static void test_preset_config_conflict(void) {
+    std::string listed;
+    try {
+        common_card_preset_get("none-such");
+    } catch (const std::invalid_argument & e) {
+        listed = e.what(); // "unknown card preset: expected a, b, ..., or z"
+    }
+    listed = listed.substr(listed.find("expected ") + 9);
+    int cards = 0, options = 0;
+    std::istringstream names(listed);
+    for (std::string name; names >> name;) {
+        if (name == "or") {
+            continue;
+        }
+        if (name.back() == ',') {
+            name.pop_back();
+        }
+        const auto & card = common_card_preset_get(name);
+        if (!card.pending.empty()) {
+            continue;
+        }
+        cards++;
+        for (const bool headless : {false, true}) {
+            for (const auto & kv : card.options) {
+                const std::string same = kv.second.empty() ? "true" : kv.second;
+                const bool exempt = kv.first == "--temp" || kv.first == "--top-k" || kv.first == "--top-p" ||
+                        kv.first == "--min-p" || kv.first == "--parallel" || kv.first == "--host" || kv.first == "--port";
+                std::map<std::string, std::string> config = {{kv.first, same}};
+                assert(common_card_preset_config_conflict(card, headless, config).empty());
+                config[kv.first] = kv.second.empty() ? "false" : kv.first == "--gpu-layers" ? std::string("10") : same + "7";
+                const std::string got = common_card_preset_config_conflict(card, headless, config);
+                if (got != (exempt ? "" : kv.first)) {
+                    printf("preset-conflict | %s %s: got '%s'\n", name.c_str(), kv.first.c_str(), got.c_str());
+                    fflush(stdout);
+                }
+                assert(got == (exempt ? "" : kv.first));
+                options++;
+            }
+        }
+        // a repeated default of an option the preset leaves alone is no conflict
+        for (const auto & def : std::vector<std::pair<std::string, std::string>>{
+                {"--kv-offload", "true"}, {"--n-cpu-moe", "0"}, {"--moe-cache", "auto"}, {"--fit", "on"}, {"--port", "1"}}) {
+            assert(common_card_preset_config_conflict(card, false, {def}).empty());
+        }
+    }
+    printf("preset-conflict | %d presets, %d option cases\n", cards, options);
+    assert(cards == 16);
+}
+
 static void test_preset_auto_config(void) {
     printf("test-arg-parser: --preset auto keeps what a config.ini says\n\n");
     if (!common_arch_defaults_enabled()) {
@@ -209,7 +260,9 @@ static void test_preset_auto_config(void) {
     // a memory or placement value the preset would set differently: no preset, the value is kept
     for (const char * line : {"ctx-size = 32768", "cache-type-k = f16", "cache-type-v = f16", "batch-size = 1024",
             "ubatch-size = 256", "gpu-layers = 10", "n-cpu-moe = 4", "override-tensor = blk=CPU", "moe-cache = off",
-            "fit = off", "fit-target = 500", "fit-ctx = 4096", "parallel = 2"}) {
+            "fit = off", "fit-target = 500", "fit-ctx = 4096", "parallel = 2", "flash-attn = off",
+            "spec-type = draft-mtp", "spec-draft-ngl = 0", "mmproj-host-weights = 0", "kv-unified = true",
+            "no-kv-offload = true", "cpu-moe = false"}) {
         test_with_config(dir, std::string(line) + "\n", [&]() {
             common_params ini;
             assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
@@ -219,7 +272,8 @@ static void test_preset_auto_config(void) {
         });
     }
     // the same value as the preset's, and values that are not about memory: the preset stays
-    for (const char * line : {"ctx-size = 262144", "ubatch-size = 1024", "gpu-layers = 99", "fit = on", "port = 1234", "temp = 0.5"}) {
+    for (const char * line : {"ctx-size = 262144", "ubatch-size = 1024", "gpu-layers = 99", "fit = on", "flash-attn = on", "port = 1234", "temp = 0.5", "top-k = 40", "threads = 4", "cache-ram = 0",
+            "kv-offload = true", "n-cpu-moe = 0",  "gpu-layers = 999", "moe-cache = auto"}) {
         test_with_config(dir, std::string(line) + "\n", [&]() {
             common_params ini;
             assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
@@ -3846,6 +3900,7 @@ static void test(void) {
     }
 
 #ifdef __linux__
+    test_preset_config_conflict();
     test_preset_auto_config();
 #endif
 
