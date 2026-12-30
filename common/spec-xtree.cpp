@@ -127,6 +127,7 @@ const common_spec_xtree_cfg & common_spec_xtree_get_cfg() {
         c.fit       = xtree_env_f("LLAMA_SPEC_XTREE_FIT", 1.0f, 0.0f, 1.0f) != 0.0f;
         c.fix_n     = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_FIX_N", 8.0f, 0.0f, 32.0f);
         c.explore   = (int32_t) xtree_env_f("LLAMA_SPEC_XTREE_EXPLORE", 256.0f, 0.0f, 100000.0f);
+        c.explore_once = xtree_env_f("LLAMA_SPEC_XTREE_EXPLORE_ONCE", 0.0f, 0.0f, 1.0f) != 0.0f;
         {
             const char * md = std::getenv("LLAMA_SPEC_XTREE_MULTIDRAWN");
             if (md == nullptr || *md == '\0') {
@@ -1213,7 +1214,8 @@ common_spec_xtree common_spec_xtree_build(const common_spec_xtree_lattice & lat,
             c1 = std::max(c1, c0 + per_row * cfg.row_step);
         }
         const bool win = c0 > 0.0 && c1 > 0.0 && (e + gain) / c1 > (e / c0) * (1.0 + cfg.grow_margin);
-        if (!win && fitm && cfg.explore > 0 && !explored && prm.round % (uint64_t) cfg.explore == (uint64_t) cfg.explore / 2) {
+        if (!win && fitm && cfg.explore > 0 && !explored && !(cfg.explore_once && xtree_cost_seen(*prm.cost, s_now + cfg.row_step)) &&
+                prm.round % (uint64_t) cfg.explore == (uint64_t) cfg.explore / 2) {
             // a scheduled exploration block (the round counter is known before any draw): keeps the cost model of the
             // next width current, so cheaper rows (other kernels, shorter context) get noticed
             explored = true;

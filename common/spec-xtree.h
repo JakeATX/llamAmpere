@@ -88,6 +88,7 @@ struct common_spec_xtree_cfg {
     float   rowcost_lo = 0.35f;
     float   rowcost_hi = 1.10f;
     int32_t explore    = 64;    // LLAMA_SPEC_XTREE_EXPLORE: every n-th tree round may open one block past the cost rule (0 = never)
+    bool    explore_once = false; // LLAMA_SPEC_XTREE_EXPLORE_ONCE=1: only for a width without a measured cost (a wider round evicts the CUDA graph of the usual one)
     // exact sequential without-replacement multi-drawn children per node (LLAMA_SPEC_XTREE_MULTIDRAWN: 0=off/v5, 1=default(4), 2..8=cap)
     int32_t max_drawn  = 4;
     float   ts_extra   = 0.90f; // LLAMA_SPEC_XTREE_TS_EXTRA: proposal temperature scale for 2nd+ drawn children
