@@ -554,7 +554,7 @@ static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) o
 static std::string shard_env_tag() {
     std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
     if (g_diag_h_only) t += ";diag-h-only";
-    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK", "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS" }) {
+    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK", "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR" }) {
         const char * v = std::getenv(k);
         t += ";";
         t += k;

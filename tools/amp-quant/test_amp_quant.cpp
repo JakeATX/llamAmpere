@@ -15022,6 +15022,7 @@ static void test_yaqa_ckpt_roundtrip() {
     st.cfg_hex             = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     st.n_slices            = 4;
     st.next_slice          = 2;
+    st.n_layers_done       = 17;
     st.cursor              = 123456u;
     st.worst_rel           = 0.042;
     st.n_tensors           = 12;
@@ -15040,7 +15041,7 @@ static void test_yaqa_ckpt_roundtrip() {
     AMP_CHECK(amp::amp_yaqa_ckpt_save_atomic(p, st, &err), "yaqa ckpt save atomic");
     amp::AmpYaqaCkptState got;
     AMP_CHECK(amp::amp_yaqa_ckpt_load(p, st.cfg_hex, 4, got, &err), "yaqa ckpt load valid");
-    AMP_CHECK(got.next_slice == 2 && got.cursor == 123456u && got.n_moe_shared_full_a == 8, "yaqa ckpt counters exact");
+    AMP_CHECK(got.next_slice == 2 && got.n_layers_done == 17 && got.cursor == 123456u && got.n_moe_shared_full_a == 8, "yaqa ckpt counters exact");
     AMP_CHECK(got.tok_n_eff_all.size() == 3 && std::fabs(got.tok_n_eff_all[2] - 99.25) < 1e-12, "yaqa ckpt n_eff exact");
     AMP_CHECK(got.toc.size() == 1 && got.toc[0].name == te.name && got.toc[0].sha[0] == 0xAAu && got.toc[0].sha[31] == 0x55u, "yaqa ckpt toc exact");
     AMP_CHECK(!amp::amp_yaqa_ckpt_load(p, "deadbeef", 4, got, &err), "yaqa ckpt rejects wrong cfg_hex");

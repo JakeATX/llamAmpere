@@ -10857,7 +10857,8 @@ private:
             { "model",          model_identity(params_base.model.path, model_tgt) },
             { "lora",           loras },
             { "lora_scales",    scales },
-            { "control_vector", server_prompt_cache_cvec_key(params_base) + decensor_identity() },
+            { "control_vector", server_prompt_cache_cvec_key(params_base) + decensor_identity() +
+                                    (llama_init ? llama_init->cvec_cache_salt : std::string()) },
         };
     }
 

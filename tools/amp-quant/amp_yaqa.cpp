@@ -6026,7 +6026,7 @@ std::string amp_compute_yaqa_cache_hex(
         const std::array<uint8_t, 32> & cal_toc_sha,
         const AmpYaqaOptions & opts) {
     Sha256 ysha;
-    ysha.update_str("amp-autoyaqa-v8");
+    ysha.update_str("amp-autoyaqa-v9");
     ysha.update(model_sha.data(), 32);
     ysha.update(cal_toc_sha.data(), 32);
     if (!opts.ple_path.empty()) {
@@ -6228,7 +6228,7 @@ static void weighted_syrk_f64_cpu(
 }
 
 static constexpr char     kYaqaCkptMagic[8] = { 'Y','A','Q','C','K','P','T','1' };
-static constexpr uint32_t kYaqaCkptVersion  = 1u;
+static constexpr uint32_t kYaqaCkptVersion  = 2u; // 2: the number of finished layers
 
 static void ckpt_push(std::vector<uint8_t> & buf, const void * p, size_t n) {
     const size_t o = buf.size();
@@ -6254,6 +6254,7 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
     if (cfg_len > 0) ckpt_push(payload, st.cfg_hex.data(), cfg_len);
     ckpt_push(payload, &st.n_slices, 4);
     ckpt_push(payload, &st.next_slice, 4);
+    ckpt_push(payload, &st.n_layers_done, 4);
     ckpt_push(payload, &st.cursor, 8);
     ckpt_push(payload, &st.worst_rel, 8);
     ckpt_push(payload, &st.n_tensors, 4);
@@ -6370,6 +6371,7 @@ bool amp_yaqa_ckpt_load(
     }
     if (!ckpt_pop(payload.data(), payload.size(), pos, &out.n_slices, 4) ||
         !ckpt_pop(payload.data(), payload.size(), pos, &out.next_slice, 4) ||
+        !ckpt_pop(payload.data(), payload.size(), pos, &out.n_layers_done, 4) ||
         !ckpt_pop(payload.data(), payload.size(), pos, &out.cursor, 8) ||
         !ckpt_pop(payload.data(), payload.size(), pos, &out.worst_rel, 8) ||
         !ckpt_pop(payload.data(), payload.size(), pos, &out.n_tensors, 4) ||
@@ -6957,13 +6959,11 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     }
 
     std::vector<std::vector<int32_t>> layer_slices;
-    if (trace_only) {
-        // Trace-only mode stores only O(1) scalars per tensor -> run ALL layers in 1 single pass!
-        if (!layers.empty()) layer_slices.push_back(layers);
-    } else {
+    auto pack_layers = [&](size_t first) {
         std::vector<int32_t> cur;
         uint64_t cur_b = 0;
-        for (int32_t L : layers) {
+        for (size_t i = first; i < layers.size(); ++i) {
+            const int32_t L = layers[i];
             const uint64_t lb = layer_bytes[L];
             if (!cur.empty() && ((int32_t) cur.size() >= max_lpp || cur_b + lb > yaqa_ram_budget)) {
                 layer_slices.push_back(std::move(cur));
@@ -6974,6 +6974,12 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             cur_b += lb;
         }
         if (!cur.empty()) layer_slices.push_back(std::move(cur));
+    };
+    if (trace_only) {
+        // Trace-only mode stores only O(1) scalars per tensor -> run ALL layers in 1 single pass!
+        if (!layers.empty()) layer_slices.push_back(layers);
+    } else {
+        pack_layers(0);
     }
     printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, avail %.1f GiB, max_lpp=%d, max_yaqa_m=%lld%s)\n",
            layers.size(), layer_slices.size(),
@@ -7007,7 +7013,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     uint64_t cursor = sizeof(hdr);
     using OutToc = AmpYaqaCkptTocEntry;
     std::vector<OutToc> out_toc;
-    const int32_t n_slices = (int32_t) layer_slices.size();
+    int32_t n_slices = (int32_t) layer_slices.size();
     int32_t start_slice = 0;
     double worst_rel = 0.0;
     std::vector<double> tok_n_eff_all;
@@ -7017,12 +7023,19 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         std::string cerr;
         std::error_code ec;
         const uint64_t part_sz = fs::file_size(tmp_p, ec);
-        if (!ec && amp_yaqa_ckpt_load(ckpt_p.string(), ckpt_cfg_hex, n_slices, cst, &cerr) && part_sz >= cst.cursor) {
+        if (!ec && amp_yaqa_ckpt_load(ckpt_p.string(), ckpt_cfg_hex, 0, cst, &cerr) && part_sz >= cst.cursor &&
+                cst.n_layers_done > 0 && (size_t) cst.n_layers_done <= layers.size()) {
             if (part_sz > cst.cursor) {
                 fs::resize_file(tmp_p, cst.cursor, ec);
             }
             if (!ec) {
-                start_slice             = cst.next_slice;
+                // the slice borders depend on the free RAM at the start: the finished layers are one slice, the others
+                // are packed again for the RAM of this run
+                layer_slices.clear();
+                layer_slices.emplace_back(layers.begin(), layers.begin() + cst.n_layers_done);
+                pack_layers((size_t) cst.n_layers_done);
+                n_slices                = (int32_t) layer_slices.size();
+                start_slice             = 1;
                 cursor                  = cst.cursor;
                 worst_rel               = cst.worst_rel;
                 sum.n_tensors           = cst.n_tensors;
@@ -8275,6 +8288,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             cst.cfg_hex             = ckpt_cfg_hex;
             cst.n_slices            = n_slices;
             cst.next_slice          = si + 1;
+            for (int32_t i = 0; i <= si; ++i) {
+                cst.n_layers_done += (int32_t) layer_slices[(size_t) i].size();
+            }
             cst.cursor              = cursor;
             cst.worst_rel           = worst_rel;
             cst.n_tensors           = sum.n_tensors;
