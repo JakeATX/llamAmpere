@@ -16237,6 +16237,282 @@ static void test_moe_auto_cal_tier(const std::string & self_exe) {
     printf("  [PASS] test_moe_auto_cal_tier\n");
 }
 
+// Tiny byte-tokenizer qwen3moe (n_layer blocks, n_expert routed experts, top_k=2) for layer-streaming parity tests.
+static void write_tiny_qwen3moe_gguf(const fs::path & path, uint32_t n_layer, int64_t D, int64_t FF_exp, int64_t E, uint32_t top_k, uint32_t seed) {
+    const int64_t V = 259;
+    const int64_t head_dim = D / 2;
+    const size_t n_par = (size_t) (2 * V * D + D) + (size_t) n_layer * (size_t) (4 * D * D + 2 * D + 2 * head_dim + D * E + 3 * D * FF_exp * E);
+    struct ggml_init_params mp = { n_par * sizeof(float) + 16u * 1024u * 1024u, nullptr, false };
+    struct ggml_context * mctx = ggml_init(mp);
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.35f / std::sqrt((float) D));
+    auto mk1 = [&](const std::string & nm, int64_t ne0, float val) {
+        ggml_tensor * t = ggml_new_tensor_1d(mctx, GGML_TYPE_F32, ne0);
+        ggml_set_name(t, nm.c_str());
+        float * p = reinterpret_cast<float *>(t->data);
+        for (int64_t i = 0; i < ne0; ++i) p[i] = val;
+        return t;
+    };
+    auto mk2 = [&](const std::string & nm, int64_t ne0, int64_t ne1, float scale) {
+        ggml_tensor * t = ggml_new_tensor_2d(mctx, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, nm.c_str());
+        float * p = reinterpret_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = scale * nd(rng);
+        return t;
+    };
+    auto mk3 = [&](const std::string & nm, int64_t ne0, int64_t ne1, int64_t ne2, float scale) {
+        ggml_tensor * t = ggml_new_tensor_3d(mctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        ggml_set_name(t, nm.c_str());
+        float * p = reinterpret_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = scale * nd(rng);
+        return t;
+    };
+    struct gguf_context * gf = gguf_init_empty();
+    gguf_set_val_str(gf, "general.architecture", "qwen3moe");
+    gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+    gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+    gguf_set_val_u32(gf, "qwen3moe.context_length", 1024u);
+    gguf_set_val_u32(gf, "qwen3moe.embedding_length", (uint32_t) D);
+    gguf_set_val_u32(gf, "qwen3moe.feed_forward_length", (uint32_t) FF_exp);
+    gguf_set_val_u32(gf, "qwen3moe.expert_feed_forward_length", (uint32_t) FF_exp);
+    gguf_set_val_u32(gf, "qwen3moe.expert_count", (uint32_t) E);
+    gguf_set_val_u32(gf, "qwen3moe.expert_used_count", top_k);
+    gguf_set_val_u32(gf, "qwen3moe.block_count", n_layer);
+    gguf_set_val_u32(gf, "qwen3moe.attention.head_count", 2u);
+    gguf_set_val_u32(gf, "qwen3moe.attention.head_count_kv", 2u);
+    gguf_set_val_u32(gf, "qwen3moe.rope.dimension_count", (uint32_t) head_dim);
+    gguf_set_val_f32(gf, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-5f);
+    std::vector<std::string> tok_strs = { "<unk>", "<s>", "</s>" };
+    std::vector<int32_t> tok_types = { 2, 3, 3 };
+    for (int b = 0; b < 256; ++b) {
+        char bn[16];
+        snprintf(bn, sizeof(bn), "<0x%02X>", b);
+        tok_strs.push_back(bn);
+        tok_types.push_back(6);
+    }
+    std::vector<const char *> tok_c;
+    for (const auto & ts : tok_strs) tok_c.push_back(ts.c_str());
+    std::vector<float> tscores(tok_strs.size(), 0.0f);
+    gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tok_c.data(), tok_c.size());
+    gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tok_types.data(), tok_types.size());
+    gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+    gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+    gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+    gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+    gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+    gguf_add_tensor(gf, mk2("token_embd.weight", D, V, 1.0f));
+    gguf_add_tensor(gf, mk1("output_norm.weight", D, 1.0f));
+    gguf_add_tensor(gf, mk2("output.weight", D, V, 1.0f));
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        const float sc = 1.0f + 0.3f * (float) l;
+        gguf_add_tensor(gf, mk1(b + "attn_norm.weight", D, 1.0f));
+        gguf_add_tensor(gf, mk2(b + "attn_q.weight", D, D, 1.0f));
+        gguf_add_tensor(gf, mk2(b + "attn_k.weight", D, D, 1.0f));
+        gguf_add_tensor(gf, mk2(b + "attn_v.weight", D, D, sc));
+        gguf_add_tensor(gf, mk2(b + "attn_output.weight", D, D, sc));
+        gguf_add_tensor(gf, mk1(b + "attn_q_norm.weight", head_dim, 1.0f));
+        gguf_add_tensor(gf, mk1(b + "attn_k_norm.weight", head_dim, 1.0f));
+        gguf_add_tensor(gf, mk1(b + "ffn_norm.weight", D, 1.0f));
+        gguf_add_tensor(gf, mk2(b + "ffn_gate_inp.weight", D, E, 1.0f));
+        gguf_add_tensor(gf, mk3(b + "ffn_gate_exps.weight", D, FF_exp, E, 1.0f));
+        gguf_add_tensor(gf, mk3(b + "ffn_up_exps.weight", D, FF_exp, E, sc));
+        gguf_add_tensor(gf, mk3(b + "ffn_down_exps.weight", FF_exp, D, E, sc));
+    }
+    gguf_write_to_file(gf, path.string().c_str(), false);
+    gguf_free(gf);
+    ggml_free(mctx);
+}
+
+static double vec_rel_frob_err_f64(const std::vector<double> & ref, const std::vector<double> & got) {
+    if (ref.size() != got.size() || ref.empty()) return 1e9;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = got[i] - ref[i];
+        num += d * d;
+        den += ref[i] * ref[i];
+    }
+    return (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+static double vec_rel_frob_err_f32(const std::vector<float> & ref, const std::vector<float> & got) {
+    if (ref.size() != got.size() || ref.empty()) return 1e9;
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double d = (double) got[i] - (double) ref[i];
+        num += d * d;
+        den += (double) ref[i] * (double) ref[i];
+    }
+    return (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+static void compare_ampcal_parity(const fs::path & ref_path, const fs::path & got_path, const char * label, double tol) {
+    amp::AmpCalReader r_ref, r_got;
+    std::string e;
+    AMP_CHECK(r_ref.open(ref_path.string(), &e), (std::string(label) + ": open ref failed: " + e).c_str());
+    AMP_CHECK(r_got.open(got_path.string(), &e), (std::string(label) + ": open got failed: " + e).c_str());
+    AMP_CHECK(r_ref.meta().hess_toc.size() == r_got.meta().hess_toc.size(),
+              (std::string(label) + ": hess_toc count mismatch (" +
+              std::to_string(r_ref.meta().hess_toc.size()) + " vs " +
+              std::to_string(r_got.meta().hess_toc.size()) + ")").c_str());
+    double max_rel = 0.0;
+    std::unordered_map<std::string, uint32_t> got_by_rep;
+    for (const auto & te : r_got.meta().hess_toc) got_by_rep[te.rep_name] = te.group_id;
+    for (const auto & te_r : r_ref.meta().hess_toc) {
+        auto it = got_by_rep.find(te_r.rep_name);
+        AMP_CHECK(it != got_by_rep.end(), (std::string(label) + ": missing group '" + te_r.rep_name + "'").c_str());
+        if (it == got_by_rep.end()) continue;
+        amp::AmpHessGroupData gr, gg;
+        AMP_CHECK(r_ref.load_hess_group(te_r.group_id, gr, &e), (std::string(label) + ": load ref group failed: " + e).c_str());
+        AMP_CHECK(r_got.load_hess_group(it->second, gg, &e), (std::string(label) + ": load got group failed: " + e).c_str());
+        AMP_CHECK(gr.kind == gg.kind && gr.K == gg.K && gr.n_experts == gg.n_experts,
+                  (std::string(label) + ": metadata mismatch for '" + te_r.rep_name + "'").c_str());
+        if (!gr.shared_triu_f32.empty()) {
+            const double re = vec_rel_frob_err_f32(gr.shared_triu_f32, gg.shared_triu_f32);
+            max_rel = std::max(max_rel, re);
+            AMP_CHECK(re < tol, (std::string(label) + ": shared_triu rel_Frob_err=" + std::to_string(re) + " on '" + te_r.rep_name + "'").c_str());
+        }
+        if (!gr.diag_f64.empty()) {
+            const double re = vec_rel_frob_err_f64(gr.diag_f64, gg.diag_f64);
+            max_rel = std::max(max_rel, re);
+            AMP_CHECK(re < tol, (std::string(label) + ": diag rel_Frob_err=" + std::to_string(re) + " on '" + te_r.rep_name + "'").c_str());
+        }
+        if (!gr.expert_triu_f32.empty()) {
+            const double re = vec_rel_frob_err_f32(gr.expert_triu_f32, gg.expert_triu_f32);
+            max_rel = std::max(max_rel, re);
+            AMP_CHECK(re < tol, (std::string(label) + ": expert_triu rel_Frob_err=" + std::to_string(re) + " on '" + te_r.rep_name + "'").c_str());
+        }
+        if (!gr.raw_expert_counts.empty()) {
+            AMP_CHECK(gr.raw_expert_counts == gg.raw_expert_counts,
+                      (std::string(label) + ": raw_expert_counts mismatch on '" + te_r.rep_name + "'").c_str());
+        }
+        if (gr.has_gate_mass) {
+            AMP_CHECK(gg.has_gate_mass != 0, (std::string(label) + ": missing gate mass on '" + te_r.rep_name + "'").c_str());
+            if (gg.has_gate_mass) {
+                const double re_s = vec_rel_frob_err_f64(gr.gate_sum, gg.gate_sum);
+                const double re_q = vec_rel_frob_err_f64(gr.gate_sq, gg.gate_sq);
+                max_rel = std::max({ max_rel, re_s, re_q });
+                AMP_CHECK(re_s < tol && re_q < tol,
+                          (std::string(label) + ": gate mass mismatch on '" + te_r.rep_name + "'").c_str());
+            }
+        }
+    }
+    printf("[test-stream-layers] %s: %zu groups matched, max rel_Frob_err=%.3e (tol=%.1e)\n",
+           label, r_ref.meta().hess_toc.size(), max_rel, tol);
+}
+
+static void test_stream_layers_parity_and_resume() {
+    printf("[Test] Layer-by-layer streaming calibration parity (dense + MoE) & atomic per-layer resume...\n");
+    const fs::path tmpdir = fs::temp_directory_path() / "amp_stream_layers_test";
+    std::error_code ec;
+    fs::remove_all(tmpdir, ec);
+    fs::create_directories(tmpdir, ec);
+
+    const fs::path corpus = tmpdir / "corpus.txt";
+    {
+        std::ofstream f(corpus, std::ios::binary);
+        f << stage1_test_text(1337u, 16384u);
+    }
+
+    auto make_opts = [&](const fs::path & model, const fs::path & out, bool stream) {
+        amp::AmpCalOptions o;
+        o.model_path         = model.string();
+        o.out_path           = out.string();
+        o.calib_text_path    = corpus.string();
+        o.n_tokens           = 256;
+        o.chunk_size         = 64;
+        o.legacy_mix         = true;
+        o.deep_frac          = 0.0;
+        o.run_probe          = false;
+        o.cpu_only           = true;
+        o.n_threads          = 2;
+        o.allow_degraded_cal = true;
+        o.stream_layers      = stream;
+        o.stream_dtype       = "f32";
+        o.ckpt_enable        = stream;
+        return o;
+    };
+
+    // 1. Dense model parity (llama, 3 layers, D=64, FF=128) with all outputs kept.
+    const fs::path dense_gguf = tmpdir / "dense.gguf";
+    write_tiny_llama_gguf(dense_gguf, 3u, 64, 128, 42u);
+    const fs::path dense_full = tmpdir / "dense_full.ampcal";
+    const fs::path dense_strm = tmpdir / "dense_strm.ampcal";
+    {
+        auto o_full = make_opts(dense_gguf, dense_full, false);
+        o_full.cal_all_outputs = true;
+        const auto s_full = amp::amp_run_calibration(o_full);
+        AMP_CHECK(s_full.ok, ("stream-layers dense full failed: " + s_full.error_msg).c_str());
+
+        auto o_strm = make_opts(dense_gguf, dense_strm, true);
+        o_strm.cal_all_outputs = true;
+        const auto s_strm = amp::amp_run_calibration(o_strm);
+        AMP_CHECK(s_strm.ok, ("stream-layers dense stream failed: " + s_strm.error_msg).c_str());
+        compare_ampcal_parity(dense_full, dense_strm, "dense-llama-3L-allout", 1e-4);
+    }
+
+    // 2. Dense model with default strided output cropping on last layer (cal_all_outputs=false).
+    const fs::path dense_crop_full = tmpdir / "dense_crop_full.ampcal";
+    const fs::path dense_crop_strm = tmpdir / "dense_crop_strm.ampcal";
+    {
+        auto o_full = make_opts(dense_gguf, dense_crop_full, false);
+        o_full.cal_all_outputs = false;
+        const auto s_full = amp::amp_run_calibration(o_full);
+        AMP_CHECK(s_full.ok, ("stream-layers dense-crop full failed: " + s_full.error_msg).c_str());
+
+        auto o_strm = make_opts(dense_gguf, dense_crop_strm, true);
+        o_strm.cal_all_outputs = false;
+        const auto s_strm = amp::amp_run_calibration(o_strm);
+        AMP_CHECK(s_strm.ok, ("stream-layers dense-crop stream failed: " + s_strm.error_msg).c_str());
+        compare_ampcal_parity(dense_crop_full, dense_crop_strm, "dense-llama-3L-crop", 1e-4);
+    }
+
+    // 3. Atomic per-layer checkpoint & resume parity (stop after layer 1, verify ckpt files, resume to finish).
+    const fs::path dense_res = tmpdir / "dense_resume.ampcal";
+    {
+        auto o_stop = make_opts(dense_gguf, dense_res, true);
+        o_stop.cal_all_outputs = true;
+        o_stop.stream_cache_dir = (tmpdir / "resume_hcache").string();
+        o_stop.stream_test_stop_after_layer = 1;
+        const auto s_stop = amp::amp_run_calibration(o_stop);
+        AMP_CHECK(!s_stop.ok, "stream-layers stop hook should stop cleanly after layer 1");
+        const fs::path cdir = fs::path(dense_res.string() + ".layerckpt");
+        AMP_CHECK(fs::exists(cdir / "manifest.bin"), "stream-layers resume: manifest.bin missing");
+        AMP_CHECK(fs::exists(cdir / "layer_0000.bin"), "stream-layers resume: layer_0000.bin missing");
+        AMP_CHECK(fs::exists(cdir / "layer_0001.bin"), "stream-layers resume: layer_0001.bin missing");
+        AMP_CHECK(!fs::exists(cdir / "layer_0002.bin"), "stream-layers resume: layer_0002.bin should not exist yet");
+
+        auto o_res = make_opts(dense_gguf, dense_res, true);
+        o_res.cal_all_outputs = true;
+        o_res.stream_cache_dir = (tmpdir / "resume_hcache").string();
+        o_res.stream_test_stop_after_layer = -1;
+        const auto s_res = amp::amp_run_calibration(o_res);
+        AMP_CHECK(s_res.ok, ("stream-layers resume failed: " + s_res.error_msg).c_str());
+        AMP_CHECK(s_res.resumed, "stream-layers resume: expected s_res.resumed == true");
+        compare_ampcal_parity(dense_strm, dense_res, "dense-atomic-resume-exact", 1e-12);
+    }
+
+    // 4. MoE model parity (qwen3moe, 2 layers, D=64, FF_exp=64, E=4, top_k=2).
+    const fs::path moe_gguf = tmpdir / "qwen3moe.gguf";
+    write_tiny_qwen3moe_gguf(moe_gguf, 2u, 64, 64, 4, 2u, 99u);
+    const fs::path moe_full = tmpdir / "moe_full.ampcal";
+    const fs::path moe_strm = tmpdir / "moe_strm.ampcal";
+    {
+        auto o_full = make_opts(moe_gguf, moe_full, false);
+        o_full.cal_all_outputs = true;
+        const auto s_full = amp::amp_run_calibration(o_full);
+        AMP_CHECK(s_full.ok, ("stream-layers moe full failed: " + s_full.error_msg).c_str());
+
+        auto o_strm = make_opts(moe_gguf, moe_strm, true);
+        o_strm.cal_all_outputs = true;
+        const auto s_strm = amp::amp_run_calibration(o_strm);
+        AMP_CHECK(s_strm.ok, ("stream-layers moe stream failed: " + s_strm.error_msg).c_str());
+        compare_ampcal_parity(moe_full, moe_strm, "moe-qwen3moe-2L", 1e-4);
+    }
+
+    fs::remove_all(tmpdir, ec);
+}
+
 int main(int argc, char ** argv) {
     // Cap OpenMP threads for test-amp-quant and all child llama-amp-quantize/cal subprocesses to <= 8 cores
     // so CPU unit tests never saturate a shared build host.
@@ -16413,6 +16689,12 @@ int main(int argc, char ** argv) {
             else                 printf("=== LONGCAL TESTS FAILED (%d) ===\n", g_failures);
             return g_failures == 0 ? 0 : 1;
         }
+        if (std::string(argv[i]) == "--only-stream-layers") {
+            test_stream_layers_parity_and_resume();
+            if (g_failures == 0) printf("=== STREAM-LAYERS TESTS PASSED ===\n");
+            else                 printf("=== STREAM-LAYERS TESTS FAILED (%d) ===\n", g_failures);
+            return g_failures == 0 ? 0 : 1;
+        }
     }
     test_aif175_cpu_and_cuda_parity(cpu_only);
     test_sha256();
@@ -16500,6 +16782,7 @@ int main(int argc, char ** argv) {
     test_extrev_longcal_depth(argv[0]);
     test_glimmer_yaqa_twosided(argv[0], cpu_only);
     test_top_rungs_ai8h_and_src16();
+    test_stream_layers_parity_and_resume();
 #ifdef GGML_USE_CUDA
     test_s4g64_and_nvfp4_gptq(cpu_only);
 #endif

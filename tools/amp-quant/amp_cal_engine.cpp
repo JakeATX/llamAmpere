@@ -3030,6 +3030,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         sum.error_msg = "model_path and out_path are required";
         return sum;
     }
+    if (opts.stream_layers) {
+        return amp_run_streaming_calibration(opts);
+    }
     // HESSDOWN targeted pass: load + validate the selection up front (its digest is part of the checkpoint config)
     const bool hessdown = !opts.hessdown_select_path.empty();
     HdSelection hd_sel;
@@ -3453,6 +3456,23 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
            eff_ngl,
            opts.cpu_only ? "cpu-only" : "cuda+auto",
            !opts.calib_text_path.empty() ? "custom-file" : (opts.legacy_mix ? "legacy-25/25/25/25" : "v2-40/25/20/15+100K"));
+    if (!opts.cpu_only && opts.reuse_hess_path.empty() && opts.n_gpu_layers < 0 && !opts.cpu_moe) {
+        size_t total_gpu_vram = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const auto dt = ggml_backend_dev_type(dev);
+            if (dt != GGML_BACKEND_DEVICE_TYPE_GPU && dt != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+            size_t fb = 0, tb = 0;
+            ggml_backend_dev_memory(dev, &fb, &tb);
+            total_gpu_vram += tb;
+        }
+        if (total_gpu_vram > 0 && est_model_size_bytes > (uint64_t) total_gpu_vram) {
+            printf("[llama-amp-cal] TIP: full model (%.2f GiB) exceeds visible GPU VRAM (%.2f GiB). "
+                   "Re-run with --stream-layers for single-pass 100%% GPU-resident layer-by-layer calibration (zero CPU spill, zero Hessian demotions)!\n",
+                   (double) est_model_size_bytes / 1073741824.0,
+                   (double) total_gpu_vram / 1073741824.0);
+        }
+    }
     if (opts.calib_text_path.empty()) {
         fprintf(stderr, "[llama-amp-cal] WARNING: no -f/--file given: the built-in corpus is procedurally recombined from a small set of seed passages and is meant for smoke tests; pass -f <text> with real, representative data (chat-templated code, tool use, long-context documents) for release-quality calibration\n");
     }
@@ -4348,6 +4368,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             printf("  ... (%zu additional demoted group(s) omitted; raise --max-acc-ram to keep full Hessians)\n",
                    demotions.size() - show_n);
         }
+        printf("[llama-amp-cal] TIP: full-model FP64 Hessians exceeded host RAM budget (%.2f GiB). "
+               "Re-run with --stream-layers for single-pass 100%% GPU-resident calibration with zero demotions!\n",
+               (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
     }
 
     if (opts.max_acc_ram_gib > 0.0 && (uint64_t) total_acc_bytes > ram_budget) {
@@ -4634,6 +4657,52 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     double        last_ckpt_dur  = 0.0;
     int           die_after      = 0;
     if (const char * de = std::getenv("AMP_CAL_TEST_DIE_AFTER_CKPT")) die_after = std::atoi(de);   // test hook: _Exit(137) after the Nth checkpoint, like a kill
+    AmpAsyncCkptWriter async_ckpt;
+    const auto record_ckpt_done = [&](const AmpAsyncCkptResult & r) {
+        if (!r.ok) {
+            printf("[llama-amp-cal] WARNING *** CHECKPOINT WRITE FAILED (%s); the run continues, the previous checkpoint (if any) is untouched ***\n", r.err.c_str());
+            fflush(stdout);
+            if (opts.ckpt_strict) {
+                ckpt_fatal = true;
+                sum.error_msg = "--ckpt-strict: checkpoint write failed (" + r.err + "); stopped safely, the previous checkpoint is kept";
+            }
+            return;
+        }
+        ckpt_owned = true;
+        if (!r.err.empty()) {
+            printf("[llama-amp-cal] WARNING *** %s ***\n", r.err.c_str());
+            if (opts.ckpt_strict) { ckpt_fatal = true; sum.error_msg = "--ckpt-strict: " + r.err; return; }
+        }
+        ++sum.n_ckpts_written;
+        sum.ckpt_total_sec += r.write_sec;
+        sum.ckpt_last_bytes = r.bytes;
+        last_ckpt_dur  = r.write_sec;
+        last_ckpt_toks = r.total_toks;
+        last_sig_phase = (int64_t) r.phase;
+        last_sig_seq   = (int64_t) r.deep_next_seq;
+        last_sig_dctx  = (int64_t) r.deep_ctx;
+        printf("[llama-amp-cal] checkpoint #%u (%s): %.2f GiB in %.1f s (%.0f MB/s%s) at %llu/%lld tok, phase %u -> %s\n",
+               sum.n_ckpts_written, r.submitted_async ? "async" : "sync",
+               (double) r.bytes / 1073741824.0, r.write_sec,
+               r.write_sec > 0 ? (double) r.bytes / 1e6 / r.write_sec : 0.0,
+               r.submitted_async ? (", snap " + std::to_string(r.copy_sec) + "s").c_str() : "",
+               (unsigned long long) r.total_toks, (long long) opts.n_tokens, (unsigned) r.phase, r.path.c_str());
+        fflush(stdout);
+        if (die_after > 0 && (int) sum.n_ckpts_written >= die_after) { fflush(stdout); std::_Exit(137); }
+    };
+    struct AsyncCkptFlushGuard {
+        AmpAsyncCkptWriter & w;
+        const std::function<void(const AmpAsyncCkptResult &)> & fn;
+        ~AsyncCkptFlushGuard() {
+            if (w.has_pending()) {
+                AmpAsyncCkptResult r;
+                w.flush(&r);
+                fn(r);
+            }
+        }
+    };
+    std::function<void(const AmpAsyncCkptResult &)> record_ckpt_fn = record_ckpt_done;
+    AsyncCkptFlushGuard async_ckpt_guard{ async_ckpt, record_ckpt_fn };
     const auto ckpt_maybe = [&](uint32_t phase, uint64_t next_seq, bool force, uint64_t upcoming = 0) {
         if (!ckpt_on || ckpt_fatal) return;
         if (phase == 3 && (int64_t) total_toks != opts.n_tokens) {   // Pass 1 ended with the wrong token count: never save it as a finished Pass 1
@@ -4650,6 +4719,13 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             total_toks - last_ckpt_toks, upcoming, since, last_ckpt_dur,
             ckpt_tok_every, opts.ckpt_every_sec, opts.ckpt_every_sec_explicit);
         if (!due) return;
+        // Drain any earlier background write first so free-disk, ownership, and error state are exact.
+        if (async_ckpt.has_pending()) {
+            AmpAsyncCkptResult prev;
+            async_ckpt.wait_pending(&prev);
+            record_ckpt_done(prev);
+            if (ckpt_fatal) return;
+        }
         CkptHeader h;
         h.model_sha = meta.model_sha256; h.model_size = meta.model_file_size; h.ple_sha = meta.ple_sha256; h.ple_size = meta.ple_file_size;
         h.corpus_sha = corpus_sha; h.cfg = cfg_string(); h.arch = meta.arch; h.plan = plan_cached; h.ngl = eff_ngl;
@@ -4704,30 +4780,27 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         std::vector<CkptSpan> sp;
         for (const auto & m : ckpt_spans()) sp.push_back({ m.p, m.bytes });
-        double secs = 0.0; uint64_t bytes = 0; std::string e;
-        if (!ckpt_write(ckpt_path, h, sp, &secs, &bytes, &e, /*no_replace=*/!ckpt_owned)) {
-            printf("[llama-amp-cal] WARNING *** CHECKPOINT WRITE FAILED (%s); the run continues, the previous checkpoint (if any) is untouched ***\n", e.c_str());
-            fflush(stdout);
+        const bool allow_async = (phase < 3u) && (die_after == 0);
+        AmpAsyncCkptResult r_prev, r_sync;
+        const bool ok = async_ckpt.submit(ckpt_path, h, sp, /*no_replace=*/!ckpt_owned, allow_async, &r_prev, &r_sync);
+        if (r_prev.submitted_async) {
+            record_ckpt_done(r_prev);
+            if (ckpt_fatal) return;
+        }
+        if (!r_sync.submitted_async) {
+            record_ckpt_done(r_sync);
             last_ckpt_t = std::chrono::steady_clock::now();
-            if (opts.ckpt_strict) { ckpt_fatal = true; sum.error_msg = "--ckpt-strict: checkpoint write failed (" + e + "); stopped safely, the previous checkpoint is kept"; }
-            return;
+            if (!ok) return;
+        } else {
+            // Update cursor immediately so we do not re-trigger while the background write is flushing.
+            last_ckpt_toks = total_toks;
+            last_sig_phase = (int64_t) phase; last_sig_seq = (int64_t) next_seq; last_sig_dctx = (int64_t) ex_deep_ctx;
+            last_ckpt_t    = std::chrono::steady_clock::now();
+            printf("[llama-amp-cal] checkpoint async snap: %.2f GiB in %.2f s at %llu/%lld tok, phase %u -> %s\n",
+                   (double) r_sync.bytes / 1073741824.0, r_sync.copy_sec,
+                   (unsigned long long) total_toks, (long long) opts.n_tokens, (unsigned) phase, ckpt_path.c_str());
+            fflush(stdout);
         }
-        ckpt_owned = true;
-        if (!e.empty()) {   // new generation is complete and in place but its directory entry was not confirmed durable
-            printf("[llama-amp-cal] WARNING *** %s ***\n", e.c_str());
-            if (opts.ckpt_strict) { ckpt_fatal = true; sum.error_msg = "--ckpt-strict: " + e; return; }
-        }
-        ++sum.n_ckpts_written;
-        sum.ckpt_total_sec += secs;
-        sum.ckpt_last_bytes = bytes;
-        last_ckpt_dur  = secs;
-        last_ckpt_toks = total_toks;
-        last_sig_phase = (int64_t) phase; last_sig_seq = (int64_t) next_seq; last_sig_dctx = (int64_t) ex_deep_ctx;
-        last_ckpt_t    = std::chrono::steady_clock::now();
-        printf("[llama-amp-cal] checkpoint #%u: %.2f GiB in %.1f s (%.0f MB/s) at %llu/%lld tok, phase %u -> %s\n", sum.n_ckpts_written, (double) bytes / 1073741824.0, secs,
-               secs > 0 ? (double) bytes / 1e6 / secs : 0.0, (unsigned long long) total_toks, (long long) opts.n_tokens, (unsigned) phase, ckpt_path.c_str());
-        fflush(stdout);
-        if (die_after > 0 && (int) sum.n_ckpts_written >= die_after) { fflush(stdout); std::_Exit(137); }
     };
 
     const uint64_t cb_ns0 = g_cb_ns_total;
@@ -6420,6 +6493,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         return sum;
     }
     if (!opts.ckpt_keep && probe_journal_used) { std::error_code ecj; std::filesystem::remove(opts.out_path + ".probes", ecj); }
+    if (async_ckpt.has_pending()) {
+        AmpAsyncCkptResult r_fin;
+        async_ckpt.flush(&r_fin);
+        record_ckpt_done(r_fin);
+    }
     if (!reuse_hess && ckpt_owned && opts.ckpt_enable && !opts.ckpt_keep) {
         std::error_code ec;
         if (std::filesystem::remove(ckpt_path, ec)) printf("[llama-amp-cal] final calibration written; checkpoint '%s' removed\n", ckpt_path.c_str());
@@ -7039,5 +7117,7 @@ double amp_weighted_winsorized_mean(
     }
     return wsum / total_w;
 }
+
+#include "amp_cal_stream.inl"
 
 } // namespace amp
