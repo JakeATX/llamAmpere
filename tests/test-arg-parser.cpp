@@ -1109,6 +1109,16 @@ static void test(void) {
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
             // Muse Glimmer: found by its architecture name, 10 and 24 GB cards only
             common_card_preset_auto_input glim = dense;
+            {
+                common_arch_spec_default row; // the Glimmer drafter row: present, and off until asked for
+                assert(common_arch_spec_default_get("muse-glimmer", row) && row.opt_in && row.single_slot);
+                assert(row.type == "draft-dflash" && row.model == "dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf");
+                unsetenv("LLAMA_GLIMMER_DFLASH2");
+                assert(common_arch_spec_default_killed(row));
+                setenv("LLAMA_GLIMMER_DFLASH2", "1", 1);
+                assert(!common_arch_spec_default_killed(row));
+                unsetenv("LLAMA_GLIMMER_DFLASH2");
+            }
             glim.arch = "muse-glimmer"; glim.n_layer = 52; glim.n_embd = 6656;
             assert(common_card_preset_auto_resolve(glim, why) == "24glim");
             glim.gpu_mib = {9877};
