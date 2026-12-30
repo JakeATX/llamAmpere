@@ -18387,7 +18387,19 @@ private:
                             }
                             return (v >= 0 && v <= 2) ? v : 0;
                         }();
+                        // LLAMA_SPEC_XTREE_MB=1: the drawn child is accepted by the chain's own rule (--spec-mb-mtp, kappa 3),
+                        // so tree rounds are as mode-biased as chain rounds. LLAMA_SPEC_XTREE_MB_STRICT goes first.
+                        static const bool xtree_mb_chain = [] {
+                            const char * e = std::getenv("LLAMA_SPEC_XTREE_MB");
+                            const bool on = e != nullptr && std::atoi(e) != 0 && xtree_mb_strict == 0;
+                            if (on) {
+                                SRV_WRN("%s", "[XTREE-MB] engaged: tree rounds accept a drawn draft by the chain's rule (--spec-mb-mtp and its kappa; exact with --no-spec-mb-mtp)\n");
+                            }
+                            return on;
+                        }();
                         const common_spec_xtree & xt = *slot.spec_xtree;
+                        common_sampler_mb_walk mb_walk;
+                        mb_walk.n_draft = slot.spec_draft.size();
                         const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                         common_spec_xtree_calib * cal = common_speculative_get_xtree_calib(spec.get(), slot.id);
                         llama_tokens pre;
@@ -18410,6 +18422,7 @@ private:
                                     llama_token y = LLAMA_TOKEN_NULL;
                                     if (col >= 0 && (size_t) col < xt.drawn_cols.size() && xt.drawn_cols[col].size() >= 2 &&
                                             xt.drawn_q[col].size() == xt.drawn_cols[col].size()) {
+                                        mb_walk.rescued = false; // several drawn children: exact, also with LLAMA_SPEC_XTREE_MB
                                         drawn_toks.clear();
                                         drawn_toks.reserve(xt.drawn_cols[col].size());
                                         for (const int32_t dc : xt.drawn_cols[col]) {
@@ -18420,10 +18433,11 @@ private:
                                                 [&](llama_token id) { return is_stop(id, pre); }, &pa,
                                                 alt_ptr, xtree_mb_strict);
                                     } else {
+                                        mb_walk.pos = pre.size();
                                         y = common_sampler_sample_verify_col(slot.smpl.get(), slot.ctx_tgt,
                                                 slot.spec_tree1_b0 - off + col, q, d,
                                                 [&](llama_token id) { return is_stop(id, pre); }, &pa,
-                                                alt_ptr, xtree_mb_strict);
+                                                alt_ptr, xtree_mb_strict, xtree_mb_chain ? &mb_walk : nullptr);
                                     }
                                     if (cal != nullptr && pa != nullptr) {
                                         common_spec_xtree_observe(*cal, xt, col, pa->data, pa->size);

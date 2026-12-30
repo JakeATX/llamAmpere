@@ -3361,11 +3361,32 @@ static common_sampler_mb_params common_sampler_mb_params_from(const common_param
     return mb;
 }
 
+// Mode bias at one draft position: true = the draft may be rescued, with the settings in mb. One place for the chain and
+// for trees that follow the chain's rule.
+static bool common_sampler_mb_at(struct common_sampler * gsmpl, const common_sampler_mb_params & mb_base, bool grammar_on,
+        size_t pos, size_t n_draft, bool prev_rescued, common_sampler_mb_params & mb) {
+    // no mode bias where a grammar applies, for drafted and grammar-forced tokens alike: it shifts the choice among valid values
+    const bool lossy = gsmpl->params.spec_lossy && !grammar_on;
+    // --spec-mb-no-consec: exact verification right after a rescue (unset: the result is lossy)
+    const bool no_consec_skip = lossy && mb_base.no_consec && prev_rescued;
+    if (no_consec_skip) {
+        gsmpl->pq_stats.n_mb_no_consec++;
+    }
+    const bool beat = lossy && !no_consec_skip;
+    mb = mb_base;
+    if (beat && mb.kappa > 1.0 && mb.pos_weight) {
+        mb.kappa = common_sampler_mb_effective_kappa(mb_base, pos, n_draft);
+    }
+    return beat;
+}
+
 llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, struct llama_context * ctx, int idx,
         const std::vector<llama_token_data> * q, llama_token d, const std::function<bool(llama_token)> & is_stop,
         const llama_token_data_array ** p_out,
         const std::vector<llama_token> * alt_children,
-        int mb_strict) {
+        int mb_strict,
+        common_sampler_mb_walk * chain_mb) {
+    GGML_ASSERT(chain_mb == nullptr || mb_strict == 0);
     const bool pq_ok = common_sampler_pq_supported(gsmpl);
     const bool have_q = q != nullptr && !q->empty() && d != LLAMA_TOKEN_NULL && pq_ok;
     const bool grammar_on = grammar_should_apply(gsmpl);
@@ -3381,8 +3402,22 @@ llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, stru
     // (kappa=1.0: p_child >= p_replacement, never rescuing EOG/stop; slightly different sampling distribution).
     // Never where a grammar applies.
     const bool do_mb = mb_strict >= 1 && !grammar_on;
+    if (chain_mb != nullptr && chain_mb->pos == 0) {
+        gsmpl->first_rescue = -1; // a new round
+    }
+    bool rescued = false;
     if (grammar_pq) {
         y = common_sampler_verify_pq_grammar(gsmpl, ctx, idx, *q, &d, 1, x, vocab).id;
+    } else if (have_q && have_p && chain_mb != nullptr) {
+        common_sampler_mb_params mb;
+        const bool beat = common_sampler_mb_at(gsmpl, common_sampler_mb_params_from(gsmpl->params), grammar_on,
+                chain_mb->pos, chain_mb->n_draft, chain_mb->rescued, mb);
+        const auto res = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, beat, gsmpl->pq_stats, vocab, is_stop, mb);
+        y       = res.id;
+        rescued = res.rescued;
+        if (rescued && gsmpl->first_rescue < 0) {
+            gsmpl->first_rescue = (int32_t) chain_mb->pos;
+        }
     } else if (have_q && have_p) {
         y = common_sampler_verify_pq(p, *q, d, x, gsmpl->pq_rng, do_mb, gsmpl->pq_stats, vocab, is_stop).id;
     }
@@ -3416,6 +3451,9 @@ llama_token common_sampler_sample_verify_col(struct common_sampler * gsmpl, stru
                 gsmpl->pq_stats.n_lossy++;
             }
         }
+    }
+    if (chain_mb != nullptr) {
+        chain_mb->rescued = rescued;
     }
     if (p_out) {
         *p_out = have_p ? &p : nullptr;
@@ -3554,18 +3592,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_pq(struct common_sam
         const auto ends = [&](llama_token id) { return is_stop && is_stop(id, result); };
         common_sampler_pq_result res{x};
         if (have_q && have_p) {
-            // no mode bias where a grammar applies, for drafted and grammar-forced tokens alike: it shifts the choice among valid values
-            const bool lossy = gsmpl->params.spec_lossy && !grammar_on;
-            // --spec-mb-no-consec: exact verification right after a rescue (unset: beat_i == lossy)
-            const bool no_consec_skip = lossy && mb_base.no_consec && prev_rescued;
-            const bool beat_i = lossy && !no_consec_skip;
-            if (no_consec_skip) {
-                gsmpl->pq_stats.n_mb_no_consec++;
-            }
-            common_sampler_mb_params mb_i = mb_base;
-            if (beat_i && mb_i.kappa > 1.0 && mb_i.pos_weight) {
-                mb_i.kappa = common_sampler_mb_effective_kappa(mb_base, i, draft.size());
-            }
+            common_sampler_mb_params mb_i;
+            const bool beat_i = common_sampler_mb_at(gsmpl, mb_base, grammar_on, i, draft.size(), prev_rescued, mb_i);
             // Explicit quality-only opt-in. Never draw RNG values or alter sampler state.
             // Compare local sampled-token laws, not unchanged model logits; mb-MTP acts after logits.
             static const int audit_limit = []() {
