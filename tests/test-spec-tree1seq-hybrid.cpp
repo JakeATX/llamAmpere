@@ -497,9 +497,23 @@ static void check_kv(const kv_snapshot & a, const kv_snapshot & b,
             fb.resize(n);
             const auto * pa = (const ggml_fp16_t *) a.chunks[k].bytes.data();
             const auto * pb = (const ggml_fp16_t *) b.chunks[k].bytes.data();
+            // a float32 difference of 1e-7 can move a stored value by one F16 step (0.00098 between 1 and 2), which is
+            // above the limits on the CPU. Up to 1 % of the values may be one step apart, any other difference counts
+            size_t n_step = 0;
             for (size_t i = 0; i < n; ++i) {
                 fa[i] = ggml_fp16_to_fp32(pa[i]);
                 fb[i] = ggml_fp16_to_fp32(pb[i]);
+                n_step += std::abs((int) pa[i] - (int) pb[i]) == 1;
+            }
+            if (n_step * 100 <= n) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (std::abs((int) pa[i] - (int) pb[i]) == 1) {
+                        fa[i] = fb[i];
+                    }
+                }
+                if (n_step > 0) {
+                    printf("  %s chunk %zu: %zu of %zu values one F16 step apart\n", tag, k, n_step, n);
+                }
             }
         } else if (a.chunks[k].type == GGML_TYPE_F32) {
             const size_t n = a.chunks[k].bytes.size() / sizeof(float);
