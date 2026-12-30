@@ -300,6 +300,11 @@ static __device__ __forceinline__ void dequantize_q6_K(const void * vx, const in
 // Each call dequantizes one super-block of QK_K values into y with 32
 // threads; iq4_nl packs QK_K/QK4_NL sub-blocks per super-block.
 
+static __device__ __forceinline__ uint8_t ggml_cuda_iq_sign_byte(const uint32_t s7) {
+    const uint32_t low7 = s7 & 127u;
+    return (uint8_t) (low7 | ((__popc(low7) & 1u) << 7));
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq2_xxs(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
 
@@ -313,7 +318,7 @@ static __device__ __forceinline__ void dequantize_iq2_xxs(const void * vx, const
     const uint8_t  * grid = (const uint8_t *)(iq2xxs_grid + aux8[il]);
     const uint32_t aux32 = q2[2] | (q2[3] << 16);
     const float d = (float)x[ibs].d * (0.5f + (aux32 >> 28)) * 0.25f;
-    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*il) & 127];
+    const uint8_t signs = ggml_cuda_iq_sign_byte(aux32 >> 7*il);
     for (int j = 0; j < 8; ++j) {
         y[j] = ggml_cuda_cast<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
     }
@@ -330,7 +335,7 @@ static __device__ __forceinline__ void dequantize_iq2_xs(const void * vx, const 
     const uint16_t * q2 = x[ibs].qs + 4*ib;
     const uint8_t  * grid = (const uint8_t *)(iq2xs_grid + (q2[il] & 511));
     const float d = (float)x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4*(il/2)) & 0xf)) * 0.25f;
-    const uint8_t signs = ksigns_iq2xs[q2[il] >> 9];
+    const uint8_t signs = ggml_cuda_iq_sign_byte(q2[il] >> 9);
     for (int j = 0; j < 8; ++j) {
         y[j] = ggml_cuda_cast<dst_t>(d * grid[j] * (signs & kmask_iq2xs[j] ? -1.f : 1.f));
     }
@@ -366,7 +371,7 @@ static __device__ __forceinline__ void dequantize_iq3_xxs(const void * vx, const
     const uint8_t  * grid2 = (const uint8_t *)(iq3xxs_grid + q3[2*il+1]);
     const uint32_t aux32 = gas[0] | (gas[1] << 16);
     const float d = (float)x[ibs].d * (0.5f + (aux32 >> 28)) * 0.5f;
-    const uint8_t signs = ksigns_iq2xs[(aux32 >> 7*il) & 127];
+    const uint8_t signs = ggml_cuda_iq_sign_byte(aux32 >> 7*il);
     for (int j = 0; j < 4; ++j) {
         y[j+0] = ggml_cuda_cast<dst_t>(d * grid1[j] * (signs & kmask_iq2xs[j+0] ? -1.f : 1.f));
         y[j+4] = ggml_cuda_cast<dst_t>(d * grid2[j] * (signs & kmask_iq2xs[j+4] ? -1.f : 1.f));
