@@ -780,11 +780,73 @@ static void run_cpu_bit_exact_suite(llama_model * model) {
     printf("  cpu bit-exact suite: ok (4 modes chain4 + 5 branching paths incl. above-root taps)\n");
 }
 
+// The columns beside the accepted path must not reach it: two trees that differ only in the tokens of the other columns
+// give the same bits for the path, for what a commit keeps and for the tokens after it. Not a matter of rounding, so exact
+// on the card as well. The path then differs from a chain only by the order of its cells, which moves the last digits
+static void run_sibling_suite(llama_model * model, bool is_gpu, const char * dev_label) {
+    const auto prefix_toks = make_seq_tokens(5, 401);
+    const auto tail_toks   = make_seq_tokens(2, 603);
+    const auto tree_a      = make_seq_tokens(12, 502);
+    const auto other       = make_seq_tokens(12, 911);
+    for (const auto & path : std::vector<std::vector<int32_t>> { { 0, 1, 2, 3 }, { 0, 7, 8 }, { 0, 1, 4, 5 } }) {
+        const int32_t n = (int32_t) path.size();
+        auto tree_b = other;
+        for (const int32_t c : path) {
+            tree_b[(size_t) c] = tree_a[(size_t) c];
+        }
+        auto ctx_a = make_ctx(model, is_gpu, 4, false);
+        auto ctx_b = make_ctx(model, is_gpu, 4, false);
+        std::vector<std::vector<float>> lg_a, lg_b;
+        CHECK(decode_seq_batch(ctx_a.get(), prefix_toks, 0, false));
+        CHECK(decode_seq_batch(ctx_b.get(), prefix_toks, 0, false));
+        CHECK(decode_tree_batch(ctx_a.get(), {}, tree_a, TREE12_PARENT, 5, &lg_a));
+        CHECK(decode_tree_batch(ctx_b.get(), {}, tree_b, TREE12_PARENT, 5, &lg_b));
+        char tag[96];
+        snprintf(tag, sizeof(tag), "%s-siblings-n%d-to-%d", dev_label, n, path.back());
+        std::vector<bool> on(12, false);
+        for (const int32_t c : path) {
+            on[(size_t) c] = true;
+            check_f32(lg_a[(size_t) c], lg_b[(size_t) c], true, 0.0, 0.0, tag);
+        }
+        // the test can tell: every column with another token gives other logits
+        for (size_t c = 0; c < 12; ++c) {
+            CHECK(on[c] || compare_f32(lg_a[c], lg_b[c]).max_abs > 0.01);
+        }
+        CHECK(llama_tree1seq_commit(ctx_a.get(), 0, path.data(), n));
+        CHECK(llama_tree1seq_commit(ctx_b.get(), 0, path.data(), n));
+        compare_all_state(ctx_a.get(), ctx_b.get(), 1, 1, false, 0, true, 0.0, 0.0, tag);
+        CHECK(decode_seq_batch(ctx_a.get(), tail_toks, 5 + n, true, &lg_a));
+        CHECK(decode_seq_batch(ctx_b.get(), tail_toks, 5 + n, true, &lg_b));
+        for (size_t i = 0; i < tail_toks.size(); ++i) {
+            check_f32(lg_a[i], lg_b[i], true, 0.0, 0.0, tag);
+        }
+        // how far the path is from a chain of the same width
+        auto chain = extract_path_tokens(tree_a, path);
+        chain.resize(12, 7);
+        auto ctx_c = make_ctx(model, is_gpu, 4, false);
+        auto ctx_t = make_ctx(model, is_gpu, 4, false);
+        std::vector<std::vector<float>> lg_c, lg_t;
+        CHECK(decode_seq_batch(ctx_c.get(), prefix_toks, 0, false));
+        CHECK(decode_seq_batch(ctx_t.get(), prefix_toks, 0, false));
+        CHECK(decode_seq_batch(ctx_c.get(), chain, 5, true, &lg_c));
+        CHECK(decode_tree_batch(ctx_t.get(), {}, tree_a, TREE12_PARENT, 5, &lg_t));
+        double d = 0.0;
+        for (int32_t i = 0; i < n; ++i) {
+            d = std::max(d, compare_f32(lg_t[(size_t) path[(size_t) i]], lg_c[(size_t) i]).max_abs);
+        }
+        CHECK(path.back() != 3 || d == 0.0); // the path lies in the cells of a chain: the same bits
+        printf("  %s: the other columns do not reach the path; from a chain of 12: %.7f\n", tag, d);
+    }
+}
+
 // Tier 2 (CPU and optional GPU): full rollback-mode matrix comparing 12-col branching tree +
 // llama_tree1seq_commit directly against real n-token chain verify (n = 1..5).
 static void run_full_matrix(llama_model * model, bool is_gpu, const char * dev_label) {
-    const double tol_abs  = is_gpu ? 5e-5 : 1e-5;
-    const double tol_nmse = is_gpu ? 1e-9 : 1e-10;
+    // On a card the digits differ without any tree: a chain of 1 to 3 tokens runs in other kernels than one of 4 and more
+    // (up to 0.00044 in the logits, nmse 0.000002), and the cells of a branched path are summed in another order (0.00013).
+    // The limits are about twice that; a wrong column is more than 0.01 off (run_sibling_suite, which is exact)
+    const double tol_abs  = is_gpu ? 1e-3 : 1e-5;
+    const double tol_nmse = is_gpu ? 5e-6 : 1e-10;
 
     const auto prefix_toks = make_seq_tokens(5, 401);
     const auto tree_toks   = make_seq_tokens(12, 502);
@@ -1189,6 +1251,7 @@ static void run_refusal_and_planning_suite(llama_model * model, ggml_backend_dev
     // 1b. replay as it is by default, with one state a sequence, must be refused (the replay cases of this file ask for two)
     {
         scoped_env env_tree("LLAMA_TREE1SEQ", nullptr);
+        scoped_env env_def("LLAMA_DEFAULTS", nullptr);
         auto ctx1 = make_ctx(model, false, 4, true, 1, /*one_state=*/ true);
         CHECK(get_hybrid(ctx1.get())->get_mem_recr()->gdn_replay_one);
         CHECK(llama_tree1seq_unsupported(ctx1.get()) != nullptr);
@@ -1873,12 +1936,14 @@ int main(int argc, char ** argv) {
     {
         auto cpu_model = make_model(nullptr);
         run_cpu_bit_exact_suite(cpu_model.get());
+        run_sibling_suite(cpu_model.get(), false, "cpu");
         run_full_matrix(cpu_model.get(), false, "cpu");
         run_refusal_and_planning_suite(cpu_model.get(), gpu_dev);
     }
 
     if (gpu_dev != nullptr) {
         auto gpu_model = make_model(gpu_dev);
+        run_sibling_suite(gpu_model.get(), true, "gpu");
         run_full_matrix(gpu_model.get(), true, "gpu");
     }
 
