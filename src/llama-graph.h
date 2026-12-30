@@ -444,6 +444,7 @@ public:
     uint32_t head;
     int32_t rs_z;
     bool rs_in_place = false; // build_rs_gdn hands out views of the cache, see llama_memory_recurrent_context::get_rs_in_place
+    bool rs_own_cells = false; // get_rs_own_cells(), goes to the backend as GGML_GDN_FLAG_OWN_ROWS
 
     // DRC phase 2: pending-replay length, checkpoint span and s-staleness baked into this
     // graph's topology (the shape of the ggml_gated_delta_net(K=1) reconstruction subtree and
@@ -531,6 +532,7 @@ public:
     // fill every rs input (s_copy and the shift or ring tensors) from the memory context; exactly
     // once per ubatch -- both fills consume the pending rollback
     void fill_s_copy(const llama_memory_recurrent_context * m);
+    void check_own_cells(const llama_memory_recurrent_context * m, const int32_t * rows) const; // rs_own_cells holds for these rows
     void fill_s_copy_all(const int32_t * data); // [CONVGATHER] s_copy once per layer plane
 
     // [TAG_GDN_REPLAY_LANES] 2-D replay_w: w, s_copy_conv and s_copy_pair per lane, from the filled s_copy data

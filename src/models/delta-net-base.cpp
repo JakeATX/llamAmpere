@@ -863,6 +863,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         // state s is 4D [S_v, S_v, H_v, n_seqs]; K snapshot slots are written into the output (K - 1 when the last plane
         // keeps the state before the ubatch, so that the snapshots still go straight into the cache).
         ggml_tensor * gdn_out = ggml_gated_delta_net(ctx0, q, k, v, g, b, s, inp->keep_base ? K - 1 : K, /*emit_mode=*/0);
+        if (inp->rs_own_cells && inp->hydra_full == nullptr && inp->hydra_ns < 0) {
+            // group g of sequence s goes to row plane(g) * mem_size + kv_head + s
+            gdn_out->op_params[4] |= GGML_GDN_FLAG_OWN_ROWS;
+        }
         if (n_seq_tokens > 1) {
             res->add_fused_node({LLM_FUSED_OP_GDN_CH, gdn_out, il});
         } else {
