@@ -1053,6 +1053,9 @@ static void lsa_two_users_case(llama_model * model, bool means) {
         std::vector<uint8_t> out;
         valid = 0;
         for (const ggml_tensor * k : kv->lsa_k_tensors()) {
+            llama_lsa_idx_slot slot; // llama_lsa_mean_get() makes an entry if there is none: not in a layer without an index, where it would stay empty
+            require(llama_lsa_idx_get(k, 16, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer), &slot, kv->get_size(), 1), "index of a layer");
+            if (!slot.valid) { continue; }
             ggml_tensor * m[2] = {}, * ring[2] = {};
             bool ok = false;
             uint64_t epoch = 0;
@@ -1081,11 +1084,12 @@ static void lsa_two_users_case(llama_model * model, bool means) {
         return out;
     };
     const auto cut = [](llama_context * c, llama_seq_id seq, llama_pos p) { require(llama_memory_seq_rm(llama_get_memory(c), seq, p, -1), "cut"); };
-    const auto two = [&](llama_seq_id first, llama_pos n) { // both chats, the owner of the index is the other one
+    const auto two = [&](llama_seq_id first, llama_pos n, llama_pos at = 0, bool stop = false, int more = 0) { // both chats, the owner of the index is the other one
         llama_context_ptr c(make_ctx(model, cfg, 2));
         require(c != nullptr, "context");
         decode(c.get(), 0, n, 128, 10*first, first);
-        decode(c.get(), 0, n, 128, 10*(1 - first), 1 - first);
+        if (at > 0) { decode(c.get(), 0, at, 128, 10*(1 - first), 1 - first); } // a piece ends at <at>
+        if (!stop) { decode(c.get(), at, n, 128, 10*(1 - first) + more, 1 - first); }  // stop: the owner's chat never goes further; more: with other text
         return c;
     };
     const auto dense_from = [&](llama_context * c) { // the index goes, the cells stay (a restore of the same state would keep a valid index)
@@ -1097,6 +1101,7 @@ static void lsa_two_users_case(llama_model * model, bool means) {
     const std::string kind = means ? "block means" : "no block means";
     const llama_pos n = 1100; // the ring holds 896 rows, about 768 cells are sealed
     int v = 0;
+    int n_kept = 0, n_means = 0, n_same = 0; // cuts that kept the index and the block means; n_same: kept the index and have the same cache as the chat to compare with
 
     for (const llama_seq_id own : { 0, 1 }) { // the slot that owns the index
         const llama_seq_id oth = 1 - own;
@@ -1126,34 +1131,47 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             check(same_rows && (dist(dns, got) == 0.0 || dist(want, got) == 0.0), "copy into the owner's slot: the reply uses no rows of the old chat");
         }
 
-        // the owner's chat goes back below the sealed cells: into a block, to an edge that is no multiple of 256, and further than the ring reaches.
-        // An index or block means that stay valid must be those of the cells that stayed; the rest is written again by the reply
-        for (const auto & [from, where] : { std::pair<llama_pos, int>{ 1400, 0 }, { 1700, 1 }, { 2300, 2 } }) {
-            auto ctx = two(oth, from), dense = two(oth, from);
+        // the owner's chat goes back below the sealed cells: into a block, to an edge that is no multiple of 256, further than the ring reaches, and to a
+        // multiple of 256, where index and block means stay valid in every configuration. What stays valid must be that of a chat that never went
+        // beyond the cut and was read in the same pieces, and so must the reply. The cut can leave cells sealed that the other chat still has in the
+        // ring; how much that alone does is measured with both chats dense. Where it is nothing, the sparse replies must have the same bits, too.
+        // twin: cut the same way, but with other text beyond the cut. Its cells are sealed alike, so its reply has the same bits if nothing is left of it
+        for (const auto & [start, to] : { std::pair<llama_pos, llama_pos>{ 1400, 796 }, { 1700, 1152 }, { 2300, 1152 }, { 1700, 1024 } }) {
+            llama_pos from = start;
+            auto ctx = two(oth, from, to), dense = two(oth, from, to), ref = two(oth, from, to, true), refd = two(oth, from, to, true), twin = two(oth, from, to, false, 3);
+            for (; cache_of(ctx.get())->get_sj_kvarn_sealed_end(own) <= (uint32_t) to && from < start + 1024; from += 128) { // where the seal stands depends on the pieces
+                for (auto * c : { ctx.get(), dense.get(), twin.get() }) { decode(c, from, from + 128, 128, 10*oth + (c == twin.get() ? 3 : 0), own); }
+            }
             const uint32_t B = cache_of(ctx.get())->get_sj_kvarn_sealed_end(own); // 128 + n*128 cells
-            const llama_pos to = where == 2 ? 1152 : where == 1 ? (llama_pos) (B % 256 == 0 ? B - 128 : B - 256) : (llama_pos) B - 100;
             const int64_t blk = to/128;
-            int m0 = 0, m1 = 0;
+            int m0 = 0, m1 = 0, mr = 0, vr = 0;
             const auto rows0 = index(ctx.get(), to, v);
             const auto means0 = means ? block_means(ctx.get(), 0, blk, m0) : std::vector<uint8_t>();
             require(B > (uint32_t) to && to > 256 + 256 + 128, "the cut is below the sealed cells, and attention there is sparse");
-            for (auto * c : { ctx.get(), dense.get() }) { cut(c, own, to); }
+            for (auto * c : { ctx.get(), dense.get(), twin.get() }) { cut(c, own, to); }
+            const uint32_t B1 = cache_of(ctx.get())->get_sj_kvarn_sealed_end(own), Br = cache_of(ref.get())->get_sj_kvarn_sealed_end(own);
             const int after = n_valid(ctx.get());
-            dense_from(dense.get());
-            const auto got = reply(ctx.get(), to, 7, own), dns = reply(dense.get(), to, 7, own);
-            const auto rows1 = index(ctx.get(), to, v);
-            const auto means1 = means ? block_means(ctx.get(), 0, blk, m1) : std::vector<uint8_t>();
-            printf("%scut from %d to %d (sealed to %u): index layers valid after it %d, after the reply %d; means valid %d, after the reply %d; logits off by %.6f from dense\n",
-                    who.c_str(), (int) from, (int) to, B, after, v, m0, m1, dist(dns, got));
+            for (auto * c : { dense.get(), refd.get() }) { dense_from(c); }
+            const auto answer = [&, to = to](llama_context * c) { return reply(c, to, 7, own); };
+            const auto got = answer(ctx.get()), dns = answer(dense.get()), want = answer(ref.get()), wantd = answer(refd.get()), alike = answer(twin.get());
+            const double off = dist(want, got), sealed = dist(wantd, dns), other = dist(alike, got); // sealed: without an index
+            const auto rows1 = index(ctx.get(), to, v), rowsr = index(ref.get(), to, vr);
+            const auto means1 = means ? block_means(ctx.get(), 0, blk, m1) : std::vector<uint8_t>(), meansr = means ? block_means(ref.get(), 0, blk, mr) : std::vector<uint8_t>();
+            printf("%scut from %d to %d (sealed to %u, then %u, never beyond the cut %u): index layers valid after it %d, after the reply %d; means valid %d, after the reply %d (%d blocks); logits off by %.6f from a chat that never went beyond the cut (both dense: %.6f), %.6f from one with other text beyond it, %.6f from dense\n",
+                    who.c_str(), (int) from, (int) to, B, B1, Br, after, v, m0, m1, (int) blk, off, sealed, other, dist(dns, got));
+            require(vr == (int) n_layer && (!means || mr == (int) n_layer), "the chat that never went beyond the cut is sparse");
+            check(other == 0.0, "cut of the owner's chat: nothing is left of the text beyond the cut");
             if (v == 0) {
                 check(after == 0 && dist(dns, got) == 0.0, "cut of the owner's chat: the index is gone and the reply is the dense one");
             } else {
-                check(rows1 == rows0, "cut of the owner's chat: the index rows below the cut are right");
+                ++n_kept;
+                check(v == (int) n_layer && rows1 == rows0 && rows1 == rowsr, "cut of the owner's chat: the index rows below the cut are right");
+                n_same += sealed == 0.0;
+                check(sealed == 0.0 ? off == 0.0 : off <= 2*sealed, "cut of the owner's chat: the reply is that of a chat that never went beyond the cut");
             }
-            if (m1 == 0) {
-                printf("  no block means left to compare\n");
-            } else {
-                check(means1 == means0 && to % 128 == 0, "cut of the owner's chat: the block means below the cut are right, none of a block whose first rows are gone");
+            if (m1 > 0) {
+                ++n_means;
+                check(m1 == (int) n_layer && means1 == means0 && means1 == meansr, "cut of the owner's chat: the block means below the cut are right");
             }
         }
 
@@ -1166,7 +1184,7 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             if (after == 0) { dense_from(ref.get()); }
             const double d = dist(reply(ref.get(), n, 7, own), reply(ctx.get(), n, 7, own));
             printf("%scut of the other chat: index layers valid %d, logits off by %.6f from the same chat %s\n", who.c_str(), after, d, after == 0 ? "run dense" : "without the cut");
-            // known: a cut in slot 0 drops the index of an owner in slot 1 too. The owner then runs dense, slower but not wrong
+            // with LLAMA_LSA_CKPT_KEEP=0 a cut in slot 0 drops the index of an owner in slot 1 too: it runs dense, slower but not wrong
             check((after == 0 || after == (int) n_layer) && d == 0.0, "cut of the other chat: the owner stays sparse with the same bits, or runs dense");
         }
         // and what a step of the other user does
@@ -1178,7 +1196,8 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             printf("%safter one token of the other user %d index layers valid, after the owner's next token %d\n", who.c_str(), one, n_valid(ctx.get()));
         }
     }
-    printf("two users, %s: %d checks, %d wrong\n", kind.c_str(), done, bad);
+    printf("two users, %s: %d checks, %d wrong; %d cuts kept the index (%d with the same sealed cells), %d the block means\n", kind.c_str(), done, bad, n_kept, n_same, n_means);
+    require(n_kept > 0 && (means ? n_means > 0 : n_same > 0), "a cut that keeps the index (and the block means), else nothing was compared");
     require(bad == 0, std::to_string(bad) + " checks failed");
 }
 
