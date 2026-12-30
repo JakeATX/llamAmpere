@@ -775,7 +775,7 @@ std::vector<std::string> amp_polish_default_docs(bool validation) {
 std::vector<std::string> amp_polish_plain_docs(const std::string & text, bool truncated) {
     // Session boundaries take precedence over embedded end-of-turn markers and blank lines.
     std::string sep;
-    for (const char * marker : { "<|amp_doc|>", "<|endoftext|>" }) {
+    for (const char * marker : { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>" }) {
         if (text.find(marker) != std::string::npos) {
             sep = marker;
             break;
@@ -805,7 +805,7 @@ std::vector<std::string> amp_polish_plain_docs(const std::string & text, bool tr
         const size_t first = piece.find_first_not_of(" \r\n\t");
         if (first != std::string_view::npos && seen.insert(piece.substr(first, piece.find_last_not_of(" \r\n\t") + 1 - first)).second) {
             out.emplace_back(piece);
-            if (end != std::string::npos && sep == "<|endoftext|>") out.back() += sep;
+            if (end != std::string::npos && (sep == "<|endoftext|>" || sep == "<|end_of_text|>")) out.back() += sep;
         }
         if (end == std::string::npos) break;
         start = end + sep.size();

@@ -461,19 +461,19 @@ static llm_attn_mask build_attn_inp_attn_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token && tokens->buffer) { // no buffer: the rows came in as stored (build_host_rows) and nothing else reads the ids
+    if (ubatch->token && tokens && tokens->buffer) { // no buffer: the rows came in as stored (build_host_rows) and nothing else reads the ids
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     }
 
-    if (ubatch->embd_row && embd_rows) {
+    if (ubatch->embd_row && embd_rows && embd_rows->buffer) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(embd_rows, ubatch->embd_row, 0, n_tokens*ggml_element_size(embd_rows));
     }
 
-    if (ubatch->embd && embd && !ubatch->is_mixed()) {
+    if (ubatch->embd && embd && embd->buffer && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
 
         const int64_t n_tokens = ubatch->n_tokens;
@@ -500,7 +500,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(mixed_embd,   ubatch->embd,  0, ggml_nbytes(mixed_embd));
     }
 
-    if (scale_rows) {
+    if (scale_rows && scale_rows->buffer) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         std::vector<float> data(n_tokens);
@@ -727,6 +727,9 @@ void llm_graph_input_pos_bucket_kv::set_input(const llama_ubatch * ubatch) {
 
 void llm_graph_input_out_ids::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(out_ids);
+    if (!out_ids->buffer) {
+        return; // unallocated when pruned by a layer-streaming calibration slice
+    }
 
     const int64_t n_tokens = ubatch->n_tokens;
 

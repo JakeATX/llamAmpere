@@ -2160,7 +2160,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             } else {
                 llama_model_free(tmodel);
                 sum.error_msg = pdepth ? "KL polish --depth-sample needs two distinct documents with targets in the band" :
-                    "KL polish needs two distinct documents for disjoint train and validation. Separate documents with <|endoftext|>, three newlines or <|amp_doc|> for sessions.";
+                    "KL polish needs two distinct documents for disjoint train and validation. Separate documents with <|amp_doc|>, <|end_of_text|>, <|endoftext|>, \\n\\n---\\n\\n, or three newlines.";
                 return sum;
             }
         }
@@ -2186,7 +2186,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     std::iota(chat_val_docs.begin(), chat_val_docs.end(), size_t(0));
                 } else {
                     llama_model_free(tmodel);
-                    sum.error_msg = "KL polish --calib-chat needs two distinct documents for disjoint train and validation. Separate documents with <|amp_doc|>, <|endoftext|>, or three newlines.";
+                    sum.error_msg = "KL polish --calib-chat needs two distinct documents for disjoint train and validation. Separate documents with <|amp_doc|>, <|end_of_text|>, <|endoftext|>, \\n\\n---\\n\\n, or three newlines.";
                     return sum;
                 }
             }
@@ -3927,6 +3927,10 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 if (opts.polish_row_scales) {
                     for (const std::string & wn : scales_requested_names) {
                         if (scale_params.find(wn) == scale_params.end()) {
+                            // Sparse routed MoE buckets (_exps_b*) may legitimately receive zero hits in step 1.
+                            if (wn.find("_exps_b") != std::string::npos) {
+                                continue;
+                            }
                             llama_free(sctx); llama_model_free(smodel);
                             sum.error_msg = "KL polish requested row scales for '" + wn + "' but captured 0 gradients";
                             return sum;

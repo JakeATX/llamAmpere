@@ -7702,6 +7702,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    const int32_t cal_kv_il = llama_cal_single_kv_layer_current();
+                    if (cal_kv_il >= 0 && (uint32_t) cal_kv_il < hparams.n_layer()) {
+                        auto prev_reuse = reuse;
+                        reuse = [prev_reuse, cal_kv_il](int32_t il) -> int32_t {
+                            if (il == cal_kv_il) {
+                                return -1;
+                            }
+                            return prev_reuse ? prev_reuse(il) : cal_kv_il;
+                        };
+                    }
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         GGML_ASSERT(hparams.is_swa_any());
 
@@ -7818,7 +7829,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 swa_type_cur,
                                 nullptr,
                                 filter,
-                                nullptr,
+                                reuse,
                                 nullptr,
                                 "",
                                 params.kv_stream_stage_bytes,
@@ -8809,4 +8820,37 @@ bool llama_model_is_nano(const struct llama_model * model) {
 
 bool llama_model_nano_anon_loaded(const struct llama_model * model) {
     return model != nullptr && model->nano_og_auto;
+}
+
+bool llama_cal_get_layer_tensors(struct llama_model * model, int32_t layer_idx, std::vector<struct ggml_tensor *> & out) {
+    out.clear();
+    if (!model) {
+        return false;
+    }
+    const int32_t n_layer = (int32_t) model->hparams.n_layer();
+    std::unordered_set<struct ggml_tensor *> seen;
+    auto push = [&](struct ggml_tensor * t) {
+        if (t && seen.insert(t).second) {
+            out.push_back(t);
+        }
+    };
+    if (layer_idx == n_layer) {
+        // Final norm + output head tensors.
+        push(model->output_norm);
+        push(model->output_norm_b);
+        push(model->output);
+        push(model->output_b);
+        push(model->output_s);
+        return !out.empty();
+    }
+    if (layer_idx < 0 || layer_idx >= n_layer) {
+        return false;
+    }
+    const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
+    for (const auto & kv : model->tensors_by_name) {
+        if (kv.first.compare(0, prefix.size(), prefix) == 0) {
+            push(kv.second);
+        }
+    }
+    return !out.empty();
 }

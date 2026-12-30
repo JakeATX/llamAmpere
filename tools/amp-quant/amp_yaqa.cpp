@@ -1,4 +1,5 @@
 #include "amp_yaqa.h"
+#include "amp_polish_elem_cuda.h"
 #include "amp_global_alloc.h"
 #include "amp_cal_engine.h"
 #include "amp_default_calib.h"
@@ -946,7 +947,7 @@ static bool capture_tensor_f32(const ggml_tensor * t, std::vector<float> & out, 
         out.resize((size_t) nel);
         if (is_host) {
             std::memcpy(out.data(), t->data, (size_t) nel * sizeof(float));
-        } else {
+        } else if (!amp_polish_cuda_pinned_d2h(t->data, out.data(), (size_t) nel * sizeof(float))) {
             ggml_backend_tensor_get(t, out.data(), 0, (size_t) nel * sizeof(float));
         }
         return true;
@@ -2096,7 +2097,7 @@ double AmpReverseTape::run_sequence_backward_draws(
         }
     }
 
-    if (!imp.active_cap_prof && !imp.nodes.empty()) {
+    if (!imp.polish_mode && !imp.active_cap_prof && !imp.nodes.empty()) {
         Impl::CaptureProfile prof;
         prof.ops.resize(imp.nodes.size());
         prof.nels.resize(imp.nodes.size());
@@ -2202,6 +2203,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         }
     };
 
+    AmpPolishFloatArena elem_arena;
     std::vector<float> W_tmp, G_in_tmp;
     for (int idx = start_idx; idx >= min_stop_idx; --idx) {
         drop_recorded = false;
@@ -2319,7 +2321,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         auto git = grads.find(nd.ptr);
         if (git == grads.end() || git->second.empty()) continue;
 
-        const std::vector<float> g_out = std::move(git->second);
+        std::vector<float> g_out = std::move(git->second);
         grads.erase(git);
 
         const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
@@ -2764,16 +2766,69 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 }
                 break;
             }
+            case GGML_OP_TOP_K_MASK: {
+                // Discrete 0/-inf attention mask selection (e.g. sparse attention when n_kv > 2048): exact stop-grad.
+                op_handled = true;
+                break;
+            }
             case GGML_OP_SQR: {
                 int64_t xn[4] = {};
                 const auto * xv = imp.get_val(nd.src[0], xn);
                 if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
-                    std::vector<float> gx((size_t) nel);
-                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
-                        for (int64_t i = i0; i < i1; ++i) gx[(size_t) i] = g_out[(size_t) i] * 2.0f * (*xv)[(size_t) i];
-                    });
+                    std::vector<float> gx = elem_arena.acquire((size_t) nel);
+                    bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (imp.use_cuda && nel >= 32768LL) {
+                        gpu_ok = amp_polish_cuda_sqr_bwd(xv->data(), g_out.data(), nel, gx.data());
+                    }
+#endif
+                    if (!gpu_ok) {
+                        parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                            for (int64_t i = i0; i < i1; ++i) gx[(size_t) i] = g_out[(size_t) i] * 2.0f * (*xv)[(size_t) i];
+                        });
+                    }
                     accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
                     op_handled = true;
+                } else if (nd.src[0]) {
+                    // Keep CUDA fusion ON: when ggml_cuda_op_relu_sqr fuses UNARY(RELU)+SQR, recover relu(x)
+                    // directly from pre-ReLU input (exact) or sqrt(max(0, sqr_out)) without GGML_CUDA_DISABLE_FUSION=1.
+                    auto rit = imp.ptr_to_idx.find(nd.src[0]);
+                    if (rit != imp.ptr_to_idx.end()) {
+                        const auto & rnd = imp.nodes[rit->second];
+                        if (rnd.op == GGML_OP_UNARY && rnd.op_params[0] == (int32_t) GGML_UNARY_OP_RELU) {
+                            int64_t pn[4] = {};
+                            const auto * pv = imp.get_val(rnd.src[0], pn);
+                            if (pv && (int64_t) pv->size() == nel) {
+                                std::vector<float> gx = elem_arena.acquire((size_t) nel);
+                                bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                                if (imp.use_cuda && nel >= 32768LL) {
+                                    gpu_ok = amp_polish_cuda_relu2_bwd(pv->data(), g_out.data(), nel, gx.data());
+                                }
+#endif
+                                if (!gpu_ok) {
+                                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                                        for (int64_t i = i0; i < i1; ++i) {
+                                            const float r = std::max(0.0f, (*pv)[(size_t) i]);
+                                            gx[(size_t) i] = g_out[(size_t) i] * 2.0f * r;
+                                        }
+                                    });
+                                }
+                                accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                                op_handled = true;
+                            } else if (nd.has_val && (int64_t) nd.val_f32.size() == nel) {
+                                std::vector<float> gx = elem_arena.acquire((size_t) nel);
+                                parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                                    for (int64_t i = i0; i < i1; ++i) {
+                                        const float z = nd.val_f32[(size_t) i];
+                                        gx[(size_t) i] = (z > 0.0f) ? (g_out[(size_t) i] * 2.0f * std::sqrt(z)) : 0.0f;
+                                    }
+                                });
+                                accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
+                                op_handled = true;
+                            }
+                        }
+                    }
                 }
                 break;
             }
@@ -2868,11 +2923,14 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const auto * gv = imp.get_val(g_t, gn);
                     const auto * uv = imp.get_val(u_t, un);
                     if (gv && uv && (int64_t) gv->size() == nel && (int64_t) uv->size() == nel) {
-                        std::vector<float> gg((size_t) nel), gu((size_t) nel);
+                        std::vector<float> gg = elem_arena.acquire((size_t) nel);
+                        std::vector<float> gu = elem_arena.acquire((size_t) nel);
                         bool gpu_ok = false;
 #ifdef GGML_USE_CUDA
                         if (imp.use_cuda && nel >= 262144LL) {
                             gpu_ok = amp_yaqa_cuda_glu_split_bwd(gv->data(), uv->data(), g_out.data(), nel, (int) gop, gg.data(), gu.data(), glu_alpha, glu_limit);
+                        } else if (imp.use_cuda && nel >= 32768LL) {
+                            gpu_ok = amp_polish_cuda_glu_bwd((int) gop, gv->data(), uv->data(), g_out.data(), nel, glu_alpha, glu_limit, gg.data(), gu.data());
                         }
 #endif
                         if (!gpu_ok) {
@@ -2965,6 +3023,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             if (w->data && w_buf &&
                                 (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
                                  w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
+                                 w->type == GGML_TYPE_MXFP4 ||
                                  w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type) ||
                                  ggml_is_aitvl(w->type))) {
                                 mm_done = amp_yaqa_cuda_direct_mul_mat_bwd(
@@ -3219,6 +3278,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             w->data && w_buf &&
                             (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F16 ||
                              w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32 ||
+                             w->type == GGML_TYPE_MXFP4 ||
                              w->type == GGML_TYPE_S4G64 || ai4_v3_is_slab16_decode_type(w->type) ||
                              ggml_is_aitvl(w->type))) {
                             const auto gt0 = std::chrono::steady_clock::now();
@@ -4654,6 +4714,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 return false;
             }
         }
+        elem_arena.release(std::move(g_out));
     }
 
     // A transformed norm (e.g. SCALE before MUL) reaches its leaf through the ordinary VJP instead of the direct MUL hook.
@@ -6851,14 +6912,20 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
 
     // Partition layers into RAM-budgeted slices so full M x M + K x K accumulators NEVER OOM!
     std::vector<int32_t> layers(layer_set.begin(), layer_set.end());
-    const int32_t max_lpp = std::max<int32_t>(1, (fixed_cal_b_fast && opts.layers_per_pass == 8) ? 16 : opts.layers_per_pass);
     const uint64_t avail_ram = get_available_host_ram_bytes();
     uint64_t yaqa_ram_budget = 8ULL << 30;
     if (opts.max_acc_ram_gib > 0.0) {
         yaqa_ram_budget = (uint64_t) (opts.max_acc_ram_gib * 1024.0 * 1024.0 * 1024.0);
     } else if (avail_ram > 0) {
-        yaqa_ram_budget = std::clamp<uint64_t>(avail_ram / 3u, 2ULL << 30, 12ULL << 30);
+        // Scale budget with free host RAM (up to 45%, capped at 192 GiB) instead of hardcoding 12 GiB,
+        // preventing 20x auto-slicing on 30B+ dense models when running on high-RAM GPU boxes.
+        yaqa_ram_budget = std::clamp<uint64_t>((avail_ram * 45u) / 100u, 2ULL << 30, 192ULL << 30);
     }
+    int32_t auto_lpp = fixed_cal_b_fast ? 16 : 8;
+    if (yaqa_ram_budget >= (24ULL << 30)) {
+        auto_lpp = fixed_cal_b_fast ? 64 : 32;
+    }
+    const int32_t max_lpp = std::max<int32_t>(1, (opts.layers_per_pass == 8) ? auto_lpp : opts.layers_per_pass);
 
     std::unordered_map<int32_t, uint64_t> layer_bytes;
     for (const auto & tr : active_tensors) {
@@ -6908,11 +6975,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
         if (!cur.empty()) layer_slices.push_back(std::move(cur));
     }
-    printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, max_yaqa_m=%lld%s)\n",
+    printf("[amp-yaqa] Auto-packed %zu layers into %zu memory-safe slices (RAM budget %.2f GiB, avail %.1f GiB, max_lpp=%d, max_yaqa_m=%lld%s)\n",
            layers.size(), layer_slices.size(),
            (double) yaqa_ram_budget / (1024.0 * 1024.0 * 1024.0),
+           (double) avail_ram / (1024.0 * 1024.0 * 1024.0),
+           (int) max_lpp,
            (long long) eff_max_yaqa_m,
            trace_only ? ", trace-only scalar mode" : "");
+    if (!trace_only && layer_slices.size() > 2u) {
+        printf("[amp-yaqa] WARNING: %zu slices will multiply full backward pass wall time by %zu x! "
+               "Pass --yaqa-max-m 4096, raise --max-acc-ram, or use a higher-RAM host to reduce slices.\n",
+               layer_slices.size(), layer_slices.size());
+    }
     fflush(stdout);
 
     // Atomic output writer with optional per-slice resumable checkpointing (.part + .yaqackpt)

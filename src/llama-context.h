@@ -138,6 +138,7 @@ struct llama_context {
     void    gdn_fold_wait();
     void    gdn_fold_log_counts() const;
 
+    bool set_cal_layer_slice(int32_t mode, int32_t layer_idx, float * h_out_buf, size_t h_out_cap_floats, int32_t * out_rows_written);
     uint32_t n_threads()       const;
     uint32_t n_threads_batch() const;
 
@@ -1504,6 +1505,17 @@ private:
         int ffn_phase = 0;
         int32_t       seal_il = -1;     // [INKB1] the cache slot this one-visit graph seals (-1: [il0, il1))
     } b1_cur;
+
+    // Layer-by-layer streaming calibration slice state (llama-amp-cal --stream-layers).
+    struct cal_slice_state {
+        int32_t   mode             = 0; // llama_cal_slice_mode
+        int32_t   layer_idx        = -1;
+        float *   h_out_buf        = nullptr;
+        size_t    h_out_cap_floats = 0;
+        int32_t * out_rows_written = nullptr;
+        ggml_tensor * last_out     = nullptr;
+        bool active() const { return mode != 0; }
+    } cal_slice;
 
     // fork (INKB1): layer-major prompt of a looped model (LLAMA_INK_B1=1, Inkling 2 Mini on the INKSTREAM streamer).
     // Every ubatch of the call is applied and saved up front; a group of G ubatches then runs one visit at a time for

@@ -127,6 +127,13 @@ struct AmpCalOptions {
     bool        legacy_resources  = false;   // --legacy-resources: pre-checkpoint resource policy (threads = hw/2, no VRAM rebalance, loader's own device split, internal ub ladder untouched)
     bool        ckpt_strict       = false;   // --ckpt-strict: stop safely (error, last checkpoint kept) when a checkpoint cannot be written, instead of carrying on without
     std::string resume_path;                 // --resume <file.ckpt>: explicit checkpoint (must exist and match model/corpus/options)
+    // Layer-by-layer streaming GPU calibration (--stream-layers):
+    // Runs Pass 0 (embeddings) once, then streams every chunk through one layer at a time with only that layer's
+    // weights and KV slice on GPU, writing atomic per-layer checkpoints to <out>.layerckpt/.
+    bool        stream_layers     = false;   // --stream-layers
+    std::string stream_cache_dir;            // --stream-cache-dir <dir> (default: <out>.streamcache)
+    std::string stream_dtype      = "f32";   // --stream-dtype f32|fp16|bf16 (default: f32 for exact parity)
+    int32_t     stream_test_stop_after_layer = -1; // internal unit-test hook: stop cleanly after writing layer L checkpoint
     // HESSDOWN: targeted pass. Non-empty = accumulate ONLY full per-expert X^T X for the (layer, expert) ffn_down_exps pairs of
     // this selection file (llama-hessdown-rank output); every other group is off, the probe is off, the output holds MOE_SUBSET_FULL groups
     // only (an overlay for the encoder's --hess-down-full, never a replacement for the main .ampcal).
@@ -188,6 +195,9 @@ struct AmpCalSummary {
 // Runs full native C++/CUDA calibration + graph discovery + optional self-gen + optional forward sensitivity probing,
 // writing an atomic indexed `.ampcal` file to `opts.out_path`.
 AmpCalSummary amp_run_calibration(const AmpCalOptions & opts);
+
+// Layer-by-layer streaming calibration engine (invoked automatically when opts.stream_layers is true).
+AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts);
 
 // Merges two or more disjoint layer-range `.ampcal` files built for the exact same model and token count
 // into one complete, verified `.ampcal` file (fails on fingerprint/topology/token mismatch, overlap, or missing groups).
