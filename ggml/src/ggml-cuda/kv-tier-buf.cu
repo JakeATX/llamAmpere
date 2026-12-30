@@ -47,6 +47,7 @@ namespace {
 struct kv_tier_buffer;
 }
 static bool kv_tier_check_hard_reserve_for_growth(const kv_tier_buffer * b, size_t delta_bytes);
+static int  kv_tier_strips_mode(); // GGML_CUDA_AMP_SJ_TIER
 
 namespace {
 
@@ -2979,8 +2980,6 @@ static ggml_kv_tier_probation kv_tier_probation_layout(char * base, uint32_t n, 
 }
 
 // The rings are optional: without the VRAM for them above the hard reserve the tier runs without probation.
-static int kv_tier_strips_mode();
-
 static void kv_tier_probation_alloc(kv_tier_buffer * b, uint32_t n) {
     if (n == 0) {
         return;
