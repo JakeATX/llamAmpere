@@ -1988,11 +1988,13 @@ public:
     std::map<llama_seq_id, ggml_tensor *> t_candidates;
     std::map<llama_seq_id, ggml_tensor *> t_sampled;
     ggml_tensor * t_greedy_rows = nullptr;
+    ggml_tensor * t_greedy_pick = nullptr; // the logits of those picks [1, 1, n_rows], see llama_get_sampled_pick_ith
     std::vector<uint32_t> greedy_rows;
 
     // row-block sampling (speculative verification): per sequence, the sampled ids of all its output rows
     // ([n_rows] I32) and the logit row of each entry
     std::map<llama_seq_id, ggml_tensor *> t_sampled_rows;
+    std::map<llama_seq_id, ggml_tensor *> t_sampled_rows_pick; // the same of an argmax chain
     std::map<llama_seq_id, std::vector<uint32_t>> sampled_rows;
     // row-block sampled distributions ([K, n_rows]): exported alongside t_sampled_rows for non-argmax
     // chains so exact p/q speculative verification can compute min(1, p/q) and the (p - q)_+ residual

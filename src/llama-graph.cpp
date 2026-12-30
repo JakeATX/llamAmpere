@@ -3011,8 +3011,10 @@ void llm_graph_result::reset() {
 
     t_sampled.clear();
     t_greedy_rows = nullptr;
+    t_greedy_pick = nullptr;
     greedy_rows.clear();
     t_sampled_rows.clear();
+    t_sampled_rows_pick.clear();
     t_sampled_rows_dist.clear();
     sampled_rows.clear();
     t_topk_rows.clear();
@@ -15559,6 +15561,27 @@ void llm_graph_context::build_sampling() const {
         return shard_k > 0 && c != nullptr && c->type == GGML_TYPE_F32 ? ggml_cast(ctx0, c, GGML_TYPE_I32) : c;
     };
 
+    // The logit of each token an argmax picks: these chains hand back nothing but the token, so nobody could tell that
+    // the row was NaN. Not for draft graphs: the check pass looks at every draft again
+    static const bool pick_on = [] {
+        const char * e = getenv("LLAMA_PICK_CHECK"); // off until measured
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const auto pick_logits = [&](ggml_tensor * rows, ggml_tensor * pick) -> ggml_tensor * { // [n, n_rows], [n_rows]
+        if (!pick_on || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || rows == nullptr || rows->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(rows) || !ggml_is_contiguous(pick) || ggml_nrows(rows) != rows->ne[1] ||
+                ggml_nelements(pick) != rows->ne[1]) {
+            return nullptr;
+        }
+        ggml_tensor * v = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, rows, 1, rows->ne[0], rows->ne[1]),
+                ggml_reshape_2d(ctx0, pick, 1, rows->ne[1]));
+        ggml_set_name(v, "pick_logits");
+        ggml_build_forward_expand(gf, v);
+        res->t_sampling_all.push_back(v); // read on the host
+        res->t_sampling_all.push_back(pick); // so is this one, and now a node reads it: its memory must not be handed on
+        return v;
+    };
+
     std::map<llama_seq_id, int32_t> seq_to_logit_row;
     std::map<llama_seq_id, std::vector<int32_t>> seq_rows; // all logit rows of each sequence, in output order
     int32_t logit_row_idx = 0;
@@ -15603,6 +15626,7 @@ void llm_graph_context::build_sampling() const {
     if (!res->greedy_rows.empty()) {
         all_topk = false;
         res->t_greedy_rows = ggml_argmax(ctx0, t_logits);
+        res->t_greedy_pick = pick_logits(t_logits, res->t_greedy_rows);
         if (ids_map_gather) {
             ggml_tensor * rows = ggml_reshape_2d(ctx0, ids_map_gather, 1, ids_map_gather->ne[0]);
             res->t_greedy_rows = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, rows, res->t_greedy_rows), res->t_greedy_rows->ne[0]);
@@ -15702,6 +15726,9 @@ void llm_graph_context::build_sampling() const {
             ggml_build_forward_expand(gf, data.sampled);
 
             res->t_sampled_rows[seq_id] = data.sampled;
+            if (argmax_only && data.candidates == nullptr) {
+                res->t_sampled_rows_pick[seq_id] = pick_logits(data.logits, data.sampled);
+            }
             res->sampled_rows[seq_id].assign(rows.begin(), rows.end());
 
             if (!argmax_only && !ids_map_gather && data.probs != nullptr &&

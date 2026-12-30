@@ -1842,6 +1842,10 @@ extern "C" {
     // Returns LLAMA_TOKEN_NULL if no token was sampled.
     LLAMA_API llama_token llama_get_sampled_token_ith(struct llama_context * ctx, int32_t i);
 
+    // The logit of that token where a chain without a distribution picked it (greedy, with or without a logit bias):
+    // NaN or +inf = the pass went wrong and the token means nothing. 0 if there is none (LLAMA_PICK_CHECK)
+    LLAMA_API float llama_get_sampled_pick_ith(struct llama_context * ctx, int32_t i);
+
     // Get the backend sampled probabilities for the ith token
     // The index matches llama_get_sampled_token_ith().
     // Returns NULL if no probabilities were generated.
