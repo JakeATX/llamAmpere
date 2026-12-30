@@ -9,6 +9,7 @@
 // =================================================================================================
 
 #include "aif35v3.cuh"
+#include "aif35-fast-dense.cuh"
 #include "aif-v3-igemm.cuh"
 #include "../ggml-nano-mmid2.h"
 #include "q4fast-v10-moe.cuh"
@@ -2318,6 +2319,10 @@ static void dispatch_dense_slice(
     const bool amp_ef256    = (amp_ef_mode == 1);
 
     if (N == 1) {
+        if (ggml_cuda_aif35_fast_dense_t1_try(SPAN, W, X_q8, X_ds, Y, M, K, allow_splitk, use_splitk, stream)) {
+            g_aif35v3_fire[use_splitk ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         const int ng = M >> 4;
         if (use_splitk) {
             if (M > 2560 && nch >= 16) {
@@ -2341,6 +2346,10 @@ static void dispatch_dense_slice(
     }
 
     if (N <= 8) {
+        if (ggml_cuda_aif35_fast_dense_t8_try(SPAN, W, X_q8, X_ds, Y, M, K, N, use_splitk, stream)) {
+            g_aif35v3_fire[use_splitk ? 3 : 2].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         const int ng = M >> 4;
         if (use_splitk) {
             if (M > 2560 && nch >= 16) {
@@ -2361,6 +2370,10 @@ static void dispatch_dense_slice(
 
     if (N <= 16) {
         if (M <= 4096) {
+            if (ggml_cuda_aif35_fast_dense_t8_try(SPAN, W, X_q8, X_ds, Y, M, K, N, false, stream)) {
+                g_aif35v3_fire[2].fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             const int ng = M >> 4;
             const int ny = (N + 7) >> 3;
             k_aif35v3_decode_t8_imma<SPAN, 4, false, true><<<dim3(ng, ny), 128, 0, stream>>>(W, X_q8, X_ds, Y, M, K, N, false);
