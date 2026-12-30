@@ -1,6 +1,7 @@
 #include "arg.h"
 #include "arch-defaults.h"
 #include "common.h"
+#include "../src/llama-ext.h"
 #include "download.h"
 #include "llama.h"
 #include "speculative.h"
@@ -155,6 +156,19 @@ static void test_sjkvarn_unfit() {
     assert(common_fit_keep_ctx_mode("0",     false) == 0);
     assert(common_fit_keep_ctx_mode("3",     true)  == 3);
     // the context below which the fit moves the cache or layers instead
+    // several users: the total floor, --fit-ctx followed
+    assert(common_fit_users_ctx_floor( 8192, 1048576, 4096, 2, true)  == 204800);
+    assert(common_fit_users_ctx_floor(10240, 1048576, 4096, 4, false) >= 250000);
+    assert(common_fit_users_ctx_floor(10240, 131072,  4096, 2, true)  == 131072);
+    assert(common_fit_users_ctx_floor(10240, 1048576, 32768, 2, false) == 65536);
+    // a fit that only answers a question puts the expert cache's limit back
+    llama_moe_cache_set_auto_keep_free(123);
+    {
+        common_fit_kept_state kept;
+        llama_moe_cache_set_auto_keep_free(456);
+    }
+    assert(llama_moe_cache_get_auto_keep_free() == 123);
+    llama_moe_cache_set_auto_keep_free(0);
     assert(common_fit_ctx_floor("qwen2",    8192,  131072,  1) == 32768);
     assert(common_fit_ctx_floor("qwen2",    8192,  8192,    1) == 8192);   // trained for less
     assert(common_fit_ctx_floor("qwen2",    8192,  131072,  3) == 33024);  // a multiple of 256 a user, never below
