@@ -31,10 +31,16 @@ static void rot256_f(const float * src, float * dst) {
     ai4_fwht256(dst);
 }
 
+// An input value next to a rounding boundary of the 8-bit input (within 0.0002 steps): the card may round it the other way.
+struct ref_tie {
+    int n;                  // input column
+    std::vector<float> dy;  // change of the M results when the value rounds the other way
+};
+
 // Reference Q8_H256 matmul matching the exact GPU prep kernel.
 static void cpu_ref_h256_mm(
         enum ggml_type type, const uint8_t * W, int M, int K, int N,
-        const float * X, std::vector<float> & Y_ref) {
+        const float * X, std::vector<float> & Y_ref, std::vector<ref_tie> * ties = nullptr) {
     std::vector<float> W_rot((size_t) M * K);
     for (int g = 0; g < M / 16; ++g) {
         ggml_aitvl_dequantize_slab_rotated(type, W, K, g, W_rot.data() + (size_t) g * 16 * K);
@@ -51,6 +57,14 @@ static void cpu_ref_h256_mm(
             for (int i = 0; i < 256; ++i) {
                 int q = std::max(-127, std::min(127, (int) std::lrintf(r[i] * inv)));
                 Xq_deq[(size_t) n * K + hb * 256 + i] = (float) q * d;
+                const float off = r[i] * inv - (float) q;
+                if (ties && std::fabs(off) > 0.4998f && std::abs(q + (off > 0.0f ? 1 : -1)) <= 127) {
+                    ref_tie t = { n, std::vector<float>((size_t) M) };
+                    for (int m = 0; m < M; ++m) {
+                        t.dy[(size_t) m] = W_rot[(size_t) m * K + hb * 256 + i] * (off > 0.0f ? d : -d);
+                    }
+                    ties->push_back(std::move(t));
+                }
             }
         }
     }
@@ -64,7 +78,26 @@ static void cpu_ref_h256_mm(
     }
 }
 
-static bool check_err(const char * tag, const std::vector<float> & got, const std::vector<float> & ref, bool cpu_ref = true) {
+// Takes the other rounding of a tie into the reference where that explains the card's results of the column: the squared
+// error of the column has to fall by more than half. Returns how many ties were turned.
+static int settle_ties(const std::vector<float> & got, std::vector<float> & ref, int M, const std::vector<ref_tie> & ties) {
+    int turned = 0;
+    for (const auto & t : ties) {
+        double before = 0.0, after = 0.0;
+        for (int m = 0; m < M; ++m) {
+            const double e = (double) got[(size_t) t.n * M + m] - (double) ref[(size_t) t.n * M + m];
+            before += e * e;
+            after  += (e - t.dy[(size_t) m]) * (e - t.dy[(size_t) m]);
+        }
+        if (after < 0.5 * before) {
+            for (int m = 0; m < M; ++m) ref[(size_t) t.n * M + m] += t.dy[(size_t) m];
+            ++turned;
+        }
+    }
+    return turned;
+}
+
+static bool check_err(const char * tag, const std::vector<float> & got, const std::vector<float> & ref, int turned = 0) {
     double ma = 0.0, num = 0.0, den = 0.0; int nf = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { ++nf; continue; }
@@ -74,11 +107,11 @@ static bool check_err(const char * tag, const std::vector<float> & got, const st
     double rel = den > 0.0 ? std::sqrt(num / den) : (num > 0.0 ? INFINITY : 0.0);
     const char * rel_env = std::getenv("BENCH_AITVL_REL_ONLY");
     const bool strict_ma = !(rel_env && rel_env[0] != '\0' && std::atoi(rel_env) != 0);
-    // Against the CPU reference the largest single error is held against the size of the results: the 8-bit input can
-    // round one step differently on the CPU and on the card. Between two kernels of the card the fixed limit stays.
     const double rms = got.empty() ? 0.0 : std::sqrt(den / (double) got.size());
-    bool ok = (nf == 0 && rel < 1e-4 && ((!strict_ma && den > 0.0) || ma < (cpu_ref ? std::max(5e-4, 2e-3 * rms) : 5e-4)));
-    printf("  [%s] %-46s max_abs=%.3e rel_L2=%.3e rms=%.3e nf=%d\n", ok ? "PASS" : "FAIL", tag, ma, rel, rms, nf);
+    bool ok = (nf == 0 && rel < 1e-4 && ((!strict_ma && den > 0.0) || ma < 5e-4));
+    printf("  [%s] %-46s max_abs=%.3e rel_L2=%.3e rms=%.3e nf=%d", ok ? "PASS" : "FAIL", tag, ma, rel, rms, nf);
+    if (turned > 0) printf(" rounded the other way: %d", turned);
+    printf("\n");
     return ok;
 }
 
@@ -187,10 +220,12 @@ static bool test_igemm_edge(enum ggml_type type, const char * name, int M, int K
     }
     if (!g_ok) { printf("  [FAIL] GUARD/PAD BAND CORRUPTED on EDGE %s M=%d K=%d N=%d ldy=%d\n", name, M, K, N, ldy); ok = false; }
 
-    cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef);
+    std::vector<ref_tie> ties;
+    cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef, &ties);
+    const int turned = settle_ties(hY, hRef, M, ties);
     char tag[96];
     snprintf(tag, sizeof(tag), "EDGE %s M=%d K=%d N=%d ldy=%d sb=%.2fMiB", name, M, K, N, ldy, sb / (1024.0 * 1024.0));
-    ok &= check_err(tag, hY, hRef);
+    ok &= check_err(tag, hY, hRef, turned);
 
     cudaFree(d_scr); cudaFree(dWg); cudaFree(dXg); cudaFree(dYg);
     return ok;
@@ -281,10 +316,12 @@ static bool test_format(enum ggml_type type, const char * name, int K, bool chec
         for (auto b : gchk) if (b != 0xFFu) g_ok = false;
         if (!g_ok) { printf("  [FAIL] GUARD BAND CORRUPTED on %s K=%d N=%d\n", name, K, N); all_ok = false; }
 
-        cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef);
+        std::vector<ref_tie> ties;
+        cpu_ref_h256_mm(type, hW.data(), M, K, N, X.data(), hRef, &ties);
+        const int turned = settle_ties(hY, hRef, M, ties);
         char tag[64];
         snprintf(tag, sizeof(tag), "%s K=%d R=%d N=%d%s", name, K, ggml_aitvl_ring_k(K), N, N >= 97 ? " (IGEMM)" : "");
-        if (!check_err(tag, hY, hRef)) all_ok = false;
+        if (!check_err(tag, hY, hRef, turned)) all_ok = false;
         cudaFree(d_scr);
     }
     cudaFree(dWg); cudaFree(dXg); cudaFree(dYg);
@@ -773,7 +810,7 @@ static bool test_mmid_igemm_case(
     }
     char label[128];
     std::snprintf(label, sizeof(label), "%s %s", name, tag);
-    bool ok = launched && guard_ok && skip_zero_ok && check_err(label, cmp_got, cmp_ref, /*cpu_ref=*/false);
+    bool ok = launched && guard_ok && skip_zero_ok && check_err(label, cmp_got, cmp_ref);
     if (!launched)     printf("    ERROR: mmid-igemm declined launch for %s\n", label);
     if (!guard_ok)     printf("    ERROR: guard bytes corrupted for %s\n", label);
     if (!skip_zero_ok) printf("    ERROR: skipped route not exact 0.0f for %s\n", label);
@@ -809,7 +846,7 @@ static bool test_mmid_igemm_case(
         }
         char glabel[128];
         std::snprintf(glabel, sizeof(glabel), "%s %s [CUDA graph]", name, tag);
-        ok &= gl && check_err(glabel, cmp_got, cmp_ref, /*cpu_ref=*/false);
+        ok &= gl && check_err(glabel, cmp_got, cmp_ref);
         cudaGraphExecDestroy(gx); cudaGraphDestroy(gr); cudaStreamDestroy(st);
     }
 
