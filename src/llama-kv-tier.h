@@ -1651,6 +1651,14 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
     return out;
 }
 
+// The records the late cutover plans the move for: the batch's need and a growth after it, as large as this one and at least
+// 256 records (32,768 cells), so that a much larger step than the last one (a saved chat that is restored) still finds room
+// for the move. It costs the cache one more step of record metadata, which grows by 256 records.
+static inline uint32_t llama_kv_tier_late_ahead(uint32_t need, uint32_t mapped, uint32_t total_records) {
+    const uint32_t step = std::max<uint32_t>(256u, need > mapped ? need - mapped : 0u);
+    return uint32_t(std::min<uint64_t>(uint64_t(need) + step, total_records));
+}
+
 // Final Pass-2 cutover admission check (M3-R3): verifies transient cutover peak fits inside live VRAM headroom
 // (trimming staging first via reest_no_stage if possible), then re-validates final mirror-inclusive pinned host RAM
 // against the 5 GiB host floor.

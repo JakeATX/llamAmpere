@@ -4747,13 +4747,18 @@ static void test_late_cutover_policy() {
                 in.free_vram_bytes          = reserve + room - mapped * rec_bytes;
                 in.next_vmm_growth_bytes    = 32 * rec_bytes;
                 in.cutover_peak_extra_bytes = peak(mapped + 32);
-                in.late_peak_bytes          = peak(std::min(records, mapped + 32 + 64));
+                in.late_peak_bytes          = peak(
+                        llama_kv_tier_late_ahead(uint32_t(mapped + 32), uint32_t(mapped), uint32_t(records)));
                 in.fixed_meta_bytes_total   = in.cutover_peak_extra_bytes;
                 auto out = llama_kv_tier_step(in);
                 if (late_on) {
                     CHECK(in.free_vram_bytes - in.next_vmm_growth_bytes >= reserve || out.action != LLAMA_KV_TIER_ACT_NONE);
                 }
                 if (out.action == LLAMA_KV_TIER_ACT_NONE) {
+                    if (late_on) { // a saved chat of 256 records (32,768 cells) restored behind this step: the move has room
+                        const int64_t rest = in.free_vram_bytes - in.next_vmm_growth_bytes;
+                        CHECK(rest - peak(std::min(records, mapped + 32 + 256)) >= reserve);
+                    }
                     continue;
                 }
                 CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
@@ -4773,7 +4778,7 @@ static void test_late_cutover_policy() {
                 (long long) (reserve / MiB), (long long) moved_at[0], (long long) moved_at[1],
                 (long long) (room / rec_bytes));
         CHECK(moved_at[1] > moved_at[0]);
-        CHECK((moved_at[1] + 32 + 256) * (rec_bytes + meta_rec) + (32 + 64) * rec_bytes + 40 * MiB > room);
+        CHECK((moved_at[1] + 32) * rec_bytes + (moved_at[1] + 32 + 512) * meta_rec + 40 * MiB > room);
     }
     // the rest of the cache fits above the reserve, the move would not: nothing moves
     {

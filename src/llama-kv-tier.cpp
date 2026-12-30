@@ -86,8 +86,7 @@ static int64_t kv_tier_late_peak(kv_tier_estimate_bytes_fn est_fn, ggml_backend_
     const int64_t total_u    = int64_t(total_records) * std::max<int64_t>(1, int64_t(spec.record_cells) / unit_cells);
     const int64_t read_u     = std::min(total_u, (min_cells + unit_cells - 1) / unit_cells);
     const int64_t stage_u    = std::min({ (read_u + 3) / 4, total_u - read_u, llama_kv_tier_step_in{}.stage_max_units });
-    const uint32_t step      = std::max<uint32_t>(64u, need > mapped_groups ? need - mapped_groups : 0u);
-    const uint32_t ahead     = uint32_t(std::min<uint64_t>(uint64_t(need) + step, total_records));
+    const uint32_t ahead     = llama_kv_tier_late_ahead(need, mapped_groups, total_records);
     llama_kv_tier_budget_est est{};
     if (!est_fn || !est_fn(buf, 1u, uint32_t(std::max<int64_t>(0, stage_u)), ahead, &est)) {
         return 0;
