@@ -807,6 +807,12 @@ size_t llama_moe_cache_get_auto_keep_free(void) {
     return g_moe_cache_auto_keep_free.load();
 }
 
+// LLAMA_UB_DRAFT_ROWS=1: prompt rows whose buffer is not larger than the draft model's need no other room (only where LLAMA_KV_TIER_DRAFT_ROOM is on)
+static bool ub_draft_rows_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_UB_DRAFT_ROWS"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
     cparams(),
@@ -14687,6 +14693,16 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // Stay within the donor's fitted prompt rung so MTP reuses donor_arena instead of
         // allocating a larger private compute buffer when ub_fit_rows stepped the target down.
         rows = std::min(rows, compute_peer->sched_reserve_tokens);
+        if (compute_peer->ub_rows_in_draft_buffer) {
+            // The target counts on the size this buffer has with the rows of a full card: more only when they are known to need no more
+            const auto & t = compute_peer->cparams;
+            const uint32_t few = std::min(t.n_ubatch, std::max(llama_ub_fit_rows_cfg(t), t.n_seq_max));
+            const auto at = draft_pp_bytes.find(rows), by = draft_pp_bytes.lower_bound(few);
+            if (at == draft_pp_bytes.end() || by == draft_pp_bytes.end() || !std::equal(at->second.begin(), at->second.end(), by->second.begin(),
+                        by->second.end(), [](size_t a, size_t b) { return a <= b; })) {
+                rows = std::min(rows, few);
+            }
+        }
     }
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && compute_peer != nullptr && compute_peer->nano_b1_cap &&
             compute_peer->moe_cache != nullptr && compute_peer->decode_phase != LLAMA_DECODE_PHASE_GENERATION) {
@@ -15263,8 +15279,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             (ub_memo_bound == 0 || (ub_bound_next != 0 && ub_bound_next <= ub_memo_bound)) &&
             pp_direct_sig_cur == ub_memo_pp_direct_sig && !vram_reclaim_held() && !kv_tier_reval;
     if (memo_hit && !llama_kv_tier_ub_memo_reuse_ok(
-                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(), kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
+                ub_memo_rows, fit_floor, sched_reserve_tokens, kv_tier_has_active(),
+                !(ub_draft_rows_on() && draft_keeps_buffer()) && kv_tier_ub_pressure(n_tokens, seq_pend_ptr, seq_pend_n))) {
         memo_hit = false;
+    }
+    if (memo_hit) {
+        ub_rows_in_draft_buffer = ub_memo_in_draft_buffer;
     }
     if (memo_hit && ubdefault && ub_memo_rows == sched_reserve_tokens && !trim_packed && !sched_need_reserve && !kv_tier_reval) {
         // the reserve that did fit stays, and so do its graphs: no wait for the card before every batch of the prompt
@@ -15458,6 +15478,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         if (rows < want) {
             ub_memo_want = want;
             ub_memo_rows = rows;
+            ub_memo_in_draft_buffer = ub_rows_in_draft_buffer;
             ub_memo_alone = alone;
             ub_memo_bound = ub_bound_next;
             ub_memo_pp_direct_sig = pp_direct_sig_cur;
@@ -16271,6 +16292,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             kv_tier_any_stage1 = kv_tier_any_stage1 || s1;
         }
     }
+    ub_rows_in_draft_buffer = false;
     const bool tight = (mtp_prefill_async || mtp_reserve_tight) && !cparams.embeddings &&
             (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
     if (kv_tier_any_stage1 && rows > floor) {
@@ -16367,6 +16389,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
         size_t need_mib = 0, free_mib = 0;
         bool head_ok = true;
         size_t loan_avail = 0, loan_headroom = 0; // fork (UBSTEP): the GPU's numbers, for the owned top-up budget
+        bool in_draft_buffer = false;
         for (size_t i = 0; gf && i < backend_ptrs.size(); ++i) {
             if (backend_ptrs[i] == backend_tsplit_sampler) { continue; } // [TSPLITBS] sampler-only card
             auto dev = ggml_backend_get_device(backend_ptrs[i]);
@@ -16466,6 +16489,15 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                         }
                     }
                 }
+                // The draft model in the file gets its prompt buffer in any case, and it is this one (draft_buffer). Rows that need no more than that
+                // take no memory from the cache: only the reserve of the card has to stay free beside them, and room for the kernels' temporaries.
+                if (rows > floor && !is_meta && ub_draft_rows_on()) {
+                    size_t need = 0, had = 0;
+                    if (draft_buffer(pdev, need, had) && sizes[i] <= need) {
+                        headroom = std::min(headroom, (total > card_limit ? total - card_limit : (size_t) cparams.fit_margin_free_mib << 20) + (64u << 20));
+                        in_draft_buffer = true;
+                    }
+                }
                 headroom = sat_add_sz(headroom, ink_pool_extra);
                 const size_t total_need = sat_add_sz(sat_add_sz(sizes[i], handoff_growth), headroom);
                 need_mib = std::max(need_mib, total_need >> 20);
@@ -16494,8 +16526,8 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                                 "LLAMA_UB_STEP_MID=0 = halves only\n", __func__, rows, need_mib, free_mib);
                     }
                 }
-                LLAMA_LOG_INFO("%s: dynamic ub %u -> %u rows (fits in free memory: need %zu MiB, free %zu MiB)\n",
-                        __func__, first, rows, need_mib, free_mib);
+                LLAMA_LOG_INFO("%s: dynamic ub %u -> %u rows (fits in %s: need %zu MiB, free %zu MiB)\n",
+                        __func__, first, rows, in_draft_buffer ? "the draft model's buffer" : "free memory", need_mib, free_mib);
                 // fork (UBSTEP, log only): a -ub that is not honored is visible without -v (one line per change)
                 if (ub_warn_first != first || ub_warn_rows != rows) {
                     ub_warn_first = first;
@@ -16514,6 +16546,7 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
             } else {
                 ub_kv_tier_protect_full_devs.clear();
             }
+            ub_rows_in_draft_buffer = in_draft_buffer;
             return rows;
         }
         // The floor is the boot reserve size: it always fits in owned memory, never lend for it.

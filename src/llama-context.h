@@ -1840,4 +1840,8 @@ private:
     // [SLOT_GAP] which part of a split reply step the ubatch is (-1: none was split so far)
     int  gap_ub    = -1;
     bool gap_plans = false;
+
+    // LLAMA_UB_DRAFT_ROWS: the prompt rows were taken because they need no more than the draft model's prompt buffer
+    bool ub_rows_in_draft_buffer = false;
+    bool ub_memo_in_draft_buffer = false; // the same for ub_memo_rows
 };
