@@ -1041,7 +1041,9 @@ static void lsa_ckpt_means_case(llama_model * model) {
         for (size_t i = 0; i < a.size(); ++i) { d += (double) (a[i] - b[i])*(a[i] - b[i]); n += (double) a[i]*a[i]; }
         return std::sqrt(d/std::max(n, 1e-30));
     };
+    const char * only = getenv("SJ_TEST_CASE"); // debugging: means, or a case of lsa_ckpt_case
     for (const auto & cfg : cfgs) {
+        if (only != nullptr && strcmp(only, "means") != 0) { break; }
         // means of the blocks [b0, b1) of all layers, K then V
         const auto means = [&](llama_context * c, int64_t b0, int64_t b1, int & valid) {
             const llama_kv_cache * kv = cache_of(c);
@@ -1133,6 +1135,23 @@ static void lsa_ckpt_means_case(llama_model * model) {
                 }
             }
         }
+        // two short cuts without a checkpoint: rows that the first text wrote over (1408 to 1455 over 1152 to 1199, ring of 256)
+        // are gone, although the chat is shorter again. The mean of block 1152 is right or there are no means
+        llama_context_ptr ref(make_ctx(model, cfg)), ctx(make_ctx(model, cfg));
+        require(ref && ctx, "contexts");
+        decode(ref.get(), 0, 1200, 128);
+        decode(ref.get(), 1200, 1290, 90, 9);
+        decode(ctx.get(), 0, 1500, 128);
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 1300, -1), "first cut");
+        decode(ctx.get(), 1300, 1350, 50, 5);
+        int v = 0;
+        means(ctx.get(), 0, 1, v);
+        require(v > 0, "the means stay valid after a cut inside the ring");
+        require(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 1200, -1), "second cut");
+        decode(ctx.get(), 1200, 1290, 90, 9);
+        const auto a = means(ref.get(), 9, 10, v), b = means(ctx.get(), 9, 10, v);
+        printf("%s, cut at 1300 and at 1200: %d layers with means, block 1152 off by %.6f\n", cfg.name, v, dist(a, b));
+        require(v == 0 || dist(a, b) < 0.01, "no mean from rows that are gone");
     }
 }
 
@@ -2953,7 +2972,8 @@ int main(int argc, char ** argv) {
             if (lsa_means) { setenv("LLAMA_LSA_COMP", "2", 1); setenv("LLAMA_LSA_BLOCK", "128", 1); setenv("LLAMA_LSA_RING_ROWS", "256", 1); setenv("LLAMA_LSA_MEAN_Q8", "1", 1); }
             m = lsa_window ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model();
             require(m != nullptr, "model");
-            if (lsa_means) { lsa_ckpt_means_case(m); } else { lsa_ckpt_case(m, lsa_window); }
+            if (lsa_means) { lsa_ckpt_means_case(m); }
+            lsa_ckpt_case(m, lsa_window);
         } catch (const std::exception & e) {
             fprintf(stderr, "LSA checkpoint: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
             result = 1;

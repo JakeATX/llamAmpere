@@ -1874,9 +1874,9 @@ bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32
             const auto ie = s.e.find(kcaches[i]);
             plain = plain && !(ie != s.e.end() && (ie->second.smax || ie->second.smin));
             const auto im = lsa_means().find(kcaches[i]);
-            if (im != lsa_means().end() && im->second.built == im->second.gen) {
+            if (im != lsa_means().end()) { // means that are not valid: full attention, not sparse attention without them
                 const int64_t lo = im->second.kr ? std::max<int64_t>(s.ring_hi - im->second.kr->ne[1], s.ring_lo) : INT64_MAX;
-                plain = plain && c0 <= s.ring_hi && (b0 == c0 || b0 >= lo); // as llama_lsa_set_mean_inputs
+                plain = plain && im->second.built == im->second.gen && c0 <= s.ring_hi && (b0 == c0 || b0 >= lo); // as llama_lsa_set_mean_inputs
             }
         }
     });
@@ -1922,8 +1922,8 @@ int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, in
         for (size_t i = 0; i < n; ++i) {
             const auto ie = s.e.find(kcaches[i]);
             const auto im = lsa_means().find(kcaches[i]);
-            const bool mv = im != lsa_means().end() && im->second.built == im->second.gen;
-            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin)) || (mv && (!rows || !im->second.kr))) {
+            const bool mv = im != lsa_means().end();
+            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin)) || (mv && (im->second.built != im->second.gen || !rows || !im->second.kr))) {
                 return;
             }
             means = means || mv;
