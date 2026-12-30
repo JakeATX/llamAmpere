@@ -1088,12 +1088,12 @@ static void lsa_two_users_case(llama_model * model, bool means) {
         decode(c.get(), 0, n, 128, 10*(1 - first), 1 - first);
         return c;
     };
-    const auto dense_from = [&](llama_context * c, llama_seq_id seq) { // the index goes, the cells stay
-        const auto b = seq_state(c, LLAMA_STATE_SEQ_FLAGS_SJ_EXACT, seq);
-        require(llama_state_seq_set_data_ext(c, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) == b.size() && n_valid(c) == 0, "dense reference");
+    const auto dense_from = [&](llama_context * c) { // the index goes, the cells stay (a restore of the same state would keep a valid index)
+        cache_of(c)->lsa_idx_invalidate("dense reference");
+        require(n_valid(c) == 0, "dense reference");
     };
-    int bad = 0;
-    const auto check = [&](bool ok, const std::string & what) { printf("  %s: %s\n", ok ? "ok" : "WRONG", what.c_str()); bad += !ok; };
+    int bad = 0, done = 0;
+    const auto check = [&](bool ok, const std::string & what) { printf("  %s: %s\n", ok ? "ok" : "WRONG", what.c_str()); bad += !ok; ++done; };
     const std::string kind = means ? "block means" : "no block means";
     const llama_pos n = 1100; // the ring holds 896 rows, about 768 cells are sealed
     int v = 0;
@@ -1114,7 +1114,7 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             if (update) { require(llama_memory_update(ctx.get()), "copy done"); }
             const int after = n_valid(ctx.get());
             require(llama_memory_update(dense.get()), "copy done");
-            dense_from(dense.get(), own);
+            dense_from(dense.get());
             llama_memory_clear(llama_get_memory(ref.get()), true);
             decode(ref.get(), 0, n, 128, 10*oth, own); // the same text, read from the start
             const auto got = reply(ctx.get(), n, 7, own), want = reply(ref.get(), n, 7, own), dns = reply(dense.get(), n, 7, own);
@@ -1139,15 +1139,22 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             require(B > (uint32_t) to && to > 256 + 256 + 128, "the cut is below the sealed cells, and attention there is sparse");
             for (auto * c : { ctx.get(), dense.get() }) { cut(c, own, to); }
             const int after = n_valid(ctx.get());
-            dense_from(dense.get(), own);
+            dense_from(dense.get());
             const auto got = reply(ctx.get(), to, 7, own), dns = reply(dense.get(), to, 7, own);
             const auto rows1 = index(ctx.get(), to, v);
             const auto means1 = means ? block_means(ctx.get(), 0, blk, m1) : std::vector<uint8_t>();
             printf("%scut from %d to %d (sealed to %u): index layers valid after it %d, after the reply %d; means valid %d, after the reply %d; logits off by %.6f from dense\n",
                     who.c_str(), (int) from, (int) to, B, after, v, m0, m1, dist(dns, got));
-            check(v == 0 || rows1 == rows0, "cut of the owner's chat: the index rows below the cut are right");
-            check(m1 == 0 || means1 == means0, "cut of the owner's chat: the block means below the cut are right");
-            check(m1 == 0 || to % 128 == 0, "cut of the owner's chat: no means of a block whose first rows are gone");
+            if (v == 0) {
+                check(after == 0 && dist(dns, got) == 0.0, "cut of the owner's chat: the index is gone and the reply is the dense one");
+            } else {
+                check(rows1 == rows0, "cut of the owner's chat: the index rows below the cut are right");
+            }
+            if (m1 == 0) {
+                printf("  no block means left to compare\n");
+            } else {
+                check(means1 == means0 && to % 128 == 0, "cut of the owner's chat: the block means below the cut are right, none of a block whose first rows are gone");
+            }
         }
 
         // the other user's chat goes back: nothing of the owner changed
@@ -1156,10 +1163,11 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             auto ctx = two(oth, n), ref = two(oth, n);
             cut(ctx.get(), oth, (llama_pos) cache_of(ctx.get())->get_sj_kvarn_sealed_end(oth) - 100);
             const int after = n_valid(ctx.get());
+            if (after == 0) { dense_from(ref.get()); }
             const double d = dist(reply(ref.get(), n, 7, own), reply(ctx.get(), n, 7, own));
-            printf("%scut of the other chat: index layers valid %d, logits off by %.6f\n", who.c_str(), after, d);
+            printf("%scut of the other chat: index layers valid %d, logits off by %.6f from the same chat %s\n", who.c_str(), after, d, after == 0 ? "run dense" : "without the cut");
             // known: a cut in slot 0 drops the index of an owner in slot 1 too. The owner then runs dense, slower but not wrong
-            check(after == 0 || (after == (int) n_layer && d == 0.0), "cut of the other chat: the owner stays sparse with the same bits, or runs dense");
+            check((after == 0 || after == (int) n_layer) && d == 0.0, "cut of the other chat: the owner stays sparse with the same bits, or runs dense");
         }
         // and what a step of the other user does
         {
@@ -1170,6 +1178,7 @@ static void lsa_two_users_case(llama_model * model, bool means) {
             printf("%safter one token of the other user %d index layers valid, after the owner's next token %d\n", who.c_str(), one, n_valid(ctx.get()));
         }
     }
+    printf("two users, %s: %d checks, %d wrong\n", kind.c_str(), done, bad);
     require(bad == 0, std::to_string(bad) + " checks failed");
 }
 
