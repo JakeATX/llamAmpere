@@ -1053,6 +1053,7 @@ static void lsa_ckpt_means_case(llama_model * model) {
             valid = 0;
             for (const ggml_tensor * k : kv->lsa_k_tensors()) {
                 ggml_tensor * m[2] = {}, * ring[2] = {};
+                if (k->view_src) { continue; } // a stream of a layer: no graph uses it as key here, and asking would make an entry for it
                 bool ok = false;
                 uint64_t epoch = 0;
                 require(llama_lsa_mean_get(k, k->ne[0], k->ne[0], kv->get_size()/128, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer),
