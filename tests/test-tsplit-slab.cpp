@@ -305,6 +305,12 @@ static double logits_error(llama_model * ma, llama_model * mb) {
     return std::sqrt(err/ref);
 }
 
+// The cards add the parts of a cut product up with BF16 numbers unless told otherwise. On this random model that rounding alone
+// moves the logits of every quantized format by 0.01 to 0.035, as much as another ubatch does on one card, so the test runs with F32
+// numbers (see main). Measured then, 6 models each on two RTX 3090: AIT4_U2_512 0.000000, AIT5V_U2_512 up to 0.0001,
+// AIT4V_U2_512 up to 0.0018. Weights that are cut in the wrong place: 1.3
+static constexpr double max_logits_error = 0.005;
+
 static void test_cards(ggml_type type) {
     const std::string path = write_model(type);
     llama_model * m1 = load(path, LLAMA_SPLIT_MODE_NONE);
@@ -316,10 +322,10 @@ static void test_cards(ggml_type type) {
         // nothing is cut when one card is all there is
         m2 = load(path, LLAMA_SPLIT_MODE_TENSOR, true);
         const double err = logits_error(m2, m1);
-        CHECK(err < 0.02, "%s: -sm tensor on one card, relative error %.6f %s", ggml_type_name(type), err, g_log.c_str());
+        CHECK(err < max_logits_error, "%s: -sm tensor on one card, relative error %.6f %s", ggml_type_name(type), err, g_log.c_str());
     } else {
         const double err = logits_error(m2, m1);
-        CHECK(err < 0.02, "%s: logits of two cards against one, relative error %.6f %s", ggml_type_name(type), err, g_log.c_str());
+        CHECK(err < max_logits_error, "%s: logits of two cards against one, relative error %.6f %s", ggml_type_name(type), err, g_log.c_str());
     }
     llama_model_free(m1);
     llama_model_free(m2);
@@ -327,6 +333,15 @@ static void test_cards(ggml_type type) {
 }
 
 int main() {
+    const char * cards     = std::getenv("LLAMA_TEST_TWO_CARDS");
+    const bool   two_cards = cards && std::strcmp(cards, "1") == 0;
+    if (two_cards) { // before the cards start up: the sums between them in F32
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_AR_BF16_THRESHOLD", "0");
+#else
+        setenv("GGML_CUDA_AR_BF16_THRESHOLD", "0", 1);
+#endif
+    }
     llama_backend_init();
     {
         split_device sd;
@@ -357,8 +372,7 @@ int main() {
         CHECK(n_types >= 20, "%d formats are stored in blocks of rows", n_types);
     }
 
-    const char * cards = std::getenv("LLAMA_TEST_TWO_CARDS");
-    if (cards && std::strcmp(cards, "1") == 0) {
+    if (two_cards) {
         llama_log_set(log_keep, nullptr);
         for (ggml_type type : { GGML_TYPE_AIT4_U2_512, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT4V_U2_512, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V,
                 GGML_TYPE_AIT3V, GGML_TYPE_AIT35V, GGML_TYPE_AIT175V, GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2, GGML_TYPE_AIT25V2 }) {
