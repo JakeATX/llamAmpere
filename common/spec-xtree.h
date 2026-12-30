@@ -27,9 +27,13 @@
 // argmax(logit / temp + G(seed, n, id)) with a keyed G (sampling-hash.h), so the drafter can read the noise before the
 // target runs. Every lattice candidate is scored by its log-probability plus that noise, the tree is grown best-first on
 // those scores with nothing drawn (no RNG, no q), and a node is accepted when the target emits its token.
+//
+// LLAMA_SPEC_WIDE64=1 (default off, see spec-xtree-planner.h): up to 64 rows in 4-row steps, sized by the wide step
+// cost model (verify bucket + draft + per-row attention past the free rows) at the best prefix over all larger sizes.
 
 #include "llama.h"
 #include "spec-tree1seq.h"
+#include "spec-xtree-planner.h"
 
 #include <cstdint>
 #include <functional>
@@ -52,9 +56,10 @@ int32_t common_spec_xtree_mu_max_users();
 int32_t common_spec_xtree_mu_rows(int32_t n_users = 2);
 
 struct common_spec_xtree_cfg {
-    int32_t max_rows   = 32;    // LLAMA_SPEC_XTREE_ROWS: verify rows incl. the anchor (8..32, multiple of row_step)
+    int32_t max_rows   = 32;    // LLAMA_SPEC_XTREE_ROWS: verify rows incl. the anchor (8..32, multiple of row_step;
+                                // LLAMA_SPEC_WIDE64=1: 8..64, default 64)
     int32_t min_rows   = 8;     // LLAMA_SPEC_XTREE_MIN_ROWS: first size
-    int32_t row_step   = 8;     // sizes min_rows, +8, ...
+    int32_t row_step   = 8;     // sizes min_rows, +8, ... (LLAMA_SPEC_WIDE64=1: default 4)
     int32_t max_fixed  = 3;     // LLAMA_SPEC_XTREE_FIXED: fixed lattice children considered per node
     bool    suffix     = true;  // LLAMA_SPEC_XTREE_SUFFIX: prompt-match candidate
     int32_t suffix_min = 2;     // shortest match that proposes
@@ -199,6 +204,10 @@ struct common_spec_xtree_params {
     const common_lattice_cost     * cost  = nullptr;
     const common_spec_xtree_calib * calib = nullptr;
     const common_spec_xtree_suffix * sfx  = nullptr;
+    // LLAMA_SPEC_WIDE64=1 only: learned bucket prices (nullptr = the seed prior) and the round rate (nullptr or no data =
+    // tokens per ms objective)
+    const common_spec_learned_cost * wide_cost = nullptr;
+    const common_spec_rate_ema     * wide_rate = nullptr;
     // fixed overrides (tests / multi-user uniform budget); < 0 = from cfg / calib, <= 0 = from cfg
     float   ts_fixed          = -1.0f;
     float   trim_fixed        = -1.0f;

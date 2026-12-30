@@ -4,6 +4,7 @@
 #include "ait5v-igemm.cuh"
 #include "aitv-igemm.cuh"
 #include "ait5v.cuh"
+#include "wide64-verify.cuh"
 #include "unary.cuh"
 #include "ggml-ait5v.h"
 #include "ggml-backend-impl.h"
@@ -825,7 +826,8 @@ bool ggml_cuda_ait5v_dense_glu_try(
     const int64_t M = wg->ne[1];
     const int64_t N = src1->ne[1]*src1->ne[2]*src1->ne[3];
     const int64_t max_n = (wg->type == GGML_TYPE_AIT4V_U2_512) ? 16 : ggml_cuda_ait5v_small_max_n();
-    if (N < 1 || N > max_n || wu->ne[0] != K || wu->ne[1] != M || src1->ne[0] != K ||
+    const bool wide = wg->type == GGML_TYPE_AIT5V_U2_512 && N > ggml_cuda_ait5v_small_max_n() && N <= 64 && ggml_cuda_wide64_verify_enabled();
+    if (N < 1 || (N > max_n && !wide) || wu->ne[0] != K || wu->ne[1] != M || src1->ne[0] != K ||
             gate->type != GGML_TYPE_F32 || up->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
             glu->ne[0] != M || ggml_nelements(glu) != M*N ||
             !ggml_is_contiguous(src1) || !ggml_is_contiguous(glu) || ait5v_mm::overlaps(glu, src1)) {
@@ -833,6 +835,12 @@ bool ggml_cuda_ait5v_dense_glu_try(
     }
 
     ait5v_mm::prep_buf x(ctx, static_cast<const float *>(src1->data), N, K);
+    if (wide) {
+        return ggml_cuda_wide64_ait5v_glu_try(
+            static_cast<const uint8_t *>(wg->data), static_cast<const uint8_t *>(wu->data),
+            static_cast<float *>(glu->data), glu->nb[1]/(int64_t) sizeof(float), M, N, K,
+            x.xq, x.xd, x.xs, glu_op, ggml_get_op_params_f32(glu, 2), ggml_get_op_params_f32(glu, 3), ctx.device, ctx.stream());
+    }
     if (wg->type == GGML_TYPE_AIT4V_U2_512) {
         ggml_cuda_ait4v_glu_small(
             static_cast<const uint8_t *>(wg->data), static_cast<const uint8_t *>(wu->data),
@@ -884,6 +892,8 @@ bool ggml_cuda_ait5v_group_try(ggml_backend_cuda_context & ctx, ggml_tensor * co
         M[i]   = w->ne[1];
     }
 
+    const bool wide = wtype == GGML_TYPE_AIT5V_U2_512 && N > ggml_cuda_ait5v_small_max_n() && N <= 64 && ggml_cuda_wide64_verify_enabled();
+
     cudaStream_t stream = ctx.stream();
     ait5v_mm::prep_buf x(ctx, static_cast<const float *>(src1->data), N, K);
     const int64_t max_n = (wtype == GGML_TYPE_AIT4V_U2_512) ? 16 : ggml_cuda_ait5v_small_max_n();
@@ -894,12 +904,22 @@ bool ggml_cuda_ait5v_group_try(ggml_backend_cuda_context & ctx, ggml_tensor * co
             ggml_cuda_ait5v_mm_small(W, Y, ldy, M, n, N, K, x.xq, x.xd, x.xs, stream);
         }
     } else {
-        for (int i = 0; i < n; ++i) {
+        int i0 = 0;
+        if (wide) {
+            // a lowered GGML_CUDA_AIT5V_IGEMM_MIN_N keeps its priority
+            if (ggml_cuda_ait5v_igemm_try(ctx, W[0], x.xq, x.xd, x.xs, Y[0], ldy[0], M[0], N, K, stream)) {
+                i0 = 1;
+            } else if (ggml_cuda_wide64_ait5v_group_try(W, Y, ldy, M, n, N, K, x.xq, x.xd, x.xs, ctx.device, stream)) {
+                return true;
+            }
+        }
+        for (int i = i0; i < n; ++i) {
             if (wtype == GGML_TYPE_AIT4V_U2_512) {
                 if (!ggml_cuda_aitv_igemm_try(ctx, wtype, W[i], x.xq, x.xd, x.xs, Y[i], M[i], N, K, ldy[i], stream)) {
                     ggml_cuda_ait4v_mul_mat_raw(W[i], x.xq, x.xd, x.xs, Y[i], M[i], N, K, ldy[i], 0, stream);
                 }
-            } else if (!ggml_cuda_ait5v_igemm_try(ctx, W[i], x.xq, x.xd, x.xs, Y[i], ldy[i], M[i], N, K, stream)) {
+            } else if (!ggml_cuda_ait5v_igemm_try(ctx, W[i], x.xq, x.xd, x.xs, Y[i], ldy[i], M[i], N, K, stream) &&
+                    !(wide && ggml_cuda_wide64_ait5v_verify_try(W[i], x.xq, x.xd, x.xs, Y[i], M[i], N, K, ldy[i], 0, ctx.device, stream))) {
                 ggml_cuda_ait5v_mul_mat_raw(W[i], x.xq, x.xd, x.xs, Y[i], M[i], N, K, ldy[i], 0, stream);
             }
         }

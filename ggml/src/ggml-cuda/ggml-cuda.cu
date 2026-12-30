@@ -190,6 +190,7 @@
 #include "ggml-cuda/ampint-hilo.cuh"
 #include "ggml-cuda/ait5v-glu.cuh"
 #include "ggml-cuda/aitv-prompt-act.cuh"
+extern "C" bool ggml_cuda_wide64_verify_enabled(void);
 #include "ggml-cuda/nano-mmid2.cuh"
 #include "ggml-cuda/moe-sparse-down.cuh"
 #include "ggml-cuda/moe-fused-relu2-q8.cuh"
@@ -16147,6 +16148,14 @@ static int ggml_cuda_try_aitv_norm_mm(ggml_backend_cuda_context & ctx, ggml_cgra
     return j - 1 - i;
 }
 
+// Most rows the fused dense {gate, up, GLU} of an AITV type takes in one launch
+static int64_t ggml_cuda_aitv_glu_max_n(ggml_type type) {
+    if (type == GGML_TYPE_AIT4V_U2_512) {
+        return 16;
+    }
+    return std::max<int64_t>(ggml_cuda_ait5v_small_max_n(), type == GGML_TYPE_AIT5V_U2_512 && ggml_cuda_wide64_verify_enabled() ? 64 : 0);
+}
+
 // launch: the run of consecutive members from node i (after graph_optimize); returns the nodes to skip
 static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * a = cgraph->nodes[i];
@@ -16174,9 +16183,9 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
         }
     }
     if (ggml_is_aitv(a->src[0]->type)) {
-        // {gate, up, GLU} at N <= small_max_n (16 for AIT4V) belongs to the fused dense AIT5V/AIT4V GLU
+        // {gate, up, GLU} at N <= small_max_n (16 for AIT4V, 64 for AIT5V with wide64) belongs to the fused dense AIT5V/AIT4V GLU
         const ggml_tensor * x = a->src[1];
-        const int64_t aitv_max_n = (a->src[0]->type == GGML_TYPE_AIT4V_U2_512) ? 16 : ggml_cuda_ait5v_small_max_n();
+        const int64_t aitv_max_n = ggml_cuda_aitv_glu_max_n(a->src[0]->type);
         if (n == 2 && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
                 ggml_cuda_ait5v_glu_enabled() && x->ne[1]*x->ne[2]*x->ne[3] <= aitv_max_n) {
             const ggml_tensor * glu = cgraph->nodes[i + 2];
@@ -31271,7 +31280,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                                              (gate->src[0]->type == GGML_TYPE_AIT5_U && ggml_cuda_ai5_verify_glu_enabled()) ||
                                              ggml_is_aif25_v3(gate->src[0]->type))) ||
                                            (glu_n == 1 && gate->src[0]->type == GGML_TYPE_AI65NL) ||
-                                           (glu_n <= (gate->src[0]->type == GGML_TYPE_AIT4V_U2_512 ? 16 : ggml_cuda_ait5v_small_max_n()) && ggml_is_aitv(gate->src[0]->type) && ggml_cuda_ait5v_glu_enabled()));
+                                           (glu_n <= ggml_cuda_aitv_glu_max_n(gate->src[0]->type) && ggml_is_aitv(gate->src[0]->type) && ggml_cuda_ait5v_glu_enabled()));
                 if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || ai_dense_glu)) {
                     add_alloc_deps(i, i + 2);
                     i += 2;

@@ -1370,6 +1370,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     void observe_round_tokens(llama_seq_id seq_id, int32_t n_chain, int32_t n_branch, float round_ms) override {
         if (xtree_on && seq_id >= 0 && seq_id < (llama_seq_id) xtree_sel.size()) {
+            if (common_spec_wide64_on() && xtree_sel[seq_id].last >= 0 && n_chain + n_branch > 0 && round_ms > 0.0f) {
+                xtree_wide_rate.add_at(1, (double) (n_chain + n_branch), (double) round_ms);
+            }
             xtree_sel[seq_id].observe(n_chain, n_branch, round_ms);
         }
     }
@@ -1383,6 +1386,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     void observe_round_ms(llama_seq_id seq_id, int32_t verify_rows, float verify_ms, float draft_ms) override {
         if (xtree_on) {
             xtree_cost.observe(verify_rows, verify_ms, draft_ms);
+            if (common_spec_wide64_on() && seq_id >= 0 && (size_t) seq_id < xtree_wide_depth_k.size()) {
+                // the planner adds the attention of the rows itself: teach the bucket price without it
+                const double attn = xtree_wide_cost.seed.attn_user_ms(verify_rows, xtree_wide_depth_k[seq_id]);
+                xtree_wide_cost.teach(verify_rows, (double) verify_ms - attn);
+            }
             // a tree round reports tree rows: the chain planner's curve keeps plain chain rounds only
             if (seq_id < 0 || seq_id >= (llama_seq_id) xtree_sel.size() || xtree_sel[seq_id].last != 0) {
                 return;
@@ -1504,6 +1512,11 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<common_spec_xtree_calib>  xtree_cal;
     std::vector<common_spec_xtree_suffix> xtree_sfx;
     common_lattice_cost                   xtree_cost;
+    // LLAMA_SPEC_WIDE64 only: learned verify bucket prices, round rate and the context depth (K tokens) of each
+    // sequence's last tree, for the wide tree planner
+    common_spec_learned_cost              xtree_wide_cost;
+    common_spec_rate_ema                  xtree_wide_rate;
+    std::vector<double>                   xtree_wide_depth_k;
     uint64_t xtree_n_built = 0, xtree_rows_sum = 0;
     // tree-or-chain selector (LLAMA_SPEC_XTREE_SELECT, default on): tokens per ms of tree rounds vs plain chain rounds,
     // as decayed sums of tokens over decayed sums of ms (one round's token count is too noisy for a per-round average),
@@ -3579,6 +3592,14 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 }
                             }
                         }
+                    }
+                    if (common_spec_wide64_on() && xtree_round) {
+                        if ((size_t) seq_id >= xtree_wide_depth_k.size()) {
+                            xtree_wide_depth_k.resize((size_t) seq_id + 1, 0.0);
+                        }
+                        xtree_wide_depth_k[seq_id] = (double) dp.pos0 / 1000.0;
+                        xp.wide_cost = &xtree_wide_cost;
+                        xp.wide_rate = &xtree_wide_rate;
                     }
                     if (!xc.cal) {
                         xp.ts_fixed   = dflash2_tscale;

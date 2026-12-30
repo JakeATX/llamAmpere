@@ -13,6 +13,7 @@
 #include "ait5v-glu.cuh"
 #include "ait45-n16-2tile.cuh"
 #include "ait5v-igemm.cuh"
+#include "wide64-verify.cuh"
 #include "ggml-ait5v.h"
 #include "ggml-backend-impl.h"
 
@@ -966,6 +967,9 @@ void ggml_cuda_op_mul_mat_ait5v(
     float         * Y   = static_cast<float *>(dst->data);
     const int64_t   ldy = dst->nb[1] / sizeof(float);
     if (N > 16 && ggml_cuda_ait5v_igemm_try(ctx, W, d_xq, d_xd, d_xs, Y, ldy, M, N, K, stream)) {
+        return;
+    }
+    if (N > ggml_cuda_ait5v_small_max_n() && N <= 64 && ggml_cuda_wide64_ait5v_verify_try(W, d_xq, d_xd, d_xs, Y, M, N, K, ldy, 0, ctx.device, stream)) {
         return;
     }
     if (N >= 9 && N <= 16 && ggml_cuda_ait45_n16_2tile_enabled()) {
