@@ -2205,6 +2205,14 @@ struct server_slot {
     // callback when this slot saves its prompt into RAM cache (multi-replica prefix tracking)
     std::function<void(const llama_tokens &)> callback_on_save;
 
+    static bool save_sj_window_on() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_SAVE_SJ_WINDOW");
+            return e != nullptr && *e != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
+        }();
+        return on;
+    }
+
     server_prompt_cache_state * prompt_save(server_prompt_cache & prompt_cache, bool hand_over_ckpts = false) {
         if (prompt.tokens.size() == 0 || state_save_unsupported || spec_media || prompt.draft_lost) { // no valid draft state
             return nullptr;
@@ -2217,8 +2225,31 @@ struct server_slot {
         }
         prompt.loop_passes = loop_passes;
 
-        const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        size_t       cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        // [CHATWIN] a sliding-window cache under SJ-KVaRN is saved with every cell it still holds, up to n_ubatch of them older
+        // than the window. The next turn needs those only to cut this reply off, and a checkpoint near the end of the prompt
+        // does that as well: with one the saved chat holds the window alone. Without one every cell is kept and the entry says
+        // from where on it can be cut
+        llama_state_seq_flags flags_tgt = LLAMA_STATE_SEQ_FLAGS_NONE;
+        llama_pos             cut_min   = -1;
+        if (prompt_cache.n_swa_window > 0 && cur_size_tgt > 0 && save_sj_window_on()) {
+            const size_t n_win = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_WINDOW);
+            if (n_win > 0 && n_win < cur_size_tgt) {
+                const bool near_end = std::any_of(prompt.checkpoints.begin(), prompt.checkpoints.end(), [&](const auto & c) {
+                    return !c.data_tgt.empty() && (!prompt_cache.ckpt_needs_dft || !c.data_dft.empty()) &&
+                        c.n_tokens <= n_prompt_prev && n_prompt_prev - c.n_tokens <= 64;
+                });
+                if (near_end) {
+                    flags_tgt    = LLAMA_STATE_SEQ_FLAGS_WINDOW;
+                    cur_size_tgt = n_win;
+                } else if (!ctx_dft) {
+                    cut_min = std::max<llama_pos>(llama_sj_kvarn_seq_sealed_end(ctx_tgt, id),
+                            llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id) + prompt_cache.n_swa_window - 1);
+                }
+            }
+        }
 
         // A context that cannot serialize its KV cache (block KV streaming, for one) reports
         // size zero. Saving an empty entry would spend a cache slot on something prompt_load
@@ -2269,7 +2300,7 @@ struct server_slot {
 
         const int64_t t_alloc = ggml_time_us();
 
-        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, flags_tgt);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
             // upstream #30498: never keep an entry that cannot be restored
@@ -2294,12 +2325,18 @@ struct server_slot {
 
         cur->t_kv_nonempty_us = t_kv_nonempty_us; // fork (ELASTICMEM): carry conversation age in RAM cache entry
         cur->n_prompt_prev    = n_prompt_prev;
+        cur->cut_min          = cut_min;
 
         // [#187] the save is on the request's critical path (the next prompt waits for it)
         SRV_INF(" - saved prompt with %d tokens to the prompt cache: %.3f MiB (target %.3f, draft %.3f, %zu checkpoints %.3f) in %.2f ms (alloc + checkpoint copy %.2f ms, state %.2f ms)\n",
                 (int) prompt.tokens.size(), cur->size() / (1024.0 * 1024.0), cur_size_tgt / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0),
                 cur->prompt.checkpoints.size(), (cur->size() - cur_size) / (1024.0 * 1024.0), (ggml_time_us() - t_start) / 1000.0,
                 (t_alloc - t_start) / 1000.0, (ggml_time_us() - t_alloc) / 1000.0);
+        if (flags_tgt != LLAMA_STATE_SEQ_FLAGS_NONE || cut_min >= 0) {
+            SRV_INF(" - [CHATWIN] %s (LLAMA_SAVE_SJ_WINDOW=0: every cell)\n",
+                    cut_min < 0 ? "saved the window alone, a checkpoint is near the prompt end" :
+                    ("saved every cell, can be cut from position " + std::to_string(cut_min) + " on").c_str());
+        }
 
         if (callback_on_save) {
             callback_on_save(cur->prompt.tokens.get_text_tokens());

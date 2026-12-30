@@ -157,3 +157,10 @@ static __global__ void amp_me_sum_kernel(const amp_me_args a) {
         a.dst[blockIdx.y*a.ld + row0 + lane] = v + res;
     }
 }
+
+// amp-me.cu: blocks per group of rows, for launches of one and of several tokens
+uint32_t ggml_cuda_amp_me_group(int64_t blocks, int64_t tokens);
+
+// amp-me-iq.cu: weights of 2, 3 and 4 bits with codebooks or small blocks (GGML_CUDA_AMP_ME_IQ). With routing weights in a: the weighted sum over the experts
+bool ggml_cuda_amp_me_iq_takes(ggml_type type, int64_t tokens);
+void ggml_cuda_amp_me_iq_launch(ggml_type type, const amp_me_args & a, int64_t tokens, ggml_glu_op glu_op, float glu_limit, cudaStream_t stream);

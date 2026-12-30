@@ -1094,6 +1094,7 @@ endif()
 llama_build_and_test(test-add-rms-q8.cpp) # [#46] skips without a GPU backend
 llama_build_and_test(test-amp-aif25.cpp) # skips without a CUDA device
 llama_build_and_test(test-amp-mv.cpp) # one-user mat-vec path on Ampere against the exact result; skips without a CUDA device
+llama_test(test-amp-mv NAME test-amp-mv-order-q8 ARGS order-q8)
 llama_build_and_test(test-weight-tail.cpp) # the bytes behind the last row of a weight copy; skips without a GPU backend
 llama_test(test-weight-tail NAME test-weight-tail-levers ARGS levers)
 llama_build_and_test(test-amp-mtn-packed.cpp) # prompt products on packed Q4_K weights; skips without a CUDA device

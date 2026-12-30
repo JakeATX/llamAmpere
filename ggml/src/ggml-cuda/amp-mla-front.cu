@@ -19,7 +19,7 @@ static constexpr int AMP_MLF_U  = 8; // tokens at most
 struct amp_mlf_args {
     const char *    wb;                    // K_B: [no, L, H]
     size_t          wb_row, wb_head;
-    const char *    wa;                    // [K, L + R]
+    const char *    wa;                    // [K, L + R]; null: raw is there already
     size_t          wa_row;
     const char *    q;                     // what K_B multiplies: no floats per head and token
     size_t          q_head, q_tok;
@@ -32,12 +32,13 @@ struct amp_mlf_args {
     size_t          cache_row;
     const int64_t * idx;
     const float *   gamma;                 // L
-    float *         raw;                   // [L + R, n]: the latent K before its norm and rotation
+    float *         raw;                   // the latent K before its norm and rotation: L + R floats per token
+    size_t          raw_tok;               // floats from token to token
     uint32_t *      count;                 // finished blocks of wa, zero between launches
     ggml_cuda_amp_rope rope;
     float           theta_scale, eps;
     int             no, L, R, H, K, n;
-    uint32_t        blk_a, blk_r;          // blocks of wa, blocks of the rotation of Q (one per token); the others belong to K_B
+    uint32_t        blk_a, blk_r;          // blocks of the latent K, blocks of the rotation of Q (one per token); the others belong to K_B
 };
 
 // sums of s[0..3] over the warp: lane l gets the one of s[l % 4]
@@ -121,7 +122,7 @@ static __device__ __forceinline__ void amp_mlf_qr(const amp_mlf_args & a, const 
 
 // norm, rotation and cache row of the latent K of token t, by one warp
 static __device__ __forceinline__ void amp_mlf_k_row(const amp_mlf_args & a, const int t, const int lane) {
-    const float * raw = a.raw + (size_t) t*(a.L + a.R);
+    const float * raw = a.raw + (size_t) t*a.raw_tok;
     char *        out = a.cache + a.idx[t]*(int64_t) a.cache_row;
     float sum = 0.0f;
     for (int j = lane; j < a.L/4; j += 32) {
@@ -183,7 +184,7 @@ static __device__ __forceinline__ void amp_mlf_k(const amp_mlf_args & a, const i
 #pragma unroll
             for (int t = 0; t < U; ++t) {
                 if (t < a.n) {
-                    a.raw[(size_t) t*(a.L + a.R) + row + lane] = (part[0][t][lane] + part[1][t][lane]) + (part[2][t][lane] + part[3][t][lane]);
+                    a.raw[(size_t) t*a.raw_tok + row + lane] = (part[0][t][lane] + part[1][t][lane]) + (part[2][t][lane] + part[3][t][lane]);
                 }
             }
         }
@@ -211,7 +212,13 @@ __launch_bounds__(32*AMP_MLF_W)
 static __global__ void amp_mla_front_kernel(const amp_mlf_args a) {
     const int warp = threadIdx.y, lane = threadIdx.x;
     if (blockIdx.x < a.blk_a) {
-        amp_mlf_k<U>(a, warp, lane);
+        if (a.wa != nullptr) {
+            amp_mlf_k<U>(a, warp, lane);
+        } else {
+            for (int t = warp; t < a.n; t += AMP_MLF_W) {
+                amp_mlf_k_row(a, t, lane);
+            }
+        }
     } else if (blockIdx.x < a.blk_a + a.blk_r) {
         amp_mlf_qr(a, blockIdx.x - a.blk_a, warp, lane);
     } else {
@@ -252,6 +259,7 @@ static bool amp_mlf_overlap(const ggml_tensor * a, const ggml_tensor * b) {
 struct amp_mlf_match {
     const ggml_tensor * qk = nullptr, * rq = nullptr, * q = nullptr, * ka = nullptr, * nrm = nullptr, * mul = nullptr, * rk = nullptr, * k = nullptr, * set = nullptr;
     int end = 0;
+    bool ka_done = false; // the product that makes the latent K ran before node i, together with one of Q's on the same input
 };
 
 // nullptr = everything fits, otherwise what does not
@@ -274,6 +282,14 @@ static const char * amp_mlf_find(const ggml_backend_cuda_context & ctx, const gg
                 continue; // a view of something the launch only reads, or of the cache
             }
         } else {
+            if (s == 3 && t->op == GGML_OP_RMS_NORM) {
+                m.ka = t->src[0];
+                while (amp_mlf_noop(m.ka) && m.ka->src[0] != nullptr) {
+                    m.ka = m.ka->src[0];
+                }
+                m.ka_done = true;
+                ++s;
+            }
             AMP_MLF_NEED(t->op == want[s]);
             *slot[s] = t;
             if (s == 2 || s == 8) {
@@ -289,13 +305,18 @@ static const char * amp_mlf_find(const ggml_backend_cuda_context & ctx, const gg
     m.end = j;
     AMP_MLF_NEED(ggml_can_fuse_subgraph_ext(cgraph, idx.data(), (int) idx.size(), ops.data(), outs, 2));
 
-    const ggml_tensor * wb = m.qk->src[0], * y = m.qk->src[1], * wa = m.ka->src[0], * x = m.ka->src[1];
-    AMP_MLF_NEED(amp_mlf_weight(ctx, wb, GGML_TYPE_Q8_0) && amp_mlf_weight(ctx, wa, GGML_TYPE_Q8_0) && m.qk->src[2] == nullptr && m.ka->src[2] == nullptr);
-    const int64_t no = wb->ne[0], L = wb->ne[1], H = wb->ne[2], K = wa->ne[0], R = wa->ne[1] - L, n = y->ne[1];
-    AMP_MLF_NEED(no >= 32 && no <= 256 && no % 32 == 0 && L >= 16 && L <= 2048 && L % 16 == 0 && R >= 2 && R <= 64 && R % 4 == 0 && H >= 1 && H <= 256 && K % 32 == 0);
-    AMP_MLF_NEED(n >= 1 && n <= AMP_MLF_U && wb->ne[3] == 1 && wa->ne[2] == 1 && wa->ne[3] == 1);
+    const ggml_tensor * wb = m.qk->src[0], * y = m.qk->src[1];
+    AMP_MLF_NEED(amp_mlf_weight(ctx, wb, GGML_TYPE_Q8_0) && m.qk->src[2] == nullptr);
+    const int64_t no = wb->ne[0], L = wb->ne[1], H = wb->ne[2], R = m.ka->ne[0] - L, n = y->ne[1];
+    AMP_MLF_NEED(no >= 32 && no <= 256 && no % 32 == 0 && L >= 16 && L <= 2048 && L % 16 == 0 && R >= 2 && R <= 64 && R % 4 == 0 && H >= 1 && H <= 256);
+    AMP_MLF_NEED(n >= 1 && n <= AMP_MLF_U && wb->ne[3] == 1);
+    AMP_MLF_NEED(m.ka->type == GGML_TYPE_F32 && m.ka->ne[1] == n && ggml_nrows(m.ka) == n && m.ka->nb[0] == sizeof(float) && (m.ka->nb[1] | (uintptr_t) m.ka->data) % 16 == 0);
     AMP_MLF_NEED(y->type == GGML_TYPE_F32 && y->ne[2] == H && y->ne[3] == 1 && y->nb[0] == sizeof(float) && (y->nb[1] | y->nb[2] | (uintptr_t) y->data) % 16 == 0);
-    AMP_MLF_NEED(x->type == GGML_TYPE_F32 && x->ne[1] == n && ggml_nrows(x) == n && x->nb[0] == sizeof(float) && (x->nb[1] | (uintptr_t) x->data) % 16 == 0);
+    if (!m.ka_done) {
+        const ggml_tensor * wa = m.ka->src[0], * x = m.ka->src[1];
+        AMP_MLF_NEED(amp_mlf_weight(ctx, wa, GGML_TYPE_Q8_0) && m.ka->src[2] == nullptr && wa->ne[0] % 32 == 0 && wa->ne[2] == 1 && wa->ne[3] == 1);
+        AMP_MLF_NEED(x->type == GGML_TYPE_F32 && x->ne[1] == n && ggml_nrows(x) == n && x->nb[0] == sizeof(float) && (x->nb[1] | (uintptr_t) x->data) % 16 == 0);
+    }
 
     // Q: [L from K_B | R rotated] per head and token
     const ggml_tensor * qp = m.rq->src[0];
@@ -327,7 +348,7 @@ static const char * amp_mlf_find(const ggml_backend_cuda_context & ctx, const gg
     }
     // the blocks read Q's inputs while others already write its row
     AMP_MLF_NEED(!amp_mlf_overlap(m.q, y) && !amp_mlf_overlap(m.q, qp));
-    AMP_MLF_NEED(!amp_mlf_overlap(m.q, x) && !amp_mlf_overlap(m.q, pos) && !amp_mlf_overlap(m.q, ix));
+    AMP_MLF_NEED(!amp_mlf_overlap(m.q, m.ka_done ? m.ka : m.ka->src[1]) && !amp_mlf_overlap(m.q, pos) && !amp_mlf_overlap(m.q, ix));
     return nullptr;
 }
 
@@ -349,27 +370,22 @@ int ggml_cuda_amp_mla_front_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         }
         return 0;
     }
-    const ggml_tensor * wb = m.qk->src[0], * y = m.qk->src[1], * wa = m.ka->src[0], * x = m.ka->src[1], * qp = m.rq->src[0];
+    const ggml_tensor * wb = m.qk->src[0], * y = m.qk->src[1], * qp = m.rq->src[0];
     amp_mlf_args a{};
     a.no = (int) wb->ne[0];
     a.L  = (int) wb->ne[1];
     a.H  = (int) wb->ne[2];
-    a.K  = (int) wa->ne[0];
-    a.R  = (int) wa->ne[1] - a.L;
+    a.R  = (int) m.ka->ne[0] - a.L;
     a.n  = (int) y->ne[1];
     a.wb      = (const char *) wb->data;
     a.wb_row  = wb->nb[1];
     a.wb_head = wb->nb[2];
-    a.wa      = (const char *) wa->data;
-    a.wa_row  = wa->nb[1];
     a.q       = (const char *) y->data;
     a.q_head  = y->nb[2];
     a.q_tok   = y->nb[1];
     a.qr      = (const char *) qp->data;
     a.qr_head = qp->nb[1];
     a.qr_tok  = qp->nb[2];
-    a.x       = (const char *) x->data;
-    a.x_tok   = x->nb[1];
     a.dst       = (float *) m.q->data;
     a.cache     = (char *) m.set->data;
     a.cache_row = m.set->nb[1];
@@ -393,11 +409,24 @@ int ggml_cuda_amp_mla_front_try(ggml_backend_cuda_context & ctx, const ggml_cgra
     a.rope.corr_high = corr[1];
     a.theta_scale    = powf(a.rope.freq_base, -2.0f/a.rope.n_dims);
 
-    a.blk_a = (a.L + a.R)/AMP_MLF_NR;
+    ggml_cuda_pool_alloc<float> raw(ctx.pool());
+    if (m.ka_done) {
+        a.blk_a   = 1;
+        a.raw     = (float *) m.ka->data;
+        a.raw_tok = m.ka->nb[1]/sizeof(float);
+    } else {
+        const ggml_tensor * wa = m.ka->src[0], * x = m.ka->src[1];
+        a.K       = (int) wa->ne[0];
+        a.wa      = (const char *) wa->data;
+        a.wa_row  = wa->nb[1];
+        a.x       = (const char *) x->data;
+        a.x_tok   = x->nb[1];
+        a.blk_a   = (a.L + a.R)/AMP_MLF_NR;
+        a.count   = ggml_cuda_amp_attn_counters(ctx);
+        a.raw     = raw.alloc((size_t) a.n*(a.L + a.R));
+        a.raw_tok = a.L + a.R;
+    }
     a.blk_r = a.n;
-    a.count = ggml_cuda_amp_attn_counters(ctx);
-    ggml_cuda_pool_alloc<float> raw(ctx.pool(), (size_t) a.n*(a.L + a.R));
-    a.raw = raw.get();
     const ggml_cuda_kernel_launch_params lp(dim3(a.blk_a + a.blk_r + a.H*(a.L/(AMP_MLF_W*AMP_MLF_NR)), 1, 1), dim3(32, AMP_MLF_W, 1), 0, ctx.stream());
     if (a.n == 1) {
         ggml_cuda_kernel_launch(amp_mla_front_kernel<1>, lp, a);
@@ -409,10 +438,10 @@ int ggml_cuda_amp_mla_front_try(ggml_backend_cuda_context & ctx, const ggml_cgra
         ggml_cuda_kernel_launch(amp_mla_front_kernel<8>, lp, a);
     }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_MLA_FRONT] Q and the cache row of a latent KV head in one launch (%d heads, %d + %d channels, first: %s, %d row(s)); GGML_CUDA_AMP_MLA_FRONT=0 turns it off\n",
-                a.H, a.L, a.R, mm->name, a.n);
+    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!logged[m.ka_done].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MLA_FRONT] Q and the cache row of a latent KV head in one launch%s (%d heads, %d + %d channels, first: %s, %d row(s)); GGML_CUDA_AMP_MLA_FRONT=0 turns it off\n",
+                m.ka_done ? " behind the product of the latent K" : "", a.H, a.L, a.R, mm->name, a.n);
     }
     return m.end - i - 1;
 }
@@ -420,7 +449,7 @@ int ggml_cuda_amp_mla_front_try(ggml_backend_cuda_context & ctx, const ggml_cgra
 struct amp_mlb_args {
     const char *  wb;              // V_B: [L, no, H]
     size_t        wb_row, wb_head;
-    const float * x;               // [L, H, users]
+    const float * x;               // [L, H, users], no gaps
     float *       dst;             // [no, H, users]
     int           L, no, H, n;
 };
@@ -470,14 +499,16 @@ static int amp_mlb_mode() {
 }
 
 // attention [L, H, 1, users] -> permuted [L, 1, H, users] -> times V_B [no, 1, H, users] -> permuted and copied [no, H, 1, users]
+// node i is the attention, or the product when another kernel has computed the attention (then mm = node i at the start)
 static const char * amp_mlb_find(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor *& mm, const ggml_tensor *& cont, int & end) {
     const ggml_tensor * fa = cgraph->nodes[i];
-    AMP_MLF_NEED(ggml_cuda_amp_attn_mla_fits(ctx.device, fa));
-    const int64_t L = fa->ne[0], H = fa->ne[1], n = fa->ne[3];
+    const bool late = fa->op == GGML_OP_MUL_MAT;
+    AMP_MLF_NEED(late || ggml_cuda_amp_attn_mla_fits(ctx.device, fa));
     std::vector<int>     idx = { i };
     std::vector<ggml_op> ops = { fa->op };
     const ggml_tensor * last = fa;
-    mm = cont = nullptr;
+    mm = late ? fa : nullptr;
+    cont = nullptr;
     int j = i + 1;
     for (; j < cgraph->n_nodes && cont == nullptr; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
@@ -501,19 +532,52 @@ static const char * amp_mlb_find(const ggml_backend_cuda_context & ctx, const gg
     const int out = idx.back();
     AMP_MLF_NEED(ggml_can_fuse_subgraph_ext(cgraph, idx.data(), (int) idx.size(), ops.data(), &out, 1));
     const ggml_tensor * w = mm->src[0], * x = mm->src[1], * y = cont->src[0];
-    const int64_t no = w->ne[1];
-    AMP_MLF_NEED(amp_mlf_weight(ctx, w, GGML_TYPE_Q8_0) && mm->src[2] == nullptr && fa->ne[2] == 1 && n <= AMP_MLF_U);
+    const int64_t no = w->ne[1], L = x->ne[0], H = x->ne[2], n = x->ne[3];
+    AMP_MLF_NEED(amp_mlf_weight(ctx, w, GGML_TYPE_Q8_0) && mm->src[2] == nullptr && n <= AMP_MLF_U);
     AMP_MLF_NEED(w->ne[0] == L && w->ne[2] == H && w->ne[3] == 1 && L % 32 == 0 && no >= 16 && no % 16 == 0);
-    AMP_MLF_NEED(x->type == GGML_TYPE_F32 && amp_mlf_is(x, fa, 0) && x->ne[0] == L && x->ne[1] == 1 && x->ne[2] == H && x->ne[3] == n && x->nb[2] == fa->nb[1] && x->nb[3] == fa->nb[3]);
+    AMP_MLF_NEED(x->type == GGML_TYPE_F32 && x->ne[1] == 1 && x->nb[0] == sizeof(float) && x->nb[2] == L*sizeof(float) && (n == 1 || x->nb[3] == L*H*sizeof(float)) && (uintptr_t) x->data % 16 == 0);
+    AMP_MLF_NEED(late || (amp_mlf_is(x, fa, 0) && fa->ne[0] == L && fa->ne[1] == H && fa->ne[2] == 1 && fa->ne[3] == n));
     AMP_MLF_NEED(y->type == GGML_TYPE_F32 && amp_mlf_is(y, mm, 0) && y->ne[0] == no && y->ne[1] == H && y->ne[2] == 1 && y->ne[3] == n && y->nb[1] == mm->nb[2] && y->nb[3] == mm->nb[3]);
     AMP_MLF_NEED(cont->type == GGML_TYPE_F32 && ggml_is_contiguous(cont) && ggml_nelements(cont) == no*H*n);
+    AMP_MLF_NEED(!late || !amp_mlf_overlap(cont, x)); // the blocks write the row while others still read
     return nullptr;
+}
+
+// keeps what the product reads until its row is written, see the overlap above
+void ggml_cuda_amp_mla_back_keep(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (amp_mlb_mode() == 0) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * mm = cgraph->nodes[i];
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[0]->ne[2] < 2 || mm->src[1]->ne[1] != 1 || mm->src[1]->ne[3] > AMP_MLF_U) {
+            continue;
+        }
+        for (int j = i + 1; j < cgraph->n_nodes && j < i + 5; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            const ggml_tensor * root = t->src[0];
+            while (root != nullptr && root != mm && amp_mlf_noop(root)) {
+                root = root->src[0];
+            }
+            if (t->op == GGML_OP_CONT && root == mm) {
+                ggml_tensor * x = mm->src[1];
+                params->add_alloc_dep(params->user_data, x->view_src != nullptr ? x->view_src : x, t);
+                break;
+            }
+        }
+    }
 }
 
 int ggml_cuda_amp_mla_back_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
     const ggml_tensor * fa = cgraph->nodes[i];
-    if (amp_mlb_mode() == 0 || fa->src[0]->ne[1] != 1 || fa->src[1]->ne[2] != 1 || fa->src[1]->ne[0] == fa->src[2]->ne[0] || ctx.curr_stream_no != 0 ||
-            !ctx.stream_context().concurrent_events.empty()) {
+    const bool late = fa->op == GGML_OP_MUL_MAT;
+    if (amp_mlb_mode() == 0 || ctx.curr_stream_no != 0 || !ctx.stream_context().concurrent_events.empty() ||
+            (late ? fa->src[0]->type != GGML_TYPE_Q8_0 || fa->src[0]->ne[2] < 2 || fa->src[1]->ne[1] != 1 || fa->src[0]->ne[1] >= fa->src[0]->ne[0] :
+                    fa->src[0]->ne[1] != 1 || fa->src[1]->ne[2] != 1 || fa->src[1]->ne[0] == fa->src[2]->ne[0])) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!ampere_mma_available(cc) || cc < 800 || cc >= 890) {
         return 0;
     }
     const ggml_tensor * mm, * cont;
@@ -527,17 +591,20 @@ int ggml_cuda_amp_mla_back_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
         return 0;
     }
     amp_mlb_args a{};
-    a.L  = (int) fa->ne[0];
-    a.H  = (int) fa->ne[1];
-    a.n  = (int) fa->ne[3];
+    a.L  = (int) mm->src[1]->ne[0];
+    a.H  = (int) mm->src[1]->ne[2];
+    a.n  = (int) mm->src[1]->ne[3];
     a.no = (int) mm->src[0]->ne[1];
     a.wb      = (const char *) mm->src[0]->data;
     a.wb_row  = mm->src[0]->nb[1];
     a.wb_head = mm->src[0]->nb[2];
-    ggml_cuda_pool_alloc<float> att(ctx.pool(), (size_t) a.n*a.H*a.L); // the copy may lie where the graph has the attention's result
-    a.x   = att.get();
+    ggml_cuda_pool_alloc<float> att(ctx.pool()); // the copy may lie where the graph has the attention's result
+    a.x   = (const float *) mm->src[1]->data;
     a.dst = (float *) cont->data;
-    ggml_cuda_amp_attn_mla_run(ctx, fa, att.get());
+    if (!late) {
+        a.x = att.alloc((size_t) a.n*a.H*a.L);
+        ggml_cuda_amp_attn_mla_run(ctx, fa, att.get());
+    }
     const ggml_cuda_kernel_launch_params lp(dim3(a.H*(a.no/(AMP_MLF_W*AMP_MLF_NR)), 1, 1), dim3(32, AMP_MLF_W, 1), 0, ctx.stream());
     if (a.n == 1) {
         ggml_cuda_kernel_launch(amp_mla_back_kernel<1>, lp, a);
@@ -549,10 +616,10 @@ int ggml_cuda_amp_mla_back_try(ggml_backend_cuda_context & ctx, const ggml_cgrap
         ggml_cuda_kernel_launch(amp_mla_back_kernel<8>, lp, a);
     }
     CUDA_CHECK(cudaGetLastError());
-    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
-    if (!logged.test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_MLA_BACK] per-head product behind the attention of a latent KV head, straight into its row (%d heads, %d of %d channels, %d user(s)); GGML_CUDA_AMP_MLA_BACK=0 turns it off\n",
-                a.H, a.no, a.L, a.n);
+    static std::atomic_flag logged[2] = { ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT };
+    if (!logged[late].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_MLA_BACK] per-head product behind %s attention of a latent KV head, straight into its row (%d heads, %d of %d channels, %d user(s)); GGML_CUDA_AMP_MLA_BACK=0 turns it off\n",
+                late ? "the generic" : "the one-launch", a.H, a.no, a.L, a.n);
     }
     return end - i - 1;
 }

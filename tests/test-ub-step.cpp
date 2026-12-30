@@ -27,6 +27,8 @@ int main() {
     CHECK(llama_ub_step_next(768, 256, true) == 512);
     CHECK(llama_ub_step_next(512, 256, true) == 256);   // 384 is not a 256 multiple
     CHECK(llama_ub_step_next(1024, 1000, true) == 1000); // floor wins
+    // LLAMA_UB_STEP_MID on the failure path: its floor stays 256, and from 768 rows it must reach 512, never 384
+    CHECK(llama_ub_step_next(llama_ub_step_next(1024, 256, true), 256, true) == 512);
 
     // HOME 24ink -ub 4096 262K case (11-26): 1024 rung compute ~1393 MiB, 8 SJ-KVaRN tails of ~230.5 MiB each
     // (2015 groups, 292 guarded, 4 x 35,073 B records). The base loan tries 116 MiB chunks (bytes/12): one per tail,

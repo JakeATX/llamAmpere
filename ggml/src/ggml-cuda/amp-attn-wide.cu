@@ -1,7 +1,8 @@
-// See amp-attn.cuh: F16 caches of 256- or 512-wide heads, one query token per stream.
+// See amp-attn.cuh: F16 caches of 256- or 512-wide heads and Q8_0 caches of 256-wide ones, one query token per stream.
 // The warps of a block go in teams, one for every 128 of the channels, and add up their scores (amp_attn_team). Everything else is the launch of amp-attn.cu.
 // Behind many cells the generic tensor-core kernel is as fast, so heads of 256 come here for short caches and sliding windows only.
 #include "amp-attn-kernel.cuh"
+#include "amp-attn-q8-kernel.cuh"
 #include "fattn-common.cuh"
 #include "ggml-defaults.h"
 #include "ggml-fa-mask.h"
@@ -15,14 +16,14 @@
 template <int SIDES> struct amp_attn_wide_blocks    { static constexpr int MOST = 24, ROUND = 12; };
 template <>          struct amp_attn_wide_blocks<4> { static constexpr int MOST = 24, ROUND = 8;  };
 
-template <int SIDES, int fmt>
+template <template <int> class cache, int SIDES, int fmt>
 __launch_bounds__(32*AMP_ATTN_WARPS, 1)
 static __global__ void amp_attn_wide_kernel(const amp_attn_args a) {
     constexpr int N = 128; // channels of a warp
     constexpr int D = SIDES*N;
     constexpr int W = AMP_ATTN_WARPS;
     constexpr int TEAMS = W/SIDES;
-    using C = amp_cache_f16<N>;
+    using C = cache<N>; // Q8_0: the side's blocks of 32, whole words like in a head of 128
     const int hk   = blockIdx.y;
     const int st   = blockIdx.z;
     const int hs   = st*a.hkv + hk; // KV heads of all streams
@@ -106,7 +107,7 @@ static __global__ void amp_attn_wide_kernel(const amp_attn_args a) {
     amp_pf_line(a.pf, ((blockIdx.z*gridDim.y + blockIdx.y)*gridDim.x + blockIdx.x)*(32*W) + threadIdx.y*32 + threadIdx.x);
 }
 
-static int amp_attn_wide_mode() { // 1: heads of 256 on few cells, 2: heads of 512
+static int amp_attn_wide_mode() { // 1: F16 heads of 256 on few cells, 2: F16 heads of 512, 4: Q8_0 heads of 256 on few cells
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AMP_ATTN_WIDE");
         return e && *e ? atoi(e) : 0;
@@ -140,7 +141,7 @@ bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     const ggml_tensor * M = dst->src[3];
-    if (dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || M == nullptr || M->type != GGML_TYPE_F16) {
+    if (dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) || V->type != K->type || M == nullptr || M->type != GGML_TYPE_F16) {
         return false;
     }
     for (int i = 4; i < GGML_MAX_SRC; ++i) {
@@ -161,7 +162,8 @@ bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst) {
         }
     }
     const int64_t D = Q->ne[0], H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1], S = Q->ne[3]; // S: users with a cache of their own, one query each
-    if (!(D == 256 && (amp_attn_wide_mode() & 1) && amp_attn_wide_seen(M, n_kv) <= amp_attn_wide_cells()) && !(D == 512 && (amp_attn_wide_mode() & 2))) {
+    const int     bit = D == 256 ? (K->type == GGML_TYPE_Q8_0 ? 4 : 1) : D == 512 && K->type == GGML_TYPE_F16 ? 2 : 0;
+    if (!(amp_attn_wide_mode() & bit) || (D == 256 && amp_attn_wide_seen(M, n_kv) > amp_attn_wide_cells())) {
         return false;
     }
     if (K->ne[0] != D || V->ne[0] != D || Q->ne[1] != 1 || S < 1 || S > 16 || K->ne[3] != S || V->ne[3] != S || V->ne[2] != Hkv || V->ne[1] != n_kv || H % Hkv != 0) {
@@ -170,8 +172,8 @@ bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst) {
     const int64_t r  = H/Hkv;
     const int     sh = amp_attn_wide_shift(r);
     if (r < 2 || r > 8 << sh || (S*Hkv << sh) > AMP_ATTN_COUNTERS || n_kv % 16 != 0 || n_kv < 256 || n_kv > (1 << 24) ||
-            M->ne[0] < n_kv || M->ne[2] != 1 || M->ne[3] != S || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) ||
-            V->nb[0] != sizeof(half) || !ggml_is_contiguous(dst)) {
+            M->ne[0] < n_kv || M->ne[2] != 1 || M->ne[3] != S || M->nb[0] != sizeof(half) || Q->nb[0] != sizeof(float) || K->nb[0] != ggml_type_size(K->type) ||
+            V->nb[0] != ggml_type_size(V->type) || !ggml_is_contiguous(dst)) {
         return false;
     }
     const uintptr_t al = (uintptr_t) Q->data | Q->nb[2] | (uintptr_t) dst->data | (uintptr_t) K->data | K->nb[1] | K->nb[2] | (uintptr_t) V->data | V->nb[1] | V->nb[2] |
@@ -179,13 +181,13 @@ bool ggml_cuda_amp_attn_wide_fits(const int device, const ggml_tensor * dst) {
     return al % 16 == 0 && ((uintptr_t) M->data | (S > 1 ? M->nb[3] : 0)) % 4 == 0;
 }
 
-template <int SIDES>
+template <template <int> class cache, int SIDES>
 static void amp_attn_wide_launch(const amp_attn_args & a, const int64_t streams, cudaStream_t stream) {
     const ggml_cuda_kernel_launch_params lp(dim3(a.blocks, a.hkv, streams), dim3(32, AMP_ATTN_WARPS, 1), 0, stream);
     if (a.act) {
-        ggml_cuda_kernel_launch(amp_attn_wide_kernel<SIDES, GGML_CUDA_AMP_FMT_K64>,  lp, a);
+        ggml_cuda_kernel_launch(amp_attn_wide_kernel<cache, SIDES, GGML_CUDA_AMP_FMT_K64>,  lp, a);
     } else {
-        ggml_cuda_kernel_launch(amp_attn_wide_kernel<SIDES, GGML_CUDA_AMP_FMT_NONE>, lp, a);
+        ggml_cuda_kernel_launch(amp_attn_wide_kernel<cache, SIDES, GGML_CUDA_AMP_FMT_NONE>, lp, a);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -233,11 +235,18 @@ bool ggml_cuda_amp_attn_wide_try(ggml_backend_cuda_context & ctx, ggml_tensor * 
     ggml_cuda_pool_alloc<char> part(ctx.pool(), (size_t) heads*a.blocks*8*(D*sizeof(float) + sizeof(float2)));
     a.part    = (float *) part.get();
     a.part_ms = (float2 *) (part.get() + (size_t) heads*a.blocks*8*D*sizeof(float));
-    D == 512 ? amp_attn_wide_launch<4>(a, S, ctx.stream()) : amp_attn_wide_launch<2>(a, S, ctx.stream());
-    static std::atomic_flag logged[2] = {};
-    if (!logged[D == 512].test_and_set(std::memory_order_relaxed)) {
-        GGML_LOG_WARN("[AMP_ATTN_WIDE] one-launch decode attention for %d-wide heads (%d x %d query heads, %d of %d cells in the window, %d stream(s), %d block(s) a head); "
-                "GGML_CUDA_AMP_ATTN_WIDE=0 turns it off\n", (int) D, (int) Hkv, (int) (H/Hkv), (int) seen, (int) n_kv, (int) S, a.blocks);
+    const bool q8 = K->type == GGML_TYPE_Q8_0;
+    if (q8) {
+        amp_attn_wide_launch<amp_cache_q8, 2>(a, S, ctx.stream());
+    } else if (D == 512) {
+        amp_attn_wide_launch<amp_cache_f16, 4>(a, S, ctx.stream());
+    } else {
+        amp_attn_wide_launch<amp_cache_f16, 2>(a, S, ctx.stream());
+    }
+    static std::atomic_flag logged[3] = {};
+    if (!logged[q8 ? 2 : D == 512].test_and_set(std::memory_order_relaxed)) {
+        GGML_LOG_WARN("[AMP_ATTN_WIDE] one-launch decode attention on a %s cache of %d-wide heads (%d x %d query heads, %d of %d cells in the window, %d stream(s), %d block(s) a head); "
+                "GGML_CUDA_AMP_ATTN_WIDE=0 turns it off\n", ggml_type_name(K->type), (int) D, (int) Hkv, (int) (H/Hkv), (int) seen, (int) n_kv, (int) S, a.blocks);
     }
     return true;
 }

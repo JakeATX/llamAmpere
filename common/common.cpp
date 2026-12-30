@@ -5334,26 +5334,29 @@ static common_init_result_ptr common_init_from_params_once(common_params & param
 
             // fork PROMPTWARM: also run batches of other widths, so the first prompt and the first short message after the start
             // do not pay the lazy loading of their kernels. LLAMA_WARMUP_PROMPT: unset/0 = off, else a list of row counts, one
-            // batch each ("7,45,512"; 1 = one n_ubatch)
+            // batch each ("7,45,512"; 1 = one n_ubatch; "u" = one row for each sequence the context can hold: several users' step)
             const char * pw_env = getenv("LLAMA_WARMUP_PROMPT");
             int n_pw_last = 0; // rows the memory holds after the last of them
             for (const auto & item : string_split<std::string>(pw_env ? pw_env : "", ',')) {
-                const int pw_req = atoi(item.c_str());
+                const bool users = item == "u"; // needs a memory with a stream or a place per sequence, as the server's own steps do
+                const int pw_req = users ? (int) llama_n_seq_max(lctx) : atoi(item.c_str());
                 int n_pw = pw_req == 1 ? (int) llama_n_ubatch(lctx) : pw_req;
                 n_pw = std::min({ n_pw, (int) llama_n_ubatch(lctx), (int) llama_n_batch(lctx), (int) llama_n_ctx_seq(lctx) - 1 });
-                if (!warmup_ok || n_pw <= (int) tmp.size()) {
+                if (!warmup_ok || n_pw <= (users ? 1 : (int) tmp.size())) {
                     continue;
                 }
                 const int64_t t_pw = ggml_time_us();
                 llama_memory_clear(llama_get_memory(lctx), true);
-                std::vector<llama_token> pw((size_t) n_pw, tmp[0]);
-                common_batch pbatch = common_batch_get_one(lctx, pw);
+                common_batch pbatch(lctx);
+                for (int i = 0; i < n_pw; ++i) {
+                    pbatch.add(tmp[0], users ? 0 : i, users ? i : 0, users || i == n_pw - 1);
+                }
                 std::vector<float> pzeros;
                 common_batch_set_zero_state(pbatch, model, pzeros);
                 warmup_ok = check_warmup(llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, pbatch.get()), "prompt decode");
                 llama_synchronize(lctx);
-                COM_INF("warmup: batch of %d rows, %.0f ms\n", n_pw, (ggml_time_us() - t_pw)/1000.0);
-                n_pw_last = n_pw;
+                COM_INF("warmup: batch of %d rows%s, %.0f ms\n", n_pw, users ? ", one a sequence" : "", (ggml_time_us() - t_pw)/1000.0);
+                n_pw_last = users ? n_pw_last : n_pw;
             }
             // a full sliding window is as large as in any later checkpoint: page-lock the buffer the copies go through now
             const int n_swa = llama_model_n_swa(model);
