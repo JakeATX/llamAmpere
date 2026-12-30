@@ -15652,6 +15652,7 @@ static void test_glimmer_polish() {
     opts.n_threads = 4;
     opts.seq_len = 32;
     opts.train_tokens = opts.val_tokens = 64;
+    opts.deep_frac = 0; // a prefilled prefix is a constant for the tape, but the derivative check computes it anew
     opts.seqs_per_step = 1;
     opts.n_steps = 2;
     opts.val_every = 1;
