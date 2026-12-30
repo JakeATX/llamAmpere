@@ -4652,6 +4652,25 @@ enum common_params_fit_status common_fit_params(
                 // several users: the prompt buffer grows with their total context and can take what the automatic expert cache
                 // counts on. One user is left as it was.
                 const char * cache_env = std::getenv("LLAMA_MOE_CACHE_AUTO");
+                // LLAMA_FIT_USERS_CACHE_FIRST=1 (off until tested): several users and experts in host memory: above the floor the
+                // memory goes to the experts first, so fit at the floor instead of keeping more context
+                const char * first_env = std::getenv("LLAMA_FIT_USERS_CACHE_FIRST");
+                if (first_env && std::strcmp(first_env, "1") == 0 && !raise_done && ctx_auto && n_ctx_preset_max == 0 &&
+                        n_ctx_min != UINT32_MAX && cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams->n_seq_max > 1 &&
+                        devs.size() == 1 && host_expert_bytes > 0 && mparams->split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                    const common_gguf_info info = common_get_gguf_info(paths_model.empty() ? std::string() : paths_model.front());
+                    const uint32_t floor = common_fit_users_ctx_floor(memory[0].total >> 20, info.n_ctx_train, n_ctx_min,
+                            cparams->n_seq_max, cparams->kv_unified);
+                    if (cparams->n_ctx > floor) {
+                        LOG_INF("%s: %" PRIu32 " users, experts in host memory: %" PRIu32 " tokens in all instead of %" PRIu32
+                                ", the rest goes to the experts\n", __func__, cparams->n_seq_max, floor, cparams->n_ctx);
+                        raise_done = true;
+                        llama_moe_cache_set_auto_keep_free(0);
+                        placement = {};
+                        start_over(floor);
+                        continue;
+                    }
+                }
                 if (cparams->ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams->n_seq_max <= 1 || devs.size() != 1 ||
                         host_expert_bytes == 0 || cparams->moe_cache_size != 0 || cparams->moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF || (cache_env && std::strcmp(cache_env, "0") == 0)) {
                     break;
@@ -4721,6 +4740,13 @@ enum common_params_fit_status common_fit_params(
             start_over(ctx_try);
         }
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+        if (ctx_auto && cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            if (cparams->n_seq_max > 1) {
+                LOG_INF("%s: %" PRIu32 " tokens of context in all for %" PRIu32 " users\n", __func__, cparams->n_ctx, cparams->n_seq_max);
+            } else {
+                LOG_TRC("%s: %" PRIu32 " tokens of context in all for 1 user\n", __func__, cparams->n_ctx);
+            }
+        }
     } catch (const common_params_fit_no_room & e) {
         g_fit_last_error = e.what();
         if (!users_refusal.empty()) {
