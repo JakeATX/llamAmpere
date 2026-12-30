@@ -1229,4 +1229,9 @@ bool llm_ink_tsplit_on(); // [INKTSPLIT] LLAMA_INK_TSPLIT=1
 bool llm_dsv41_ep2_on();  // [EP2] LLAMA_DSV41_EP2=1 (DeepSeek-V4.1 expert-parallel over P2P)
 bool llm_arch_supports_rs_rollback(const llm_arch & arch);
 bool llm_arch_supports_mixed_batch(const llm_arch & arch);
+
+// One MTP block behind the trunk, whose draft graph takes the hidden row through build_inp_embd_state() and gives back only the
+// rows it was asked for: its draft rounds can keep these rows on the card and store keys and values alone when they only catch up.
+// Models with experts need LLAMA_MTP_ROUNDS_MOE=1 (0 = the default until measured = hidden rows through the host, whole block).
+bool llm_arch_mtp_rounds(const llm_arch & arch);
 bool llm_arch_mmid_down_bf16(const llm_arch & arch);

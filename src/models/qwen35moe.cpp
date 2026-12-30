@@ -1,6 +1,8 @@
 #include "models.h"
 
+#include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include "ggml-tree1seq.h"
 #include "llama-memory-recurrent.h"
 
@@ -588,8 +590,23 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
+    // a pass without output rows only catches up: it stores this block's keys and values, nothing reads its attention, experts and
+    // head. LLAMA_MTP_UPDATE_KV_ONLY=0 = the whole block. An unmasked read of the hidden rows copies them all, so it keeps the block.
+    static const bool update_kv_only = [] {
+        const char * value = getenv("LLAMA_MTP_UPDATE_KV_ONLY");
+        return value == nullptr || strcmp(value, "0") != 0;
+    }();
+    const bool kv_only = update_kv_only && llm_arch_mtp_rounds(model.arch) && n_outputs == 0 && !cparams.embeddings &&
+        (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+    if (kv_only) {
+        static std::atomic_flag noted = ATOMIC_FLAG_INIT;
+        if (!noted.test_and_set()) {
+            LLAMA_LOG_WARN("%s: [MTP_ROUNDS_MOE] a catch-up pass of the drafter stores keys and values only (LLAMA_MTP_UPDATE_KV_ONLY=0 = the whole block)\n", __func__);
+        }
+    }
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -642,6 +659,12 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
+
+    if (kv_only) {
+        // the query and the gate above are not expanded, so they drop out of the graph
+        build_attn_store(inp_attn, Kcur, Vcur, il);
+        return;
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
