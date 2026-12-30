@@ -16554,6 +16554,9 @@ static void test_polish_elem_arena_and_ref(bool cpu_only) {
         double max_err = 0.0;
         const bool ok = amp::amp_polish_cuda_self_test(&max_err);
         AMP_CHECK(ok && max_err < 1e-5, ("polish_elem CUDA parity max_err=" + std::to_string(max_err)).c_str());
+        double tape_err = 0.0;
+        const bool tok = amp::amp_polish_gpu_tape_self_test(&tape_err);
+        AMP_CHECK(tok && tape_err < 1e-5, ("polish_gpu_tape CUDA chain/fanout/fallback max_err=" + std::to_string(tape_err)).c_str());
     }
 #else
     (void) cpu_only;
