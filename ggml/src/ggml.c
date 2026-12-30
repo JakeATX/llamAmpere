@@ -6614,7 +6614,7 @@ struct ggml_tensor * ggml_lsa_block_select(
     GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos));
     GGML_ASSERT(a->ne[2] == 1 && a->ne[3] == 1);
     GGML_ASSERT(B >= 1 && kb >= 1);
-    GGML_ASSERT(ggml_nelements(cell_pos) >= a->ne[0]*B);
+    GGML_ASSERT(ggml_nelements(cell_pos) == a->ne[0] || ggml_nelements(cell_pos) >= a->ne[0]*B); // one per block or per cell
     GGML_ASSERT(ggml_nelements(q_pos) == a->ne[1]);
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a->ne[0], a->ne[1]);
@@ -6647,7 +6647,7 @@ struct ggml_tensor * ggml_lsa_block_select_cells(
     GGML_ASSERT(s->ne[2] == 1 && s->ne[3] == 1);
     GGML_ASSERT(B >= 1 && kb >= 1);
     const int64_t nbs = (s->ne[0] + B - 1)/B;
-    GGML_ASSERT(ggml_nelements(cell_pos) >= s->ne[0]);
+    GGML_ASSERT(ggml_nelements(cell_pos) == nbs || ggml_nelements(cell_pos) >= s->ne[0]); // one per block or per cell
     GGML_ASSERT(ggml_nelements(q_pos) == s->ne[1]);
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32);
@@ -6691,7 +6691,7 @@ struct ggml_tensor * ggml_lsa_block_select_sum(
     GGML_ASSERT(cell_pos->type == GGML_TYPE_F32 && q_pos->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(cell_pos) && ggml_is_contiguous(q_pos));
     GGML_ASSERT(B >= 1 && kb >= 1 && nbs >= 1 && (sum_mode == 1 || sum_mode == 2));
-    GGML_ASSERT(ggml_nelements(cell_pos) >= (int64_t) nbs*B);
+    GGML_ASSERT(ggml_nelements(cell_pos) == nbs || ggml_nelements(cell_pos) >= (int64_t) nbs*B);
     GGML_ASSERT(ggml_nelements(q_pos) == q->ne[1]);
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nbs, q->ne[1]);
@@ -6820,7 +6820,7 @@ struct ggml_tensor * ggml_lsa_unit_lse(
         struct ggml_tensor  * mask,
         int                   F,
         float                 tau) {
-    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
+    GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || (k->type == GGML_TYPE_Q8_0 && k->ne[0] % 32 == 0));
     GGML_ASSERT(q->type == GGML_TYPE_F32 && ggml_is_contiguous(q));
     GGML_ASSERT(k->ne[0] == q->ne[0] && k->nb[0] == ggml_type_size(k->type) && k->ne[2] == 1 && k->ne[3] == 1);
     GGML_ASSERT(q->ne[2] == 1 && q->ne[3] == 1);

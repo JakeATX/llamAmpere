@@ -683,7 +683,10 @@ public:
     bool          lsa_ring_rows = false; // carry ring (not LLAMA_LSA_RING_LEGACY): u_rblk/q_ring as in llama_lsa_set_mean_inputs
     ggml_tensor * lsa_smax_cur = nullptr;
     ggml_tensor * lsa_smin_cur = nullptr;
+    ggml_tensor * lsa_psum_cur = nullptr; // LLAMA_LSA_PAGE_SUM: the layer's updated page summaries (writer node)
+    ggml_tensor * lsa_psum_idx = nullptr; // and the index rows it was written from (the rerank reads them)
     int           lsa_sum_il   = -1;
+    int           lsa_frag_il  = -1; // LLAMA_LSA_PAGE_SUM: layer whose stream is fragmented (llama_lsa_idx_slot::psum_frag), dense
     // per-KV-head summaries (LLAMA_LSA_PER_HEAD=1 on SJ-KVaRN): one updated F16 [d_idx, n_blk] plane per head
     std::vector<ggml_tensor *> lsa_smax_h;
     std::vector<ggml_tensor *> lsa_smin_h;
@@ -712,6 +715,8 @@ public:
     mutable const ggml_tensor * lsa_unit_dcnt_src = nullptr;
     mutable ggml_tensor *       lsa_cpos_u        = nullptr; // LLAMA_LSA_UNIT_OP: first-cell position of each F-cell unit
     mutable int64_t             lsa_cpos_u_f      = 0;
+    mutable ggml_tensor *       lsa_cpos_b        = nullptr; // first-cell position of each B-cell block (compact select positions)
+    mutable int64_t             lsa_cpos_b_b      = 0;
 
     // LLAMA_LSA_MULTI=1 (opt-in): the stream (= sequence; SJ-KVaRN keeps one stream per sequence) whose LSA side caches
     // this input set addresses; a ubatch with several streams gets one LSA input set per stream in lsa_streams (only
@@ -2283,6 +2288,7 @@ struct llm_graph_context {
     // build_attn_lsa_mask, taken and cleared by build_attn_lsa_mask_sb
     mutable const ggml_tensor * lsa_pick_kbase = nullptr;
     // LLAMA_LSA_SUM_OP: query index rows + summary plane views handed from build_attn_lsa_mask_blk to the fused select
+    // (LLAMA_LSA_PAGE_SUM: lsa_sum_x is the page summary writer node and lsa_sum_n is null)
     mutable ggml_tensor * lsa_sum_q = nullptr;
     mutable ggml_tensor * lsa_sum_x = nullptr;
     mutable ggml_tensor * lsa_sum_n = nullptr;

@@ -430,6 +430,9 @@ public:
     void lsa_ckpt_drop(uint32_t strm, uint32_t c0) const; // the cells from c0 on are gone: no index for checkpoints above it
     void lsa_idx_forget() const; // destructor: free the LSA index/mean caches of the layers this cache owns
     std::vector<const ggml_tensor *> lsa_k_tensors() const;
+    void lsa_seal_removed(uint32_t s, const std::vector<uint32_t> & cells, bool keep = false) const; // page-summary seal state of KV stream s
+    void lsa_seal_reset(int32_t s) const;                                         // s < 0: every stream
+    void lsa_seal_restored(uint32_t s) const;                                     // after a state load into KV stream s
 
     bool kv_stream_adapt(uint32_t active_tokens, uint32_t query_tokens);
     bool kv_stream_resize_pool(

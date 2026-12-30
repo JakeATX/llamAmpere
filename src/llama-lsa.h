@@ -26,7 +26,9 @@
 #include "ggml-backend.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
+#include <vector>
 
 struct llama_lsa_config {
     enum mode_t { OFF = 0, KEY, POS, ORACLE, MASS, QUEST };
@@ -113,6 +115,16 @@ struct llama_lsa_config {
     int         block_sum_mode = 1; // LLAMA_LSA_BLOCK_SUM=2: the two planes hold the channel mean and variance instead of
                                     // max/min; block score = tau*(q.mean) + tau^2/2*(q^2.var), the Gaussian estimate of the
                                     // block's log softmax mass (minus log B), i.e. of the exact unit logsumexp pick
+    int         page_sum = 0;       // LLAMA_LSA_PAGE_SUM=16|32|64 (1 = 32): bytes per page of the compact page summaries
+                                    // (ggml-lsa-page.h, quantized centroid of the index keys at d_idx = 64) that replace the
+                                    // BLOCK_SUM planes; sets block_sum, keeps IDX_Q8/Q4. 0 = off. 256: 8 INT4 sub-page
+                                    // centroids of 16 cells per 128-cell page (page score = best sub-page). 272: dual box
+                                    // (INT4 channel min / max of 4 sub-pages of 32 cells on an fp16 scale), score = z-max of
+                                    // the upper bound and the midpoint. 528: 256 + 272, score = z-max of the box upper
+                                    // bound and the best sub-page centroid
+    int64_t     page_rerank = 0;    // LLAMA_LSA_PAGE_RERANK=M (PAGE_SUM=256/272/528, default 2): the summary scores keep M x
+                                    // keep candidate pages, their exact Q8 index logsumexp picks the final pages (0 = off);
+                                    // runs with or without FUSED_SEL, not with SLICE or SHARED=2 at T > 1 (direct pick)
     bool        sum_op = false;     // LLAMA_LSA_SUM_OP=1 (with BLOCK_SUM + FUSED_SEL): the select op scores the blocks from the
                                     // summary planes itself (one launch; no matmuls / [nbs, T] score tensor in the graph)
     bool        blk_mask_legacy = false; // LLAMA_LSA_BLK_MASK_LEGACY=1: block-sum mask built per layer the old way
@@ -144,6 +156,14 @@ struct llama_lsa_config {
                                     // no picked cell are skipped). Default 16: finer unit picks keep the per-layer mask
     bool        refine_sh = false;  // LLAMA_LSA_REFINE_SH=1 (REFINE + FUSED_SEL + SHARED, T > 1): both refine stages pick once
                                     // per ubatch (select op shared mode), so the unit pick can go to the SJ-KVaRN block list
+    bool        refine_collapse = false; // LLAMA_LSA_REFINE_COLLAPSE=1 (default off): with
+                                    // REFINE = BLOCK (F = B) and no slice the two refine selects (kc gating ku) are one select
+                                    // of ku: the top ku of the top kc >= ku with the same keys and tie order is the top ku
+    bool        compact_cpos = false; // LLAMA_LSA_COMPACT_CPOS=1 (default off): B-cell block
+                                    // selects read one first-cell position per block instead of the per-cell row
+    bool        q8_lse = false;     // LLAMA_LSA_Q8_LSE=1 (opt-in): Q8_0 d_idx = 64 index with REFINE = BLOCK = 128 scores
+                                    // the pages with the dedicated Q8 unit logsumexp kernel (GGML_OP_LSA_UNIT_LSE) instead
+                                    // of the index matmul + cells select
     double      refine_mult = 2.0;  // LLAMA_LSA_REFINE_MULT: candidate blocks = mult x keep/B (>= 1)
     double      r2_mult   = 0.0;    // LLAMA_LSA_R2_MULT=M (>= 1): two-stage shortlist rerank multiplier (M * keep)
     bool        r2_fused  = false;  // LLAMA_LSA_R2_FUSED=1 (opt-in, 1 user): fuse shortlist exact-K attention mass (GGML_OP_LSA_R2_MASS)
@@ -390,6 +410,10 @@ struct llama_lsa_idx_slot {
     ggml_tensor * t     = nullptr;
     ggml_tensor * smax  = nullptr; // LLAMA_LSA_BLOCK_SUM: F16 [d_idx, kv_size/block] channel max / min of each block's
     ggml_tensor * smin  = nullptr; // index keys (same validity as t; a state restore recomputes them on the host)
+    ggml_tensor * psum  = nullptr; // LLAMA_LSA_PAGE_SUM: I32 [words, kv_size/block] packed page summaries (instead of smax/smin)
+    int           psum_bits = 0;
+    int           psum_fmt  = 0;     // LLAMA_LSA_PAGE_SUM=256/272/528: sub-page format of psum (ggml_lsa_page_sum_fmt), 0 = centroids
+    bool          psum_frag = false; // the stream is fragmented (llama_lsa_seal_state::fragmented): dense attention
     bool          valid = false; // false: this graph must rebuild [0, n_kv) from the K cache
     uint64_t      epoch = 0;     // epoch to commit with llama_lsa_idx_commit after the rebuild graph is set up
 };
@@ -413,6 +437,15 @@ int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, in
 int64_t llama_lsa_block_cells(); // cells of a block of the means
 bool llama_lsa_mean_carry(const ggml_tensor * kcache, ggml_tensor ** k, ggml_tensor ** v); // false: no valid means. Their carry rings (null: none)
 bool llama_lsa_mean_carry_holds(const ggml_tensor * kcache, int32_t seq, int64_t blk, int64_t n_cells, int64_t * row); // cells [blk, n_cells) of seq stand there, from this row on
+// LLAMA_LSA_PAGE_SUM publication state of the caches' streams (strm as above): cleared cache / emptied stream, and
+// cells removed by seq_rm (cells = the cells that became empty, used_end = one past the last used cell left)
+void llama_lsa_idx_reset(const ggml_tensor * const * kcaches, size_t n, int32_t strm = -1);
+// keep = cells freed by seq_keep (llama_lsa_seal_state::on_remove)
+void llama_lsa_idx_removed(const ggml_tensor * const * kcaches, size_t n, const uint32_t * cells, size_t n_cells,
+        int64_t used_end, int32_t strm = -1, bool keep = false);
+// cells restored by a state load: pos = the stream's cell positions [0, n_pos), -1 = empty cell
+// (llama_lsa_seal_state::on_restore_cells)
+void llama_lsa_idx_restored(const ggml_tensor * const * kcaches, size_t n, const int32_t * pos, int64_t n_pos, int32_t strm = -1);
 // the K caches are being destroyed: drop their index/mean entries and free the buffers
 void llama_lsa_idx_forget(const ggml_tensor * const * kcaches, size_t n);
 bool llama_lsa_idx_trace(); // LLAMA_LSA_IDX_TRACE=1: invalidate/save/restore/stale events logged at WARN
@@ -455,6 +488,45 @@ void llama_lsa_set_q_cell(ggml_tensor * q_cell, const llama_ubatch * ubatch);
 // LLAMA_LSA_BLOCK_SUM: I32 [n_tokens] block of each query row's index-cache row (cells / block, clamped to the last
 // whole block), from the I64 row tensor the index store uses (q_cell on SJ-KVaRN, the K store rows otherwise)
 void llama_lsa_set_q_blk(ggml_tensor * q_blk, const ggml_tensor * rows_i64, int64_t n_blocks);
+
+// write-on-seal page ids (LLAMA_LSA_PAGE_SEAL): blk[i] (the page of rows[i]) stays when this batch writes the page's
+// last row or the page was sealed before, else -1; the pages whose last row is written are marked in sealed
+void llama_lsa_seal_ids(const int64_t * rows, int64_t n, int64_t B, int64_t n_blocks, uint8_t * sealed, int32_t * blk);
+
+// LLAMA_LSA_PAGE_SUM publication state of one cache stream (all its layers share the cell layout and the writer ids)
+//   sealed[p]: page p was summarized complete; any later write into it re-emits it (cell reuse, rollback refill)
+//   holes:     page -> its cells removed below the used end (interior seq_rm), not written since: the summary still holds
+//              their stale rows; a refill re-emits the page
+//   rows_end:  one past the highest row written since the last reset (the complete pages of a full rebuild)
+//   fragmented: sticky, set by an interior removal (a hole below the used end), a seq_keep removal or a restored layout
+//              that is not one chronological run, and cleared only by reset(). A refilled hole can hold a newer position than the rest of its page, so a page's first cell no
+//              longer bounds its live positions and the block eligibility could drop live keys: LSA stays dense
+struct llama_lsa_seal_state {
+    std::vector<uint8_t> sealed;
+    std::map<int64_t, std::vector<uint8_t>> holes;
+    int64_t rows_end = 0;
+    bool fragmented = false;
+
+    void reset();                                  // cache cleared or stream emptied
+    void unseal();                                 // index invalidated: the rebuild re-marks its complete pages
+    // cells removed from the cache; used_end = one past the last used cell left in the stream. Pages at or past the
+    // used end are unsealed (partial or empty, inside the window or the future), removed cells below it become holes.
+    // keep = removal by seq_keep: fragmented even when every removed cell lies at or past the used end
+    void on_remove(const uint32_t * cells, size_t n, int64_t used_end, int64_t B, bool keep = false);
+    void on_rebuild(int64_t B, int64_t n_pages);   // full rebuild: the whole pages below rows_end are published
+    void on_restore(int64_t n_rows, int64_t B, int64_t n_pages); // restored rows [0, n_rows): whole pages published
+    // the stream's cells after a state load (pos[i] = -1: empty): an empty cell below the last live one or a live position
+    // below an earlier one fragments the stream. Returns true when fragmented changed
+    bool on_restore_cells(const int32_t * pos, int64_t n);
+    // writer ids of one ubatch (llama_lsa_seal_ids, a hole page always re-emitted); clears the refilled holes.
+    // Returns true when the holes state changed between none and some
+    bool ids(const int64_t * rows, int64_t n, int64_t B, int64_t n_blocks, int32_t * blk);
+    bool has_holes() const { return !holes.empty(); }
+};
+// LLAMA_LSA_ELIG=1: the fused selects and the rerank read one any-row eligibility position per block, which equals the
+// per-row eligibility only for one row or a shared pick (shmode 1/2). Unshared rows at T > 1 (SHARED=0, SHARED=3 before
+// its union) need the per-row top-k chain
+bool llama_lsa_elig_fused_ok(int shmode, int64_t T);
 // LLAMA_LSA_COMP=2 block-mean refresh inputs: u_blk I32 [n_u] = the distinct blocks of rows_i64 (clamped to
 // n_blocks - 1, padded with the last one), u_rblk I32 [n_u] = their staging-ring blocks (block mod n_ring/B; SJ-KVaRN),
 // q_ring I64 [n_tokens] = each row's staging-ring row (row mod n_ring; SJ-KVaRN). Null tensors are skipped.

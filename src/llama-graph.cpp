@@ -11,6 +11,7 @@
 #include "llama-lsa.h"
 #include "llama-split-buft.h"
 #include "../ggml/src/ggml-lsa-recall.h"
+#include "../ggml/src/ggml-lsa-page.h"
 #include "../ggml/src/ggml-nano-mmid2.h"
 #include "ggml-defaults.h"
 #include "llama-lsa-gather.h"
@@ -8203,6 +8204,27 @@ static ggml_tensor * lsa_sticky(ggml_tensor * sel, ggml_tensor * body, ggml_tens
     return sel;
 }
 
+// LLAMA_LSA_PAGE_RERANK=M with LLAMA_LSA_PAGE_SUM=256/272/528 (fmt != 0): the dedicated rerank op routes the pick, with or
+// without LLAMA_LSA_FUSED_SEL (no slice quota on it)
+static bool lsa_page_rerank_on(const llama_lsa_config & cfg, int fmt) {
+    return fmt != 0 && cfg.page_rerank > 0 && cfg.slice <= 0;
+}
+
+// the rerank op actually runs: configured, and a Q8 sub-page index that covers the nbs whole pages of n_kv cells (an F16 or
+// Q4 index, or a partial page, leaves the pick to the summary route)
+static bool lsa_page_rerank_ready(const llama_lsa_config & cfg, int fmt, const ggml_tensor * idx8, int64_t nbs, int64_t n_kv) {
+    const int64_t B = cfg.block;
+    return lsa_page_rerank_on(cfg, fmt) && idx8 && idx8->type == GGML_TYPE_Q8_0 && idx8->ne[0] == GGML_LSA_SUB8_D &&
+        idx8->ne[1] >= nbs*B && n_kv == nbs*B && B == GGML_LSA_SUB8_N*GGML_LSA_SUB8_ROWS;
+}
+
+// OR of the rows of a 0/1 pick [n, T]: every row of the result is the union
+static ggml_tensor * lsa_rows_union(ggml_context * ctx0, ggml_tensor * sel, int64_t n, int64_t T) {
+    ggml_tensor * s01 = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, sel, n, T))); // [T, n]
+    ggml_tensor * u   = ggml_reshape_2d(ctx0, ggml_pool_1d(ctx0, s01, GGML_OP_POOL_MAX, (int) T, (int) T, 0), n, 1);
+    return ggml_repeat(ctx0, u, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n, T));
+}
+
 // LLAMA_LSA_SLICE (opt-in): slice-local quota pick on a select node (op param 13 = units per slice; both refine stages)
 static ggml_tensor * lsa_slice(ggml_tensor * sel, int64_t cells_per_unit) {
     const auto & cfg = llama_lsa_cfg();
@@ -8212,6 +8234,19 @@ static ggml_tensor * lsa_slice(ggml_tensor * sel, int64_t cells_per_unit) {
     const int32_t u = (int32_t) std::max<int64_t>(1, cfg.slice/std::max<int64_t>(1, cells_per_unit));
     memcpy((char *) sel->op_params + 13*sizeof(int32_t), &u, sizeof(u));
     return sel;
+}
+
+// a B-cell block select reads only the first cell of each block: hand it the [nb] first-cell positions (one per
+// graph) instead of the per-cell row, other position tensors pass through
+static ggml_tensor * lsa_cpos_blocks(const llm_graph_input_attn_kv * inp, ggml_context * ctx0, ggml_tensor * cpos, int64_t B, int64_t nb) {
+    if (cpos == nullptr || cpos != inp->lsa_cell_pos || B <= 1 || cpos->ne[0] < (nb - 1)*B + 1 || !llama_lsa_cfg().compact_cpos) {
+        return cpos;
+    }
+    if (inp->lsa_cpos_b == nullptr || inp->lsa_cpos_b_b != B || inp->lsa_cpos_b->ne[0] != nb) {
+        inp->lsa_cpos_b   = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, cpos, 1, nb, B*cpos->nb[0], 0)), nb);
+        inp->lsa_cpos_b_b = B;
+    }
+    return inp->lsa_cpos_b;
 }
 
 static void lsa_dump_op(ggml_tensor * dst, const ggml_tensor * a, int ith, int nth, void * userdata) {
@@ -8478,6 +8513,14 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
     if (cfg.mode == llama_lsa_config::OFF || !cfg.layer_enabled(il) || (inp != nullptr && inp->tree1seq_live)) {
         return nullptr;
     }
+    if (inp != nullptr && inp->lsa_frag_il == il) {
+        static uint32_t logged_fr = 0;
+        if (llama_lsa_log_once(logged_fr)) {
+            LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_SUM: an interior seq_rm or seq_keep fragmented the KV stream, LSA stays dense "
+                    "until the stream is cleared (layer %d)\n", __func__, il);
+        }
+        return nullptr;
+    }
     const char * r2_cfg_why = (cfg.r2_fused || cfg.r2_mult > 0.0)
         ? llama_lsa_r2_inactive_reason(cfg, (int) cparams.n_seq_max, lsa_one_seq(lsa_ubatch()))
         : "LLAMA_LSA_R2_FUSED unset";
@@ -8613,7 +8656,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
     }
 
     if (!sj_ph && cfg.block_sum && cfg.mode == llama_lsa_config::KEY && !cfg.fast && !(cfg.per_head && masks_h) &&
-            inp->lsa_smax_cur && inp->lsa_sum_il == il) {
+            (inp->lsa_smax_cur || inp->lsa_psum_cur) && inp->lsa_sum_il == il) {
         if (ggml_tensor * mb = build_attn_lsa_mask_blk(inp, ggml_mul_mat(ctx0, wq, qs), kq_mask, n_kv, keep_lr, il)) {
             return mb;
         }
@@ -8985,12 +9028,23 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                     // are the units' first cells and sinks' = sinks - B + B/F (stage 1) / sinks - F + 1 (stage 2), so
                     // eligibility is the cell rule of the chain; the block score is the logsumexp of the unit scores
                     // (same value as over the cells, other rounding)
-                    const bool uop = cfg.unit_op && (F & (F - 1)) == 0 && F <= 128 && B % F == 0 &&
-                        (PT->type == GGML_TYPE_F16 || PT->type == GGML_TYPE_F32) && PT->nb[0] == ggml_type_size(PT->type) &&
+                    // LLAMA_LSA_Q8_LSE=1: a Q8_0 d_idx = 64 index with 128-cell units takes the same op (dedicated kernel)
+                    const bool q8u = cfg.q8_lse && PT->type == GGML_TYPE_Q8_0 && PT->ne[0] == 64 && F == 128 && B == 128 &&
+                        PT->nb[1] % 4 == 0;
+                    const bool uop = (cfg.unit_op || q8u) && (F & (F - 1)) == 0 && F <= 128 && B % F == 0 &&
+                        (PT->type == GGML_TYPE_F16 || PT->type == GGML_TYPE_F32 || q8u) && PT->nb[0] == ggml_type_size(PT->type) &&
                         PT->ne[1] == n_kv && PT->ne[2] == 1 && PT->ne[3] == 1 && qi->type == GGML_TYPE_F32 &&
                         ggml_is_contiguous(qi) && qi->ne[0] == PT->ne[0] && qi->ne[1] == T && qi->ne[2] == 1;
                     const bool fresh = selu == nullptr; // this graph makes the pick (union below applies)
                     ggml_tensor * unit_sc = nullptr;    // [nu, T] unit scores of LLAMA_LSA_UNIT_OP
+                    // LLAMA_LSA_REFINE_COLLAPSE=1 (default off): F = B makes stage 2 the same select as stage 1 with the gate
+                    // and k = ku <= kc; the top ku of the top kc (same keys, same tie order) is the top ku, so one select
+                    const bool collapse = cfg.refine_collapse && F == B && kc >= ku && cfg.slice <= 0;
+                    static uint32_t logged_rc = 0;
+                    if (collapse && fresh && llama_lsa_log_once(logged_rc)) {
+                        LLAMA_LOG_WARN("%s: LSA refine selects collapsed to one (LLAMA_LSA_REFINE_COLLAPSE=1, layer %d, %lld of %lld units)\n",
+                                __func__, il, (long long) ku, (long long) nu);
+                    }
                     if (!selu && uop) {
                         ggml_tensor * Ul = ggml_lsa_unit_lse(ctx0, PT, qi, mk2, (int) F, (float) cfg.block_tau);
                         cb(Ul, "lsa_unit_lse", il);
@@ -9043,21 +9097,31 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask(
                             }
                             cpu = inp->lsa_cpos_u;
                         }
-                        ggml_tensor * sel1 = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells(ctx0, Ul, nullptr, cpu, inp->lsa_q_pos, (int) (B/F), 1.0f,
-                                (int) cfg.window, (int) (cfg.sinks - B + B/F), (int) std::max<int64_t>(1, kc), rsm),
-                                sj_kvarn_pending.body, sj_kvarn_pending.desc, (int) F), B);
-                        selu = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells_gated_ext(ctx0, Ul, nullptr, cpu, inp->lsa_q_pos, 1, 1.0f,
-                                (int) cfg.window, (int) (cfg.sinks - F + 1), (int) ku, sel1, (int) (B/F), rsm),
-                                sj_kvarn_pending.body, sj_kvarn_pending.desc, (int) F), F);
+                        if (collapse) {
+                            selu = lsa_sticky(ggml_lsa_block_select_cells(ctx0, Ul, nullptr, cpu, inp->lsa_q_pos, 1, 1.0f,
+                                    (int) cfg.window, (int) (cfg.sinks - F + 1), (int) ku, rsm),
+                                    sj_kvarn_pending.body, sj_kvarn_pending.desc, (int) F);
+                        } else {
+                            ggml_tensor * sel1 = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells(ctx0, Ul, nullptr, cpu, inp->lsa_q_pos, (int) (B/F), 1.0f,
+                                    (int) cfg.window, (int) (cfg.sinks - B + B/F), (int) std::max<int64_t>(1, kc), rsm),
+                                    sj_kvarn_pending.body, sj_kvarn_pending.desc, (int) F), B);
+                            selu = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells_gated_ext(ctx0, Ul, nullptr, cpu, inp->lsa_q_pos, 1, 1.0f,
+                                    (int) cfg.window, (int) (cfg.sinks - F + 1), (int) ku, sel1, (int) (B/F), rsm),
+                                    sj_kvarn_pending.body, sj_kvarn_pending.desc, (int) F), F);
+                        }
                         static uint32_t logged_uo = 0;
                         if (llama_lsa_log_once(logged_uo)) {
                             LLAMA_LOG_WARN("%s: LSA unit-lse pick active (LLAMA_LSA_UNIT_OP=1, layer %d, %lld units of %lld, T %lld)\n",
                                     __func__, il, (long long) nu, (long long) F, (long long) T);
                         }
                     }
-                    if (!selu) {
-                        ggml_tensor * sel1 = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells(ctx0, Sc, mk2, inp->lsa_cell_pos, inp->lsa_q_pos,
-                                (int) B, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) std::max<int64_t>(1, kc), rsm),
+                    if (!selu && collapse) {
+                        selu = lsa_sticky(ggml_lsa_block_select_cells(ctx0, Sc, mk2, lsa_cpos_blocks(inp, ctx0, inp->lsa_cell_pos, B, nb),
+                                inp->lsa_q_pos, (int) F, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) ku, rsm),
+                                sj_kvarn_pending.body, sj_kvarn_pending.desc, 1);
+                    } else if (!selu) {
+                        ggml_tensor * sel1 = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells(ctx0, Sc, mk2, lsa_cpos_blocks(inp, ctx0, inp->lsa_cell_pos, B, nb),
+                                inp->lsa_q_pos, (int) B, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) std::max<int64_t>(1, kc), rsm),
                                 sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
                         selu = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells_gated_ext(ctx0, Sc, mk2, inp->lsa_cell_pos, inp->lsa_q_pos,
                                 (int) F, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) ku, sel1, (int) (B/F), rsm),
@@ -9966,7 +10030,10 @@ ggml_tensor * llm_graph_context::build_attn_lsa_idx(
     const auto & cfg = llama_lsa_cfg();
     inp->lsa_smax_cur = nullptr;
     inp->lsa_smin_cur = nullptr;
+    inp->lsa_psum_cur = nullptr;
+    inp->lsa_psum_idx = nullptr;
     inp->lsa_sum_il   = -1;
+    inp->lsa_frag_il  = -1;
     if (!cfg.idx_cache || (cfg.mode != llama_lsa_config::KEY && cfg.mode != llama_lsa_config::POS)) {
         return nullptr;
     }
@@ -10628,6 +10695,34 @@ void llm_graph_context::build_attn_lsa_sum(
                bool   full,
                 int   il) const {
     const auto & cfg = llama_lsa_cfg();
+    if (cfg.block_sum && slot.psum && inp->lsa_q_blk && slot.t->ne[2] == 1) {
+        // LLAMA_LSA_PAGE_SUM: one writer node recomputes the touched pages (or every whole page on a rebuild)
+        const int64_t B   = cfg.block;
+        const int64_t nbm = slot.psum->ne[1];
+        const int64_t nfull = full ? std::min<int64_t>(n_kv/B, nbm) : 0;
+        if (slot.psum_frag) {
+            // an interior removal or seq_keep fragmented the stream: summaries may cover removed rows and a page's
+            // first cell need not be its oldest live position. The writer keeps the touched pages current, the layer
+            // attends densely (build_attn_lsa_mask) until the stream is cleared.
+            inp->lsa_frag_il = il;
+        }
+        if (full && nfull <= 0) {
+            return;
+        }
+        inp->lsa_n_blk = nbm;
+        ggml_tensor * ids = full ? nullptr : inp->lsa_q_blk;
+        ggml_tensor * ws = slot.psum_fmt ? ggml_lsa_sub_write(ctx0, slot.psum, w, ids, nfull, slot.psum_fmt) :
+                                           ggml_lsa_page_write(ctx0, slot.psum, w, ids, nfull, (int) B, slot.psum_bits);
+        cb(ws, "lsa_psum", il);
+        ggml_build_forward_expand(gf, ws);
+        if (slot.psum_frag) {
+            return;
+        }
+        inp->lsa_psum_cur = ws;
+        inp->lsa_psum_idx = w;
+        inp->lsa_sum_il   = il;
+        return;
+    }
     if (!cfg.block_sum || !slot.smax || !slot.smin || !inp->lsa_q_blk) {
         return;
     }
@@ -10728,6 +10823,58 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_blk(
         ggml_tensor * smin,
                bool   keep_f32) const {
     const auto & cfg = llama_lsa_cfg();
+    if (!smax && inp->lsa_psum_cur) {
+        // LLAMA_LSA_PAGE_SUM: page scores in one op; with FUSED_SEL the select scores the pages itself and the score
+        // node has no consumer
+        ggml_tensor * ps   = inp->lsa_psum_cur;
+        const int     bits = ps->op_params[GGML_LSA_PAGE_P_BITS];
+        const int     fmt  = ps->op_params[GGML_LSA_PAGE_P_SUB];
+        const int64_t B    = cfg.block;
+        const int64_t nbs  = std::min<int64_t>((n_kv + B - 1)/B, ps->ne[1]);
+        const int64_t nw   = fmt ? (qi->ne[0] == GGML_LSA_SUB8_D ? ggml_lsa_sub_words(fmt) : -1) : ggml_lsa_page_words(qi->ne[0], bits);
+        if (nbs < 2 || qi->type != GGML_TYPE_F32 || ps->ne[0] != nw || inp->lsa_cell_pos->ne[0] != n_kv) {
+            return nullptr;
+        }
+        if (fmt && cfg.page_rerank > 0 && cfg.slice > 0) {
+            static uint32_t logged_rs = 0;
+            if (llama_lsa_log_once(logged_rs)) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_RERANK=%lld is off while LLAMA_LSA_SLICE=%lld is set (the rerank has no slice "
+                        "quota), the %s summary pick runs without rerank\n", __func__, (long long) cfg.page_rerank,
+                        (long long) cfg.slice, cfg.fused_sel ? "fused" : "unfused");
+            }
+        }
+        // LLAMA_LSA_ELIG=1 with a shared pick at T > 1 on the unfused chain: the box / hybrid score takes its z statistics
+        // over the pages eligible by their first cell, the fused ops over the pages with a droppable cell in any row, so
+        // the two can pick differently at a window edge. That combination ranks rows instead of summaries.
+        if (ggml_lsa_sub_box(fmt) && cfg.elig_drop && !cfg.blk_mask_legacy && cfg.shared && qi->ne[1] > 1 &&
+                lsa_one_seq(lsa_ubatch(), il) && !cfg.fused_sel &&
+                !(lsa_page_rerank_ready(cfg, fmt, inp->lsa_psum_idx, nbs, n_kv) && !cfg.shared_max)) {
+            static uint32_t logged_eb = 0;
+            if (llama_lsa_log_once(logged_eb)) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_ELIG=1 with LLAMA_LSA_SHARED at T > 1 needs LLAMA_LSA_FUSED_SEL=1 (or the rerank) "
+                        "for %s summaries, this ubatch scores rows (layer %d)\n", __func__, ggml_lsa_page_fmt_name(fmt), il);
+            }
+            return nullptr;
+        }
+        ggml_tensor * q = ggml_is_contiguous(qi) ? qi : ggml_cont(ctx0, qi);
+        // LLAMA_LSA_PAGE_RERANK (default 2 with PAGE_SUM=256/272/528) is its own op: it runs without FUSED_SEL too
+        if (cfg.fused_sel || lsa_page_rerank_on(cfg, fmt)) {
+            lsa_sum_q = q;
+            lsa_sum_x = ps;
+            lsa_sum_n = nullptr;
+        }
+        // box formats: z statistics over the pages outside the window and the sinks of each row; SHARED=1 at T > 1
+        // fuses the row sums of the channels (the fused select's score, in row 0, the other rows 0), so the row sum
+        // the unfused chain takes below ranks the same scores
+        const bool box_sum = ggml_lsa_sub_box(fmt) && cfg.shared && !cfg.shared_max && q->ne[1] > 1 &&
+            lsa_one_seq(lsa_ubatch(), il);
+        ggml_tensor * Sb = fmt ? ggml_lsa_sub_score(ctx0, q, ps, nbs, (float) cfg.block_tau, fmt, inp->lsa_cell_pos, inp->lsa_q_pos,
+                                         (int) cfg.window, (int) cfg.sinks, box_sum ? 1 : 0) :
+                                 ggml_lsa_page_score(ctx0, q, ps, nbs, (int) B, bits, (float) cfg.block_tau);
+        ggml_tensor * mb = build_attn_lsa_mask_sb(inp, Sb, kq_mask, n_kv, keep_lr, il, keep_f32);
+        lsa_sum_q = lsa_sum_x = lsa_sum_n = nullptr;
+        return mb;
+    }
     smax = smax ? smax : inp->lsa_smax_cur;
     smin = smin ? smin : inp->lsa_smin_cur;
     const int64_t B   = cfg.block;
@@ -10863,6 +11010,13 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_units(
     const bool share = T <= 64;
     ggml_tensor * A = build_attn_lsa_blk_base(inp, kq_mask, n_kv, T, il);
     const bool blist_on = cfg.blk_list && (shared_pick || T == 1) && lsa_blist_ok(T, U, kq_mask);
+    static const bool rows_or = getenv("LLAMA_LSA_BLKLIST_ROWS_OR") != nullptr && atoi(getenv("LLAMA_LSA_BLKLIST_ROWS_OR")) != 0;
+    if (rows_or && blist_on && T > 1) {
+        // LLAMA_LSA_BLKLIST_ROWS_OR=1 (default off): the block list reads row 0 only; a shared unit pick can still differ per row at a window edge (each row ranks
+        // its own eligible units), so the rows are OR-ed (an already OR-ed pick is unchanged)
+        selu = lsa_rows_union(ctx0, selu, nu, T);
+        cb(selu, "lsa_unit_sel_rows_or", il);
+    }
     if (cfg.stats && il >= 0 && il < 256) {
         // LLAMA_LSA_STATS on the unit pick (it returns before make_mask's stats): kept share of the middle, and the
         // middle 16-cell strips / 128-cell records some row keeps (what the SJ decode kernel's skip can drop), from
@@ -11007,6 +11161,13 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
     if (B <= 1 || nbs < 2 || (!cells && (Sb->ne[2] != 1 || Sb->type != GGML_TYPE_F32)) || inp->lsa_cell_pos->ne[0] != n_kv) {
         return nullptr;
     }
+    // LLAMA_LSA_ELIG=1 (elig_D below); elig_rows: these rows keep their own eligibility, so no fused op or rerank picks
+    // (llama_lsa_elig_fused_ok) and the cell scores go back to the caller's block chain
+    const bool elig_on   = cfg.elig_drop && !cfg.blk_mask_legacy && hparams.f_max_alibi_bias == 0.0f && B*nbs == n_kv && n_kv % B == 0;
+    const bool elig_rows = elig_on && !llama_lsa_elig_fused_ok(shmode, T);
+    if (cells && elig_rows) {
+        return nullptr;
+    }
     // LLAMA_LSA_FUSED_SEL=1: eligibility, top-k and the 0/1 selection in one op (same selected blocks: an ineligible
     // block the top-k path could take changes neither the mask nor the dropped counts). sel01 = 1 where selected.
     ggml_tensor * sel01 = nullptr;
@@ -11070,7 +11231,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
     // future). Written as e*c + (1 - e)*1e9 so both values are exact in f32.
     ggml_tensor * elig_D    = nullptr;
     ggml_tensor * cpos_sel  = inp->lsa_cell_pos;
-    if (!sel01 && cfg.elig_drop && !cfg.blk_mask_legacy && hparams.f_max_alibi_bias == 0.0f && B*nbs == n_kv && n_kv % B == 0) {
+    if (!sel01 && elig_on) {
         elig_D = blk_dcnt(build_attn_lsa_blk_base(inp, kq_mask, n_kv, T, il));
         ggml_tensor * Dt = ggml_cont(ctx0, ggml_transpose(ctx0, elig_D));                                // [T, nbs]
         ggml_tensor * e  = ggml_step(ctx0, ggml_scale_bias(ctx0,
@@ -11090,10 +11251,66 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
     } else if (cells) {
         ggml_tensor * Sc = ggml_is_contiguous(S_cells) ? S_cells : ggml_cont(ctx0, S_cells);
         ggml_tensor * mk = ggml_reshape_2d(ctx0, ggml_is_contiguous(kq_mask) ? kq_mask : ggml_cont(ctx0, kq_mask), n_kv, T);
-        sel01 = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells(ctx0, Sc, mk, cpos_sel, inp->lsa_q_pos, (int) B, tau,
-                (int) cfg.window, (int) cfg.sinks, (int) kb, shmode), sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
-    } else if (cfg.fused_sel && !smax_chain && Sb->ne[1] == inp->lsa_q_pos->ne[1] && inp->lsa_cell_pos->ne[0] >= B*nbs) {
-        if (sum_q && sum_q->ne[1] == T && sum_x->ne[1] >= nbs) {
+        sel01 = lsa_slice(lsa_sticky(ggml_lsa_block_select_cells(ctx0, Sc, mk, lsa_cpos_blocks(inp, ctx0, cpos_sel, B, nbs), inp->lsa_q_pos,
+                (int) B, tau, (int) cfg.window, (int) cfg.sinks, (int) kb, shmode), sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
+    } else if (elig_rows) {
+        static uint32_t logged_er = 0;
+        if (llama_lsa_log_once(logged_er)) {
+            LLAMA_LOG_WARN("%s: LLAMA_LSA_ELIG=1 with unshared rows at T > 1: per-row eligibility, the block pick runs unfused "
+                    "(layer %d, T %lld)\n", __func__, il, (long long) T);
+        }
+    } else if ((cfg.fused_sel || (sum_x && lsa_page_rerank_on(cfg, sum_x->op_params[GGML_LSA_PAGE_P_SUB]))) && !smax_chain &&
+            Sb->ne[1] == inp->lsa_q_pos->ne[1] && inp->lsa_cell_pos->ne[0] >= B*nbs) {
+        ggml_tensor * idx8 = inp->lsa_psum_idx;
+        const int pfmt = sum_x ? sum_x->op_params[GGML_LSA_PAGE_P_SUB] : 0;
+        if (sum_q && !sum_n && sum_q->ne[1] == T && sum_x->ne[1] >= nbs && pfmt) {
+            // LLAMA_LSA_PAGE_SUM=256/272/528: sub-page (or box z-max) scores; with LLAMA_LSA_PAGE_RERANK=M the M x kb best
+            // pages are reranked by their exact Q8 index logsumexp (no slice quota or resident bonus on that route). The
+            // rerank has no SHARED=2 mode (it needs the row-normalized max over every page): that pick stays direct.
+            const bool rr_cfg = lsa_page_rerank_on(cfg, pfmt);
+            const bool rr = shmode != 2 && lsa_page_rerank_ready(cfg, pfmt, idx8, nbs, n_kv);
+            if (rr_cfg && shmode == 2) {
+                static uint32_t logged_rr2 = 0;
+                if (llama_lsa_log_once(logged_rr2)) {
+                    LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_RERANK is not supported with LLAMA_LSA_SHARED=2 at T > 1, this ubatch uses "
+                            "the %s pick without rerank (layer %d, T %lld)\n", __func__,
+                            cfg.fused_sel ? "direct summary" : "unfused summary", il, (long long) T);
+                }
+            }
+            if (rr && cfg.resident_sticky != 0.0 && cfg.resident > 0.0) {
+                static uint32_t logged_rrs = 0;
+                if (llama_lsa_log_once(logged_rrs)) {
+                    LLAMA_LOG_WARN("%s: LLAMA_LSA_RESIDENT_STICKY is not applied on the LLAMA_LSA_PAGE_RERANK pick (exact Q8 "
+                            "logsumexp of the candidates; layer %d)\n", __func__, il);
+                }
+            }
+            if (rr) {
+                ggml_tensor * mk = ggml_reshape_2d(ctx0, ggml_is_contiguous(kq_mask) ? kq_mask : ggml_cont(ctx0, kq_mask), n_kv, T);
+                sel01 = ggml_lsa_sub_rerank(ctx0, sum_q, sum_x, idx8, lsa_cpos_blocks(inp, ctx0, cpos_sel, B, nbs), inp->lsa_q_pos, mk,
+                        nbs, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) kb, shmode, (int) cfg.page_rerank, pfmt);
+            } else if (cfg.fused_sel) {
+                sel01 = lsa_slice(lsa_sticky(ggml_lsa_sub_select(ctx0, sum_q, sum_x, lsa_cpos_blocks(inp, ctx0, cpos_sel, B, nbs),
+                        inp->lsa_q_pos, nbs, (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) kb, shmode, pfmt),
+                        sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
+            } // else: no FUSED_SEL and no rerank this ubatch -> the unfused chain below ranks Sb
+            static uint32_t logged_s8 = 0;
+            if (llama_lsa_log_once(logged_s8)) {
+                LLAMA_LOG_WARN("%s: LSA %s summaries (LLAMA_LSA_PAGE_SUM=%d, rerank %s x%lld, fused select %d, layer %d)\n",
+                        __func__, ggml_lsa_page_fmt_name(pfmt), cfg.page_sum, rr ? "on" : "off", (long long) cfg.page_rerank,
+                        cfg.fused_sel ? 1 : 0, il);
+            }
+        } else if (!cfg.fused_sel) {
+            // rerank configured, but these summaries do not fit it: the unfused chain below
+        } else if (sum_q && !sum_n && sum_q->ne[1] == T && sum_x->ne[1] >= nbs) {
+            sel01 = lsa_slice(lsa_sticky(ggml_lsa_page_select(ctx0, sum_q, sum_x, lsa_cpos_blocks(inp, ctx0, cpos_sel, B, nbs), inp->lsa_q_pos, nbs, (int) B,
+                    sum_x->op_params[GGML_LSA_PAGE_P_BITS], (float) cfg.block_tau, (int) cfg.window, (int) cfg.sinks, (int) kb, shmode),
+                    sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
+            static uint32_t logged_ps = 0;
+            if (llama_lsa_log_once(logged_ps)) {
+                LLAMA_LOG_WARN("%s: LSA page summaries scored inside the block select (LLAMA_LSA_PAGE_SUM=%d, layer %d)\n",
+                        __func__, cfg.page_sum, il);
+            }
+        } else if (sum_q && sum_q->ne[1] == T && sum_x->ne[1] >= nbs) {
             sel01 = lsa_slice(lsa_sticky(ggml_lsa_block_select_sum(ctx0, sum_q, sum_x, sum_n, cpos_sel, inp->lsa_q_pos, (int) nbs, (int) B,
                     (float) cfg.block_tau, cfg.block_sum_mode, (int) cfg.window, (int) cfg.sinks, (int) kb, shmode),
                     sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
@@ -11105,8 +11322,8 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
         } else {
             ggml_tensor * Sc = ggml_is_contiguous(Sb) ? Sb : ggml_cont(ctx0, Sb);
             cb(Sc, "lsa_block_score", il);
-            sel01 = lsa_slice(lsa_sticky(ggml_lsa_block_select(ctx0, Sc, cpos_sel, inp->lsa_q_pos, (int) B, (int) cfg.window,
-                    (int) cfg.sinks, (int) kb, shmode), sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
+            sel01 = lsa_slice(lsa_sticky(ggml_lsa_block_select(ctx0, Sc, lsa_cpos_blocks(inp, ctx0, cpos_sel, B, nbs), inp->lsa_q_pos,
+                    (int) B, (int) cfg.window, (int) cfg.sinks, (int) kb, shmode), sj_kvarn_pending.body, sj_kvarn_pending.desc, 1), B);
         }
     }
     if (sel01) {
@@ -11138,11 +11355,12 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
         cb(Sb, "lsa_block_score", il);
         // a block wholly inside the window (or in the future, or empty: cell_pos 1e9) or inside the sinks is kept or
         // masked anyway, so it may not take a pick; its first cell's position decides
-        if (elig_D && elig_D->ne[0] == Sb->ne[0] && elig_D->ne[1] == Sb->ne[1]) {
+        if (elig_D && shmode == 0 && elig_D->ne[0] == Sb->ne[0] && elig_D->ne[1] == Sb->ne[1]) {
             // LLAMA_LSA_ELIG=1: per row, a block with no visible droppable cell may not take a pick
             Sb = ggml_add(ctx0, Sb, ggml_scale(ctx0, ggml_step(ctx0, ggml_scale_bias(ctx0, elig_D, -1.0f, 0.5f)), -1e30f));
         } else {
-        ggml_tensor * bpos = ggml_cont(ctx0, ggml_view_2d(ctx0, inp->lsa_cell_pos, 1, nbs, B*inp->lsa_cell_pos->nb[0], 0));
+        // a shared pick with LLAMA_LSA_ELIG=1 reads the same any-row stand-in positions as the fused ops (cpos_sel)
+        ggml_tensor * bpos = ggml_cont(ctx0, ggml_view_2d(ctx0, cpos_sel, 1, nbs, B*cpos_sel->nb[0], 0));
         bpos = ggml_reshape_2d(ctx0, bpos, nbs, 1);
         ggml_tensor * dq    = ggml_sub(ctx0, ggml_repeat(ctx0, bpos, Sb), inp->lsa_q_pos);                // [nbs, T]
         ggml_tensor * inwin = ggml_step(ctx0, ggml_scale_bias(ctx0, dq, 1.0f, (float) cfg.window - 0.5f));
@@ -11184,9 +11402,7 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
     // after the stats op, which counts the per-row picks against their union
     bool unioned = false;
     if (cfg_union && T > 1 && !pick_k_reused) {
-        ggml_tensor * s01 = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, sel_plane(1.0f, 0.0f), nbs, T))); // [T, nbs]
-        ggml_tensor * u   = ggml_reshape_2d(ctx0, ggml_pool_1d(ctx0, s01, GGML_OP_POOL_MAX, (int) T, (int) T, 0), nbs, 1);
-        sel01   = ggml_repeat(ctx0, u, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, nbs, T));
+        sel01   = lsa_rows_union(ctx0, sel_plane(1.0f, 0.0f), nbs, T);
         cb(sel01, "lsa_block_sel_union", il);
         unioned = true;
         static uint32_t logged_un = 0;
@@ -11210,6 +11426,14 @@ ggml_tensor * llm_graph_context::build_attn_lsa_mask_sb(
         // as the per-layer mask below: a droppable visible cell is seen iff its block is picked.
         const bool blist = cfg.blk_list && sel01 && share && !keep_f32 && (shmode > 0 || pick_k_reused || unioned || T == 1) &&
             lsa_blist_ok(T, B, kq_mask);
+        if (blist && T > 1 && shmode > 0 && !pick_k_reused && !unioned) {
+            // a shared pick ranks one score per block, but each row over its own eligible blocks: at a window edge
+            // (q_pos[0] = p + window - 1, q_pos[1] = p + window) row 1 can take block p alone. The block list hands the FA
+            // node row 0, so the rows are OR-ed first (equal rows stay as they are); the counts below use the same plane
+            sel01   = lsa_rows_union(ctx0, sel01, nbs, T);
+            unioned = true;
+            cb(sel01, "lsa_block_sel_rows_or", il);
+        }
         if (blist) {
             ggml_tensor * m3 = build_attn_lsa_blk_m3(inp, A, kq_mask, n_kv, T, il);
             lsa_fa_sel = ggml_view_1d(ctx0, sel01, nbs, 0); // row 0: every row holds the same pick

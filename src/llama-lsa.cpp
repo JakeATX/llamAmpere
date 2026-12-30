@@ -7,7 +7,10 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 
+#include "../ggml/src/ggml-lsa-page.h"
+
 #include "gguf.h"
+#include "ggml-defaults.h"
 
 #include <array>
 #if defined(_WIN32)
@@ -216,7 +219,28 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.block_sum = lsa_env_i64("LLAMA_LSA_BLOCK_SUM", 0) != 0 && c.block > 1 && c.idx_cache && c.mode == llama_lsa_config::KEY;
         c.block_sum_mode = lsa_env_i64("LLAMA_LSA_BLOCK_SUM", 0) == 2 ? 2 : 1;
         c.sum_op    = c.block_sum && lsa_env_i64("LLAMA_LSA_SUM_OP", 0) != 0;
-        if (c.block_sum && (c.idx_q8 || c.idx_q4)) {
+        if (const int64_t ps = lsa_env_i64("LLAMA_LSA_PAGE_SUM", 0); ps != 0) {
+            if (ps != 1 && ps != 16 && ps != 32 && ps != 64 && ps != 256 && ps != 272 && ps != 528) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_SUM=%lld is not 1, 16, 32, 64, 256, 272 or 528, page summaries off\n", __func__,
+                        (long long) ps);
+            } else if (c.block <= 1 || !c.idx_cache || c.mode != llama_lsa_config::KEY || c.per_head) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_SUM needs LLAMA_LSA_BLOCK > 1, the index cache, key mode and no PER_HEAD, off\n", __func__);
+            } else if (ps >= 256 && c.block != GGML_LSA_SUB8_N*GGML_LSA_SUB8_ROWS) {
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_SUM=%lld (sub-page summaries) needs LLAMA_LSA_BLOCK=128, off\n", __func__,
+                        (long long) ps);
+            } else if (c.window < c.block) {
+                // a rollback plus one append could make a partly rewritten page eligible while its summary still covers
+                // the discarded rows: the always-kept window must hold at least one whole page
+                LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_SUM=%lld needs LLAMA_LSA_WINDOW >= LLAMA_LSA_BLOCK (%lld < %lld), off\n",
+                        __func__, (long long) ps, (long long) c.window, (long long) c.block);
+            } else {
+                c.page_sum  = ps == 1 ? 32 : (int) ps;
+                c.block_sum = true;
+                c.block_sum_mode = 1;
+                c.sum_op    = false;
+            }
+        }
+        if (c.block_sum && !c.page_sum && (c.idx_q8 || c.idx_q4)) {
             LLAMA_LOG_WARN("%s: LLAMA_LSA_IDX_Q8/Q4 is not supported with LLAMA_LSA_BLOCK_SUM, index cache stays f16\n", __func__);
             c.idx_q8 = false;
             c.idx_q4 = false;
@@ -271,6 +295,10 @@ llama_lsa_config llama_lsa_cfg_from_env() {
         c.refine      = lsa_env_i64("LLAMA_LSA_REFINE", 0);
         c.refine_mult = std::max(1.0, lsa_env_f64("LLAMA_LSA_REFINE_MULT", c.refine_mult));
         c.refine_sh   = lsa_env_i64("LLAMA_LSA_REFINE_SH", 0) != 0;
+        c.refine_collapse = lsa_env_i64("LLAMA_LSA_REFINE_COLLAPSE", 0) != 0;
+        c.compact_cpos    = lsa_env_i64("LLAMA_LSA_COMPACT_CPOS", 0) != 0;
+        c.q8_lse      = lsa_env_i64("LLAMA_LSA_Q8_LSE", 0) != 0;
+        c.page_rerank = c.page_sum >= 256 ? std::max<int64_t>(0, lsa_env_i64("LLAMA_LSA_PAGE_RERANK", 2)) : 0;
         c.r2_mult     = lsa_env_f64("LLAMA_LSA_R2_MULT", 0.0);
         c.r2_fused    = lsa_env_i64("LLAMA_LSA_R2_FUSED", 0) != 0;
         c.r2_sj       = lsa_env_i64("LLAMA_LSA_R2_SJ", 0) != 0;
@@ -427,7 +455,7 @@ static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {
     std::ostringstream os;
     os << "mode=" << names[c.mode] << " keep=" << c.keep << " keep_frac=" << c.keep_frac << " sinks=" << c.sinks
        << " window=" << c.window << " bucket=" << c.bucket << " max_rows=" << c.max_rows << " min_pos=" << c.min_pos
-       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << (c.resident_block_auto ? " (resident auto)" : "") << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " headsplit=" << (c.headsplit ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
+       << " graph_reuse=" << (c.graph_reuse ? 1 : 0) << " fa_sparse=" << (c.fa_sparse ? 1 : 0) << " shared=" << (c.shared_union ? 3 : c.shared ? (c.shared_max ? 2 : 1) : 0) << " smax_chain=" << (c.smax_chain ? 1 : 0) << " elig=" << (c.elig_drop ? 1 : 0) << " pick_every=" << c.pick_every << " pick_check=" << (c.pick_check ? 1 : 0) << " blist_lean=" << (c.blist_lean ? 1 : 0) << " packed=" << (c.packed ? 1 : 0) << " blk_list=" << (c.blk_list ? 1 : 0) << " vk=" << (c.vk ? 1 : 0) << " fast=" << (c.fast ? 1 : 0) << " idx_cache=" << (c.idx_cache ? 1 : 0) << " idx_q8=" << (c.idx_q8 ? 1 : 0) << " idx_q4=" << (c.idx_q4 ? 1 : 0) << " idx_skip_dense=" << (c.idx_skip_dense ? 1 : 0) << " mean_chunks=" << (c.mean_chunks ? 1 : 0) << " mean_q8=" << (c.mean_q8 ? 1 : 0) << " sj_compact=" << (c.sj_compact ? 1 : 0) << " block=" << c.block << (c.resident_block_auto ? " (resident auto)" : "") << " block_tau=" << c.block_tau << " block_sum=" << (c.block_sum ? c.block_sum_mode : 0) << " page_sum=" << c.page_sum << " comp=" << (c.comp ? (c.comp_fast ? 2 : 1) : 0) << " comp_bias=" << c.comp_bias << (c.comp_drop ? " comp_drop=1" : "") << (c.comp_var ? " comp_var=1" : "") << " comp_max_t=" << c.comp_max_t << " comp_lb=" << (c.comp_lb ? 1 : 0) << " blk_mask_legacy=" << (c.blk_mask_legacy ? 1 : 0) << " comp_cnt_legacy=" << (c.comp_cnt_legacy ? 1 : 0) << " comp_cnt_exp=" << (c.comp_cnt_exp ? 1 : 0) << " rec_blk=" << (c.rec_blk ? 1 : 0) << " fused_sel=" << (c.fused_sel ? 1 : 0) << " unit_op=" << (c.unit_op ? 1 : 0) << " fused_comp=" << (c.fused_comp ? 1 : 0) << " ring=" << (c.ring_legacy ? std::string("legacy") : std::to_string(c.ring_rows)) << " blk_lse=" << (c.blk_lse ? 1 : 0) << " refine=" << c.refine << " refine_mult=" << c.refine_mult << " refine_sh=" << (c.refine_sh ? 1 : 0) << " refine_collapse=" << (c.refine_collapse ? 1 : 0) << " compact_cpos=" << (c.compact_cpos ? 1 : 0) << " q8_lse=" << (c.q8_lse ? 1 : 0) << " page_rerank=" << c.page_rerank << " blist_fine=" << (c.blist_min_unit < 16 ? 1 : 0) << " dump=" << (c.dump.empty() ? 0 : 1) << " sj_skip=" << (c.sj_skip ? 1 : 0) << " per_head=" << (c.per_head ? 1 : 0) << " headsplit=" << (c.headsplit ? 1 : 0) << " resident=" << c.resident << " res_auto=" << (c.resident_auto ? 1 : 0) << " layers=" << (c.layers.empty() ? "all" : c.layers)
        << " keep_frac_layers=" << (c.keep_frac_layers.empty() ? "none" : c.keep_frac_layers)
        << " keep_sched=" << (c.keep_sched.empty() ? "none" : c.keep_sched)
        << " adapt=" << (c.adapt ? 1 : 0) << " keep_min_cells=" << c.keep_min_cells
@@ -1393,6 +1421,9 @@ struct lsa_idx_entry {
     ggml_tensor *         t     = nullptr;
     ggml_tensor *         smax  = nullptr; // LLAMA_LSA_BLOCK_SUM block summaries (same buffer)
     ggml_tensor *         smin  = nullptr;
+    ggml_tensor *         psum  = nullptr; // LLAMA_LSA_PAGE_SUM page summaries (same buffer)
+    int                   psum_bits = 0;
+    int                   psum_fmt  = 0;
     ggml_backend_buffer_t buf   = nullptr;
     uint64_t              built = UINT64_MAX; // generation the cell contents match; UINT64_MAX = never built
     uint64_t              gen   = 0;          // bumped when this K cache's cells change outside the graph
@@ -1438,6 +1469,7 @@ struct lsa_idx_store {
     int64_t                                        ring_lo  = 0;  // ... but none below ring_lo: set by a far rewind to a block start, where the
                                                                   // ring rows under the rewind point still hold higher (old) positions
     uint64_t                                       seq      = 0;  // invalidate counter (entry touch)
+    llama_lsa_seal_state                           psum_seal;     // LLAMA_LSA_PAGE_SUM publication state of this stream
 };
 struct lsa_ctx_bucket {
     std::array<lsa_idx_store, LLAMA_LSA_MAX_STREAMS> stores;
@@ -1602,7 +1634,20 @@ bool llama_lsa_idx_get(const ggml_tensor * kcache, int64_t d_idx, ggml_backend_b
         ggml_tensor * t = ggml_new_tensor_3d(ctx, type, d_idx, kv_size, n_head);
         ggml_format_name(t, "lsa_idx_%s", kcache->name);
         const auto & cfg = llama_lsa_cfg();
-        if (cfg.block_sum && kv_size >= cfg.block) {
+        const int pbits = cfg.page_sum ? (int) (cfg.page_sum*8/d_idx) : 0;
+        if (const int fmt = ggml_lsa_page_sum_fmt(cfg.page_sum); fmt && n_head == 1 && d_idx == GGML_LSA_SUB8_D && kv_size >= cfg.block) {
+            en.psum = ggml_lsa_sub_new(ctx, fmt, kv_size/cfg.block, n_head);
+            en.psum_bits = 4;
+            en.psum_fmt  = fmt;
+            ggml_format_name(en.psum, "lsa_psum%d_%s", cfg.page_sum, kcache->name);
+        } else if (cfg.page_sum && !fmt && n_head == 1 && kv_size >= cfg.block && cfg.page_sum*8 % d_idx == 0 && ggml_lsa_page_dim_ok(d_idx, pbits)) {
+            en.psum = ggml_lsa_page_new(ctx, d_idx, pbits, kv_size/cfg.block, n_head);
+            en.psum_bits = pbits;
+            ggml_format_name(en.psum, "lsa_psum_%s", kcache->name);
+        } else if (cfg.page_sum) {
+            LLAMA_LOG_WARN("%s: LLAMA_LSA_PAGE_SUM=%d does not fit d_idx %lld (n_head %lld), %s ranks every cell\n", __func__,
+                    cfg.page_sum, (long long) d_idx, (long long) n_head, kcache->name);
+        } else if (cfg.block_sum && kv_size >= cfg.block) {
             // per-KV-head cache (LLAMA_LSA_PER_HEAD=1): one summary plane per head, head-major like the keys
             en.smax = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_idx, kv_size/cfg.block, n_head);
             en.smin = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_idx, kv_size/cfg.block, n_head);
@@ -1613,11 +1658,15 @@ bool llama_lsa_idx_get(const ggml_tensor * kcache, int64_t d_idx, ggml_backend_b
         if (!en.buf) {
             LLAMA_LOG_ERROR("%s: cannot allocate the LSA index cache (%lld x %lld x %lld %s), using the recompute path\n",
                     __func__, (long long) d_idx, (long long) kv_size, (long long) n_head, ggml_type_name(type));
+            ggml_free(ctx);
             s.e.erase(kcache);
             return false;
         }
         ggml_backend_buffer_clear(en.buf, 0);
         g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+        if (en.psum && s.psum_seal.sealed.size() < (size_t) en.psum->ne[1]) {
+            s.psum_seal.sealed.resize((size_t) en.psum->ne[1], 0);
+        }
         en.t = t;
         en.ctx = ctx;
         en.name = kcache->name;
@@ -1627,6 +1676,10 @@ bool llama_lsa_idx_get(const ggml_tensor * kcache, int64_t d_idx, ggml_backend_b
     out->t     = en.t;
     out->smax  = en.smax;
     out->smin  = en.smin;
+    out->psum  = en.psum;
+    out->psum_bits = en.psum_bits;
+    out->psum_fmt  = en.psum_fmt;
+    out->psum_frag = en.psum != nullptr && s.psum_seal.fragmented;
     out->valid = en.built == en.gen;
     out->epoch = en.gen;
     return true;
@@ -1639,6 +1692,10 @@ void llama_lsa_idx_commit(const ggml_tensor * kcache, uint64_t epoch) {
     if (it != s.e.end() && epoch == it->second.gen && it->second.built != epoch) {
         it->second.built = epoch;
         g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+        if (it->second.psum) { // the rebuild graph wrote every whole page: the complete ones are published
+            const int64_t B = llama_lsa_cfg().block > 1 ? llama_lsa_cfg().block : 128;
+            s.psum_seal.on_rebuild(B, it->second.psum->ne[1]);
+        }
     }
 }
 
@@ -1847,6 +1904,9 @@ void llama_lsa_idx_invalidate(const ggml_tensor * const * kcaches, size_t n, con
         if (ie != s.e.end()) {
             ie->second.gen++;
             ie->second.touch = ++s.seq;
+            if (ie->second.psum) {
+                s.psum_seal.unseal();
+            }
             ++n_idx;
         }
         auto ip = lsa_picks().find(kcaches[i]);
@@ -1904,7 +1964,7 @@ bool llama_lsa_idx_cut_keep(const ggml_tensor * const * kcaches, size_t n, int32
         std::lock_guard<std::mutex> lock(s.mtx);
         for (size_t i = 0; i < n && (s.owner < 0 || s.owner == seq); ++i) { // the index of another sequence stays as it is
             const auto ie = s.e.find(kcaches[i]);
-            plain = plain && !(ie != s.e.end() && (ie->second.smax || ie->second.smin));
+            plain = plain && !(ie != s.e.end() && (ie->second.smax || ie->second.smin || ie->second.psum));
             const auto im = lsa_means().find(kcaches[i]);
             if (im != lsa_means().end()) { // means that are not valid: full attention, not sparse attention without them
                 const int64_t lo = im->second.kr ? std::max<int64_t>(s.ring_hi - im->second.kr->ne[1], s.ring_lo) : INT64_MAX;
@@ -1955,7 +2015,7 @@ int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, in
             const auto ie = s.e.find(kcaches[i]);
             const auto im = lsa_means().find(kcaches[i]);
             const bool mv = im != lsa_means().end();
-            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin)) || (mv && (im->second.built != im->second.gen || !rows || !im->second.kr))) {
+            if ((ie != s.e.end() && (ie->second.smax || ie->second.smin || ie->second.psum)) || (mv && (im->second.built != im->second.gen || !rows || !im->second.kr))) {
                 return;
             }
             means = means || mv;
@@ -1982,6 +2042,76 @@ int llama_lsa_idx_restore_keep(const ggml_tensor * const * kcaches, size_t n, in
         g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
     }
     return res;
+}
+
+// true if one of the caches has page summaries in the current stream's store (s.mtx held)
+static bool lsa_store_has_psum(const lsa_idx_store & s, const ggml_tensor * const * kcaches, size_t n) {
+    for (size_t i = 0; kcaches != nullptr && i < n; ++i) {
+        auto ie = s.e.find(kcaches[i]);
+        if (ie != s.e.end() && ie->second.psum) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llama_lsa_idx_reset(const ggml_tensor * const * kcaches, size_t n, int32_t strm) {
+    if (!llama_lsa_cfg().idx_cache || !llama_lsa_cfg().page_sum || kcaches == nullptr || n == 0) {
+        return;
+    }
+    lsa_for_streams(strm, [&] {
+    auto & s = lsa_idx();
+    std::lock_guard<std::mutex> lock(s.mtx);
+    if (lsa_store_has_psum(s, kcaches, n)) {
+        const bool frag = s.psum_seal.fragmented;
+        s.psum_seal.reset();
+        if (frag) {
+            g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    });
+}
+
+void llama_lsa_idx_removed(const ggml_tensor * const * kcaches, size_t n, const uint32_t * cells, size_t n_cells,
+        int64_t used_end, int32_t strm, bool keep) {
+    const auto & cfg = llama_lsa_cfg();
+    if (!cfg.idx_cache || !cfg.page_sum || kcaches == nullptr || n == 0 || cells == nullptr || n_cells == 0) {
+        return;
+    }
+    const int64_t B = cfg.block > 1 ? cfg.block : 128;
+    lsa_for_streams(strm, [&] {
+    auto & s = lsa_idx();
+    std::lock_guard<std::mutex> lock(s.mtx);
+    if (lsa_store_has_psum(s, kcaches, n)) {
+        const bool frag = s.psum_seal.fragmented;
+        s.psum_seal.on_remove(cells, n_cells, used_end, B, keep);
+        if (frag != s.psum_seal.fragmented) {
+            g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed); // LSA turns dense
+        }
+        if (llama_lsa_idx_trace()) {
+            LLAMA_LOG_WARN("%s: [lsa-trace] %zu cells removed%s, used end %lld: %zu page(s) with holes%s\n", __func__, n_cells,
+                    keep ? " by seq_keep" : "", (long long) used_end, s.psum_seal.holes.size(),
+                    s.psum_seal.fragmented ? " (fragmented: dense until the stream is cleared)" : "");
+        }
+    }
+    });
+}
+
+void llama_lsa_idx_restored(const ggml_tensor * const * kcaches, size_t n, const int32_t * pos, int64_t n_pos, int32_t strm) {
+    const auto & cfg = llama_lsa_cfg();
+    if (!cfg.idx_cache || !cfg.page_sum || kcaches == nullptr || n == 0 || pos == nullptr || n_pos <= 0) {
+        return;
+    }
+    lsa_for_streams(strm, [&] {
+    auto & s = lsa_idx();
+    std::lock_guard<std::mutex> lock(s.mtx);
+    if (lsa_store_has_psum(s, kcaches, n) && s.psum_seal.on_restore_cells(pos, n_pos)) {
+        g_lsa_graph_gen.fetch_add(1, std::memory_order_relaxed); // LSA turns dense
+        if (llama_lsa_idx_trace()) {
+            LLAMA_LOG_WARN("%s: [lsa-trace] restored cells are fragmented (dense until the stream is cleared)\n", __func__);
+        }
+    }
+    });
 }
 
 void llama_lsa_idx_forget(const ggml_tensor * const * kcaches, size_t n) {
@@ -2018,6 +2148,9 @@ void llama_lsa_idx_forget(const ggml_tensor * const * kcaches, size_t n) {
             lsa_means().erase(im);
             ++n_mean;
         }
+    }
+    if (std::none_of(s.e.begin(), s.e.end(), [](const auto & it) { return it.second.psum != nullptr; })) {
+        s.psum_seal = {};
     }
     if (llama_lsa_idx_trace() && (n_idx || n_mean)) {
         LLAMA_LOG_WARN("%s: [lsa-trace] forget: %zu index + %zu mean entries freed, %zu + %zu left\n", __func__,
@@ -2168,6 +2301,9 @@ static void lsa_sum_from_host(const ggml_tensor * t, int64_t n_rows) {
     const auto & cfg = llama_lsa_cfg();
     ggml_tensor * smax = nullptr;
     ggml_tensor * smin = nullptr;
+    ggml_tensor * psum = nullptr;
+    int           pbits = 0;
+    int           pfmt  = 0;
     {
         auto & s = lsa_idx();
         std::lock_guard<std::mutex> lock(s.mtx);
@@ -2175,8 +2311,34 @@ static void lsa_sum_from_host(const ggml_tensor * t, int64_t n_rows) {
             if (it.second.t == t) {
                 smax = it.second.smax;
                 smin = it.second.smin;
+                psum = it.second.psum;
+                pbits = it.second.psum_bits;
+                pfmt  = it.second.psum_fmt;
+                if (psum) { // restored whole pages are complete: a later write into one re-emits it
+                    s.psum_seal.on_restore(n_rows, cfg.block, psum->ne[1]);
+                }
             }
         }
+    }
+    if (psum) { // LLAMA_LSA_PAGE_SUM: same pages and math as the graph writer, from the restored rows of any index type
+        const int64_t B  = cfg.block;
+        const int64_t nb = std::min<int64_t>(n_rows/B, psum->ne[1]);
+        if (nb <= 0 || t->ne[2] != 1) {
+            return;
+        }
+        std::vector<uint8_t>  rows((size_t) nb*B*t->nb[1]);
+        std::vector<uint32_t> words((size_t) nb*psum->ne[0]);
+        ggml_backend_tensor_get(t, rows.data(), 0, rows.size());
+        for (int64_t b = 0; b < nb; ++b) {
+            if (pfmt) {
+                ggml_lsa_sub_build_ref(rows.data(), t->nb[1], (int) t->type, b, pfmt, words.data() + b*psum->ne[0]);
+            } else {
+                ggml_lsa_page_build_ref(rows.data(), t->nb[1], (int) t->type, t->ne[0], B, b, pbits, words.data() + b*psum->ne[0]);
+            }
+        }
+        GGML_ASSERT(psum->nb[1] == (size_t) psum->ne[0]*sizeof(uint32_t));
+        ggml_backend_tensor_set(psum, words.data(), 0, words.size()*sizeof(uint32_t));
+        return;
     }
     if (!smax || !smin || t->type != GGML_TYPE_F16 || smax->ne[2] != t->ne[2]) {
         return; // summaries exist only for the f16 cache (IDX_Q8 is refused with BLOCK_SUM)
@@ -2442,6 +2604,131 @@ int32_t llama_lsa_ubatch_seq(const llama_ubatch * ubatch) {
     return ubatch->seq_id[0][0];
 }
 
+void llama_lsa_seal_ids(const int64_t * rows, int64_t n, int64_t B, int64_t n_blocks, uint8_t * sealed, int32_t * blk) {
+    std::vector<uint8_t> done(n_blocks, 0);
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t r = std::max<int64_t>(rows[i], 0);
+        if (r/B < n_blocks && r % B == B - 1) {
+            done[r/B] = 1;
+        }
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        if (blk[i] >= 0 && blk[i] < n_blocks && !done[blk[i]] && !sealed[blk[i]]) {
+            blk[i] = -1;
+        }
+    }
+    for (int64_t p = 0; p < n_blocks; ++p) {
+        sealed[p] |= done[p];
+    }
+}
+
+void llama_lsa_seal_state::reset() {
+    std::fill(sealed.begin(), sealed.end(), 0);
+    holes.clear();
+    rows_end = 0;
+    fragmented = false;
+}
+
+void llama_lsa_seal_state::unseal() {
+    std::fill(sealed.begin(), sealed.end(), 0);
+}
+
+void llama_lsa_seal_state::on_remove(const uint32_t * cells, size_t n, int64_t used_end, int64_t B, bool keep) {
+    if (B <= 0) {
+        return;
+    }
+    fragmented = fragmented || (keep && n > 0);
+    used_end = std::max<int64_t>(used_end, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const int64_t c = cells[i];
+        const int64_t p = c/B;
+        if (c >= used_end) {
+            continue;
+        }
+        fragmented = true;
+        auto & h = holes[p];
+        if (h.empty()) {
+            h.assign((size_t) B, 0);
+        }
+        h[(size_t) (c - p*B)] = 1;
+        if (p < (int64_t) sealed.size()) {
+            sealed[(size_t) p] = 1; // any write into it (a refill) re-emits it
+        }
+    }
+    // the page holding the used end and every page after it are partial (inside the window) or empty: they publish
+    // again when their last row is written, and their cells at or past the used end are free cells, not holes
+    for (int64_t p = used_end/B; p < (int64_t) sealed.size(); ++p) {
+        sealed[(size_t) p] = 0;
+    }
+    for (auto it = holes.lower_bound(used_end/B); it != holes.end(); ) {
+        for (int64_t j = std::max<int64_t>(0, used_end - it->first*B); j < B; ++j) {
+            it->second[(size_t) j] = 0;
+        }
+        if (std::find(it->second.begin(), it->second.end(), 1) == it->second.end()) {
+            it = holes.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    rows_end = std::min(rows_end, used_end);
+}
+
+void llama_lsa_seal_state::on_rebuild(int64_t B, int64_t n_pages) {
+    if (B <= 0 || n_pages <= 0) {
+        return;
+    }
+    if ((int64_t) sealed.size() < n_pages) {
+        sealed.resize((size_t) n_pages, 0);
+    }
+    const int64_t np = std::min(rows_end/B, n_pages);
+    std::fill(sealed.begin(), sealed.begin() + np, 1);
+}
+
+void llama_lsa_seal_state::on_restore(int64_t n_rows, int64_t B, int64_t n_pages) {
+    rows_end = std::max(rows_end, n_rows);
+    on_rebuild(B, n_pages);
+}
+
+bool llama_lsa_seal_state::on_restore_cells(const int32_t * pos, int64_t n) {
+    int64_t end = n;
+    while (end > 0 && pos[end - 1] < 0) {
+        --end;
+    }
+    bool frag = false;
+    for (int64_t i = 0; i < end && !frag; ++i) {
+        frag = pos[i] < 0 || (i > 0 && pos[i] < pos[i - 1]);
+    }
+    const bool was = fragmented;
+    fragmented = fragmented || frag;
+    return fragmented != was;
+}
+
+bool llama_lsa_elig_fused_ok(int shmode, int64_t T) {
+    return shmode != 0 || T <= 1;
+}
+
+bool llama_lsa_seal_state::ids(const int64_t * rows, int64_t n, int64_t B, int64_t n_blocks, int32_t * blk) {
+    const bool had = !holes.empty();
+    if ((int64_t) sealed.size() < n_blocks) {
+        sealed.resize((size_t) n_blocks, 0);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t r = std::max<int64_t>(rows[i], 0);
+        rows_end = std::max(rows_end, r + 1);
+        auto it = holes.find(r/B);
+        if (it != holes.end()) {
+            it->second[(size_t) (r % B)] = 0;
+            if (std::find(it->second.begin(), it->second.end(), 1) == it->second.end()) {
+                holes.erase(it); // its last hole is written now; the page is sealed, so this ubatch re-emits it
+            }
+        }
+    }
+    if (blk) {
+        llama_lsa_seal_ids(rows, n, B, n_blocks, sealed.data(), blk);
+    }
+    return had != !holes.empty();
+}
+
 void llama_lsa_set_q_blk(ggml_tensor * q_blk, const ggml_tensor * rows_i64, int64_t n_blocks) {
     if (!q_blk || !q_blk->buffer || !rows_i64 || !rows_i64->buffer) {
         return;
@@ -2457,6 +2744,30 @@ void llama_lsa_set_q_blk(ggml_tensor * q_blk, const ggml_tensor * rows_i64, int6
     std::vector<int32_t> blk(n);
     for (int64_t i = 0; i < n; ++i) {
         blk[i] = (int32_t) std::min<int64_t>(std::max<int64_t>(rows[i], 0)/B, last);
+    }
+    // LLAMA_LSA_PAGE_SEAL=0 (default on, off with LLAMA_DEFAULTS=legacy): summarize every touched page
+    static const bool seal_on = lsa_env_i64("LLAMA_LSA_PAGE_SEAL", ggml_defaults_legacy() ? 0 : 1) != 0;
+    if (cfg.page_sum) {
+        // write-on-seal: a page is summarized when this ubatch writes its last row (the writer runs after the whole
+        // ubatch's index store) or when it was summarized before (rollback, cell reuse, restore). Other pages are
+        // partial and lie in the always-kept window, so their summary is never read before they seal: id -1.
+        // One state per stream: every layer's writer reads the same ids. Without write-on-seal every touched page is
+        // written; the state still tracks the refilled holes and the written rows.
+        const bool seal = cfg.window >= B && seal_on;
+        auto & s = lsa_idx();
+        std::lock_guard<std::mutex> lock(s.mtx);
+        bool psum = false;
+        for (const auto & it : s.e) {
+            if (it.second.psum) {
+                psum = true;
+                break;
+            }
+        }
+        // a refill clears holes but never the sticky fragmented flag, so the route does not change here
+        if (psum && s.psum_seal.ids(rows.data(), n, B, n_blocks, seal ? blk.data() : nullptr) && llama_lsa_idx_trace()) {
+            LLAMA_LOG_WARN("%s: [lsa-trace] page summaries %s\n", __func__,
+                    s.psum_seal.has_holes() ? "hold removed cells" : "refilled (dense while fragmented)");
+        }
     }
     ggml_backend_tensor_set(q_blk, blk.data(), 0, n*sizeof(int32_t));
 }

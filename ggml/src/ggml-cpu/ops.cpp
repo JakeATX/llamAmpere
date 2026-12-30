@@ -2,6 +2,7 @@
 #include "ggml-inksj.h" // INKKV candidate A K-domain flag
 #include "ggml-inkrel.h"
 #include "../ggml-sjkvarn-fp32.h"
+#include "../ggml-lsa-page.h"
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
@@ -9263,12 +9264,226 @@ void ggml_compute_forward_top_k(
     }
 }
 
+// page scores of rows [r0, r1) of q (src 0, F32 [d, T]) against the packed page summaries ps: out[r*nbs + b]
+static void lsa_page_scores(const ggml_tensor * op, const ggml_tensor * ps, int64_t nbs, int64_t r0, int64_t r1, float * out) {
+    const ggml_tensor * q = op->src[0];
+    const int64_t d    = q->ne[0];
+    const int     bits = ggml_get_op_params_i32(op, GGML_LSA_PAGE_P_BITS);
+    const float   tau  = ggml_get_op_params_f32(op, 6);
+    const int     fmt  = ggml_get_op_params_i32(op, GGML_LSA_PAGE_P_SUB);
+    const bool    sub8 = fmt == GGML_LSA_SUB8_N;
+    const bool    box  = ggml_lsa_sub_box(fmt);
+    std::vector<int8_t> q8(d);
+    std::vector<float>  c0(box ? (r1 - r0)*nbs : 0), c1(c0.size());
+    for (int64_t r = r0; r < r1; ++r) {
+        const float f = ggml_lsa_page_quant_q((const float *) ((const char *) q->data + r*q->nb[1]), d, bits, tau, q8.data());
+        for (int64_t b = 0; b < nbs; ++b) {
+            const uint32_t * w = (const uint32_t *) ((const char *) ps->data + b*ps->nb[1]);
+            if (box) {
+                ggml_lsa_sub_channels_ref(w, q8.data(), f, fmt, &c0[(r - r0)*nbs + b], &c1[(r - r0)*nbs + b]);
+                continue;
+            }
+            out[r*nbs + b] = (float) (sub8 ? ggml_lsa_sub8_dot_ref(w, q8.data()) : ggml_lsa_page_dot_ref(w, q8.data(), d, bits))*f;
+        }
+    }
+    if (box && r1 > r0) {
+        // z-max fusion: select / rerank with the op's eligibility and shared mode; score: positions optional, shared
+        // mode 0 or 1 (param 4, ggml_lsa_sub_score)
+        const bool score = ggml_get_op_params_i32(op, 5) == GGML_LSA_PAGE_MODE_SCORE;
+        const bool el    = !score || (op->src[1] && op->src[2]);
+        const int  B     = ggml_get_op_params_i32(op, 0);
+        const float * cpos = el ? (const float *) op->src[1]->data : nullptr;
+        const float * qpos = el ? (const float *) op->src[2]->data + r0 : nullptr;
+        const int64_t cps  = el && ggml_nelements(op->src[1]) == nbs ? 1 : B;
+        ggml_lsa_zmax_ref(c0.data(), c1.data(), nbs, r1 - r0, cpos, cps, qpos, B, ggml_get_op_params_i32(op, 1),
+                ggml_get_op_params_i32(op, 2), ggml_get_op_params_i32(op, 4), out + r0*nbs);
+    }
+}
+
+// top-k pick of the block select op (shared 0/1/2, window/sink rule, optional gate, ties to the lower index) from
+// precomputed scores all[T][nbs]; out[T][nbs] 0/1
+static void lsa_pick_ref(const float * all, int64_t nbs, int64_t T, const float * cpos, int64_t cps, const float * qpos,
+        int B, int window, int sinks, int kb, int shared, const float * gate, int64_t gate_ld, int gate_div, float * out) {
+    std::vector<float> lse(T, -INFINITY), s(nbs);
+    if (shared == 2 && T > 1) {
+        for (int64_t r = 0; r < T; ++r) {
+            float mx = -INFINITY;
+            for (int64_t b = 0; b < nbs; ++b) {
+                mx = std::max(mx, all[r*nbs + b]);
+            }
+            float sum = 0.0f;
+            if (mx != -INFINITY) {
+                for (int64_t b = 0; b < nbs; ++b) {
+                    sum += expf(all[r*nbs + b] - mx);
+                }
+            }
+            lse[r] = mx == -INFINITY ? -INFINITY : mx + logf(sum);
+        }
+    }
+    std::vector<int32_t> cand;
+    for (int64_t t = 0; t < T; ++t) {
+        cand.clear();
+        for (int64_t b = 0; b < nbs; ++b) {
+            const float p = cpos[b*cps];
+            const bool inwin = (p - qpos[t]) + ((float) window - 0.5f) > 0.0f;
+            const bool insnk = -p + ((float) (sinks - B) + 0.5f) > 0.0f;
+            const bool gated = gate && gate[t*gate_ld + b/gate_div] <= 0.5f;
+            if (inwin || insnk || gated) {
+                continue;
+            }
+            float v = all[t*nbs + b];
+            if (shared == 2 && T > 1) {
+                v = -INFINITY;
+                for (int64_t r = 0; r < T; ++r) {
+                    if (lse[r] != -INFINITY) {
+                        v = std::max(v, all[r*nbs + b] - lse[r]);
+                    }
+                }
+            } else if (shared && T > 1) {
+                v = 0.0f;
+                for (int64_t r = 0; r < T; ++r) {
+                    v += all[r*nbs + b];
+                }
+            }
+            s[b] = v;
+            cand.push_back((int32_t) b);
+        }
+        const int64_t k = std::min<int64_t>(kb, (int64_t) cand.size());
+        auto better = [&](int32_t x, int32_t y) { return s[x] > s[y] || (s[x] == s[y] && x < y); };
+        if (k < (int64_t) cand.size()) {
+            std::nth_element(cand.begin(), cand.begin() + k, cand.end(), better);
+        }
+        std::fill(out + t*nbs, out + (t + 1)*nbs, 0.0f);
+        for (int64_t i = 0; i < k; ++i) {
+            out[t*nbs + cand[i]] = 1.0f;
+        }
+    }
+}
+
+// logsumexp over the B cells of page b of tau*(q . Q8_0 index row) + mask; block dot = scale * sum(q*int8), summed
+// over the 32-channel blocks in order (the CUDA kernel's order, other float rounding)
+static float lsa_q8_page_lse_ref(const ggml_tensor * idx, const float * q, const ggml_tensor * mask, int64_t t, int64_t b,
+        int64_t B, float tau) {
+    const int64_t d = idx->ne[0];
+    float mx = -INFINITY;
+    std::vector<float> x(B);
+    for (int64_t c = 0; c < B; ++c) {
+        const int64_t cell = b*B + c;
+        const block_q8_0 * row = (const block_q8_0 *) ((const char *) idx->data + cell*idx->nb[1]);
+        float acc = 0.0f;
+        for (int64_t j = 0; j < d/QK8_0; ++j) {
+            float p = 0.0f;
+            for (int i = 0; i < QK8_0; ++i) {
+                p += q[j*QK8_0 + i]*(float) row[j].qs[i];
+            }
+            acc += GGML_CPU_FP16_TO_FP32(row[j].d)*p;
+        }
+        float m = 0.0f;
+        if (mask) {
+            const char * mr = (const char *) mask->data + t*mask->nb[1];
+            m = mask->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mr)[cell]) : ((const float *) mr)[cell];
+        }
+        x[c] = tau*acc + m;
+        mx = std::max(mx, x[c]);
+    }
+    if (mx == -INFINITY) {
+        return -INFINITY;
+    }
+    float sum = 0.0f;
+    for (int64_t c = 0; c < B; ++c) {
+        sum += expf(x[c] - mx);
+    }
+    return mx + logf(sum);
+}
+
+// GGML_LSA_PAGE_MODE_RERANK (ggml_lsa_sub_rerank): reference, one thread
+static void ggml_compute_forward_lsa_page_rerank(const ggml_compute_params * params, ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+    const ggml_tensor * q = dst->src[0];
+    const int64_t nbs = dst->ne[0];
+    const int64_t T   = q->ne[1];
+    const int32_t B      = ggml_get_op_params_i32(dst, 0);
+    const int32_t window = ggml_get_op_params_i32(dst, 1);
+    const int32_t sinks  = ggml_get_op_params_i32(dst, 2);
+    const int32_t kb     = ggml_get_op_params_i32(dst, 3);
+    const int32_t shared = ggml_get_op_params_i32(dst, 4);
+    const float   tau    = ggml_get_op_params_f32(dst, 6);
+    const int32_t mult   = std::max(1, ggml_get_op_params_i32(dst, 7));
+    const float * cpos = (const float *) dst->src[1]->data;
+    const float * qpos = (const float *) dst->src[2]->data;
+    const int64_t cps  = ggml_nelements(dst->src[1]) == nbs ? 1 : B;
+    std::vector<float> sc(T*nbs), m1(T*nbs), lse(T*nbs, -INFINITY);
+    lsa_page_scores(dst, dst->src[5], nbs, 0, T, sc.data());
+    lsa_pick_ref(sc.data(), nbs, T, cpos, cps, qpos, B, window, sinks, (int) std::min<int64_t>(INT32_MAX, (int64_t) mult*kb),
+            shared, nullptr, 0, 1, m1.data());
+    for (int64_t b = 0; b < nbs; ++b) {
+        bool any = false;
+        for (int64_t t = 0; t < T && !any; ++t) {
+            any = m1[t*nbs + b] > 0.5f;
+        }
+        for (int64_t t = 0; any && t < T; ++t) {
+            lse[t*nbs + b] = lsa_q8_page_lse_ref(dst->src[6], (const float *) ((const char *) q->data + t*q->nb[1]), dst->src[3],
+                    t, b, B, tau);
+        }
+    }
+    lsa_pick_ref(lse.data(), nbs, T, cpos, cps, qpos, B, window, sinks, kb, shared, m1.data(), nbs, 1, (float *) dst->data);
+}
+
+// LLAMA_LSA_PAGE_SUM writer and score modes of GGML_OP_LSA_BLOCK_SELECT (ggml-lsa-page.h)
+static void ggml_compute_forward_lsa_page(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    if (ggml_get_op_params_i32(dst, 5) == GGML_LSA_PAGE_MODE_SCORE) {
+        const int64_t T = a->ne[1];
+        if (T > 1 && ggml_get_op_params_i32(dst, 4) == 1 && ggml_lsa_sub_box(ggml_get_op_params_i32(dst, GGML_LSA_PAGE_P_SUB))) {
+            if (params->ith == 0) { // shared z-max: one score from all rows
+                lsa_page_scores(dst, dst->src[5], dst->ne[0], 0, T, (float *) dst->data);
+            }
+            return;
+        }
+        const int64_t per = (T + params->nth - 1)/params->nth;
+        const int64_t r0 = std::min<int64_t>(T, params->ith*per), r1 = std::min<int64_t>(T, r0 + per);
+        lsa_page_scores(dst, dst->src[5], dst->ne[0], r0, r1, (float *) dst->data);
+        return;
+    }
+    const ggml_tensor * ids = dst->src[1];
+    const int     bits = ggml_get_op_params_i32(dst, GGML_LSA_PAGE_P_BITS);
+    const int64_t B    = ggml_get_op_params_i32(dst, 0);
+    const int64_t n    = ids ? ids->ne[0] : ggml_get_op_params_i32(dst, GGML_LSA_PAGE_P_NFULL);
+    const int32_t * id = ids ? (const int32_t *) ids->data : nullptr;
+    for (int64_t i = params->ith; i < n; i += params->nth) {
+        const int64_t page = id ? id[i] : i;
+        bool dup = false;
+        for (int64_t j = 0; id && j < i && !dup; ++j) {
+            dup = id[j] == id[i];
+        }
+        if (dup || page < 0 || page >= dst->ne[1]) {
+            continue;
+        }
+        uint32_t * w = (uint32_t *) ((char *) dst->data + page*dst->nb[1]);
+        if (const int fmt = ggml_get_op_params_i32(dst, GGML_LSA_PAGE_P_SUB); ggml_lsa_sub_words(fmt) > 0) {
+            ggml_lsa_sub_build_ref((const uint8_t *) a->data, a->nb[1], (int) a->type, page, fmt, w);
+        } else {
+            ggml_lsa_page_build_ref((const uint8_t *) a->data, a->nb[1], (int) a->type, a->ne[0], B, page, bits, w);
+        }
+    }
+}
+
 // ggml_compute_forward_lsa_block_select (fork, LSA block pick; see ggml.h). Rows are split over the threads.
 
 void ggml_compute_forward_lsa_block_select(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
 
+    if (ggml_get_op_params_i32(dst, 5) == GGML_LSA_PAGE_MODE_SCORE || ggml_get_op_params_i32(dst, 5) == GGML_LSA_PAGE_MODE_WRITE) {
+        ggml_compute_forward_lsa_page(params, dst);
+        return;
+    }
+    if (ggml_get_op_params_i32(dst, 5) == GGML_LSA_PAGE_MODE_RERANK) {
+        ggml_compute_forward_lsa_page_rerank(params, dst);
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const float * S    = (const float *) src0->data;
     const float * cpos = (const float *) dst->src[1]->data;
@@ -9283,6 +9498,7 @@ void ggml_compute_forward_lsa_block_select(
     const bool    sumq   = smode == 2;
     const float   tau    = ggml_get_op_params_f32(dst, 6);
     const int32_t sum_mode = sumq ? ggml_get_op_params_i32(dst, 8) : 0;
+    const bool    page     = sumq && sum_mode == GGML_LSA_PAGE_SUM_MODE;
     const ggml_tensor * smx = dst->src[5];
     const ggml_tensor * smn = dst->src[6];
     const ggml_tensor * mask = dst->src[3];
@@ -9292,6 +9508,7 @@ void ggml_compute_forward_lsa_block_select(
     const int64_t T   = src0->ne[1];
     const int64_t n_kv = src0->ne[0];
     const int32_t slice_u = ggml_get_op_params_i32(dst, 13); // > 0: slice-local quota pick (LLAMA_LSA_SLICE)
+    const int64_t cps = ggml_nelements(dst->src[1]) == nbs ? 1 : B; // compact positions: one per block
 
     // LLAMA_LSA_RESIDENT_STICKY test mode (param 12 = 1): src 7 = I32 record -> slot table, src 8 = SJ-KVaRN desc;
     // a unit gains bonus x (share of its two end cells whose record has a slot). The CPU has no card slots, so outside
@@ -9320,8 +9537,17 @@ void ggml_compute_forward_lsa_block_select(
         return stk_bonus*share;
     };
 
+    // packed page summaries: every row's page scores first (shared modes read all rows)
+    std::vector<float> page_s;
+    if (page) {
+        page_s.resize(T*nbs);
+        lsa_page_scores(dst, smx, nbs, 0, T, page_s.data());
+    }
     // cells: block score = logsumexp(tau*s + mask) over the block's cells
     auto block_score0 = [&](int64_t r, int64_t b) -> float {
+        if (page) {
+            return page_s[r*nbs + b];
+        }
         if (sumq) {
             // summaries: q = S [d, T]; same channel order as the CUDA kernel (pairs of channels)
             const int64_t d = src0->ne[0];
@@ -9417,7 +9643,7 @@ void ggml_compute_forward_lsa_block_select(
         }
         cand.clear();
         for (int64_t b = 0; b < nbs; ++b) {
-            const float p = cpos[b*B];
+            const float p = cpos[b*cps];
             const bool inwin = (p - qpos[t]) + ((float) window - 0.5f) > 0.0f;
             const bool insnk = -p + ((float) (sinks - B) + 0.5f) > 0.0f;
             const bool gated = gate && ((const float *) gate->data)[t*gate->ne[0] + b/gate_div] <= 0.5f;
@@ -15482,6 +15708,15 @@ void ggml_compute_forward_lsa_unit_lse(
                 if (k->type == GGML_TYPE_F16) {
                     for (int64_t i = 0; i < d; ++i) {
                         acc += GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) kc)[i])*qt[i];
+                    }
+                } else if (k->type == GGML_TYPE_Q8_0) { // per 32-channel block: scale * sum(q*int8), as the CUDA kernel
+                    const block_q8_0 * kb = (const block_q8_0 *) kc;
+                    for (int64_t j = 0; j < d/QK8_0; ++j) {
+                        float p = 0.0f;
+                        for (int i = 0; i < QK8_0; ++i) {
+                            p += qt[j*QK8_0 + i]*(float) kb[j].qs[i];
+                        }
+                        acc += GGML_CPU_FP16_TO_FP32(kb[j].d)*p;
                     }
                 } else {
                     for (int64_t i = 0; i < d; ++i) {

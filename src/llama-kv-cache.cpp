@@ -4470,6 +4470,7 @@ void llama_kv_cache::clear(bool data) {
             llama_inklsa_reset_valid(ks.data(), ks.size());
         }
     }
+    lsa_seal_reset(-1);
 
     shared_mirror_mark_all();
     if (other && shared_mirror_slot >= 0) {
@@ -4699,9 +4700,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             return on;
         }();
         const uint32_t strm = seq_to_stream[seq_id];
+        const bool lsa_seal = !in_prepare && llama_lsa_cfg().page_sum;
+        std::vector<uint32_t> emptied;
         auto on_empty = [&](uint32_t i) {
             if (!in_prepare) {
                 invalidate_idx_ring_cell(strm, i);
+            }
+            if (lsa_seal) {
+                emptied.push_back(i);
             }
         };
         if (bookkeep_kv) {
@@ -4712,6 +4718,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(strm, p1) : cells.size();
             new_head = cells.seq_rm_scan(seq_id, p0, p1, i_beg, i_end, on_empty);
         }
+        lsa_seal_removed(strm, emptied);
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -4724,6 +4731,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             auto & head  = v_heads[s];
 
             uint32_t new_head = cells.size();
+            const bool lsa_seal = !in_prepare && llama_lsa_cfg().page_sum;
+            std::vector<uint32_t> emptied;
 
             const uint32_t i_beg = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(s, p0) : 0; // fork: SJ-KVaRN, see above
             const uint32_t i_end = sj_kvarn.enabled() && !sj_kvarn_swa ? sj_kvarn_cell_of(s, p1) : cells.size();
@@ -4737,12 +4746,16 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                     if (!in_prepare) {
                         invalidate_idx_ring_cell(s, i);
                     }
+                    if (lsa_seal) {
+                        emptied.push_back(i);
+                    }
                 }
 
                 if (new_head == cells.size()) {
                     new_head = i;
                 }
             }
+            lsa_seal_removed(s, emptied);
 
             // If we freed up a slot, set head to it so searching can start there.
             if (new_head != cells.size() && new_head < head) {
@@ -4790,6 +4803,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 }
             }
             llama_inklsa_reset_valid_stream(ks.data(), ks.size(), (int32_t) s);
+            if (!in_prepare) {
+                lsa_seal_reset((int32_t) s);
+            }
         }
     }
 
@@ -5027,6 +5043,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     }
 
     const uint32_t keep_strm = seq_to_stream[seq_id];
+    const bool lsa_seal = !in_prepare && llama_lsa_cfg().page_sum;
     for (uint32_t s = 0; s < n_stream; ++s) {
         if (s == keep_strm) {
             continue;
@@ -5039,20 +5056,32 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
         if (s < sj_kvarn_st.size()) {
             sj_kvarn_reset_stream(s);
         }
+        if (lsa_seal) {
+            lsa_seal_reset((int32_t) s);
+        }
     }
 
     auto & cells = v_cells[keep_strm];
     auto & head  = v_heads[keep_strm];
 
     uint32_t new_head = cells.size();
+    std::vector<uint32_t> emptied;
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.seq_keep(i, seq_id)) {
             invalidate_idx_ring_cell(keep_strm, i);
+            if (lsa_seal) {
+                emptied.push_back(i);
+            }
             if (new_head == cells.size()) {
                 new_head = i;
             }
         }
+    }
+    if (lsa_seal && cells.get_used() == 0) {
+        lsa_seal_reset((int32_t) keep_strm);
+    } else {
+        lsa_seal_removed(keep_strm, emptied, /*keep =*/ true);
     }
 
     // If we freed up a slot, set head to it so searching can start there.
@@ -12925,6 +12954,7 @@ const slot_info_vec_t *   sinfos_in) {
         if (sinfos_out) {
             (*sinfos_out)[strm] = sinfo;
         }
+        lsa_seal_restored(strm);
     }
 
     // one sequence: the mirrored cache restored cells for it, so this cache must have restored some as well
@@ -14467,6 +14497,52 @@ bool llama_kv_cache::lsa_idx_restored(llama_seq_id seq_id, uint32_t strm, uint32
         }
     }
     return kept != 0;
+}
+
+// the LSA store of KV stream s: its own with LLAMA_LSA_MULTI, else the single store when the cache has one stream.
+// Without LLAMA_LSA_MULTI several KV streams share one store and no cell index of one stream describes it: -2, skip.
+static int32_t lsa_seal_stream(uint32_t s, uint32_t n_stream) {
+    if (llama_lsa_cfg().multi) {
+        return (int32_t) s;
+    }
+    return n_stream == 1 ? -1 : -2;
+}
+
+void llama_kv_cache::lsa_seal_removed(uint32_t s, const std::vector<uint32_t> & cells, bool keep) const {
+    const int32_t strm = lsa_seal_stream(s, n_stream);
+    if (cells.empty() || strm == -2 || !llama_lsa_cfg().page_sum) {
+        return;
+    }
+    llama_lsa_ctx_scope lsa_ctx(this);
+    const std::vector<const ggml_tensor *> ks = lsa_k_tensors();
+    llama_lsa_idx_removed(ks.data(), ks.size(), cells.data(), cells.size(), (int64_t) v_cells[s].used_max_p1(), strm, keep);
+}
+
+void llama_kv_cache::lsa_seal_reset(int32_t s) const {
+    const int32_t strm = s < 0 ? -1 : lsa_seal_stream((uint32_t) s, n_stream);
+    if (strm == -2 || !llama_lsa_cfg().page_sum) {
+        return;
+    }
+    llama_lsa_ctx_scope lsa_ctx(this);
+    const std::vector<const ggml_tensor *> ks = lsa_k_tensors();
+    llama_lsa_idx_reset(ks.data(), ks.size(), strm);
+}
+
+// a restore puts cells back in the saved order (packed, or at the saved indices) and may leave holes or a page whose
+// first cell no longer holds its oldest position: the stream is fragmented then (llama_lsa_seal_state::on_restore_cells)
+void llama_kv_cache::lsa_seal_restored(uint32_t s) const {
+    const int32_t strm = lsa_seal_stream(s, n_stream);
+    if (strm == -2 || !llama_lsa_cfg().page_sum) {
+        return;
+    }
+    const auto & cells = v_cells[s];
+    std::vector<llama_pos> pos(cells.used_max_p1());
+    for (uint32_t i = 0; i < (uint32_t) pos.size(); ++i) {
+        pos[i] = cells.is_empty(i) ? -1 : cells.pos_get(i);
+    }
+    llama_lsa_ctx_scope lsa_ctx(this);
+    const std::vector<const ggml_tensor *> ks = lsa_k_tensors();
+    llama_lsa_idx_restored(ks.data(), ks.size(), pos.data(), (int64_t) pos.size(), strm);
 }
 
 void llama_kv_cache::lsa_idx_forget() const {
