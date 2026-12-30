@@ -2632,7 +2632,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
 
 #if defined(TURING_MMA_AVAILABLE)
-        if constexpr (cols_per_warp == 8) {
+        if constexpr (std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
+            // [VACC32] FP32 value sums: thread column as for KQ_C (8 columns: l%2, 16: (l/2)%2)
+#pragma unroll
+            for (int i = 0; i < DV/16; ++i) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    VKQ_C[i].x[l] *= KQ_max_scale[(cols_per_warp == 8 ? l : l/2) % cols_per_thread];
+                }
+            }
+        } else if constexpr (cols_per_warp == 8) {
             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[cols_per_thread - 1]);
 #pragma unroll
             for (int i = 0; i < DV/T_C_VKQ::I; ++i) {
@@ -3063,7 +3072,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup,
     ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool output_partial = false,
     bool preserve_cand = ggml_cuda_fattn_mma_cand_pair(type_K, type_V), bool compact_q5g6 = false, bool early_v = false, bool skip_masked_body = false, bool use_kv_rows = false,
-    bool tile_rot = false>
+    bool tile_rot = false, bool vacc32 = false>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -3109,10 +3118,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     using     T_C_KQ    = typename mma_tile_sizes<tile_key, ncols>::T_C_KQ;
     using     T_A_VKQ   = typename mma_tile_sizes<tile_key, ncols>::T_A_VKQ;
     using     T_B_VKQ   = typename mma_tile_sizes<tile_key, ncols>::T_B_VKQ;
-    using     T_C_VKQ   = typename mma_tile_sizes<tile_key, ncols>::T_C_VKQ;
+    using T_C_VKQ_def   = typename mma_tile_sizes<tile_key, ncols>::T_C_VKQ;
+#if defined(TURING_MMA_AVAILABLE)
+    // [VACC32] same A/B tiles, FP32 accumulator (mma f32.f16.f16.f32); vacc32 = false leaves the FP16 tile
+    using T_C_VKQ = std::conditional_t<vacc32, std::conditional_t<T_B_KQ::I == 8, tile<16, 8, float>, tile<16, 16, float>>, T_C_VKQ_def>;
+#else
+    using T_C_VKQ = T_C_VKQ_def;
+#endif
 #if defined(AMPERE_MMA_AVAILABLE)
     static_assert(!preserve_cand || T_B_KQ::I == (ncols == 8 ? 8 : 16), "CAND B tile width");
-    static_assert(!preserve_cand || T_C_VKQ::J == (ncols == 8 ? 4 : 8), "CAND VKQ tile width");
+    static_assert(!preserve_cand || T_C_VKQ_def::J == (ncols == 8 ? 4 : 8), "CAND VKQ tile width");
 #endif
 
     constexpr int  cols_per_warp   = T_B_KQ::I;
@@ -3172,7 +3187,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     T_B_KQ    Q_B[(Q_in_reg ? DKQ/(2*T_B_KQ::J) : 1)];
 #if defined(TURING_MMA_AVAILABLE)
-    T_C_VKQ VKQ_C[cols_per_warp == 8 ? DV/T_C_VKQ::I : DV/(2*T_C_VKQ::J)];
+    T_C_VKQ VKQ_C[cols_per_warp == 8 ? DV/T_C_VKQ::I : (vacc32 ? DV/T_C_VKQ::J : DV/(2*T_C_VKQ::J))];
 #elif defined(AMD_WMMA_256B_AVAILABLE)
     T_C_VKQ VKQ_C[DV % 32 != 0       ? DV/T_C_VKQ::J : DV/(2*T_C_VKQ::J)];
 #elif defined(AMD_MFMA_AVAILABLE)
@@ -3483,7 +3498,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
 
 #if defined(TURING_MMA_AVAILABLE)
-        if constexpr (cols_per_warp == 8) {
+        if constexpr (std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
+            // [VACC32] FP32 value sums: thread column as for KQ_C (8 columns: l%2, 16: (l/2)%2)
+#pragma unroll
+            for (int i = 0; i < DV/16; ++i) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    VKQ_C[i].x[l] *= KQ_max_scale[(cols_per_warp == 8 ? l : l/2) % cols_per_thread];
+                }
+            }
+        } else if constexpr (cols_per_warp == 8) {
             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[cols_per_thread - 1]);
 #pragma unroll
             for (int i = 0; i < DV/T_C_VKQ::I; ++i) {
@@ -3546,15 +3570,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     static_assert((DV/2) % nbatch_combine == 0, "bad nbatch_combine");
 
     if constexpr (cols_per_warp == 8) {
-        const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ::J)) / T_C_VKQ::J; // jc combine write meta offset
-        const int jc_cwm = threadIdx.y*(2*T_C_VKQ::J) + 2*T_C_VKQ::get_j(-1) + jc_cwmo; // jc combine write meta
+        const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ_def::J)) / T_C_VKQ_def::J; // jc combine write meta offset
+        const int jc_cwm = threadIdx.y*(2*T_C_VKQ_def::J) + 2*T_C_VKQ_def::get_j(-1) + jc_cwmo; // jc combine write meta
         const float2 KQ_cmr = make_float2(KQ_max[jc_cwmo], KQ_rowsum[jc_cwmo]); // KQ combine max rowsum
 
         if constexpr (swz) {
             __syncthreads();
         }
 
-        if (((!needs_fixup && !is_fixup) || np > 1) && threadIdx.x < 2*T_C_VKQ::J) {
+        if (((!needs_fixup && !is_fixup) || np > 1) && threadIdx.x < 2*T_C_VKQ_def::J) {
             // Use the 16 bytes of padding in each row to store the meta data: KQ max, KQ rowsum, KQ max scale.
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
         }
@@ -3577,7 +3601,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         // KQ_cmr = KQ combine max rowsum
         // Use the 16 bytes of padding in each Q column to store the meta data: KQ max, KQ rowsum, KQ max scale.
 #if defined(TURING_MMA_AVAILABLE)
-        const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(threadIdx.x % 4);
+        const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ_def::get_i(threadIdx.x % 4);
         const float2 KQ_cmr = make_float2(KQ_max[threadIdx.x % cols_per_thread], KQ_rowsum[threadIdx.x % cols_per_thread]);
         const bool thread_should_write = threadIdx.x % 4 < cols_per_thread;
 #elif defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
@@ -3693,7 +3717,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
 #pragma unroll
     for (int k00 = 0; k00 < DV/2; k00 += nbatch_combine) {
-        if constexpr (cols_per_warp == 8) {
+        if constexpr (cols_per_warp == 8 && std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>) {
+            // [VACC32] 16 (D) x 8 (query) FP32 tiles, written transposed as FP16
+            half * tile_Q_h = (half *) tile_Q;
+#pragma unroll
+            for (int k1 = 0; k1 < nbatch_combine; k1 += 8) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const int j = threadIdx.y*cols_per_warp + T_C_VKQ::get_j(l);
+                    const int k = 2*k1 + T_C_VKQ::get_i(l);
+
+                    tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/8].x[l];
+                }
+            }
+        } else if constexpr (cols_per_warp == 8) {
             static_assert(std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>, "bad VKQ type");
             const int jc_cwd = threadIdx.y*T_B_KQ::I + T_B_KQ::get_i(-1); // jc combine write data
 #pragma unroll
@@ -3882,7 +3919,7 @@ static inline void ggml_cuda_fa_sparse_g16_note(const char * site, const int g16
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse,
     ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool output_partial = false,
     bool preserve_cand = ggml_cuda_fattn_mma_cand_pair(type_K, type_V), bool compact_q5g6 = false, bool early_v = false, bool skip_masked_body = false, bool use_kv_rows = false,
-    bool tile_rot = false>
+    bool tile_rot = false, bool vacc32 = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads<preserve_cand>(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy<preserve_cand>(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const char * Q_ptr,
@@ -4074,14 +4111,14 @@ static __global__ void flash_attn_ext_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_K, type_V, output_partial, preserve_cand, compact_q5g6, early_v, skip_masked_body, use_kv_rows, tile_rot>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_K, type_V, output_partial, preserve_cand, compact_q5g6, early_v, skip_masked_body, use_kv_rows, tile_rot, vacc32>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta_tile, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, n_valid_rows, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa,
                  kb0_rot, kb0_rot + kb0_stop - kb0_start, kv,
                  live_bits_all ? live_bits_all + int64_t((sequence % ne33)*iter_j + jt)*live_words : nullptr, kb0_max);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_K, type_V, output_partial, preserve_cand, compact_q5g6, early_v, skip_masked_body, use_kv_rows, tile_rot>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_K, type_V, output_partial, preserve_cand, compact_q5g6, early_v, skip_masked_body, use_kv_rows, tile_rot, vacc32>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta_tile, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, n_valid_rows, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa,
                  kb0_rot, kb0_rot + kb0_stop - kb0_start, kv,
@@ -4141,7 +4178,7 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_K, type_V, output_partial, preserve_cand, compact_q5g6, early_v, skip_masked_body, use_kv_rows, tile_rot>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, type_K, type_V, output_partial, preserve_cand, compact_q5g6, early_v, skip_masked_body, use_kv_rows, tile_rot, vacc32>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta_tile, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, n_valid_rows, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa,
          kb0_rot, kb0_rot + kb0_stop - kb0_start, kv,
@@ -4178,6 +4215,22 @@ static inline bool ggml_cuda_fa_tilerot_enabled() {
     }();
     return on;
 }
+
+// [VACC32] GGML_CUDA_FA_VACC32=1: the F16 K/V prompt kernel keeps its value sums V.P in FP32 instead of FP16
+// (an FP16 sum over all keys drops small terms once it is large). 0 or unset: the FP16 kernel. The FP32 kernels are
+// separate instantiations (fattn-mma-vacc32.cuh), NVIDIA Turing and newer, no logit softcap.
+static inline bool ggml_cuda_fa_vacc32() {
+    static const bool v = [] { const char * e = getenv("GGML_CUDA_FA_VACC32"); return e && atoi(e) != 0; }();
+    return v;
+}
+
+static constexpr bool ggml_cuda_fattn_vacc32_shape(const int DKQ, const int DV, const int ncols, const bool output_partial) {
+    return DKQ == DV && (DKQ == 64 || DKQ == 80 || DKQ == 96 || DKQ == 112 || DKQ == 128 || DKQ == 256) &&
+        (!output_partial || (DKQ == 256 && ncols == 64));
+}
+
+template <int DKQ, int DV, int ncols1, int ncols2, bool output_partial>
+fattn_kernel_t ggml_cuda_fattn_vacc32_kernel(bool use_sparse, bool use_kv_rows);
 
 template <int DKQ, int DV, int ncols1, int ncols2, bool output_partial, bool preserve_cand = false>
 static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
@@ -4330,6 +4383,20 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(
             raise_smem(tilerot_kernel, max_smem_raised[id]);
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (!preserve_cand && ggml_cuda_fattn_vacc32_shape(DKQ, DV, ncols, output_partial)) {
+        if (logit_softcap == 0.0f && ggml_cuda_fa_vacc32() && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) {
+            fattn_kernel = ggml_cuda_fattn_vacc32_kernel<DKQ, DV, ncols1, ncols2, output_partial>(use_sparse, has_kv_rows && !use_sparse);
+            static std::atomic<size_t> max_smem_raised[3][GGML_CUDA_MAX_DEVICES];
+            raise_smem(fattn_kernel, max_smem_raised[use_sparse ? 2 : has_kv_rows ? 1 : 0][id]);
+            static std::atomic<bool> noted;
+            if (!noted.exchange(true)) {
+                GGML_LOG_WARN("[VACC32] flash attention: FP32 value sums for F16 K/V (D=%d, %d query columns)\n", DKQ, ncols);
+            }
+        }
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     launch_fattn<DV, ncols1, ncols2>
