@@ -53,6 +53,8 @@ constexpr int COL_STRIDE_H      = DH + 4;
 constexpr int SLOT_FLOATS_H     = NG * (NCOLS2 * COL_STRIDE_H + 2 * NCOLS2);
 constexpr size_t SLOT_BYTES_H   = SLOT_FLOATS_H * sizeof(float);
 constexpr size_t Q_WARP_BYTES_H = NG * NTC_E * WARP_SIZE * sizeof(uint2); // 4096 B/warp (optional SMEM qp cache)
+static_assert(2 * STRIP_BYTES + META_BYTES == GGML_LSA_STRIP_HEAD_BYTES && RMETA_BYTES == GGML_QSA_META_HEAD_BYTES,
+              "SPARSE reads resident strip slots and card meta with the stage and RMETA byte images");
 
 typedef tile<16, 8, half2> T_A;
 typedef tile< 8, 8, half2> T_B;
@@ -130,7 +132,11 @@ static __device__ __forceinline__ void cp_async_wait_group() {
 //   -1 = packed GQA-32 basis128 node (grid.z = ne12 * 2; blockIdx.z & 1 picks half 0 or 1)
 //    0 = split GQA-16 node for half 0 (channels 0..127)
 //    1 = split GQA-16 node for half 1 (channels 128..255)
-template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM>
+// SPARSE (GGML_SJKVARN_GQA16H_SPARSE=1): KV_max carries the LSA live-record list of the stream launcher
+// (sj_live_record_list: [0] = count, then g | live-strip mask << 24 per record), and the body walk visits only the live
+// strips of the live records. A dead strip adds exactly zero, so the result is the dense masked one. Resident strips
+// (LLAMA_LSA_RESIDENT, kv.strip_map) are read from their card slot or stage, the rest from the pinned master.
+template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM, bool SPARSE = false>
 __launch_bounds__(WARP_SIZE * NT * KW, (Q_SMEM && NT <= 8) ? 2 : 1)
 static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
         const char * __restrict__ Q,
@@ -186,8 +192,20 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
 
     const int nsplit = gridDim.y * KW;
     const int split  = blockIdx.y * KW + kw;
-    const int sb0    = kv.S / 16;
-    const int sb1    = kv.B / 16;
+    // SPARSE: live[-1] = stride between the KV heads' lists, list[-2..-4] = LSA selection bits (offset, log2 block, count)
+    const int * live   = SPARSE ? KV_max + z_KV * KV_max[-1] : nullptr;
+    const int   n_live = SPARSE ? live[0] : 0;
+    const uint32_t * selb = nullptr;
+    int sel_sh = 0, sel_nbs = 0;
+    if constexpr (SPARSE) {
+        if (KV_max[-2] > 0) {
+            selb    = (const uint32_t *) (KV_max + KV_max[-2]);
+            sel_sh  = KV_max[-3];
+            sel_nbs = KV_max[-4];
+        }
+    }
+    const int sb0    = SPARSE ? 0 : kv.S / 16;
+    const int sb1    = SPARSE ? n_live * G16 : kv.B / 16;
     const int nbody  = sb1 - sb0;
     const int s_lo   = sb0 + (int) (((int64_t) nbody *  split     ) / nsplit);
     const int s_hi   = sb0 + (int) (((int64_t) nbody * (split + 1)) / nsplit);
@@ -203,6 +221,18 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
     const half  * mrow_h = (const half *) (mask + (size_t) q_row * nb31);
     const char  * Kh = K + (size_t) z_KV * nb12;
     const char  * Vh = V + (size_t) z_KV * nb22;
+
+    // SPARSE: a GGML_LSA_MASK_SEL entry is visible iff its LSA block is selected (as sj_lsa_mask_value in the stream kernel)
+    auto mask_at = [&](const int p) -> float {
+        const float m = __half2float(mrow_h[p]);
+        if constexpr (SPARSE) {
+            if (selb != nullptr && m == GGML_LSA_MASK_SEL) {
+                const int b = p >> sel_sh;
+                return b < sel_nbs && ((selb[b >> 5] >> (b & 31)) & 1u) ? 0.0f : -INFINITY;
+            }
+        }
+        return m;
+    };
 
     constexpr size_t SPLIT_B = split_bytes_h(NSTAGE);
     char * ring  = smem + (size_t) kw * SPLIT_B;
@@ -534,80 +564,17 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
                                     16 * ((cp_local >> 2) ^ (r & 7)) + 4 * (cp_local & 3));
     };
 
-    int gi = 0, sli = 0;
-    if (s_lo < s_hi) {
-        const int off0 = 16 * s_lo - kv.S;
-        gi  = off0 / kv.G;
-        sli = (off0 - gi * kv.G) / 16;
-    }
-    int gc = gi, slc = sli;
-    int stage_i = 0, stage_c = 0;
-
-    // 1-barrier ring for NSTAGE == 3 (race-free for G >= 48 / G16 >= 3).
-    constexpr bool single_bar = (NSTAGE == 3);
-    if constexpr (single_bar) {
-        if (s_lo < s_hi) {
-            issue_half(gi, sli, 0, true);
-            if (++sli == G16) { sli = 0; ++gi; }
-            stage_i = 1;
-        }
-    } else {
-#pragma unroll
-        for (int i = 0; i < NSTAGE - 1; ++i) {
-            if (s_lo + i < s_hi) {
-                issue_half(gi, sli, stage_i, i == 0 || sli == 0);
-                if (++sli == G16) { sli = 0; ++gi; }
-                stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
-            } else {
-                cp_async_commit();
-            }
-        }
-    }
-
     int cur_id = INT_MIN;
     const char * cur_rm = nullptr;
 
-    for (int s = s_lo; s < s_hi; ++s) {
-        if constexpr (single_bar) {
-            if (s + 1 < s_hi) {
-                issue_half(gi, sli, stage_i, sli == 0);
-                if (++sli == G16) { sli = 0; ++gi; }
-                stage_i = stage_i + 1 == 3 ? 0 : stage_i + 1;
-            } else {
-                cp_async_commit();
-            }
-            cp_async_wait_group<1>();
-            sync_split();
-        } else {
-            if (s + NSTAGE - 1 < s_hi) {
-                issue_half(gi, sli, stage_i, sli == 0);
-                if (++sli == G16) { sli = 0; ++gi; }
-                stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
-            } else {
-                cp_async_commit();
-            }
-            cp_async_wait_group<NSTAGE - 1>();
-            sync_split();
-        }
-
-        const char * rm = rmeta + (gc & 1) * RMETA_BYTES;
-        if (gc != cur_id) {
-            if (cur_id != INT_MIN) {
-                record_change(cur_rm, rm, true);
-            }
-            setup_body(rm);
-            cur_id = gc;
-            cur_rm = rm;
-        }
-
-        const char * st = ring + stage_c * STAGE_BYTES_H;
+    // one body strip staged at st, positions p0c .. p0c + 15: K MMA, online softmax, V MMA
+    auto consume_strip = [&](const char * st, const int p0c) {
         const uint32_t * kwp = (const uint32_t *) st + lane;
         const uint32_t * vwp = (const uint32_t *) (st + HALF_STRIP_BYTES) + lane;
-        const int p0c = kv.S + gc * kv.G + slc * 16;
 
         // Prefetch mask before K MMA to hide global latency.
-        const float mk0 = __half2float(mrow_h[p0c + (lane >> 2)]);
-        const float mk1 = __half2float(mrow_h[p0c + (lane >> 2) + 8]);
+        const float mk0 = mask_at(p0c + (lane >> 2));
+        const float mk1 = mask_at(p0c + (lane >> 2) + 8);
 
         T_C kq[NG];
         if constexpr (use_f16_k) {
@@ -700,14 +667,196 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
                 acc[1][c].x[2] += d11.x; acc[1][c].x[3] += d11.y;
             }
         }
+    };
 
-        if constexpr (!single_bar) {
-            sync_split();
-        } else if (G16 < 3) {
-            sync_split();
+    if constexpr (!SPARSE) {
+        int gi = 0, sli = 0;
+        if (s_lo < s_hi) {
+            const int off0 = 16 * s_lo - kv.S;
+            gi  = off0 / kv.G;
+            sli = (off0 - gi * kv.G) / 16;
         }
-        if (++slc == G16) { slc = 0; ++gc; }
-        stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
+        int gc = gi, slc = sli;
+        int stage_i = 0, stage_c = 0;
+
+        // 1-barrier ring for NSTAGE == 3 (race-free for G >= 48 / G16 >= 3).
+        constexpr bool single_bar = (NSTAGE == 3);
+        if constexpr (single_bar) {
+            if (s_lo < s_hi) {
+                issue_half(gi, sli, 0, true);
+                if (++sli == G16) { sli = 0; ++gi; }
+                stage_i = 1;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < NSTAGE - 1; ++i) {
+                if (s_lo + i < s_hi) {
+                    issue_half(gi, sli, stage_i, i == 0 || sli == 0);
+                    if (++sli == G16) { sli = 0; ++gi; }
+                    stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
+                } else {
+                    cp_async_commit();
+                }
+            }
+        }
+
+        for (int s = s_lo; s < s_hi; ++s) {
+            if constexpr (single_bar) {
+                if (s + 1 < s_hi) {
+                    issue_half(gi, sli, stage_i, sli == 0);
+                    if (++sli == G16) { sli = 0; ++gi; }
+                    stage_i = stage_i + 1 == 3 ? 0 : stage_i + 1;
+                } else {
+                    cp_async_commit();
+                }
+                cp_async_wait_group<1>();
+                sync_split();
+            } else {
+                if (s + NSTAGE - 1 < s_hi) {
+                    issue_half(gi, sli, stage_i, sli == 0);
+                    if (++sli == G16) { sli = 0; ++gi; }
+                    stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
+                } else {
+                    cp_async_commit();
+                }
+                cp_async_wait_group<NSTAGE - 1>();
+                sync_split();
+            }
+
+            const char * rm = rmeta + (gc & 1) * RMETA_BYTES;
+            if (gc != cur_id) {
+                if (cur_id != INT_MIN) {
+                    record_change(cur_rm, rm, true);
+                }
+                setup_body(rm);
+                cur_id = gc;
+                cur_rm = rm;
+            }
+
+            consume_strip(ring + stage_c * STAGE_BYTES_H, kv.S + gc * kv.G + slc * 16);
+
+            if constexpr (!single_bar) {
+                sync_split();
+            } else if (G16 < 3) {
+                sync_split();
+            }
+            if (++slc == G16) { slc = 0; ++gc; }
+            stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
+        }
+    } else {
+        // Live-strip walk over the virtual strips [s_lo, s_hi) of the live list: strip s = o * G16 + sl of live record o.
+        // A record's mask holds 8 strip bits, so strips 8+ of a record with G > 128 are always walked.
+        auto sp_live = [&](const uint32_t e, const int sl) -> bool {
+            return sl >= 8 || ((e >> (24 + sl)) & 1u);
+        };
+        auto sp_next = [&](int & s, int & o, int & sl, uint32_t & e) {
+            do {
+                ++s;
+                if (++sl == G16) {
+                    sl = 0;
+                    ++o;
+                    e = s < s_hi ? (uint32_t) live[1 + o] : 0u;
+                }
+            } while (s < s_hi && !sp_live(e, sl));
+        };
+
+        // Stage one half strip of record g, strip sl (and the record vectors into rmeta slot mslot when mslot >= 0), from
+        // its resident slot or stage when it has one, else from the master (same byte images, see qsa-resident-clock.cuh).
+        auto issue_sparse = [&](const int g, const int sl, const int stage, const int mslot) {
+            const char * rec = fattn_sj_kvarn_rec(kv, g);
+            const char * meta_card = nullptr;
+            const char * slot_card = nullptr;
+            if (kv.strip_map != nullptr) {
+                const ggml_cuda_qsa_clock_map & smap = *kv.strip_map;
+                const int record = kv.table ? kv.table[g] : g;
+                meta_card = smap.meta + ((size_t) record * smap.heads + kv.resident_head) * GGML_QSA_META_HEAD_BYTES;
+                const int slot = smap.table[record * (128 / GGML_LSA_STRIP_CELLS) + sl];
+                if (slot >= 0) {
+                    slot_card = smap.card + ((size_t) slot * smap.heads + kv.resident_head) * GGML_LSA_STRIP_HEAD_BYTES;
+                } else if (slot <= -3 && smap.stage != nullptr) {
+                    slot_card = smap.stage + ((size_t) (-3 - slot) * smap.heads + kv.resident_head) * GGML_LSA_STRIP_HEAD_BYTES;
+                }
+            }
+            const char * ks = slot_card ? slot_card + CT0 * 128               : rec + sl * STRIP_BYTES + CT0 * 128;
+            const char * vs = slot_card ? slot_card + STRIP_BYTES + CT0 * 128 : rec + sl * STRIP_BYTES + kv.v_payload + CT0 * 128;
+            const uint32_t dst_s = ring_s + stage * STAGE_BYTES_H;
+            if (mslot >= 0) {
+                const uint32_t dst_m = rmeta_s + mslot * RMETA_BYTES;
+                for (int q = tid_s; q < RMETA_BYTES / 16; q += NTHR_S) {
+                    const char * src = meta_card ? meta_card + 16 * q :
+                        q < RMETA_VCH / 16 ? rec + kv.k_scale + 16 * q : rec + kv.v_ch + 16 * (q - RMETA_VCH / 16);
+                    cp_async_cg_16<0>(dst_m + 16 * q, src);
+                }
+            }
+            for (int q = tid_s; q < 2 * HCH; q += NTHR_S) {
+                const int which = q >= HCH;
+                const int off   = q - which * HCH;
+                cp_async_cg_16<0>(dst_s + which * HALF_STRIP_BYTES + 16 * off, (which ? vs : ks) + 16 * off);
+            }
+            if (tid_s < 6) {
+                const int m        = tid_s >> 1; // ktok, vscale, vzero
+                const int half_off = 16 * (tid_s & 1);
+                const char * src = slot_card ? slot_card + 2 * STRIP_BYTES + 32 * m + half_off
+                                 : (m == 0 ? rec + kv.k_tok : m == 1 ? rec + kv.v_scale : rec + kv.v_zero) + sl * 32 + half_off;
+                cp_async_cg_16<0>(dst_s + 2 * HALF_STRIP_BYTES + 16 * tid_s, src);
+            }
+            cp_async_commit();
+        };
+
+        int si = s_lo, oi = 0, sli = 0;
+        uint32_t ei = 0;
+        if (s_lo < s_hi) {
+            oi  = s_lo / G16;
+            sli = s_lo - oi * G16;
+            ei  = (uint32_t) live[1 + oi];
+            if (!sp_live(ei, sli)) {
+                sp_next(si, oi, sli, ei);
+            }
+        }
+        int sc = si, oc = oi, slc = sli;
+        uint32_t ec = ei;
+        int stage_i = 0, stage_c = 0;
+
+        // rmeta slots flip once per record in walk order on both cursors (a record may have a single live strip, so
+        // the slot is never derived from g or o). One strip of issue lead: strip s + 1 is issued after the record change
+        // of strip s, and a record change is followed by a barrier, so the slot the next record's vectors overwrite is
+        // no longer read by any warp of the split.
+        int islot = 1, iprev = -1, cslot = 1;
+        auto issue_next = [&]() {
+            const bool new_rec = oi != iprev;
+            if (new_rec) {
+                islot ^= 1;
+                iprev  = oi;
+            }
+            issue_sparse((int) (ei & 0xFFFFFFu), sli, stage_i, new_rec ? islot : -1);
+            stage_i = stage_i + 1 == NSTAGE ? 0 : stage_i + 1;
+            sp_next(si, oi, sli, ei);
+        };
+
+        if (si < s_hi) {
+            issue_next();
+        }
+        while (sc < s_hi) {
+            cp_async_wait_group<0>();
+            sync_split();
+            if (oc != cur_id) {
+                cslot ^= 1;
+                const char * rm = rmeta + cslot * RMETA_BYTES;
+                if (cur_id != INT_MIN) {
+                    record_change(cur_rm, rm, true);
+                }
+                setup_body(rm);
+                cur_id = oc;
+                cur_rm = rm;
+                sync_split();
+            }
+            if (si < s_hi) {
+                issue_next();
+            }
+            consume_strip(ring + stage_c * STAGE_BYTES_H, kv.S + (int) (ec & 0xFFFFFFu) * kv.G + 16 * slc);
+            stage_c = stage_c + 1 == NSTAGE ? 0 : stage_c + 1;
+            sp_next(sc, oc, slc, ec);
+        }
     }
 
     if (cur_id != INT_MIN) {
@@ -742,8 +891,8 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
             mma(kq[0], a, get_qp(0, c));
             mma(kq[1], a, get_qp(1, c));
         }
-        const float mk0 = __half2float(mrow_h[p0 + (lane >> 2)]);
-        const float mk1 = __half2float(mrow_h[p0 + (lane >> 2) + 8]);
+        const float mk0 = mask_at(p0 + (lane >> 2));
+        const float mk1 = mask_at(p0 + (lane >> 2) + 8);
         T_B P[NG];
 #pragma unroll
         for (int g = 0; g < NG; ++g) {
@@ -880,9 +1029,9 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h(
 #endif
 }
 
-template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM>
+template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM, bool SPARSE = false>
 static fattn_kernel_t get_kernel() {
-    fattn_kernel_t k = flash_attn_ext_sj_kvarn_gqa16h<NT, KW, NSTAGE, fast_mode, HALF_PARAM, Q_SMEM>;
+    fattn_kernel_t k = flash_attn_ext_sj_kvarn_gqa16h<NT, KW, NSTAGE, fast_mode, HALF_PARAM, Q_SMEM, SPARSE>;
     const int id = ggml_cuda_get_device();
     static bool init[GGML_CUDA_MAX_DEVICES] = {false};
     if (!init[id]) {
@@ -894,9 +1043,9 @@ static fattn_kernel_t get_kernel() {
     return k;
 }
 
-template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM>
+template <int NT, int KW, int NSTAGE, int fast_mode, int HALF_PARAM, bool Q_SMEM, bool SPARSE = false>
 static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    fattn_kernel_t kernel = get_kernel<NT, KW, NSTAGE, fast_mode, HALF_PARAM, Q_SMEM>();
+    fattn_kernel_t kernel = get_kernel<NT, KW, NSTAGE, fast_mode, HALF_PARAM, Q_SMEM, SPARSE>();
     const size_t smem_b = shared_bytes_h(NT, KW, NSTAGE, Q_SMEM);
     static std::atomic_flag logged = ATOMIC_FLAG_INIT;
     if (!logged.test_and_set(std::memory_order_relaxed)) {
@@ -904,11 +1053,11 @@ static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(kernel)));
         int ctas = 0;
         CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&ctas, kernel, WARP_SIZE * NT * KW, smem_b));
-        GGML_LOG_INFO("SJKVARN GQA16H ENGAGED: mode=%d NT=%d KW=%d nstage=%d half_param=%d q_smem=%d smem=%zu B -> %d CTA/SM (regs %d, local %zu B)\n",
-            fast_mode, NT, KW, NSTAGE, HALF_PARAM, (int) Q_SMEM, smem_b, ctas, attr.numRegs, attr.localSizeBytes);
+        GGML_LOG_INFO("SJKVARN GQA16H%s ENGAGED: mode=%d NT=%d KW=%d nstage=%d half_param=%d q_smem=%d smem=%zu B -> %d CTA/SM (regs %d, local %zu B)\n",
+            SPARSE ? " SPARSE" : "", fast_mode, NT, KW, NSTAGE, HALF_PARAM, (int) Q_SMEM, smem_b, ctas, attr.numRegs, attr.localSizeBytes);
     }
     char kname[64];
-    snprintf(kname, sizeof(kname), "sj_kvarn_gqa16h_n%d_m%d_h%d_q%d", NT, fast_mode, HALF_PARAM, (int) Q_SMEM);
+    snprintf(kname, sizeof(kname), "sj_kvarn_gqa16h_n%d_m%d_h%d_q%d%s", NT, fast_mode, HALF_PARAM, (int) Q_SMEM, SPARSE ? "_sp" : "");
     launch_fattn<D, 16, 16>(
         ctx, dst, kernel, NT * KW, smem_b, UNIT,
         /*need_f16_K=*/false, /*need_f16_V=*/false, /*stream_k=*/false, /*use_sparse=*/false,
@@ -917,15 +1066,15 @@ static void launch_one(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         /*skip_dead_tiles=*/false, /*sj_fill_route=*/SJ_FILL_ROUTE_FAST, /*sj_kernel_name=*/kname);
 }
 
-template <int NT, int KW, int NSTAGE, int fast_mode, bool Q_SMEM>
+template <int NT, int KW, int NSTAGE, int fast_mode, bool Q_SMEM, bool SPARSE = false>
 static void dispatch_half(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int half) {
     if (half < 0) {
         GGML_ASSERT(dst->src[0]->ne[2] == 32 * dst->src[1]->ne[2]);
-        launch_one<NT, KW, NSTAGE, fast_mode, -1, Q_SMEM>(ctx, dst);
+        launch_one<NT, KW, NSTAGE, fast_mode, -1, Q_SMEM, SPARSE>(ctx, dst);
     } else if (half == 0) {
-        launch_one<NT, KW, NSTAGE, fast_mode, 0, Q_SMEM>(ctx, dst);
+        launch_one<NT, KW, NSTAGE, fast_mode, 0, Q_SMEM, SPARSE>(ctx, dst);
     } else {
-        launch_one<NT, KW, NSTAGE, fast_mode, 1, Q_SMEM>(ctx, dst);
+        launch_one<NT, KW, NSTAGE, fast_mode, 1, Q_SMEM, SPARSE>(ctx, dst);
     }
 }
 
@@ -948,6 +1097,21 @@ static bool dispatch_nt(ggml_backend_cuda_context & ctx, ggml_tensor * dst, cons
                 }
             }
             return false;
+    }
+}
+
+// live-strip walk: mode 1, 3-stage ring, Q fragments in registers, n_q <= 8 (KW as in dispatch_nt)
+static bool dispatch_nt_sparse(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int n_q, const int half) {
+    switch (n_q) {
+        case 1: dispatch_half<1, 4, 3, 1, false, true>(ctx, dst, half); return true;
+        case 2: dispatch_half<2, 2, 3, 1, false, true>(ctx, dst, half); return true;
+        case 3: dispatch_half<3, 1, 3, 1, false, true>(ctx, dst, half); return true;
+        case 4: dispatch_half<4, 1, 3, 1, false, true>(ctx, dst, half); return true;
+        case 5: dispatch_half<5, 1, 3, 1, false, true>(ctx, dst, half); return true;
+        case 6: dispatch_half<6, 1, 3, 1, false, true>(ctx, dst, half); return true;
+        case 7: dispatch_half<7, 1, 3, 1, false, true>(ctx, dst, half); return true;
+        case 8: dispatch_half<8, 1, 3, 1, false, true>(ctx, dst, half); return true;
+        default: return false;
     }
 }
 
@@ -985,22 +1149,18 @@ static bool gqa16h_try_single(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     return fattn_sj_kvarn_gqa16h::dispatch_nt<3, 3, false>(ctx, dst, n_q, h_arg);
 }
 
-bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int half) {
+static int gqa16h_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_SJKVARN_GQA16H");
         if (!e || !*e) return 0;
         const int m = atoi(e);
         return (m >= 1 && m <= 3) ? m : 0;
     }();
-    if (mode == 0) {
-        return false;
-    }
-    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_f16v_try(ctx, dst, half)) {
-        return true;
-    }
-    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_imma_try(ctx, dst, half)) {
-        return true;
-    }
+    return mode;
+}
+
+// node shape shared by the dense and the live-strip reader: D=256, F16 mask, no bias, GQA-16 half or packed basis128 GQA-32
+static bool gqa16h_node_ok(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, const int half) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !cp_async_available(cc) || !turing_mma_available(cc)) {
         return false;
@@ -1017,9 +1177,6 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
     if (dst->src[4] != nullptr || dst->src[7] != nullptr || dst->src[9] != nullptr) {
         return false;
     }
-    if (ggml_cuda_fattn_sj_live_records != nullptr || ggml_cuda_qsa_strip_body(dst->src[5])) {
-        return false;
-    }
     const int body_type = ggml_get_op_params_i32(dst, 7);
     if (body_type == GGML_TYPE_I16 || body_type == GGML_TYPE_TURBO4_0) {
         return false;
@@ -1030,19 +1187,41 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
     if (max_bias != 0.0f || logit_softcap != 0.0f) {
         return false;
     }
-    const int n_q = (int) Q->ne[1];
     if (K->ne[2] <= 0 || (Q->ne[2] % K->ne[2]) != 0) {
         return false;
     }
     const int gqa = (int) (Q->ne[2] / K->ne[2]);
     const bool packed32 = (half < 0 && gqa == 32 && ggml_flash_attn_ext_is_ink_sj_d128_basis128(dst));
     const bool split16  = (half >= 0 && gqa == 16);
+    return packed32 || split16;
+}
+
+bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int half) {
+    const int mode = gqa16h_mode();
+    if (mode == 0) {
+        return false;
+    }
+    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_f16v_try(ctx, dst, half)) {
+        return true;
+    }
+    if (mode == 1 && ggml_cuda_fattn_sj_kvarn_gqa16h_imma_try(ctx, dst, half)) {
+        return true;
+    }
+    if (!gqa16h_node_ok(ctx, dst, half)) {
+        return false;
+    }
+    if (ggml_cuda_fattn_sj_live_records != nullptr || ggml_cuda_qsa_strip_body(dst->src[5])) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * mask = dst->src[3];
+    const int n_q = (int) Q->ne[1];
     static const bool wide16_on = [] {
         const char * e = getenv("GGML_SJKVARN_GQA16H_WIDE16");
         return !e || !*e || atoi(e) != 0;
     }();
     const int max_nq = wide16_on ? 32 : 8;
-    if ((!packed32 && !split16) || n_q < 1 || n_q > max_nq) {
+    if (n_q < 1 || n_q > max_nq) {
         return false;
     }
     if (n_q > 8 && (dst->ne[3] != 1 || dst->ne[2] != n_q || mask->ne[1] < n_q ||
@@ -1093,4 +1272,33 @@ bool ggml_cuda_fattn_sj_kvarn_gqa16h_try(ggml_backend_cuda_context & ctx, ggml_t
         }
     }
     return true;
+}
+
+bool ggml_cuda_fattn_sj_kvarn_gqa16h_sparse_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const int half) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_SJKVARN_GQA16H_SPARSE");
+        return e && *e && atoi(e) != 0;
+    }();
+    if (!on || ggml_cuda_fattn_sj_live_records == nullptr) {
+        return false;
+    }
+    if (gqa16h_mode() != 1) {
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set()) {
+            GGML_LOG_WARN("%s: GGML_SJKVARN_GQA16H_SPARSE=1 needs GGML_SJKVARN_GQA16H=1: live-strip reader off\n", __func__);
+        }
+        return false;
+    }
+    if (!gqa16h_node_ok(ctx, dst, half)) {
+        return false;
+    }
+    const int n_q = (int) dst->src[0]->ne[1];
+    if (n_q < 1 || n_q > 8) {
+        return false;
+    }
+    const int KW = n_q <= 4 ? 4 / n_q : 1;
+    if (fattn_sj_kvarn_gqa16h::shared_bytes_h(n_q, KW, 3, false) > ggml_cuda_info().devices[ctx.device].smpbo) {
+        return false;
+    }
+    return fattn_sj_kvarn_gqa16h::dispatch_nt_sparse(ctx, dst, n_q, half >= 0 ? half : -1);
 }

@@ -50,6 +50,7 @@
 #include "sjkvarn-compact-imma.cuh"
 #include "ggml-inksj.h" // GGML_INKSJ_DESC_FLAGS, GGML_INKSJ_FAR_END_SHIFT (INKKV far visible end)
 #include "fattn-sjkvarn-fast.cuh"
+#include "fattn-sjkvarn-gqa16h.cuh"
 
 #include <atomic>
 #include <cfloat>
@@ -2257,7 +2258,11 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
                 dst->src[0]->ne[3] == 1 && (lsa_blk == 0 || !head_mask) &&
                 positions > 0 && mask->ne[0] >= positions && mask->ne[1] >= dst->src[0]->ne[1] && dst->src[6] != nullptr) {
             using namespace fattn_sj_kvarn_stream;
-            const int nrec_max = int(positions/16) + 1;
+            // GGML_SJKVARN_LIVE_NREC_FIX=1: size the flag/list grid for G = 128 when the body says so (the cache sets
+            // body op_params[1] = G); otherwise assume the smallest G (16)
+            static const bool nrec_fix = getenv("GGML_SJKVARN_LIVE_NREC_FIX") != nullptr && atoi(getenv("GGML_SJKVARN_LIVE_NREC_FIX")) != 0;
+            const bool g128 = nrec_fix && dst->src[5] != nullptr && ggml_get_op_params_i32(dst->src[5], 1) == 128;
+            const int nrec_max = int(positions/(g128 ? 128 : 16)) + 1;
             const int n_lists  = head_mask ? int(dst->src[1]->ne[2]) : 1;            // one per KV head
             const int gqa      = int(dst->src[0]->ne[2]/dst->src[1]->ne[2]);
             const int32_t * desc = (const int32_t *) dst->src[6]->data;
@@ -2322,7 +2327,13 @@ inline void ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl(ggml_backend_cuda_cont
                 }
             }
             ggml_cuda_fattn_sj_live_records = list.ptr + hdr;
-            ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl<turbo4_body, rot>(ctx, dst);
+            // GGML_SJKVARN_GQA16H_SPARSE=1: a GQA-16-per-half / packed basis128 GQA-32 node walks the same live strips on
+            // the single-pass GQA16H reader (virtual keys and the fused rotation stay on the stream kernel)
+            const bool gqa16h_sparse = !vk && n_lists == 1 && !ggml_cuda_fattn_sj_kvarn_rot(dst) &&
+                ggml_cuda_fattn_sj_kvarn_gqa16h_sparse_try(ctx, dst, ggml_flash_attn_ext_sj_half(dst));
+            if (!gqa16h_sparse) {
+                ggml_cuda_flash_attn_ext_sj_kvarn_stream_impl<turbo4_body, rot>(ctx, dst);
+            }
             ggml_cuda_fattn_sj_live_records = nullptr;
             return;
         }
