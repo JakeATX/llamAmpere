@@ -64,7 +64,7 @@ static void cpu_ref_h256_mm(
     }
 }
 
-static bool check_err(const char * tag, const std::vector<float> & got, const std::vector<float> & ref) {
+static bool check_err(const char * tag, const std::vector<float> & got, const std::vector<float> & ref, bool cpu_ref = true) {
     double ma = 0.0, num = 0.0, den = 0.0; int nf = 0;
     for (size_t i = 0; i < got.size(); ++i) {
         if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) { ++nf; continue; }
@@ -74,10 +74,10 @@ static bool check_err(const char * tag, const std::vector<float> & got, const st
     double rel = den > 0.0 ? std::sqrt(num / den) : (num > 0.0 ? INFINITY : 0.0);
     const char * rel_env = std::getenv("BENCH_AITVL_REL_ONLY");
     const bool strict_ma = !(rel_env && rel_env[0] != '\0' && std::atoi(rel_env) != 0);
-    // The largest single error is held against the size of the results: the 8-bit input can round one step differently
-    // on the CPU and on the card, and that step weighs more the wider the row is.
+    // Against the CPU reference the largest single error is held against the size of the results: the 8-bit input can
+    // round one step differently on the CPU and on the card. Between two kernels of the card the fixed limit stays.
     const double rms = got.empty() ? 0.0 : std::sqrt(den / (double) got.size());
-    bool ok = (nf == 0 && rel < 1e-4 && ((!strict_ma && den > 0.0) || ma < std::max(5e-4, 2e-3 * rms)));
+    bool ok = (nf == 0 && rel < 1e-4 && ((!strict_ma && den > 0.0) || ma < (cpu_ref ? std::max(5e-4, 2e-3 * rms) : 5e-4)));
     printf("  [%s] %-46s max_abs=%.3e rel_L2=%.3e rms=%.3e nf=%d\n", ok ? "PASS" : "FAIL", tag, ma, rel, rms, nf);
     return ok;
 }
@@ -773,7 +773,7 @@ static bool test_mmid_igemm_case(
     }
     char label[128];
     std::snprintf(label, sizeof(label), "%s %s", name, tag);
-    bool ok = launched && guard_ok && skip_zero_ok && check_err(label, cmp_got, cmp_ref);
+    bool ok = launched && guard_ok && skip_zero_ok && check_err(label, cmp_got, cmp_ref, /*cpu_ref=*/false);
     if (!launched)     printf("    ERROR: mmid-igemm declined launch for %s\n", label);
     if (!guard_ok)     printf("    ERROR: guard bytes corrupted for %s\n", label);
     if (!skip_zero_ok) printf("    ERROR: skipped route not exact 0.0f for %s\n", label);
@@ -809,7 +809,7 @@ static bool test_mmid_igemm_case(
         }
         char glabel[128];
         std::snprintf(glabel, sizeof(glabel), "%s %s [CUDA graph]", name, tag);
-        ok &= gl && check_err(glabel, cmp_got, cmp_ref);
+        ok &= gl && check_err(glabel, cmp_got, cmp_ref, /*cpu_ref=*/false);
         cudaGraphExecDestroy(gx); cudaGraphDestroy(gr); cudaStreamDestroy(st);
     }
 

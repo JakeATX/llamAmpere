@@ -15652,7 +15652,6 @@ static void test_glimmer_polish() {
     opts.n_threads = 4;
     opts.seq_len = 32;
     opts.train_tokens = opts.val_tokens = 64;
-    opts.deep_frac = 0; // a prefilled prefix is a constant for the tape, but the derivative check computes it anew
     opts.seqs_per_step = 1;
     opts.n_steps = 2;
     opts.val_every = 1;
@@ -15693,6 +15692,7 @@ static void test_glimmer_polish() {
     AMP_CHECK(fresh.ok && !fresh.applied && fresh.guard_checked, "guard text disjoint from the training documents is evaluated");
     opts.guard_text_path.clear();
     opts.fd_check_seqs = 1;
+    opts.deep_frac = 0; // a prefilled prefix is a constant for the tape, but the derivative check computes it anew
     const auto fd = amp::amp_run_kl_polish(opts);
     AMP_CHECK(fd.ok && !fd.applied && fd.n_norms_captured == 13 && amp::fingerprint_file_sha256(student.string(), after, size) && before == after,
               "rollback and FD leave the entire file unchanged");
