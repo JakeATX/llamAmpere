@@ -2032,8 +2032,9 @@ static std::string common_sjkv_heads_veto(const common_params & params); // fork
 
 // A probe answers a question and its placement is not used: what it measures for --kv-tier auto must not stand beside that of the fit that is
 struct common_fit_probe_compute {
-    const size_t had = llama_kv_tier_compute();
-    ~common_fit_probe_compute() { llama_kv_tier_set_compute(had); }
+    const size_t had  = llama_kv_tier_compute();
+    const size_t keep = llama_moe_cache_get_auto_keep_free(); // the expert cache's limit: the same
+    ~common_fit_probe_compute() { llama_kv_tier_set_compute(had); llama_moe_cache_set_auto_keep_free(keep); }
 };
 
 struct common_fit_draft_extra_state {

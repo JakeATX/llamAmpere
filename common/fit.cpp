@@ -4332,10 +4332,19 @@ void common_fit_moe_placement::log() const {
 
 static thread_local std::string g_fit_last_error;
 
+uint32_t common_fit_users_ctx_floor(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_ctx_min, uint32_t n_slots, bool kv_unified) {
+    const uint32_t step = 256u * std::max<uint32_t>(1, n_slots);
+    if (n_ctx_min != 4096) { // --fit-ctx was given (4096 is its default): it is followed, per slot where each slot has its own KV
+        const uint64_t n = uint64_t(n_ctx_min) * (kv_unified ? 1u : std::max<uint32_t>(1, n_slots));
+        return (uint32_t) std::min<uint64_t>((n + step - 1) / step * step, UINT32_MAX / step * step);
+    }
+    return common_fit_cells_ctx_min(gpu_total_mib, n_ctx_train, step);
+}
+
 common_fit_kept_state::common_fit_kept_state() :
         pct_user(g_elastic_mu_pct_user), pct_written(g_elastic_mu_pct_written),
         keep_user(g_elastic_keep_mib_user), keep_written(g_elastic_keep_mib_written),
-        last_error(g_fit_last_error), nextn_layers(g_fit_nextn_layers.load()) {
+        last_error(g_fit_last_error), nextn_layers(g_fit_nextn_layers.load()), moe_keep_free(llama_moe_cache_get_auto_keep_free()) {
     std::lock_guard<std::mutex> lk(g_fit_slow_mu);
     slow_warning = g_fit_slow_warning;
     slow_last    = g_fit_slow_last;
@@ -4348,6 +4357,7 @@ common_fit_kept_state::~common_fit_kept_state() {
     g_elastic_keep_mib_written = keep_written;
     g_fit_last_error           = last_error;
     g_fit_nextn_layers.store(nextn_layers);
+    llama_moe_cache_set_auto_keep_free(moe_keep_free);
     std::lock_guard<std::mutex> lk(g_fit_slow_mu);
     g_fit_slow_warning = slow_warning;
     g_fit_slow_last    = slow_last;
@@ -4404,6 +4414,9 @@ enum common_params_fit_status common_fit_params(
         std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     const int64_t t0_us = llama_time_us();
     llama_kv_tier_set_compute(0);
+    if (cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        llama_moe_cache_set_auto_keep_free(0);
+    }
     if (margins_verified) {
         *margins_verified = false;
     }
@@ -4440,6 +4453,7 @@ enum common_params_fit_status common_fit_params(
     common_set_env("LLAMA_ELASTIC_KV_KEEP_MIB", g_elastic_keep_mib_user);
     g_elastic_keep_mib_written = g_elastic_keep_mib_user;
     size_t fit_keep_bytes = SIZE_MAX;
+    std::string users_refusal; // set while a smaller context for several users is being tried
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     g_fit_last_error.clear();
@@ -4455,16 +4469,59 @@ enum common_params_fit_status common_fit_params(
             fit_take_cpu_unsupported();
             std::vector<ggml_backend_dev_t> devs;
             uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
-            common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            if (!fit_take_cpu_unsupported()) {
-                break;
-            }
+            size_t host_expert_bytes = 0;
+            const auto memory = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex,
+                    log_level, nullptr, nullptr, true, &host_expert_bytes);
             const uint32_t step = 256u * std::max<uint32_t>(1, cparams->n_seq_max);
-            ctx_try = cparams->n_ctx / 8 * 7 / step * step;
-            if (!ctx_auto || attempt >= 6 || ctx_try == 0 || ctx_try < n_ctx_min) {
-                throw std::runtime_error("the fit leaves layers on the CPU that hold weights the CPU cannot run; lower -c/--ctx-size");
+            if (fit_take_cpu_unsupported()) {
+                ctx_try = cparams->n_ctx / 8 * 7 / step * step;
+                if (!ctx_auto || attempt >= 6 || ctx_try == 0 || ctx_try < n_ctx_min) {
+                    throw std::runtime_error("the fit leaves layers on the CPU that hold weights the CPU cannot run; lower -c/--ctx-size");
+                }
+                LOG_INF("%s: layers would stay on the CPU with weights it cannot run: fitting again at ctx %" PRIu32 "\n", __func__, ctx_try);
+            } else {
+                // several users: the prompt buffer grows with their total context and can take what the automatic expert cache
+                // counts on. One user is left as it was.
+                const char * cache_env = std::getenv("LLAMA_MOE_CACHE_AUTO");
+                if (cparams->ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams->n_seq_max <= 1 || devs.size() != 1 ||
+                        host_expert_bytes == 0 || cparams->moe_cache_size != 0 || cparams->moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF || (cache_env && std::strcmp(cache_env, "0") == 0)) {
+                    break;
+                }
+                constexpr size_t MiB = 1024 * 1024;
+                const size_t margin  = fit_keep_bytes != SIZE_MAX ? fit_keep_bytes : margins ? margins[0] : 1024*MiB;
+                const size_t compute = memory[0].mb.compute;
+                llama_moe_cache_set_auto_keep_free(compute + margin);
+                // without -c: the context goes down until compute + margin + drafter + a cache of 1 GiB (or all host experts) fit
+                const char * drafter_env = std::getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
+                const size_t drafter = size_t(std::max(0.0, drafter_env ? atof(drafter_env) : 0.0)) * MiB;
+                const int64_t left  = int64_t(memory[0].free) - int64_t(memory[0].mb.total());
+                const int64_t short_by = int64_t(margin + drafter + std::min<size_t>(1024*MiB, host_expert_bytes)) - left;
+                if (!ctx_auto || n_ctx_preset_max != 0 || n_ctx_min == UINT32_MAX || short_by <= 0 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                    break;
+                }
+                // never under the fixed contexts, as the total of all users; the expert cache gives way instead
+                const common_gguf_info info = common_get_gguf_info(paths_model.empty() ? std::string() : paths_model.front());
+                const uint32_t floor = common_fit_users_ctx_floor(memory[0].total >> 20, info.n_ctx_train, n_ctx_min,
+                        cparams->n_seq_max, cparams->kv_unified);
+                const std::string refusal = string_format("%u users do not fit at %u tokens in all; start with -np 1, "
+                        "or set a smaller context yourself (-c %u -np %u)", cparams->n_seq_max, floor,
+                        8192u * cparams->n_seq_max, cparams->n_seq_max);
+                if (left < 0 && cparams->n_ctx <= floor) {
+                    throw std::runtime_error(refusal);
+                }
+                if (attempt >= 6 || cparams->n_ctx <= floor) {
+                    LOG_WRN("%s: %" PRIu32 " users: %zu MiB short for the expert cache at ctx %" PRIu32 "; expect slow decode "
+                            "(fewer users with -np)\n", __func__, cparams->n_seq_max, size_t(short_by) / MiB, cparams->n_ctx);
+                    break;
+                }
+                ctx_try = short_by >= int64_t(compute) ? floor :
+                    std::max(floor, uint32_t(double(cparams->n_ctx) * double(int64_t(compute) - short_by) / double(compute)) / step * step);
+                LOG_INF("%s: %" PRIu32 " users: the prompt buffer (%zu MiB) leaves no room for the expert cache: fitting again at ctx %"
+                        PRIu32 " (-c sets it)\n", __func__, cparams->n_seq_max, compute / MiB, ctx_try);
+                llama_moe_cache_set_auto_keep_free(0);
+                placement = {};
+                users_refusal = refusal;
             }
-            LOG_INF("%s: layers would stay on the CPU with weights it cannot run: fitting again at ctx %" PRIu32 "\n", __func__, ctx_try);
             *mparams = mparams_in;
             *cparams = cparams_in;
             cparams->n_ctx = ctx_try;
@@ -4482,6 +4539,9 @@ enum common_params_fit_status common_fit_params(
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
         g_fit_last_error = e.what();
+        if (!users_refusal.empty()) {
+            LOG_ERR("%s: %s\n", __func__, users_refusal.c_str());
+        }
         LOG_ERR("%s: no placement fits in device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_NO_ROOM;
     } catch (const common_params_fit_exception & e) {

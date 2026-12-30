@@ -171,6 +171,9 @@ uint32_t common_fit_ctx_all_layers(uint32_t n_asked, uint32_t n_min, uint32_t st
 // full: n_ctx is the full context of -c 0, not a number the user gave.
 std::string common_fit_layers_off_text(uint32_t n_ctx, bool full, int32_t n_gpu_layers, uint32_t n_layer, uint32_t n_ctx_keep);
 
+// Several users, no -c: the total context the fit does not go under to make room for the expert cache.
+uint32_t common_fit_users_ctx_floor(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_ctx_min, uint32_t n_slots, bool kv_unified);
+
 // What the fit keeps between its runs beside the environment. A run that only answers a question puts it back.
 struct common_fit_kept_state {
     common_fit_kept_state();
@@ -180,6 +183,7 @@ struct common_fit_kept_state {
 private:
     std::string slow_warning, slow_last, pct_user, pct_written, keep_user, keep_written, last_error;
     uint32_t    nextn_layers;
+    size_t      moe_keep_free; // llama_moe_cache_set_auto_keep_free
 };
 
 // While one lives, the fit keeps the models and the memory measurements it makes (LLAMA_FIT_PROBE_CACHE, fit.cpp). End it before the real load.
