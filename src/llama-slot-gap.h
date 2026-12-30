@@ -11,6 +11,7 @@
 //  - where the step still has to be split, every part keeps its graph
 //  - window caches (from 2 on): one ubatch, too. The attention node of a plain cache half takes K/V
 //    views with the distance between the busy streams as the stride, {0, 1, 3} is two nodes
+//  - from 3 on (not the default): draft steps of an MTP block, too. They are still split, but every part keeps its graph
 static inline int llama_slot_gap_mode() {
     static const int mode = [] {
         const char * e = getenv("LLAMA_SLOT_GAP");
@@ -21,4 +22,8 @@ static inline int llama_slot_gap_mode() {
 
 static inline bool llama_slot_gap_enabled() {
     return llama_slot_gap_mode() > 0;
+}
+
+static inline bool llama_slot_gap_draft_enabled() {
+    return llama_slot_gap_mode() > 2;
 }

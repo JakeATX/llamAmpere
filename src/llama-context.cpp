@@ -12776,6 +12776,12 @@ build_graph:
                 want = 1 + n_catchup;
             }
         }
+        // [SLOT_GAP] a draft step split by an idle slot: its second to fourth part (all of them on slot 1 build it every time)
+        const bool gap_draft = gap_ub > 0 && want == 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !cparams.mtp_chain &&
+                llama_slot_gap_draft_enabled();
+        if (gap_draft) {
+            want = LLAMA_PLAN_SLOTS_MAX - 4 + gap_ub;
+        }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
             dg_slot = want >= 2 && (!use_vgraph || selfdraft.two_pass) ? want : -1;
             if (use_gap_plans) {
@@ -12783,6 +12789,12 @@ build_graph:
                 if (dg_slot > 0 && llama_log_once(gap_logged)) {
                     LLAMA_LOG_INFO("%s: [SLOT_GAP] an idle slot between busy ones splits every step: each part keeps its graph "
                             "(LLAMA_SLOT_GAP=0 turns it off)\n", __func__);
+                }
+            } else if (gap_draft) {
+                static std::atomic<int> gap_draft_logged{-1};
+                if (llama_log_once(gap_draft_logged)) {
+                    LLAMA_LOG_INFO("%s: [SLOT_GAP] an idle slot between busy ones splits every draft step, too: "
+                            "each part keeps its graph\n", __func__);
                 }
             } else if (dg_slot > 0 && is_dflash2_model) {
                 static std::atomic<int> dflash2_slots_logged{-1};

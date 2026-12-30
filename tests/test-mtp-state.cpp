@@ -6,6 +6,7 @@
 // --bookkeep-sampler-only emits an exact common-sampler digest for fresh-process environment comparisons.
 // --reserve-probe CTX PARALLEL [MODEL] measures production graph geometry without allocating weights or running kernels.
 // --kept-graphs-users[-cuda]-only: check passes of four users with changing row counts under LLAMA_SPEC_VGRAPH_USERS=1.
+// --slot-gap-draft[-old][-cuda]-only: draft steps of the users 0, 2 and 3 of four, LLAMA_SLOT_GAP=3 (-old: 2, nothing kept).
 // --device-feedback[-cuda]-only and --qwen4exp-chain[-cuda]-only exercise the generated Qwen4exp helper.
 // --moe-rounds[-cuda]-only: the MTP block of a model with experts under LLAMA_MTP_ROUNDS_MOE=1, catch-up passes and feedback.
 // --qwen4exp-compact[-cuda]-only additionally uses compact QSA and TQ5/TURBO4 helper KV.
@@ -595,6 +596,87 @@ static void run_kept_graphs_users(bool cuda) {
             rounds.size(), reused[0], reused[1], differ, logits[0].size());
     require(differ == 0, "kept graphs: other values");
     require(reused[1] >= reused[0] + 8, "kept graphs: not used again");
+}
+
+// Draft steps of the users 0, 2 and 3 of four (user 1 idle): the cache of the drafter splits them into {0} and {2, 3}. The
+// reference decodes the two parts as steps of their own, the bits must be the same. With LLAMA_SLOT_GAP=3 both parts keep
+// their graph and are used again, before that they took turns in one kept graph and every step built both.
+static void run_slot_gap_draft(bool cuda) {
+    ggml_backend_dev_t gpu = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || gpu != nullptr, "slot gap draft: no card");
+    llama_model * model = make_model(false, {}, LLM_ARCH_QWEN35, gpu);
+    const cache_config config{"F16", GGML_TYPE_F16, GGML_TYPE_F16};
+    const int n_embd = llama_model_n_embd(model);
+    const int steps  = 24;
+    std::vector<float> logits[2];
+    int reused = 0;
+    for (int split = 0; split < 2; ++split) { // 0 = one step of three users, 1 = the reference
+        contexts ctx(model, config, 128, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 0, 4);
+        std::array<llama_pos, 4> pos = {};
+        std::array<llama_token, 64>    token;
+        std::array<llama_pos, 64>      batch_pos;
+        std::array<int32_t, 64>        n_seq_id;
+        std::array<llama_seq_id, 64>   seq;
+        std::array<llama_seq_id *, 64> seq_id;
+        std::array<int8_t, 64>         output;
+        std::vector<float>             hidden((size_t) 64*n_embd);
+        for (int i = 0; i < 64; ++i) {
+            n_seq_id[i] = 1;
+            seq_id[i]   = &seq[i];
+        }
+        llama_batch batch = {
+            0, token.data(), hidden.data(), batch_pos.data(), n_seq_id.data(), seq_id.data(), output.data(),
+        };
+        const auto add = [&](llama_seq_id s, bool read) {
+            const int i  = batch.n_tokens++;
+            token[i]     = token_at(pos[s] + s);
+            batch_pos[i] = pos[s]++;
+            seq[i]       = s;
+            output[i]    = read;
+            for (int k = 0; k < n_embd; ++k) {
+                hidden[(size_t) i*n_embd + k] = 0.01f*(float) ((pos[s]*31 + k*7 + s) % 97 - 48);
+            }
+        };
+        const auto decode = [&](bool keep) {
+            require(llama_decode(ctx.dft, batch) == 0, "slot gap draft: decode");
+            for (int i = 0; keep && i < batch.n_tokens; ++i) {
+                const float * row = llama_get_logits_ith(ctx.dft, i);
+                require(row != nullptr, "slot gap draft: logits");
+                logits[split].insert(logits[split].end(), row, row + n_vocab);
+            }
+            batch.n_tokens = 0;
+        };
+        for (int s = 0; s < 4; ++s) {
+            for (int i = 0; i < 16 + s; ++i) {
+                add(s, false);
+            }
+            decode(false);
+        }
+        const int before = llama_perf_context(ctx.dft).n_reused;
+        for (int i = 0; i < steps; ++i) {
+            add(0, true);
+            if (split) {
+                decode(true);
+            }
+            add(2, true);
+            add(3, true);
+            decode(true);
+        }
+        if (!split) {
+            reused = llama_perf_context(ctx.dft).n_reused - before;
+        }
+    }
+    llama_model_free(model);
+    size_t differ = 0;
+    require(logits[0].size() == logits[1].size() && !logits[0].empty(), "slot gap draft: rows");
+    for (size_t i = 0; i < logits[0].size(); ++i) {
+        differ += !std::isfinite(logits[0][i]) || std::memcmp(&logits[0][i], &logits[1][i], sizeof(float)) != 0;
+    }
+    const bool on = atoi(common_get_env("LLAMA_SLOT_GAP").c_str()) >= 3;
+    std::printf("slot gap, draft steps of users 0, 2 and 3: %d of %d graphs used again (%s), %zu of %zu values differ\n",
+            reused, 2*steps, on ? "kept" : "not kept", differ, logits[0].size());
+    require(differ == 0, "slot gap draft: other values");
+    require(on ? reused >= 2*steps - 8 : reused <= 8, "slot gap draft: graphs used again");
 }
 
 static void run_draft_ring_restore(llama_model * model) {
@@ -5787,6 +5869,13 @@ int main(int argc, char ** argv) {
             run_kept_graphs_users(std::strcmp(argv[1], "--kept-graphs-users-cuda-only") == 0);
             llama_backend_free();
             std::printf("PASS: kept check-pass graphs of several users\n");
+            return 0;
+        }
+        if (argc == 2 && std::strncmp(argv[1], "--slot-gap-draft", 16) == 0) { // --slot-gap-draft[-old][-cuda]-only
+            common_set_env("LLAMA_SLOT_GAP", std::strstr(argv[1], "-old") ? "2" : "3");
+            run_slot_gap_draft(std::strstr(argv[1], "-cuda") != nullptr);
+            llama_backend_free();
+            std::printf("PASS: draft steps split by an idle user\n");
             return 0;
         }
         if (feedback_cuda || (argc == 2 && std::strcmp(argv[1], "--device-feedback-only") == 0)) {

@@ -537,6 +537,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-mtp-state NAME test-mtp-nan-state ARGS --nan-state-only)
     llama_test(test-mtp-state NAME test-mtp-moe-rounds ARGS --moe-rounds-only)
     llama_test(test-mtp-state NAME test-kept-graphs-users ARGS --kept-graphs-users-only)
+    llama_test(test-mtp-state NAME test-slot-gap-draft ARGS --slot-gap-draft-only)
+    llama_test(test-mtp-state NAME test-slot-gap-draft-old ARGS --slot-gap-draft-old-only)
     llama_test(test-mtp-state NAME test-gemma4-device-feedback ARGS --gemma4-feedback-only)
     llama_test(test-mtp-state NAME test-kv-empty-seq-restore ARGS --empty-seq-restore-only)
     # [S2-BORROW] explicit KV copy completion, with and without the copy-only reserve skip
