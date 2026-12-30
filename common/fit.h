@@ -38,7 +38,12 @@ common_fit_ram_result common_fit_ram_plan(uint64_t available,
 
 size_t common_fit_vram_floor(bool display_attached); // least that must stay free (300 / 800 MiB), e.g. for compact verification
 size_t common_fit_vram_margin_auto(size_t floor);    // what the fit keeps free without --fit-target: that floor, but 500 MiB or more
-size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session);
+// The floor for the cards at these PCI addresses: only their own outputs count (drm_root = /sys/class/drm, "" = there is none), then what the
+// driver says (display_active: 1 = in use for a screen, 0 = not, -1 = can't tell). Can't tell = the floor for a screen. No addresses: every output counts.
+size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session,
+        const std::vector<std::string> & gpus = {}, const std::function<int(const std::string &)> & display_active = {});
+bool common_fit_display_card_on(const char * value); // LLAMA_FIT_DISPLAY_CARD: only a screen on the model's own cards counts
+int common_gpu_display_active(const std::string & pci); // the driver's answer (NVML), asked once per card
 struct common_params;
 std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);
 size_t common_fit_preset_target(size_t total, size_t free, size_t margin);
