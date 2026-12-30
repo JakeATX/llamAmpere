@@ -2790,10 +2790,13 @@ uint32_t common_fit_cells_ctx(uint32_t n_had, uint32_t n_min, uint32_t n_most, u
     return n > 0 ? n : n_min; // not enough at the smallest context either: it still leaves the most
 }
 
-std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512) {
+std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512, bool replay) {
     std::vector<common_fit_drafter_rung> rungs;
     if (ub_over_512) {
         rungs.push_back(COMMON_FIT_RUNG_UBATCH);
+    }
+    if (replay) {
+        rungs.push_back(COMMON_FIT_RUNG_REPLAY);
     }
     rungs.push_back(COMMON_FIT_RUNG_DROP);
     return rungs;
@@ -2812,7 +2815,7 @@ common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & f
             return common_fit_outcome_better(o, first, n_ctx_asked) ? COMMON_FIT_DRAFTER_DROPPED : COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
         }
         if (common_fit_outcome_clean(o, n_ctx_asked, ngl_asked, n_tbo_asked)) {
-            return COMMON_FIT_DRAFTER_KEPT_UBATCH;
+            return rung == COMMON_FIT_RUNG_REPLAY ? COMMON_FIT_DRAFTER_KEPT_REPLAY : COMMON_FIT_DRAFTER_KEPT_UBATCH;
         }
     }
     return COMMON_FIT_DRAFTER_KEPT_NO_GAIN;
@@ -4419,7 +4422,14 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const int32_t draft_ub = params.speculative.draft.n_ubatch >= 0 ? params.speculative.draft.n_ubatch : 0;
         const bool main_over  = params.n_ubatch_auto && !ub_ladder && params.n_ubatch > 512;
         const bool draft_over = draft_ub > 512 && params.speculative.auto_file_default;
-        auto fd_fit = [&](common_fit_drafter_rung rung, bool redo_first = false) -> common_fit_outcome {
+        // [FIT-REPLAY] LLAMA_FIT_REPLAY=1 (off until measured): several slots, a hybrid model. The drafter keeps one more copy of the recurrent
+        // state for every token it drafts: 27B, four users, n-max 4: 2,992 instead of 598 MiB. --gdn-replay keeps one state a user and small
+        // records instead (801 MiB), as the 24dense preset does with several slots. Only where its rounds are joint and one state is enough
+        const char * fr_env = getenv("LLAMA_FIT_REPLAY");
+        const bool replay_known = params_pre_fd.n_parallel > 1 && params_pre_fd.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
+            params.speculative.need_n_rs_seq() > 0 && common_arch_of_model(params_pre_fd.model.path) == "qwen35";
+        const bool replay_rung = fr_env && atoi(fr_env) != 0 && replay_known && !params_pre_fd.gdn_replay;
+        auto fd_fit = [&](common_fit_drafter_rung rung, bool redo_first = false, int32_t ub = 0) -> common_fit_outcome {
             params = params_pre_fd;
             common_set_env("LLAMA_MOE_ARENA", pre_fd_arena);
             common_set_env("LLAMA_ELASTIC_KV_MU_PCT", pre_fd_mupct);
@@ -4427,8 +4437,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB", pre_fd_res_env);
             common_set_env("LLAMA_MOE_CACHE_AUTO_RESERVE_DEV_MIB", pre_fd_res_dev_env);
             g_moe_cache_auto_reserve_mib = pre_fd_res_g;
-            // keep the drafter settings the first fit settled on (draft window, Qwen4 DFlash 2 fallback)
-            params.speculative = params_first.speculative;
+            // keep the drafter settings the first fit settled on (draft window, Qwen4 DFlash 2 fallback); with replay there is room again
+            // for the longer draft window that the first fit gave up
+            if (rung != COMMON_FIT_RUNG_REPLAY || redo_first) {
+                params.speculative = params_first.speculative;
+            }
             params.n_outputs_max         = params_first.n_outputs_max;
             params.n_outputs_max_per_seq = params_first.n_outputs_max_per_seq;
             if (!redo_first) {
@@ -4437,6 +4450,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 }
                 if (draft_over) {
                     params.speculative.draft.n_ubatch = 512;
+                }
+                if (rung == COMMON_FIT_RUNG_REPLAY) {
+                    params.gdn_replay = true;
+                    params.n_ubatch   = ub > 0 ? ub : params.n_ubatch;
                 }
                 if (rung == COMMON_FIT_RUNG_DROP) {
                     auto & spec = params.speculative;
@@ -4480,21 +4497,36 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             }
         }
         const auto choice = common_fit_drafter_ladder(fd_first, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked,
-                common_fit_drafter_rungs(main_over || draft_over),
-                [&](common_fit_drafter_rung rung) { return fd_fit(rung); });
+                common_fit_drafter_rungs(main_over || draft_over, replay_rung),
+                [&](common_fit_drafter_rung rung) {
+                    common_fit_outcome o = fd_fit(rung);
+                    for (int32_t ub = params_pre_fd.n_ubatch/2; rung == COMMON_FIT_RUNG_REPLAY && fub_on && ub >= 512 &&
+                            !common_fit_outcome_clean(o, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked); ub /= 2) {
+                        o = fd_fit(rung, false, ub);
+                    }
+                    return o;
+                });
         switch (choice) {
             case COMMON_FIT_DRAFTER_KEPT:
                 break;
             case COMMON_FIT_DRAFTER_KEPT_UBATCH:
                 LOG_INF("speculative: %s drafter kept: fits with the ubatch priced at 512 rows\n", drafter_name.c_str());
                 break;
-            case COMMON_FIT_DRAFTER_DROPPED:
+            case COMMON_FIT_DRAFTER_KEPT_REPLAY:
+                LOG_INF("speculative: %s drafter kept for %d users with --gdn-replay (one recurrent state a user), ubatch %d; LLAMA_FIT_REPLAY=0 = off\n",
+                        drafter_name.c_str(), params_pre_fd.n_parallel, params.n_ubatch);
+                break;
+            case COMMON_FIT_DRAFTER_DROPPED: {
+                std::string how = replay_known && !params_pre_fd.gdn_replay && !replay_rung ? "--gdn-replay, " : "";
+                how += params_pre_fd.sj_kvarn_bits_k == 4 && params_pre_fd.sj_kvarn_bits_v == 4 ? "" : "-ctk sjkvarn4 -ctv sjkvarn4, ";
+                how += params_pre_fd.n_parallel > 1 ? "fewer users (-np), " : "";
                 LOG_WRN("speculative: default %s drafter OFF: with it the model does not stay whole on the GPU at this context "
-                        "(layers %d, ctx %u; without it layers %d, ctx %u; -1 = all layers). To keep it: -ctk sjkvarn4 -ctv sjkvarn4 or a smaller -c, "
+                        "(layers %d, ctx %u; without it layers %d, ctx %u; -1 = all layers). To keep it: %sa smaller -c, "
                         "or force it with --spec-type %s (layers may move to the CPU)\n",
-                        drafter_name.c_str(), fd_first.n_gpu_layers, fd_first.n_ctx, mparams.n_gpu_layers, cparams.n_ctx,
+                        drafter_name.c_str(), fd_first.n_gpu_layers, fd_first.n_ctx, mparams.n_gpu_layers, cparams.n_ctx, how.c_str(),
                         drafter_name.c_str());
                 break;
+            }
             case COMMON_FIT_DRAFTER_KEPT_NO_GAIN:
                 (void) fd_fit(COMMON_FIT_RUNG_DROP, /*redo_first=*/true);
                 LOG_INF("speculative: %s drafter kept: the model is not whole on the GPU without it either\n", drafter_name.c_str());
@@ -4516,6 +4548,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         params.n_batch               = settled.n_batch;
         params.speculative           = settled.speculative;
         params.draft_window_ladder   = settled.draft_window_ladder;
+        params.gdn_replay            = settled.gdn_replay;
         params.n_outputs_max         = settled.n_outputs_max;
         params.n_outputs_max_per_seq = settled.n_outputs_max_per_seq;
         mparams = common_model_params_to_llama(params);
