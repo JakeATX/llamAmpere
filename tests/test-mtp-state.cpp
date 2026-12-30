@@ -6,7 +6,7 @@
 // --bookkeep-sampler-only emits an exact common-sampler digest for fresh-process environment comparisons.
 // --reserve-probe CTX PARALLEL [MODEL] measures production graph geometry without allocating weights or running kernels.
 // --device-feedback[-cuda]-only and --qwen4exp-chain[-cuda]-only exercise the generated Qwen4exp helper.
-// --moe-rounds[-cuda]-only: the MTP block of a model with experts under LLAMA_MTP_ROUNDS_MOE=1, catch-up passes and feedback.
+// --moe-rounds[-cuda]-only: the MTP block of a model with experts by default, catch-up passes and feedback.
 // --qwen4exp-compact[-cuda]-only additionally uses compact QSA and TQ5/TURBO4 helper KV.
 // --qwen4exp-pool-only checks incremental pool metadata with the differential validator enabled.
 // --qwen4exp-pool-store[-cuda]-only checks specialized KV-only pool inputs and full-graph continuation.
@@ -822,13 +822,25 @@ static void run_device_feedback(bool cuda, llm_arch arch = LLM_ARCH_QWEN4EXP) {
             arch == LLM_ARCH_QWEN4EXP ? "Qwen4exp" : llm_arch_name(arch), cuda ? "GPU" : "CPU");
 }
 
-// LLAMA_MTP_ROUNDS_MOE=1, the MTP block of a model with experts: a catch-up pass (no output row) stores the keys and values the whole
+// The MTP block of a model with experts: a catch-up pass (no output row) stores the keys and values the whole
 // block stores, and a draft step behind both reads the same logits
 static void run_moe_rounds(bool cuda) {
     auto * device = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
     require(!cuda || device, "GPU backend is available");
-    require(llm_arch_mtp_rounds(LLM_ARCH_QWEN35MOE), "LLAMA_MTP_ROUNDS_MOE=1 reaches the rule");
     llama_model_ptr model(make_model(false, {}, LLM_ARCH_QWEN35MOE, device));
+    require(llama_model_mtp_rounds(model.get()), "on by default for a model with its own MTP block");
+    {   // the parts in files of their own: a trunk without the block, a block without the trunk
+        auto & layers = model->layers;
+        const size_t il = model->hparams.n_layer();
+        std::swap(layers[il].nextn.eh_proj, layers[0].nextn.eh_proj);
+        require(!llama_model_mtp_rounds(model.get()), "off without the block");
+        std::swap(layers[il].nextn.eh_proj, layers[0].nextn.eh_proj);
+        ggml_tensor * norm = nullptr;
+        std::swap(layers[0].attn_norm, norm);
+        require(!llama_model_mtp_rounds(model.get()), "off without the trunk");
+        std::swap(layers[0].attn_norm, norm);
+        require(llama_model_mtp_rounds(model.get()), "on again");
+    }
     const cache_config config { "moe rounds", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0 };
     // counts the expert parts of the block that really run
     const auto count = [](ggml_tensor * t, bool ask, void * user) {
@@ -5720,7 +5732,6 @@ int main(int argc, char ** argv) {
         }
         if (argc == 2 && std::strncmp(argv[1], "--moe-rounds", 12) == 0) { // --moe-rounds[-cuda]-only
             const bool cuda = std::strcmp(argv[1], "--moe-rounds-cuda-only") == 0;
-            common_set_env("LLAMA_MTP_ROUNDS_MOE", "1");
             run_moe_rounds(cuda);
             run_device_feedback(cuda, LLM_ARCH_QWEN35MOE);
             llama_backend_free();

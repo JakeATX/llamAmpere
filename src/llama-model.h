@@ -1351,6 +1351,12 @@ struct llama_model {
     void moe_resident_init(ggml_backend_dev_t device, const ggml_moe_cache_tensor_desc * tensors, int count) const;
     size_t n_tensors() const;
     size_t n_devices() const;
+
+    // One MTP block behind the trunk, whose draft graph takes the hidden row through build_inp_embd_state() and gives back only
+    // the rows it was asked for: its draft rounds can keep these rows on the card and store keys and values alone when they only
+    // catch up. With experts this needs trunk and block in one file. LLAMA_MTP_ROUNDS_MOE=0 = hidden rows through the host and
+    // the whole block, 1 = also for a block in a file of its own (not measured)
+    bool mtp_rounds() const;
     const float * tensor_split() const;
 
     uint32_t n_gpu_layers() const;

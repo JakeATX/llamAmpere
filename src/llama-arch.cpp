@@ -1886,14 +1886,6 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
 }
 
 // these models pick weights, routing or input meaning per ubatch based on token vs embd input
-bool llm_arch_mtp_rounds(const llm_arch & arch) {
-    static const bool moe = [] {
-        const char * e = getenv("LLAMA_MTP_ROUNDS_MOE");
-        return e != nullptr && atoi(e) == 1 && !ggml_defaults_legacy();
-    }();
-    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP || (moe && arch == LLM_ARCH_QWEN35MOE);
-}
-
 bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_COGVLM:
