@@ -700,6 +700,16 @@ static void test(void) {
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
             ink.arch = "inkling2";
             assert(common_card_preset_auto_resolve(ink, why) == "24ink");
+            // Muse Glimmer: found by its architecture name, 10 and 24 GB cards only
+            common_card_preset_auto_input glim = dense;
+            glim.arch = "muse-glimmer"; glim.n_layer = 52; glim.n_embd = 6656;
+            assert(common_card_preset_auto_resolve(glim, why) == "24glim");
+            glim.gpu_mib = {9877};
+            assert(common_card_preset_auto_resolve(glim, why) == "10glim");
+            for (size_t mib : {size_t(7859), size_t(11930), size_t(15950)}) {
+                glim.gpu_mib = {mib};
+                assert(common_card_preset_auto_resolve(glim, why).empty() && why.find("no Muse Glimmer") == 0);
+            }
             assert(common_card_preset_auto_resolve(q4, why) == "12qwen4");
             q4.gpu_mib = {10240};
             assert(common_card_preset_auto_resolve(q4, why) == "10qwen4");

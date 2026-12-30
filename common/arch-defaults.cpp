@@ -484,7 +484,12 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_VGEMV_EXP",         "why": "MoE routed experts only: Glimmer is dense, no-op"},
         {"env": "LLAMA_SAMPLER_RESERVE_KEEP",  "why": "changes sched_reserve calls at startup/request start only (6 vs 5), no decode effect on Glimmer"}
       ],
-      "best": {"24g": "24glim", "small": "10glim"},
+      "best": {
+        "24g":   {"preset": "24glim", "args": "", "env": "", "file": "5bpw",
+                  "evidence": "the published 24 GB command as a preset"},
+        "small": {"preset": "10glim", "args": "", "env": "", "file": "10GB-Compact",
+                  "evidence": "the published 10 GB command at 250,112 as a preset (10 GB cards only)"}
+      },
       "best_note": "not frozen: HOME 3090 Ti 350 W 5bpw 95.6K 6-seed ABBA, pass 1+2 vs base: f16 KV 78.72 -> 88.23 tok/s, SJ 4/4 74.38 -> 85.43 (with the 64K shortlist + hot tail); wave 2 vs 05e8a036c same protocol: f16 92.69 -> 93.61 (AI8H KV_FUSE, identical tokens), sjkvarn4 67.22 -> 91.66 (SJ global-only/half/GQA stack now auto on 4/4, KLD vs F16 0.001412 -> 0.000883)"
     },
 )ARCHJSON",
