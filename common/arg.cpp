@@ -5356,6 +5356,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_env("LLAMA_ARG_CVEC_MODE"));
+    add_opt(common_arg(
+        {"--cvec-think"}, "START[:DEADLINE]",
+        "the control vector acts inside the thinking block only, on its tokens after the first START ones and up to token DEADLINE (default: to the end of the block), "
+        "and only for requests with \"cvec_think\": true (default: off, it acts on every token of every request)",
+        [](common_params & params, const std::string & value) {
+            const auto parts = string_split<std::string>(value, ':');
+            params.control_vector_think_start    = std::stoi(parts[0]);
+            params.control_vector_think_deadline = parts.size() > 1 ? std::stoi(parts[1]) : -1;
+            if (parts.size() > 2 || params.control_vector_think_start < 0 ||
+                    (parts.size() == 2 && params.control_vector_think_deadline <= params.control_vector_think_start)) {
+                throw std::invalid_argument("cvec-think format: START[:DEADLINE] with 0 <= START < DEADLINE");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cvec-think-all"},
+        "with --cvec-think: also for requests that do not set \"cvec_think\" (default: off)",
+        [](common_params & params) {
+            params.control_vector_think_all = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     {
         common_arg decensor_opt(
             {"--auto-decensor", "--decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",

@@ -364,6 +364,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-forced-gate.cpp) # width and gate of forced text without a draft model (pure, no model)
     llama_build_and_test(test-spec-confcal.cpp)   # CONF-CAL: calibrated draft stop (pure header)
     llama_build_and_test(test-spec-deep16.cpp)    # DEEP16: LLAMA_SPEC_DEEP16 parse + estimate
+    llama_build_and_test(test-think-steer.cpp)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
@@ -567,6 +568,9 @@ if (GGML_CPU)
     # a batch where only some rows are wanted, on every model type
     llama_test(test-llama-archs NAME test-output-rows LABEL "main behavior backend"
         ARGS --output-rows -s 1)
+    # a control vector limited to some rows of a batch
+    llama_test(test-llama-archs NAME test-cvec-rows LABEL "main behavior backend"
+        ARGS --cvec-rows -s 1)
 endif()
 
 set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")

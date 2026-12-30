@@ -294,6 +294,27 @@ public:
     const llama_moe_cache * moe_cache;
 };
 
+// a control vector that acts on some rows of the ubatch only: 1 for those, 0 for the others, and the reverse
+class llm_graph_input_cvec_rows : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_cvec_rows(const llama_adapter_cvec_rows * rows) : rows(rows) {}
+    virtual ~llm_graph_input_cvec_rows() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    // the values are written for every compute; the numbers of rows are part of the graph parameters
+    bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return true; }
+
+    struct pair {
+        ggml_tensor * on  = nullptr; // F32 [1, n]
+        ggml_tensor * off = nullptr; // F32 [1, n]
+    };
+    pair all; // every row of the ubatch
+    pair out; // the output rows only, for a last layer that is cut down to them
+
+    const llama_adapter_cvec_rows * rows;
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
@@ -1661,6 +1682,8 @@ struct llm_graph_params {
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * weight_remap = nullptr;
     llm_mtp_ingraph_params mtp_ingraph {};
     uint64_t cvec_version = 0;
+    const llama_adapter_cvec_rows * cvec_rows = nullptr;
+    llama_cvec_rows_mode cvec_rows_mode = LLAMA_CVEC_ROWS_ALL;
     bool has_cb_eval = false;
 
     // dynamic loop-adapter pass override (0 = model default, >= 1 = explicit pass count clamped to [min, max])
@@ -1893,6 +1916,7 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             cvec_version == other.cvec_version &&
+            cvec_rows_mode == other.cvec_rows_mode &&
             has_cb_eval  == other.has_cb_eval  &&
             loras == other.loras &&
             cross == other.cross;
@@ -2175,6 +2199,9 @@ struct llm_graph_context {
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
 
     const llama_adapter_cvec     * cvec;
+    const llama_adapter_cvec_rows * cvec_rows;
+    const llama_cvec_rows_mode     cvec_rows_mode;
+    mutable llm_graph_input_cvec_rows * cvec_rows_inp = nullptr; // shared by all layers
     const llama_adapter_loras    * loras;
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
@@ -2388,9 +2415,11 @@ struct llm_graph_context {
     // common
     //
 
+    // row_dim: the dimension of cur that counts the tokens, -1 = the last one ([n_embd, rows] or [n_embd, streams, rows])
     ggml_tensor * build_cvec(
              ggml_tensor * cur,
-                     int   il) const;
+                     int   il,
+                     int   row_dim = -1) const;
 
     // apply the activation-side transform of a Hadamard-folded weight, if any
     ggml_tensor * build_hadamard_input(

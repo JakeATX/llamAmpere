@@ -682,6 +682,32 @@ void llm_graph_input_cache_prior::set_input(const llama_ubatch * ubatch) {
     }
 }
 
+void llm_graph_input_cvec_rows::set_input(const llama_ubatch * ubatch) {
+    std::vector<float> all_on;
+    std::vector<float> out_on;
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const float v = rows->steers(ubatch->seq_id[i][0], ubatch->pos[i]) ? 1.0f : 0.0f;
+        all_on.push_back(v);
+        if (out.on != nullptr && (out.on->ne[1] == (int64_t) ubatch->n_tokens || ubatch->output[i])) {
+            out_on.push_back(v);
+        }
+    }
+    const auto write = [](const pair & dst, std::vector<float> & v) {
+        // a layer-range graph without a steered layer leaves them unallocated
+        if (dst.on == nullptr || dst.on->buffer == nullptr) {
+            return;
+        }
+        GGML_ASSERT((int64_t) v.size() == dst.on->ne[1]);
+        ggml_backend_tensor_set(dst.on, v.data(), 0, ggml_nbytes(dst.on));
+        for (float & x : v) {
+            x = 1.0f - x;
+        }
+        ggml_backend_tensor_set(dst.off, v.data(), 0, ggml_nbytes(dst.off));
+    };
+    write(all, all_on);
+    write(out, out_on);
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -3352,6 +3378,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     sched            (params.sched),
     backend_cpu      (params.backend_cpu),
     cvec             (params.cvec),
+    cvec_rows        (params.cvec_rows),
+    cvec_rows_mode   (params.cvec_rows_mode),
     loras            (params.loras),
     mctx             (params.mctx),
     cross            (params.cross),
@@ -3412,8 +3440,50 @@ void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
 
 ggml_tensor * llm_graph_context::build_cvec(
          ggml_tensor * cur,
-                 int   il) const {
-    return cvec->apply_to(ctx0, cur, il);
+                 int   il,
+                 int   row_dim) const {
+    if (cvec_rows_mode == LLAMA_CVEC_ROWS_NONE) {
+        return cur;
+    }
+    ggml_tensor * steered = cvec->apply_to(ctx0, cur, il);
+    if (cvec_rows_mode == LLAMA_CVEC_ROWS_ALL || steered == cur) {
+        return steered;
+    }
+
+    const bool    streams = row_dim > 0 ? row_dim == 2 :
+            cur->ne[2] > 1 || (hparams.dsv4_hc_mult > 1 && cur->ne[1] == (int64_t) hparams.dsv4_hc_mult);
+    const int64_t n_rows  = streams ? cur->ne[2] : cur->ne[1];
+    const bool    carry   = n_rows == 1 && n_tokens > 1 && mtp_ingraph.crop_to_carry_only; // the last row of the ubatch
+    const bool    whole   = n_rows == n_tokens || carry;
+    if (!whole && n_rows != n_outputs) {
+        throw std::runtime_error("a control vector limited to some rows does not support the layer outputs of this model");
+    }
+
+    if (cvec_rows_inp == nullptr) {
+        cvec_rows_inp = (llm_graph_input_cvec_rows *) res->add_input(std::make_unique<llm_graph_input_cvec_rows>(cvec_rows));
+    }
+    auto & inp = whole ? cvec_rows_inp->all : cvec_rows_inp->out;
+    if (inp.on == nullptr) {
+        const int64_t n = whole ? (int64_t) ubatch.n_tokens : n_outputs;
+        for (auto ** t : { &inp.on, &inp.off }) {
+            *t = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n);
+            ggml_set_input(*t);
+        }
+        cb(inp.on,  whole ? "cvec_rows_on"  : "cvec_rows_out_on",  -1);
+        cb(inp.off, whole ? "cvec_rows_off" : "cvec_rows_out_off", -1);
+    }
+    const int64_t first = carry ? n_tokens - 1 : whole ? hydra_off : 0;
+    const auto rows_of = [&](ggml_tensor * t) {
+        if (n_rows != t->ne[1]) {
+            t = ggml_view_2d(ctx0, t, 1, n_rows, t->nb[1], first*t->nb[1]);
+        }
+        return streams ? ggml_reshape_3d(ctx0, t, 1, 1, n_rows) : t;
+    };
+
+    // times 1 and plus 0 are exact: a row gets the same values as in a ubatch where all rows, or none, are steered
+    return ggml_add(ctx0,
+            ggml_mul(ctx0, steered, rows_of(inp.on)),
+            ggml_mul(ctx0, cur,     rows_of(inp.off)));
 }
 
 // EXL3: apply the 128-block Hadamard (shared f32 [128,128] H128 = Sylvester / sqrt(128), symmetric) along ne0 of t.

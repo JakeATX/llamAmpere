@@ -98,6 +98,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--control-vector FNAME` | add a control vector<br/>note: use comma-separated values to add multiple control vectors<br/>note: a GLP file is applied with the mode and the strength stored in the file |
 | `--control-vector-scaled FNAME:SCALE,...` | add a control vector with user defined scaling SCALE<br/>note: use comma-separated values (format: FNAME:SCALE,...)<br/>note: SCALE replaces the default strength of a GLP file |
 | `--control-vector-layer-range START END` | layer range to apply the control vector(s) to, start and end inclusive |
+| `--cvec-think START[:DEADLINE]` | the control vector acts inside the thinking block only, on its tokens after the first START ones and up to token DEADLINE (default: to the end of the block), and only for requests with `"cvec_think": true` (default: off, it acts on every token of every request) |
+| `--cvec-think-all` | with --cvec-think: also for requests that do not set `"cvec_think"` (default: off) |
 | `-m, --model FNAME` | model path to load<br/>(env: LLAMA_ARG_MODEL) |
 | `--ple, --shard FNAME,...` | extra GGUF shards for the model, comma separated; may be given more than once<br/>paths may live anywhere, including on different drives; --ple is an alias for --shard<br/>(env: LLAMA_ARG_SHARD) |
 | `-mu, --model-url MODEL_URL` | model download url (default: unused)<br/>(env: LLAMA_ARG_MODEL_URL) |
@@ -658,6 +660,8 @@ These words will not be included in the completion, so make sure to add them to 
 `id_slot`: Assign the completion task to an specific slot. If is -1 the task will be assigned to a Idle slot.  Default: `-1`
 
 `cache_prompt`: Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests. Because (depending on the backend) the logits are **not** guaranteed to be bit-for-bit identical for different batch sizes (prompt processing vs. token generation) enabling this option can cause nondeterministic results. Default: `true`
+
+`cvec_think`: Only for a server started with `--cvec-think`: the control vector acts inside the thinking block of this request. Chats with and without it share cached prompts up to the first token it acts on. Such a server verifies drafts as chains (no trees), keeps no prompts on disk and saves no slot files. Default: `false` (`true` with `--cvec-think-all`)
 
 `return_tokens`: Return the raw generated token ids in the `tokens` field. Otherwise `tokens` remains empty. Default: `false`
 

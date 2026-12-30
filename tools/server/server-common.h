@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "think-steer.h"
 #include "log.h"
 #include "llama.h"
 #include "chat.h"
@@ -180,6 +181,18 @@ private: // disallow accessing these members directly, risking out-of-sync
     // note(2): for M-RoPE, an image can occupy different number of pos; do not assume 1-to-1 mapping tokens <-> pos
     llama_tokens tokens;
 
+    std::shared_ptr<const common_think_steer_params> steer;
+    common_think_steer steer_state;       // after the first n_steer_state tokens
+    size_t             n_steer_state = 0;
+
+    // the tokens from index n on changed
+    void steer_reset(size_t n) {
+        if (steer && n < n_steer_state) {
+            steer_state.reset();
+            n_steer_state = 0;
+        }
+    }
+
     // for ex. with input of 5 text tokens and 2 images (each image occupies 3 tokens and 2 pos):
     //      [0] [1] [2] [3] [4] [img0] [img0] [img0] [img1] [img1] [img1]
     // idx  0   1   2   3   4   5      6      7      8      9      10
@@ -263,7 +276,20 @@ public:
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
+        steer_reset(0);
     }
+
+    // --cvec-think: the control vector acts on the thinking tokens of this prompt by these rules (nullptr = on none).
+    // get_common_prefix() of two prompts with different rules ends at the first token that is steered in one of them.
+    using steer_rules = std::shared_ptr<const common_think_steer_params>;
+    void set_steer(steer_rules rules);
+    const steer_rules & get_steer() const { return steer; }
+
+    // which tokens of a batch are steered that follows the first n tokens of this prompt
+    std::vector<bool> steered_rows(size_t n, const llama_tokens & rows);
+
+    // n tokens are equal in both prompts: how many of them have the same state
+    size_t steer_common(const server_tokens & b, size_t n) const;
 
     void keep_first(size_t n);
 

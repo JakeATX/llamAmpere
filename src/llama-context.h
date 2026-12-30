@@ -309,6 +309,8 @@ struct llama_context {
 
     bool set_adapter_cvec_glp(const llama_cvec_glp_params * params);
 
+    void set_adapter_cvec_rows(bool limited, const llama_cvec_row_range * ranges, size_t n_ranges);
+
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
 
     // process a single ubatch with a specific graph type
@@ -714,6 +716,7 @@ private:
     kv_stream_phase_arena_owner kv_stream_phase_arena;
 
     llama_adapter_cvec_ptr  cvec;
+    llama_adapter_cvec_rows cvec_rows;
     llama_adapter_loras_ptr loras;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably

@@ -12343,6 +12343,14 @@ bool llama_context::set_adapter_cvec_glp(const llama_cvec_glp_params * params) {
     return res;
 }
 
+void llama_context::set_adapter_cvec_rows(bool limited, const llama_cvec_row_range * ranges, size_t n_ranges) {
+    if (limited != cvec_rows.limited) {
+        cvec_rows.limited  = limited;
+        sched_need_reserve = true;
+    }
+    cvec_rows.ranges.assign(ranges, ranges + (limited ? n_ranges : 0));
+}
+
 // fork (ONEGRAPH, B1): the scheduler hands a computed tensor (the logits) to the user callback as soon as its backend is synchronized, inside
 // the graph execution, before the context's result-boundary check: check the ONEGRAPH error first, then forward.
 bool llama_context::og_checked_eval(ggml_tensor * t, bool ask, void * ud) {
@@ -19458,7 +19466,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     }
 
     if (cvec) {
-        res += cvec->get_n_nodes();
+        res += cvec->get_n_nodes()*(cvec_rows.limited ? 2u : 1u);
     }
 
     if (mtp_chain_qwen4exp_reserve) {
@@ -19726,6 +19734,10 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
     gparams.is_reserve = true;
+    if (gparams.cvec_rows_mode != LLAMA_CVEC_ROWS_ALL) {
+        // the rows of a reserve have no real positions: size the largest graph, a ubatch with steered and other rows
+        gparams.cvec_rows_mode = ubatch.n_tokens > 1 ? LLAMA_CVEC_ROWS_SOME : LLAMA_CVEC_ROWS_ALL;
+    }
     gparams.mtp_tok_row = false; // [RTPORT] a reserve inside a pipelined step sizes the ordinary graph
     // [DRAFT-AHEAD] a reserve inside a draft-ahead launch sizes the ordinary graph (dummy n_kv / n_tokens can exceed mtp_ahead_mask)
     gparams.mtp_ahead_active = false;
@@ -21697,6 +21709,10 @@ llm_graph_params llama_context::graph_params(llm_graph_result *             res,
     p.gdn_state_dst = &gdn_state_dst_stats;
     p.weight_remap = draft_one_card_weights.empty() ? nullptr : &draft_one_card_weights;
     p.cvec_version = cvec ? cvec->get_version() : 0;
+    p.cvec_rows    = &cvec_rows;
+    if (cvec_rows.limited && cvec && cvec->get_n_nodes() > 0) {
+        p.cvec_rows_mode = cvec_rows.mode_of(ubatch);
+    }
     p.has_cb_eval  = cparams.cb_eval != nullptr;
     p.n_loop_passes = n_loop_passes;
     p.draft_vocab_prefix_src = draft_vocab.bypass ? nullptr : draft_vocab.prefix_src;
@@ -27945,6 +27961,10 @@ int32_t llama_set_adapter_cvec_glp(llama_context * ctx, const llama_cvec_glp_par
     }
 
     return ctx->set_adapter_cvec_glp(params) ? 0 : -1;
+}
+
+void llama_set_adapter_cvec_rows(llama_context * ctx, bool limited, const llama_cvec_row_range * ranges, size_t n_ranges) {
+    ctx->set_adapter_cvec_rows(limited, ranges, n_ranges);
 }
 
 void llama_set_eval_callback(llama_context * ctx,

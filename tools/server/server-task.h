@@ -90,6 +90,7 @@ struct task_params {
     bool stream          = false;
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
+    bool cvec_think      = false; // --cvec-think: the control vector acts on this request
     bool return_tokens   = false;
     bool receipt         = false; // [#230] add timings.receipt: hash of the generated token ids + cache state
     bool return_progress = false;

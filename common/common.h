@@ -955,6 +955,9 @@ struct common_params {
     int32_t control_vector_layer_start = -1; // layer range for control vector
     int32_t control_vector_layer_end   = -1; // layer range for control vector
     enum llama_cvec_mode control_vector_mode = LLAMA_CVEC_MODE_ADD;
+    int32_t control_vector_think_start    = -1;    // server: the vector acts inside the thinking block only, behind this many of its tokens (-1 = on every token)
+    int32_t control_vector_think_deadline = -1;    // and up to this one (-1 = to the end of the block)
+    bool    control_vector_think_all      = false; // also for requests that do not ask for it
     std::string decensor_spec;                  // "", "auto", "pull[:family]", "hf:repo:file", or "<path.gguf>"
     std::string decensor_dir;                   // optional cache directory override for --decensor
     std::string decensor_repo;                  // optional HF repo (owner/repo) for --decensor pull
