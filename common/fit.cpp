@@ -4484,10 +4484,11 @@ enum common_params_fit_status common_fit_params(
                 const size_t drafter = size_t(std::max(0.0, drafter_env ? atof(drafter_env) : 0.0)) * MiB;
                 const int64_t left  = int64_t(memory[0].free) - int64_t(memory[0].mb.total());
                 const int64_t short_by = int64_t(margin + drafter + std::min<size_t>(1024*MiB, host_expert_bytes)) - left;
-                if (!ctx_auto || short_by <= 0 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+                if (!ctx_auto || n_ctx_min == UINT32_MAX || short_by <= 0 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
                     break;
                 }
-                const uint32_t floor = std::max<uint32_t>(n_ctx_min == UINT32_MAX ? 0 : n_ctx_min, 8192u * cparams->n_seq_max) / step * step;
+                // n_ctx_min is per slot where each slot has its own KV
+                const uint32_t floor = std::max<uint32_t>(n_ctx_min * (cparams->kv_unified ? 1u : cparams->n_seq_max), 8192u * cparams->n_seq_max) / step * step;
                 if (attempt >= 6 || cparams->n_ctx <= floor) {
                     LOG_WRN("%s: %" PRIu32 " users: %zu MiB short for the expert cache at ctx %" PRIu32 "; expect slow decode "
                             "(fewer users with -np)\n", __func__, cparams->n_seq_max, size_t(short_by) / MiB, cparams->n_ctx);
