@@ -5732,6 +5732,7 @@ int main(int argc, char ** argv) {
         }
         if (argc == 2 && std::strncmp(argv[1], "--moe-rounds", 12) == 0) { // --moe-rounds[-cuda]-only
             const bool cuda = std::strcmp(argv[1], "--moe-rounds-cuda-only") == 0;
+            common_set_env("LLAMA_MTP_ROUNDS_MOE", ""); // the default is what is tested
             run_moe_rounds(cuda);
             run_device_feedback(cuda, LLM_ARCH_QWEN35MOE);
             llama_backend_free();
