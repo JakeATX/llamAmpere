@@ -2077,7 +2077,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const char * e = getenv("LLAMA_CACHE_SKIP_UNRESUMABLE");
         return !(e && e[0] == '0');
     }();
-    const auto can_resume_ram = [&](const server_prompt & p, int lcp_cur) -> bool {
+    const auto can_resume_ram = [&](const server_prompt & p, int lcp_cur, llama_pos cut_min) -> bool {
         if (!skip_unresumable || !require_ckpt_on_cut) {
             return true;
         }
@@ -2095,6 +2095,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             return true;
         }
         if (n_swa_window > 0 && live_cut_max > 0 && pos_end <= n_swa_window) {
+            return true;
+        }
+        if (cut_min >= 0 && pos_eval >= cut_min) { // [CHATWIN]
             return true;
         }
         for (const auto & cp : p.checkpoints) {
@@ -2212,7 +2215,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            if (!can_resume_ram(it->prompt, lcp_cur)) {
+            if (!can_resume_ram(it->prompt, lcp_cur, it->cut_min)) {
                 SRV_INF(" - skipping unresumable RAM prompt cache entry (%zu tokens, lcp %d, f_keep %.3f, %zu checkpoints): no usable checkpoint at or before common prefix\n",
                         it->prompt.tokens.size(), lcp_cur, f_keep_cur, it->prompt.checkpoints.size());
                 continue;
@@ -2242,7 +2245,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
         if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur &&
-                can_resume_ram(staging.prompt, lcp_cur) && admitted(staging, "staged")) {
+                can_resume_ram(staging.prompt, lcp_cur, staging.cut_min) && admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
             lcp_best    = lcp_cur;

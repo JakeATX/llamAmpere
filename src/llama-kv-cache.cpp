@@ -12575,7 +12575,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         const char * e = getenv("LLAMA_CKPT_SJ_WINDOW");
         return e != nullptr && *e != '\0' ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
-    const bool drop_masked = sj_kvarn_swa && ckpt_window && seq_id != -1 && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    const bool drop_masked = sj_kvarn_swa && ckpt_window && seq_id != -1 &&
+        (flags & (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_WINDOW));
     const auto write_meta_fn = [&](const cell_ranges_t & cr) { state_write_meta(io, cr, seq_id); };
     const auto write_data_fn = [&](const cell_ranges_t & cr) { state_write_data(io, cr); };
     state_write_stream_loop(

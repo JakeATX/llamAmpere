@@ -842,6 +842,7 @@ struct server_prompt_cache_state {
     // fork (ELASTICMEM): original conversation KV age (us) and prior prompt length carried across RAM cache save/restore
     int64_t t_kv_nonempty_us = 0;
     int32_t n_prompt_prev    = 0;
+    llama_pos cut_min        = -1; // [CHATWIN] the restored state can be cut at any position from here on without a checkpoint; -1 = not known
 
     size_t size() const {
         size_t res = data.size();
