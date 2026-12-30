@@ -3569,6 +3569,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr int tile_stride = nbatch_combine + 4;
     static_assert((DV/2) % nbatch_combine == 0, "bad nbatch_combine");
 
+    // [VACC32] the sums go through shared memory as FP16: divide them by the row sum first (every weight sum is at most
+    // the row sum, so the quotient is no larger than the largest value) and multiply back when they are read
+    float VKQ_div[cols_per_thread];
+    if constexpr (vacc32) {
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            VKQ_div[col] = 1.0f/fmaxf(KQ_rowsum[col], 1.0f);
+        }
+    }
+
     if constexpr (cols_per_warp == 8) {
         const int jc_cwmo = (threadIdx.x % (2*T_C_VKQ_def::J)) / T_C_VKQ_def::J; // jc combine write meta offset
         const int jc_cwm = threadIdx.y*(2*T_C_VKQ_def::J) + 2*T_C_VKQ_def::get_j(-1) + jc_cwmo; // jc combine write meta
@@ -3578,7 +3588,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             __syncthreads();
         }
 
-        if (((!needs_fixup && !is_fixup) || np > 1) && threadIdx.x < 2*T_C_VKQ_def::J) {
+        if (((!needs_fixup && !is_fixup) || np > 1 || vacc32) && threadIdx.x < 2*T_C_VKQ_def::J) {
             // Use the 16 bytes of padding in each row to store the meta data: KQ max, KQ rowsum, KQ max scale.
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
         }
@@ -3618,7 +3628,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             __syncthreads();
         }
 
-        if (((!needs_fixup && !is_fixup) || np > 1) && thread_should_write) {
+        if (((!needs_fixup && !is_fixup) || np > 1 || vacc32) && thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
         }
 
@@ -3683,6 +3693,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     KQ_crs += __shfl_xor_sync(0xFFFFFFFF, KQ_crs, offset, warp_size);
                 }
             }
+
+            if constexpr (vacc32) {
+                // the reader multiplies the sums of each warp by this factor: undo VKQ_div as well
+#pragma unroll
+                for (int imeta = 0; imeta < nmeta; ++imeta) {
+                    KQ_cms[imeta] *= fmaxf(meta[imeta].y, 1.0f);
+                }
+            }
         }
 
         __syncthreads();
@@ -3727,7 +3745,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     const int j = threadIdx.y*cols_per_warp + T_C_VKQ::get_j(l);
                     const int k = 2*k1 + T_C_VKQ::get_i(l);
 
-                    tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/8].x[l];
+                    tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/8].x[l]*(vacc32 ? VKQ_div[l % cols_per_thread] : 1.0f);
                 }
             }
         } else if constexpr (cols_per_warp == 8) {
@@ -3783,7 +3801,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                         const int j = j0 + T_C_VKQ::get_i(l);
                         const int k = 2*k1 + T_C_VKQ::get_j(l);
 
-                        tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/(T_C_VKQ::J/2)].x[l];
+                        tile_Q_h[j*(2*tile_stride) + k] = VKQ_C[(k00 + k1)/(T_C_VKQ::J/2)].x[l]*(vacc32 ? VKQ_div[(l/2) % cols_per_thread] : 1.0f);
                     }
                 }
             }
@@ -3831,7 +3849,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                         float2 dstk_val = make_float2(0.0f, 0.0f);
 #pragma unroll
                         for (int ip = 0; ip < np; ++ip) {
-                            const float KQ_crs = np == 1 ? 1.0f : meta_j[ip*cols_per_warp * tile_stride + 0];
+                            const float KQ_crs = np == 1 ? (vacc32 ? fmaxf(meta_j[1], 1.0f) : 1.0f) : meta_j[ip*cols_per_warp * tile_stride + 0];
                             const float2 dstk_val_add = __half22float2(tile_Q[(jc_tile_K + ip*cols_per_warp) * tile_stride + k]);
                             dstk_val.x += dstk_val_add.x*KQ_crs;
                             dstk_val.y += dstk_val_add.y*KQ_crs;
