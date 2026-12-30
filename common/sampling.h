@@ -98,6 +98,12 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // LLAMA_RTB_HASHSAMPLE=1 test mode: the final draw is keyed by (seed, output index, token id) (sampling-hash.h)
 bool common_sampler_rtb_hash_enabled();
 
+// LLAMA_SPEC_SHARED_GUMBEL=1 (opt-in): shared position-keyed Philox-4x32-10 Gumbel-max sampling
+// between drafter and verifier (speculative-gumbel.h) for token-exact T>0 plain==spec identity.
+bool                   common_sampler_shared_gumbel_enabled();
+struct llama_sampler * common_sampler_init_shared_gumbel(uint32_t seed, uint64_t start_pos = 0, uint32_t domain = 0);
+uint64_t               common_sampler_shared_gumbel_pos(const struct common_sampler * gsmpl);
+
 bool common_sampler_supports_greedy_backend(const common_params_sampling & params);
 
 // the bias set that chain applies in front of its argmax: the request's logit_bias followed by the model's

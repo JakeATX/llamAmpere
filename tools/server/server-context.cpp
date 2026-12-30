@@ -46,6 +46,8 @@
 #include "log.h"
 #include "loop-passes.h"
 #include "ngram-cache.h"
+#include "speculative-gumbel.h"
+#include "speculative-width-ctrl.h"
 #include "sampling.h"
 #include "speculative-cohort.h"
 #include "reasoning-budget.h"
@@ -2798,8 +2800,12 @@ struct server_slot {
     uint64_t              spec_replay_prefix_n  = 0;
 
     std::vector<double> verify_budget_accept;
-    spec_adapt_ctrl       spec_adapt; // BL6a controller (inactive unless LLAMA_SPEC_ADAPT_COST=1)
-    rtb::cost_depth       rtb_depth;  // cost-model depth (inactive unless LLAMA_RTB_COSTDEPTH=1)
+    spec_adapt_ctrl        spec_adapt; // BL6a controller (inactive unless LLAMA_SPEC_ADAPT_COST=1)
+    rtb::cost_depth        rtb_depth;  // cost-model depth (inactive unless LLAMA_RTB_COSTDEPTH=1)
+    common_spec_width_ctrl width_ctrl; // cost-driven adaptive (g, v) width incl. plain decode width=0 (LLAMA_SPEC_ADAPTIVE_WIDTH=1)
+    int                    width_ctrl_last_g     = 0;
+    bool                   width_ctrl_was_probe  = false;
+    bool                   width_ctrl_plain_step = false;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -2926,6 +2932,10 @@ struct server_slot {
         spec_kb_rounds = 0;
         spec_replay_prefix_n = 0;
         spec_adapt = {};
+        width_ctrl = {};
+        width_ctrl_last_g = 0;
+        width_ctrl_was_probe = false;
+        width_ctrl_plain_step = false;
         if (server_rtb_reqdepth()) {
             rtb_depth.begin_request(rtb::env_num("LLAMA_RTB_REQDEPTH_CARRY", 0.25, 0.0, 1.0));
         } else {
@@ -3696,6 +3706,9 @@ struct server_slot {
             }
             if (rtb_depth.active()) {
                 SLT_INF(*this, " cost-model depth = %s\n", rtb_depth.summary().c_str());
+            }
+            if (width_ctrl.active()) {
+                SLT_INF(*this, " adaptive draft/verify width = %s\n", width_ctrl.summary().c_str());
             }
             if (smpl) {
                 const auto & pq = common_sampler_get_pq_stats(smpl.get());
@@ -9667,9 +9680,9 @@ private:
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
 
-            // LLAMA_RTB_HASHSAMPLE=1 (test mode): every target token comes from the CPU chain's keyed draw, verified by
-            // id match, so spec on and off emit the same ids
-            if (common_sampler_rtb_hash_enabled()) {
+            // LLAMA_RTB_HASHSAMPLE=1 / LLAMA_SPEC_SHARED_GUMBEL=1: every target token comes from the CPU chain's
+            // position-keyed draw, verified by id match, so spec on and off emit the same ids at any T > 0.
+            if (common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled()) {
                 speculative_sampler  = nullptr;
                 use_backend_sampling = false;
             }
@@ -14095,6 +14108,26 @@ private:
                         n_draft_max = xb;
                     }
                 }
+                // Cost-driven adaptive draft/verify width (LLAMA_SPEC_ADAPTIVE_WIDTH=1):
+                // evaluates (g, v) including plain decode width=0 to maximize expected_tokens / (t_draft + t_verify).
+                slot.width_ctrl_plain_step = false;
+                slot.width_ctrl_was_probe  = false;
+                if (common_spec_width_ctrl::env_enabled() && draft_budget[slot.id] < 0 && slot.can_speculate()) {
+                    const bool fresh = slot.spec_draft.empty() && !slot.spec_smpl_after_verify && slot.spec_replay_prefix.empty();
+                    if (fresh && n_draft_max > 0) {
+                        if (!slot.width_ctrl.active()) {
+                            slot.width_ctrl.reset(std::min(common_speculative_n_max(spec.get()), n_draft_max));
+                        }
+                        const auto dec = slot.width_ctrl.pick(
+                                (int64_t) slot.prompt.tokens.pos_next(),
+                                (int) std::max<size_t>(1, generating.size()),
+                                n_draft_max);
+                        slot.width_ctrl_last_g     = dec.draft_width;
+                        slot.width_ctrl_was_probe  = dec.is_probe;
+                        slot.width_ctrl_plain_step = (dec.draft_width == 0 || dec.verify_width == 0);
+                        n_draft_max = dec.verify_width;
+                    }
+                }
                 // CB-ONECARD-96U draft gate: a fresh round becomes a plain step (same path as an XBYTE depth-0 round); a
                 // slot holding a partial draft or a replay finishes it first
                 if (!cb_spec_ok && draft_budget[slot.id] < 0 && slot.spec_draft.empty() && !slot.spec_smpl_after_verify &&
@@ -14196,16 +14229,20 @@ private:
 
                         slot.spec_n_draft_req = n_draft_req;
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_req,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next() + (llama_pos) ((spec_tree_n > 0 || spec_leaf_on) ? slot.spec_replay_prefix.size() : 0),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .sampling = */ &slot.task->params.sampling,
-                            /* .result_q = */ &slot.spec_draft_q,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting      = */ true,
+                            /* .n_max         = */ n_draft_req,
+                            /* .pos0          = */ slot.prompt.tokens.pos_next() + (llama_pos) ((spec_tree_n > 0 || spec_leaf_on) ? slot.spec_replay_prefix.size() : 0),
+                            /* .id_last       = */ slot.sampled,
+                            /* .prompt        = */ spec_prompt,
+                            /* .result        = */ &slot.spec_draft,
+                            /* .sampling      = */ &slot.task->params.sampling,
+                            /* .result_q      = */ &slot.spec_draft_q,
+                            /* .temp          = */ slot.task->params.sampling.temp,
+                            /* .seed          = */ slot.task->params.sampling.seed,
+                            /* .gumbel_pos    = */ common_sampler_shared_gumbel_enabled()
+                                                    ? common_sampler_shared_gumbel_pos(slot.smpl.get())
+                                                    : (uint64_t) slot.stats.n_gen,
+                            /* .shared_gumbel = */ common_sampler_shared_gumbel_enabled(),
                         };
                         // VERIFY-PRESTAGE (LLAMA_SPEC_VERIFY_PRESTAGE=1, default off): one text-only slot whose verify batch is
                         // exactly [sampled, draft...]: the drafter may return placeholders that the verify decode replaces
@@ -18091,7 +18128,7 @@ private:
                         slot.par_smpl_save.reset(common_sampler_clone(slot.smpl.get()));
                     }
                     // same pick as the second loop (incl. the RTB hash sampler taking the plain verify)
-                    slot.par_accepted = (slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                    slot.par_accepted = (slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled())
                         ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, false, j.stop)
                         : common_sampler_sample_and_accept_n_pq(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch,
                                 slot.spec_draft, slot.spec_draft_q, false, slot.spec_is_replay, slot.id, slot.stats.n_gen, j.stop);
@@ -18287,6 +18324,15 @@ private:
                 fprintf(rl, "R %d %d 0 1 %lld 1 0\n", slot.task->id, (int) slot.stats.n_gen,
                         slot.t_spec_round_last > 0 ? (long long) (t_now - slot.t_spec_round_last) : -1LL);
                 fflush(rl);
+            }
+            if (slot.width_ctrl.active() && slot.width_ctrl_plain_step && t_decode_pass > 0) {
+                slot.width_ctrl.observe_plain(
+                        (double) t_decode_pass,
+                        (int64_t) slot.prompt.tokens.pos_next(),
+                        (int) std::max<int32_t>(1, decode_pass_mu_nseq),
+                        slot.width_ctrl_was_probe);
+                slot.width_ctrl_plain_step = false;
+                slot.width_ctrl_was_probe  = false;
             }
             slot.t_spec_round_last = t_now;
             slot.spec_clock.start(slot.ctx_tgt, slot.ctx_dft);
@@ -18592,7 +18638,7 @@ private:
                                 ? server_sample_and_accept_synth(
                                         slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                                         synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
-                                : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled())
+                                : ((slot.spec_draft_q.empty() || common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled())
                                     ? (use_dev_accept
                                         ? common_sampler_sample_and_accept_dev(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop)
                                         : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, is_stop))
@@ -19066,7 +19112,31 @@ private:
                     slot.rtb_depth.observe((int) verify_width, (int) n_accepted,
                             slot.t_spec_round_last > 0 ? t_now - slot.t_spec_round_last : 0, (double) slot.prompt.tokens.pos_next());
                 }
-                slot.t_spec_round_last = t_now;
+                if (slot.width_ctrl.active() && !common_speculative_last_round_copy(spec.get(), slot.id)) {
+                    const int g_obs = slot.width_ctrl_last_g > 0 ? slot.width_ctrl_last_g : (int) verify_width;
+                    slot.width_ctrl.observe_verify(
+                            g_obs,
+                            (int) verify_width,
+                            (int) n_acc_ctl,
+                            (double) slot.spec_draft_us_pending,
+                            (double) t_decode_pass,
+                            (int64_t) slot.prompt.tokens.pos_next(),
+                            (int) std::max<int32_t>(1, decode_pass_mu_nseq),
+                            nullptr,
+                            0,
+                            slot.width_ctrl_was_probe);
+                    slot.width_ctrl_was_probe = false;
+                }
+                if (slot.width_ctrl.active() && slot.width_ctrl_plain_step && t_decode_pass > 0) {
+                slot.width_ctrl.observe_plain(
+                        (double) t_decode_pass,
+                        (int64_t) slot.prompt.tokens.pos_next(),
+                        (int) std::max<int32_t>(1, decode_pass_mu_nseq),
+                        slot.width_ctrl_was_probe);
+                slot.width_ctrl_plain_step = false;
+                slot.width_ctrl_was_probe  = false;
+            }
+            slot.t_spec_round_last = t_now;
                 slot.spec_clock.start(slot.ctx_tgt, slot.ctx_dft);
                 slot.spec_draft_us_pending = 0;
                 slot.spec_draft_solo_pending = false;
@@ -19528,7 +19598,7 @@ private:
                 (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt))) {
             return;
         }
-        if (!common_sampler_pq_supported(slot.smpl.get()) || common_sampler_rtb_hash_enabled() ||
+        if (!common_sampler_pq_supported(slot.smpl.get()) || common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled() ||
                 !common_speculative_get_synth_probs(spec.get()).empty() ||
                 (!nano_ht && common_sampler_backend_verify_ready(slot.smpl.get())) ||
                 common_sampler_greedy_backend_ready(slot.smpl.get())) {

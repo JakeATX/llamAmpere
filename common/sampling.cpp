@@ -7,6 +7,7 @@
 #include "log.h"
 #include "reasoning-budget.h"
 #include "sampling-hash.h"
+#include "speculative-gumbel.h"
 #include "spec-tree1seq.h"
 
 #include "../src/llama-ext.h" // staging sampler APIs
@@ -446,7 +447,76 @@ struct llama_sampler * rtb_hash_dist_clone(const struct llama_sampler * smpl) {
     const auto * c = (const rtb_hash_dist_ctx *) smpl->ctx;
     return llama_sampler_init(&rtb_hash_dist_iface, new rtb_hash_dist_ctx { c->seed, c->n });
 }
+
+struct shared_gumbel_dist_ctx {
+    uint64_t seed;
+    uint64_t pos;
+    uint32_t domain;
+};
+
+const char * shared_gumbel_dist_name(const struct llama_sampler * /*smpl*/) {
+    return "shared-gumbel-dist";
+}
+
+void shared_gumbel_dist_accept(struct llama_sampler * smpl, llama_token /*token*/) {
+    ((shared_gumbel_dist_ctx *) smpl->ctx)->pos++;
+}
+
+void shared_gumbel_dist_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const auto * c = (const shared_gumbel_dist_ctx *) smpl->ctx;
+    common_spec_gumbel_select(cur_p, c->seed, c->pos, c->domain);
+}
+
+void shared_gumbel_dist_reset(struct llama_sampler * smpl) {
+    ((shared_gumbel_dist_ctx *) smpl->ctx)->pos = 0;
+}
+
+struct llama_sampler * shared_gumbel_dist_clone(const struct llama_sampler * smpl);
+
+void shared_gumbel_dist_free(struct llama_sampler * smpl) {
+    delete (shared_gumbel_dist_ctx *) smpl->ctx;
+}
+
+void shared_gumbel_dist_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    *(shared_gumbel_dist_ctx *) dst->ctx = *(const shared_gumbel_dist_ctx *) src->ctx;
+}
+
+struct llama_sampler_i shared_gumbel_dist_iface = {
+    /* .name              = */ shared_gumbel_dist_name,
+    /* .accept            = */ shared_gumbel_dist_accept,
+    /* .apply             = */ shared_gumbel_dist_apply,
+    /* .reset             = */ shared_gumbel_dist_reset,
+    /* .clone             = */ shared_gumbel_dist_clone,
+    /* .free              = */ shared_gumbel_dist_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ shared_gumbel_dist_copy_state,
+};
+
+struct llama_sampler * shared_gumbel_dist_clone(const struct llama_sampler * smpl) {
+    const auto * c = (const shared_gumbel_dist_ctx *) smpl->ctx;
+    return llama_sampler_init(&shared_gumbel_dist_iface, new shared_gumbel_dist_ctx { c->seed, c->pos, c->domain });
+}
 } // namespace
+
+bool common_sampler_shared_gumbel_enabled() {
+    static const bool on = [] {
+        const bool v = common_spec_gumbel_env_enabled();
+        if (v) {
+            LOG_INF("%s: shared position-keyed Philox Gumbel-max sampler enabled (LLAMA_SPEC_SHARED_GUMBEL=1)\n",
+                    "common_sampler_shared_gumbel_enabled");
+        }
+        return v;
+    }();
+    return on;
+}
+
+struct llama_sampler * common_sampler_init_shared_gumbel(uint32_t seed, uint64_t start_pos, uint32_t domain) {
+    return llama_sampler_init(&shared_gumbel_dist_iface, new shared_gumbel_dist_ctx { (uint64_t) seed, start_pos, domain });
+}
 
 static bool common_sampler_output_enabled() {
     static const bool enabled = [] {
@@ -884,8 +954,9 @@ struct common_sampler * common_sampler_init(
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy()
-                                      : (common_sampler_rtb_hash_enabled() ? rtb_hash_dist_init(params.seed)
-                                                                           : llama_sampler_init_dist(params.seed)));
+                                      : (common_sampler_shared_gumbel_enabled() ? common_sampler_init_shared_gumbel(params.seed)
+                                                                                : (common_sampler_rtb_hash_enabled() ? rtb_hash_dist_init(params.seed)
+                                                                                                                     : llama_sampler_init_dist(params.seed))));
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -1345,6 +1416,20 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     }
 
     return gsmpl->chain;
+}
+
+uint64_t common_sampler_shared_gumbel_pos(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->chain) {
+        return 0;
+    }
+    const int n = llama_sampler_chain_n(gsmpl->chain);
+    for (int i = n - 1; i >= 0; --i) {
+        struct llama_sampler * s = llama_sampler_chain_get(gsmpl->chain, i);
+        if (s && s->iface == &shared_gumbel_dist_iface && s->ctx) {
+            return ((const shared_gumbel_dist_ctx *) s->ctx)->pos;
+        }
+    }
+    return 0;
 }
 
 bool common_sampler_supports_greedy_backend(const common_params_sampling & params) {
@@ -2938,7 +3023,8 @@ bool common_sampler_peek_pq_draws(const struct common_sampler * gsmpl, double * 
     if (!common_sampler_pq_supported(gsmpl) ||
             gsmpl->grmr != nullptr ||
             !common_sampler_rbudget_is_done_passthrough(gsmpl, /*require_no_bans=*/ false) ||
-            common_sampler_rtb_hash_enabled()) {
+            common_sampler_rtb_hash_enabled() ||
+            common_sampler_shared_gumbel_enabled()) {
         return false;
     }
     // Under spec_lossy (--spec-mb-mtp), verify_pq consumes pq_rng identically for exact p/q
@@ -4384,8 +4470,8 @@ bool common_sampler_pit_supported(struct common_sampler * gsmpl, std::string * w
         if (why) { *why = "grammar or reasoning budget active"; }
         return false;
     }
-    if (common_sampler_rtb_hash_enabled()) {
-        if (why) { *why = "LLAMA_RTB_HASHSAMPLE keyed draws are on (identity test mode, not the shipped sampler)"; }
+    if (common_sampler_rtb_hash_enabled() || common_sampler_shared_gumbel_enabled()) {
+        if (why) { *why = "keyed Gumbel-max draws are on (identity verification mode)"; }
         return false;
     }
     return common_sampler_pit_chain_supported(gsmpl->chain, why);

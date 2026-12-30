@@ -145,6 +145,11 @@ struct common_speculative_draft_params {
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
 
+    // Shared position-keyed Philox Gumbel-max drafting (LLAMA_SPEC_SHARED_GUMBEL=1):
+    // output position index of draft slot 0, matched against target verify row 0.
+    uint64_t gumbel_pos    = 0;
+    bool     shared_gumbel = false;
+
     // A shared verify budget can require fewer drafts than the configured minimum.
     int32_t n_min = -1;
 

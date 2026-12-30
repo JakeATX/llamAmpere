@@ -20,6 +20,7 @@
 #include "spec-tree-light.h"
 #include "spec-pipestop.h"
 #include "speculative-adaptive.h"
+#include "speculative-gumbel.h"
 #include "speculative-xbyte.h"
 #include "speculative-cdepth.h"
 #include "speculative-inkdepth.h"
@@ -40,6 +41,30 @@
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
 #include "../src/llama-nano-draft-shortlist.h"
 #include "../src/llama-mtp-chain-sample.h" // [#69] sampled chain: host re-derivation
+
+// Shared position-keyed Philox Gumbel-max proposal helper: when LLAMA_SPEC_SHARED_GUMBEL=1
+// (or dp.shared_gumbel) is active and dp.temp > 0, picks the draft proposal at output position
+// (dp.gumbel_pos + slot_offset) using the exact same Gumbel noise field as target verification.
+static llama_token common_spec_pick_shared_gumbel(
+        const llama_token_data_array * cur_p,
+        const common_speculative_draft_params & dp,
+        uint64_t slot_offset,
+        llama_token fallback_id) {
+    if ((!dp.shared_gumbel && !common_sampler_shared_gumbel_enabled()) ||
+        !(dp.temp > 0.0f) || cur_p == nullptr || cur_p->size == 0) {
+        return fallback_id;
+    }
+    std::vector<llama_token_data> tmp(cur_p->data, cur_p->data + cur_p->size);
+    if (dp.temp != 1.0f) {
+        const float inv_t = 1.0f / dp.temp;
+        for (auto & d : tmp) {
+            d.logit *= inv_t;
+        }
+    }
+    llama_token_data_array arr = { tmp.data(), tmp.size(), -1, false };
+    const int64_t idx = common_spec_gumbel_select(&arr, (uint64_t) dp.seed, dp.gumbel_pos + slot_offset, 0);
+    return idx >= 0 ? tmp[(size_t) idx].id : fallback_id;
+}
 
 #include <algorithm>
 #include <atomic>
@@ -664,7 +689,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = cur_p->data[0].id;
+                auto & dp = dparams.at(seq_id);
+                auto & result = *dp.result;
+                const llama_token id = common_spec_pick_shared_gumbel(
+                        cur_p, dp, (uint64_t) result.size(), cur_p->data[0].id);
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -675,9 +703,6 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 common_sampler_accept(smpl, id, true);
-
-                auto & dp = dparams.at(seq_id);
-                auto & result = *dp.result;
 
                 result.push_back(id);
 
@@ -1137,7 +1162,10 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                             common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                 }
 
-                const llama_token id = cur_p->data[0].id;
+                auto & dp = dparams.at(seq_id);
+                auto & result = *dp.result;
+                const llama_token id = common_spec_pick_shared_gumbel(
+                        cur_p, dp, (uint64_t) result.size(), cur_p->data[0].id);
 
                 // only collect very high-confidence draft tokens
                 // (configurable via --spec-draft-p-min, set to 0.0 to disable early-stop)
@@ -1149,9 +1177,6 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
                 }
 
                 common_sampler_accept(smpl, id, true);
-
-                auto & dp = dparams.at(seq_id);
-                auto & result = *dp.result;
 
                 result.push_back(id);
 
@@ -3708,7 +3733,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                     }
 
-                    const llama_token id = cur_p->data[0].id;
+                    const llama_token id = common_spec_pick_shared_gumbel(
+                            cur_p, dp, (uint64_t) result.size(), cur_p->data[0].id);
 
                     common_sampler_accept(smpl, id, true);
 
@@ -3727,7 +3753,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                                 common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
                     }
 
-                    const llama_token id = cur_p->data[0].id;
+                    const llama_token id = common_spec_pick_shared_gumbel(
+                            cur_p, dp, (uint64_t) result.size(), cur_p->data[0].id);
 
                     if (cur_p->data[0].p < params.p_min) {
                         break;
@@ -7702,8 +7729,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 // exact p/q: sample the draft token from the request-matched distribution and keep that
-                // distribution for the verifier; otherwise the drafter's argmax under its own top-k chain
-                bool pq = pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
+                // distribution for the verifier; otherwise the drafter's argmax (or coupled Gumbel draw)
+                const bool use_shared_gumbel = (dp.shared_gumbel || common_sampler_shared_gumbel_enabled()) && dp.temp > 0.0f;
+                bool pq = !use_shared_gumbel && pq_enabled && dp.sampling && dp.result_q && pq_params_ok(*dp.sampling);
 
                 auto * smpl = pq ? pq_sampler(seq_id, *dp.sampling) : smpls[seq_id].get();
 
@@ -7737,8 +7765,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 if (!pq) {
-                    // add drafted token for each sequence
-                    id = cur_p->data[0].id;
+                    // add drafted token for each sequence (coupled Philox Gumbel when enabled, else argmax)
+                    id = common_spec_pick_shared_gumbel(
+                            cur_p, dp, (uint64_t) result.size(), cur_p->data[0].id);
                 }
 
                 if (!head_confidence && cur_p->data[0].p < params.p_min) {
