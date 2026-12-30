@@ -36,6 +36,7 @@
 #include "speculative-occdraft.h"
 #include "speculative-lookconf.h"
 #include "speculative-dgate.h"
+#include "speculative-deep16.h"
 
 #include "ggml-defaults.h"
 #include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
@@ -4513,6 +4514,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // [PARW] the seq's own draft cap in the most recent draft() call, before the multi-seq equal-depth lift
     // (n_cap can be raised to the round's deepest cap); the adaptive controller is fed at this depth
     std::vector<int> n_own;
+    // fork (DEEP16): LLAMA_SPEC_DEEP16=1 (default off), see speculative-deep16.h
+    common_spec_deep16_cfg              d16;
+    std::vector<int>                    d16_cap;  // [n_seq] deep cap this round (0 = no deep pass possible)
+    std::vector<uint8_t>                d16_deep; // [n_seq] this round went past the base depth
+    std::vector<common_spec_deep16_est> d16_est;  // [n_seq] running top-1 products this round
+    uint64_t n_d16_checks = 0, n_d16_deep = 0, n_d16_deep_drafted = 0, n_d16_deep_acc = 0;
+    bool     d16_logged   = false;
+
+    // the adaptive controller's ceiling: DEEP16 bounds it at the base depth, so it climbs as with n_max = base
+    int ctrl_n_max() const {
+        return d16.on ? std::max(std::min(params.n_max, d16.base), params.n_min_adaptive) : params.n_max;
+    }
     std::vector<common_speculative_adaptive> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller
     std::vector<common_speculative_posgate>  pos_gate;      // [n_seq] fork AIPFIX POSGATE (LLAMA_SPEC_POS_GATE, default off)
     std::vector<common_speculative_tpm>      tpm;           // [n_seq] fork AIPFIX TPM (LLAMA_SPEC_TPM=1, default off)
@@ -5075,6 +5088,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        d16 = common_spec_deep16_cfg::from_env();
+        if (d16.bad) {
+            SPC_WRN("%s", "[DEEP16] LLAMA_SPEC_DEEP16_BASE / _MIN malformed (base 1..14, min 0..15): DEEP16 off\n");
+        } else if (d16.on) {
+            d16_cap.assign(n_seq, 0);
+            d16_deep.assign(n_seq, 0);
+            d16_est.assign(n_seq, common_spec_deep16_est());
+            SPC_WRN("[DEEP16] on: base depth %d, deep cap %d (--spec-draft-n-max), min est %.2f\n",
+                    d16.base, std::min(this->params.n_max, (int) common_spec_deep16_cfg::MAX_DRAFTS), (double) d16.min);
+            if (this->params.n_max <= d16.base) {
+                SPC_WRN("[DEEP16] no deep pass possible: --spec-draft-n-max %d <= base %d (set it to 8..15)\n",
+                        this->params.n_max, d16.base);
+            }
+        }
+
         if (adaptive) {
             if (this->params.n_min_adaptive < 1 || this->params.n_min_adaptive > this->params.n_max) {
                 GGML_ABORT("%s: invalid adaptive draft range: n_min_adaptive=%d, n_max=%d (n_min_adaptive must be in [1, n_max])",
@@ -5087,7 +5115,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             for (uint32_t s = 0; s < n_seq; ++s) {
                 // start at the floor max(1, n_min_adaptive), bounded by n_max;
                 // the controller climbs from there once acceptance feedback arrives
-                adaptive_ctrl[s].reset(this->params.n_max, this->params.n_min_adaptive);
+                adaptive_ctrl[s].reset(ctrl_n_max(), this->params.n_min_adaptive);
             }
             SPC_TRC("%s", "adaptive draft depth enabled (draft-mtp-adaptive)\n");
             if (n_seq == 1 && weak_cut_enabled()) {
@@ -5153,6 +5181,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             LOG_INF("[Q4S-PIPESTOP] summary: rounds=%" PRIu64 " mean_kept=%.2f stops(cap=%" PRIu64 " step=%" PRIu64 " surv=%" PRIu64 " both=%" PRIu64 " other=%" PRIu64 ") wasted_preq=%" PRIu64 "\n",
                     ps_total.rounds, (double) ps_total.steps_kept / (double) ps_total.rounds,
                     ps_total.stop_cap, ps_total.stop_step, ps_total.stop_surv, ps_total.stop_both, ps_total.stop_other, ps_total.wasted_preq);
+        }
+        if (d16.on && n_d16_checks > 0) {
+            LOG_WRN("[DEEP16] summary: rounds at base depth %d = %" PRIu64 ", deep = %" PRIu64 " (%.1f%%), deep drafted %.2f / accepted %.2f per round\n",
+                    d16.base, n_d16_checks, n_d16_deep, 100.0 * (double) n_d16_deep / (double) n_d16_checks,
+                    n_d16_deep ? (double) n_d16_deep_drafted / (double) n_d16_deep : 0.0,
+                    n_d16_deep ? (double) n_d16_deep_acc / (double) n_d16_deep : 0.0);
         }
 
         auto * ctx_dft = this->params.ctx_dft;
@@ -5587,7 +5621,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (adaptive && seq_id >= 0 && seq_id < (llama_seq_id) adaptive_ctrl.size()) {
             static const bool carry = [] { const char * e = getenv("LLAMA_SPEC_ADAPTIVE_CARRY"); return e && atoi(e) != 0; }();
             if (!carry) {
-                adaptive_ctrl[seq_id].reset(params.n_max, params.n_min_adaptive);
+                adaptive_ctrl[seq_id].reset(ctrl_n_max(), params.n_min_adaptive);
                 if (seq_id < (llama_seq_id) pos_gate.size()) {
                     pos_gate[seq_id].reset();
                 }
@@ -7467,6 +7501,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (dp.n_max > 0 && dp.n_max < n_cap[seq_id]) {
                     n_cap[seq_id] = dp.n_max;
                 }
+                if (d16.on) {
+                    // [DEEP16] normal width at most the base depth; the deep pass is decided when the draft reaches it
+                    n_cap[seq_id] = std::min(n_cap[seq_id], d16.base);
+                    const bool d16_ok = !cdepth && !pipestop_round && !chain_heads && !same_position_draft && n_cap[seq_id] == d16.base;
+                    d16_cap[seq_id]  = d16_ok ? d16.deep_cap(params.n_max, dp.n_max) : 0;
+                    d16_deep[seq_id] = 0;
+                    d16_est[seq_id].reset();
+                }
 
                 n_own[seq_id] = n_cap[seq_id];
             }
@@ -7540,6 +7582,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     n_cap[seq_id] = std::max(n_cap[seq_id], std::min(c_max, bound));
                 }
             }
+        }
+        if (d16.on && n_drafting > 1) {
+            std::fill(d16_cap.begin(), d16_cap.end(), 0); // [DEEP16] one drafting sequence only (keeps equal depth)
         }
 
         int i = 0;
@@ -7936,6 +7981,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
                 spec_ple_hint(params.ctx_tgt, dp, &result);
+                if (d16.on && d16_cap[seq_id] > 0) {
+                    d16_est[seq_id].add(cur_p->data[0].p);
+                }
                 if (gate_on && (int) result.size() < n_cap[seq_id] &&
                         gate_stop_after((int) result.size(), conf_prod[seq_id])) {
                     // LLAMA_SPEC_DGATE stopK: keep this slot, skip the next draft step
@@ -8013,6 +8061,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     n_cap[seq_id] = xb[seq_id].conf_cap((int) result.size(), q_x, n_cap[seq_id]);
                 }
 
+                if (d16.on && d16_cap[seq_id] > 0 && n_cap[seq_id] == d16.base && (int) result.size() == d16.base) {
+                    // [DEEP16] host decision before the next draw: drafter's estimated accepted count over the base slots
+                    n_d16_checks++;
+                    if (d16_est[seq_id].est >= d16.min) {
+                        n_cap[seq_id]    = d16_cap[seq_id];
+                        d16_deep[seq_id] = 1;
+                        n_d16_deep++;
+                        if (!d16_logged) {
+                            d16_logged = true;
+                            SPC_WRN("[DEEP16] ENGAGED: deep round to %d drafts (est %.2f >= %.2f at base %d)\n",
+                                    n_cap[seq_id], (double) d16_est[seq_id].est, (double) d16.min, d16.base);
+                        }
+                    }
+                    d16_cap[seq_id] = 0;
+                }
                 if (n_cap[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -8200,6 +8263,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        if (d16.on && d16_deep[seq_id]) {
+            d16_deep[seq_id] = 0;
+            n_d16_deep_drafted += (uint64_t) n_last[seq_id];
+            n_d16_deep_acc     += (uint64_t) n_accepted;
+        }
 
         if (xbyte && seq_id < (llama_seq_id) xb.size()) {
             auto & x = xb[seq_id];
@@ -8235,7 +8303,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!wc_skip) {
                 // a draft cut short by CONF_STOP / DGATE or Q4S-PIPESTOP and fully accepted earns no climb (mirrors draft_dflash::accept)
                 if (!((spec_gate_enabled() || pipestop_on) && own < depth_before && n_acc == own)) {
-                    adaptive_ctrl[seq_id].update(own, n_acc, params.n_max, params.n_min_adaptive);
+                    adaptive_ctrl[seq_id].update(own, n_acc, ctrl_n_max(), params.n_min_adaptive);
                 }
                 if (seq_id < (llama_seq_id) pos_gate.size()) {
                     pos_gate[seq_id].update(own, n_acc);

@@ -363,6 +363,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-cohort.cpp)    # fixed-width multi-user draft cohort (pure, no model)
     llama_build_and_test(test-spec-forced-gate.cpp) # width and gate of forced text without a draft model (pure, no model)
     llama_build_and_test(test-spec-confcal.cpp)   # CONF-CAL: calibrated draft stop (pure header)
+    llama_build_and_test(test-spec-deep16.cpp)    # DEEP16: LLAMA_SPEC_DEEP16 parse + estimate
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
