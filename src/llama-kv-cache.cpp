@@ -7020,7 +7020,7 @@ bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed, bool exac
             for (const auto & ent : kv_tier.get_entries()) {
                 size_t dfree = 0, dtotal = 0;
                 if (ent.dev) {
-                    llama_kv_tier_dev_memory(ent.dev, &dfree, &dtotal);
+                    llama_kv_tier_dev_memory(ent.dev, &dfree, &dtotal, ent.margin_off);
                     int64_t eff_res = 0, eff_span = 0;
                     llama_kv_tier_vram_band(tc.reserve_mib << 20, 1024ll << 20, ent.baseline_free,
                             int64_t(dtotal), tc.headless, &eff_res, &eff_span);

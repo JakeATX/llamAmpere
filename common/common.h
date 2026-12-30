@@ -1624,6 +1624,8 @@ static constexpr uint32_t COMMON_FIT_CELLS_ON_CARD    = 102400;
 static constexpr uint32_t COMMON_FIT_CELLS_ON_CARD_MAP = 67584;
 static constexpr uint32_t COMMON_FIT_CELLS_CTX_MAP     = 262144; // and the largest context chosen then on cards up to 12 GB
 int64_t common_fit_cells_lack(const common_fit_outcome & o, uint32_t cells);
+// ... for a cache that is wholly on the card: only LLAMA_LATE_DRIVER_BYTES beside the margin (its cells and the prompt are in the fit already)
+int64_t common_fit_whole_lack(const common_fit_outcome & o);
 // ... but not below this: 204,800 tokens on the 8 GB class, 250,112 on 10 and 12 GB, 262,144 above, or what the model was trained for
 uint32_t common_fit_cells_ctx_min(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t align);
 // the largest context to look at: with a map on cards up to 12 GB COMMON_FIT_CELLS_CTX_MAP, else the one the fit had

@@ -2762,6 +2762,10 @@ int64_t common_fit_cells_lack(const common_fit_outcome & o, uint32_t cells) {
     return int64_t(double(o.kv_grow) * std::min(cells, o.n_ctx) / o.n_ctx) - o.left;
 }
 
+int64_t common_fit_whole_lack(const common_fit_outcome & o) {
+    return o.success && o.n_ctx > 0 ? o.kv_over + int64_t(LLAMA_LATE_DRIVER_BYTES) : INT64_MAX;
+}
+
 uint32_t common_fit_cells_ctx_min(size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t align) {
     uint32_t n = gpu_total_mib == 0 || gpu_total_mib >= 15616 ? 262144 : gpu_total_mib < 9472 ? 204800 : 250112; // classes as in common_fit_ctx_floor
     align = std::max<uint32_t>(1, align);
@@ -4360,9 +4364,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // With a sparse attention map the chat reads few cells from host memory, so fewer count, but the start fills the card and the index and the
     // work memory then come out of the margin (Glimmer 30B on 10 GB: 628,992 tokens, 34 MiB free). At most 262,144 tokens then
     // on cards up to 12 GB. Larger cards keep the context if nothing lacks.
+    // A cache that is wholly on the card gives up only what the driver takes late (left == 0: nothing measured, several cards).
     // A later refit from params_pre_fd would start without -c again: the drafter ladder below runs only after an unclean fit, and that one has
     // already gone to the least context.
-    if (cm_on && fd_first.success && fd_first.kv_over > 0 && params_pre_fd.n_gpu_layers < 0 && !fd_first.moe && fd_first.n_cpu_moe == 0 &&
+    const bool cm_whole = cm_on && fd_first.kv_over <= 0 && fd_first.left != 0 && common_fit_whole_lack(fd_first) > 0;
+    if (cm_on && fd_first.success && (fd_first.kv_over > 0 || cm_whole) && params_pre_fd.n_gpu_layers < 0 && !fd_first.moe && fd_first.n_cpu_moe == 0 &&
         (params_pre_fd.n_parallel <= 1 || params_pre_fd.kv_unified)) {
         const common_params      from = params;
         const common_fit_outcome had  = fd_first;
@@ -4372,17 +4378,19 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const auto     kept  = [&](const common_fit_outcome & o) { return o.success && o.n_gpu_layers == had.n_gpu_layers && o.n_tbo == had.n_tbo; };
         const int64_t  floor = std::min<int64_t>(std::atoll(common_get_env("LLAMA_LSA_KEEP_MIN_CELLS").c_str()), had.n_ctx); // set by hand
         const uint32_t cells = cm_map ? COMMON_FIT_CELLS_ON_CARD_MAP + (uint32_t) std::max<int64_t>(0, floor - 51072) : COMMON_FIT_CELLS_ON_CARD;
-        const uint32_t n     = common_fit_cells_ctx(had.n_ctx, n_min, common_fit_cells_ctx_most(common_min_gpu_total(params) >> 20, had.n_ctx, cm_map), align, [&](uint32_t c) {
+        const auto     lack  = [&](const common_fit_outcome & o) { return cm_whole ? common_fit_whole_lack(o) : common_fit_cells_lack(o, cells); };
+        const uint32_t most  = common_fit_cells_ctx_most(common_min_gpu_total(params) >> 20, had.n_ctx, cm_map && !cm_whole);
+        const uint32_t n     = common_fit_cells_ctx(had.n_ctx, n_min, most, align, [&](uint32_t c) {
             const auto o = c == had.n_ctx ? had : try_ub_rung(from, from.n_ubatch, c);
-            return kept(o) ? common_fit_cells_lack(o, cells) : INT64_MAX;
+            return kept(o) ? lack(o) : INT64_MAX;
         });
         if (n < had.n_ctx) {
             const auto o = try_ub_rung(from, from.n_ubatch, n);
             if (kept(o)) {
-                const int64_t still = common_fit_cells_lack(o, cells);
+                const int64_t still = lack(o);
                 LOG_WRN("fit: context %u instead of %u, so that a long chat %s%s; -c %u gives the larger one, "
-                        "LLAMA_FIT_CACHE_MARGIN=0 = off\n", o.n_ctx, had.n_ctx, cm_map ? "leaves the margin free" : "keeps its cells on the GPU",
-                        still > 0 ? string_format(" (%" PRId64 " MiB still lack for %u tokens)", still >> 20, cells).c_str() : "", had.n_ctx);
+                        "LLAMA_FIT_CACHE_MARGIN=0 = off\n", o.n_ctx, had.n_ctx, cm_map || cm_whole ? "leaves the margin free" : "keeps its cells on the GPU",
+                        still > 0 ? string_format(" (%" PRId64 " MiB still lack for %u tokens)", still >> 20, cm_whole ? o.n_ctx : cells).c_str() : "", had.n_ctx);
                 fd_first = o;
             } else {
                 fd_first = try_ub_rung(from, from.n_ubatch);

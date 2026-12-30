@@ -185,8 +185,9 @@ static inline bool llama_kv_tier_host_room(int64_t need_bytes, int64_t avail_byt
     return have >= need_bytes;
 }
 
-// ggml_backend_dev_memory() without that part
-void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total);
+// ggml_backend_dev_memory() without that part, and without LLAMA_LATE_DRIVER_BYTES under LLAMA_FIT_CACHE_MARGIN. margin_off: a prompt
+// needed the margin of this cache (entry::margin_off), so only the first part
+void llama_kv_tier_dev_memory(ggml_backend_device * dev, size_t * free, size_t * total, bool margin_off = false);
 
 static inline void llama_kv_tier_vram_band(
         int64_t reserve_bytes, int64_t span_bytes, int64_t baseline_free,

@@ -4339,8 +4339,8 @@ static void test_cuda_margin_gives_way(const cuda_tier_procs & p) {
         for (int64_t base = 200; base <= 1200; base += 100) {
             for (int64_t now = 100; now <= base; now += 50) { // free after other memory was taken
                 bool ok[2] = {}, off = false;
-                int64_t res[2] = {};
-                for (int on = 0; on < 2; on++) {
+                int64_t res[2] = {}, last[2] = {};
+                for (int on = 0; on < 2; on++) { // both start with the same free memory; with the margin 48 MiB of it are for the driver
                     llama_kv_tier_set_test_margin(on);
                     llama_kv_tier_runtime rt;
                     CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128, /*hot_ceiling_cells=*/ceil,
@@ -4354,11 +4354,16 @@ static void test_cuda_margin_gives_way(const cuda_tier_procs & p) {
                     ok[on] = ceil > 0 ? rt.evaluate(int64_t(n_records) * 128, 33280, 256, 260, 1, 8192, 128, 4864)
                                       : rt.evaluate(int64_t(n_records) * 128, 32322, 217, 256, 1, 2048, 128, 4864);
                     n_pass[on] += ok[on];
-                    off    = rt.get_entries()[0].margin_off;
+                    off      = rt.get_entries()[0].margin_off;
+                    last[on] = rt.get_entries()[0].synced_hard_reserve;
+                    const int64_t base_off = rt.get_entries()[0].baseline_free;
+                    CHECK(base_off == base * MiB - (on && !off ? int64_t(LLAMA_LATE_DRIVER_BYTES) : 0));
                     CHECK(rt.reset(128));
                     CHECK(!rt.get_entries()[0].margin_off);
+                    CHECK(!off || rt.get_entries()[0].baseline_free <= base_off - int64_t(LLAMA_LATE_DRIVER_BYTES));
                 }
-                CHECK(res[1] >= res[0]);
+                CHECK(res[1] + int64_t(LLAMA_LATE_DRIVER_BYTES) >= res[0]);
+                CHECK(!off || last[1] == last[0]); // given up: the reserve is the one without the margin
                 if (ok[0] && !ok[1]) {
                     printf("  free %lld then %lld MiB, veto %d, ceiling %lld: passes without the margin only\n", (long long) base, (long long) now,
                             veto, (long long) ceil);
@@ -4371,6 +4376,21 @@ static void test_cuda_margin_gives_way(const cuda_tier_procs & p) {
                 n_pass[0], n_pass[1], dropped);
         CHECK(n_pass[0] > 0 || veto);
         CHECK(dropped || !veto);
+    }
+    { // the expert cache leaves the bytes for the driver as well, unless the margin of its own size covers them
+        llama_kv_tier_runtime rt;
+        CHECK(rt.attach(p.dev, buf, spec, /*n_layers=*/2, n_records, /*initial_groups=*/128, /*hot_ceiling_cells=*/0,
+                /*has_hot_ceiling=*/false, /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864));
+        size_t need[2][2] = {};
+        for (int on = 0; on < 2; on++) {
+            llama_kv_tier_set_test_margin(on);
+            need[on][0] = rt.floor_reserve_extra_bytes(p.dev, 128, 8192, 256 * MiB);
+            need[on][1] = rt.floor_reserve_extra_bytes(p.dev, 128, 8192, 4096 * MiB);
+        }
+        printf("  expert reserve %.1f and %.1f MiB without the margin, %.1f and %.1f with it\n", need[0][0] / double(MiB), need[0][1] / double(MiB),
+                need[1][0] / double(MiB), need[1][1] / double(MiB));
+        CHECK(need[1][0] == need[0][0] + LLAMA_LATE_DRIVER_BYTES);
+        CHECK(need[1][1] == need[0][1]);
     }
     llama_kv_tier_set_test_margin(-1);
     ggml_backend_buffer_free(buf);
@@ -4395,6 +4415,10 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
     CHECK(buf != nullptr);
 
+    // LLAMA_FIT_CACHE_MARGIN takes this off before the cache sees it, so the numbers below are what the cache sees
+    const char * margin = std::getenv("LLAMA_FIT_CACHE_MARGIN");
+    const int64_t late = margin && std::atoi(margin) != 0 ? int64_t(LLAMA_LATE_DRIVER_BYTES) : 0;
+
     // 1,024 MiB on a card that reports 24,576 MiB, less on one that reports less: read it once the free memory is known
     // and hang every amount below on it
     const auto reserve_of = [](const llama_kv_tier_runtime & rt) {
@@ -4416,7 +4440,7 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.get_entries()[0].boot_groups == 128);
         const int64_t reserve = reserve_of(rt);
 
-        rt.set_test_overrides(32768, 8192, 48 * GiB, /*ceiling_explicit=*/true, /*free_vram_override=*/reserve - 24 * MiB);
+        rt.set_test_overrides(32768, 8192, 48 * GiB, /*ceiling_explicit=*/true, /*free_vram_override=*/late + reserve - 24 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 33280, 256, 260, 1, 8192, 128, 4864));
         CHECK(rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == reserve - 24 * MiB);
@@ -4434,7 +4458,7 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
                 /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
                 /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
                 llama_kv_tier_ceiling_kind::auto_soft));
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + 3000 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
@@ -4444,13 +4468,13 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.get_entries()[0].mapped_groups == 192);
         CHECK(rt.get_entries()[0].boot_groups == 0);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + reserve + 576 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
         CHECK(rt.get_entries()[0].synced_hard_reserve == reserve);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 126 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + reserve + 126 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
@@ -4469,12 +4493,12 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         int64_t room = 0;
         int64_t seen_late = -1;
         rt.set_draft_room([&](ggml_backend_device * dev, bool late) { seen_late = late; return dev == p.dev ? room : 0; });
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + 3000 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(rt.ensure_groups(192));
         const int64_t reserve = reserve_of(rt);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + reserve + 576 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         room = 450 * MiB;
@@ -4496,7 +4520,7 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
                 /*hot_ceiling_cells=*/0, /*has_hot_ceiling=*/false,
                 /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
                 llama_kv_tier_ceiling_kind::auto_soft));
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + 3000 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
@@ -4506,13 +4530,13 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.get_entries()[0].mapped_groups == 192);
         CHECK(rt.get_entries()[0].boot_groups == 0);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 576 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + reserve + 576 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
         CHECK(rt.get_entries()[0].synced_hard_reserve == reserve);
 
-        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/reserve + 126 * MiB);
+        rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/late + reserve + 126 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 24576, 192, 192, 1, 8192, 128, 4864));
         CHECK(!rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);

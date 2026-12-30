@@ -568,6 +568,24 @@ int main() {
         CHECK(common_fit_cells_lack(o, 102400) < 0);
         o.n_ctx   = 32768;   // a context below that number: the whole cache counts
         CHECK(common_fit_cells_lack(o, 102400) == (832 - 362)*MiB);
+        // the whole cache is on the card: 48 MiB for the driver beside the margin
+        CHECK(common_fit_whole_lack(common_fit_outcome()) == INT64_MAX);
+        o.kv_over = -20*MiB;
+        CHECK(common_fit_whole_lack(o) == 28*MiB);
+        o.kv_over = -48*MiB;
+        CHECK(common_fit_whole_lack(o) == 0);
+        {
+            const auto whole = [&](size_t mib, uint32_t n_had, int64_t free_mib) { // 0.0009375 MiB a token
+                return common_fit_cells_ctx(n_had, common_fit_cells_ctx_min(mib, 1048576, 256), n_had, 256, [&](uint32_t c) {
+                    common_fit_outcome w; w.success = true; w.n_ctx = c; w.kv_over = (int64_t) c*983 - free_mib*MiB; return common_fit_whole_lack(w); });
+            };
+            CHECK(whole(24576, 400128, 424) == 400128); // 375 MiB, 49 left
+            const uint32_t m = whole(24576, 400128, 380); // 5 left
+            CHECK(m >= 340000 && m <= 354147 && m % 256 == 0);
+            CHECK(whole(10240, 262144, 247) == 250112); // 0.8 left at 262,144: down to the least context, not below
+            CHECK(whole(10240, 250112, 236) == 250112);
+            CHECK(whole( 8192, 131072, 124) == 131072);
+        }
         CHECK(common_fit_cells_ctx_min( 8192, 1048576,  256) == 204800);
         CHECK(common_fit_cells_ctx_min(10240, 1048576,  256) == 250112);
         CHECK(common_fit_cells_ctx_min(12288, 1048576, 1024) >= 250112);
