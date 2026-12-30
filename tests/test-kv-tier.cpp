@@ -22,6 +22,7 @@
 #include "../ggml/src/ggml-cuda/win-vram.h"
 #include "test-kv-writer.h"
 #include "ggml-cuda/kv-tier-meta-plan.h"
+#include "ggml-cuda/kv-tier-policy.h"
 #include "llama.h"
 #include "gguf.h"
 #include "ggml-sjkvarn.h"
@@ -137,6 +138,178 @@ static void test_meta_plan_matches_reserve() {
         const auto p = ggml_kv_tier_meta_plan_layer(H, 0, R, true, 0, 256, 300);
         CHECK(p.final_cap == 0 && p.new_bytes == 0 && p.peak_bytes == 0);
     }
+}
+
+static void test_compact_stage_ladder_and_demand_stats() {
+    printf("[A1b] Compact stage ladder, LLAMA_KV_TIER_COMPACT_CUTOVER switch, strip bytes and demand counters\n");
+    CHECK(!llama_kv_tier_compact_cutover_on(nullptr));
+    CHECK(!llama_kv_tier_compact_cutover_on(""));
+    CHECK(llama_kv_tier_compact_cutover_on("1"));
+    CHECK(llama_kv_tier_compact_cutover_on("on"));
+    CHECK(!llama_kv_tier_compact_cutover_on("0"));
+    CHECK(!llama_kv_tier_compact_cutover_on("off"));
+
+    std::vector<uint32_t> tried;
+    CHECK(llama_kv_tier_compact_stage(5000, [&](uint32_t u) { tried.push_back(u); return false; }) == 0);
+    CHECK((tried == std::vector<uint32_t>{ 4096, 2048, 1024, 512, 256, 128 }));
+    // the planned size was refused already, so the search starts below it and stops at the first size that fits
+    tried.clear();
+    CHECK(llama_kv_tier_compact_stage(4096, [&](uint32_t u) { tried.push_back(u); return u <= 1024; }) == 1024);
+    CHECK((tried == std::vector<uint32_t>{ 2048, 1024 }));
+    CHECK(llama_kv_tier_compact_stage(3000, [](uint32_t) { return true; }) == 2048);
+    CHECK(llama_kv_tier_compact_stage(4096, [](uint32_t u) { return u <= 200; }) == 128);
+    CHECK(llama_kv_tier_compact_stage(128, [](uint32_t) { return true; }) == 0);
+
+    const size_t head_rec = 35328; // one 4/4 SJ-KVaRN record of a 256-wide head
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_lsa_strip(1, head_rec)) == 4192);
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_lsa_strip(4, 4 * head_rec)) == 16768);
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_qsa(2, 2 * head_rec)) == 2096);
+    CHECK(llama_kv_tier_strip_bytes(llama_kv_tier_spec_lsa_page(2, 2 * head_rec)) == 2 * head_rec);
+
+    // three rows select the same unit of a full stage in epoch 7, one more in epoch 8: two host reads
+    uint32_t last = 0, n_overflow = 0;
+    for (uint32_t epoch : { 7u, 7u, 7u, 8u }) {
+        n_overflow += ggml_kv_tier_overflow_is_new(last, epoch) ? 1 : 0;
+        last = epoch;
+    }
+    CHECK(n_overflow == 2);
+    CHECK(ggml_kv_tier_demand_misses(5, 7, 2) == 14);
+    CHECK(ggml_kv_tier_demand_misses(0, 0, 0) == 0);
+}
+
+// One layer's ring in host memory, driven through the same helpers as the kernels.
+struct probation_sim {
+    std::vector<int32_t>  map, tag, src;
+    std::vector<uint32_t> gen, stamp;
+    uint32_t hand = 0, cursor = 0, evictions = 0;
+    ggml_kv_tier_probation pb;
+
+    probation_sim(uint32_t n, uint32_t units) : map(units), tag(n), src(n), gen(n), stamp(n) {
+        pb.map = map.data(); pb.tag = tag.data(); pb.src = src.data(); pb.gen = gen.data(); pb.stamp = stamp.data();
+        pb.hand = &hand;
+        pb.n = n;
+    }
+    int find(int unit, uint32_t rec_gen) const { return ggml_kv_tier_probation_find(pb, unit, rec_gen); }
+    int insert(int unit, uint32_t rec_gen, uint32_t epoch) {
+        bool ev = false;
+        const int s = ggml_kv_tier_probation_insert(pb, &cursor, unit, rec_gen, 1, epoch, &ev);
+        evictions += ev ? 1 : 0;
+        return s;
+    }
+    void end_resolve() { hand = (hand + std::min(cursor, pb.n)) % pb.n; cursor = 0; }
+};
+
+static void test_probation_ring_and_admit_window() {
+    printf("[A1c] Probation ring (insert, hit, overwrite, stale records), VRAM ladder and LLAMA_KV_TIER_ADMIT_WIN\n");
+    probation_sim r(4, 64);
+    CHECK(r.find(5, 0) == -1);
+    CHECK(r.insert(5, 0, 1) == 0 && r.insert(6, 0, 1) == 1 && r.insert(7, 0, 1) == 2);
+    r.end_resolve();
+    CHECK(r.find(5, 0) == 0 && r.find(6, 0) == 1 && r.find(7, 0) == 2 && r.find(8, 0) == -1);
+    // the record of units 5..7 was sealed or written again: rec_gen moved on, the saved bytes must not be used
+    CHECK(r.find(5, 1) == -1 && r.find(6, 1) == -1);
+    // unit 6 is a source of resolve 2: the inserts of that resolve go around slot 1, the oldest other entry goes
+    r.stamp[1] = 2;
+    CHECK(r.insert(20, 0, 2) == 3 && r.insert(21, 0, 2) == 0);
+    CHECK(r.insert(22, 0, 2) == 2);
+    CHECK(r.insert(23, 0, 2) == -1); // one lap per resolve
+    r.end_resolve();
+    CHECK(r.evictions == 2);
+    CHECK(r.find(5, 0) == -1 && r.find(7, 0) == -1);
+    CHECK(r.find(6, 0) == 1 && r.find(20, 0) == 3 && r.find(21, 0) == 0 && r.find(22, 0) == 2);
+    // a stale entry of a unit is replaced: the old slot no longer belongs to it, and freeing that slot keeps the new entry
+    CHECK(r.insert(21, 1, 3) >= 0);
+    const int s21 = r.find(21, 1);
+    CHECK(s21 >= 0 && r.find(21, 0) == -1);
+    for (int u = 40; u < 43; ++u) { r.insert(u, 0, 3); }
+    CHECK(r.find(21, 1) == s21);
+    // clear: a new cutover starts from zeroed memory
+    probation_sim fresh(4, 64);
+    CHECK(fresh.find(21, 1) == -1 && fresh.find(0, 0) == -1);
+    // off
+    ggml_kv_tier_probation off;
+    CHECK(ggml_kv_tier_probation_find(off, 5, 0) == -1);
+    CHECK(ggml_kv_tier_probation_layer_bytes(0, 1000, 4192) == 0);
+
+    // the planner must never charge less than the backend allocates
+    const int64_t strip = 4192, layers = 12, units = 8192;
+    for (uint32_t n : { 64u, 100u, 128u, 256u, 4096u }) {
+        CHECK(llama_kv_tier_probation_bytes(n, layers, layers * units, strip) >=
+              layers * int64_t(ggml_kv_tier_probation_layer_bytes(n, units, strip)));
+    }
+    CHECK(llama_kv_tier_probation_bytes(0, layers, layers * units, strip) == 0);
+    auto fit = [&](uint32_t want, int64_t spare) { return llama_kv_tier_probation_fit(want, spare, layers, layers * units, strip); };
+    auto cost = [&](uint32_t n) { return llama_kv_tier_probation_bytes(n, layers, layers * units, strip); };
+    CHECK(fit(256, GiB) == 256);
+    CHECK(fit(256, cost(256) - 1) == 128);
+    CHECK(fit(256, cost(128) - 1) == 64);
+    CHECK(fit(256, cost(64) - 1) == 0);
+    CHECK(fit(256, 0) == 0 && fit(256, -MiB) == 0);
+    CHECK(fit(0, GiB) == 0);
+    CHECK(fit(1000, GiB) == 1000 && fit(1000, cost(1000) - 1) == 256);
+    CHECK(fit(32, GiB) == 32 && fit(32, cost(32) - 1) == 0);
+
+    CHECK(llama_kv_tier_parse_admit_win(nullptr) == 0 && llama_kv_tier_parse_admit_win("") == 0 && llama_kv_tier_parse_admit_win("x") == 0);
+    CHECK(llama_kv_tier_parse_admit_win("0") == 1 && llama_kv_tier_parse_admit_win("-3") == 1);
+    CHECK(llama_kv_tier_parse_admit_win("6") == 6);
+    CHECK(ggml_kv_tier_admit_window(0, 0) == 2 && ggml_kv_tier_admit_window(1, 0) == 2 && ggml_kv_tier_admit_window(4, 0) == 5);
+    CHECK(ggml_kv_tier_admit_window(4, 1) == 1 && ggml_kv_tier_admit_window(1, 6) == 6);
+    // protect comes from the active streams only
+    auto in = make_base_in(12288, 900, 131072);
+    in.n_active_streams = 4;
+    const auto out = llama_kv_tier_step(in);
+    CHECK(out.protect == 4);
+    CHECK(out.slot_budget_bytes >= int64_t(out.target_hot_units) * in.unit_slot_bytes_total);
+}
+
+static void test_xlayer_headroom_margin_and_traffic() {
+    printf("[A1d] LLAMA_LSA_J3_XLAYER: stage headroom, score margin, PCIe traffic and precision\n");
+    // K = min(K_max, stage_n - expected_demand - safety), never below 0
+    CHECK(ggml_kv_tier_xlayer_k(64, 4096, 100, 32) == 64);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, 200, 32) == 24);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, 224, 32) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, 300, 32) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(64, 256, UINT32_MAX, UINT32_MAX) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(64, 0, 0, 0) == 0);
+    CHECK(ggml_kv_tier_xlayer_k(0, 4096, 0, 0) == 0);
+    for (uint32_t stage_n : { 128u, 256u, 512u, 4096u }) {
+        for (uint32_t demand = 0; demand <= stage_n + 64u; demand += 7u) {
+            const uint32_t k = ggml_kv_tier_xlayer_k(256, stage_n, demand, 32);
+            CHECK(k == 0 || k + demand + 32 <= stage_n);
+        }
+    }
+
+    // expected demand: a peak counts at once, then decays, and never below the current demand
+    CHECK(ggml_kv_tier_expected_demand(0, false, 256) == 256); // no resolve yet
+    CHECK(ggml_kv_tier_expected_demand(0, true, 256) == 0);
+    uint32_t ema = ggml_kv_tier_demand_ema(0, 100);
+    CHECK(ggml_kv_tier_expected_demand(ema, true, 256) == 100);
+    uint32_t prev = ema;
+    for (int i = 0; i < 200; ++i) {
+        ema = ggml_kv_tier_demand_ema(ema, 20);
+        CHECK(ema <= prev && ggml_kv_tier_expected_demand(ema, true, 256) >= 20);
+        prev = ema;
+    }
+    CHECK(ggml_kv_tier_expected_demand(ema, true, 256) == 20);
+    CHECK(ggml_kv_tier_expected_demand(ggml_kv_tier_demand_ema(ema, 90), true, 256) == 90);
+
+    // score margin over the 256 bins
+    CHECK(ggml_kv_tier_margin_bin(0.0f, true) == 0 && ggml_kv_tier_margin_bin(0.0f, false) == 0);
+    CHECK(ggml_kv_tier_margin_bin(0.5f, true) == 128);
+    CHECK(ggml_kv_tier_margin_bin(0.25f, true) == 64);
+    CHECK(ggml_kv_tier_margin_bin(1.0f, true) == 255);
+    CHECK(ggml_kv_tier_margin_bin(0.25f, false) == 256); // all scores equal: nothing stands out
+
+    // 100 misses, 40 prefetched strips (10 of them from probation), 5 probation hits, 25 prefetch hits; 4 heads
+    const uint64_t strip = 16768;
+    const uint64_t net   = ggml_kv_tier_net_pcie_bytes(100, 40, 10, strip);
+    CHECK(net == 130 * strip);
+    CHECK(ggml_kv_tier_pcie_delta_bytes(net, 100, 5, 25, strip) == 0);
+    CHECK(ggml_kv_tier_pcie_delta_bytes(net, 100, 20, 25, strip) == -int64_t(15 * strip));
+    CHECK(ggml_kv_tier_pcie_delta_bytes(net, 100, 0, 0, strip) == int64_t(30 * strip)); // waste costs traffic
+    CHECK(ggml_kv_tier_net_pcie_bytes(7, 3, 5, strip) == 7 * strip);
+    CHECK(ggml_kv_tier_pf_precision(0, 0) == 0.0);
+    CHECK(ggml_kv_tier_pf_precision(30, 10) == 0.75);
 }
 
 static void test_vram_band_and_hard_caps() {
@@ -1552,10 +1725,116 @@ static void test_cuda_importance_clock_2hit_and_protect(const cuda_tier_procs & 
         CHECK(n_hot >= 1 && n_hot <= 4);
         CHECK(n_stage == 4);
         CHECK(n_host >= 2);
+
+        // every unit twice in one resolve: a unit left on the host is one overflow, not two
+        int32_t twice[20], ttbl[20] = {};
+        for (int i = 0; i < 20; ++i) twice[i] = i % 10;
+        llama_kv_tier_stats st0{}, st1{};
+        CHECK(p.get_stats(buf, &st0));
+        CHECK(p.test_resolve(buf, t, twice, nullptr, 20, ttbl, nullptr, 0));
+        CHECK(p.get_stats(buf, &st1));
+        const int left = int(std::count(ttbl, ttbl + 10, -1));
+        CHECK(left > 0);
+        CHECK(st1.stage_overflow - st0.stage_overflow == uint64_t(left));
+        CHECK(st1.demand_misses - st0.demand_misses >= uint64_t(left));
     }
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
+}
+
+static void test_cuda_probation(const cuda_tier_procs & p) {
+    printf("[B3b] CUDA probation: re-selected units come from VRAM, bit-exact, and a rewritten record is read again from the host master\n");
+    const uint32_t n_records = 16;
+    const uint32_t heads     = 2;
+    const size_t   stride    = 128 * 1024;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_lsa_page(heads, stride);
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    if (!buft) return;
+
+    std::vector<uint8_t> ref(n_records * stride);
+    fill_deterministic(ref, 4242);
+
+    for (uint32_t slots : { 0u, 8u }) {
+        ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true });
+        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records * stride));
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        CHECK(buf != nullptr);
+        if (!buf) { ggml_free(ctx); return; }
+        ggml_backend_tensor_set(t, ref.data(), 0, ref.size());
+
+        llama_kv_tier_cutover_params cp{};
+        cp.target_hot_units = 4;
+        cp.stage_units      = 4;
+        cp.sink_units       = 1;
+        cp.protect          = 1;
+        cp.n_sealed_records = n_records;
+        cp.admit_2hit       = true;
+        cp.imp_lookahead    = 4;
+        cp.probation_slots  = slots;
+        CHECK(p.begin(buf, &cp));
+        CHECK(p.step(buf, 64 * size_t(MiB), n_records, true, nullptr));
+
+        std::vector<uint8_t> cur = ref, out(stride);
+        llama_kv_tier_stats st0{}, st1{};
+        auto pick = [&](int32_t unit) {
+            int32_t tbl = 0;
+            CHECK(p.get_stats(buf, &st0));
+            CHECK(p.test_resolve(buf, t, &unit, nullptr, 1, &tbl, out.data(), stride));
+            CHECK(p.get_stats(buf, &st1));
+            CHECK(std::memcmp(out.data(), cur.data() + size_t(unit) * stride, stride) == 0);
+            return tbl;
+        };
+        auto from_probation = [&]() {
+            const uint64_t hits = st1.probation_hits - st0.probation_hits;
+            CHECK(hits + st1.demand_misses - st0.demand_misses == 1);
+            return hits == 1;
+        };
+
+        const int32_t hot[4] = { 0, 1, 2, 3 };
+        CHECK(p.test_resolve(buf, t, hot, nullptr, 4, nullptr, nullptr, 0));
+        CHECK(p.get_stats(buf, &st0));
+        CHECK(st0.probation_slots == slots);
+        CHECK((st0.probation_bytes > 0) == (slots > 0));
+        CHECK(st0.protect == 1 && st0.admit_win == 2);
+
+        // first touch of 7, 8, 9: staged from the host; 7 again outside the admission window: staged, now from probation
+        for (int32_t u : { 7, 8, 9 }) {
+            CHECK(pick(u) <= -3);
+            CHECK(!from_probation());
+        }
+        CHECK(pick(7) <= -3);
+        CHECK(from_probation() == (slots > 0));
+        // the repeat takes a hot slot, and the unit that leaves it goes to probation
+        const uint64_t prom = st1.probation_promotions;
+        CHECK(pick(7) >= 0);
+        CHECK(from_probation() == (slots > 0));
+        CHECK(st1.probation_promotions - prom == (slots > 0 ? 1u : 0u));
+        int32_t left[4] = {};
+        for (int i = 1; i < 4; ++i) {
+            llama_kv_tier_stats a{}, b{};
+            CHECK(p.get_stats(buf, &a));
+            CHECK(p.test_resolve(buf, t, hot + i, nullptr, 1, left + i, out.data(), stride));
+            CHECK(p.get_stats(buf, &b));
+            CHECK(std::memcmp(out.data(), cur.data() + size_t(i) * stride, stride) == 0);
+            if (left[i] <= -3) {
+                CHECK(b.probation_hits - a.probation_hits == (slots > 0 ? 1u : 0u));
+            }
+        }
+        CHECK(std::count_if(left + 1, left + 4, [](int32_t e) { return e <= -3; }) == 1);
+
+        // rewrite the record of unit 8: its saved bytes are stale and must not be used
+        for (size_t i = 0; i < stride; ++i) { cur[8 * stride + i] ^= 0x5a; }
+        ggml_backend_tensor_set(t, cur.data() + 8 * stride, 8 * stride, stride);
+        CHECK(pick(8) <= -3);
+        CHECK(!from_probation());
+        CHECK(pick(9) <= -3);
+        CHECK(from_probation() == (slots > 0));
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
 }
 
 static void test_cuda_edge_cases_and_real_graph(const cuda_tier_procs & p) {
@@ -5369,6 +5648,50 @@ static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs &
             printf("    [B12] real GGML_OP_LSA_PREFETCH verified: pf_calls=%llu pf_assigned=%llu pf_hits=%llu\n",
                     (unsigned long long) pf_c, (unsigned long long) pf_a, (unsigned long long) pf_h);
 
+            // LLAMA_LSA_J3_XLAYER on another layer: scores of strips 40..47 = 8..1, all others not picked
+            std::fill(h_units.begin(), h_units.end(), -1.0e30f);
+            for (int i = 0; i < 8; ++i) {
+                h_units[40 + i] = float(8 - i);
+            }
+            ggml_backend_tensor_set(t_units, h_units.data(), 0, h_units.size() * sizeof(float));
+            auto xlayer = [&](uint32_t il, int k, int safety, float margin) {
+                ggml_init_params xip = { 4 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * xctx = ggml_init(xip);
+                ggml_tensor * r = ggml_lsa_prefetch(xctx, t_desc, bodies[il], t_units, 16, GGML_LSA_PREFETCH_UNITS, 0);
+                r->op_params[3] = int32_t(n_pred_u);
+                r->op_params[4] = k;
+                r->op_params[5] = safety;
+                std::memcpy(&r->op_params[6], &margin, sizeof(margin));
+                ggml_cgraph * xgf = ggml_new_graph(xctx);
+                ggml_build_forward_expand(xgf, r);
+                ggml_backend_buffer_t xbuf = ggml_backend_alloc_ctx_tensors_from_buft(xctx, dev_buft);
+                CHECK(xbuf != nullptr);
+                CHECK(ggml_backend_graph_compute(cuda_be, xgf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(cuda_be);
+                ggml_backend_buffer_free(xbuf);
+                ggml_free(xctx);
+                CHECK(p.get_stats(buf, &st));
+                return st.xlayer_pf_issued;
+            };
+            CHECK(xlayer(1, 4, 8, 0.5f) == 0); // this layer has not resolved yet: its demand is unknown
+            CHECK(p.test_resolve(buf, bodies[1], init_units, nullptr, 4, tbl_init, nullptr, 0));
+            CHECK(xlayer(1, 16, 8, 0.5f) == 4); // the margin leaves strips 40..43
+            const int32_t xl_verify[3] = { 40, 42, 100 };
+            int32_t xl_tbl[3] = {};
+            std::vector<uint8_t> xl_bytes(3 * spec.unit_head_bytes, 0);
+            CHECK(p.test_resolve(buf, bodies[1], xl_verify, nullptr, 3, xl_tbl, xl_bytes.data(), spec.unit_head_bytes));
+            CHECK(std::memcmp(xl_bytes.data(), rec_ref.data() + 5 * rb, 2048) == 0);
+            CHECK(p.get_stats(buf, &st));
+            CHECK(st.xlayer_pf_hits == 2 && st.xlayer_pf_waste == 2);
+            CHECK(p.test_resolve(buf, bodies[1], init_units, nullptr, 4, tbl_init, nullptr, 0));
+            for (int i = 0; i < 4; ++i) {
+                CHECK(tbl_init[i] >= 0); // no hot slot was given away
+            }
+            CHECK(p.test_resolve(buf, bodies[2], init_units, nullptr, 4, tbl_init, nullptr, 0));
+            CHECK(xlayer(2, 16, 30, 0.0f) == 6);  // 32 stage slots - 30 = 2 more
+            CHECK(xlayer(2, 16, 32, 0.0f) == 6);  // no headroom, and the two unread strips are waste
+            CHECK(st.xlayer_pf_hits == 2 && st.xlayer_pf_waste == 4);
+
             ggml_backend_buffer_free(gbuf);
         }
         ggml_free(gctx);
@@ -5429,6 +5752,9 @@ static void test_margin_in_ub_headroom() {
 int main() {
     test_setenv("LLAMA_KV_TIER_HEADLESS", "0"); // the numbers below hold for a card with a screen, also on a machine without one
     test_meta_plan_matches_reserve();
+    test_compact_stage_ladder_and_demand_stats();
+    test_probation_ring_and_admit_window();
+    test_xlayer_headroom_margin_and_traffic();
     test_vram_band_and_hard_caps();
     test_margin_floor();
     test_stage1_triggers_and_hysteresis();
@@ -5458,6 +5784,7 @@ int main() {
         test_cuda_inplace_3stage_lifecycle(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);
+        test_cuda_probation(procs);
         test_cuda_edge_cases_and_real_graph(procs);
         test_cuda_2card_meta_kv_tier(procs);
         test_cuda_ceiling_lifecycle(procs);

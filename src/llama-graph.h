@@ -650,6 +650,10 @@ public:
     const ggml_tensor * lsa_j3_force_cp = nullptr; // lsa_cell_pos
     const ggml_tensor * lsa_j3_force_qp = nullptr; // lsa_q_pos
     int64_t lsa_j3_force_key[3] = {0, 0, 0};       // F, window, sinks
+    // LLAMA_LSA_J3_XLAYER: per layer, the F32 [n_units, 1] scores of the units the layer picked (every other unit <= -1e30),
+    // recorded by build_attn_lsa_mask for the layers the prefetch plan wants them from
+    struct lsa_xl_rec { bool want = false; int cells = 0; ggml_tensor * units = nullptr; };
+    mutable std::vector<lsa_xl_rec> lsa_xl;
     // LSA index cache (LLAMA_LSA_IDX_CACHE=1): layers this graph rebuilds from the K cache; committed as valid
     // in set_input (so reserve graphs, which never run set_input, cannot mark a cache valid)
     std::vector<std::pair<const ggml_tensor *, uint64_t>> lsa_idx_commit;
@@ -2683,6 +2687,7 @@ struct llm_graph_context {
             int pct       = 150;
             int flags     = 0;
             int src       = 0;
+            int xl_il     = -1; // LLAMA_LSA_J3_XLAYER: stage the strips this layer picked
         };
         llm_graph_input_attn_kv *      inp          = nullptr;
         bool                           auto_kv_tier = false;
@@ -2707,9 +2712,13 @@ struct llm_graph_context {
         if (!plan.active() || il < 0 || (size_t) il >= plan.by_source.size()) {
             return;
         }
+        if (!plan.by_source[il].empty()) {
+            // The previous global layer may share the target's stage buffer: its attention must come first in the graph.
+            ggml_build_forward_expand(gf, resid);
+        }
         for (const auto & it : plan.by_source[il]) {
             ggml_tensor * sq = it.pct > 0 ? make_stale_q(resid, it.target_il) : nullptr;
-            build_attn_lsa_j3(plan.inp, sq, it.target_il, it.pct, it.flags, it.src);
+            build_attn_lsa_j3(plan.inp, sq, it.target_il, it.pct, it.flags, it.src, nullptr, 0, it.xl_il);
         }
     }
 
@@ -2724,7 +2733,8 @@ struct llm_graph_context {
                     int   flags,
                     int   src,
             llm_graph_input_attn_kv * shadow = nullptr, // LLAMA_LSA_J3_LEAD + LLAMA_LSA_MULTI: stream s input set of inp
-                int64_t   s = 0) const;
+                int64_t   s = 0,
+                    int   xl_il = -1) const; // LLAMA_LSA_J3_XLAYER: predict from the pick of this layer, sq is nullptr
     // the [n_kv/F, T] 0/1 unit prediction (or continuous strip scores when out_target_ku != nullptr && *out_target_ku > 0)
     ggml_tensor * build_attn_lsa_j3_units(
             llm_graph_input_attn_kv * inp,

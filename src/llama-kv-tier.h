@@ -64,6 +64,8 @@ struct llama_kv_tier_cutover_params {
     uint32_t       imp_lookahead    = 4;
     ggml_backend * owning_be        = nullptr; // R5-M6: stream-scoped sync owner for initial VMM range reconciliation
     uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
+    uint32_t       probation_slots  = 0;       // probation ring slots per layer (0 = off)
+    uint32_t       admit_win        = 0;       // 2-hit admission window in resolves (0 = max(2, protect + 1))
 };
 
 // ABI-compatible with ggml_kv_tier_stats in ggml/src/ggml-cuda/kv-tier-buf.cuh.
@@ -86,6 +88,22 @@ struct llama_kv_tier_stats {
     uint64_t own_resolves      = 0;
     bool     use_device_map    = false;
     bool     chunked_pin       = false;
+    uint64_t demand_misses     = 0; // units the resolves read from the host master (hot copy, stage copy or in place)
+    uint64_t promoted_hits     = 0; // prefetched units promoted from the stage to a hot slot
+    uint64_t stage_overflow    = 0; // units read from the host master in place because the stage was full or absent
+    uint32_t protect              = 0; // resolves a hot slot is safe from eviction after a hit
+    uint32_t admit_win            = 0; // 2-hit admission window in effect
+    uint32_t probation_slots      = 0; // probation ring slots per layer
+    size_t   probation_bytes      = 0; // VRAM of the rings and their index over all layers
+    uint64_t probation_hits       = 0; // missed units copied from probation instead of the host master
+    uint64_t probation_promotions = 0; // the part of probation_hits that went to a hot slot
+    uint64_t probation_inserts    = 0; // units saved
+    uint64_t probation_evictions  = 0; // saved units overwritten by newer ones
+    uint64_t xlayer_pf_issued = 0; // units staged ahead from an earlier layer's pick (LLAMA_LSA_J3_XLAYER)
+    uint64_t xlayer_pf_hits   = 0; // of these, read by the target layer
+    uint64_t xlayer_pf_waste  = 0; // and not read; issued - hits - waste units are still in flight
+    uint64_t net_pcie_bytes   = 0; // host PCIe reads of the resolves and of every prefetch
+    int64_t  net_pcie_delta   = 0; // the same minus the estimate without prefetch and probation (negative = saved)
 };
 
 // ABI-compatible with ggml_kv_tier_budget_est in ggml/src/ggml-cuda/kv-tier-buf.cuh.
@@ -96,6 +114,7 @@ struct llama_kv_tier_budget_est {
     size_t vmm_hot_rounding_bytes   = 0;
     size_t cutover_peak_extra_bytes = 0;
     size_t pinned_host_total_bytes  = 0;
+    size_t total_units_all_layers   = 0;
 };
 
 // Unified codec spec constructors (QSA 4-cell, LSA 16-cell 4/4 strip, LSA 128-cell low-bit, plain 16-cell).
@@ -150,6 +169,47 @@ static inline llama_kv_tier_spec llama_kv_tier_spec_plain(uint32_t heads_local, 
     s.ptr_tag         = 2;
     s.allow_stage     = true;
     return s;
+}
+
+// Bytes of one unit (strip) across the KV heads of this device: what one demand miss reads from the host master.
+static inline size_t llama_kv_tier_strip_bytes(const llama_kv_tier_spec & spec) {
+    return size_t(spec.heads_local) * spec.unit_head_bytes;
+}
+
+// LLAMA_KV_TIER_COMPACT_CUTOVER=1 (default off). A cutover whose peak does not fit then keeps a smaller stage instead of none.
+static inline bool llama_kv_tier_compact_cutover_on(const char * env) {
+    if (env == nullptr || env[0] == '\0' || std::strcmp(env, "off") == 0) {
+        return false;
+    }
+    char * end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    return end == env || v != 0;
+}
+
+// Largest stage below `planned` for which fits(units) holds, 0 if none.
+template <typename FitsFn>
+static inline uint32_t llama_kv_tier_compact_stage(uint32_t planned, FitsFn && fits) {
+    for (uint32_t units : { 4096u, 2048u, 1024u, 512u, 256u, 128u }) {
+        if (units < planned && fits(units)) {
+            return units;
+        }
+    }
+    return 0;
+}
+
+// VRAM of a probation ring of `slots` units per layer (ggml_kv_tier_probation in kv-tier-policy.h): the data, an index entry per unit of the cache, six words per slot, and the 256-byte padding of nine arrays per layer.
+static inline int64_t llama_kv_tier_probation_bytes(uint32_t slots, int64_t n_layers, int64_t total_units_all_layers, int64_t strip_bytes) {
+    return slots == 0 ? 0 : n_layers * (int64_t(slots) * (strip_bytes + 24) + 9 * 256) + total_units_all_layers * 4;
+}
+
+// Probation slots per layer that fit into `spare_bytes`: `want`, then the largest of 256, 128, 64 below it, else 0. The caller passes only VRAM that neither the hot slots nor the stage use.
+static inline uint32_t llama_kv_tier_probation_fit(uint32_t want, int64_t spare_bytes, int64_t n_layers, int64_t total_units_all_layers, int64_t strip_bytes) {
+    for (uint32_t slots : { want, 256u, 128u, 64u }) {
+        if (slots > 0 && slots <= want && llama_kv_tier_probation_bytes(slots, n_layers, total_units_all_layers, strip_bytes) <= spare_bytes) {
+            return slots;
+        }
+    }
+    return 0;
 }
 
 // Calibrated VRAM headroom band matching llama_lsa_adapt_vram_band() (feat/v09-lsa-adapt-floor):
@@ -659,6 +719,7 @@ struct llama_kv_tier_step_out {
     bool        floor_clamped       = false; // true when S_target hit the 51,072-cell floor
     bool        budget_infeasible   = false; // true when physical VRAM cannot hold even the hard floor
     int64_t     budget_cells        = 0;     // cells the VRAM budget of a Stage 1 -> 2 cutover would hold
+    int64_t     slot_budget_bytes   = 0;     // VRAM of that budget for the hot slots (with their metadata), the stage and probation
     int64_t     evac_quantum_bytes  = 0;     // D2H bytes to evacuate this step
     int64_t     eff_reserve_bytes   = 0;     // calibrated VRAM reserve floor
     int64_t     planned_pinned_bytes = 0;    // total_records * record_bytes_total
@@ -1407,6 +1468,7 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
         const int64_t vram_for_slots = std::max<int64_t>(0, vram_budget_kv - fixed_overhead);
         const int64_t budget_units   = vram_for_slots / eff_slot_bytes;
         out.budget_cells             = budget_units * int64_t(unit_cells);
+        out.slot_budget_bytes        = vram_for_slots;
 
         // R2-H3: Enforce effective_min (51,072-cell hard floor + sinks + window) as a HARD admission constraint!
         // If physical VRAM cannot fit even the hard floor, reject cutover explicitly (target_hot_units = 0)!
@@ -1754,7 +1816,19 @@ struct llama_kv_tier_config {
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
     uint8_t  late_cutover     = 0;     // LLAMA_KV_TIER_LATE_CUTOVER (default 0): leave Stage 1 late, see late_cutover_on
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
+    uint32_t probation_slots  = 0;     // LLAMA_KV_TIER_PROBATION_SLOTS (per layer, at most; 0 = off)
+    uint32_t admit_win        = 0;     // LLAMA_KV_TIER_ADMIT_WIN (0 = unset: max(2, protect + 1))
 };
+
+// LLAMA_KV_TIER_ADMIT_WIN: 0 when unset or not a number, else the value clamped to at least 1. It only sets the 2-hit admission window; protect keeps following the active streams.
+static inline uint32_t llama_kv_tier_parse_admit_win(const char * env) {
+    if (env == nullptr || env[0] == '\0') {
+        return 0;
+    }
+    char * end = nullptr;
+    const long long v = std::strtoll(env, &end, 10);
+    return end == env ? 0u : uint32_t(std::min<long long>(1 << 20, std::max<long long>(1, v)));
+}
 
 // Dynamic Tiered KV defaults ON on both Linux and Windows (kill switch: LLAMA_KV_TIER=off|0).
 static inline bool llama_kv_tier_default_enabled() {

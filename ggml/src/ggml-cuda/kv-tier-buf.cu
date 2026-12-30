@@ -1,5 +1,6 @@
 #include "kv-tier-buf.cuh"
 #include "kv-tier-meta-plan.h"
+#include "kv-tier-policy.h"
 #include "elastic-buf.cuh"
 #include "sjkvarn-seal-keep.cuh"
 #include "win-vram.h"
@@ -43,11 +44,18 @@ static bool kv_tier_map_groups_impl(
         ggml_backend_buffer_t buf, uint32_t n_groups, ggml_backend_t owning_be, bool enforce_reserve);
 
 namespace {
+struct kv_tier_buffer;
+}
+static bool kv_tier_check_hard_reserve_for_growth(const kv_tier_buffer * b, size_t delta_bytes);
+
+namespace {
 
 constexpr int    KV_TIER_CTL_WORDS       = 16; // 0 epoch, 1 hand, 2 n_miss, 3 active(QSA), 4 assigned, 5 filled_slots, 6..15 counters
-constexpr int    KV_TIER_STAGE_CTL_WORDS = 8;  // 0 staged_this_resolve, 1 ahead_prefix_len, 2..3 u64 staged_total, 4..5 u64 overflow_total, 6 pf_stage_n, 7 prev_stage_n
-constexpr int    KV_TIER_PF_STAT_WORDS   = 8;  // 0 calls, 1 assigned, 2 hits, 3 own_resolves, 4 own_hot_assigns, 5 own_hot_pcie, 6 own_staged_pcie, 7 pf_promote_hits
+constexpr int    KV_TIER_STAGE_CTL_WORDS = 10; // 0 staged_this_resolve, 1 ahead_prefix_len, 2..3 u64 staged_total, 4 demand EMA (1/16 units), 5 demand EMA valid, 6 pf_stage_n, 7 prev_stage_n, 8 cross-layer prefetches not resolved yet, 9 unused
+constexpr int    KV_TIER_PF_STAT_WORDS   = 24; // 0 calls, 1 assigned, 2 hits, 3 own_resolves, 4 own_hot_assigns, 5 own_hot_pcie, 6 own_staged_pcie, 7 pf_promote_hits, 8 stage_overflow, 9 probation_hits, 10 probation_promotions, 11 probation_inserts, 12 probation_evictions, 13 pf_from_probation, 14 xlayer_pf_issued, 15 xlayer_pf_hits, 16 xlayer_pf_waste, 17 units staged by the page look-ahead, 18..23 unused
 constexpr uint32_t KV_TIER_PF_STAGE_MAX_CAP = 256u;
+constexpr int    KV_TIER_SRC_PROBATION   = 2047; // miss_slot[] bits 20..30: 0 host master, 1..2046 stage slot + 1, 2047 probation
+constexpr uint32_t KV_TIER_HIT_PROBATION = 3u;   // stage_hit[] of a newly staged unit: copy it from probation, not from the host master
 constexpr size_t KV_TIER_HOST_CHUNK      = size_t(64) << 20; // 64 MiB chunked pinned host allocation
 constexpr size_t KV_TIER_DEFAULT_PAGE    = size_t(2)  << 20; // 2 MiB VMM granularity
 constexpr size_t KV_TIER_OS_PAGE         = 4096;
@@ -187,6 +195,9 @@ struct kv_tier_buffer {
     char                 * stage_buf            = nullptr;
     char                 * stage_buf2           = nullptr;
     size_t                 stage_buf_bytes      = 0;
+    char                 * prob_buf             = nullptr; // probation rings of all layers (data + index)
+    size_t                 prob_buf_bytes       = 0;
+    uint32_t               prob_units           = 0;       // probation slots per layer
 
     // Low-priority non-blocking D2H evacuation stream, async staging stream, & predictive prefetch stream
     cudaStream_t           copy_stream          = nullptr;
@@ -502,30 +513,39 @@ static __device__ void kv_tier_copy_unit_impl(
     }
 }
 
-// Fast VRAM->VRAM copy for promoting a unit already prefetched into m.stage[src_stage_idx] to m.card[dst_slot].
-static __device__ void kv_tier_copy_stage_to_card_impl(
-        const ggml_cuda_tiered_map & tm, int src_stage_idx, int dst_slot, int head) {
+// VRAM -> VRAM copy of one (unit, head) between two slots of the hot pool, the stage or the probation ring (all three share one slot layout).
+static __device__ void kv_tier_copy_slot_impl(
+        const ggml_cuda_tiered_map & tm, const char * src_base, int src_idx, char * dst_base, int dst_idx, int head) {
     const auto & m = tm.base;
     size_t copy_bytes = tm.unit_head_bytes;
-    const char * src  = nullptr;
-    char       * dst  = nullptr;
     if (m.cells == GGML_QSA_PAGE_CELLS && tm.meta_head_bytes == GGML_QSA_META_HEAD_BYTES) {
         copy_bytes = GGML_QSA_PAGE_HEAD_BYTES;
-        src = m.stage + (size_t(src_stage_idx) * m.heads + head) * copy_bytes;
-        dst = m.card  + (size_t(dst_slot)      * m.heads + head) * copy_bytes;
     } else if (m.cells == GGML_LSA_STRIP_CELLS && tm.meta_head_bytes == GGML_QSA_META_HEAD_BYTES) {
         copy_bytes = GGML_LSA_STRIP_HEAD_BYTES;
-        src = m.stage + (size_t(src_stage_idx) * m.heads + head) * copy_bytes;
-        dst = m.card  + (size_t(dst_slot)      * m.heads + head) * copy_bytes;
     } else if (m.cells == m.group) {
         copy_bytes = m.stride / m.heads;
-        src = m.stage + size_t(src_stage_idx) * m.stride + size_t(head) * copy_bytes;
-        dst = m.card  + size_t(dst_slot)      * m.stride + size_t(head) * copy_bytes;
-    } else {
-        src = m.stage + (size_t(src_stage_idx) * m.heads + head) * copy_bytes;
-        dst = m.card  + (size_t(dst_slot)      * m.heads + head) * copy_bytes;
     }
+    const char * src = src_base + (size_t(src_idx) * m.heads + head) * copy_bytes;
+    char       * dst = dst_base + (size_t(dst_idx) * m.heads + head) * copy_bytes;
     kv_tier_copy_bytes_aligned(dst, src, copy_bytes);
+}
+
+static __device__ __forceinline__ int kv_tier_probation_find_unit(const ggml_cuda_tiered_map & tm, int unit) {
+    if (tm.prob.n == 0u || tm.rec_gen == nullptr) {
+        return -1;
+    }
+    return ggml_kv_tier_probation_find(tm.prob, unit, tm.rec_gen[uint32_t(unit) / (tm.base.group / tm.base.cells)]);
+}
+
+// Copy one (unit, head) for a prefetch: from probation when it still holds the unit, else from the host master. No resolve of the layer may run at the same time.
+static __device__ void kv_tier_copy_unit_ahead_impl(
+        const ggml_cuda_tiered_map & tm, int unit, char * dst_base, int dst_idx, int head) {
+    const int p = kv_tier_probation_find_unit(tm, unit);
+    if (p >= 0) {
+        kv_tier_copy_slot_impl(tm, tm.prob.data, p, dst_base, dst_idx, head);
+    } else {
+        kv_tier_copy_unit_impl(tm, unit, dst_base, dst_idx, head);
+    }
 }
 
 // ============================================================================
@@ -623,6 +643,10 @@ static __global__ void kv_tier_refresh_kernel(
         } else if ((slot >= int(m.slots) || slot <= -3) && head == 0 && threadIdx.x == 0) {
             // R2-M1: Conditionally clear only the observed tail VMM / stale stage mapping.
             atomicCAS(m.table + unit, slot, -1);
+            // The stage slot holds the old bytes: also drop it from stage_page, or a prefetched slot could be mapped again by kv_tier_route_to_stage.
+            if (slot <= -3 && m.stage_page != nullptr && uint32_t(-3 - slot) < m.stage_n) {
+                atomicCAS(m.stage_page + (-3 - slot), unit, -1);
+            }
         }
     }
 }
@@ -950,7 +974,7 @@ static __global__ void kv_tier_copy_ahead_repacked_kernel(
     for (uint32_t j = blockIdx.x; j < k; j += gridDim.x) {
         const int u = tm.ahead_applied_dev[1 + j];
         if (u >= 0 && uint32_t(u) < total_units) {
-            kv_tier_copy_unit_impl(tm, u, m.stage, int(j), int(blockIdx.y));
+            kv_tier_copy_unit_ahead_impl(tm, u, m.stage, int(j), int(blockIdx.y));
         }
     }
 }
@@ -1006,9 +1030,14 @@ static __device__ __forceinline__ void kv_tier_route_to_stage(
             atomicAdd(reinterpret_cast<unsigned long long *>(m.stage_ctl + 2), 1ULL);
             return;
         }
-        atomicAdd(reinterpret_cast<unsigned long long *>(m.stage_ctl + 4), 1ULL);
     }
     m.table[unit] = -1; // fallback to pinned host master
+    if (tm.pf_stats != nullptr && tm.overflow_epoch != nullptr) {
+        const uint32_t epoch = m.ctl[0];
+        if (ggml_kv_tier_overflow_is_new(atomicExch(tm.overflow_epoch + unit, epoch), epoch)) {
+            atomicAdd(reinterpret_cast<unsigned long long *>(tm.pf_stats + 8), 1ULL);
+        }
+    }
 }
 
 static __device__ __forceinline__ uint16_t kv_tier_score_for_unit(
@@ -1028,14 +1057,11 @@ static __device__ __forceinline__ uint16_t kv_tier_score_for_unit(
 }
 
 // Common device mark helper: atomic imp16 EMA on hits, race-free 2-hit admission filter on misses,
-// and exact look-ahead prefetch hit accounting (pf_slot_epoch) + prev_unit tracking.
+// and exact look-ahead prefetch hit accounting (pf_slot_epoch).
 static __device__ __forceinline__ void kv_tier_mark_one_unit(
         const ggml_cuda_tiered_map & tm, int u, uint32_t epoch, uint16_t score_q,
         bool use_admit, uint32_t admit_win) {
     const auto & m = tm.base;
-    if (tm.prev_unit != nullptr) {
-        tm.prev_unit[u] = epoch;
-    }
     const int slot = atomicCAS(m.table + u, -1, -2);
     if (slot >= 0) {
         // Hit in VRAM! Note: in Stage 2 in-place mode, tail records have slot >= m.slots (pinned VMM).
@@ -1108,7 +1134,7 @@ static __device__ __forceinline__ void kv_tier_mark_one_unit(
             const uint32_t miss = atomicAdd(m.ctl + 2, 1u);
             if (miss < m.slots) {
                 m.miss_page[miss] = u;
-                m.miss_slot[miss] = (from_pf && st_idx < 2047u) ? int(st_idx) : -1;
+                m.miss_slot[miss] = (from_pf && st_idx < uint32_t(KV_TIER_SRC_PROBATION - 1)) ? int(st_idx) : -1;
                 if (from_pf && tm.pf_stats != nullptr) {
                     atomicAdd(reinterpret_cast<unsigned long long *>(tm.pf_stats + 7), 1ULL);
                 }
@@ -1206,6 +1232,9 @@ static __global__ void kv_tier_stage_reset_kernel(const ggml_cuda_tiered_map * d
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             m.stage_ctl[0] = k;
             m.stage_ctl[1] = k; // skip [0..k) in kv_tier_copy_staged_kernel
+            if (tm.pf_stats != nullptr) {
+                tm.pf_stats[17] += uint64_t(k);
+            }
             tm.ahead_ctl_dev[0] = 0;
         }
     }
@@ -1251,10 +1280,13 @@ static __global__ void kv_tier_begin_epoch_kernel(const ggml_cuda_tiered_map * d
                 tm.seen_unit[u] = 0u;
             }
         }
-        if (tm.prev_unit != nullptr) {
+        if (tm.overflow_epoch != nullptr) {
             for (uint32_t u = threadIdx.x; u < total_units; u += blockDim.x) {
-                tm.prev_unit[u] = 0u;
+                tm.overflow_epoch[u] = 0u;
             }
+        }
+        for (uint32_t p = threadIdx.x; p < tm.prob.n; p += blockDim.x) {
+            tm.prob.stamp[p] = 0u;
         }
     }
 }
@@ -1268,7 +1300,7 @@ static __global__ void kv_tier_mark_units_body_kernel(
     const uint32_t total_units = m.records * (m.group / m.cells);
     // R4-M3: 2-hit admission works independently of staging (rejected misses fall back cleanly to host master -1).
     const bool     use_admit   = (tm.admit_2hit != 0u) && (tm.seen_unit != nullptr) && (m.ctl[5] >= m.slots);
-    const uint32_t admit_win   = max(2u, m.protect + 1u);
+    const uint32_t admit_win   = ggml_kv_tier_admit_window(m.protect, tm.admit_win);
 
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_units; i += gridDim.x * blockDim.x) {
         const int u = unit_ids[i];
@@ -1305,7 +1337,7 @@ static __global__ void kv_tier_mark_strip_lists_kernel(
     const auto & m = tm.base;
     const uint32_t epoch     = m.ctl[0];
     const bool     use_admit = (tm.admit_2hit != 0u) && (tm.seen_unit != nullptr) && (m.ctl[5] >= m.slots);
-    const uint32_t admit_win = max(2u, m.protect + 1u);
+    const uint32_t admit_win = ggml_kv_tier_admit_window(m.protect, tm.admit_win);
     constexpr int  P         = 128 / GGML_LSA_STRIP_CELLS;
 
     const int per = gridDim.x == 1 ? 1 : P; // work items per live record
@@ -1387,7 +1419,7 @@ static __global__ void kv_tier_mark_page_mask_kernel(
     const uint32_t epoch     = m.ctl[0];
     const uint16_t score_q   = tm.unit_imp ? tm.unit_imp[record] : 0u;
     const bool     use_admit = (tm.admit_2hit != 0u) && (tm.seen_unit != nullptr) && (m.ctl[5] >= m.slots);
-    const uint32_t admit_win = max(2u, m.protect + 1u);
+    const uint32_t admit_win = ggml_kv_tier_admit_window(m.protect, tm.admit_win);
     kv_tier_mark_one_unit(tm, record, epoch, score_q, use_admit, admit_win);
 }
 
@@ -1405,7 +1437,7 @@ static __global__ void kv_tier_mark_qsa_kernel(
     const int      ng        = (B - S) / G;
     const bool     paged     = desc[GGML_SJKVARN_DESC_TABLE] != 0;
     const bool     use_admit = (tm.admit_2hit != 0u) && (tm.seen_unit != nullptr) && (m.ctl[5] >= m.slots);
-    const uint32_t admit_win = max(2u, m.protect + 1u);
+    const uint32_t admit_win = ggml_kv_tier_admit_window(m.protect, tm.admit_win);
     constexpr int  P         = 128 / GGML_QSA_PAGE_CELLS;
 
     for (int idx = threadIdx.x; idx < n_ids * queries; idx += blockDim.x) {
@@ -1458,7 +1490,7 @@ static __global__ void kv_tier_mark_qsa_kv_rows_kernel(
     const int      ng        = (G > 0 && B > S) ? ((B - S) / G) : 0;
     const bool     paged     = desc[GGML_SJKVARN_DESC_TABLE] != 0;
     const bool     use_admit = (tm.admit_2hit != 0u) && (tm.seen_unit != nullptr) && (m.ctl[5] >= m.slots);
-    const uint32_t admit_win = max(2u, m.protect + 1u);
+    const uint32_t admit_win = ggml_kv_tier_admit_window(m.protect, tm.admit_win);
     constexpr int  P         = 128 / GGML_QSA_PAGE_CELLS;
 
     const int total = n_slices * n_res;
@@ -1547,17 +1579,136 @@ static __device__ void kv_tier_publish_ahead_mirror_impl(const ggml_cuda_tiered_
     }
 }
 
+// Probation step of one resolve, after every hot and stage slot is assigned: find the misses that probation still holds and mark their copies (prob_hot, prob_staged = how many), then hand out ring slots to the units that were just staged and to the ones evicted from hot slots. The copies themselves run in kv_tier_copy_assigned_kernel, kv_tier_copy_staged_kernel and kv_tier_probation_save_kernel.
+static __device__ void kv_tier_probation_plan_impl(
+        const ggml_cuda_tiered_map & tm, uint32_t got_hot, uint32_t n_evicted, uint32_t & prob_hot, uint32_t & prob_staged) {
+    const auto & m  = tm.base;
+    const auto & pb = tm.prob;
+    __shared__ uint32_t cursor, inserts, evictions;
+    if (threadIdx.x == 0) {
+        prob_hot = prob_staged = 0u;
+        cursor = inserts = evictions = 0u;
+    }
+    __syncthreads();
+    if (pb.n == 0u || tm.rec_gen == nullptr) {
+        return;
+    }
+    const uint32_t epoch         = m.ctl[0];
+    const uint32_t units_per_rec = m.group / m.cells;
+    const bool     has_stage     = m.stage_ctl != nullptr && m.stage_page != nullptr && tm.stage_hit != nullptr && m.stage_n > 0u;
+    const uint32_t n_st          = has_stage ? min(m.stage_ctl[0], m.stage_n) : 0u;
+    const uint32_t k_ahead       = has_stage ? min(m.stage_ctl[1], n_st) : 0u;
+
+    for (uint32_t p = threadIdx.x; p < pb.n; p += blockDim.x) {
+        pb.src[p] = 0;
+    }
+    for (uint32_t i = threadIdx.x; i < got_hot; i += blockDim.x) {
+        if ((m.miss_slot[i] >> 20) != 0) {
+            continue; // comes from the stage
+        }
+        const int p = kv_tier_probation_find_unit(tm, m.miss_page[i]);
+        if (p >= 0) {
+            pb.stamp[p] = epoch;
+            m.miss_slot[i] |= KV_TIER_SRC_PROBATION << 20;
+            atomicAdd(&prob_hot, 1u);
+        }
+    }
+    for (uint32_t k = k_ahead + threadIdx.x; k < n_st; k += blockDim.x) {
+        const int u = m.stage_page[k];
+        const int p = u >= 0 ? kv_tier_probation_find_unit(tm, u) : -1;
+        if (p >= 0) {
+            pb.stamp[p] = epoch;
+            tm.stage_hit[k] = KV_TIER_HIT_PROBATION;
+            atomicAdd(&prob_staged, 1u);
+        }
+    }
+    __syncthreads();
+
+    auto keep = [&](int unit, int src) {
+        if (kv_tier_probation_find_unit(tm, unit) >= 0) {
+            return true;
+        }
+        bool evicted = false;
+        if (ggml_kv_tier_probation_insert(pb, &cursor, unit, tm.rec_gen[uint32_t(unit) / units_per_rec], src, epoch, &evicted) < 0) {
+            return false;
+        }
+        atomicAdd(&inserts, 1u);
+        if (evicted) {
+            atomicAdd(&evictions, 1u);
+        }
+        return true;
+    };
+    for (uint32_t k = threadIdx.x; k < n_st; k += blockDim.x) {
+        const int u = m.stage_page[k];
+        if (u < 0 || m.table[u] != -3 - int(k) || (k < k_ahead && tm.stage_hit[k] != 1u)) {
+            continue; // unused prefetch, or promoted to a hot slot
+        }
+        if (!keep(u, -int(k) - 1)) {
+            break;
+        }
+    }
+    __syncthreads();
+    for (uint32_t i = threadIdx.x; i < min(n_evicted, pb.n); i += blockDim.x) {
+        if (!keep(pb.ev_unit[i], pb.ev_slot[i] + 1)) {
+            break;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        pb.hand[0] = (pb.hand[0] + min(cursor, pb.n)) % pb.n;
+        if (tm.pf_stats != nullptr) {
+            tm.pf_stats[9]  += uint64_t(prob_hot + prob_staged);
+            tm.pf_stats[10] += uint64_t(prob_hot);
+            tm.pf_stats[11] += uint64_t(inserts);
+            tm.pf_stats[12] += uint64_t(evictions);
+        }
+    }
+    __syncthreads();
+}
+
+// Save the units planned by kv_tier_probation_plan_impl. from_stage = 0 runs before kv_tier_copy_assigned_kernel overwrites the hot slots, from_stage = 1 after the stage copy is joined.
+static __global__ void kv_tier_probation_save_kernel(const ggml_cuda_tiered_map * d_tm, int from_stage) {
+    const ggml_cuda_tiered_map tm = *d_tm;
+    for (uint32_t p = blockIdx.x; p < tm.prob.n; p += gridDim.x) {
+        const int src = tm.prob.src[p];
+        if (from_stage != 0 && src < 0) {
+            kv_tier_copy_slot_impl(tm, tm.base.stage, -src - 1, tm.prob.data, int(p), int(blockIdx.y));
+        } else if (from_stage == 0 && src > 0) {
+            kv_tier_copy_slot_impl(tm, tm.base.card, src - 1, tm.prob.data, int(p), int(blockIdx.y));
+        }
+    }
+}
+
 // Compact this resolve's actually-used 1-hit staged misses into tm.ahead_snap_gen[0..stage_ctl[7])
-// for zero-compute look-ahead on the next step, and update/mirror all 8 pf_stats words to host.
+// for zero-compute look-ahead on the next step, and update/mirror all pf_stats words to host.
 static __device__ void kv_tier_record_prev_stage_and_stats_impl(
-        const ggml_cuda_tiered_map & tm, uint32_t got_hot, uint32_t got_hot_pcie) {
+        const ggml_cuda_tiered_map & tm, uint32_t got_hot, uint32_t got_hot_pcie, uint32_t n_evicted) {
     const auto & m = tm.base;
+    __shared__ uint32_t prob_hot, prob_staged;
+    kv_tier_probation_plan_impl(tm, got_hot, n_evicted, prob_hot, prob_staged);
     if (threadIdx.x == 0) {
         uint32_t new_staged_pcie = 0u;
         if (m.stage_ctl != nullptr && m.stage_page != nullptr && m.stage_n > 0u) {
             const uint32_t n_st    = min(m.stage_ctl[0], m.stage_n);
             const uint32_t k_ahead = min(m.stage_ctl[1], n_st);
             new_staged_pcie = n_st - k_ahead;
+            // Expected stage demand: the misses that asked for a stage slot (also those that found none) and the prefetched units that were read.
+            uint32_t used_ahead = 0u;
+            uint32_t xl_hits    = 0u;
+            const uint32_t n_xl = min(m.stage_ctl[8], k_ahead);
+            for (uint32_t i = 0; i < k_ahead && tm.stage_hit != nullptr; ++i) {
+                const uint32_t hit = tm.stage_hit[i] != 0u ? 1u : 0u;
+                used_ahead += hit;
+                xl_hits    += i < n_xl ? hit : 0u;
+            }
+            const uint32_t demand = min(m.stage_ctl[0] - k_ahead + used_ahead, m.stage_n);
+            m.stage_ctl[4] = ggml_kv_tier_demand_ema(m.stage_ctl[4], demand);
+            m.stage_ctl[5] = 1u;
+            if (tm.pf_stats != nullptr) {
+                tm.pf_stats[15] += uint64_t(xl_hits);
+                tm.pf_stats[16] += uint64_t(m.stage_ctl[8] - xl_hits);
+            }
+            m.stage_ctl[8] = 0u;
             const bool ahead_armed = (tm.ahead_ctl_dev != nullptr && tm.ahead_ctl_dev[0] != 0);
             if (!ahead_armed && tm.ahead_snap_gen != nullptr) {
                 uint32_t out_n = 0u;
@@ -1580,8 +1731,8 @@ static __device__ void kv_tier_record_prev_stage_and_stats_impl(
         }
         if (tm.pf_stats != nullptr) {
             tm.pf_stats[4] += uint64_t(got_hot);
-            tm.pf_stats[5] += uint64_t(got_hot_pcie);
-            tm.pf_stats[6] += uint64_t(new_staged_pcie);
+            tm.pf_stats[5] += uint64_t(got_hot_pcie - min(prob_hot, got_hot_pcie));
+            tm.pf_stats[6] += uint64_t(new_staged_pcie - min(prob_staged, new_staged_pcie));
             if (tm.pf_stats_host != nullptr) {
                 for (int i = 0; i < KV_TIER_PF_STAT_WORDS; ++i) {
                     tm.pf_stats_host[i] = tm.pf_stats[i];
@@ -1597,11 +1748,12 @@ static __device__ void kv_tier_record_prev_stage_and_stats_impl(
 static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * d_tm) {
     const ggml_cuda_tiered_map tm = *d_tm;
     const auto & m = tm.base;
-    __shared__ uint32_t epoch, assigned, assigned_pcie, hand, nmiss, any_ok, keep_going;
+    __shared__ uint32_t epoch, assigned, assigned_pcie, hand, nmiss, any_ok, keep_going, evicted;
     if (threadIdx.x == 0) {
         epoch         = m.ctl[0];
         assigned      = 0u;
         assigned_pcie = 0u;
+        evicted       = 0u;
         hand          = m.ctl[1];
         nmiss         = min(m.ctl[2], m.slots);
         any_ok        = 0u;
@@ -1614,7 +1766,7 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
             m.ctl[2] = 0u;
         }
         __syncthreads();
-        kv_tier_record_prev_stage_and_stats_impl(tm, 0u, 0u);
+        kv_tier_record_prev_stage_and_stats_impl(tm, 0u, 0u, 0u);
         kv_tier_publish_ahead_mirror_impl(tm);
         return;
     }
@@ -1667,6 +1819,13 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
                     const int      old = m.tags[s];
                     if (old >= 0) {
                         m.table[old] = -1;
+                        if (tm.prob.n > 0u) {
+                            const uint32_t e = atomicAdd(&evicted, 1u);
+                            if (e < tm.prob.n) {
+                                tm.prob.ev_unit[e] = old;
+                                tm.prob.ev_slot[e] = int(s);
+                            }
+                        }
                     } else {
                         atomicAdd(m.ctl + 5, 1u);
                     }
@@ -1675,7 +1834,7 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
                     m.tags[s]         = unit;
                     m.stamp[s]        = epoch;
                     m.ref[s]          = 1;
-                    if (src_st >= 0 && src_st < 2047 && s < 0x100000u) {
+                    if (src_st >= 0 && src_st < KV_TIER_SRC_PROBATION - 1 && s < 0x100000u) {
                         m.miss_slot[item] = int(s) | ((src_st + 1) << 20);
                     } else {
                         m.miss_slot[item] = int(s);
@@ -1721,7 +1880,7 @@ static __global__ void kv_tier_assign_clock_kernel(const ggml_cuda_tiered_map * 
         c[2] += 1ULL;
     }
     __syncthreads();
-    kv_tier_record_prev_stage_and_stats_impl(tm, got, min(assigned_pcie, got));
+    kv_tier_record_prev_stage_and_stats_impl(tm, got, min(assigned_pcie, got), evicted);
     // R5-H4 + R5-B2: Publish filtered staged list to zero-copy mapped host mirror & bump assign_done!
     kv_tier_publish_ahead_mirror_impl(tm);
 }
@@ -1899,8 +2058,10 @@ static __global__ void kv_tier_copy_assigned_kernel(const ggml_cuda_tiered_map *
         const int packed   = tm.base.miss_slot[i];
         const int dst_slot = packed & 0xFFFFF;
         const int src_st   = (packed >> 20) - 1;
-        if (src_st >= 0 && tm.base.stage != nullptr) {
-            kv_tier_copy_stage_to_card_impl(tm, src_st, dst_slot, int(blockIdx.y));
+        if (src_st == KV_TIER_SRC_PROBATION - 1) {
+            kv_tier_copy_slot_impl(tm, tm.prob.data, tm.prob.map[tm.base.miss_page[i]] - 1, tm.base.card, dst_slot, int(blockIdx.y));
+        } else if (src_st >= 0 && tm.base.stage != nullptr) {
+            kv_tier_copy_slot_impl(tm, tm.base.stage, src_st, tm.base.card, dst_slot, int(blockIdx.y));
         } else {
             kv_tier_copy_unit_impl(tm, tm.base.miss_page[i], tm.base.card, dst_slot, int(blockIdx.y));
         }
@@ -1918,10 +2079,13 @@ static __global__ void kv_tier_copy_assigned_kernel(const ggml_cuda_tiered_map *
 //       * target_ku > 0 (continuous strip scores): 256-bin dual histogram (all valid units vs cold units)
 //         finds exact top-`target_ku` threshold, then selects up to remaining `cap` highest-scoring cold misses.
 //       * target_ku == 0 (binary 0/1 mask): selects up to remaining `cap` cold predicted units ranked by unit_imp.
+//   - xl_k > 0 (LLAMA_LSA_J3_XLAYER): units are the scores of the strips an earlier layer picked, all others <= -1e30.
+//     The cap leaves room for the expected demand + xl_safety, and only strips above the score margin are taken.
 static __global__ void kv_tier_j3_stage_select_kernel(
         const ggml_cuda_tiered_map * d_tm, const int32_t * desc,
         const float * units, int64_t nunits, int nrows, int pred_unit_cells,
-        int use_prev, int target_ku, uint32_t max_pf, int to_stage) {
+        int use_prev, int target_ku, uint32_t max_pf, int to_stage,
+        uint32_t xl_k, uint32_t xl_safety, float xl_margin) {
     const ggml_cuda_tiered_map tm = *d_tm;
     const auto & m = tm.base;
     const bool st_mode = (to_stage != 0);
@@ -1940,7 +2104,10 @@ static __global__ void kv_tier_j3_stage_select_kernel(
 
     const uint32_t P           = max(1u, m.group / m.cells);
     const uint32_t total_units = m.records * P;
-    const uint32_t cap         = st_mode
+    const uint32_t cap         = xl_k > 0u
+            ? min(ggml_kv_tier_xlayer_k(xl_k, m.stage_n, ggml_kv_tier_expected_demand(m.stage_ctl[4], m.stage_ctl[5] != 0u, m.stage_n), xl_safety),
+                    KV_TIER_PF_STAGE_MAX_CAP)
+            : st_mode
             ? min(max_pf, min(m.stage_n / 2u, KV_TIER_PF_STAGE_MAX_CAP))
             : min(max_pf, min(m.slots, KV_TIER_PF_STAGE_MAX_CAP));
 
@@ -1958,8 +2125,11 @@ static __global__ void kv_tier_j3_stage_select_kernel(
             m.stage_ctl[1] = 0u;
             m.stage_ctl[6] = 0u;
             s_out_n        = 0u;
+            const uint32_t unresolved = m.stage_ctl[8];
+            m.stage_ctl[8] = 0u;
             if (tm.pf_stats != nullptr) {
-                tm.pf_stats[0] += 1ULL; // pf_calls
+                tm.pf_stats[0]  += 1ULL; // pf_calls
+                tm.pf_stats[16] += uint64_t(unresolved); // the target never read this prefetch
             }
         }
     } else {
@@ -2169,12 +2339,15 @@ static __global__ void kv_tier_j3_stage_select_kernel(
                     if (threadIdx.x == 0) {
                         uint32_t tot = 0u;
                         uint32_t thr = 0u;
-                        for (int b = 255; b >= 0; --b) {
+                        for (int b = 255; b >= 0 && xl_k == 0u; --b) {
                             tot += s_hist[b];
                             if (tot >= uint32_t(target_ku)) {
                                 thr = uint32_t(b);
                                 break;
                             }
+                        }
+                        if (xl_k > 0u) {
+                            thr = ggml_kv_tier_margin_bin(xl_margin, finv_s > 0.0f);
                         }
                         uint32_t ctot = 0u;
                         uint32_t ccut = thr;
@@ -2361,14 +2534,31 @@ static __global__ void kv_tier_j3_stage_select_kernel(
         }
     }
 
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        s_cut_bin = 0u;
+    }
+    __syncthreads();
+    if (st_mode && tm.prob.n > 0u) {
+        for (uint32_t i = threadIdx.x; i < min(s_out_n, cap); i += blockDim.x) {
+            if (kv_tier_probation_find_unit(tm, m.stage_page[i]) >= 0) {
+                atomicAdd(&s_cut_bin, 1u);
+            }
+        }
+        __syncthreads();
+    }
+
     if (threadIdx.x == 0) {
         const uint32_t k = min(s_out_n, cap);
         if (st_mode) {
             m.stage_ctl[0] = k;
             m.stage_ctl[1] = k;
             m.stage_ctl[6] = k;
+            m.stage_ctl[8] = xl_k > 0u ? k : 0u;
             if (tm.pf_stats != nullptr) {
-                tm.pf_stats[1] += uint64_t(k); // pf_assigned
+                tm.pf_stats[14] += xl_k > 0u ? uint64_t(k) : 0ULL;
+                tm.pf_stats[1]  += uint64_t(k); // pf_assigned
+                tm.pf_stats[13] += uint64_t(s_cut_bin); // pf_from_probation
                 if (tm.pf_stats_host != nullptr) {
                     for (int i = 0; i < KV_TIER_PF_STAT_WORDS; ++i) {
                         tm.pf_stats_host[i] = tm.pf_stats[i];
@@ -2390,7 +2580,7 @@ static __global__ void kv_tier_copy_pf_stage_kernel(const ggml_cuda_tiered_map *
     }
     const uint32_t k = min(m.stage_ctl[6], m.stage_n);
     for (uint32_t i = blockIdx.x; i < k; i += gridDim.x) {
-        kv_tier_copy_unit_impl(tm, m.stage_page[i], m.stage, int(i), int(blockIdx.y));
+        kv_tier_copy_unit_ahead_impl(tm, m.stage_page[i], m.stage, int(i), int(blockIdx.y));
     }
 }
 
@@ -2403,7 +2593,12 @@ static __global__ void kv_tier_copy_staged_kernel(const ggml_cuda_tiered_map * d
     const uint32_t n_st      = min(m.stage_ctl[0], m.stage_n);
     const uint32_t start_idx = min(m.stage_ctl[1], n_st);
     for (uint32_t i = start_idx + blockIdx.x; i < n_st; i += gridDim.x) {
-        kv_tier_copy_unit_impl(tm, m.stage_page[i], m.stage, int(i), int(blockIdx.y));
+        const int u = m.stage_page[i];
+        if (tm.prob.n > 0u && tm.stage_hit != nullptr && tm.stage_hit[i] == KV_TIER_HIT_PROBATION) {
+            kv_tier_copy_slot_impl(tm, tm.prob.data, tm.prob.map[u] - 1, m.stage, int(i), int(blockIdx.y));
+        } else {
+            kv_tier_copy_unit_impl(tm, u, m.stage, int(i), int(blockIdx.y));
+        }
     }
 }
 
@@ -2690,7 +2885,7 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
     char * snap_gen   = take(stage_units > 0 ? size_t(stage_units) * sizeof(uint32_t) : 0);
     char * stage_hit  = take(stage_units > 0 ? size_t(stage_units) * sizeof(uint32_t) : 0);
     char * pf_slot_ep = take(size_t(slots) * sizeof(uint32_t));
-    char * prev_unit  = take(total_units * sizeof(uint32_t));
+    char * ovf_epoch  = take(total_units * sizeof(uint32_t));
     char * pf_stats   = take(size_t(KV_TIER_PF_STAT_WORDS) * sizeof(uint64_t));
     const size_t j3_desc0_cap  = size_t(GGML_SJKVARN_DESC_N_ENTRIES) + size_t(e->records);
     const size_t j3_units0_cap = total_units;
@@ -2736,7 +2931,7 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
         tm.ahead_applied_dev = nullptr;
         tm.ahead_ctl_dev     = nullptr;
         tm.pf_slot_epoch     = reinterpret_cast<uint32_t *>(pf_slot_ep);
-        tm.prev_unit         = reinterpret_cast<uint32_t *>(prev_unit);
+        tm.overflow_epoch    = reinterpret_cast<uint32_t *>(ovf_epoch);
         tm.pf_stats          = reinterpret_cast<uint64_t *>(pf_stats);
         tm.pf_stats_host     = nullptr;
         e->logical_unit_imp       = reinterpret_cast<uint16_t *>(log_imp);
@@ -2757,6 +2952,53 @@ static size_t kv_tier_meta_layout(kv_tier_tensor * e, uint32_t slots, uint32_t s
         e->j3_units_owned[0] = false;
     }
     return off;
+}
+
+// Carve one layer's probation ring from `base`, laid out as ggml_kv_tier_probation_layer_bytes sizes it.
+static ggml_kv_tier_probation kv_tier_probation_layout(char * base, uint32_t n, size_t total_units, size_t strip_bytes) {
+    size_t off = 0;
+    auto take = [&](size_t bytes) {
+        char * p = base + off;
+        off += align_up(bytes, size_t(GGML_KV_TIER_PROBATION_ALIGN));
+        return p;
+    };
+    const size_t words = size_t(n) * sizeof(uint32_t);
+    ggml_kv_tier_probation pb;
+    pb.data    = take(size_t(n) * strip_bytes);
+    pb.map     = reinterpret_cast<int32_t *>(take(total_units * sizeof(int32_t)));
+    pb.tag     = reinterpret_cast<int32_t *>(take(words));
+    pb.gen     = reinterpret_cast<uint32_t *>(take(words));
+    pb.stamp   = reinterpret_cast<uint32_t *>(take(words));
+    pb.src     = reinterpret_cast<int32_t *>(take(words));
+    pb.ev_unit = reinterpret_cast<int32_t *>(take(words));
+    pb.ev_slot = reinterpret_cast<int32_t *>(take(words));
+    pb.hand    = reinterpret_cast<uint32_t *>(take(sizeof(uint32_t)));
+    pb.n       = n;
+    GGML_ASSERT(off == ggml_kv_tier_probation_layer_bytes(n, total_units, strip_bytes));
+    return pb;
+}
+
+// The rings are optional: without the VRAM for them above the hard reserve the tier runs without probation.
+static void kv_tier_probation_alloc(kv_tier_buffer * b, uint32_t n) {
+    if (n == 0) {
+        return;
+    }
+    const size_t strip_bytes = size_t(b->type->spec.heads_local) * b->type->spec.unit_head_bytes;
+    size_t total = 0;
+    for (const auto & e : b->tensors) {
+        total += ggml_kv_tier_probation_layer_bytes(n, e->total_units, strip_bytes);
+    }
+    if (!kv_tier_check_hard_reserve_for_growth(b, total)) {
+        return;
+    }
+    if (cudaMalloc(&b->prob_buf, total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        b->prob_buf = nullptr;
+        return;
+    }
+    CUDA_CHECK(cudaMemset(b->prob_buf, 0, total));
+    b->prob_buf_bytes = total;
+    b->prob_units     = n;
 }
 
 // One summary per Stage 2/3 lifetime, read back while the metadata pool is still allocated.
@@ -2782,9 +3024,12 @@ static void kv_tier_log_transfer_summary(kv_tier_buffer * b) {
         cold_recs    += e->bypass_cold_recs;
         uint32_t ctl[KV_TIER_CTL_WORDS] = {};
         uint32_t stage_ctl[KV_TIER_STAGE_CTL_WORDS] = {};
+        uint64_t pf_stats[KV_TIER_PF_STAT_WORDS] = {};
         if ((m.ctl != nullptr && cudaMemcpy(ctl, m.ctl, sizeof(ctl), cudaMemcpyDeviceToHost) != cudaSuccess) ||
                 (m.stage_ctl != nullptr && m.stage_n > 0 &&
-                 cudaMemcpy(stage_ctl, m.stage_ctl, sizeof(stage_ctl), cudaMemcpyDeviceToHost) != cudaSuccess)) {
+                 cudaMemcpy(stage_ctl, m.stage_ctl, sizeof(stage_ctl), cudaMemcpyDeviceToHost) != cudaSuccess) ||
+                (e->map.pf_stats != nullptr &&
+                 cudaMemcpy(pf_stats, e->map.pf_stats, sizeof(pf_stats), cudaMemcpyDeviceToHost) != cudaSuccess)) {
             (void) cudaGetLastError();
             return;
         }
@@ -2792,7 +3037,7 @@ static void kv_tier_log_transfer_summary(kv_tier_buffer * b) {
         assigned      += u64(ctl + 8);
         miss_resolves += u64(ctl + 12);
         staged        += u64(stage_ctl + 2);
-        overflow      += u64(stage_ctl + 4);
+        overflow      += pf_stats[8];
     }
     const uint64_t h2d = b->h2d_dma_bytes.load(std::memory_order_relaxed);
     const uint64_t d2h = b->d2h_dma_bytes.load(std::memory_order_relaxed);
@@ -2802,13 +3047,13 @@ static void kv_tier_log_transfer_summary(kv_tier_buffer * b) {
     auto mib = [](uint64_t bytes) { return double(bytes) / (1024.0 * 1024.0); };
     GGML_LOG_WARN("[KV-TIER] H2D transfer summary (dev=%d, layers=%zu, %u-cell units): KV %.1f MiB, hot VRAM %.1f MiB, staging %.1f MiB | "
             "DMA H2D %.1f MiB, D2H %.1f MiB | resolves %llu (%llu with misses): assigned %llu units (%.1f MiB), staged %llu (%.1f MiB), "
-            "ahead by kernel %llu (%.1f MiB), overflow to host reads %llu\n",
+            "ahead by kernel %llu (%.1f MiB), stage_overflow %llu (%.1f MiB read in place)\n",
             b->device, b->tensors.size(), spec.unit_cells, mib(kv_bytes), mib(hot_bytes), mib(b->stage_buf_bytes), mib(h2d), mib(d2h),
             (unsigned long long) resolves, (unsigned long long) miss_resolves,
             (unsigned long long) assigned, mib(assigned * unit_bytes),
             (unsigned long long) staged, mib(staged * unit_bytes),
             (unsigned long long) b->ahead_repacked_units, mib(b->ahead_repacked_units * unit_bytes),
-            (unsigned long long) overflow);
+            (unsigned long long) overflow, mib(overflow * unit_bytes));
     if (bypass_calls > 0) {
         GGML_LOG_WARN("[KV-TIER] H2D transfer summary (dev=%d): prefill bypass (> 8 rows, no CLOCK) %lld layer calls, "
                 "~%.1f MiB cold body read from the host master (estimate, one pass per call)\n",
@@ -2862,7 +3107,9 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
     }
     if (b->pf_stats_host != nullptr) {
         uint64_t tot_calls = 0, tot_assigned = 0, tot_hits = 0, tot_own = 0;
-        uint64_t tot_hot_a = 0, tot_hot_pcie = 0, tot_st_pcie = 0, tot_prom_hits = 0;
+        uint64_t tot_hot_a = 0, tot_hot_pcie = 0, tot_st_pcie = 0, tot_prom_hits = 0, tot_overflow = 0;
+        uint64_t tot_prob_hits = 0, tot_prob_prom = 0, tot_prob_ins = 0, tot_prob_evict = 0;
+        uint64_t tot_pf_prob = 0, tot_ahead = 0, tot_xl_issued = 0, tot_xl_hits = 0, tot_xl_waste = 0;
         for (size_t li = 0; li < b->tensors.size(); ++li) {
             const uint64_t * p = b->pf_stats_host + li * size_t(KV_TIER_PF_STAT_WORDS);
             tot_calls     += p[0];
@@ -2873,6 +3120,16 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
             tot_hot_pcie  += p[5];
             tot_st_pcie   += p[6];
             tot_prom_hits += p[7];
+            tot_overflow  += p[8];
+            tot_prob_hits  += p[9];
+            tot_prob_prom  += p[10];
+            tot_prob_ins   += p[11];
+            tot_prob_evict += p[12];
+            tot_pf_prob    += p[13];
+            tot_xl_issued  += p[14];
+            tot_xl_hits    += p[15];
+            tot_xl_waste   += p[16];
+            tot_ahead      += p[17];
         }
         if (tot_calls > 0 || tot_own > 0) {
             GGML_LOG_WARN("[KV-TIER] LSA prefetch summary (dev=%d, layers=%zu, stage_n=%u): calls=%llu assigned=%llu hits=%llu own_resolves=%llu own_hot_assigns=%llu own_hot_pcie=%llu own_staged_pcie=%llu pf_promote_hits=%llu\n",
@@ -2881,6 +3138,40 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
                     (unsigned long long) tot_hits, (unsigned long long) tot_own,
                     (unsigned long long) tot_hot_a, (unsigned long long) tot_hot_pcie,
                     (unsigned long long) tot_st_pcie, (unsigned long long) tot_prom_hits);
+            const ggml_kv_tier_spec & spec = b->type->spec;
+            const uint32_t protect   = b->tensors.empty() ? 1u : b->tensors[0]->map.base.protect;
+            const uint32_t admit_win = b->tensors.empty() ? 0u : b->tensors[0]->map.admit_win;
+            GGML_LOG_WARN("[KV-TIER] demand summary (dev=%d): unit=%u cells heads=%u strip_bytes=%zu stage_n=%u protect=%u admit_win=%u demand_misses=%llu promoted_hits=%llu stage_overflow=%llu\n",
+                    b->device, spec.unit_cells, spec.heads_local, size_t(spec.heads_local) * spec.unit_head_bytes, b->stage_units,
+                    protect, ggml_kv_tier_admit_window(protect, admit_win),
+                    (unsigned long long) ggml_kv_tier_demand_misses(tot_hot_pcie, tot_st_pcie, tot_overflow),
+                    (unsigned long long) tot_prom_hits, (unsigned long long) tot_overflow);
+            if (b->prob_units > 0) {
+                GGML_LOG_WARN("[KV-TIER] probation summary (dev=%d): probation_slots=%u probation_mib=%.1f hot_slots=%u probation_hits=%llu probation_promotions=%llu probation_inserts=%llu probation_evictions=%llu\n",
+                        b->device, b->prob_units, double(b->prob_buf_bytes) / (1024.0 * 1024.0), b->target_hot_units,
+                        (unsigned long long) tot_prob_hits, (unsigned long long) tot_prob_prom,
+                        (unsigned long long) tot_prob_ins, (unsigned long long) tot_prob_evict);
+            }
+            const uint64_t strip_bytes = uint64_t(spec.heads_local) * spec.unit_head_bytes;
+            const uint64_t demand      = ggml_kv_tier_demand_misses(tot_hot_pcie, tot_st_pcie, tot_overflow);
+            const uint64_t net_pcie    = ggml_kv_tier_net_pcie_bytes(demand, tot_assigned + tot_ahead, tot_pf_prob, strip_bytes);
+            GGML_LOG_WARN("[KV-TIER] traffic summary (dev=%d): xlayer_pf_issued=%llu xlayer_pf_hits=%llu xlayer_pf_waste=%llu cold_precision=%.3f probation_hits=%llu probation_promotions=%llu stage_overflow=%llu demand_misses=%llu net_pcie_bytes=%llu delta_vs_no_prefetch_no_probation=%lld\n",
+                    b->device, (unsigned long long) tot_xl_issued, (unsigned long long) tot_xl_hits, (unsigned long long) tot_xl_waste,
+                    ggml_kv_tier_pf_precision(tot_xl_hits, tot_xl_waste), (unsigned long long) tot_prob_hits, (unsigned long long) tot_prob_prom,
+                    (unsigned long long) tot_overflow, (unsigned long long) demand, (unsigned long long) net_pcie,
+                    (long long) ggml_kv_tier_pcie_delta_bytes(net_pcie, demand, tot_prob_hits, tot_hits, strip_bytes));
+            for (size_t li = 0; li < b->tensors.size(); ++li) {
+                const uint64_t * p = b->pf_stats_host + li * size_t(KV_TIER_PF_STAT_WORDS);
+                const uint64_t   d = ggml_kv_tier_demand_misses(p[5], p[6], p[8]);
+                if (d + p[1] + p[9] + p[17] == 0) {
+                    continue;
+                }
+                const uint64_t net = ggml_kv_tier_net_pcie_bytes(d, p[1] + p[17], p[13], strip_bytes);
+                GGML_LOG_INFO("[KV-TIER]   body %zu: xl_issued=%llu xl_hits=%llu xl_waste=%llu prob_hits=%llu prob_prom=%llu overflow=%llu demand=%llu net_pcie_bytes=%llu delta=%lld\n",
+                        li, (unsigned long long) p[14], (unsigned long long) p[15], (unsigned long long) p[16],
+                        (unsigned long long) p[9], (unsigned long long) p[10], (unsigned long long) p[8], (unsigned long long) d,
+                        (unsigned long long) net, (long long) ggml_kv_tier_pcie_delta_bytes(net, d, p[9], p[2], strip_bytes));
+            }
         }
         CUDA_CHECK(cudaFreeHost(b->pf_stats_host));
         b->pf_stats_host       = nullptr;
@@ -2902,6 +3193,12 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         b->stage_buf2 = nullptr;
     }
     b->stage_buf_bytes = 0;
+    if (b->prob_buf != nullptr) {
+        CUDA_CHECK(cudaFree(b->prob_buf));
+        b->prob_buf = nullptr;
+    }
+    b->prob_buf_bytes = 0;
+    b->prob_units     = 0;
     if (b->meta_pool != nullptr) {
         CUDA_CHECK(cudaFree(b->meta_pool));
         b->meta_pool = nullptr;
@@ -4177,6 +4474,14 @@ static void kv_tier_launch_staged_copy(
     kv_tier_copy_staged_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
 }
 
+// Fixed grid, so it can be captured. No launch at all with probation off.
+static void kv_tier_launch_probation_save(cudaStream_t stream, const kv_tier_tensor * e, bool from_stage) {
+    if (e->map.prob.n == 0 || (from_stage && e->map.base.stage_n == 0)) {
+        return;
+    }
+    kv_tier_probation_save_kernel<<<dim3(128, e->map.base.heads), 128, 0, stream>>>(e->device_map, from_stage ? 1 : 0);
+}
+
 static void kv_tier_pf_join_locked(cudaStream_t stream, kv_tier_tensor * e, const ggml_backend_cuda_context * ctx) {
     if (!e || !e->pf_pending || !e->pf_done_ev) {
         return;
@@ -4395,8 +4700,10 @@ void ggml_cuda_kv_tier_prepare_qsa(ggml_backend_cuda_context & ctx, const ggml_t
     kv_tier_record_launch(ctx, cap, e, has_reset, /*has_assign=*/true);
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
+    kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/false);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
     ggml_cuda_kv_tier_join(ctx, dst->src[5]);
+    kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/true);
     if (e->ahead_mirror_host != nullptr && cap == cudaStreamCaptureStatusNone) {
         e->mirror_valid = true;
     }
@@ -4447,8 +4754,10 @@ void ggml_cuda_kv_tier_prepare_strip_multi(
     }
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
+    kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/false);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
     ggml_cuda_kv_tier_join(ctx, body);
+    kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/true);
     if (e->ahead_mirror_host != nullptr && cap == cudaStreamCaptureStatusNone) {
         e->mirror_valid = true;
     }
@@ -4523,8 +4832,10 @@ void ggml_cuda_kv_tier_prepare_page(ggml_backend_cuda_context & ctx, const ggml_
     kv_tier_record_launch(ctx, cap, e, has_reset, /*has_assign=*/true);
     // Overlap staging copy on stage_stream with hot-slot copy on ctx.stream(), then JOIN before attention! (R2-B1)
     kv_tier_launch_staged_copy(ctx, b, e);
+    kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/false);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
     ggml_cuda_kv_tier_join(ctx, dst->src[5]);
+    kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/true);
     if (e->ahead_mirror_host != nullptr && cap == cudaStreamCaptureStatusNone) {
         e->mirror_valid = true;
     }
@@ -5059,7 +5370,7 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     out->vmm_mapped        = b->vmm ? ggml_cuda_elastic_mapped(b->vmm) : 0;
     // R4-M6: Report total pinned host RAM including unified OS-page-aligned ahead mirror/applied/ctl buffer!
     out->pinned_host_bytes = b->host_bytes + b->ahead_host_bytes;
-    out->meta_vram_bytes   = b->meta_pool_bytes + b->stage_buf_bytes;
+    out->meta_vram_bytes   = b->meta_pool_bytes + b->stage_buf_bytes + b->prob_buf_bytes;
     for (const auto & e : b->tensors) {
         if (e->meta_rec != nullptr) {
             out->meta_vram_bytes += ggml_kv_tier_meta_buf_bytes(b->type->spec.heads_local, b->type->spec.meta_head_bytes, e->meta_cap);
@@ -5069,14 +5380,36 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     out->evac_total_bytes  = b->evac_total_bytes;
     out->graph_generation  = g_kv_tier_gen.load(std::memory_order_acquire);
     if (b->pf_stats_host != nullptr) {
+        const uint64_t strip_bytes = uint64_t(b->type->spec.heads_local) * b->type->spec.unit_head_bytes;
         for (size_t li = 0; li < b->tensors.size(); ++li) {
             const volatile uint64_t * p = b->pf_stats_host + li * size_t(KV_TIER_PF_STAT_WORDS);
             out->pf_calls     += p[0];
             out->pf_assigned  += p[1];
             out->pf_hits      += p[2];
             out->own_resolves += p[3];
+            out->promoted_hits  += p[7];
+            out->stage_overflow += p[8];
+            out->demand_misses  += ggml_kv_tier_demand_misses(p[5], p[6], p[8]);
+            out->probation_hits       += p[9];
+            out->probation_promotions += p[10];
+            out->probation_inserts    += p[11];
+            out->probation_evictions  += p[12];
+            const uint64_t demand = ggml_kv_tier_demand_misses(p[5], p[6], p[8]);
+            const uint64_t net    = ggml_kv_tier_net_pcie_bytes(demand, p[1] + p[17], p[13], strip_bytes);
+            out->xlayer_pf_issued += p[14];
+            out->xlayer_pf_hits   += p[15];
+            out->xlayer_pf_waste  += p[16];
+            out->net_pcie_bytes   += net;
+            out->net_pcie_delta   += ggml_kv_tier_pcie_delta_bytes(net, demand, p[9], p[2], strip_bytes);
         }
     }
+    if (b->stage != GGML_KV_TIER_STAGE1_FULL_VRAM && !b->tensors.empty()) {
+        const auto & tm = b->tensors[0]->map;
+        out->protect   = tm.base.protect;
+        out->admit_win = ggml_kv_tier_admit_window(tm.base.protect, tm.admit_win);
+    }
+    out->probation_slots = b->prob_units;
+    out->probation_bytes = b->prob_buf_bytes;
     out->use_device_map    = b->use_device_map;
     out->chunked_pin       = b->chunked_pin;
     return true;
@@ -5108,6 +5441,7 @@ bool ggml_backend_cuda_kv_tier_estimate_bytes(
     size_t host_total = 0;
 
     for (const auto & e : b->tensors) {
+        out->total_units_all_layers += e->total_units;
         host_total += align_up(e->nbytes, 256);
         const uint32_t layer_slots = std::max<uint32_t>(1u, std::min(eff_slots, e->total_units));
         meta_for_slots  += kv_tier_meta_layout(e.get(), layer_slots, eff_stage, spec, nullptr);
@@ -5421,6 +5755,8 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         }
     }
 
+    kv_tier_probation_alloc(b, params->probation_slots);
+
     // 5. Low-priority non-blocking D2H evacuation stream + event-ordered async staging stream (H7).
     int lo_prio = 0, hi_prio = 0;
     (void) cudaDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
@@ -5485,6 +5821,7 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
 
     // 6. Initialize per-layer descriptors, head VMM page bounds, and Stage 2 evacuation queues.
     size_t meta_off = 0;
+    size_t prob_off = 0;
     b->evac_done_bytes  = 0;
     b->evac_total_bytes = 0;
     const bool inplace = b->in_place_codec;
@@ -5505,6 +5842,12 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         tm.sink_units    = (layer_slots > 1u) ? std::min(params->sink_units, layer_slots - 1u) : 0u;
         tm.admit_2hit    = (params->admit_2hit && stage_units > 0u) ? 1u : 0u;
         tm.imp_lookahead = std::max<uint32_t>(1u, std::min<uint32_t>(params->imp_lookahead, 8u));
+        tm.admit_win     = params->admit_win;
+        if (b->prob_units > 0) {
+            const size_t strip_bytes = size_t(spec.heads_local) * spec.unit_head_bytes;
+            tm.prob = kv_tier_probation_layout(b->prob_buf + prob_off, b->prob_units, e->total_units, strip_bytes);
+            prob_off += ggml_kv_tier_probation_layer_bytes(b->prob_units, e->total_units, strip_bytes);
+        }
         if (b->ahead_host_buf != nullptr && b->ahead_host_dev != nullptr && layer_ahead_words > 0) {
             const size_t woff = li * layer_ahead_words;
             const size_t span = size_t(stage_units) + 1u;
@@ -6140,10 +6483,12 @@ bool ggml_backend_cuda_kv_tier_test_resolve(
     kv_tier_mark_units_body_kernel<<<nb, 256>>>(e->device_map, d_ids, d_scores, n_units);
     kv_tier_assign_clock_kernel<<<1, 256>>>(e->device_map);
     ++e->assign_launched;
+    kv_tier_launch_probation_save(0, e, /*from_stage=*/false);
     kv_tier_copy_assigned_kernel<<<dim3(64, e->map.base.heads), 128>>>(e->device_map);
     if (e->map.base.stage_n > 0) {
         kv_tier_copy_staged_kernel<<<dim3(64, e->map.base.heads), 128>>>(e->device_map);
     }
+    kv_tier_launch_probation_save(0, e, /*from_stage=*/true);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     std::vector<int32_t> h_table(e->total_units);
@@ -6217,10 +6562,12 @@ bool ggml_backend_cuda_kv_tier_test_capture_replay(
     const uint32_t nb = std::max<uint32_t>(1u, (n_units + 255u) / 256u);
     kv_tier_mark_units_body_kernel<<<nb, 256, 0, cap_stream>>>(e->device_map, d_ids, nullptr, n_units);
     kv_tier_assign_clock_kernel<<<1, 256, 0, cap_stream>>>(e->device_map);
+    kv_tier_launch_probation_save(cap_stream, e, /*from_stage=*/false);
     kv_tier_copy_assigned_kernel<<<dim3(64, e->map.base.heads), 128, 0, cap_stream>>>(e->device_map);
     if (e->map.base.stage_n > 0) {
         kv_tier_copy_staged_kernel<<<dim3(64, e->map.base.heads), 128, 0, cap_stream>>>(e->device_map);
     }
+    kv_tier_launch_probation_save(cap_stream, e, /*from_stage=*/true);
     CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
     CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
@@ -6598,6 +6945,7 @@ bool ggml_backend_cuda_kv_tier_test_two_ctx_join(
     kv_tier_assign_clock_kernel<<<1, 256, 0, ctxA.stream()>>>(e->device_map);
     ++e->assign_launched;
     kv_tier_launch_staged_copy(ctxA, b, e);
+    kv_tier_launch_probation_save(ctxA.stream(), e, /*from_stage=*/false);
     kv_tier_copy_assigned_kernel<<<dim3(128, e->map.base.heads), 128, 0, ctxA.stream()>>>(e->device_map);
 
     // 2. Unrelated Context B enters BOTH graph_begin AND join on its OWN stream while Context A's staging is pending! (R5-M1)
@@ -6613,6 +6961,7 @@ bool ggml_backend_cuda_kv_tier_test_two_ctx_join(
 
     // 3. Context A joins its own staging copy and immediately consumes staged bytes on ctxA.stream()!
     ggml_cuda_kv_tier_join(ctxA, tensor);
+    kv_tier_launch_probation_save(ctxA.stream(), e, /*from_stage=*/true);
     bool cleared_after_A_join = false;
     {
         std::lock_guard<std::mutex> slock(b->stage_mtx);
@@ -7515,6 +7864,9 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
     const int flags           = ggml_get_op_params_i32(dst, 1);
     const int src             = ggml_get_op_params_i32(dst, 2);
     const int target_ku       = ggml_get_op_params_i32(dst, 3);
+    const uint32_t xl_k       = uint32_t(std::max(0, std::min(ggml_get_op_params_i32(dst, 4), int(KV_TIER_PF_STAGE_MAX_CAP))));
+    const uint32_t xl_safety  = uint32_t(std::max(0, ggml_get_op_params_i32(dst, 5)));
+    const float    xl_margin  = ggml_get_op_params_f32(dst, 6);
     GGML_ASSERT(src >= 0 && src < GGML_LSA_PREFETCH_SOURCES);
     GGML_ASSERT(desc->type == GGML_TYPE_I32 && ggml_is_contiguous(desc));
     GGML_ASSERT(!units || (units->type == GGML_TYPE_F32 && ggml_is_contiguous(units) && pred_unit_cells >= 1));
@@ -7531,6 +7883,9 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
     const size_t ndesc      = size_t(ggml_nelements(desc));
     const size_t nunits_tot = units ? size_t(ggml_nelements(units)) : 0u;
     const bool   use_stage  = (e->map.base.stage != nullptr && e->map.base.stage_n >= 2u);
+    if (xl_k > 0u && !use_stage) {
+        return; // a cross-layer guess may never evict a hot slot
+    }
 
     std::lock_guard<std::mutex> plock(b->pf_mtx);
     if (e->j3_issued[src]) {
@@ -7571,7 +7926,7 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
     CUDA_CHECK(cudaEventRecord(b->pf_fork_ev, ctx.stream()));
     CUDA_CHECK(cudaStreamWaitEvent(side, b->pf_fork_ev, 0));
 
-    const uint32_t max_pf = kv_tier_pf_max_strips();
+    const uint32_t max_pf = xl_k > 0u ? xl_k : kv_tier_pf_max_strips();
     const uint32_t cp_blks = std::max<uint32_t>(1u, std::min(kv_tier_pf_copy_blocks(), max_pf));
     if (use_stage) {
         // Zero-eviction stage-backed look-ahead prefetch: stages top-K cold misses directly into m.stage[0..k)
@@ -7581,7 +7936,7 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
                 (units != nullptr) ? e->j3_desc[src] : nullptr,
                 (units != nullptr) ? e->j3_units[src] : nullptr,
                 nunits, nrows, pred_unit_cells,
-                use_prev ? 1 : 0, target_ku, max_pf, 1);
+                use_prev ? 1 : 0, target_ku, max_pf, 1, xl_k, xl_safety, xl_margin);
         kv_tier_copy_pf_stage_kernel<<<dim3(cp_blks, e->map.base.heads), 128, 0, side>>>(
                 e->device_map);
     } else {
@@ -7591,7 +7946,7 @@ void ggml_cuda_kv_tier_lsa_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor
                 (units != nullptr) ? e->j3_desc[src] : nullptr,
                 (units != nullptr) ? e->j3_units[src] : nullptr,
                 nunits, nrows, pred_unit_cells,
-                0, target_ku, max_pf, 0);
+                0, target_ku, max_pf, 0, 0u, 0u, 0.0f);
         kv_tier_j3_assign_kernel<<<1, 256, 0, side>>>(e->device_map, protect_prev ? 1 : 0, max_pf);
         kv_tier_copy_assigned_kernel<<<dim3(cp_blks, e->map.base.heads), 128, 0, side>>>(e->device_map);
     }
@@ -7637,7 +7992,7 @@ bool ggml_backend_cuda_kv_tier_test_lsa_prefetch(
     ggml_cuda_set_device(b->device);
     ggml_backend_cuda_context ctx(b->device);
 
-    // 1. Optional initial own resolve so prev_unit[] and slot stamps are populated (for PROTECT_PREV / PREV).
+    // 1. Optional initial own resolve so the staged list and slot stamps are populated (for PROTECT_PREV / PREV).
     if (prev_unit_ids != nullptr && n_prev_units > 0) {
         int32_t * d_prev = nullptr;
         CUDA_CHECK(cudaMalloc(&d_prev, n_prev_units * sizeof(int32_t)));
@@ -7651,7 +8006,10 @@ bool ggml_backend_cuda_kv_tier_test_lsa_prefetch(
         kv_tier_mark_units_body_kernel<<<nb, 256, 0, ctx.stream()>>>(e->device_map, d_prev, nullptr, n_prev_units);
         kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
         ++e->assign_launched;
+        kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/false);
         kv_tier_copy_assigned_kernel<<<dim3(32, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        kv_tier_copy_staged_kernel<<<dim3(32, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/true);
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
         CUDA_CHECK(cudaFree(d_prev));
     }
@@ -7728,7 +8086,10 @@ bool ggml_backend_cuda_kv_tier_test_lsa_prefetch(
         kv_tier_mark_units_body_kernel<<<nb, 256, 0, ctx.stream()>>>(e->device_map, d_ver, nullptr, n_verify_units);
         kv_tier_assign_clock_kernel<<<1, 256, 0, ctx.stream()>>>(e->device_map);
         ++e->assign_launched;
+        kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/false);
         kv_tier_copy_assigned_kernel<<<dim3(32, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        kv_tier_copy_staged_kernel<<<dim3(32, e->map.base.heads), 128, 0, ctx.stream()>>>(e->device_map);
+        kv_tier_launch_probation_save(ctx.stream(), e, /*from_stage=*/true);
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
         if (out_table_after_own != nullptr) {
             for (uint32_t i = 0; i < n_verify_units; ++i) {
