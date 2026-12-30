@@ -229,6 +229,11 @@ void llama_kv_tier_get_host_short(int64_t * need, int64_t * have) {
     *have = g_kv_tier_host_have.load(std::memory_order_acquire);
 }
 
+bool llama_fit_count_growth() {
+    const char * v = std::getenv("LLAMA_FIT_COUNT_GROWTH");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
 static bool kv_tier_margin_env() {
     static const bool on = [] { const char * v = std::getenv("LLAMA_FIT_CACHE_MARGIN"); return v != nullptr && std::atoi(v) != 0; }();
     return on;
@@ -323,10 +328,10 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
     return cfg;
 }
 
-size_t llama_kv_tier_spill_line(int64_t total_vram_bytes) {
+size_t llama_kv_tier_spill_line(int64_t total_vram_bytes, ggml_backend_dev_t dev) {
     const auto & cfg = llama_kv_tier_cfg();
     const int64_t reserve = std::max(cfg.reserve_mib << 20, llama_kv_tier_hard_reserve(total_vram_bytes, cfg.headless));
-    return size_t(reserve + (std::max<int64_t>(0, cfg.hysteresis_mib) << 20));
+    return size_t(reserve + (dev != nullptr ? kv_tier_keep_extra(dev, total_vram_bytes) : 0) + (std::max<int64_t>(0, cfg.hysteresis_mib) << 20));
 }
 
 // TEST-ONLY (off unless set): LLAMA_TEST_HOST_TOTAL_MIB replaces the reported total RAM and LLAMA_TEST_HOST_AVAIL_MIB

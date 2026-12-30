@@ -933,6 +933,11 @@ private:
     ggml_log_level min_level;
 };
 
+void common_fit_count_held(llama_device_memory_data & d, size_t held) {
+    d.mb.context += held;
+    d.free       += int64_t(held);
+}
+
 size_t common_fit_scratch_bytes(const char * value, size_t compute_bytes) {
     if (value == nullptr || value[0] == '\0') {
         return 0;
@@ -1411,6 +1416,22 @@ static std::vector<llama_device_memory_data> common_measure_device_memory(
         devs.push_back(llama_model_get_device(model.get(), i));
     }
     fit_read_free(ret, devs);
+    if (llama_fit_count_growth()) {
+        // the parent of a drafter is alive as well: its index lowers the free memory, but it is counted with the parent
+        for (const llama_context * c : { (const llama_context *) ctx.get(), (const llama_context *) ctx_parent }) {
+            for (const auto & [buft, bytes] : llama_get_lsa_held_bytes(c)) {
+                for (size_t i = 0; i < devs.size(); i++) {
+                    if (ggml_backend_buft_get_device(buft) != devs[i]) {
+                        continue;
+                    }
+                    common_fit_count_held(ret[i], bytes);
+                    if (c != ctx.get()) {
+                        ret[i].mb.context -= bytes;
+                    }
+                }
+            }
+        }
+    }
 
     bool eff_load_mtp = mparams->load_mtp;
     if (eff_load_mtp) {

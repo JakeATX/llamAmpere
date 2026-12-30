@@ -224,6 +224,12 @@ struct common_fit_extra_memory {
     size_t compute;
 };
 
+struct llama_device_memory_data;
+// LLAMA_FIT_COUNT_GROWTH: the sparse attention index of the context being measured is real memory. It counts as context memory, and
+// the free memory read while it was allocated is raised by the same amount, so a new measurement leaves exactly what a kept one leaves,
+// whose free memory is read again after the context is gone.
+void common_fit_count_held(llama_device_memory_data & d, size_t held);
+
 // fork (FIT-SCRATCH): bytes the fit adds to one GPU's measured use for LLAMA_FIT_COUNT_SCRATCH=<value> (opt-in).
 //   unset / empty / "0" / not a number / above 4096 -> 0 (off, the fit is unchanged)
 //   "auto"   -> compute_bytes: one more copy of that device's measured compute buffer

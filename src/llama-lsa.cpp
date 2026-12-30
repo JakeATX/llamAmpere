@@ -1556,6 +1556,34 @@ void llama_lsa_ctx_forget(const void * ctx_key) {
     }
 }
 
+std::map<ggml_backend_buffer_type_t, size_t> llama_lsa_held_bytes(const void * ctx_key) {
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    lsa_ctx_bucket * bucket = nullptr; // not both locks at once: elsewhere the registry is asked with a store locked
+    {
+        auto & reg = lsa_registry();
+        std::lock_guard<std::mutex> lock(reg.mtx);
+        auto it = reg.buckets.find(ctx_key);
+        bucket = it != reg.buckets.end() ? it->second.get() : nullptr;
+    }
+    if (bucket == nullptr) {
+        return ret;
+    }
+    auto add = [&](ggml_backend_buffer_t buf) {
+        if (buf != nullptr) { // the driver gives buffers of 1 MiB and more whole pages of 2 MiB
+            constexpr size_t page = size_t(2) << 20;
+            const size_t n = ggml_backend_buffer_get_size(buf);
+            ret[ggml_backend_buffer_get_type(buf)] += n >= page / 2 ? GGML_PAD(n, page) : n;
+        }
+    };
+    for (auto & s : bucket->stores) {
+        std::lock_guard<std::mutex> lock(s.mtx);
+        for (const auto & e : s.e)     { add(e.second.buf); }
+        for (const auto & e : s.means) { add(e.second.buf); }
+        for (const auto & e : s.picks) { add(e.second.buf); }
+    }
+    return ret;
+}
+
 void llama_lsa_set_stream(int32_t strm) {
     if (!llama_lsa_cfg().multi) {
         return; // one set of caches: always stream 0

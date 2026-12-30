@@ -355,10 +355,19 @@ LLAMA_API size_t llama_get_ub_reserve_pool_bytes(const struct llama_context * ct
 static constexpr size_t LLAMA_LATE_DRIVER_BYTES = 48ull << 20;
 
 // A tiered KV cache that is wholly on a card of this size starts to move its oldest cells to host memory when less than this is free
-LLAMA_API size_t llama_kv_tier_spill_line(int64_t total_vram_bytes);
+// dev: with what llama_kv_tier_set_keep_free() asks for on this card beyond the reserve
+LLAMA_API size_t llama_kv_tier_spill_line(int64_t total_vram_bytes, ggml_backend_dev_t dev = nullptr);
 
 // Unmapped Stage 1 Dynamic Tiered KV growth bytes per device buffer type (full Stage 1 KV minus boot-mapped pages).
 LLAMA_API std::map<ggml_backend_buffer_type_t, size_t> llama_get_kv_tier_unmapped_growth(const struct llama_context * ctx);
+
+// Device memory the sparse attention index of this context holds, per buffer type. A context without memory of its own (no_alloc)
+// allocates it all the same while its graphs are reserved, so the free memory read beside it is lower by that much.
+LLAMA_API std::map<ggml_backend_buffer_type_t, size_t> llama_get_lsa_held_bytes(const struct llama_context * ctx);
+
+// LLAMA_FIT_COUNT_GROWTH=1 (off until tested): the memory fit counts what a full context needs, not what its start needs: the cells a
+// tiered KV cache keeps on the card at least, the metadata of every record, and the sparse attention index by its own size.
+LLAMA_API bool llama_fit_count_growth();
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
