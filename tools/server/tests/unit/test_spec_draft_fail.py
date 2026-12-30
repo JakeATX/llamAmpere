@@ -1,4 +1,5 @@
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 import pytest
@@ -224,7 +225,12 @@ def test_slot_used_again_after_a_failure(monkeypatch, tmp_path, step, copies):
             text = log(s)
             if 0 <= text.find("failed in step") < text.find("release: id  0"):
                 n_hit += 1
-            assert n_draft > 0, f"{step}:{n}: no drafts for the next request"
+            # rounds of slot 1 count too: on a busy machine the failure can come after the next request began, and that
+            # request then rightly goes on without drafts
+            begins = [m.start() for m in re.finditer(r"launch_slot_: id  0 \| task \d", text)]
+            assert len(begins) == 2, text
+            if text.find("failed in step") < begins[1]:
+                assert n_draft > 0, f"{step}:{n}: no drafts for the next request"
         finally:
             s.stop()
     if step == "batch" and n_hit == 0:
