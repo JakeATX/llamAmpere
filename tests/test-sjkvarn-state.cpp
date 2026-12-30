@@ -19,7 +19,8 @@
 //   test-sjkvarn-state --device-bytes   CPU device-snapshot packed-byte regression
 //   test-sjkvarn-state --exact-sink   CPU exact checkpoints below and across the sink boundary
 //   test-sjkvarn-state --compact [tmp_dir]   CUDA compact attention on saved and truncated SJ state
-//   test-sjkvarn-state --lsa-ckpt [tmp_dir], --lsa-ckpt-window [tmp_dir]   CPU: sparse attention after going back to a checkpoint
+//   test-sjkvarn-state --lsa-ckpt [tmp_dir], --lsa-ckpt-window [tmp_dir], --lsa-ckpt-means [tmp_dir]   CPU: sparse attention after going
+//                               back to a checkpoint: plain, on a cache with sliding windows, with block means. Minutes each
 //   test-sjkvarn-state --failed-restore-clear   CPU state_clear after a restore (failed hybrid restore undo)
 
 #include "ggml.h"
@@ -1004,8 +1005,8 @@ static void lazy_rows_case(llama_model * model, bool window = false) {
 // LLAMA_LSA_CKPT_KEEP: a chat that goes back to an exact checkpoint keeps sparse attention (LSA) and then computes what a chat
 // that never went on from there computes: the same index rows and the same bits in every reply step, whose blocks of cells the
 // index picks. Whatever cannot be shown to hold the same cells goes dense as without the switch.
-static void lsa_ckpt_env(const char * dir, uint32_t d_kv) {
-    const std::string path = std::string(dir) + "/test-sjkvarn-state-lsa.gguf";
+static void lsa_ckpt_env(const char * dir, const char * name, uint32_t d_kv) { // name: ctest may run several of these at once
+    const std::string path = std::string(dir) + "/test-sjkvarn-state" + name + ".gguf";
     ggml_context * ctx = ggml_init({ 2*n_layer*(ggml_tensor_overhead() + 16*d_kv*sizeof(float) + 64), nullptr, false });
     gguf_context * meta = gguf_init_empty();
     gguf_set_val_u32(meta, "lsa.index_dim", 16);
@@ -2967,7 +2968,7 @@ int main(int argc, char ** argv) {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         llama_model * m = nullptr;
         try {
-            lsa_ckpt_env(argc > 2 ? argv[2] : tmp_dir, lsa_window ? 256 : 512); // before the first context: read once
+            lsa_ckpt_env(argc > 2 ? argv[2] : tmp_dir, argv[1], lsa_window ? 256 : 512); // before the first context: read once
             if (lsa_window) { setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1); setenv("LLAMA_SJKV_GLIM_HALF", "1", 1); }
             if (lsa_means) { setenv("LLAMA_LSA_COMP", "2", 1); setenv("LLAMA_LSA_BLOCK", "128", 1); setenv("LLAMA_LSA_RING_ROWS", "256", 1); setenv("LLAMA_LSA_MEAN_Q8", "1", 1); }
             m = lsa_window ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model();

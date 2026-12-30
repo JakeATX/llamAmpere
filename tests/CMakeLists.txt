@@ -215,6 +215,10 @@ llama_build_and_test(test-sjkvarn-fused-rot.cpp LABEL "turbo")
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a Windows DLL does not export
     llama_build_and_test(test-sjkvarn-state.cpp LABEL "turbo")
     target_include_directories(test-sjkvarn-state PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    foreach(name lsa-ckpt lsa-ckpt-window lsa-ckpt-means) # minutes each on a fast CPU: ctest -LE slow leaves them out
+        llama_test(test-sjkvarn-state NAME test-sjkvarn-state-${name} LABEL "slow" ARGS --${name})
+        set_tests_properties(test-sjkvarn-state-${name} PROPERTIES TIMEOUT 14400)
+    endforeach()
 endif()
 llama_build_and_test(test-kvcal-fit.cpp LABEL "turbo") # [KVCAL] SJWU transform fitter math
 target_include_directories(test-kvcal-fit PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/tools/kvcal)
