@@ -218,7 +218,8 @@ size_t common_fit_preset_target(size_t total, size_t free, size_t margin) {
 bool common_fit_screen_line_on() {
     static const bool on = [] {
         const char * sw = std::getenv("LLAMA_FIT_SCREEN_LINE");
-        return sw != nullptr && std::atoi(sw) != 0 && std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr && std::getenv("LLAMA_KV_TIER_HEADLESS") == nullptr;
+        return sw != nullptr && std::atoi(sw) != 0 && common_fit_display_card_on(std::getenv("LLAMA_FIT_DISPLAY_CARD")) &&
+            std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr && std::getenv("LLAMA_KV_TIER_HEADLESS") == nullptr;
     }();
     return on;
 }

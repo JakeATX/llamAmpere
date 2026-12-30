@@ -47,7 +47,7 @@ int common_gpu_display_active(const std::string & pci); // the driver's answer (
 struct common_params;
 std::vector<size_t> common_fit_vram_targets(const common_params & params, size_t floor, uint32_t n_seq_max = 1);
 size_t common_fit_preset_target(size_t total, size_t free, size_t margin);
-bool   common_fit_screen_line_on(); // LLAMA_FIT_SCREEN_LINE=1, and the user has set neither LLAMA_KV_TIER_RESERVE_MIB nor LLAMA_KV_TIER_HEADLESS
+bool   common_fit_screen_line_on(); // LLAMA_FIT_SCREEN_LINE=1 with LLAMA_FIT_DISPLAY_CARD, and the user has set neither LLAMA_KV_TIER_RESERVE_MIB nor LLAMA_KV_TIER_HEADLESS
 size_t common_fit_vram_margin_screen(size_t total, size_t free); // LLAMA_FIT_SCREEN_LINE: 1,024 MiB less what others (the screen) use, 500 MiB or more. total and free as the server reads them at its start
 bool common_fit_verify_compact_margins(bool verified, const std::vector<size_t> & margins, size_t floor, bool preset_total_margin, size_t verified_free_min);
 const char * common_fit_last_error();

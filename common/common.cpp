@@ -1791,7 +1791,7 @@ static size_t common_fit_detect_floor(const common_params & params) {
         const bool screen = floor == common_fit_vram_floor(true);
         if (by_line) {
             const size_t line = common_fit_screen_line(devs); // read in any case: for a second model the first one is in use, too
-            if (!params.fit_params || !params.fit_params_target_explicit) { // else the fit sets the user's values
+            if (!common_params_should_fit_device_memory(params) || !params.fit_params_target_explicit) { // else the fit sets the user's values
                 floor = screen ? line : floor;
                 for (ggml_backend_dev_t dev : devs) {
                     llama_kv_tier_set_keep_free(dev, screen ? line : 0);
