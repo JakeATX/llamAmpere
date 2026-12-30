@@ -1474,8 +1474,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             card_name = name;
             apply_card();
             params.card_preset_plain_start = true;
-            LOG_INF("small card with experts in RAM: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
-                    name.c_str(), params.card_preset_flags.c_str());
         } else if (!name.empty()) {
             LOG_INF("small card with experts in RAM: the %s preset matches, but %s is set, so it is not used (--preset %s takes it)\n",
                     name.c_str(), set_by_user.c_str(), name.c_str());
@@ -2445,6 +2443,9 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             return false;
         }
         ctx_arg.params.card_preset_today = std::make_shared<common_params>(std::move(today));
+        // said here: the second parse opens a --log-file anew
+        LOG_INF("small card with experts in RAM: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
+                ctx_arg.params.card_preset.c_str(), ctx_arg.params.card_preset_flags.c_str());
         // noted here: the caller may set the preset's environment before the load decides
         ctx_arg.params.card_preset_env_added.clear();
         for (const auto & kv : common_card_preset_get(ctx_arg.params.card_preset, ctx_arg.params.card_preset_headless).env) {

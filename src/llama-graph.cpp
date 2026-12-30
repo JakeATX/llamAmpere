@@ -14390,7 +14390,7 @@ static bool llama_inkattn_ragrel_dev_ok(ggml_context * ctx0, ggml_tensor * q_cur
 // whose prompt compute buffer sets the multi-user fit)
 // when >= 64 (the FA tiles), never below 16
 static int64_t llama_inkkv_bias_rows(int64_t n_kv, int64_t n_head, int64_t n_stream, int64_t T_stream, uint32_t n_seq_max) {
-    static const int64_t mib_env = [] {
+    const int64_t mib_env = [] {
         const char * e = getenv("LLAMA_INKKV_BIAS_MIB");
         return e && *e ? (int64_t) atoll(e) : (int64_t) -1;
     }();
