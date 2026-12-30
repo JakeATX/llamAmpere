@@ -316,6 +316,8 @@ int main() {
         using rungs_t = std::vector<common_fit_drafter_rung>;
         CHECK(common_fit_drafter_rungs(false) == rungs_t{ COMMON_FIT_RUNG_DROP });
         CHECK((common_fit_drafter_rungs(true) == rungs_t{ COMMON_FIT_RUNG_UBATCH, COMMON_FIT_RUNG_DROP }));
+        CHECK((common_fit_drafter_rungs(true, true) == rungs_t{ COMMON_FIT_RUNG_UBATCH, COMMON_FIT_RUNG_REPLAY, COMMON_FIT_RUNG_DROP }));
+        CHECK((common_fit_drafter_rungs(false, true) == rungs_t{ COMMON_FIT_RUNG_REPLAY, COMMON_FIT_RUNG_DROP }));
 
         std::vector<common_fit_drafter_rung> seen;
         const auto run = [&](const common_fit_outcome & first, const rungs_t & rungs, common_fit_outcome ub,
@@ -331,6 +333,9 @@ int main() {
         CHECK(run(full, all, spill, spill) == COMMON_FIT_DRAFTER_KEPT && seen.empty());
         CHECK(run(spill, all, full, full) == COMMON_FIT_DRAFTER_KEPT_UBATCH && seen.size() == 1);
         CHECK(run(spill, all, spill, full) == COMMON_FIT_DRAFTER_DROPPED && seen.size() == 2);
+        const rungs_t replay = { COMMON_FIT_RUNG_REPLAY, COMMON_FIT_RUNG_DROP }; // here with the outcome of `drop`
+        CHECK(run(spill, replay, spill, full) == COMMON_FIT_DRAFTER_KEPT_REPLAY && seen.size() == 1);
+        CHECK(run(spill, replay, full, spill) == COMMON_FIT_DRAFTER_KEPT_NO_GAIN && seen.size() == 2);
         CHECK(run(spill, { COMMON_FIT_RUNG_DROP }, full, full) == COMMON_FIT_DRAFTER_DROPPED);
         CHECK(run(less, { COMMON_FIT_RUNG_DROP }, full, less) == COMMON_FIT_DRAFTER_KEPT_NO_GAIN);
 

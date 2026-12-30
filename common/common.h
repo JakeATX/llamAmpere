@@ -1640,18 +1640,20 @@ uint32_t common_fit_cells_ctx(uint32_t n_had, uint32_t n_min, uint32_t n_most, u
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {
     COMMON_FIT_RUNG_UBATCH, // price the prompt ubatch at 512 rows (only when something is priced above that)
+    COMMON_FIT_RUNG_REPLAY, // --gdn-replay: one recurrent state a user instead of one more for every drafted token
     COMMON_FIT_RUNG_DROP,   // drop the defaulted drafter
 };
-std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512);
+std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512, bool replay = false);
 
 enum common_fit_drafter_choice {
     COMMON_FIT_DRAFTER_KEPT,         // fits as it is
     COMMON_FIT_DRAFTER_KEPT_UBATCH,  // fits with the smaller ubatch
+    COMMON_FIT_DRAFTER_KEPT_REPLAY,  // fits with --gdn-replay
     COMMON_FIT_DRAFTER_DROPPED,
     COMMON_FIT_DRAFTER_KEPT_NO_GAIN, // does not fit, but dropping it keeps nothing more on the card
 };
 // Walks the rungs. `fit(rung)` refits from the pre-fit state with that rung applied (DROP keeps the
-// smaller ubatch) and returns the outcome. After DROPPED / KEPT_UBATCH the last call
+// smaller ubatch) and returns the outcome. After DROPPED / KEPT_UBATCH / KEPT_REPLAY the last call
 // of `fit` is the chosen one; after KEPT_NO_GAIN the caller must redo the first fit.
 common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & first, uint32_t n_ctx_asked,
         int32_t ngl_asked, size_t n_tbo_asked, const std::vector<common_fit_drafter_rung> & rungs,
