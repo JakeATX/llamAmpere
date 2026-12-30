@@ -126,8 +126,8 @@ bool ggml_cuda_kv_tier_buft_is_tiered(ggml_backend_buffer_type_t buft);
 bool ggml_cuda_kv_tier_is_tensor(const ggml_tensor * tensor);
 bool ggml_cuda_kv_tier_is_active_strip(const ggml_tensor * body);
 
-// The device whose memory holds every record of body at body->data: a plain buffer, or, with GGML_CUDA_AMP_SJ_TIER=1 (the
-// default), a tiered one in Stage 1, where all records lie in its mapping. -1: elsewhere. The end of Stage 1 starts a
+// The device whose memory holds every record of body at body->data: a plain buffer, or, with GGML_CUDA_AMP_SJ_TIER=1 (off
+// until measured), a tiered one in Stage 1, where all records lie in its mapping. -1: elsewhere. The end of Stage 1 starts a
 // new graph generation, so a captured graph that relied on it is not replayed.
 int ggml_cuda_kv_tier_direct_device(const ggml_tensor * body);
 

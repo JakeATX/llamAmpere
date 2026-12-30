@@ -3929,7 +3929,7 @@ bool ggml_cuda_kv_tier_is_tensor(const ggml_tensor * tensor) {
 static int kv_tier_strips_mode() {
     static const int mode = [] {
         const char * s = getenv("GGML_CUDA_AMP_SJ_TIER");
-        return ggml_defaults_legacy() ? 0 : s == nullptr || *s == '\0' ? 1 : atoi(s);
+        return ggml_defaults_legacy() || s == nullptr ? 0 : atoi(s);
     }();
     return mode;
 }
