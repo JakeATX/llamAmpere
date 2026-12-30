@@ -4214,7 +4214,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // stays: the cache reads it once, when the first context is made. As for every setting of the tier, that holds for all models of the process
         common_set_env("LLAMA_KV_TIER_FLOOR_CELLS", "2048");
     }
-    if (count_growth && reads_all && params.n_parallel > 1 && !params.kv_unified && params.kv_tier_mode < 0 && common_get_env("LLAMA_KV_TIER").empty() &&
+    // -c 0 asks for the full context, which only the tier can hold where the card cannot
+    if (count_growth && reads_all && (uint32_t) params.fit_params_min_ctx != UINT32_MAX && params.n_parallel > 1 && !params.kv_unified &&
+            params.kv_tier_mode < 0 && common_get_env("LLAMA_KV_TIER").empty() &&
             std::atoi(common_get_env("LLAMA_FIT_COUNT_GROWTH").c_str()) == 2) {
         params.kv_tier_mode = 2; // off
         common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "-1"); // the whole cache, see kv_tier_fit_estimate and common_fit_vram_targets
