@@ -15057,6 +15057,110 @@ static void test_yaqa_ckpt_roundtrip() {
     std::remove(p.c_str());
 }
 
+// A resume packs the layers after the finished ones for the RAM of the new run: the result must be the one of a run in one go.
+static void test_yaqa_resume_other_borders() {
+    printf("[test] Pass-2 YAQA resume with other slice borders\n");
+    const fs::path work = fs::temp_directory_path() / ("test_yaqa_borders_" + std::to_string((unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(work, ec);
+    const fs::path f_m = work / "tiny4.gguf", f_cal = work / "tiny4.ampcal";
+    const int64_t D = 1024, FF = 2048, V = 260, NL = 4;
+    {
+        struct ggml_init_params mp = { 320u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        std::mt19937 rng(77u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        auto mk = [&](const std::string & nm, int64_t ne0, int64_t ne1) {
+            ggml_tensor * t = (ne1 == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, ne0) : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, ne0, ne1);
+            ggml_set_name(t, nm.c_str());
+            float * p = reinterpret_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) p[i] = (ne1 == 1) ? 1.0f : nd(rng);
+            return t;
+        };
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        gguf_set_val_u32(gf, "general.file_type", LLAMA_FTYPE_ALL_F32);
+        gguf_set_val_str(gf, "tokenizer.ggml.model", "llama");
+        gguf_set_val_u32(gf, "llama.context_length", 512u);
+        gguf_set_val_u32(gf, "llama.embedding_length", (uint32_t) D);
+        gguf_set_val_u32(gf, "llama.feed_forward_length", (uint32_t) FF);
+        gguf_set_val_u32(gf, "llama.block_count", (uint32_t) NL);
+        gguf_set_val_u32(gf, "llama.attention.head_count", 16u);
+        gguf_set_val_u32(gf, "llama.attention.head_count_kv", 2u);
+        gguf_set_val_u32(gf, "llama.rope.dimension_count", 64u);
+        gguf_set_val_f32(gf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+        std::vector<std::string> toks = { "<unk>", "<s>", "</s>", "<|endoftext|>" };
+        std::vector<int32_t> ttypes = { 2, 3, 3, 3 };
+        for (int b = 0; b < 256; ++b) {
+            char bn[16];
+            std::snprintf(bn, sizeof(bn), "<0x%02X>", b);
+            toks.emplace_back(bn);
+            ttypes.push_back(6);
+        }
+        std::vector<const char *> tc;
+        for (const auto & t : toks) tc.push_back(t.c_str());
+        std::vector<float> tscores(toks.size(), 0.0f);
+        gguf_set_arr_str(gf, "tokenizer.ggml.tokens", tc.data(), tc.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+        gguf_set_arr_data(gf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tscores.data(), tscores.size());
+        gguf_set_val_u32(gf, "tokenizer.ggml.unknown_token_id", 0u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.bos_token_id", 1u);
+        gguf_set_val_u32(gf, "tokenizer.ggml.eos_token_id", 2u);
+        gguf_set_val_bool(gf, "tokenizer.ggml.add_bos_token", true);
+        gguf_add_tensor(gf, mk("token_embd.weight", D, V));
+        gguf_add_tensor(gf, mk("output_norm.weight", D, 1));
+        gguf_add_tensor(gf, mk("output.weight", D, V));
+        for (int64_t l = 0; l < NL; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            gguf_add_tensor(gf, mk(p + "attn_norm.weight", D, 1));
+            gguf_add_tensor(gf, mk(p + "attn_q.weight", D, D));
+            gguf_add_tensor(gf, mk(p + "attn_k.weight", D, 128));
+            gguf_add_tensor(gf, mk(p + "attn_v.weight", D, 128));
+            gguf_add_tensor(gf, mk(p + "attn_output.weight", D, D));
+            gguf_add_tensor(gf, mk(p + "ffn_norm.weight", D, 1));
+            gguf_add_tensor(gf, mk(p + "ffn_gate.weight", D, FF));
+            gguf_add_tensor(gf, mk(p + "ffn_up.weight", D, FF));
+            gguf_add_tensor(gf, mk(p + "ffn_down.weight", FF, D));
+        }
+        gguf_write_to_file(gf, f_m.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(mctx);
+    }
+    amp::AmpCalOptions co;
+    co.model_path = f_m.string(); co.out_path = f_cal.string();
+    co.n_tokens = 1024; co.chunk_size = 128; co.run_probe = false; co.allow_degraded_cal = true; co.cpu_only = true; co.n_threads = 4;
+    const amp::AmpCalSummary cs = amp::amp_run_calibration(co);
+    if (!cs.ok) fprintf(stderr, "  cal error: '%s'\n", cs.error_msg.c_str());
+    AMP_CHECK(cs.ok, "yaqa borders: calibration of the tiny model");
+    auto run = [&](const char * out, int32_t layers_per_slice, int32_t stop) {
+        amp::AmpYaqaOptions yo;
+        yo.model_path = f_m.string(); yo.cal_path = f_cal.string(); yo.out_path = (work / out).string();
+        yo.iters = 1; yo.n_tokens = 128; yo.seq_len = 32; yo.yaqa_draws = 1; yo.cpu_only = true; yo.n_threads = 1;
+        yo.max_yaqa_m = 4096; // fixed: the automatic value follows the free RAM and is part of the checkpoint key
+        yo.layers_per_pass = layers_per_slice; yo.stop_after_slices = stop;
+        return amp::amp_run_yaqa_collection(yo);
+    };
+    auto bytes = [&](const char * out) {
+        std::ifstream f(work / out, std::ios::binary);
+        return std::vector<char>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    if (cs.ok) {
+        const amp::AmpYaqaSummary whole = run("whole.ampyaqa", 1, 0); // slices 0 | 1 | 2 | 3
+        if (!whole.ok) fprintf(stderr, "  yaqa error: '%s'\n", whole.error_msg.c_str());
+        AMP_CHECK(whole.ok && whole.n_tensors >= (uint32_t) NL, "yaqa borders: run in one go");
+        const amp::AmpYaqaSummary cut = run("cut.ampyaqa", 1, 1);     // slice 0, then ended
+        AMP_CHECK(!cut.ok && cut.n_tensors > 0 && cut.n_tensors < whole.n_tensors && fs::exists(work / "cut.ampyaqa.yaqackpt") &&
+                  !fs::exists(work / "cut.ampyaqa"), "yaqa borders: ended after one slice, checkpoint left");
+        const amp::AmpYaqaSummary cut2 = run("cut.ampyaqa", 2, 1);    // resumed: 0 | 1 2 | 3, ended again after 1 2
+        AMP_CHECK(!cut2.ok && cut2.n_tensors > cut.n_tensors && cut2.n_tensors < whole.n_tensors, "yaqa borders: second end keeps the finished layers");
+        const amp::AmpYaqaSummary rest = run("cut.ampyaqa", 3, 0);    // resumed: 0 1 2 | 3
+        AMP_CHECK(rest.ok && rest.n_tensors == whole.n_tensors, "yaqa borders: every tensor once");
+        const std::vector<char> a = bytes("whole.ampyaqa"), b = bytes("cut.ampyaqa");
+        AMP_CHECK(!a.empty() && a == b, "yaqa borders: same file as the run in one go");
+    }
+    fs::remove_all(work, ec);
+}
+
 static void test_vernier_polish_scales() {
     printf("[test] Vernier per-row scale patching (AIT175V/AIT2V/AIT25V/AIT3V/AIT35V, E=2, K=768/4096)\n");
     const ggml_type types[] = {
@@ -16621,6 +16725,11 @@ int main(int argc, char ** argv) {
             printf("=== GLOBAL TESTS PASSED ===\n");
             return 0;
         }
+        if (std::string(only) == "yaqa_resume") {
+            test_yaqa_ckpt_roundtrip();
+            test_yaqa_resume_other_borders();
+            return g_failures == 0 ? 0 : 1;
+        }
         if (std::string(only) == "polish_moe") {
             test_sprint1_p0_p1_p2_remediations(argv[0]);
             return g_failures == 0 ? 0 : 1;
@@ -16630,6 +16739,7 @@ int main(int argc, char ** argv) {
             test_polish_stability();
             test_flash_attn_fd_kv_precision();
             test_yaqa_ckpt_roundtrip();
+    test_yaqa_resume_other_borders();
     test_vernier_polish_scales();
     test_glimmer_polish();
             test_tape_strided_moe_and_op_adjoint_fd(cpu_only);
@@ -16788,6 +16898,7 @@ int main(int argc, char ** argv) {
     test_polish_document_split();
     test_polish_stability();
     test_yaqa_ckpt_roundtrip();
+    test_yaqa_resume_other_borders();
     test_vernier_polish_scales();
     test_glimmer_polish();
     test_cuda_val_batch_repeat_determinism(cpu_only);

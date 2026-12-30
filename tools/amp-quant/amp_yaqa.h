@@ -358,6 +358,7 @@ struct AmpYaqaOptions {
     // Atomic per-slice resumable checkpointing for Pass-2 .ampyaqa collection (--yaqa-only / --yaqa):
     bool          auto_resume     = true;  // Resume from <out_path>.yaqackpt + <out_path>.part when config hash matches
     std::string   ckpt_path;               // Optional explicit checkpoint path (default: <out_path>.yaqackpt)
+    int32_t       stop_after_slices = 0;   // for tests: end after this many slices as a kill would, checkpoint and .part stay (0 = off)
     int32_t       ckpt_every_min  = 0;     // 0 = checkpoint after every completed slice (recommended, <1 ms overhead)
 };
 

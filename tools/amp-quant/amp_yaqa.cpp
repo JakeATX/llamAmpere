@@ -8315,6 +8315,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 fflush(stdout);
             }
         }
+        if (opts.stop_after_slices > 0 && si + 1 - start_slice >= opts.stop_after_slices) {
+            ofs.close();
+            llama_free(lctx);
+            llama_model_free(model);
+            sum.error_msg = "stopped by stop_after_slices";
+            return sum;
+        }
     }
 
     llama_free(lctx);
