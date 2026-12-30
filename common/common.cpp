@@ -4087,12 +4087,15 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const bool cm_map = !common_get_env("LLAMA_LSA_MAP").empty() && common_card_preset_lsa_map_missing().empty() &&
         (cm_lsa == "key" || cm_lsa == "lsa" || cm_lsa == "1" || cm_lsa == "pos" || cm_lsa == "lsa-pos" || cm_lsa == "oracle" || cm_lsa == "lsa-oracle" ||
          cm_lsa == "mass" || cm_lsa == "lsa-mass");
-    // [FIT-REPLAY] LLAMA_FIT_REPLAY (0, off until measured): several slots, a hybrid model. The drafter keeps one more copy of the recurrent state
+    // [FIT-REPLAY] LLAMA_FIT_REPLAY (1 with a given context, else 0): several slots, a hybrid model. The drafter keeps one more copy of the recurrent state
     // for every token it drafts: 27B, four users, n-max 4: 2,992 instead of 598 MiB. --gdn-replay keeps one state a user and small records
     // instead (801 MiB), as the 24dense preset does with several slots. 1 = tried before a default drafter is given up, 2 = from the start.
     // Only qwen35: there one state a user is enough and users with different replays share a round (LLAMA_GDN_REPLAY_LANES, on)
     const char * fr_env = getenv("LLAMA_FIT_REPLAY");
-    const int  replay_mode  = fr_env ? atoi(fr_env) : 0;
+    // Without a context (-c) the fit would shorten it for the drafter (27B Q5_K_XL, 24 GB, four users: 262,144 -> 56,576 tokens a user), and a
+    // prompt that fits today would be refused. To turn it on there too: replay_default = 1
+    const int  replay_default = params.n_ctx > 0 ? 1 : 0;
+    const int  replay_mode    = fr_env ? atoi(fr_env) : replay_default;
     const bool replay_known = params.n_parallel > 1 && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
         !params.gdn_replay_explicit && common_arch_of_model(params.model.path) == "qwen35";
     if (replay_mode == 2 && replay_known && !params.gdn_replay) {
