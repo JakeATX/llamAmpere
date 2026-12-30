@@ -668,6 +668,15 @@ static std::vector<test_def> all_cases() {
             out.push_back(d);
         }
     }
+    // the same with F32 matrices, rows of whole 512 values
+    for (const auto & t : { std::array<int, 4>{ 1536, 256, 1, 0 }, { 1536, 256, 1, 1 }, { 1536, 256, 4, 0 }, { 2560, 256, 1, 0 }, { 1024, 128, 8, 0 }, { 2048, 256, 3, 1 },
+            { 3584, 200, 2, 0 }, { 4096, 512, 1, 0 } }) {
+        for (int loud : { 0, 1 }) {
+            test_def d = { "ple", GGML_TYPE_F32, t[0], t[1], 0, false, GGML_TYPE_COUNT, 0, 0, t[3], t[2] };
+            d.loud = loud;
+            out.push_back(d);
+        }
+    }
     // Q, K and V of a layer with norms of all three, as the Gemma 4 E family: type of Q, type of K and V, K, head size, KV heads, query heads per KV head, 0 = own cache, 1 = that of
     // another layer (Q alone), 2 = no norm of V
     for (const auto & t : { std::array<int, 7>{ GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 256, 2, 4, 0 }, { GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 512, 2, 4, 0 }, { GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2560, 256, 2, 4, 1 },
@@ -823,7 +832,11 @@ static std::vector<std::vector<float>> run(ggml_backend_t backend, const test_de
                                          ggml_new_tensor_2d(cw, exact ? GGML_TYPE_F32 : type, K, rows);
         if (exact) {
             std::vector<char> f(K*rows*sizeof(float));
-            ggml_get_type_traits(type)->to_float(q.data(), (float *) f.data(), K*rows);
+            if (type == GGML_TYPE_F32) {
+                f = q;
+            } else {
+                ggml_get_type_traits(type)->to_float(q.data(), (float *) f.data(), K*rows);
+            }
             inits.push_back({ t, std::move(f) });
         } else {
             inits.push_back({ t, std::move(q) });
@@ -1709,7 +1722,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_GATED", "1", 0);
             setenv("GGML_CUDA_AMP_SJP_WIDE", "3", 0);
             setenv("GGML_CUDA_AMP_NORM", "30", 0);
-            setenv("GGML_CUDA_AMP_PLE", "3", 0);
+            setenv("GGML_CUDA_AMP_PLE", "15", 0);
             setenv("GGML_CUDA_AMP_QKV_F32", "1", 0);
             setenv("GGML_CUDA_PREFILL_NORM_Q8_ONLY", "1", 0);
             setenv("GGML_CUDA_FATTN_WINDOW", "1", 0);

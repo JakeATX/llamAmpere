@@ -4,6 +4,8 @@
 #include "amp-pf.cuh"
 #include "unary.cuh"
 
+#include <type_traits>
+
 static constexpr int AMP_PLE_NW = 8;    // warps per block, one weight row each
 static constexpr int AMP_PLE_NT = 32*AMP_PLE_NW;
 
@@ -12,7 +14,7 @@ struct amp_ple_args {
     const float * gamma;
     const float * res;
     float *       h;         // o normed * gamma + res
-    const char *  w;         // Q8_0, nrows rows of K values
+    const char *  w;         // Q8_0 or F32, nrows rows of K values
     const float * v;         // the layer's part of the per-layer embedding: nrows values per token, sv floats from token to token
     float *       dst;       // gelu(w*h)*v
     float *       raw;       // outputs on their way to the last block if a result lies on an input, else nullptr
@@ -26,9 +28,12 @@ struct amp_ple_args {
 };
 
 // Block b of token y takes the weight rows 8*b .. 8*b + 7. Every block norms the whole row for itself, as in amp-norm-kernel.cuh, into shared memory; the weights
-// are requested first and arrive meanwhile. The sum of the norm is that of rms_norm_f32<1024>, the sums of the product are those of k_q8a16, bit by bit.
-// V: float4 of the row per thread
-template <int V, bool NORM>
+// are requested first and arrive meanwhile. The sum of the norm is that of rms_norm_f32<1024>, the sums of the product are those of k_q8a16 or mul_mat_vec_f, bit by bit.
+// V: float4 of the row per thread. T: block_q8_0 or float
+//
+// mul_mat_vec_f reads an F32 row of 512*n values with 256 threads: thread t adds up the values 2*t and 2*t + 1 of every 512, the 32 sums of a warp are added in xor steps
+// of 16, 8, 4, 2, 1, those of the eight warps in steps of 4, 2, 1. Here one warp has the whole row: lane l has the threads 2*m and 2*m + 1 with m = l + 32*j, j = 0 .. 3
+template <int V, bool NORM, typename T>
 __launch_bounds__(AMP_PLE_NT)
 static __global__ void amp_ple_kernel(const amp_ple_args a) {
     constexpr int NT = AMP_PLE_NT, NS = 4*V;
@@ -42,15 +47,31 @@ static __global__ void amp_ple_kernel(const amp_ple_args a) {
     const int    n4   = a.K/4;
     const int    ns   = a.K/256;                       // steps of eight blocks
     const int    row  = own*AMP_PLE_NW + warp;
-    const char * w    = a.w + (size_t) min(row, a.nrows - 1)*(a.K/QK8_0)*sizeof(block_q8_0);
+    constexpr bool F  = std::is_same<T, float>::value;
+    const char * w    = a.w + (size_t) min(row, a.nrows - 1)*(F ? a.K*sizeof(float) : (a.K/QK8_0)*sizeof(block_q8_0));
 
-    // eight weights of block lane/4 + 8*k and its scale. They start on any even byte: the two aligned words around them
+    // F32: 512 values are 128 float4, four of them for every lane
+    constexpr int NF = 2*V;
+    float4 wf[F ? NF : 1][4];
+    if constexpr (F) {
+#pragma unroll
+        for (int k = 0; k < NF; ++k) {
+            if (512*k < a.K) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wf[k][j] = ((const float4 *) w)[128*k + 32*j + lane];
+                }
+            }
+        }
+    }
+
+    // Q8_0: eight weights of block lane/4 + 8*k and its scale. They start on any even byte: the two aligned words around them
     uint2    q0[NS], q1[NS];
     uint16_t d[NS];
     const int      at = (lane >> 2)*(int) sizeof(block_q8_0);
     const uint32_t sh = (uint32_t) (((uintptr_t) w + at + 2 + 8*(lane & 3)) & 7); // the same for every step: 8 blocks are 272 bytes
 #pragma unroll
-    for (int k = 0; k < NS; ++k) {
+    for (int k = 0; k < (F ? 0 : NS); ++k) {
         if (k < ns) {
             const char * b = w + at + (size_t) k*8*sizeof(block_q8_0);
             const char * p = b + 2 + 8*(lane & 3) - sh;
@@ -115,8 +136,33 @@ static __global__ void amp_ple_kernel(const amp_ple_args a) {
     __syncthreads();
 
     float acc = 0.0f;
+    if constexpr (F) {
+        float2 c[4]; // of the threads 2*m (x) and 2*m + 1 (y)
 #pragma unroll
-    for (int k = 0; k < NS; ++k) {
+        for (int j = 0; j < 4; ++j) {
+            c[j] = make_float2(0.0f, 0.0f);
+#pragma unroll
+            for (int k = 0; k < NF; ++k) {
+                if (512*k < a.K) {
+                    const float4 x = ys[128*k + 32*j + lane];
+                    c[j].x = fmaf(wf[k][j].x, x.x, c[j].x);
+                    c[j].x = fmaf(wf[k][j].y, x.y, c[j].x);
+                    c[j].y = fmaf(wf[k][j].z, x.z, c[j].y);
+                    c[j].y = fmaf(wf[k][j].w, x.w, c[j].y);
+                }
+            }
+#pragma unroll
+            for (int l = 8; l > 0; l >>= 1) {
+                c[j].x += __shfl_xor_sync(0xffffffffu, c[j].x, l);
+                c[j].y += __shfl_xor_sync(0xffffffffu, c[j].y, l);
+            }
+        }
+        // lanes 0 .. 15 have the sums of the warps 0, 2, 4, 6, the others those of 1, 3, 5, 7
+        acc  = ((c[0].x + c[0].y) + (c[2].x + c[2].y)) + ((c[1].x + c[1].y) + (c[3].x + c[3].y));
+        acc += __shfl_xor_sync(0xffffffffu, acc, 16);
+    }
+#pragma unroll
+    for (int k = 0; k < (F ? 0 : NS); ++k) {
         if (k < ns) {
             const int      j  = 64*k + 8*(lane >> 2) + 2*(lane & 3);
             const float4   x0 = ys[j], x1 = ys[j + 1];
@@ -136,7 +182,9 @@ static __global__ void amp_ple_kernel(const amp_ple_args a) {
             acc = fmaf(__half2float(h), p, acc);
         }
     }
-    acc = warp_reduce_sum<32>(acc);
+    if constexpr (!F) {
+        acc = warp_reduce_sum<32>(acc);
+    }
     if (lane == 0 && row < a.nrows) {
         (a.raw ? a.raw : a.dst)[tok*a.nrows + row] = ggml_cuda_op_gelu_single(acc)*a.v[tok*a.sv + row];
     }

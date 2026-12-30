@@ -24529,7 +24529,7 @@ static int ggml_cuda_try_amp_ple(ggml_backend_cuda_context & ctx, const ggml_cgr
         return t->type == GGML_TYPE_F32 && t->ne[0] == n && ggml_nrows(t) == T && ggml_is_contiguous(t) && here(t);
     };
     const int64_t K = w->ne[0], R = w->ne[1];
-    if (!ggml_cuda_amp_ple_fits(w, T) || !here(w) || !ggml_cuda_amp_plain_weight(w) || !ggml_cuda_amp_keeps_q8a16(w) || v == nullptr || v == act || !rows(h, K) || (uintptr_t) h->data % sizeof(float4) != 0 ||
+    if (!ggml_cuda_amp_ple_fits(w, T) || !here(w) || !ggml_cuda_amp_plain_weight(w) || (w->type == GGML_TYPE_Q8_0 && !ggml_cuda_amp_keeps_q8a16(w)) || v == nullptr || v == act || !rows(h, K) || (uintptr_t) h->data % sizeof(float4) != 0 ||
             !rows(out, R) || v->type != GGML_TYPE_F32 || v->ne[0] != R || v->ne[1] != T || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != sizeof(float) || v->nb[1] % sizeof(float) != 0 || !here(v)) {
         return 0;
     }
