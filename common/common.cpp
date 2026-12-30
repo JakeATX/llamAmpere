@@ -1544,6 +1544,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.head_k        = get_u32("attention.key_length", 0);
     info.n_layer       = get_u32("block_count", 0);
     info.n_layer_nextn = get_u32("nextn_predict_layers", 0);
+    info.n_embd        = get_u32("embedding_length", 0);
     info.n_expert      = get_u32("expert_count", 0);
     info.n_swa         = get_u32("attention.sliding_window", 0);
     info.head_v        = get_u32("attention.value_length", info.head_k);

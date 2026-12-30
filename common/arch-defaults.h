@@ -108,6 +108,7 @@ struct common_arch_spec_default {
     int32_t     mb_mtp = -1;   // --spec-mb-mtp: 1 on, 0 off, -1 keep
     std::string fit;        // --fit ("" = keep)
     bool        single_slot = false; // arch (non-preset) row: only at one slot (-np 1)
+    bool        plain_only = false;  // arch row: only when no card preset is named
     bool        same_shape = false;  // arch row: only when the target is the row's measured model (common_arch_model_matches_shape)
     std::string why;
 };

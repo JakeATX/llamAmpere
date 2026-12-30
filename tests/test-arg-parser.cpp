@@ -191,6 +191,56 @@ static bool test_parse_server(std::vector<std::string> args, common_params & out
     return common_params_parse((int) args.size(), argv.data(), out, LLAMA_EXAMPLE_SERVER);
 }
 
+// LLAMA_GLIMMER_DFLASH2=1: a plain start and -md of the same file end with the same drafting settings
+static void test_glimmer_drafter_parity(void) {
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    const auto dir = std::filesystem::temp_directory_path() / ("llama-glim-dr-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    const std::string model = (dir / "model.gguf").string();
+    const std::string drafter = (dir / "dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf").string();
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "muse-glimmer");
+        gguf_set_val_u32(g, "muse-glimmer.block_count", 52);
+        gguf_set_val_u32(g, "muse-glimmer.embedding_length", 6656);
+        assert(gguf_write_to_file(g, model.c_str(), false));
+        gguf_free(g);
+        g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "dflash");
+        gguf_set_val_u32(g, "dflash.selector_top_k", 1);
+        gguf_set_val_u32(g, "dflash.block_size", 8);
+        const uint32_t layers[2] = {1, 2};
+        gguf_set_arr_data(g, "dflash.target_layers", GGUF_TYPE_UINT32, layers, 2);
+        assert(gguf_write_to_file(g, drafter.c_str(), false));
+        gguf_free(g);
+    }
+    common_card_preset_test_gpus({24576});
+    auto start = [&](std::vector<std::string> args) { // the parse and the two steps llama-server takes after it
+        common_params p;
+        assert(test_parse_server(args, p));
+        common_models_handler handler = common_models_handler_init(p, LLAMA_EXAMPLE_SERVER);
+        common_models_handler_apply(handler, p);
+        assert(common_speculative_apply_model_default(p));
+        return p;
+    };
+    const common_params named = start({"-m", model, "-md", drafter});
+    setenv("LLAMA_GLIMMER_DFLASH2", "1", 1);
+    const common_params found = start({"-m", model});
+    unsetenv("LLAMA_GLIMMER_DFLASH2");
+    const common_params off = start({"-m", model});
+    assert(!off.speculative.has_dft());
+    for (const common_params * p : {&named, &found}) {
+        const auto & d = p->speculative.draft;
+        assert(d.mparams.path == drafter);
+        assert(d.n_max == 7 && d.probabilistic && d.draft_temp_scale == 0.85f && d.vocab_map == "auto:glim64h");
+        assert(d.dflash2_glimmer_tune && d.cost_ema && p->sampling.spec_lossy);
+    }
+    common_card_preset_test_gpus({});
+    std::filesystem::remove_all(dir);
+}
+
 // runs `body` with a config.ini of these lines as the user's config file
 template <typename F> static void test_with_config(const std::filesystem::path & dir, const std::string & lines, F body) {
     std::filesystem::create_directories(dir / "llama.cpp");
@@ -4178,6 +4228,7 @@ static void test(void) {
 
 #ifdef __linux__
     test_preset_config_conflict();
+    test_glimmer_drafter_parity();
     test_preset_auto_config();
     test_small_moe_preset();
 #endif

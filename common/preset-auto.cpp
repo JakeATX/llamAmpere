@@ -31,6 +31,10 @@ void common_card_preset_test_gpus(const std::vector<size_t> & mib) {
     test_gpu_mib() = mib;
 }
 
+const std::vector<size_t> & common_card_preset_test_gpus_get() {
+    return test_gpu_mib();
+}
+
 bool common_card_preset_config_harmless(const std::string & name) {
     static const char * const names[] = {"--host", "--port", "--temp", "--top-k", "--top-p", "--min-p", "--verbose",
         "--verbosity", "--threads",

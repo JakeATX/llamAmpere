@@ -1,6 +1,7 @@
 // fork DEFPATH: per-arch best-config reference, boot-time apply and engaged-path report (see arch-defaults.h)
 
 #include "arch-defaults.h"
+#include "preset-auto.h"
 #include "../src/llama-ext.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
 
@@ -432,7 +433,7 @@ R"ARCHJSON(
       "lean_prompt": {"24g": "auto", "small": "auto", "why": "dense: the MoE-only rule never fires (same as with no row)"},
       "kv": {"type_k": "sjkvarn4", "type_v": "sjkvarn4", "why": "LLAMA_INK_KV44 engine default: SJ-KVaRN 4/4 on the 13 global layers, F16 SWA cache (kv_sj44 entries below); -ctk f16 -ctv f16 = F16 on every layer"},
       "spec": {"type": "draft-dflash", "model": "dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf", "min_gpu_mib": 23552,
-               "single_slot": true, "same_shape": true, "kill_env": "LLAMA_GLIMMER_DFLASH2", "opt_in": true,
+               "single_slot": true, "same_shape": true, "plain_only": true, "kill_env": "LLAMA_GLIMMER_DFLASH2", "opt_in": true,
                "why": "the published DFlash 2 drafter beside the model at one slot, as --preset 24glim loads it; the fit counts it and keeps its margin free. Opt-in (LLAMA_GLIMMER_DFLASH2=1) until the card row with and without it passes"},
       "spec_note": "no drafter on its own yet: the DFlash 2 drafter is passed with -md (or LLAMA_GLIMMER_DFLASH2=1 takes the file beside the model); with it, the Glimmer DFlash 2 tune (n-max 7, probabilistic draft, tscale 0.85, cost EMA) is default ON in spec-defaults.cpp. The built-in 64K draft vocab shortlist (auto:glim64h, 8,192 live hot slots, same-type compact draft head; draft 4.21 -> 3.09 ms/round) is default ON with it; LLAMA_GLIMMER_DRAFT_VOCAB=0 or --spec-draft-vocab-map none keeps the full head. Strict mode-biased accept (kappa 3.0) is default ON with the DFlash 2 drafter (64K list: 84.17 -> 90.78 tok/s 6-seed ABBA at 95.6K, 3090 Ti 350 W); --no-spec-mb-mtp keeps exact acceptance",
       "parallel": 1,
@@ -608,6 +609,9 @@ std::string common_draft_file_error(const common_params & params) {
 }
 
 size_t common_arch_min_gpu_total_mib(const common_params & params) {
+    if (const auto & sim = common_card_preset_test_gpus_get(); !sim.empty()) {
+        return *std::min_element(sim.begin(), sim.end());
+    }
     std::vector<ggml_backend_dev_t> gpus;
     auto push_gpu = [&](ggml_backend_dev_t dev) {
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
@@ -692,7 +696,7 @@ bool common_arch_model_matches_shape(const std::string & arch, const std::string
         return false;
     }
     const common_gguf_info info = common_get_gguf_info(model_path);
-    return info.arch == arch && (int32_t) info.n_layer == n_layer;
+    return info.arch == arch && (int32_t) info.n_layer == n_layer && (info.n_embd == 0 || (int32_t) info.n_embd == n_embd);
 }
 
 bool common_gemma4_one_slot_default(const common_params & params) {
@@ -1399,6 +1403,7 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
     out.fit         = s.value("fit", "");
     out.single_slot = s.value("single_slot", false);
     out.same_shape  = s.value("same_shape", false);
+    out.plain_only  = s.value("plain_only", false);
     return !out.type.empty() && !out.model.empty();
 }
 

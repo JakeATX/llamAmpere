@@ -334,7 +334,13 @@ static void common_speculative_apply_file_default(common_params & params, const 
         return;
     }
     // NANBEIGE auto drafter (Jake 12-10): a row with a kill switch is off with <kill_env>=0; a single-slot row only at -np 1
+    if (row.plain_only && !params.card_preset.empty()) {
+        return; // a card preset names its own drafter, or none
+    }
     if (common_arch_spec_default_killed(row)) {
+        if (row.opt_in && (row.kill_env.empty() || !getenv(row.kill_env.c_str()))) {
+            return; // not asked for: nothing to say
+        }
         LOG_INF("speculative: %s drafter %s not applied: %s=0 (drafting off)\n", arch.c_str(), row.model.c_str(), row.kill_env.c_str());
         return;
     }
@@ -1134,6 +1140,113 @@ static void spec_setenv_if_unset(const char * name, const char * value) {
 #endif
 }
 
+// The family tunes of a DFlash 2 drafter whose file is chosen: named by the user (-md), or found beside the model by an
+// arch table row. Both must end with the same settings.
+static void common_speculative_tune_chosen_dflash(common_params & params) {
+    auto & spec = params.speculative;
+    const bool has_dflash = spec.has_dft() && (spec.draft.dflash ||
+            std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != spec.types.end());
+    if (has_dflash && !spec.draft.mparams.path.empty()) {
+        std::string arch_ex;
+        uint32_t n_nextn_ex = 0;
+        int32_t block_size = 8;
+        const bool meta_ok = common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
+                spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size);
+        if (meta_ok && arch_ex == "qwen4exp" && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
+            spec.draft.dflash2_tune = true;
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+                spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
+            }
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                spec.draft.probabilistic = true;
+            }
+            if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+                    spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0) {
+                spec.draft.vocab_map = "auto:q4df49k";
+            }
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON) && std::getenv("LLAMA_SPEC_COPY_JSON") == nullptr) {
+                spec.copy_json = true;
+            }
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST) && spec.copy_first < 0 &&
+                    std::getenv("LLAMA_SPEC_COPY_FIRST") == nullptr && params.n_parallel <= 1) {
+                spec.copy_first = 7;
+            }
+            LOG_INF("speculative: Qwen4 DFlash 2 tuning enabled for explicit draft-dflash (%s): n-max %d, "
+                    "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
+                    spec.draft.mparams.path.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
+                    spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
+        } else if (meta_ok && arch_ex == "nemochonk") {
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                spec.draft.probabilistic = true;
+            }
+            LOG_INF("speculative: NemoChonk DFlash 2 defaults enabled for explicit draft-dflash (%s): "
+                    "sampling %s (use --spec-draft-sampling greedy to override)\n",
+                    spec.draft.mparams.path.c_str(), spec.draft.probabilistic ? "probabilistic" : "greedy");
+        } else if (meta_ok && arch_ex == "muse-glimmer" && !spec_env_is_off("LLAMA_GLIMMER_DFLASH2_TUNE") &&
+                (common_arch_defaults_enabled() ||
+                 (std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr && std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0))) {
+            // Default on for Muse Glimmer 1.5 (draft side only, the p/q acceptance keeps the target distribution;
+            // 6-seed ABBA in the v0.9.3 Glimmer climb). LLAMA_GLIMMER_DFLASH2_TUNE=0 or LLAMA_ARCH_DEFAULTS=0 turns it
+            // off; LLAMA_GLIMMER_DFLASH2_TUNE=1 turns it on under LLAMA_ARCH_DEFAULTS=0. Explicit -n-max / sampling /
+            // tscale flags still win.
+            // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
+            // and picks the compiled-in Glimmer 64K draft list (auto:glim64h) unless a map was given.
+            spec.draft.dflash2_tune         = true;
+            spec.draft.dflash2_glimmer_tune = true;
+            spec.draft.dflash2_cost_prior   = "1:22.0,2:24.0,8:24.8,12:27.4,16:29.0,24:38.5,32:48.5";
+            spec.draft.dflash2_draft_ms_prior = 2.8f;
+            if (!spec_env_is_off("LLAMA_SPEC_COST_EMA")) {
+                spec.draft.cost_ema = true;
+            }
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+                spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
+            }
+            if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
+                spec.draft.probabilistic = true;
+            }
+            if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
+                spec.draft.draft_temp_scale = 0.85f;
+            }
+            // Built-in 64K draft shortlist with 8,192 live hot slots (auto:glim64h, compiled in; draft side only, the
+            // target still scores its full head). 6-seed ABBA at 95.6K (3090 Ti 350 W): draft 5.05 -> 3.9 ms/round, +2.5%
+            // decode exact, +7.9% on top of it with mode-biased accept. LLAMA_GLIMMER_DRAFT_VOCAB=0 or
+            // --spec-draft-vocab-map none keeps the full head.
+            if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
+                    spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0 && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_VOCAB")) {
+                spec.draft.vocab_map = "auto:glim64h";
+            }
+            // Drafter-only Q4U: the Q4_K DFlash 2 drafter runs on the Q4U m16n8k64.s4 path (+ shared activations) when the
+            // target has no Q4_K tensor at all (5bpw S4G64 files), so only draft weights take it and p/q verification keeps
+            // the target distribution exact (draft 5.20 -> 4.19 ms/round, HOME 3090 Ti 95.6K). A Q4_K target (Meta INT4,
+            // INT4-fast) keeps it off: there it is a target change with its own KLD gate. LLAMA_GLIMMER_DRAFT_Q4U=0 or an
+            // explicit LLAMA_G15_Q4U_S4 wins.
+            const char * draft_q4u = "off";
+            if (std::getenv("LLAMA_G15_Q4U_S4") == nullptr && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_Q4U") &&
+                    spec_gguf_q4k_tensor_count(params.model.path) == 0 && spec_gguf_q4k_tensor_count(spec.draft.mparams.path) > 0) {
+                spec_setenv_if_unset("LLAMA_G15_Q4U_S4", "1");
+                spec_setenv_if_unset("LLAMA_G15_Q4U_S4_ACT_SHARE", "1");
+                draft_q4u = "on (drafter only: the target has no Q4_K)";
+            }
+            LOG_INF("speculative: Muse Glimmer DFlash 2 drafter Q4U: %s (LLAMA_GLIMMER_DRAFT_Q4U=0 disables)\n", draft_q4u);
+            // Strict mode-biased accept (kappa 3.0 bound, p/3 <= p_mb <= 3p) is the Glimmer DFlash 2 default, as with MTP and
+            // DSpark: 6-seed ABBA at 95.6K with the 64K list, 84.17 -> 90.78 tok/s (6/6 seeds up), mean KL(p||p_mb) 0.010 per
+            // drafted position. --no-spec-mb-mtp keeps exact acceptance.
+            if (!params.sampling.spec_lossy_explicit && !params.sampling.spec_lossy) {
+                params.sampling.spec_lossy = true;
+                LOG_INF("FYI: mode-biased accept (--spec-mb-mtp, kappa %.1f) is on by default with the Muse Glimmer DFlash 2 "
+                        "drafter. To turn it off: --no-spec-mb-mtp\n", (double) params.sampling.spec_mb_kappa);
+            }
+            LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
+                    "n-max %d, sampling %s, tscale %.2f, cost_ema %s, vocab map %s\n",
+                    spec.draft.mparams.path.c_str(), spec.draft.n_max,
+                    spec.draft.probabilistic ? "probabilistic" : "greedy",
+                    (double) spec.draft.draft_temp_scale,
+                    spec.draft.cost_ema ? "on" : "off",
+                    spec.draft.vocab_map.c_str());
+        }
+    }
+}
+
 bool common_speculative_apply_model_default(common_params & params) {
     auto & spec = params.speculative;
 
@@ -1147,107 +1260,7 @@ bool common_speculative_apply_model_default(common_params & params) {
     //   - qwen4exp: full DFlash 2 tuning (q4df49k shortlist, probabilistic, pipe, nucleus, lattice, copy-first/json)
     //   - nemochonk: probabilistic draft sampling (matching target sampling distribution; nucleus q enabled in draft ctor)
     if (!common_speculative_family_default_allowed(spec)) {
-        const bool has_dflash = spec.has_dft() && (spec.draft.dflash ||
-                std::find(spec.types.begin(), spec.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != spec.types.end());
-        if (has_dflash && !spec.draft.mparams.path.empty()) {
-            std::string arch_ex;
-            uint32_t n_nextn_ex = 0;
-            int32_t block_size = 8;
-            const bool meta_ok = common_speculative_read_arch_nextn(params.model.path, arch_ex, n_nextn_ex) &&
-                    spec_is_valid_dflash2_gguf(spec.draft.mparams.path, &block_size);
-            if (meta_ok && arch_ex == "qwen4exp" && !spec_env_is_off("LLAMA_QWEN4_DFLASH2_TUNE")) {
-                spec.draft.dflash2_tune = true;
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
-                    spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
-                }
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
-                    spec.draft.probabilistic = true;
-                }
-                if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
-                        spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0) {
-                    spec.draft.vocab_map = "auto:q4df49k";
-                }
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_JSON) && std::getenv("LLAMA_SPEC_COPY_JSON") == nullptr) {
-                    spec.copy_json = true;
-                }
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_COPY_FIRST) && spec.copy_first < 0 &&
-                        std::getenv("LLAMA_SPEC_COPY_FIRST") == nullptr && params.n_parallel <= 1) {
-                    spec.copy_first = 7;
-                }
-                LOG_INF("speculative: Qwen4 DFlash 2 tuning enabled for explicit draft-dflash (%s): n-max %d, "
-                        "sampling %s, vocab map %s, copy-json %s, copy-first %d (LLAMA_QWEN4_DFLASH2_TUNE=0 disables)\n",
-                        spec.draft.mparams.path.c_str(), spec.draft.n_max, spec.draft.probabilistic ? "probabilistic" : "greedy",
-                        spec.draft.vocab_map.c_str(), spec.copy_json_enabled() ? "on" : "off", spec.copy_first);
-            } else if (meta_ok && arch_ex == "nemochonk") {
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
-                    spec.draft.probabilistic = true;
-                }
-                LOG_INF("speculative: NemoChonk DFlash 2 defaults enabled for explicit draft-dflash (%s): "
-                        "sampling %s (use --spec-draft-sampling greedy to override)\n",
-                        spec.draft.mparams.path.c_str(), spec.draft.probabilistic ? "probabilistic" : "greedy");
-            } else if (meta_ok && arch_ex == "muse-glimmer" && !spec_env_is_off("LLAMA_GLIMMER_DFLASH2_TUNE") &&
-                    (common_arch_defaults_enabled() ||
-                     (std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE") != nullptr && std::atoi(std::getenv("LLAMA_GLIMMER_DFLASH2_TUNE")) != 0))) {
-                // Default on for Muse Glimmer 1.5 (draft side only, the p/q acceptance keeps the target distribution;
-                // 6-seed ABBA in the v0.9.3 Glimmer climb). LLAMA_GLIMMER_DFLASH2_TUNE=0 or LLAMA_ARCH_DEFAULTS=0 turns it
-                // off; LLAMA_GLIMMER_DFLASH2_TUNE=1 turns it on under LLAMA_ARCH_DEFAULTS=0. Explicit -n-max / sampling /
-                // tscale flags still win.
-                // Seeds the RTX 3090 95K round-latency prior (refined online via EMA), sharpens sampled q to 0.85x,
-                // and picks the compiled-in Glimmer 64K draft list (auto:glim64h) unless a map was given.
-                spec.draft.dflash2_tune         = true;
-                spec.draft.dflash2_glimmer_tune = true;
-                spec.draft.dflash2_cost_prior   = "1:22.0,2:24.0,8:24.8,12:27.4,16:29.0,24:38.5,32:48.5";
-                spec.draft.dflash2_draft_ms_prior = 2.8f;
-                if (!spec_env_is_off("LLAMA_SPEC_COST_EMA")) {
-                    spec.draft.cost_ema = true;
-                }
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
-                    spec.draft.n_max = std::max<int32_t>(1, std::min<int32_t>(7, block_size - 1));
-                }
-                if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_SAMPLING)) {
-                    spec.draft.probabilistic = true;
-                }
-                if (!spec.draft.draft_temp_scale_set && std::getenv("LLAMA_DFLASH2_TSCALE") == nullptr) {
-                    spec.draft.draft_temp_scale = 0.85f;
-                }
-                // Built-in 64K draft shortlist with 8,192 live hot slots (auto:glim64h, compiled in; draft side only, the
-                // target still scores its full head). 6-seed ABBA at 95.6K (3090 Ti 350 W): draft 5.05 -> 3.9 ms/round, +2.5%
-                // decode exact, +7.9% on top of it with mode-biased accept. LLAMA_GLIMMER_DRAFT_VOCAB=0 or
-                // --spec-draft-vocab-map none keeps the full head.
-                if (!(spec.user_set & (COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP | COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_HOT)) &&
-                        spec.draft.vocab_map == "auto" && spec.draft.vocab_hot == 0 && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_VOCAB")) {
-                    spec.draft.vocab_map = "auto:glim64h";
-                }
-                // Drafter-only Q4U: the Q4_K DFlash 2 drafter runs on the Q4U m16n8k64.s4 path (+ shared activations) when the
-                // target has no Q4_K tensor at all (5bpw S4G64 files), so only draft weights take it and p/q verification keeps
-                // the target distribution exact (draft 5.20 -> 4.19 ms/round, HOME 3090 Ti 95.6K). A Q4_K target (Meta INT4,
-                // INT4-fast) keeps it off: there it is a target change with its own KLD gate. LLAMA_GLIMMER_DRAFT_Q4U=0 or an
-                // explicit LLAMA_G15_Q4U_S4 wins.
-                const char * draft_q4u = "off";
-                if (std::getenv("LLAMA_G15_Q4U_S4") == nullptr && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_Q4U") &&
-                        spec_gguf_q4k_tensor_count(params.model.path) == 0 && spec_gguf_q4k_tensor_count(spec.draft.mparams.path) > 0) {
-                    spec_setenv_if_unset("LLAMA_G15_Q4U_S4", "1");
-                    spec_setenv_if_unset("LLAMA_G15_Q4U_S4_ACT_SHARE", "1");
-                    draft_q4u = "on (drafter only: the target has no Q4_K)";
-                }
-                LOG_INF("speculative: Muse Glimmer DFlash 2 drafter Q4U: %s (LLAMA_GLIMMER_DRAFT_Q4U=0 disables)\n", draft_q4u);
-                // Strict mode-biased accept (kappa 3.0 bound, p/3 <= p_mb <= 3p) is the Glimmer DFlash 2 default, as with MTP and
-                // DSpark: 6-seed ABBA at 95.6K with the 64K list, 84.17 -> 90.78 tok/s (6/6 seeds up), mean KL(p||p_mb) 0.010 per
-                // drafted position. --no-spec-mb-mtp keeps exact acceptance.
-                if (!params.sampling.spec_lossy_explicit && !params.sampling.spec_lossy) {
-                    params.sampling.spec_lossy = true;
-                    LOG_INF("FYI: mode-biased accept (--spec-mb-mtp, kappa %.1f) is on by default with the Muse Glimmer DFlash 2 "
-                            "drafter. To turn it off: --no-spec-mb-mtp\n", (double) params.sampling.spec_mb_kappa);
-                }
-                LOG_INF("speculative: Muse Glimmer DFlash 2 tuning enabled (default on, LLAMA_GLIMMER_DFLASH2_TUNE=0 disables, %s): "
-                        "n-max %d, sampling %s, tscale %.2f, cost_ema %s, vocab map %s\n",
-                        spec.draft.mparams.path.c_str(), spec.draft.n_max,
-                        spec.draft.probabilistic ? "probabilistic" : "greedy",
-                        (double) spec.draft.draft_temp_scale,
-                        spec.draft.cost_ema ? "on" : "off",
-                        spec.draft.vocab_map.c_str());
-            }
-        }
+        common_speculative_tune_chosen_dflash(params);
         return true;
     }
 
@@ -1278,6 +1291,9 @@ bool common_speculative_apply_model_default(common_params & params) {
     const common_speculative_family_default * row = common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {
         common_speculative_apply_file_default(params, arch);
+        if (spec.auto_file_default) {
+            common_speculative_tune_chosen_dflash(params);
+        }
         return true;
     }
 
