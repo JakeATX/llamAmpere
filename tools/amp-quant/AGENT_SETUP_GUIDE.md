@@ -131,9 +131,9 @@ So an 8B model can need ten times the KV memory of a 30B model. Always read the 
 | None | 0 | none | Tight cards, simplest setup |
 | Built-in MTP head or Compact Partial MoE Drafter | about 350-450 MiB, more for a large dense model | small | Default choice if the model has one |
 | External DFlash-2 drafter | about 1.8-2.8 GiB | grows with context | 24 GB cards with room to spare |
-| SoloSpec LoRA | about 225-770 MiB | none | Models that are fully in VRAM |
+| Self-draft LoRA | about 225-770 MiB | none | Models that are fully in VRAM |
 
-**Never pair SoloSpec with CPU-spilled MoE.** Decode is then limited by moving experts over PCIe. LoRA self-drafting adds more expert traffic without a net speedup, and it can lower throughput.
+**Never pair self-draft with CPU-spilled MoE.** Decode is then limited by moving experts over PCIe. LoRA self-drafting adds more expert traffic without a net speedup, and it can lower throughput.
 
 The drafter sizes are estimates. If you know the real ones, pass `--draft-weights-mib` and `--draft-kv-mib`. Compare speed with and without the drafter on real prompts, because the VRAM it takes could have gone to weights or the expert cache.
 

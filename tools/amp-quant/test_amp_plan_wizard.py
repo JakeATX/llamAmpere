@@ -246,7 +246,7 @@ class VramCaps(unittest.TestCase):
 class Drafters(unittest.TestCase):
     def test_each_drafter_is_subtracted(self):
         base = plan("--profile", "moe-35b-a3b")["budget"]["available_for_core_weights_mib"]
-        for name, weights, has_kv in (("none", 0, False), ("mtp", 420, True), ("dflash2", 2300, True), ("solospec", 500, False)):
+        for name, weights, has_kv in (("none", 0, False), ("mtp", 420, True), ("dflash2", 2300, True), ("selfdraft", 500, False)):
             p = plan("--profile", "moe-35b-a3b", "--drafter", name)
             self.assertEqual(p["drafter"]["weights_mib"], weights)
             self.assertEqual(p["drafter"]["kv_mib"] > 0, has_kv)
@@ -256,13 +256,13 @@ class Drafters(unittest.TestCase):
         kv = [plan("--profile", "hybrid-27b", "--drafter", "dflash2", "--ctx", c)["drafter"]["kv_mib"] for c in ("64k", "128k")]
         self.assertGreater(kv[1], 1.5 * kv[0])
 
-    def test_solospec_warns_only_with_spilled_experts(self):
-        p = plan("--profile", "moe-95b-a7b", "--drafter", "solospec")
-        hit = [w for w in p["warnings"] if w["code"] == "SOLOSPEC_CPU_SPILLED_MOE"]
+    def test_selfdraft_warns_only_with_spilled_experts(self):
+        p = plan("--profile", "moe-95b-a7b", "--drafter", "selfdraft")
+        hit = [w for w in p["warnings"] if w["code"] == "SELFDRAFT_CPU_SPILLED_MOE"]
         self.assertEqual([w["severity"] for w in hit], ["high"])
-        self.assertIn("Do NOT pair SoloSpec with CPU-spilled MoE", hit[0]["message"])
-        self.assertNotIn("SOLOSPEC_CPU_SPILLED_MOE", codes(plan("--profile", "moe-35b-a3b", "--drafter", "solospec")))
-        self.assertNotIn("SOLOSPEC_CPU_SPILLED_MOE", codes(plan("--profile", "hybrid-27b", "--drafter", "solospec")))
+        self.assertIn("Do NOT pair self-draft with CPU-spilled MoE", hit[0]["message"])
+        self.assertNotIn("SELFDRAFT_CPU_SPILLED_MOE", codes(plan("--profile", "moe-35b-a3b", "--drafter", "selfdraft")))
+        self.assertNotIn("SELFDRAFT_CPU_SPILLED_MOE", codes(plan("--profile", "hybrid-27b", "--drafter", "selfdraft")))
 
 
 class Sizing(unittest.TestCase):
@@ -313,7 +313,7 @@ class JsonAndCommands(unittest.TestCase):
     )
 
     def test_cli_json_schema_and_determinism(self):
-        args = ("--json", "--profile", "moe-95b-a7b", "--drafter", "solospec")
+        args = ("--json", "--profile", "moe-95b-a7b", "--drafter", "selfdraft")
         a, b = run_cli(*args), run_cli(*args)
         self.assertEqual((a.returncode, a.stderr), (0, ""))
         self.assertEqual(a.stdout, b.stdout)

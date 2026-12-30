@@ -61,7 +61,7 @@ Tell the user the status, the preset or bpw, the file size, the largest VRAM ite
 | `OOM_REFUSAL` | Show `suggestions` with their resulting bpw, let the user choose, plan again |
 
 - Keep SJ-KVaRN 4/4 unless context is short. 5/4 needs a runtime build that supports it. Follow the calculator's warning.
-- Never pair SoloSpec with CPU-spilled MoE.
+- Never pair self-draft with CPU-spilled MoE.
 
 ### 5. Choose the calibration method and text
 

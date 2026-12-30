@@ -138,7 +138,7 @@ DRAFTER_PROFILES: dict[str, DrafterProfile] = {
     "none": DrafterProfile(0, (0, 0), 0, "", "No speculative decoding"),
     "mtp": DrafterProfile(420, (350, 450), 1, "--spec-type draft-mtp", "Built-in MTP head or Compact Partial MoE Drafter"),
     "dflash2": DrafterProfile(2300, (1843, 2867), 2, "-md dflash2.gguf --spec-type draft-dflash2", "External DFlash-2 draft model plus draft KV that grows with context"),
-    "solospec": DrafterProfile(500, (225, 770), 0, "", "SoloSpec LoRA self-drafting, no extra KV; never use with CPU-spilled MoE experts"),
+    "selfdraft": DrafterProfile(500, (225, 770), 0, "", "LoRA self-drafting, no extra KV; never use with CPU-spilled MoE experts"),
 }
 
 
@@ -1082,12 +1082,12 @@ def run_plan(req: PlanRequest, explore: bool = True) -> dict:
     elif status == STATUS_TIGHT:
         notes.warn("TIGHT_FIT", "medium", f"Tight fit at {bpw:.2f} bpw. Check the quality with a scalar sketch before the full encode, or free VRAM with one of the suggestions.")
     spilled = stream is not None
-    if req.drafter == "solospec" and spilled:
-        notes.warn("SOLOSPEC_CPU_SPILLED_MOE", "high",
-                   "Do NOT pair SoloSpec with CPU-spilled MoE. Decode is limited by streaming experts over PCIe, and LoRA self-drafting adds more "
+    if req.drafter == "selfdraft" and spilled:
+        notes.warn("SELFDRAFT_CPU_SPILLED_MOE", "high",
+                   "Do NOT pair self-draft with CPU-spilled MoE. Decode is limited by streaming experts over PCIe, and LoRA self-drafting adds more "
                    "expert traffic without a net speedup. It can lower throughput. Use --drafter none or mtp.")
-    if req.drafter == "solospec":
-        notes.warn("SOLOSPEC_LAUNCH", "medium", "This tool has no verified launch flag for SoloSpec, so the serve command leaves it out. Follow the instructions shipped with the adapter.")
+    if req.drafter == "selfdraft":
+        notes.warn("SELFDRAFT_LAUNCH", "medium", "This tool has no verified launch flag for self-draft, so the serve command leaves it out. Follow the instructions shipped with the adapter.")
     if spilled and status != STATUS_OOM:
         if stream["experts_on_gpu_fraction"] < 0.10:
             notes.warn("SMALL_EXPERT_CACHE", "medium", f"The GPU holds only {stream['experts_on_gpu_fraction']:.0%} of the experts at a time, so expect many PCIe transfers.")
