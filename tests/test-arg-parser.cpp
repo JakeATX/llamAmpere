@@ -3686,8 +3686,8 @@ static void test(void) {
         printf("test-arg-parser: %s\n", cuda ? "with a CUDA GPU" : "without a CUDA GPU: F16 is the default");
         assert(kv({}) == (cuda ? "sj" : "f16"));
         assert(kv({ "-np", "4" }) == (cuda ? "sj" : "f16"));
-        assert(kv({ "-md", dft, "-np", "2" }) == (cuda ? "q8_0" : "f16"));
-        assert(kv({ "-hfd", "org/repo", "-np", "2" }, dft) == (cuda ? "q8_0" : "f16"));
+        assert(kv({ "-md", dft, "-np", "2" }) == (cuda ? "sj" : "f16"));
+        assert(kv({ "-hfd", "org/repo", "-np", "2" }, dft) == (cuda ? "sj" : "f16"));
         assert(kv({ "-hfd", "org/repo", "-np", "2" }, other) == (cuda ? "sj" : "f16"));
         setenv("LLAMA_INK_KV44", "0", 1);
         assert(kv({ "-np", "4" }) == "f16");
@@ -3696,7 +3696,7 @@ static void test(void) {
         setenv("LLAMA_INK_KV44", "1", 1); // the default without a CUDA GPU
         assert(kv({ "-hfd", "org/repo" }, dft) == "sj");
         assert(kv({ "-hfd", "org/repo", "-np", "1" }, dft) == "sj");
-        assert(kv({ "-hfd", "org/repo", "-np", "4" }, dft) == "q8_0");
+        assert(kv({ "-hfd", "org/repo", "-np", "4" }, dft) == "sj");
         assert(kv({ "-hfd", "org/repo", "-np", "4" }, other) == "sj");
         assert(kv({ "-hfd", "org/repo", "-np", "4", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4" }, dft) == "sj");
         assert(kv({ "-md", dft, "-np", "4", "-ctk", "q8_0" }) == "q8_0/f16");  // one given: the other stays as it was
@@ -3705,13 +3705,19 @@ static void test(void) {
         assert(kv({ "-np", "4" }) == "sj");
         assert(kv({ "-md", dft }) == "sj");
         assert(kv({ "-md", dft, "-np", "1" }) == "sj");
+        assert(kv({ "-md", dft, "-np", "2" }) == "sj");
+        assert(kv({ "-np", "4", "-md", dft }) == "sj");
+        assert(kv({ "-md", dft, "-np", "2", "-sm", "tensor" }) == "q8_0"); // a cache split by heads takes this drafter with one slot only
+        assert(kv({ "-hfd", "org/repo", "-np", "4", "-sm", "tensor" }, dft) == "q8_0");
+        assert(kv({ "-md", dft, "-np", "1", "-sm", "tensor" }) == "sj");
+        setenv("LLAMA_SJMTP", "0", 1); // this drafter over SJ-KVaRN switched off
         assert(kv({ "-md", dft, "-np", "2" }) == "q8_0");
-        assert(kv({ "-np", "4", "-md", dft }) == "q8_0");
-        assert(kv({ "-md", dft, "--kv-unified" }) == "q8_0");                          // four automatic slots
-        assert(kv({ "-md", dft, "-np", "2", "--slot-ctx", "8192,4096" }) == "q8_0");
-        assert(kv({ "-md", dft, "--kv-unified-per-slot", "8192" }) == "q8_0");         // four automatic slots
+        unsetenv("LLAMA_SJMTP");
+        assert(kv({ "-md", dft, "--kv-unified" }) == "sj");                          // four automatic slots
+        assert(kv({ "-md", dft, "-np", "2", "--slot-ctx", "8192,4096" }) == "sj");
+        assert(kv({ "-md", dft, "--kv-unified-per-slot", "8192" }) == "sj");         // four automatic slots
         assert(kv({ "-md", other, "-np", "4" }) == "sj");                              // a draft model with its own cache
-        assert(kv({ "-md", dft, "-np", "4", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4" }) == "sj"); // asked for: the start says why not
+        assert(kv({ "-md", dft, "-np", "4", "-ctk", "sjkvarn4", "-ctv", "sjkvarn4" }) == "sj");
         assert(kv({ "-md", dft, "-np", "4", "-ctk", "f16", "-ctv", "f16" }) == "f16");
         if (old) {
             setenv("LLAMA_INK_KV44", saved.c_str(), 1);

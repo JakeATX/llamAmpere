@@ -71,7 +71,7 @@ bool common_arch_model_matches_shape(const std::string & arch, const std::string
 // LLAMA_GEMMA4_ONE_SLOT not 0/off/false/no.
 bool common_gemma4_one_slot_default(const common_params & params);
 // the draft model reads the main model's KV cache in place (gemma4-assistant beside gemma4) and the server opens more than
-// one slot (-np, --slot-ctx, auto slots): an SJ-KVaRN cache refuses this, so the default cache is q8_0 then
+// one slot (-np, --slot-ctx, auto slots) under -sm tensor or with LLAMA_SJMTP=0: an SJ-KVaRN cache refuses this, so the default cache is q8_0 then
 bool common_drafter_shares_kv_of_slots(const common_params & params);
 // the arch row's single-slot fit target in MiB (fit_target_mib; 0 = none: the fit's own floor rule)
 int32_t common_arch_fit_target_mib(const std::string & arch);
@@ -109,12 +109,15 @@ struct common_arch_spec_default {
     std::string fit;        // --fit ("" = keep)
     bool        single_slot = false; // arch (non-preset) row: only at one slot (-np 1)
     bool        plain_only = false;  // arch row: only when no card preset is named
+    bool        single_slot_tsplit = false; // the same rule under -sm tensor only
     bool        same_shape = false;  // arch row: only when the target is the row's measured model (common_arch_model_matches_shape)
     std::string why;
 };
 bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_default & out);
 // true when the row must not run: kill switch env set to 0, or (opt-in row) not set to 1
 bool common_arch_spec_default_killed(const common_arch_spec_default & row);
+// true when the row takes one slot (single_slot, or single_slot_tsplit under -sm tensor) and the run has several
+bool common_arch_spec_default_needs_one_slot(const common_arch_spec_default & row, const common_params & params);
 // the row's drafter file beside the model: `model` first, then each of `model_alt`; "" = none of them is there
 std::string common_arch_spec_default_file(const common_arch_spec_default & row, const std::string & model_path);
 
