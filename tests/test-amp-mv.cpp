@@ -84,7 +84,7 @@ static std::vector<std::string> only;
 static bool wanted(const test_def & c) {
     bool kind = true, type = true, has_kind = false, has_type = false;
     for (const std::string & o : only) {
-        if (o == "mv" || o == "glu" || o == "layer" || o == "attn" || o == "moe" || o == "heads" || o == "sj" || o == "sjw" || o == "kvq" || o == "mlp" || o == "rows" || o == "gated" || o == "post" || o == "ple" || o == "eqkv" || o == "mla" || o == "mlaf" || o == "mlab") {
+        if (o == "mv" || o == "glu" || o == "qkv" || o == "layer" || o == "attn" || o == "moe" || o == "heads" || o == "sj" || o == "sjw" || o == "kvq" || o == "mlp" || o == "rows" || o == "gated" || o == "post" || o == "ple" || o == "eqkv" || o == "mla" || o == "mlaf" || o == "mlab") {
             has_kind = has_kind || o == c.kind;
             kind = false;
         } else {
@@ -1906,7 +1906,7 @@ int main(int argc, char ** argv) {
             ++n;
         }
         ggml_backend_free(cpu);
-        const bool ok = fclose(rf) == 0;
+        const bool ok = fclose(rf) == 0 && n > 0; // 0 cases: a name on the command line that is no kind
         printf("reference of %d cases written%s\n", n, ok ? "" : " FAIL");
         return ok ? 0 : 1;
     }
