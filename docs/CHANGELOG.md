@@ -2,6 +2,15 @@
 
 The "What's new" sections of earlier releases, moved here from the README as they were written. The newest release is in the [README](../README.md) and [WHATS_NEW.md](../WHATS_NEW.md); full notes for each version are on the [releases page](https://github.com/JakeATX/llamAmpere/releases).
 
+## What's new in v0.9.6.2
+
+Bug fix for **Muse Glimmer 1.5 30B on two cards** with `-sm tensor`. Without `-sm tensor` nothing changes for you.
+
+- **Glimmer 5.0 bpw with `-sm tensor`:** replies failed with "the model produced non-finite logits", or came out as garbage at temperature 0. One tensor type was cut in the wrong place when the file was split over two cards. Present since `v0.9.5`.
+- **Glimmer INT4-Q4_K with `-sm tensor`:** the server stopped while loading the model. Present since `v0.9.6`.
+- **Files in formats that can't be split by tensor** now stop with a clear message before loading and point to `-sm layer`.
+- **Wrong hint in three messages:** `v0.9.6.1` suggested `--no-mmap`, which the server doesn't accept. The messages now name the right option, `--load-mode none`.
+
 ## What's new in v0.9.6 & v0.9.6.1
 
 - **Unified `2.5 / 3.0 / 3.5`-bit `IH4_ALT` Codecs:** Unified `IH4_ALT` trellis layouts (`91.5%` / `91.5%` / `90.9%` of math ceiling, `-29 W` to `-49 W` power headroom on RTX 3090) with fast shared-memory activation verify kernels (`bench_aitvl` `AIT25V2` FP32 scale init fixed).
