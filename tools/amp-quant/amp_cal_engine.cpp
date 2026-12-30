@@ -2742,7 +2742,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v10");
+    s.update_str("amp-autocal-v11");
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");

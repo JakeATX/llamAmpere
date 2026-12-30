@@ -1395,7 +1395,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         }
         llama_free(lctx_e);
         if (!hstore.flush_write(&err)) { sum.error_msg = err; return false; }
-        man.h_in_layer = 0;
+        man.h_in_layer = hstore.use_ram ? -1 : 0; // -1: nothing on disk to resume from
         man.h_in_slot  = hstore.in_slot;
         man.h_in_bytes = hstore.bytes_written;
         printf("[llama-amp-cal] STREAM Pass 0 (EMBED) done in %.2f s (%.2f GiB)\n",
@@ -1472,6 +1472,16 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             run_from_layer = start_layer;
             printf("[llama-amp-cal] STREAM-RESUME: reusing intact hidden-state cache for layer %d (0 wasted replay!)\n", (int) start_layer);
         } else {
+            if (ckpt_on && man.h_in_layer >= 0) {
+                // the replay writes over the hidden states on disk: a kill during it must not find the old entry
+                std::string merr;
+                man.h_in_layer = -1;
+                if (!save_stream_manifest(manifest_path, man, &merr)) {
+                    llama_model_free(model);
+                    sum.error_msg = merr;
+                    return sum;
+                }
+            }
             if (!run_embed_pass()) { llama_model_free(model); return sum; }
             run_from_layer = 0;
         }
@@ -1485,6 +1495,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         StreamLayerGpuStager stager;
         std::string err;
         if (gpu_dev && !stager.stage(model, il, gpu_dev, &err)) {
+            stager.release();
             llama_model_free(model);
             sum.error_msg = err;
             return sum;
@@ -1504,6 +1515,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         lparams.cb_eval_user_data = collect_this ? &cb_ctx : nullptr;
         llama_context * lctx = llama_cal_init_layer_context(model, lparams, /*kv_layer_idx=*/il);
         if (!lctx) {
+            stager.release();
             llama_model_free(model);
             sum.error_msg = "failed creating single-layer context for layer " + std::to_string(il);
             return sum;
@@ -1522,6 +1534,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         llama_cal_set_layer_slice(lctx, LLAMA_CAL_SLICE_LAYER, il, chunk_h_out.data(), chunk_h_out.size(), &rows_written);
         if (!hstore.begin_rw(&err)) {
             llama_free(lctx);
+            stager.release();
             llama_model_free(model);
             sum.error_msg = err;
             return sum;
@@ -1537,6 +1550,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             const size_t n_in_floats = (size_t) cp.n_tokens * (size_t) n_embd;
             if (!hstore.read_f32(chunk_h_in.data(), n_in_floats, &err)) {
                 llama_free(lctx);
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;
@@ -1592,6 +1606,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
                 cb_ctx.cur_batch_out_sqrt_w = nullptr;
                 const std::string msg = cb_ctx.had_error ? cb_ctx.error_msg : ("layer " + std::to_string(il) + " decode failed");
                 llama_free(lctx);
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = msg;
                 return sum;
@@ -1601,12 +1616,14 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             const int32_t exp_rows = is_last_layer ? cp.n_outputs : cp.n_tokens;
             if (rows_written != exp_rows) {
                 llama_free(lctx);
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = "layer " + std::to_string(il) + " row mismatch: got " + std::to_string(rows_written) + " expected " + std::to_string(exp_rows);
                 return sum;
             }
             if (!hstore.append_f32(/*to_in_slot=*/false, chunk_h_out.data(), (size_t) exp_rows * (size_t) n_embd, &err)) {
                 llama_free(lctx);
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;
@@ -1615,6 +1632,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         cb_ctx.phase = CalCallbackContext::PHASE_OFF;
         if (!hstore.flush_write(&err)) {
             llama_free(lctx);
+            stager.release();
             llama_model_free(model);
             sum.error_msg = err;
             return sum;
@@ -1622,7 +1640,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         llama_free(lctx);
         const uint64_t next_h_bytes = hstore.bytes_written;
         hstore.swap();
-        man.h_in_layer = il + 1;
+        man.h_in_layer = hstore.use_ram ? -1 : il + 1;
         man.h_in_slot  = hstore.in_slot;
         man.h_in_bytes = next_h_bytes;
 
@@ -1631,12 +1649,14 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             const auto git = cb_ctx.gate_layers.find(il);
             const GateLayerAcc * gp = (git != cb_ctx.gate_layers.end()) ? &git->second : nullptr;
             if (!save_stream_layer_ckpt(lp, il, layer_gids[(size_t) il], cb_ctx, gp, &err)) {
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;
             }
             man.layer_done[(size_t) il] = 1u;
             if (!save_stream_manifest(manifest_path, man, &err)) {
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;
@@ -1653,6 +1673,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         fflush(stdout);
 
         if (collect_this && opts.stream_test_stop_after_layer >= 0 && il >= opts.stream_test_stop_after_layer) {
+            stager.release();
             llama_model_free(model);
             sum.error_msg = "stopped cleanly after layer " + std::to_string(il) + " (test hook)";
             return sum;
@@ -1665,6 +1686,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         StreamLayerGpuStager stager;
         std::string err;
         if (gpu_dev && !stager.stage(model, n_layer, gpu_dev, &err)) {
+            stager.release();
             llama_model_free(model);
             sum.error_msg = err;
             return sum;
@@ -1682,6 +1704,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         hparams.cb_eval_user_data = &cb_ctx;
         llama_context * lctx_h = llama_cal_init_layer_context(model, hparams, /*kv_layer_idx=*/-1);
         if (!lctx_h) {
+            stager.release();
             llama_model_free(model);
             sum.error_msg = "failed creating HEAD context for --stream-layers";
             return sum;
@@ -1689,6 +1712,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         llama_cal_set_layer_slice(lctx_h, LLAMA_CAL_SLICE_HEAD, n_layer, nullptr, 0, nullptr);
         if (!hstore.begin_read(&err)) {
             llama_free(lctx_h);
+            stager.release();
             llama_model_free(model);
             sum.error_msg = err;
             return sum;
@@ -1708,6 +1732,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             llama_memory_clear(llama_get_memory(lctx_h), true);
             if (!hstore.read_f32(chunk_h_in.data(), n_in_floats, &err)) {
                 llama_free(lctx_h);
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;
@@ -1751,6 +1776,7 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
                 cb_ctx.cur_batch_out_sqrt_w = nullptr;
                 const std::string msg = cb_ctx.had_error ? cb_ctx.error_msg : "HEAD slice decode failed";
                 llama_free(lctx_h);
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = msg;
                 return sum;
@@ -1764,12 +1790,14 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         if (ckpt_on) {
             const auto hp = stream_layer_ckpt_path(ckpt_dir, n_layer, n_layer);
             if (!save_stream_layer_ckpt(hp, n_layer, layer_gids[(size_t) n_layer], cb_ctx, nullptr, &err)) {
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;
             }
             man.head_done = 1u;
             if (!save_stream_manifest(manifest_path, man, &err)) {
+                stager.release();
                 llama_model_free(model);
                 sum.error_msg = err;
                 return sum;

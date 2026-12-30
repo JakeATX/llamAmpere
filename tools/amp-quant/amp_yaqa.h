@@ -374,6 +374,7 @@ struct AmpYaqaCkptState {
     std::string cfg_hex;
     int32_t     n_slices            = 0;
     int32_t     next_slice          = 0;
+    int32_t     n_layers_done       = 0; // layers in the slices before next_slice
     uint64_t    cursor              = 0;
     double      worst_rel           = 0.0;
     uint32_t    n_tensors           = 0;

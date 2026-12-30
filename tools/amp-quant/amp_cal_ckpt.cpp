@@ -1,4 +1,5 @@
 #include "amp_cal_ckpt.h"
+#include "amp_portability.h"
 
 #include <algorithm>
 #include <chrono>
@@ -449,28 +450,7 @@ AmpAsyncCkptWriter::~AmpAsyncCkptWriter() {
 }
 
 uint64_t AmpAsyncCkptWriter::avail_host_ram_bytes() {
-#if defined(__linux__)
-    FILE * f = std::fopen("/proc/meminfo", "r");
-    if (!f) return 0;
-    char line[256];
-    uint64_t kb = 0;
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-            unsigned long long v = 0;
-            if (std::sscanf(line + 13, "%llu", &v) == 1) kb = (uint64_t) v;
-            break;
-        }
-    }
-    std::fclose(f);
-    return kb * 1024ull;
-#elif defined(_WIN32)
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof(ms);
-    if (GlobalMemoryStatusEx(&ms)) return (uint64_t) ms.ullAvailPhys;
-    return 0;
-#else
-    return 0;
-#endif
+    return get_available_host_ram_bytes(); // knows cgroup limits
 }
 
 bool AmpAsyncCkptWriter::can_snapshot_async(uint64_t payload_bytes, uint64_t min_headroom_bytes) {
