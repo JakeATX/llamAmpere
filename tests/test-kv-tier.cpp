@@ -4442,7 +4442,8 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
                 /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
                 llama_kv_tier_ceiling_kind::auto_soft));
         int64_t room = 0;
-        rt.set_draft_room([&](ggml_backend_device * dev) { return dev == p.dev ? room : 0; });
+        int64_t seen_late = -1;
+        rt.set_draft_room([&](ggml_backend_device * dev, bool late) { seen_late = late; return dev == p.dev ? room : 0; });
         rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(rt.ensure_groups(192));
@@ -4456,6 +4457,7 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
         CHECK(!rt.get_entries()[0].draft_room_off);
+        CHECK(seen_late == int64_t(rt.late_cutover_on(rt.get_entries()[0])));
         CHECK(rt.reset(128));
     }
 

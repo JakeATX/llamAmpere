@@ -2173,7 +2173,7 @@ public:
 
     // Returns the bytes on a device that the draft model's prompt buffer needs beyond what is allocated now.
     // evaluate() plans the move to host memory without them.
-    void set_draft_room(std::function<int64_t(ggml_backend_device *)> fn) { draft_room_fn = std::move(fn); }
+    void set_draft_room(std::function<int64_t(ggml_backend_device *, bool late)> fn) { draft_room_fn = std::move(fn); }
 
     // B2: Called at ubatch boundaries (prepare / update) outside graph capture.
     // Returns false if physical backing for `groups_needed` could NOT be secured (caller must reject ubatch!).
@@ -2205,6 +2205,7 @@ public:
     void set_test_late_cutover(int v) { late_cutover_test_ = v; }
     // 1: caches whose cells are all read (no LSA or QSA layers, no hot ceiling); 2: every cache.
     bool late_cutover_on(const entry & e) const;
+    bool late_cutover_any() const; // one cache at least moves late
 
     // GH #237: Last batch rejection reason recorded by evaluate() / ensure_groups() (cleared at each call).
     void                      clear_last_reject() { last_reject_code_ = LLAMA_KV_TIER_REJECT_NONE; last_reject_msg_.clear(); }
@@ -2227,7 +2228,7 @@ private:
     }
 
     std::vector<entry>        entries;
-    std::function<int64_t(ggml_backend_device *)> draft_room_fn;
+    std::function<int64_t(ggml_backend_device *, bool)> draft_room_fn; // late: for layers that move late (late_cutover_on)
     int64_t                   host_avail_override_ = INT64_MIN;
     int64_t                   free_vram_override_  = INT64_MIN;
     int                       late_cutover_test_   = -1;

@@ -1167,7 +1167,8 @@ bool llama_kv_tier_runtime::evaluate(
         // Memory the draft model's prompt buffer takes after this call: the move to host memory and the size of the hot part
         // are planned without it, or the next prompt finds no room for that buffer.
         const int64_t dfree_all = int64_t(dfree);
-        const int64_t draft_room = e.draft_room_off || !draft_room_fn ? 0 : std::max<int64_t>(0, std::min(draft_room_fn(e.dev), dfree_all));
+        const int64_t draft_room = e.draft_room_off || !draft_room_fn ? 0 :
+                std::max<int64_t>(0, std::min(draft_room_fn(e.dev, late_cutover_on(e)), dfree_all));
         const int64_t kv_cap_now = kv_size_cells > 0
                 ? kv_size_cells
                 : (int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)));
@@ -1911,6 +1912,10 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
 bool llama_kv_tier_runtime::late_cutover_on(const entry & e) const {
     const int mode = late_cutover_test_ >= 0 ? late_cutover_test_ : llama_kv_tier_cfg().late_cutover;
     return mode >= 2 || (mode == 1 && !e.lsa_active && !e.has_hot_ceiling);
+}
+
+bool llama_kv_tier_runtime::late_cutover_any() const {
+    return std::any_of(entries.begin(), entries.end(), [this](const entry & e) { return late_cutover_on(e); });
 }
 
 void llama_kv_tier_runtime::set_test_overrides(
