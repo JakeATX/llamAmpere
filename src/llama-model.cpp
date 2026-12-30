@@ -38,6 +38,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-aitvl.h"
 #include "ggml-nano-q8mv.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-backend-moe-cache.h"
@@ -4676,6 +4677,36 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     hydra_setup(); // HYDRA: after the tensor list exists (the auto picker sizes layers), before any buffer is allocated (the split-state callback reads the policy)
+
+    // -sm tensor: the AITxV weights hold one code stream per row (or per ring) and one set of row scales behind it, so they
+    // cannot be cut along the row. Say so before the file is read.
+    if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        for (const auto & [name, t] : tensors_by_name) {
+            if (!ggml_is_aitvl(t->type) || t->buffer != nullptr) {
+                continue;
+            }
+            const auto it = std::find_if(ml.ctx_map.begin(), ml.ctx_map.end(), [&](const auto & e) {
+                return ggml_get_tensor(e.second.get(), name.c_str()) == t;
+            });
+            ggml_backend_dev_t dev = it == ml.ctx_map.end() ? nullptr : ggml_backend_buft_get_device(it->first.buft);
+            if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+                continue;
+            }
+            const ggml_backend_meta_split_state ss = llama_meta_device_get_split_state(t, &get_split_state_ud);
+            size_t n_parts = 0; // devices with a part of the row; one that holds the whole row is fine
+            for (size_t j = 0; ss.axis == GGML_BACKEND_SPLIT_AXIS_0 && j < get_split_state_ud.n_devices; j++) {
+                bool part = false;
+                for (size_t is = 0; is < ss.n_segments; is++) {
+                    part = part || ss.ne[is*get_split_state_ud.n_devices + j] != 0;
+                }
+                n_parts += part;
+            }
+            if (n_parts > 1) {
+                throw std::runtime_error(format("tensor '%s' (%s) cannot be split over several devices with -sm tensor; use -sm layer",
+                        name.c_str(), ggml_type_name(t->type)));
+            }
+        }
+    }
 
     load_prec_policy(ml);
 
