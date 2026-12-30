@@ -1,5 +1,6 @@
 import random
 import struct
+import time
 
 import pytest
 from utils import *
@@ -165,7 +166,11 @@ def test_slot_file_of_another_server(make, saved, own, name, tmp_path):
     # an older version's file: restored, with a warning
     (tmp_path / "chat.bin..id").unlink()
     assert action(server, "restore").status_code == 200
-    assert "not checked that the slot file belongs to this model" in (tmp_path / "server.log").read_text(errors="replace")
+    for _ in range(100):  # the log is written by a thread of its own, the line can come after the reply
+        if "not checked that the slot file belongs to this model" in (tmp_path / "server.log").read_text(errors="replace"):
+            return
+        time.sleep(0.05)
+    assert False, "no warning in the log"
 
 
 def test_slot_file_of_another_model(make, tmp_path):
