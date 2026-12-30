@@ -5387,6 +5387,45 @@ static void test_cuda_pair128_lifecycle_and_lsa_prefetch(const cuda_tier_procs &
     printf("    PASS: test_cuda_pair128_lifecycle_and_lsa_prefetch\n");
 }
 
+// llama_kv_tier_runtime::ub_headroom_bytes() on a made-up device, without a card: its values are compared with the free memory of the
+// whole card, so with LLAMA_FIT_CACHE_MARGIN they have to hold the bytes for the driver as well, once, and a zero stays a zero.
+static void test_margin_in_ub_headroom() {
+    printf("[UB] prompt batch headroom: the bytes for the driver are in it with the margin on\n");
+    ggml_backend_device dev{};
+    dev.iface.get_name        = [](ggml_backend_dev_t) -> const char * { return "MOCK_GPU"; };
+    dev.iface.get_description = dev.iface.get_name;
+    dev.iface.get_type        = [](ggml_backend_dev_t) -> enum ggml_backend_dev_type { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+    dev.iface.get_memory      = [](ggml_backend_dev_t, size_t * free, size_t * total) { *free = size_t(16 * GiB); *total = size_t(24 * GiB); };
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64);
+    CHECK(buf != nullptr);
+    if (!buf) {
+        return;
+    }
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_qsa(/*heads=*/2, /*record_stride=*/128 * 1024);
+    for (const int64_t keep_free : { 0, 3072 })  // --fit-target
+    for (const bool    ceiling : { false, true }) { // --kv-gpu-tokens below the context: no cache has to stay whole on the card
+        llama_kv_tier_set_keep_free(&dev, size_t(keep_free * MiB));
+        size_t full[2] = {}, least[2] = {};
+        for (int on = 0; on < 2; on++) {
+            llama_kv_tier_set_test_margin(on);
+            llama_kv_tier_runtime rt;
+            CHECK(rt.attach(&dev, buf, spec, /*n_layers=*/8, /*total_records=*/1024, /*initial_groups=*/0, ceiling ? 64 * 128 : 0, ceiling));
+            bool s1 = false;
+            CHECK(rt.ub_headroom_bytes(&dev, 128, 4096, 0, 40, 60, &full[on], &least[on], &s1));
+            CHECK(s1);
+        }
+        printf("  --fit-target %lld MiB, ceiling %d: whole cache %.1f and %.1f MiB, least %.1f and %.1f MiB\n", (long long) keep_free, ceiling,
+                double(full[0]) / MiB, double(full[1]) / MiB, double(least[0]) / MiB, double(least[1]) / MiB);
+        CHECK(least[0] >= size_t(std::max<int64_t>(keep_free, 1) * MiB));
+        CHECK(least[1] == least[0] + size_t(LLAMA_LATE_DRIVER_BYTES));
+        CHECK((full[0] == 0) == ceiling);
+        CHECK(full[1] == (ceiling ? 0 : full[0] + size_t(LLAMA_LATE_DRIVER_BYTES)));
+    }
+    llama_kv_tier_set_test_margin(-1);
+    llama_kv_tier_set_keep_free(nullptr, 0);
+    ggml_backend_buffer_free(buf);
+}
+
 int main() {
     test_setenv("LLAMA_KV_TIER_HEADLESS", "0"); // the numbers below hold for a card with a screen, also on a machine without one
     test_meta_plan_matches_reserve();
@@ -5399,6 +5438,7 @@ int main() {
     test_stage2_quanta_stage3_protect_and_reset();
     test_default_on_and_qsa_floor();
     test_ub_headroom_and_stage1_priority();
+    test_margin_in_ub_headroom();
     test_late_cutover_policy();
     test_issue230_headless_and_explicit_full_gpu_kv();
     test_gh233_win_ram_floor_and_soft_ceiling();
