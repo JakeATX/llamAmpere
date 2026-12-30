@@ -59,6 +59,9 @@ def fetch_rows(dataset, config, split, offset, length, retries=5):
             time.sleep(2.0 * (a + 1))
 
 
+EVAL_EXT = (".txt", ".md", ".jsonl", ".json", ".py", ".cpp", ".c", ".h", ".rs", ".ts", ".js")
+
+
 class EvalGuard:
     def __init__(self, dirs):
         self.hashes = set()
@@ -66,9 +69,12 @@ class EvalGuard:
         for d in dirs:
             for root, _, files in os.walk(d):
                 for f in sorted(files):
-                    if not f.endswith(".txt"):
+                    if not f.lower().endswith(EVAL_EXT):
                         continue
-                    with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
+                    fp = os.path.join(root, f)
+                    if os.path.getsize(fp) > 64 * 1024 * 1024:
+                        continue
+                    with open(fp, encoding="utf-8", errors="replace") as fh:
                         t = norm_ws(fh.read())
                     self.files += 1
                     for i in range(0, max(0, len(t) - SHINGLE + 1)):
