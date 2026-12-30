@@ -71,7 +71,7 @@ bool common_arch_model_matches_shape(const std::string & arch, const std::string
 // LLAMA_GEMMA4_ONE_SLOT not 0/off/false/no.
 bool common_gemma4_one_slot_default(const common_params & params);
 // the draft model reads the main model's KV cache in place (gemma4-assistant beside gemma4) and the server opens more than
-// one slot (-np, --slot-ctx, auto slots) under -sm tensor: an SJ-KVaRN cache split by heads refuses this, so the default cache is q8_0 then
+// one slot (-np, --slot-ctx, auto slots) under -sm tensor or with LLAMA_SJMTP=0: an SJ-KVaRN cache refuses this, so the default cache is q8_0 then
 bool common_drafter_shares_kv_of_slots(const common_params & params);
 // the arch row's single-slot fit target in MiB (fit_target_mib; 0 = none: the fit's own floor rule)
 int32_t common_arch_fit_target_mib(const std::string & arch);

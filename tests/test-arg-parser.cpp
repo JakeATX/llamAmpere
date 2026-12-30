@@ -3381,6 +3381,9 @@ static void test(void) {
         assert(kv({ "-md", dft, "-np", "2", "-sm", "tensor" }) == "q8_0"); // a cache split by heads takes this drafter with one slot only
         assert(kv({ "-hfd", "org/repo", "-np", "4", "-sm", "tensor" }, dft) == "q8_0");
         assert(kv({ "-md", dft, "-np", "1", "-sm", "tensor" }) == "sj");
+        setenv("LLAMA_SJMTP", "0", 1); // this drafter over SJ-KVaRN switched off
+        assert(kv({ "-md", dft, "-np", "2" }) == "q8_0");
+        unsetenv("LLAMA_SJMTP");
         assert(kv({ "-md", dft, "--kv-unified" }) == "sj");                          // four automatic slots
         assert(kv({ "-md", dft, "-np", "2", "--slot-ctx", "8192,4096" }) == "sj");
         assert(kv({ "-md", dft, "--kv-unified-per-slot", "8192" }) == "sj");         // four automatic slots
