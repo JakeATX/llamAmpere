@@ -5035,6 +5035,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     }
 
     // no fit succeeded and one found no place for weights the CPU cannot run, or no room for the users: loading would only run out of memory
+    // (some ATX weight types have a GPU kernel only, so the layers that hold them cannot leave the card to make room)
     if (params.fit_params && !fit_ok) {
         for (const std::string & err : { first_fit_err, fub_first_err, std::string(common_fit_last_error()) }) {
             if (err.find("weights the CPU cannot run") != std::string::npos) {
