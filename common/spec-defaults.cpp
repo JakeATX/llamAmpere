@@ -1221,10 +1221,12 @@ bool common_speculative_apply_model_default(common_params & params) {
                 // Drafter-only Q4U: the Q4_K DFlash 2 drafter runs on the Q4U m16n8k64.s4 path (+ shared activations) when the
                 // target has no Q4_K tensor at all (5bpw S4G64 files), so only draft weights take it and p/q verification keeps
                 // the target distribution exact (draft 5.20 -> 4.19 ms/round, HOME 3090 Ti 95.6K). A Q4_K target (Meta INT4,
-                // INT4-fast) keeps it off: there it is a target change with its own KLD gate. LLAMA_GLIMMER_DRAFT_Q4U=0 or an
+                // INT4-fast) keeps it off: there it is a target change with its own KLD gate. -sm tensor cuts the drafter's
+                // weights too, which this layout was not made for: off there. LLAMA_GLIMMER_DRAFT_Q4U=0 or an
                 // explicit LLAMA_G15_Q4U_S4 wins.
                 const char * draft_q4u = "off";
                 if (std::getenv("LLAMA_G15_Q4U_S4") == nullptr && !spec_env_is_off("LLAMA_GLIMMER_DRAFT_Q4U") &&
+                        params.split_mode != LLAMA_SPLIT_MODE_TENSOR &&
                         spec_gguf_q4k_tensor_count(params.model.path) == 0 && spec_gguf_q4k_tensor_count(spec.draft.mparams.path) > 0) {
                     spec_setenv_if_unset("LLAMA_G15_Q4U_S4", "1");
                     spec_setenv_if_unset("LLAMA_G15_Q4U_S4_ACT_SHARE", "1");
