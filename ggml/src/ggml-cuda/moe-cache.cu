@@ -837,6 +837,11 @@ struct moe_cache_slot {
     uint32_t warm_uses = 0;
     bool staging = false;
     moe_cache_slot_state state = moe_cache_slot_state::free;
+    // O(1) uses-bucketed evictor intrusive links (orthogonal to lru_head/lru_tail).
+    int evict_prev = -1;
+    int evict_next = -1;
+    int8_t evict_bucket = -1;
+    uint64_t lru_seq = 0;
     // GGML_MOE_CACHE_DET: scope serial of the plan that queued this fill (a same-scope fill is never a hit).
     uint64_t det_scope = 0;
     uint64_t det_serial = 0;   // GGML_MOE_CACHE_DET: enqueue order, used to publish deferred fills in a fixed order
@@ -965,6 +970,13 @@ struct moe_cache_pool {
     std::unordered_map<moe_cache_key, int, moe_cache_key_hash> map;
     int lru_head = -1;
     int lru_tail = -1;
+    // O(1) uses-bucketed victim index (16 buckets: uses 0..14 and >=15) for O(1) eviction.
+    static constexpr int EVICT_BUCKETS = 16;
+    uint32_t evict_mask = 0;
+    int evict_head[EVICT_BUCKETS] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    int evict_tail[EVICT_BUCKETS] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    uint64_t lru_seq_next = 1;
+    bool evict_dirty = true;
 };
 
 struct moe_cache_shape {
@@ -2075,6 +2087,181 @@ static inline bool moe_aif_v3_slot_mmv(
                 expert_stride, n_hits, act_rows, stream);
 }
 
+static inline int moe_cache_ctz32(uint32_t m) {
+#if defined(_MSC_VER)
+    unsigned long bit = 0;
+    _BitScanForward(&bit, m);
+    return (int) bit;
+#else
+    return __builtin_ctz(m);
+#endif
+}
+
+static bool moe_cache_pool_bucket_evict_on() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_MOE_CACHE_BUCKET_EVICT");
+        return e != nullptr && atoi(e) != 0; // default off
+    }();
+    return on;
+}
+
+static inline int moe_cache_evict_bucket_of(uint32_t uses) {
+    return uses < (uint32_t) (moe_cache_pool::EVICT_BUCKETS - 1) ? (int) uses : (moe_cache_pool::EVICT_BUCKETS - 1);
+}
+
+static void moe_cache_evict_unlink(moe_cache_pool & pool, int index) {
+    moe_cache_slot & slot = pool.slots[index];
+    const int b = slot.evict_bucket;
+    if (b < 0 || b >= moe_cache_pool::EVICT_BUCKETS) {
+        return;
+    }
+    if (slot.evict_prev >= 0) {
+        pool.slots[slot.evict_prev].evict_next = slot.evict_next;
+    } else {
+        pool.evict_head[b] = slot.evict_next;
+    }
+    if (slot.evict_next >= 0) {
+        pool.slots[slot.evict_next].evict_prev = slot.evict_prev;
+    } else {
+        pool.evict_tail[b] = slot.evict_prev;
+    }
+    if (pool.evict_head[b] < 0) {
+        pool.evict_mask &= ~(1u << b);
+    }
+    slot.evict_prev = -1;
+    slot.evict_next = -1;
+    slot.evict_bucket = -1;
+}
+
+static void moe_cache_evict_push_back(moe_cache_pool & pool, int index) {
+    moe_cache_slot & slot = pool.slots[index];
+    if (slot.evict_bucket >= 0) {
+        moe_cache_evict_unlink(pool, index);
+    }
+    if (slot.state != moe_cache_slot_state::valid || slot.staging) {
+        return;
+    }
+    const int b = moe_cache_evict_bucket_of(slot.uses);
+    slot.evict_prev = pool.evict_tail[b];
+    slot.evict_next = -1;
+    if (pool.evict_tail[b] >= 0) {
+        pool.slots[pool.evict_tail[b]].evict_next = index;
+    } else {
+        pool.evict_head[b] = index;
+    }
+    pool.evict_tail[b] = index;
+    slot.evict_bucket = (int8_t) b;
+    pool.evict_mask |= (1u << b);
+}
+
+static void moe_cache_evict_rebuild(moe_cache_pool & pool) {
+    pool.evict_mask = 0;
+    for (int b = 0; b < moe_cache_pool::EVICT_BUCKETS; ++b) {
+        pool.evict_head[b] = -1;
+        pool.evict_tail[b] = -1;
+    }
+    for (auto & s : pool.slots) {
+        s.evict_prev = -1;
+        s.evict_next = -1;
+        s.evict_bucket = -1;
+    }
+    for (int c = pool.lru_head; c >= 0; c = pool.slots[c].next) {
+        moe_cache_slot & s = pool.slots[c];
+        s.lru_seq = pool.lru_seq_next++;
+        if (s.state == moe_cache_slot_state::valid && !s.staging) {
+            moe_cache_evict_push_back(pool, c);
+        }
+    }
+    pool.evict_dirty = false;
+}
+
+static int moe_cache_evict_pick_hot_aware(moe_cache_pool & pool, int hot_uses) {
+    if (pool.evict_dirty) {
+        moe_cache_evict_rebuild(pool);
+    }
+    if (pool.evict_mask == 0) {
+        return -1;
+    }
+    const int cold_lim = std::min(hot_uses, moe_cache_pool::EVICT_BUCKETS - 2);
+    const uint32_t cold_mask = (cold_lim >= 0) ? (((1u << (cold_lim + 1)) - 1u) & pool.evict_mask) : 0u;
+    int best_cold = -1;
+    uint64_t best_cold_seq = UINT64_MAX;
+    uint32_t m = cold_mask;
+    while (m != 0) {
+        const int b = moe_cache_ctz32(m);
+        m &= m - 1u;
+        for (int c = pool.evict_head[b]; c >= 0; c = pool.slots[c].evict_next) {
+            const moe_cache_slot & s = pool.slots[c];
+            if (s.readers > 0 || s.staging) { continue; }
+            if (best_cold < 0 || s.lru_seq < best_cold_seq) {
+                best_cold = c;
+                best_cold_seq = s.lru_seq;
+            }
+            break;
+        }
+    }
+    if (best_cold >= 0) {
+        return best_cold;
+    }
+    // Fallback: inspect remaining buckets (or all buckets if hot_uses >= EVICT_BUCKETS - 1).
+    int best_any = -1;
+    uint64_t best_any_seq = UINT64_MAX;
+    int best_hot_cold = -1;
+    uint64_t best_hot_cold_seq = UINT64_MAX;
+    m = pool.evict_mask;
+    while (m != 0) {
+        const int b = moe_cache_ctz32(m);
+        m &= m - 1u;
+        for (int c = pool.evict_head[b]; c >= 0; c = pool.slots[c].evict_next) {
+            const moe_cache_slot & s = pool.slots[c];
+            if (s.readers > 0 || s.staging) { continue; }
+            if (best_any < 0 || s.lru_seq < best_any_seq) {
+                best_any = c;
+                best_any_seq = s.lru_seq;
+            }
+            if ((int) s.uses <= hot_uses && (best_hot_cold < 0 || s.lru_seq < best_hot_cold_seq)) {
+                best_hot_cold = c;
+                best_hot_cold_seq = s.lru_seq;
+            }
+            if (b < moe_cache_pool::EVICT_BUCKETS - 1 || (int) s.uses <= hot_uses) {
+                break;
+            }
+        }
+    }
+    return best_hot_cold >= 0 ? best_hot_cold : best_any;
+}
+
+static int moe_cache_evict_pick_min_uses(moe_cache_pool & pool) {
+    if (pool.evict_dirty) {
+        moe_cache_evict_rebuild(pool);
+    }
+    uint32_t m = pool.evict_mask;
+    while (m != 0) {
+        const int b = moe_cache_ctz32(m);
+        m &= m - 1u;
+        if (b < moe_cache_pool::EVICT_BUCKETS - 1) {
+            for (int c = pool.evict_head[b]; c >= 0; c = pool.slots[c].evict_next) {
+                const moe_cache_slot & s = pool.slots[c];
+                if (s.readers == 0 && !s.staging) {
+                    return c; // exact minimum uses + oldest LRU in O(1)
+                }
+            }
+        } else {
+            int best = -1;
+            for (int c = pool.evict_head[b]; c >= 0; c = pool.slots[c].evict_next) {
+                const moe_cache_slot & s = pool.slots[c];
+                if (s.readers == 0 && !s.staging && (best < 0 || s.uses < pool.slots[best].uses)) {
+                    best = c;
+                }
+            }
+            if (best >= 0) {
+                return best;
+            }
+        }
+    }
+    return -1;
+}
+
 static void moe_cache_lru_remove(moe_cache_pool & pool, int index) {
     moe_cache_slot & slot = pool.slots[index];
     if (slot.prev >= 0) {
@@ -2089,6 +2276,7 @@ static void moe_cache_lru_remove(moe_cache_pool & pool, int index) {
     }
     slot.prev = -1;
     slot.next = -1;
+    moe_cache_evict_unlink(pool, index);
 }
 
 static void moe_cache_lru_push_back(moe_cache_pool & pool, int index) {
@@ -2101,6 +2289,10 @@ static void moe_cache_lru_push_back(moe_cache_pool & pool, int index) {
         pool.lru_head = index;
     }
     pool.lru_tail = index;
+    slot.lru_seq = pool.lru_seq_next++;
+    if (!pool.evict_dirty) {
+        moe_cache_evict_push_back(pool, index);
+    }
 }
 
 static void moe_cache_map_erase(moe_cache_pool & pool, int index) {
@@ -5244,22 +5436,26 @@ static int moe_cache_lookup_or_queue_locked(
         // Prefer the least-recently-used slot whose uses is at or below the hot
         // threshold, so a frequently-used (hot) expert stays resident.
         int candidate = -1;
-        int fallback = -1;
-        for (int c = pool.lru_head; c >= 0; c = pool.slots[c].next) {
-            moe_cache_slot & s = pool.slots[c];
-            if (s.readers > 0 || s.staging) {
-                continue;
+        if (moe_cache_pool_bucket_evict_on()) {
+            candidate = moe_cache_evict_pick_hot_aware(pool, session.config.hot_uses);
+        } else {
+            int fallback = -1;
+            for (int c = pool.lru_head; c >= 0; c = pool.slots[c].next) {
+                moe_cache_slot & s = pool.slots[c];
+                if (s.readers > 0 || s.staging) {
+                    continue;
+                }
+                if (fallback < 0) {
+                    fallback = c;
+                }
+                if ((int)s.uses <= session.config.hot_uses) {
+                    candidate = c;
+                    break;
+                }
             }
-            if (fallback < 0) {
-                fallback = c;
+            if (candidate < 0) {
+                candidate = fallback;
             }
-            if ((int)s.uses <= session.config.hot_uses) {
-                candidate = c;
-                break;
-            }
-        }
-        if (candidate < 0) {
-            candidate = fallback;
         }
         if (candidate < 0) {
             device.insert_skips++;
@@ -6718,6 +6914,7 @@ static bool moe_cache_resize_prompt_pool(moe_cache_device & device, moe_cache_po
         pool.n_slots = slots;
         pool.lru_head = head;
         pool.lru_tail = tail;
+        pool.evict_dirty = true;
         pool.covers_all_entries = false;
         for (const auto & shape : device.shapes) {
             if (shape.expert_size == pool.expert_size && shape.wtype == pool.wtype) {
@@ -6792,6 +6989,7 @@ static bool moe_cache_resize_prompt_pool(moe_cache_device & device, moe_cache_po
     pool.free_slots.swap(free_slots);
     pool.lru_head = head;
     pool.lru_tail = tail;
+    pool.evict_dirty = true;
     pool.covers_all_entries = false;
     for (const auto & shape : device.shapes) {
         if (shape.expert_size == pool.expert_size && shape.wtype == pool.wtype) {
@@ -6861,6 +7059,7 @@ static bool moe_cache_resize_pool(moe_cache_device & device, moe_cache_pool & po
     pool.free_slots.clear();
     pool.map.clear();
     pool.lru_head = pool.lru_tail = -1;
+    pool.evict_dirty = true;
     pool.covers_all_entries = false;
     if (!slots) {
         return true;
@@ -6929,6 +7128,7 @@ static bool moe_cache_resize_pool(moe_cache_device & device, moe_cache_pool & po
     pool.map.swap(map);
     pool.lru_head = retained.empty() ? -1 : 0;
     pool.lru_tail = (int)retained.size() - 1;
+    pool.evict_dirty = true;
     for (size_t i = 0; i < retained.size();) {
         size_t end = i + 1;
         while (moe_cache_host_stride(device, retained[i].key.tensor, pool.expert_size) == pool.expert_size &&
@@ -7977,10 +8177,14 @@ static int moe_prefetch_stage_slot(moe_cache_pool & pool, moe_cache_device & dev
         return -1;
     }
     int candidate = -1;
-    for (int i = pool.lru_head; i >= 0; i = pool.slots[i].next) {
-        const auto & slot = pool.slots[i];
-        if (slot.readers == 0 && !slot.staging && (candidate < 0 || slot.uses < pool.slots[candidate].uses)) {
-            candidate = i;
+    if (moe_cache_pool_bucket_evict_on()) {
+        candidate = moe_cache_evict_pick_min_uses(pool);
+    } else {
+        for (int i = pool.lru_head; i >= 0; i = pool.slots[i].next) {
+            const auto & slot = pool.slots[i];
+            if (slot.readers == 0 && !slot.staging && (candidate < 0 || slot.uses < pool.slots[candidate].uses)) {
+                candidate = i;
+            }
         }
     }
     if (candidate >= 0) {
@@ -8572,6 +8776,7 @@ static void moe_cache_device_adapt(moe_cache_session & session) {
                 slot.uses = (uint32_t)std::min<uint64_t>(UINT32_MAX, (uint64_t)slot.uses + used);
                 ranked.push_back({i, used});
             }
+            pool.evict_dirty = true; // the counts rose in place
             std::stable_sort(ranked.begin(), ranked.end(), [](const victim & a, const victim & b) {
                 return a.count < b.count;
             });
@@ -9813,6 +10018,7 @@ static std::unique_ptr<moe_cache_session> moe_cache_swap_snapshot(const moe_cach
         dst.map = src.map;
         dst.lru_head = src.lru_head;
         dst.lru_tail = src.lru_tail;
+        dst.evict_dirty = true;
         pools[source[i].get()] = cloned[i].get();
     }
     copy->device_tables = session.device_tables;

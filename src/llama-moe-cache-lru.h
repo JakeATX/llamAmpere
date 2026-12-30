@@ -12,13 +12,26 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 #include <vector>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 // Opt-in scan-resistant ARC replacement for MoE expert cache (default OFF; ClassLRU stays default).
 static inline bool llama_moe_cache_arc_enabled() {
     const char * e = getenv("LLAMA_MOE_CACHE_ARC");
     return e != nullptr && e[0] != '\0' && atoi(e) != 0;
+}
+
+// O(1) bucketed evictor (LLAMA_MOE_CACHE_BUCKET_EVICT=1, default off: linear list scans; same victim).
+static inline bool llama_moe_cache_bucket_evict_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_BUCKET_EVICT");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
 }
 
 // Bounds check for direct in-place VRAM-cache prefill reads ([PP-DIRECT]):
@@ -124,6 +137,168 @@ struct moe_cache_lru {
     const llama_moe_belady_table * belady = nullptr;
     mutable uint64_t belady_evicts = 0;
 
+    // O(1) bucketed victim index (orthogonal to head[]/tail[]/prev[]/next[]/list_of[] so all
+    // existing list invariants and external readers stay 100% preserved).
+    // Buckets:
+    //   [0 .. n_class-1]           : plain resident slots in list c (ClassLRU class c / ARC T1,T2 plain)
+    //   [n_class .. 2*n_class-1]   : prior-protected (soft/floor) resident slots in list c
+    //   EVICT_BUCKET_FREE (2*n_class): live empty slots (key_of[s] < 0)
+    static constexpr int EVICT_BUCKET_FREE = 2 * n_class;
+    static constexpr int n_evict_buckets   = 2 * n_class + 1;
+    mutable uint32_t             evict_mask      = 0;
+    mutable int32_t              evict_head[n_evict_buckets];
+    mutable int32_t              evict_tail[n_evict_buckets];
+    mutable std::vector<int32_t> evict_prev;
+    mutable std::vector<int32_t> evict_next;
+    mutable std::vector<int8_t>  evict_bucket;
+    mutable std::vector<int64_t> evict_seq;
+    mutable int64_t              evict_seq_hi    = 1;
+    mutable int64_t              evict_seq_lo    = 0;
+    mutable int32_t              evict_n_live    = -1;
+    mutable int32_t              evict_n_filled  = -1;
+    mutable uint64_t             evict_prior_sig = 0;
+
+    uint64_t evict_compute_prior_sig() const {
+        uint64_t sig = (uint64_t) (uint32_t) prior_limit;
+        sig = (sig * 1315423911ULL) ^ (uint64_t) (uint32_t) prior_class;
+        uint32_t sm_bits = 0;
+        static_assert(sizeof(sm_bits) == sizeof(prior_soft_mult), "float size");
+        std::memcpy(&sm_bits, &prior_soft_mult, sizeof(sm_bits));
+        sig = (sig * 1315423911ULL) ^ (uint64_t) sm_bits;
+        sig = (sig * 1315423911ULL) ^ (uint64_t) (arc_enabled ? 1u : 0u);
+        sig = (sig * 1315423911ULL) ^ (uint64_t) prior_rank.size();
+        return sig ? sig : 1ULL;
+    }
+
+    int evict_bucket_for_slot(int32_t s) const {
+        const int lst = list_of[s];
+        if (lst < 0 || lst >= n_class) {
+            return -1;
+        }
+        const int32_t key = key_of[s];
+        if (key < 0) {
+            return EVICT_BUCKET_FREE;
+        }
+        const bool prot = arc_enabled ? is_prior_floor(key) : (is_prior_soft(key) || is_prior_floor(key));
+        return prot ? (n_class + lst) : lst;
+    }
+
+    void evict_unlink(int32_t s) const {
+        const int b = evict_bucket[s];
+        if (b < 0) {
+            return;
+        }
+        const int32_t p = evict_prev[s];
+        const int32_t n = evict_next[s];
+        if (p >= 0) {
+            evict_next[p] = n;
+        } else {
+            evict_head[b] = n;
+        }
+        if (n >= 0) {
+            evict_prev[n] = p;
+        } else {
+            evict_tail[b] = p;
+        }
+        if (evict_head[b] < 0) {
+            evict_mask &= ~(1u << b);
+        }
+        evict_prev[s]   = -1;
+        evict_next[s]   = -1;
+        evict_bucket[s] = -1;
+        evict_n_live--;
+        if (b < EVICT_BUCKET_FREE) {
+            evict_n_filled--;
+        }
+    }
+
+    void evict_link(int32_t s, int b, bool cold) const {
+        if (b < 0 || b >= n_evict_buckets) {
+            return;
+        }
+        if (cold) {
+            evict_prev[s] = -1;
+            evict_next[s] = evict_head[b];
+            if (evict_head[b] >= 0) {
+                evict_prev[evict_head[b]] = s;
+            } else {
+                evict_tail[b] = s;
+            }
+            evict_head[b] = s;
+            evict_seq[s]  = --evict_seq_lo;
+        } else {
+            evict_prev[s] = evict_tail[b];
+            evict_next[s] = -1;
+            if (evict_tail[b] >= 0) {
+                evict_next[evict_tail[b]] = s;
+            } else {
+                evict_head[b] = s;
+            }
+            evict_tail[b] = s;
+            evict_seq[s]  = ++evict_seq_hi;
+        }
+        evict_bucket[s] = (int8_t) b;
+        evict_mask |= (1u << b);
+        evict_n_live++;
+        if (b < EVICT_BUCKET_FREE) {
+            evict_n_filled++;
+        }
+    }
+
+    void evict_sync_slot(int32_t s, bool cold) const {
+        if ((int32_t) evict_bucket.size() != n_slots || evict_n_live < 0) {
+            return;
+        }
+        const int target = evict_bucket_for_slot(s);
+        if (evict_bucket[s] >= 0) {
+            evict_unlink(s);
+        }
+        if (target >= 0) {
+            evict_link(s, target, cold);
+        }
+    }
+
+    // Rebuild the secondary O(1) bucket index from the canonical head[]/next[] lists.
+    // Runs on init, prior/ARC changes, snapshot restore, or if external code mutated head[] directly.
+    void evict_rebuild() const {
+        evict_mask = 0;
+        for (int b = 0; b < n_evict_buckets; ++b) {
+            evict_head[b] = -1;
+            evict_tail[b] = -1;
+        }
+        evict_prev.assign(n_slots, -1);
+        evict_next.assign(n_slots, -1);
+        evict_bucket.assign(n_slots, -1);
+        evict_seq.assign(n_slots, 0);
+        evict_seq_hi   = 1;
+        evict_seq_lo   = 0;
+        evict_n_live   = 0;
+        evict_n_filled = 0;
+        for (int c = 0; c < n_class; ++c) {
+            for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                if (s < 0 || s >= n_slots || list_of[s] != c) {
+                    continue;
+                }
+                const int b = evict_bucket_for_slot(s);
+                if (b >= 0) {
+                    evict_link(s, b, false);
+                }
+            }
+        }
+        evict_prior_sig = evict_compute_prior_sig();
+    }
+
+    void evict_ensure_fresh() const {
+        const int32_t expected_live = std::max<int32_t>(0, n_slots - n_dead);
+        const uint64_t cur_sig = evict_compute_prior_sig();
+        if ((int32_t) evict_bucket.size() != n_slots ||
+                evict_n_live != expected_live ||
+                evict_n_filled != n_filled ||
+                evict_prior_sig != cur_sig) {
+            evict_rebuild();
+        }
+    }
+
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
         this->n_expert = n_expert;
@@ -154,6 +329,7 @@ struct moe_cache_lru {
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
         arc_reset_state((size_t) n_layer * (size_t) n_expert, n_slots);
+        evict_rebuild();
     }
 
     void arc_reset_state(size_t n_keys, int32_t slots_n) {
@@ -206,6 +382,7 @@ struct moe_cache_lru {
             }
             arc_sync_lengths_force();
         }
+        evict_rebuild();
     }
 
     // [XBYTE]/[MOE-ARC] read-only: whether expert e of layer il is resident (no LRU, CRF, clock or slot change)
@@ -298,6 +475,7 @@ struct moe_cache_lru {
         if (arc_t1_len + arc_t2_len != n_filled || arc_target > live || arc_b1_len + arc_b2_len > live) {
             arc_sync_lengths_force();
         }
+        evict_rebuild();
     }
 
     void arc_ghost_remove(int32_t key) {
@@ -403,6 +581,7 @@ struct moe_cache_lru {
             arc_ghost_remove(key_of[s]);
         }
         if (from == c && s == (cold ? head[from] : tail[from])) {
+            evict_sync_slot(s, cold);
             return;
         }
         if (prev[s] >= 0) {
@@ -426,6 +605,7 @@ struct moe_cache_lru {
             }
             head[c] = s;
             list_of[s] = (int8_t) c;
+            evict_sync_slot(s, true);
             return;
         }
         prev[s] = tail[c];
@@ -437,6 +617,7 @@ struct moe_cache_lru {
         }
         tail[c] = s;
         list_of[s] = (int8_t) c;
+        evict_sync_slot(s, false);
     }
 
     static constexpr int8_t list_pending = -2; // reserved by multi-GPU prefill fill-only before all projections finish
@@ -457,6 +638,7 @@ struct moe_cache_lru {
         prev[s]    = -1;
         next[s]    = -1;
         list_of[s] = list_pending;
+        evict_sync_slot(s, false);
         return s;
     }
 
@@ -473,6 +655,7 @@ struct moe_cache_lru {
         }
         head[0]    = s;
         list_of[s] = 0;
+        evict_sync_slot(s, true);
     }
 
     // Commit a pending empty slot once all expert projections are copied into the device banks.
@@ -646,15 +829,76 @@ struct moe_cache_lru {
 
     template <typename K>
     int32_t arc_victim_base(int32_t il, bool b2_hit, bool for_scan, K && keep) const {
+        const bool prefer_t1 = for_scan
+                ? (head[ARC_LIST_T1] >= 0)
+                : (arc_t1_len > 0 && (arc_t1_len > arc_target || (b2_hit && arc_t1_len == arc_target)));
+        const int order[2] = { prefer_t1 ? ARC_LIST_T1 : ARC_LIST_T2, prefer_t1 ? ARC_LIST_T2 : ARC_LIST_T1 };
+
+        if (llama_moe_cache_bucket_evict_enabled()) {
+            evict_ensure_fresh();
+            if (evict_mask & (1u << EVICT_BUCKET_FREE)) {
+                for (int32_t s = evict_head[EVICT_BUCKET_FREE]; s >= 0; s = evict_next[s]) {
+                    if (!is_busy(s) && !keep(s)) {
+                        return s;
+                    }
+                }
+            }
+            // Pass 1 (O(1) bucketed): inspect only plain (non-floor) ARC lists, skipping floor slots in O(1).
+            for (int pass = 0; pass < 2; ++pass) {
+                const int b  = order[pass];
+                const int fb = n_class + b;
+                const int32_t floor_head = (evict_mask & (1u << fb)) ? evict_head[fb] : -1;
+                if ((evict_mask & (1u << b)) != 0) {
+                    for (int32_t s = evict_head[b]; s >= 0; s = evict_next[s]) {
+                        const int32_t key = key_of[s];
+                        if (is_selected(il, key) || is_busy(s) || keep(s)) {
+                            continue;
+                        }
+                        if (key < 0) {
+                            return s;
+                        }
+                        if (is_prior_floor(key)) {
+                            arc_floor_saves++;
+                            continue;
+                        }
+                        if (floor_head >= 0 && evict_seq[floor_head] < evict_seq[s]) {
+                            arc_floor_saves++;
+                        }
+                        return s;
+                    }
+                }
+                if (floor_head >= 0) {
+                    arc_floor_saves++;
+                }
+            }
+            // Pass 2: every evictable slot is floor-ranked; evict lowest-priority (highest prior_rank) LRU floor slot.
+            int32_t best_s    = -1;
+            int32_t best_rank = -1;
+            for (int pass = 0; pass < 2; ++pass) {
+                const int b = n_class + order[pass];
+                if ((evict_mask & (1u << b)) == 0) {
+                    continue;
+                }
+                for (int32_t s = evict_head[b]; s >= 0; s = evict_next[s]) {
+                    const int32_t key = key_of[s];
+                    if (is_selected(il, key) || is_busy(s) || keep(s)) {
+                        continue;
+                    }
+                    const int32_t r = (key >= 0 && (size_t) key < prior_rank.size()) ? prior_rank[key] : 0;
+                    if (best_s < 0 || r > best_rank) {
+                        best_s    = s;
+                        best_rank = r;
+                    }
+                }
+            }
+            return best_s;
+        }
+
         for (int32_t s = head[ARC_LIST_FREE]; s >= 0; s = next[s]) {
             if (!is_busy(s) && !keep(s)) {
                 return s;
             }
         }
-        const bool prefer_t1 = for_scan
-                ? (head[ARC_LIST_T1] >= 0)
-                : (arc_t1_len > 0 && (arc_t1_len > arc_target || (b2_hit && arc_t1_len == arc_target)));
-        const int order[2] = { prefer_t1 ? ARC_LIST_T1 : ARC_LIST_T2, prefer_t1 ? ARC_LIST_T2 : ARC_LIST_T1 };
 
         // Pass 1: strictly preserve PFPRIOR floor experts.
         for (int pass = 0; pass < 2; ++pass) {
@@ -708,6 +952,93 @@ struct moe_cache_lru {
         int32_t res = -1;
         double res_score = -1.0;
         const bool use_soft = prior_soft_mult > 1.0f && prior_limit > 0;
+        if (llama_moe_cache_bucket_evict_enabled()) {
+            evict_ensure_fresh();
+            // O(1) empty-slot check via dedicated FREE bucket.
+            if (evict_mask & (1u << EVICT_BUCKET_FREE)) {
+                for (int32_t s = evict_head[EVICT_BUCKET_FREE]; s >= 0; s = evict_next[s]) {
+                    if (!is_busy(s) && !keep(s)) {
+                        return s;
+                    }
+                }
+            }
+            // O(1) bucketed victim scan: inspect only non-empty plain/protected bucket heads.
+            const uint32_t active_classes = (evict_mask | (evict_mask >> n_class)) & ((1u << n_class) - 1u);
+            uint32_t cm = active_classes;
+            while (cm != 0) {
+#if defined(_MSC_VER)
+                unsigned long bit = 0;
+                _BitScanForward(&bit, cm);
+                const int c = (int) bit;
+#else
+                const int c = __builtin_ctz(cm);
+#endif
+                cm &= cm - 1u;
+
+                int32_t plain_s = -1;
+                if (evict_mask & (1u << c)) {
+                    for (int32_t s = evict_head[c]; s >= 0; s = evict_next[s]) {
+                        if (!is_selected(il, key_of[s]) && !is_busy(s) && !keep(s)) {
+                            plain_s = s;
+                            break;
+                        }
+                    }
+                }
+                int32_t prot_s = -1;
+                const int pb = n_class + c;
+                if (evict_mask & (1u << pb)) {
+                    for (int32_t s = evict_head[pb]; s >= 0; s = evict_next[s]) {
+                        if (!is_selected(il, key_of[s]) && !is_busy(s) && !keep(s)) {
+                            prot_s = s;
+                            break;
+                        }
+                    }
+                }
+
+                if (!use_soft) {
+                    // Exact match to combined-list head: earlier evict_seq was closer to head[c].
+                    int32_t cand = -1;
+                    if (plain_s >= 0 && prot_s >= 0) {
+                        cand = (evict_seq[plain_s] <= evict_seq[prot_s]) ? plain_s : prot_s;
+                    } else {
+                        cand = (plain_s >= 0) ? plain_s : prot_s;
+                    }
+                    if (cand >= 0) {
+                        const int32_t key = key_of[cand];
+                        const int64_t age = clock[key_layer(key)] - last_use[key];
+                        const double score = std::ldexp((double) age, -c);
+                        if (score > res_score) {
+                            res       = cand;
+                            res_score = score;
+                        }
+                    }
+                } else {
+                    // Exact match to soft-decay dual scan: evaluate plain head and soft head in O(1)
+                    // in exact list-encounter order (earlier evict_seq first) to preserve strict tie-breaks.
+                    int32_t pair_s[2] = { plain_s, prot_s };
+                    if (plain_s >= 0 && prot_s >= 0 && evict_seq[prot_s] < evict_seq[plain_s]) {
+                        pair_s[0] = prot_s;
+                        pair_s[1] = plain_s;
+                    }
+                    for (int idx = 0; idx < 2; ++idx) {
+                        const int32_t s = pair_s[idx];
+                        if (s < 0) {
+                            continue;
+                        }
+                        const int32_t key   = key_of[s];
+                        const bool    soft  = is_prior_soft(key);
+                        const int64_t age   = clock[key_layer(key)] - last_use[key];
+                        const double  base  = std::ldexp((double) age, -c);
+                        const double  score = soft ? (base / (double) prior_soft_mult) : base;
+                        if (score > res_score) {
+                            res       = s;
+                            res_score = score;
+                        }
+                    }
+                }
+            }
+            return res;
+        }
         for (int c = 0; c < n_class; ++c) {
             if (!use_soft) {
                 for (int32_t s = head[c]; s >= 0; s = next[s]) {
@@ -1381,6 +1712,7 @@ struct moe_cache_lru {
             arc_ghost_next   = snap.arc_ghost_next;
             arc_is_scan_slot = snap.arc_is_scan_slot;
         }
+        evict_rebuild();
     }
 
     // fork (NANO-EXACT-PF B5/Blocker #7, Section 9): execution-only verify planner (zero heap allocs).
