@@ -2,8 +2,8 @@
 
 // Lightweight slab arena, pinned async D2H staging, and GPU elementwise backward kernels
 // for KL polish Pass B (tools/amp-quant/amp_polish_elem_cuda.cu).
-// All CUDA entry points return false cleanly when built without CUDA, disabled via
-// AMP_POLISH_ELEM_CUDA=0, or on invalid inputs, so callers fall back seamlessly to CPU.
+// All CUDA entry points return false cleanly when built without CUDA, without
+// AMP_POLISH_ELEM_CUDA=1, or on invalid inputs, so callers fall back seamlessly to CPU.
 
 #include <algorithm>
 #include <cmath>

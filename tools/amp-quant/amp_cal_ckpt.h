@@ -93,7 +93,7 @@ bool ckpt_read_header(const std::string & path, CkptHeader & h, uint64_t * blob_
 // When host RAM headroom allows (free RAM >= payload + 8 GiB, or caller overrides max_snapshot_bytes),
 // copies live accumulator spans into a reusable staging buffer and flushes to disk on a dedicated
 // background thread via atomic ckpt_write(). Falls back cleanly to synchronous ckpt_write() if RAM is
-// tight or AMP_CAL_ASYNC_CKPT=0.
+// tight or AMP_CAL_ASYNC_CKPT=0. The calibration uses it only with AMP_CAL_ASYNC_CKPT=1.
 struct AmpAsyncCkptResult {
     bool        submitted_async = false;
     bool        ok              = true;

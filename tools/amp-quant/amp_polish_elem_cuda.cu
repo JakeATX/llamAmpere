@@ -241,7 +241,7 @@ static PolishElemScratch g_scratch;
 bool amp_polish_cuda_elem_enabled() {
     static const bool on = []() {
         const char * e = std::getenv("AMP_POLISH_ELEM_CUDA");
-        return !(e && std::strcmp(e, "0") == 0);
+        return e && std::strcmp(e, "1") == 0; // off until files made with it are measured: other rounding than on the CPU
     }();
     return on;
 }
@@ -249,7 +249,7 @@ bool amp_polish_cuda_elem_enabled() {
 bool amp_polish_cuda_pinned_d2h(const void * dev_src, void * host_dst, size_t n_bytes) {
     static const bool on = []() {
         const char * e = std::getenv("AMP_POLISH_PINNED_D2H");
-        return !(e && std::strcmp(e, "0") == 0);
+        return e && std::strcmp(e, "1") == 0; // off until measured
     }();
     if (!on || !dev_src || !host_dst || n_bytes == 0 || n_bytes > (256ULL << 20)) return false;
     std::lock_guard<std::mutex> lk(g_scratch.mu);

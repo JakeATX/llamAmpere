@@ -4780,7 +4780,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         std::vector<CkptSpan> sp;
         for (const auto & m : ckpt_spans()) sp.push_back({ m.p, m.bytes });
-        const bool allow_async = (phase < 3u) && (die_after == 0);
+        const char * async_env = std::getenv("AMP_CAL_ASYNC_CKPT"); // 1 = written by a thread of its own; off until measured
+        const bool allow_async = async_env && std::strcmp(async_env, "1") == 0 && (phase < 3u) && (die_after == 0);
         AmpAsyncCkptResult r_prev, r_sync;
         const bool ok = async_ckpt.submit(ckpt_path, h, sp, /*no_replace=*/!ckpt_owned, allow_async, &r_prev, &r_sync);
         if (r_prev.submitted_async) {
