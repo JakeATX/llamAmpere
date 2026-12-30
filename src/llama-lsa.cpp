@@ -2498,6 +2498,8 @@ void llama_lsa_set_mean_inputs(ggml_tensor * u_blk, ggml_tensor * u_rblk, ggml_t
                         "block start; compensation off until a sequence restarts at position 0\n", __func__, (long long) p0,
                         (long long) std::max<int64_t>(lo, 0), (long long) s.ring_hi);
             }
+        } else {
+            s.ring_lo = lo; // a rewind inside the ring lowers ring_hi, but the rows below lo stay overwritten
         }
         s.ring_hi  = p1;
         s.ring_seq = seq;
