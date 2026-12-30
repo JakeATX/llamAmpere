@@ -1024,6 +1024,155 @@ static void lsa_ckpt_env(const char * dir, uint32_t d_kv) {
     }
 }
 
+// Two users, one index (no LLAMA_LSA_MULTI): the index holds the user who started last at position 0. What each change outside
+// the graph does to it: a whole chat copied into the owner's slot, a cut of the owner's chat, a cut of the other chat, and a
+// step of the other user. An index that stays valid must hold the rows of the cells that are there; replies are compared with
+// a chat that was read from the start and with a dense one
+static void lsa_two_users_case(llama_model * model, bool means) {
+    const sj_cfg cfg = { "4/4 two users, one index", 4, 4, GGML_TYPE_F32 };
+    const auto index = [](llama_context * c, int64_t n, int & valid) {
+        const llama_kv_cache * kv = cache_of(c);
+        llama_lsa_ctx_scope scope(kv);
+        std::vector<uint8_t> out;
+        valid = 0;
+        for (const ggml_tensor * k : kv->lsa_k_tensors()) {
+            llama_lsa_idx_slot slot;
+            require(llama_lsa_idx_get(k, 16, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer), &slot, kv->get_size(), 1), "index of a layer");
+            if (slot.valid) {
+                ++valid;
+                const auto rows = tget(slot.t, 0, n*slot.t->nb[1]);
+                out.insert(out.end(), rows.begin(), rows.end());
+            }
+        }
+        return out;
+    };
+    const auto n_valid = [&](llama_context * c) { int v; index(c, 0, v); return v; };
+    const auto block_means = [](llama_context * c, int64_t b0, int64_t b1, int & valid) { // raw, of the layers that have valid ones
+        const llama_kv_cache * kv = cache_of(c);
+        llama_lsa_ctx_scope scope(kv);
+        std::vector<uint8_t> out;
+        valid = 0;
+        for (const ggml_tensor * k : kv->lsa_k_tensors()) {
+            ggml_tensor * m[2] = {}, * ring[2] = {};
+            bool ok = false;
+            uint64_t epoch = 0;
+            require(llama_lsa_mean_get(k, k->ne[0], k->ne[0], kv->get_size()/128, ggml_backend_buffer_get_type((k->view_src ? k->view_src : k)->buffer),
+                        &m[0], &m[1], &ok, &epoch, llama_lsa_cfg().ring_rows, &ring[0], &ring[1], false), "means of a layer");
+            valid += ok;
+            for (const ggml_tensor * t : m) {
+                const auto raw = ok ? tget(t, b0*t->nb[1], (b1 - b0)*t->nb[1]) : std::vector<uint8_t>();
+                out.insert(out.end(), raw.begin(), raw.end());
+            }
+        }
+        return out;
+    };
+    const auto dist = [](const std::vector<std::vector<float>> & a, const std::vector<std::vector<float>> & b) { // relative, worst step
+        double worst = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            double d = 0.0, n = 0.0;
+            for (size_t j = 0; j < a[i].size(); ++j) { d += (double) (a[i][j] - b[i][j])*(a[i][j] - b[i][j]); n += (double) a[i][j]*a[i][j]; }
+            worst = std::max(worst, std::sqrt(d/std::max(n, 1e-30)));
+        }
+        return worst;
+    };
+    const auto reply = [](llama_context * c, llama_pos p, int salt, llama_seq_id seq) {
+        std::vector<std::vector<float>> out;
+        for (int i = 0; i < 24; ++i) { const int w = 1 + (i*5) % 8; out.push_back(decode(c, p, p + w, w, salt, seq)); p += w; }
+        return out;
+    };
+    const auto cut = [](llama_context * c, llama_seq_id seq, llama_pos p) { require(llama_memory_seq_rm(llama_get_memory(c), seq, p, -1), "cut"); };
+    const auto two = [&](llama_seq_id first, llama_pos n) { // both chats, the owner of the index is the other one
+        llama_context_ptr c(make_ctx(model, cfg, 2));
+        require(c != nullptr, "context");
+        decode(c.get(), 0, n, 128, 10*first, first);
+        decode(c.get(), 0, n, 128, 10*(1 - first), 1 - first);
+        return c;
+    };
+    const auto dense_from = [&](llama_context * c, llama_seq_id seq) { // the index goes, the cells stay
+        const auto b = seq_state(c, LLAMA_STATE_SEQ_FLAGS_SJ_EXACT, seq);
+        require(llama_state_seq_set_data_ext(c, b.data(), b.size(), seq, LLAMA_STATE_SEQ_FLAGS_SJ_EXACT) == b.size() && n_valid(c) == 0, "dense reference");
+    };
+    int bad = 0;
+    const auto check = [&](bool ok, const std::string & what) { printf("  %s: %s\n", ok ? "ok" : "WRONG", what.c_str()); bad += !ok; };
+    const std::string kind = means ? "block means" : "no block means";
+    const llama_pos n = 1100; // the ring holds 896 rows, about 768 cells are sealed
+    int v = 0;
+
+    for (const llama_seq_id own : { 0, 1 }) { // the slot that owns the index
+        const llama_seq_id oth = 1 - own;
+        const char * only = getenv("SJ_TEST_CASE"); // debugging: 0 or 1
+        if (only != nullptr && atoi(only) != own) { continue; }
+        const std::string who = "owner in slot " + std::to_string(own) + ", " + kind + ": ";
+
+        // the chat of the other slot is copied over the owner's
+        for (const bool update : { true, false }) {
+            auto ctx = two(oth, n), ref = two(oth, n), dense = two(oth, n);
+            const int on = n_valid(ctx.get());
+            require(on == (int) n_layer, "the owner has an index");
+            for (auto * c : { ctx.get(), dense.get() }) { llama_memory_seq_cp(llama_get_memory(c), oth, own, -1, -1); }
+            const int queued = n_valid(ctx.get());
+            if (update) { require(llama_memory_update(ctx.get()), "copy done"); }
+            const int after = n_valid(ctx.get());
+            require(llama_memory_update(dense.get()), "copy done");
+            dense_from(dense.get(), own);
+            llama_memory_clear(llama_get_memory(ref.get()), true);
+            decode(ref.get(), 0, n, 128, 10*oth, own); // the same text, read from the start
+            const auto got = reply(ctx.get(), n, 7, own), want = reply(ref.get(), n, 7, own), dns = reply(dense.get(), n, 7, own);
+            const auto rows = index(ctx.get(), n, v);
+            int r = 0;
+            const bool same_rows = v == 0 || rows == index(ref.get(), n, r);
+            printf("%scopy%s: index layers valid %d, copy queued %d, before the reply %d, after it %d; logits off by %.6f from a new chat, %.6f from dense (dense from new %.6f)\n",
+                    who.c_str(), update ? "" : " without an update call", on, queued, after, v, dist(want, got), dist(dns, got), dist(want, dns));
+            check(same_rows && (dist(dns, got) == 0.0 || dist(want, got) == 0.0), "copy into the owner's slot: the reply uses no rows of the old chat");
+        }
+
+        // the owner's chat goes back below the sealed cells: into a block, to an edge that is no multiple of 256, and further than the ring reaches.
+        // An index or block means that stay valid must be those of the cells that stayed; the rest is written again by the reply
+        for (const auto & [from, where] : { std::pair<llama_pos, int>{ 1400, 0 }, { 1700, 1 }, { 2300, 2 } }) {
+            auto ctx = two(oth, from), dense = two(oth, from);
+            const uint32_t B = cache_of(ctx.get())->get_sj_kvarn_sealed_end(own); // 128 + n*128 cells
+            const llama_pos to = where == 2 ? 1152 : where == 1 ? (llama_pos) (B % 256 == 0 ? B - 128 : B - 256) : (llama_pos) B - 100;
+            const int64_t blk = to/128;
+            int m0 = 0, m1 = 0;
+            const auto rows0 = index(ctx.get(), to, v);
+            const auto means0 = means ? block_means(ctx.get(), 0, blk, m0) : std::vector<uint8_t>();
+            require(B > (uint32_t) to && to > 256 + 256 + 128, "the cut is below the sealed cells, and attention there is sparse");
+            for (auto * c : { ctx.get(), dense.get() }) { cut(c, own, to); }
+            const int after = n_valid(ctx.get());
+            dense_from(dense.get(), own);
+            const auto got = reply(ctx.get(), to, 7, own), dns = reply(dense.get(), to, 7, own);
+            const auto rows1 = index(ctx.get(), to, v);
+            const auto means1 = means ? block_means(ctx.get(), 0, blk, m1) : std::vector<uint8_t>();
+            printf("%scut from %d to %d (sealed to %u): index layers valid after it %d, after the reply %d; means valid %d, after the reply %d; logits off by %.6f from dense\n",
+                    who.c_str(), (int) from, (int) to, B, after, v, m0, m1, dist(dns, got));
+            check(v == 0 || rows1 == rows0, "cut of the owner's chat: the index rows below the cut are right");
+            check(m1 == 0 || means1 == means0, "cut of the owner's chat: the block means below the cut are right");
+            check(m1 == 0 || to % 128 == 0, "cut of the owner's chat: no means of a block whose first rows are gone");
+        }
+
+        // the other user's chat goes back: nothing of the owner changed
+        {
+            const llama_pos n = 1400;
+            auto ctx = two(oth, n), ref = two(oth, n);
+            cut(ctx.get(), oth, (llama_pos) cache_of(ctx.get())->get_sj_kvarn_sealed_end(oth) - 100);
+            const int after = n_valid(ctx.get());
+            const double d = dist(reply(ref.get(), n, 7, own), reply(ctx.get(), n, 7, own));
+            printf("%scut of the other chat: index layers valid %d, logits off by %.6f\n", who.c_str(), after, d);
+            // known: a cut in slot 0 drops the index of an owner in slot 1 too. The owner then runs dense, slower but not wrong
+            check(after == 0 || (after == (int) n_layer && d == 0.0), "cut of the other chat: the owner stays sparse with the same bits, or runs dense");
+        }
+        // and what a step of the other user does
+        {
+            auto ctx = two(oth, n);
+            decode(ctx.get(), n, n + 1, 1, 3, oth);
+            const int one = n_valid(ctx.get());
+            decode(ctx.get(), n, n + 1, 1, 3, own);
+            printf("%safter one token of the other user %d index layers valid, after the owner's next token %d\n", who.c_str(), one, n_valid(ctx.get()));
+        }
+    }
+    require(bad == 0, std::to_string(bad) + " checks failed");
+}
+
 // Trees are refused with sparse attention on every cache: the rows of a tree never reach the index, which stayed valid without them
 static void lsa_tree_case(llama_model * model) {
     sj_cfg plain = { "plain F16", 4, 4, GGML_TYPE_F32 };
@@ -2877,17 +3026,21 @@ int main(int argc, char ** argv) {
         setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1);
     }
     const bool lsa_window = argc > 1 && strcmp(argv[1], "--lsa-ckpt-window") == 0;
+    const bool lsa_users = argc > 1 && strncmp(argv[1], "--lsa-two-users", 15) == 0; // --lsa-two-users-means: with LLAMA_LSA_COMP=2
     const bool lsa_tree = argc > 1 && strcmp(argv[1], "--lsa-tree") == 0;
-    if (lsa_window || lsa_tree || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
+    if (lsa_window || lsa_users || lsa_tree || (argc > 1 && strcmp(argv[1], "--lsa-ckpt") == 0)) {
         int result = 0;
         setvbuf(stdout, nullptr, _IOLBF, 0);
         llama_model * m = nullptr;
         try {
             lsa_ckpt_env(argc > 2 ? argv[2] : tmp_dir, lsa_window ? 256 : 512); // before the first context: read once
             if (lsa_window) { setenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY", "1", 1); setenv("LLAMA_SJKV_GLIM_HALF", "1", 1); }
+            const bool means = lsa_users && strcmp(argv[1], "--lsa-two-users-means") == 0;
+            if (lsa_users) { unsetenv("LLAMA_LSA_CKPT_KEEP"); }
+            if (means) { setenv("LLAMA_LSA_COMP", "2", 1); setenv("LLAMA_LSA_BLOCK", "128", 1); setenv("LLAMA_LSA_RING_ROWS", "256", 1); setenv("LLAMA_LSA_MEAN_Q8", "1", 1); }
             m = lsa_window ? make_model(false, LLM_ARCH_MUSE_GLIMMER, 128) : make_model();
             require(m != nullptr, "model");
-            if (lsa_tree) { lsa_tree_case(m); } else { lsa_ckpt_case(m, lsa_window); }
+            if (lsa_users) { lsa_two_users_case(m, means); } else if (lsa_tree) { lsa_tree_case(m); } else { lsa_ckpt_case(m, lsa_window); }
         } catch (const std::exception & e) {
             fprintf(stderr, "LSA checkpoint: FAIL: %s (%s)\n", e.what(), g_last_error.c_str());
             result = 1;
