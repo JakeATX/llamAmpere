@@ -26,6 +26,7 @@ std::string common_card_preset_config_conflict(const struct common_card_preset &
 
 // for the CPU tests: these card sizes stand in for the GPUs that common_card_preset_auto would read ({} = the GPUs)
 void common_card_preset_test_gpus(const std::vector<size_t> & mib);
+const std::vector<size_t> & common_card_preset_test_gpus_get();
 
 // What the resolver knows about the launch (filled by common_card_preset_auto; a test fills it by hand).
 struct common_params;
