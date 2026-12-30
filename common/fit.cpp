@@ -215,6 +215,14 @@ size_t common_fit_preset_target(size_t total, size_t free, size_t margin) {
     return margin - std::min(margin, occupied);
 }
 
+bool common_fit_screen_line_on() {
+    static const bool on = [] {
+        const char * sw = std::getenv("LLAMA_FIT_SCREEN_LINE");
+        return sw != nullptr && std::atoi(sw) != 0 && std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr && std::getenv("LLAMA_KV_TIER_HEADLESS") == nullptr;
+    }();
+    return on;
+}
+
 size_t common_fit_vram_margin_screen(size_t total, size_t free) {
     // The server's own CUDA context is in use already, but belongs to the server: 225 to 291 MiB on RTX 3080 and 3080 Ti. The most is
     // taken off, so what others use never comes out too large and at most 66 MiB too much stays free.
@@ -2188,7 +2196,7 @@ static void common_params_fit_impl(
                     moe_placement.kv_grow = int64_t(unmapped);
                     // beside the margin and the prompt's work memory, and above the line where the running cache starts to move cells; both
                     // beside what the driver takes late
-                    moe_placement.left    = h - int64_t(LLAMA_LATE_DRIVER_BYTES) - std::max(int64_t(margins_s[id]) + COMMON_FIT_CELLS_WORK_BYTES, int64_t(llama_kv_tier_spill_line(final_memory[id].total)));
+                    moe_placement.left    = h - int64_t(LLAMA_LATE_DRIVER_BYTES) - std::max(int64_t(margins_s[id]) + COMMON_FIT_CELLS_WORK_BYTES, int64_t(llama_kv_tier_spill_line(final_memory[id].total, common_fit_screen_line_on() ? devs[id] : nullptr)));
                     moe_placement.kv_over = unmapped > 0 ? int64_t(unmapped) - (h - int64_t(margins_s[id])) : std::min<int64_t>(0, int64_t(margins_s[id]) - h);
                 }
                 full_kv_past_margin.push_back(llama_kv_tier_fit_headroom(h_pos, margins_s[id], unmapped));
@@ -2689,7 +2697,7 @@ static void common_params_fit_impl(
                 const auto & device = memory[0];
                 const size_t kv_growth = !cand_kv_tier_unmapped.empty() ? cand_kv_tier_unmapped[0] : 0;
                 if (common_fit_vram_margin_status(device.free, device.mb.total(), common_fit_moe_need(margins_s[0], kv_growth,
-                            llama_kv_tier_spill_line(device.total), rule.full_ctx)) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+                            llama_kv_tier_spill_line(device.total, common_fit_screen_line_on() && !devs.empty() ? devs[0] : nullptr), rule.full_ctx)) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
                     return COMMON_FIT_MOE_NO_ROOM;
                 }
 

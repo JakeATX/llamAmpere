@@ -1741,15 +1741,7 @@ static std::vector<ggml_backend_dev_t> common_fit_cards(const common_params & pa
 }
 
 // LLAMA_FIT_SCREEN_LINE=1 (default 0): with a screen on the card 1,024 MiB less what others (the screen) use when the server starts stay free,
-// 500 MiB at least, instead of 800 MiB. Needs LLAMA_FIT_DISPLAY_CARD. A --fit-target or LLAMA_KV_TIER_RESERVE_MIB of the user wins.
-static bool common_fit_screen_line_on() {
-    static const bool on = [] {
-        const char * sw = std::getenv("LLAMA_FIT_SCREEN_LINE");
-        return sw != nullptr && std::atoi(sw) != 0 && std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr;
-    }();
-    return on;
-}
-
+// 500 MiB at least, instead of 800 MiB. Needs LLAMA_FIT_DISPLAY_CARD. A --fit-target of the user wins.
 // The largest value of these cards; each card is read once, a later reading holds the model, too
 static size_t common_fit_screen_line(const std::vector<ggml_backend_dev_t> & cards) {
     static std::mutex mu;
@@ -1761,7 +1753,7 @@ static size_t common_fit_screen_line(const std::vector<ggml_backend_dev_t> & car
             size_t free = 0, total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
             at_start[dev] = common_fit_vram_margin_screen(total, free);
-            COM_INF("%s: a screen, %zu of %zu MiB in use at the start with the server's own part, %zu MiB stay free\n",
+            COM_INF("%s: %zu of %zu MiB in use at the start with the server's own part, %zu MiB stay free with a screen\n",
                 ggml_backend_dev_name(dev), (total - std::min(total, free)) >> 20, total >> 20, at_start[dev] >> 20);
         }
         line = std::max(line, at_start[dev]);
@@ -1782,6 +1774,7 @@ static size_t common_fit_detect_floor(const common_params & params) {
     if (!common_fit_display_card_on(std::getenv("LLAMA_FIT_DISPLAY_CARD"))) {
         return common_fit_vram_floor_detect(drm_root, session);
     }
+    const bool   by_line = common_fit_screen_line_on(); // asked before LLAMA_KV_TIER_HEADLESS is set below
     const auto   devs  = common_fit_cards(params);
     const auto   cards = common_fit_card_addresses(devs);
     size_t       floor = common_fit_vram_floor_detect(drm_root, session, cards, common_gpu_display_active);
@@ -1791,15 +1784,18 @@ static size_t common_fit_detect_floor(const common_params & params) {
         if (!all.empty() && std::getenv("LLAMA_KV_TIER_HEADLESS") == nullptr) { // the user's wins
             const bool screen = common_fit_vram_floor_detect(drm_root, session, all, common_gpu_display_active) == common_fit_vram_floor(true);
             // with the screen line the tier keeps its 500 MiB, and what a card needs beyond them comes from llama_kv_tier_set_keep_free()
-            common_set_env("LLAMA_KV_TIER_HEADLESS", screen && !common_fit_screen_line_on() ? "0" : "1");
+            common_set_env("LLAMA_KV_TIER_HEADLESS", screen && !by_line ? "0" : "1");
         }
     });
     if (!cards.empty()) {
         const bool screen = floor == common_fit_vram_floor(true);
-        if (screen && common_fit_screen_line_on() && !params.fit_params_target_explicit) {
-            floor = common_fit_screen_line(devs);
-            for (ggml_backend_dev_t dev : devs) {
-                llama_kv_tier_set_keep_free(dev, floor);
+        if (by_line) {
+            const size_t line = common_fit_screen_line(devs); // read in any case: for a second model the first one is in use, too
+            if (!params.fit_params || !params.fit_params_target_explicit) { // else the fit sets the user's values
+                floor = screen ? line : floor;
+                for (ggml_backend_dev_t dev : devs) {
+                    llama_kv_tier_set_keep_free(dev, screen ? line : 0);
+                }
             }
         }
         static std::mutex  logged_mu;
