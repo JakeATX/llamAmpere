@@ -2,8 +2,10 @@
 //   - Verifies fused Q8_0 GDN gates (both merged ssm_beta_alpha_cat and separate ssm_alpha/ssm_beta)
 //     against exact CPU FP64 dequantization across T = 1..32, K = 32..5120, nrows = 1..64,
 //     large/negative softplus/sigmoid edge cases, and CUDA graph capture + replay determinism.
+//   - With --planar: the same with planar weights (q8p.cuh) and GGML_CUDA_AMP_GATES_WIDE=1; every column of a launch
+//     with more than 8 columns must have the bits it has in a launch of its own.
 //   - With --bench: benchmarks 48 distinct layers of Qwen 3.8 27B dimensions (K=5120, nrows=48)
-//     to defeat L2 caching and report exact us/layer across T = 1, 4, 5, 6, 7, 8, 16, 24.
+//     to defeat L2 caching and report exact us/layer across T = 1 to 32.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -81,6 +83,29 @@ static void cpu_ref_gdn_gates(
     }
 }
 
+// --planar: the weights in the row layout of q8p.cuh, as the loader stores them for the 27B files (GGML_CUDA_Q8P)
+static bool g_planar = false;
+
+static bool make_planar(ggml_backend_t be, ggml_tensor * w) {
+    using repack_fn = bool (*)(ggml_tensor *, int);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(be));
+    auto repack = (repack_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_repack_test");
+    return repack != nullptr && repack(w, 0);
+}
+
+// the lines the backend logs when it takes a launch for more than 8 columns
+static int g_n_wide = 0;
+
+static void count_wide(ggml_log_level level, const char * text, void * user_data) {
+    if (std::strstr(text, "[AMP_GATES_WIDE] engaged") != nullptr) {
+        ++g_n_wide;
+    }
+    if (level == GGML_LOG_LEVEL_WARN || level == GGML_LOG_LEVEL_ERROR || std::strstr(text, "[AMP_GATES_WIDE]") != nullptr) {
+        std::fputs(text, stderr);
+    }
+    (void) user_data;
+}
+
 static bool test_case(ggml_backend_t be, int64_t K, int64_t nrows, int64_t T, bool merged, uint32_t seed, float scale_mult = 1.0f) {
     const int64_t nb = K / 32;
     std::vector<block_q8_0_host> h_wa, h_wb;
@@ -134,6 +159,14 @@ static bool test_case(ggml_backend_t be, int64_t K, int64_t nrows, int64_t T, bo
         ggml_backend_tensor_set(tw_a, h_wa.data(), 0, ggml_nbytes(tw_a));
         ggml_backend_tensor_set(tw_b, h_wb.data(), 0, ggml_nbytes(tw_b));
     }
+    if (g_planar) {
+        for (ggml_tensor * w : { tw_cat, tw_a, tw_b }) {
+            if (w != nullptr && !make_planar(be, w)) {
+                std::fprintf(stderr, "FAIL: planar layout refused K=%lld nrows=%lld\n", (long long) K, (long long) nrows);
+                return false;
+            }
+        }
+    }
     ggml_backend_tensor_set(t_dt, h_dt.data(), 0, ggml_nbytes(t_dt));
     ggml_backend_tensor_set(t_a,  h_a.data(),  0, ggml_nbytes(t_a));
     ggml_backend_tensor_set(t_y,  h_y.data(),  0, ggml_nbytes(t_y));
@@ -143,22 +176,27 @@ static bool test_case(ggml_backend_t be, int64_t K, int64_t nrows, int64_t T, bo
     ggml_tensor * out_gate = nullptr;
     ggml_tensor * out_beta = nullptr;
 
-    if (merged) {
-        ggml_tensor * ba   = ggml_mul_mat(gctx, tw_cat, t_y);
-        ggml_tensor * vb   = ggml_view_2d(gctx, ba, nrows, T, ba->nb[1], 0);
-        out_beta           = ggml_sigmoid(gctx, vb);
-        ggml_tensor * va   = ggml_view_2d(gctx, ba, nrows, T, ba->nb[1], (size_t) nrows * sizeof(float));
-        ggml_tensor * add  = ggml_add(gctx, va, t_dt);
-        ggml_tensor * sp   = ggml_softplus(gctx, add);
-        out_gate           = ggml_mul(gctx, sp, t_a);
-    } else {
-        ggml_tensor * ma   = ggml_mul_mat(gctx, tw_a, t_y);
-        ggml_tensor * add  = ggml_add(gctx, ma, t_dt);
-        ggml_tensor * sp   = ggml_softplus(gctx, add);
-        out_gate           = ggml_mul(gctx, sp, t_a);
-        ggml_tensor * mb   = ggml_mul_mat(gctx, tw_b, t_y);
-        out_beta           = ggml_sigmoid(gctx, mb);
-    }
+    // the gates of the n columns of y from column c on
+    const auto build = [&](int64_t c, int64_t n) {
+        ggml_tensor * y = n == T ? t_y : ggml_view_2d(gctx, t_y, K, n, t_y->nb[1], (size_t) c * t_y->nb[1]);
+        if (merged) {
+            ggml_tensor * ba   = ggml_mul_mat(gctx, tw_cat, y);
+            ggml_tensor * vb   = ggml_view_2d(gctx, ba, nrows, n, ba->nb[1], 0);
+            out_beta           = ggml_sigmoid(gctx, vb);
+            ggml_tensor * va   = ggml_view_2d(gctx, ba, nrows, n, ba->nb[1], (size_t) nrows * sizeof(float));
+            ggml_tensor * add  = ggml_add(gctx, va, t_dt);
+            ggml_tensor * sp   = ggml_softplus(gctx, add);
+            out_gate           = ggml_mul(gctx, sp, t_a);
+        } else {
+            ggml_tensor * ma   = ggml_mul_mat(gctx, tw_a, y);
+            ggml_tensor * add  = ggml_add(gctx, ma, t_dt);
+            ggml_tensor * sp   = ggml_softplus(gctx, add);
+            out_gate           = ggml_mul(gctx, sp, t_a);
+            ggml_tensor * mb   = ggml_mul_mat(gctx, tw_b, y);
+            out_beta           = ggml_sigmoid(gctx, mb);
+        }
+    };
+    build(0, T);
 
     ggml_cgraph * gf = ggml_new_graph(gctx);
     ggml_set_output(out_beta);
@@ -198,6 +236,32 @@ static bool test_case(ggml_backend_t be, int64_t K, int64_t nrows, int64_t T, bo
                              first_gate[0], cur_gate[0], first_beta[0], cur_beta[0]);
                 return false;
             }
+        }
+    }
+
+    // planar weights: more than 8 columns in one launch give every column the bits it gets in a launch of 8 or fewer
+    for (int64_t c = 0; g_planar && T > 8 && c < T; c += 5) {
+        const int64_t n = std::min<int64_t>(5, T - c);
+        build(c, n);
+        ggml_cgraph * gc = ggml_new_graph(gctx);
+        ggml_set_output(out_beta);
+        ggml_set_output(out_gate);
+        ggml_build_forward_expand(gc, out_beta);
+        ggml_build_forward_expand(gc, out_gate);
+        ggml_gallocr_t ac = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        if (!ggml_gallocr_alloc_graph(ac, gc) || ggml_backend_graph_compute(be, gc) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "FAIL: columns %lld to %lld did not run\n", (long long) c, (long long) (c + n - 1));
+            return false;
+        }
+        ggml_backend_tensor_get(out_gate, cur_gate.data(), 0, ggml_nbytes(out_gate));
+        ggml_backend_tensor_get(out_beta, cur_beta.data(), 0, ggml_nbytes(out_beta));
+        ggml_gallocr_free(ac);
+        const size_t size = (size_t) (n * nrows) * sizeof(float);
+        if (std::memcmp(cur_gate.data(), first_gate.data() + c * nrows, size) != 0 ||
+            std::memcmp(cur_beta.data(), first_beta.data() + c * nrows, size) != 0) {
+            std::fprintf(stderr, "FAIL: other bits in columns %lld to %lld alone, K=%lld nrows=%lld T=%lld merged=%d\n",
+                         (long long) c, (long long) (c + n - 1), (long long) K, (long long) nrows, (long long) T, (int) merged);
+            return false;
         }
     }
 
@@ -262,11 +326,14 @@ static void run_bench(ggml_backend_t be) {
     for (int l = 0; l < NLAYERS; ++l) {
         fill_q8_0_random(h_w, 2 * H * nb, 1000u + (uint32_t) l);
         ggml_backend_tensor_set(w_cat[l], h_w.data(), 0, ggml_nbytes(w_cat[l]));
+        if (g_planar && !make_planar(be, w_cat[l])) {
+            std::fprintf(stderr, "FAIL: planar layout refused\n");
+        }
         ggml_backend_tensor_set(dt_v[l],  h_dt.data(), 0, ggml_nbytes(dt_v[l]));
         ggml_backend_tensor_set(a_v[l],   h_a.data(),  0, ggml_nbytes(a_v[l]));
     }
 
-    const int ts[] = { 1, 4, 5, 6, 7, 8, 16, 24 };
+    const int ts[] = { 1, 4, 5, 6, 7, 8, 9, 12, 16, 20, 24, 32 };
     for (int T : ts) {
         ggml_init_params gp = { 32u * 1024u * 1024u, nullptr, true };
         ggml_context * gctx = ggml_init(gp);
@@ -323,6 +390,9 @@ int main(int argc, char ** argv) {
         if (std::strcmp(argv[i], "--bench") == 0) {
             do_bench = true;
         }
+        if (std::strcmp(argv[i], "--planar") == 0) {
+            g_planar = true;
+        }
     }
 
     if (ggml_backend_cuda_get_device_count() <= 0) {
@@ -330,6 +400,7 @@ int main(int argc, char ** argv) {
         return 77;
     }
 
+    ggml_log_set(count_wide, nullptr);
     ggml_backend_t be = ggml_backend_cuda_init(0);
     if (!be) {
         std::fprintf(stderr, "FAIL: ggml_backend_cuda_init(0) failed\n");
@@ -367,11 +438,18 @@ int main(int argc, char ** argv) {
     };
     uint32_t s = 500;
     for (const auto & e : edges) {
+        if (g_planar && (e.K < 2048 || e.H > 48)) {
+            continue; // shapes the planar gates' launch does not take
+        }
         if (!test_case(be, e.K, e.H, e.T, e.merged, s++, e.scale)) return 1;
         passed++;
     }
 
     ggml_backend_free(be);
-    std::printf("test-gdn-gates-fast: PASS (%d/36 cases, CUDA graph replay deterministic, max_rel <= 5e-5)\n", passed);
+    if (g_planar && g_n_wide == 0) {
+        std::fprintf(stderr, "FAIL: no launch took more than 8 columns (GGML_CUDA_AMP_GATES_WIDE=1)\n");
+        return 1;
+    }
+    std::printf("test-gdn-gates-fast: PASS (%d/%d cases, CUDA graph replay deterministic, max_rel <= 5e-5)\n", passed, g_planar ? passed : 36);
     return 0;
 }

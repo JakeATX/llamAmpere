@@ -15241,16 +15241,16 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
         return false;
     }
     ggml_tensor * y = node->src[1];
-    const int64_t max_t = is_bf16 ? 32 : (ggml_cuda_gdng_fast_wide_enabled() ? 32 : 8);
+    const bool planar = ggml_cuda_q8p_touches(node->src[0]);
+    const int64_t max_t = is_bf16 ? 32 : planar ? ggml_cuda_amp_q8s_gates_cols() : (ggml_cuda_gdng_fast_wide_enabled() ? 32 : 8);
     if (y->type != GGML_TYPE_F32 || y->ne[1] < 1 || (!any_width && y->ne[1] > max_t) ||
             ggml_get_op_params_i32(node, 1) != GGML_HINT_NONE ||
             ggml_cuda_bf16_det_takes(node->src[0])) {
         return false;
     }
-    // planar weights (Q8P): only the kernel that reads them (amp-q8s), only two planar weights together, at most 8 columns
-    const bool planar = ggml_cuda_q8p_touches(node->src[0]);
+    // planar weights (Q8P): only the kernels that read them (amp-q8s), only two planar weights together, at most max_t columns
     const auto planar_ok = [&](const ggml_tensor * w, int64_t rows) {
-        return planar ? is_q8 && (any_width || y->ne[1] <= 8) && ggml_cuda_amp_q8s_gates_can(device, w, rows) : !ggml_cuda_q8p_touches(w);
+        return planar ? is_q8 && (any_width || y->ne[1] <= max_t) && ggml_cuda_amp_q8s_gates_can(device, w, rows) : !ggml_cuda_q8p_touches(w);
     };
     if (planar && !planar_ok(node->src[0], 1)) {
         return false;
@@ -15263,7 +15263,7 @@ static bool ggml_cuda_match_q4p_gdn_gates(const ggml_cgraph * cgraph, int i, int
             return false;
         }
         if (is_q8) {
-            return ggml_cuda_q4p_gdn_gates_q8_supported(device, wa, oa, wb, ob, nrows, y, dt, a, gate, beta, any_width);
+            return ggml_cuda_q4p_gdn_gates_q8_supported(device, wa, oa, wb, ob, nrows, y, dt, a, gate, beta, any_width || planar);
         }
         return ggml_cuda_q4_gdn_gates_bf16_supported(device, wa, oa, wb, ob, nrows, y, dt, a, gate, beta, any_width);
     };
@@ -15407,6 +15407,9 @@ static int ggml_cuda_try_fuse_q4p_gdn_gates(ggml_backend_cuda_context & ctx, ggm
     if (planar) {
         if ((uintptr_t) m.y->data % 16 != 0 || m.y->nb[1] % 16 != 0) {
             return -1;
+        }
+        if (mode == 2 && m.y->ne[1] > 8) {
+            return -1; // the separate launches of more than 8 columns add up in another order: nothing to compare bit for bit
         }
     } else if (!is_bf16) {
         const bool allow_wide_q8 = (mode == 1) && ggml_cuda_gdng_fast_wide_enabled() && (m.y->ne[1] > 8);

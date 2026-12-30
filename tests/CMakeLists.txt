@@ -1669,6 +1669,8 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     target_compile_features(test-gdn-gates-fast PRIVATE cxx_std_17)
     llama_test(test-gdn-gates-fast LABEL "cuda")
     set_tests_properties(test-gdn-gates-fast PROPERTIES SKIP_RETURN_CODE 77)
+    llama_test(test-gdn-gates-fast NAME test-gdn-gates-wide LABEL "cuda" ARGS --planar)
+    set_tests_properties(test-gdn-gates-wide PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GGML_CUDA_AMP_GATES_WIDE=1")
 endif()
 
 # Pure-CPU verification harness for prefill-glue numerics (zero CUDA runtime / GPU device usage)
