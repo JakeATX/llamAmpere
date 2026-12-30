@@ -606,6 +606,28 @@ __global__ void amp_q8_0_to_f32_kernel(const uint8_t * __restrict__ src, float *
     dst[idx] = d * (float) q;
 }
 
+// GGML_TYPE_MXFP4: 32 elements per block, 17 bytes = [uint8_t e8m0 scale][uint8_t qs[16]]
+// Matches dequantize_mxfp4() in ggml-cuda/dequantize.cuh bit-for-bit:
+// elements 0..15 read low nibble, elements 16..31 read high nibble, scaled by 0.5 * e8m0(e).
+static __device__ __constant__ const int8_t amp_kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+__global__ void amp_mxfp4_to_f32_kernel(const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t n_blocks) {
+    const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    const int64_t b = idx >> 5;
+    if (b >= n_blocks) return;
+    const int j = (int) (idx & 31);
+    const uint8_t * blk = src + (size_t) b * 17u;
+    const uint8_t e = blk[0];
+    const uint32_t e_bits = (e == 0u) ? 0x00400000u : ((uint32_t) e << 23);
+    float d = 0.0f;
+    memcpy(&d, &e_bits, sizeof(float));
+    const uint8_t packed = blk[1 + (j & 15)];
+    const uint8_t nib = (j < 16) ? (packed & 0x0fu) : (packed >> 4);
+    dst[idx] = d * (float) amp_kvalues_mxfp4[nib] * 0.5f;
+}
+
 __global__ void amp_scale_cols_f32_kernel(float * __restrict__ A, const float * __restrict__ mul, int64_t T, int64_t M) {
     const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
     if (idx >= T * M) return;
@@ -1115,6 +1137,49 @@ static __global__ void __launch_bounds__(512) amp_ait35v_to_f32_kernel(
     amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
 }
 
+// GPU dequant + H256 inverse rotation for v2 IH4_ALT SOA-16 Vernier codecs (AIT25V2 / AIT3V2 / AIT35V2).
+template <int RING_K, int BITS_PER_PAIR, uint32_t STATE_MASK, uint32_t K_MULT, bool FP16_SCALE>
+static __global__ void __launch_bounds__(512) amp_aitvl_v2_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    static_assert(RING_K == 256 || RING_K == 512, "RING_K must be 256 or 512");
+    static_assert(AIT25V2_CENTRE == 30.0f && AIT3V2_CENTRE == 30.0f && AIT35V2_CENTRE == 30.0f,
+                  "IH4_ALT centre must be 30.0f");
+    constexpr int WORDS   = (RING_K == 512) ? (BITS_PER_PAIR * 8) : (BITS_PER_PAIR * 4);
+    constexpr int BLK_B   = AITVL_SLAB_ROWS * WORDS * 4;
+    constexpr size_t SC_B = FP16_SCALE ? 32u : 64u;
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256  = (int64_t) blockIdx.x;
+    const int64_t u     = b256 * 2 + (l >> 4);
+    const int64_t n_blk = K / RING_K;
+    const size_t pay_b  = (size_t) n_blk * (size_t) BLK_B;
+    const uint8_t * slab = src + (size_t) blockIdx.y * (pay_b + SC_B);
+    const int64_t blk   = (RING_K == 512) ? (b256 >> 1) : b256;
+    const int p_off     = (RING_K == 512) ? ((int) (b256 & 1) * 128) : 0;
+    const uint32_t * bw_soa = reinterpret_cast<const uint32_t *>(slab + (size_t) blk * (size_t) BLK_B);
+    const float d = FP16_SCALE
+        ? __half2float(__ushort_as_half(reinterpret_cast<const uint16_t *>(slab + pay_b)[r]))
+        : reinterpret_cast<const float *>(slab + pay_b)[r];
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int p   = p_off + l * 4 + i;
+        const int bit = p * BITS_PER_PAIR;
+        const int wi  = bit >> 5;
+        const int sh  = bit & 31;
+        const uint32_t lo = bw_soa[wi * AITVL_SLAB_ROWS + r];
+        const uint32_t hi = bw_soa[((wi + 1 == WORDS) ? 0 : (wi + 1)) * AITVL_SLAB_ROWS + r];
+        const uint32_t s  = __funnelshift_r(lo, hi, (uint32_t) sh) & STATE_MASK;
+        const uint32_t pr = s * K_MULT;
+        const uint32_t dm = pr - 15u * ((pr >> 4) & 0x0F0F0F0Fu);
+        const float q0 = (float) ((dm & 0xFFu) + ((dm >> 16) & 0xFFu));
+        const float q1 = (float) (((dm >> 8) & 0xFFu) + (dm >> 24));
+        v[2 * i + 0] = d * (q0 - 30.0f);
+        v[2 * i + 1] = d * (q1 - 30.0f);
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
 static bool launch_gpu_dequant_rows_to_f32(
         int ggml_type_id,
         const void * dev_w_ptr,
@@ -1145,6 +1210,13 @@ static bool launch_gpu_dequant_rows_to_f32(
         const int64_t row_blks = K / 32;
         const uint8_t * src = reinterpret_cast<const uint8_t *>(dev_w_ptr) + (size_t) row_start * (size_t) row_blks * 34u;
         amp_q8_0_to_f32_kernel<<<blocks, threads>>>(src, d_out, n_rows * row_blks);
+        return cudaGetLastError() == cudaSuccess;
+    }
+    if (ggml_type_id == GGML_TYPE_MXFP4) {
+        if ((K % 32) != 0) return false;
+        const int64_t row_blks = K / 32;
+        const uint8_t * src = reinterpret_cast<const uint8_t *>(dev_w_ptr) + (size_t) row_start * (size_t) row_blks * 17u;
+        amp_mxfp4_to_f32_kernel<<<blocks, threads>>>(src, d_out, n_rows * row_blks);
         return cudaGetLastError() == cudaSuccess;
     }
     if (ai4_v3_is_slab16_decode_type(wt) || wt == GGML_TYPE_S4G64 || ggml_is_aitvl(wt)) {
@@ -1206,6 +1278,16 @@ static bool launch_gpu_dequant_rows_to_f32(
                 else if (wt == GGML_TYPE_AIT25V) { if (r512) amp_ait25v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K); else amp_ait25v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
                 else if (wt == GGML_TYPE_AIT3V)  { if (r512) amp_ait3v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K);  else amp_ait3v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
                 else if (wt == GGML_TYPE_AIT35V) { if (r512) amp_ait35v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K); else amp_ait35v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
+                else if (wt == GGML_TYPE_AIT25V2) {
+                    if (r512) amp_aitvl_v2_to_f32_kernel<512, 5, AIT25V2_MASK, AIT25V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                    else      amp_aitvl_v2_to_f32_kernel<256, 5, AIT25V2_MASK, AIT25V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                } else if (wt == GGML_TYPE_AIT3V2) {
+                    if (r512) amp_aitvl_v2_to_f32_kernel<512, 6, AIT3V2_MASK, AIT3V2_K_MULT, true><<<grid, 512>>>(src_g, dst_g, K);
+                    else      amp_aitvl_v2_to_f32_kernel<256, 6, AIT3V2_MASK, AIT3V2_K_MULT, true><<<grid, 512>>>(src_g, dst_g, K);
+                } else if (wt == GGML_TYPE_AIT35V2) {
+                    if (r512) amp_aitvl_v2_to_f32_kernel<512, 7, AIT35V2_MASK, AIT35V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                    else      amp_aitvl_v2_to_f32_kernel<256, 7, AIT35V2_MASK, AIT35V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                }
                 else return false;
             } else {
                 return false;
@@ -1800,6 +1882,7 @@ static bool is_supported_direct_bwd_type(int ggml_type_id) {
     const ggml_type wt = (ggml_type) ggml_type_id;
     return ggml_type_id == GGML_TYPE_Q8_0 || ggml_type_id == GGML_TYPE_F16 ||
            ggml_type_id == GGML_TYPE_BF16 || ggml_type_id == GGML_TYPE_F32 ||
+           ggml_type_id == GGML_TYPE_MXFP4 ||
            ggml_type_id == GGML_TYPE_S4G64 ||
            ai4_v3_is_slab16_decode_type(wt) ||
            ggml_is_aitvl(wt);

@@ -1,4 +1,5 @@
 #include "amp_cal_ckpt.h"
+#include "amp_portability.h"
 
 #include <algorithm>
 #include <chrono>
@@ -432,6 +433,181 @@ bool ckpt_read_header(const std::string & path, CkptHeader & h, uint64_t * blob_
     CkptReader r;
     if (!r.open(path, h, err)) return false;
     if (blob_end_off) *blob_end_off = 0;
+    return true;
+}
+
+struct AmpAsyncCkptWriter::State {
+    std::vector<uint8_t> staging;
+    std::thread          worker;
+    bool                 pending = false;
+    AmpAsyncCkptResult   pending_res;
+};
+
+AmpAsyncCkptWriter::~AmpAsyncCkptWriter() {
+    (void) flush(nullptr);
+    delete state_;
+    state_ = nullptr;
+}
+
+uint64_t AmpAsyncCkptWriter::avail_host_ram_bytes() {
+    return get_available_host_ram_bytes(); // knows cgroup limits
+}
+
+bool AmpAsyncCkptWriter::can_snapshot_async(uint64_t payload_bytes, uint64_t min_headroom_bytes) {
+    if (const char * ev = std::getenv("AMP_CAL_ASYNC_CKPT")) {
+        if (std::strcmp(ev, "0") == 0) return false;
+    }
+    if (payload_bytes == 0) return false;
+    const uint64_t avail = avail_host_ram_bytes();
+    if (avail == 0) return false;
+    // Cap check avoids uint64_t overflow.
+    if (payload_bytes > avail) return false;
+    return (avail - payload_bytes) >= min_headroom_bytes;
+}
+
+bool AmpAsyncCkptWriter::has_pending() const {
+    return state_ && state_->pending;
+}
+
+bool AmpAsyncCkptWriter::wait_pending(AmpAsyncCkptResult * out_prev) {
+    if (!state_ || !state_->pending) return true;
+    if (state_->worker.joinable()) state_->worker.join();
+    state_->pending = false;
+    if (out_prev) *out_prev = state_->pending_res;
+    return state_->pending_res.ok;
+}
+
+bool AmpAsyncCkptWriter::flush(AmpAsyncCkptResult * out_prev) {
+    const bool ok = wait_pending(out_prev);
+    if (state_) {
+        std::vector<uint8_t>().swap(state_->staging);
+    }
+    return ok;
+}
+
+bool AmpAsyncCkptWriter::submit(
+        const std::string & path,
+        const CkptHeader & h,
+        const std::vector<CkptSpan> & payload,
+        bool no_replace,
+        bool allow_async,
+        AmpAsyncCkptResult * out_prev,
+        AmpAsyncCkptResult * out_sync,
+        uint64_t min_headroom_bytes) {
+    if (!state_) state_ = new State();
+    // Always complete any previous background write before reusing the staging buffer.
+    if (!wait_pending(out_prev)) {
+        // Still allow caller to decide whether to continue; caller sees out_prev->ok == false.
+    }
+
+    const uint64_t total_b = h.payload_bytes();
+    const bool already_sized = (state_->staging.capacity() >= total_b && total_b > 0);
+    bool use_async = allow_async && total_b > 0;
+    if (use_async) {
+        if (const char * ev = std::getenv("AMP_CAL_ASYNC_CKPT")) {
+            if (std::strcmp(ev, "0") == 0) use_async = false;
+        }
+    }
+    if (use_async && !already_sized && !can_snapshot_async(total_b, min_headroom_bytes)) {
+        use_async = false;
+    }
+
+    if (!use_async) {
+        double secs = 0.0;
+        uint64_t bytes = 0;
+        std::string err;
+        const bool ok = ckpt_write(path, h, payload, &secs, &bytes, &err, no_replace);
+        if (out_sync) {
+            out_sync->submitted_async = false;
+            out_sync->ok              = ok;
+            out_sync->copy_sec        = 0.0;
+            out_sync->write_sec       = secs;
+            out_sync->bytes           = bytes;
+            out_sync->path            = path;
+            out_sync->err             = err;
+            out_sync->total_toks      = h.total_toks;
+            out_sync->phase           = h.phase;
+            out_sync->deep_next_seq   = h.deep_next_seq;
+            out_sync->deep_ctx        = h.deep_ctx;
+        }
+        return ok;
+    }
+
+    const auto tc0 = std::chrono::steady_clock::now();
+    try {
+        if (state_->staging.size() < (size_t) total_b) {
+            state_->staging.resize((size_t) total_b);
+        }
+    } catch (...) {
+        // OOM during staging allocation -> fall back cleanly to synchronous direct write.
+        double secs = 0.0;
+        uint64_t bytes = 0;
+        std::string err;
+        const bool ok = ckpt_write(path, h, payload, &secs, &bytes, &err, no_replace);
+        if (out_sync) {
+            out_sync->submitted_async = false;
+            out_sync->ok              = ok;
+            out_sync->copy_sec        = 0.0;
+            out_sync->write_sec       = secs;
+            out_sync->bytes           = bytes;
+            out_sync->path            = path;
+            out_sync->err             = err;
+            out_sync->total_toks      = h.total_toks;
+            out_sync->phase           = h.phase;
+            out_sync->deep_next_seq   = h.deep_next_seq;
+            out_sync->deep_ctx        = h.deep_ctx;
+        }
+        return ok;
+    }
+
+    uint8_t * dst = state_->staging.data();
+    size_t off = 0;
+    for (const auto & s : payload) {
+        if (s.bytes > 0 && s.p) {
+            std::memcpy(dst + off, s.p, (size_t) s.bytes);
+            off += (size_t) s.bytes;
+        }
+    }
+    const double copy_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+
+    std::vector<CkptSpan> staged_spans;
+    staged_spans.push_back({ state_->staging.data(), (uint64_t) off });
+    state_->pending = true;
+    state_->pending_res = {};
+    state_->pending_res.submitted_async = true;
+    state_->pending_res.copy_sec        = copy_sec;
+    state_->pending_res.path            = path;
+    state_->pending_res.total_toks      = h.total_toks;
+    state_->pending_res.phase           = h.phase;
+    state_->pending_res.deep_next_seq   = h.deep_next_seq;
+    state_->pending_res.deep_ctx        = h.deep_ctx;
+
+    CkptHeader h_copy = h;
+    State * st = state_;
+    state_->worker = std::thread([st, path, h_copy = std::move(h_copy), staged_spans = std::move(staged_spans), no_replace]() mutable {
+        double secs = 0.0;
+        uint64_t bytes = 0;
+        std::string err;
+        const bool ok = ckpt_write(path, h_copy, staged_spans, &secs, &bytes, &err, no_replace);
+        st->pending_res.ok        = ok;
+        st->pending_res.write_sec = secs;
+        st->pending_res.bytes     = bytes;
+        st->pending_res.err       = std::move(err);
+    });
+
+    if (out_sync) {
+        out_sync->submitted_async = true;
+        out_sync->ok              = true;
+        out_sync->copy_sec        = copy_sec;
+        out_sync->write_sec       = 0.0;
+        out_sync->bytes           = (uint64_t) off;
+        out_sync->path            = path;
+        out_sync->err.clear();
+        out_sync->total_toks      = h.total_toks;
+        out_sync->phase           = h.phase;
+        out_sync->deep_next_seq   = h.deep_next_seq;
+        out_sync->deep_ctx        = h.deep_ctx;
+    }
     return true;
 }
 

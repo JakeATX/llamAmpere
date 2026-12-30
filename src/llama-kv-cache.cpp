@@ -16,6 +16,7 @@
 #include "ggml-tree1seq.h"
 #include "llama-kv-dryrun.h"
 
+#include "llama-ext.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -1395,6 +1396,11 @@ llama_kv_cache::llama_kv_cache(
 
         if (filter && !filter(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
+            continue;
+        }
+
+        if (reuse && reuse(il) >= 0 && llama_cal_single_kv_layer_current() >= 0) {
+            LLAMA_LOG_DEBUG("%s: layer %3d: reuses layer %d (no alloc)\n", __func__, il, reuse(il));
             continue;
         }
 

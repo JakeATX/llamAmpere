@@ -806,6 +806,44 @@ int main(int argc, char ** argv) {
 #endif
     }
 
+    {   // Double-buffered async checkpoint writer: mutate live buffer immediately after submit, verify bit-exact recovery.
+        const fs::path ap = work / "async_db.ampcal.ckpt";
+        std::vector<double> buf(1024 * 64, 0.0);
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = (double) i * 0.25 + 1.0;
+        amp::CkptHeader h;
+        h.arch = "test"; h.total_toks = 1234; h.phase = 0;
+        amp::CkptGroup g;
+        g.gid = 0; g.kind = 1; g.K = 8; g.n_experts = 1; g.rep_name = "blk.0.attn_q.weight";
+        g.n_triu = buf.size();
+        h.groups.push_back(g);
+        amp::AmpAsyncCkptWriter aw;
+        amp::AmpAsyncCkptResult r_prev, r_sync;
+        const std::vector<amp::CkptSpan> sp = { { buf.data(), buf.size() * sizeof(double) } };
+        const bool ok1 = aw.submit(ap.string(), h, sp, /*no_replace=*/true, /*allow_async=*/true, &r_prev, &r_sync, /*min_headroom_bytes=*/64ULL << 20);
+        CHECK(ok1, "async checkpoint submit #1 succeeded");
+        // Immediately mutate the live buffer (simulating Pass-1 continuing compute while disk write runs).
+        std::fill(buf.begin(), buf.end(), -999.0);
+        amp::AmpAsyncCkptResult r_fin;
+        CHECK(aw.flush(&r_fin) && r_fin.ok, "async checkpoint flush #1 succeeded");
+        amp::CkptReader rr;
+        amp::CkptHeader hr;
+        std::string re;
+        CHECK(rr.open(ap.string(), hr, &re), "async checkpoint opens cleanly");
+        std::vector<double> got(buf.size(), 0.0);
+        CHECK(rr.read_payload(hr, { { got.data(), got.size() * sizeof(double) } }, &re), "async checkpoint payload reads cleanly");
+        bool exact = true;
+        for (size_t i = 0; i < got.size(); ++i) {
+            if (got[i] != (double) i * 0.25 + 1.0) { exact = false; break; }
+        }
+        CHECK(exact, "async checkpoint preserved pre-mutation snapshot bit-for-bit");
+        rr.close();
+        // Verify explicit sync fallback when allow_async=false.
+        h.total_toks = 5678;
+        const bool ok2 = aw.submit(ap.string(), h, sp, /*no_replace=*/false, /*allow_async=*/false, &r_prev, &r_sync);
+        CHECK(ok2 && !r_sync.submitted_async && r_sync.ok, "sync checkpoint fallback overwrote cleanly");
+        CHECK(aw.flush(nullptr), "async writer clean flush on exit");
+    }
+
     fs::remove_all(work);
     printf(g_failures == 0 ? "ALL PASSED\n" : "FAILURES: %d\n", g_failures);
     return g_failures == 0 ? 0 : 1;

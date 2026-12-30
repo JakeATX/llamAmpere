@@ -89,4 +89,62 @@ private:
 // Convenience: header only (tests, diagnostics).
 bool ckpt_read_header(const std::string & path, CkptHeader & h, uint64_t * blob_end_off, std::string * err);
 
+// Double-buffered asynchronous checkpoint writer for Pass 1.
+// When host RAM headroom allows (free RAM >= payload + 8 GiB, or caller overrides max_snapshot_bytes),
+// copies live accumulator spans into a reusable staging buffer and flushes to disk on a dedicated
+// background thread via atomic ckpt_write(). Falls back cleanly to synchronous ckpt_write() if RAM is
+// tight or AMP_CAL_ASYNC_CKPT=0.
+struct AmpAsyncCkptResult {
+    bool        submitted_async = false;
+    bool        ok              = true;
+    double      copy_sec        = 0.0;
+    double      write_sec       = 0.0;
+    uint64_t    bytes           = 0;
+    std::string path;
+    std::string err;
+    uint64_t    total_toks      = 0;
+    uint32_t    phase           = 0;
+    uint64_t    deep_next_seq   = 0;
+    int32_t     deep_ctx        = 0;
+};
+
+class AmpAsyncCkptWriter {
+public:
+    AmpAsyncCkptWriter() = default;
+    ~AmpAsyncCkptWriter();
+    AmpAsyncCkptWriter(const AmpAsyncCkptWriter &) = delete;
+    AmpAsyncCkptWriter & operator=(const AmpAsyncCkptWriter &) = delete;
+
+    // Host RAM bytes available (0 if unknown).
+    static uint64_t avail_host_ram_bytes();
+
+    // True when an async RAM snapshot of `payload_bytes` fits safely without starving the run.
+    static bool can_snapshot_async(uint64_t payload_bytes, uint64_t min_headroom_bytes = (8ULL << 30));
+
+    // Waits for any in-flight write, returning its result in `out_prev` (if any).
+    bool wait_pending(AmpAsyncCkptResult * out_prev = nullptr);
+
+    // Submits a checkpoint. Always waits for any prior in-flight write first (double-buffered, max 1 in-flight).
+    // Returns false if a synchronous write failed or `no_replace` refused publication.
+    // Async write outcomes are reported via `out_prev` on the next submit() or wait_pending()/flush().
+    bool submit(
+            const std::string & path,
+            const CkptHeader & h,
+            const std::vector<CkptSpan> & payload,
+            bool no_replace,
+            bool allow_async,
+            AmpAsyncCkptResult * out_prev,
+            AmpAsyncCkptResult * out_sync,
+            uint64_t min_headroom_bytes = (8ULL << 30));
+
+    // Blocks until any in-flight write finishes and frees the staging buffer.
+    bool flush(AmpAsyncCkptResult * out_prev = nullptr);
+
+    bool has_pending() const;
+
+private:
+    struct State;
+    State * state_ = nullptr;
+};
+
 } // namespace amp

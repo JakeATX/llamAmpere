@@ -332,8 +332,8 @@ struct AmpYaqaOptions {
     int32_t       yaqa_draws      = 2;      // Stochastic softmax label draws per token [1..4] (2 halves variance at zero bias)
     bool          include_moe_diag = true;  // Collect [E, M] per-expert diag(H_out) for 3D MoE experts
     int64_t       max_yaqa_m      = 0;     // 0 = auto-scale with free host RAM (>=16384 when >=64 GiB free); override via --yaqa-max-m / AMP_YAQA_MAX_M
-    int32_t       layers_per_pass = 8;     // Max layers per slice (auto-shrunk to fit host RAM budget!)
-    double        max_acc_ram_gib = 0.0;   // Host RAM budget for YAQA accumulators (0 = auto: min(avail/3, 8 GiB))
+    int32_t       layers_per_pass = 8;     // Max layers per slice (auto-scaled up to 32/64 when host RAM >= 24 GiB!)
+    double        max_acc_ram_gib = 0.0;   // Host RAM budget for YAQA accumulators (0 = auto: 45% avail, clamped [2, 192] GiB)
     int32_t       n_gpu_layers    = -1;
     double        vram_budget_gib = 0.0;
     int32_t       n_threads       = 0;
@@ -374,6 +374,7 @@ struct AmpYaqaCkptState {
     std::string cfg_hex;
     int32_t     n_slices            = 0;
     int32_t     next_slice          = 0;
+    int32_t     n_layers_done       = 0; // layers in the slices before next_slice
     uint64_t    cursor              = 0;
     double      worst_rel           = 0.0;
     uint32_t    n_tensors           = 0;

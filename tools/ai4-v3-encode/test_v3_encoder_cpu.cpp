@@ -2585,6 +2585,28 @@ static void test_aitvl_validate_and_verify() {
               ggml_type_name(t), st.min_cos, (long long) st.nan_count);
     }
 
+    // Also cover the R=256 (K % 512 != 0) SOA-16 ring path for all 3 v2 IH4_ALT formats.
+    const ggml_type v2_types[3] = { GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2, GGML_TYPE_AIT25V2 };
+    for (ggml_type t : v2_types) {
+        const int64_t M = 16;
+        const int64_t K = 256;
+        std::vector<float> W((size_t) M * (size_t) K);
+        for (float & v : W) v = nd(rng);
+        const size_t nb = ai4_v3_tensor_nbytes(t, M, K);
+        CHECK(nb > 0, "ai4_v3_tensor_nbytes == 0 for %s K=256", ggml_type_name(t));
+        std::vector<uint8_t> enc(nb);
+        CHECK(ai4_v3_cpu_encode_tensor(t, W.data(), M, K, nullptr, nullptr, enc.data(), nb),
+              "encode failed for %s K=256", ggml_type_name(t));
+        CHECK(ggml_aitvl_validate_data(t, enc.data(), nb, K),
+              "ggml_aitvl_validate_data failed for %s K=256", ggml_type_name(t));
+        const ai4_v3_verify_stats st = ai4_v3_verify_dequant_cpu(t, W.data(), enc.data(), nb, M, K, 0.80, true);
+        printf("  %-10s %4lldx%-4lld | %7zu B | min_cos=%.5f | NaNs=%lld | %s\n",
+               ggml_type_name(t), (long long) M, (long long) K, nb,
+               st.min_cos, (long long) st.nan_count, st.ok ? "PASS" : "FAIL");
+        CHECK(st.ok && st.nan_count == 0, "ai4_v3_verify_dequant_cpu failed for %s K=256 (min_cos=%.5f, nan=%lld)",
+              ggml_type_name(t), st.min_cos, (long long) st.nan_count);
+    }
+
     // Regression: AIT175V at M=6144, K=2048 has slab_nbytes that is NOT a multiple of type_size.
     // ggml_aitvl_validate_data and ai4_v3_verify_dequant_cpu must both pass (not fall through to ggml_validate_row_data).
     {

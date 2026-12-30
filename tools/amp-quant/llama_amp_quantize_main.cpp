@@ -291,6 +291,8 @@ static void print_usage(const char * prog) {
            "  --ai4-mm-iters <N>         MM-Viterbi proximal iterations for AITk/AIF25 (0..4; default from --quality: fast 0, else 2)\n"
            "  --ai4-cta-cap <N>          AITk GPU Viterbi CTAs in flight, all k (0 = auto: 256 for k=2, 164 for k=3, 1 per SM for k=4/5;\n"
            "                             env AI4_V3_AITK_CTA_CAP). Output is identical for every value; only speed changes\n"
+           "  --vernier-br <N>           Opt-in Vernier two-sided row batch ceiling (0 = default 16; 16..256, multiple of 16;\n"
+           "                             env AMP_AITVL_MAX_BR). 256 gives ~5.5x faster encode; keep 16 until E21 parity gate passes\n"
            "  --no-fold                  Disable on-the-fly algebraic norm/SwiGLU folding\n"
            "  --embd-fmt <q8_0|q6_k|bf16|keep> Token embedding format (bf16 requires a BF16 token_embd.weight)\n"
            "  --host-embd                Budget token_embd.weight on the host (automatic for bf16 at >=12 GiB VRAM). Per-layer token tables always use host memory.\n"
@@ -552,7 +554,7 @@ static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) o
 static std::string shard_env_tag() {
     std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
     if (g_diag_h_only) t += ";diag-h-only";
-    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK", "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS" }) {
+    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK", "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR" }) {
         const char * v = std::getenv(k);
         t += ";";
         t += k;
@@ -1940,6 +1942,7 @@ int main(int argc, char ** argv) {
     int         ai4_refine_passes = -1; // -1 = from --quality
     int         ai4_mm_iters      = -1; // -1 = from --quality
     int         ai4_cta_cap       = 0;
+    int         vernier_br        = 0;
     double      moe_bucket_split = 0.0; // [B2] >0 in (0,1): static 2-bucket hot/cold split fraction
     bool        moe_bucket_auto  = false; // [B2] Joint per-layer 2-bucket search inside MCKP optimizer
     bool        probe_raw_mean   = false; // [Probe] Use untrimmed raw weighted mean in auto-cal Pass-2 probe
@@ -2431,6 +2434,7 @@ int main(int argc, char ** argv) {
         else if (a == "--ai4-refine-passes" && i + 1 < argc)        ai4_refine_passes = std::atoi(argv[++i]);
         else if (a == "--ai4-mm-iters" && i + 1 < argc)             ai4_mm_iters      = std::atoi(argv[++i]);
         else if (a == "--ai4-cta-cap" && i + 1 < argc)              ai4_cta_cap       = std::atoi(argv[++i]);
+        else if (a == "--vernier-br" && i + 1 < argc)               vernier_br        = std::atoi(argv[++i]);
         else if (a == "--no-fold")                                  enable_fold   = false;
         else if (a == "--host-embd")                                host_embd = true;
         else if (a == "--embd-fmt" && i + 1 < argc)                 { embd_fmt      = argv[++i]; has_embd_fmt = true; }
@@ -6584,6 +6588,21 @@ auto_promote_retry:
     enc_opts.mm_iters      = (ai4_mm_iters >= 0) ? ai4_mm_iters : ((quality_str == "fast") ? 0 : 2);
     enc_opts.refine_passes = (ai4_refine_passes >= 1) ? ai4_refine_passes : ((quality_str == "fast") ? 1 : 2);
     enc_opts.use_psp       = use_psp;
+    if (vernier_br != 0 && (vernier_br < 16 || vernier_br > 256 || (vernier_br % 16) != 0)) {
+        fprintf(stderr, "ERROR: --vernier-br must be 0 (default 16) or a multiple of 16 in [16..256] (got %d)\n", vernier_br);
+        return 2;
+    }
+    if (vernier_br > 0) {
+        char br_buf[16];
+        std::snprintf(br_buf, sizeof(br_buf), "%d", vernier_br);
+#ifdef _WIN32
+        _putenv_s("AMP_AITVL_MAX_BR", br_buf);
+#else
+        setenv("AMP_AITVL_MAX_BR", br_buf, 1);
+#endif
+        printf("[llama-amp-quantize] Vernier tile-size override: --vernier-br=%d (AMP_AITVL_MAX_BR=%s; opt-in pending E21 parity)\n",
+               vernier_br, br_buf);
+    }
     enc_opts.aitk_cta_cap  = ai4_cta_cap;
     enc_opts.hess_scale    = true;
     enc_opts.verify_cpu    = verify;

@@ -170,6 +170,9 @@ static void print_usage(const char * prog) {
            "  --merge-slices <a.ampcal> <b.ampcal> [more...]  Merge token-slice calibrations of the SAME model/layers/options (different token ranges) into -o:\n"
            "                             Hessians weighted by tokens (per expert by counts), counts and gate sums added. Exact for unweighted runs; see README\n"
            "  --no-ckpt                  Disable Pass-1 checkpointing (not recommended for long runs)\n"
+           "  --stream-layers            Layer-by-layer GPU streaming calibration: 1 pass, 1 layer in VRAM, zero Hessian demotions, atomic per-layer checkpoints\n"
+           "  --stream-cache-dir <dir>   Directory for ping-pong hidden-state files when streaming spills off RAM (default: <out>.streamcache)\n"
+           "  --stream-dtype <t>         Hidden-state cache dtype for --stream-layers: f32 (default, exact parity) | fp16 | bf16\n"
            "  --allow-degraded-cal       Accept repeated corpus text, a missing deep-context slice or short --self-gen (loud line; default: error)\n"
            "  --cal-all-outputs          Request an output row for every calibration token (automatic for models with routed experts)\n"
            "  --allow-incomplete-routed-cal  Write the .ampcal even if a routed layer has no group, zero route mass or no gate mass (loud line)\n"
@@ -360,6 +363,17 @@ int main(int argc, char ** argv) {
             opts.probe_raw_mean = true;
         } else if (a == "--no-ckpt") {
             opts.ckpt_enable = false;
+        } else if (a == "--stream-layers") {
+            opts.stream_layers = true;
+        } else if (a == "--stream-cache-dir" && i + 1 < argc) {
+            opts.stream_cache_dir = argv[++i];
+        } else if (a == "--stream-dtype" && i + 1 < argc) {
+            const std::string dt = argv[++i];
+            if (dt != "f32" && dt != "fp16" && dt != "bf16") {
+                fprintf(stderr, "ERROR: --stream-dtype must be f32|fp16|bf16 (got '%s')\n", dt.c_str());
+                return 2;
+            }
+            opts.stream_dtype = dt;
         } else if (a == "--source-degraded") {
             opts.source_degraded = true;
         } else if (a == "--require-deep") {
