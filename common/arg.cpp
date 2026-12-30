@@ -572,7 +572,7 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
 // why. Applied here, once the model path is final and before anything reads the KV settings, so the default run is the
 // same as -ctk sjkvarn4 -ctv sjkvarn4. Only when K/V are left at the default F16, no SJ-KVaRN bits are set and flash
 // attention is not off. LLAMA_INK_KV44=0 (or LLAMA_DEFAULTS=legacy) = the plain F16 cache.
-static void common_ink_kv44_default(common_params & params) {
+void common_ink_kv44_default(common_params & params) {
     // would this start have taken SJ-KVaRN 4/4 without the cache type / -fa arguments? Asked on a copy, which logs nothing;
     // a preset's own cache types are not the user's, and an SJ-KVaRN cache the user chose (any bits) is not a loss
     const bool fa_off = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -1423,9 +1423,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     parse_cli_args();
 
     // fork: the small-card rule, on by default (LLAMA_SMALL_CARD_MOE_PRESET=0 or LLAMA_DEFAULTS=legacy = off), decided here, with the model file known: see preset-auto.h
-    if (const char * env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET");
-            !(env && (std::string(env) == "0" || std::string(env) == "off" || std::string(env) == "false")) && !ggml_defaults_legacy() && card_selectors == 0 && !params.card_preset_no_small_moe &&
-            (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) && !params.model.path.empty()) {
+    // taking it keeps today's parameters as they stand here: the arguments are read once (a key file may be a pipe)
+    std::shared_ptr<common_params> today;
+    const char * moe_env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET");
+    const std::string moe_word = moe_env ? moe_env : "";
+    if (moe_word != "0" && moe_word != "off" && moe_word != "false" && !ggml_defaults_legacy() && card_selectors == 0 &&
+            (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) &&
+            (!params.model.path.empty() || !params.model.hf_repo.empty())) {
         std::string set_by_user; // the first option the user set that touches placement or memory, from any source
         const common_arg * user_ctx = nullptr; // a context size alone goes with the preset, see below
         for (const auto & opt : ctx_arg.options) {
@@ -1457,7 +1461,24 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
         // the cards are counted only for a start with nothing of the user's on placement or memory
         std::string why;
-        const std::string name = set_by_user.empty() ? common_card_preset_small_moe(params.model.path, why) : std::string();
+        std::string file = params.model.path;
+        if (set_by_user.empty() && file.empty() && common_small_moe_card()) {
+            // -hf: the rule reads the model file, so resolve (download) it now, on a copy; a later download finds it
+            file = common_card_preset_test_hf_file();
+            if (file.empty()) {
+                try {
+                    common_params probe = params;
+                    common_models_handler handler = common_models_handler_init(probe, ctx_arg.ex);
+                    if (!common_models_handler_is_preset_repo(handler)) {
+                        common_models_handler_apply(handler, probe);
+                        file = probe.model.path;
+                    }
+                } catch (const std::exception &) {
+                    // the load's own download says what is wrong
+                }
+            }
+        }
+        const std::string name = set_by_user.empty() && !file.empty() ? common_card_preset_small_moe(file, why) : std::string();
         // a context size at or below the preset's, with nothing else of the kind, is kept exactly; the rest is the preset's
         if (!name.empty() && set_by_user.empty() && user_ctx) {
             int preset_ctx = 0;
@@ -1473,11 +1494,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         }
         if (!name.empty() && set_by_user.empty()) {
+            today = std::make_shared<common_params>(params);
             card_name = name;
             apply_card();
             params.card_preset_plain_start = true;
         }
     }
+    auto finish = [&]() {
     const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");
     params.speculative.draft.p_min_cli = p_min_opt != arg_to_options.end() && explicit_options.count(p_min_opt->second.first);
 
@@ -2067,6 +2090,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.default_template_kwargs["preserve_reasoning"] = "true";
     }
 
+    };
+    if (today) {
+        const common_params chosen = params;
+        const std::string chosen_card = card_name;
+        params = *today;
+        card_name.clear();
+        finish();
+        *today = params;
+        params = chosen;
+        card_name = chosen_card;
+    }
+    finish();
+    params.card_preset_today = today;
+
     return true;
 }
 
@@ -2392,6 +2429,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             exit(0);
         }
 
+        auto defaults = [](common_params & params) {
         bool adaptive_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE) != params.speculative.types.end();
         common_speculative_apply_mtp_sampling_default(params);
         const bool any_mtp = adaptive_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
@@ -2414,6 +2452,11 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             throw std::invalid_argument("error: --spec-depth-policy cdepth needs --spec-type draft-mtp-adaptive");
         }
         params.lr.init();
+        };
+        defaults(ctx_arg.params);
+        if (ctx_arg.params.card_preset_today) {
+            defaults(*ctx_arg.params.card_preset_today);
+        }
     } catch (const std::invalid_argument & ex) {
         // --preset auto is a suggestion: what it cannot go with starts without a preset (an error of the user's own
         // shows again there)
@@ -2433,16 +2476,8 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         exit(1); // for other exceptions, we exit with status code 1
     }
 
-    // a preset nobody named keeps today's parameters beside it, for common_init_from_params
+    // a preset nobody named has today's parameters beside it, for common_init_from_params
     if (ctx_arg.params.card_preset_plain_start) {
-        common_params today = params_org;
-        today.card_preset_no_small_moe = true;
-        if (!common_params_parse(argc, argv, today, ex_kind, print_usage)) {
-            ctx_arg.params = params_org; // today's start refuses these arguments: so does this one
-            return false;
-        }
-        ctx_arg.params.card_preset_today = std::make_shared<common_params>(std::move(today));
-        // said here: the second parse opens a --log-file anew
         LOG_INF("small card with experts in RAM: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
                 ctx_arg.params.card_preset.c_str(), ctx_arg.params.card_preset_flags.c_str());
         // noted here: the caller may set the preset's environment before the load decides
