@@ -125,7 +125,7 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
         n_max = common_q4s_pipestop::cfg().n_max_default;
     }
     if (!user_n_max && common_spec_row_cost::applies((int) n_nextn)) {
-        n_max = 7; // LLAMA_SPEC_ROW_COST finds the depth below that itself
+        n_max = arch == "qwen4exp" ? 6 : 7; // LLAMA_SPEC_ROW_COST finds the depth below that itself; the chained graph of qwen4exp holds 6
     }
     if (!user_n_max && arch == "nemochonk" && common_spec_chain_config::default_enabled_for_arch(arch)) {
         n_max = std::max(n_max, common_spec_chain_config::from_env(/*default_on=*/true).max_total_drafts);

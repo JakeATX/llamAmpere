@@ -5239,7 +5239,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (pc.invalid) {
                 SPC_WRN("%s", "LLAMA_Q4S_PIPESTOP value ignored (expected 0 = off, 1 = default 0.35, or threshold in (0, 1))\n");
             }
-            rc.on = common_spec_row_cost::enabled() && adaptive && !chain_heads && !same_position_draft && !is_mem_shared &&
+            rc.on = common_spec_row_cost::enabled() && adaptive && !cdepth && !chain_heads && !same_position_draft && !is_mem_shared &&
                     equal_depth_enabled();
             if (rc.on) {
                 rc.reply.assign(n_seq, {});

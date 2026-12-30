@@ -16662,6 +16662,11 @@ static void test_polish_elem_arena_and_ref(bool cpu_only) {
         setenv("AMP_POLISH_ELEM_CUDA", "1", 1);
 #endif
         const bool ok = amp::amp_polish_cuda_self_test(&max_err);
+#ifdef _WIN32
+        _putenv_s("AMP_POLISH_ELEM_CUDA", "");
+#else
+        unsetenv("AMP_POLISH_ELEM_CUDA");
+#endif
         AMP_CHECK(ok && max_err < 1e-5, ("polish_elem CUDA parity max_err=" + std::to_string(max_err)).c_str());
     }
 #else

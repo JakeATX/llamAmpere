@@ -239,11 +239,8 @@ static PolishElemScratch g_scratch;
 // ---------- CUDA entry points ----------
 
 bool amp_polish_cuda_elem_enabled() {
-    static const bool on = []() {
-        const char * e = std::getenv("AMP_POLISH_ELEM_CUDA");
-        return e && std::strcmp(e, "1") == 0; // off until files made with it are measured: other rounding than on the CPU
-    }();
-    return on;
+    const char * e = std::getenv("AMP_POLISH_ELEM_CUDA"); // read each time: the self test turns it on for itself
+    return e && std::strcmp(e, "1") == 0; // off until files made with it are measured: other rounding than on the CPU
 }
 
 bool amp_polish_cuda_pinned_d2h(const void * dev_src, void * host_dst, size_t n_bytes) {
