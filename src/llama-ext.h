@@ -369,6 +369,8 @@ LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx
 // What the memory fit measured on the fullest card besides weights and caches (compute buffer, drafter), 0 = not measured.
 // --kv-tier auto keeps this and 512 MiB free where that is more than its fixed 2 GiB; dry runs of the fit do not read it.
 LLAMA_API void   llama_kv_tier_set_compute(size_t bytes);
+// device memory an automatically sized MoE cache must leave free (the fit's measured compute buffer + margin), 0 = no limit
+LLAMA_API void   llama_moe_cache_set_auto_keep_free(size_t bytes);
 LLAMA_API size_t llama_kv_tier_compute();
 // The fit could not place the whole cache of the asked context beside the layers: --kv-tier auto then moves old cells to
 // host memory, even where its own limit would still call the cache small enough.

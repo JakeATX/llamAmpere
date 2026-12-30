@@ -787,6 +787,12 @@ static int draft_room_env() {
     return env;
 }
 
+static std::atomic<size_t> g_moe_cache_auto_keep_free{0};
+
+void llama_moe_cache_set_auto_keep_free(size_t bytes) {
+    g_moe_cache_auto_keep_free.store(bytes);
+}
+
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
     cparams(),
@@ -3169,6 +3175,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     double free_mib = (double) free / (1024.0 * 1024.0);
                     double eff_reserve = reserve;
                     double want_mib = 0.0;
+                    const double keep_free_mib = (double) g_moe_cache_auto_keep_free.load() / (1024.0 * 1024.0);
 
                     if (is_tsplit_meta) {
                         // If fit published per-physical-device drafter reserves ("CUDA0=1600,CUDA1=4350"),
@@ -3204,6 +3211,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         }
                     } else {
                         want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
+                    }
+                    // the formula reserve can be below the measured compute buffer (more than one sequence): the fit's number wins
+                    if (keep_free_mib > 0.0 && !is_tsplit_meta && want_mib > free_mib - keep_free_mib) {
+                        want_mib = std::max(0.0, free_mib - keep_free_mib);
+                        LLAMA_LOG_WARN("%s: MoE cache auto-size capped at %.0f MiB: the fit's compute buffer and margin need %.0f MiB of the "
+                                       "%.0f MiB free\n", __func__, want_mib, keep_free_mib, free_mib);
                     }
                     if (sf.on) {
                         const double total_mib = (double) total / (1024.0 * 1024.0);

@@ -4403,6 +4403,9 @@ enum common_params_fit_status common_fit_params(
         std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
     const int64_t t0_us = llama_time_us();
     llama_kv_tier_set_compute(0);
+    if (cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+        llama_moe_cache_set_auto_keep_free(0);
+    }
     if (margins_verified) {
         *margins_verified = false;
     }
@@ -4454,16 +4457,43 @@ enum common_params_fit_status common_fit_params(
             fit_take_cpu_unsupported();
             std::vector<ggml_backend_dev_t> devs;
             uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
-            common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            if (!fit_take_cpu_unsupported()) {
-                break;
-            }
+            size_t host_expert_bytes = 0;
+            const auto memory = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex,
+                    log_level, nullptr, nullptr, true, &host_expert_bytes);
             const uint32_t step = 256u * std::max<uint32_t>(1, cparams->n_seq_max);
-            ctx_try = cparams->n_ctx / 8 * 7 / step * step;
-            if (!ctx_auto || attempt >= 6 || ctx_try == 0 || ctx_try < n_ctx_min) {
-                throw std::runtime_error("the fit leaves layers on the CPU that hold weights the CPU cannot run; lower -c/--ctx-size");
+            if (fit_take_cpu_unsupported()) {
+                ctx_try = cparams->n_ctx / 8 * 7 / step * step;
+                if (!ctx_auto || attempt >= 6 || ctx_try == 0 || ctx_try < n_ctx_min) {
+                    throw std::runtime_error("the fit leaves layers on the CPU that hold weights the CPU cannot run; lower -c/--ctx-size");
+                }
+                LOG_INF("%s: layers would stay on the CPU with weights it cannot run: fitting again at ctx %" PRIu32 "\n", __func__, ctx_try);
+            } else {
+                // several users: the prompt buffer grows with their total context and can take what the automatic expert cache
+                // counts on. One user is left as it was.
+                const char * cache_env = std::getenv("LLAMA_MOE_CACHE_AUTO");
+                if (cparams->ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams->n_seq_max <= 1 || devs.size() != 1 ||
+                        host_expert_bytes == 0 || cparams->moe_cache_size != 0 || cparams->moe_cache_mode == LLAMA_MOE_CACHE_MODE_OFF || (cache_env && std::strcmp(cache_env, "0") == 0)) {
+                    break;
+                }
+                constexpr size_t MiB = 1024 * 1024;
+                const size_t margin  = fit_keep_bytes != SIZE_MAX ? fit_keep_bytes : margins ? margins[0] : 1024*MiB;
+                const size_t compute = memory[0].mb.compute;
+                llama_moe_cache_set_auto_keep_free(compute + margin);
+                // without -c: the context goes down until compute + margin + a cache of 1 GiB (or all host experts) fit
+                const int64_t left  = int64_t(memory[0].free) - int64_t(memory[0].mb.total());
+                const int64_t short_by = int64_t(margin + std::min<size_t>(1024*MiB, host_expert_bytes)) - left;
+                if (!ctx_auto || short_by <= 0 || attempt >= 6 || short_by >= int64_t(compute)) {
+                    break;
+                }
+                ctx_try = uint32_t(double(cparams->n_ctx) * double(int64_t(compute) - short_by) / double(compute)) / step * step;
+                if (ctx_try < std::max<uint32_t>(n_ctx_min == UINT32_MAX ? 0 : n_ctx_min, 8192u * cparams->n_seq_max)) {
+                    break;
+                }
+                LOG_INF("%s: %" PRIu32 " users: the prompt buffer (%zu MiB) leaves no room for the expert cache: fitting again at ctx %"
+                        PRIu32 " (-c sets it)\n", __func__, cparams->n_seq_max, compute / MiB, ctx_try);
+                llama_moe_cache_set_auto_keep_free(0);
+                placement = {};
             }
-            LOG_INF("%s: layers would stay on the CPU with weights it cannot run: fitting again at ctx %" PRIu32 "\n", __func__, ctx_try);
             *mparams = mparams_in;
             *cparams = cparams_in;
             cparams->n_ctx = ctx_try;
