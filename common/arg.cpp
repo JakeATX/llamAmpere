@@ -653,14 +653,14 @@ static void common_ink_kv44_default(common_params & params) {
         return;
     }
     if (common_drafter_shares_kv_of_slots(params)) {
-        // an SJ-KVaRN cache takes such a drafter with one slot only; q8_0 is the smallest plain cache both can read
+        // an SJ-KVaRN cache split by heads over the cards takes such a drafter with one slot only; q8_0 is the smallest plain cache both can read
         params.cache_type_k = params.cache_type_v = GGML_TYPE_Q8_0;
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         }
         if (say) {
-            LOG_INF("%s: q8_0 KV cache: the draft model reads the KV cache of the main model, SJ-KVaRN allows that with one slot "
-                    "only (-np 1, or no draft model = SJ-KVaRN 4/4)\n", __func__);
+            LOG_INF("%s: q8_0 KV cache: the draft model reads the KV cache of the main model, SJ-KVaRN with -sm tensor allows that with "
+                    "one slot only (-np 1, or no draft model = SJ-KVaRN 4/4)\n", __func__);
         }
         return;
     }

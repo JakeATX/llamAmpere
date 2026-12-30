@@ -346,9 +346,9 @@ static void common_speculative_apply_file_default(common_params & params, const 
     const std::string file = common_arch_spec_default_file(row, params.model.path);
     const size_t min_mib = common_arch_min_gpu_total_mib(params);
     const char * why_not = nullptr;
-    if (!file.empty() && row.single_slot && params.n_parallel > 1) {
-        LOG_INF("speculative: %s drafter %s not applied: -np %d > 1 (one-slot default; drafting off)\n", arch.c_str(),
-                row.model.c_str(), params.n_parallel);
+    if (!file.empty() && common_arch_spec_default_needs_one_slot(row, params)) {
+        LOG_INF("speculative: %s drafter %s not applied: -np %d > 1%s (one-slot default; drafting off)\n", arch.c_str(),
+                row.model.c_str(), params.n_parallel, row.single_slot ? "" : " with -sm tensor");
         return;
     }
     if (file.empty()) {

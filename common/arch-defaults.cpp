@@ -719,7 +719,8 @@ bool common_gemma4_one_slot_default(const common_params & params) {
 }
 
 bool common_drafter_shares_kv_of_slots(const common_params & params) {
-    return params.speculative.has_dft() && common_server_default_slots(params, ggml_defaults_legacy()) > 1 &&
+    // SJ-KVaRN has one stream per slot and the drafter reads the stream of its slot; only a head-split cache (-sm tensor) takes one slot
+    return params.split_mode == LLAMA_SPLIT_MODE_TENSOR && params.speculative.has_dft() && common_server_default_slots(params, ggml_defaults_legacy()) > 1 &&
             common_arch_of_model(params.speculative.draft.mparams.path) == "gemma4-assistant" &&
             common_arch_of_model(params.model.path) == "gemma4";
 }
@@ -1396,6 +1397,7 @@ bool common_arch_spec_default_get(const std::string & arch, common_arch_spec_def
     out.mb_mtp      = s.contains("mb_mtp") ? (s["mb_mtp"].get<bool>() ? 1 : 0) : -1;
     out.fit         = s.value("fit", "");
     out.single_slot = s.value("single_slot", false);
+    out.single_slot_tsplit = s.value("single_slot_tsplit", false);
     out.same_shape  = s.value("same_shape", false);
     return !out.type.empty() && !out.model.empty();
 }
@@ -1406,6 +1408,10 @@ bool common_arch_spec_default_killed(const common_arch_spec_default & row) {
         return !(v && strcmp(v, "1") == 0); // opt-in row: only <kill_env>=1 runs it
     }
     return v && strcmp(v, "0") == 0;
+}
+
+bool common_arch_spec_default_needs_one_slot(const common_arch_spec_default & row, const common_params & params) {
+    return params.n_parallel > 1 && (row.single_slot || (row.single_slot_tsplit && params.split_mode == LLAMA_SPLIT_MODE_TENSOR));
 }
 
 // the spec row that is the table's pick for this run: a preset row counts only under its preset, at one slot, with its
@@ -1431,7 +1437,9 @@ static const json * spec_row_for_run(const json * row, const common_params & par
         common_arch_spec_default d;
         d.kill_env = s.value("kill_env", "");
         d.opt_in   = s.value("opt_in", false);
-        if (common_arch_spec_default_killed(d) || (s.value("single_slot", false) && params.n_parallel > 1)) {
+        d.single_slot        = s.value("single_slot", false);
+        d.single_slot_tsplit = s.value("single_slot_tsplit", false);
+        if (common_arch_spec_default_killed(d) || common_arch_spec_default_needs_one_slot(d, params)) {
             return nullptr;
         }
     }
