@@ -3995,7 +3995,16 @@ llama_context::~llama_context() {
     if (gdn_fold.galloc) { ggml_gallocr_free(gdn_fold.galloc); gdn_fold.galloc = nullptr; }
     if (gdn_fold.backend) { ggml_backend_free(gdn_fold.backend); gdn_fold.backend = nullptr; }
     if (sched && (ckpt_async[0].pending || ckpt_async[1].pending)) { ggml_backend_sched_synchronize(sched.get()); } // [CKPTASYNC] no copy lands in freed staging
-    for (auto & c : ckpt_async) { if (c.buf) { ggml_backend_buffer_free(c.buf); } if (c.ev) { ggml_backend_event_free(c.ev); } }
+    try {
+        ckpt_async_finish(); // a checkpoint may outlive this context: its bytes land before the buffer they come from goes
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: a checkpoint copy did not end: %s\n", __func__, e.what());
+    }
+    for (auto & c : ckpt_async) {
+        if (c.buf) { ggml_backend_buffer_free(c.buf); }
+        if (c.ev)  { ggml_backend_event_free(c.ev); }
+        c = {}; // synchronize() below looks at them again
+    }
     pf_upload.free_all(sched.get()); // [PF-WAVE1] drain & free pinned upload staging before backends go away
     if (ink_stream) {
         ink_stream->disarm(); // its copy stream and events go before the backends
