@@ -4396,11 +4396,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     bool force_moe_arena_off = false;
     std::optional<common_fit_probe_scope> probe_scope(std::in_place); // one for all fits of this start, ends before the load
     std::string fub_first_err; // the first fit failed at the auto ub: the [FIT-UB] rungs below retry, else this error stands
+    bool fit_ok = false; // did any fit of this start succeed
     try {
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                 params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr,
                 &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr, &no_host_room_ctx);
+        fit_ok = true;
     } catch (const std::exception & e) {
         const bool is_hard_asset_err =
                 std::strstr(e.what(), "missing Qwen4 N-gram table") != nullptr;
@@ -4446,6 +4448,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                     nullptr, &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr, &no_host_room_ctx);
+            fit_ok = true;
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
@@ -4480,6 +4483,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                     nullptr, &force_moe_arena_off, &o, &no_host_room_ctx);
+            fit_ok = true;
         } catch (const std::exception & e) {
             LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
             o = {};
@@ -4712,6 +4716,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                         (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                         nullptr, &force_moe_arena_off, &o, &no_host_room_ctx);
+                fit_ok = true;
             } catch (const std::exception & e) {
                 LOG_WRN("%s: %s\n", __func__, e.what());
                 o = {};
@@ -4800,6 +4805,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr, nullptr, &force_moe_arena_off, o);
+            fit_ok = true;
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return false;
@@ -5010,8 +5016,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
-    // the last fit found no place for weights the CPU cannot run and no later step cured it: loading would only run out of memory
-    if (params.fit_params && std::strstr(common_fit_last_error(), "weights the CPU cannot run") != nullptr) {
+    // no fit succeeded and the last one found no place for weights the CPU cannot run: loading would only run out of memory
+    if (params.fit_params && !fit_ok && std::strstr(common_fit_last_error(), "weights the CPU cannot run") != nullptr) {
         LOG_ERR("%s: the model does not fit on the card with these settings, not loading it; start with -np 1, or a smaller "
                 "context (-c)\n", __func__);
         return;
