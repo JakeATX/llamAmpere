@@ -4603,13 +4603,16 @@ enum common_params_fit_status common_fit_params(
                         llama_model_tensor_buft_override{nullptr, nullptr});
             }
         };
-        // several users: the floor attempt failed. Inkling and Qwen4 keep the floor, so that is a refusal with the advice; another
-        // model goes back to the context the first fit had
+        // several users: the floor attempt failed. On an automatic start Inkling and Qwen4 keep the floor, so that is a refusal with
+        // the advice. Where the user placed layers himself (-ngl, --cpu-moe, -ot), or for another model, the first fit's context stays
+        const bool placed_by_user = mparams_in.n_gpu_layers != llama_model_default_params().n_gpu_layers ||
+                (mparams_in.tensor_buft_overrides && (mparams_in.tensor_buft_overrides->pattern || mparams_in.tensor_buft_overrides->buft));
         const auto floor_failed = [&](const char * why) {
-            if (under_keeps) {
+            if (under_keeps && !placed_by_user) {
                 throw std::runtime_error(users_refusal);
             }
-            LOG_INF("%s: no fit at the floor (%s): back to %" PRIu32 "\n", "common_fit_params", why, under_ctx);
+            LOG_WRN("%s: no fit at the floor (%s): %" PRIu32 " tokens for each of the %" PRIu32 " users\n", "common_fit_params", why,
+                    under_ctx / std::max<uint32_t>(1, cparams_in.n_seq_max), cparams_in.n_seq_max);
             ctx_try   = under_ctx;
             under_ctx = 0;
             users_refusal.clear();
