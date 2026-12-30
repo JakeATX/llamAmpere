@@ -27,7 +27,7 @@ int ggml_cuda_sparse_prethresh_mode() {
     }
     const char * e = getenv("GGML_CUDA_SPARSE_PRETHRESH");
     if (e == nullptr || e[0] == '\0') {
-        return ggml_defaults_legacy() ? 0 : 1;
+        return 0; // off by default; GGML_CUDA_SPARSE_PRETHRESH=1 turns it on
     }
     const int v = atoi(e);
     return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
