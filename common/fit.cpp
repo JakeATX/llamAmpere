@@ -19,6 +19,7 @@
 #include <cassert>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -135,35 +136,74 @@ size_t common_fit_vram_margin_auto(size_t floor) {
     return std::max(floor, size_t(500) << 20);
 }
 
-size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session) {
-    const size_t safe = common_fit_vram_floor(true);
-    if (display_session) {
-        return safe;
+// "0000:0a:00.0" for every way to write a PCI address, "" if it is none
+static std::string common_pci_address(const std::string & text) {
+    unsigned domain = 0, bus = 0, dev = 0, fn = 0;
+    if (std::sscanf(text.c_str(), "%x:%x:%x.%x", &domain, &bus, &dev, &fn) != 4) {
+        return "";
     }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", domain, bus, dev, fn);
+    return buf;
+}
+
+// The outputs of one card in /sys/class/drm: 1 = a screen is connected, 0 = it has outputs and none is, -1 = can't tell.
+// An output whose card is not known counts for every card, and with an empty address every output does.
+static int common_drm_display(const std::string & drm_root, const std::string & gpu) {
     std::error_code ec;
     std::filesystem::directory_iterator it(drm_root, ec), end;
-    bool connector_seen = false;
+    bool seen = false, unclear = false;
     for (; !ec && it != end; it.increment(ec)) {
-        const auto path = it->path() / "status";
-        const bool exists = std::filesystem::exists(path, ec);
-        if (ec) {
-            return safe;
-        }
-        if (!exists) {
-            const std::string name = it->path().filename().string();
-            if (name.compare(0, 4, "card") == 0 && name.find('-') != std::string::npos) {
-                return safe;
-            }
+        const std::string name = it->path().filename().string();
+        std::error_code   ec_path;
+        const bool exists = std::filesystem::exists(it->path() / "status", ec_path);
+        if (!exists && (name.compare(0, 4, "card") != 0 || name.find('-') == std::string::npos)) {
+            unclear = unclear || (bool) ec_path;
             continue;
         }
-        std::ifstream file(path);
-        std::string status;
-        if (!(file >> status) || status != "disconnected") {
-            return safe;
+        // card1-DP-1/device is card1, its device is the PCI device
+        const auto        pci_dir = std::filesystem::canonical(it->path() / "device" / "device", ec_path);
+        const std::string owner   = ec_path ? "" : common_pci_address(pci_dir.filename().string());
+        if (!gpu.empty() && !owner.empty() && owner != gpu) {
+            continue;
         }
-        connector_seen = true;
+        std::ifstream file(it->path() / "status");
+        std::string   status;
+        file >> status;
+        if (status == "connected" && (gpu.empty() || !owner.empty())) {
+            return 1;
+        }
+        unclear = unclear || status != "disconnected";
+        seen    = seen    || gpu.empty() || !owner.empty();
     }
-    return ec || !connector_seen ? safe : common_fit_vram_floor(false);
+    return ec || unclear || !seen ? -1 : 0;
+}
+
+size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_session,
+        const std::vector<std::string> & gpus, const std::function<int(const std::string &)> & display_active) {
+    std::vector<std::string> cards;
+    for (const auto & gpu : gpus) {
+        const std::string pci = common_pci_address(gpu);
+        if (pci.empty()) {
+            cards.clear(); // one card without an address: every output of the machine counts
+            break;
+        }
+        cards.push_back(pci);
+    }
+    if (cards.empty()) {
+        cards.push_back("");
+    }
+    for (const auto & card : cards) {
+        const int drm = drm_root.empty() ? -1 : common_drm_display(drm_root, card);
+        // The driver is asked where the outputs don't settle it, and in a desktop session: a session can use a card
+        // without a screen of its own, and a sleeping screen can look unplugged.
+        const auto asked = [&] { return !card.empty() && display_active ? display_active(card) : -1; };
+        const bool no_screen = drm == 0 ? !display_session || asked() == 0 : drm < 0 && asked() == 0;
+        if (!no_screen) {
+            return common_fit_vram_floor(true);
+        }
+    }
+    return common_fit_vram_floor(false);
 }
 
 size_t common_fit_preset_target(size_t total, size_t free, size_t margin) {

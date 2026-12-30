@@ -1693,12 +1693,70 @@ static size_t common_fit_tbo_count(const std::vector<llama_model_tensor_buft_ove
     return n;
 }
 
-static std::vector<size_t> common_fit_detect_targets(const common_params & params, uint32_t n_seq_max, size_t * out_vram_floor = nullptr) {
-    size_t vram_floor = common_fit_vram_floor(true);
+// The PCI addresses of the cards the model goes on; empty if one of them is not known
+static std::vector<std::string> common_fit_card_addresses(const common_params & params) {
+    std::vector<ggml_backend_dev_t> cards;
+    for (ggml_backend_dev_t dev : params.devices) {
+        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            cards.push_back(dev);
+        }
+    }
+    for (size_t i = 0; params.devices.empty() && i < ggml_backend_dev_count(); ++i) {
+        if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            cards.push_back(ggml_backend_dev_get(i));
+        }
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < cards.size()) {
+        cards = { cards[params.main_gpu] };
+    }
+    std::vector<std::string> res;
+    for (ggml_backend_dev_t dev : cards) {
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        if (props.device_id == nullptr) {
+            return {};
+        }
+        res.emplace_back(props.device_id);
+    }
+    return res;
+}
+
+// What stays free on a card at least: more with a screen on it. A screen on another card (often the one of the board) does not
+// count, LLAMA_FIT_DISPLAY_CARD=0 counts every output as before. The KV tier's own check knows no cards, so it gets the answer.
+static size_t common_fit_detect_floor(const common_params & params) {
+    const bool session = !common_get_env("DISPLAY").empty() || !common_get_env("WAYLAND_DISPLAY").empty();
 #if defined(__linux__)
-    vram_floor = common_fit_vram_floor_detect("/sys/class/drm",
-        !common_get_env("DISPLAY").empty() || !common_get_env("WAYLAND_DISPLAY").empty());
+    const std::string drm_root = "/sys/class/drm";
+#else
+    const std::string drm_root;
 #endif
+    const char * sw = std::getenv("LLAMA_FIT_DISPLAY_CARD");
+    if (sw != nullptr && sw[0] != '\0' ? std::atoi(sw) == 0 : ggml_defaults_legacy()) {
+        return common_fit_vram_floor_detect(drm_root, session);
+    }
+    const auto   cards = common_fit_card_addresses(params);
+    const size_t floor = common_fit_vram_floor_detect(drm_root, session, cards, common_gpu_display_active);
+    if (!cards.empty()) {
+        static const bool tier_env = std::getenv("LLAMA_KV_TIER_HEADLESS") != nullptr; // the user's
+        const bool screen = floor == common_fit_vram_floor(true);
+        if (!tier_env) {
+            common_set_env("LLAMA_KV_TIER_HEADLESS", screen ? "0" : "1");
+        }
+        static std::mutex  logged_mu;
+        static std::string logged;
+        std::lock_guard<std::mutex> lock(logged_mu);
+        const std::string text = string_format("%s: %s", string_join(cards, ", ").c_str(), screen ?
+            "a screen, or no way to tell: more memory stays free" : "no screen on it");
+        if (text != logged) {
+            logged = text;
+            COM_INF("card %s\n", text.c_str());
+        }
+    }
+    return floor;
+}
+
+static std::vector<size_t> common_fit_detect_targets(const common_params & params, uint32_t n_seq_max, size_t * out_vram_floor = nullptr) {
+    const size_t vram_floor = common_fit_detect_floor(params);
     if (out_vram_floor != nullptr) {
         *out_vram_floor = vram_floor;
     }
@@ -2461,6 +2519,7 @@ static void common_fit_apply_default_margin(
             params.fit_ram_only || !common_fit_probe_has_gpu(params) || mparams.n_gpu_layers == 0) {
         return;
     }
+    common_fit_detect_floor(params); // also with --fit-target or --fit off: the KV tier reads its answer
     size_t keep_bytes = 0;
     if (params.fit_params_target_explicit && !params.fit_params_target.empty()) {
         const size_t n_fit = std::min(common_fit_active_gpu_count(params), params.fit_params_target.size());

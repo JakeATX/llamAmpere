@@ -90,6 +90,7 @@ add_library(${TARGET}
     download.h
     fit.cpp
     fit.h
+    gpu-display.cpp
     file-lock.cpp
     file-lock.h
     hf-cache.cpp
@@ -224,6 +225,7 @@ if (LLAMA_LLGUIDANCE)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS}) # gpu-display.cpp loads NVML at run time
 
 # The profile retains the existing model identity/checksum checks in the provider.
 include(GNUInstallDirs)

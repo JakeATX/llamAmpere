@@ -1388,7 +1388,84 @@ static void test_ram_prompt_fit() {
             "fit off keeps prior tier and half-available clamp");
 }
 
+#if !defined(_WIN32)
+// Only the outputs of the card that the model goes on count. Made-up machine: card1 = the model's card, card2 = a second one, card3 = the chip of the board
+static void test_vram_fit_floor_own_card() {
+    constexpr size_t MiB = 1024 * 1024;
+    namespace fs = std::filesystem;
+    const std::string own = "0000:01:00.0", second = "0000:0a:00.0", board = "0000:7b:00.0";
+    const auto top = fs::temp_directory_path() / ("test-vram-fit-card-" + std::to_string(ggml_time_us()));
+    const auto drm = top / "drm";
+    const auto output = [&](const std::string & card, const std::string & pci, const std::string & name, const std::string & status) {
+        const auto dir = drm / (card + "-" + name);
+        fs::create_directories(dir);
+        std::ofstream(dir / "status") << status << "\n";
+        if (pci.empty()) {
+            return;
+        }
+        fs::create_directories(top / pci);
+        fs::create_directories(drm / card);
+        if (!fs::exists(drm / card / "device")) { fs::create_directory_symlink(top / pci, drm / card / "device"); }
+        if (!fs::exists(dir / "device"))        { fs::create_directory_symlink("../" + card, dir / "device"); }
+    };
+    std::vector<std::string> asked;
+    // the floor in MiB for these cards; driver: what the driver says about each card
+    const auto floor = [&](const std::vector<std::string> & gpus, bool session, int driver) {
+        asked.clear();
+        return int(common_fit_vram_floor_detect(drm.string(), session, gpus, [&](const std::string & pci) { asked.push_back(pci); return driver; })/MiB);
+    };
+    const auto machine = [&](const char * on_card, const char * on_board) {
+        fs::remove_all(top);
+        fs::create_directories(drm);
+        if (on_card)  { output("card1", own, "DP-1", "disconnected"); output("card1", own, "HDMI-A-1", on_card); }
+        if (on_board) { output("card3", board, "DP-7", "disconnected"); output("card3", board, "HDMI-A-4", on_board); output("card3", board, "Writeback-1", "unknown"); }
+    };
+    const char * yes = "connected", * no = "disconnected";
+
+    machine(no, yes);
+    expect(floor({own}, false, -1) == 300 && asked.empty(), "screen on the board only: the card has none, nobody else is asked");
+    expect(floor({}, false, 0) == 800, "no card address: every output counts, as before");
+    expect(floor({own, "none"}, false, 0) == 800, "one card without an address: every output counts");
+    expect(floor({"00000000:01:00.0"}, false, -1) == 300 && floor({own + "-v1"}, false, -1) == 300, "other ways to write the address");
+    expect(floor({board}, false, 0) == 800, "a model on the chip that has the screen");
+    expect(floor({own}, true, 0) == 300 && asked == std::vector<std::string>{own}, "desktop on the board: the driver says the card is not in use for it");
+    expect(floor({own}, true, 1) == 800, "desktop that uses the card without a screen on it");
+    expect(floor({own}, true, -1) == 800, "desktop, and the driver can't tell");
+
+    machine(yes, no);
+    expect(floor({own}, false, 0) == 800, "screen on the card only");
+    machine(yes, yes);
+    expect(floor({own}, false, 0) == 800, "screens on both");
+    machine(no, no);
+    expect(floor({own}, false, -1) == 300, "no screen at all");
+    machine("unknown", no);
+    expect(floor({own}, false, -1) == 800 && floor({own}, false, 1) == 800 && floor({own}, false, 0) == 300, "output of the card in an unknown state: the driver decides");
+
+    machine(nullptr, yes);
+    expect(floor({own}, false, -1) == 800 && floor({own}, false, 1) == 800, "a card that lists no outputs keeps more, unless the driver says no screen");
+    expect(floor({own}, false, 0) == 300, "a card that lists no outputs, and the driver says no screen");
+    machine(no, no);
+    output("card9", "", "DP-1", yes);
+    expect(floor({own}, false, -1) == 800 && floor({own}, false, 0) == 300, "a screen on nobody knows which card: the driver decides");
+
+    machine(no, yes);
+    output("card2", second, "DP-4", yes);
+    expect(floor({own}, false, -1) == 300, "screen on a second card that the model does not use");
+    expect(floor({own, second}, false, 0) == 800, "two cards, a screen on one of them");
+
+    machine(nullptr, nullptr);
+    expect(floor({own}, false, 0) == 300 && floor({own}, false, 1) == 800 && floor({own}, false, -1) == 800, "no outputs listed at all");
+    const auto driver = [&](int d) { return int(common_fit_vram_floor_detect("", false, {own}, [d](const std::string &) { return d; })/MiB); };
+    expect(driver(0) == 300 && driver(1) == 800 && driver(-1) == 800, "a system without such a list: the driver alone");
+    expect(common_fit_vram_floor_detect("", false, {own}) == 800*MiB, "no list and no driver");
+    fs::remove_all(top);
+}
+#endif
+
 static void test_vram_fit_floor() {
+#if !defined(_WIN32)
+    test_vram_fit_floor_own_card();
+#endif
     constexpr size_t MiB = 1024 * 1024;
     namespace fs = std::filesystem;
     const auto dir = fs::temp_directory_path() / ("test-vram-fit-" + std::to_string(ggml_time_us()));
