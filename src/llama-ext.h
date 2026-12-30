@@ -367,6 +367,7 @@ LLAMA_API std::map<ggml_backend_buffer_type_t, size_t> llama_get_lsa_held_bytes(
 
 // LLAMA_FIT_COUNT_GROWTH=1 (off until tested): the memory fit counts what a full context needs, not what its start needs: the cells a
 // tiered KV cache keeps on the card at least, the metadata of every record, and the sparse attention index by its own size.
+// 2: and with several users and no -c the whole cache, so that no cell crosses the bus.
 LLAMA_API bool llama_fit_count_growth();
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

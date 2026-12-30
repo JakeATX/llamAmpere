@@ -358,10 +358,14 @@ static inline size_t llama_kv_tier_least_bytes(
 // covered_bytes: what the fit leaves free or counts elsewhere for the time after the start; 0 = the second part is not asked for.
 // Never more than the whole cache (full_bytes): with that much all of it stays on the card and the covered bytes stay free.
 static inline size_t llama_kv_tier_fit_bytes(size_t boot_bytes, size_t least_bytes, size_t meta_bytes, size_t line_bytes, size_t covered_bytes, size_t full_bytes) {
-    const size_t need  = std::max(boot_bytes, least_bytes);
+    if (covered_bytes == 0) {
+        return std::max(boot_bytes, least_bytes);
+    }
     // about 50 MiB of the free memory go to the start itself, where no buffer of the fit shows them: the metadata covers that where it is larger
-    const size_t begin = boot_bytes + std::max(meta_bytes, size_t(64) << 20) + line_bytes;
-    return covered_bytes == 0 || begin <= covered_bytes ? need : std::max(need, std::min(full_bytes, begin - covered_bytes));
+    const size_t start = size_t(64) << 20;
+    const size_t need  = std::max(boot_bytes, std::min(full_bytes, least_bytes + start));
+    const size_t begin = boot_bytes + std::max(meta_bytes, start) + line_bytes;
+    return begin <= covered_bytes ? need : std::max(need, std::min(full_bytes, begin - covered_bytes));
 }
 
 // Production per-layer floor resolver (shared by llama-kv-cache.cpp and unit tests):

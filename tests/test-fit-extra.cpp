@@ -1515,6 +1515,13 @@ static void test_vram_fit_floor() {
         expect(std::all_of(automatic.begin(), automatic.end(),
             [margin](size_t target) { return target == margin; }), "automatic fit keeps the automatic margin on every device");
         expect(params.fit_params_target[0] == 1024 * MiB, "automatic resolution does not overwrite the request reused by a later model load");
+        for (const char * covered : {"", "960", "-1"}) { // -1: the start counts the whole cache of several users (LLAMA_FIT_COUNT_GROWTH=2)
+            common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", covered);
+            const size_t several = covered[0] == '-' && floor == 300 * MiB ? 692 * MiB : 1024 * MiB;
+            expect(common_fit_vram_targets(params, floor, 2)[0] == several, "several users: 1,024 MiB, or 692 with the whole cache counted and no screen");
+            expect(common_fit_vram_targets(params, floor)[0] == margin, "one user keeps the automatic margin");
+        }
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "");
         params.fit_params_target = {0, 128 * MiB, 1024 * MiB};
         params.fit_params_target_explicit = true;
         const auto explicit_targets = params.fit_params_target;

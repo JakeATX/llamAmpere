@@ -184,7 +184,7 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_GRAPH_SUPERSEDE", "why": "8GB-RESTORE: erase older same-row-shape CUDA graphs (1, 2 = per split), gate pending"},
         {"env": "LLAMA_PRESET_UB_CEILING",   "why": "PRESET-CEILINGS: raise the dense presets' -ub ceiling, gate pending"},
         {"env": "LLAMA_FIT_COUNT_SCRATCH",   "why": "FIT-SCRATCH: count the writing scratch in the fit (8dense may fall under 200K), gate pending"},
-        {"env": "LLAMA_FIT_COUNT_GROWTH",    "why": "the fit counts what a full tiered KV cache keeps on the card and its whole record table (smaller context without -c), gate pending"},
+        {"env": "LLAMA_FIT_COUNT_GROWTH",    "why": "the fit counts what a full tiered KV cache keeps on the card and its whole record table (smaller context without -c); 2 = with several users the whole cache, gate pending"},
         {"env": "LLAMA_LSA_COMP_DROP",       "why": "BC-LSASMALL fix A (COMP=1 only), KLD gate pending"},
         {"env": "LLAMA_LSA_COMP_VAR",        "why": "BC-LSASMALL fix B (COMP=1 only), KLD gate pending"},
         {"env": "GGML_CUDA_GDNG_FAST",       "why": "GDNGFAST: multi-row Q8_0 GDN gate kernel for T up to 32 (implies GGML_CUDA_Q8P_GDNG_KEEP), gate pending"},

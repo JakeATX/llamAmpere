@@ -133,7 +133,7 @@ static void test_least_bytes() {
         for (const size_t left : { 628 * MiB, 928 * MiB, 960 * MiB }) { // the margin and the 128 MiB of a small card; 1,024 - 64 of a larger one
             const size_t fit = llama_kv_tier_fit_bytes(boot, big, table, line, left, 4 * full);
             CHECK(fit >= big && left + fit - boot >= line + table);       // free after the start beside the metadata
-            CHECK(fit == big || left + fit - boot == line + table);       // and no more than that
+            CHECK(fit == big + 64 * MiB || left + fit - boot == line + table); // and no more than that (64 MiB: the start itself)
         }
     }
     CHECK(llama_kv_tier_fit_bytes(boot, big, table, 756 * MiB, 0, 4 * full) == big); // -c: only the cells

@@ -4183,6 +4183,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // Cards below 16 GiB: the stack of the largest attention kernel (compute units * 1,536 threads * 544 bytes: 67 MiB on an RTX 3090 Ti, 54 on a
     // 3080, 22 on a 3060) and one step of the prompt buffer (31 MiB, 256 -> 384 rows), at least 128 MiB. The sum passes 128 MiB only above 120
     // compute units, more than any card of this class has. Models with experts size their cache by rules of their own.
+    // LLAMA_FIT_COUNT_GROWTH=2: the same, and with several users the context is what the card holds with the whole cache on it. Cells in host
+    // memory cross the bus in every round of replies, those of all users: full slots then answer several times slower. -c allows more.
     bool late_set = false, covered_set = false;
     const auto count_growth_end = [&]() { // the fits of other models are not concerned
         if (late_set) {
@@ -4199,7 +4201,19 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     } count_growth_guard { count_growth_end };
     const bool count_growth = llama_fit_count_growth() && params.fit_params && params.n_ctx == 0 && params.card_preset.empty() &&
         common_params_should_fit_device_memory(params) && common_min_gpu_total(params) > 0 && common_get_gguf_info(params.model.path).n_expert == 0;
-    if (count_growth) {
+    // With -c as well: a cache without sparse attention may give cells back down to 2,048 while its metadata grows. With the default floor of
+    // 51,072 cells it stops there, and a full context ends below the reserve.
+    if (llama_fit_count_growth() && params.fit_params && params.card_preset.empty() && (cm_lsa.empty() || cm_lsa == "none" || cm_lsa == "off" || cm_lsa == "0") &&
+            common_get_env("LLAMA_KV_TIER_FLOOR_CELLS").empty() && common_get_env("LLAMA_LSA_KEEP_MIN_CELLS").empty()) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        if (info.n_expert == 0 && !common_gguf_qsa_clock_capable(info)) {
+            common_set_env("LLAMA_KV_TIER_FLOOR_CELLS", "2048"); // stays: the cache reads it once, when the first context is made
+        }
+    }
+    if (count_growth && params.n_parallel > 1 && std::atoi(common_get_env("LLAMA_FIT_COUNT_GROWTH").c_str()) == 2) {
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "-1"); // the whole cache, see kv_tier_fit_estimate and common_fit_vram_targets
+        covered_set = true;
+    } else if (count_growth) {
         const bool small = common_min_gpu_total(params) < (size_t(16) << 30);
         if (small && common_get_env("LLAMA_FIT_COUNT_SCRATCH").empty()) {
             common_set_env("LLAMA_FIT_COUNT_SCRATCH", "128");

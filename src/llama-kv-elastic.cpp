@@ -179,6 +179,11 @@ size_t llama_kv_cache::kv_tier_fit_estimate(const ggml_context * ctx, ggml_backe
     if (!llama_fit_count_growth() || boot_b == 0 || it == kv_tier_pending.end()) {
         return boot_b;
     }
+    // set by the start while it chooses the context; below 0 = the whole cache is to stay on the card
+    const char * covered = std::getenv("LLAMA_FIT_COUNT_COVERED_MIB");
+    if (covered != nullptr && std::atoi(covered) < 0) {
+        return kv_tier_mapped_estimate_groups(ctx, buft, kv_tier_full_groups_for(buft));
+    }
     size_t n_layers = 0;
     for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
         n_layers += t->view_src == nullptr && ggml_nelements(t) != 0 ? 1 : 0;
@@ -191,8 +196,7 @@ size_t llama_kv_cache::kv_tier_fit_estimate(const ggml_context * ctx, ggml_backe
             int64_t(sj_kvarn.sink), std::max<int64_t>(0, p.window_cells), int64_t(sj_kvarn_n_groups) * int64_t(sj_kvarn.group));
     const size_t least_b = llama_kv_tier_least_bytes(sj_kvarn_n_groups, p.spec.record_cells, p.spec.unit_cells, n_layers, p.spec.heads_local,
             p.spec.unit_head_bytes, p.spec.meta_head_bytes, cells, size_t(2) << 20, full_b);
-    // set by the start while it chooses the context; one cache of a device asks for the line
-    const char * covered = std::getenv("LLAMA_FIT_COUNT_COVERED_MIB");
+    // one cache of a device asks for the line
     size_t line_b = 0, covered_b = 0;
     const bool first = std::find_if(kv_tier_pending.begin(), kv_tier_pending.end(), [&](const auto & o) { return o.second.dev == p.dev; }) == it;
     if (covered != nullptr && first && p.dev != nullptr) {
