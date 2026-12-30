@@ -4300,12 +4300,15 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     if (count_growth && !whole_cache) {
         count_covered();
     }
-    // [FIT-REPLAY] LLAMA_FIT_REPLAY (0, off until measured): several slots, a hybrid model. The drafter keeps one more copy of the recurrent state
+    // [FIT-REPLAY] LLAMA_FIT_REPLAY (1 with a given context and without LLAMA_DEFAULTS=legacy, and with LLAMA_FIT_COUNT_GROWTH; else 0): several slots, a hybrid model. The drafter keeps one more copy of the recurrent state
     // for every token it drafts: 27B, four users, n-max 4: 2,992 instead of 598 MiB. --gdn-replay keeps one state a user and small records
-    // instead (801 MiB), as the 24dense preset does with several slots. 1 = tried before a default drafter is given up, 2 = from the start.
+    // instead (801 MiB), as the 24dense preset does with several slots. 1 = tried before a default drafter is given up, taken only if the whole cache stays on the card; 2 = from the start.
     // Only qwen35: there one state a user is enough and users with different replays share a round (LLAMA_GDN_REPLAY_LANES, on)
     const char * fr_env = getenv("LLAMA_FIT_REPLAY");
-    const int  replay_mode  = fr_env ? atoi(fr_env) : count_growth ? 1 : 0; // with LLAMA_FIT_COUNT_GROWTH for one user as well
+    // Without a context (-c) the fit would shorten it for the drafter (27B Q5_K_XL, 24 GB, four users: 262,144 -> 56,576 tokens a user), and a
+    // prompt that fits today would be refused. To turn it on there too: drop the n_ctx test below
+    // LLAMA_FIT_COUNT_GROWTH turns it on as well, for one user too
+    const int  replay_mode  = fr_env ? atoi(fr_env) : ((params.n_ctx > 0 && !ggml_defaults_legacy()) || count_growth) ? 1 : 0;
     const bool replay_known = (params.n_parallel > 1 || count_growth || replay_mode == 2) && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
         !params.gdn_replay_explicit && common_arch_of_model(params.model.path) == "qwen35";
     if (replay_mode == 2 && replay_known && !params.gdn_replay) {
@@ -4720,13 +4723,24 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 break;
             }
         }
+        // a replay fit is taken only with the whole cache on the card (not with its old cells in host memory)
+        bool replay_spills = false;
         const auto choice = common_fit_drafter_ladder(fd_first, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked,
                 common_fit_drafter_rungs(main_over || draft_over, replay_rung),
                 [&](common_fit_drafter_rung rung) {
+                    const int64_t no_room_before = no_host_room_ctx;
+                    const auto clean = [&](const common_fit_outcome & x) {
+                        return common_fit_outcome_clean(x, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked);
+                    };
                     common_fit_outcome o = fd_fit(rung);
                     for (int32_t ub = params_pre_fd.n_ubatch/2; rung == COMMON_FIT_RUNG_REPLAY && fub_on && !main_over && ub >= 512 &&
-                            !common_fit_outcome_clean(o, ctx_asked, params_pre_fd.n_gpu_layers, tbo_asked); ub /= 2) {
+                            !(clean(o) && o.kv_over <= 0); ub /= 2) {
                         o = fd_fit(rung, false, ub);
+                    }
+                    if (rung == COMMON_FIT_RUNG_REPLAY && !(clean(o) && o.kv_over <= 0)) {
+                        replay_spills    = clean(o);
+                        o.success        = false;
+                        no_host_room_ctx = no_room_before; // the next fit runs as if replay had not been tried
                     }
                     return o;
                 });
@@ -4741,7 +4755,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                         drafter_name.c_str(), params_pre_fd.n_parallel, params.n_ubatch);
                 break;
             case COMMON_FIT_DRAFTER_DROPPED: {
-                std::string how = replay_known && !params_pre_fd.gdn_replay && !replay_rung ? "--gdn-replay, " : "";
+                std::string how = replay_known && !params_pre_fd.gdn_replay && (!replay_rung || replay_spills) ? "--gdn-replay, " : "";
                 how += params_pre_fd.sj_kvarn_bits_k == 4 && params_pre_fd.sj_kvarn_bits_v == 4 ? "" : "-ctk sjkvarn4 -ctv sjkvarn4, ";
                 how += params_pre_fd.n_parallel > 1 ? "fewer users (-np), " : "";
                 LOG_WRN("speculative: default %s drafter OFF: with it the model does not stay whole on the GPU at this context "
