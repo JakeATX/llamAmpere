@@ -5288,6 +5288,9 @@ private:
             add("lora", server_prompt_cache_file_identity(la.path) + string_format("@%g", la.scale));
         }
         k += server_prompt_cache_cvec_key(params_base);
+        if (llama_init && !llama_init->cvec_cache_salt.empty()) {
+            add("cvec_glp", llama_init->cvec_cache_salt);
+        }
         if (const std::string id = decensor_identity(); !id.empty()) {
             add("decensor", id);
         }

@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "decensor.h"
 #include "preset.h"
 #include "peg-parser.h"
 #include "log.h"
@@ -692,7 +693,7 @@ std::vector<std::string> common_preset::to_args(const std::string & bin_path) co
         }
         if (opt.value_hint != nullptr) {
             // single value
-            args.push_back(value);
+            args.push_back(value.empty() && opt.value_optional_default != nullptr ? opt.value_optional_default : value);
         }
         if (opt.value_hint != nullptr && opt.value_hint_2 != nullptr) {
             throw std::runtime_error(string_format(
@@ -764,6 +765,24 @@ void common_preset::merge(const common_preset & other) {
     for (const auto & [opt, val] : other.options) {
         options[opt] = val; // overwrite existing options
     }
+}
+
+void common_preset::merge_router_args(const common_preset & router, bool has_own_decensor) {
+    static const char * const env_decensor = "LLAMA_ARG_DECENSOR";
+    static const char * const env_strength = "LLAMA_ARG_DECENSOR_STRENGTH";
+
+    std::string router_spec;
+    const bool keep_own = has_own_decensor && router.get_option(env_decensor, router_spec) && common_decensor_spec_is_auto(router_spec);
+    if (!keep_own) {
+        merge(router);
+        return;
+    }
+
+    // the strength belongs to the map, so the two stay together
+    common_preset rest = router;
+    rest.unset_option(env_decensor);
+    rest.unset_option(env_strength);
+    merge(rest);
 }
 
 void common_preset::apply_to_params(common_params & params, const std::set<std::string> & handled_keys) const {
@@ -945,6 +964,9 @@ common_presets common_preset_context::load_from_ini(const std::filesystem::path 
                 const auto & opt = key_to_opt.at(key);
                 if (is_bool_arg(opt)) {
                     preset.options[opt] = parse_bool_arg(opt, key, value);
+                } else if (value.empty() && opt.value_optional_default != nullptr) {
+                    // "option =" is the bare option
+                    preset.options[opt] = opt.value_optional_default;
                 } else {
                     preset.options[opt] = value;
                 }

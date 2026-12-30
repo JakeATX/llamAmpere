@@ -17,6 +17,7 @@
 struct llama_adapter_cvec {
     ggml_tensor * tensor_for(int il) const;
     ggml_tensor * tensor_t_for(int il) const;
+    ggml_tensor * tensor_bias_for(int il) const;
 
     ggml_tensor * apply_to(ggml_context * ctx, ggml_tensor * cur, int  il) const;
 
@@ -39,6 +40,9 @@ struct llama_adapter_cvec {
             enum llama_cvec_mode mode,
             float scale);
 
+    // Per-layer, per-direction control vector, see llama_cvec_glp_params. nullptr clears the current one.
+    bool apply_glp(const llama_model & model, const llama_cvec_glp_params * params);
+
     uint64_t get_version() const { return version; }
 
     uint32_t get_n_nodes() const;
@@ -59,8 +63,31 @@ struct llama_adapter_cvec {
             ggml_tensor * layer_dir_t,
             enum llama_cvec_mode mode);
 
+    // layer_bias: [n_dir, 1] or nullptr
+    // n_streams > 1: cur is [n_embd, n_streams, n_tokens]; it cannot be told from the shape when n_tokens == 1
+    static ggml_tensor * build_project_graph(
+            ggml_context * ctx,
+            ggml_tensor * cur,
+            ggml_tensor * layer_dir,
+            ggml_tensor * layer_dir_t,
+            enum llama_cvec_mode mode,
+            ggml_tensor * layer_bias,
+            enum llama_cvec_stream_convention stream_convention,
+            int32_t n_streams);
+
+    // out_t[i * n_dir + j] = alphas[j] * directions[j * width + i]
+    static void scaled_transpose(
+            const float * directions,
+            const float * alphas,
+            int32_t width,
+            int32_t n_dir,
+            float * out_t);
+
 private:
-    bool init(const llama_model & model, int32_t n_dir, enum llama_cvec_mode mode);
+    // layer_mask == nullptr: tensors for all layers except layer 0
+    bool init(const llama_model & model, int32_t width, int32_t n_dir, enum llama_cvec_mode mode, const uint8_t * layer_mask, bool with_bias);
+
+    void deactivate();
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
@@ -69,11 +96,16 @@ private:
     float   scale       = 1.0f;
     uint64_t version    = 0;
 
+    bool    is_glp      = false; // the tensors were made by apply_glp
+    int32_t n_streams   = 1;
+    enum llama_cvec_stream_convention stream_convention = LLAMA_CVEC_STREAM_PER_STREAM;
+
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     std::vector<ggml_tensor *> tensors;   // per layer: [n_embd] (ADD) or [n_embd, n_dir] (PROJECT)
     std::vector<ggml_tensor *> tensors_t; // per layer: [n_dir, n_embd] scaled transpose (PROJECT only)
+    std::vector<ggml_tensor *> tensors_bias; // per layer: [n_dir, 1] (apply_glp with biases only)
     std::vector<uint8_t>       layer_active; // non-zero data present for layer il
 };
 

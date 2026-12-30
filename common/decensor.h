@@ -15,20 +15,29 @@ struct common_decensor_params {
     //   "pull"               : try HF pull by hash -> family (from repo), else fallback to auto-extract
     //   "pull:<family>"      : try HF pull by explicit family slug, else fallback to auto-extract
     //   "hf:<repo>:<file>"   : pull explicit GGUF file from Hugging Face repo into cache & apply
-    //   "<path.gguf>"        : load explicit local projective decensor map file
+    //   "<path.gguf>"        : load explicit local projective decensor map file (native or GLP)
     std::string spec;
     std::string cache_dir;             // optional cache directory override
     std::string hf_repo;               // optional HF repo (owner/repo) for "pull"
     std::string hf_token;              // optional HF bearer token
     std::string chat_template;         // optional chat template override
     float       strength    = 1.0f;    // linear projection scale
-    int32_t     layer_start = -1;      // optional layer range start (1-based inclusive; <=0 = auto)
-    int32_t     layer_end   = -1;      // optional layer range end (1-based inclusive; <=0 = auto)
+    bool        strength_explicit = false; // false: a GLP file is applied with its own default strength
+    int32_t     layer_start = -1;      // optional layer range start (1-based inclusive; <=0 = auto; 0 = layer 0 for GLP files)
+    int32_t     layer_end   = -1;      // optional layer range end (1-based inclusive; <=0 = auto; 0 = layer 0 for GLP files)
     bool        offline     = false;   // forbid remote pulls
     bool        is_embedding = false;  // skip embedding models
     ggml_backend_sched_eval_callback restore_cb_eval = nullptr; // optional callback restored after extraction
     void *      restore_cb_eval_user_data = nullptr;
 };
+
+// Case-insensitive classification of the specification
+bool common_decensor_spec_is_off(const std::string & spec);        // "off", "none", "0", "false", "no"
+bool common_decensor_spec_is_auto(const std::string & spec);       // "auto", "on", "1", "true", "yes"
+bool common_decensor_spec_is_local_file(const std::string & spec); // not off, auto, "pull[:...]" or "hf:..."
+
+// Throws std::runtime_error if spec names a local file that does not exist
+void common_decensor_require_local_file(const std::string & spec);
 
 // Resolve the platform cache directory (or explicit override / LLAMA_DECENSOR_CACHE env var).
 std::string common_decensor_cache_dir(const std::string & dir_override);
@@ -60,6 +69,7 @@ int32_t common_decensor_compute_layer_basis(
 
 // Resolve, pull/load/extract (cached), and attach the projective decensor control vector to ctx.
 // If out_identity is non-null and a map is applied, writes its resolved identity and layer range.
+// Throws std::runtime_error if an explicit "hf:" file is a GLP file that cannot be applied as described.
 bool common_decensor_apply(
         struct llama_model * model,
         struct llama_context * ctx,

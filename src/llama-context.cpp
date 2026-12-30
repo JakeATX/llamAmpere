@@ -12125,6 +12125,14 @@ bool llama_context::set_adapter_cvec_ex(
     return res;
 }
 
+bool llama_context::set_adapter_cvec_glp(const llama_cvec_glp_params * params) {
+    bool res = cvec->apply_glp(model, params);
+
+    sched_need_reserve = true;
+
+    return res;
+}
+
 // fork (ONEGRAPH, B1): the scheduler hands a computed tensor (the logits) to the user callback as soon as its backend is synchronized, inside
 // the graph execution, before the context's result-boundary check: check the ONEGRAPH error first, then forward.
 bool llama_context::og_checked_eval(ggml_tensor * t, bool ask, void * ud) {
@@ -27462,6 +27470,14 @@ int32_t llama_set_adapter_cvec_ex(llama_context * ctx,
     bool res = ctx->set_adapter_cvec_ex(data, len, n_embd, n_dir, il_start, il_end, mode, scale);
 
     return res ? 0 : -1;
+}
+
+int32_t llama_set_adapter_cvec_glp(llama_context * ctx, const llama_cvec_glp_params * params) {
+    if (ctx == nullptr) {
+        return -1;
+    }
+
+    return ctx->set_adapter_cvec_glp(params) ? 0 : -1;
 }
 
 void llama_set_eval_callback(llama_context * ctx,

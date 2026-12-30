@@ -306,6 +306,8 @@ struct llama_context {
    enum llama_cvec_mode   mode,
                   float   scale);
 
+    bool set_adapter_cvec_glp(const llama_cvec_glp_params * params);
+
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
 
     // process a single ubatch with a specific graph type

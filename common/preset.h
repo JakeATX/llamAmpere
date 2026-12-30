@@ -67,6 +67,11 @@ struct common_preset {
     // merge another preset into this one, overwriting existing options
     void merge(const common_preset & other);
 
+    // merge the CLI arguments of the router into the preset of a model, overwriting existing options
+    // has_own_decensor: the model's own section sets --decensor. That choice (with its strength) is kept when the router
+    // only turns the feature on (--decensor without a map)
+    void merge_router_args(const common_preset & router, bool has_own_decensor);
+
     // apply preset options to common_params
     // optionally specify handled_keys to only apply a subset of options (identified by their env), if empty, apply all options
     void apply_to_params(common_params & params, const std::set<std::string> & handled_keys = std::set<std::string>()) const;

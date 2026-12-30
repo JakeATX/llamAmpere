@@ -3,6 +3,7 @@
 #include "build-info.h"
 #include "chat.h"
 #include "common.h"
+#include "decensor.h"
 #include "speculative-copy.h"
 #include "download.h"
 #include "http.h"
@@ -5274,24 +5275,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA}));
     add_opt(common_arg(
         {"--control-vector"}, "FNAME",
-        "add a control vector\nnote: use comma-separated values to add multiple control vectors",
+        "add a control vector\nnote: use comma-separated values to add multiple control vectors\n"
+        "note: a GLP file is applied with the mode and the strength stored in the file",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                params.control_vectors.push_back({ 1.0f, item, });
+                params.control_vectors.push_back({ 1.0f, item, /* scale_explicit */ false });
             }
         }
     ));
     add_opt(common_arg(
         {"--control-vector-scaled"}, "FNAME:SCALE,...",
         "add a control vector with user defined scaling SCALE\n"
-        "note: use comma-separated values (format: FNAME:SCALE,...)",
+        "note: use comma-separated values (format: FNAME:SCALE,...)\n"
+        "note: SCALE replaces the default strength of a GLP file",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
                 auto parts = string_split<std::string>(item, ':');
                 if (parts.size() != 2) {
                     throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
                 }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                params.control_vectors.push_back({ std::stof(parts[1]), parts[0], /* scale_explicit */ true });
             }
         }
     ));
@@ -5317,14 +5320,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("control-vector-mode must be one of: add, project, project-pos");
             }
         }
-    ));
+    ).set_env("LLAMA_ARG_CVEC_MODE"));
     {
         common_arg decensor_opt(
-            {"--decensor", "--auto-decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
-            "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)",
+            {"--auto-decensor", "--decensor"}, "[auto|off|pull[:FAMILY]|hf:REPO:FILE|PATH.gguf]",
+            "runtime orthogonal-projection refusal removal (default: off; bare --decensor = auto, extracts once & caches to disk)\n"
+            "note: PATH.gguf and hf:REPO:FILE can also be a GLP file",
             [](common_params & params, const std::string & value) {
-                if (value == "off" || value == "none" || value == "0" || value == "false") {
+                if (common_decensor_spec_is_off(value)) {
                     params.decensor_spec.clear();
+                } else if (common_decensor_spec_is_auto(value)) {
+                    params.decensor_spec = "auto";
                 } else {
                     params.decensor_spec = value;
                 }
@@ -5334,7 +5340,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         add_opt(decensor_opt.set_env("LLAMA_ARG_DECENSOR"));
     }
     add_opt(common_arg(
-        {"--decensor-dir", "--auto-decensor-dir"}, "DIR",
+        {"--auto-decensor-dir", "--decensor-dir"}, "DIR",
         "directory for cached --decensor maps (default: platform cache dir or LLAMA_DECENSOR_CACHE)",
         [](common_params & params, const std::string & value) {
             params.decensor_dir = value;
@@ -5348,8 +5354,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_DECENSOR_REPO"));
     add_opt(common_arg(
-        {"--decensor-strength", "--auto-decensor-strength"}, "SCALE",
-        "linear projection strength for --decensor (default: 1.0)",
+        {"--auto-decensor-strength", "--decensor-strength"}, "SCALE",
+        "linear projection strength for --decensor (default: 1.0, or the strength stored in a GLP file)",
         [](common_params & params, const std::string & value) {
             char * end = nullptr;
             errno = 0;
@@ -5358,8 +5364,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("expected a finite non-negative float for --decensor-strength");
             }
             params.decensor_strength = v;
+            params.decensor_strength_explicit = true;
         }
-    ));
+    ).set_env("LLAMA_ARG_DECENSOR_STRENGTH"));
     add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",

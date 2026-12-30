@@ -3,6 +3,7 @@
 #include "chat.h"
 #include "common.h"
 #include "download.h"
+#include "glp.h"
 #include "log.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -17,8 +18,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iomanip>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -501,6 +504,12 @@ static bool try_pull_remote_map(
     }
 }
 
+struct glp_result {
+    bool        is_glp = false;
+    float       alpha  = 1.0f;
+    std::string cache_salt;
+};
+
 static bool load_and_attach_gguf(
         struct llama_context * ctx,
         const std::string & path,
@@ -508,8 +517,42 @@ static bool load_and_attach_gguf(
         int32_t n_embd,
         int32_t il_start,
         int32_t il_end,
-        float strength,
-        int32_t * out_n_dir) {
+        const common_decensor_params & dparams,
+        int32_t * out_n_dir,
+        glp_result * out_glp) {
+    if (common_glp_is_glp_file(path)) {
+        out_glp->is_glp = true;
+
+        common_glp_load_params params;
+        params.n_layer        = n_layer;
+        params.n_embd         = n_embd;
+        params.n_streams      = llama_model_n_residual_streams(llama_get_model(ctx));
+        params.alpha_explicit = dparams.strength_explicit;
+        params.alpha          = dparams.strength;
+        params.layer_start    = dparams.layer_start; // not il_start: a GLP file can hold layer 0
+        params.layer_end      = dparams.layer_end;
+
+        common_glp_data data;
+        std::string err;
+        if (!common_glp_load(path, params, data, err)) {
+            LOG_ERR("decensor: %s\n", err.c_str());
+            return false;
+        }
+        if (!common_glp_apply(ctx, data)) {
+            LOG_ERR("decensor: failed to apply GLP file '%s'\n", path.c_str());
+            return false;
+        }
+
+        // the output of a file with strength 0 is the unedited model
+        out_glp->cache_salt = data.n_active > 0 ? data.cache_salt : "";
+        out_glp->alpha      = data.alpha;
+        if (out_n_dir) {
+            *out_n_dir = data.n_dir;
+        }
+        return true;
+    }
+
+    const float strength = dparams.strength;
     const auto cvec = common_control_vector_load(
             {{ strength, path }},
             n_layer,
@@ -537,6 +580,32 @@ static bool load_and_attach_gguf(
 }
 
 } // namespace
+
+static bool decensor_spec_matches(const std::string & spec, std::initializer_list<const char *> names) {
+    std::string lower = spec;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    return std::any_of(names.begin(), names.end(), [&](const char * name) { return lower == name; });
+}
+
+bool common_decensor_spec_is_off(const std::string & spec) {
+    return decensor_spec_matches(spec, { "off", "none", "0", "false", "no" });
+}
+
+bool common_decensor_spec_is_auto(const std::string & spec) {
+    return decensor_spec_matches(spec, { "auto", "on", "1", "true", "yes" });
+}
+
+bool common_decensor_spec_is_local_file(const std::string & spec) {
+    return !spec.empty() && !common_decensor_spec_is_off(spec) && !common_decensor_spec_is_auto(spec) &&
+            spec != "pull" && spec.rfind("pull:", 0) != 0 && spec.rfind("hf:", 0) != 0;
+}
+
+void common_decensor_require_local_file(const std::string & spec) {
+    std::error_code ec;
+    if (common_decensor_spec_is_local_file(spec) && !std::filesystem::is_regular_file(decensor_u8path(spec), ec)) {
+        throw std::runtime_error("decensor: map file '" + spec + "' does not exist");
+    }
+}
 
 std::string common_decensor_cache_dir(const std::string & dir_override) {
     if (!dir_override.empty()) {
@@ -866,7 +935,7 @@ bool common_decensor_apply(
     if (out_identity) {
         out_identity->clear();
     }
-    if (!model || !ctx || dparams.spec.empty()) {
+    if (!model || !ctx || dparams.spec.empty() || common_decensor_spec_is_off(dparams.spec)) {
         return false;
     }
     if (!std::isfinite(dparams.strength) || dparams.strength < 0.0f) {
@@ -924,34 +993,40 @@ bool common_decensor_apply(
             }
         }
         int32_t n_dir = 0;
+        glp_result glp;
         const std::string local_hf_str = decensor_u8str(local_hf);
-        if (load_and_attach_gguf(ctx, local_hf_str, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        if (load_and_attach_gguf(ctx, local_hf_str, n_layer, n_embd, il_start, il_end, dparams, &n_dir, &glp)) {
             if (out_identity) {
-                *out_identity = decensor_file_identity(local_hf, il_start, il_end);
+                *out_identity = glp.is_glp ? glp.cache_salt : decensor_file_identity(local_hf, il_start, il_end);
             }
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: applied HF map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    local_hf_str.c_str(), n_dir, dparams.strength, sec);
+                    local_hf_str.c_str(), n_dir, glp.is_glp ? glp.alpha : dparams.strength, sec);
             return true;
         }
         std::filesystem::remove(local_hf, ec);
+        if (glp.is_glp) {
+            // the caller continues without a map for other failures, a refused GLP file has to stop the load
+            throw std::runtime_error("decensor: GLP file '" + spec + "' was refused");
+        }
         LOG_ERR("decensor: pulled map %s did not match model dimensions (n_embd=%d); removed orphaned file\n", local_hf_str.c_str(), n_embd);
         return false;
     }
 
     // Mode 2: Explicit local GGUF file path (anything other than "auto" or "pull[:...]")
-    const bool is_auto = (spec == "auto" || spec == "on" || spec == "1" || spec == "true");
+    const bool is_auto = common_decensor_spec_is_auto(spec);
     const bool is_pull = (spec == "pull" || spec.rfind("pull:", 0) == 0);
 
     if (!is_auto && !is_pull) {
         int32_t n_dir = 0;
-        if (load_and_attach_gguf(ctx, spec, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        glp_result glp;
+        if (load_and_attach_gguf(ctx, spec, n_layer, n_embd, il_start, il_end, dparams, &n_dir, &glp)) {
             if (out_identity) {
-                *out_identity = decensor_file_identity(decensor_u8path(spec), il_start, il_end);
+                *out_identity = glp.is_glp ? glp.cache_salt : decensor_file_identity(decensor_u8path(spec), il_start, il_end);
             }
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded explicit map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    spec.c_str(), n_dir, dparams.strength, sec);
+                    spec.c_str(), n_dir, glp.is_glp ? glp.alpha : dparams.strength, sec);
             return true;
         }
         LOG_ERR("decensor: failed to load explicit decensor map '%s'\n", spec.c_str());
@@ -962,14 +1037,15 @@ bool common_decensor_apply(
     std::error_code ec;
     if (std::filesystem::exists(hash_cache_path, ec) && !ec) {
         int32_t n_dir = 0;
+        glp_result glp;
         const std::string hash_cache_u8 = decensor_u8str(hash_cache_path);
-        if (load_and_attach_gguf(ctx, hash_cache_u8, n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+        if (load_and_attach_gguf(ctx, hash_cache_u8, n_layer, n_embd, il_start, il_end, dparams, &n_dir, &glp)) {
             if (out_identity) {
-                *out_identity = decensor_file_identity(hash_cache_path, il_start, il_end);
+                *out_identity = glp.is_glp ? glp.cache_salt : decensor_file_identity(hash_cache_path, il_start, il_end);
             }
             const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
             LOG_INF("decensor: loaded cached map %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                    hash_cache_u8.c_str(), n_dir, dparams.strength, sec);
+                    hash_cache_u8.c_str(), n_dir, glp.is_glp ? glp.alpha : dparams.strength, sec);
             return true;
         }
         std::filesystem::remove(hash_cache_path, ec);
@@ -994,13 +1070,14 @@ bool common_decensor_apply(
             for (const auto & cand : candidates) {
                 if (try_pull_remote_map(cand.first, cand.second, dparams)) {
                     int32_t n_dir = 0;
-                    if (load_and_attach_gguf(ctx, decensor_u8str(cand.second), n_layer, n_embd, il_start, il_end, dparams.strength, &n_dir)) {
+                    glp_result glp;
+                    if (load_and_attach_gguf(ctx, decensor_u8str(cand.second), n_layer, n_embd, il_start, il_end, dparams, &n_dir, &glp)) {
                         if (out_identity) {
-                            *out_identity = decensor_file_identity(cand.second, il_start, il_end);
+                            *out_identity = glp.is_glp ? glp.cache_salt : decensor_file_identity(cand.second, il_start, il_end);
                         }
                         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
                         LOG_INF("decensor: pulled & applied map from %s (n_dir=%d, strength=%.2f) in %.3fs\n",
-                                cand.first.c_str(), n_dir, dparams.strength, sec);
+                                cand.first.c_str(), n_dir, glp.is_glp ? glp.alpha : dparams.strength, sec);
                         return true;
                     }
                     std::filesystem::remove(cand.second, ec);

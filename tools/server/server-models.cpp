@@ -5,6 +5,7 @@
 #include "server-stream.h"
 
 #include "build-info.h"
+#include "decensor.h"
 #include "preset.h"
 #include "download.h"
 #include "fit.h"
@@ -438,6 +439,12 @@ server_models::server_models(
         SRV_WRN("using original argv[0] as fallback: %s\n", argv[0]);
     }
 
+    // a missing map would only show up when the first model is loaded
+    std::string decensor_spec;
+    if (base_preset.get_option("LLAMA_ARG_DECENSOR", decensor_spec)) {
+        common_decensor_require_local_file(decensor_spec);
+    }
+
     unfinished_downloads.load();
     load_models();
     debug_fake_timing = !common_get_env("LLAMA_SERVER_DEBUG_FAKE_TIMING").empty();
@@ -768,6 +775,15 @@ void server_models::load_models() {
         SRV_TRC("Loaded %zu custom model presets from %s\n", custom_presets.size(), base_params.models_preset.c_str());
     }
 
+    // models whose own section sets --decensor, collected before the global section is merged in
+    std::set<std::string> own_decensor;
+    for (const auto & [name, preset] : custom_presets) {
+        std::string val;
+        if (preset.get_option("LLAMA_ARG_DECENSOR", val)) {
+            own_decensor.insert(name);
+        }
+    }
+
     // cascade, apply global preset first
     cached_models  = ctx_preset.cascade(global, cached_models);
     local_models   = ctx_preset.cascade(global, local_models);
@@ -796,7 +812,22 @@ void server_models::load_models() {
     // overlay router's own CLI args on top of every model preset so that
     // e.g. `llama-server --temp 0` is honoured by all child processes
     for (auto & [name, preset] : final_presets) {
-        preset.merge(base_preset);
+        preset.merge_router_args(base_preset, own_decensor.count(name) > 0);
+    }
+
+    std::string router_decensor;
+    if (base_preset.get_option("LLAMA_ARG_DECENSOR", router_decensor)) {
+        SRV_INF("router --decensor '%s' is passed on to the child processes of %zu model presets\n", router_decensor.c_str(), final_presets.size());
+        if (common_decensor_spec_is_auto(router_decensor)) {
+            for (const auto & name : own_decensor) {
+                std::string val;
+                final_presets.at(name).get_option("LLAMA_ARG_DECENSOR", val);
+                SRV_INF("model '%s' keeps its own preset setting: decensor = %s\n", name.c_str(), val.c_str());
+            }
+        } else if (common_decensor_spec_is_local_file(router_decensor) && final_presets.size() > 1) {
+            SRV_WRN("--decensor '%s' is used for all %zu models, but a map only fits the checkpoint it was made for: "
+                    "set 'decensor' per model in the --models-preset file instead\n", router_decensor.c_str(), final_presets.size());
+        }
     }
 
     auto get_source = [&](const std::string & name) {
