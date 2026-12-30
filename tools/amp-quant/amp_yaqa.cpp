@@ -1389,6 +1389,10 @@ struct AmpReverseTape::Impl {
     int gpu_wcache_hits   = 0;
     int gpu_direct_hits   = 0;
     int gpu_flash_hits    = 0;
+    std::atomic<uint64_t> cpu_mm_deq_fallbacks{0};
+    std::atomic<uint64_t> cpu_mm_gemm_fallbacks{0};
+    std::atomic<uint64_t> cpu_mmid_deq_fallbacks{0};
+    std::atomic<uint64_t> cpu_mmid_gemm_fallbacks{0};
     int act_gpu_hits      = 0;
     int act_host_hits     = 0;
     int gpu_bwd_ops       = 0;
@@ -1915,6 +1919,10 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.gpu_wcache_hits = 0;
     imp.gpu_direct_hits = 0;
     imp.gpu_flash_hits = 0;
+    imp.cpu_mm_deq_fallbacks.store(0, std::memory_order_relaxed);
+    imp.cpu_mm_gemm_fallbacks.store(0, std::memory_order_relaxed);
+    imp.cpu_mmid_deq_fallbacks.store(0, std::memory_order_relaxed);
+    imp.cpu_mmid_gemm_fallbacks.store(0, std::memory_order_relaxed);
     imp.act_gpu_hits = 0;
     imp.act_host_hits = 0;
     imp.gpu_bwd_ops = 0;
@@ -4326,6 +4334,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         }
 #endif
                         if (!mm_done) {
+                            imp.cpu_mm_deq_fallbacks.fetch_add(1, std::memory_order_relaxed);
                             const auto dt0 = std::chrono::steady_clock::now();
                             const bool deq_ok = dequantize_weight_rows_f32(w, 0, M, 0, W_tmp, imp.n_threads);
                             imp.ms_mulmat_deq += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dt0).count();
@@ -4341,6 +4350,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                 }
 #endif
                                 if (!gpu_ok) {
+                                    imp.cpu_mm_gemm_fallbacks.fetch_add(1, std::memory_order_relaxed);
                                     matmul_cpu_nn(g_out.data(), T, M, W_tmp.data(), K, G_in_tmp.data(), false, imp.n_threads);
                                 }
                                 imp.ms_mulmat_gemm += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gt0).count();
@@ -4590,6 +4600,8 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         ok_flags[(size_t) tid] = 0u;
                                         return;
                                     }
+                                    imp.cpu_mmid_deq_fallbacks.fetch_add(1, std::memory_order_relaxed);
+                                    imp.cpu_mmid_gemm_fallbacks.fetch_add(1, std::memory_order_relaxed);
                                     matmul_cpu_nn(g_ex_all.data() + (size_t) s0 * (size_t) M, ns, M,
                                                   w_loc.data(), K,
                                                   gin_ex_all.data() + (size_t) s0 * (size_t) K,
@@ -6005,6 +6017,20 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         keys.reserve(gpu_grads.size());
         for (const auto & kv : gpu_grads) keys.push_back(kv.first);
         for (const ggml_tensor * k : keys) flush_gpu_grad_to_host(k);
+    }
+
+    // Warn loudly when Pass B backward fell back from GPU direct dequant/GEMM to CPU.
+    if (imp.use_cuda) {
+        const uint64_t f_mm_d   = imp.cpu_mm_deq_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t f_mm_g   = imp.cpu_mm_gemm_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t f_mmid_d = imp.cpu_mmid_deq_fallbacks.load(std::memory_order_relaxed);
+        const uint64_t f_mmid_g = imp.cpu_mmid_gemm_fallbacks.load(std::memory_order_relaxed);
+        if (f_mm_d || f_mm_g || f_mmid_d || f_mmid_g) {
+            fprintf(stderr, "[amp-tape] WARNING: Pass B CPU backward fallbacks detected: "
+                    "dense(deq=%llu gemm=%llu) moe(deq=%llu gemm=%llu)\n",
+                    (unsigned long long) f_mm_d, (unsigned long long) f_mm_g,
+                    (unsigned long long) f_mmid_d, (unsigned long long) f_mmid_g);
+        }
     }
 
     // A transformed norm (e.g. SCALE before MUL) reaches its leaf through the ordinary VJP instead of the direct MUL hook.
@@ -7885,7 +7911,19 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             return sum;
         }
         const auto sz_pos = tf.tellg();
-        const size_t read_sz = (sz_pos > 0) ? std::min<size_t>((size_t) sz_pos, 64ULL << 20) : 0u;
+        if (sz_pos < 0) {
+            sum.error_msg = "failed to determine size of calibration text file '" + opts.calib_text_path + "' for YAQA";
+            return sum;
+        }
+        const uint64_t file_sz = (uint64_t) sz_pos;
+        constexpr uint64_t kMaxCalibBytes = 64ULL << 20;
+        if (file_sz > kMaxCalibBytes) {
+            fprintf(stderr, "[amp-yaqa] WARNING: calibration text file '%s' is %.2f MiB (exceeds 64 MiB safety cap); refusing silent truncation!\n",
+                    opts.calib_text_path.c_str(), (double) file_sz / 1048576.0);
+            sum.error_msg = "calibration text file exceeds 64 MiB cap (refusing silent truncation); split or subsample it first";
+            return sum;
+        }
+        const size_t read_sz = (size_t) file_sz;
         tf.seekg(0, std::ios::beg);
         calib_text.resize(read_sz);
         if (read_sz > 0) {
@@ -7955,9 +7993,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                    "keeping fixed-cal-B-1pass mode (full B where available, calibrated diag B on demoted tensors)\n",
                    n_missing_full_cal_h, n_dense_active);
         } else {
-            printf("[amp-yaqa] Note: %u/%zu dense active tensors lack a full .ampcal Hessian (diagonal-only/missing); "
-                   "using coupled-ALS mode to supply full B factors\n",
-                   n_missing_full_cal_h, n_dense_active);
+            fprintf(stderr, "[amp-yaqa] WARNING: %u/%zu dense active tensors lack a full .ampcal Hessian (diagonal-only/missing); "
+                    "falling back from fixed-cal-B-1pass into %d-iter compact-cal coupled-ALS mode (slower)\n",
+                    n_missing_full_cal_h, n_dense_active, opts.iters);
         }
     }
 
