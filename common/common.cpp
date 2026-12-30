@@ -2769,6 +2769,20 @@ uint32_t common_fit_cells_ctx_min(size_t gpu_total_mib, uint32_t n_ctx_train, ui
     return n_ctx_train > 0 && n > n_ctx_train ? std::max<uint32_t>(1, n_ctx_train/align)*align : n;
 }
 
+uint32_t common_fit_cells_ctx_most(size_t gpu_total_mib, uint32_t n_had, bool map) {
+    return map && gpu_total_mib > 0 && gpu_total_mib < 15616 ? std::min(n_had, COMMON_FIT_CELLS_CTX_MAP) : n_had;
+}
+
+uint32_t common_fit_cells_ctx(uint32_t n_had, uint32_t n_min, uint32_t n_most, uint32_t align, const std::function<int64_t(uint32_t)> & lack) {
+    const uint32_t hi   = n_had <= n_most ? n_had : std::min(n_had, std::max(n_min, n_most/align*align)); // n_had itself is never rounded
+    const int64_t  over = lack(hi);
+    if (over <= 0 || n_min >= hi) {
+        return hi;
+    }
+    const uint32_t n = common_fit_slots_ctx(hi, over, n_min, align, lack);
+    return n > 0 ? n : n_min; // not enough at the smallest context either: it still leaves the most
+}
+
 std::vector<common_fit_drafter_rung> common_fit_drafter_rungs(bool ub_over_512) {
     std::vector<common_fit_drafter_rung> rungs;
     if (ub_over_512) {
@@ -4054,10 +4068,15 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const bool fub_on = ((fub_env && fub_env[0]) ? (atoi(fub_env) != 0) : !ggml_defaults_legacy()) &&
         params.n_ubatch_auto && params.n_ubatch > 512 && params.fit_params && params.n_gpu_layers != 0 &&
         params.card_preset.empty() && !params.n_cpu_moe_auto && common_params_should_fit_device_memory(params);
-    // [FIT-CELLS] LLAMA_FIT_CACHE_MARGIN=1 (off): see the step before the drafter ladder. Selected cells only (LSA) read few from host memory
+    // [FIT-CELLS] LLAMA_FIT_CACHE_MARGIN=1 (off): see the step before the drafter ladder. With a sparse attention map (LSA) other limits hold
     const char * cm_env = getenv("LLAMA_FIT_CACHE_MARGIN");
     const bool cm_on = cm_env && atoi(cm_env) != 0 && params.fit_params && params.n_ctx == 0 && (uint32_t) params.fit_params_min_ctx != UINT32_MAX &&
-        params.card_preset.empty() && !params.n_cpu_moe_auto && common_get_env("LLAMA_LSA_MODE").empty() && common_params_should_fit_device_memory(params);
+        params.card_preset.empty() && !params.n_cpu_moe_auto && common_get_env("LLAMA_LSA_MODE").find("quest") == std::string::npos && // selects without a map
+        common_params_should_fit_device_memory(params);
+    const std::string cm_lsa = common_get_env("LLAMA_LSA_MODE"); // the modes that need a map, as in llama_lsa_cfg_from_env
+    const bool cm_map = !common_get_env("LLAMA_LSA_MAP").empty() && common_card_preset_lsa_map_missing().empty() &&
+        (cm_lsa == "key" || cm_lsa == "lsa" || cm_lsa == "1" || cm_lsa == "pos" || cm_lsa == "lsa-pos" || cm_lsa == "oracle" || cm_lsa == "lsa-oracle" ||
+         cm_lsa == "mass" || cm_lsa == "lsa-mass");
     const bool save_pre_fit = fd_on || fub_on || cm_on;
     common_params params_pre_fd        = save_pre_fit ? params : common_params{};
     const std::string pre_fd_arena     = save_pre_fit ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
@@ -4338,6 +4357,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // grows into the margin and most of a long chat is read from host memory (Glimmer 30B on 10 GB: 568,064 tokens, 80 MiB free, 26 tok/s at
     // 100,000 tokens where 250,112 gave 52). So the context shrinks until its newest 102,400 cells fit beside the margin and the prompt's work
     // memory, never below common_fit_cells_ctx_min. The cache itself keeps the margin by the same switch (llama_kv_tier_margin_floor).
+    // With a sparse attention map the chat reads few cells from host memory, so fewer count, but the start fills the card and the index and the
+    // work memory then come out of the margin (Glimmer 30B on 10 GB: 628,992 tokens, 34 MiB free). At most 262,144 tokens then
+    // on cards up to 12 GB. Larger cards keep the context if nothing lacks.
     // A later refit from params_pre_fd would start without -c again: the drafter ladder below runs only after an unclean fit, and that one has
     // already gone to the least context.
     if (cm_on && fd_first.success && fd_first.kv_over > 0 && params_pre_fd.n_gpu_layers < 0 && !fd_first.moe && fd_first.n_cpu_moe == 0 &&
@@ -4348,19 +4370,19 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const uint32_t n_min = std::max(common_fit_cells_ctx_min(common_min_gpu_total(params) >> 20,
                 common_get_gguf_info(params_pre_fd.model.path).n_ctx_train, align), (uint32_t) std::max(0, params_pre_fd.fit_params_min_ctx)); // --fit-ctx
         const auto     kept  = [&](const common_fit_outcome & o) { return o.success && o.n_gpu_layers == had.n_gpu_layers && o.n_tbo == had.n_tbo; };
-        const int64_t  lack  = common_fit_cells_lack(had, COMMON_FIT_CELLS_ON_CARD);
-        if (lack > 0 && n_min < had.n_ctx) {
-            uint32_t n = common_fit_slots_ctx(had.n_ctx, lack, n_min, align, [&](uint32_t c) {
-                const auto o = try_ub_rung(from, from.n_ubatch, c);
-                return kept(o) ? common_fit_cells_lack(o, COMMON_FIT_CELLS_ON_CARD) : INT64_MAX;
-            });
-            n = n > 0 ? n : n_min; // not enough at the smallest context either: it still leaves the most
+        const int64_t  floor = std::min<int64_t>(std::atoll(common_get_env("LLAMA_LSA_KEEP_MIN_CELLS").c_str()), had.n_ctx); // set by hand
+        const uint32_t cells = cm_map ? COMMON_FIT_CELLS_ON_CARD_MAP + (uint32_t) std::max<int64_t>(0, floor - 51072) : COMMON_FIT_CELLS_ON_CARD;
+        const uint32_t n     = common_fit_cells_ctx(had.n_ctx, n_min, common_fit_cells_ctx_most(common_min_gpu_total(params) >> 20, had.n_ctx, cm_map), align, [&](uint32_t c) {
+            const auto o = c == had.n_ctx ? had : try_ub_rung(from, from.n_ubatch, c);
+            return kept(o) ? common_fit_cells_lack(o, cells) : INT64_MAX;
+        });
+        if (n < had.n_ctx) {
             const auto o = try_ub_rung(from, from.n_ubatch, n);
             if (kept(o)) {
-                const int64_t still = common_fit_cells_lack(o, COMMON_FIT_CELLS_ON_CARD);
-                LOG_WRN("fit: context %u instead of %u, so that a long chat keeps its cells on the GPU%s; -c %u gives the larger one, "
-                        "LLAMA_FIT_CACHE_MARGIN=0 = off\n", o.n_ctx, had.n_ctx,
-                        still > 0 ? string_format(" (%" PRId64 " MiB still lack for %u tokens)", still >> 20, COMMON_FIT_CELLS_ON_CARD).c_str() : "", had.n_ctx);
+                const int64_t still = common_fit_cells_lack(o, cells);
+                LOG_WRN("fit: context %u instead of %u, so that a long chat %s%s; -c %u gives the larger one, "
+                        "LLAMA_FIT_CACHE_MARGIN=0 = off\n", o.n_ctx, had.n_ctx, cm_map ? "leaves the margin free" : "keeps its cells on the GPU",
+                        still > 0 ? string_format(" (%" PRId64 " MiB still lack for %u tokens)", still >> 20, cells).c_str() : "", had.n_ctx);
                 fd_first = o;
             } else {
                 fd_first = try_ub_rung(from, from.n_ubatch);

@@ -573,6 +573,40 @@ int main() {
         CHECK(common_fit_cells_ctx_min(12288, 1048576, 1024) >= 250112);
         CHECK(common_fit_cells_ctx_min(24576, 1048576,  256) == 262144);
         CHECK(common_fit_cells_ctx_min(10240, 32768,    256) == 32768); // trained for less
+        int asked = 0;
+        const auto lack = [&](int64_t room) { return [=, &asked](uint32_t n) { asked++; return (int64_t) n*1000 - room; }; };
+        // no upper limit but the context the fit had: kept if nothing lacks, else as large as fits, else the least
+        CHECK(common_fit_cells_ctx(338176, 250112, 338176, 256, lack(338176000)) == 338176);
+        const uint32_t n = common_fit_cells_ctx(338176, 250112, 338176, 256, lack(300000000));
+        CHECK(n >= 290000 && n <= 300000 && n % 256 == 0);
+        CHECK(common_fit_cells_ctx(338176, 250112, 338176, 256, lack(1000)) == 250112);
+        CHECK(common_fit_cells_ctx(200192, 250112, 200192, 256, lack(1000)) == 200192); // already below the least
+        // the context the fit had is kept as it is, also between two steps
+        CHECK(common_fit_cells_ctx(400128, 250880, 400128, 1024, lack(400128000)) == 400128);
+        CHECK(common_fit_cells_ctx(300000, 300000, 300000, 256, lack(1000)) == 300000); // --fit-ctx
+        // with a sparse attention map up to 12 GB: never above 262,144, also if more would fit, and never below the least
+        const auto pick = [&](size_t mib, uint32_t n_had, int64_t room) {
+            return common_fit_cells_ctx(n_had, common_fit_cells_ctx_min(mib, 1048576, 256), common_fit_cells_ctx_most(mib, n_had, true), 256, lack(room));
+        };
+        for (const size_t mib : { 8192, 10240, 12288 }) {
+            CHECK(pick(mib, 628992, 900000000) == 262144);
+            const uint32_t m = pick(mib, 628992, 259000000);
+            CHECK(m >= 250112 && m <= 259000);
+        }
+        CHECK(pick(10240, 628992, 1000) == 250112);
+        CHECK(pick( 8192, 628992, 1000) == 204800);
+        CHECK(pick(10240, 131072, 1000) == 131072);
+        // ... on 16 and 24 GB the context stays if nothing lacks, else the largest where nothing lacks
+        for (const size_t mib : { 16384, 24576 }) {
+            CHECK(pick(mib, 628992, 628992000) == 628992);
+            CHECK(pick(mib, 628992, 900000000) == 628992);
+            const uint32_t m = pick(mib, 628992, 500000000);
+            CHECK(m >= 480000 && m <= 500000 && m % 256 == 0);
+            CHECK(pick(mib, 628992, 1000) == 262144);
+        }
+        CHECK(common_fit_cells_ctx_most(10240, 628992, false) == 628992); // no map: no such limit
+        CHECK(common_fit_cells_ctx(628992, 204800, 262144, 256, [](uint32_t) { return INT64_MAX; }) == 204800); // no fit at all
+        CHECK(asked < 100);
     }
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
