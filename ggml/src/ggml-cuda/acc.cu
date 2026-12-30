@@ -1,4 +1,5 @@
 #include "acc.cuh"
+#include "selfdraft-lora.cuh"
 
 static __global__ void acc_f32(const float * x, const float * y, float * dst, const int64_t ne,
         const int64_t ne10, const int64_t ne11, const int64_t ne12, const int64_t ne13,
@@ -35,6 +36,9 @@ static void acc_f32_cuda(const float * x, const float * y, float * dst, const in
 }
 
 void ggml_cuda_op_acc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_selfdraft_acc(ctx, dst)) {
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 

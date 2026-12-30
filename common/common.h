@@ -198,6 +198,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,   // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_GRAMMAR,       // forced text of a grammar only (--spec-grammar-forced without a draft model), not a --spec-type
+    COMMON_SPECULATIVE_TYPE_DRAFT_SELFDRAFT, // the target drafts for itself with a suffix LoRA (self-draft)
     COMMON_SPECULATIVE_TYPE_COUNT          // number of types, unknown type
 };
 
@@ -521,6 +522,18 @@ struct common_params_speculative_ngram_cache {
     uint64_t vocab_hash     = 0;
 };
 
+struct common_params_speculative_selfdraft {
+    static constexpr int32_t N_MAX_DEFAULT = 5;  // V + D = 16 rows per round
+    static constexpr int32_t N_MAX_LIMIT   = 20;
+
+    std::string adapter;             // GGUF of the suffix LoRA
+    std::string mode = "one-pass";   // one-pass or two-pass
+
+    struct llama_adapter_lora * lora = nullptr; // loaded by common_init_from_params
+
+    bool two_pass() const { return mode == "two-pass"; }
+};
+
 bool common_spec_tree_light(); // spec-tree-light.h: LLAMA_SPEC_TREE_LIGHT=1 and LLAMA_SPEC_TREE off
 
 struct common_params_speculative {
@@ -540,6 +553,12 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+
+    common_params_speculative_selfdraft selfdraft;
+
+    bool uses_selfdraft() const {
+        return std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_SELFDRAFT) != types.end();
+    }
 
     bool grammar_forced = false; // --spec-grammar-forced: cut drafts at the first grammar-rejected token, append forced tokens
     static constexpr int32_t GRAMMAR_FORCED_N_MAX = 7; // longest draft of forced text without a drafter (8 rows with the sampled token)

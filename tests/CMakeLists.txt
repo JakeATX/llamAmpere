@@ -624,6 +624,23 @@ llama_build_and_test(test-spec-tree1seq-decode.cpp ARGS
 set_tests_properties(test-spec-tree1seq-decode PROPERTIES FIXTURES_REQUIRED speculative-model)
 add_dependencies(test-spec-tree1seq-decode test-llama-archs)
 
+# self-draft: layout, schedule, tagged nodes (CPU always, CUDA when present) and whole rounds with the same dummy llama model
+llama_build_and_test(test-selfdraft.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-selfdraft PROPERTIES FIXTURES_REQUIRED speculative-model)
+add_dependencies(test-selfdraft test-llama-archs)
+llama_test(
+    test-llama-archs
+    NAME test-generate-selfdraft-swa-target
+    LABEL main
+    ARGS -a muse-glimmer -s 999 -o "${SPEC_TARGET_DIR}"
+)
+set_tests_properties(test-generate-selfdraft-swa-target PROPERTIES FIXTURES_SETUP selfdraft-swa-model)
+llama_test(test-selfdraft NAME test-selfdraft-swa ARGS -m "${SPEC_TARGET_DIR}/muse-glimmer-dense.gguf")
+llama_test(test-selfdraft NAME test-selfdraft-swa-plain-nodes ARGS -m "${SPEC_TARGET_DIR}/muse-glimmer-dense.gguf")
+set_tests_properties(test-selfdraft-swa test-selfdraft-swa-plain-nodes PROPERTIES FIXTURES_REQUIRED selfdraft-swa-model)
+set_tests_properties(test-selfdraft-swa-plain-nodes PROPERTIES ENVIRONMENT "GGML_CUDA_SELFDRAFT_FAST=0")
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context

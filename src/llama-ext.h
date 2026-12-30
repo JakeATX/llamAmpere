@@ -663,6 +663,33 @@ LLAMA_API int64_t llama_nano_b1_mu_pass_tokens(int64_t remaining); // rows of th
 LLAMA_API bool   llama_model_nano_anon_loaded(const struct llama_model * model);   // the Nano auto default loaded the experts into anonymous (pinnable) memory
 LLAMA_API bool   llama_context_og_active(const struct llama_context * ctx);        // a ONEGRAPH expert cache is live in this context // Nano 95B-A7B only (not Flash); see llama-model.h
 
+// self-draft: a suffix LoRA lets the target model draft for itself, see src/llama-selfdraft.h
+struct llama_selfdraft_info {
+    int32_t     mask_token_id = -1;
+    int32_t     width         = 0; // mask rows the adapter was trained with, 0 = unknown
+    int32_t     rank          = 0;
+    float       alpha         = 0.0f;
+    std::string mode;              // "onepass", "twopass" or empty
+};
+
+// false: the adapter has no self-draft metadata
+LLAMA_API bool llama_adapter_selfdraft_info(const struct llama_adapter_lora * adapter, struct llama_selfdraft_info * info);
+
+// rows of the largest decode for drafts of up to n_draft_max tokens: n_batch, n_ubatch and n_outputs_max must hold them
+LLAMA_API int32_t llama_selfdraft_n_rows(int32_t n_draft_max, bool two_pass);
+
+// Turn self-draft on for a context with n_seq_max = 1. The adapter must outlive it and must not be set with llama_set_adapters_lora.
+// Returns an empty string, or the reason why the target, the context or the adapter cannot run it (nothing is changed then).
+LLAMA_API std::string llama_selfdraft_init(struct llama_context * ctx, const struct llama_adapter_lora * adapter, int32_t n_draft_max, bool two_pass);
+LLAMA_API void        llama_selfdraft_free(struct llama_context * ctx);
+
+// Draft up to n_max tokens that follow id_last, the last sampled token, not decoded yet, at position pos0.
+// one-pass: takes them from the draft rows of the previous round and lets the next decode, which must be
+// [id_last, drafts ...] at pos0 with all outputs, carry the draft rows of the round after it. 0 on the first round.
+// two-pass: runs the draft pass now.
+// Returns the number of drafts, or < 0 on error.
+LLAMA_API int32_t llama_selfdraft_draft(struct llama_context * ctx, llama_seq_id seq_id, llama_token id_last, llama_pos pos0, llama_token * out, int32_t n_max);
+
 // [DEVACCEPT] true when LLAMA_SPEC_DEV_ACCEPT=1 is set (opt-in device-side accept & async next-round upload)
 LLAMA_API bool llama_spec_dev_accept_is_enabled();
 // true when llama_synchronize_hold(ctx, true) is currently active on ctx

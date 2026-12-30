@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <map>
 #include <unordered_set>
 #include <cassert>
@@ -626,6 +627,58 @@ bool llama_adapter_lora::has_weight(const ggml_tensor * w) const {
     return ab_map.find(std::string(w->name)) != ab_map.end();
 }
 
+// integer key under either prefix, `def` if absent. Throws on a wrong type or a value outside [0, INT32_MAX]
+static int32_t llama_adapter_selfdraft_int(const gguf_context * ctx, const std::initializer_list<const char *> & keys, int32_t def) {
+    for (const char * key : keys) {
+        const int64_t id = gguf_find_key(ctx, key);
+        if (id < 0) {
+            continue;
+        }
+        int64_t v = -1;
+        switch (gguf_get_kv_type(ctx, id)) {
+            case GGUF_TYPE_UINT32: v = gguf_get_val_u32(ctx, id); break;
+            case GGUF_TYPE_INT32:  v = gguf_get_val_i32(ctx, id); break;
+            case GGUF_TYPE_UINT64: v = (int64_t) std::min<uint64_t>(gguf_get_val_u64(ctx, id), INT64_MAX); break;
+            case GGUF_TYPE_INT64:  v = gguf_get_val_i64(ctx, id); break;
+            default: throw std::runtime_error(format("invalid gguf type for %s", key));
+        }
+        if (v < 0 || v > INT32_MAX) {
+            throw std::runtime_error(format("%s is out of range", key));
+        }
+        return (int32_t) v;
+    }
+    return def;
+}
+
+static llama_adapter_selfdraft llama_adapter_selfdraft_parse(const gguf_context * ctx) {
+    llama_adapter_selfdraft res;
+    res.mask_token_id = llama_adapter_selfdraft_int(ctx, { "adapter.selfdraft.mask_token_id", "selfdraft.mask_token_id" }, -1);
+    if (res.mask_token_id < 0) {
+        return res;
+    }
+    res.width = llama_adapter_selfdraft_int(ctx, { "adapter.selfdraft.width", "adapter.selfdraft.default_width",
+            "selfdraft.width", "selfdraft.default_width" }, 0);
+    res.rank  = llama_adapter_selfdraft_int(ctx, { "adapter.selfdraft.rank", "selfdraft.rank" }, 0);
+    for (const char * key : { "adapter.selfdraft.mode", "selfdraft.mode" }) {
+        const int64_t id = gguf_find_key(ctx, key);
+        if (id < 0) {
+            continue;
+        }
+        if (gguf_get_kv_type(ctx, id) != GGUF_TYPE_STRING) {
+            throw std::runtime_error(format("invalid gguf type for %s", key));
+        }
+        res.mode = gguf_get_val_str(ctx, id);
+        break;
+    }
+    return res;
+}
+
+// LLAMA_SELFDRAFT_STACK_QKV_A (default 1): one product for the three A matrices instead of three
+static bool llama_adapter_selfdraft_stack_enabled() {
+    const char * e = getenv("LLAMA_SELFDRAFT_STACK_QKV_A");
+    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+}
+
 static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter, const char * path_lora) {
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
@@ -698,6 +751,8 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
         adapter.alpha = get_kv_f32(llm_kv(LLM_KV_ADAPTER_LORA_ALPHA));
 
+        adapter.selfdraft = llama_adapter_selfdraft_parse(gguf_ctx);
+
         // parse alora invocation sequence vector
         const auto & key = llm_kv(LLM_KV_ADAPTER_ALORA_INVOCATION_TOKENS);
         const int kid = gguf_find_key(ctx_gguf.get(), key.c_str());
@@ -721,6 +776,9 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
     int n_tensors = gguf_get_n_tensors(ctx_gguf.get());
 
+    const bool stack_qkv = adapter.selfdraft.mask_token_id >= 0 && llama_adapter_selfdraft_stack_enabled();
+    const size_t n_tensors_ctx = (size_t) n_tensors + (stack_qkv ? model.layers.size() : 0);
+
     // contexts for each buffer type
     std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -728,7 +786,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         if (it == ctx_map.end()) {
             // add a new context
             ggml_init_params params = {
-                /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
+                /*.mem_size   =*/ n_tensors_ctx*ggml_tensor_overhead(),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -853,6 +911,48 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
             }
             if (w.a->ne[1] != w.b->ne[0]) {
                 throw std::runtime_error("lora_a tensor is not transposed (hint: adapter from \"finetune\" example is no longer supported)");
+            }
+        }
+
+        if (stack_qkv && adapter.ab_map.count(name)) {
+            continue; // created with the attn_k weight of its layer, the first of the three in map order
+        }
+
+        const std::string sfx_k = "attn_k.weight";
+        if (stack_qkv && str_endswith(name, sfx_k)) {
+            const std::string prefix = name.substr(0, name.size() - sfx_k.size());
+            const std::string names[3] = { prefix + "attn_q.weight", name, prefix + "attn_v.weight" };
+            bool ok = true;
+            int64_t n_rows = 0;
+            for (const auto & n : names) {
+                const auto   it_w = ab_map.find(n);
+                const auto * base = model.get_tensor(n.c_str());
+                ok = ok && it_w != ab_map.end() && it_w->second.a && it_w->second.b && base != nullptr &&
+                    ggml_backend_buffer_get_type(base->buffer) == ggml_backend_buffer_get_type(model_tensor->buffer) &&
+                    it_w->second.a->type == w.a->type && it_w->second.a->ne[0] == w.a->ne[0] &&
+                    // the B products read slices of the A output rows, which only the fast kernels take
+                    it_w->second.a->ne[1] % 16 == 0 && it_w->second.a->type == GGML_TYPE_F16 && it_w->second.b->type == GGML_TYPE_F16 &&
+                    it_w->second.a->ne[1] == it_w->second.b->ne[0] &&
+                    base->ne[0] == it_w->second.a->ne[0] && base->ne[1] == it_w->second.b->ne[1];
+                n_rows += ok ? it_w->second.a->ne[1] : 0;
+            }
+            if (ok) {
+                ggml_tensor * stack = ggml_new_tensor_2d(dev_ctx, w.a->type, w.a->ne[0], n_rows);
+                ggml_format_name(stack, "%sattn_qkv.lora_a", prefix.c_str());
+                int64_t row = 0;
+                for (const auto & n : names) {
+                    const auto & src = ab_map.at(n);
+                    ggml_tensor * view_a = ggml_view_2d(dev_ctx, stack, src.a->ne[0], src.a->ne[1], stack->nb[1], row*stack->nb[1]);
+                    ggml_tensor * dev_b  = ggml_dup_tensor(dev_ctx, src.b);
+                    ggml_set_name(view_a, src.a->name);
+                    ggml_set_name(dev_b, src.b->name);
+                    llama_adapter_lora_weight lw(view_a, dev_b);
+                    lw.a_stack = stack;
+                    lw.a_row   = row;
+                    adapter.ab_map[n] = lw;
+                    row += src.a->ne[1];
+                }
+                continue;
             }
         }
 

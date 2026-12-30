@@ -7,6 +7,7 @@
 #include "ggml-inkrel.h"
 #include "ggml-inksjd128.h"
 #include "ggml-inksj.h"
+#include "ggml-selfdraft.h"
 #include "llama-lsa.h"
 #include "llama-split-buft.h"
 #include "../ggml/src/ggml-lsa-recall.h"
@@ -617,6 +618,17 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     // a layer-range graph (LLAMA_B1) without a positional op leaves pos unallocated
     if (ubatch->pos && pos && pos->buffer) {
         const int64_t n_tokens = ubatch->n_tokens;
+
+        if (ubatch->solo.active()) {
+            // the draft rows are stored behind the verify rows, but rotate at the position they predict
+            GGML_ASSERT(n_pos_per_embd == 1 && ubatch->solo.rows() == n_tokens);
+            std::vector<llama_pos> pos_data(n_tokens);
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                pos_data[i] = ubatch->solo.logical((int32_t) i);
+            }
+            ggml_backend_tensor_set(pos, pos_data.data(), 0, n_tokens*ggml_element_size(pos));
+            return;
+        }
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
@@ -3023,6 +3035,7 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_self_draft  = nullptr;
     t_mtp_conf    = nullptr;
     t_logits_ref  = nullptr;
     t_embd        = nullptr;
@@ -3666,6 +3679,54 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         res = ggml_add(ctx0, res, ab_cur);
     }
 
+    return ubatch.solo.active() ? build_solo_lora(w, cur, res) : res;
+}
+
+ggml_tensor * llm_graph_context::build_solo_lora(ggml_tensor * w, ggml_tensor * cur, ggml_tensor * out) const {
+    const llama_solo_layout & lay = ubatch.solo;
+    const auto it = lay.adapter->ab_map.find(w->name);
+    if (it == lay.adapter->ab_map.end()) {
+        return out;
+    }
+    const llama_adapter_lora_weight & lw = it->second;
+    const float scale = lw.get_scale(lay.adapter->alpha, 1.0f);
+
+    GGML_ASSERT(cur->ne[1] == lay.rows() && ggml_nrows(cur) == lay.rows());
+    GGML_ASSERT(out->ne[1] == lay.rows() && ggml_nrows(out) == lay.rows() && ggml_is_contiguous(out));
+
+    // the tags are read by the CPU and CUDA backends only
+    bool tags = ggml_selfdraft_fast_enabled();
+    if (tags && !ggml_backend_buffer_is_host(lw.b->buffer)) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(lw.b->buffer));
+        tags = dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+    }
+    const auto mul = [&](ggml_tensor * a, ggml_tensor * b) {
+        ggml_tensor * r = ggml_mul_mat(ctx0, a, b);
+        if (tags) {
+            r->op_params[GGML_SELFDRAFT_MM_TAG] = GGML_SELFDRAFT_TAG;
+        }
+        return r;
+    };
+
+    const bool    stacked = tags && lw.a_stack != nullptr;
+    ggml_tensor * a       = stacked ? lw.a_stack : lw.a;
+    ggml_tensor *& ax = solo_a_memo[{ cur, a }];
+    if (ax == nullptr) {
+        // the LoRA reads the plain activation, also when the base weight takes a rotated one
+        ggml_tensor * x = ggml_view_2d(ctx0, cur, cur->ne[0], lay.n_draft, cur->nb[1], lay.n_verify*cur->nb[1]);
+        ax = mul(a, x);
+    }
+    ggml_tensor * r = stacked ? ggml_view_2d(ctx0, ax, lw.a->ne[1], lay.n_draft, ax->nb[1], lw.a_row*ax->nb[0]) : ax;
+
+    ggml_tensor * delta = mul(lw.b, r);
+    if (!tags) {
+        delta = ggml_scale(ctx0, delta, scale);
+    }
+    ggml_tensor * res = ggml_acc_inplace(ctx0, out, delta, out->nb[1], out->nb[2], out->nb[3], lay.n_verify*out->nb[1]);
+    if (tags) {
+        res->op_params[GGML_SELFDRAFT_ACC_TAG] = GGML_SELFDRAFT_TAG;
+        memcpy(&res->op_params[GGML_SELFDRAFT_ACC_SCALE], &scale, sizeof(scale));
+    }
     return res;
 }
 
@@ -15460,6 +15521,25 @@ void llm_graph_context::build_logits() const {
     if (res->t_logits_ref != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits_ref);
     }
+}
+
+void llm_graph_context::build_solo_draft() const {
+    const llama_solo_layout & lay = ubatch.solo;
+    if (!lay.active() || !ggml_selfdraft_fast_enabled()) {
+        return; // the host picks the draft ids from the logits
+    }
+    ggml_tensor * logits = res->t_logits;
+    GGML_ASSERT(logits != nullptr && logits->type == GGML_TYPE_F32 && logits->ne[1] == lay.rows() &&
+            logits->ne[0] == (int64_t) model.vocab.n_tokens() && res->t_logits_ids == nullptr);
+
+    ggml_tensor * rows = ggml_view_2d(ctx0, logits, logits->ne[0], lay.n_draft, logits->nb[1], lay.n_verify*logits->nb[1]);
+    ggml_tensor * ids  = ggml_argmax(ctx0, rows);
+    ids->op_params[GGML_SELFDRAFT_ARGMAX_TAG]  = GGML_SELFDRAFT_TAG;
+    ids->op_params[GGML_SELFDRAFT_ARGMAX_SKIP] = lay.mask_token;
+    ggml_set_name(ids, "solo_draft_ids");
+    ggml_set_output(ids);
+    res->t_self_draft = ids;
+    ggml_build_forward_expand(gf, ids);
 }
 
 void llm_graph_context::build_layer_inp_dev() const {

@@ -2397,6 +2397,40 @@ bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<com
 
 static void common_tensor_split_aux_stream_guard(bool tensor);
 
+// --spec-type draft-self: adapter file, draft length and slot count
+static void common_params_resolve_selfdraft(common_params & params) {
+    auto & spec = params.speculative;
+    if (!spec.uses_selfdraft()) {
+        return;
+    }
+    for (const auto type : spec.types) {
+        if (type >= COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE && type <= COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+            throw std::invalid_argument("error: --spec-type draft-self cannot be combined with " + common_speculative_type_to_str(type));
+        }
+    }
+    if (spec.selfdraft.adapter.empty()) {
+        spec.selfdraft.adapter = spec.draft.mparams.path;
+    }
+    spec.draft.mparams = {}; // there is no draft model
+    if (spec.selfdraft.adapter.empty()) {
+        throw std::invalid_argument("error: --spec-type draft-self needs --spec-selfdraft-adapter FNAME");
+    }
+    if (!params.lora_adapters.empty()) {
+        throw std::invalid_argument("error: --spec-type draft-self cannot be combined with --lora, merge the LoRA into the model first");
+    }
+    if (params.n_parallel > 1) {
+        throw std::invalid_argument("error: --spec-type draft-self runs one slot only, use -np 1");
+    }
+    params.n_parallel = 1;
+
+    if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX)) {
+        spec.draft.n_max = common_params_speculative_selfdraft::N_MAX_DEFAULT;
+    } else if (spec.draft.n_max < 1 || spec.draft.n_max > common_params_speculative_selfdraft::N_MAX_LIMIT) {
+        throw std::invalid_argument(string_format("error: --spec-draft-n-max must be in [1, %d] with --spec-type draft-self",
+                common_params_speculative_selfdraft::N_MAX_LIMIT));
+    }
+}
+
 bool common_params_parse(int argc, char ** argv, common_params & params, llama_example ex_kind, void(*print_usage)(int, char **)) {
     auto ctx_arg = common_params_parser_init(params, ex_kind, print_usage);
     const common_params params_org = ctx_arg.params; // the example can modify the default params
@@ -2452,6 +2486,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         if (params.speculative.draft.depth_policy == "cdepth" && !adaptive_mtp) {
             throw std::invalid_argument("error: --spec-depth-policy cdepth needs --spec-type draft-mtp-adaptive");
         }
+        common_params_resolve_selfdraft(params);
         params.lr.init();
         };
         defaults(ctx_arg.params);
@@ -7265,6 +7300,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.named_file = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
+    add_opt(common_arg(
+        {"--spec-selfdraft-adapter"}, "FNAME",
+        "suffix LoRA of --spec-type draft-self, with which the target drafts for itself (default: the --spec-draft-model file)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.selfdraft.adapter = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_SELFDRAFT_ADAPTER"));
+    add_opt(common_arg(
+        {"--spec-selfdraft-mode"}, "{one-pass,two-pass}",
+        "one-pass: each verify decode also drafts the next round; two-pass: a separate draft decode per round (default: one-pass)",
+        [](common_params & params, const std::string & value) {
+            if (value != "one-pass" && value != "two-pass") {
+                throw std::invalid_argument("invalid value, expected one-pass or two-pass");
+            }
+            params.speculative.selfdraft.mode = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_SELFDRAFT_MODE"));
     add_opt(common_arg(
         {"--spec-type"}, common_speculative_all_types_str(),
         string_format("comma-separated list of types of speculative decoding to use (default: auto, i.e. the model's "

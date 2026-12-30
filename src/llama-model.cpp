@@ -7871,6 +7871,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add the LM head (if the context outputs logits)
     llm->build_logits();
 
+    llm->build_solo_draft();
+
     // add backend sampling layers (if any)
     // [TSPLITBS] with a single-card sampler backend under tensor split the sampler nodes go last: the scheduler gives
     // unassigned nodes the backend of the node before them, and nothing but the sampler belongs on that card

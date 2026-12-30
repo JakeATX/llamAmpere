@@ -6321,7 +6321,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
         LLAMA_LOG_ERROR("%s: failed to recreate scheduler\n", __func__);
         return false;
     }
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled() || ggml_pos_mask_mode() > 0) {
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled() || ggml_pos_mask_mode() > 0 || selfdraft.adapter != nullptr) {
         ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
     }
     sync_moe_keep();
@@ -6716,7 +6716,7 @@ void llama_context::sched_setup(bool configure_moe, int moe_cache_mode_i, bool b
     sync_moe_keep();
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this); // upstream: counts/traces graph reallocations
-    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled() || ggml_pos_mask_mode() > 0) {
+    if (mtp_prefill_async || mtp_scratch_enabled || llama_kq_mask_device_enabled() || llama_nk_dev_mask_enabled() || llama_spec_dev_accept_enabled() || ggml_gpu_mask_enabled() || ggml_pos_mask_mode() > 0 || selfdraft.adapter != nullptr) {
         ggml_backend_sched_set_input_copy_callback(sched.get(), sched_copy_mtp_inputs, this);
     }
 }
@@ -12413,6 +12413,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch
         spec_leaf_hits++;
         use_ubatch_copy = true;
     }
+    if (selfdraft.cur.active()) {
+        if ((int32_t) ubatch_in.n_tokens != selfdraft.cur.rows() || ubatch_in.pos[0] != selfdraft.cur.base) {
+            LLAMA_LOG_ERROR("%s: self-draft: the %d row round was split\n", __func__, selfdraft.cur.rows());
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        if (!use_ubatch_copy) {
+            ubatch_leaf = ubatch_in;
+            use_ubatch_copy = true;
+        }
+        ubatch_leaf.solo = selfdraft.cur;
+    }
     // fork (NANO-EXACT-PF B5/S2/Blocker #5/#6/Should-Fix #1): bind verification strictly to a complete single-ubatch,
     // single-sequence decode after preflighting every cached routed layer against get_slot_map()/max_batch/banks.
     llama_moe_verify_submitted verify_pending_this_ubatch;
@@ -12639,7 +12651,7 @@ build_graph:
     const int  want_slot          = dflash_split_slots ? ((ubatch.embd || ubatch.embd_row) ? 0 : 1) : (n_outputs > 0 ? 1 : 0);
     const bool use_plan_spec = (plan_slots_env &&
         (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || (dspark_plan_slots_env && model.arch == LLM_ARCH_DFLASH) ||
-         (dflash2_plan_slots_env && is_dflash2_model))) || use_vgraph;
+         (dflash2_plan_slots_env && is_dflash2_model))) || use_vgraph || selfdraft.two_pass;
     // [SLOT_GAP] ubatch gap_ub of a step that was split because an idle slot lies between busy ones: slot 0, then 2, 3, 4
     const bool use_gap_plans  = gap_ub >= 0 && !use_plan_spec;
     const bool use_plan_slots = use_plan_spec || use_gap_plans;
@@ -12653,7 +12665,9 @@ build_graph:
                 model.arch == LLM_ARCH_QWEN35 && !cparams.mtp_chain &&
                 n_outputs > 0 && n_outputs < ubatch.n_tokens;
         int want = want_slot;
-        if (use_gap_plans) {
+        if (selfdraft.two_pass) {
+            want = ubatch.solo.active() ? 2 : 0; // the draft and the verify graph both stay allocated
+        } else if (use_gap_plans) {
             want = gap_ub > 0 ? 1 + gap_ub : 0;
         } else if (use_vgraph) {
             const bool tree_live = mctx != nullptr && mctx->tree1seq_live(&ubatch);
@@ -12731,7 +12745,7 @@ build_graph:
             }
         }
         if (ggml_backend_sched_plan_select(sched.get(), want)) {
-            dg_slot = want >= 2 && !use_vgraph ? want : -1;
+            dg_slot = want >= 2 && (!use_vgraph || selfdraft.two_pass) ? want : -1;
             if (use_gap_plans) {
                 static std::atomic<int> gap_logged{-1};
                 if (dg_slot > 0 && llama_log_once(gap_logged)) {
@@ -12764,7 +12778,7 @@ build_graph:
                     LLAMA_LOG_INFO("%s: [MTP-CHAIN] bucketed (n_catchup, n_chain) CUDA graph plan slots enabled (slots 2..49)\n", __func__);
                 }
             }
-            vg_slot = use_vgraph ? want : -1;
+            vg_slot = use_vgraph && !selfdraft.two_pass ? want : -1;
             plan_slot = want;
             const bool valid = plan_res[want] != nullptr &&
                     plan_serial[want] == ggml_backend_sched_get_plan_serial(sched.get());
@@ -16001,7 +16015,7 @@ void llama_context::ink_b1_capture(llm_graph_result * res) {
         if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_I32) {
             llama_kq_mask_deferred_fill_host(t);
         }
-        if (ggml_gpu_mask_enabled() && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32)) {
+        if (llama_gpu_mask_in_use() && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32)) {
             llama_gpu_mask_deferred_fill_host(t);
         }
         if (ggml_pos_mask_mode() > 0) {
@@ -16981,6 +16995,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             throw std::runtime_error("test: the decode failed");
         }
         return -2;
+    }
+    if (selfdraft.adapter != nullptr && !selfdraft.cur.active()) {
+        if (selfdraft_takes(batch_inp)) {
+            return selfdraft_decode(batch_inp);
+        }
+        selfdraft.last      = {}; // the kept drafts belong to the decode before this one
+        selfdraft.armed_seq = -1;
     }
     if (!mtp_ahead.active && mtp_ahead.in_flight) {
         mtp_ahead_discard(GGML_MTP_AHEAD_MISS_NOT_ARMED);
@@ -18161,11 +18182,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         bool raw_logits_copied = logits.data && t_logits && n_outputs > 0 &&
                 (cparams.mtp_chain || needs_raw_logits(ubatch, sampling.samplers));
+        // self-draft: the draft rows leave the card as one id each, the host only reads the logits of the real verify rows
+        uint32_t n_host_rows = n_outputs;
+        if (res->t_self_draft != nullptr) {
+            selfdraft_read_ids(res->t_self_draft);
+            n_host_rows       = (uint32_t) selfdraft.cur.n_real;
+            raw_logits_copied = raw_logits_copied && n_host_rows > 0;
+        }
         // [HEADTOPK] a graph whose logit rows stay on the card is only built when every output row has a top-k chain
         GGML_ASSERT(!(raw_logits_copied && res->logits_internal) && "HEADTOPK: raw logits requested from a graph that keeps them internal");
 
         // [BLF] Single-sync batched GPU logit filter directly on t_logits (zero full-vocab PCIe D2H, zero VRAM copy).
-        if (raw_logits_copied && !blf.configs.empty() && !cparams.mtp_chain && !res->logits_internal &&
+        const bool solo_host_pick = selfdraft.cur.active() && res->t_self_draft == nullptr; // every row is read on the host
+        if (raw_logits_copied && !blf.configs.empty() && !solo_host_pick && !cparams.mtp_chain && !res->logits_internal &&
                 res->t_logits_ids == nullptr && n_outputs == n_outputs_all && n_outputs <= GGML_BLF_MAX_ROWS &&
                 t_logits->type == GGML_TYPE_F32 && t_logits->ne[0] == (int64_t) n_vocab &&
                 t_logits->ne[1] >= n_outputs && ggml_is_contiguous(t_logits) && logit_filter_supported()) {
@@ -18184,6 +18213,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 for (uint32_t ti = 0; ti < ubatch.n_tokens && out_r < (int32_t) n_outputs; ++ti) {
                     if (!ubatch.output[ti]) {
                         continue;
+                    }
+                    if (out_r >= (int32_t) n_host_rows) {
+                        break;
                     }
                     const llama_seq_id seq_id = ubatch.seq_id[ti][0];
                     const bool has_be_smpl = (sampling.samplers.find(seq_id) != sampling.samplers.end());
@@ -18296,11 +18328,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 } else {
                     // chain mode: logits are [2, n_chain] pairs, not [n_vocab, n_outputs]
                     const size_t extract_bytes =
-                        cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_outputs * n_vocab * sizeof(float);
+                        cparams.mtp_chain ? ggml_nbytes(t_logits) : (size_t) n_host_rows * n_vocab * sizeof(float);
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, extract_bytes);
                 }
                 if (!cparams.mtp_chain && (size_t) (n_outputs_prev + n_outputs) <= last_logits.host_copied.size()) {
-                    for (uint32_t k = 0; k < n_outputs; ++k) {
+                    for (uint32_t k = 0; k < n_host_rows; ++k) {
                         last_logits.host_copied[(size_t) (n_outputs_prev + k)] = 1u;
                     }
                 }
@@ -21927,7 +21959,7 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
 
     // [NANO-GPU-MASK] LLAMA_NANO_GPU_MASK=1 / GGML_CUDA_GPU_MASK=1: generalized F16/F32 causal + SWA
     // GPU mask fill (supports direct tensors and contiguous row-aligned views without host staging).
-    if (ggml_gpu_mask_enabled() && (src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_F32)) {
+    if (llama_gpu_mask_in_use() && (src->type == GGML_TYPE_F16 || src->type == GGML_TYPE_F32)) {
         thread_local std::vector<ggml_gpu_mask_row> gm_rows;
         int64_t n_kv = 0;
         const char * tag = nullptr;

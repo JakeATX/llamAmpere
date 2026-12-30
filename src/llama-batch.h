@@ -4,6 +4,7 @@
 
 #include "llama-arch.h"
 #include "llama-cparams.h"
+#include "llama-selfdraft.h"
 
 #include <algorithm>
 #include <array>
@@ -110,6 +111,9 @@ struct llama_ubatch {
     // TREELITE-b (llama-spec-leaf.h): > 0 = the last row is a tree leaf that does not see the leaf_skip rows before
     // it. Only llama_context::process_ubatch sets it, on its own copy of the ubatch (llama_spec_leaf_set); 0 = a chain
     int32_t leaf_skip = 0;
+
+    // self-draft (llama-selfdraft.h): set only by llama_context::process_ubatch on its own copy, inactive = an ordinary ubatch
+    llama_solo_layout solo;
 
     // fork (NANO-EXACT-PF B5/S2/Blocker #6): explicit verify / checkpoint-replay metadata set ONLY by
     // llama_moe_verify_begin_v2() or llama_moe_verify_begin_ex(). 0 = ordinary batch; >= 1 = guaranteed newly accepted rows

@@ -299,6 +299,36 @@ See:
 
 - #30506
 
+### Self-drafting (`draft-self`)
+
+The target drafts for itself: a small suffix LoRA on its attention weights turns rows of mask tokens into a block draft. There is no draft model and no second KV cache, only the adapter (224 MiB in F16 for Muse Glimmer 1.5 30B). It is off unless `--spec-type draft-self` (or the short form `selfdraft`) is given.
+
+```bash
+llama-server -m Muse-Glimmer-1.5-30B.gguf --spec-type draft-self \
+    --spec-selfdraft-adapter Muse-Glimmer-1.5-30B-SelfDraft-F16.gguf -np 1 --jinja
+```
+
+In the default `one-pass` mode each verify decode also carries the draft rows of the next round: 6 verify rows without the LoRA and 10 draft rows with it, 16 rows in total. `--spec-selfdraft-mode two-pass` drafts in a decode of its own. The drafts are verified by sampling from the target's own logits, so the output has the same distribution as without them. `--spec-draft-n-max` defaults to 5; a longer draft (at most 20) needs more than 16 rows per round, where the verify kernels are slower.
+
+Limits of this version:
+
+- one slot (`-np 1`), no `--lora` beside it, not combined with another `draft-*` type
+- pure attention models only, recurrent and hybrid models are refused
+- the whole target must be on the GPU. With layers or many weights on the CPU the drafter turns itself off and the server decodes normally, `LLAMA_SELFDRAFT_ALLOW_SPILLED=1` overrides this
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `GGML_CUDA_SELFDRAFT_FAST` | `1` | `0` builds the draft rows from plain ggml nodes and picks the draft ids on the CPU |
+| `LLAMA_SELFDRAFT_STACK_QKV_A` | `1` | `0` keeps the A matrices of Q, K and V apart instead of one product for the three |
+| `LLAMA_SELFDRAFT_ALLOW_SPILLED` | `0` | `1` allows a target that is partly on the CPU |
+
+A PEFT adapter converts with `scripts/convert_selfdraft_to_gguf.py`. `--rope-unpermute` is needed when the converter of the target permutes `q_proj` and `k_proj`:
+
+```bash
+python scripts/convert_selfdraft_to_gguf.py <adapter-dir> -o SelfDraft-F16.gguf \
+    --arch muse-glimmer --mask-token-id 201818 --rope-unpermute --head-dim 128
+```
+
 ### n-gram Cache (`ngram-cache`)
 
 An n-gram is a sequence of n tokens. The n-gram cache implementation maintains statistics about short n-gram sequences.
@@ -409,7 +439,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dspark|draft-mtp|draft-mtp-adaptive|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|draft-self]
                                         comma-separated list of types of speculative decoding to use
                                         (default: auto, i.e. the model's built-in drafter with its measured
                                         settings for qwen35 with an MTP head: draft-mtp-adaptive, none for other
@@ -573,6 +603,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `draft-lilicorr` | Use a LiliCorr draft model (DFlash + candidate scorer conditioned on the target's hidden state) |
 | `draft-mtp` | Use Multi Token Prediction (MTP) heads from the main model |
 | `draft-mtp-adaptive` | MTP with an adaptive draft depth tuned per sequence at runtime |
+| `draft-self` | The target drafts for itself with a suffix LoRA (`--spec-selfdraft-adapter`), short form `selfdraft` |
 | `ngram-cache` | Use n-gram cache lookup |
 | `ngram-simple` | Use simple n-gram pattern matching |
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |

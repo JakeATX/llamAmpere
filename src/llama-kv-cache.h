@@ -82,6 +82,8 @@ bool llama_gpu_mask_deferred_get(const ggml_tensor * t, std::vector<ggml_gpu_mas
                                  const char ** tag = nullptr, bool * has_host_ref = nullptr);
 void llama_gpu_mask_deferred_fill_host(const ggml_tensor * t);
 void llama_gpu_mask_deferred_drop(const ggml_tensor * t);
+// deferred rows may exist: the env opt-in, or a self-draft mask was deferred in this process
+bool llama_gpu_mask_in_use();
 
 // LLAMA_KQ_POSMASK (default off): deferred position-compare masks (llama-kv-cache.cpp, ggml-pos-mask.h)
 bool llama_pos_mask_deferred_get(const ggml_tensor * t, ggml_pos_mask_params & p, std::vector<int32_t> & desc);
@@ -757,6 +759,8 @@ public:
     // fork: the dense KQ mask fill behind set_input_attn_mask (rows: upstream kv_rows, nullptr = all n_kv cells)
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn,
             const int32_t * rows = nullptr, bool block_uniform = false, bool allow_defer = true) const;
+    // self-draft: causal verify rows + bidirectional draft rows (llama-selfdraft.h)
+    void set_input_kq_mask_solo(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     // LLAMA_KQ_POSMASK: defer dst as a position-compare descriptor (false: the caller fills it on the host);
     // tree: also fold the TREE1SEQ ancestor drops (tree1seq_patch_mask) into the per-row keep window
     bool set_input_kq_mask_pos(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool tree = false) const;

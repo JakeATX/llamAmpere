@@ -117,6 +117,8 @@ set(LLAMA_CORE_SOURCES
     llama-mtp-vocab-builtin.cpp
     llama-spec-leaf.cpp
     llama-spec-leaf.h
+    llama-selfdraft.cpp
+    llama-selfdraft.h
     llama-quant.cpp
     llama-sampler.cpp
     llama-vocab.cpp
