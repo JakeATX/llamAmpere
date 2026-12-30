@@ -26,6 +26,7 @@
 #include <memory>
 #include <random>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -691,6 +692,7 @@ struct common_sampler {
     bool    has_active_penalties       = false;
     bool    topk_backend_has_penalties = false; // true ONLY when penalties sit BEFORE top-k in `chain`
     bool    has_pos_inf_bias           = false;
+    bool    ids_inputs_ok              = false;
     std::vector<llama_logit_bias> merged_bias_folded {};
     std::vector<llama_logit_bias> finite_biases {};
     std::vector<llama_token>      ban_tokens {};
@@ -1067,6 +1069,16 @@ struct common_sampler * common_sampler_init(
             result->fused_min_p = i < llama_sampler_chain_n(chain) &&
                 strcmp(llama_sampler_name(llama_sampler_chain_get(chain, i)), "min-p") == 0;
         }
+        if (llama_sample_ids_enabled() && params.top_k > 0 && params.top_k <= 64 && params.top_k <= llama_vocab_n_tokens(vocab)) {
+            // fork: SET_ROWS cannot accumulate conflicting biases and requires valid vocabulary indices.
+            result->ids_inputs_ok = common_sampler_topk_biases_supported(merged_bias);
+            for (const auto & lb : merged_bias) {
+                if (lb.token < 0 || lb.token >= llama_vocab_n_tokens(vocab) || !(std::isfinite(lb.bias) || lb.bias == -INFINITY)) {
+                    result->ids_inputs_ok = false;
+                    break;
+                }
+            }
+        }
         if (topk_fused_env && params.top_k > 0 && params.top_k <= 128) {
             const int bias_idx = merged_bias.empty() ? 0 : 1;
             int top_k_idx = bias_idx;
@@ -1309,6 +1321,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->has_active_penalties = gsmpl->has_active_penalties;
     result->topk_backend_has_penalties = gsmpl->topk_backend_has_penalties;
     result->has_pos_inf_bias = gsmpl->has_pos_inf_bias;
+    result->ids_inputs_ok = gsmpl->ids_inputs_ok;
     result->merged_bias_folded = gsmpl->merged_bias_folded;
     result->finite_biases = gsmpl->finite_biases;
     result->ban_tokens = gsmpl->ban_tokens;
@@ -1361,6 +1374,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->has_active_penalties = src->has_active_penalties;
     dst->topk_backend_has_penalties = src->topk_backend_has_penalties;
     dst->has_pos_inf_bias = src->has_pos_inf_bias;
+    dst->ids_inputs_ok = src->ids_inputs_ok;
     dst->merged_bias_folded = src->merged_bias_folded;
     dst->finite_biases = src->finite_biases;
     dst->ban_tokens = src->ban_tokens;
@@ -1706,6 +1720,30 @@ static int32_t common_sampler_topk_kmax(const bool tool_gpu) {
         return e != nullptr && std::atoi(e) != 0;
     }();
     return k128 && !tool_gpu ? 128 : 64;
+}
+
+struct llama_sampler * common_sampler_get_ids_backend(struct common_sampler * gsmpl) {
+    if (!gsmpl || !llama_sample_ids_enabled() || gsmpl->grmr || gsmpl->rbudget ||
+            common_sampler_id_match_only(gsmpl) || !common_sampler_supports_backend_verify(gsmpl->params) ||
+            !llama_sampler_backend_supports_rows(gsmpl->chain) ||
+            !std::isfinite(gsmpl->params.temp) || !gsmpl->ids_inputs_ok) {
+        return nullptr;
+    }
+
+    // fork: a custom order can omit top-k or sort the entire vocabulary before truncation.
+    // Repeated stages can also overflow the fixed-size backend probe graph.
+    std::set<common_sampler_type> seen;
+    for (const auto type : gsmpl->params.samplers) {
+        if (!seen.insert(type).second ||
+                (type == COMMON_SAMPLER_TYPE_TOP_P && gsmpl->params.top_p < 1.0f && !seen.count(COMMON_SAMPLER_TYPE_TOP_K))) {
+            return nullptr;
+        }
+    }
+    if (!seen.count(COMMON_SAMPLER_TYPE_TOP_K)) {
+        return nullptr;
+    }
+    llama_sampler_chain_set_ids_only(gsmpl->chain, true);
+    return llama_sampler_chain_ids_only(gsmpl->chain) ? gsmpl->chain : nullptr;
 }
 
 static struct llama_sampler * common_sampler_build_topk_backend(
@@ -4365,6 +4403,7 @@ bool common_sampler_reasoning_close(struct common_sampler * gsmpl, llama_sampler
     // a chain that was offloaded to a backend skips its offloaded samplers on the CPU forever: continue on a CPU
     // copy (same sampler states). The caller has already dropped the backend sampler, so the old chain is unused
     llama_sampler * chain = llama_sampler_clone(gsmpl->chain);
+    llama_sampler_chain_set_ids_only(chain, false);
     llama_sampler_free(gsmpl->chain);
     gsmpl->chain = chain;
     return true;

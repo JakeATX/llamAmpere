@@ -51580,6 +51580,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     add_get_rows_narrow_cases(test_cases, false);
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // [V08-C1] LLAMA_SAMPLE_IDS: one sampled id's logit gathered from a [1, n_vocab] view of a logits row
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 248320, 1, 1, 1, false));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 151936, 1, 1, 1, false));
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));

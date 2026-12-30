@@ -142,6 +142,13 @@ bool common_sampler_supports_backend_verify(const common_params_sampling & param
 // if the sampler is not eligible. The chain is owned by gsmpl.
 struct llama_sampler * common_sampler_get_backend_verify(struct common_sampler * gsmpl);
 
+// [V08-C1] LLAMA_SAMPLE_IDS=1 (default off): for a plain (non-speculative) slot whose whole chain can run on the backend
+// (same sampler rules as backend verification: temp > 0, top-k in 1..64, top-p / min-p / temp, no grammar, no reasoning budget,
+// no active penalties / dry / xtc / typical / top-n-sigma / mirostat, n_probs == 0), marks the chain ids-only and returns
+// it for llama_set_sampler; nullptr otherwise. The chain samples exactly as with --backend-sampling (same graph, same
+// dist RNG draws); only the export shrinks to the sampled id (+ its raw logit).
+struct llama_sampler * common_sampler_get_ids_backend(struct common_sampler * gsmpl);
+
 // after llama_set_sampler: true if every sampler of the chain runs on the backend (a partially offloaded
 // chain cannot sample a verification row block and must fall back to CPU verification)
 bool common_sampler_backend_verify_ready(const struct common_sampler * gsmpl);

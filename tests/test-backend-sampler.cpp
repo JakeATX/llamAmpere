@@ -2330,6 +2330,161 @@ struct backend_test_case {
     bool enabled_by_default;
 };
 
+// Run in a separate process because the flag is cached at first use.
+static void test_sample_ids_off(const test_params & params) {
+    GGML_ASSERT(!llama_sample_ids_enabled());
+    common_params_sampling sp;
+    sp.seed = 4321;
+    common_sampler_ptr sampler(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(!common_sampler_get_ids_backend(sampler.get()));
+    auto * chain = common_sampler_get(sampler.get());
+    llama_sampler_chain_set_ids_only(chain, true);
+    GGML_ASSERT(!llama_sampler_chain_ids_only(chain));
+    llama_sampler_ptr clone(llama_sampler_clone(chain));
+    GGML_ASSERT(!llama_sampler_chain_ids_only(clone.get()));
+    std::vector<llama_sampler_seq_config> configs = {{0, clone.get()}};
+    test_context full(params, configs);
+    GGML_ASSERT(llama_sampler_chain_is_backend(clone.get()));
+    GGML_ASSERT(full.decode_token(1));
+    const auto out = llama_get_sampler_output_ith(full.ctx.get(), 0);
+    GGML_ASSERT(out.token >= 0 && out.token < full.n_vocab);
+    GGML_ASSERT(out.probs_count == (uint32_t) sp.top_k);
+    GGML_ASSERT(out.logits_count == out.probs_count && out.candidates_count == out.probs_count);
+    printf("backend sample ids off test PASSED\n");
+}
+
+static void test_sample_ids_mixed(const test_params & params, common_params_sampling sp) {
+    common_sampler_ptr full(common_sampler_init(params.model.get(), sp));
+    common_sampler_ptr ids(common_sampler_init(params.model.get(), sp));
+    auto * chain = common_sampler_get_ids_backend(ids.get());
+    GGML_ASSERT(chain);
+    llama_sampler_ptr clone(llama_sampler_clone(chain));
+    GGML_ASSERT(llama_sampler_chain_ids_only(clone.get()));
+
+    // Sequence 2 has no sampler, forcing a raw copy of all three rows in this ubatch.
+    std::vector<llama_sampler_seq_config> configs = {{0, common_sampler_get(full.get())}, {1, chain}};
+    test_context mixed(params, configs, 3, 3);
+    auto * ctx = mixed.ctx.get();
+    GGML_ASSERT(llama_sampler_chain_is_backend(chain));
+    GGML_ASSERT(llama_sampler_chain_is_backend(common_sampler_get(full.get())));
+    for (int step = 0; step < 4; ++step) {
+        if (step == 2) {
+            GGML_ASSERT(mixed.decode_token(1, 0));
+            GGML_ASSERT(llama_get_sampled_probs_count_ith(ctx, 0) == (uint32_t) sp.top_k);
+        }
+        GGML_ASSERT(mixed.decode_tokens({{0, 1 + step}, {1, 5 + step}, {2, 9 + step}}));
+        const float * raw = llama_get_logits(ctx);
+        GGML_ASSERT(raw != nullptr);
+        const auto out = llama_get_sampler_output_ith(ctx, 1);
+        GGML_ASSERT(out.token >= 0 && out.token < mixed.n_vocab);
+        GGML_ASSERT(out.candidates_count == 1 && out.candidates[0] == out.token);
+        GGML_ASSERT(out.logits_count == 1 && out.logits[0] == raw[mixed.n_vocab + out.token]);
+        GGML_ASSERT(out.probs == nullptr && out.probs_count == 0);
+        GGML_ASSERT(llama_get_sampled_probs_count_ith(ctx, 0) == (uint32_t) sp.top_k);
+        GGML_ASSERT(llama_get_sampled_token_ith(ctx, 2) == LLAMA_TOKEN_NULL);
+        GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx, 2) == 0);
+    }
+
+    // Reuse the same slot and batch shape with an unmarked chain, then restore the compact export.
+    GGML_ASSERT(llama_set_sampler(ctx, 1, nullptr));
+    sp.n_probs = 2;
+    common_sampler_ptr next(common_sampler_init(params.model.get(), sp));
+    GGML_ASSERT(!common_sampler_get_ids_backend(next.get()));
+    GGML_ASSERT(llama_set_sampler(ctx, 1, common_sampler_get(next.get())));
+    GGML_ASSERT(mixed.decode_tokens({{0, 1}, {1, 5}, {2, 9}}));
+    GGML_ASSERT(llama_get_sampled_probs_count_ith(ctx, 1) == (uint32_t) sp.top_k);
+    GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx, 1) == (uint32_t) sp.top_k);
+    GGML_ASSERT(llama_set_sampler(ctx, 1, nullptr));
+    GGML_ASSERT(llama_set_sampler(ctx, 1, clone.get()));
+    GGML_ASSERT(mixed.decode_tokens({{0, 1}, {1, 5}, {2, 9}}));
+    GGML_ASSERT(llama_get_sampled_probs_count_ith(ctx, 1) == 0);
+    GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx, 1) == 1);
+    GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx, 1) == 1);
+}
+
+static void test_sample_ids(const test_params & params) {
+    GGML_ASSERT(llama_sample_ids_enabled());
+
+    common_params_sampling sp;
+    sp.temp  = 0.8f;
+    sp.top_k = 20;
+    sp.top_p = 0.9f;
+    sp.min_p = 0.05f;
+    sp.seed  = 4321;
+
+    // eligibility: anything that needs host logits or a non-device sampler keeps the current path
+    {
+        auto probs = sp;   probs.n_probs = 2;
+        auto nok   = sp;   nok.top_k = 0;
+        auto wide  = sp;   wide.top_k = 65;
+        auto greedy = sp;  greedy.temp = 0.0f;
+        auto pen   = sp;   pen.penalty_repeat = 1.1f; pen.penalty_last_n = 64;
+        auto gram  = sp;   gram.grammar = {COMMON_GRAMMAR_TYPE_USER, "root ::= [a-z]+"};
+        auto xtc   = sp;   xtc.xtc_probability = 0.5f;
+        auto missing = sp; missing.samplers = {COMMON_SAMPLER_TYPE_TEMPERATURE};
+        auto late = sp;    late.samplers = {COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K};
+        auto repeat = sp;  repeat.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+        auto conflict = sp; conflict.logit_bias = {{0, 1.0f}, {0, -1.0f}};
+        auto invalid = sp; invalid.logit_bias = {{LLAMA_TOKEN_NULL, 1.0f}};
+        for (auto bad : {probs, nok, wide, greedy, pen, gram, xtc, missing, late, repeat, conflict, invalid}) {
+            common_sampler_ptr s(common_sampler_init(params.model.get(), bad));
+            GGML_ASSERT(common_sampler_get_ids_backend(s.get()) == nullptr);
+            GGML_ASSERT(!llama_sampler_chain_ids_only(common_sampler_get(s.get())));
+        }
+    }
+
+    test_sample_ids_mixed(params, sp);
+
+    const int seq_id = 0;
+    common_sampler_ptr smpl_full(common_sampler_init(params.model.get(), sp));
+    common_sampler_ptr smpl_ids (common_sampler_init(params.model.get(), sp));
+    llama_sampler * chain_ids = common_sampler_get_ids_backend(smpl_ids.get());
+    GGML_ASSERT(chain_ids != nullptr && llama_sampler_chain_ids_only(chain_ids));
+    GGML_ASSERT(!llama_sampler_chain_ids_only(common_sampler_get(smpl_full.get())));
+
+    std::vector<llama_sampler_seq_config> cfg_full = {{ seq_id, common_sampler_get(smpl_full.get()) }};
+    std::vector<llama_sampler_seq_config> cfg_ids  = {{ seq_id, chain_ids }};
+    test_context ctx_full(params, cfg_full);
+    test_context ctx_ids (params, cfg_ids);
+    GGML_ASSERT(llama_sampler_chain_is_backend(common_sampler_get(smpl_full.get())));
+    GGML_ASSERT(llama_sampler_chain_is_backend(chain_ids));
+
+    GGML_ASSERT(ctx_full.decode_token(1, seq_id));
+    GGML_ASSERT(ctx_ids .decode_token(1, seq_id));
+
+    for (int step = 0; step < 32; ++step) {
+        const int32_t ia = ctx_full.idx_for_seq(seq_id);
+        const int32_t ib = ctx_ids.idx_for_seq(seq_id);
+
+        // full export: probs + logits + candidates rows; ids export: no probs, one logit, one candidate
+        GGML_ASSERT(llama_get_sampled_probs_ith(ctx_full.ctx.get(), ia) != nullptr);
+        GGML_ASSERT(llama_get_sampled_probs_ith(ctx_ids.ctx.get(), ib) == nullptr);
+        GGML_ASSERT(llama_get_sampled_logits_count_ith(ctx_ids.ctx.get(), ib) == 1);
+        GGML_ASSERT(llama_get_sampled_candidates_count_ith(ctx_ids.ctx.get(), ib) == 1);
+
+        const llama_token ta = common_sampler_sample(smpl_full.get(), ctx_full.ctx.get(), ia);
+        const llama_token tb = common_sampler_sample(smpl_ids.get(),  ctx_ids.ctx.get(),  ib);
+        GGML_ASSERT(llama_get_sampled_token_ith(ctx_ids.ctx.get(), ib) == tb);
+        GGML_ASSERT(llama_get_sampled_candidates_ith(ctx_ids.ctx.get(), ib)[0] == tb);
+        const float lb = llama_get_sampled_logits_ith(ctx_ids.ctx.get(), ib)[0];
+        GGML_ASSERT(std::isfinite(lb));
+        printf("step %2d: full %6d ids %6d raw logit %.4f\n", step, ta, tb, lb);
+        GGML_ASSERT(ta == tb && "LLAMA_SAMPLE_IDS changed the sampled id");
+
+        // the host candidate view is the selected entry (NaN guard reads its logit)
+        const llama_token_data_array * cur = common_sampler_get_candidates(smpl_ids.get(), false);
+        GGML_ASSERT(cur != nullptr && cur->size == 1 && cur->selected == 0 && cur->data[0].id == tb);
+        GGML_ASSERT(cur->data[0].logit == lb);
+
+        common_sampler_accept(smpl_full.get(), ta, true);
+        common_sampler_accept(smpl_ids.get(),  tb, true);
+        GGML_ASSERT(ctx_full.decode_token(ta, seq_id));
+        GGML_ASSERT(ctx_ids .decode_token(tb, seq_id));
+    }
+
+    printf("backend sample ids test PASSED\n");
+}
+
 // note: test names are "test_<suffix>" and match the function implementing them
 static const backend_test_case BACKEND_TESTS[] = {
     // single sampler
@@ -2339,6 +2494,8 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "greedy_multi_output",         test_backend_greedy_multi_output,  true },
     { "sampled_multi_output",        test_backend_sampled_multi_output, true },
     { "test_temp",                   test_temp,                   true },
+    { "test_sample_ids",             test_sample_ids,             true },
+    { "test_sample_ids_off",         test_sample_ids_off,         false },
     { "test_temp_ext",               test_temp_ext,               true },
     { "test_top_k",                  test_top_k,                  true },
     { "test_top_p",                  test_top_p,                  true },
@@ -2448,6 +2605,7 @@ static std::vector<const backend_test_case *> collect_tests_to_run(const std::st
                 test.name == "test_set_sampler"                 ||
                 test.name == "test_mixed"                       ||
                 test.name == "test_top_p"                       ||
+                test.name == "test_sample_ids"                  ||
                 test.name == "test_multi_output_sampling_chain" ||
                 test.name == "test_multi_output_cpu_suffix") {
                 fprintf(stderr, "Skipping test '%s' on HIP backend (no backend TOP_K support)\n", test.name.c_str());
@@ -2494,13 +2652,24 @@ int main(int argc, char ** argv) {
 
     fprintf(stderr, "using '%s'\n", args.model.c_str());
 
+    // The flag is cached on first sampler initialization, including in earlier tests.
+    const auto tests = collect_tests_to_run(args.test);
+    for (const auto * test : tests) {
+        if (test->fn == test_sample_ids) {
+#ifdef _WIN32
+            GGML_ASSERT(_putenv_s("LLAMA_SAMPLE_IDS", "1") == 0);
+#else
+            GGML_ASSERT(setenv("LLAMA_SAMPLE_IDS", "1", 1) == 0);
+#endif
+        }
+    }
+
     llama_backend_init();
 
     test_params params = {
         /*.model =*/ load_model(args),
     };
 
-    const std::vector<const backend_test_case *> tests = collect_tests_to_run(args.test);
     if (!tests.empty()) {
         run_tests(tests, params);
     }

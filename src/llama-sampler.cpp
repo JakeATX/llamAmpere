@@ -887,6 +887,7 @@ static struct llama_sampler * llama_sampler_chain_clone(const struct llama_sampl
     }
     ((llama_sampler_chain *) result->ctx)->child_perf = chain_src->child_perf;
     ((llama_sampler_chain *) result->ctx)->needs_full_logits = chain_src->needs_full_logits;
+    ((llama_sampler_chain *) result->ctx)->ids_only = chain_src->ids_only;
 
     return result;
 }
@@ -1052,6 +1053,7 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
             /* .n_sample             = */ 0,
             /* .child_perf           = */ {},
             /* .needs_full_logits    = */ false,
+            /* .ids_only             = */ false,
         }
     );
 }
@@ -5266,6 +5268,31 @@ bool llama_sampler_chain_needs_full_logits(const struct llama_sampler * chain) {
         return false;
     }
     return static_cast<const llama_sampler_chain *>(chain->ctx)->needs_full_logits;
+}
+
+bool llama_sample_ids_enabled(void) {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_SAMPLE_IDS");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+void llama_sampler_chain_set_ids_only(struct llama_sampler * chain, bool ids_only) {
+    if (!chain || chain->iface != &llama_sampler_chain_i) {
+        return;
+    }
+    auto * ctx = static_cast<llama_sampler_chain *>(chain->ctx);
+    if (!ctx->is_init) {
+        ctx->ids_only = ids_only && llama_sample_ids_enabled();
+    }
+}
+
+bool llama_sampler_chain_ids_only(const struct llama_sampler * chain) {
+    if (!chain || chain->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    return static_cast<const llama_sampler_chain *>(chain->ctx)->ids_only;
 }
 
 bool llama_sampler_backend_rows_ready(const llama_sampler * sampler) {

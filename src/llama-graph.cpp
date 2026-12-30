@@ -15959,6 +15959,21 @@ void llm_graph_context::build_sampling() const {
         sampler->iface->backend_apply(sampler, ctx0, gf, &data);
         data.candidates = shard_ids_i32(data.candidates);
 
+        // fork: only a full vocabulary row can be indexed directly by the sampled token for the NaN guard.
+        if (data.sampled != nullptr && ids_map == nullptr && shard_k == 0 && llama_sampler_chain_ids_only(sampler) &&
+                logits_seq->type == GGML_TYPE_F32 && data.sampled->type == GGML_TYPE_I32 && ggml_nelements(data.sampled) == 1) {
+            ggml_tensor * row = ggml_reshape_2d(ctx0, logits_seq, 1, logits_seq->ne[0]);
+            ggml_tensor * sel = ggml_get_rows(ctx0, row, data.sampled);
+            ggml_format_name(sel, "ids_only_logit_%d", seq_id);
+            data.probs      = nullptr;
+            data.logits     = sel;
+            data.candidates = data.sampled;
+            static std::atomic<bool> logged_ids{false};
+            if (!logged_ids.exchange(true)) {
+                LLAMA_LOG_WARN("%s: [SAMPLE-IDS] engaged: backend-sampled rows export the token id only (+1 logit)\n", __func__);
+            }
+        }
+
         // every chain is read on the host after compute: mark them all as outputs to prevent aliasing (upstream 40f4f4ac9)
         if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
         if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }

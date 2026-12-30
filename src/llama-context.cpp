@@ -8544,6 +8544,9 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
     }
 }
 
+// fork: this row's sole candidate is already in sampling.sampled. The marker follows the count through output_reorder().
+static constexpr uint32_t candidate_is_sampled = UINT32_MAX;
+
 const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
     output_reorder();
 
@@ -8551,6 +8554,9 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
         const int64_t row = output_resolve_row(idx);
         if (sampling.candidates.has_data() && (size_t) row < sampling.candidates_count.size() &&
             sampling.candidates_count[row] > 0) {
+            if (sampling.candidates_count[row] == candidate_is_sampled) {
+                return sampling.sampled.data + row;
+            }
             return sampling.candidates.data + row * model.vocab.n_tokens();
         }
     } catch (const std::exception & err) {
@@ -8573,7 +8579,8 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
         if ((size_t) row >= sampling.candidates_count.size()) {
             return 0;
         }
-        return sampling.candidates_count[row];
+        const uint32_t count = sampling.candidates_count[row];
+        return count == candidate_is_sampled ? 1 : count;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled candidates count id %d, reason: %s\n", __func__, idx, err.what());
         return 0;
@@ -12044,6 +12051,9 @@ std::string llama_context::sampler_signature() const {
         sig += std::to_string(seq_id);
         sig += ':';
         sig += smpl ? llama_sampler_name(smpl) : "-";
+        if (llama_sampler_chain_ids_only(smpl)) {
+            sig += ":ids";
+        }
         const int32_t n = smpl ? llama_sampler_chain_n(smpl) : 0;
         for (int32_t i = 0; i < n; ++i) {
             sig += ',';
@@ -12780,8 +12790,11 @@ build_graph:
             }
             vg_slot = use_vgraph && !selfdraft.two_pass ? want : -1;
             plan_slot = want;
+            // fork: dist holds the uniform input of the last graph built. Rebuild on a width switch to bind the new draw.
             const bool valid = plan_res[want] != nullptr &&
-                    plan_serial[want] == ggml_backend_sched_get_plan_serial(sched.get());
+                    plan_serial[want] == ggml_backend_sched_get_plan_serial(sched.get()) &&
+                    (plan_res[want] == gf_res_prev_active || std::none_of(sampling.samplers.begin(), sampling.samplers.end(),
+                            [](const auto & entry) { return llama_sampler_chain_ids_only(entry.second); }));
             gf_res_prev_active = valid ? plan_res[want] : nullptr;
             gf_res_prev_epoch  = valid ? plan_epoch[want] : 0;
         } else {
@@ -13783,6 +13796,7 @@ static void copy_tensor_async_floats(const std::map<llama_seq_id, ggml_tensor *>
 }
 
 static void copy_tensor_async_candidates(const std::map<llama_seq_id, ggml_tensor *> & tensor_map,
+                                         const std::map<llama_seq_id, ggml_tensor *> & sampled,
                                          const buffer_view<llama_token> &              dst,
                                          size_t                                        stride,
                                          std::vector<uint32_t> &                       counts,
@@ -13802,6 +13816,14 @@ static void copy_tensor_async_candidates(const std::map<llama_seq_id, ggml_tenso
         GGML_ASSERT(row < counts.size());
 
         GGML_ASSERT(ggml_is_contiguous(tensor) && "candidates tensor must be contiguous for async copy");
+
+        if (ggml_nelements(tensor) == 1 && llama_sample_ids_enabled()) {
+            auto id = sampled.find(seq_id);
+            if (id != sampled.end() && id->second == tensor) {
+                counts[row] = candidate_is_sampled;
+                continue;
+            }
+        }
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
         llama_token *  row_ptr = dst.data + (size_t) row * stride;
@@ -18774,7 +18796,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                      seq_to_output_row, sched.get());
             copy_tensor_async_floats(res->t_sampled_probs, sampling.probs, stride, sampling.probs_count,
                                      seq_to_output_row, sched.get());
-            copy_tensor_async_candidates(res->t_candidates, sampling.candidates, stride, sampling.candidates_count,
+            copy_tensor_async_candidates(res->t_candidates, res->t_sampled, sampling.candidates, stride, sampling.candidates_count,
                                          seq_to_output_row, sched.get());
         }
 
@@ -19454,6 +19476,10 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         const uint32_t n_nodes = llama_sampler_backend_n_nodes(sampler);
         n_sampling_nodes += n_nodes;
+        // fork: the single-row export adds a reshape and GET_ROWS outside the chain probe.
+        if (llama_sampler_chain_ids_only(sampler)) {
+            n_sampling_nodes += 2;
+        }
         if (cparams.n_outputs_max_per_seq > 1) {
             n_sampling_nodes_max = std::max(n_sampling_nodes_max, n_nodes);
         }

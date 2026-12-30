@@ -506,6 +506,12 @@ LLAMA_API bool llama_sampler_penalties_export_state(
 LLAMA_API void llama_sampler_chain_set_needs_full_logits(struct llama_sampler * chain, bool needs_full);
 LLAMA_API bool llama_sampler_chain_needs_full_logits(const struct llama_sampler * chain);
 
+// fork: set before backend initialization. The export layout is fixed for the lifetime of an attached chain.
+// LLAMA_SAMPLE_IDS=1 enables single-row export of the sampled id and its raw logit for the NaN guard.
+LLAMA_API bool llama_sample_ids_enabled(void);
+LLAMA_API void llama_sampler_chain_set_ids_only(struct llama_sampler * chain, bool ids_only);
+LLAMA_API bool llama_sampler_chain_ids_only(const struct llama_sampler * chain);
+
 // Apply only samplers [start_idx .. chain_n) of a CPU sampler chain (used when GPU topk_backend already applied
 // leading logit-bias and/or penalties on the card).
 LLAMA_API void llama_sampler_chain_apply_from(struct llama_sampler * chain, int32_t start_idx, llama_token_data_array * cur_p);

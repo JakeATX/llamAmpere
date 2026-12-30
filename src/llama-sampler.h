@@ -41,6 +41,10 @@ struct llama_sampler_chain {
     // [V082-TOOLSAMP] Disables hot/cold head pruning when grammar/rbudget fallback may need full vocab logits
     bool needs_full_logits = false;
 
+    // [V08-C1] LLAMA_SAMPLE_IDS: when the whole chain ran on the backend (it produced a sampled id), export only the
+    // sampled id and its raw logit (for the host NaN guard); the probs / logits / candidate rows stay on the card
+    bool ids_only = false;
+
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);

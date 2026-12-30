@@ -9616,6 +9616,27 @@ private:
                     common_sampler_get_keyed_state(slot.smpl.get(), noise_seed, noise_pos);
             use_backend_sampling &= !coupled;
 
+            // fork: spec_media still belongs to the previous prompt here. A configured drafter may resume on this request.
+            // Parent and children share the first logit row, but each needs its own draw.
+            bool sample_ids = false;
+            if (llama_sample_ids_enabled() && !slot.spec && !task.is_parent() && !task.is_child() &&
+                    task.params.sampling.n_probs == 0 && task.type != SERVER_TASK_TYPE_TTS) {
+                if (auto * chain = common_sampler_get_ids_backend(slot.smpl.get())) {
+                    const bool attached = llama_set_sampler(ctx_tgt, slot.id, chain);
+                    if (attached && llama_sampler_chain_is_backend(chain)) {
+                        sample_ids = true;
+                        use_backend_sampling = true;
+                        SLT_INF(slot, "%s", "SAMPLE-IDS: backend sampling with one logit per token\n");
+                    } else if (attached) {
+                        // A partially offloaded chain skips its prefix on the CPU. Retry normal selection with a fresh chain.
+                        llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                        slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                    } else {
+                        llama_sampler_chain_set_ids_only(chain, false);
+                    }
+                }
+            }
+
             llama_sampler * speculative_sampler = nullptr;
             bool speculative_sampled = false;
             const bool tool_gpu = llama_sampler_tool_gpu_enabled();
@@ -9715,7 +9736,7 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                bool enabled = llama_set_sampler(ctx_tgt, slot.id,
+                bool enabled = sample_ids || llama_set_sampler(ctx_tgt, slot.id,
                         speculative_sampler ? speculative_sampler : common_sampler_get(slot.smpl.get()));
                 const bool rows_ready = !speculative_sampler ? true : (speculative_topk
                         ? common_sampler_topk_backend_ready(slot.smpl.get())
