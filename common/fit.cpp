@@ -4578,6 +4578,7 @@ enum common_params_fit_status common_fit_params(
     uint32_t    under_ctx  = 0;     // several users: the context under the floor that the floor attempt replaces
     int32_t     under_ngl  = 0;     // and its layers on the card
     bool        raise_done = false;
+    bool        under_keeps = false; // Inkling, Qwen4: the floor or nothing
     common_fit_moe_placement placement;
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     g_fit_last_error.clear();
@@ -4587,8 +4588,45 @@ enum common_params_fit_status common_fit_params(
         const common_moe_cache_params moe_cache_in = moe_cache ? *moe_cache : common_moe_cache_params{};
         const bool     ctx_auto = cparams_in.n_ctx == 0 || n_ctx_preset_max != 0;
         uint32_t       ctx_try  = 0; // 0: the first, ordinary attempt
+        const auto start_over = [&](uint32_t n_ctx) {
+            *mparams = mparams_in;
+            *cparams = cparams_in;
+            cparams->n_ctx = n_ctx;
+            if (moe_cache) {
+                *moe_cache = moe_cache_in;
+            }
+            if (tensor_split) {
+                std::fill(tensor_split, tensor_split + llama_max_devices(), 0.0f);
+            }
+            if (tensor_buft_overrides) {
+                std::fill(tensor_buft_overrides, tensor_buft_overrides + llama_max_tensor_buft_overrides(),
+                        llama_model_tensor_buft_override{nullptr, nullptr});
+            }
+        };
+        // several users: the floor attempt failed. Inkling and Qwen4 keep the floor, so that is a refusal with the advice; another
+        // model goes back to the context the first fit had
+        const auto floor_failed = [&](const char * why) {
+            if (under_keeps) {
+                throw std::runtime_error(users_refusal);
+            }
+            LOG_INF("%s: no fit at the floor (%s): back to %" PRIu32 "\n", "common_fit_params", why, under_ctx);
+            ctx_try   = under_ctx;
+            under_ctx = 0;
+            users_refusal.clear();
+            llama_moe_cache_set_auto_keep_free(0);
+            placement = {};
+            start_over(ctx_try);
+        };
         for (int attempt = 0; ; ++attempt) {
-            common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, ctx_try ? 0 : n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
+            try {
+                common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, ctx_try ? 0 : n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
+            } catch (const std::exception & e) {
+                if (under_ctx == 0) {
+                    throw;
+                }
+                floor_failed(e.what());
+                continue;
+            }
             // the fit may leave layers on the CPU; a model with weights the CPU cannot run must get a smaller context instead
             fit_take_cpu_unsupported();
             std::vector<ggml_backend_dev_t> devs;
@@ -4598,6 +4636,10 @@ enum common_params_fit_status common_fit_params(
                     log_level, nullptr, nullptr, true, &host_expert_bytes);
             const uint32_t step = 256u * std::max<uint32_t>(1, cparams->n_seq_max);
             if (fit_take_cpu_unsupported()) {
+                if (under_ctx != 0) {
+                    floor_failed("layers the CPU cannot run would stay on it");
+                    continue;
+                }
                 ctx_try = cparams->n_ctx / 8 * 7 / step * step;
                 if (!ctx_auto || attempt >= 6 || ctx_try == 0 || ctx_try < n_ctx_min) {
                     throw std::runtime_error("the fit leaves layers on the CPU that hold weights the CPU cannot run; lower -c/--ctx-size");
@@ -4635,7 +4677,9 @@ enum common_params_fit_status common_fit_params(
                 // not reach it either)
                 const bool keeps_floor = common_fit_ctx_floor(info.arch, memory[0].total >> 20, info.n_ctx_train, cparams->n_seq_max) >=
                         std::min(floor, common_fit_cells_ctx_min(memory[0].total >> 20, info.n_ctx_train, step));
-                if (under_ctx != 0 && !keeps_floor && mparams->n_gpu_layers >= 0 && mparams->n_gpu_layers < under_ngl) {
+                // layers on the card, -1 = all of them
+                const int32_t ngl_now = mparams->n_gpu_layers < 0 ? (int32_t) hp_ngl + 1 : std::min(mparams->n_gpu_layers, (int32_t) hp_ngl + 1);
+                if (under_ctx != 0 && !keeps_floor && ngl_now < under_ngl) {
                     LOG_INF("%s: %" PRIu32 " tokens would move layers off the card: back to %" PRIu32 "\n", __func__, floor, under_ctx);
                     ctx_try   = under_ctx;
                     under_ctx = 0;
@@ -4645,7 +4689,8 @@ enum common_params_fit_status common_fit_params(
                     LOG_INF("%s: %" PRIu32 " users: the fit went down to %" PRIu32 " tokens in all: fitting again at %" PRIu32
                             " (-c sets it)\n", __func__, cparams->n_seq_max, cparams->n_ctx, floor);
                     under_ctx  = cparams->n_ctx;
-                    under_ngl  = mparams->n_gpu_layers < 0 ? INT32_MAX : mparams->n_gpu_layers;
+                    under_ngl  = ngl_now;
+                    under_keeps = keeps_floor;
                     ctx_try    = floor;
                     raise_done = true;
                     users_refusal = refusal;
@@ -4670,19 +4715,7 @@ enum common_params_fit_status common_fit_params(
                 llama_moe_cache_set_auto_keep_free(0);
                 placement = {};
             }
-            *mparams = mparams_in;
-            *cparams = cparams_in;
-            cparams->n_ctx = ctx_try;
-            if (moe_cache) {
-                *moe_cache = moe_cache_in;
-            }
-            if (tensor_split) {
-                std::fill(tensor_split, tensor_split + llama_max_devices(), 0.0f);
-            }
-            if (tensor_buft_overrides) {
-                std::fill(tensor_buft_overrides, tensor_buft_overrides + llama_max_tensor_buft_overrides(),
-                        llama_model_tensor_buft_override{nullptr, nullptr});
-            }
+            start_over(ctx_try);
         }
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_no_room & e) {
