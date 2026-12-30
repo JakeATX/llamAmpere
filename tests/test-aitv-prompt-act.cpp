@@ -4,6 +4,8 @@
 //   2. norm, residual, norm -> gate, up (and up to four products of one activation)
 // The rows in between carry a pattern that the joined launch must leave alone, and that the separate launches must overwrite. The separate
 // launches run where the rows in between are an output of the graph.
+//   3. the same graphs where somebody else reads the rows in between: a mat-mul on the CPU (as with -ot ffn_up=CPU or ffn_gate=CPU), or an
+//      evaluation callback that looks at the input of every mat-mul (as llama-imatrix does). The rows must be written then.
 
 #include "ggml.h"
 #include "ggml-ait5v.h"
@@ -176,6 +178,127 @@ static bool test_norm(ggml_backend_t be, const ggml_type type, const int n_mm, c
     return compare(name, r[0], r[1]);
 }
 
+// What the callback has seen: the input of each mat-mul, in the order of the graph
+struct seen {
+    std::vector<std::vector<float>> rows;
+};
+
+static bool look_at_inputs(ggml_tensor * t, bool ask, void * user) {
+    if (t->op != GGML_OP_MUL_MAT) {
+        return !ask;
+    }
+    if (!ask) {
+        auto & rows = static_cast<seen *>(user)->rows;
+        rows.emplace_back(ggml_nelements(t->src[1]));
+        ggml_backend_tensor_get(t->src[1], rows.back().data(), 0, ggml_nbytes(t->src[1]));
+    }
+    return true;
+}
+
+enum reader { UP_ON_CPU, GATE_ON_CPU, CALLBACK };
+
+// Two mat-muls read the rows in between. kind says who else than the card's kernels does: the second or first mat-mul runs on the CPU (weights in
+// Q8_0 there), or a callback reads the rows of both. norm: the rows come from the norm chain, else from a GLU with one mat-mul behind it
+static bool test_reader(ggml_backend_t be, ggml_backend_t cpu, const ggml_type type, const reader kind, const bool norm, const int64_t K, const int64_t M,
+        const int64_t N) {
+    std::vector<std::vector<float>> r[2];
+    size_t left = 0;
+    for (int plain = 0; plain < 2; ++plain) { // 1: the rows are an output, so every launch is separate
+        std::mt19937 rng(uint32_t(kind + K + N));
+        ggml_context * on_card = ggml_init({ 16*ggml_tensor_overhead(), nullptr, true });
+        ggml_context * on_host = ggml_init({ 16*ggml_tensor_overhead(), nullptr, true });
+        ggml_context * nodes   = ggml_init({ 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true });
+        ggml_tensor * x     = ggml_new_tensor_2d(on_card, GGML_TYPE_F32, K, N);
+        ggml_tensor * y     = ggml_new_tensor_2d(on_card, GGML_TYPE_F32, K, N);
+        ggml_tensor * post  = ggml_new_tensor_1d(on_card, GGML_TYPE_F32, K);
+        ggml_tensor * gamma = ggml_new_tensor_1d(on_card, GGML_TYPE_F32, K);
+        ggml_tensor * w[2];
+        for (int j = 0; j < 2; ++j) {
+            const bool host = (kind == UP_ON_CPU && j == 1) || (kind == GATE_ON_CPU && j == 0);
+            w[j] = ggml_new_tensor_2d(host ? on_host : on_card, host ? GGML_TYPE_Q8_0 : type, K, M);
+        }
+        ggml_tensor * sum = nullptr, * h;
+        if (norm) {
+            sum = ggml_add(nodes, ggml_mul(nodes, ggml_rms_norm(nodes, x, 1e-8f), post), y);
+            h   = ggml_mul(nodes, ggml_rms_norm(nodes, sum, 1e-5f), gamma);
+            ggml_set_output(sum);
+        } else {
+            h = ggml_glu_split(nodes, x, y, GGML_GLU_OP_SWIGLU);
+        }
+        if (plain) {
+            ggml_set_output(h);
+        }
+        ggml_backend_buffer_t b_card = ggml_backend_alloc_ctx_tensors(on_card, be);
+        ggml_backend_buffer_t b_host = kind == CALLBACK ? nullptr : ggml_backend_alloc_ctx_tensors(on_host, cpu);
+        for (ggml_tensor * t : w) {
+            if (t->type == GGML_TYPE_Q8_0) {
+                const auto v = normal(K*M, 0.02f, rng);
+                std::vector<uint8_t> q(ggml_nbytes(t));
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, v.data(), q.data(), 0, M, K, nullptr);
+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
+            } else {
+                const auto v = random_weights(type, K, M, rng);
+                ggml_backend_tensor_set(t, v.data(), 0, v.size());
+            }
+        }
+        for (ggml_tensor * t : { x, y, post, gamma }) {
+            const auto v = normal(ggml_nelements(t), t == x ? 3.0f : 1.0f, rng);
+            ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+        }
+        ggml_cgraph * gf = ggml_new_graph(nodes);
+        std::vector<ggml_tensor *> out;
+        for (int j = 0; j < (norm || kind != CALLBACK ? 2 : 1); ++j) {
+            out.push_back(ggml_mul_mat(nodes, w[j], h));
+            ggml_set_output(out.back());
+            ggml_build_forward_expand(gf, out.back());
+        }
+        ggml_backend_t both[2] = { be, cpu };
+        ggml_backend_sched_t sched = ggml_backend_sched_new(both, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false);
+        seen look;
+        if (kind == CALLBACK) {
+            ggml_backend_sched_set_eval_callback(sched, look_at_inputs, &look);
+        }
+        std::vector<float> rows(ggml_nelements(h), PATTERN);
+        if (ggml_backend_sched_alloc_graph(sched, gf)) {
+            ggml_backend_tensor_set(h, rows.data(), 0, ggml_nbytes(h));
+            if (ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS) {
+                for (ggml_tensor * t : out) {
+                    r[plain].emplace_back(ggml_nelements(t));
+                    ggml_backend_tensor_get(t, r[plain].back().data(), 0, ggml_nbytes(t));
+                }
+                for (auto & v : look.rows) {
+                    if (!plain) {
+                        for (const float f : v) {
+                            left += f == PATTERN;
+                        }
+                    }
+                    r[plain].push_back(std::move(v));
+                }
+            }
+        }
+        ggml_backend_sched_free(sched);
+        ggml_backend_buffer_free(b_card);
+        ggml_backend_buffer_free(b_host);
+        ggml_free(nodes);
+        ggml_free(on_host);
+        ggml_free(on_card);
+    }
+    size_t diff = 0, bad = 0, n = 0;
+    bool same = !r[0].empty() && r[0].size() == r[1].size();
+    for (size_t k = 0; same && k < r[0].size(); ++k) {
+        for (size_t i = 0; i < r[0][k].size(); ++i, ++n) {
+            diff += memcmp(&r[0][k][i], &r[1][k][i], sizeof(float)) != 0;
+            bad  += !std::isfinite(r[0][k][i]);
+        }
+    }
+    const size_t want = kind == CALLBACK ? (norm ? 4 : 2) : 2;
+    const bool ok = same && r[0].size() == want && diff == 0 && bad == 0 && left == 0;
+    printf("%s %s, %s, K %d rows %d %s: %zu of %zu values differ, %zu not finite, %zu rows' values not written\n", ggml_type_name(type), norm ? "norm" : "GLU",
+        kind == UP_ON_CPU ? "second mat-mul on the CPU" : kind == GATE_ON_CPU ? "first mat-mul on the CPU" : "callback reads the input",
+        int(K), int(N), ok ? "OK" : "FAIL", diff, n, bad, left);
+    return ok;
+}
+
 int main() {
 #ifdef _WIN32
     _putenv_s("GGML_CUDA_AITV_PROMPT_ACT", "3");
@@ -209,6 +332,16 @@ int main() {
         n_ok += test_norm(be, type, 3, 5120, 64, 40);
         n_ok += test_norm(be, type, 3, 8192, 64, 40);
         n += 5;
+    }
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (cpu != nullptr) {
+        for (const reader kind : { UP_ON_CPU, GATE_ON_CPU, CALLBACK }) {
+            for (const bool norm : { true, false }) {
+                n_ok += test_reader(be, cpu, GGML_TYPE_AIT5V_U2_512, kind, norm, norm ? 6656 : 2560, 176, 600);
+                ++n;
+            }
+        }
+        ggml_backend_free(cpu);
     }
     ggml_backend_free(be);
     printf("%d of %d cases passed\n", n_ok, n);

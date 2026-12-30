@@ -16080,6 +16080,7 @@ static int ggml_cuda_try_aitv_norm_mm(ggml_backend_cuda_context & ctx, ggml_cgra
         }
         mm[n_mm++] = t;
     }
+    // The count is that of the whole graph, so a reader on another card or on the CPU (-ot) and a reader outside of this group keep the F32 rows
     if (n_mm == 0 || ggml_node_get_use_count(cgraph, i + 4) != n_mm || !ggml_cuda_aitv_norm_mm_try(ctx, n, mm, n_mm)) {
         return 0;
     }
