@@ -1467,6 +1467,42 @@ struct DeviceScratchCache {
         one_panel_src = nullptr;
     }
 
+    void free_all() {
+        free_panel_cache();
+        invalidate_one_panel();
+        auto freep = [](auto * & p, size_t & cap) {
+            if (p) { cudaFree(p); p = nullptr; }
+            cap = 0;
+        };
+        freep(d_Wrot, cap_Wrot_bytes);
+        freep(d_pis_inv, cap_pis_bytes);
+        freep(d_Y, cap_Y_bytes);
+        freep(d_col_w, cap_col_w_bytes);
+        freep(d_metric, cap_metric_bytes);
+        metric_valid = false;
+        freep(d_sc, cap_sc_bytes);
+        freep(d_E, cap_E_bytes);
+        freep(d_gcost, cap_gcost_bytes);
+        freep(d_gtag, cap_gtag_bytes);
+        freep(d_hs, cap_hs_bytes);
+        freep(d_hp, cap_hp_bytes);
+        freep(d_midg, cap_midg_bytes);
+        freep(d_syms, cap_syms_bytes);
+        freep(d_bsyms, cap_bsyms_bytes);
+        freep(d_cost, cap_cost_bytes);
+        freep(d_bcost, cap_bcost_bytes);
+        freep(d_out, cap_out_bytes);
+        freep(d_dead_row, cap_dead_row_bytes);
+        freep(d_Upanel_one, cap_Upanel_one);
+        if (d_err) { cudaFree(d_err); d_err = nullptr; }
+        if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
+        init_done = false;
+    }
+
+    ~DeviceScratchCache() {
+        free_all();
+    }
+
     void trim_optional() {
         free_panel_cache();
         invalidate_one_panel();
@@ -1545,6 +1581,23 @@ static DeviceScratchCache & get_device_cache(int dev) {
         return ref;
     }
     return *it->second;
+}
+
+static void release_caches() {
+    std::unordered_map<int, std::unique_ptr<DeviceScratchCache>> local;
+    {
+        std::lock_guard<std::mutex> lk(g_caches_mu);
+        local.swap(g_caches);
+    }
+    int prev_dev = -1;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    for (auto & kv : local) {
+        if (kv.second) {
+            if (kv.second->dev >= 0) (void) cudaSetDevice(kv.second->dev);
+            kv.second->free_all();
+        }
+    }
+    if (have_prev && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
 }
 
 static size_t safe_usable_extra_bytes(size_t total_reserve_floor = (1024ULL << 20)) {
@@ -2003,6 +2056,16 @@ static int aitv_cuda_encode_tensor_impl(
             gpu_ldlq_resident = cache.ensure_buf(&cache.d_E, &cache.cap_E_bytes, w_bytes);
         }
     }
+    // Keep W and E residency consistent: if LDLQ falls back to host E, rotate W on host too
+    // so host feedback (h_W_blk -> h_Y_fb) is always populated and uploaded without skipping LDLQ.
+    if (do_ldlq && !gpu_ldlq_resident) {
+        if (gpu_wrot_resident && cache.d_Wrot) {
+            cudaFree(cache.d_Wrot);
+            cache.d_Wrot = nullptr;
+            cache.cap_Wrot_bytes = 0;
+        }
+        gpu_wrot_resident = false;
+    }
 
     // Clear device error flag
     if (cudaMemsetAsync(cache.d_err, 0, sizeof(int), 0) != cudaSuccess) return -4;
@@ -2054,11 +2117,14 @@ static int aitv_cuda_encode_tensor_impl(
         if (cache.metric_valid) d_metric_all = cache.d_metric;
     }
 
-    // 5. Ensure packed output slab buffer on GPU when GPU finish kernel is active
-    bool final_on_gpu = use_gpu_finish && (!use_col_w || d_metric_all != nullptr);
+    // 5. Ensure packed output slab buffer on GPU when GPU finish kernel is active.
+    // Never leave final_on_gpu enabled when W or a required LDLQ E buffer is host-resident,
+    // because h_W_blk is only allocated/filled when !final_on_gpu.
+    bool final_on_gpu = use_gpu_finish && gpu_wrot_resident && (!do_ldlq || gpu_ldlq_resident) &&
+                        (!use_col_w || d_metric_all != nullptr);
     if (final_on_gpu) {
         if (!cache.ensure_buf(&cache.d_out, &cache.cap_out_bytes, out_bytes)) {
-            return -3;
+            final_on_gpu = false;
         }
     }
 
@@ -2536,6 +2602,10 @@ static int aitv_cuda_encode_tensor_impl(
 }
 
 } // namespace ait5v_enc_gpu
+
+void ait5v_cuda_release_caches() {
+    ait5v_enc_gpu::release_caches();
+}
 
 int ait5v_cuda_encode_tensor_ex(
         const float * W_host, int64_t M, int64_t K,

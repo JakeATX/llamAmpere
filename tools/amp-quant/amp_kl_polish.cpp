@@ -1156,9 +1156,71 @@ struct PolishCkptScalars {
     uint64_t n_scales;
 };
 
-static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(const AmpKlPolishOptions & opts) {
+static std::array<uint8_t, 32> compute_student_scale_header_sha(const std::vector<std::string> & split_paths) {
     Sha256 s;
-    s.update_str("amp-kl-polish-ckpt-v1");
+    s.update_str("amp-polish-student-scales-v1");
+    for (const std::string & sp : split_paths) {
+        s.update_str(sp);
+        struct ggml_context * gctx = nullptr;
+        struct gguf_init_params gp = { /*no_alloc=*/true, /*ctx=*/&gctx };
+        struct gguf_context * gf = gguf_init_from_file(sp.c_str(), gp);
+        if (!gf || !gctx) {
+            if (gf) gguf_free(gf);
+            if (gctx) ggml_free(gctx);
+            s.update_str("unreadable");
+            continue;
+        }
+        const size_t data_off = gguf_get_data_offset(gf);
+        const int64_t nt = gguf_get_n_tensors(gf);
+        std::vector<std::pair<std::string, int64_t>> tlist;
+        tlist.reserve((size_t) nt);
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * nm = gguf_get_tensor_name(gf, i);
+            if (nm) tlist.emplace_back(nm, i);
+        }
+        std::sort(tlist.begin(), tlist.end());
+        std::ifstream fin(sp, std::ios::binary);
+        std::vector<uint8_t> hbuf;
+        for (const auto & pr : tlist) {
+            const ggml_tensor * t = ggml_get_tensor(gctx, pr.first.c_str());
+            if (!t) continue;
+            const int64_t K = t->ne[0], M = t->ne[1], E = std::max<int64_t>(1, t->ne[2]);
+            const int32_t ty = (int32_t) t->type;
+            s.update_str(pr.first);
+            s.update_pod(ty);
+            s.update_pod(K);
+            s.update_pod(M);
+            s.update_pod(E);
+            if (!fin || !polish_is_row_scale_type(t->type)) continue;
+            const auto lay = compute_v3_scale_layout(t->type, M, K, E);
+            if (!lay.valid) continue;
+            const uint64_t t_off = (uint64_t) data_off + (uint64_t) gguf_get_tensor_offset(gf, pr.second);
+            const size_t h_bytes = (lay.hdr_kind == 2 || lay.hdr_kind == 5) ? 64u
+                                 : (lay.hdr_kind == 4) ? ((size_t) AITVL_SLAB_ROWS * (size_t) lay.n_sp * 2u)
+                                 : 32u;
+            const int64_t n_sp_hdr = (lay.hdr_kind >= 3) ? 1 : lay.n_sp;
+            hbuf.resize(h_bytes);
+            for (int64_t g = 0; g < lay.n_slabs; ++g) {
+                for (int64_t spi = 0; spi < n_sp_hdr; ++spi) {
+                    const uint64_t off = t_off + (uint64_t) v3_scale_header_offset(lay, g, spi);
+                    fin.seekg((std::streamoff) off, std::ios::beg);
+                    fin.read(reinterpret_cast<char *>(hbuf.data()), (std::streamsize) h_bytes);
+                    if (fin.good()) s.update(hbuf.data(), h_bytes);
+                    else { fin.clear(); break; }
+                }
+            }
+        }
+        gguf_free(gf);
+        ggml_free(gctx);
+    }
+    return s.finish();
+}
+
+static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(
+        const AmpKlPolishOptions & opts,
+        const std::array<uint8_t, 32> & student_scale_sha) {
+    Sha256 s;
+    s.update_str("amp-kl-polish-ckpt-v3");
     s.update_str(opts.teacher_model_path);
     s.update_str(opts.ckpt_student_key.empty() ? opts.student_gguf_path : opts.ckpt_student_key);
     s.update_str(opts.ple_path);
@@ -1168,6 +1230,7 @@ static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(const AmpKlPolishOpti
     const uint64_t student_sz = fs::file_size(opts.student_gguf_path, ec);
     const uint64_t has_sz = ec ? 0u : student_sz;
     s.update_pod(has_sz);
+    s.update(student_scale_sha.data(), student_scale_sha.size());
     s.update_pod(opts.chat_mix_frac);
     const uint32_t loss_u = (uint32_t) opts.loss_type;
     const uint32_t nmode_u = (uint32_t) opts.norm_mode;
@@ -2482,8 +2545,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             const fs::path j_p = patch_journal_path(fs::path(sp));
             std::error_code ec;
             if (fs::exists(j_p, ec) && !ec) {
-                fprintf(stderr, "WARNING: found existing polish rollback journal '%s' — previous in-place patch may have been interrupted; inspect/restore before overwriting.\n",
-                        j_p.string().c_str());
+                sum.error_msg = "stale rollback journal exists ('" + j_p.string() +
+                                "') — previous in-place patch was interrupted; restore/remove the journal before running KL polish";
+                return sum;
             }
         }
     }
@@ -2732,34 +2796,20 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                    diagnostic ? size_t(0) : chat_train_docs.size(), chat_val_docs.size(), opts.chat_mix_frac * 100.0);
         } else if (!diagnostic && !opts.tmask && opts.chat_mix_frac > 0.0) {
             // Auto-disable built-in synthetic chat injection when --file already contains chat-template markers
-            // (matching Pass-1's guard). Override with AMP_POLISH_FORCE_CHAT_MIX=1; --chat-mix-frac 0 always disables.
+            // (matching Pass-1's shared detector). Override with AMP_POLISH_FORCE_CHAT_MIX=1; --chat-mix-frac 0 always disables.
             const char * force_cm_env = std::getenv("AMP_POLISH_FORCE_CHAT_MIX");
             const bool force_chat_mix = force_cm_env && std::strcmp(force_cm_env, "1") == 0;
-            const char * detected_marker = nullptr;
-            if (!opts.calib_text_path.empty() && !force_chat_mix) {
-                static const char * kChatMarkers[] = {
-                    "<|im_start|>",
-                    "<|start_header_id|>",
-                    "[INST]",
-                    "<|user|>",
-                    "\"role\": \"user\"",
-                    "\"role\":\"user\"",
-                };
-                for (const char * mk : kChatMarkers) {
-                    if (calib_text.find(mk) != std::string::npos) {
-                        detected_marker = mk;
-                        break;
-                    }
-                }
-            }
-            if (detected_marker) {
+            const char * chat_tmpl = llama_model_chat_template(tmodel, nullptr);
+            const std::string detected_marker = (!opts.calib_text_path.empty() && !force_chat_mix)
+                ? amp_detect_chat_template_text(calib_text, chat_tmpl)
+                : std::string();
+            if (!detected_marker.empty()) {
                 printf("[amp-kl-polish] detected chat-template marker '%s' in '%s'; skipping built-in synthetic chat mix (set AMP_POLISH_FORCE_CHAT_MIX=1 to override)\n",
-                       detected_marker, opts.calib_text_path.c_str());
+                       detected_marker.c_str(), opts.calib_text_path.c_str());
             } else {
                 // Default balanced 80/20 mix: when no external --calib-chat file is supplied, automatically render
                 // generic multi-domain chat/tool-calling turns through this model's OWN native GGUF chat template
                 // (zero benchmark prompts; disabled cleanly via --chat-mix-frac 0).
-                const char * chat_tmpl = llama_model_chat_template(tmodel, nullptr);
                 if (chat_tmpl && chat_tmpl[0]) {
                     AmpCalibMixRecipe chat_rec;
                     chat_rec.frac_deep_100k = 0.0;
@@ -2784,16 +2834,21 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         }
 
-        auto build_prefix_plan = [&](int64_t n_seqs) -> std::vector<int32_t> {
+        auto build_prefix_plan = [&](int64_t n_seqs, bool is_val_side) -> std::vector<int32_t> {
             std::vector<int32_t> pref((size_t) n_seqs, 0);
             if (pdepth) return pref; // EXTREV-LONGCAL: deep windows come from whole docs (planned below), not the flat stream
             if (deep_frac <= 0.0 || max_ctx <= seq_len) return pref;
             const int32_t max_p  = std::max<int32_t>(seq_len, ((max_ctx - seq_len) / seq_len) * seq_len);
             if (loss_start > 0) {
-                // Deep-tail mode: place every prefix at [loss_start..max_p] (aligned to seq_len) so scored tail is non-empty.
+                // Deep-tail mode: place prefixes at [loss_start..max_p] (aligned to seq_len) so scored tail is non-empty,
+                // while preserving a shallow (pos 0) slice on validation so shallow regressions remain visible.
                 const int32_t min_p = std::min<int32_t>(max_p, (loss_start / seq_len) * seq_len);
                 const int32_t span  = std::max<int32_t>(0, (max_p - min_p) / seq_len);
                 for (int64_t i = 0; i < n_seqs; ++i) {
+                    if (is_val_side && n_seqs >= 4 && (i % 4) == 0) {
+                        pref[(size_t) i] = 0;
+                        continue;
+                    }
                     const int32_t step_p = (span > 0) ? (int32_t) (i % (span + 1)) : 0;
                     pref[(size_t) i] = min_p + step_p * seq_len;
                 }
@@ -2817,8 +2872,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             return pref;
         };
 
-        const std::vector<int32_t> train_pref = build_prefix_plan(n_train_s);
-        const std::vector<int32_t> val_pref   = build_prefix_plan(n_val_s);
+        const std::vector<int32_t> train_pref = build_prefix_plan(n_train_s, /*is_val_side=*/false);
+        const std::vector<int32_t> val_pref   = build_prefix_plan(n_val_s,   /*is_val_side=*/true);
 
         // EXTREV-LONGCAL: which seqs are deep (same spread as the prefix plan) and where their windows sit.
         struct DepthSlot { size_t doc; int32_t start; };
@@ -3073,25 +3128,51 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     const DepthSlot & w = wins[(size_t) slots[i]];
                     if (!collect_slice(docs[w.doc], opts.tmask ? doc_masks[w.doc] : empty_mask, 0, w.start, seqs[i])) return false;
                 } else if (is_chat[i]) {
-                    // Align pass 0 of every chat session at position 0 so model-native chat headers sit at context start.
+                    // Align pass 0 of every chat session at position 0 when no deep prefix is required.
+                    // In deep-tail mode (pref[i] > 0, e.g. nov preset loss_start=8192), prepend pref[i] tokens
+                    // so chat windows are NOT masked out by loss_start.
                     const size_t c_idx = chat_ord % chat_ids.size();
                     const size_t pass  = chat_ord / chat_ids.size();
                     const auto & cdoc  = chat_docs[chat_ids[c_idx]];
+                    const int32_t chat_pre = (pref[i] > 0) ? pref[i] : 0;
+                    std::vector<llama_token> cwin;
                     if (cdoc.size() >= (size_t) seq_len) {
                         const size_t max_off = cdoc.size() - (size_t) seq_len;
                         const size_t off = (pass == 0 || max_off == 0) ? 0 : ((pass * (size_t) seq_len) % (max_off + 1));
-                        if (!collect_slice(cdoc, empty_mask, off, 0, seqs[i])) return false;
+                        cwin.assign(cdoc.begin() + (ptrdiff_t) off, cdoc.begin() + (ptrdiff_t) (off + (size_t) seq_len));
                     } else {
-                        std::vector<llama_token> cbuf;
-                        cbuf.reserve((size_t) seq_len);
-                        for (size_t step = 0; cbuf.size() < (size_t) seq_len; ++step) {
+                        cwin.reserve((size_t) seq_len);
+                        for (size_t step = 0; cwin.size() < (size_t) seq_len; ++step) {
                             const auto & src_d = chat_docs[chat_ids[(c_idx + step) % chat_ids.size()]];
                             if (src_d.empty()) break;
-                            const size_t take = std::min(src_d.size(), (size_t) seq_len - cbuf.size());
-                            cbuf.insert(cbuf.end(), src_d.begin(), src_d.begin() + take);
+                            const size_t take = std::min(src_d.size(), (size_t) seq_len - cwin.size());
+                            cwin.insert(cwin.end(), src_d.begin(), src_d.begin() + (ptrdiff_t) take);
                         }
-                        if (cbuf.size() < (size_t) seq_len) return false;
-                        if (!collect_slice(cbuf, empty_mask, 0, 0, seqs[i])) return false;
+                        if (cwin.size() < (size_t) seq_len) return false;
+                    }
+                    if (chat_pre > 0) {
+                        std::vector<llama_token> cbuf;
+                        cbuf.reserve((size_t) chat_pre + (size_t) seq_len);
+                        if (!pool.empty()) {
+                            const size_t poff = (chat_ord * (size_t) seq_len) % pool.size();
+                            while (cbuf.size() < (size_t) chat_pre) {
+                                const size_t pcur = (poff + cbuf.size()) % pool.size();
+                                const size_t take = std::min(pool.size() - pcur, (size_t) chat_pre - cbuf.size());
+                                cbuf.insert(cbuf.end(), pool.begin() + (ptrdiff_t) pcur, pool.begin() + (ptrdiff_t) (pcur + take));
+                            }
+                        } else {
+                            for (size_t step = 0; cbuf.size() < (size_t) chat_pre; ++step) {
+                                const auto & src_d = chat_docs[chat_ids[(c_idx + step) % chat_ids.size()]];
+                                if (src_d.empty()) break;
+                                const size_t take = std::min(src_d.size(), (size_t) chat_pre - cbuf.size());
+                                cbuf.insert(cbuf.end(), src_d.begin(), src_d.begin() + (ptrdiff_t) take);
+                            }
+                        }
+                        if (cbuf.size() < (size_t) chat_pre) return false;
+                        cbuf.insert(cbuf.end(), cwin.begin(), cwin.end());
+                        if (!collect_slice(cbuf, empty_mask, 0, chat_pre, seqs[i])) return false;
+                    } else {
+                        if (!collect_slice(cwin, empty_mask, 0, 0, seqs[i])) return false;
                     }
                     ++chat_ord;
                 } else {
@@ -3403,12 +3484,16 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     tape.set_use_cuda(!opts.cpu_only && !(opts.fd_check_seqs > 0 && std::getenv("AMP_TAPE_CPU_BWD")));
     tape.set_n_threads(nt);
     tape.set_n_vocab(n_vocab);
-    if (pdepth) {
-        // EXTREV-LONGCAL: deep K/V views exceed the default 16M-elem capture cap; allow them within half of free host RAM.
+    if (pdepth || max_ctx > 4608) {
+        // Deep K/V views (including nov preset deep_ctx=12288 on wide-KV models) exceed the default 16.8M-elem capture cap;
+        // scale the cap from max_ctx * KV width within half of free host RAM.
         const uint64_t av = get_available_host_ram_bytes();
         const uint64_t budget = (av > 0) ? av / 2u : (8ULL << 30);
-        tape.set_capture_limits(16777216LL, budget);
-        printf("[amp-kl-polish] DEPTH-SAMPLE tape: large-node capture budget %.2f GiB/sequence\n", (double) budget / 1073741824.0);
+        const int64_t kv_w_est = std::max<int64_t>(4096LL, (int64_t) llama_model_n_embd(smodel));
+        const int64_t base_cap = std::max<int64_t>(16777216LL, (int64_t) max_ctx * kv_w_est);
+        tape.set_capture_limits(base_cap, budget);
+        printf("[amp-kl-polish] deep-context tape: max_ctx=%d base_cap=%lld elems, large-node capture budget %.2f GiB/sequence\n",
+               max_ctx, (long long) base_cap, (double) budget / 1073741824.0);
     }
     tape.set_enable_gdn_grad(opts.enable_gdn_grad);
     tape.set_strict_unhandled(opts.strict_tape);
@@ -4099,7 +4184,11 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     std::unordered_map<std::string, AmpPolishCkptParam> pending_norms, pending_biases, pending_scales;
     bool ckpt_loaded = false;
     if (use_ckpt) {
-        ckpt_cfg_sha = compute_polish_ckpt_cfg_sha(opts);
+        const std::vector<std::string> & ckpt_splits = s_src.base_split_paths.empty()
+            ? std::vector<std::string>{ opts.student_gguf_path }
+            : s_src.base_split_paths;
+        const auto student_scale_sha = compute_student_scale_header_sha(ckpt_splits);
+        ckpt_cfg_sha = compute_polish_ckpt_cfg_sha(opts, student_scale_sha);
         if (opts.ckpt_resume) {
             AmpPolishCkptState loaded;
             std::string cerr;
@@ -4694,6 +4783,17 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         }
         any_lazy_restored = false;
+        // Re-evaluate live held-out validation metrics after restoring checkpoint deltas so a stale
+        // checkpoint best_loss can never bypass the revert-if-worse guard.
+        const ValMetrics resumed_vm = eval_val_metrics();
+        if (resumed_vm.ok) {
+            printf("[amp-kl-polish] checkpoint resume live re-eval: val_loss=%.6f (ckpt recorded %.6f, baseline %.6f)\n",
+                   resumed_vm.loss, best_vm.loss, vm_before.loss);
+            best_vm = resumed_vm;
+        } else {
+            fprintf(stderr, "WARNING: checkpoint resume live re-eval failed; resetting best_vm to baseline\n");
+            best_vm = vm_before;
+        }
     }
 
     int32_t consec_train_rejects = 0;

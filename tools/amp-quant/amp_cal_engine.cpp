@@ -1651,21 +1651,6 @@ static uint64_t subset_acc_bytes(const HessAccumState & g) {
     return subset_acc_bytes(g, g.subset_use_f64);
 }
 
-static const char * amp_find_chat_marker(const std::string & text) {
-    static const char * const k_markers[] = {
-        "<|im_start|>",
-        "<|start_header_id|>",
-        "[INST]",
-        "<|user|>",
-        "\"role\": \"user\"",
-        "\"role\":\"user\"",
-    };
-    for (const char * m : k_markers) {
-        if (text.find(m) != std::string::npos) return m;
-    }
-    return nullptr;
-}
-
 static size_t group_acc_bytes(const HessAccumState & g) {
     const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
     switch (g.kind) {
@@ -3802,7 +3787,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             file_flat_toks = std::move(tc.flat);
             tokens_tgt = std::move(tc.flat_tgt);
         } else {
-            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text, !(mixed_probe && opts.probe_text_path.empty()));
+            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text, /*split_paragraphs=*/true);
             amp_tokenize_calib_docs_preserving_controls(vocab, doc_splits, split_toks, file_flat_toks);
         }
         tokens.insert(tokens.end(), file_flat_toks.begin(), file_flat_toks.end());
@@ -3842,15 +3827,17 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         const char * force_chat_env = std::getenv("AMP_CAL_FORCE_CHAT_MIX");
         const bool no_chat_flag     = (no_chat_env && std::strcmp(no_chat_env, "1") == 0);
         const bool force_chat_flag  = (force_chat_env && std::strcmp(force_chat_env, "1") == 0);
-        const char * chat_marker    = (!no_chat_flag && !force_chat_flag) ? amp_find_chat_marker(calib_text) : nullptr;
-        if (chat_marker) {
+        const std::string chat_marker_str = (!no_chat_flag && !force_chat_flag)
+            ? amp_detect_chat_template_text(calib_text, chat_tmpl)
+            : std::string();
+        if (!chat_marker_str.empty()) {
             printf("[llama-amp-cal] Chat-template markers detected in --file ('%s'); skipping built-in synthetic chat-mix (set AMP_CAL_FORCE_CHAT_MIX=1 to override)\n",
-                   chat_marker);
+                   chat_marker_str.c_str());
             fflush(stdout);
         }
         const bool want_builtin_chat = !opts.tmask && !opts.legacy_mix && opts.n_tokens >= 16384 &&
                                        chat_tmpl && chat_tmpl[0] &&
-                                       !no_chat_flag && (force_chat_flag || !chat_marker);
+                                       !no_chat_flag && (force_chat_flag || chat_marker_str.empty());
         if (want_builtin_chat && !short_docs.empty()) {
             const bool is_moe_chat = amp_model_has_routed_experts(model);
             const int64_t chat_tok_cap = is_moe_chat ? 524288 : 262144; // 20% share: up to 262,144 dense / 524,288 MoE
@@ -3990,7 +3977,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         if ((depth_on && opts.depth_probe) || mixed_probe) {
             std::vector<llama_token> pflat_unused;
             amp_tokenize_calib_docs_preserving_controls(
-                vocab, amp_split_calib_text_docs_with_delims(probe_text, !mixed_probe), probe_file_docs, pflat_unused);
+                vocab, amp_split_calib_text_docs_with_delims(probe_text, /*split_paragraphs=*/true), probe_file_docs, pflat_unused);
         }
         probe_file_tokens = common_tokenize(vocab, probe_text, /*add_special=*/false, /*parse_special=*/true);
         probe_text.clear();
@@ -5934,11 +5921,29 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         const bool deep_probe_on = depth_on && opts.depth_probe;
         const std::vector<llama_token> * long_doc = nullptr;
         if (mixed_probe && opts.probe_long_ctx <= llama_model_n_ctx_train(model)) {
-            const auto & docs = probe_file_tokens.empty() ? short_docs : probe_file_docs;
-            for (const auto & doc : docs) {
-                if (doc.size() >= (size_t) opts.probe_long_ctx) {
-                    long_doc = &doc;
-                    break;
+            if (!probe_file_tokens.empty()) {
+                for (auto it = probe_file_docs.rbegin(); it != probe_file_docs.rend(); ++it) {
+                    if (it->size() >= (size_t) opts.probe_long_ctx) {
+                        long_doc = &(*it);
+                        break;
+                    }
+                }
+            } else {
+                // Prefer held-out deep_docs (tail first) or the end of short_docs rather than docs[0]
+                // so the long probe window avoids overlapping Pass-1's primary prefix pool.
+                for (auto it = deep_docs.rbegin(); it != deep_docs.rend(); ++it) {
+                    if (it->size() >= (size_t) opts.probe_long_ctx) {
+                        long_doc = &(*it);
+                        break;
+                    }
+                }
+                if (!long_doc) {
+                    for (auto it = short_docs.rbegin(); it != short_docs.rend(); ++it) {
+                        if (it->size() >= (size_t) opts.probe_long_ctx) {
+                            long_doc = &(*it);
+                            break;
+                        }
+                    }
                 }
             }
         }

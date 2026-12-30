@@ -4355,6 +4355,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         if (want_lin_y && (size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
                         if (want_lin_y) {
                             const float * x_ptr = nullptr;
+                            const float * y_ptr = nullptr;
                             if (!imp.need_linear_y_fn) {
                                 int64_t xn[4] = {};
                                 const auto * xv = imp.get_val(x, xn);
@@ -4366,8 +4367,12 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                         return false;
                                     }
                                 }
+                                if (nd.has_val && (int64_t) nd.val_f32.size() == T * M) y_ptr = nd.val_f32.data();
                             } else {
-                                if (!nd.has_val || (int64_t) nd.val_f32.size() != T * M) {
+                                int64_t yn[4] = {};
+                                const auto * yv = imp.get_val(nd.ptr, yn);
+                                if (yv && (int64_t) yv->size() == T * M) y_ptr = yv->data();
+                                if (!y_ptr) {
                                     record_drop(nd.op, g_out, nel, "missing requested forward Y activation in");
                                     if (err_out) *err_out = "missing requested forward Y activation for " + wn;
                                     return false;
@@ -4375,7 +4380,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             }
                             if (imp.need_linear_y_fn || x_ptr != nullptr) {
                                 const auto ht0 = std::chrono::steady_clock::now();
-                                hooks.on_linear(wn, w, x_ptr, nd.has_val ? nd.val_f32.data() : nullptr, g_out.data(), T, M, K);
+                                hooks.on_linear(wn, w, x_ptr, y_ptr, g_out.data(), T, M, K);
                                 imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
                             }
                         }
@@ -4579,8 +4584,12 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         for (const auto & kv : by_exp) total_ns += (int64_t) kv.second.size();
                         slots_flat.reserve((size_t) total_ns);
 
-                        const float * y_val_ptr = (want_moe && nd.has_val && (int64_t) nd.val_f32.size() == top_k * T * M)
-                            ? nd.val_f32.data() : nullptr;
+                        const float * y_val_ptr = nullptr;
+                        if (want_moe) {
+                            int64_t yn[4] = {};
+                            const auto * yv = imp.get_val(nd.ptr, yn);
+                            if (yv && (int64_t) yv->size() == top_k * T * M) y_val_ptr = yv->data();
+                        }
                         if (want_moe && imp.need_linear_y_fn && !y_val_ptr) {
                             record_drop(nd.op, g_out, nel, "missing requested forward Y_ex activation in");
                             if (err_out) *err_out = "missing requested forward Y_ex activation for " + wn;

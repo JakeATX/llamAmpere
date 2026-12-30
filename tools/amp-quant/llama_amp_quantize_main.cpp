@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 #include "amp_cal_engine.h"
 #include "amp_cal_preset.h"
 #include "amp_log_filter.h"
@@ -553,9 +554,21 @@ struct ShardHeader {
 
 static std::string g_expert_map_canon;   // canonical --expert-id-map text, mixed into shard config hashes
 
-static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.2-block-metric";
+static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.3-v0964";
 
 static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) only
+
+static int32_t amp_effective_yaqa_row_blk(ggml_type type, int64_t M, int32_t yaqa_row_blk, bool yaqa_row_blk_set) {
+    // Only true cross-block trellis formats (AITk, AIT4V, AIT5V) raise default row_blk to 512.
+    // Vernier (AITVL), AIF25/35_V3, AI65NL, and AI8H keep yaqa_row_blk (default 16) so output-side A coupling stays intact.
+    const bool is_cross_blk_fmt = ai4_v3_is_aitk_type(type) ||
+                                  type == GGML_TYPE_AIT5V_U2_512 ||
+                                  type == GGML_TYPE_AIT4V_U2_512;
+    if (!yaqa_row_blk_set && is_cross_blk_fmt) {
+        return (int32_t) std::min<int64_t>(M, std::max<int64_t>(yaqa_row_blk, 512));
+    }
+    return yaqa_row_blk;
+}
 
 // Encode-time switches that change shard bytes without changing the inputs hashed below.
 static std::string shard_env_tag() {
@@ -566,7 +579,9 @@ static std::string shard_env_tag() {
             "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR",
             "AMP_AIT4V_KEEP", "AMP_AIT4V_STARTS", "AMP_AIT175V_BEAM", "AMP_AIT175V_EXACT",
             "AMP_AITVL_NO_HREFINE", "AMP_AIT175V_KEEP", "AMP_AIT2V_KEEP", "AMP_AIT3V_KEEP",
-            "AI4_V3_AIF35_EDGES" }) {
+            "AI4_V3_AIF35_EDGES",
+            "AMP_AITVL_PAR_ENC", "AMP_AIT25V2_SKIP_HREF", "AMP_AIT2V_COOP_G",
+            "AMP_AIT5V_LEGACY_ENC", "AMP_CHOLESKY_HOST_FALLBACK" }) {
         const char * v = std::getenv(k);
         t += ";";
         t += k;
@@ -7335,13 +7350,16 @@ auto_promote_retry:
                         A_src = &A_rung;
                     }
                     bool rp_ok = false;
+                    const int64_t retry_row_blk = (yaqa_row_ptr && yaqa_row_ptr->br > 0)
+                        ? yaqa_row_ptr->br
+                        : (int64_t) amp_effective_yaqa_row_blk(slice_dst_type, M_dim, yaqa_row_blk, yaqa_row_blk_set);
 #ifdef GGML_USE_CUDA
                     if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, yaqa_row_plan);
                     } else
 #endif
                     {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, yaqa_row_plan);
                     }
                     const double rp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - trp0).count();
                     timer_totals.plan_sec += rp_s;
@@ -7577,7 +7595,8 @@ auto_promote_retry:
                 const double inv_m = 1.0 / (double) M;
                 const double pr_shr = 1.0 / (inv_m + op.rho * op.rho * (1.0 / pr_raw - inv_m));
                 printf("[yaqa-shrink] %s M=%lld PR=%.1f->%.1f rho=%.3f br=%lld\n",
-                       label.c_str(), (long long) M, pr_raw, std::min(pr_shr, (double) M), op.rho, (long long) yaqa_row_blk);
+                       label.c_str(), (long long) M, pr_raw, std::min(pr_shr, (double) M), op.rho,
+                       (long long) (op.row_blk > 0 ? op.row_blk : amp_effective_yaqa_row_blk(type, M, yaqa_row_blk, yaqa_row_blk_set)));
             } else {
                 op.A_raw_norm.clear();
             }
@@ -7612,17 +7631,9 @@ auto_promote_retry:
                     label.c_str(), (long long) M, pr, 100.0 * pr / (double) M, op.pr_damp);
         }
         const double eff_row_damp = !op.A_raw_norm.empty() ? row_damp : ((op.pr_damp > 0.0) ? op.pr_damp : row_damp);
-        const bool is_cross_blk_fmt = ai4_v3_is_aitk_type(type) ||
-                                      type == GGML_TYPE_AIT5V_U2_512 ||
-                                      type == GGML_TYPE_AIT4V_U2_512 ||
-                                      ggml_is_aitvl(type) ||
-                                      ggml_is_aif25_v3(type) ||
-                                      ggml_is_aif35_v3(type) ||
-                                      type == GGML_TYPE_AI65NL ||
-                                      type == GGML_TYPE_AI8H;
-        const int64_t eff_row_blk = op.row_blk > 0 ? op.row_blk : (!yaqa_row_blk_set && is_cross_blk_fmt)
-            ? std::min<int64_t>(M, std::max<int64_t>(yaqa_row_blk, 512))
-            : yaqa_row_blk;
+        const int64_t eff_row_blk = op.row_blk > 0
+            ? op.row_blk
+            : (int64_t) amp_effective_yaqa_row_blk(type, M, yaqa_row_blk, yaqa_row_blk_set);
         bool rp_ok = false;
 #ifdef GGML_USE_CUDA
         if (!cpu_only) {
@@ -7761,10 +7772,13 @@ auto_promote_retry:
             const std::vector<float> * row_mul_hl = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
             const std::array<uint8_t, 32> zero_sha_hl{};
             const fs::path hilo_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".hshard");
+            const int32_t hilo_eff_row_blk = std::max(
+                amp_effective_yaqa_row_blk(hp.type_hi, hp.m_hi, yaqa_row_blk, yaqa_row_blk_set),
+                amp_effective_yaqa_row_blk(hp.type_lo, m_lo, yaqa_row_blk, yaqa_row_blk_set));
             const std::array<uint8_t, 32> hilo_cfg_sha = compute_hilo_shard_config_sha256(
                 model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha_hl,
                 use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha_hl,
-                yaqa_damp_out, yaqa_row_blk, yaqa_row_blk_set, yaqa_keep_cal_b, hilo_moe_rare,
+                yaqa_damp_out, hilo_eff_row_blk, yaqa_row_blk_set, yaqa_keep_cal_b, hilo_moe_rare,
                 enable_fold, col_div_hl, row_mul_hl, rs,
                 quality_str + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
                 enc_opts, allow_unwt,
@@ -7971,15 +7985,11 @@ auto_promote_retry:
                         tr.yop.A_full.clear();
                         continue;
                     }
-                    // Cross-block feedback formats (trellis, Vernier, AIF25/35_V3, AI65NL, AI8H) see A only through
-                    // feedback between row blocks, and a tier fitting one default 512-row block has none: use four blocks there.
-                    const bool cross_blk = tr.type == GGML_TYPE_AIT5V_U2_512 ||
-                                           tr.type == GGML_TYPE_AIT4V_U2_512 ||
-                                           ggml_is_aitvl(tr.type) ||
-                                           ggml_is_aif25_v3(tr.type) ||
-                                           ggml_is_aif35_v3(tr.type) ||
-                                           tr.type == GGML_TYPE_AI65NL ||
-                                           tr.type == GGML_TYPE_AI8H;
+                    // Cross-block feedback formats (AITk, AIT4V, AIT5V) see A only through feedback between row blocks,
+                    // and a tier fitting one default 512-row block has none: use four blocks there.
+                    const bool cross_blk = ai4_v3_is_aitk_type(tr.type) ||
+                                           tr.type == GGML_TYPE_AIT5V_U2_512 ||
+                                           tr.type == GGML_TYPE_AIT4V_U2_512;
                     if (cross_blk && !yaqa_row_blk_set && tr.m <= std::max<int64_t>(yaqa_row_blk, 512)) {
                         tr.yop.row_blk = std::max<int64_t>(16, (tr.m / 64) * 16);
                     }
@@ -8149,10 +8159,13 @@ auto_promote_retry:
             const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
             const std::vector<float> * row_mul_b2 = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
             const std::array<uint8_t, 32> zero_sha_b2{};
+            const int32_t b2_eff_row_blk = std::max(
+                amp_effective_yaqa_row_blk(bm.t_hot, M, yaqa_row_blk, yaqa_row_blk_set),
+                amp_effective_yaqa_row_blk(bm.t_cold, M, yaqa_row_blk, yaqa_row_blk_set));
             const std::array<uint8_t, 32> b2_cfg_sha = compute_bucket_shard_config_sha256(
                 model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha_b2,
                 b2_use_yaqa, b2_use_yaqa ? yaqa_reader.toc_sha256() : zero_sha_b2,
-                yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, b2_moe_rare,
+                yaqa_damp_out, b2_eff_row_blk, yaqa_keep_cal_b, b2_moe_rare,
                 enable_fold, col_div_b2, row_mul_b2,
                 (bm.m5 ? (quality_str + "|m5|" + m5_plan.tier_hot + "|" + m5_plan.tier_cold + "|" + m5_shift_str + "|" + m5_inexact_str) : quality_str) + hd_tag_for(info.name) + damp_floor_shard_tag + ((b2_use_yaqa || diag_h_only) ? rw_pr_shard_tag : std::string()),
                 enc_opts, allow_unwt,
@@ -8437,10 +8450,11 @@ auto_promote_retry:
             if (!load_group_hess(info.name, K, E, is_v3, info.observed || weighted_required_names.count(info.name) != 0, g_ok, g_err)) return fail_write(g_err);
         }
         const bool moe_rare_damp_active = (amp::amp_moe_damp_applies(E, cur_expert_map != nullptr) && is_v3 && moe_rare_damp);
+        const int32_t std_eff_row_blk = amp_effective_yaqa_row_blk(dst_type, M, yaqa_row_blk, yaqa_row_blk_set);
         const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
             model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
-            yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
+            yaqa_damp_out, std_eff_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
             enable_fold, col_div_ptr, row_mul_ptr, quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()), enc_opts, allow_unwt, dst_type);
         // Single disk read: read source tensor payload once into raw_in and hash in memory
         // (eliminates reading every tensor off disk twice for SHA-256 + encode).
@@ -8588,10 +8602,11 @@ auto_promote_retry:
                 if (!promo_ok) {
                     return fail_write(serr + " | AUTO-PROMOTE to " + ggml_type_name(promo_type) + " also failed: " + perr);
                 }
+                const int32_t promo_eff_row_blk = amp_effective_yaqa_row_blk(promo_type, M, yaqa_row_blk, yaqa_row_blk_set);
                 const std::array<uint8_t, 32> promo_cfg_sha = compute_shard_config_sha256(
                     model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
                     use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
-                    yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
+                    yaqa_damp_out, promo_eff_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
                     enable_fold, col_div_ptr, row_mul_ptr,
                     quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
                     enc_opts, allow_unwt, promo_type);
@@ -8797,6 +8812,7 @@ auto_promote_retry:
 #ifdef GGML_USE_CUDA
     if (!cpu_only) {
         ai4_v3_cuda_release_thread_cache();
+        ait5v_cuda_release_caches();
     }
 #endif
 

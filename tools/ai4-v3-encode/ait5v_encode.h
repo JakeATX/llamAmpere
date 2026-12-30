@@ -85,4 +85,7 @@ int ait4v_cuda_encode_tensor_ex(
         float * elapsed_ms = nullptr,
         int keep = 1024, int starts = 1,
         const std::vector<std::vector<float>> * u512_panels = nullptr);
+
+// Release persistent per-device scratch caches (frees VRAM before in-process KL polish).
+void ait5v_cuda_release_caches();
 #endif

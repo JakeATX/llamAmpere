@@ -4560,7 +4560,9 @@ static __global__ void __launch_bounds__(256) k_ait175v_enc_beam_fast(
         __syncthreads();
 
         for (int band = 0; band < 4; ++band) {
-            if (s_out >= M_BEAM) break;
+            const int cur_out = s_out;
+            __syncthreads();
+            if (cur_out >= M_BEAM) break;
             const float lo_b = mn_all + (cut1 - mn_all) * (0.25f * (float) band);
             const float hi_b = (band == 3) ? cut1 : (mn_all + (cut1 - mn_all) * (0.25f * (float) (band + 1)));
             for (int i = tid; i < n_cand; i += BLOCK) {
@@ -4581,10 +4583,14 @@ static __global__ void __launch_bounds__(256) k_ait175v_enc_beam_fast(
             }
             __syncthreads();
         }
-        if (s_out < M_BEAM && cut1 < mx_all) {
+        const int cur_out_after = s_out;
+        __syncthreads();
+        if (cur_out_after < M_BEAM && cut1 < mx_all) {
             const float mid_hi = 0.5f * (cut1 + mx_all);
             for (int band = 0; band < 2; ++band) {
-                if (s_out >= M_BEAM) break;
+                const int cur_out_hi = s_out;
+                __syncthreads();
+                if (cur_out_hi >= M_BEAM) break;
                 const float lo_b = (band == 0) ? cut1 : mid_hi;
                 const float hi_b = (band == 0) ? mid_hi : mx_all;
                 for (int i = tid; i < n_cand; i += BLOCK) {
@@ -6380,8 +6386,13 @@ int aitvl_cuda_encode_twosided(
                 }
 
                 AitvlEncCache enc_cache;
-                for (int64_t r0 = 0; r0 < M && rc == 0; r0 += br) {
-                    const int64_t nr = std::min<int64_t>(br, M - r0);
+                const int64_t plan_br = (row_plan && row_plan->br > 0) ? row_plan->br : 0;
+                for (int64_t r0 = 0; r0 < M && rc == 0; ) {
+                    int64_t nr = std::min<int64_t>(br, M - r0);
+                    if (plan_br >= AITVL_SLAB_ROWS) {
+                        const int64_t to_blk_end = plan_br - (r0 % plan_br);
+                        nr = std::min<int64_t>(nr, std::max<int64_t>(AITVL_SLAB_ROWS, to_blk_end));
+                    }
                     const int64_t r_next = r0 + nr;
                     uint8_t * d_dst_blk = d_dst + (size_t) (r0 / AITVL_SLAB_ROWS) * sb;
                     ai4_v3_encode_opts sub_opts = opts;
@@ -6420,6 +6431,7 @@ int aitvl_cuda_encode_twosided(
                                 d_E, M, K, nr, rem);
                     }
                     if (cudaGetLastError() != cudaSuccess) { rc = 10; break; }
+                    r0 += nr;
                 }
 
                 if (rc == 0) {
@@ -6489,8 +6501,13 @@ int aitvl_cuda_encode_twosided(
             rc = 10;
         }
     }
-    for (int64_t r0 = 0; r0 < M && rc == 0; r0 += br) {
-        const int64_t nr = std::min<int64_t>(br, M - r0);
+    const int64_t plan_br_host = (row_plan && row_plan->br > 0) ? row_plan->br : 0;
+    for (int64_t r0 = 0; r0 < M && rc == 0; ) {
+        int64_t nr = std::min<int64_t>(br, M - r0);
+        if (plan_br_host >= AITVL_SLAB_ROWS) {
+            const int64_t to_blk_end = plan_br_host - (r0 % plan_br_host);
+            nr = std::min<int64_t>(nr, std::max<int64_t>(AITVL_SLAB_ROWS, to_blk_end));
+        }
         const int64_t r_next = r0 + nr;
         uint8_t * dst_blk = dst_host + (size_t) (r0 / AITVL_SLAB_ROWS) * sb;
         X_blk.resize((size_t) nr * (size_t) K);
@@ -6526,6 +6543,7 @@ int aitvl_cuda_encode_twosided(
         const dim3 grid((unsigned) ((K + 255) / 256), (unsigned) std::min<int64_t>(rem, 1024));
         k_aitvl_row_feedback<<<grid, 256>>>(d_X + (size_t) r_next * K, d_Uo + (size_t) r0 * M + r_next, d_E, M, K, nr, rem);
         if (cudaGetLastError() != cudaSuccess) { rc = 10; break; }
+        r0 += nr;
     }
     cudaFree(d_X); cudaFree(d_Uo); cudaFree(d_E);
     if (elapsed_ms) *elapsed_ms = total_ms;

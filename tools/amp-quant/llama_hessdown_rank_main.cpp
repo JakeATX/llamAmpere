@@ -41,6 +41,7 @@ struct Args {
     bool        no_err_table = false;
     bool        allow_degraded_cal = false;
     bool        allow_ineligible_full_h = false;
+    bool        strict_full_h = false;
     double      frac = 0.10;
     int64_t     top = 0;
     double      budget_gib = 0.0;
@@ -81,6 +82,7 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--no-err-table") a.no_err_table = true;
         else if (k == "--allow-degraded-cal") a.allow_degraded_cal = true;
         else if (k == "--allow-ineligible-full-h") a.allow_ineligible_full_h = true;
+        else if (k == "--strict-full-h") a.strict_full_h = true;
         else if (k == "--out-tsv" && (v = nx())) a.out_tsv = v;
         else if (k == "--out-sel" && (v = nx())) a.out_sel = v;
         else if (k == "--frac" && (v = nx())) { if (!number(v, a.frac)) return false; }
@@ -294,29 +296,34 @@ int main(int argc, char ** argv) {
     std::vector<size_t> eligible_idx;
     eligible_rows.reserve(rows.size());
     eligible_idx.reserve(rows.size());
+    // Warn by default when cold experts fall below n_eff >= 4K (the reader already shrinks off-diagonals
+    // by n/(n+aK)); pass --strict-full-h to hard-fail and exclude ineligible experts.
+    const bool enforce_full_h = a.strict_full_h && !a.allow_ineligible_full_h;
     for (size_t i = 0; i < rows.size(); ++i) {
         eligs[i] = amp::amp_check_expert_full_h_eligibility(
                 rows[i].n_eff, K_down, /*pr_ratio=*/-1.0, /*n_docs=*/0, /*max_doc_share=*/0.0, /*is_aligned=*/false);
         elig_all_hist[eligs[i].action]++;
-        if (eligs[i].allow_individual_full || a.allow_ineligible_full_h) {
+        if (eligs[i].allow_individual_full || !enforce_full_h) {
             eligible_rows.push_back(rows[i]);
             eligible_idx.push_back(i);
         }
     }
     const size_t n_gated_out = rows.size() - eligible_rows.size();
-    printf("[hessdown-rank] full-H eligibility (K=%lld, threshold n_eff>=4K=%lld): eligible_full=%zu shrunk_or_pool=%zu rank_deficient=%zu prior=%zu low_pr=%zu low_doc_div=%zu\n",
+    printf("[hessdown-rank] full-H eligibility (K=%lld, threshold n_eff>=4K=%lld, mode=%s): eligible_full=%zu shrunk_or_pool=%zu rank_deficient=%zu prior=%zu low_pr=%zu low_doc_div=%zu\n",
            (long long) K_down, (long long) (4 * K_down),
+           enforce_full_h ? "strict" : "warn",
            elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL],
            elig_all_hist[amp::AMP_EXPERT_HESS_SHRUNK_OR_POOL],
            elig_all_hist[amp::AMP_EXPERT_HESS_RANK_DEFICIENT],
            elig_all_hist[amp::AMP_EXPERT_HESS_PRIOR],
            elig_all_hist[amp::AMP_EXPERT_HESS_LOW_PR],
            elig_all_hist[amp::AMP_EXPERT_HESS_LOW_DOC_DIV]);
-    if (a.allow_ineligible_full_h && elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL] < rows.size()) {
-        printf("[hessdown-rank] WARNING: --allow-ineligible-full-h enabled; degenerate experts may be selected\n");
+    if (!enforce_full_h && elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL] < rows.size()) {
+        printf("[hessdown-rank] WARNING: %zu/%zu cold expert(s) are below n_eff >= 4*K=%lld (off-diagonals shrunk via n/(n+aK); pass --strict-full-h to exclude them)\n",
+               rows.size() - elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL], rows.size(), (long long) (4 * K_down));
     }
     if (eligible_rows.empty()) {
-        fprintf(stderr, "ERROR: no cold down experts pass full-H eligibility (n_eff >= 4*K=%lld); gather more calibration tokens or pass --allow-ineligible-full-h\n",
+        fprintf(stderr, "ERROR: no cold down experts pass strict full-H eligibility (n_eff >= 4*K=%lld); gather more calibration tokens or omit --strict-full-h\n",
                 (long long) (4 * K_down));
         return 2;
     }
@@ -343,7 +350,7 @@ int main(int argc, char ** argv) {
         if (!o) { fprintf(stderr, "ERROR: cannot write '%s'\n", a.out_tsv.c_str()); return 2; }
         o << "# model " << model_hex << "\n# cal " << cal_hex << "\n# score = raw x rel_err x energy (diag-weighted), cold tier " << plan.tier_cold
           << ", score normalization " << a.score_norm << (a.no_err_table ? " (no error table: rel_err=1)" : "")
-          << ", full_h_gate=" << (a.allow_ineligible_full_h ? "warn_only" : "enforce") << "\n";
+          << ", full_h_gate=" << (enforce_full_h ? "strict" : "warn_only") << "\n";
         o << "# rank\tlayer\texpert\traw\tn_eff\trel_err\tenergy\tabs_err\tscore\tcum_share\tselected\trank_deficient(raw<K)\tfull_h_action\tfull_h_eligible\toffdiag_shrink_w\n";
         double cum = 0.0;
         char line[640];
