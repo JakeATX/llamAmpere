@@ -19,6 +19,12 @@ static inline bool llama_ub_step_fine_on() {
     }();
     return on;
 }
+// LLAMA_UB_STEP_MID=1 (off until measured): when a rung does not fit, 3072, 1536 and 768 rows are tried between the powers
+// of two; nothing else of LLAMA_UB_STEP_FINE changes (no cap, the same KV loan). A few missing MiB cost a quarter of the rows then, not half
+static inline bool llama_ub_step_mid_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_UB_STEP_MID"); return e && *e && atoi(e) != 0; }();
+    return on;
+}
 // LLAMA_UB_STEP_FINE=2: one spare chunk instead of the base two (test arm: can reach a rung the 2-spare plan misses)
 static inline size_t llama_ub_step_fine_slack() {
     static const size_t slack = [] { const char * e = getenv("LLAMA_UB_STEP_FINE"); return e && atoi(e) == 2 ? 1u : 2u; }();

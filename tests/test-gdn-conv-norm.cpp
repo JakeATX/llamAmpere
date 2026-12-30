@@ -21,6 +21,7 @@
 struct test_case {
     int tokens, sequences, slots = 5, rollback = 0, guard = 0;
     bool in_place = false;
+    int cell = -1; // from 0: the state is read from its own cells, the first of them this one, and written back there
 };
 
 static std::vector<test_case> cases() {
@@ -35,6 +36,11 @@ static std::vector<test_case> cases() {
     out.push_back({3, 1, 5, 2});             // rollback source plane
     out.push_back({8, 2, 8});                // all eight snapshot slots
     out.push_back({1, 1, 1, 0, 0, true});   // snapshot replaces its source
+    for (int t : {1, 2, 3, 4, 7, 8}) {      // several sequences, each on its own cell (LLAMA_RS_IN_PLACE)
+        out.push_back({t, 2, 1, 0, 0, true, 0});
+        out.push_back({t, 4, 1, 0, 0, true, 0});
+        out.push_back({t, 3, 1, 0, 0, true, 1});
+    }
     out.push_back({9, 1});                   // unsupported reference width
     out.push_back({3, 1, 5, 0, 1});         // raw convolution is retained
     out.push_back({3, 1, 5, 0, 2});         // Q view has an external reader
@@ -65,14 +71,16 @@ static std::vector<float> compute(ggml_backend_t backend, const test_case & c) {
     }
     ggml_tensor * plane = ggml_view_2d(ctx, cache, 3*channels, cells, cache->nb[1],
                                       c.rollback*cells*cache->nb[1]);
-    ggml_tensor * keep = ggml_reshape_3d(ctx, ggml_get_rows(ctx, plane, ids), 3, channels, c.sequences);
+    const size_t first = std::max(c.cell, 0)*cache->nb[1];
+    ggml_tensor * state = c.cell < 0 ? ggml_get_rows(ctx, plane, ids) : ggml_view_2d(ctx, cache, 3*channels, c.sequences, cache->nb[1], first);
+    ggml_tensor * keep = ggml_reshape_3d(ctx, state, 3, channels, c.sequences);
     ggml_tensor * concat = ggml_concat(ctx, keep, ggml_transpose(ctx, input), 0);
     // The production CONT3+CPY window form, newest history in slot zero.
     for (int slot = 0; slot < written; ++slot) {
         ggml_tensor * win = ggml_view_3d(ctx, concat, 3, channels, c.sequences,
                                         concat->nb[1], concat->nb[2], (c.tokens-slot)*sizeof(float));
-        ggml_tensor * dst = ggml_view_2d(ctx, cache, 3*channels, c.sequences, cache->nb[1], slot*cells*cache->nb[1]);
-        ggml_build_forward_expand(graph, ggml_cpy(ctx, ggml_cont(ctx, win), dst));
+        ggml_tensor * dst = ggml_view_2d(ctx, cache, 3*channels, c.sequences, cache->nb[1], slot*cells*cache->nb[1] + first);
+        ggml_build_forward_expand(graph, ggml_cpy(ctx, c.cell < 0 ? ggml_cont(ctx, win) : win, dst));
     }
     ggml_tensor * conv = ggml_ssm_conv(ctx, concat, weight);
     ggml_tensor * mixed = ggml_silu(ctx, conv);
@@ -138,9 +146,11 @@ static std::vector<float> compute(ggml_backend_t backend, const test_case & c) {
             if (j % 43 == 0) { x[j] *= 1e-12f; }
         }
         std::vector<int32_t> source(c.sequences);
-        for (int s = 0; s < c.sequences; ++s) { source[s] = c.in_place ? s : 2+s; }
+        for (int s = 0; s < c.sequences; ++s) { source[s] = c.in_place ? std::max(c.cell, 0)+s : 2+s; }
         ggml_backend_tensor_set(cache, history.data(), 0, ggml_nbytes(cache));
-        ggml_backend_tensor_set(ids, source.data(), 0, ggml_nbytes(ids));
+        if (!c.in_place) { // states in their own cells are read without them
+            ggml_backend_tensor_set(ids, source.data(), 0, ggml_nbytes(ids));
+        }
         ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
         ggml_backend_tensor_set(weight, w.data(), 0, ggml_nbytes(weight));
         std::vector<float> expected_cache = history;
@@ -151,7 +161,7 @@ static std::vector<float> compute(ggml_backend_t backend, const test_case & c) {
                         const int col = c.tokens-slot+a;
                         const float value = col < 3 ? history[((c.rollback*cells+source[s])*channels+channel)*3+col] :
                             x[((s*c.tokens+col-3)*channels)+channel];
-                        expected_cache[((slot*cells+s)*channels+channel)*3+a] = value;
+                        expected_cache[((slot*cells+std::max(c.cell, 0)+s)*channels+channel)*3+a] = value;
                     }
                 }
             }
@@ -173,7 +183,7 @@ static std::vector<float> compute(ggml_backend_t backend, const test_case & c) {
 }
 
 #ifndef _WIN32
-static std::vector<float> child(const test_case & c, int enabled) {
+static std::vector<float> child(const test_case & c, int enabled, bool own_cells) {
     int pipefd[2];
     GGML_ASSERT(pipe(pipefd) == 0);
     FILE * logs = tmpfile();
@@ -188,6 +198,7 @@ static std::vector<float> child(const test_case & c, int enabled) {
         } else {
             setenv("GGML_CUDA_GDN_CONV_NORM", enabled ? "1" : "0", 1);
         }
+        setenv("GGML_CUDA_CONV_RING_IN_PLACE", own_cells ? "1" : "0", 1);
         setenv("GGML_CUDA_GDN_QK_NORM", "0", 1);
         setenv("GGML_CUDA_DISABLE_FUSION", "0", 1);
         setenv("GGML_VL_SF_CONVRING", "1", 1);
@@ -227,7 +238,9 @@ static std::vector<float> child(const test_case & c, int enabled) {
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { GGML_ABORT("GDN child failed"); }
     const std::string marker = "[gdn-conv-norm] convolution/SiLU/QK normalization enabled";
     const bool fired = diagnostic.find(marker) != std::string::npos;
-    GGML_ASSERT(fired == (enabled != 0 && c.tokens <= 8 && c.guard == 0));
+    GGML_ASSERT(fired == (enabled != 0 && c.tokens <= 8 && c.guard == 0 && (c.cell < 0 || own_cells)));
+    const bool read_there = diagnostic.find("[CONV_RING_IN_PLACE]") != std::string::npos;
+    GGML_ASSERT(read_there == (c.cell >= 0 && own_cells)); // the launch, not the single operations
     GGML_ASSERT(!bytes.empty() && bytes.size()%sizeof(float) == 0);
     std::vector<float> values(bytes.size()/sizeof(float));
     memcpy(values.data(), bytes.data(), bytes.size());
@@ -241,7 +254,16 @@ int main() {
 #else
     int failures = 0;
     for (const auto & c : cases()) {
-        const auto off = child(c, 0), on = child(c, 1), defaults = child(c, -1);
+        // a state in its own cells: "off" are the single operations, "ring" the launch without the norms behind it
+        const bool own = c.cell >= 0;
+        const auto off = child(c, 0, false), on = child(c, 1, own), defaults = child(c, -1, own);
+        if (own) {
+            const auto ring = child(c, 0, true);
+            GGML_ASSERT(ring.size() == off.size());
+            for (size_t i = 0; i < off.size(); ++i) {
+                GGML_ASSERT(std::isfinite(off[i]) && fabsf(off[i]-ring[i]) <= 2e-5f + 2e-4f*fabsf(off[i]));
+            }
+        }
         GGML_ASSERT(off.size() == on.size());
         GGML_ASSERT(on.size() == defaults.size());
         GGML_ASSERT(memcmp(on.data(), defaults.data(), on.size()*sizeof(float)) == 0);
@@ -254,8 +276,8 @@ int main() {
             max_rel = std::max(max_rel, error/std::max(1e-6f, fabsf(off[i])));
             bad += !std::isfinite(off[i]) || !std::isfinite(on[i]) || error > 2e-5f + 2e-4f*fabsf(off[i]);
         }
-        printf("GDN conv norm T=%d S=%d K=%d rollback=%d guard=%d in_place=%d differing=%zu bad=%zu max_abs=%g max_rel=%g\n",
-               c.tokens, c.sequences, c.slots, c.rollback, c.guard, c.in_place, different, bad, max_abs, max_rel);
+        printf("GDN conv norm T=%d S=%d K=%d rollback=%d guard=%d in_place=%d cell=%d differing=%zu bad=%zu max_abs=%g max_rel=%g\n",
+               c.tokens, c.sequences, c.slots, c.rollback, c.guard, c.in_place, c.cell, different, bad, max_abs, max_rel);
         failures += bad != 0 || ((c.tokens > 8 || c.guard != 0) && different != 0);
     }
     printf("GDN conv norm cases=%zu failures=%d (valid math, not full-model identity/KLD)\n", cases().size(), failures);
