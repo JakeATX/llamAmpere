@@ -22,7 +22,7 @@ BR_FAST="${BR_FAST:-256}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 mkdir -p "$OUTDIR"
-COMMON_ARGS=( -m "$MODEL" --force-plan "$PLAN" --no-resume )
+COMMON_ARGS=( -m "$MODEL" --plan-file "$PLAN" --force-plan --no-resume )
 if [ -n "$CAL" ] && [ "$CAL" != "NONE" ]; then
   COMMON_ARGS+=( --cal "$CAL" )
 else

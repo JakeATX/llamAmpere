@@ -1137,6 +1137,49 @@ static __global__ void __launch_bounds__(512) amp_ait35v_to_f32_kernel(
     amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
 }
 
+// GPU dequant + H256 inverse rotation for v2 IH4_ALT SOA-16 Vernier codecs (AIT25V2 / AIT3V2 / AIT35V2).
+template <int RING_K, int BITS_PER_PAIR, uint32_t STATE_MASK, uint32_t K_MULT, bool FP16_SCALE>
+static __global__ void __launch_bounds__(512) amp_aitvl_v2_to_f32_kernel(
+        const uint8_t * __restrict__ src, float * __restrict__ dst, int64_t K) {
+    static_assert(RING_K == 256 || RING_K == 512, "RING_K must be 256 or 512");
+    static_assert(AIT25V2_CENTRE == 30.0f && AIT3V2_CENTRE == 30.0f && AIT35V2_CENTRE == 30.0f,
+                  "IH4_ALT centre must be 30.0f");
+    constexpr int WORDS   = (RING_K == 512) ? (BITS_PER_PAIR * 8) : (BITS_PER_PAIR * 4);
+    constexpr int BLK_B   = AITVL_SLAB_ROWS * WORDS * 4;
+    constexpr size_t SC_B = FP16_SCALE ? 32u : 64u;
+    const int r = threadIdx.x >> 5;
+    const int l = threadIdx.x & 31;
+    const int64_t b256  = (int64_t) blockIdx.x;
+    const int64_t u     = b256 * 2 + (l >> 4);
+    const int64_t n_blk = K / RING_K;
+    const size_t pay_b  = (size_t) n_blk * (size_t) BLK_B;
+    const uint8_t * slab = src + (size_t) blockIdx.y * (pay_b + SC_B);
+    const int64_t blk   = (RING_K == 512) ? (b256 >> 1) : b256;
+    const int p_off     = (RING_K == 512) ? ((int) (b256 & 1) * 128) : 0;
+    const uint32_t * bw_soa = reinterpret_cast<const uint32_t *>(slab + (size_t) blk * (size_t) BLK_B);
+    const float d = FP16_SCALE
+        ? __half2float(__ushort_as_half(reinterpret_cast<const uint16_t *>(slab + pay_b)[r]))
+        : reinterpret_cast<const float *>(slab + pay_b)[r];
+    float v[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int p   = p_off + l * 4 + i;
+        const int bit = p * BITS_PER_PAIR;
+        const int wi  = bit >> 5;
+        const int sh  = bit & 31;
+        const uint32_t lo = bw_soa[wi * AITVL_SLAB_ROWS + r];
+        const uint32_t hi = bw_soa[((wi + 1 == WORDS) ? 0 : (wi + 1)) * AITVL_SLAB_ROWS + r];
+        const uint32_t s  = __funnelshift_r(lo, hi, (uint32_t) sh) & STATE_MASK;
+        const uint32_t pr = s * K_MULT;
+        const uint32_t dm = pr - 15u * ((pr >> 4) & 0x0F0F0F0Fu);
+        const float q0 = (float) ((dm & 0xFFu) + ((dm >> 16) & 0xFFu));
+        const float q1 = (float) (((dm >> 8) & 0xFFu) + (dm >> 24));
+        v[2 * i + 0] = d * (q0 - 30.0f);
+        v[2 * i + 1] = d * (q1 - 30.0f);
+    }
+    amp_warp_unrot_and_store<256>(v, dst, K, u, r, l, blockIdx.y, true);
+}
+
 static bool launch_gpu_dequant_rows_to_f32(
         int ggml_type_id,
         const void * dev_w_ptr,
@@ -1235,6 +1278,16 @@ static bool launch_gpu_dequant_rows_to_f32(
                 else if (wt == GGML_TYPE_AIT25V) { if (r512) amp_ait25v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K); else amp_ait25v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
                 else if (wt == GGML_TYPE_AIT3V)  { if (r512) amp_ait3v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K);  else amp_ait3v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
                 else if (wt == GGML_TYPE_AIT35V) { if (r512) amp_ait35v_to_f32_kernel<512><<<grid, 512>>>(src_g, dst_g, K); else amp_ait35v_to_f32_kernel<256><<<grid, 512>>>(src_g, dst_g, K); }
+                else if (wt == GGML_TYPE_AIT25V2) {
+                    if (r512) amp_aitvl_v2_to_f32_kernel<512, 5, AIT25V2_MASK, AIT25V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                    else      amp_aitvl_v2_to_f32_kernel<256, 5, AIT25V2_MASK, AIT25V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                } else if (wt == GGML_TYPE_AIT3V2) {
+                    if (r512) amp_aitvl_v2_to_f32_kernel<512, 6, AIT3V2_MASK, AIT3V2_K_MULT, true><<<grid, 512>>>(src_g, dst_g, K);
+                    else      amp_aitvl_v2_to_f32_kernel<256, 6, AIT3V2_MASK, AIT3V2_K_MULT, true><<<grid, 512>>>(src_g, dst_g, K);
+                } else if (wt == GGML_TYPE_AIT35V2) {
+                    if (r512) amp_aitvl_v2_to_f32_kernel<512, 7, AIT35V2_MASK, AIT35V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                    else      amp_aitvl_v2_to_f32_kernel<256, 7, AIT35V2_MASK, AIT35V2_K_MULT, false><<<grid, 512>>>(src_g, dst_g, K);
+                }
                 else return false;
             } else {
                 return false;
