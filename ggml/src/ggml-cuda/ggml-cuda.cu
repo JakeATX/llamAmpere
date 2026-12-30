@@ -26606,7 +26606,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
-    if ((node->op == GGML_OP_RMS_NORM && node->ne[0] >= 1024 && ggml_nrows(node) <= 8) || (node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 && node->ne[1] <= 8)) {
+    if ((node->op == GGML_OP_RMS_NORM && node->ne[0] >= 1024 && ggml_nrows(node) <= 8) || (node->op == GGML_OP_MUL_MAT && (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_F32) && node->ne[1] <= 8)) {
         const int n_ple = ggml_cuda_try_amp_ple(*cuda_ctx, cgraph, i, look_graph, look_skip_begin, look_skip_end);
         if (n_ple > 0) {
             return n_ple;
