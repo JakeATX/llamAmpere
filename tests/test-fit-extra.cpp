@@ -1463,9 +1463,20 @@ static void test_vram_fit_floor_own_card() {
 }
 #endif
 
+static void test_vram_fit_screen_line() {
+    constexpr size_t MiB = 1024 * 1024;
+    const auto line = [&](size_t total, size_t free) { return int(common_fit_vram_margin_screen(total*MiB, free*MiB)/MiB); };
+    expect(line(9871, 9871) == 1024, "nothing in use: the whole 1,024 MiB");
+    expect(line(9871, 9582) == 1024 && line(9873, 9648) == 1024, "RTX 3080, in use is only the server's own CUDA context (289 and 225 MiB)");
+    expect(line(9871, 9350) == 794, "a desktop of 230 MiB beside a context of 291 MiB");
+    expect(line(9871, 9056) == 500 && line(9871, 9057) == 501 && line(7859, 5000) == 500, "500 MiB really free, however much the screen takes");
+    expect(line(0, 0) == 1024, "unknown memory keeps the most");
+}
+
 static void test_vram_fit_floor() {
     expect(!common_fit_display_card_on(nullptr) && !common_fit_display_card_on("") && !common_fit_display_card_on("0") && common_fit_display_card_on("1"),
             "every output of the machine counts unless LLAMA_FIT_DISPLAY_CARD=1");
+    test_vram_fit_screen_line();
 #if !defined(_WIN32)
     test_vram_fit_floor_own_card();
 #endif

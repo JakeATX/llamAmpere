@@ -215,6 +215,15 @@ size_t common_fit_preset_target(size_t total, size_t free, size_t margin) {
     return margin - std::min(margin, occupied);
 }
 
+size_t common_fit_vram_margin_screen(size_t total, size_t free) {
+    // The server's own CUDA context is in use already, but belongs to the server: 225 to 291 MiB on RTX 3080 and 3080 Ti. The most is
+    // taken off, so what others use never comes out too large and at most 66 MiB too much stays free.
+    const size_t own    = size_t(291) << 20;
+    const size_t used   = total - std::min(total, free);
+    const size_t others = used - std::min(used, own);
+    return std::max(common_fit_preset_target(total, total - others, size_t(1024) << 20), size_t(500) << 20);
+}
+
 bool common_fit_verify_compact_margins(bool verified, const std::vector<size_t> & margins, size_t floor, bool preset_total_margin, size_t verified_free_min) {
     if (!verified || (preset_total_margin && verified_free_min < floor)) {
         return false;
