@@ -4479,16 +4479,22 @@ enum common_params_fit_status common_fit_params(
                 const size_t margin  = fit_keep_bytes != SIZE_MAX ? fit_keep_bytes : margins ? margins[0] : 1024*MiB;
                 const size_t compute = memory[0].mb.compute;
                 llama_moe_cache_set_auto_keep_free(compute + margin);
-                // without -c: the context goes down until compute + margin + a cache of 1 GiB (or all host experts) fit
+                // without -c: the context goes down until compute + margin + drafter + a cache of 1 GiB (or all host experts) fit
+                const char * drafter_env = std::getenv("LLAMA_MOE_CACHE_AUTO_RESERVE_MIB");
+                const size_t drafter = size_t(std::max(0.0, drafter_env ? atof(drafter_env) : 0.0)) * MiB;
                 const int64_t left  = int64_t(memory[0].free) - int64_t(memory[0].mb.total());
-                const int64_t short_by = int64_t(margin + std::min<size_t>(1024*MiB, host_expert_bytes)) - left;
-                if (!ctx_auto || short_by <= 0 || attempt >= 6 || short_by >= int64_t(compute)) {
+                const int64_t short_by = int64_t(margin + drafter + std::min<size_t>(1024*MiB, host_expert_bytes)) - left;
+                if (!ctx_auto || short_by <= 0 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
                     break;
                 }
-                ctx_try = uint32_t(double(cparams->n_ctx) * double(int64_t(compute) - short_by) / double(compute)) / step * step;
-                if (ctx_try < std::max<uint32_t>(n_ctx_min == UINT32_MAX ? 0 : n_ctx_min, 8192u * cparams->n_seq_max)) {
+                const uint32_t floor = std::max<uint32_t>(n_ctx_min == UINT32_MAX ? 0 : n_ctx_min, 8192u * cparams->n_seq_max) / step * step;
+                if (attempt >= 6 || cparams->n_ctx <= floor) {
+                    LOG_WRN("%s: %" PRIu32 " users: %zu MiB short for the expert cache at ctx %" PRIu32 "; expect slow decode "
+                            "(fewer users with -np)\n", __func__, cparams->n_seq_max, size_t(short_by) / MiB, cparams->n_ctx);
                     break;
                 }
+                ctx_try = short_by >= int64_t(compute) ? floor :
+                    std::max(floor, uint32_t(double(cparams->n_ctx) * double(int64_t(compute) - short_by) / double(compute)) / step * step);
                 LOG_INF("%s: %" PRIu32 " users: the prompt buffer (%zu MiB) leaves no room for the expert cache: fitting again at ctx %"
                         PRIu32 " (-c sets it)\n", __func__, cparams->n_seq_max, compute / MiB, ctx_try);
                 llama_moe_cache_set_auto_keep_free(0);

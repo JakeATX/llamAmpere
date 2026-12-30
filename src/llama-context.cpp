@@ -3175,7 +3175,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     double free_mib = (double) free / (1024.0 * 1024.0);
                     double eff_reserve = reserve;
                     double want_mib = 0.0;
-                    const double keep_free_mib = (double) g_moe_cache_auto_keep_free.load() / (1024.0 * 1024.0);
+                    // one use: the first context that is really allocated takes it, a later one has its own fit or none
+                    const size_t keep_free     = model.no_alloc() ? g_moe_cache_auto_keep_free.load()
+                                                                       : g_moe_cache_auto_keep_free.exchange(0);
+                    // on top of the fit's number: the drafter's room and the KV tiers', which the fit's compute does not hold
+                    const double keep_free_mib = keep_free == 0 ? 0.0 : (double) keep_free / (1024.0 * 1024.0) + extra_only + kv_tier_extra;
 
                     if (is_tsplit_meta) {
                         // If fit published per-physical-device drafter reserves ("CUDA0=1600,CUDA1=4350"),
