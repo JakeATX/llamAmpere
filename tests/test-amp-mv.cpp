@@ -182,6 +182,10 @@ static std::vector<test_def> all_cases() {
             out.push_back({ "mv", t, n == 1000 ? 1280 : 2048, n == 1000 ? 6100 : 6144, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
         }
     }
+    for (int64_t n : { 2, 4, 8 }) { // long rows of IQ4_XS, blocks of 32 rows (GGML_CUDA_AMP_MT_IQ4): row counts that do not fill the last block, with and without a bias
+        out.push_back({ "mv", GGML_TYPE_IQ4_XS, 18944, n == 4 ? 1537 : 1000, 0, n != 4, GGML_TYPE_COUNT, 0, 0, 0, n });
+        out.push_back({ "mv", GGML_TYPE_IQ4_XS, 21504, 5376, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
+    }
     const int heads[][2] = { { 4, 7 }, { 8, 3 }, { 8, 4 }, { 2, 8 }, { 1, 1 }, { 16, 1 }, { 32, 1 }, { 3, 5 } };
     int m = 0;
     for (int64_t n : { 1, 2, 3, 4, 8 }) { // few rows: gates and small projections
