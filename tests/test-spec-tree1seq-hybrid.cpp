@@ -127,7 +127,9 @@ static void init_weight_pool(uint32_t seed, float stdev) {
     }
 }
 
-static void fill_tensor_data(struct ggml_tensor * tensor, void * /*userdata*/) {
+// userdata set: norm weights around 1, as in a trained model. Around 0 the attention scores are so small that a token at a
+// wrong position does not show in the logits
+static void fill_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     const size_t n = (size_t) ggml_nelements(tensor);
     const size_t start = std::hash<std::string>{}(tensor->name) % g_pool.size();
     std::vector<float> tmp(n);
@@ -142,6 +144,11 @@ static void fill_tensor_data(struct ggml_tensor * tensor, void * /*userdata*/) {
     if (strstr(tensor->name, "ssm_a") != nullptr) {
         for (float & v : tmp) {
             v = -fabsf(v);
+        }
+    }
+    if (userdata != nullptr && strstr(tensor->name, "norm") != nullptr) {
+        for (float & v : tmp) {
+            v += 1.0f;
         }
     }
     if (tensor->type == GGML_TYPE_F32) {
@@ -213,7 +220,7 @@ static llama_model_ptr make_model(ggml_backend_dev_t gpu_dev) {
     mparams.devices = devs;
     mparams.n_gpu_layers = gpu_dev != nullptr ? 99 : 0;
 
-    llama_model_ptr model(llama_model_init_from_user(gguf.get(), fill_tensor_data, nullptr, mparams));
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), fill_tensor_data, &g_pool, mparams));
     CHECK(model != nullptr);
 
     // Virtual model loading creates optional scale side-tensors for TENSOR_NOT_REQUIRED entries;
@@ -236,13 +243,35 @@ static llama_model_ptr make_model(ggml_backend_dev_t gpu_dev) {
     return model;
 }
 
+// A control: the rotary position of one row of a ubatch raised by one inside the graph, right before it is computed. A batch
+// with such a position is refused, so this stands for a fault below the batch
+struct pos_fault {
+    int32_t row = -1, n_rows = 0;
+    int     n_done = 0;
+};
+static bool pos_fault_eval(ggml_tensor * t, bool ask, void * data) {
+    auto & f = *(pos_fault *) data;
+    ggml_tensor * pos = t->op == GGML_OP_ROPE ? t->src[1] : nullptr;
+    if (ask && f.n_done == 0 && f.row >= 0 && pos != nullptr && pos->ne[0] == 4*f.n_rows) {
+        std::vector<int32_t> p((size_t) pos->ne[0]);
+        ggml_backend_tensor_get(pos, p.data(), 0, p.size()*sizeof(int32_t));
+        for (int32_t dim = 0; dim < 3; ++dim) { // the fourth is 0 for text
+            p[(size_t) (dim*f.n_rows + f.row)]++;
+        }
+        ggml_backend_tensor_set(pos, p.data(), 0, p.size()*sizeof(int32_t));
+        f.n_done++;
+    }
+    return !ask;
+}
+
 static llama_context_ptr make_ctx(
         llama_model * model,
         bool is_gpu,
         uint32_t n_rs_seq,
         bool gdn_replay,
         uint32_t n_seq_max = 1,
-        bool one_state = false) {
+        bool one_state = false,
+        pos_fault * fault = nullptr) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = TEST_N_CTX;
     cparams.n_batch         = 64;
@@ -259,6 +288,10 @@ static llama_context_ptr make_ctx(
     cparams.offload_kqv     = is_gpu;
     cparams.op_offload      = is_gpu;
     cparams.no_perf         = true;
+    if (fault != nullptr) {
+        cparams.cb_eval           = pos_fault_eval;
+        cparams.cb_eval_user_data = fault;
+    }
 
     // replay with one state a sequence (the default) refuses trees: the replay cases here are about the layout with two
     scoped_env env_one("LLAMA_GDN_REPLAY_ONE", gdn_replay && !one_state ? "0" : nullptr);
@@ -780,6 +813,12 @@ static void run_cpu_bit_exact_suite(llama_model * model) {
     printf("  cpu bit-exact suite: ok (4 modes chain4 + 5 branching paths incl. above-root taps)\n");
 }
 
+// Limits of run_full_matrix on a card. The digits differ there without any tree: a chain of 1 to 3 tokens runs in other
+// kernels than one of 4 and more, and the cells of a branched path are summed in another order. Largest seen on a 3090:
+// 0.0176 and nmse 0.000016. The smallest of the faults in run_sibling_suite, one token one position too high: 0.060, 0.00024
+static constexpr double MATRIX_ABS_CARD  = 0.04;
+static constexpr double MATRIX_NMSE_CARD = 0.00004;
+
 // The columns beside the accepted path must not reach it: two trees that differ only in the tokens of the other columns
 // give the same bits for the path, for what a commit keeps and for the tokens after it. Not a matter of rounding, so exact
 // on the card as well. The path then differs from a chain only by the order of its cells, which moves the last digits
@@ -810,7 +849,7 @@ static void run_sibling_suite(llama_model * model, bool is_gpu, const char * dev
         }
         // the test can tell: every column with another token gives other logits
         for (size_t c = 0; c < 12; ++c) {
-            CHECK(on[c] || compare_f32(lg_a[c], lg_b[c]).max_abs > 0.01);
+            CHECK(on[c] || compare_f32(lg_a[c], lg_b[c]).max_abs > MATRIX_ABS_CARD);
         }
         CHECK(llama_tree1seq_commit(ctx_a.get(), 0, path.data(), n));
         CHECK(llama_tree1seq_commit(ctx_b.get(), 0, path.data(), n));
@@ -837,16 +876,40 @@ static void run_sibling_suite(llama_model * model, bool is_gpu, const char * dev
         CHECK(path.back() != 3 || d == 0.0); // the path lies in the cells of a chain: the same bits
         printf("  %s: the other columns do not reach the path; from a chain of 12: %.7f\n", tag, d);
     }
+
+    // what a fault on the path 0, 1, 4, 5 does to the logits of column 5: a wrong parent (2 = another column at the same
+    // position, 1 = its grandparent, so a token is missing) or column 4 at a position one too high. The limits of
+    // run_full_matrix must catch each
+    const auto last = [&](const int32_t parent5, const int32_t shift_col) {
+        auto parent = TREE12_PARENT;
+        parent[5] = parent5;
+        parent[6] = 1; // column 6 hangs on 5 otherwise and would change its depth too
+        pos_fault fault;
+        auto ctx = make_ctx(model, is_gpu, 4, false, 1, false, &fault);
+        std::vector<std::vector<float>> lg;
+        CHECK(decode_seq_batch(ctx.get(), prefix_toks, 0, false));
+        fault.row    = shift_col;
+        fault.n_rows = 12;
+        CHECK(decode_tree_batch(ctx.get(), {}, tree_a, parent, 5, &lg));
+        CHECK(fault.n_done == (shift_col >= 0 ? 1 : 0));
+        return lg[5];
+    };
+    const auto right = last(4, -1);
+    const struct { const char * what; int32_t parent5, shift_col; } faults[] = {
+        { "parent 2 instead of 4", 2, -1 }, { "parent 1 instead of 4", 1, -1 }, { "column 4 one position too high", 4, 4 },
+    };
+    for (const auto & f : faults) {
+        const auto st = compare_f32(last(f.parent5, f.shift_col), right);
+        printf("  %s fault, %s: off by %.5f, nmse %.7f\n", dev_label, f.what, st.max_abs, st.nmse);
+        CHECK(st.max_abs > MATRIX_ABS_CARD && st.nmse > MATRIX_NMSE_CARD);
+    }
 }
 
 // Tier 2 (CPU and optional GPU): full rollback-mode matrix comparing 12-col branching tree +
 // llama_tree1seq_commit directly against real n-token chain verify (n = 1..5).
 static void run_full_matrix(llama_model * model, bool is_gpu, const char * dev_label) {
-    // On a card the digits differ without any tree: a chain of 1 to 3 tokens runs in other kernels than one of 4 and more
-    // (up to 0.00044 in the logits, nmse 0.000002), and the cells of a branched path are summed in another order (0.00013).
-    // The limits are about twice that; a wrong column is more than 0.01 off (run_sibling_suite, which is exact)
-    const double tol_abs  = is_gpu ? 1e-3 : 1e-5;
-    const double tol_nmse = is_gpu ? 5e-6 : 1e-10;
+    const double tol_abs  = is_gpu ? MATRIX_ABS_CARD  : 1e-4;
+    const double tol_nmse = is_gpu ? MATRIX_NMSE_CARD : 1e-10;
 
     const auto prefix_toks = make_seq_tokens(5, 401);
     const auto tree_toks   = make_seq_tokens(12, 502);
