@@ -111,6 +111,8 @@ struct llama_context::b1_warm_job {
 #endif
 
 static int vgraph_default_maxw(); // [VGRAPH2C] default kept-width cap (LLAMA_SPEC_VGRAPH_MAXW)
+static int vgraph_users_keep();   // [VGRAPH-USERS] check-pass graphs kept with several slots (LLAMA_SPEC_VGRAPH_USERS)
+static bool llama_context_vgraph_users(const llama_model & model, const llama_cparams & cparams);
 static bool llama_context_vgraph_env_enabled(const llama_model & model, const llama_cparams & cparams, int * maxw_out = nullptr, bool log_vgraph2c = false);
 static bool llama_context_vgraph_wide_enabled(const llama_model & model, const llama_cparams & cparams);
 
@@ -12693,6 +12695,12 @@ build_graph:
             want = ubatch.solo.active() ? 2 : 0; // the draft and the verify graph both stay allocated
         } else if (use_gap_plans) {
             want = gap_ub > 0 ? 1 + gap_ub : 0;
+        } else if (use_vgraph && llama_context_vgraph_users(model, cparams)) {
+            // [VGRAPH-USERS] every step in which all rows are read, one row too: the parts of a step that an idle slot
+            // splits ([SLOT_GAP]) are such steps, and their own plans are off here
+            const bool step = n_outputs == ubatch.n_tokens && ubatch.n_tokens <= (uint32_t) vgraph_maxw &&
+                    !(mctx != nullptr && mctx->tree1seq_live(&ubatch));
+            want = step ? vgraph_users_slot(ubatch) : 0;
         } else if (use_vgraph) {
             const bool tree_live = mctx != nullptr && mctx->tree1seq_live(&ubatch);
             const int  slot_off  = tree_live ? 32 : 0;
@@ -12859,7 +12867,7 @@ build_graph:
         llama_lsa_multi_reuse_note(2); // LLAMA_LSA_MULTI_REUSE gate count (no-op unless an LSA multi input accepted)
         if (vg_slot > 0 && vg_slot < 64 && !(vg_logged_reuse & (1ULL << vg_slot))) {
             vg_logged_reuse |= 1ULL << vg_slot;
-            vgraph_log_vram("first reuse", vg_slot);
+            vgraph_log_vram("first reuse", vg_slot, (int) ubatch.n_tokens);
         }
         llama_hostprof::mark("ctx.graph_reused");
     } else {
@@ -13157,7 +13165,7 @@ build_graph:
         }
         if (vg_slot > 0 && vg_slot < 64 && !(vg_logged_alloc & (1ULL << vg_slot))) {
             vg_logged_alloc |= 1ULL << vg_slot;
-            vgraph_log_vram("first alloc", vg_slot);
+            vgraph_log_vram("first alloc", vg_slot, (int) ubatch.n_tokens);
         }
         if (llama_q4s_win_enabled() && ubatch.n_tokens <= 16) {
             if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
@@ -19576,6 +19584,54 @@ static int vgraph_default_maxw() {
     return w;
 }
 
+// [VGRAPH-USERS] LLAMA_SPEC_VGRAPH_USERS=<n> (0 = off, the default; 1 = 8; at most 31): with several slots the check
+// passes of drafted rounds and the plain reply steps keep their graphs too, the <n> shapes used last. One slot has one
+// shape per draft width; with several users a shape is the row count, the number of users and which users they are, so a
+// table by width would not do. Without it every change of the row count (a user that starts, ends or drafts deeper)
+// builds the graph again.
+static int vgraph_users_keep() {
+    static const int n = [] {
+        const char * v = getenv("LLAMA_SPEC_VGRAPH_USERS");
+        const int x = (v != nullptr && *v != '\0') ? atoi(v) : 0;
+        return x <= 0 ? 0 : x == 1 ? 8 : std::min(x, 31);
+    }();
+    return n;
+}
+
+// one card or layer split only: several slots under a tensor split are not measured
+static bool llama_context_vgraph_users(const llama_model & model, const llama_cparams & cparams) {
+    return cparams.n_seq_max > 1 && vgraph_users_keep() > 0 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+}
+
+// the plan slot (1..n) of this check pass: the one its shape had last time, else a free one, else the one unused longest.
+// A slot that changes its shape is built again like slot 0, the reuse check of the graph sees to that.
+int llama_context::vgraph_users_slot(const llama_ubatch & ubatch) {
+    uint64_t users = 0;
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        users |= 1ull << (ubatch.seq_id_unq[s] % 40);
+    }
+    uint64_t shape = (uint64_t) ubatch.n_tokens | (uint64_t) (ubatch.n_seqs & 0xffff) << 8 | users << 24;
+    if (ubatch.is_ragged()) {
+        for (const uint32_t rows : ubatch.data->seq_rows) {
+            shape = shape*1000003 + rows; // unequal rows per user: they are part of the graph
+        }
+    }
+    const int n = vgraph_users_keep();
+    int slot = 1;
+    for (int i = 1; i <= n; ++i) {
+        if (vg_shape[i] == shape) {
+            slot = i;
+            break;
+        }
+        if (vg_used[i] < vg_used[slot]) {
+            slot = i;
+        }
+    }
+    vg_shape[slot] = shape;
+    vg_used[slot]  = ++vg_clock;
+    return slot;
+}
+
 llm_graph_result * llama_context::get_gf_res_vg(int slot) {
     auto & res = gf_res_vg[slot];
     // a re-reserve can raise max_nodes; a width result made before it must not be rebuilt into (its reuse is already
@@ -19589,7 +19645,7 @@ llm_graph_result * llama_context::get_gf_res_vg(int slot) {
 // VGRAPH: one line per verify width at its first allocation and its first reuse (after the CUDA graph was captured);
 // the change in device free memory between the two lines of a width, and between widths, is what the slot costs.
 // The compute buffer is shared by all slots, so its size only moves if a slot's graph needs more than the reserve.
-void llama_context::vgraph_log_vram(const char * what, int slot) {
+void llama_context::vgraph_log_vram(const char * what, int slot, int rows) {
     size_t buf = 0;
     for (auto * b : backend_ptrs) {
         buf += ggml_backend_sched_get_buffer_size(sched.get(), b);
@@ -19603,7 +19659,7 @@ void llama_context::vgraph_log_vram(const char * what, int slot) {
         vg_free0 = free_b;
     }
     LLAMA_LOG_INFO("%s: VGRAPH width %d (slot %d) %s: compute buffers %.1f MiB, device free %.1f MiB (%.1f MiB used since the first VGRAPH line)\n",
-        __func__, slot + 1, slot, what, buf / 1048576.0, free_b / 1048576.0, ((double) vg_free0 - (double) free_b) / 1048576.0);
+        __func__, rows, slot, what, buf / 1048576.0, free_b / 1048576.0, ((double) vg_free0 - (double) free_b) / 1048576.0);
 }
 
 llm_graph_result * llama_context::get_gf_res_prev(int slot) {
@@ -25905,7 +25961,7 @@ static bool llama_context_vgraph_env_enabled(
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
     if (!ggml_defaults_legacy() &&
             (model.arch == LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) &&
-            cparams.n_seq_max == 1 &&
+            (cparams.n_seq_max == 1 || llama_context_vgraph_users(model, cparams)) &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
         for (const auto & d : model.devices) {
@@ -25922,8 +25978,16 @@ static bool llama_context_vgraph_env_enabled(
             }
         }
         if (min_gpu_total != SIZE_MAX && min_gpu_total >= ((size_t) 16u << 30)) {
-            const int maxw = std::min(vgraph_default_maxw(), 32);
-            if (log_vgraph2c) {
+            const bool users = cparams.n_seq_max > 1;
+            const int maxw = users ? 64 : std::min(vgraph_default_maxw(), 32);
+            if (log_vgraph2c && users) {
+                static std::atomic<bool> logged_users{false};
+                if (!logged_users.exchange(true)) {
+                    LLAMA_LOG_INFO("llama_context: [VGRAPH-USERS] %u slots: graphs of the last %d check-pass shapes kept "
+                            "(LLAMA_SPEC_VGRAPH_USERS=0 turns it off)\n",
+                            cparams.n_seq_max, vgraph_users_keep());
+                }
+            } else if (log_vgraph2c) {
                 static std::atomic<bool> logged{false};
                 if (!logged.exchange(true)) {
                     LLAMA_LOG_INFO("llama_context: [VGRAPH] per-width verify graph plans default on (1 slot, >=16 GiB; widths <= %d kept; LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy disables)\n",

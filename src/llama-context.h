@@ -611,7 +611,8 @@ public:
 private:
     llm_graph_result * get_gf_res_prev(int slot = -1);
     llm_graph_result * get_gf_res_vg(int slot);
-    void vgraph_log_vram(const char * what, int slot);
+    void vgraph_log_vram(const char * what, int slot, int rows);
+    int  vgraph_users_slot(const llama_ubatch & ubatch); // [VGRAPH-USERS]
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -1844,4 +1845,9 @@ private:
     // LLAMA_UB_DRAFT_ROWS: the prompt rows were taken because they need no more than the draft model's prompt buffer
     bool ub_rows_in_draft_buffer = false;
     bool ub_memo_in_draft_buffer = false; // the same for ub_memo_rows
+
+    // [VGRAPH-USERS] kept check-pass graphs with several slots: the shape of each plan slot and when it was used last
+    std::array<uint64_t, 32> vg_shape = {};
+    std::array<uint64_t, 32> vg_used  = {};
+    uint64_t                 vg_clock = 0;
 };

@@ -5,6 +5,7 @@
 // --bookkeep-output-only checks the experimental sampler output snapshot using only the CPU fixture.
 // --bookkeep-sampler-only emits an exact common-sampler digest for fresh-process environment comparisons.
 // --reserve-probe CTX PARALLEL [MODEL] measures production graph geometry without allocating weights or running kernels.
+// --kept-graphs-users[-cuda]-only: check passes of four users with changing row counts under LLAMA_SPEC_VGRAPH_USERS=1.
 // --device-feedback[-cuda]-only and --qwen4exp-chain[-cuda]-only exercise the generated Qwen4exp helper.
 // --moe-rounds[-cuda]-only: the MTP block of a model with experts under LLAMA_MTP_ROUNDS_MOE=1, catch-up passes and feedback.
 // --qwen4exp-compact[-cuda]-only additionally uses compact QSA and TQ5/TURBO4 helper KV.
@@ -541,6 +542,61 @@ static schedule generate(contexts & ctx, llama_seq_id seq, llama_pos & pos, int 
 // KEEP_LAYOUT) then carries every ring cell, masked ones included. Sequence 1 prefills next and takes most of the
 // ring. Restoring sequence 0 must still succeed (it used to fail: "failed to find N available cells") and draft
 // exactly what an uninterrupted sequence 0 drafts.
+// LLAMA_SPEC_VGRAPH_USERS: four users whose drafts change their length every round, one of them pausing at times. Kept check
+// graphs must give the same bits as graphs built anew, and must really be used again.
+static void run_kept_graphs_users(bool cuda) {
+    ggml_backend_dev_t gpu = cuda ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
+    require(!cuda || gpu != nullptr, "kept graphs: no card");
+    llama_model * model = make_model(false, {}, LLM_ARCH_QWEN35, gpu);
+    const cache_config config{"F16", GGML_TYPE_F16, GGML_TYPE_F16};
+    const std::vector<std::array<int, 4>> rounds = { // rows per user
+        {4, 4, 4, 4}, {5, 5, 5, 5}, {4, 4, 4, 4}, {5, 5, 5, 5}, {4, 4, 4, 0}, {4, 4, 4, 4}, {4, 4, 4, 0}, {4, 0, 4, 4},
+        {5, 5, 5, 5}, {4, 0, 4, 4}, {3, 3, 3, 3}, {4, 4, 4, 4}, {3, 3, 3, 3}, {5, 5, 5, 5}, {2, 2, 2, 2}, {4, 4, 4, 4},
+        {1, 0, 1, 1}, {1, 0, 1, 1}, {1, 1, 1, 1}, {1, 0, 1, 1}, {1, 0, 1, 0}, {1, 0, 1, 0}, {4, 4, 4, 4}, {1, 0, 1, 0},
+    };
+    std::vector<float> logits[2];
+    int reused[2] = {};
+    for (int kept = 0; kept < 2; ++kept) {
+        // on a card of 16 GiB or more the switch alone turns it on, elsewhere LLAMA_SPEC_VGRAPH=1 has to
+        common_set_env("LLAMA_SPEC_VGRAPH", !kept ? "0" : cuda ? "" : "1");
+        contexts ctx(model, config, 128, COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 0, 4);
+        std::array<llama_pos, 4> pos = {};
+        for (int s = 0; s < 4; ++s) {
+            prefill(ctx, 0, 16 + s, s);
+            pos[s] = 16 + s;
+        }
+        const int before = llama_perf_context(ctx.tgt).n_reused;
+        for (const auto & rows : rounds) {
+            common_batch batch(ctx.tgt);
+            int n = 0;
+            for (int s = 0; s < 4; ++s) {
+                for (int i = 0; i < rows[s]; ++i, ++n) {
+                    batch.add(token_at(pos[s] + s), pos[s], s, true);
+                    pos[s]++;
+                }
+            }
+            require(llama_process(ctx.tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "kept graphs: decode");
+            for (int i = 0; i < n; ++i) {
+                const float * row = llama_get_logits_ith(ctx.tgt, i);
+                require(row != nullptr, "kept graphs: logits");
+                logits[kept].insert(logits[kept].end(), row, row + n_vocab);
+            }
+        }
+        reused[kept] = llama_perf_context(ctx.tgt).n_reused - before;
+    }
+    common_set_env("LLAMA_SPEC_VGRAPH", "");
+    llama_model_free(model);
+    size_t differ = 0;
+    require(logits[0].size() == logits[1].size() && !logits[0].empty(), "kept graphs: rows");
+    for (size_t i = 0; i < logits[0].size(); ++i) {
+        differ += !std::isfinite(logits[0][i]) || std::memcmp(&logits[0][i], &logits[1][i], sizeof(float)) != 0;
+    }
+    std::printf("kept graphs, 4 users, %zu rounds: %d used again without, %d with kept graphs, %zu of %zu values differ\n",
+            rounds.size(), reused[0], reused[1], differ, logits[0].size());
+    require(differ == 0, "kept graphs: other values");
+    require(reused[1] >= reused[0] + 8, "kept graphs: not used again");
+}
+
 static void run_draft_ring_restore(llama_model * model) {
     const cache_config config { "draft ring", GGML_TYPE_F16, GGML_TYPE_F16 };
     const uint32_t window = 64;
@@ -5724,6 +5780,13 @@ int main(int argc, char ** argv) {
             run_moe_rounds(cuda);
             run_device_feedback(cuda, LLM_ARCH_QWEN35MOE);
             llama_backend_free();
+            return 0;
+        }
+        if (argc == 2 && std::strncmp(argv[1], "--kept-graphs-users", 19) == 0) { // --kept-graphs-users[-cuda]-only
+            common_set_env("LLAMA_SPEC_VGRAPH_USERS", "1");
+            run_kept_graphs_users(std::strcmp(argv[1], "--kept-graphs-users-cuda-only") == 0);
+            llama_backend_free();
+            std::printf("PASS: kept check-pass graphs of several users\n");
             return 0;
         }
         if (feedback_cuda || (argc == 2 && std::strcmp(argv[1], "--device-feedback-only") == 0)) {
