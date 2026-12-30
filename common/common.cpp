@@ -1777,12 +1777,23 @@ static size_t common_fit_detect_floor(const common_params & params) {
     return floor;
 }
 
+// LLAMA_FIT_COUNT_GROWTH: a tiered cache fills the card down to its reserve, 500 MiB on a card below 16 GiB without a screen, and a start that
+// was filled to the end had exactly those left. Drivers and kernels differ by some MiB, so 32 more. 0 = not such a start.
+static size_t common_fit_count_keep(const common_params & params, size_t vram_floor) {
+    return std::atoi(common_get_env("LLAMA_FIT_COUNT_COVERED_MIB").c_str()) > 0 && !params.fit_params_target_explicit &&
+        vram_floor <= common_fit_vram_floor(false) && common_min_gpu_total(params) < (size_t(16) << 30) ? size_t(500 + 32) << 20 : 0;
+}
+
 static std::vector<size_t> common_fit_detect_targets(const common_params & params, uint32_t n_seq_max, size_t * out_vram_floor = nullptr) {
     const size_t vram_floor = common_fit_detect_floor(params);
     if (out_vram_floor != nullptr) {
         *out_vram_floor = vram_floor;
     }
-    return common_fit_vram_targets(params, vram_floor, n_seq_max);
+    auto targets = common_fit_vram_targets(params, vram_floor, n_seq_max);
+    for (size_t & target : targets) {
+        target = std::max(target, common_fit_count_keep(params, vram_floor));
+    }
+    return targets;
 }
 
 bool common_gguf_qsa_clock_capable(const common_gguf_info & info) {
@@ -2994,7 +3005,8 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
         // the same for a cache whose old cells go to host memory (--kv-tier): it fills the card down to its own reserve.
         // The values go to the cards in the order in which the model takes them. With one server per card each has its own
         // fit: it sets its own card and leaves the others.
-        if (!params.fit_params_target_explicit) {
+        const size_t count_keep = common_fit_count_keep(params, vram_floor);
+        if (!params.fit_params_target_explicit && count_keep == 0) {
             llama_kv_tier_set_keep_free(nullptr, 0);
         } else {
             std::vector<ggml_backend_dev_t> cards;
@@ -3012,7 +3024,7 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
                 cards = { cards[params.main_gpu] };
             }
             for (size_t i = 0; i < std::min(cards.size(), fit_targets.size()); ++i) {
-                llama_kv_tier_set_keep_free(cards[i], fit_targets[i]);
+                llama_kv_tier_set_keep_free(cards[i], count_keep > 0 ? count_keep : fit_targets[i]);
             }
         }
         COM_TRC("%s", "fitting params to device memory ...\n");
@@ -4205,7 +4217,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         common_params_should_fit_device_memory(params) && common_min_gpu_total(params) > 0 && common_get_gguf_info(params.model.path).n_expert == 0;
     // With -c as well: a cache without sparse attention may give cells back down to 2,048 while its metadata grows. With the default floor of
     // 51,072 cells it stops there, and a full context ends below the reserve.
-    bool reads_all = false; // every round reads every cell
+    bool reads_all   = false; // every round reads every cell
+    bool whole_cache = false; // LLAMA_FIT_COUNT_GROWTH=2 for this start
     if (llama_fit_count_growth() && params.fit_params && params.card_preset.empty() && (cm_lsa.empty() || cm_lsa == "none" || cm_lsa == "off" || cm_lsa == "0")) {
         const common_gguf_info info = common_get_gguf_info(params.model.path);
         reads_all = info.n_expert == 0 && info.indexer_top_k == 0 && !common_gguf_qsa_clock_capable(info);
@@ -4218,20 +4231,26 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     if (count_growth && reads_all && (uint32_t) params.fit_params_min_ctx != UINT32_MAX && params.n_parallel > 1 && !params.kv_unified &&
             params.kv_tier_mode < 0 && common_get_env("LLAMA_KV_TIER").empty() &&
             std::atoi(common_get_env("LLAMA_FIT_COUNT_GROWTH").c_str()) == 2) {
+        whole_cache = true;
         params.kv_tier_mode = 2; // off
         common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "-1"); // the whole cache, see kv_tier_fit_estimate and common_fit_vram_targets
         covered_set = true;
-    } else if (count_growth) {
+    }
+    const auto count_covered = [&]() { // for a cache with the tier
         const bool small = common_min_gpu_total(params) < (size_t(16) << 30);
         if (small && common_get_env("LLAMA_FIT_COUNT_SCRATCH").empty()) {
             common_set_env("LLAMA_FIT_COUNT_SCRATCH", "128");
             late_set = true;
         }
+        common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "1"); // for common_fit_count_keep
         const std::vector<size_t> targets = common_fit_detect_targets(params, std::max(1, params.n_parallel));
         const int64_t target_mib = targets.empty() ? 0 : int64_t(*std::min_element(targets.begin(), targets.end()) >> 20);
         const int64_t late_mib   = small ? std::max(0, std::atoi(common_get_env("LLAMA_FIT_COUNT_SCRATCH").c_str())) : -64;
         common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", std::to_string(std::max<int64_t>(1, target_mib + late_mib)));
         covered_set = true;
+    };
+    if (count_growth && !whole_cache) {
+        count_covered();
     }
     // [FIT-REPLAY] LLAMA_FIT_REPLAY (0, off until measured): several slots, a hybrid model. The drafter keeps one more copy of the recurrent state
     // for every token it drafts: 27B, four users, n-max 4: 2,992 instead of 598 MiB. --gdn-replay keeps one state a user and small records
@@ -4239,7 +4258,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // Only qwen35: there one state a user is enough and users with different replays share a round (LLAMA_GDN_REPLAY_LANES, on)
     const char * fr_env = getenv("LLAMA_FIT_REPLAY");
     const int  replay_mode  = fr_env ? atoi(fr_env) : count_growth ? 1 : 0; // with LLAMA_FIT_COUNT_GROWTH for one user as well
-    const bool replay_known = (params.n_parallel > 1 || count_growth) && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
+    const bool replay_known = (params.n_parallel > 1 || count_growth || replay_mode == 2) && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
         !params.gdn_replay_explicit && common_arch_of_model(params.model.path) == "qwen35";
     if (replay_mode == 2 && replay_known && !params.gdn_replay) {
         params.gdn_replay = true;
@@ -4743,6 +4762,26 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             LOG_INF("fit: context %u instead of %u with --gdn-replay (one recurrent state a user); LLAMA_FIT_REPLAY=0 = off\n", cparams.n_ctx, ctx_was);
         } else if (!refit_settled(settled, [](common_params &) {}, nullptr)) {
             return;
+        }
+    }
+    // LLAMA_FIT_COUNT_GROWTH=2: a cache that stays on the card is there for speed. With 262,144 tokens a user on it the context is large either way:
+    // then it is not made smaller than the tier allows
+    if (whole_cache && snap && cparams.n_ctx/uint32_t(params.n_parallel) >= 262144 &&
+            cparams.n_ctx/uint32_t(params.n_parallel) < common_get_gguf_info(params.model.path).n_ctx_train) {
+        const common_params settled = params;
+        const uint32_t      ctx_was = cparams.n_ctx;
+        const int32_t       ngl_was = mparams.n_gpu_layers;
+        common_fit_outcome o;
+        count_covered();
+        if (refit_settled(settled, [](common_params & p) { p.kv_tier_mode = -1; }, &o) && o.success && mparams.n_gpu_layers == ngl_was && cparams.n_ctx > ctx_was) {
+            LOG_INF("fit: context %u instead of %u: old cells may go to host memory (--kv-tier off keeps all on the GPU)\n", cparams.n_ctx, ctx_was);
+        } else {
+            count_growth_end();
+            common_set_env("LLAMA_FIT_COUNT_COVERED_MIB", "-1");
+            covered_set = true;
+            if (!refit_settled(settled, [](common_params &) {}, nullptr)) {
+                return;
+            }
         }
     }
     // SJ-KVaRN by default only while every KV layer is on a GPU: the CPU attention of that cache is many times slower than
