@@ -500,6 +500,14 @@ static void test_small_moe_preset(void) {
     assert(test_parse_server({"-m", model}, off));
     assert(off.card_preset.empty() && !off.card_preset_plain_start);
     unsetenv("LLAMA_SMALL_CARD_MOE_PRESET");
+    common_params by_default; // on without the variable
+    assert(test_parse_server({"-m", model}, by_default));
+    assert(by_default.card_preset == "10ink" && by_default.card_preset_plain_start);
+    setenv("LLAMA_DEFAULTS", "legacy", 1);
+    common_params legacy;
+    assert(test_parse_server({"-m", model}, legacy));
+    assert(legacy.card_preset.empty() && !legacy.card_preset_plain_start);
+    unsetenv("LLAMA_DEFAULTS");
     common_card_preset_test_gpus({});
 
     // the fallback, in this process: with the loader and the fit stood in

@@ -1422,8 +1422,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     params.moe_cache.parse_layer = 2;
     parse_cli_args();
 
-    // fork: LLAMA_SMALL_CARD_MOE_PRESET=1 (off by default), decided here, with the model file known: see preset-auto.h
-    if (const char * env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET"); env && std::string(env) == "1" && card_selectors == 0 && !params.card_preset_no_small_moe &&
+    // fork: the small-card rule, on by default (LLAMA_SMALL_CARD_MOE_PRESET=0 or LLAMA_DEFAULTS=legacy = off), decided here, with the model file known: see preset-auto.h
+    if (const char * env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET"); !(env && std::string(env) == "0") && !ggml_defaults_legacy() && card_selectors == 0 && !params.card_preset_no_small_moe &&
             (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) && !params.model.path.empty()) {
         std::string why;
         const std::string name = common_card_preset_small_moe(params.model.path, why);

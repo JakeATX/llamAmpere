@@ -160,14 +160,18 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
     return name;
 }
 
+static bool small_moe_arch(const std::string & arch) {
+    return arch == "inkling2" || arch == "inkling2_loop";
+}
+
 std::string common_card_preset_small_moe(const common_card_preset_auto_input & in, std::string & why) {
     // one card below the 16 GB class (there is no 16ink to take for a 16 GB card)
-    if ((in.arch != "inkling2" && in.arch != "inkling2_loop") || in.gpu_mib.size() != 1 || in.gpu_mib[0] >= 15616) {
+    if (!small_moe_arch(in.arch) || in.gpu_mib.size() != 1 || in.gpu_mib[0] >= 15616) {
         return {};
     }
     try {
         return common_card_preset_auto_resolve(in, why);
-    } catch (const std::invalid_argument &) {
+    } catch (const std::exception &) {
         return {};
     }
 }
@@ -241,7 +245,9 @@ void common_small_moe_load(common_params & params, const std::function<bool(cons
     load(params);
 }
 
-static common_card_preset_auto_input common_card_preset_auto_read(const std::string & model_path, const std::string & devices) {
+// `only_arch`: cards are counted only for these architectures (null = for every one)
+static common_card_preset_auto_input common_card_preset_auto_read(const std::string & model_path, const std::string & devices,
+        bool (*only_arch)(const std::string &) = nullptr) {
     std::error_code ec;
     if (model_path.empty() || !std::filesystem::is_regular_file(model_path, ec)) {
         throw std::invalid_argument("--preset auto needs a local model file (-m FILE) to read its architecture; "
@@ -263,6 +269,9 @@ static common_card_preset_auto_input common_card_preset_auto_read(const std::str
         // as the model loader: the MTP layers at the end of the stack are not model layers
         in.n_layer = u32(in.arch + ".block_count") - u32(in.arch + ".nextn_predict_layers");
         in.n_embd  = u32(in.arch + ".embedding_length");
+    }
+    if (only_arch && !only_arch(in.arch)) {
+        return in; // no device is touched for a model the caller has nothing for
     }
     ggml_backend_load_all();
     const char * cap_env = std::getenv("GGML_CUDA_VRAM_CAP_MIB");
@@ -306,8 +315,8 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
 
 std::string common_card_preset_small_moe(const std::string & model_path, std::string & why) {
     try {
-        return common_card_preset_small_moe(common_card_preset_auto_read(model_path, ""), why);
-    } catch (const std::invalid_argument &) {
+        return common_card_preset_small_moe(common_card_preset_auto_read(model_path, "", small_moe_arch), why);
+    } catch (const std::exception &) {
         return {};
     }
 }

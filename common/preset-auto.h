@@ -54,7 +54,8 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
         bool one_card = false);
 
 // The one place that decides "context against experts on the card" for a start that names no preset.
-// LLAMA_SMALL_CARD_MOE_PRESET=1 turns it on (off by default). Enabled for Inkling 2 Mini on one 8, 10 or
+// On by default; LLAMA_SMALL_CARD_MOE_PRESET=0 or
+// LLAMA_DEFAULTS=legacy turns it off. Enabled for Inkling 2 Mini on one 8, 10 or
 // 12 GB card only: there a plain start keeps 1,048,576 tokens, has no expert cache and computes the prompt's experts on
 // the CPU. It acts only when the user has set nothing that touches placement or memory, and a start that then fails is
 // loaded again without it, in the same process. "" = no preset for this model and card; never throws.
