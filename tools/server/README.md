@@ -380,11 +380,12 @@ services:
 
 ### MTP drafter default
 
-When `--spec-type` is not given, the server looks up the model family in a small table (`common/spec-defaults.cpp`) before the model is loaded. A model whose family has a row gets its built-in drafter with the measured production settings. Today the table has one row:
+When `--spec-type` is not given, the server looks up the model family in a small table (`common/spec-defaults.cpp`) before the model is loaded. A model whose family has a row gets its built-in drafter with the measured production settings. The rows of the two most used families:
 
 | Family (`general.architecture`) | Condition | Default |
 |---|---|---|
 | `qwen35` (Qwen3.8) | `qwen35.nextn_predict_layers` > 0 and the MTP tensors are in the model file | `--spec-type draft-mtp-adaptive --spec-draft-n-max 4 --spec-draft-n-min-adaptive 3 --spec-draft-p-min 0 --spec-draft-vocab-map auto` |
+| `qwen35moe` (Qwen 3.6 MoE) | MTP head and tensors in the model file, and a plain start: one GPU of 24 GB or more; the default SJ-KVaRN 4/4 KV cache; at most 4 users and 262144 tokens in all, with `-c` given for 2 or more users; no vision projector; no `-ngl`, `--fit off`, `--cpu-moe`, `-ot`, `-sm` or `LLAMA_MOE_ARENA`; one model file; not `LLAMA_DEFAULTS=legacy`; free memory for the file + 1300 MiB + 8 MiB per 1024 cells + 1024 MiB | `--spec-type draft-mtp-adaptive --spec-draft-n-max 3 --spec-draft-n-min-adaptive 3 --spec-draft-vocab-map none` |
 
 - The default is resolved from the GGUF header before `-fit` and the context sizing run, so the memory fit sees the drafter exactly as with the explicit flags.
 - The draft KV cache types are not set by the default: they follow `-ctk`/`-ctv` unless `--spec-draft-type-k`/`-v` is given. Over a SJ-KVaRN trunk (`-ctk sj_kvarnN`), which a drafter cannot share, they default to `tq5_0`/`turbo4`.

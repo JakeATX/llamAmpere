@@ -415,6 +415,82 @@ static void test_preset_auto_config(void) {
 #endif
 
 #ifdef __linux__
+static void test_qwen36_drafter_default(void) {
+    printf("test-arg-parser: Qwen 3.6 MoE default drafter\n\n");
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    const auto path = (std::filesystem::temp_directory_path() / ("llama-qwen36-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "qwen35moe");
+    gguf_set_val_u32(g, "qwen35moe.nextn_predict_layers", 1);
+    assert(gguf_write_to_file(g, path.c_str(), false));
+    gguf_free(g);
+
+    const common_spec_card card3090 = {1, 24126, 23800}; // an empty RTX 3090
+    const size_t iq4_xs = 17366;                          // MiB of the IQ4_XS file
+    struct test_case { const char * name; std::function<void(common_params &)> set; common_spec_card card; size_t file; bool drafts; };
+    const auto none = [](common_params &) {};
+    for (const auto & c : std::vector<test_case>{
+            {"plain",                 none, card3090, iq4_xs, true},
+            {"four users, no -c",     [](common_params & p) { p.n_parallel = 4; }, card3090, iq4_xs, false},
+            {"four users, -c",        [](common_params & p) { p.n_parallel = 4; p.n_ctx = 262144; }, card3090, iq4_xs, true},
+            {"two users, -c",         [](common_params & p) { p.n_parallel = 2; p.n_ctx = 65536; }, card3090, iq4_xs, true},
+            {"-fa off",               [](common_params & p) {
+                p.sj_kvarn_bits_k = p.sj_kvarn_bits_v = 0;
+                p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+                common_ink_kv44_default(p);
+            }, card3090, iq4_xs, false},
+            {"LLAMA_INK_KV44=0",      [](common_params & p) {
+                p.sj_kvarn_bits_k = p.sj_kvarn_bits_v = 0;
+                setenv("LLAMA_INK_KV44", "0", 1);
+                common_ink_kv44_default(p);
+                unsetenv("LLAMA_INK_KV44");
+            }, card3090, iq4_xs, false},
+            {"eight users",           [](common_params & p) { p.n_parallel = 8; }, card3090, iq4_xs, false},
+            {"file too large",        none, card3090, 22000, false},
+            {"card half full",        none, {1, 24126, 12000}, iq4_xs, false},
+            {"split file",            none, card3090, 0, false},
+            // the free memory at which it turns on: file + 1300 + 8 per 1024 cells + 1024 (measured peaks with 4 users and
+            // the drafter: 18902 MiB at 32768 cells, 20698 MiB at 262144, both below that less the 1024)
+            {"262144 cells, enough",  none, {1, 24126, 21738}, iq4_xs, true},
+            {"262144 cells, 1 short", none, {1, 24126, 21737}, iq4_xs, false},
+            {"32768 cells, enough",   [](common_params & p) { p.n_ctx = 32768; }, {1, 24126, 19946}, iq4_xs, true},
+            {"32768 cells, 1 short",  [](common_params & p) { p.n_ctx = 32768; }, {1, 24126, 19945}, iq4_xs, false},
+            {"16 GB card",            none, {1, 16380, 16000}, 9000, false},
+            {"two GPUs",              none, {2, 24126, 23800}, iq4_xs, false},
+            {"-ngl 99",               [](common_params & p) { p.n_gpu_layers = 99; }, card3090, iq4_xs, false},
+            {"--fit off",             [](common_params & p) { p.fit_params = false; }, card3090, iq4_xs, false},
+            {"-ot / --cpu-moe",       [](common_params & p) { p.tensor_buft_overrides.push_back({"x", nullptr}); }, card3090, iq4_xs, false},
+            {"--n-cpu-moe auto",      [](common_params & p) { p.n_cpu_moe_auto = true; }, card3090, iq4_xs, false},
+            {"-sm tensor",            [](common_params & p) { p.split_mode = LLAMA_SPLIT_MODE_TENSOR; }, card3090, iq4_xs, false},
+            {"--mmproj",              [](common_params & p) { p.mmproj.path = "m.gguf"; }, card3090, iq4_xs, false},
+            {"-ctk set",              [](common_params & p) { p.kv_cache_type_explicit = true; }, card3090, iq4_xs, false}}) {
+        common_params p;
+        p.model.path = path;
+        p.sj_kvarn_bits_k = p.sj_kvarn_bits_v = 4; // the default cache, as argument parsing leaves it
+        c.set(p);
+        const bool got = common_speculative_qwen36_plain(p, c.card, c.file);
+        printf("qwen36 | %-20s | drafter %s\n", c.name, got ? "on" : "off");
+        assert(got == c.drafts);
+    }
+    // through the whole step: on as the row says, off as without the row, --spec-type is not asked
+    common_params on;
+    on.model.path = path;
+    on.sj_kvarn_bits_k = on.sj_kvarn_bits_v = 4;
+    assert(common_speculative_apply_model_default(on, &card3090));
+    assert(on.speculative.auto_family_default && on.speculative.draft.n_max == 3 && on.speculative.draft.n_min_adaptive == 3);
+    common_params off;
+    off.model.path = path;
+    off.sj_kvarn_bits_k = off.sj_kvarn_bits_v = 4;
+    off.n_gpu_layers = 99;
+    const common_params was = off;
+    assert(common_speculative_apply_model_default(off, &card3090));
+    assert(!off.speculative.auto_family_default && off.speculative.types == was.speculative.types &&
+           off.speculative.draft.n_max == was.speculative.draft.n_max && off.sampling.spec_lossy == was.sampling.spec_lossy);
+    std::filesystem::remove(path);
+}
+
 static void test_small_moe_preset(void) {
     printf("test-arg-parser: LLAMA_SMALL_CARD_MOE_PRESET\n\n");
     if (!common_arch_defaults_enabled()) {
@@ -4280,6 +4356,7 @@ static void test(void) {
     test_preset_config_conflict();
     test_glimmer_drafter_parity();
     test_preset_auto_config();
+    test_qwen36_drafter_default();
     test_small_moe_preset();
 #endif
 

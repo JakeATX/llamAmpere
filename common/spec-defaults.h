@@ -71,7 +71,16 @@ bool common_speculative_should_skip_low_coverage(
 // call after the model path is resolved and before the model is loaded, so that -fit and the context sizing see
 // the drafter exactly as with explicit flags
 // returns false if the resulting settings are invalid (explicit flags that contradict each other)
-bool common_speculative_apply_model_default(common_params & params);
+// Qwen 3.6 MoE: its default drafter is only for the plain start, decided by arithmetic (no fit, nothing loaded)
+struct common_spec_card {
+    size_t n_gpus    = 0; // GPUs this run sees
+    size_t total_mib = 0; // of the first
+    size_t free_mib  = 0;
+};
+// false: no default drafter. why (optional): the first condition that is not met
+bool common_speculative_qwen36_plain(const common_params & params, const common_spec_card & card, size_t file_mib, const char ** why = nullptr);
+// card: null = ask the devices
+bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card = nullptr);
 
 // a card preset's file drafter from the arch table (24dense: DSpine, opt-in) in place of the preset's own drafter; `given`
 // tells which flags the user set. Returns true when the drafter was swapped.

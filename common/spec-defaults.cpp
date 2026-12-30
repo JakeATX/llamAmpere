@@ -40,6 +40,8 @@ static const common_speculative_family_default common_speculative_family_default
     // (common/arch-defaults.cpp, "spec"), applied by common_speculative_apply_file_default below.
     { "qwen35",   true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
     { "qwen4exp", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 4, 3, 0.0f, "auto" },
+    // Qwen 3.6 MoE: 3 fixed drafts (the depth cannot move) and no draft list; only the plain start (qwen36_plain below)
+    { "qwen35moe", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 3, 0.0f, "none" },
     // NemoChonk (Mistral 5): MTP depth 3, no vocab map (no built-in shortlist for its 262,144-token vocabulary); ungated, see M5-PORT.md
     { "nemochonk", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" },
 };
@@ -61,6 +63,10 @@ std::string common_speculative_family_defaults_str() {
         }
         result += string_format("%s%s: %s", row.arch, row.mtp_head ? " with an MTP head" : "",
                 common_speculative_type_to_str(row.type).c_str());
+        if (std::string(row.arch) == "qwen35moe") {
+            result += " (only a plain start on one GPU of 24 GB or more with the default KV cache, -c with 2 to 4 users, "
+                "at most 262144 tokens, no vision)";
+        }
     }
     return result;
 }
@@ -1253,7 +1259,99 @@ static void common_speculative_tune_chosen_dflash(common_params & params) {
     }
 }
 
-bool common_speculative_apply_model_default(common_params & params) {
+// measured with 4 users on one 24 GB card: MiB the model needs beside its file and its cells, with the drafter, and per 1024 cells
+static constexpr size_t k_qwen36_min_card_mib = 23552;
+static constexpr size_t k_qwen36_fixed_mib    = 1300;
+static constexpr size_t k_qwen36_kcell_mib    = 8;
+static constexpr size_t k_qwen36_margin_mib   = 1024;
+static constexpr int32_t k_qwen36_full_ctx    = 262144;
+
+bool common_speculative_qwen36_plain(const common_params & params, const common_spec_card & card, size_t file_mib, const char ** why) {
+    const auto no = [&](const char * reason) {
+        if (why) {
+            *why = reason;
+        }
+        return false;
+    };
+    if (ggml_defaults_legacy()) {
+        return no("LLAMA_DEFAULTS=legacy");
+    }
+    if (card.n_gpus != 1 || card.total_mib < k_qwen36_min_card_mib) {
+        return no("not one GPU of 24 GB or more");
+    }
+    bool overrides = params.n_cpu_moe_auto;
+    for (const auto & tbo : params.tensor_buft_overrides) {
+        overrides = overrides || tbo.pattern != nullptr;
+    }
+    if (params.n_gpu_layers != -1 || !params.fit_params || overrides || !common_get_env("LLAMA_MOE_ARENA").empty()) {
+        return no("placement was set (-ngl, --fit off, --cpu-moe, -ot or LLAMA_MOE_ARENA)");
+    }
+    if (params.split_mode != LLAMA_SPLIT_MODE_LAYER) {
+        return no("the split mode is not layer (-sm, or one of several replicas)");
+    }
+    if (!params.mmproj.path.empty() || !params.mmproj.url.empty()) {
+        return no("a vision projector is loaded");
+    }
+    if (params.kv_cache_type_explicit) {
+        return no("the KV cache type was set");
+    }
+    // the cells were measured on the 4-bit cache; -fa off or LLAMA_INK_KV44=0 leave F16
+    if (params.sj_kvarn_bits_k != 4 || params.sj_kvarn_bits_v != 4) {
+        return no("the KV cache is not SJ-KVaRN 4/4");
+    }
+    if (params.n_parallel > 4 || params.n_ctx > k_qwen36_full_ctx) {
+        return no("more users or context than measured");
+    }
+    // without -c every user gets the model's context (262144 cells each), more than the rule counts
+    if (params.n_parallel > 1 && params.n_ctx <= 0) {
+        return no("several users without -c");
+    }
+    if (file_mib == 0) {
+        return no("the model is not one readable file");
+    }
+    size_t cells = (size_t) k_qwen36_full_ctx;
+    if (params.n_ctx > 0) {
+        // as the context will be created: a cache that is not unified is split over the users, each part rounded up to 256
+        const size_t n_streams = params.kv_unified ? 1 : (size_t) std::max(1, params.n_parallel);
+        cells = ((size_t) params.n_ctx / n_streams + 255) / 256 * 256 * n_streams;
+    }
+    const size_t need  = file_mib + k_qwen36_fixed_mib + k_qwen36_kcell_mib * ((cells + 1023) / 1024) + k_qwen36_margin_mib;
+    if (card.free_mib < need) {
+        return no("the free memory does not hold it beside the model and the context");
+    }
+    return true;
+}
+
+static common_spec_card spec_query_card(const common_params & params) {
+    common_spec_card card;
+    const auto add = [&](ggml_backend_dev_t dev) {
+        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && card.n_gpus++ == 0) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            card.free_mib  = free  / (1024 * 1024);
+            card.total_mib = total / (1024 * 1024);
+        }
+    };
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            add(dev);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            add(ggml_backend_dev_get(i));
+        }
+    }
+    return card;
+}
+
+// the file's size stands for the tensor bytes (the MTP block included); 0 = a split or unreadable file
+static size_t spec_file_mib(const std::string & path) {
+    std::error_code ec;
+    const auto bytes = std::filesystem::file_size(std::filesystem::u8path(path), ec);
+    return ec || path.find("-of-") != std::string::npos ? 0 : (size_t) (bytes / (1024 * 1024)) + 1;
+}
+
+bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card) {
     auto & spec = params.speculative;
 
     // no I/O when embedding mode is active
@@ -1294,7 +1392,13 @@ bool common_speculative_apply_model_default(common_params & params) {
         return true;
     }
 
-    const common_speculative_family_default * row = common_speculative_apply_family_default(spec, arch, n_nextn);
+    const char * why = nullptr;
+    const bool not_plain = arch == "qwen35moe" && n_nextn > 0 &&
+        !common_speculative_qwen36_plain(params, card ? *card : spec_query_card(params), spec_file_mib(params.model.path), &why);
+    if (not_plain) {
+        LOG_INF("speculative: default MTP drafter off for %s: %s; --spec-type draft-mtp-adaptive turns it on\n", arch.c_str(), why);
+    }
+    const common_speculative_family_default * row = not_plain ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {
         common_speculative_apply_file_default(params, arch);
         if (spec.auto_file_default) {
