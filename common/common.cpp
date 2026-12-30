@@ -1693,22 +1693,8 @@ static size_t common_fit_tbo_count(const std::vector<llama_model_tensor_buft_ove
     return n;
 }
 
-// The PCI addresses of the cards the model goes on; empty if one of them is not known
-static std::vector<std::string> common_fit_card_addresses(const common_params & params) {
-    std::vector<ggml_backend_dev_t> cards;
-    for (ggml_backend_dev_t dev : params.devices) {
-        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            cards.push_back(dev);
-        }
-    }
-    for (size_t i = 0; params.devices.empty() && i < ggml_backend_dev_count(); ++i) {
-        if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            cards.push_back(ggml_backend_dev_get(i));
-        }
-    }
-    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < cards.size()) {
-        cards = { cards[params.main_gpu] };
-    }
+// The PCI addresses of these cards; empty if one of them is not known
+static std::vector<std::string> common_fit_card_addresses(const std::vector<ggml_backend_dev_t> & cards) {
     std::vector<std::string> res;
     for (ggml_backend_dev_t dev : cards) {
         ggml_backend_dev_props props = {};
@@ -1721,8 +1707,41 @@ static std::vector<std::string> common_fit_card_addresses(const common_params & 
     return res;
 }
 
+static std::vector<ggml_backend_dev_t> common_fit_all_cards() {
+    std::vector<ggml_backend_dev_t> cards;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        if (ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            cards.push_back(ggml_backend_dev_get(i));
+        }
+    }
+    return cards;
+}
+
+// The cards the model and its drafter go on
+static std::vector<ggml_backend_dev_t> common_fit_cards(const common_params & params) {
+    std::vector<ggml_backend_dev_t> cards;
+    for (ggml_backend_dev_t dev : params.devices) {
+        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            cards.push_back(dev);
+        }
+    }
+    if (params.devices.empty()) {
+        cards = common_fit_all_cards();
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 && (size_t) params.main_gpu < cards.size()) {
+        cards = { cards[params.main_gpu] };
+    }
+    for (ggml_backend_dev_t dev : params.speculative.draft.devices) {
+        if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && std::find(cards.begin(), cards.end(), dev) == cards.end()) {
+            cards.push_back(dev);
+        }
+    }
+    return cards;
+}
+
 // What stays free on a card at least: more with a screen on it. A screen on another card (often the one of the board) does not
-// count, LLAMA_FIT_DISPLAY_CARD=0 counts every output as before. The KV tier's own check knows no cards, so it gets the answer.
+// count, LLAMA_FIT_DISPLAY_CARD=0 counts every output as before. The KV tier reads its answer once for the whole process, so it
+// gets the one for all cards of the machine: several models in one process can be on different cards.
 static size_t common_fit_detect_floor(const common_params & params) {
     const bool session = !common_get_env("DISPLAY").empty() || !common_get_env("WAYLAND_DISPLAY").empty();
 #if defined(__linux__)
@@ -1734,14 +1753,18 @@ static size_t common_fit_detect_floor(const common_params & params) {
     if (sw != nullptr && sw[0] != '\0' ? std::atoi(sw) == 0 : ggml_defaults_legacy()) {
         return common_fit_vram_floor_detect(drm_root, session);
     }
-    const auto   cards = common_fit_card_addresses(params);
+    const auto   cards = common_fit_card_addresses(common_fit_cards(params));
     const size_t floor = common_fit_vram_floor_detect(drm_root, session, cards, common_gpu_display_active);
-    if (!cards.empty()) {
-        static const bool tier_env = std::getenv("LLAMA_KV_TIER_HEADLESS") != nullptr; // the user's
-        const bool screen = floor == common_fit_vram_floor(true);
-        if (!tier_env) {
+    static std::once_flag tier_once;
+    std::call_once(tier_once, [&] {
+        const auto all = common_fit_card_addresses(common_fit_all_cards());
+        if (!all.empty() && std::getenv("LLAMA_KV_TIER_HEADLESS") == nullptr) { // the user's wins
+            const bool screen = common_fit_vram_floor_detect(drm_root, session, all, common_gpu_display_active) == common_fit_vram_floor(true);
             common_set_env("LLAMA_KV_TIER_HEADLESS", screen ? "0" : "1");
         }
+    });
+    if (!cards.empty()) {
+        const bool screen = floor == common_fit_vram_floor(true);
         static std::mutex  logged_mu;
         static std::string logged;
         std::lock_guard<std::mutex> lock(logged_mu);

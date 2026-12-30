@@ -14,6 +14,7 @@
 #include <windows.h>
 #elif defined(__linux__)
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 // The driver's own library, loaded at run time: no build or link dependency, and a machine without it gets "can't tell".
@@ -50,6 +51,12 @@ static int nvml_display(const std::string & pci) {
             res = 1;
         } else if (active_ok) {
             res = 0;
+#if defined(__linux__)
+            // WSL2: the desktop belongs to Windows, and it is not known whether the driver tells of it here
+            if (access("/dev/dxg", F_OK) == 0) {
+                res = -1;
+            }
+#endif
         }
     }
     shut();

@@ -195,10 +195,10 @@ size_t common_fit_vram_floor_detect(const std::string & drm_root, bool display_s
     }
     for (const auto & card : cards) {
         const int drm = drm_root.empty() ? -1 : common_drm_display(drm_root, card);
-        // The driver is asked where the outputs don't settle it, and in a desktop session: a session can use a card
-        // without a screen of its own, and a sleeping screen can look unplugged.
-        const auto asked = [&] { return !card.empty() && display_active ? display_active(card) : -1; };
-        const bool no_screen = drm == 0 ? !display_session || asked() == 0 : drm < 0 && asked() == 0;
+        // The driver is always asked: a desktop can use a card without a screen of its own, also when the server was started by ssh
+        // or as a service, and a sleeping screen can look unplugged. If it can't tell, unplugged outputs are enough, but not in a session.
+        const int  driver    = drm != 1 && !card.empty() && display_active ? display_active(card) : -1;
+        const bool no_screen = drm != 1 && (driver == 0 || (driver < 0 && drm == 0 && !display_session));
         if (!no_screen) {
             return common_fit_vram_floor(true);
         }

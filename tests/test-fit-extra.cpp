@@ -1423,7 +1423,8 @@ static void test_vram_fit_floor_own_card() {
     const char * yes = "connected", * no = "disconnected";
 
     machine(no, yes);
-    expect(floor({own}, false, -1) == 300 && asked.empty(), "screen on the board only: the card has none, nobody else is asked");
+    expect(floor({own}, false, -1) == 300 && floor({own}, false, 0) == 300 && asked == std::vector<std::string>{own}, "screen on the board only: the card has none");
+    expect(floor({own}, false, 1) == 800, "server started by ssh or as a service, and the driver says that a desktop uses the card");
     expect(floor({}, false, 0) == 800, "no card address: every output counts, as before");
     expect(floor({own, "none"}, false, 0) == 800, "one card without an address: every output counts");
     expect(floor({"00000000:01:00.0"}, false, -1) == 300 && floor({own + "-v1"}, false, -1) == 300, "other ways to write the address");
@@ -1433,7 +1434,7 @@ static void test_vram_fit_floor_own_card() {
     expect(floor({own}, true, -1) == 800, "desktop, and the driver can't tell");
 
     machine(yes, no);
-    expect(floor({own}, false, 0) == 800, "screen on the card only");
+    expect(floor({own}, false, 0) == 800 && asked.empty(), "screen on the card only: the driver can't overrule it");
     machine(yes, yes);
     expect(floor({own}, false, 0) == 800, "screens on both");
     machine(no, no);
