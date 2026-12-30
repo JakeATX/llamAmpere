@@ -325,7 +325,9 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
             "10glim", "2026-12-29.1", "published 10 GB command at 250,112; not yet run as a preset", "", {
                 {"--ctx-size", "250112"}, {"--gpu-layers", "99"}, {"--kv-tier", "auto"}
             }, {
-                {"LLAMA_LSA_MODE", "lsa"}, {"LLAMA_LSA_MAP", "@model/lsa-muse-glimmer-1.5-pca64.gguf"}
+                {"LLAMA_LSA_MODE", "lsa"}, {"LLAMA_LSA_MAP", "@model/lsa-muse-glimmer-1.5-pca64.gguf"},
+                // as --attn-sparse lsa sets them: the SJ-KVaRN cache refuses sparse attention without the index cache
+                {"LLAMA_LSA_IDX_CACHE", "1"}, {"LLAMA_LSA_IDX_Q4", "1"}
             }
         };
         std::vector<common_card_preset> cards {large, large16, medium, small, tiny, ink8, ink10, ink12, ink24, ink24mu4, qwen4_8, qwen4_10, qwen4_12, qwen4_16, glim24, glim10};
