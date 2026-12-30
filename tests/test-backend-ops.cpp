@@ -14403,6 +14403,31 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// fork: BF16 activations force the contiguous NVFP4 dequantizer instead of a packed matmul.
+struct test_nvfp4_dequant : public test_mul_mat {
+    test_nvfp4_dequant(int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_BF16, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string op_desc(ggml_tensor *) override { return "NVFP4_DEQUANT"; }
+    bool dump_hash() override { return true; }
+    bool perf_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_BF16 && n == k) {
+                // Multiplying by the identity exposes every dequantized value in the output hash.
+                std::vector<ggml_bf16_t> id(n*k, ggml_fp32_to_bf16(0.0f));
+                for (int64_t i = 0; i < n; ++i) {
+                    id[i*k + i] = ggml_fp32_to_bf16(1.0f);
+                }
+                ggml_backend_tensor_set(t, id.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_mul_mat_mmf_split_k : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
 
@@ -60259,6 +60284,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_rms_norm_mul_rope({128, 32, n_tokens, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX));
         test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, n_tokens, 1}, 1e-6f, false, true, true, GGML_ROPE_TYPE_NEOX));
     }
+
+    test_cases.emplace_back(new test_nvfp4_dequant(4096, 1, 4096));
 
     // POOL_1D max over MoE down-projection amax shapes:
     // amax is [1, n_expert, n_tokens] after reducing the whole intermediate dim.

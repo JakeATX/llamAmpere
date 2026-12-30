@@ -693,7 +693,7 @@ static __global__ void dequantize_block_nvfp4(
         const void * __restrict__ vx,
         dst_t * __restrict__ yy,
         const int64_t ne) {
-    const int64_t i = (int64_t) blockIdx.x*blockDim.y + threadIdx.y; // blockDim.y = 1 unless GGML_CUDA_NVFP4_DQ8
+    const int64_t i = (int64_t) blockIdx.x*blockDim.y + threadIdx.y;
     const int     tid = threadIdx.x;
 
     const int64_t base = i * QK_NVFP4;
@@ -723,23 +723,27 @@ static void dequantize_row_nvfp4_cuda(
         dst_t * y,
         const int64_t k,
         cudaStream_t stream) {
-    GGML_ASSERT(k % QK_NVFP4 == 0);
-    const int nb = k / QK_NVFP4;
-    // [NVFP4-DQ8] GGML_CUDA_NVFP4_DQ8=1 (default off, port of upstream #32875): 8 blocks of 16+16 values per CTA instead of
-    // one 32-thread CTA per block. Every value is computed by the same expression, so the output is bit-identical.
+    GGML_ASSERT(k >= 0 && k % QK_NVFP4 == 0);
+    // fork: either switch packs eight 64-value blocks per CTA without changing the per-lane math.
     static const bool dq8 = [] {
         const char * e = getenv("GGML_CUDA_NVFP4_DQ8");
-        const bool on = e != nullptr && atoi(e) != 0;
+        const bool legacy = e != nullptr && atoi(e) != 0;
+        e = getenv("GGML_CUDA_NVFP4_LAUNCH2");
+        const bool on = legacy || (e != nullptr && atoi(e) != 0);
         if (on) {
             GGML_LOG_WARN("[NVFP4-DQ8] ENGAGED: GGML_CUDA_NVFP4_DQ8=1 dequantizes NVFP4 with 8 blocks per CTA\n");
         }
         return on;
     }();
-    if (dq8) {
-        dequantize_block_nvfp4<<<(nb + 7)/8, dim3(32, 8), 0, stream>>>(vx, y, k);
-        return;
+    const int64_t nb = k / QK_NVFP4;
+    const int blocks_per_cta = dq8 ? 8 : 1;
+    const int64_t max_blocks = (int64_t) INT32_MAX * blocks_per_cta;
+    for (int64_t first = 0; first < nb; first += max_blocks) {
+        const int64_t count = MIN(nb - first, max_blocks);
+        const int grid = (int) ((count + blocks_per_cta - 1) / blocks_per_cta);
+        dequantize_block_nvfp4<<<grid, dim3(32, blocks_per_cta), 0, stream>>>(
+            (const block_nvfp4 *) vx + first, y + first*QK_NVFP4, count*QK_NVFP4);
     }
-    dequantize_block_nvfp4<<<nb, 32, 0, stream>>>(vx, y, k);
 }
 template <typename src_t, typename dst_t>
 static __global__ void convert_unary(
