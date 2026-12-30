@@ -5010,6 +5010,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
+    // the last fit found no place for weights the CPU cannot run and no later step cured it: loading would only run out of memory
+    if (params.fit_params && std::strstr(common_fit_last_error(), "weights the CPU cannot run") != nullptr) {
+        LOG_ERR("%s: the model does not fit on the card with these settings, not loading it; start with -np 1, or a smaller "
+                "context (-c)\n", __func__);
+        return;
+    }
+
     llama_model * model = nullptr;
     {
         struct moe_arena_scope {
