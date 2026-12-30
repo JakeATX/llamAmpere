@@ -909,9 +909,7 @@ bool llama_kv_tier_runtime::ub_headroom_bytes(
             std::max<int64_t>(0, cfg.hysteresis_mib) << 20,
             full_stage1_out, min_headroom_out, stage1_active_out);
     // the caller compares with the whole card
-    const size_t extra = size_t(kv_tier_keep_extra(dev, int64_t(dtotal)));
-    if (full_stage1_out)  { *full_stage1_out  += extra; }
-    if (min_headroom_out) { *min_headroom_out += extra; }
+    llama_kv_tier_ub_headroom_add(size_t(kv_tier_keep_extra(dev, int64_t(dtotal))), full_stage1_out, min_headroom_out);
     return true;
 }
 

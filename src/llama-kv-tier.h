@@ -1055,6 +1055,14 @@ static inline void llama_kv_tier_ub_headroom_aggregate(
     if (stage1_active_out) { *stage1_active_out = any_stage1; }
 }
 
+// The part of the card the tier never sees (llama_kv_tier_keep_extra), added for a caller that compares with the whole card. A zero
+// full_stage1 says that no cache has to stay whole on this card (a ceiling below the context, cells already in host memory): it stays zero,
+// or llama_kv_tier_ub_select_headroom() takes the extra part alone for all the room the cache needs.
+static inline void llama_kv_tier_ub_headroom_add(size_t extra_bytes, size_t * full_stage1, size_t * min_headroom) {
+    if (full_stage1 && *full_stage1 > 0) { *full_stage1  += extra_bytes; }
+    if (min_headroom)                    { *min_headroom += extra_bytes; }
+}
+
 // Pure-function post-margin fit headroom for optional boot promotions (e.g. 24ink ub 2048, GDN copy snapshots)
 // when Dynamic Tiered KV maps only initial boot pages during no_alloc fit:
 // - If full Stage 1 KV fits within the fit margin (`boot_free - unmapped_full_kv >= margin`),

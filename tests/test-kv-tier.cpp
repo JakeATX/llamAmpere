@@ -3565,6 +3565,31 @@ static void test_ub_headroom_and_stage1_priority() {
         CHECK(mix_min  == size_t(1024ll * MiB + 100ll * MiB + 64ll * MiB + 256ll * MiB));
         CHECK(mix_full == size_t(1024ll * MiB + 500ll * MiB + 64ll * MiB));
 
+        // --fit-target 3072 on a card whose reserve is 1,024 MiB: 2,048 MiB more on both values, but a zero stays a zero
+        const size_t extra = size_t(llama_kv_tier_keep_extra(3072ll * MiB, 1024ll * MiB, total_24g, false));
+        CHECK(extra == size_t(2048ll * MiB));
+        size_t add_full = mix_full, add_min = mix_min;
+        llama_kv_tier_ub_headroom_add(extra, &add_full, &add_min);
+        CHECK(add_full == mix_full + extra && add_min == mix_min + extra);
+        llama_kv_tier_ub_headroom_in in_ceil = in_m1; // --kv-gpu-tokens below the context: the cache is not meant to stay whole on the card
+        in_ceil.has_hot_ceiling   = true;
+        in_ceil.hot_ceiling_cells = 64000;
+        const auto out_ceil = llama_kv_tier_ub_headroom_batch(in_ceil, 500u, 600u, 500u, 600u, 0);
+        const llama_kv_tier_ub_dev_entry ceil_e = { LLAMA_KV_TIER_STAGE1_FULL_VRAM, true, 100ll * MiB, out_ceil };
+        size_t ceil_full = 0, ceil_min = 0;
+        bool   ceil_s1   = false;
+        llama_kv_tier_ub_headroom_aggregate(&ceil_e, 1, 256ll * MiB, &ceil_full, &ceil_min, &ceil_s1);
+        CHECK(ceil_s1 && ceil_full == 0 && ceil_min >= size_t(1024ll * MiB));
+        add_full = ceil_full;
+        add_min  = ceil_min;
+        llama_kv_tier_ub_headroom_add(extra, &add_full, &add_min);
+        CHECK(add_full == 0 && add_min == ceil_min + extra);
+        // the largest prompt batch leaves the wished 3,072 MiB and the cache's next step; with 2,048 instead of the zero it left 2,048 and the cushion
+        const auto sel_ceil = llama_kv_tier_ub_select_headroom(add_full, add_min, cushion, 0, size_t(100ll * MiB), 0, size_t(6000ll * MiB), true);
+        CHECK(!sel_ceil.protect_full_stage1 && sel_ceil.tier_headroom_bytes == add_min + cushion);
+        CHECK(sel_ceil.tier_headroom_bytes >= size_t(3072ll * MiB));
+        CHECK(llama_kv_tier_ub_select_headroom(extra, add_min, cushion, 0, size_t(100ll * MiB), 0, size_t(6000ll * MiB), true).tier_headroom_bytes == extra + cushion);
+
         in.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
         const auto out_s3 = llama_kv_tier_ub_headroom(in);
         CHECK(out_s3.full_stage1_headroom_bytes == 0);
