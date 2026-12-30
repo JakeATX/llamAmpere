@@ -261,6 +261,9 @@ struct moe_cache_lru {
     // Rebuild the secondary O(1) bucket index from the canonical head[]/next[] lists.
     // Runs on init, prior/ARC changes, snapshot restore, or if external code mutated head[] directly.
     void evict_rebuild() const {
+        if (!llama_moe_cache_bucket_evict_enabled()) {
+            return; // no index: evict_sync_slot returns at its size check
+        }
         evict_mask = 0;
         for (int b = 0; b < n_evict_buckets; ++b) {
             evict_head[b] = -1;
