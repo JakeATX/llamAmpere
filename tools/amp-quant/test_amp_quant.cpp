@@ -5,6 +5,7 @@
 #include "s4g64_mix_recipe.h"
 #include "amp_cal_cuda.h"
 #include "amp_cal_engine.h"
+#include "amp_polish_elem_cuda.h"
 #include "amp_dkl_alloc.h"
 #include "amp_cal_format.h"
 #ifdef GGML_USE_CUDA
@@ -16513,6 +16514,51 @@ static void test_stream_layers_parity_and_resume() {
     fs::remove_all(tmpdir, ec);
 }
 
+static void test_polish_elem_arena_and_ref(bool cpu_only) {
+    printf("[test] polish_elem: slab arena reuse + CPU reference math + optional CUDA parity...\n");
+    amp::AmpPolishFloatArena arena;
+    auto b1 = arena.acquire(10000);
+    AMP_CHECK(b1.size() == 10000u, "arena acquire size exact");
+    std::fill(b1.begin(), b1.end(), 3.25f);
+    arena.release(std::move(b1));
+    AMP_CHECK(arena.retained_bytes() >= 16384u * sizeof(float), "arena retained rounded class buffer");
+    auto b2 = arena.acquire(12000);
+    AMP_CHECK(b2.size() == 12000u && arena.hits() == 1u && arena.misses() == 1u, "arena reused class buffer with zero extra alloc");
+    arena.release(std::move(b2));
+    arena.clear();
+    AMP_CHECK(arena.retained_bytes() == 0u, "arena clear released retained bytes");
+
+    constexpr int64_t N = 128;
+    std::vector<float> x(N), u(N), go(N), gx(N), gx2(N), dg(N), du(N);
+    for (int64_t i = 0; i < N; ++i) {
+        x[i] = ((float) i - 64.0f) * 0.05f;
+        u[i] = std::sin(x[i] * 1.3f);
+        go[i] = std::cos(x[i] * 0.7f);
+    }
+    amp::amp_polish_cpu_sqr_bwd(x.data(), go.data(), N, gx.data());
+    AMP_CHECK(std::fabs(gx[64] - 0.0f) < 1e-6f && std::fabs(gx[84] - (go[84] * 2.0f * x[84])) < 1e-6f, "sqr_bwd reference exact");
+    amp::amp_polish_cpu_relu2_bwd(x.data(), go.data(), N, gx2.data());
+    AMP_CHECK(gx2[10] == 0.0f && std::fabs(gx2[84] - gx[84]) < 1e-6f, "relu2_bwd reference exact");
+    auto acc = x;
+    amp::amp_polish_cpu_add_scale_acc(acc.data(), u.data(), -0.5f, N);
+    AMP_CHECK(std::fabs(acc[20] - (x[20] - 0.5f * u[20])) < 1e-6f, "add_scale_acc reference exact");
+    for (int op = 0; op <= amp::AMP_POLISH_UNARY_SOFTPLUS; ++op) {
+        AMP_CHECK(amp::amp_polish_cpu_unary_bwd(op, x.data(), go.data(), N, gx.data()), "unary_bwd valid op");
+    }
+    for (int gop = 0; gop <= amp::AMP_POLISH_GLU_SWIGLU_CLAMP; ++gop) {
+        AMP_CHECK(amp::amp_polish_cpu_glu_bwd(gop, x.data(), u.data(), go.data(), N, 1.702f, 6.0f, dg.data(), du.data()), "glu_bwd valid op");
+    }
+#ifdef GGML_USE_CUDA
+    if (!cpu_only) {
+        double max_err = 0.0;
+        const bool ok = amp::amp_polish_cuda_self_test(&max_err);
+        AMP_CHECK(ok && max_err < 1e-5, ("polish_elem CUDA parity max_err=" + std::to_string(max_err)).c_str());
+    }
+#else
+    (void) cpu_only;
+#endif
+}
+
 int main(int argc, char ** argv) {
     // Cap OpenMP threads for test-amp-quant and all child llama-amp-quantize/cal subprocesses to <= 8 cores
     // so CPU unit tests never saturate a shared build host.
@@ -16695,6 +16741,12 @@ int main(int argc, char ** argv) {
             else                 printf("=== STREAM-LAYERS TESTS FAILED (%d) ===\n", g_failures);
             return g_failures == 0 ? 0 : 1;
         }
+        if (std::string(argv[i]) == "--only-polish-elem") {
+            test_polish_elem_arena_and_ref(cpu_only);
+            if (g_failures == 0) printf("=== POLISH-ELEM TESTS PASSED ===\n");
+            else                 printf("=== POLISH-ELEM TESTS FAILED (%d) ===\n", g_failures);
+            return g_failures == 0 ? 0 : 1;
+        }
     }
     test_aif175_cpu_and_cuda_parity(cpu_only);
     test_sha256();
@@ -16783,6 +16835,7 @@ int main(int argc, char ** argv) {
     test_glimmer_yaqa_twosided(argv[0], cpu_only);
     test_top_rungs_ai8h_and_src16();
     test_stream_layers_parity_and_resume();
+    test_polish_elem_arena_and_ref(cpu_only);
 #ifdef GGML_USE_CUDA
     test_s4g64_and_nvfp4_gptq(cpu_only);
 #endif

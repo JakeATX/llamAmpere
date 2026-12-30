@@ -1,4 +1,5 @@
 #include "amp_yaqa.h"
+#include "amp_polish_elem_cuda.h"
 #include "amp_global_alloc.h"
 #include "amp_cal_engine.h"
 #include "amp_default_calib.h"
@@ -946,7 +947,7 @@ static bool capture_tensor_f32(const ggml_tensor * t, std::vector<float> & out, 
         out.resize((size_t) nel);
         if (is_host) {
             std::memcpy(out.data(), t->data, (size_t) nel * sizeof(float));
-        } else {
+        } else if (!amp_polish_cuda_pinned_d2h(t->data, out.data(), (size_t) nel * sizeof(float))) {
             ggml_backend_tensor_get(t, out.data(), 0, (size_t) nel * sizeof(float));
         }
         return true;
@@ -2202,6 +2203,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         }
     };
 
+    AmpPolishFloatArena elem_arena;
     std::vector<float> W_tmp, G_in_tmp;
     for (int idx = start_idx; idx >= min_stop_idx; --idx) {
         drop_recorded = false;
@@ -2773,10 +2775,18 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 int64_t xn[4] = {};
                 const auto * xv = imp.get_val(nd.src[0], xn);
                 if (nd.src[0] && xv && (int64_t) xv->size() == nel) {
-                    std::vector<float> gx((size_t) nel);
-                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
-                        for (int64_t i = i0; i < i1; ++i) gx[(size_t) i] = g_out[(size_t) i] * 2.0f * (*xv)[(size_t) i];
-                    });
+                    std::vector<float> gx = elem_arena.acquire((size_t) nel);
+                    bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (imp.use_cuda && nel >= 32768LL) {
+                        gpu_ok = amp_polish_cuda_sqr_bwd(xv->data(), g_out.data(), nel, gx.data());
+                    }
+#endif
+                    if (!gpu_ok) {
+                        parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                            for (int64_t i = i0; i < i1; ++i) gx[(size_t) i] = g_out[(size_t) i] * 2.0f * (*xv)[(size_t) i];
+                        });
+                    }
                     accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
                     op_handled = true;
                 } else if (nd.src[0]) {
@@ -2789,17 +2799,25 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             int64_t pn[4] = {};
                             const auto * pv = imp.get_val(rnd.src[0], pn);
                             if (pv && (int64_t) pv->size() == nel) {
-                                std::vector<float> gx((size_t) nel);
-                                parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
-                                    for (int64_t i = i0; i < i1; ++i) {
-                                        const float r = std::max(0.0f, (*pv)[(size_t) i]);
-                                        gx[(size_t) i] = g_out[(size_t) i] * 2.0f * r;
-                                    }
-                                });
+                                std::vector<float> gx = elem_arena.acquire((size_t) nel);
+                                bool gpu_ok = false;
+#ifdef GGML_USE_CUDA
+                                if (imp.use_cuda && nel >= 32768LL) {
+                                    gpu_ok = amp_polish_cuda_relu2_bwd(pv->data(), g_out.data(), nel, gx.data());
+                                }
+#endif
+                                if (!gpu_ok) {
+                                    parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
+                                        for (int64_t i = i0; i < i1; ++i) {
+                                            const float r = std::max(0.0f, (*pv)[(size_t) i]);
+                                            gx[(size_t) i] = g_out[(size_t) i] * 2.0f * r;
+                                        }
+                                    });
+                                }
                                 accum_move_or_add(grads, nd.src[0], nd.src[0]->ne, std::move(gx), imp.n_threads);
                                 op_handled = true;
                             } else if (nd.has_val && (int64_t) nd.val_f32.size() == nel) {
-                                std::vector<float> gx((size_t) nel);
+                                std::vector<float> gx = elem_arena.acquire((size_t) nel);
                                 parallel_for_range(imp.n_threads, nel, 262144LL, [&](int64_t i0, int64_t i1) {
                                     for (int64_t i = i0; i < i1; ++i) {
                                         const float z = nd.val_f32[(size_t) i];
@@ -2905,11 +2923,14 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const auto * gv = imp.get_val(g_t, gn);
                     const auto * uv = imp.get_val(u_t, un);
                     if (gv && uv && (int64_t) gv->size() == nel && (int64_t) uv->size() == nel) {
-                        std::vector<float> gg((size_t) nel), gu((size_t) nel);
+                        std::vector<float> gg = elem_arena.acquire((size_t) nel);
+                        std::vector<float> gu = elem_arena.acquire((size_t) nel);
                         bool gpu_ok = false;
 #ifdef GGML_USE_CUDA
                         if (imp.use_cuda && nel >= 262144LL) {
                             gpu_ok = amp_yaqa_cuda_glu_split_bwd(gv->data(), uv->data(), g_out.data(), nel, (int) gop, gg.data(), gu.data(), glu_alpha, glu_limit);
+                        } else if (imp.use_cuda && nel >= 32768LL) {
+                            gpu_ok = amp_polish_cuda_glu_bwd((int) gop, gv->data(), uv->data(), g_out.data(), nel, glu_alpha, glu_limit, gg.data(), gu.data());
                         }
 #endif
                         if (!gpu_ok) {
@@ -4693,6 +4714,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 return false;
             }
         }
+        elem_arena.release(std::move(g_out));
     }
 
     // A transformed norm (e.g. SCALE before MUL) reaches its leaf through the ordinary VJP instead of the direct MUL hook.

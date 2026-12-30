@@ -38,6 +38,7 @@ if (GGML_CUDA)
     list(APPEND AMP_QUANT_CORE_SRCS
         amp_cal_cuda.cu
         amp_yaqa_cuda.cu
+        amp_polish_elem_cuda.cu
         amp_aif175_cuda.cu
         s4g64_gptq_cuda.cu
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/ai4_v3_encode.cu
