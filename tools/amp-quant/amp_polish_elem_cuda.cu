@@ -13,33 +13,6 @@ namespace amp {
 
 namespace {
 
-static inline float cpu_silu_f(float x) {
-    const float xc = std::clamp(x, -40.0f, 40.0f);
-    return x / (1.0f + std::exp(-xc));
-}
-
-static inline float cpu_silu_d(float x) {
-    const float xc = std::clamp(x, -40.0f, 40.0f);
-    const float s = 1.0f / (1.0f + std::exp(-xc));
-    return s * (1.0f + x * (1.0f - s));
-}
-
-static inline float cpu_gelu_f(float x) {
-    constexpr float k = 0.79788456080286535588f;
-    const float x3 = x * x * x;
-    const float inner = std::clamp(k * (x + 0.044715f * x3), -20.0f, 20.0f);
-    return 0.5f * x * (1.0f + std::tanh(inner));
-}
-
-static inline float cpu_gelu_d(float x) {
-    constexpr float k = 0.79788456080286535588f;
-    const float x2 = x * x;
-    const float inner = std::clamp(k * (x + 0.044715f * x * x2), -20.0f, 20.0f);
-    const float th = std::tanh(inner);
-    const float d_inner = k * (1.0f + 3.0f * 0.044715f * x2);
-    return 0.5f * (1.0f + th) + 0.5f * x * (1.0f - th * th) * d_inner;
-}
-
 static __device__ __forceinline__ float dev_clamp(float x, float lo, float hi) {
     return fminf(hi, fmaxf(lo, x));
 }
