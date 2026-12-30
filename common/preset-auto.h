@@ -17,8 +17,9 @@ std::string common_card_preset_auto_pick(const std::string & family, size_t gpu_
 
 // The config.ini option (long name) that --preset auto's `card` would set differently; "" = none, and the preset goes
 // with the config.ini. `config` holds the values the config.ini sets and nothing later overrides, under every name of
-// their option. Every option a preset sets counts, unless it is host, port, sampling or log; so does a placement or
+// their option. Every option a preset sets counts, unless it is host, port, sampling, log or threads; so does a placement or
 // memory option the preset leaves at its default. A value equal to the preset's (or to that default) is no conflict.
+bool common_card_preset_config_harmless(const std::string & name); // host, port, sampling, log, threads, parallel
 std::string common_card_preset_config_conflict(const struct common_card_preset & card, bool headless,
         const std::map<std::string, std::string> & config);
 

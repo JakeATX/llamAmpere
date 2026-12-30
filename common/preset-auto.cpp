@@ -23,6 +23,13 @@ void common_card_preset_test_gpus(const std::vector<size_t> & mib) {
     test_gpu_mib() = mib;
 }
 
+bool common_card_preset_config_harmless(const std::string & name) {
+    static const char * const names[] = {"--host", "--port", "--temp", "--top-k", "--top-p", "--min-p", "--verbose",
+        "--verbosity", "--threads",
+        "--parallel"}; // handled as -np
+    return name.compare(0, 6, "--log-") == 0 || std::find(std::begin(names), std::end(names), name) != std::end(names);
+}
+
 std::string common_card_preset_config_conflict(const common_card_preset & card, bool headless,
         const std::map<std::string, std::string> & config) {
     auto canon = [](const std::string & name, std::string v) { // one spelling for one effective value
@@ -35,13 +42,6 @@ std::string common_card_preset_config_conflict(const common_card_preset & card, 
             v = "99"; // every layer
         }
         return v;
-    };
-    auto harmless = [](const std::string & name) {
-        static const char * const names[] = {"--host", "--port", "--temp", "--top-k", "--top-p", "--min-p", "--verbose",
-            "--verbosity",
-            "--parallel"}; // handled as -np
-        return name.compare(0, 6, "--log-") == 0 ||
-                std::find(std::begin(names), std::end(names), name) != std::end(names);
     };
     std::map<std::string, std::string> wanted = { // placement and memory options at their defaults
         {"--kv-offload", "1"}, {"--n-cpu-moe", "0"}, {"--cpu-moe", "0"}, {"--fit", "on"}, {"--moe-cache", "auto"},
@@ -57,7 +57,7 @@ std::string common_card_preset_config_conflict(const common_card_preset & card, 
     wanted["--fit-target"] = std::to_string(headless ? card.fit_margin_headless_mib : card.fit_margin_mib);
     for (const auto & kv : wanted) {
         auto found = config.find(kv.first);
-        if (found != config.end() && !harmless(kv.first) && canon(kv.first, found->second) != canon(kv.first, kv.second)) {
+        if (found != config.end() && !common_card_preset_config_harmless(kv.first) && canon(kv.first, found->second) != canon(kv.first, kv.second)) {
             return kv.first;
         }
     }

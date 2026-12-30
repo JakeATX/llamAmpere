@@ -1184,13 +1184,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             params.card_preset_auto_none = true;
         } else {
             LOG_INF("--preset auto: %s (%s)\n", card_name.c_str(), why.c_str());
-            // what a config.ini sets wins over the chosen preset, as the command line and the environment do
-            for (const auto & key : sys_flags.keys) {
-                auto found = arg_to_options.find(key);
-                if (found != arg_to_options.end()) {
-                    explicit_options.insert(found->second.first);
-                }
-            }
         }
         if (auto_headless && !card_name.empty()) {
             card_name += "-headless";
@@ -1235,6 +1228,24 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             params.card_preset.clear();
             params.card_preset_auto_none = true;
             params.card_preset_from_auto = false;
+        } else {
+            // What the preset sets and config.ini repeats is left to the preset: marked as the user's own it would turn
+            // off the preset's own handling (context that may shrink, its margin rule, its sparse attention). Every
+            // other config.ini value, and host, port, sampling, log, threads and parallel, wins as usual.
+            for (const auto & kv : config) {
+                const auto * opt = arg_to_options.at(kv.first).first;
+                const bool preset_sets = opt == arg_to_options.at("--fit-target").first || std::any_of(card.options.begin(),
+                        card.options.end(), [&](const auto & o) { return arg_to_options.at(o.first).first == opt; });
+                bool harmless = false;
+                for (const auto & names : {opt->args, opt->args_neg}) {
+                    for (const char * arg : names) {
+                        harmless = harmless || common_card_preset_config_harmless(arg);
+                    }
+                }
+                if (!preset_sets || harmless) {
+                    explicit_options.insert(opt);
+                }
+            }
         }
     }
     if (!card_name.empty()) {

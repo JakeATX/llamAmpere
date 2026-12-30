@@ -222,7 +222,7 @@ static void test_preset_config_conflict(void) {
             for (const auto & kv : card.options) {
                 const std::string same = kv.second.empty() ? "true" : kv.second;
                 const bool exempt = kv.first == "--temp" || kv.first == "--top-k" || kv.first == "--top-p" ||
-                        kv.first == "--min-p" || kv.first == "--parallel" || kv.first == "--host" || kv.first == "--port";
+                        kv.first == "--min-p" || kv.first == "--threads" || kv.first == "--parallel" || kv.first == "--host" || kv.first == "--port";
                 std::map<std::string, std::string> config = {{kv.first, same}};
                 assert(common_card_preset_config_conflict(card, headless, config).empty());
                 config[kv.first] = kv.second.empty() ? "false" : kv.first == "--gpu-layers" ? std::string("10") : same + "7";
@@ -282,6 +282,26 @@ static void test_preset_auto_config(void) {
             assert(ini.card_preset == "10ink");
         });
     }
+    unsetenv("LLAMA_ARG_THREADS"); // left by a case above
+    common_params t3;
+    assert(test_parse_server({"-m", model, "--preset", "auto", "-t", "3"}, t3));
+    printf("preset-auto | threads: plain %d, -t 3 %d\n", plain.cpuparams.n_threads, t3.cpuparams.n_threads);
+    fflush(stdout);
+    // a config.ini that repeats the preset's own values leaves the preset's handling on: context that may shrink, its
+    // margin rule, its KV defaults
+    test_with_config(dir, "ctx-size = 262144\ncache-type-k = sjkvarn4\ncache-type-v = sjkvarn4\nfit-target = 1024\n"
+            "ubatch-size = 1024\nthreads = 3\n", [&]() {
+        common_params ini;
+        assert(test_parse_server({"-m", model, "--preset", "auto"}, ini));
+        printf("preset-auto | repeat: card %s threads %d ctx %d kv %d fit %d ub %d\n", ini.card_preset.c_str(), ini.cpuparams.n_threads,
+                ini.card_preset_ctx_default, ini.card_preset_kv_default, ini.card_preset_fit_target, ini.n_ubatch_auto);
+        fflush(stdout);
+        assert(ini.card_preset == "10ink" && ini.cpuparams.n_threads == 3);
+        assert(ini.card_preset_ctx_default == plain.card_preset_ctx_default && ini.card_preset_ctx_default);
+        assert(ini.card_preset_kv_default == plain.card_preset_kv_default && ini.card_preset_kv_default);
+        assert(ini.card_preset_fit_target == plain.card_preset_fit_target && ini.card_preset_fit_target);
+        assert(ini.n_ubatch_auto == plain.n_ubatch_auto);
+    });
     // the command line wins over the config.ini, and keeps the preset as before
     test_with_config(dir, "ctx-size = 32768\n", [&]() {
         common_params ini;
