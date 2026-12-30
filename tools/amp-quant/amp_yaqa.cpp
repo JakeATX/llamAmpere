@@ -2321,7 +2321,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         auto git = grads.find(nd.ptr);
         if (git == grads.end() || git->second.empty()) continue;
 
-        const std::vector<float> g_out = std::move(git->second);
+        std::vector<float> g_out = std::move(git->second);
         grads.erase(git);
 
         const int64_t nel = nd.ne[0] * nd.ne[1] * nd.ne[2] * nd.ne[3];
