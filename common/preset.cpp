@@ -314,7 +314,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // Muse Glimmer 1.5 30B, the commands of the published model cards. No cache type here: the engine default is
         // SJ-KVaRN 4/4 on the global layers. No slot count: -np is the user's. A card of another size has no preset.
         common_card_preset glim24 {
-            "24glim", "2026-12-29.1", "published 24 GB command; not yet run as a preset", "", {
+            "24glim", "2026-12-29.1", "published 24 GB command", "", {
                 {"--ctx-size", "131072"}, {"--gpu-layers", "99"}, {"--kv-tier", "auto"},
                 {"--model-draft", "@model/dflash-Muse-Glimmer-1.5-30B-ATX-2.0bpw.gguf"}
             }, {}
@@ -322,7 +322,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
         // 250,112 and not the 262,144 of the model card. The LSA map is used when its file is beside the model
         // (common_card_preset_apply_env); no drafter.
         common_card_preset glim10 {
-            "10glim", "2026-12-29.1", "published 10 GB command at 250,112; not yet run as a preset", "", {
+            "10glim", "2026-12-29.1", "published 10 GB command at 250,112", "", {
                 {"--ctx-size", "250112"}, {"--gpu-layers", "99"}, {"--kv-tier", "auto"}
             }, {
                 {"LLAMA_LSA_MODE", "lsa"}, {"LLAMA_LSA_MAP", "@model/lsa-muse-glimmer-1.5-pca64.gguf"},
