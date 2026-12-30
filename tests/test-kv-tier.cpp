@@ -4442,7 +4442,8 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
                 /*floor_cells=*/8192, /*lsa_active=*/false, /*window_cells=*/4864,
                 llama_kv_tier_ceiling_kind::auto_soft));
         int64_t room = 0;
-        rt.set_draft_room([&](ggml_backend_device * dev) { return dev == p.dev ? room : 0; });
+        int64_t seen_late = -1;
+        rt.set_draft_room([&](ggml_backend_device * dev, bool late) { seen_late = late; return dev == p.dev ? room : 0; });
         rt.set_test_overrides(0, 8192, 48 * GiB, /*ceiling_explicit=*/false, /*free_vram_override=*/3000 * MiB);
         CHECK(rt.evaluate(int64_t(n_records) * 128, 16384, 128, 128, 1, 8192, 128, 4864));
         CHECK(rt.ensure_groups(192));
@@ -4456,6 +4457,7 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
         CHECK(rt.any_hybrid());
         CHECK(rt.get_entries()[0].baseline_free == 3000 * MiB);
         CHECK(!rt.get_entries()[0].draft_room_off);
+        CHECK(seen_late == int64_t(rt.late_cutover_on(rt.get_entries()[0])));
         CHECK(rt.reset(128));
     }
 
@@ -4502,6 +4504,23 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
 // with the late policy. Each check states the decision the late policy takes.
 static void test_late_cutover_policy() {
     printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step and the move fit above the reserve\n");
+    {   // the hot part of a late move gives back at least 128 MiB in whole 2 MiB pages of each layer, never below the minimum
+        constexpr size_t page = size_t(2) << 20;
+        for (const uint32_t n_layers : { 1u, 13u, 16u, 48u, 61u }) {
+            for (const size_t unit : { size_t(2) * 4384, size_t(4) * 4384, size_t(24064) }) {
+                for (const uint32_t target : { 1u, 700u, 5734u, 60000u }) {
+                    const auto     held = [&](uint32_t u) { return (size_t(u) * unit + page - 1) / page * page * n_layers; };
+                    const uint32_t cut  = llama_kv_tier_late_trim(target, 0, unit, n_layers);
+                    CHECK(cut == 0 || held(target) - held(cut) >= size_t(LLAMA_KV_TIER_LATE_BEHIND_BYTES));
+                    CHECK(cut == 0 || held(target) - held(cut) < size_t(LLAMA_KV_TIER_LATE_BEHIND_BYTES) + page * n_layers);
+                    CHECK(llama_kv_tier_late_trim(target, target, unit, n_layers) == target);
+                    CHECK(llama_kv_tier_late_trim(target, target / 2, unit, n_layers) >= target / 2);
+                }
+            }
+        }
+        CHECK(llama_kv_tier_late_trim(5734, 100, 0, 48) == 5734);
+        CHECK(llama_kv_tier_late_trim(5734, 100, 8768, 0) == 5734);
+    }
     auto late = [](int64_t total_mib, int64_t free_mib, int64_t kv_tokens, bool headless = false) {
         auto in = make_base_in(total_mib, free_mib, kv_tokens, headless);
         in.late_cutover = true;
@@ -4747,13 +4766,18 @@ static void test_late_cutover_policy() {
                 in.free_vram_bytes          = reserve + room - mapped * rec_bytes;
                 in.next_vmm_growth_bytes    = 32 * rec_bytes;
                 in.cutover_peak_extra_bytes = peak(mapped + 32);
-                in.late_peak_bytes          = peak(std::min(records, mapped + 32 + 64));
+                in.late_peak_bytes          = peak(
+                        llama_kv_tier_late_ahead(uint32_t(mapped + 32), uint32_t(mapped), uint32_t(records)));
                 in.fixed_meta_bytes_total   = in.cutover_peak_extra_bytes;
                 auto out = llama_kv_tier_step(in);
                 if (late_on) {
                     CHECK(in.free_vram_bytes - in.next_vmm_growth_bytes >= reserve || out.action != LLAMA_KV_TIER_ACT_NONE);
                 }
                 if (out.action == LLAMA_KV_TIER_ACT_NONE) {
+                    if (late_on) { // a saved chat of 256 records (32,768 cells) restored behind this step: the move has room
+                        const int64_t rest = in.free_vram_bytes - in.next_vmm_growth_bytes;
+                        CHECK(rest - peak(std::min(records, mapped + 32 + 256)) >= reserve);
+                    }
                     continue;
                 }
                 CHECK(out.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER);
@@ -4773,7 +4797,7 @@ static void test_late_cutover_policy() {
                 (long long) (reserve / MiB), (long long) moved_at[0], (long long) moved_at[1],
                 (long long) (room / rec_bytes));
         CHECK(moved_at[1] > moved_at[0]);
-        CHECK((moved_at[1] + 32 + 256) * (rec_bytes + meta_rec) + (32 + 64) * rec_bytes + 40 * MiB > room);
+        CHECK((moved_at[1] + 32) * rec_bytes + (moved_at[1] + 32 + 512) * meta_rec + 40 * MiB > room);
     }
     // the rest of the cache fits above the reserve, the move would not: nothing moves
     {

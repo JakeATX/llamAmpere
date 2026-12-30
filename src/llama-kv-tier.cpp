@@ -86,8 +86,7 @@ static int64_t kv_tier_late_peak(kv_tier_estimate_bytes_fn est_fn, ggml_backend_
     const int64_t total_u    = int64_t(total_records) * std::max<int64_t>(1, int64_t(spec.record_cells) / unit_cells);
     const int64_t read_u     = std::min(total_u, (min_cells + unit_cells - 1) / unit_cells);
     const int64_t stage_u    = std::min({ (read_u + 3) / 4, total_u - read_u, llama_kv_tier_step_in{}.stage_max_units });
-    const uint32_t step      = std::max<uint32_t>(64u, need > mapped_groups ? need - mapped_groups : 0u);
-    const uint32_t ahead     = uint32_t(std::min<uint64_t>(uint64_t(need) + step, total_records));
+    const uint32_t ahead     = llama_kv_tier_late_ahead(need, mapped_groups, total_records);
     llama_kv_tier_budget_est est{};
     if (!est_fn || !est_fn(buf, 1u, uint32_t(std::max<int64_t>(0, stage_u)), ahead, &est)) {
         return 0;
@@ -1168,7 +1167,8 @@ bool llama_kv_tier_runtime::evaluate(
         // Memory the draft model's prompt buffer takes after this call: the move to host memory and the size of the hot part
         // are planned without it, or the next prompt finds no room for that buffer.
         const int64_t dfree_all = int64_t(dfree);
-        const int64_t draft_room = e.draft_room_off || !draft_room_fn ? 0 : std::max<int64_t>(0, std::min(draft_room_fn(e.dev), dfree_all));
+        const int64_t draft_room = e.draft_room_off || !draft_room_fn ? 0 :
+                std::max<int64_t>(0, std::min(draft_room_fn(e.dev, late_cutover_on(e)), dfree_all));
         const int64_t kv_cap_now = kv_size_cells > 0
                 ? kv_size_cells
                 : (int64_t(e.total_records) * int64_t(std::max<uint32_t>(1u, e.spec.record_cells)));
@@ -1412,6 +1412,14 @@ bool llama_kv_tier_runtime::evaluate(
                                     est_fn(e.buf, dec.target_hot_units, 0u, clamped_need, est_out);
                                 },
                                 peak_borrow);
+                        if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER && late_cutover_on(e) && !dec.floor_clamped) {
+                            const int64_t u_cells = std::max<int64_t>(1, e.spec.unit_cells);
+                            const int64_t kv_c    = kv_size_cells > 0 ? kv_size_cells : int64_t(e.total_records) * int64_t(e.spec.record_cells);
+                            const int64_t min_c   = llama_kv_tier_sat_min_cells(entry_floor_cells, sinks_cells, entry_window_cells, kv_c);
+                            dec.target_hot_units  = llama_kv_tier_late_trim(dec.target_hot_units, uint32_t((min_c + u_cells - 1) / u_cells),
+                                    size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes), e.n_layers);
+                            dec.target_hot_cells  = int64_t(dec.target_hot_units) * u_cells;
+                        }
                     }
                 }
             }
@@ -1904,6 +1912,10 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
 bool llama_kv_tier_runtime::late_cutover_on(const entry & e) const {
     const int mode = late_cutover_test_ >= 0 ? late_cutover_test_ : llama_kv_tier_cfg().late_cutover;
     return mode >= 2 || (mode == 1 && !e.lsa_active && !e.has_hot_ceiling);
+}
+
+bool llama_kv_tier_runtime::late_cutover_any() const {
+    return std::any_of(entries.begin(), entries.end(), [this](const entry & e) { return late_cutover_on(e); });
 }
 
 void llama_kv_tier_runtime::set_test_overrides(

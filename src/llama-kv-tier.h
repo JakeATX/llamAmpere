@@ -1651,6 +1651,30 @@ static inline llama_kv_tier_step_out llama_kv_tier_step(const llama_kv_tier_step
     return out;
 }
 
+// The records the late cutover plans the move for: the batch's need and a growth after it, as large as this one and at least
+// 256 records (32,768 cells), so that a much larger step than the last one (a saved chat that is restored) still finds room
+// for the move. It costs the cache one more step of record metadata, which grows by 256 records.
+static inline uint32_t llama_kv_tier_late_ahead(uint32_t need, uint32_t mapped, uint32_t total_records) {
+    const uint32_t step = std::max<uint32_t>(256u, need > mapped ? need - mapped : 0u);
+    return uint32_t(std::min<uint64_t>(uint64_t(need) + step, total_records));
+}
+
+// What comes onto the card behind a late move (the launches for a cache in two places, their buffers, the pool that was
+// trimmed for the last prompt batch) was up to 92 MiB on a 24 GB card. The late move ends right at the reserve, so its hot
+// part gives this many bytes back in whole pages of each layer, never below min_units.
+static constexpr int64_t LLAMA_KV_TIER_LATE_BEHIND_BYTES = 128ll << 20;
+
+static inline uint32_t llama_kv_tier_late_trim(uint32_t target_units, uint32_t min_units, size_t unit_bytes, uint32_t n_layers) {
+    constexpr size_t page = size_t(2) << 20;
+    if (unit_bytes == 0 || n_layers == 0 || target_units <= min_units) {
+        return target_units;
+    }
+    const size_t pages = (size_t(target_units) * unit_bytes + page - 1) / page;
+    const size_t less  = (size_t(LLAMA_KV_TIER_LATE_BEHIND_BYTES) / page + n_layers - 1) / n_layers;
+    const size_t left  = pages > less ? (pages - less) * page / unit_bytes : 0;
+    return std::max(min_units, uint32_t(std::min<size_t>(left, target_units)));
+}
+
 // Final Pass-2 cutover admission check (M3-R3): verifies transient cutover peak fits inside live VRAM headroom
 // (trimming staging first via reest_no_stage if possible), then re-validates final mirror-inclusive pinned host RAM
 // against the 5 GiB host floor.
@@ -2149,7 +2173,7 @@ public:
 
     // Returns the bytes on a device that the draft model's prompt buffer needs beyond what is allocated now.
     // evaluate() plans the move to host memory without them.
-    void set_draft_room(std::function<int64_t(ggml_backend_device *)> fn) { draft_room_fn = std::move(fn); }
+    void set_draft_room(std::function<int64_t(ggml_backend_device *, bool late)> fn) { draft_room_fn = std::move(fn); }
 
     // B2: Called at ubatch boundaries (prepare / update) outside graph capture.
     // Returns false if physical backing for `groups_needed` could NOT be secured (caller must reject ubatch!).
@@ -2181,6 +2205,7 @@ public:
     void set_test_late_cutover(int v) { late_cutover_test_ = v; }
     // 1: caches whose cells are all read (no LSA or QSA layers, no hot ceiling); 2: every cache.
     bool late_cutover_on(const entry & e) const;
+    bool late_cutover_any() const; // one cache at least moves late
 
     // GH #237: Last batch rejection reason recorded by evaluate() / ensure_groups() (cleared at each call).
     void                      clear_last_reject() { last_reject_code_ = LLAMA_KV_TIER_REJECT_NONE; last_reject_msg_.clear(); }
@@ -2203,7 +2228,7 @@ private:
     }
 
     std::vector<entry>        entries;
-    std::function<int64_t(ggml_backend_device *)> draft_room_fn;
+    std::function<int64_t(ggml_backend_device *, bool)> draft_room_fn; // late: for layers that move late (late_cutover_on)
     int64_t                   host_avail_override_ = INT64_MIN;
     int64_t                   free_vram_override_  = INT64_MIN;
     int                       late_cutover_test_   = -1;

@@ -781,6 +781,12 @@ static bool llama_ctx_no_lsa(const llama_model & model, const llama_context_para
     return params.no_lsa || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_EAGLE3;
 }
 
+// LLAMA_KV_TIER_DRAFT_ROOM, < 0: not set, then together with the late move, which leaves nothing above the reserve that this buffer could take
+static int draft_room_env() {
+    static const int env = [] { const char * e = getenv("LLAMA_KV_TIER_DRAFT_ROOM"); return e && *e ? int(atoi(e) != 0) : -1; }();
+    return env;
+}
+
 llama_context::llama_context(const llama_model & model, llama_context_params params) :
     model(model),
     cparams(),
@@ -3864,7 +3870,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (compute_peer) {
         compute_peer->compute_peer = this;
         if (auto * kv = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? llama_sj_kvarn_cache(compute_peer->memory.get()) : nullptr) {
-            kv->kv_tier_set_draft_room([target = compute_peer](ggml_backend_dev_t dev) { return target->draft_room(dev); });
+            kv->kv_tier_set_draft_room([target = compute_peer](ggml_backend_dev_t dev, bool late) {
+                return late || draft_room_env() > 0 ? target->draft_room(dev) : 0;
+            });
         }
         if (!model.no_alloc() && !hparams.vocab_only) {
             vram_ledger_attach_peer(compute_peer);
@@ -7111,7 +7119,9 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
 bool llama_context::draft_buffer(ggml_backend_dev_t dev, size_t & need, size_t & held) const {
     need = held = 0;
     const llama_context * dft = compute_peer;
-    static const bool on = [] { const char * e = getenv("LLAMA_KV_TIER_DRAFT_ROOM"); return e && atoi(e) != 0; }();
+    const int env = draft_room_env();
+    const auto * kv = env < 0 && dft ? llama_sj_kvarn_cache(memory.get()) : nullptr;
+    const bool   on = env < 0 ? kv != nullptr && kv->kv_tier_late() : env != 0;
     // with an expert cache the prompt buffers take their memory from it
     if (!on || !dft || dft->cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || dft->draft_pp_bytes.empty() || !dft->sched || !sched ||
             moe_cache || sched_cache_mode != 0) {
