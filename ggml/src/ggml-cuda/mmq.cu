@@ -687,8 +687,8 @@ static void ggml_cuda_mul_mat_q_impl(
     }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
         src1_scale.alloc(ne12*n_expert_used + J_best-1); // Needs to be padded for unconditional memory access.
     }

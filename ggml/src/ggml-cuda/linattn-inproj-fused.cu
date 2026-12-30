@@ -602,8 +602,14 @@ static __device__ __forceinline__ uint32_t linattn_ld_na_ef_u32(const uint32_t *
 
 static __device__ __forceinline__ void linattn_cp_async16_ef(void * smem, const void * gmem, uint64_t pol) {
     const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(dst), "l"(gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  :: "r"(dst), "l"(gmem), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ uint32_t linattn_apply_sign_4x_s8(uint32_t p0123, uint32_t bits26) {

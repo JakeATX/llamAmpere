@@ -40,8 +40,14 @@ static __device__ __forceinline__ uint64_t vf_l2_evict_first() {
 
 static __device__ __forceinline__ void vf_cp16(uint32_t dst_s, const void * src, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(dst_s), "l"(src) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(dst_s), "l"(src), "l"(policy) : "memory");
+#endif
 #else
     GGML_UNUSED_VARS(dst_s, src, policy);
     __trap();

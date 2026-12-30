@@ -71,8 +71,14 @@ static __device__ __forceinline__ uint64_t l2_evict_first() {
 
 static __device__ __forceinline__ void cp_async16_ef(uint32_t smem_off, const void * gptr, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(smem_off), "l"(gptr) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  :: "r"(smem_off), "l"(gptr), "l"(pol) : "memory");
+#endif
 #else
     (void) smem_off; (void) gptr; (void) pol;
 #endif

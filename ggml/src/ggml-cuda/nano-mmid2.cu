@@ -166,8 +166,14 @@ static __device__ __forceinline__ uint64_t nano_l2_evict_first() {
 }
 
 static __device__ __forceinline__ void nano_cp_async_cg16_ef(uint32_t sm_addr, const void * src_gmem, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(sm_addr), "l"(src_gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void nano_cp_async_commit() {

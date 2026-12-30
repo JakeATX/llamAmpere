@@ -128,7 +128,12 @@ static __device__ __forceinline__ uint64_t ggml_cuda_l2_policy_evict_first() {
 static __device__ __forceinline__ void ggml_cuda_cp_async16_policy(void * smem, const void * gmem, uint64_t pol) {
 #ifdef GGML_CUDA_L2_HINTS_DEVICE
     const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem));
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" :: "r"(dst), "l"(gmem), "l"(pol));
+#endif
 #else
     (void) smem; (void) gmem; (void) pol;
 #endif
