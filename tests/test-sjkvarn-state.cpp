@@ -59,6 +59,11 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+static int setenv(const char * name, const char * value, int) { return _putenv_s(name, value); }
+static int unsetenv(const char * name) { return _putenv_s(name, ""); }
+#endif
+
 static const uint32_t n_vocab = 128, n_embd = 512, n_layer = 4;
 
 static std::string g_last_error;
