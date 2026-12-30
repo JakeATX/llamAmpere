@@ -881,6 +881,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     if (!common_speculative_apply_model_default(params)) {
         return 1;
     }
+    if (params.card_preset_today && !common_speculative_apply_model_default(*params.card_preset_today)) {
+        return 1;
+    }
 
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
@@ -1023,6 +1026,10 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
 
     if (!server_prepare_params(params, role_type)) {
         return 1;
+    }
+    // the parameters kept for a preset that does not fit need the same preparation
+    if (params.card_preset_today && !server_prepare_params(*params.card_preset_today, role_type)) {
+        return 1; // a preset is never loaded without the parameters to fall back to
     }
 
     switch (role_type) {

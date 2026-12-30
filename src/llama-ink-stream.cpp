@@ -546,7 +546,7 @@ bool llama_ink_stream::arm() {
     // the clear is a memset on the legacy default stream, which the non-blocking copy and compute streams do not wait
     // for: a read on the per-thread stream orders after it and returns once it is done. Port: LLAMA_INK_STREAM_CLEAR_SYNC=1
     // on, 0 off; unset follows LLAMA_INK_B1 (part of the gated layer-major config), so with INKB1 off arm() is the cand base's
-    static const bool clear_sync = ink_stream_env("LLAMA_INK_STREAM_CLEAR_SYNC", ink_stream_env("LLAMA_INK_B1", 0) != 0 ? 1 : 0) != 0;
+    const bool clear_sync = ink_stream_env("LLAMA_INK_STREAM_CLEAR_SYNC", ink_stream_env("LLAMA_INK_B1", 0) != 0 ? 1 : 0) != 0;
     if (clear_sync) {
         uint8_t b;
         ggml_backend_tensor_get(raw[0], &b, 0, 1);

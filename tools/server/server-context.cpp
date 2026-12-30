@@ -5712,35 +5712,39 @@ private:
         spec_hybrid_ngram_max     = common_speculative_hybrid_ngram_max(&params_base.speculative);
         spec_hybrid_ngram_rs_wide = common_spec_hybrid_ngram_params::rs_wide_enabled();
         server_split_overlap_plan(params_base);
-        const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
-        params_base.n_outputs_max_per_seq = output_limits.per_seq;
-        if (params_base.n_seq_tree > 0) {
-            // UZU-1T: every extra path has the chain's output rows
-            params_base.n_outputs_max = std::min<int32_t>(common_context_n_batch(params_base),
-                    output_limits.per_seq * (1 + params_base.n_seq_tree));
-        }
-        if (spec_tree1seq) {
-            // TREE1SEQ: every tree column is an output row of its slot
-            params_base.n_outputs_max_per_seq = std::max<int32_t>(output_limits.per_seq, tree1seq_cols());
-            params_base.n_outputs_max = std::min<int32_t>(common_context_n_batch(params_base),
-                    std::max<int32_t>(output_limits.total, params_base.n_outputs_max_per_seq * params_base.n_parallel));
-        }
-        if (spec_leaf_on) {
-            // TREELITE-b: reserve output rows for replay check + anchor + draft + leaf up front
-            const int32_t light_out = std::min<int32_t>(common_context_n_batch(params_base),
-                    std::max<int32_t>(output_limits.per_seq, common_spec_tree_light_rows()));
-            params_base.n_outputs_max         = std::max<int32_t>(params_base.n_outputs_max, light_out);
-            params_base.n_outputs_max_per_seq = std::max<int32_t>(params_base.n_outputs_max_per_seq, light_out);
-        }
-        if (spec_q4s_tree) {
-            // Q4S-TREE: reserve output rows for anchor + chain + leaves (up to 3)
-            const int32_t q4s_out = std::min<int32_t>(common_context_n_batch(params_base),
-                    std::min<int32_t>(64, output_limits.per_seq + common_q4s_tree_leaves()));
-            params_base.n_outputs_max_per_seq = std::max<int32_t>(params_base.n_outputs_max_per_seq, q4s_out);
-            params_base.n_outputs_max = std::min<int32_t>(common_context_n_batch(params_base),
-                    std::max<int32_t>(params_base.n_outputs_max, params_base.n_outputs_max_per_seq * params_base.n_parallel));
-        }
+        // also for the parameters kept for a preset that does not load (card_preset_today), from their own values
+        const auto set_output_rows = [&](common_params & p) {
+            const auto output_limits = server_output_limits(p);
+            p.n_outputs_max = output_limits.total;
+            p.n_outputs_max_per_seq = output_limits.per_seq;
+            if (p.n_seq_tree > 0) {
+                // UZU-1T: every extra path has the chain's output rows
+                p.n_outputs_max = std::min<int32_t>(common_context_n_batch(p),
+                        output_limits.per_seq * (1 + p.n_seq_tree));
+            }
+            if (spec_tree1seq) {
+                // TREE1SEQ: every tree column is an output row of its slot
+                p.n_outputs_max_per_seq = std::max<int32_t>(output_limits.per_seq, tree1seq_cols());
+                p.n_outputs_max = std::min<int32_t>(common_context_n_batch(p),
+                        std::max<int32_t>(output_limits.total, p.n_outputs_max_per_seq * p.n_parallel));
+            }
+            if (spec_leaf_on) {
+                // TREELITE-b: reserve output rows for replay check + anchor + draft + leaf up front
+                const int32_t light_out = std::min<int32_t>(common_context_n_batch(p),
+                        std::max<int32_t>(output_limits.per_seq, common_spec_tree_light_rows()));
+                p.n_outputs_max         = std::max<int32_t>(p.n_outputs_max, light_out);
+                p.n_outputs_max_per_seq = std::max<int32_t>(p.n_outputs_max_per_seq, light_out);
+            }
+            if (spec_q4s_tree) {
+                // Q4S-TREE: reserve output rows for anchor + chain + leaves (up to 3)
+                const int32_t q4s_out = std::min<int32_t>(common_context_n_batch(p),
+                        std::min<int32_t>(64, output_limits.per_seq + common_q4s_tree_leaves()));
+                p.n_outputs_max_per_seq = std::max<int32_t>(p.n_outputs_max_per_seq, q4s_out);
+                p.n_outputs_max = std::min<int32_t>(common_context_n_batch(p),
+                        std::max<int32_t>(p.n_outputs_max, p.n_outputs_max_per_seq * p.n_parallel));
+            }
+        };
+        set_output_rows(params_base);
 
         const bool has_mmproj = !params_base.mmproj.path.empty();
         // without this the type of the file stays unknown and the server would start without drafts
@@ -6041,6 +6045,17 @@ private:
 
         const bool had_auto_dflash2 = params_base.speculative.auto_qwen4_dflash2;
         params_base.warmup_ckpt = params_base.n_ctx_checkpoints > 0 && server_ckpt_prefault_turn();
+        if (params_base.card_preset_today) {
+            // what this function has set so far goes into the other parameters as well (a copy: params_load shares them)
+            auto today = std::make_shared<common_params>(*params_base.card_preset_today);
+            set_output_rows(*today);
+            today->load_progress_callback           = params_base.load_progress_callback;
+            today->load_progress_callback_user_data = params_base.load_progress_callback_user_data;
+            today->cb_eval                          = params_base.cb_eval;
+            today->cb_eval_user_data                = params_base.cb_eval_user_data;
+            today->warmup_ckpt = today->n_ctx_checkpoints > 0 && server_ckpt_prefault_turn();
+            params_base.card_preset_today = today;
+        }
         try {
             llama_init = common_init_from_params(params_base);
         } catch (const std::exception & e) {

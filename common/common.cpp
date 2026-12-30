@@ -19,6 +19,7 @@
 #include "spec-defaults.h"
 #include "speculative.h"
 #include "preset.h"
+#include "preset-auto.h"
 #include "unicode.h"
 
 #include <algorithm>
@@ -6912,7 +6913,7 @@ void common_prompt_checkpoint::clear_dft() {
 // fork (NANODEF): the Nano auto default loads the 46 GiB of host experts into anonymous memory so ONEGRAPH can page-lock them. If the context then ends
 // without a ONEGRAPH cache (auto sizing came out below the minimum, a provider/reserve override, ...), that RAM would be held for nothing:
 // free everything and load again with mmap, loudly. One retry, params restored first.
-common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+static common_init_result_ptr common_init_from_params_nano(common_params & params, bool model_only) {
     const common_params saved = params;
     common_init_result_ptr res = common_init_from_params_once(params, model_only, false);
     if (res && res->nano_anon_no_cache) {
@@ -6922,5 +6923,43 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
         params = saved;
         res = common_init_from_params_once(params, model_only, true);
     }
+    return res;
+}
+
+// the fit's own dry run with the preset's values, on copies: true when it keeps the context with the margin
+static bool common_small_moe_fits(const common_params & params) {
+    if (!params.fit_params) {
+        return true;
+    }
+    common_params p = params;
+    common_fit_env_snapshot env;
+    env.save();
+    bool ok = false;
+    try {
+        auto mparams = common_model_params_to_llama(p);
+        auto cparams = common_context_params_to_llama(p);
+        const uint32_t asked = cparams.n_ctx;
+        bool compact_safe = false;
+        common_fit_apply(p, mparams, cparams, &compact_safe, nullptr, nullptr, nullptr, nullptr, nullptr);
+        ok = cparams.n_ctx >= asked;
+    } catch (const std::exception & e) {
+        COM_WRN("%s: %s\n", __func__, e.what());
+    }
+    env.restore();
+    common_fit_set_elastic_keep_mib(common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB"));
+    return ok;
+}
+
+common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+    if (!params.card_preset_today) {
+        return common_init_from_params_nano(params, model_only);
+    }
+    // a preset nobody named (LLAMA_SMALL_CARD_MOE_PRESET, or --preset auto beside a config.ini) may not refuse a start
+    common_init_result_ptr res;
+    common_small_moe_load(params, common_small_moe_fits, [&](common_params & p) {
+        res.reset();
+        res = common_init_from_params_nano(p, model_only);
+        return res && res->model() && (model_only || res->context());
+    });
     return res;
 }

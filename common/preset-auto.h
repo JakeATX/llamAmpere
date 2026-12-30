@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -27,6 +28,8 @@ std::string common_card_preset_config_conflict(const struct common_card_preset &
 void common_card_preset_test_gpus(const std::vector<size_t> & mib);
 
 // What the resolver knows about the launch (filled by common_card_preset_auto; a test fills it by hand).
+struct common_params;
+
 struct common_card_preset_auto_input {
     std::string         model_path;           // for messages only
     std::string         arch;                 // general.architecture ("" = unreadable)
@@ -49,3 +52,27 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
 // --device value ("" = not given). Throws std::invalid_argument as above, and for a model that is not a local file.
 std::string common_card_preset_auto(const std::string & model_path, const std::string & devices, std::string & why,
         bool one_card = false);
+
+// The one place that decides "context against experts on the card" for a start that names no preset.
+// On by default; LLAMA_SMALL_CARD_MOE_PRESET=0 or
+// LLAMA_DEFAULTS=legacy turns it off. Enabled for Inkling 2 Mini on one 8, 10 or
+// 12 GB card only: there a plain start keeps 1,048,576 tokens, has no expert cache and computes the prompt's experts on
+// the CPU. It acts only when the user has set nothing that touches placement or memory, and a start that then fails is
+// loaded again without it, in the same process. "" = no preset for this model and card; never throws.
+std::string common_card_preset_small_moe(const common_card_preset_auto_input & in, std::string & why);
+std::string common_card_preset_small_moe(const std::string & model_path, std::string & why);
+
+// true for an option (by one of its command line names) that cannot touch placement or memory; anything not listed
+// keeps today's start
+bool common_small_moe_harmless(const std::string & arg);
+
+// every variable of the environment, as NAME=value
+std::vector<std::string> common_small_moe_environment();
+// the first LLAMA_* / GGML_* variable of `env` that is no option's own name and may change placement or memory ("" =
+// none): with one set the start stays as it is
+std::string common_small_moe_env_blocker(const std::vector<std::string> & env, const std::vector<std::string> & option_envs);
+
+// Loads with the preset's settings if `fits` says they fit with their margin and `load` succeeds; else frees nothing
+// itself (load() does), takes back the preset's environment, puts params.card_preset_today back and loads that.
+void common_small_moe_load(common_params & params, const std::function<bool(const common_params &)> & fits,
+        const std::function<bool(common_params &)> & load);
