@@ -155,7 +155,7 @@ static std::vector<test_def> all_cases() {
         }
     }
     out.push_back({ "layer", GGML_TYPE_Q4_K, 2048, 2816, -1, false, GGML_TYPE_COUNT, 0, 0, 0, 1, 1, 128 }); // norms without a rotation
-    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         for (int64_t n : { 2, 3, 4, 5, 8 }) {
             out.push_back({ "mv",  t, 3584, 1000, 0, n % 2 == 0, GGML_TYPE_COUNT, 0, 0, 0, n });
             out.push_back({ "mv",  t, n == 3 ? 18944 : 1280, 512, 0, false, GGML_TYPE_COUNT, 0, 0, 0, n });
@@ -364,7 +364,7 @@ static std::vector<test_def> all_cases() {
         }
     }
     // a layer whose output gets a norm, the residual, at times a factor (mask), and the norm and first product of the next one: K, rows of x
-    for (const auto & t : { std::array<int, 4>{ GGML_TYPE_IQ4_XS, 5376, 1, 1 }, { GGML_TYPE_IQ4_XS, 5376, 1, 0 }, { GGML_TYPE_Q4_K, 3584, 1, 0 }, { GGML_TYPE_Q4_K, 5120, 3, 0 }, { GGML_TYPE_Q4_K, 5120, 8, 1 }, { GGML_TYPE_Q6_K, 2304, 1, 1 }, { GGML_TYPE_Q5_K, 1024, 1, 0 },
+    for (const auto & t : { std::array<int, 4>{ GGML_TYPE_IQ4_XS, 5376, 1, 1 }, { GGML_TYPE_IQ4_XS, 5376, 1, 0 }, { GGML_TYPE_IQ4_XS, 5376, 4, 1 }, { GGML_TYPE_IQ4_XS, 5376, 3, 0 }, { GGML_TYPE_Q4_K, 3584, 1, 0 }, { GGML_TYPE_Q4_K, 5120, 3, 0 }, { GGML_TYPE_Q4_K, 5120, 8, 1 }, { GGML_TYPE_Q6_K, 2304, 1, 1 }, { GGML_TYPE_Q5_K, 1024, 1, 0 },
             { GGML_TYPE_Q4_0, 3840, 1, 1 }, { GGML_TYPE_Q8_0, 2560, 1, 0 }, { GGML_TYPE_Q5_K, 8192, 2, 0 }, { GGML_TYPE_IQ4_NL, 6144, 1, 0 }, { GGML_TYPE_Q6_K, 4096, 1, 0 } }) {
         out.push_back({ "post", (ggml_type) t[0], t[1], t[1], 0, false, GGML_TYPE_COUNT, 0, 0, t[3], t[2] });
     }
@@ -428,7 +428,7 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "rows", GGML_TYPE_Q6_K, 1024, 2, GGML_ROPE_TYPE_NORMAL, false, GGML_TYPE_COUNT, hkv, hkv ? 256 : 0, 0, 2, 2, 0, GGML_TYPE_F16 });
     }
     // Q, K and V of 2 to 8 rows in one launch: one type, V in Q6_K, K and V with more rows than Q, rows that do not fill the last block
-    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         for (int64_t cols : { 2, 4, 7, 8 }) {
             out.push_back({ "qkv", t, 2048, 4096, 0, false, GGML_TYPE_COUNT, 512, 0, 0, cols });
             out.push_back({ "qkv", t, cols == 4 ? 12288 : 768, 1000, 0, true, t == GGML_TYPE_Q6_K ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K, 1541, 0, 0, cols });
@@ -714,7 +714,7 @@ static std::vector<test_def> all_cases() {
         out.push_back({ "qkv", GGML_TYPE_Q8_0, t[0], t[1], 0, t[3] != 0, GGML_TYPE_COUNT, t[2], 0, 0, t[4] });
     }
     // gate, up and GLU of several users with the result on the activation, behind its norm: K, rows, GEGLU, users
-    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS }) {
         for (const auto & t : { std::array<int, 4>{ 2816, 2112, 1, 4 }, { 3072, 1024, 0, 2 }, { 2816, 2112, 0, 7 } }) {
             out.push_back({ "glu", type, t[0], t[1], 0, false, GGML_TYPE_COUNT, 1, 0, t[2] ? -1 : 0, t[3] });
         }
@@ -1664,7 +1664,7 @@ static constexpr seen_t SEEN_ATTN_WIDE = (seen_t) 1 << 64, SEEN_ATTN_MLA = (seen
     SEEN_MLA_FRONT_LATE = (seen_t) 1 << 85, SEEN_MLA_BACK_LATE = (seen_t) 1 << 86;
 // products of one activation in a launch that knows nothing of what follows them
 static constexpr seen_t SEEN_ALONE = (seen_t) 1 << 90, SEEN_ALONE_Q8 = (seen_t) 1 << 91,
-    SEEN_MEW = (seen_t) 1 << 92, SEEN_MEW_SUM = (seen_t) 1 << 93;
+    SEEN_MEW = (seen_t) 1 << 92, SEEN_MEW_SUM = (seen_t) 1 << 93, SEEN_MT_IQ4 = (seen_t) 1 << 94, SEEN_MT_IQ4_GLU = (seen_t) 1 << 95, SEEN_MT_IQ4_GROUP = (seen_t) 1 << 96;
 static int64_t users_bit(const int family, const int n) {
     return SEEN_USERS << (family < 3 ? 9*family + n : n == 2 ? 0 : n == 3 ? 1 : 9); // the fourth family: the bits of 0 and 1 users of the others
 }
@@ -1692,7 +1692,7 @@ static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "[AMP_M") || strstr(text, "[AMP_ORDER_Q8]") || strstr(text, "[AMP_ATTN_WIDE]") || strstr(text, "[AMP_ATTN_MLA]") || strstr(text, "[AMP_Q8V]") || strstr(text, "[FATTN_WINDOW]") || strstr(text, "[AMP_HALVES]") || strstr(text, "[AMP_SJP_FUSE]") || strstr(text, "[AMP_FA_FEW]") || strstr(text, "[AMP_FA_REC]") || strstr(text, "[AMP_GATED]") || strstr(text, "[AMP_SJP_WIDE]") || strstr(text, "[AMP_NORM]") || strstr(text, "[AMP_PLE]") || strstr(text, "[AMP_QKV_F32]") || strstr(text, "[AMP_SUM_NORM]") || strstr(text, "[AMP_SJP_ROWS_Q]") || strstr(text, "[AMP_ATTN]") || strstr(text, "[AMP_FA]") || strstr(text, "[AMP_FA_ACT]") || strstr(text, "[AMP_Q8S]") || strstr(text, "[AMP_QKP]") || strstr(text, "[AMP_IDS]") || strstr(text, "[AMP_SJ]") || strstr(text, "[AMP_SJ_WIDE]") || strstr(text, "[AMP_SJ_MANY]") || strstr(text, "[AMP_SJ_MANY_USERS]") || strstr(text, "[AMP_SJ_TIER]") || strstr(text, "[AMP_SJP]") || strstr(text, "[PREFILL_NORM_Q8]") || strstr(text, "[AMP_SJP_ROWS]") || strstr(text, "[FATTN_Q8_")) {
         ++g_engaged;
         g_seen |= (strstr(text, "[AMP_NORM]") && strstr(text, "F16 activation") ? SEEN_NORM_F16 : 0) | (strstr(text, "[AMP_NORM]") && strstr(text, "two halves") ? SEEN_NORM_HALVES : 0) |
-            (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_ME_IQ]") ? SEEN_ME_IQ : 0) | (strstr(text, "[AMP_MEW]") ? strstr(text, "weighted sum") ? SEEN_MEW_SUM : SEEN_MEW : 0) | (strstr(text, "[AMP_MQ8N]") ? strstr(text, "in one launch") ? SEEN_MQ8N_GROUP : SEEN_MQ8N : 0) | (strstr(text, "[AMP_MX_IQ]") ? SEEN_MX_IQ : 0) |
+            (strstr(text, "[AMP_NORM]") && strstr(text, "factor") ? SEEN_NORM_FACTOR : 0) | (strstr(text, "[AMP_MQ8_GROUP]") ? SEEN_MQ8_GROUP : 0) | (strstr(text, "[AMP_ME_IQ]") ? SEEN_ME_IQ : 0) | (strstr(text, "[AMP_MT_IQ4]") ? strstr(text, "GLU") ? SEEN_MT_IQ4_GLU : strstr(text, "group") ? SEEN_MT_IQ4_GROUP : SEEN_MT_IQ4 : 0) | (strstr(text, "[AMP_MEW]") ? strstr(text, "weighted sum") ? SEEN_MEW_SUM : SEEN_MEW : 0) | (strstr(text, "[AMP_MQ8N]") ? strstr(text, "in one launch") ? SEEN_MQ8N_GROUP : SEEN_MQ8N : 0) | (strstr(text, "[AMP_MX_IQ]") ? SEEN_MX_IQ : 0) |
             (strstr(text, "[AMP_ORDER_Q8]") ? SEEN_ORDER_Q8 : 0) | (strstr(text, "[AMP_MT_GLU]") ? SEEN_GLU_ON_X : 0) | (strstr(text, "[AMP_Q8V]") ? strstr(text, "GLU of") ? SEEN_Q8V_GLU : SEEN_Q8V : 0) | (strstr(text, "[AMP_ATTN_MLA]") ? SEEN_ATTN_MLA : 0) | (strstr(text, "in one launch behind the product of the latent K") ? SEEN_MLA_FRONT_LATE : strstr(text, "[AMP_MLA_FRONT] Q and") ? SEEN_MLA_FRONT : 0) | (strstr(text, "[AMP_MLA_BACK] per") ? strstr(text, "behind the generic") ? SEEN_MLA_BACK_LATE : SEEN_MLA_BACK : 0) | (strstr(text, "[AMP_PLE]") ? SEEN_PLE : 0) | (strstr(text, "[AMP_QKV_F32]") ? SEEN_QKV_F32 : 0) | (strstr(text, "[AMP_ATTN_WIDE]") ? strstr(text, "on a q8_0 cache") ? SEEN_ATTN_WIDE_Q8 : SEEN_ATTN_WIDE : (seen_t) 0) | (strstr(text, "[FATTN_WINDOW]") ? SEEN_WINDOW : 0) | (strstr(text, "weighted sum") ? SEEN_EXPERT_SUM : 0) | (strstr(text, "[AMP_SJP_FUSE]") ? strstr(text, "its queries") ? SEEN_SJ_FUSED | SEEN_SJ_PROMPT : SEEN_SJ_FUSED : 0) | (strstr(text, "[AMP_MM_IQ4]") ? SEEN_MM_IQ4 : 0) | (strstr(text, "[AMP_MT_GROUP]") ? SEEN_MT_GROUP : 0) | (strstr(text, "[AMP_FA_REC]") ? SEEN_FA_REC : 0) | (strstr(text, "[AMP_SUM_NORM]") ? SEEN_SUM_NORM : 0) | (strstr(text, "of 33 or more rows") ? SEEN_MTN_WIDE : 0) | (strstr(text, "[AMP_SJP_ROWS_Q]") ? SEEN_SJ_ROWS_Q : 0) | (strstr(text, "[AMP_MTN]") ? strstr(text, "mat-muls") ? SEEN_MTN_GROUP : SEEN_MTN : 0) | (strstr(text, "[AMP_FA_FEW]") ? strstr(text, "on an SJ-KVaRN cache") ? SEEN_FA_FEW_SJ : SEEN_FA_FEW : 0) | (strstr(text, "with rotation and cache write") ? SEEN_ROTATION : 0) |
                   (strstr(text, "[AMP_QKP]") ? SEEN_HEADS : 0) | (strstr(text, "[AMP_IDS]") ? SEEN_EXPERT_MAP : 0) |
                   (strstr(text, "[AMP_HALVES]") ? strstr(text, "prompt") ? SEEN_HALVES_PROMPT : SEEN_HALVES : 0) | (strstr(text, "[AMP_SJ_TIER]") ? SEEN_SJ_TIER : 0) | (strstr(text, "[AMP_SJ_MANY_USERS]") ? SEEN_SJ_USERS : 0) | (strstr(text, "[AMP_ATTN] 9 to 16 query heads") ? SEEN_ATTN16 : 0) | (strstr(text, "[AMP_SJ]") ? SEEN_SJ : 0) | (strstr(text, "[AMP_SJ_WIDE]") ? SEEN_SJ_WIDE : 0) | seen_users(text) | (strstr(text, "[AMP_SJ_MANY]") ? strstr(text, "cache of 128-wide") ? SEEN_SJ_PAIRS : SEEN_SJ_MANY : 0) | (strstr(text, "[AMP_SJP_WIDE] queries") ? SEEN_SJ_ROWS_WIDE_Q : strstr(text, "[AMP_SJP_WIDE] keys and values") ? SEEN_SJ_ROWS_WIDE : 0) | (strstr(text, "[AMP_NORM] norm behind a layer") ? SEEN_NORM_POST : 0) | (strstr(text, "[AMP_GATED]") && strstr(text, "8-bit rows") ? SEEN_GATED : 0) | (strstr(text, "[AMP_SJP]") ? SEEN_SJ_PROMPT : 0) | (strstr(text, "[FATTN_Q8_TC]") ? SEEN_KVQ : 0) | (strstr(text, "[PREFILL_NORM_Q8]") ? SEEN_NORM_Q8 : 0) | (strstr(text, "[AMP_FA_ACT]") ? SEEN_FA_ACT : 0) | (strstr(text, "[AMP_MM_PAIR]") ? SEEN_PAIR : 0) | (strstr(text, "[AMP_MX_PAIR]") ? SEEN_PAIR_MOE : 0) | (strstr(text, "[AMP_SJP_ROWS]") ? strstr(text, ", a prompt") ? SEEN_SJ_ROWS : strstr(text, "keys and values") ? SEEN_SJ_ROWS_FEW : 0 : 0);
@@ -1740,7 +1740,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_MTN", "0", 1);
             setenv("GGML_CUDA_FATTN_Q8_TC", amp, 1);
             // the caller may have set them for the other child
-            for (const char * e : { "GGML_CUDA_AMP_Q8V", "GGML_CUDA_AMP_MEW", "GGML_CUDA_AMP_ME_IQ", "GGML_CUDA_AMP_MQ8N", "GGML_CUDA_AMP_MX_IQ", "GGML_CUDA_AMP_ATTN_MLA", "GGML_CUDA_AMP_ATTN_WIDE", "GGML_CUDA_AMP_MLA_BACK", "GGML_CUDA_AMP_MLA_FRONT", "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_PLE", "GGML_CUDA_AMP_QKV_F32",
+            for (const char * e : { "GGML_CUDA_AMP_Q8V", "GGML_CUDA_AMP_MEW", "GGML_CUDA_AMP_MT_IQ4", "GGML_CUDA_AMP_ME_IQ", "GGML_CUDA_AMP_MQ8N", "GGML_CUDA_AMP_MX_IQ", "GGML_CUDA_AMP_ATTN_MLA", "GGML_CUDA_AMP_ATTN_WIDE", "GGML_CUDA_AMP_MLA_BACK", "GGML_CUDA_AMP_MLA_FRONT", "GGML_CUDA_AMP_NORM", "GGML_CUDA_AMP_PLE", "GGML_CUDA_AMP_QKV_F32",
                     "GGML_CUDA_FATTN_WINDOW", "GGML_CUDA_AMP_RMS", "GGML_CUDA_AMP_MQ8_GROUP", "GGML_CUDA_ROUTER_AHEAD" }) {
                 setenv(e, amp, 1);
             }
@@ -1781,6 +1781,7 @@ static pid_t child(const char * amp, const char * path) {
             setenv("GGML_CUDA_AMP_MQ8N", "3", 0);
             setenv("GGML_CUDA_AMP_ME_IQ", "3", 0);
             setenv("GGML_CUDA_AMP_MEW", "3", 0);
+            setenv("GGML_CUDA_AMP_MT_IQ4", "8", 0);
             setenv("GGML_CUDA_AMP_MX_IQ", "1", 0);
             setenv("GGML_CUDA_AMP_MT_GLU", "3", 0);
         }
@@ -2038,6 +2039,10 @@ int main(int argc, char ** argv) {
     must(SEEN_EXPERT_SUM, "the experts' down projection and their weighted sum did not run in one launch", [](const test_def & c) { return c.kind == "moe" && c.cols <= 8; });
     must(SEEN_ME_IQ, "the selected experts with weights of 2 to 4 bits did not run on the kernels of amp-me-iq.cu", [](const test_def & c) { return c.kind == "moe" && c.cols <= 8 && (c.type == GGML_TYPE_IQ3_S || c.type == GGML_TYPE_IQ4_XS); });
     // which of the two lines comes depends on where the sum lies: over its own weights or ids the down projection stays alone
+    const auto iq4 = [](const test_def & c) { return c.type == GGML_TYPE_IQ4_XS && c.cols >= 2 && c.cols <= 8; };
+    must(SEEN_MT_IQ4, "IQ4_XS weights times 2 to 8 rows did not run on the kernel of amp-mt-iq4.cu", [&](const test_def & c) { return iq4(c) && c.kind == "mv"; });
+    must(SEEN_MT_IQ4_GLU, "gate, up and GLU of IQ4_XS weights and 2 to 8 rows did not run in one launch", [&](const test_def & c) { return iq4(c) && c.kind == "glu"; });
+    must(SEEN_MT_IQ4_GROUP, "Q, K and V in IQ4_XS of 2 to 8 rows did not run in one launch", [&](const test_def & c) { return iq4(c) && c.kind == "qkv"; });
     must(SEEN_MEW | SEEN_MEW_SUM, "the experts of 9 to 32 tokens did not run on the kernels of amp-mew.cu", [](const test_def & c) { return c.kind == "moe" && c.cols >= 9 && c.cols <= 32; });
     must(SEEN_MEW_SUM, "the down projection of 9 to 32 tokens and the weighted sum did not run in one launch", [](const test_def & c) { return c.kind == "moe" && c.cols >= 9 && c.cols <= 32; });
     must(SEEN_MX_IQ, "the experts of a prompt with IQ4_XS or IQ3_S weights did not run on the tile kernels", [](const test_def & c) { return c.kind == "moe" && c.cols >= 1024 && (c.type == GGML_TYPE_IQ3_S || c.type == GGML_TYPE_IQ4_XS); });

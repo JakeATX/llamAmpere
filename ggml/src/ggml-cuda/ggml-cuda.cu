@@ -23105,7 +23105,7 @@ static bool ggml_cuda_amp_attn_reader(ggml_backend_cuda_context & ctx, const ggm
             return false;
         }
         if (ggml_nrows(x) > 1) {
-            fmt = GGML_CUDA_AMP_FMT_K64;
+            fmt = ggml_cuda_amp_mt_fmt(w->type);
             return ggml_cuda_amp_mt_can(ctx.device, w, x) && !ggml_cuda_mmq_few_default(ctx, w, x);
         }
         fmt = ggml_cuda_amp_mv_fmt(w->type, w->ne[0]);
@@ -24302,7 +24302,7 @@ static int ggml_cuda_try_amp_norm(ggml_backend_cuda_context & ctx, ggml_cgraph *
             ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE;
         if (n > 1) {
             if (plain && ggml_cuda_amp_mt_can(ctx.device, w, mul) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
-                fmt = GGML_CUDA_AMP_FMT_K64;
+                fmt = ggml_cuda_amp_mt_fmt(w->type);
             } else if (plain && (ggml_cuda_amp_norm_mode(ctx.device) & 8)) {
                 const bool glu = j + 2 < lg->n_nodes && lg->nodes[j + 1]->op == GGML_OP_MUL_MAT && lg->nodes[j + 1]->src[1] == mul && lg->nodes[j + 2]->op == GGML_OP_GLU;
                 if (ggml_cuda_amp_mq8_can(ctx.device, w, mul, glu) && !ggml_cuda_mmq_few_default(ctx, w, mul)) {
