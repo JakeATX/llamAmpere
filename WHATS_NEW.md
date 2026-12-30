@@ -1,3 +1,14 @@
+# llamAmpere v0.9.6.2
+
+Bug fix for **Muse Glimmer 1.5 30B on two cards** with `-sm tensor`. Without `-sm tensor` nothing changes for you.
+
+- **Glimmer 5.0 bpw with `-sm tensor`:** replies failed with "the model produced non-finite logits", or came out as garbage at temperature 0. One tensor type was cut in the wrong place when the file was split over two cards. Present since `v0.9.5`.
+- **Glimmer INT4-Q4_K with `-sm tensor`:** the server stopped while loading the model. Present since `v0.9.6`.
+- **Files in formats that can't be split by tensor** now stop with a clear message before loading and point to `-sm layer`.
+- **Wrong hint in three messages:** `v0.9.6.1` suggested `--no-mmap`, which the server doesn't accept. The messages now name the right option, `--load-mode none`.
+
+---
+
 # llamAmpere v0.9.6.1
 
 Unified **AmpInteger+** `2.5 / 3.0 / 3.5`-bit `IH4_ALT` codecs (`91.5%` / `91.5%` / `90.9%` of math ceiling, `-29 W` to `-49 W` power headroom), faster on-the-fly integer tensor-core prefill by default (`+4.4%` to `+16.0%` at `N=512`), `35%` long-context (`4,608`-tok) KL-polish default with a loud short-corpus calibration warning, 5 accuracy/server bugfixes (including a server shutdown crash fix), and `--no-mmap` warning cleanup across Linux and Windows.
