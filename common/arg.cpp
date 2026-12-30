@@ -1423,10 +1423,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     parse_cli_args();
 
     // fork: the small-card rule, on by default (LLAMA_SMALL_CARD_MOE_PRESET=0 or LLAMA_DEFAULTS=legacy = off), decided here, with the model file known: see preset-auto.h
-    if (const char * env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET"); !(env && std::string(env) == "0") && !ggml_defaults_legacy() && card_selectors == 0 && !params.card_preset_no_small_moe &&
+    if (const char * env = std::getenv("LLAMA_SMALL_CARD_MOE_PRESET");
+            !(env && (std::string(env) == "0" || std::string(env) == "off" || std::string(env) == "false")) && !ggml_defaults_legacy() && card_selectors == 0 && !params.card_preset_no_small_moe &&
             (ctx_arg.ex == LLAMA_EXAMPLE_SERVER || ctx_arg.ex == LLAMA_EXAMPLE_CLI) && !params.model.path.empty()) {
-        std::string why;
-        const std::string name = common_card_preset_small_moe(params.model.path, why);
         std::string set_by_user; // the first option the user set that touches placement or memory, from any source
         const common_arg * user_ctx = nullptr; // a context size alone goes with the preset, see below
         for (const auto & opt : ctx_arg.options) {
@@ -1456,6 +1455,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             set_by_user = common_small_moe_env_blocker(launch_env, option_envs);
         }
+        // the cards are counted only for a start with nothing of the user's on placement or memory
+        std::string why;
+        const std::string name = set_by_user.empty() ? common_card_preset_small_moe(params.model.path, why) : std::string();
         // a context size at or below the preset's, with nothing else of the kind, is kept exactly; the rest is the preset's
         if (!name.empty() && set_by_user.empty() && user_ctx) {
             int preset_ctx = 0;
@@ -1474,9 +1476,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             card_name = name;
             apply_card();
             params.card_preset_plain_start = true;
-        } else if (!name.empty()) {
-            LOG_INF("small card with experts in RAM: the %s preset matches, but %s is set, so it is not used (--preset %s takes it)\n",
-                    name.c_str(), set_by_user.c_str(), name.c_str());
         }
     }
     const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");

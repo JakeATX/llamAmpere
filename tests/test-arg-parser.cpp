@@ -504,6 +504,13 @@ static void test_small_moe_preset(void) {
     assert(test_parse_server({"-m", model}, by_default));
     assert(by_default.card_preset == "10ink" && by_default.card_preset_plain_start);
     setenv("LLAMA_DEFAULTS", "legacy", 1);
+    for (const char * off_word : {"off", "false"}) {
+        setenv("LLAMA_SMALL_CARD_MOE_PRESET", off_word, 1);
+        common_params by_word;
+        assert(test_parse_server({"-m", model}, by_word));
+        assert(by_word.card_preset.empty() && !by_word.card_preset_plain_start);
+    }
+    unsetenv("LLAMA_SMALL_CARD_MOE_PRESET");
     common_params legacy;
     assert(test_parse_server({"-m", model}, legacy));
     assert(legacy.card_preset.empty() && !legacy.card_preset_plain_start);

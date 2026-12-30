@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <filesystem>
 #include <stdexcept>
@@ -278,6 +279,10 @@ static common_card_preset_auto_input common_card_preset_auto_read(const std::str
     const size_t cap = cap_env && std::atoll(cap_env) > 0 ? (size_t) std::atoll(cap_env) : 0;
     auto add_dev = [&](ggml_backend_dev_t dev) {
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return;
+        }
+        // a preset nobody named is taken for CUDA cards only
+        if (only_arch && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
             return;
         }
         size_t free = 0, total = 0;
