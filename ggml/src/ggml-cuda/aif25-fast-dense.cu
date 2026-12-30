@@ -264,6 +264,7 @@ k_aif25_fast_dense_t1(
             const float  wsc1 = __half2float(__ldg(&sp[g + 8]));
 
             if (issue_next) {
+                fd_warpsync(); // every lane has read the slot that is filled now
                 const uint8_t * pp = st_cp.pay_ptr;
                 fd_cp_async_ca16(sm_cp0 + nxt, pp + lane * 16);
                 if (is_lane8) fd_cp_async_ca16(sm_cp1 + nxt, pp + 512 + lane * 16);
@@ -539,10 +540,15 @@ static bool launch_fast_dense(
     if (total < n_ctas || n_ctas > 65535) {
         return false;
     }
+    // With fewer slabs than CTAs a row gets three or more partial sums, added in the order the CTAs finish: the last bits
+    // would change from run to run. Two parts give the same sum in either order.
+    if (ng < n_ctas) {
+        return false;
+    }
 
     // Engage Stream-K when slab count under-fills or unevenly fills SMs (>8% tail waste).
     const int max_per_sm = (ng + nsm - 1) / nsm;
-    const bool bad_wave  = (ng < n_ctas) || ((int64_t) max_per_sm * nsm * 100 > (int64_t) ng * 108);
+    const bool bad_wave  = ((int64_t) max_per_sm * nsm * 100 > (int64_t) ng * 108);
     if (!bad_wave) {
         return false;
     }

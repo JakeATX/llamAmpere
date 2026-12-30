@@ -2488,7 +2488,7 @@ static void dispatch_dense_slice(
         return;
     }
 
-    if (N >= 1 && N <= 8 &&
+    if (allow_splitk && N >= 1 && N <= 8 &&
             ggml_cuda_aif25_fast_dense_try(ctx, SPAN, W, X_q8, X_ds, Y, M, K, N, stream)) {
         g_aif25v3_fire[(N == 1) ? 0 : 2].fetch_add(1, std::memory_order_relaxed);
         return;
