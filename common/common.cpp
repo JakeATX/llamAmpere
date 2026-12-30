@@ -4308,7 +4308,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // Without a context (-c) the fit would shorten it for the drafter (27B Q5_K_XL, 24 GB, four users: 262,144 -> 56,576 tokens a user), and a
     // prompt that fits today would be refused. To turn it on there too: drop the n_ctx test below
     // LLAMA_FIT_COUNT_GROWTH turns it on as well, for one user too
-    const int  replay_mode  = fr_env ? atoi(fr_env) : ((params.n_ctx > 0 && !ggml_defaults_legacy()) || count_growth) ? 1 : 0;
+    const int  replay_asked = fr_env ? atoi(fr_env) : ((params.n_ctx > 0 && !ggml_defaults_legacy()) || count_growth) ? 1 : 0;
+    // 1 needs one GPU: the fit measures the cells left in host memory (kv_over) on one card only; with more it reads 0 and replay could be
+    // taken with old cells in host memory
+    const int  replay_mode  = replay_asked == 1 && params.split_mode != LLAMA_SPLIT_MODE_NONE && common_fit_active_gpu_count(params) > 1 ? 0 : replay_asked;
     const bool replay_known = (params.n_parallel > 1 || count_growth || replay_mode == 2) && params.split_mode != LLAMA_SPLIT_MODE_TENSOR && params.speculative.need_n_rs_seq() > 0 &&
         !params.gdn_replay_explicit && common_arch_of_model(params.model.path) == "qwen35";
     if (replay_mode == 2 && replay_known && !params.gdn_replay) {
