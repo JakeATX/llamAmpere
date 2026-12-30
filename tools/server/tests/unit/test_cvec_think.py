@@ -40,12 +40,12 @@ def write_vector(path, n_embd):
 def start(tmp_path, monkeypatch):
     monkeypatch.setenv("LLAMA_ARG_DEVICE", "none")
 
-    def run(name, vector=True, think=f"{START}:{DEADLINE}", think_all=False, spec=False, cache_ram=0):
+    def run(name, vector=True, think=f"{START}:{DEADLINE}", think_all=False, spec=False, cache_ram=0, n_ubatch=64):
         server = ServerPreset.tinyllama2()
         server.n_ctx = 4096
         server.n_slots = 2
         server.n_batch = 256
-        server.n_ubatch = 64
+        server.n_ubatch = n_ubatch
         server.n_threads = 2
         server.n_gpu_layer = 0
         server.server_slots = True
@@ -147,7 +147,9 @@ def test_all_requests_and_missing_flag(start):
 
 @pytest.mark.parametrize("cache_ram", [0, 64])
 def test_cached_against_fresh(start, cache_ram):
-    server = start("cache", cache_ram=cache_ram)
+    # a CPU rounds a row differently with the number of rows computed together (also without a vector), and a warm
+    # run cuts the prompt elsewhere than a fresh one: one row at a time, both compute the same
+    server = start("cache", cache_ram=cache_ram, n_ubatch=1)
     think = ids(server, "think now")
     first_steered = 70 + len(think) + START
     prompt = words(70) + think + words(60, 1)
@@ -176,7 +178,9 @@ def test_side_by_side(start):
     with ThreadPoolExecutor(2) as pool:
         got = {s: pool.submit(complete, server, prompt, steer=s, slot=i, cache=False, n=60) for i, s in enumerate((True, False))}
     for s in (True, False):
-        assert close(got[s].result(), want[s])
+        # rows of both slots share a ubatch here, so the CPU rounding differs from a run alone (up to 0.007 without a
+        # vector); the vector on the wrong slot moves log-probabilities by tenths
+        assert close(got[s].result(), want[s], eps=2e-2)
 
 
 def test_drafts_across_the_end_of_the_block(start):
