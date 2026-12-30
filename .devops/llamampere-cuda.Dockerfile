@@ -67,7 +67,7 @@ RUN set -e; \
     mkdir -p /out && \
     cp -P build/bin/llama-server build/bin/llama-cli build/bin/llama-mtmd-cli /out/ && \
     find build/bin -maxdepth 1 -name '*.so*' -exec cp -P {} /out/ \; && \
-    cp LICENSE /out/ && \
+    cp LICENSE CREDITS.md /out/ && cp -r licenses /out/ && \
     (git rev-parse HEAD > /out/COMMIT 2>/dev/null || true)
 
 ## Runtime image
