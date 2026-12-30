@@ -1,3 +1,3 @@
 #include "amp-mew-instance.cuh"
 
-AMP_MEW_INSTANCE(amp_iq3_s, 2, 2);
+AMP_MEW_INSTANCE(amp_iq3_s, 1, 4);

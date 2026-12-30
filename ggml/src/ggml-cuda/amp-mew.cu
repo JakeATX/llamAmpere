@@ -20,18 +20,19 @@ void amp_mew_glu(const amp_me_args & a, const amp_mew_tile * tiles, uint32_t tok
 
 using amp_mew_fn = void (*)(const amp_me_args & a, const amp_mew_tile * tiles, uint32_t tokens, ggml_glu_op op, float limit, cudaStream_t stream);
 
-// Warps and rows per block: fastest of the forms on the experts of real check passes of four users (RTX 3090, 300 W)
+// Warps and rows per block: fastest forms on the experts of real check passes of four users with 14 and 24 tokens (RTX 3090, 300 W), measured for IQ3_S,
+// IQ4_XS, Q4_K, Q5_K and Q8_0; the others take the form of most
 static amp_mew_fn amp_mew_get(const ggml_tensor * w) {
     switch (w->type) {
-        case GGML_TYPE_IQ3_XXS: return amp_mew_glu<amp_iq3_xxs, 2, 2>;
-        case GGML_TYPE_IQ3_S:   return amp_mew_glu<amp_iq3_s, 2, 2>;
-        case GGML_TYPE_IQ4_XS:  return amp_mew_glu<amp_iq4_xs, 2, 2>;
-        case GGML_TYPE_IQ4_NL:  return amp_mew_glu<amp_iq4_nl, 2, 2>;
-        case GGML_TYPE_Q3_K:    return amp_mew_glu<amp_q3_k, 2, 2>;
-        case GGML_TYPE_Q4_K:    return amp_mew_glu<amp_q4_k, 2, 2>;
-        case GGML_TYPE_Q5_K:    return amp_mew_glu<amp_q5_k, 2, 2>;
-        case GGML_TYPE_Q6_K:    return amp_mew_glu<amp_q6_k, 2, 2>;
-        case GGML_TYPE_Q8_0:    return w->ne[0] % 256 == 0 ? amp_mew_glu<amp_q8_0, 2, 2> : nullptr;
+        case GGML_TYPE_IQ3_XXS: return amp_mew_glu<amp_iq3_xxs, 1, 2>;
+        case GGML_TYPE_IQ3_S:   return amp_mew_glu<amp_iq3_s, 1, 4>;
+        case GGML_TYPE_IQ4_XS:  return amp_mew_glu<amp_iq4_xs, 1, 2>;
+        case GGML_TYPE_IQ4_NL:  return amp_mew_glu<amp_iq4_nl, 1, 2>;
+        case GGML_TYPE_Q3_K:    return amp_mew_glu<amp_q3_k, 1, 2>;
+        case GGML_TYPE_Q4_K:    return amp_mew_glu<amp_q4_k, 1, 2>;
+        case GGML_TYPE_Q5_K:    return amp_mew_glu<amp_q5_k, 1, 2>;
+        case GGML_TYPE_Q6_K:    return amp_mew_glu<amp_q6_k, 1, 2>;
+        case GGML_TYPE_Q8_0:    return w->ne[0] % 256 == 0 ? amp_mew_glu<amp_q8_0, 1, 2> : nullptr;
         default:                return nullptr;
     }
 }
