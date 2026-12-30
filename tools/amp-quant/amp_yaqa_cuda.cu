@@ -17,6 +17,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef AMP_HAVE_CUSOLVER
+#include <cusolverDn.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +39,17 @@ struct YaqaScratch {
     std::mutex     mu;
     cublasHandle_t handle = nullptr;
     int            device = -1;
+#ifdef AMP_HAVE_CUSOLVER
+    cusolverDnHandle_t cusolver = nullptr;
+    int *          d_chol_info = nullptr;
+    int *          d_chol_nonfin = nullptr;
+    double *       d_chol_A = nullptr;
+    size_t         cap_chol_A = 0;
+    double *       d_chol_P = nullptr;
+    size_t         cap_chol_P = 0;
+    double *       d_chol_work = nullptr;
+    size_t         cap_chol_work = 0;
+#endif
     float *        d_a    = nullptr;
     size_t         cap_a  = 0;
     float *        d_b    = nullptr;
@@ -60,6 +74,19 @@ struct YaqaScratch {
     };
     std::unordered_map<const void *, CachedFp16Weight> wcache;
 
+    struct CachedF32Matrix {
+        float * d_mat = nullptr;
+        int64_t rows  = 0;
+        int64_t cols  = 0;
+    };
+    std::unordered_map<const void *, CachedF32Matrix> ab_cache;
+
+    struct GpuAccEntry {
+        double * d_acc = nullptr; // [D, D] FP64 upper-triangle accumulator on GPU
+        int64_t  D     = 0;
+    };
+    std::unordered_map<const void *, GpuAccEntry> acc_map;
+
     ~YaqaScratch() {
         // Intentionally do not call cudaFree/cublasDestroy during process-exit static teardown:
         // CUDA runtime/driver may already be unloaded at exit, which can hang or crash on Windows/Linux.
@@ -75,7 +102,47 @@ struct YaqaScratch {
             return false;
         }
         device = current;
-        (void) cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH);
+        const char * ped = std::getenv("AMP_YAQA_PEDANTIC_MATH");
+        const bool use_pedantic = ped && (ped[0] == '1' || ped[0] == 'y' || ped[0] == 'Y');
+        (void) cublasSetMathMode(handle, use_pedantic ? CUBLAS_PEDANTIC_MATH : CUBLAS_TF32_TENSOR_OP_MATH);
+        return true;
+    }
+
+#ifdef AMP_HAVE_CUSOLVER
+    bool ensure_cusolver() {
+        if (cusolver && d_chol_info && d_chol_nonfin) return true;
+        if (!cusolver) {
+            if (cusolverDnCreate(&cusolver) != CUSOLVER_STATUS_SUCCESS) {
+                cusolver = nullptr;
+                return false;
+            }
+        }
+        if (!d_chol_info) {
+            if (cudaMalloc(&d_chol_info, sizeof(int)) != cudaSuccess) {
+                d_chol_info = nullptr;
+                return false;
+            }
+        }
+        if (!d_chol_nonfin) {
+            if (cudaMalloc(&d_chol_nonfin, sizeof(int)) != cudaSuccess) {
+                d_chol_nonfin = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+#endif
+
+    bool reserve_bytes_vram_safe(void ** ptr, size_t * cap, size_t need_bytes, size_t headroom_bytes) {
+        if (need_bytes <= *cap) return true;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+        const size_t grow = need_bytes > *cap ? (need_bytes - *cap) : 0;
+        if (free_b < need_bytes + headroom_bytes && free_b < grow + headroom_bytes) return false;
+        if (*ptr) { cudaFree(*ptr); *ptr = nullptr; *cap = 0; }
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + headroom_bytes) return false;
+        if (cudaMalloc(ptr, need_bytes) != cudaSuccess) { *ptr = nullptr; *cap = 0; return false; }
+        *cap = need_bytes;
         return true;
     }
 
@@ -168,13 +235,222 @@ bool amp_yaqa_cuda_gemm_nn(
     return cudaMemcpy(C_host, s.d_c, nc * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-// Blocked right-looking FP64 Cholesky on device (column-major lower; the symmetric row-major input is its own
-// column-major image), host-factored diagonal blocks, then Y = L^-1 by TRSM on identity column panels.
+namespace {
+
+__global__ void k_yaqa_init_identity_panel_f64(double * __restrict__ P, int64_t K, int64_t c0, int64_t w) {
+    const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    const int64_t total = K * w;
+    if (idx >= total) return;
+    const int64_t c = idx / K;
+    const int64_t r = idx - c * K;
+    P[idx] = (r == c0 + c) ? 1.0 : 0.0;
+}
+
+// Transpose column-major lower-triangular L^-1 [K, K] -> row-major lower-triangular Y [K, K] + finite check.
+__global__ void k_yaqa_transpose_lower_check_f64(
+        const double * __restrict__ src_cm, double * __restrict__ dst_rm,
+        int64_t K, int * __restrict__ nonfin) {
+    __shared__ double smem[32][33];
+    const int64_t bx = (int64_t) blockIdx.x * 32; // original col index j
+    const int64_t by = (int64_t) blockIdx.y * 32; // original row index i
+    const int64_t tx = (int64_t) threadIdx.x;
+    const int64_t ty = (int64_t) threadIdx.y;
+
+    // Fast skip for tiles strictly in upper triangle (i < j everywhere)
+    if (by + 31 < bx) {
+        const int64_t i = by + ty;
+        const int64_t j = bx + tx;
+        if (i < K && j < K) dst_rm[(size_t) i * (size_t) K + (size_t) j] = 0.0;
+        return;
+    }
+
+    // Coalesced read from src_cm[i, j] where i is contiguous (i = by + tx, j = bx + ty)
+    const int64_t si = by + tx;
+    const int64_t sj = bx + ty;
+    double v = 0.0;
+    if (si < K && sj < K) {
+        if (sj <= si) {
+            v = src_cm[(size_t) si + (size_t) sj * (size_t) K];
+            if (!isfinite(v)) atomicExch(nonfin, 1);
+        }
+    }
+    smem[tx][ty] = v;
+    __syncthreads();
+
+    // Coalesced write to dst_rm[i, j] where j is contiguous (i = by + ty, j = bx + tx)
+    const int64_t di = by + ty;
+    const int64_t dj = bx + tx;
+    if (di < K && dj < K) {
+        dst_rm[(size_t) di * (size_t) K + (size_t) dj] = (dj <= di) ? smem[ty][tx] : 0.0;
+    }
+}
+
+__global__ void k_yaqa_scale_rows_sqrtw(
+        const float * __restrict__ X,
+        const float * __restrict__ w,
+        float * __restrict__ Xw,
+        int64_t T, int64_t D) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+    const float wt = w[t];
+    const float sw = (wt > 0.0f) ? sqrtf(wt) : 0.0f;
+    const float * src = X + (size_t) t * (size_t) D;
+    float * dst = Xw + (size_t) t * (size_t) D;
+    for (int64_t c = (int64_t) threadIdx.x; c < D; c += (int64_t) blockDim.x) {
+        dst[c] = src[c] * sw;
+    }
+}
+
+__global__ void k_yaqa_add_upper_tile_f32_to_f64(
+        const float * __restrict__ tile,
+        int64_t r0, int64_t mr, int64_t c0, int64_t mc,
+        double * __restrict__ acc, int64_t D) {
+    const int64_t dr = (int64_t) blockIdx.x;
+    if (dr >= mr) return;
+    const int64_t start_dc = (c0 == r0) ? dr : 0;
+    const float * src = tile + (size_t) dr * (size_t) mc;
+    double * dst = acc + (size_t) (r0 + dr) * (size_t) D + (size_t) c0;
+    for (int64_t dc = start_dc + (int64_t) threadIdx.x; dc < mc; dc += (int64_t) blockDim.x) {
+        dst[dc] += (double) src[dc];
+    }
+}
+
+__global__ void k_yaqa_symmetrize_upper_to_lower_f64(double * __restrict__ acc, int64_t D) {
+    __shared__ double smem[32][33];
+    const int64_t bx = (int64_t) blockIdx.x * 32;
+    const int64_t by = (int64_t) blockIdx.y * 32;
+    const int64_t tx = (int64_t) threadIdx.x;
+    const int64_t ty = (int64_t) threadIdx.y;
+    if (by > bx + 31) return; // Only launch/process upper tiles (r <= c)
+
+    const int64_t r = by + ty;
+    const int64_t c = bx + tx;
+    double v = 0.0;
+    if (r < D && c < D && r <= c) {
+        v = acc[(size_t) r * (size_t) D + (size_t) c];
+    }
+    smem[tx][ty] = v;
+    __syncthreads();
+
+    const int64_t lr = bx + ty;
+    const int64_t lc = by + tx;
+    if (lr < D && lc < D && lr > lc) {
+        acc[(size_t) lr * (size_t) D + (size_t) lc] = smem[ty][tx];
+    }
+}
+
+static inline bool yaqa_chol_host_fallback_env() {
+    const char * e = std::getenv("AMP_CHOLESKY_HOST_FALLBACK");
+    return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+}
+
+} // namespace
+
+// GPU-resident FP64 Cholesky inverse Y = L^-1 (row-major lower triangular) using persistent scratch
+// + cusolverDnDpotrf + cublasDtrsm (automatic fallback to legacy blocked loop on insufficient VRAM or kill switch).
 int amp_yaqa_cuda_chol_inverse_f64(const double * A_host, int64_t K, double * Y_host) {
     if (!A_host || !Y_host || K <= 0 || K > 65536) return -1;
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.ensure_init()) return -1;
+
+#ifdef AMP_HAVE_CUSOLVER
+    if (!yaqa_chol_host_fallback_env() && s.ensure_cusolver()) {
+        size_t init_free_b = 0, init_total_b = 0;
+        if (cudaMemGetInfo(&init_free_b, &init_total_b) != cudaSuccess || init_total_b == 0) return -1;
+        // Scale headroom, retained scratch, and single-panel threshold dynamically across 24-96 GB GPUs.
+        const size_t kHeadroom = std::min<size_t>(512ULL << 20, std::max<size_t>(64ULL << 20, init_total_b / 16u));
+        const size_t kMaxKeep  = std::max<size_t>(512ULL << 20, init_total_b / 32u);
+        const size_t n2 = (size_t) K * (size_t) K;
+        const size_t need_A = n2 * sizeof(double);
+        const bool single_panel = (K <= 16384) &&
+                                  (init_free_b > kHeadroom + need_A + need_A + (need_A / 2u));
+        const int64_t pw = single_panel ? K : std::min<int64_t>(2048, K);
+        const size_t need_P = (size_t) K * (size_t) pw * sizeof(double);
+
+        auto release_oversized = [&]() {
+            if (s.cap_chol_A > kMaxKeep && s.d_chol_A) { cudaFree(s.d_chol_A); s.d_chol_A = nullptr; s.cap_chol_A = 0; }
+            if (s.cap_chol_P > kMaxKeep && s.d_chol_P) { cudaFree(s.d_chol_P); s.d_chol_P = nullptr; s.cap_chol_P = 0; }
+            if (s.cap_chol_work > kMaxKeep && s.d_chol_work) { cudaFree(s.d_chol_work); s.d_chol_work = nullptr; s.cap_chol_work = 0; }
+        };
+
+        int lwork = 0;
+        bool alloc_ok = s.reserve_bytes_vram_safe((void **) &s.d_chol_A, &s.cap_chol_A, need_A, kHeadroom);
+        if (alloc_ok) {
+            if (cusolverDnDpotrf_bufferSize(s.cusolver, CUBLAS_FILL_MODE_LOWER, (int) K, s.d_chol_A, (int) K, &lwork) != CUSOLVER_STATUS_SUCCESS || lwork < 0) {
+                alloc_ok = false;
+            }
+        }
+        const size_t need_work = (size_t) std::max<int>(1, lwork) * sizeof(double);
+        if (alloc_ok) {
+            alloc_ok = s.reserve_bytes_vram_safe((void **) &s.d_chol_work, &s.cap_chol_work, need_work, kHeadroom) &&
+                       s.reserve_bytes_vram_safe((void **) &s.d_chol_P,    &s.cap_chol_P,    need_P,    kHeadroom);
+        }
+        if (alloc_ok) {
+            int rc = 1;
+            const double one = 1.0;
+            do {
+                if (cudaMemcpy(s.d_chol_A, A_host, need_A, cudaMemcpyHostToDevice) != cudaSuccess) { rc = -1; break; }
+                if (cusolverDnDpotrf(s.cusolver, CUBLAS_FILL_MODE_LOWER, (int) K,
+                                     s.d_chol_A, (int) K, s.d_chol_work, lwork, s.d_chol_info) != CUSOLVER_STATUS_SUCCESS) {
+                    rc = -1; break;
+                }
+                int dev_info = 0;
+                if (cudaMemcpy(&dev_info, s.d_chol_info, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                if (dev_info < 0) { rc = -1; break; }
+                if (dev_info > 0) { rc = 0; break; } // Non-SPD -> caller increases ridge
+
+                if (single_panel) {
+                    const int64_t total = (int64_t) n2;
+                    k_yaqa_init_identity_panel_f64<<<(unsigned int) ((total + 255) / 256), 256>>>(s.d_chol_P, K, 0, K);
+                    if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                    if (cublasDtrsm(s.handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                                    (int) K, (int) K, &one, s.d_chol_A, (int) K, s.d_chol_P, (int) K) != CUBLAS_STATUS_SUCCESS) {
+                        rc = -1; break;
+                    }
+                    // Transpose col-major lower L^-1 (in d_chol_P) -> row-major lower Y (in d_chol_A) + finite check
+                    if (cudaMemsetAsync(s.d_chol_nonfin, 0, sizeof(int)) != cudaSuccess) { rc = -1; break; }
+                    dim3 grid((unsigned int) ((K + 31) / 32), (unsigned int) ((K + 31) / 32));
+                    dim3 block(32, 32);
+                    k_yaqa_transpose_lower_check_f64<<<grid, block>>>(s.d_chol_P, s.d_chol_A, K, s.d_chol_nonfin);
+                    if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                    int nonfin = 0;
+                    if (cudaMemcpy(&nonfin, s.d_chol_nonfin, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                    if (nonfin != 0) { rc = 0; break; }
+                    if (cudaMemcpy(Y_host, s.d_chol_A, need_A, cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                } else {
+                    std::vector<double> pan;
+                    for (int64_t c0 = 0; rc == 1 && c0 < K; c0 += pw) {
+                        const int64_t w = std::min<int64_t>(pw, K - c0);
+                        const int64_t total = K * w;
+                        k_yaqa_init_identity_panel_f64<<<(unsigned int) ((total + 255) / 256), 256>>>(s.d_chol_P, K, c0, w);
+                        if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                        if (cublasDtrsm(s.handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                                        (int) K, (int) w, &one, s.d_chol_A, (int) K, s.d_chol_P, (int) K) != CUBLAS_STATUS_SUCCESS) {
+                            rc = -1; break;
+                        }
+                        pan.resize((size_t) total);
+                        if (cudaMemcpy(pan.data(), s.d_chol_P, (size_t) total * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            rc = -1; break;
+                        }
+                        for (int64_t i = 0; i < K; ++i) {
+                            double * yi = Y_host + (size_t) i * (size_t) K + (size_t) c0;
+                            for (int64_t c = 0; c < w; ++c) {
+                                const double v = pan[(size_t) i + (size_t) c * (size_t) K];
+                                if (!std::isfinite(v)) rc = 0;
+                                yi[c] = (c0 + c <= i) ? v : 0.0;
+                            }
+                        }
+                    }
+                }
+            } while (0);
+            release_oversized();
+            return rc;
+        }
+        release_oversized();
+        // Fall through to legacy blocked path if cuSOLVER workspace did not fit in VRAM.
+    }
+#endif
 
     constexpr int64_t NB = 256;
     constexpr int64_t PW = 1024;
@@ -275,25 +551,38 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.ensure_init()) return false;
 
-    // Scale rows by sqrt(w_t) into persistent scratch buffer (avoids per-call malloc/page-fault storms).
     const size_t n_xw = (size_t) T * (size_t) D;
-    if (s.h_xw.size() < n_xw) s.h_xw.resize(n_xw);
-    float * Xw = s.h_xw.data();
-    for (int64_t t = 0; t < T; ++t) {
-        const float wt = w_host ? std::max(0.0f, w_host[t]) : 1.0f;
-        const float sw = std::sqrt(wt);
-        const float * src = X_host + (size_t) t * (size_t) D;
-        float *       dst = Xw + (size_t) t * (size_t) D;
-        for (int64_t c = 0; c < D; ++c) dst[c] = src[c] * sw;
+    // Dynamically choose tile size up to 8192 when VRAM allows (e.g., D=6656 runs as 1 single GEMM on 24-96 GB GPUs).
+    int64_t tile = std::min<int64_t>(D, 4096);
+    if (D > 4096) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const int64_t cand = std::min<int64_t>(D, 8192);
+            const size_t need_t = (size_t) cand * (size_t) cand * sizeof(float);
+            const size_t need_x = n_xw * sizeof(float) * (w_host ? 2u : 1u);
+            const size_t headroom = std::min<size_t>(512ULL << 20, total_b / 16u);
+            if (free_b > need_t + need_x + headroom) tile = cand;
+        }
     }
-
-    const int64_t tile = std::min<int64_t>(D, 4096);
     if (!s.reserve(s.d_a, s.cap_a, n_xw) ||
         !s.reserve(s.d_c, s.cap_c, (size_t) tile * (size_t) tile)) {
         return false;
     }
-    if (cudaMemcpy(s.d_a, Xw, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        return false;
+    if (w_host) {
+        if (!s.reserve(s.d_b, s.cap_b, n_xw) ||
+            !s.reserve(s.d_aux1, s.cap_aux1, (size_t) T)) {
+            return false;
+        }
+        if (cudaMemcpy(s.d_b, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(s.d_aux1, w_host, (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        k_yaqa_scale_rows_sqrtw<<<(unsigned int) T, 256>>>(s.d_b, s.d_aux1, s.d_a, T, D);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+        if (cudaMemcpy(s.d_a, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
     }
 
     // Transactional: every tile is computed and copied to host staging first; acc_full_f64 is touched only after the
@@ -319,18 +608,11 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
         for (int64_t c0 = r0; c0 < D; c0 += tile) {
             const int64_t mc = std::min<int64_t>(tile, D - c0);
             if (fail_after >= 0 && n_tiles >= fail_after) return false;   // test hook: simulated mid-update failure
-            if (c0 == r0) {
-                // Diagonal tile via cublasSsyrk: d_c [mr, mr] lower col-major = Xw[:, r0:r0+mr]^T @ Xw[:, r0:r0+mr]
-                if (cublasSsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                                (int) mr, (int) T,
-                                &one, s.d_a + r0, (int) D,
-                                &zero, s.d_c, (int) mr) != CUBLAS_STATUS_SUCCESS) {
-                    return false;
-                }
-            } else if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                                   (int) mc, (int) mr, (int) T,
-                                   &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
-                                   &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
+            // Use cublasSgemm for BOTH diagonal and off-diagonal tiles (cublasSsyrk is ~14x slower on Ampere!).
+            if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                            (int) mc, (int) mr, (int) T,
+                            &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
+                            &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
                 return false;
             }
             if (cudaMemcpy(stage + off, s.d_c, (size_t) mr * (size_t) mc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -3099,6 +3381,436 @@ bool amp_yaqa_cuda_mul_1d_bwd(
     if (cudaGetLastError() != cudaSuccess) return false;
     return cudaMemcpy(g0_host, d_g0, nel * sizeof(float),        cudaMemcpyDeviceToHost) == cudaSuccess &&
            cudaMemcpy(gw_host, d_gw, (size_t) s0 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+// =================================================================================================
+// Pass-2 Cached FP32 Matrix API (d_A_cur_f32 / d_B_cur_f32) & GPU-Resident FP64 Accumulator API
+// =================================================================================================
+bool amp_yaqa_cuda_cache_matrix_f32(const void * key, const float * M_host, int64_t rows, int64_t cols) {
+    if (!key || !M_host || rows <= 0 || cols <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+    const size_t n = (size_t) rows * (size_t) cols;
+    const size_t bytes = n * sizeof(float);
+    auto & e = s.ab_cache[key];
+    if (!e.d_mat || e.rows != rows || e.cols != cols) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + (512ULL << 20)) return false;
+        if (e.d_mat) { cudaFree(e.d_mat); e.d_mat = nullptr; }
+        if (cudaMalloc(&e.d_mat, bytes) != cudaSuccess) {
+            s.ab_cache.erase(key);
+            return false;
+        }
+        e.rows = rows;
+        e.cols = cols;
+    }
+    return cudaMemcpy(e.d_mat, M_host, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+void amp_yaqa_cuda_cache_matrix_clear() {
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (auto & kv : s.ab_cache) {
+        if (kv.second.d_mat) cudaFree(kv.second.d_mat);
+    }
+    s.ab_cache.clear();
+}
+
+bool amp_yaqa_cuda_gemm_nn_cached_b(
+        const float * A_host, int64_t M, int64_t K,
+        const void * B_key, int64_t N,
+        float * C_host) {
+    if (!A_host || !B_key || !C_host || M <= 0 || K <= 0 || N <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+    auto it = s.ab_cache.find(B_key);
+    if (it == s.ab_cache.end() || !it->second.d_mat || it->second.rows != K || it->second.cols != N) return false;
+    const size_t na = (size_t) M * (size_t) K;
+    const size_t nc = (size_t) M * (size_t) N;
+    if (!s.reserve(s.d_a, s.cap_a, na) || !s.reserve(s.d_c, s.cap_c, nc)) return false;
+    if (cudaMemcpy(s.d_a, A_host, na * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    (int) N, (int) M, (int) K,
+                    &one, it->second.d_mat, (int) N, s.d_a, (int) K, &zero, s.d_c, (int) N) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    return cudaMemcpy(C_host, s.d_c, nc * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool amp_yaqa_cuda_acc_weighted_outer_f64(
+        const void * key, const float * X_host, const float * w_host, int64_t T, int64_t D) {
+    if (!key || !X_host || T <= 0 || D <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+
+    auto & ent = s.acc_map[key];
+    const size_t d2_bytes = (size_t) D * (size_t) D * sizeof(double);
+    if (!ent.d_acc || ent.D != D) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < d2_bytes + (512ULL << 20)) return false;
+        if (ent.d_acc) { cudaFree(ent.d_acc); ent.d_acc = nullptr; }
+        if (cudaMalloc(&ent.d_acc, d2_bytes) != cudaSuccess ||
+            cudaMemset(ent.d_acc, 0, d2_bytes) != cudaSuccess) {
+            if (ent.d_acc) cudaFree(ent.d_acc);
+            s.acc_map.erase(key);
+            return false;
+        }
+        ent.D = D;
+    }
+
+    const size_t n_xw = (size_t) T * (size_t) D;
+    // Dynamically choose tile size up to 8192 when VRAM allows (e.g., D=6656 runs as 1 single GEMM on 24-96 GB GPUs).
+    int64_t tile = std::min<int64_t>(D, 4096);
+    if (D > 4096) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const int64_t cand = std::min<int64_t>(D, 8192);
+            const size_t need_t = (size_t) cand * (size_t) cand * sizeof(float);
+            const size_t need_x = n_xw * sizeof(float) * (w_host ? 2u : 1u);
+            const size_t headroom = std::min<size_t>(512ULL << 20, total_b / 16u);
+            if (free_b > need_t + need_x + headroom) tile = cand;
+        }
+    }
+    if (!s.reserve(s.d_a, s.cap_a, n_xw) ||
+        !s.reserve(s.d_c, s.cap_c, (size_t) tile * (size_t) tile)) {
+        return false;
+    }
+    if (w_host) {
+        if (!s.reserve(s.d_b, s.cap_b, n_xw) || !s.reserve(s.d_aux1, s.cap_aux1, (size_t) T)) return false;
+        if (cudaMemcpy(s.d_b, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(s.d_aux1, w_host, (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        k_yaqa_scale_rows_sqrtw<<<(unsigned int) T, 256>>>(s.d_b, s.d_aux1, s.d_a, T, D);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+        if (cudaMemcpy(s.d_a, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+
+    // Transactional: compute ALL tile GEMMs into GPU staging BEFORE touching ent.d_acc.
+    // If any cublasSgemm fails, ent.d_acc is untouched (safe for caller CPU fallback + later finalize).
+    struct GpuStagedTile { int64_t r0, mr, c0, mc; size_t off; };
+    std::vector<GpuStagedTile> tiles;
+    size_t total_tile_elems = 0;
+    for (int64_t r0 = 0; r0 < D; r0 += tile) {
+        const int64_t mr = std::min<int64_t>(tile, D - r0);
+        for (int64_t c0 = r0; c0 < D; c0 += tile) {
+            const int64_t mc = std::min<int64_t>(tile, D - c0);
+            tiles.push_back({ r0, mr, c0, mc, total_tile_elems });
+            total_tile_elems += (size_t) mr * (size_t) mc;
+        }
+    }
+    const bool single_tile = (tiles.size() == 1u);
+    float * d_stage_base = nullptr;
+    if (single_tile) {
+        d_stage_base = s.d_c;
+    } else {
+        size_t cap_aux2_bytes = s.cap_aux2 * sizeof(float);
+        if (!s.reserve_bytes_vram_safe((void **) &s.d_aux2, &cap_aux2_bytes, total_tile_elems * sizeof(float), 512ULL << 20)) {
+            s.cap_aux2 = cap_aux2_bytes / sizeof(float);
+            return false;
+        }
+        s.cap_aux2 = cap_aux2_bytes / sizeof(float);
+        d_stage_base = s.d_aux2;
+    }
+
+    const float one = 1.0f, zero = 0.0f;
+    for (const auto & st : tiles) {
+        float * dst_tile = d_stage_base + st.off;
+        if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        (int) st.mc, (int) st.mr, (int) T,
+                        &one, s.d_a + st.c0, (int) D, s.d_a + st.r0, (int) D,
+                        &zero, dst_tile, (int) st.mc) != CUBLAS_STATUS_SUCCESS) {
+            return false; // ent.d_acc completely untouched
+        }
+    }
+    // Commit all staged upper-triangle tiles into GPU FP64 accumulator.
+    for (const auto & st : tiles) {
+        k_yaqa_add_upper_tile_f32_to_f64<<<(unsigned int) st.mr, 256>>>(
+            d_stage_base + st.off, st.r0, st.mr, st.c0, st.mc, ent.d_acc, D);
+        if (cudaGetLastError() != cudaSuccess) {
+            // Invalidate entry on rare commit launch error so finalize cannot silently double-count.
+            cudaFree(ent.d_acc);
+            s.acc_map.erase(key);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool amp_yaqa_cuda_acc_finalize_f64(const void * key, double * acc_full_f64, int64_t D, bool add_to_host) {
+    if (!key || !acc_full_f64 || D <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    auto it = s.acc_map.find(key);
+    if (it == s.acc_map.end() || !it->second.d_acc || it->second.D != D) return false;
+
+    double * d_acc = it->second.d_acc;
+    dim3 grid((unsigned int) ((D + 31) / 32), (unsigned int) ((D + 31) / 32));
+    dim3 block(32, 32);
+    k_yaqa_symmetrize_upper_to_lower_f64<<<grid, block>>>(d_acc, D);
+    bool ok = false;
+    if (cudaGetLastError() == cudaSuccess) {
+        const size_t n2 = (size_t) D * (size_t) D;
+        if (!add_to_host) {
+            ok = cudaMemcpy(acc_full_f64, d_acc, n2 * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess;
+        } else {
+            std::vector<double> tmp(n2);
+            if (cudaMemcpy(tmp.data(), d_acc, n2 * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                for (size_t i = 0; i < n2; ++i) acc_full_f64[i] += tmp[i];
+                ok = true;
+            }
+        }
+    }
+    cudaFree(d_acc);
+    s.acc_map.erase(it);
+    return ok;
+}
+
+void amp_yaqa_cuda_acc_clear() {
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (auto & kv : s.acc_map) {
+        if (kv.second.d_acc) cudaFree(kv.second.d_acc);
+    }
+    s.acc_map.clear();
+}
+
+// =================================================================================================
+// Fast Loss-Only GPU Full-Vocab Softmax Kernel (eliminates CPU std::exp() in batch_loss & kl_mass)
+// =================================================================================================
+__global__ void amp_eval_loss_batch_kernel(
+        const float * __restrict__ d_logits,
+        int32_t n_vocab,
+        int32_t mode,
+        double  inv_temp,
+        double  smooth_eps,
+        double  hybrid_ear_w,
+        int32_t hybrid_ear_n,
+        double  rev_w,
+        const int32_t * __restrict__ loss_off,
+        const int32_t * __restrict__ loss_klc,
+        const int32_t * __restrict__ loss_ids,
+        const float * __restrict__   loss_probs,
+        const float * __restrict__   loss_ptail,
+        double * __restrict__ out_loss) {
+    const int32_t t = (int32_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * z = d_logits + (size_t) t * (size_t) n_vocab;
+
+    __shared__ double  sm_r1[256];
+    __shared__ double  sm_r2[256];
+    __shared__ double  sm_r3[256];
+    __shared__ int32_t sm_bad;
+
+    if (tid == 0) sm_bad = 0;
+    __syncthreads();
+
+    double l_mx = -1e30;
+    int bad = 0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        const float zv = z[v];
+        if (!isfinite(zv)) { bad = 1; break; }
+        const double dv = (double) zv * inv_temp;
+        if (dv > l_mx) l_mx = dv;
+    }
+    if (bad) atomicExch(&sm_bad, 1);
+    sm_r1[tid] = l_mx;
+    __syncthreads();
+    if (sm_bad) {
+        if (tid == 0) out_loss[t] = -1.0;
+        return;
+    }
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && sm_r1[tid + s] > sm_r1[tid]) sm_r1[tid] = sm_r1[tid + s];
+        __syncthreads();
+    }
+    const double mxT = sm_r1[0];
+    __syncthreads();
+
+    double l_seT = 0.0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        l_seT += exp((double) z[v] * inv_temp - mxT);
+    }
+    sm_r1[tid] = l_seT;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm_r1[tid] += sm_r1[tid + s];
+        __syncthreads();
+    }
+    const double lseT = mxT + log(fmax(sm_r1[0], 1e-30));
+    __syncthreads();
+
+    const int32_t loff = loss_off[t];
+    const int32_t ln   = loss_off[t + 1] - loff;
+    const double lpt   = (double) loss_ptail[t];
+    if (mode == 0 || mode == 3) {
+        const double wr = mode == 3 ? rev_w : 0.0;
+        double a_kl = 0.0, a_q = 0.0, a_rev = 0.0;
+        for (int32_t i = tid; i < ln; i += 256) {
+            const int32_t vid = loss_ids[loff + i];
+            const double pt = (double) loss_probs[loff + i];
+            const double lp = (double) z[vid] * inv_temp - lseT;
+            const double qv = exp(lp);
+            a_q += qv;
+            if (pt > 1e-30) a_kl += pt * (log(pt) - lp);
+            if (wr > 0.0 && qv > 0.0) a_rev += qv * (lp - log(fmax(pt, AmpReverseTape::REV_KL_P_FLOOR)));
+        }
+        sm_r1[tid] = a_kl; sm_r2[tid] = a_q; sm_r3[tid] = a_rev;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; sm_r3[tid] += sm_r3[tid + s]; }
+            __syncthreads();
+        }
+        const double qt = amp_kl_tail_mass(sm_r2[0], lpt > 1e-15 || wr > 0.0, z, n_vocab, inv_temp, lseT, loss_ids + loff, ln);
+        if (tid == 0) {
+            double kt = sm_r1[0] + ((lpt > 1e-15) ? (lpt * log(lpt / qt)) : 0.0);
+            if (wr > 0.0) {
+                const double rt = sm_r3[0] + qt * (log(qt) - log(fmax(lpt, AmpReverseTape::REV_KL_P_FLOOR)));
+                kt = (1.0 - wr) * kt + wr * rt;
+            }
+            out_loss[t] = fmax(0.0, kt);
+        }
+    } else if (mode == 1) {
+        const double eps = fmax(1e-7, smooth_eps), eps2 = eps * eps;
+        double a_l = 0.0, a_q = 0.0;
+        for (int32_t i = tid; i < ln; i += 256) {
+            const int32_t vid = loss_ids[loff + i];
+            const double pt = (double) loss_probs[loff + i];
+            const double qv = exp((double) z[vid] * inv_temp - lseT);
+            const double d = qv - pt;
+            a_l += 0.5 * (sqrt(d * d + eps2) - eps);
+            a_q += qv;
+        }
+        sm_r1[tid] = a_l; sm_r2[tid] = a_q;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const double qt = fmax(0.0, 1.0 - sm_r2[0]);
+            const double dt = qt - lpt;
+            out_loss[t] = sm_r1[0] + 0.5 * (sqrt(dt * dt + eps2) - eps);
+        }
+    } else {
+        const int32_t n_kl  = (loss_klc != nullptr) ? min(ln, max(0, loss_klc[t])) : ln;
+        const int32_t n_ear = min(ln, max(1, hybrid_ear_n));
+        const double eps = fmax(1e-7, smooth_eps), eps2 = eps * eps;
+        const double ew = fmax(0.0, hybrid_ear_w);
+        double a_kl = 0.0, a_qkl = 0.0, a_ear = 0.0, a_qear = 0.0, a_pear = 0.0;
+        for (int32_t i = tid; i < ln; i += 256) {
+            const int32_t vid = loss_ids[loff + i];
+            const double pt = (double) loss_probs[loff + i];
+            const double lp = (double) z[vid] * inv_temp - lseT;
+            const double qv = exp(lp);
+            if (i < n_kl) {
+                a_qkl += qv;
+                if (pt > 1e-30) a_kl += pt * (log(pt) - lp);
+            }
+            if (i < n_ear) {
+                const double d = qv - pt;
+                a_ear += 0.5 * (sqrt(d * d + eps2) - eps);
+                a_qear += qv;
+                a_pear += pt;
+            }
+        }
+        sm_r1[tid] = a_kl; sm_r2[tid] = a_qkl; sm_r3[tid] = a_ear;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; sm_r3[tid] += sm_r3[tid + s]; }
+            __syncthreads();
+        }
+        const double kl_s = sm_r1[0], qkl_s = sm_r2[0], ear_s = sm_r3[0];
+        __syncthreads();
+        sm_r1[tid] = a_qear; sm_r2[tid] = a_pear;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; }
+            __syncthreads();
+        }
+        const double qt_kl = amp_kl_tail_mass(qkl_s, lpt > 1e-15, z, n_vocab, inv_temp, lseT, loss_ids + loff, n_kl);
+        if (tid == 0) {
+            double kt = fmax(0.0, kl_s + ((lpt > 1e-15) ? (lpt * log(lpt / qt_kl)) : 0.0));
+            const double pt_e = fmax(0.0, 1.0 - sm_r2[0]);
+            const double qt_e = fmax(0.0, 1.0 - sm_r1[0]);
+            const double dt_e = qt_e - pt_e;
+            const double et   = ear_s + 0.5 * (sqrt(dt_e * dt_e + eps2) - eps);
+            out_loss[t] = kt + ew * et;
+        }
+    }
+}
+
+bool amp_yaqa_cuda_eval_loss_batch(
+        const float * const * logit_ptrs_host,
+        const AmpReverseTape::CudaLogitTargets & loss_targets,
+        std::vector<double> & out_loss) {
+    const int32_t T = loss_targets.n_tok;
+    const int32_t V = loss_targets.n_vocab;
+    if (!logit_ptrs_host || T <= 0 || V <= 0) return false;
+    if (!valid_kl_targets(T, V, loss_targets.offsets, loss_targets.ids, loss_targets.probs, loss_targets.p_tail) ||
+        loss_targets.mode < 0 || loss_targets.mode > 3 || !(loss_targets.rev_kl_w >= 0.0 && loss_targets.rev_kl_w <= 1.0)) return false;
+
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+
+    const size_t n_lg = (size_t) T * (size_t) V;
+    const bool has_klc = (loss_targets.mode == 2 && (int32_t) loss_targets.kl_counts.size() == T);
+    const size_t n_loff = loss_targets.offsets.size();
+    const size_t n_lids = std::max<size_t>(1, loss_targets.ids.size());
+    const size_t n_klc  = has_klc ? (size_t) T : 0u;
+    const size_t n_aux1 = n_loff + n_klc + n_lids;
+    const size_t n_aux2 = n_lids + (size_t) T;
+    const size_t n_aux3 = (size_t) T * 2u;
+
+    if (!s.reserve(s.d_a, s.cap_a, n_lg) ||
+        !s.reserve(s.d_aux1, s.cap_aux1, n_aux1) ||
+        !s.reserve(s.d_aux2, s.cap_aux2, n_aux2) ||
+        !s.reserve(s.d_aux3, s.cap_aux3, n_aux3)) {
+        return false;
+    }
+
+    bool contig = (logit_ptrs_host[0] != nullptr);
+    for (int32_t t = 1; t < T && contig; ++t) {
+        if (logit_ptrs_host[t] != logit_ptrs_host[0] + (size_t) t * (size_t) V) contig = false;
+    }
+    if (contig) {
+        if (cudaMemcpy(s.d_a, logit_ptrs_host[0], n_lg * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    } else {
+        for (int32_t t = 0; t < T; ++t) {
+            if (!logit_ptrs_host[t]) return false;
+            if (cudaMemcpy(s.d_a + (size_t) t * (size_t) V, logit_ptrs_host[t], (size_t) V * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        }
+    }
+
+    int32_t * d_loff = reinterpret_cast<int32_t *>(s.d_aux1);
+    int32_t * d_klc  = has_klc ? (d_loff + n_loff) : nullptr;
+    int32_t * d_lids = d_loff + n_loff + n_klc;
+    float *   d_lprb = s.d_aux2;
+    float *   d_lptl = d_lprb + n_lids;
+    double *  d_oloss = reinterpret_cast<double *>(s.d_aux3);
+
+    if (cudaMemcpy(d_loff, loss_targets.offsets.data(), n_loff * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        (has_klc && cudaMemcpy(d_klc, loss_targets.kl_counts.data(), n_klc * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (!loss_targets.ids.empty() && cudaMemcpy(d_lids, loss_targets.ids.data(), loss_targets.ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (!loss_targets.probs.empty() && cudaMemcpy(d_lprb, loss_targets.probs.data(), loss_targets.probs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        cudaMemcpy(d_lptl, loss_targets.p_tail.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        return false;
+    }
+
+    amp_eval_loss_batch_kernel<<<T, 256>>>(
+        s.d_a, V, loss_targets.mode, loss_targets.inv_temp, loss_targets.smooth_eps,
+        loss_targets.hybrid_ear_w, loss_targets.hybrid_ear_n, loss_targets.rev_kl_w,
+        d_loff, d_klc, d_lids, d_lprb, d_lptl, d_oloss);
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    out_loss.resize((size_t) T);
+    return cudaMemcpy(out_loss.data(), d_oloss, (size_t) T * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 } // namespace amp

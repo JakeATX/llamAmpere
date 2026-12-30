@@ -43,6 +43,13 @@ namespace fs = std::filesystem;
 
 namespace amp {
 
+#ifdef GGML_USE_CUDA
+bool amp_yaqa_cuda_eval_loss_batch(
+        const float * const * logit_ptrs_host,
+        const AmpReverseTape::CudaLogitTargets & loss_targets,
+        std::vector<double> & out_loss);
+#endif
+
 // =================================================================================================
 // 1. In-Place Zero-Byte-Overhead FP16 Slab Row-Scale Patcher for AITk / AIF25_V3 / AI65NL
 // =================================================================================================
@@ -1652,6 +1659,9 @@ struct NormParamState {
     std::vector<float>   grad;
     std::vector<float>   m;
     std::vector<float>   v;
+    std::vector<float>   last_pushed_w;
+    std::vector<float>   last_pushed_delta;
+    bool                 has_pushed  = false;
     std::vector<uint8_t> host_buf; // Keeps host swap memory alive if host-mmap'd!
 };
 
@@ -1673,6 +1683,8 @@ struct RowScaleParamState {
     std::vector<float>    grad;
     std::vector<float>    m;
     std::vector<float>    v;
+    std::vector<float>    last_pushed_delta;
+    bool                  has_pushed = false;
 };
 
 struct ScaleHeaderPatch {
@@ -2967,7 +2979,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     // Precompute validation GPU metadata + teacher sampler distributions ONCE (reused across all val sweeps!)
     struct ValSeqPrecomp {
         bool                              gpu_ready = false;
+        bool                              kl_mass_gpu_ready = false;
         AmpReverseTape::CudaLogitTargets  loss_tg;
+        AmpReverseTape::CudaLogitTargets  kl_mass_tg;
         std::vector<int32_t>              kl_offsets;
         std::vector<int32_t>              kl_ids;
         std::vector<float>                kl_probs;
@@ -2987,6 +3001,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         vp.t_lshift50.assign((size_t) seq_len * 50u, -1e30f);
         vp.t_ids50.assign((size_t) seq_len * 50u, 0);
         vp.t_n50.resize((size_t) seq_len, 0);
+        vp.kl_mass_tg.n_tok = seq_len;
+        vp.kl_mass_tg.n_vocab = n_vocab;
+        vp.kl_mass_tg.mode = 0;
+        vp.kl_mass_tg.rev_kl_w = 0.0;
+        vp.kl_mass_tg.inv_temp = 1.0;
+        vp.kl_mass_tg.offsets.assign((size_t) seq_len + 1u, 0);
+        vp.kl_mass_tg.p_tail.resize((size_t) seq_len, 0.0f);
         for (int32_t k = 0; k < seq_len; ++k) {
             const auto & tp = vs.pos[(size_t) k];
             vp.t_sdist[(size_t) k] = teacher_sampler_dist(tp, val_sp);
@@ -3005,10 +3026,30 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 vp.t_lshift50[(size_t) k * 50u + (size_t) i] = tp.logits_shifted[(size_t) i];
                 vp.t_ids50[(size_t) k * 50u + (size_t) i]    = tp.ids[(size_t) i];
             }
+            vp.kl_mass_tg.offsets[(size_t) k] = (int32_t) vp.kl_mass_tg.ids.size();
+            double pt_m = 0.0;
+            const int32_t mm = select_kl_topk_mass_prefix(tp, opts.kl_topk, opts.kl_mass, pt_m);
+            for (int32_t i = 0; i < mm; ++i) {
+                vp.kl_mass_tg.ids.push_back(tp.ids[(size_t) i]);
+                vp.kl_mass_tg.probs.push_back(tp.probs[(size_t) i]);
+            }
+            vp.kl_mass_tg.p_tail[(size_t) k] = (float) pt_m;
         }
         vp.kl_offsets[(size_t) seq_len] = (int32_t) vp.kl_ids.size();
+        vp.kl_mass_tg.offsets[(size_t) seq_len] = (int32_t) vp.kl_mass_tg.ids.size();
+        vp.kl_mass_gpu_ready = true;
         vp.gpu_ready = (val_sp.top_k <= 64) && build_cuda_targets_for_seq(vs, seq_len, n_vocab, vp.loss_tg);
         vp.loss_tg.token_w.clear(); // EXTREV-MTOKLOSS: validation masks positions in eval_val_metrics, not by weight
+    }
+
+    // Precompute training GPU loss targets ONCE for fast GPU batch_loss (zero CPU std::exp() softmax).
+    struct TrainSeqPrecomp {
+        bool                             gpu_ready = false;
+        AmpReverseTape::CudaLogitTargets loss_tg;
+    };
+    std::vector<TrainSeqPrecomp> train_pre(train_seqs.size());
+    for (size_t ti = 0; ti < train_seqs.size(); ++ti) {
+        train_pre[ti].gpu_ready = build_cuda_targets_for_seq(train_seqs[ti], seq_len, n_vocab, train_pre[ti].loss_tg);
     }
 
     auto cpu_argmax_id = [](const float * lg, int32_t nv) -> int32_t {
@@ -3058,6 +3099,12 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         lptrs.data(), vp.loss_tg,
                         vp.kl_offsets, vp.kl_ids, vp.kl_probs, vp.kl_p_tail,
                         vp.t_lshift50, vp.t_ids50, vp.t_n50, val_sp.top_k, vout)) {
+                    std::vector<double> gpu_kmv;
+                    bool have_gpu_kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0);
+                    if (!have_gpu_kmv && vp.kl_mass_gpu_ready) {
+                        have_gpu_kmv = amp_yaqa_cuda_eval_loss_batch(lptrs.data(), vp.kl_mass_tg, gpu_kmv) &&
+                                       (int32_t) gpu_kmv.size() == seq_len;
+                    }
                     bool ok_all = true;
                     for (int32_t k = 0; k < seq_len; ++k) {
                         if (vout.loss[(size_t) k] < 0.0 || vout.kl[(size_t) k] < 0.0) { ok_all = false; break; }
@@ -3082,7 +3129,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         }
                         const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
                             ? vout.loss[(size_t) k]
-                            : amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, tp, kl_mass_eval_opts, nullptr);
+                            : (have_gpu_kmv ? gpu_kmv[(size_t) k]
+                                            : amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, tp, kl_mass_eval_opts, nullptr));
                         if (kmv < 0.0) { ok_all = false; break; }
                         const double klv = vout.kl[(size_t) k];
                         loss_sum    += vout.loss[(size_t) k];
@@ -3242,23 +3290,41 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         for (auto & kv : norm_params) {
             if (subset && !std::binary_search(subset->begin(), subset->end(), kv.first)) continue;
             auto & np = kv.second;
+            if (np.has_pushed && np.last_pushed_w.size() == np.w.size() &&
+                std::memcmp(np.last_pushed_w.data(), np.w.data(), np.w.size() * sizeof(float)) == 0) {
+                continue;
+            }
             encode_norm_f32_to_type(np.w.data(), np.K, np.dtype, np.host_buf);
             ggml_backend_tensor_set(np.live_tensor, np.host_buf.data(), 0, np.host_buf.size());
+            np.last_pushed_w = np.w;
+            np.has_pushed = true;
         }
         for (auto & kv : bias_params) {
             if (subset && !std::binary_search(subset->begin(), subset->end(), kv.first)) continue;
             auto & bp = kv.second;
+            if (bp.has_pushed && bp.last_pushed_w.size() == bp.w.size() &&
+                std::memcmp(bp.last_pushed_w.data(), bp.w.data(), bp.w.size() * sizeof(float)) == 0) {
+                continue;
+            }
             encode_norm_f32_to_type(bp.w.data(), bp.K, bp.dtype, bp.host_buf);
             ggml_backend_tensor_set(bp.live_tensor, bp.host_buf.data(), 0, bp.host_buf.size());
+            bp.last_pushed_w = bp.w;
+            bp.has_pushed = true;
         }
         for (auto & kv : scale_params) {
             if (subset && !std::binary_search(subset->begin(), subset->end(), kv.first)) continue;
             auto & sp = kv.second;
             if (!sp.layout.valid || (sp.d0_u16.empty() && sp.d0_f32_bits.empty())) continue;
+            if (sp.has_pushed && sp.last_pushed_delta.size() == sp.delta.size() &&
+                std::memcmp(sp.last_pushed_delta.data(), sp.delta.data(), sp.delta.size() * sizeof(float)) == 0) {
+                continue; // Skip exp() + GPU scale re-patching for unchanged scale tensors (e.g. rejected trust-region trials).
+            }
             sp.cur_mul.resize((size_t) sp.tot_rows);
             for (int64_t r = 0; r < sp.tot_rows; ++r) {
                 sp.cur_mul[(size_t) r] = std::exp(std::clamp(sp.delta[(size_t) r], -max_delta_clamp, max_delta_clamp));
             }
+            sp.last_pushed_delta = sp.delta;
+            sp.has_pushed = true;
             const auto & mul = sp.cur_mul;
             bool patched_live = false;
 #ifdef GGML_USE_CUDA
@@ -3452,27 +3518,69 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
 
     const auto & batches = fd_mode ? val_seqs : train_seqs;
+    auto batch_loss_gpu_ready = [&](size_t start) -> bool {
+#ifdef GGML_USE_CUDA
+        if (opts.cpu_only || sps <= 0) return false;
+        for (int si = 0; si < sps; ++si) {
+            const size_t idx = (start + (size_t) si) % batches.size();
+            const bool ready = fd_mode ? val_pre[idx].gpu_ready : train_pre[idx].gpu_ready;
+            if (!ready) return false;
+        }
+        return true;
+#else
+        (void) start;
+        return false;
+#endif
+    };
+
     auto batch_loss = [&](size_t start, std::vector<double> * per_token = nullptr) -> double {
         common_batch batch(sctx);
         double total = 0;
         if (per_token) per_token->clear();
+        std::vector<const float *> lptrs((size_t) seq_len, nullptr);
+        std::vector<double> gpu_losses;
         for (int si = 0; si < sps; ++si) {
-            const auto & seq = batches[(start + si) % batches.size()];
+            const size_t bidx = (start + (size_t) si) % batches.size();
+            const auto & seq = batches[bidx];
             llama_memory_clear(llama_get_memory(sctx), true);
             if (!prefill_prefix(sctx, batch, seq.prefix_toks)) return -1;
             batch.clear();
             for (int k = 0; k < seq_len; ++k) batch.add(seq.toks[k], (int) seq.prefix_toks.size() + k, 0, true);
             if (llama_process(sctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) return -1;
             for (int k = 0; k < seq_len; ++k) {
-                double loss = 0;
-                if (!opts.tmask || seq.tgt[k]) {
-                    const float * logits = llama_get_logits_ith(sctx, k);
-                    if (!logits) return -1;
-                    loss = amp_compute_polish_loss_and_grad(logits, n_vocab, seq.pos[k], opts, nullptr) * tm_train_w;
-                    if (!(loss >= 0) || !std::isfinite(loss)) return -1;
+                lptrs[(size_t) k] = llama_get_logits_ith(sctx, k);
+                if (!lptrs[(size_t) k]) return -1;
+            }
+            bool used_gpu = false;
+#ifdef GGML_USE_CUDA
+            if (!opts.cpu_only) {
+                const bool ready = fd_mode ? val_pre[bidx].gpu_ready : train_pre[bidx].gpu_ready;
+                const auto & tg  = fd_mode ? val_pre[bidx].loss_tg   : train_pre[bidx].loss_tg;
+                if (ready && amp_yaqa_cuda_eval_loss_batch(lptrs.data(), tg, gpu_losses) &&
+                    (int32_t) gpu_losses.size() == seq_len) {
+                    for (int k = 0; k < seq_len; ++k) {
+                        double loss = 0.0;
+                        if (!opts.tmask || seq.tgt[k]) {
+                            loss = gpu_losses[(size_t) k] * (double) tm_train_w;
+                            if (!(loss >= 0.0) || !std::isfinite(loss)) return -1;
+                        }
+                        if (per_token) per_token->push_back(loss);
+                        total += loss;
+                    }
+                    used_gpu = true;
                 }
-                if (per_token) per_token->push_back(loss);
-                total += loss;
+            }
+#endif
+            if (!used_gpu) {
+                for (int k = 0; k < seq_len; ++k) {
+                    double loss = 0;
+                    if (!opts.tmask || seq.tgt[k]) {
+                        loss = amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, seq.pos[k], opts, nullptr) * tm_train_w;
+                        if (!(loss >= 0) || !std::isfinite(loss)) return -1;
+                    }
+                    if (per_token) per_token->push_back(loss);
+                    total += loss;
+                }
             }
         }
         return total / ((double) sps * seq_len);
@@ -3878,11 +3986,14 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         double step_kl = 0.0;
         bool finite_grad = true;
         bool cuda_targets = false;
+        bool all_cuda_targets = !fd_mode;
+        bool any_cpu_grad_fallback = false;
         for (int32_t si = 0; si < sps; ++si) {
             const auto & seq = fd_mode ? val_seqs[si] : train_seqs[seq_cursor % train_seqs.size()];
             ++seq_cursor;
 
             AmpLogitGradFn grad_fn = [&](int32_t t, const float * lg, int32_t nv, float * gz) -> double {
+                any_cpu_grad_fallback = true;
                 if (opts.tmask) {
                     if (!seq.tgt[(size_t) t]) {
                         if (gz) std::fill(gz, gz + nv, 0.0f);
@@ -3900,6 +4011,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             tape.set_cuda_logit_targets_fn([&](int32_t n_tok_in, int32_t n_vocab_in, AmpReverseTape::CudaLogitTargets & out) -> bool {
                 const bool ok = !fd_mode && build_cuda_targets_for_seq(seq, n_tok_in, n_vocab_in, out);
                 cuda_targets |= ok;
+                all_cuda_targets &= ok;
                 return ok;
             });
 
@@ -3977,8 +4089,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             return sum;
         }
 
-        // Use identical loss arithmetic on both sides of the line search, even with fused CUDA logit gradients.
-        if (cuda_targets) {
+        // Reuse the fresh GPU backward step_kl ONLY when every sequence stayed on the GPU fused logit kernel
+        // (zero CPU grad_fn fallbacks) and batch_loss uses the same GPU softmax arithmetic.
+        if (cuda_targets && !(!any_cpu_grad_fallback && all_cuda_targets && batch_loss_gpu_ready(batch_start))) {
             step_kl = batch_loss(batch_start);
             if (step_kl < 0) {
                 llama_free(sctx);

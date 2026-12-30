@@ -554,7 +554,12 @@ static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) o
 static std::string shard_env_tag() {
     std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
     if (g_diag_h_only) t += ";diag-h-only";
-    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK", "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR" }) {
+    for (const char * k : {
+            "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK",
+            "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR",
+            "AMP_AIT4V_KEEP", "AMP_AIT4V_STARTS", "AMP_AIT175V_BEAM", "AMP_AIT175V_EXACT",
+            "AMP_AITVL_NO_HREFINE", "AMP_AIT175V_KEEP", "AMP_AIT2V_KEEP", "AMP_AIT3V_KEEP",
+            "AI4_V3_AIF35_EDGES" }) {
         const char * v = std::getenv(k);
         t += ";";
         t += k;
@@ -1659,7 +1664,7 @@ struct MultiGpuEncode {
     int                      n_threads    = 1;
 };
 
-// One shard worker per GPU, then one assembling pass that sees all of them (it encodes HiLo splits and runs the KL polish).
+// One shard worker per GPU (including HiLo splits via atomic .hshard files), then one assembling pass that writes the GGUF and runs KL polish.
 static int run_multi_gpu_encode(const MultiGpuEncode & mg) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<std::string> & gpus = mg.gpus.resolved_gpu_tokens;
@@ -6325,7 +6330,9 @@ int main(int argc, char ** argv) {
             case GGML_TYPE_AIT25V:
             case GGML_TYPE_AIT25V2:
             case GGML_TYPE_AIT3V:
+            case GGML_TYPE_AIT3V2:
             case GGML_TYPE_AIT35V:
+            case GGML_TYPE_AIT35V2:
             case GGML_TYPE_AIF175_U2:
             case GGML_TYPE_AIT2_U:
             case GGML_TYPE_AIT2_U2:
@@ -6557,7 +6564,113 @@ auto_promote_retry:
         return (bool) sf && (size_t) sf.gcount() == nbytes;
     };
 
+    // 1-deep background checkpoint shard writer (overlaps SHA-256 + disk write with next tensor's GPU encode).
+    // Strictly bounded to 1 swapped payload buffer; errors propagate on the next enqueue or flush().
+    struct AsyncShardWriter {
+        struct Task {
+            fs::path                shard_p;
+            ggml_type               dst_type = GGML_TYPE_COUNT;
+            int64_t                 K = 0, M = 0, E = 0;
+            std::array<uint8_t, 32> cfg_bound{};
+            std::vector<uint8_t>    payload;
+            bool                    write_yadrop = false;
+            bool                    write_hd = false;
+            std::vector<int32_t>    hd_ids;
+            bool                    touch_yaqa = false;
+            bool                    require_save = false;
+            std::string             tname;
+        };
+        std::thread          worker;
+        bool                 active = false;
+        bool                 save_failed = false;
+        std::string          fatal_err;
+        std::vector<uint8_t> spare_buf;
+
+        bool flush(uint32_t & save_failures_out, std::string & err_out) {
+            if (active && worker.joinable()) {
+                worker.join();
+                active = false;
+                if (save_failed) {
+                    ++save_failures_out;
+                    save_failed = false;
+                }
+                if (!fatal_err.empty()) {
+                    err_out = std::move(fatal_err);
+                    fatal_err.clear();
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void flush_quiet() {
+            if (active && worker.joinable()) {
+                worker.join();
+                active = false;
+            }
+        }
+
+        bool submit(Task && task, std::vector<uint8_t> & caller_payload,
+                    uint32_t & save_failures_out, std::string & err_out) {
+            if (!flush(save_failures_out, err_out)) return false;
+            task.payload.swap(caller_payload);
+            // Reuse prior buffer if spare_buf was kept (avoids repeated multi-MiB mmap/free churn).
+            caller_payload.swap(spare_buf);
+            active = true;
+            save_failed = false;
+            fatal_err.clear();
+            worker = std::thread([this, t = std::move(task)]() mutable {
+                if (t.write_yadrop) {
+                    std::ofstream f(t.shard_p.string() + ".yadrop", std::ios::trunc);
+                    f.put('1'); f.flush();
+                    if (!f) {
+                        fatal_err = "could not write .yadrop marker for '" + t.tname + "'";
+                        spare_buf = std::move(t.payload);
+                        return;
+                    }
+                }
+                if (t.write_hd) {
+                    std::vector<int32_t> ids = t.hd_ids;
+                    std::sort(ids.begin(), ids.end());
+                    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+                    std::string body = "AMPHD01\t" + t.tname + "\n";
+                    for (int32_t id : ids) body += std::to_string(id) + "\n";
+                    const fs::path p = t.shard_p.string() + ".hdapplied";
+                    const fs::path tmp = amp::make_unique_tmp_path(p);
+                    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                    f.write(body.data(), (std::streamsize) body.size());
+                    f.flush();
+                    const bool ok = (bool) f;
+                    f.close();
+                    if (!ok || !amp::atomic_replace_file(tmp, p)) {
+                        std::error_code ec; fs::remove(tmp, ec);
+                        fatal_err = "could not write .hdapplied ledger for '" + t.tname + "'";
+                        spare_buf = std::move(t.payload);
+                        return;
+                    }
+                }
+                if (!save_shard_atomic(t.shard_p, t.dst_type, t.K, t.M, t.E, t.cfg_bound, t.payload)) {
+                    save_failed = true;
+                    if (t.require_save) {
+                        fatal_err = "could not save resume shard for '" + t.tname + "' (disk full or I/O error)";
+                    } else {
+                        fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", t.tname.c_str());
+                    }
+                } else if (t.touch_yaqa) {
+                    std::ofstream(t.shard_p.string() + ".yaqa", std::ios::trunc).put('1');
+                }
+                spare_buf = std::move(t.payload);
+            });
+            return true;
+        }
+
+        ~AsyncShardWriter() {
+            flush_quiet();
+        }
+    } bg_shard_writer;
+
     auto fail_write = [&](const std::string & msg) -> int {
+        bg_shard_writer.flush_quiet();
         fprintf(stderr, "ERROR: %s\n", msg.c_str());
         if (fout.is_open()) fout.close();
         if (shard_worker_m == 0) {
@@ -6756,6 +6869,29 @@ auto_promote_retry:
     auto yadrop_marker_touch = [](const fs::path & shard) -> bool { std::ofstream f(shard.string() + ".yadrop", std::ios::trunc); f.put('1'); f.flush(); return (bool) f; };
     auto yadrop_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yadrop", ec); };
     auto yadrop_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yadrop", ec); };
+    struct CachedHessPlanEntry {
+        uint32_t         gid = UINT32_MAX;
+        int64_t          K = 0;
+        int              rb = 0;
+        ggml_type        dst_type = GGML_TYPE_COUNT;
+        double           damp = -1.0;
+        std::string      col_div_tensor;
+        ai4_v3_hess_plan plan;
+        size_t           bytes = 0;
+    };
+    std::vector<CachedHessPlanEntry> hess_plan_cache;
+    size_t   hess_plan_cache_bytes  = 0;
+    uint64_t hess_plan_cache_hits   = 0;
+    uint64_t hess_plan_cache_misses = 0;
+    auto estimate_hess_plan_bytes = [](const ai4_v3_hess_plan & p) -> size_t {
+        return (p.U_rot.size() + p.S_ch.size() + p.S_lam_max.size() + p.intra_gain_db.size() +
+                p.G_sub8.size() + p.G_sub16.size() + p.G_sub32.size() +
+                p.U_tile8.size() + p.D_tile8.size() + p.U_tile8_blk8.size() + p.D_tile8_blk8.size() +
+                p.U_tile8_sub8.size() + p.D_tile8_sub8.size() +
+                p.G_pair2.size() + p.D_pair2.size() + p.G_scalar1.size() + p.D_scalar1.size()) * sizeof(float) +
+               p.S_512.size() * sizeof(double);
+    };
+
     auto prepare_and_encode_slice = [&](
             const amp::AmpAllocTensorInfo & sinfo,
             const ggml_tensor * st,
@@ -7037,22 +7173,82 @@ auto_promote_retry:
                 const auto tp0 = std::chrono::steady_clock::now();
                 bool plan_ok = false;
                 if (!H_full.empty()) {
+                    // Cache shared full-Hessian plans (e.g., MoE ffn_gate_exps/ffn_up_exps where all E experts share
+                    // the identical KxK Hessian) keyed by (gid, K, rb, dst_type, cur_damp, shared col_div tensor).
+                    bool can_cache_plan = (has_group_h && !used_hd_overlay && !yaqa_b_used && !g_diag_h_only &&
+                                           cached_gid != UINT32_MAX && cached_hess.kind == amp::AMP_HESS_FULL_TRIU);
+                    std::string col_div_key;
+                    if (can_cache_plan && has_col_div_f) {
+                        auto cit = fold_plan.col_div_by_tensor.find(sinfo.name);
+                        if (cit != fold_plan.col_div_by_tensor.end() && cit->second.size() == (size_t) K_dim) {
+                            col_div_key = sinfo.name;
+                        } else {
+                            can_cache_plan = false; // Per-expert col_div changes H_full per expert
+                        }
+                    }
+                    if (can_cache_plan) {
+                        for (size_t ci = 0; ci < hess_plan_cache.size(); ++ci) {
+                            const auto & e_c = hess_plan_cache[ci];
+                            if (e_c.gid == cached_gid && e_c.K == K_dim && e_c.rb == rb &&
+                                e_c.dst_type == slice_dst_type && std::abs(e_c.damp - cur_damp) < 1e-12 &&
+                                e_c.col_div_tensor == col_div_key) {
+                                plan_ptr = &e_c.plan;
+                                plan_ok = true;
+                                ++hess_plan_cache_hits;
+                                break;
+                            }
+                        }
+                        if (!plan_ok) {
+                            CachedHessPlanEntry ne;
+                            ne.gid = cached_gid;
+                            ne.K = K_dim;
+                            ne.rb = rb;
+                            ne.dst_type = slice_dst_type;
+                            ne.damp = cur_damp;
+                            ne.col_div_tensor = std::move(col_div_key);
 #ifdef GGML_USE_CUDA
-                    if (!cpu_only) {
-                        plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
-                    } else
+                            if (!cpu_only) {
+                                plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, ne.plan);
+                            } else
 #endif
-                    {
-                        plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                            {
+                                plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, ne.plan);
+                            }
+                            if (plan_ok) {
+                                ++hess_plan_cache_misses;
+                                ne.bytes = estimate_hess_plan_bytes(ne.plan);
+                                constexpr size_t kMaxCacheBytes   = 1024ULL << 20; // 1 GiB cap
+                                constexpr size_t kMaxCacheEntries = 4;
+                                while (!hess_plan_cache.empty() &&
+                                       (hess_plan_cache.size() >= kMaxCacheEntries ||
+                                        hess_plan_cache_bytes + ne.bytes > kMaxCacheBytes)) {
+                                    hess_plan_cache_bytes -= hess_plan_cache.front().bytes;
+                                    hess_plan_cache.erase(hess_plan_cache.begin());
+                                }
+                                hess_plan_cache_bytes += ne.bytes;
+                                hess_plan_cache.push_back(std::move(ne));
+                                plan_ptr = &hess_plan_cache.back().plan;
+                            }
+                        }
+                    } else {
+#ifdef GGML_USE_CUDA
+                        if (!cpu_only) {
+                            plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                        } else
+#endif
+                        {
+                            plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                        }
+                        if (plan_ok) plan_ptr = &plan;
                     }
                 } else if (!h_diag.empty()) {
                     plan_ok = ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                    if (plan_ok) plan_ptr = &plan;
                 }
                 const double p_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
                 timer_totals.plan_sec += p_s;
                 if (tensor_timers_out) tensor_timers_out->plan_sec += p_s;
                 if (!plan_ok) continue;
-                plan_ptr = &plan;
             }
 
             const ai4_v3_row_hess_plan * cur_row_ptr = nullptr;
@@ -7414,15 +7610,28 @@ auto_promote_retry:
     }
 
     if (shard_worker_m > 0) {
+        auto type_cost_weight = [&](ggml_type tt, const std::string & tname) -> uint64_t {
+            uint64_t w = 1ULL;
+            if (ggml_is_aitvl(tt)) w = 10ULL;
+            else if (ai4_v3_is_v3_type(tt) || bucket_meta_by_tensor.count(tname)) w = 4ULL;
+            if (have_yaqa && ai4_v3_is_v3_type(tt)) w += 2ULL;
+            return w;
+        };
         std::vector<uint64_t> costs((size_t) n_in, 0u);
         for (int64_t j = 0; j < n_in; ++j) {
             const auto & jinfo = alloc_inputs[(size_t) j];
-            if (hilo_plans.count(jinfo.name)) continue;
-            const ggml_type jdt = alloc.target_types.at(jinfo.name);
             const uint64_t elems = (uint64_t) std::max<int64_t>(1, jinfo.ne[0]) *
                                    (uint64_t) std::max<int64_t>(1, jinfo.ne[1]) *
                                    (uint64_t) std::max<int64_t>(1, jinfo.ne[2]);
-            const uint64_t weight = (ai4_v3_is_v3_type(jdt) || bucket_meta_by_tensor.count(jinfo.name)) ? 4ULL : 1ULL;
+            uint64_t weight = 1ULL;
+            if (const auto hpit = hilo_plans.find(jinfo.name); hpit != hilo_plans.end()) {
+                // HiLo splits are fully atomic/resumable via .hshard files, so distribute them across all GPU workers.
+                weight = std::max(type_cost_weight(hpit->second.type_hi, jinfo.name),
+                                  type_cost_weight(hpit->second.type_lo, jinfo.name));
+            } else {
+                const ggml_type jdt = alloc.target_types.at(jinfo.name);
+                weight = type_cost_weight(jdt, jinfo.name);
+            }
             costs[(size_t) j] = elems * weight;
         }
         lpt_worker_of_tid = amp::assign_shards_lpt(costs, shard_worker_m);
@@ -8151,14 +8360,20 @@ auto_promote_retry:
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
             yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
             enable_fold, col_div_ptr, row_mul_ptr, quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()), enc_opts, allow_unwt, dst_type);
+        // Single disk read: read source tensor payload once into raw_in and hash in memory
+        // (eliminates reading every tensor off disk twice for SHA-256 + encode).
         std::array<uint8_t, 32> src_t_sha{};
         {
             const auto loc_it = shard_map.tensor_loc.find(info.name);
-            if (loc_it == shard_map.tensor_loc.end() ||
-                !amp::amp_source_tensor_sha256(fs::path(shard_map.shard_paths[(size_t) loc_it->second.shard_idx]),
-                                               loc_it->second.file_off, (uint64_t) raw_bytes, src_t_sha)) {
+            if (loc_it == shard_map.tensor_loc.end()) {
                 return fail_write("cannot digest source tensor " + info.name);
             }
+            if (!read_in_tensor_bytes(info.name, raw_in, raw_bytes)) {
+                return fail_write("short read on " + info.name);
+            }
+            amp::Sha256 sha_in;
+            sha_in.update(raw_in.data(), raw_bytes);
+            src_t_sha = sha_in.finish();
         }
         const std::array<uint8_t, 32> shard_cfg_bound = amp::amp_bind_shard_identity(shard_cfg_sha, info.name, src_t_sha);
 
@@ -8188,8 +8403,7 @@ auto_promote_retry:
             }
         }
 
-        // Read source tensor payload
-        if (!read_in_tensor_bytes(info.name, raw_in, raw_bytes)) return fail_write("short read on " + info.name);
+        // Source tensor payload is already in raw_in (single-read SHA above).
 
         // Load Hessian group from .ampcal (with 1-group cache for shared-input siblings!)
         bool has_group_h = false;
@@ -8328,26 +8542,8 @@ auto_promote_retry:
         std_timers.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_std_0).count();
         timer_totals.wall_sec += std_timers.wall_sec;
 
-        // Write .yadrop marker and .hdapplied ledger BEFORE saving the shard so a crash between them can never lose audit state.
-        if (tensor_yaqa_a_dropped && !yadrop_marker_touch(shard_p)) {
-            return fail_write("could not write .yadrop marker for '" + info.name + "'");
-        }
-        if (std_need_hd && !hd_applied_write(shard_p, std_hd_applied_ids)) {
-            return fail_write("could not write .hdapplied ledger for '" + info.name + "'");
-        }
-        // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
-        if (!save_shard_atomic(shard_p, eff_dst_type, K, M, E, eff_cfg_bound, encoded_all)) {
-            ++fb_cnt.shard_save_failures;
-            if (shard_worker_m > 0 || eff_do_resume) {
-                return fail_write("could not save resume shard for '" + info.name + "' (disk full or I/O error)");
-            }
-            fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
-        }
-
-        if (yaqa_slices_applied > y0_std) {
-            ++yaqa_tensors_used;
-            yaqa_marker_touch(shard_p);
-        }
+        const bool tensor_yaqa_used = (yaqa_slices_applied > y0_std);
+        if (tensor_yaqa_used) ++yaqa_tensors_used;
 
         if (shard_worker_m == 0 && !new_promotions_this_pass) {
             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
@@ -8359,7 +8555,29 @@ auto_promote_retry:
             if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + info.name);
             out_cursor += encoded_all.size() + pad;
         }
+        const size_t encoded_out_bytes = encoded_all.size();
         (void) eff_out_bytes;
+
+        // Overlap .yadrop/.hdapplied marker writes + SHA-256 + atomic .shard write with the next tensor's GPU encode.
+        {
+            AsyncShardWriter::Task stask;
+            stask.shard_p      = shard_p;
+            stask.dst_type     = eff_dst_type;
+            stask.K            = K;
+            stask.M            = M;
+            stask.E            = E;
+            stask.cfg_bound    = eff_cfg_bound;
+            stask.write_yadrop = tensor_yaqa_a_dropped;
+            stask.write_hd     = std_need_hd;
+            if (std_need_hd) stask.hd_ids = std::move(std_hd_applied_ids);
+            stask.touch_yaqa   = tensor_yaqa_used;
+            stask.require_save = (shard_worker_m > 0 || eff_do_resume);
+            stask.tname        = info.name;
+            std::string bg_err;
+            if (!bg_shard_writer.submit(std::move(stask), encoded_all, fb_cnt.shard_save_failures, bg_err)) {
+                return fail_write(bg_err);
+            }
+        }
         ++n_encoded;
 
         if (progress_cb) {
@@ -8373,7 +8591,7 @@ auto_promote_retry:
                        ggml_type_name(t->type), ggml_type_name(eff_dst_type),
                        verify ? min_cos_all : 0.0,
                        (double) raw_bytes / (1024.0 * 1024.0),
-                       (double) encoded_all.size() / (1024.0 * 1024.0),
+                       (double) encoded_out_bytes / (1024.0 * 1024.0),
                        (unsigned long long) tensor_escalated, (long long) E, tensor_max_rung,
                        (unsigned long long) tensor_rare_adapted);
             } else {
@@ -8383,7 +8601,7 @@ auto_promote_retry:
                        ggml_type_name(t->type), ggml_type_name(eff_dst_type),
                        verify ? min_cos_all : 0.0,
                        (double) raw_bytes / (1024.0 * 1024.0),
-                       (double) encoded_all.size() / (1024.0 * 1024.0),
+                       (double) encoded_out_bytes / (1024.0 * 1024.0),
                        (tensor_escalated > 0 ? " [damp_esc]" : ""));
             }
             if (log_tensor_timers) {
@@ -8393,6 +8611,22 @@ auto_promote_retry:
             printf("\n");
             fflush(stdout);
         }
+    }
+
+    // Flush the final 1-deep background .shard write before auto-promote retry, worker exit, or header finalization.
+    {
+        std::string bg_err;
+        if (!bg_shard_writer.flush(fb_cnt.shard_save_failures, bg_err)) {
+            return fail_write(bg_err);
+        }
+    }
+    if (hess_plan_cache_hits > 0 || hess_plan_cache_misses > 0) {
+        const uint64_t total_q = hess_plan_cache_hits + hess_plan_cache_misses;
+        printf("[llama-amp-quantize] MoE/shared hess_plan cache: hits=%llu/%llu (%.1f%%), misses=%llu\n",
+               (unsigned long long) hess_plan_cache_hits, (unsigned long long) total_q,
+               total_q ? (100.0 * (double) hess_plan_cache_hits / (double) total_q) : 0.0,
+               (unsigned long long) hess_plan_cache_misses);
+        fflush(stdout);
     }
 
     if (damp_tel.dense_slices > 0 || damp_tel.moe_slices > 0) {
