@@ -721,8 +721,8 @@ bool common_gemma4_one_slot_default(const common_params & params) {
 bool common_drafter_shares_kv_of_slots(const common_params & params) {
     // SJ-KVaRN has one stream per slot and the drafter reads the stream of its slot; only a head-split cache (-sm tensor) takes one slot, and
     // LLAMA_SJMTP=0 refuses the drafter over SJ-KVaRN altogether
-    const std::string sjmtp = common_get_env("LLAMA_SJMTP");
-    const bool refused = params.split_mode == LLAMA_SPLIT_MODE_TENSOR || (!sjmtp.empty() && atoi(sjmtp.c_str()) == 0);
+    const char * sjmtp = getenv("LLAMA_SJMTP"); // read as in llama_kv_cache_iswa: set but empty counts as 0
+    const bool refused = params.split_mode == LLAMA_SPLIT_MODE_TENSOR || (sjmtp != nullptr && atoi(sjmtp) == 0);
     return refused && params.speculative.has_dft() && common_server_default_slots(params, ggml_defaults_legacy()) > 1 &&
             common_arch_of_model(params.speculative.draft.mparams.path) == "gemma4-assistant" &&
             common_arch_of_model(params.model.path) == "gemma4";
