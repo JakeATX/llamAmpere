@@ -1,5 +1,6 @@
 #include "spec-defaults.h"
 #include "spec-pipestop.h"
+#include "spec-row-cost.h"
 #include "speculative-copy.h"
 #include "../src/llama-compact-draft-moe.h"
 #include "speculative-copy-snap.h"
@@ -122,6 +123,9 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     int32_t n_max = user_n_max ? spec.draft.n_max : row->n_max;
     if (!user_n_max && common_q4s_pipestop::cfg().on && (arch == "qwen4exp" || arch == "qwen35")) {
         n_max = common_q4s_pipestop::cfg().n_max_default;
+    }
+    if (!user_n_max && common_spec_row_cost::applies((int) n_nextn)) {
+        n_max = 7; // LLAMA_SPEC_ROW_COST finds the depth below that itself
     }
     if (!user_n_max && arch == "nemochonk" && common_spec_chain_config::default_enabled_for_arch(arch)) {
         n_max = std::max(n_max, common_spec_chain_config::from_env(/*default_on=*/true).max_total_drafts);

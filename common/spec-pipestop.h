@@ -43,6 +43,10 @@ struct config {
     float mu_thr_surv   = 0.70f;
     int   n_min         = 2;
     int   n_max_default = 6;
+
+    // LLAMA_SPEC_ROW_COST (common/spec-row-cost.h): the survival floor by number of kept drafts, instead of the thresholds
+    bool  by_cost       = false;
+    float surv_at[16]   = {};
 };
 
 inline bool parse_float_strict(const char * v, float & out) {
@@ -116,6 +120,7 @@ struct round_state {
     float surv         = 1.0f;
     bool  tripped_step = false;
     bool  tripped_surv = false;
+    float * surv_out   = nullptr; // [16] survival after each kept draft (LLAMA_SPEC_ROW_COST), null = not wanted
 
     void reset() {
         surv         = 1.0f;
@@ -147,11 +152,18 @@ struct round_state {
         // Calibrated per-step acceptance proxy: under temp-1 exact p/q, E[min(1, p/q) | q] sits above q
         // (e.g. q=0.90 -> 0.925, q=0.70 -> 0.775, q=0.50 -> 0.625, q=0.25 -> 0.438).
         surv *= (0.25f + 0.75f * q);
-        if (c.thr_step > 0.0f && q < c.thr_step) {
-            tripped_step = true;
+        if (surv_out != nullptr) {
+            surv_out[std::clamp(n_kept, 0, 15)] = surv;
         }
-        if (c.thr_surv > 0.0f && surv < c.thr_surv) {
-            tripped_surv = true;
+        if (c.by_cost) {
+            tripped_surv = surv < c.surv_at[std::clamp(n_kept, 0, 15)];
+        } else {
+            if (c.thr_step > 0.0f && q < c.thr_step) {
+                tripped_step = true;
+            }
+            if (c.thr_surv > 0.0f && surv < c.thr_surv) {
+                tripped_surv = true;
+            }
         }
         return n_kept < n_cap && (n_kept < n_min_eff || !tripped());
     }

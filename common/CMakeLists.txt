@@ -133,6 +133,7 @@ add_library(${TARGET}
     spec-defaults.cpp
     spec-defaults.h
     spec-pipestop.h
+    spec-row-cost.h
     spec-tree-ctx.cpp
     spec-tree-ctx.h
     spec-tree.cpp
