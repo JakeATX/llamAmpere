@@ -254,7 +254,7 @@ static __global__ void __launch_bounds__(THREADS, 1) k_ait5v_igemm2(
 bool ggml_cuda_ait5v_igemm2_on() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AIT5V_IGEMM_OVERLAP");
-        return e && *e ? atoi(e) != 0 : false;
+        return e && *e ? atoi(e) != 0 : !ggml_defaults_legacy();
     }();
     return on;
 }

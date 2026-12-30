@@ -6,7 +6,7 @@
 // 64 x 32 sums while the tensor cores have nothing to do. Here the sums of 16 rows are scaled while the next 16 rows are multiplied, those of the last 16
 // under the products of the next step. Same integer sums, and each value adds the same floats in the same order: the same bits.
 //
-//   GGML_CUDA_AIT5V_IGEMM_OVERLAP=0 = the order of ait5v-igemm.cu (default 0 until it is measured)
+//   GGML_CUDA_AIT5V_IGEMM_OVERLAP=0 = the order of ait5v-igemm.cu (default 1, 0 with LLAMA_DEFAULTS=legacy)
 bool ggml_cuda_ait5v_igemm2_on();
 
 // Shared memory of a block: as in ait5v-igemm.cu. D = fragments made by k_ait5v_decode_frag there. One strip, W / D / Y at its first row

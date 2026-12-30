@@ -8,6 +8,7 @@
 #include "unary.cuh"
 #include "ggml-ait5v.h"
 #include "ggml-backend-impl.h"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -296,10 +297,19 @@ static int64_t few_rows(const ggml_type type) {
     return type == GGML_TYPE_AIT5V_U2_512 && ggml_cuda_ait5v_ef_enabled() ? std::max<int64_t>(16, ggml_cuda_ait5v_small_max_n()) : 16;
 }
 
+// The default covers the 5-bit type, whose speed is measured; GGML_CUDA_AITV_PROMPT_ACT set by hand covers both types
+static bool type_on(const ggml_type type) {
+    static const bool by_hand = [] {
+        const char * e = getenv("GGML_CUDA_AITV_PROMPT_ACT");
+        return e != nullptr && e[0] != '\0';
+    }();
+    return type == GGML_TYPE_AIT5V_U2_512 || (by_hand && ggml_is_aitv(type));
+}
+
 // mm = W * x for the rows x of a prompt
 static bool mm_ok(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm, const ggml_tensor * x) {
     const ggml_tensor * w = mm->src[0];
-    return mm->op == GGML_OP_MUL_MAT && w != nullptr && mm->src[1] == x && ggml_is_aitv(w->type) && ggml_get_op_params_i32(mm, 1) == 0 &&
+    return mm->op == GGML_OP_MUL_MAT && w != nullptr && mm->src[1] == x && type_on(w->type) && ggml_get_op_params_i32(mm, 1) == 0 &&
         ggml_cuda_ait5v_supported(mm, ggml_cuda_info().devices[ctx.device].cc) && x->ne[1] > few_rows(w->type) && x->ne[1] <= (1 << 24) && x->ne[2] == 1 && x->ne[3] == 1 &&
         w->ne[0] == x->ne[0] && mm->ne[0] == w->ne[1] && mm->ne[1] == x->ne[1] && ggml_is_contiguous(mm) && on_card(ctx, w) && on_card(ctx, mm);
 }
@@ -330,7 +340,7 @@ static void log_once(std::atomic_flag & logged, const char * what, const ggml_te
 int ggml_cuda_aitv_prompt_act_mode() {
     static const int mode = [] {
         const char * e = getenv("GGML_CUDA_AITV_PROMPT_ACT");
-        return e != nullptr && e[0] != '\0' ? atoi(e) : 0;
+        return e != nullptr && e[0] != '\0' ? atoi(e) : ggml_defaults_legacy() ? 0 : 3;
     }();
     return mode;
 }

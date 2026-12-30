@@ -7,8 +7,8 @@
 // read again. Same arithmetic in the same order as the separate launches, so the same bits. The F32 rows are not written: only where every
 // reader of them is one of the mat-muls run here.
 //
-//   GGML_CUDA_AITV_PROMPT_ACT  bit 1: GLU -> down, bit 2: norm, residual, norm -> the mat-muls behind it. 0 = separate launches (default 0
-//                              until it is measured)
+//   GGML_CUDA_AITV_PROMPT_ACT  bit 1: GLU -> down, bit 2: norm, residual, norm -> the mat-muls behind it. 0 = separate launches. Default 3
+//                              for AIT5V_U2_512 (AIT4V_U2_512 only when set by hand: not measured), 0 with LLAMA_DEFAULTS=legacy
 
 int ggml_cuda_aitv_prompt_act_mode();
 
