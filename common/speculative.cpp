@@ -7124,6 +7124,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         if (dp.n_max > 0 && dp.n_max < cap) {
                             cap = dp.n_max;
                         }
+                        if (d16.on) {
+                            cap = std::min(cap, d16.base); // [DEEP16] several users draft together: the base depth, no deep pass
+                        }
                         n_cap[seq_id] = cap;
                         n_own[seq_id] = cap;
                         c_max = std::max(c_max, cap);
