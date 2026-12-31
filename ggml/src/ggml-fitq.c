@@ -180,20 +180,24 @@ static int is_pow2(int x) {
     return x > 0 && (x & (x - 1)) == 0;
 }
 
-size_t ggml_fitq_record_init(void * rec, int kind, int code, uint32_t N, uint32_t K, float unit,
-                             int rot_in, int rot_out, int a8_block) {
+#define FITQ_MAX_RECORD 0xFFFFFF00u // part offsets and the record size are 32-bit
+
+// the header of a record of this shape, with its part offsets; returns the record size, 0 if not valid
+static size_t record_layout(struct ggml_fitq_hdr * out, int kind, int code, uint32_t N, uint32_t K, float unit,
+                            int rot_in, int rot_out, int a8_block) {
     struct ggml_fitq_hdr h;
     memset(&h, 0, sizeof(h));
-    if (N == 0 || K == 0) {
+    if (N == 0 || K == 0 || N > INT32_MAX || K > INT32_MAX) {
         return 0;
     }
     const struct ggml_fitq_code * c = ggml_fitq_code_get(code);
     const int linear = kind == GGML_FITQ_PACKED || kind == GGML_FITQ_PLAIN8;
     if (linear) {
-        if (N % 16 || K % 16 || !is_pow2(rot_in) || !is_pow2(rot_out) || K % (uint32_t) rot_in || N % (uint32_t) rot_out) {
+        if (N % 16 || K % 16 || !is_pow2(rot_in) || !is_pow2(rot_out) || rot_in > 32768 || rot_out > 32768 ||
+                K % (uint32_t) rot_in || N % (uint32_t) rot_out) {
             return 0;
         }
-        if (a8_block != 0 && (!is_pow2(a8_block) || a8_block < 16)) {
+        if (a8_block != 0 && (!is_pow2(a8_block) || a8_block < 16 || a8_block > 32768)) {
             return 0;
         }
     } else {
@@ -201,45 +205,62 @@ size_t ggml_fitq_record_init(void * rec, int kind, int code, uint32_t N, uint32_
         rot_out = 1;
     }
 
-    size_t streams = 0;
+    // count x width first, so that no product below can overflow
+    uint64_t count = 0, width = 0;
     switch (kind) {
-        case GGML_FITQ_PACKED:    if (!c) return 0; h.W = c->W; streams = (size_t) (K/16)*(N/16)*c->W*4; break;
+        case GGML_FITQ_PACKED:    if (!c) return 0; h.W = c->W; count = (uint64_t) (K/16)*(N/16); width = (uint64_t) c->W*4; break;
         case GGML_FITQ_PACKEDROW: if (!c || !ggml_fitq_row_words(code, (int) K)) return 0;
-                                  h.W = ggml_fitq_row_words(code, (int) K); streams = (size_t) N*h.W*4; break;
+                                  h.W = ggml_fitq_row_words(code, (int) K); count = N; width = (uint64_t) h.W*4; break;
         case GGML_FITQ_PLAIN8:
-        case GGML_FITQ_INT8ROW:   c = NULL; streams = (size_t) N*K; break;
+        case GGML_FITQ_INT8ROW:   c = NULL; count = N; width = K; break;
         default: return 0;
     }
-
-    size_t off = pad256(sizeof(h));
-    h.off_streams = (uint32_t) off; off += pad256(streams);
-    h.off_srow    = (uint32_t) off; off += pad256((size_t) N*(linear ? 4 : 2));
-    if (rot_in > 1) {
-        h.off_sign_in = (uint32_t) off; off += pad256((size_t) ((K + 31)/32)*4);
-    }
-    if (rot_out > 1) {
-        h.off_out_signs = (uint32_t) off; off += pad256((size_t) ((N + 31)/32)*4);
-    }
-    if (off > 0xFFFFFF00u) {
+    if (width == 0 || count > FITQ_MAX_RECORD/width) {
         return 0;
     }
 
-    h.magic    = GGML_FITQ_MAGIC;
-    h.kind     = (uint8_t) kind;
-    h.code     = c ? (uint8_t) code : GGML_FITQ_CODE_NONE;
-    h.a8_block = (uint16_t) a8_block;
-    h.N        = N;
-    h.K        = K;
-    h.unit     = c ? unit : 1.0f;
-    h.centre   = c ? c->centre : 128.0f;
-    h.rot_in   = (uint16_t) rot_in;
-    h.rot_out  = (uint16_t) rot_out;
-    h.bytes    = (uint32_t) off;
-    if (rec) {
-        memset(rec, 0, off);
+    uint64_t off = pad256(sizeof(h));
+    const uint64_t streams = off; off += pad256((size_t) (count*width));
+    const uint64_t srow    = off; off += ((uint64_t) N*(linear ? 4 : 2) + 255) & ~(uint64_t) 255;
+    uint64_t sign_in = 0, out_signs = 0;
+    if (rot_in > 1) {
+        sign_in = off; off += pad256((size_t) ((K + 31)/32)*4);
+    }
+    if (rot_out > 1) {
+        out_signs = off; off += pad256((size_t) ((N + 31)/32)*4);
+    }
+    if (off > FITQ_MAX_RECORD) {
+        return 0;
+    }
+
+    h.magic         = GGML_FITQ_MAGIC;
+    h.kind          = (uint8_t) kind;
+    h.code          = c ? (uint8_t) code : GGML_FITQ_CODE_NONE;
+    h.a8_block      = (uint16_t) a8_block;
+    h.N             = N;
+    h.K             = K;
+    h.unit          = c ? unit : 1.0f;
+    h.centre        = c ? c->centre : 128.0f;
+    h.rot_in        = (uint16_t) rot_in;
+    h.rot_out       = (uint16_t) rot_out;
+    h.off_streams   = (uint32_t) streams;
+    h.off_srow      = (uint32_t) srow;
+    h.off_sign_in   = (uint32_t) sign_in;
+    h.off_out_signs = (uint32_t) out_signs;
+    h.bytes         = (uint32_t) off;
+    *out = h;
+    return (size_t) off;
+}
+
+size_t ggml_fitq_record_init(void * rec, int kind, int code, uint32_t N, uint32_t K, float unit,
+                             int rot_in, int rot_out, int a8_block) {
+    struct ggml_fitq_hdr h;
+    const size_t size = record_layout(&h, kind, code, N, K, unit, rot_in, rot_out, a8_block);
+    if (size && rec) {
+        memset(rec, 0, size);
         memcpy(rec, &h, sizeof(h));
     }
-    return off;
+    return size;
 }
 
 size_t ggml_fitq_table_bytes(uint32_t n_records) {
@@ -267,22 +288,34 @@ const struct ggml_fitq_hdr * ggml_fitq_record(const void * data, uint32_t i) {
     return (const struct ggml_fitq_hdr *) ((const char *) data + off);
 }
 
-const char * ggml_fitq_check(const void * data, size_t nbytes, uint32_t K, uint32_t N, uint32_t n_experts) {
-    if (nbytes < 256 || ggml_fitq_n_records(data) != n_experts || ggml_fitq_table_bytes(n_experts) > nbytes) {
-        return "bad FITQ table";
+const char * ggml_fitq_check(const void * data, size_t nbytes, uint32_t K, uint32_t N, uint32_t n_experts, int rows) {
+    if (nbytes < GGML_FITQ_ALIGN || n_experts == 0 || ggml_fitq_n_records(data) != n_experts) {
+        return "bad FITQ table (wrong record count or magic)";
     }
+    if (n_experts > (nbytes - sizeof(struct ggml_fitq_table))/8 || ggml_fitq_table_bytes(n_experts) > nbytes) {
+        return "bad FITQ table (offsets do not fit)";
+    }
+    const size_t table = ggml_fitq_table_bytes(n_experts);
     for (uint32_t i = 0; i < n_experts; i++) {
         uint64_t off;
         memcpy(&off, (const char *) data + sizeof(struct ggml_fitq_table) + (size_t) i*8, 8);
-        if (off % GGML_FITQ_ALIGN || off > nbytes || nbytes - off < sizeof(struct ggml_fitq_hdr)) {
+        if (off % GGML_FITQ_ALIGN || off < table || off > nbytes || nbytes - off < sizeof(struct ggml_fitq_hdr)) {
             return "bad FITQ record offset";
         }
         const struct ggml_fitq_hdr * h = ggml_fitq_record(data, i);
         if (h->magic != GGML_FITQ_MAGIC || h->N != N || h->K != K || h->bytes > nbytes - off) {
             return "bad FITQ record header";
         }
-        const size_t size = ggml_fitq_record_init(NULL, h->kind, h->code, h->N, h->K, h->unit, h->rot_in, h->rot_out, h->a8_block);
-        if (size == 0 || size != h->bytes) {
+        const int row_kind = h->kind == GGML_FITQ_PACKEDROW || h->kind == GGML_FITQ_INT8ROW;
+        if (row_kind != (rows != 0)) {
+            return "FITQ record of the wrong kind for its tensor";
+        }
+        // every field, the part offsets included, must be what our own writer makes for this shape
+        struct ggml_fitq_hdr want;
+        if (!record_layout(&want, h->kind, h->code, h->N, h->K, h->unit, h->rot_in, h->rot_out, h->a8_block)) {
+            return "unsupported FITQ shape, rotation or code";
+        }
+        if (!isfinite(h->unit) || memcmp(&want, h, sizeof(want)) != 0) {
             return "inconsistent FITQ record";
         }
     }

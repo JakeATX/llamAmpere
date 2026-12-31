@@ -327,6 +327,16 @@ size_t llama_fitq_reader::blob_bytes(const std::string & name, uint32_t n_rows) 
     return ggml_fitq_table_bytes(1) + record_bytes(info, name, a8_block);
 }
 
+// every blob built here passes the same check before it can reach a tensor
+static void check_blob(const std::vector<uint8_t> & blob, const std::string & what) {
+    const uint32_t n = ggml_fitq_n_records(blob.data());
+    const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+    const bool rows = h->kind == GGML_FITQ_PACKEDROW || h->kind == GGML_FITQ_INT8ROW;
+    if (const char * why = ggml_fitq_check(blob.data(), blob.size(), h->K, h->N, n, rows)) {
+        fail(what + ": " + why);
+    }
+}
+
 std::vector<uint8_t> llama_fitq_reader::select(const std::vector<uint8_t> & blob,
         const std::vector<uint32_t> & rows, const std::vector<uint32_t> & cols) {
     if (ggml_fitq_n_records(blob.data()) != 1) {
@@ -409,6 +419,7 @@ std::vector<uint8_t> llama_fitq_reader::select(const std::vector<uint8_t> & blob
     if (h.rot_out > 1) {
         move_bits(h.off_out_signs, d.off_out_signs, N, row);
     }
+    check_blob(out, "select");
     return out;
 }
 
@@ -497,6 +508,7 @@ std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
             }
         }
     }
+    check_blob(out, name);
     return out;
 }
 
@@ -518,6 +530,7 @@ std::vector<uint8_t> llama_fitq_reader::join(const std::vector<std::vector<uint8
         std::memcpy(out.data() + at, blobs[i].data() + head, blobs[i].size() - head);
         at += blobs[i].size() - head;
     }
+    check_blob(out, "join");
     return out;
 }
 
