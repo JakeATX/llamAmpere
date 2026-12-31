@@ -2742,6 +2742,8 @@ static void common_fit_apply_default_margin(
         return;
     }
     common_fit_detect_floor(params); // also with --fit-target or --fit off: the KV tier reads its answer
+    llama_moe_cache_set_user_target(params.fit_params_target_explicit && !params.fit_params_target.empty()
+            ? *std::max_element(params.fit_params_target.begin(), params.fit_params_target.end()) >> 20 : 0);
     size_t keep_bytes = 0;
     if (params.fit_params_target_explicit && !params.fit_params_target.empty()) {
         const size_t n_fit = std::min(common_fit_active_gpu_count(params), params.fit_params_target.size());
@@ -3705,7 +3707,7 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
                 }
             } else {
                 COM_INF("KV on the card: keeping default %u-token %s QSA GPU KV page cache at ctx %u (-np %u) so spare VRAM (%zu MiB) "
-                        "stays with the GPU expert cache (host experts %zu MiB, reserve %zu MiB + %zu MiB cushion)\n",
+                        "stays with the GPU expert cache, less the context's reserve (host experts %zu MiB, reserve %zu MiB + %zu MiB cushion)\n",
                         kvgpu_default, arch_label, spill.n_ctx, cparams.n_seq_max, spill_free_min >> 20,
                         spill_host_expert_bytes >> 20, joint_policy.expert_cache_reserve_bytes >> 20,
                         joint_policy.base_margin_bytes >> 20);

@@ -1,0 +1,52 @@
+// (ONEKEEP) the automatic expert cache keeps one line free: the numbers of an 8 GB and a 12 GB card start (MiB), and the
+// cases that stay as they were
+#include "../src/llama-moe-reserve.h"
+
+#include <cmath>
+#include <cstdio>
+
+static int fails = 0;
+
+static void check(const char * what, double got, double want) {
+    if (std::fabs(got - want) > 0.5) {
+        fails++;
+        fprintf(stderr, "FAIL %s: got %.1f, want %.1f\n", what, got, want);
+    }
+}
+
+int main() {
+    using namespace llama_moe_reserve;
+    one_keep_input in;
+    in.total_mib      = 7859;
+    in.moe_margin_mib = 544; // 256 + 288 of the fit target
+    in.tier_keep_mib  = 784; // 1024 - 544, + 256 hysteresis, + 48 late driver bytes
+    check("8 GB, one user", one_keep_give_back_mib(in), 828);
+    // free 4,682, reserve 3,748, tiers 876: 58 MiB before, 886 after
+    check("8 GB cache", 4682.0 - (3748 - one_keep_give_back_mib(in)) - 876, 886);
+    in.total_mib = 11909;
+    check("12 GB cache", 8688.0 - (3748 - one_keep_give_back_mib(in)) - 876, 4892);
+    in.n_users = 4;
+    check("several users keep 700", one_keep_give_back_mib(in), 628);
+    in.n_users         = 1;
+    in.user_target_mib = 1024;
+    check("a given fit target is kept", one_keep_give_back_mib(in), 176);
+    in.user_target_mib = 4096;
+    check("a large target gives nothing back and takes nothing", one_keep_give_back_mib(in), 0);
+    in.user_target_mib = 100;
+    check("a small target keeps the line", one_keep_give_back_mib(in), 828);
+    in.user_target_mib  = 0;
+    in.calibrated_floor = true;
+    check("calibrated reserves stay", one_keep_give_back_mib(in), 0);
+    in.calibrated_floor = false;
+    in.tier_keep_mib    = 0;
+    check("no KV tiers", one_keep_give_back_mib(in), 0);
+    in.tier_keep_mib = 784;
+    in.total_mib     = 24576;
+    check("24 GB stays", one_keep_give_back_mib(in), 0);
+    in.total_mib = 0;
+    check("unknown card stays", one_keep_give_back_mib(in), 0);
+    if (fails == 0) {
+        printf("test-moe-one-keep: OK\n");
+    }
+    return fails ? 1 : 0;
+}

@@ -802,6 +802,12 @@ static int draft_room_env() {
 
 static std::atomic<size_t> g_moe_cache_auto_keep_free{0};
 
+static std::atomic<size_t> g_moe_cache_user_target_mib{0};
+
+void llama_moe_cache_set_user_target(size_t mib) {
+    g_moe_cache_user_target_mib.store(mib);
+}
+
 void llama_moe_cache_set_auto_keep_free(size_t bytes) {
     g_moe_cache_auto_keep_free.store(bytes);
 }
@@ -3204,8 +3210,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     const double reserve0         = res.reserve0;
                     const double reserve          = res.reserve;
                     const double moe_margin_mib   = res.moe_margin_mib;
+                    double tier_keep_mib = 0.0;
                     const double kv_tier_extra = (kv_for_moe && kv_for_moe->kv_tier_on())
-                            ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib) : 0.0;
+                            ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib, &tier_keep_mib) : 0.0;
                     const double host_cap_mib = (dsv41_ep2 ? 0.5 : 1.0) * (double) host_bytes / (1024.0 * 1024.0) + 64.0;
                     double free_mib = (double) free / (1024.0 * 1024.0);
                     double eff_reserve = reserve;
@@ -3249,7 +3256,21 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                             want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
                         }
                     } else {
-                        want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
+                        // fork (ONEKEEP): one kept-free line instead of the margin plus the tiers' band
+                        llama_moe_reserve::one_keep_input keep_in;
+                        keep_in.total_mib        = res_in.total_mib;
+                        keep_in.moe_margin_mib   = moe_margin_mib;
+                        keep_in.tier_keep_mib    = tier_keep_mib;
+                        keep_in.user_target_mib  = (double) g_moe_cache_user_target_mib.load();
+                        keep_in.n_users          = cparams.n_seq_max;
+                        keep_in.calibrated_floor = large_graph_floor || sf.on;
+                        const double give_back = llama_moe_reserve::one_keep_enabled()
+                                ? llama_moe_reserve::one_keep_give_back_mib(keep_in) : 0.0;
+                        eff_reserve = reserve + kv_tier_extra - give_back;
+                        want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve - give_back, kv_tier_extra, host_cap_mib);
+                        LLAMA_LOG_INFO("%s: MoE cache reserve: margin %.0f, KV tiers %.0f (%.0f of it kept free), given back %.0f, "
+                                       "total %.0f MiB (LLAMA_MOE_CACHE_ONE_KEEP=0 gives nothing back)\n", __func__,
+                                       moe_margin_mib, kv_tier_extra, tier_keep_mib, give_back, eff_reserve);
                     }
                     // the formula reserve can be below the measured compute buffer (more than one sequence): the fit's number wins
                     if (keep_free_mib > 0.0 && !is_tsplit_meta && want_mib > free_mib - keep_free_mib) {

@@ -120,6 +120,43 @@ static inline output compute(const input & in) {
     return out;
 }
 
+// fork (ONEKEEP): the free memory the automatic expert cache leaves behind is one line, not a stack. The reserve keeps
+// moe_margin (256 + the fit target's extra) free and the KV tiers keep their own band on top of it (their reserve beyond that
+// margin, the trigger hysteresis and the driver's late bytes); on an 8 GB card that is about 1,300 MiB held free while the
+// cache, with 58 MiB, stayed off. On cards up to 16 GB with KV tiers the cache takes what lies above the line: 500 MiB free
+// for one user, 700 for several, and never less than a fit target the user gave + 128 MiB. The estimate of what the context
+// itself uses (compute, context and batch terms, drafter, KV tier floor) is not touched.
+// LLAMA_MOE_CACHE_ONE_KEEP=0 or LLAMA_DEFAULTS=legacy: off.
+struct one_keep_input {
+    double   total_mib        = 0.0;
+    double   moe_margin_mib   = 256.0;
+    double   tier_keep_mib    = 0.0; // the kept-free part of the KV tiers' reserve; 0 = no tiers
+    double   user_target_mib  = 0.0; // --fit-target as the user gave it; 0 = the default
+    uint32_t n_users          = 1;
+    bool     calibrated_floor = false; // large-graph floor, SMALLFIT, several cards: their own measured numbers stay
+};
+
+static inline double one_keep_line_mib(uint32_t n_users, double user_target_mib) {
+    const double line = n_users > 1 ? 700.0 : 500.0;
+    return user_target_mib > 0.0 ? std::max(line, user_target_mib + 128.0) : line;
+}
+
+// MiB the reserve gives back to the expert cache (>= 0)
+static inline double one_keep_give_back_mib(const one_keep_input & in) {
+    if (in.calibrated_floor || in.tier_keep_mib <= 0.0 || in.total_mib <= 0.0 || in.total_mib > 16384.0) {
+        return 0.0;
+    }
+    return std::max(0.0, in.moe_margin_mib + in.tier_keep_mib - one_keep_line_mib(in.n_users, in.user_target_mib));
+}
+
+static inline bool one_keep_enabled() {
+    const char * e = std::getenv("LLAMA_MOE_CACHE_ONE_KEEP");
+    if (e && e[0]) {
+        return std::atoi(e) != 0;
+    }
+    return !ggml_defaults_legacy();
+}
+
 // Cap normal-path chunk size while a Nano MoE cache is resident.
 // With op_offload and the trimmed Nano B1 reserve floors (1,024 / 1,624 MiB), any 32..511-tok batch that
 // skips B1 hits GGML_OP_OFFLOAD_MIN_BATCH (default 32, >= comparison) / LLAMA_MOE_CACHE_MAX_BATCH (default 32)

@@ -738,7 +738,10 @@ size_t llama_kv_tier_runtime::planned_deferred_host_bytes() const {
 
 size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
         ggml_backend_device * dev, int64_t sinks_cells, int64_t tail_window_cells,
-        int64_t moe_margin_bytes, int64_t lsa_window_cells) const {
+        int64_t moe_margin_bytes, int64_t lsa_window_cells, size_t * keep_part_out) const {
+    if (keep_part_out) {
+        *keep_part_out = 0;
+    }
     if (!dev || entries.empty()) {
         return 0;
     }
@@ -819,12 +822,19 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
         if (eff_res > covered) {
             extra_total = sat_add_size(extra_total, size_t(eff_res - covered));
         }
-        if (extra_total > 0) {
+        const bool hyst_added = extra_total > 0;
+        if (hyst_added) {
             const size_t hyst_bytes = size_t(std::max<int64_t>(0, cfg.hysteresis_mib)) << 20;
             extra_total = sat_add_size(extra_total, hyst_bytes);
         }
         // the caller compares with the whole card: what the driver takes late, as far as that margin does not cover it already
         extra_total = sat_add_size(extra_total, size_t(std::max<int64_t>(0, late - std::max<int64_t>(0, covered - eff_res))));
+        // (ONEKEEP) of the above, what is only held free: the band beyond the margin, the hysteresis and the late driver bytes
+        if (keep_part_out) {
+            const int64_t hyst = hyst_added ? std::max<int64_t>(0, cfg.hysteresis_mib) << 20 : 0;
+            *keep_part_out = size_t(std::max<int64_t>(0, eff_res - covered) + hyst +
+                    std::max<int64_t>(0, late - std::max<int64_t>(0, covered - eff_res)));
+        }
     }
     return extra_total;
 }
