@@ -117,6 +117,9 @@ Use only one tensor unlock at a time.
 - **Faster GPU trellis encoding (1.75 to 5 bit):** two-sided quantization loops, rotation and scaling, cuBLAS LDLQ column feedback, dead-row skipping and the v2 `2.5 / 3.0 / 3.5`-bit trellis kernels run on the GPU, with per-device caches, wave sizing by GPU and full Hessian refinement on `2.5`-bit v2.
 - **KL-guarded polish upgrades:** GPU activation slab, backward gradient tape and GPU loss, norm-row and Vernier scale patching, `output.weight` scale tuning, deep-tail loss weighting, chat-mix guards, flip telemetry, checkpointed momentum and a rollback journal.
 - **Checkpoint, low-VRAM and packaging hardening:** tighter low-VRAM encoder residency, shard and polish checkpoint fingerprints, stale rollback-journal detection, and the `cusolver` CUDA 12.4 runtime in the Windows and Linux packages.
+- **Faster trellis encoding in more places:** faster inner beam search for the `4` and `5`-bit formats, faster exact `S=32768` encoding for the v2 `2.5 / 3.0 / 3.5`-bit formats, corrected cost scaling of low-variance data in FP16, and the Pass-2 FP64 sums on the GPU.
+- **New encoder options:** the `1.0`-bit format `AIT1V` for weights that hardly matter, a check for exact-zero columns, a floor meter, opt-in input-side scale tuning in KL polish, and `amp_think_drift.py`, which measures changes in reasoning length.
+- **Server:** the disk tier of the prompt cache writes in the background by default, prompts with images included (`--no-cache-disk-async` turns it off), and a chat that branches off gets a checkpoint at the branch point.
 
 ## What's New in v0.9.6.2
 
@@ -163,7 +166,7 @@ Full release notes, contributors, and downloads: **[Releases](https://github.com
 
 ## Encoding (AmpInteger+ Encoder, Sizing Wizard & Agent Setup Guide)
 
-Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.4-linux-x86_64-cuda12-encoder.tar`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
+Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.5-linux-x86_64-cuda12-encoder.tar.gz`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
 
 - **Start with the Sizing Wizard:** [`tools/amp-quant/amp_plan_wizard.py`](tools/amp-quant/amp_plan_wizard.py) inspects your GGUF header (or Hugging Face `config.json`) without using the GPU and computes the exact VRAM budget, target bit-rate, calibration method recommendation, and ready-to-run commands for 8 / 10 / 12 / 16 / 24+ GB cards (including multi-GPU encoding and small-card MoE streaming).
 - **Agent Setup Guide & Skill:** Point a coding agent at [`tools/amp-quant/AGENT_SETUP_GUIDE.md`](tools/amp-quant/AGENT_SETUP_GUIDE.md) or install [`tools/amp-quant/skills/amp-quant-advisor/SKILL.md`](tools/amp-quant/skills/amp-quant-advisor/SKILL.md) to walk through sizing, calibration, encoding, and verification step by step.

@@ -13,6 +13,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "log.h"
+#include "mtmd.h"
 
 #include <atomic>
 #include <chrono>
@@ -1224,6 +1225,233 @@ static void test_config_from_env() {
     common_set_env("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB", "");
 }
 
+// mtmd's test chunks (5 text tokens, then the image "image_1") with the image renamed to image_id, then n_text tokens
+static server_tokens make_media_prompt(const char * image_id, int seed, size_t n_text) {
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    server_tokens st(chunks, true);
+    for (size_t i = 0; i < n_text; ++i) {
+        st.push_back((llama_token) (seed * 100000 + i));
+    }
+    std::vector<char> buf = st.serialize();
+    std::string bytes(buf.begin(), buf.end());
+    const size_t pos = bytes.find("image_1");
+    CHECK(pos != std::string::npos && strlen(image_id) == 7);
+    memcpy(buf.data() + pos, image_id, 7);
+    llama_tokens packed(buf.size() / sizeof(llama_token));
+    memcpy(packed.data(), buf.data(), packed.size() * sizeof(llama_token));
+    return server_tokens::deserialize(packed, true);
+}
+
+static void test_config_default_on(const std::string & root) {
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+    server_prompt_disk_async::config c_on;
+    CHECK(server_prompt_disk_async::config_from_env(c_on, true) && c_on.noblock);
+    server_prompt_disk_async::config c_off;
+    CHECK(!server_prompt_disk_async::config_from_env(c_off, false));
+
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "0");
+    CHECK(!server_prompt_disk_async::config_from_env(c_off, true));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "off");
+    CHECK(!server_prompt_disk_async::config_from_env(c_off, true));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "1");
+    CHECK(server_prompt_disk_async::config_from_env(c_on, false));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "on");
+    CHECK(server_prompt_disk_async::config_from_env(c_on, false));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "spill");
+    CHECK(server_prompt_disk_async::config_from_env(c_on, false));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "garbage");
+    CHECK(!server_prompt_disk_async::config_from_env(c_off, true));
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+
+    // server_prompt_cache::disk_open defaults async ON, respects async_enabled=false, and lets env override both
+    const std::string dir = root + "/default-on";
+    std::string err;
+    server_prompt_cache pc(64, 0);
+    pc.disk.space_fn = [](const std::string &, uint64_t & cap, uint64_t & avail) { cap = 1000*GiB; avail = 900*GiB; return true; };
+    CHECK(pc.disk_open(dir, "k-def;", 0, err));
+    CHECK(pc.disk_async != nullptr);
+    CHECK(pc.disk_open(dir, "k-def;", 0, err, false));
+    CHECK(pc.disk_async == nullptr);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "0");
+    CHECK(pc.disk_open(dir, "k-def;", 0, err, true));
+    CHECK(pc.disk_async == nullptr);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "1");
+    CHECK(pc.disk_open(dir, "k-def;", 0, err, false));
+    CHECK(pc.disk_async != nullptr);
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+}
+
+static void test_media_async_spill(const std::string & root) {
+    const std::string dir = root + "/media-async";
+    server_prompt_disk_tier t;
+    open_tier(t, dir, 0);
+    auto c = cfg_default();
+    server_prompt_disk_async a(t, c);
+
+    gate g;
+    std::atomic<bool> started{false};
+    a.before_write = [&](const server_prompt_disk_tier::write_plan &) { started = true; g.wait(); };
+
+    const server_tokens img1_300 = make_media_prompt("image_1", 31, 300);
+    const server_tokens img1_150 = make_media_prompt("image_1", 31, 150);
+    const server_tokens img1_400 = make_media_prompt("image_1", 31, 400);
+    const server_tokens img2_300 = make_media_prompt("image_2", 31, 300);
+    const server_tokens img3_400 = make_media_prompt("image_3", 99, 400);
+
+    auto make_payload = [](int id) {
+        entry_data d = make_entry(id, 1, 256 * 1024, 1);
+        server_prompt_disk_async::spill_payload p;
+        p.main        = std::move(d.main);
+        p.drft        = std::move(d.drft);
+        p.spec        = std::move(d.spec);
+        p.checkpoints = std::move(d.ckpts);
+        return p;
+    };
+
+    // queue image_1 (300); duplicate and shorter prefix of image_1 must dedupe while pending
+    CHECK(a.spill({}, 0, make_payload(1), SIZE_MAX, &img1_300));
+    CHECK(wait_for([&]() { return started.load(); }));
+    CHECK(a.spill({}, 0, make_payload(2), SIZE_MAX, &img1_300));
+    CHECK(a.spill({}, 0, make_payload(3), SIZE_MAX, &img1_150));
+    CHECK(a.n_spill_dup == 2);
+    CHECK(a.pending_spill_jobs() == 1);
+
+    // different image at same position must NOT dedupe
+    CHECK(a.spill({}, 0, make_payload(4), SIZE_MAX, &img2_300));
+    CHECK(a.n_spill_dup == 2);
+    CHECK(a.pending_spill_jobs() == 2);
+
+    // unrelated media prompt does not wait in settle_for
+    a.settle_for(img3_400, -1.0f, -1.0f, 0, nullptr);
+    CHECK(a.n_spill_waited == 0);
+
+    // raw llama_tokens carrying LLAMA_TOKEN_NULL at the media cell must not falsely match a pending media prompt
+    llama_tokens fake_null(img1_300.size(), LLAMA_TOKEN_NULL);
+    for (size_t i = 0; i < 5; ++i) { fake_null[i] = img1_300[i]; }
+    a.settle_for(fake_null, -1.0f, -1.0f, 0, nullptr);
+    CHECK(a.n_spill_waited == 0);
+
+    // continuing image_1 (400) MUST match the pending image_1 (300) entry and wait for it
+    a.on_wait_pending = [&](uint64_t) { g.release(); };
+    a.settle_for(img1_400, -1.0f, -1.0f, 0, nullptr);
+    a.on_wait_pending = nullptr;
+    g.release();
+    CHECK(a.n_spill_waited == 1);
+    a.drain();
+    CHECK(t.n_match() == 2);
+
+    bool found_img1 = false, found_img2 = false;
+    for (auto it = t.entries.begin(); it != t.entries.end(); ++it) {
+        CHECK(it->media != nullptr);
+        if (server_prompt_disk_lcp(*it, img1_400) == img1_300.size()) {
+            server_prompt_disk_record rec;
+            CHECK(t.read(it, rec));
+            server_tokens back = server_tokens::deserialize(rec.tokens, true);
+            CHECK(back.has_media() && back.get_common_prefix(img1_300) == img1_300.size());
+            found_img1 = true;
+        } else if (server_prompt_disk_lcp(*it, img2_300) == img2_300.size()) {
+            found_img2 = true;
+        }
+    }
+    CHECK(found_img1 && found_img2);
+
+    // Evicting a media prompt from server_prompt_cache goes through disk_async (no sync bypass)
+    const std::string dir2 = root + "/media-async-evict";
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+    server_prompt_cache pc(64, 0);
+    pc.disk.space_fn = [](const std::string &, uint64_t & cap, uint64_t & avail) { cap = 1000*GiB; avail = 900*GiB; return true; };
+    std::string err;
+    CHECK(pc.disk_open(dir2, "k-media-evict;", 0, err));
+    CHECK(pc.disk_async != nullptr);
+    server_prompt mp;
+    mp.tokens = make_media_prompt("image_4", 44, 200);
+    auto * ent = pc.alloc(mp, 256 * 1024, 0);
+    CHECK(ent != nullptr);
+    auto evict_all = [](server_prompt_cache & c) {
+        const size_t saved = c.limit_size;
+        c.limit_size = 1;
+        c.update();
+        c.limit_size = saved;
+    };
+    evict_all(pc);
+    pc.disk_async->drain();
+    CHECK(pc.disk_async->n_spill_async == 1);
+    CHECK(pc.disk_async->n_spill_sync_fallback == 0);
+    CHECK(pc.disk.n_match() == 1 && pc.disk.entries.front().media != nullptr);
+}
+
+static void test_fit_ram_async_guard(const std::string & root) {
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", "");
+    const std::string dir = root + "/fit-ram-async";
+    std::unique_ptr<server_prompt_cache> pc;
+    server_prompt_cache::configure(pc, 64, 1024, true);
+    CHECK(pc && pc->fit_ram);
+    // 5 GiB floor + 20 MiB -> live_ram_budget() = 16 MiB; queue_bytes = 64 / 4 = 16 MiB
+    uint64_t avail = 5 * GiB + 20 * MiB;
+    pc->available_ram = [&]() { return avail; };
+    pc->disk.space_fn = [](const std::string &, uint64_t & cap, uint64_t & avail_d) { cap = 1000*GiB; avail_d = 900*GiB; return true; };
+    std::string err;
+    CHECK(pc->disk_open(dir, "k-fit-async;", 0, err));
+    CHECK(pc->disk_async != nullptr);
+    CHECK(pc->live_ram_budget() == 16 * MiB);
+
+    auto evict_all = [](server_prompt_cache & c) {
+        const size_t saved = c.limit_size;
+        c.limit_size = 1;
+        c.update();
+        c.limit_size = saved;
+    };
+
+    // 1. 6 MiB entry fits in 16 MiB live budget (6 + 4 MiB writer overhead <= 16 MiB) -> queued async
+    server_prompt p1;
+    p1.tokens = server_tokens(make_entry(70, 50, 0).tokens, false);
+    CHECK(pc->alloc(p1, 6 * MiB, 0) != nullptr);
+    evict_all(*pc);
+    pc->disk_async->drain();
+    CHECK(pc->disk_async->n_spill_async == 1);
+    CHECK(pc->disk_async->n_spill_sync_fallback == 0);
+
+    // 2. 14 MiB entry fits queue_bytes (16 MiB) but exceeds live budget with 4 MiB overhead (18 > 16 MiB)
+    //    -> MUST fall back cleanly to synchronous write!
+    server_prompt p2;
+    p2.tokens = server_tokens(make_entry(71, 50, 0).tokens, false);
+    CHECK(pc->alloc(p2, 14 * MiB, 0) != nullptr);
+    evict_all(*pc);
+    CHECK(pc->disk_async->n_spill_sync_fallback == 1);
+    CHECK(pc->disk_async->n_spill_async == 1);
+    CHECK(pc->disk.n_match() == 2);
+
+    // 3. Hold one 6 MiB spill in flight; a second 7 MiB spill cannot fit alongside pending + overhead (6+7+4 > 16)
+    //    -> MUST fall back cleanly to synchronous write!
+    gate g;
+    std::atomic<bool> held{false};
+    pc->disk_async->before_write = [&](const server_prompt_disk_tier::write_plan &) { held = true; g.wait(); };
+    server_prompt p3, p4;
+    p3.tokens = server_tokens(make_entry(72, 50, 0).tokens, false);
+    p4.tokens = server_tokens(make_entry(73, 50, 0).tokens, false);
+    CHECK(pc->alloc(p3, 6 * MiB, 0) != nullptr);
+    evict_all(*pc);
+    CHECK(wait_for([&]() { return held.load(); }));
+    CHECK(pc->alloc(p4, 7 * MiB, 0) != nullptr);
+    evict_all(*pc);
+    CHECK(pc->disk_async->n_spill_sync_fallback == 2);
+    g.release();
+    pc->disk_async->drain();
+    CHECK(pc->disk_async->n_spill_async == 2);
+    CHECK(pc->disk.n_match() == 4);
+
+    // 4. Below 5 GiB host-RAM floor: spill is skipped completely (neither async nor sync write runs)
+    server_prompt p5;
+    p5.tokens = server_tokens(make_entry(74, 50, 0).tokens, false);
+    CHECK(pc->alloc(p5, 2 * MiB, 0) != nullptr);
+    avail = 4 * GiB;
+    evict_all(*pc);
+    pc->disk_async->drain();
+    CHECK(pc->disk_async->n_spill_async == 2);
+    CHECK(pc->disk_async->n_spill_sync_fallback == 2);
+    CHECK(pc->disk.n_match() == 4);
+}
+
 int main() {
     ggml_time_init();
     const std::string root = (fs::temp_directory_path() / ("llama.cpp-pcasync-test-" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()))).string();
@@ -1259,6 +1487,9 @@ int main() {
     test_full_queue_stress(root);
     test_full_queue_env();
     test_config_from_env();
+    test_config_default_on(root);
+    test_media_async_spill(root);
+    test_fit_ram_async_guard(root);
 
     std::error_code ec;
     fs::remove_all(root, ec);

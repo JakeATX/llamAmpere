@@ -3247,6 +3247,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-disk-async"},
+        {"--no-cache-disk-async"},
+        "write entries evicted from the RAM prompt cache to the disk tier on a background thread "
+        "(default: enabled when the disk tier is enabled; LLAMA_CACHE_DISK_ASYNC=0/1 overrides)",
+        [](common_params & params, bool value) {
+            params.cache_disk_async = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_ASYNC").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use a single KV buffer shared across all sequences (default: disabled).\n"

@@ -2193,14 +2193,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
         SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
 
-        // [CKSYS] LLAMA_CKPT_PIN_HIT_MIN (default 2048, 0 = off): a new chat that shares a cached prompt's system part may load
-        // it below the 25% rule when the entry holds a pinned (system-end) checkpoint of at least that many tokens inside the
-        // common prefix: the slot then resumes from that checkpoint instead of re-reading the shared part (GH #143, many tabs)
+        // [CKSYS] LLAMA_CKPT_PIN_HIT_MIN (default 2048, 0 = off): a new chat that shares a cached prompt's prefix may load
+        // it below the 25% rule when the entry holds any valid saved checkpoint of at least that many tokens inside the
+        // common prefix (parity with the disk tier rule): the slot copies the entry without destroying it and resumes
+        // from that checkpoint instead of re-reading the shared part (GH #143, many tabs)
         bool pin_hit = false;
         if (f_keep_cur < 0.25f && pin_hit_min() > 0) {
             const llama_pos pos_next = it->prompt.tokens.pos_next(lcp_cur);
             for (const auto & cp : it->prompt.checkpoints) {
-                if (cp.pinned && cp.n_tokens >= pin_hit_min() && cp.n_tokens <= lcp_cur &&
+                if (cp.n_tokens >= pin_hit_min() && cp.n_tokens <= lcp_cur &&
                         cp.pos_max <= pos_next && !cp.data_tgt.empty() &&
                         (!ckpt_needs_dft || !cp.data_dft.empty())) {
                     pin_hit = true;
@@ -2214,7 +2215,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
+        const bool beats_best =
+            (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) ||
+            (pin_hit && lcp_cur > lcp_best && f_sim_best < f_sim_cur);
+        if (beats_best) {
             if (!can_resume_ram(it->prompt, lcp_cur, it->cut_min)) {
                 SRV_INF(" - skipping unresumable RAM prompt cache entry (%zu tokens, lcp %d, f_keep %.3f, %zu checkpoints): no usable checkpoint at or before common prefix\n",
                         it->prompt.tokens.size(), lcp_cur, f_keep_cur, it->prompt.checkpoints.size());
@@ -2224,7 +2228,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                 continue;
             }
             if (pin_hit) {
-                SRV_INF(" - [CKSYS] cached prompt with %zu tokens shares %d tokens up to a pinned checkpoint (f_keep %.3f < 0.25)\n",
+                SRV_INF(" - [CKSYS] cached prompt with %zu tokens shares %d tokens up to a saved checkpoint (f_keep %.3f < 0.25)\n",
                         it->prompt.tokens.size(), lcp_cur, f_keep_cur);
             }
             f_keep_best = f_keep_cur;
@@ -2780,7 +2784,7 @@ void server_prompt_cache::update() {
 // prompt cache disk tier (format and file handling in server-prompt-cache-disk.cpp)
 //
 
-bool server_prompt_cache::disk_open(const std::string & dir, const std::string & key, size_t limit_bytes, std::string & err) {
+bool server_prompt_cache::disk_open(const std::string & dir, const std::string & key, size_t limit_bytes, std::string & err, bool async_enabled) {
     disk_async.reset(); // joins the thread and finishes queued writes into the old directory first
     if (!disk.open(dir, key, limit_bytes, err)) {
         return false;
@@ -2790,10 +2794,10 @@ bool server_prompt_cache::disk_open(const std::string & dir, const std::string &
             dir.c_str(), disk.n_match(), disk.entries.size(), disk.size() / (1024.0 * 1024.0),
             limit_bytes > 0 ? string_format("%.0f MiB", limit_bytes / (1024.0 * 1024.0)).c_str() : "none, free-space guard only");
 
-    // LLAMA_CACHE_DISK_ASYNC (default off): background spill writer
+    // --cache-disk-async / --no-cache-disk-async (default on when disk tier is enabled; LLAMA_CACHE_DISK_ASYNC=0/1 overrides)
     {
         server_prompt_disk_async::config ac;
-        if (server_prompt_disk_async::config_from_env(ac)) {
+        if (server_prompt_disk_async::config_from_env(ac, async_enabled)) {
             if (!ac.queue_explicit && limit_size > 0) {
                 ac.queue_bytes = std::min<uint64_t>(ac.queue_bytes, limit_size / 4); // queued spills are RAM outside the cache
             }
@@ -2986,24 +2990,25 @@ bool server_prompt_cache::disk_spill(const server_prompt_cache_state & state) {
 }
 
 bool server_prompt_cache::disk_spill_evicted(server_prompt_cache_state & state) {
-    // a prompt with media goes the synchronous way (its serialized chunks are not queued), and so does an entry that is
-    // dropped because free RAM is short: a queued one would still hold its memory
-    if (!disk_async || ram_short || state.prompt.tokens.has_media()) {
+    // an entry that is dropped because free RAM is short goes the synchronous way: a queued one would still hold its memory
+    if (!disk_async || ram_short) {
         return disk_spill(state);
     }
     size_t ram_budget = SIZE_MAX;
     if (!disk_spill_ok(state, ram_budget)) {
         return false;
     }
+    const bool media = state.prompt.tokens.has_media();
     server_prompt_disk_async::spill_payload p;
-    llama_tokens tokens = state.prompt.tokens.get_text_tokens();
+    llama_tokens tokens = media ? llama_tokens() : state.prompt.tokens.get_text_tokens();
     const int32_t loop_passes = state.prompt.loop_passes;
     p.main        = std::move(state.data.main);
     p.drft        = std::move(state.data.drft);
     p.spec        = std::move(state.data.spec);
     p.checkpoints = std::move(state.prompt.checkpoints);
     p.lora_scales = state.prompt.lora_scales;
-    return disk_async->spill(std::move(tokens), loop_passes, std::move(p), ram_budget);
+    return disk_async->spill(std::move(tokens), loop_passes, std::move(p), ram_budget,
+                             media ? &state.prompt.tokens : nullptr);
 }
 
 void server_prompt_cache::flush_to_disk() {

@@ -2159,6 +2159,9 @@ struct server_slot {
     int ckpt_plan_logged_task = -1;
     // [CKMSG1] cached tokens shared with the task's prompt before any checkpoint restore (-1 = not measured)
     int64_t ckpt_msg_prefix_seen = -1;
+    // [CKPLAN] adaptive divergence-point hint: common prefix that had to restart below its snapped ubatch boundary
+    int64_t ckpt_div_hint      = -1;
+    int     ckpt_div_hint_task = -1;
     // [CKREPLY] n_tokens of the prompt-end / reply-end checkpoints the last task left (-1 = none); the next task's
     // common prefix is compared against them (hit / miss log). Kept across tasks, not cleared by reset().
     int64_t ckreply_pend_n = -1;
@@ -2861,6 +2864,8 @@ struct server_slot {
         has_new_line   = false;
         truncated      = false;
         prompt_checkpoint_restored = false;
+        ckpt_div_hint      = -1;
+        ckpt_div_hint_task = -1;
         stop           = STOP_TYPE_NONE;
         loop_guard     = {};
         think_loop_reset();
@@ -7353,7 +7358,7 @@ private:
                 prompt_cache->disk.max_age_s = 86400ll * params_base.cache_disk_max_age_days;
 
                 std::string err;
-                if (dir.empty() || !prompt_cache->disk_open(dir, disk_cache_key, limit, err)) {
+                if (dir.empty() || !prompt_cache->disk_open(dir, disk_cache_key, limit, err, params_base.cache_disk_async)) {
                     SRV_WRN("prompt cache disk tier disabled, running RAM-only: %s\n",
                             dir.empty() ? "no cache directory could be determined" : err.c_str());
                 }
@@ -15069,6 +15074,9 @@ private:
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
                             slot.ckpt_msg_prefix_seen = n_prefix; // [CKMSG1]
+                            slot.ckpt_div_hint        = -1;
+                            slot.ckpt_div_hint_task   = -1;
+                            bool kv_empty_reset       = false;
                             // [CKREPLY] what the resume below used: a checkpoint search ran / the n_tokens restored
                             bool    ckreply_searched = false;
                             int64_t ckreply_used     = -1;
@@ -15104,6 +15112,7 @@ private:
                                     // other request: drop the slot's cached state and read the prompt from token 0 instead.
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d: KV memory is empty, dropping the cached prompt and re-reading it from token 0\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
                                     slot.prompt_clear();
+                                    kv_empty_reset = true;
                                     n_past   = 0;
                                     pos_next = 0;
                                 } else {
@@ -15304,6 +15313,13 @@ private:
                                         }
                                     }
                                 }
+                            }
+
+                            if (!kv_empty_reset && server_ckpt_div_should_hint(n_prefix, n_past, slot.task->n_tokens(), n_ubatch)) {
+                                slot.ckpt_div_hint      = n_prefix;
+                                slot.ckpt_div_hint_task = slot.task->id;
+                                SLT_INF(slot, "[CKPLAN] divergence hint recorded at common prefix %d (restarted at %d, will pin ubatch boundary <= %d)\n",
+                                        n_prefix, n_past, n_prefix);
                             }
 
                             if (slot.ckreply_pend_n > 0 || slot.ckreply_end_n > 0) {
@@ -16024,18 +16040,38 @@ private:
                         std::sort(ckpt_plan_targets.begin(), ckpt_plan_targets.end());
                         ckpt_plan_targets.erase(std::unique(ckpt_plan_targets.begin(), ckpt_plan_targets.end(),
                                 [](const auto & a, const auto & b) { return a.first == b.first; }), ckpt_plan_targets.end());
+                        // [CKPLAN] adaptive divergence-point pinned target (kind 5 = "div-pin"): guards against duplicates
+                        // and cold plan_base == 0 targets below n_ubatch; cleared when invalid/stale or after the task ends
+                        bool clear_div_hint = false;
+                        if (slot.ckpt_div_hint > 0 && slot.ckpt_div_hint_task == slot.task->id) {
+                            const int64_t div_pos = server_ckpt_plan_insert_div_target(
+                                    ckpt_plan_targets, plan_base, n_task, n_ubatch, slot.ckpt_div_hint, 5);
+                            if (div_pos >= 0) {
+                                std::sort(ckpt_plan_targets.begin(), ckpt_plan_targets.end());
+                            } else {
+                                clear_div_hint = true;
+                            }
+                        } else if (slot.ckpt_div_hint > 0) {
+                            clear_div_hint = true;
+                        }
                         if (slot.ckpt_plan_logged_task != slot.task->id) {
                             slot.ckpt_plan_logged_task = slot.task->id;
-                            int n_kind[5] = {0, 0, 0, 0, 0};
+                            int n_kind[6] = {0, 0, 0, 0, 0, 0};
                             for (const auto & t : ckpt_plan_targets) {
-                                n_kind[t.second]++;
+                                if (t.second >= 0 && t.second < 6) {
+                                    n_kind[t.second]++;
+                                }
                             }
                             SLT_INF(slot, "[CKPLAN] prompt %" PRId64 " tokens read from %" PRId64 ": %zu planned checkpoints "
-                                    "(sys-pin %d, last-user %d, last-asst %d, msg %d, step %d) at ubatch %d boundaries (LLAMA_CKPT_PLAN=0 disables)\n",
-                                    n_task, plan_base, ckpt_plan_targets.size(), n_kind[0], n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_ubatch);
+                                    "(sys-pin %d, last-user %d, last-asst %d, msg %d, step %d, div-pin %d) at ubatch %d boundaries (LLAMA_CKPT_PLAN=0 disables)\n",
+                                    n_task, plan_base, ckpt_plan_targets.size(), n_kind[0], n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_kind[5], n_ubatch);
+                        }
+                        if (clear_div_hint) {
+                            slot.ckpt_div_hint      = -1;
+                            slot.ckpt_div_hint_task = -1;
                         }
                     }
-                    static const char * const ckpt_plan_names[5] = { "sys-pin", "last-user", "last-asst", "msg", "step" };
+                    static const char * const ckpt_plan_names[6] = { "sys-pin", "last-user", "last-asst", "msg", "step", "div-pin" };
                     // the first target in [lo, hi) with the lowest kind, or -1
                     auto ckpt_plan_hit = [&](int64_t lo, int64_t hi) -> int {
                         int kind = -1;
@@ -16357,13 +16393,13 @@ private:
                                 } else if (in_call_end_ub) {
                                     const int end_kind = ckpt_plan_hit(pos, std::min<int64_t>(pos + n_ubatch, n_task));
                                     batch.ckpt_spots.push_back((llama_pos) pos);
-                                    batch.ckpt_branch.push_back(end_kind >= 0 && end_kind <= 3);
-                                    batch.ckpt_pinned.push_back(end_kind == 0);
+                                    batch.ckpt_branch.push_back(end_kind >= 0 && (end_kind <= 3 || end_kind == 5));
+                                    batch.ckpt_pinned.push_back(end_kind == 0 || end_kind == 5);
                                     batch.ckpt_reason.push_back(end_kind >= 0 ? ckpt_plan_names[end_kind] : "end");
                                 } else if (hit_kind >= 0 && !end_or_tail && ckpt_plan_in_call_ok) {
                                     batch.ckpt_spots.push_back((llama_pos) pos);
-                                    batch.ckpt_branch.push_back(hit_kind <= 3);
-                                    batch.ckpt_pinned.push_back(hit_kind == 0);
+                                    batch.ckpt_branch.push_back(hit_kind <= 3 || hit_kind == 5);
+                                    batch.ckpt_pinned.push_back(hit_kind == 0 || hit_kind == 5);
                                     batch.ckpt_reason.push_back(ckpt_plan_names[hit_kind]);
                                 } else if ((hit_kind >= 0 || end_or_tail) && !(hit_kind < 0 && !is_tail && full_tail_skip(pos))) {
                                     break;
@@ -16566,8 +16602,8 @@ private:
                             const int kind = n_tokens_start > 0 ? ckpt_plan_hit(n_tokens_start, plan_hi) : -1;
                             if (kind >= 0) {
                                 ckpt_msg_reason = ckpt_plan_names[kind];
-                                ckpt_msg_pinned = kind == 0;
-                                ckpt_msg_branch = kind <= 3;
+                                ckpt_msg_pinned = (kind == 0 || kind == 5);
+                                ckpt_msg_branch = (kind <= 3 || kind == 5);
                             } else if (ckpt_msg_is_end_spot(n_tokens_start)) {
                                 ckpt_msg_reason = "end";
                             } else if (ckpt_tail_spot(n_tokens_start)) {
@@ -16599,7 +16635,9 @@ private:
                                 for (auto & cp : slot.prompt.checkpoints) {
                                     if (cp.n_tokens == n_tokens_start && !cp.empty()) {
                                         if (ckpt_msg_pinned && !cp.pinned) {
-                                            for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
+                                            if (ckpt_msg_reason == nullptr || strcmp(ckpt_msg_reason, "div-pin") != 0) {
+                                                for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
+                                            }
                                             cp.pinned = true;
                                             SLT_DBG(slot, "[CKMSG] pinned existing checkpoint at n_tokens = %" PRId64 " (reason = %s)\n",
                                                     cp.n_tokens, ckpt_msg_reason);
@@ -16673,7 +16711,9 @@ private:
                         if (ckpt_msg && !slot.prompt.checkpoints.empty() &&
                                 slot.prompt.checkpoints.back().n_tokens == n_tokens_start) {
                             if (ckpt_msg_pinned) {
-                                for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
+                                if (ckpt_msg_reason == nullptr || strcmp(ckpt_msg_reason, "div-pin") != 0) {
+                                    for (auto & o : slot.prompt.checkpoints) { o.pinned = false; }
+                                }
                                 slot.prompt.checkpoints.back().pinned = true;
                             }
                             if (ckpt_msg_branch) {
@@ -18031,14 +18071,16 @@ private:
                 create_checkpoint_at(*cslot, batch.ckpt_spots[k], p_min, p_max, /*exact=*/ false); // [#240] in-call spots are seal-grid spots: plain
                 if (ckpt_msg_on() && !cslot->prompt.checkpoints.empty() &&
                         cslot->prompt.checkpoints.back().n_tokens == batch.ckpt_spots[k]) {
+                    const char * reason = k < batch.ckpt_reason.size() && batch.ckpt_reason[k] ? batch.ckpt_reason[k] : "unknown";
                     if (k < batch.ckpt_pinned.size() && batch.ckpt_pinned[k]) {
-                        for (auto & o : cslot->prompt.checkpoints) { o.pinned = false; }
+                        if (strcmp(reason, "div-pin") != 0) {
+                            for (auto & o : cslot->prompt.checkpoints) { o.pinned = false; }
+                        }
                         cslot->prompt.checkpoints.back().pinned = true;
                     }
                     if (k < batch.ckpt_branch.size() && batch.ckpt_branch[k]) {
                         cslot->prompt.checkpoints.back().branch = true;
                     }
-                    const char * reason = k < batch.ckpt_reason.size() && batch.ckpt_reason[k] ? batch.ckpt_reason[k] : "unknown";
                     SLT_INF(*cslot, "[CKMSG] created in-call checkpoint at n_tokens = %" PRId64 " (reason = %s, pinned = %d, total = %zu/%d)\n",
                             cslot->prompt.checkpoints.back().n_tokens, reason,
                             (int) cslot->prompt.checkpoints.back().pinned,

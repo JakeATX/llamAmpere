@@ -100,6 +100,10 @@ uint64_t server_prompt_disk_hash(const void * data, size_t n, uint64_t seed = 0x
 // common prefix of a stored entry and a prompt; media chunks match by id and size
 size_t server_prompt_disk_lcp(const server_prompt_disk_entry & e, const server_tokens & tokens);
 
+// common prefix of a pending async write plan and a token list; media chunks match by id and size
+size_t server_prompt_disk_plan_lcp(const llama_tokens & plan_idx, const server_tokens * plan_media, const llama_tokens & tokens);
+size_t server_prompt_disk_plan_lcp(const llama_tokens & plan_idx, const server_tokens * plan_media, const server_tokens & tokens);
+
 // the checkpoints of an entry with n_tokens tokens that a keep-newest-plus-doubling-distance policy keeps: the
 // ckpt_keep newest, then one each time the distance from the end has doubled; in list order. 0 = all. Used by
 // the RAM tier (--cache-ram-checkpoints).
@@ -266,8 +270,9 @@ private:
     bool guard_allows(uint64_t need, uint64_t inflight = 0);
 };
 
-// Async spill over the disk tier (LLAMA_CACHE_DISK_ASYNC, default off). Owner-thread rules: spill, poll, settle_for,
-// drain and shutdown run on the thread that owns the tier's index (the server's main loop).
+// Async spill over the disk tier (--cache-disk-async / --no-cache-disk-async, default on when the disk tier is enabled;
+// LLAMA_CACHE_DISK_ASYNC=0/1 overrides). Owner-thread rules: spill, poll, settle_for, drain and shutdown run on the
+// thread that owns the tier's index (the server's main loop).
 //
 //   spill     an evicted entry's buffers are moved into a bounded queue; one writer thread streams them to a temp
 //             file (rate limited, paused while a synchronous read runs) and renames it into place; the owner indexes
@@ -289,10 +294,10 @@ struct server_prompt_disk_async {
         bool     noblock        = false;
     };
 
-    // read LLAMA_CACHE_DISK_ASYNC_FULL: unset | 1 | soft = noblock; 0 | off = the older full-queue rule.
-    // read LLAMA_CACHE_DISK_ASYNC (off | 1 | spill: the same thing; prefetch is not built), _MBPS (spill rate limit, MiB/s,
-    // 0 = unlimited), _QUEUE_MIB (pending spill bytes, default min(4096, cache-ram / 4)). false = off. LLAMA_CACHE_DISK_TIMING sets timing.
-    static bool config_from_env(config & c);
+    // read LLAMA_CACHE_DISK_ASYNC (off | 0 | 1 | on | spill: overrides default_enabled; prefetch is not built), _MBPS
+    // (spill rate limit, MiB/s, 0 = unlimited), _QUEUE_MIB (pending spill bytes, default min(4096, cache-ram / 4)),
+    // and _FULL (unset | 1 | soft = noblock; 0 | off = older full-queue rule). LLAMA_CACHE_DISK_TIMING sets timing.
+    static bool config_from_env(config & c, bool default_enabled = false);
 
     struct spill_payload {
         std::vector<uint8_t>                main, drft, spec;
@@ -316,8 +321,10 @@ struct server_prompt_disk_async {
     std::function<void(uint64_t)> on_wait_pending;
 
     // spill one evicted entry (buffers are moved from `p` when queued). Same result as server_prompt_disk_tier::write:
-    // true = on disk or queued, false = skipped or failed.
-    bool spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget);
+    // true = on disk or queued, false = skipped or failed. A prompt with media chunks is passed as `prompt` (its text
+    // tokens in `tokens` are then not used).
+    bool spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget,
+               const server_tokens * prompt = nullptr);
 
     // index the writes that finished since the last call
     void poll();
@@ -381,14 +388,10 @@ void server_prompt_disk_async::settle_for(const Tokens & tokens_new, float f_kee
     float    best_keep = f_keep_best, best_sim = f_sim_best;
     writer->for_each_pending([&](uint64_t id, const server_prompt_disk_tier::write_plan & plan, uint64_t) {
         const llama_tokens & toks = plan.idx;
-        if (toks.empty() || plan.media || (n_ctx_max > 0 && toks.size() > (size_t) n_ctx_max) || (loop_mismatch && loop_mismatch(plan.loop_passes))) {
+        if (toks.empty() || (n_ctx_max > 0 && toks.size() > (size_t) n_ctx_max) || (loop_mismatch && loop_mismatch(plan.loop_passes))) {
             return;
         }
-        size_t lcp = 0;
-        const size_t n = std::min(toks.size(), (size_t) tokens_new.size());
-        while (lcp < n && toks[lcp] == tokens_new[lcp]) {
-            ++lcp;
-        }
+        const size_t lcp = server_prompt_disk_plan_lcp(toks, plan.media.get(), tokens_new);
         const float f_keep = float(lcp) / toks.size();
         const float f_sim  = float(lcp) / tokens_new.size();
         if (f_keep >= 0.25f && best_keep < f_keep && best_sim < f_sim) {

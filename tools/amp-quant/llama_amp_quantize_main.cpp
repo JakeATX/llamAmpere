@@ -21,6 +21,7 @@
 #include "../../src/llama-hilo.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
+#include "amp_dead_neuron.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -176,6 +177,11 @@ static void print_usage(const char * prog) {
            "                             per layer (default: 2 where per-expert routing or sensitivity is ranked and the runtime loader\n"
            "                             takes the split, else 1)\n"
            "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for models with routed experts)\n"
+           "  --auto-errsink             Auto-mask verified exact-zero dead columns for live-only ridge + optional error sinking (default: ON; env AMP_AUTO_ERRSINK)\n"
+           "  --no-auto-errsink          Disable automated dead-column masking\n"
+           "  --auto-errsink-min-obs <N> Minimum calibration tokens before dead-column masking activates (default: 1000000)\n"
+           "  --sink-cap <f>             Bounded nullspace error-sinking cap |Delta| <= f * rms(W_r) (default: 0.0 = live-only ridge; env AMP_SINK_CAP)\n"
+           "  --zero-hit-prior-floor <f> Non-zero routing-weight prior floor as fraction of uniform expert share (default: 0.05; env AMP_ZERO_HIT_PRIOR_FLOOR)\n"
            "  --expert-id-map <file>     Per layer (or '*'): 'layer id0 id1 ...' = original expert id of each local expert of a subset/permuted GGUF; required when --cal has more experts than the tensor\n"
            "\nCalibration options:\n"
            "  --cal <file.ampcal>        Reuse precomputed .ampcal calibration file (skips auto-calibration). Repeat it (or give a\n"
@@ -413,6 +419,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT2_U2:
             case GGML_TYPE_AIT2_U2_512:  return 0.8700;
             case GGML_TYPE_AIT175V:      return 0.8400;
+            case GGML_TYPE_AIT1V:        return 0.7200;
             default:                     return 0.9000;
         }
     }
@@ -441,6 +448,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIF25_V3_128: return 0.9500;
         case GGML_TYPE_AIT2V:        return 0.9200;
         case GGML_TYPE_AIT175V:      return 0.8900;
+        case GGML_TYPE_AIT1V:        return 0.8200;
         default:                     return 0.9200;
     }
 }
@@ -581,7 +589,10 @@ static std::string shard_env_tag() {
             "AMP_AITVL_NO_HREFINE", "AMP_AIT175V_KEEP", "AMP_AIT2V_KEEP", "AMP_AIT3V_KEEP",
             "AI4_V3_AIF35_EDGES",
             "AMP_AITVL_PAR_ENC", "AMP_AIT25V2_SKIP_HREF", "AMP_AIT2V_COOP_G",
-            "AMP_AIT5V_LEGACY_ENC", "AMP_CHOLESKY_HOST_FALLBACK" }) {
+            "AMP_AITVL_V2_EXACT", "AMP_AITVL_V2_P1", "AMP_AITVL_V2_COOP_G",
+            "AMP_AITVL_LEGACY_FP16_U2", "AMP_AITVL_SHIFTED_BEAM",
+            "AMP_AIT5V_LEGACY_ENC", "AMP_AIT5V_LEGACY_BEAM", "AMP_CHOLESKY_HOST_FALLBACK",
+            "AMP_AUTO_ERRSINK", "AMP_SINK_CAP", "AMP_ZERO_HIT_PRIOR_FLOOR", "AMP_YAQA_GPU_ACC" }) {
         const char * v = std::getenv(k);
         t += ";";
         t += k;
@@ -1855,6 +1866,10 @@ int main(int argc, char ** argv) {
     bool        allow_incomplete_routed_cal = false;
     bool        allow_degraded_cal = false;
     bool        cal_all_outputs = false;
+    bool        auto_errsink    = [] { const char * v = std::getenv("AMP_AUTO_ERRSINK"); return !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')); }(); // --auto-errsink / --no-auto-errsink
+    int64_t     auto_errsink_min_obs = 1000000; // --auto-errsink-min-obs <N>
+    float       sink_cap        = [] { const char * v = std::getenv("AMP_SINK_CAP"); return (v && v[0]) ? std::max(0.0f, (float) std::atof(v)) : 0.0f; }(); // --sink-cap <f>
+    double      zero_hit_prior_floor = [] { const char * v = std::getenv("AMP_ZERO_HIT_PRIOR_FLOOR"); return (v && v[0]) ? std::max(0.0, std::atof(v)) : 0.05; }(); // --zero-hit-prior-floor <f>
     int64_t     cal_tokens    = 1048576;
     bool        has_cal_tokens = false;
     bool        has_cal_tier   = false;
@@ -2139,6 +2154,11 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-incomplete-routed-cal")              allow_incomplete_routed_cal = true;
         else if (a == "--allow-degraded-cal")                       allow_degraded_cal = true;
         else if (a == "--cal-all-outputs")                          cal_all_outputs = true;
+        else if (a == "--auto-errsink")                             auto_errsink = true;
+        else if (a == "--no-auto-errsink")                          auto_errsink = false;
+        else if (a == "--auto-errsink-min-obs" && i + 1 < argc)     auto_errsink_min_obs = std::max<int64_t>(256, std::atoll(argv[++i]));
+        else if (a == "--sink-cap" && i + 1 < argc)                 sink_cap = std::max(0.0f, (float) std::atof(argv[++i]));
+        else if (a == "--zero-hit-prior-floor" && i + 1 < argc)     zero_hit_prior_floor = std::max(0.0, std::atof(argv[++i]));
         else if (a == "--cal" && i + 1 < argc) {
             const std::string v = argv[++i];
             size_t start = 0;
@@ -6409,6 +6429,7 @@ int main(int argc, char ** argv) {
     bool promo_reassembly = false;
     auto is_lt4_promotable_type = [](ggml_type dt) -> bool {
         switch (dt) {
+            case GGML_TYPE_AIT1V:
             case GGML_TYPE_AIT175V:
             case GGML_TYPE_AIT2V:
             case GGML_TYPE_AIT25V:
@@ -7247,6 +7268,34 @@ auto_promote_retry:
         bool rung_used_eff_rw  = false;
         size_t used_rung = 0;
         ai4_v3_verify_stats vstat;
+        // Compute automated dead-neuron mask (AMPENC-AUTO-ERRSINK) before plan build so both
+        // ai4_v3_build_hess_plan_diag_fp64 (live_only_ridge) and encoder (sink_cap) share it.
+        amp::AmpDeadNeuronResult dead_res;
+        uint64_t slice_obs_u_for_dead = 0;
+        if (auto_errsink && !h_diag.empty()) {
+            const bool have_slice_cnt = has_group_h && (E_total > 1 || cur_expert_map) &&
+                                        he >= 0 && (size_t) he < cached_hess.expert_counts.size();
+            slice_obs_u_for_dead = have_slice_cnt
+                ? cached_hess.expert_counts[(size_t) he]
+                : (has_group_h ? (uint64_t) std::max<double>(0.0, cached_hess.shared_ntok) : 0u);
+            const bool is_zero_hit = have_slice_cnt && (slice_obs_u_for_dead == 0u);
+            if (is_zero_hit) {
+                static std::atomic<uint64_t> zh_warn_cnt{ 0 };
+                const uint64_t wn = zh_warn_cnt.fetch_add(1, std::memory_order_relaxed);
+                if (wn < 16) {
+                    fprintf(stderr, "[llama-amp-quantize] INFO: zero-hit expert slice '%s' e=%lld uses prior floor (%.4f) and skips dead-neuron sinking\n",
+                            sinfo.name.c_str(), (long long) he, zero_hit_prior_floor);
+                }
+            }
+            amp::AmpDeadNeuronConfig dcfg;
+            dcfg.enabled       = auto_errsink;
+            dcfg.min_obs       = auto_errsink_min_obs;
+            dcfg.rel_eps       = 0.0; // conservative: exact-zero diagonal only to protect rare-fact neurons
+            dcfg.max_dead_frac = 0.25;
+            dcfg.sink_cap      = sink_cap;
+            dead_res = amp::amp_detect_dead_cols(h_diag.data(), K_dim, (int64_t) slice_obs_u_for_dead, is_zero_hit, dcfg);
+        }
+
         for (size_t di = 0; di < damp_ladder.size(); ++di) {
             const double cur_damp     = damp_ladder[di].col_damp;
             const double cur_row_damp = damp_ladder[di].row_damp;
@@ -7326,7 +7375,10 @@ auto_promote_retry:
                         if (plan_ok) plan_ptr = &plan;
                     }
                 } else if (!h_diag.empty()) {
-                    plan_ok = ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                    plan_ok = ai4_v3_build_hess_plan_diag_fp64(
+                        h_diag.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan,
+                        dead_res.active ? dead_res.mask.data() : nullptr,
+                        dead_res.active);
                     if (plan_ok) plan_ptr = &plan;
                 }
                 const double p_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
@@ -7408,6 +7460,24 @@ auto_promote_retry:
             // fold-only weights are not YAQA. Two-sided row plans count through cur_row_ptr.
             const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_supports_row_w(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
+
+            // Wire verified dead-neuron mask (computed above) into encoder options.
+            uint64_t slice_sink_cnt = 0;
+            if (dead_res.active) {
+                o.dead_col_mask   = dead_res.mask.data();
+                o.live_only_ridge = true;
+                o.sink_cap        = sink_cap;
+                o.sink_n_obs      = (int64_t) slice_obs_u_for_dead;
+                o.sink_min_obs    = auto_errsink_min_obs;
+                o.sink_count_out  = &slice_sink_cnt;
+                static std::atomic<uint64_t> dc_log_cnt{ 0 };
+                const uint64_t ln = dc_log_cnt.fetch_add(1, std::memory_order_relaxed);
+                if (ln < 16) {
+                    printf("[llama-amp-quantize] AUTO-ERRSINK: '%s' e=%lld masked %lld/%lld exact-zero col(s) (n_obs=%llu, live_only_ridge=1, sink_cap=%.3g)\n",
+                           sinfo.name.c_str(), (long long) he, (long long) dead_res.n_dead, (long long) K_dim,
+                           (unsigned long long) slice_obs_u_for_dead, (double) sink_cap);
+                }
+            }
 
             const auto te0 = std::chrono::steady_clock::now();
             bool enc_ok = false;

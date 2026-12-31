@@ -215,7 +215,7 @@ static replay_result run_replay(const replay_cfg & rc, const sched_ev * sched, s
     const std::string dir = root + "/" + rc.name;
     fs::create_directories(dir);
 
-    common_set_env("LLAMA_CACHE_DISK_ASYNC", rc.async ? "1" : "");
+    common_set_env("LLAMA_CACHE_DISK_ASYNC", rc.async ? "1" : "0");
     common_set_env("LLAMA_CACHE_DISK_ASYNC_QUEUE_MIB", std::to_string((uint64_t) ((rc.queue_mib > 0 ? rc.queue_mib : W->queue_mib) / 256.0)).c_str());
     common_set_env("LLAMA_CACHE_DISK_ASYNC_MBPS", "");
     common_set_env("LLAMA_CACHE_DISK_ASYNC_FULL", rc.noblock ? "soft" : "off");

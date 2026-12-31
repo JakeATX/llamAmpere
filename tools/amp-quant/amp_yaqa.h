@@ -137,6 +137,12 @@ struct AmpBackwardHooks {
     // g_scale[r] = sum_t g_y[t, r] * y_raw[t, r]. Zero extra weight copies, zero extra GEMMs.
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * g_scale, int64_t M, int64_t K)> on_row_scale_grad;
+
+    // Optional hook for input-side log-scale (suh) gradient on dense linear MUL_MAT layers:
+    // dL/d(delta_in[c]) = sum_t x[t, c] * g_x[t, c], where g_x = g_out @ W is already computed by backward.
+    // Strictly null-guarded so disabled runs have zero overhead.
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * X, const float * G_in, int64_t T, int64_t M, int64_t K)> on_input_scale_grad;
 };
 
 // Elementwise op between the lm_head MUL_MAT and the returned logits (logit scale, tanh softcap).
@@ -720,6 +726,21 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
         double * acc_full_f64); // [D, D] full symmetric FP64 accumulator; unchanged when it returns false
 // Test hook for the transactional syrk: n >= 0 fails before tile n, -1 disarms, -2 reads the current value.
 int amp_yaqa_cuda_test_syrk_fail_after(int n);
+
+// GPU-resident FP64 accumulator API for Pass-2 weighted outer products (avoids 177 MB/call D2H + host RMW).
+// Accumulates upper triangle on GPU into an entry keyed by `key`; finalize symmetrizes and copies/adds back to host.
+bool amp_yaqa_cuda_acc_weighted_outer_f64(
+        const void * key,
+        const float * X_host,   // [T, D] row-major
+        const float * w_host,   // [T] non-negative token weights (or nullptr for uniform 1.0)
+        int64_t T, int64_t D);
+bool amp_yaqa_cuda_acc_has(const void * key);
+bool amp_yaqa_cuda_acc_finalize_f64(
+        const void * key,
+        double * acc_full_f64,
+        int64_t D,
+        bool add_to_host);
+void amp_yaqa_cuda_acc_clear();
 
 // In-place CUDA scale-header patcher for AITk / AIF25_V3 / AIF35_V3 / AI65NL / AI8H / all 8 Vernier (AITVL) formats.
 // hdr_kind: 0 = standard 32B d[16] at offset 0; 1 = AI65NL alternating 1664/0; 2 = AI8H 64B uint32 ds[16] (low 16 bits);

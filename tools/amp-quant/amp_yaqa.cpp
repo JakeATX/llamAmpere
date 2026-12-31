@@ -1,4 +1,5 @@
 #include "amp_yaqa.h"
+#include "amp_dead_neuron.h"
 #include "amp_polish_elem_cuda.h"
 #include "amp_global_alloc.h"
 #include "amp_cal_engine.h"
@@ -3549,9 +3550,10 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             if (nd.ne[0] == M && T > 0 && K > 0 && K == x->ne[0] && T == (x->ne[1] * x->ne[2] * x->ne[3])) {
                                 const std::string wn = GraphInspector::canonical_tensor_name(w->name);
                                 const bool want_lin_y = hooks.on_linear && (!imp.need_linear_y_fn || imp.need_linear_y_fn(wn, w));
+                                const bool want_in_scale = (bool) hooks.on_input_scale_grad;
                                 ggml_backend_buffer_t w_buf = tensor_backing_buffer(w);
                                 const bool w_on_dev = (w_buf && !ggml_backend_buffer_is_host(w_buf));
-                                if (!want_lin_y && w->data && w_buf) {
+                                if (!want_lin_y && !want_in_scale && w->data && w_buf) {
                                     float * d_gin = amp_gpu_grad_pool_acquire(imp.gpu_grad_pool, (size_t) (T * K));
                                     if (d_gin) {
                                         bool mm_ok = false;
@@ -4440,6 +4442,19 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                             }
                         }
                         if (mm_done) {
+                            if (hooks.on_input_scale_grad) {
+                                auto xit = imp.ptr_to_idx.find(x);
+                                if (xit != imp.ptr_to_idx.end() && xit->second < imp.used_mask.size()) {
+                                    imp.used_mask[xit->second] |= Impl::CAP_NEED_VAL;
+                                }
+                                int64_t xn_suh[4] = {};
+                                const auto * xv_suh = imp.get_val(x, xn_suh);
+                                if (xv_suh && (int64_t) xv_suh->size() == T * K) {
+                                    const auto ht0 = std::chrono::steady_clock::now();
+                                    hooks.on_input_scale_grad(wn, w, xv_suh->data(), G_in_tmp.data(), T, M, K);
+                                    imp.ms_hooks += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ht0).count();
+                                }
+                            }
                             accum_broadcast(grads, x, x->ne, G_in_tmp.data(), x->ne, 1.0f, imp.n_threads);
                             op_handled = true;
                         }
@@ -5033,7 +5048,9 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             }
             case GGML_OP_SOFT_MAX: {
                 if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
-                if (nd.src[0] && nd.has_val && (int64_t) nd.val_f32.size() == nel) {
+                int64_t yn[4] = {};
+                const auto * yv = imp.get_val(nd.ptr, yn);
+                if (nd.src[0] && yv && (int64_t) yv->size() == nel) {
                     float scale = 1.0f;
                     std::memcpy(&scale, &nd.op_params[0], sizeof(float));
                     if (!std::isfinite(scale)) break;
@@ -5041,7 +5058,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const int64_t nr = nel / K;
                     std::vector<float> gx((size_t) nel);
                     for (int64_t r = 0; r < nr; ++r) {
-                        const float * pr = nd.val_f32.data() + (size_t) r * (size_t) K;
+                        const float * pr = yv->data() + (size_t) r * (size_t) K;
                         const float * gr = g_out.data() + (size_t) r * (size_t) K;
                         float *       dx = gx.data() + (size_t) r * (size_t) K;
                         double dot = 0.0;
@@ -8531,6 +8548,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             double                grad_norm_sq         = 0.0;
             uint64_t              hits                 = 0;
             bool                  a_valid              = true;
+            bool                  a_gpu_acc_active     = false;
+            bool                  a_gpu_acc_disabled   = false;
+            bool                  b_gpu_acc_active     = false;
+            bool                  b_gpu_acc_disabled   = false;
             AmpGradSpikeCap       spike_cap; // whole-sequence cap (seq level, ALS passes, or per-token cap off)
             AmpGradSpikeCap       tok_cap;   // per-token winsorizer (token level single pass and pass 0)
             std::shared_ptr<const std::vector<float>> Yt_inv; // [K*K] (L^-1)^T of the damped mean-1 input factor
@@ -8839,6 +8860,59 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 }
             }
 
+            // Opt-out kill switch for GPU-resident FP64 Pass-2 outer-product accumulators (default ON).
+            const bool use_gpu_acc = []() {
+                const char * v = std::getenv("AMP_YAQA_GPU_ACC");
+                return !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F'));
+            }();
+            uint64_t pass_gpu_acc_calls = 0;
+            uint64_t pass_syrk_fb_calls = 0;
+            std::string gpu_acc_fatal_err;
+#ifdef GGML_USE_CUDA
+            if (!opts.cpu_only) amp_yaqa_cuda_acc_clear();
+#endif
+            auto accum_outer_f64 = [&](TensorKronState & ts, bool is_a,
+                                       const float * X_in, const float * w_in, bool unit_w,
+                                       int64_t T_in, int64_t D_in, bool allow_gpu_syrk) -> bool {
+                std::vector<double> & acc = is_a ? ts.A_acc : ts.B_acc;
+                const float * w_ptr = unit_w ? nullptr : w_in;
+#ifdef GGML_USE_CUDA
+                if (!opts.cpu_only && allow_gpu_syrk) {
+                    bool & gpu_active   = is_a ? ts.a_gpu_acc_active : ts.b_gpu_acc_active;
+                    bool & gpu_disabled = is_a ? ts.a_gpu_acc_disabled : ts.b_gpu_acc_disabled;
+                    const void * key = static_cast<const void *>(&acc);
+                    if (use_gpu_acc && !gpu_disabled) {
+                        if (amp_yaqa_cuda_acc_weighted_outer_f64(key, X_in, w_ptr, T_in, D_in)) {
+                            gpu_active = true;
+                            ++pass_gpu_acc_calls;
+                            return true;
+                        }
+                        if (amp_yaqa_cuda_acc_has(key)) {
+                            if (!amp_yaqa_cuda_acc_finalize_f64(key, acc.data(), D_in, /*add_to_host=*/true)) {
+                                gpu_acc_fatal_err = "failed flushing partial GPU FP64 accumulator on '" + ts.name + "'";
+                                return false;
+                            }
+                            gpu_active = false;
+                        }
+                        gpu_disabled = true;
+                    }
+                    if (amp_yaqa_cuda_weighted_syrk_f64(X_in, w_ptr, T_in, D_in, acc.data())) {
+                        ++pass_syrk_fb_calls;
+                        return true;
+                    }
+                    static std::atomic<bool> warned_syrk_fb{ false };
+                    if (!warned_syrk_fb.exchange(true)) {
+                        fprintf(stderr, "[amp-yaqa] WARNING: CUDA weighted SYRK/acc failed on '%s' (T=%lld, D=%lld); falling back to multi-threaded CPU SYRK\n",
+                                ts.name.c_str(), (long long) T_in, (long long) D_in);
+                    }
+                }
+#else
+                (void) use_gpu_acc; (void) allow_gpu_syrk; (void) is_a; (void) unit_w;
+#endif
+                weighted_syrk_f64_cpu(X_in, w_in, T_in, D_in, acc.data(), nt);
+                return true;
+            };
+
             for (int64_t sq = 0; sq < n_seqs; ++sq) {
                 const DepthWin * dwin = depth_wins.empty() ? nullptr : &depth_wins[(size_t) sq];
                 const size_t avail_n = all_toks.size();
@@ -8961,22 +9035,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                             return;
                         }
 
-                        bool syrk_ok = false;
-#ifdef GGML_USE_CUDA
-                        if (!opts.cpu_only) {
+                        {
                             const bool unit_w = !weighted && !use_tok_cap;
-                            syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G, unit_w ? nullptr : w_f32.data(), T, M, ts.A_acc.data());
-                            if (!syrk_ok) {
-                                static std::atomic<bool> warned_syrk_fb{ false };
-                                if (!warned_syrk_fb.exchange(true)) {
-                                    fprintf(stderr, "[amp-yaqa] WARNING: CUDA weighted SYRK failed on '%s' (T=%lld, M=%lld); falling back to multi-threaded CPU SYRK\n",
-                                            ts.name.c_str(), (long long) T, (long long) M);
-                                }
-                            }
-                        }
-#endif
-                        if (!syrk_ok) {
-                            weighted_syrk_f64_cpu(G, w_f32.data(), T, M, ts.A_acc.data(), nt);
+                            (void) accum_outer_f64(ts, /*is_a=*/true, G, w_f32.data(), unit_w, T, M, true);
                         }
                         return;
                     }
@@ -9050,15 +9111,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                             }
                             v_f32[(size_t) t] = (float) std::max(0.0, vt);
                         }
-                        bool gpu_ok = false;
-#ifdef GGML_USE_CUDA
-                        if (!opts.cpu_only) {
-                            gpu_ok = amp_yaqa_cuda_weighted_syrk_f64(X, v_f32.data(), T, K, ts.B_acc.data());
-                        }
-#endif
-                        if (!gpu_ok) {
-                            weighted_syrk_f64_cpu(X, v_f32.data(), T, K, ts.B_acc.data(), nt);
-                        }
+                        (void) accum_outer_f64(ts, /*is_a=*/false, X, v_f32.data(), false, T, K, true);
                     } else if (opts.level == AMP_YAQA_TOKEN && !opts.cpu_only) {
 #ifdef GGML_USE_CUDA
                         // Fast GPU token-level coupled Kronecker accumulation using pass-cached FP32 A/B:
@@ -9074,14 +9127,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                 w_f32[(size_t) t] = (float) std::max(0.0, wt);
                                 v_f32[(size_t) t] = (float) std::max(0.0, vt);
                             }
-                            const bool ok3 = amp_yaqa_cuda_weighted_syrk_f64(G, w_f32.data(), T, M, ts.A_acc.data());
-                            if (!ok3) {
-                                weighted_syrk_f64_cpu(G, w_f32.data(), T, M, ts.A_acc.data(), nt);
-                            }
-                            const bool ok4 = amp_yaqa_cuda_weighted_syrk_f64(X, v_f32.data(), T, K, ts.B_acc.data());
-                            if (!ok4) {
-                                weighted_syrk_f64_cpu(X, v_f32.data(), T, K, ts.B_acc.data(), nt);
-                            }
+                            (void) accum_outer_f64(ts, /*is_a=*/true,  G, w_f32.data(), false, T, M, true);
+                            (void) accum_outer_f64(ts, /*is_a=*/false, X, v_f32.data(), false, T, K, true);
                             return;
                         }
 #endif
@@ -9162,16 +9209,8 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                 t_acc += ws * g2;
                             }
                             ts.expert_trace_acc[(size_t) expert_idx] += t_acc;
-                            bool syrk_ok = false;
-#ifdef GGML_USE_CUDA
-                            if (!opts.cpu_only && ns >= 16) {
-                                const bool unit_w = !weighted && !use_tok_cap;
-                                syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(G_ex, unit_w ? nullptr : w_f32.data(), ns, M, ts.A_acc.data());
-                            }
-#endif
-                            if (!syrk_ok) {
-                                weighted_syrk_f64_cpu(G_ex, w_f32.data(), ns, M, ts.A_acc.data(), nt);
-                            }
+                            const bool unit_w = !weighted && !use_tok_cap;
+                            (void) accum_outer_f64(ts, /*is_a=*/true, G_ex, w_f32.data(), unit_w, ns, M, ns >= 16);
                             return;
                         }
                         for (int64_t s = 0; s < ns; ++s) {
@@ -9266,15 +9305,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         v_f32[(size_t) s] = (float) std::max(0.0, vs);
                     }
 
-                    bool syrk_ok = false;
-#ifdef GGML_USE_CUDA
-                    if (!opts.cpu_only && ns >= 16) {
-                        syrk_ok = amp_yaqa_cuda_weighted_syrk_f64(X_ex, v_f32.data(), ns, K, ts.B_acc.data());
-                    }
-#endif
-                    if (!syrk_ok) {
-                        weighted_syrk_f64_cpu(X_ex, v_f32.data(), ns, K, ts.B_acc.data(), nt);
-                    }
+                    (void) accum_outer_f64(ts, /*is_a=*/false, X_ex, v_f32.data(), false, ns, K, ns >= 16);
                 };
 
                 std::string terr;
@@ -9293,14 +9324,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 }
                 const double nll = tape.run_sequence_backward_draws(
                     lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr, dpre, n_dpre);
-                if (nll < 0.0) {
+                if (nll < 0.0 || !gpu_acc_fatal_err.empty()) {
+#ifdef GGML_USE_CUDA
+                    if (!opts.cpu_only) amp_yaqa_cuda_acc_clear();
+#endif
                     if (write_yaqa_file) {
                         ofs.close();
                         std::error_code ec; fs::remove(tmp_p, ec);
                     }
                     llama_free(lctx);
                     llama_model_free(model);
-                    sum.error_msg = "YAQA backward pass failed: " + terr;
+                    sum.error_msg = !gpu_acc_fatal_err.empty() ? gpu_acc_fatal_err : ("YAQA backward pass failed: " + terr);
                     return sum;
                 }
                 if (sq == 0 && tape.n_dropped_ops() > 0) {
@@ -9322,6 +9356,44 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
                 }
             }
+
+            // Finalize any GPU-resident FP64 accumulators (add_to_host=true merges any CPU/SYRK fallback tiles).
+#ifdef GGML_USE_CUDA
+            if (!opts.cpu_only) {
+                for (const auto & nm : slice_names) {
+                    auto & ts = st_map[nm];
+                    if (ts.a_gpu_acc_active) {
+                        if (!amp_yaqa_cuda_acc_finalize_f64(&ts.A_acc, ts.A_acc.data(), ts.M, /*add_to_host=*/true)) {
+                            amp_yaqa_cuda_acc_clear();
+                            if (write_yaqa_file) { ofs.close(); std::error_code ec; fs::remove(tmp_p, ec); }
+                            llama_free(lctx);
+                            llama_model_free(model);
+                            sum.error_msg = "failed finalizing GPU FP64 A accumulator for '" + ts.name + "'";
+                            return sum;
+                        }
+                        ts.a_gpu_acc_active = false;
+                    }
+                    if (ts.b_gpu_acc_active) {
+                        if (!amp_yaqa_cuda_acc_finalize_f64(&ts.B_acc, ts.B_acc.data(), ts.K, /*add_to_host=*/true)) {
+                            amp_yaqa_cuda_acc_clear();
+                            if (write_yaqa_file) { ofs.close(); std::error_code ec; fs::remove(tmp_p, ec); }
+                            llama_free(lctx);
+                            llama_model_free(model);
+                            sum.error_msg = "failed finalizing GPU FP64 B accumulator for '" + ts.name + "'";
+                            return sum;
+                        }
+                        ts.b_gpu_acc_active = false;
+                    }
+                    ts.a_gpu_acc_disabled = false;
+                    ts.b_gpu_acc_disabled = false;
+                }
+                amp_yaqa_cuda_acc_clear();
+                if (pass_gpu_acc_calls > 0 || pass_syrk_fb_calls > 0) {
+                    printf("[amp-yaqa] slice %d/%d pass %d outer accumulators: gpu_fp64_acc=%llu syrk_fallback=%llu\n",
+                           si + 1, n_slices, pass, (unsigned long long) pass_gpu_acc_calls, (unsigned long long) pass_syrk_fb_calls);
+                }
+            }
+#endif
 
             // Finalize factors for this pass! (Use per-tensor ts.hits so looped models don't inflate B by loop count!)
             const double total_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len * (int64_t) yaqa_draws);
@@ -9851,22 +9923,41 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         AmpYaqaReader sr;
         std::string serr;
         if (sr.open(opts.out_path, &serr)) {
+            const double prior_floor = []() {
+                const char * v = std::getenv("AMP_ZERO_HIT_PRIOR_FLOOR");
+                if (!v || !v[0]) return 0.05;
+                char * end = nullptr;
+                const double x = std::strtod(v, &end);
+                return (end != v && std::isfinite(x) && x >= 0.0) ? x : 0.05;
+            }();
             std::vector<AmpSensRecord> recs;
+            size_t total_zero_hit_floored = 0;
             for (const std::string & nm : sr.tensor_names()) {
                 const double rt = sr.tensor_raw_trace(nm);
                 if (!(rt > 0.0) || !std::isfinite(rt)) continue;
                 if (sr.tensor_has_moe_diag_a(nm) || sr.tensor_has_moe_shared_full_a(nm)) {
                     AmpYaqaFactor fac;
                     if (sr.load_factor(nm, fac) && !fac.expert_trace_f32.empty()) {
+                        std::vector<double> eff_trace, eff_freq_scale;
+                        const auto pf_st = amp_apply_expert_prior_floors(
+                            eff_trace, eff_freq_scale,
+                            fac.expert_trace_f32.data(),
+                            fac.expert_freq_f32.empty() ? nullptr : fac.expert_freq_f32.data(),
+                            fac.expert_trace_f32.size(),
+                            prior_floor);
+                        total_zero_hit_floored += pf_st.n_zero_hit;
                         for (size_t e = 0; e < fac.expert_trace_f32.size(); ++e) {
-                            const double pi = (e < fac.expert_freq_f32.size()) ? (double) fac.expert_freq_f32[e] : (1.0 / (double) fac.expert_trace_f32.size());
-                            const double s_e = rt * (double) fac.expert_trace_f32[e] * std::max(pi * (double) fac.expert_trace_f32.size(), 1e-4);
+                            const double s_e = rt * eff_trace[e] * eff_freq_scale[e];
                             recs.push_back({ nm, (int32_t) e, "*", s_e });
                         }
                         continue;
                     }
                 }
                 recs.push_back({ nm, -1, "*", rt });
+            }
+            if (total_zero_hit_floored > 0) {
+                printf("[amp-yaqa] Applied zero-hit expert prior floor (%.4f of uniform share) to %zu expert record(s)\n",
+                       prior_floor, total_zero_hit_floored);
             }
             if (!amp_save_sens_file(opts.sens_out_path, recs, &serr)) {
                 fprintf(stderr, "[amp-yaqa] WARNING: failed writing fused sensitivity file '%s': %s\n",

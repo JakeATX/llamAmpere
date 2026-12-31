@@ -9272,7 +9272,7 @@ void llama_context::layer_inp_dev_alloc() {
     const char * min_e   = std::getenv("LLAMA_DSPARK_DEV_INJECT_MIN_FREE_MIB");
 
     // Try full n_batch rows first so prompt prefills stay on device; under LLAMA_DSPINE_PIPE>0,
-    // fall back to a 64-row decode-only buffer only if the full buffer does not fit VRAM headroom.
+    // fall back to a 64-row decode-only buffer only if the larger ones do not fit VRAM headroom.
     const int64_t full_rows    = (int64_t) cparams.n_batch;
     const int64_t compact_rows = (dspine_pipe_mode() > 0 && full_rows > 64) ? 64 : 0;
     // Between the two, one ubatch of rows, at most 512, under the headroom rule of the full buffer (#310).
@@ -9352,7 +9352,6 @@ void llama_context::layer_inp_dev_alloc() {
             ctx_layer_inp_dev.reset();
             return;
         }
-        LLAMA_LOG_INFO("%s: fell back to compact %" PRId64 "-row layer_inp_dev for decode\n", __func__, compact_rows);
     }
 
     LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
