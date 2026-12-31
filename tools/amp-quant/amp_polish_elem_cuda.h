@@ -492,8 +492,8 @@ inline bool amp_polish_gpu_concat_bwd(const float *, const int64_t[4], const int
 inline bool amp_polish_gpu_pad_bwd(const float *, const int64_t[4], const int64_t[4], const int64_t[4], float *) { return false; }
 inline bool amp_polish_gpu_view_scatter_acc(const float *, const int64_t[4], const size_t[4], size_t, size_t, float *, int64_t) { return false; }
 inline bool amp_polish_gpu_cpy_gather_strided(float *, int64_t, const int64_t[4], const size_t[4], size_t, size_t, float *, bool) { return false; }
-inline bool amp_polish_gpu_get_rows_bwd(const float *, const int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float *) { return false; }
-inline bool amp_polish_gpu_add_id_bwd(const float *, const int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float *) { return false; }
+inline bool amp_polish_gpu_get_rows_bwd(const float *, const int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float *) { return false; }
+inline bool amp_polish_gpu_add_id_bwd(const float *, const int32_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float *) { return false; }
 inline bool amp_polish_gpu_flash_attn_bwd(const float *, const float *, const float *, const float *, int64_t, const float *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, int64_t, float *, float *, float *, float, float) { return false; }
 inline bool amp_polish_gpu_direct_mm_supported(int) { return false; }
 inline bool amp_polish_gpu_direct_mul_mat_bwd(int, const void *, bool, const float *, int64_t, int64_t, int64_t, float *) { return false; }
