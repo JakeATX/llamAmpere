@@ -3225,8 +3225,8 @@ static int aitv_cuda_encode_tensor_impl(
         }
     };
 
-    // Separate d_Y buffer is only needed when do_ldlq (D2D slice + cublasSgemm) or !gpu_wrot_resident
-    const bool need_dY = (do_ldlq || !gpu_wrot_resident);
+    // Separate d_Y buffer is needed whenever Path B runs: do_ldlq, !gpu_wrot_resident, or !final_on_gpu (e.g. do_sink).
+    const bool need_dY = (do_ldlq || !gpu_wrot_resident || !final_on_gpu);
     if (need_dY && !cache.ensure_buf(&cache.d_Y, &cache.cap_Y_bytes, (size_t) chunk_max * AIT5V_BLOCK_K * sizeof(float))) {
         return -3;
     }
