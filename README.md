@@ -18,7 +18,7 @@
 | **Muse Glimmer 1.5 30B** | Standard GGUFs (`INT4-Q4_K`, `UD-IQ4_XS`) & Ampere mixed-precision (`5 bpw` / `10 GB`) + **DFlash 2** drafter + vision `mmproj` | 4-bit `SJ-KVaRN` KV cache by default (global layers 4-bit, sliding window `F16`; `-ctk f16 -ctv f16` for `F16` everywhere, which fits ~110K on 24 GB with DFlash 2), **Dynamic Tiered Memory + Adaptive Sparse Attention** on 10 GB cards (`50K/100K/250K` with 0 OOMs), exact lossless tree speculation (`--spec-tree`, `+16.8%` 5-bit decode), default-ON multi-user shared draft planner (`+31.0%` 4u / `+15.2%` 2u), compact `Q4U` + `s4` verify GEMM (`+21.5%` decode, `-1,054 MiB` VRAM), native 128×128 integer tensor-core prefill, and direct 8-bit/4-bit KV verify FlashAttention |
 | **Gemma 4 31B, Mistral 5 (NemoChonk) & Nanbeige 4.3 3B** | Standard GGUF files (e.g., Gemma 4 `IQ4_XS` + MTP + `mmproj-F16.gguf`; Mistral 5 Nano 41.3 GiB + Pixtral `mmproj`; Nanbeige `Q4_K_M` + DFlash 2) | Automatic 4-bit `SJ-KVaRN` KV cache across all three; on Mistral 5 Nano: single-sync batched GPU logit filter (`+2.1%–4.3%` bit-exact decode), Split-BF16 tensor-core recurrent prefill (`+9.4%` at 30K), lossless ReLU² activation-sparse MoE down-projection (`2.8×–4.1×`), hybrid dual-engine interactive prefill (`2.26×–2.85×` at 1.5K), `T=8` MTP + lookup tail chaining, persistent hot-expert warm-boot profiles (`--moe-warmboot-profile`), 1-card **108.0+ tok/s** 96K decode · **107.5** (2u) · **129.8** (4u), and 2-card hybrid P2P (**129.7** 1u / **251.6 tok/s** 4u at 100K); automatic DFlash 2 + 128-wide split-half attention on Nanbeige 4.3 3B (`5.31×` faster than stock 8-bit KV at 100K) |
 
-## Verified Speeds & Quality (v0.9.6.5)
+## Verified Speeds & Quality (v0.9.6.6)
 
 Benchmarked at ~96K–100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -105,7 +105,16 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
-## What's New in v0.9.6.5
+## What's New in v0.9.6.6
+
+Much faster **Muse Glimmer 1.5 NVFP4** prompt reading (`1.61×–1.67×` on `1×` / `2× RTX 3090`), automatic **522K-token fit on `2× 12 GB` GPUs** with balanced multi-GPU layer splitting and fixed **DFlash 2** memory accounting (`-1.58 GiB` VRAM), opt-in multi-GPU Elastic KV support, automatic draft-model `q8_0` KV-cache spill protection, and a clear boot warning for scalar-quantized models on top of `v0.9.6.5`.
+
+- **Ampere dense NVFP4 integer tensor-core prefill (`1.61×–1.67×`):** Native `sm_80`/`sm_86`/`sm_89` Group-128 INT8 prefill kernels with sibling activation sharing and fused SwiGLU-to-INT8 push `Muse-Glimmer-1.5-30B-NVFP4` prompt reading from **`1,535 -> 2,503 tok/s`** (`pp2048`), **`1,540 -> 2,577 tok/s`** (`pp4096`), and **`1,056 -> 1,450 tok/s`** (`pp2048` @ 98K) on **1× RTX 3090**, and **`1,593.6 -> 2,636.0 tok/s`** (`pp2048`) / **`2,062.1 -> 3,317.0 tok/s`** (`pp4096`) on **`2× RTX 3090`**.
+- **`2× 12 GB` 522K fit & balanced layer split:** Multi-GPU dense layer-split setups (`>= 23,552 MiB` combined or `2+` 12 GB-class cards) now qualify for the `2,048`-row micro-batch ceiling, automatically balance layers across cards (shifting Muse Glimmer 1.5 to `28/24` / `28/25` for `+357–407 MiB` more worst-case headroom), and fix DFlash 2's `1.58 GiB` unused logits over-reservation.
+- **Opt-in multi-GPU Elastic KV & draft-model `q8_0` cache:** Extends CUDA VMM Elastic KV to multi-GPU layer splits (opt-in while finalizing full VRAM accounting and shift/reuse parity; single-GPU defaults unchanged), and steps separate draft models down to `q8_0` KV cache before spilling target weights to system RAM.
+- **Scalar-quantization boot warning:** `llama-server` logs a clear warning when a model's quantized transformer trunk uses scalar (non-trellis) formats instead of AmpInteger or EXL3, with zero false positives on `F16`/`BF16` models or AmpInteger/EXL3 models with `Q8_0` embeddings/heads.
+
+### Earlier in v0.9.6.5
 
 Default-ON async disk prompt caching with media support and adaptive divergence checkpoints, community bug fixes for `ricursive` / `DFlash 2` and ultra-long-context prefill allocation, major `1.25×–6.5×` GPU encoder speedups, `1.0`-bit trellis strip-sink compression, and calibration/polish diagnostic upgrades on top of `v0.9.6.4`.
 
@@ -124,7 +133,7 @@ Default-ON async disk prompt caching with media support and adaptive divergence 
 
 - **2-Card Muse Glimmer Tensor Split (`v0.9.6.2`):** Fixed `-sm tensor` cut boundaries for Glimmer 5.0 bpw and loading for Glimmer `INT4-Q4_K`, with clear early errors for non-splittable formats.
 - **Unified 2.5 / 3.0 / 3.5-bit Codecs & Prefill Defaults (`v0.9.6` / `v0.9.6.1`):** Unified low-bit trellis layouts reaching `91.5%` / `91.5%` / `90.9%` of the theoretical compression ceiling (`-29 W` to `-49 W` power headroom), automatic on-the-fly integer tensor-core prefill for wide `N <= 512` shapes (`+4.4%` to `+16.0%`), `35%` long-context KL-polish default, and 5 accuracy/server bugfixes.
-- **Prebuilt Linux Encoder Package:** Download `llamampere-v0.9.6.5-linux-x86_64-cuda12-encoder.tar.gz` from [Releases](https://github.com/JakeATX/llamAmpere/releases) — bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide.
+- **Prebuilt Linux Encoder Package:** Download `llamampere-v0.9.6.6-linux-x86_64-cuda12-encoder.tar.gz` from [Releases](https://github.com/JakeATX/llamAmpere/releases) — bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide.
 
 ### AmpInteger+ vs. Other Quantization Formats (RTX 3090, 300 W, 6656×19968)
 
@@ -153,7 +162,7 @@ Full release notes, contributors, and downloads: **[Releases](https://github.com
 
 ## Encoding (AmpInteger+ Encoder, Sizing Wizard & Agent Setup Guide)
 
-Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.5-linux-x86_64-cuda12-encoder.tar.gz`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
+Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.6-linux-x86_64-cuda12-encoder.tar.gz`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
 
 - **Start with the Sizing Wizard:** [`tools/amp-quant/amp_plan_wizard.py`](tools/amp-quant/amp_plan_wizard.py) inspects your GGUF header (or Hugging Face `config.json`) without using the GPU and computes the exact VRAM budget, target bit-rate, calibration method recommendation, and ready-to-run commands for 8 / 10 / 12 / 16 / 24+ GB cards (including multi-GPU encoding and small-card MoE streaming).
 - **Agent Setup Guide & Skill:** Point a coding agent at [`tools/amp-quant/AGENT_SETUP_GUIDE.md`](tools/amp-quant/AGENT_SETUP_GUIDE.md) or install [`tools/amp-quant/skills/amp-quant-advisor/SKILL.md`](tools/amp-quant/skills/amp-quant-advisor/SKILL.md) to walk through sizing, calibration, encoding, and verification step by step.
