@@ -2514,7 +2514,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
 
     // a preset nobody named has today's parameters beside it, for common_init_from_params
     if (ctx_arg.params.card_preset_plain_start) {
-        LOG_INF("small card with experts in RAM: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
+        LOG_INF("small card: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
                 ctx_arg.params.card_preset.c_str(), ctx_arg.params.card_preset_flags.c_str());
         // noted here: the caller may set the preset's environment before the load decides
         ctx_arg.params.card_preset_env_added.clear();
