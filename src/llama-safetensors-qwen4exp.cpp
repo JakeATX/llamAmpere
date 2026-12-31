@@ -1,6 +1,9 @@
 // Native .safetensors directory loader & EXL3/EXL3-KFC importer.
 // Ported from spiritbuun/buun-llama-cpp (MIT License).
 #include "llama-safetensors-qwen4exp.h"
+#include "llama-fitq-reader.h"
+#include "ggml-fitq.h"
+#include "llama-impl.h"
 
 #include "llama-safetensors-metadata.h"
 #include "llama-safetensors-names.h"
@@ -57,6 +60,7 @@ struct source_spec {
     size_t scale_broadcast = 0;
     std::vector<std::string> concat_sources;
     std::vector<std::string> stack_sources;
+    std::vector<std::string> fitq_experts;   // one FITQ record per expert, joined into one tensor
     std::vector<llama_safetensors_quant_binding> stack_quant_weights;
     std::vector<llama_safetensors_quant_binding> stack_quant_scales;
     // EXL3 experts: stacked per-expert bindings (weights, or svh/suh side vectors alone)
@@ -69,7 +73,7 @@ struct source_spec {
     }
     bool direct_source() const {
         return !ple_table && !has_transform() && stack_quant_weights.empty() &&
-            concat_sources.empty() && stack_sources.empty() && stack_exl3.empty();
+            concat_sources.empty() && stack_sources.empty() && stack_exl3.empty() && fitq_experts.empty();
     }
 };
 
@@ -459,6 +463,18 @@ source_spec map_target(
     const bool gate_up_quantized = quant.applies(gate_up_module);
     const bool split_experts = registry.find(prefix + "mlp.experts.0.gate_proj.weight") != nullptr ||
                                quant.applies(prefix + "mlp.experts.0.gate_proj");
+    // FITQ folders: one record per expert, gate and up fused in one, names without ".weight"
+    if (suffix == "ffn_gate_up_exps.weight" || suffix == "ffn_down_exps.weight") {
+        const char * tail = suffix == "ffn_down_exps.weight" ? ".down" : ".gate_up";
+        const auto * first = registry.find(prefix + "mlp.experts.0" + tail);
+        if (first && first->dtype == llama_safetensors_dtype::FITQ) {
+            source_spec result;
+            for (uint32_t expert = 0; expert < geometry.n_expert; ++expert) {
+                result.fitq_experts.push_back(prefix + "mlp.experts." + std::to_string(expert) + tail);
+            }
+            return result;
+        }
+    }
     const auto bind_split_experts = [&](const char * projection) {
         source_spec result;
         const std::string first_module = prefix + "mlp.experts.0." + projection;
@@ -720,7 +736,10 @@ source_spec map_target(
         }
         // fc over [e_norm | h_norm]: plain checkpoints fuse fc_embedding|fc_hidden into one eh_proj;
         // EXL3 quantizes the two halves separately (own svh/suh), so they load as two projections.
-        const bool exl3_fc = registry.find("mtp.fc_hidden.trellis") != nullptr;
+        // FITQ halves can not be concatenated either, they load as two projections like the EXL3 ones
+        const auto * fc_embd = registry.find("mtp.fc_embedding.weight");
+        const bool exl3_fc = registry.find("mtp.fc_hidden.trellis") != nullptr ||
+            (fc_embd && llama_safetensors_is_fitq(fc_embd->dtype));
         if (suffix == "nextn.eh_proj.weight") {
             if (exl3_fc) {
                 throw unsupported_target(target);
@@ -803,6 +822,95 @@ ggml_type plain_type(const llama_safetensors_tensor & source, const source_spec 
         case llama_safetensors_dtype::F8_E4M3: return GGML_TYPE_F8_E4M3;
         default: throw std::runtime_error("unsupported Qwen4 source dtype for '" + target + "'");
     }
+}
+
+std::vector<size_t> v_permutation(const qwen4_geometry & geometry, size_t head_dim);
+
+// the row and column maps of a sliced or reordered FITQ projection; false if it is used as stored
+bool fitq_maps(const qwen4_geometry & geometry, const source_spec & spec, const llama_safetensors_tensor & source,
+               std::vector<uint32_t> & rows, std::vector<uint32_t> & cols) {
+    rows.clear();
+    cols.clear();
+    if (spec.row_count == 0 && spec.transforms.empty()) {
+        return false;
+    }
+    const uint32_t N = static_cast<uint32_t>(source.shape.at(0));
+    const uint32_t first = spec.row_count ? static_cast<uint32_t>(spec.row_offset) : 0;
+    const uint32_t count = spec.row_count ? static_cast<uint32_t>(spec.row_count) : N;
+    for (uint32_t i = 0; i < count; ++i) rows.push_back(first + i);
+    for (transform_kind transform : spec.transforms) {
+        const bool v_cols = transform == transform_kind::V_COLUMNS;
+        const bool qkv = transform == transform_kind::QKV_ROWS;
+        if (!v_cols && !qkv && transform != transform_kind::V_ROWS && transform != transform_kind::HEAD_ROWS) {
+            throw std::runtime_error("FITQ: tensor needs a numerical change that FITQ data cannot take: '" + source.name + "'");
+        }
+        const auto perm = v_permutation(geometry, transform == transform_kind::HEAD_ROWS ? 1 : geometry.value_head_dim);
+        const size_t prefix = qkv ? size_t(2) * geometry.n_key_heads * geometry.key_head_dim : 0;
+        std::vector<uint32_t> & map = v_cols ? cols : rows;
+        if (v_cols) {
+            for (uint32_t i = 0; i < source.shape.at(1); ++i) map.push_back(i);
+        }
+        if (prefix + perm.size() > map.size()) throw std::runtime_error("invalid Qwen4 FITQ permutation");
+        const std::vector<uint32_t> before = map;
+        for (size_t i = 0; i < perm.size(); ++i) map[prefix + i] = before[prefix + perm[i]];
+    }
+    return true;
+}
+
+// ne = {K, N, experts, units of 256 bytes}
+void fitq_describe(const llama_safetensors_registry & registry, const qwen4_geometry & geometry,
+                   const source_spec & spec, ggml_type & type, std::array<int64_t, GGML_MAX_DIMS> & ne) {
+    if (!spec.fitq_experts.empty()) {
+        const auto & first = require_tensor(registry, spec.fitq_experts.front());
+        const uint32_t n = static_cast<uint32_t>(spec.fitq_experts.size());
+        uint64_t bytes = ggml_fitq_table_bytes(n);
+        for (const auto & name : spec.fitq_experts) {
+            const auto & item = require_tensor(registry, name);
+            if (item.dtype != llama_safetensors_dtype::FITQ || item.shape != first.shape) {
+                throw std::runtime_error("FITQ: incompatible per-expert records at '" + name + "'");
+            }
+            bytes += item.size - ggml_fitq_table_bytes(1);
+        }
+        type = GGML_TYPE_FITQ;
+        ne = { static_cast<int64_t>(first.shape.at(1)), static_cast<int64_t>(first.shape.at(0)),
+               static_cast<int64_t>(n), static_cast<int64_t>(bytes / 256) };
+        return;
+    }
+    const auto & source = require_tensor(registry, spec.source);
+    type = llama_safetensors_plain_type(source);
+    llama_safetensors_fitq_shape(source, ne);
+    std::vector<uint32_t> rows, cols;
+    if (fitq_maps(geometry, spec, source, rows, cols)) {
+        ne[1] = static_cast<int64_t>(rows.size());
+        ne[3] = static_cast<int64_t>(registry.fitq()->blob_bytes(source.name, static_cast<uint32_t>(rows.size())) / 256);
+    }
+}
+
+std::vector<uint8_t> fitq_materialize(const llama_safetensors_registry & registry, const qwen4_geometry & geometry,
+                                      const source_spec & spec) {
+    if (!spec.fitq_experts.empty()) {
+        std::vector<std::vector<uint8_t>> parts;
+        parts.reserve(spec.fitq_experts.size());
+        for (const auto & name : spec.fitq_experts) {
+            parts.push_back(registry.read(require_tensor(registry, name)));
+        }
+        return llama_fitq_reader::join(parts);
+    }
+    const auto & source = require_tensor(registry, spec.source);
+    std::vector<uint8_t> result = registry.read(source);
+    std::vector<uint32_t> rows, cols;
+    if (fitq_maps(geometry, spec, source, rows, cols)) {
+        result = llama_fitq_reader::select(result, rows, cols);
+    }
+    return result;
+}
+
+bool fitq_source(const llama_safetensors_registry & registry, const source_spec & spec) {
+    if (!spec.fitq_experts.empty()) {
+        return true;
+    }
+    const auto * source = spec.quant || spec.source.empty() ? nullptr : registry.find(spec.source);
+    return source && llama_safetensors_is_fitq(source->dtype);
 }
 
 std::vector<size_t> v_permutation(const qwen4_geometry & geometry, size_t head_dim) {
@@ -1109,6 +1217,10 @@ llama_safetensors_qwen4exp_importer::llama_safetensors_qwen4exp_importer(
             [](const llama_safetensors_tensor & tensor) { return tensor.name.rfind("mtp.", 0) == 0; })) {
         n_mtp_ = 0;
     }
+    if (registry_.fitq() && std::any_of(registry_.tensors().begin(), registry_.tensors().end(),
+            [](const llama_safetensors_tensor & tensor) { return tensor.name.rfind("model.visual.", 0) == 0; })) {
+        LLAMA_LOG_WARN("%s: this folder has vision weights that are not loaded: the model runs without pictures\n", __func__);
+    }
 }
 
 bool llama_safetensors_qwen4exp_importer::probe(const llama_safetensors_json & config) {
@@ -1243,6 +1355,10 @@ bool llama_safetensors_qwen4exp_importer::describe(
     try { spec = map_target(registry_, *quant_, geometry, target); }
     catch (const unsupported_target &) { return false; }
     std::vector<int64_t> shape;
+    if (fitq_source(registry_, spec)) {
+        fitq_describe(registry_, geometry, spec, type, ne);
+        return true;
+    }
     if (spec.ple_table) {
         if (ple_layer_ == UINT32_MAX || ple_shards_ == 0) return false;
         uint64_t rows = 0, dim = 0;
@@ -1674,6 +1790,13 @@ std::vector<uint8_t> llama_safetensors_qwen4exp_importer::materialize(
             return result;
         }
         if (spec.ple_table) throw std::runtime_error("PLE table must use bounded direct upload");
+        if (fitq_source(registry_, spec)) {
+            std::vector<uint8_t> blob = fitq_materialize(registry_, geometry, spec);
+            if (blob.size() != target_size) {
+                throw std::runtime_error("produced " + std::to_string(blob.size()) + " bytes, expected " + std::to_string(target_size));
+            }
+            return blob;
+        }
         std::vector<uint8_t> result;
         const llama_safetensors_tensor * source_desc = nullptr;
         if (!spec.stack_exl3.empty()) {

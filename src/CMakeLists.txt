@@ -101,6 +101,7 @@ set(LLAMA_CORE_SOURCES
     llama-mmap.cpp
     llama-repack-cache.cpp
     llama-sha256.cpp
+    llama-fitq-reader.cpp
     llama-safetensors.cpp
     llama-safetensors-loader.cpp
     llama-safetensors-metadata.cpp
@@ -110,6 +111,7 @@ set(LLAMA_CORE_SOURCES
     llama-safetensors-qwen3.cpp
     llama-safetensors-qwen35.cpp
     llama-safetensors-qwen4exp.cpp
+    llama-safetensors-muse-glimmer.cpp
     llama-safetensors-deepseek4.cpp
     llama-safetensors-glm5next.cpp
     llama-safetensors-inkling2.cpp
@@ -151,7 +153,7 @@ set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 
-target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ../vendor)
+target_include_directories(llama PRIVATE . ${CMAKE_CURRENT_BINARY_DIR} ../vendor ../ggml/src) # ggml-fitq.h
 target_include_directories(llama PUBLIC ../include)
 target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 

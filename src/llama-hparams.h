@@ -320,6 +320,7 @@ struct llama_hparams {
     float f_clamp_kqv      = 0.0f;
     float f_max_alibi_bias = 0.0f;
     float f_logit_scale    = 0.0f;
+    bool  rope_half_layout = false; // q/k are stored as rotate-half pairs (NEOX) in this file
 
     // Additional scale factors (Granite/Granite MoE)
     float f_residual_scale  = 0.0f;

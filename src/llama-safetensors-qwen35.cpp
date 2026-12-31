@@ -628,6 +628,12 @@ ggml_type target_type_for(
         return spec.quant->target_type;
     }
     const llama_safetensors_tensor & source = require_tensor(registry, spec.name);
+    if (llama_safetensors_is_virtual(source.dtype)) {
+        if (!spec.transforms.empty()) {
+            throw std::runtime_error("FITQ: tensor needs a layout change that FITQ data cannot take: '" + target_name + "'");
+        }
+        return llama_safetensors_plain_type(source);
+    }
     switch (source.dtype) {
         case llama_safetensors_dtype::F8_E4M3:
             return GGML_TYPE_F8_E4M3;
@@ -682,6 +688,11 @@ std::vector<int64_t> target_shape_for(
             shape.pop_back();
         }
         return shape;
+    }
+    if (llama_safetensors_is_fitq(source.dtype)) {
+        std::array<int64_t, GGML_MAX_DIMS> ne;
+        llama_safetensors_fitq_shape(source, ne);
+        return { ne.begin(), ne.end() };
     }
     if (ends_with(target_name, ".scale")) {
         return { static_cast<int64_t>(source.shape[0]) };

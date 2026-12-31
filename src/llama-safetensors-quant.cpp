@@ -227,6 +227,12 @@ bnb_state read_bnb_state(
     return result;
 }
 
+// FITQ folders are presented by the registry, they have nothing for these adapters to bind
+bool is_fitq_config(const llama_safetensors_json & config) {
+    return config.contains("quantization_config") && config.at("quantization_config").is_object() &&
+        config.at("quantization_config").value("quant_method", std::string()) == "fitq";
+}
+
 llama_safetensors_json effective_quant_config(
         const llama_safetensors_json & config,
         const llama_safetensors_registry & registry) {
@@ -261,7 +267,8 @@ llama_safetensors_quant_adapters::llama_safetensors_quant_adapters(
         const llama_safetensors_registry & registry) :
     registry_(registry),
     config_(llama_safetensors_quant_config::from_json(effective_quant_config(config, registry))),
-    has_quantization_config_(config.contains("quantization_config") || registry.metadata("quantization") != nullptr) {
+    has_quantization_config_(!is_fitq_config(config) &&
+                             (config.contains("quantization_config") || registry.metadata("quantization") != nullptr)) {
     validate();
 }
 

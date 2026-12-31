@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -73,7 +74,24 @@ enum class llama_safetensors_dtype {
     BF16,
     F32,
     F64,
+    // records of a FITQ 2.0 folder: no bytes of their own, read() builds them
+    FITQ,         // ggml FITQ matrix blob, shape [N, K], size = blob bytes
+    FITQ_ROWS,    // ggml FITQ row table blob, shape [rows, K]
+    FITQ_BLOCKFP, // exact block floating point, read() gives FP32
 };
+
+struct llama_fitq_reader;
+
+// offline name check only: when set, every name looked up in a registry is recorded
+extern std::set<std::string> * llama_safetensors_find_trace;
+
+inline bool llama_safetensors_is_fitq(llama_safetensors_dtype t) {
+    return t == llama_safetensors_dtype::FITQ || t == llama_safetensors_dtype::FITQ_ROWS;
+}
+
+inline bool llama_safetensors_is_virtual(llama_safetensors_dtype t) {
+    return llama_safetensors_is_fitq(t) || t == llama_safetensors_dtype::FITQ_BLOCKFP;
+}
 
 size_t llama_safetensors_dtype_size(llama_safetensors_dtype dtype);
 
@@ -216,6 +234,7 @@ class llama_safetensors_registry {
     void add_from(const std::filesystem::path & dir, const std::vector<std::string> & tensor_names);
 
     const llama_safetensors_tensor * find(const std::string & name) const;
+    const llama_fitq_reader * fitq() const { return fitq_.get(); }
     const uint8_t *                  data(const llama_safetensors_tensor & tensor) const;
     void                             read_into(
                                         const llama_safetensors_tensor & tensor,
@@ -230,6 +249,9 @@ class llama_safetensors_registry {
 
   private:
     void open_files(llama_safetensors_io_mode io_mode);
+    void index_fitq(const std::filesystem::path & model_dir);
+
+    std::shared_ptr<const llama_fitq_reader> fitq_;
 
     std::vector<llama_safetensors_shard>    shards_;
     std::vector<llama_safetensors_tensor>   tensors_;

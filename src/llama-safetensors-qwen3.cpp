@@ -467,6 +467,9 @@ std::vector<uint8_t> llama_safetensors_qwen3_importer::materialize(const std::st
             target_type, target_size);
         if (architecture_ == "llama" && llama_rope_permuted_target(target_name) &&
             target_size > ggml_type_size(target_type)) {
+            if (ggml_type_is_fitq(target_type)) {
+                throw std::runtime_error("FITQ: this architecture needs reordered attention rows, not supported yet");
+            }
             const bool key = target_name.find(".attn_k.") != std::string::npos;
             const uint32_t heads = key ? n_head_kv_ : n_head_;
             result = binding.quant &&

@@ -47,8 +47,20 @@ std::vector<int64_t> reverse_shape(const llama_safetensors_tensor & source) {
 
 }  // namespace
 
+void llama_safetensors_fitq_shape(const llama_safetensors_tensor & source, std::array<int64_t, GGML_MAX_DIMS> & ne) {
+    // {K, N, experts, units of 256 bytes}: see ggml-fitq.h
+    ne = { static_cast<int64_t>(source.shape.at(1)), static_cast<int64_t>(source.shape.at(0)), 1,
+           static_cast<int64_t>(source.size / 256) };
+}
+
 ggml_type llama_safetensors_plain_type(const llama_safetensors_tensor & source) {
     switch (source.dtype) {
+        case llama_safetensors_dtype::FITQ:
+            return GGML_TYPE_FITQ;
+        case llama_safetensors_dtype::FITQ_ROWS:
+            return GGML_TYPE_FITQ_ROWS;
+        case llama_safetensors_dtype::FITQ_BLOCKFP:
+            return GGML_TYPE_F32;
         case llama_safetensors_dtype::F8_E4M3:
             return GGML_TYPE_F8_E4M3;
         case llama_safetensors_dtype::F8_E8M0:
@@ -122,6 +134,9 @@ bool llama_safetensors_describe_tensor(const llama_safetensors_registry &       
     }
     ne.fill(1);
     std::copy(shape.begin(), shape.end(), ne.begin());
+    if (!binding.quant && llama_safetensors_is_fitq(source->dtype)) {
+        llama_safetensors_fitq_shape(*source, ne);
+    }
     return true;
 }
 
@@ -161,7 +176,7 @@ std::optional<llama_model_tensor_file_region> llama_safetensors_tensor_file_regi
         return std::nullopt;
     }
     const llama_safetensors_tensor * source = find_source(registry, binding);
-    if (source == nullptr) {
+    if (source == nullptr || llama_safetensors_is_virtual(source->dtype)) {
         return std::nullopt;
     }
     const ggml_type source_type = binding.quant ? binding.quant->target_type : llama_safetensors_plain_type(*source);

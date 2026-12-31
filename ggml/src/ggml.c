@@ -1118,6 +1118,18 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 49,
         .is_quantized             = true,
     },
+    [GGML_TYPE_FITQ] = {
+        .type_name                = "fitq",
+        .blck_size                = 16,
+        .type_size                = 16,   // nominal: the data size is ne[3]*256, see ggml_nbytes()
+        .is_quantized             = true,
+    },
+    [GGML_TYPE_FITQ_ROWS] = {
+        .type_name                = "fitq_rows",
+        .blck_size                = 16,
+        .type_size                = 16,   // nominal: the data size is ne[3]*256, see ggml_nbytes()
+        .is_quantized             = true,
+    },
     [GGML_TYPE_PRQ3_G16] = {
         .type_name                = "prq3_g16",
         .blck_size                = 128,
@@ -2171,6 +2183,10 @@ size_t ggml_nbytes(const struct ggml_tensor * tensor) {
         if (tensor->ne[i] <= 0) {
             return 0;
         }
+    }
+
+    if (ggml_type_is_fitq(tensor->type)) {
+        return (size_t) tensor->ne[3]*256;
     }
 
     size_t nbytes;
@@ -4402,7 +4418,7 @@ static inline bool ggml_can_mul_mat(const struct ggml_tensor * t0, const struct 
 
     return (t0->ne[0]           == t1->ne[0])  &&
            (t1->ne[2]%t0->ne[2] == 0)          && // verify t0 is broadcastable
-           (t1->ne[3]%t0->ne[3] == 0);
+           (ggml_type_is_fitq(t0->type) || t1->ne[3]%t0->ne[3] == 0);
 }
 
 struct ggml_tensor * ggml_mul_mat(
@@ -4502,7 +4518,7 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     GGML_ASSERT(scale_weight == NULL || scale_weight->type == GGML_TYPE_F32);
     GGML_ASSERT(scale_activations == NULL || scale_activations->type == GGML_TYPE_F32);
 
-    GGML_ASSERT(as->ne[3] == 1); // as is 3d (one matrix per expert)
+    GGML_ASSERT(as->ne[3] == 1 || as->type == GGML_TYPE_FITQ); // as is 3d (one matrix per expert)
     GGML_ASSERT(b->ne[3] == 1); // b is 3d
     GGML_ASSERT(ids->ne[2] == 1 && ids->ne[3] == 1); // ids is 2d
     GGML_ASSERT(ids->ne[1] == b->ne[2]); // must have an expert list per b row
@@ -5153,7 +5169,7 @@ struct ggml_tensor * ggml_get_rows(
         struct ggml_tensor  * a,
         struct ggml_tensor  * b) {
     GGML_ASSERT(a->ne[2] == b->ne[1]);
-    GGML_ASSERT(a->ne[3] == b->ne[2]);
+    GGML_ASSERT(ggml_type_is_fitq(a->type) ? b->ne[2] == 1 : a->ne[3] == b->ne[2]);
     GGML_ASSERT(b->ne[3] == 1);
     GGML_ASSERT(b->type == GGML_TYPE_I32);
 

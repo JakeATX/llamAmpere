@@ -6087,7 +6087,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
 
     // Tiled EXL3 stores only trellis bits; every bit pattern selects a finite
     // procedural codebook value. Sign/scale vectors are separate F16 tensors.
-    if (ggml_type_is_exl3_nt(type)) {
+    // FITQ blobs are checked as a whole by ggml_fitq_check()
+    if (ggml_type_is_fitq(type) || ggml_type_is_exl3_nt(type)) {
         return true;
     }
     if (ggml_type_is_exl3_ngram(type)) {

@@ -199,6 +199,8 @@ add_library(ggml-base
             ggml-aif25v3.c
             ggml-aif35v3.c
             ggml-ait5v.c
+            ggml-fitq.c
+            ggml-fitq.h
             ggml-aitvl.c
             ggml-alloc.c
             ggml-backend.cpp

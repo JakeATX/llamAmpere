@@ -442,6 +442,24 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         return true;
     }
 
+    // FITQ weights: the three product / lookup ops only, in plain host memory
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (op->src[i] && ggml_type_is_fitq(op->src[i]->type)) {
+            const enum ggml_type t = op->src[i]->type;
+            if (op->src[i]->buffer && ggml_backend_cpu_is_extra_buffer_type(op->src[i]->buffer->buft)) {
+                return false;
+            }
+            if (op->op == GGML_OP_GET_ROWS) {
+                return i == 0 && t == GGML_TYPE_FITQ_ROWS;
+            }
+            return i == 0 && t == GGML_TYPE_FITQ && (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) &&
+                   op->src[1]->type == GGML_TYPE_F32;
+        }
+    }
+    if (ggml_type_is_fitq(op->type)) {
+        return false;
+    }
+
     if (ggml_type_is_prq(op->type)) {
         return false;
     }
