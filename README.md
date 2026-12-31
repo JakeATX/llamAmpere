@@ -105,6 +105,15 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
+## Also in this build (from v0.9.6.6)
+
+- **Draft-model cache:** a separate draft model steps down to a `q8_0` KV cache before the main model spills to system RAM (default).
+- **Scalar-quantization notice:** `llama-server` says at boot when a model's quantized trunk uses low-bit scalar types.
+- **Opt-in: Ampere INT8 prefill for dense `NVFP4`** (`GGML_CUDA_NVFP4_W8A8_PF=1`). Faster prompt reading, but not the same output quality as the default path, so it is off.
+- **Opt-in: multi-GPU Elastic KV, and Elastic KV for plain/dense caches above 64K** (`LLAMA_ELASTIC_KV=1`).
+- **Opt-in: balanced `-sm layer` split for dense models** (`LLAMA_MGPU_BALANCE_SPLIT=1`).
+- **Multi-GPU dense micro-batch:** 2+ cards with 24 GB combined now get the automatic micro-batch ceiling (`LLAMA_MGPU_UB_AUTO=0` turns it off).
+
 ## Encoder and calibration additions
 
 - **Calibration startup guards:** `llama-amp-cal` detects missing document delimiters and too small short- or long-context token pools up front, and stops instead of spending hours repeating text.

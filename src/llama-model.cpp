@@ -8401,6 +8401,106 @@ llama_ftype llama_model_ftype(const llama_model * model) {
     return model->ftype();
 }
 
+bool llama_type_is_trellis_or_ampint(enum ggml_type type) {
+    // GGUF-native EXL3 (k-tile-major)
+    if (type >= GGML_TYPE_EXL3_2 && type <= GGML_TYPE_EXL3_8) {
+        return true;
+    }
+    // Native safetensors EXL3, codebooks, half-integer, mixed-K stack, and n-gram trellis rows (61..101).
+    // Excludes GGML_TYPE_F8_E4M3 (60) and GGML_TYPE_F8_E8M0 (102).
+    if (type >= GGML_TYPE_EXL3B_1 && type <= GGML_TYPE_EXL3N128_8) {
+        return true;
+    }
+    switch (type) {
+        // AI+ tile and unit trellis formats
+        case GGML_TYPE_AIT2:
+        case GGML_TYPE_AIT3:
+        case GGML_TYPE_AIT4:
+        case GGML_TYPE_AIT2P:
+        case GGML_TYPE_AIT5_U:
+        case GGML_TYPE_AIT2_U:
+        case GGML_TYPE_AIT3_U:
+        case GGML_TYPE_AIT4_U:
+        case GGML_TYPE_AIF25_U:
+        case GGML_TYPE_AIT2P_U:
+        case GGML_TYPE_AIT2_U2:
+        case GGML_TYPE_AIT3_U2:
+        case GGML_TYPE_AIT4_U2:
+        case GGML_TYPE_AIF25_U2:
+        case GGML_TYPE_AIF175_U2:
+        case GGML_TYPE_AIF25_U2_512:
+        case GGML_TYPE_AIT2_U2_512:
+        case GGML_TYPE_AIT3_U2_512:
+        case GGML_TYPE_AIT4_U2_512:
+        // AI6.5NL and Vernier trellis formats
+        case GGML_TYPE_AI65NL:
+        case GGML_TYPE_AIT5V_U2_512:
+        case GGML_TYPE_AIT4V_U2_512:
+        case GGML_TYPE_AIT2V:
+        case GGML_TYPE_AIT25V:
+        case GGML_TYPE_AIT3V:
+        case GGML_TYPE_AIT35V:
+        case GGML_TYPE_AIT175V:
+        case GGML_TYPE_AIT3V2:
+        case GGML_TYPE_AIT35V2:
+        case GGML_TYPE_AIT25V2:
+        case GGML_TYPE_AIT1V:
+        // AmpInteger rotated integer and Irwin-Hall V3 formats
+        case GGML_TYPE_AI8H:
+        case GGML_TYPE_S4G64:
+        case GGML_TYPE_AIF25_V3:
+        case GGML_TYPE_AIF25_V3_128:
+        case GGML_TYPE_AIF35_V3:
+        case GGML_TYPE_AIF35_V3_128:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool llama_type_is_low_bit_legacy_scalar_quant(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ1_M:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool llama_model_is_scalar_quant(const llama_model * model) {
+    if (model == nullptr) {
+        return false;
+    }
+    bool saw_legacy_low_bit = false;
+    for (const auto & [name, t] : model->tensors_by_name) {
+        if (t == nullptr || name.compare(0, 4, "blk.") != 0) {
+            continue;
+        }
+        if (llama_type_is_trellis_or_ampint(t->type)) {
+            return false;
+        }
+        if (llama_type_is_low_bit_legacy_scalar_quant(t->type)) {
+            saw_legacy_low_bit = true;
+        }
+    }
+    return saw_legacy_low_bit;
+}
+
 size_t llama_model::moe_arena_size() const {
     return pimpl->moe_arena ? pimpl->moe_arena->size : 0;
 }

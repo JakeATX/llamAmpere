@@ -132,6 +132,66 @@ bool llama_kv_swa_shared_reuse_enabled();
 // LLAMA_NC_SEQ_GROUP=0 restores split_seq.
 bool llama_nc_seq_group_on(const llama_model & model);
 
+// Default-ON context length threshold (tokens) for Linux elastic VMM KV on dense/long-context caches.
+// Keeps Windows WDDM opt-in unless LLAMA_ELASTIC_KV=1 is explicitly set; LLAMA_ELASTIC_KV=0 disables everywhere.
+static constexpr uint32_t LLAMA_ELASTIC_KV_AUTO_CTX_THRESHOLD = 65536u;
+static constexpr uint32_t LLAMA_ELASTIC_KV_DENSE_BOOT_TOKENS  = 32768u;
+
+static inline bool llama_elastic_kv_step_explicit(const char * lend_step_env, const char * elastic_step_env) {
+    return (lend_step_env != nullptr && lend_step_env[0] != '\0') ||
+           (elastic_step_env != nullptr && elastic_step_env[0] != '\0');
+}
+
+static inline uint32_t llama_elastic_kv_boot_pos_from(
+        uint32_t step_pos,
+        bool     step_explicit,
+        bool     kv_lend_active,
+        uint32_t kv_size) {
+    const uint32_t want = (!kv_lend_active && !step_explicit)
+            ? std::max<uint32_t>(step_pos, LLAMA_ELASTIC_KV_DENSE_BOOT_TOKENS)
+            : step_pos;
+    return kv_size > 0 ? std::min<uint32_t>(kv_size, want) : want;
+}
+
+static inline bool llama_elastic_kv_auto_enabled_from(
+        const char * env_val,
+        bool         defaults_legacy,
+        bool         is_windows,
+        bool         vmm_pool_on,
+        bool         kv_lend_req,
+        uint32_t     kv_size) {
+    (void) defaults_legacy;
+    (void) is_windows;
+    (void) kv_size;
+    if (env_val != nullptr && env_val[0] != '\0') {
+        return std::atoi(env_val) != 0;
+    }
+    if (vmm_pool_on || kv_lend_req) {
+        return true;
+    }
+    // New automatic elastic paths (>64K dense / plain / multi-GPU) remain opt-in (LLAMA_ELASTIC_KV=1)
+    // until full VRAM ledger accounting and shift/reuse parity are wired.
+    return false;
+}
+
+static inline bool llama_elastic_plain_kv_enabled_from(
+        const char * env_val,
+        bool         defaults_legacy,
+        bool         is_windows,
+        uint32_t     kv_size,
+        uint32_t     step_pos) {
+    (void) defaults_legacy;
+    (void) is_windows;
+    if (kv_size <= step_pos) {
+        return false;
+    }
+    if (env_val != nullptr && env_val[0] != '\0') {
+        return std::atoi(env_val) != 0;
+    }
+    // Plain contiguous q8_0/f16 elastic KV is opt-in (LLAMA_ELASTIC_KV=1) by default.
+    return false;
+}
+
 class llama_kv_cache : public llama_memory_i {
 public:
     bool nc_seq_group_on() const { return llama_nc_seq_group_on(model); } // [NCGROUP]
@@ -794,11 +854,10 @@ public:
     // INKKV debug (LLAMA_INKKV_SWA_CHECK=1): verify a sliding-window mask against the cell positions (llama-kv-cache-swacheck.cpp)
     void check_swa_mask(const ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
-    // fork (SURGE-cache, elastic KV; LLAMA_ELASTIC_KV=1, off by default): a single-sequence SJ-KVaRN cache keeps its
-    // sealed-record pools in a CUDA VMM buffer (all pages mapped at boot, so the fit and the boot sizes are unchanged).
-    // elastic_fit() unmaps the record pages past the live context so the MoE expert cache can take that VRAM, and maps
-    // them again (filled with zeros) before the context reaches them. Implemented in llama-kv-elastic.cpp.
-    bool   elastic_on() const { return elastic_buf != nullptr; }
+    // fork (SURGE-cache, elastic KV; LLAMA_ELASTIC_KV=1, or auto-ON on Linux for kv_size > 65536):
+    // keeps SJ-KVaRN sealed-record pools (across N >= 1 GPUs under -sm layer) in per-device CUDA VMM buffers
+    // with compact boot backing and on-demand 16K-token growth / shrink. Implemented in llama-kv-elastic.cpp.
+    bool   elastic_on() const { return !elastic_bufs.empty(); }
     // record groups that hold physical cells [0, n_cells), rounded up to the mapping step
     uint32_t elastic_groups_for(uint32_t n_cells) const;
     uint32_t elastic_groups() const { return elastic_n_groups; }
@@ -809,11 +868,16 @@ public:
     // bytes the record pools take with g groups mapped (before page rounding)
     size_t elastic_bytes(uint32_t g) const;
     size_t elastic_mapped() const;
-    // fork (ELASTICMEM): elastic buffer device, virtual reservation size, live-position record bytes, and per-device growth need
+    // fork (ELASTICMEM): elastic buffer device(s), virtual reservation size, live-position record bytes, and per-device growth need
     struct elastic_dev_need { ggml_backend_dev_t dev = nullptr; size_t bytes = 0; };
     ggml_backend_dev_t elastic_device() const;
+    std::vector<ggml_backend_dev_t> elastic_devices() const;
+    size_t elastic_mapped_dev(ggml_backend_dev_t dev) const;
     size_t elastic_reserved() const;
+    size_t elastic_reserved_dev(ggml_backend_dev_t dev) const;
     size_t elastic_live_bytes() const;
+    size_t elastic_live_bytes_dev(ggml_backend_dev_t dev) const;
+    void   elastic_bind_backend(ggml_backend_t be);
     std::vector<elastic_dev_need> elastic_need_per_device(uint32_t target_groups) const;
     // map exactly the groups for physical cells [0, n_cells) (shrink only if `shrink`); false: no VRAM for it, nothing changed
     bool   elastic_fit(uint32_t n_cells, bool shrink);
@@ -878,14 +942,20 @@ public:
     size_t sj_lazy_reserved_bytes() const;
     void   vmm_pool_bind_backend(ggml_backend_t be);
 
-    // On-demand VMM backing for contiguous 8-bit indexer KV (LLAMA_KV_MOE_LEND=1, e.g. Mistral 5 Nano mem_idx):
-    // keeps k->nb[1] contiguous (zero kernel changes) while mapping only [0, mapped_cells[s]) per stream.
-    bool   elastic_idx_on() const { return elastic_idx_buf != nullptr; }
+    // On-demand VMM backing for contiguous plain KV (q8_0/f16/etc. long-ctx) and 8-bit indexer KV across N >= 1 GPUs:
+    // keeps k->nb[1] and v->nb[1] contiguous (zero kernel changes) while mapping only [0, mapped_cells[s]) per stream.
+    bool   elastic_idx_on() const { return !elastic_idx_bufs.empty(); }
+    bool   elastic_plain_on() const { return !elastic_idx_bufs.empty() && elastic_plain_active; }
     ggml_backend_dev_t elastic_idx_device() const;
+    std::vector<ggml_backend_dev_t> elastic_idx_devices() const;
     size_t elastic_idx_mapped() const;
+    size_t elastic_idx_mapped_dev(ggml_backend_dev_t dev) const;
     size_t elastic_idx_reserved() const;
+    size_t elastic_idx_reserved_dev(ggml_backend_dev_t dev) const;
     size_t elastic_idx_live_bytes() const;
+    size_t elastic_idx_live_bytes_dev(ggml_backend_dev_t dev) const;
     size_t elastic_idx_need_bytes(const std::vector<uint32_t> & want_cells) const;
+    std::vector<elastic_dev_need> elastic_idx_need_per_device(const std::vector<uint32_t> & want_cells) const;
     uint32_t elastic_idx_used_max_p1(uint32_t strm) const;
     uint32_t elastic_idx_step_cells() const { return elastic_idx_step; }
     uint32_t elastic_idx_boot_cells_count() const { return elastic_idx_boot_cells; }
@@ -1006,14 +1076,39 @@ private:
     elastic_first_fn elastic_arm_boot_ranges(const ggml_context * ctx, ggml_backend_buffer_type_t buft);
     // the body pages needed for positions up to n_pos are mapped (asks elastic_make_room if short); throws if impossible
     void elastic_require(uint32_t n_cells);
-    ggml_backend_buffer_t elastic_buf = nullptr;
+    struct elastic_buf_entry {
+        ggml_backend_dev_t    dev = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_backend_t        be  = nullptr;
+    };
+    bool is_elastic_buf(ggml_backend_buffer_t b) const {
+        if (b == nullptr) { return false; }
+        for (const auto & e : elastic_bufs) {
+            if (e.buf == b) { return true; }
+        }
+        return false;
+    }
+    bool is_elastic_idx_buf(ggml_backend_buffer_t b) const {
+        if (b == nullptr) { return false; }
+        for (const auto & e : elastic_idx_bufs) {
+            if (e.buf == b) { return true; }
+        }
+        return false;
+    }
+    std::vector<elastic_buf_entry> elastic_bufs;
+    ggml_backend_buffer_t elastic_buf = nullptr; // mirrors elastic_bufs[0].buf for compatibility
     uint32_t elastic_n_groups = 0, elastic_step = 0, elastic_boot_groups = 0, elastic_failed_g_call = UINT32_MAX;
     uint32_t elastic_fit_keep_mib = 0;
+    uint32_t elastic_boot_partial_cnt = 0;
     bool     elastic_boot_partial = false, elastic_map_capped = false, elastic_kv_lend_active = false;
-    ggml_backend_buffer_t elastic_idx_buf = nullptr;
-    uint32_t elastic_idx_step = 0, elastic_idx_boot_cells = 0;
+    std::vector<elastic_buf_entry> elastic_idx_bufs;
+    ggml_backend_buffer_t elastic_idx_buf = nullptr; // mirrors elastic_idx_bufs[0].buf for compatibility
+    uint32_t elastic_idx_step = 0, elastic_idx_boot_cells = 0, elastic_idx_boot_target = 0;
+    uint32_t elastic_idx_boot_partial_cnt = 0;
     size_t   elastic_idx_row_bytes = 0;
     bool     elastic_idx_boot_partial = false;
+    bool     elastic_plain_active = false;
+    std::unordered_map<const ggml_tensor *, std::pair<size_t, size_t>> elastic_idx_raw_meta;
     std::vector<uint32_t> elastic_idx_mapped_cells;
     llama_seq_id elastic_oom_seq_id = -1; // seq whose growth could not be mapped in prepare()
     std::vector<int32_t> elastic_oom_seq_deltas; // indexed by seq_id: new record groups needed in failed prepare()

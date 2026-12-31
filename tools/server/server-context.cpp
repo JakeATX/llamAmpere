@@ -6243,6 +6243,14 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        const char * sq_env = std::getenv("LLAMA_SCALAR_QUANT_NOTICE");
+        const bool sq_notice_on = !(sq_env && sq_env[0] == '0' && sq_env[1] == '\0');
+        if (sq_notice_on && !params_base.embedding && llama_model_is_scalar_quant(model_tgt)) {
+            char desc[128] = {};
+            llama_model_desc(model_tgt, desc, sizeof(desc));
+            SRV_INF("model uses legacy low-bit scalar quantization (%s), which has lower information density at the same size; AmpInteger or EXL3 quants are recommended for better quality at the same size\n", desc);
+        }
         if (has_spec) {
             const size_t host_expert_bytes  = llama_model_host_expert_bytes(model_tgt);
             const size_t total_expert_bytes = llama_model_total_expert_bytes(model_tgt);

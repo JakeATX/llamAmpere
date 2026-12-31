@@ -1700,6 +1700,35 @@ uint32_t common_fit_cells_ctx_most(size_t gpu_total_mib, uint32_t n_had, bool ma
 // the context to take instead of n_had: nothing may lack (lack(n) as above), at least n_min, at most n_most. n_had = keep it
 uint32_t common_fit_cells_ctx(uint32_t n_had, uint32_t n_min, uint32_t n_most, uint32_t align, const std::function<int64_t(uint32_t)> & lack);
 
+// true when the active GPU set qualifies for the 24 GB-class per-arch auto ub ceiling:
+// - single GPU (or -sm none): that card >= 23,552 MiB
+// - multi-GPU dense layer-split (n_gpus > 1, LLAMA_SPLIT_MODE_LAYER, is_dense):
+//   combined VRAM >= 23,552 MiB (e.g. 2x12 GB = 24,576 MiB, 3x8 GB = 24,576 MiB),
+//   or 2+ 12 GB-class cards under headed/capped VRAM (min >= 11,264 MiB and sum >= 22,528 MiB).
+bool common_ub_auto_vram_qualifies(
+        size_t min_gpu_mib,
+        size_t sum_gpu_mib,
+        int    n_gpus,
+        enum llama_split_mode split_mode,
+        bool   is_dense);
+
+// Multi-GPU dense layer-split balancing plan (maximizes worst-case per-GPU remaining headroom
+// across transformer layers + output head when -ts is not explicitly set).
+struct common_layer_split_plan {
+    std::vector<uint32_t> slots_per_gpu;       // sum == n_layer + 1 (last GPU includes the output slot)
+    std::vector<uint64_t> est_bytes_per_gpu;   // estimated weights + KV + output bytes per GPU
+    int64_t               default_min_free  = 0;
+    int64_t               balanced_min_free = 0;
+    bool                  improved          = false;
+};
+
+common_layer_split_plan common_balance_dense_layer_split(
+        const std::vector<uint64_t> & layer_bytes,
+        uint64_t                      output_bytes,
+        const std::vector<uint64_t> & gpu_free_bytes,
+        const std::vector<uint64_t> * gpu_target_bytes = nullptr,
+        const std::vector<float>    * baseline_split   = nullptr);
+
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {
     COMMON_FIT_RUNG_UBATCH, // price the prompt ubatch at 512 rows (only when something is priced above that)
