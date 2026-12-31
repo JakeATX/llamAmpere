@@ -975,6 +975,103 @@ static void test_multiuser_verify_not_scan() {
     printf("[test_multiuser_verify_not_scan] PASS (16-row decode -> non-scan, promoted T2; 65-row prefill -> scan)\n");
 }
 
+static void test_tight_pack_hetero_ne2_and_vstage_ring() {
+    // 2 layers sharing one LRU with different expert counts (layer 0 = 16 + B2 sentinel row, layer 1 = 32).
+    // ASan catches any out-of-bounds read/write past slot_map[0].size() == 17.
+    std::vector<int32_t> map0(17, 24);
+    map0[16] = -1; // B2 sentinel row for skipped other-bucket routes
+    std::vector<int32_t> map1(32, 24);
+
+    moe_cache_lru lru;
+    lru.init(/*n_layer=*/2, /*n_expert=*/32, /*n_slots=*/24);
+    lru.layer_n_expert = { 16, 32 };
+    lru.slot_map[0] = map0.data();
+    lru.slot_map[1] = map1.data();
+
+    std::vector<moe_cache_lru::fill> fills, cpu;
+    size_t n_hit = 0;
+    auto no_cpu = [](size_t) { return (size_t) 0; };
+
+    // Feed layer 0 all 16 experts + sentinel 16 + out-of-range 20: sentinel/OOB must be ignored cleanly.
+    std::vector<int32_t> ids0 = { 0, 1, 2, 3, 16, 20, 4, 5 };
+    CHECK(lru.plan(0, ids0.data(), ids0.size(), 1, (int32_t) ids0.size(), 0, no_cpu, fills, cpu, n_hit));
+    CHECK(fills.size() == 6);
+    CHECK(map0[16] == -1);
+    for (int32_t e = 6; e < 16; ++e) {
+        std::vector<int32_t> one = { e, 16 };
+        CHECK(lru.plan(0, one.data(), one.size(), 1, 2, 0, no_cpu, fills, cpu, n_hit));
+    }
+    CHECK(lru.layer_all_resident(0));
+    CHECK(!lru.layer_all_resident(1));
+    CHECK(map0[16] == -1);
+    CHECK(lru.verify_invariants());
+
+    // Snapshot & restore must copy exactly exp_limit(0)==16 entries into map0 without touching map0[16].
+    moe_cache_lru::policy_snapshot snap;
+    lru.save_policy_snapshot(snap);
+    std::vector<int32_t> ids1 = { 0, 1, 2, 3, 28, 29, 30, 31 };
+    CHECK(lru.plan(1, ids1.data(), ids1.size(), 1, (int32_t) ids1.size(), 0, no_cpu, fills, cpu, n_hit));
+    lru.restore_policy_snapshot(snap);
+    CHECK(map0[16] == -1);
+    CHECK(lru.layer_all_resident(0));
+    CHECK(lru.verify_invariants());
+
+    // Verify vstage ring cursor across 3 rounds sharing n_vstage = 8 slots (no overwrite until ring wraps).
+    std::vector<int32_t> vmap0(17, 24); vmap0[16] = -1;
+    std::vector<int32_t> vmap1(32, 24);
+    moe_cache_lru vlru;
+    vlru.init(/*n_layer=*/2, /*n_expert=*/32, /*n_slots=*/24);
+    vlru.layer_n_expert = { 16, 32 };
+    vlru.slot_map[0] = vmap0.data();
+    vlru.slot_map[1] = vmap1.data();
+
+    int32_t cursor = 0;
+    int32_t out_slots[6] = {};
+    // n_used=3, n_rows=2, n_guaranteed=1 (3 misses + B2 sentinel 16)
+    const int32_t v0_clean[6] = { 0, 1, 16, 0, 2, 16 };
+    CHECK(vlru.plan_verify(0, v0_clean, 6, 3, 1, /*n_vstage=*/8, fills, out_slots, n_hit, nullptr, nullptr, 0, false, &cursor));
+    CHECK(fills.size() == 3);
+    CHECK(fills[0].slot == 24 && fills[1].slot == 25 && fills[2].slot == 26);
+    CHECK(cursor == 3);
+    CHECK(out_slots[2] == -1 && out_slots[5] == -1);
+    CHECK(vmap0[16] == -1);
+
+    const int32_t v1[6] = { 10, 11, 12, 10, 11, 13 }; // 4 misses -> slots 27, 28, 29, 30
+    CHECK(vlru.plan_verify(1, v1, 6, 3, 1, /*n_vstage=*/8, fills, out_slots, n_hit, nullptr, nullptr, 0, false, &cursor));
+    CHECK(fills.size() == 4);
+    CHECK(fills[0].slot == 27 && fills[1].slot == 28 && fills[2].slot == 29 && fills[3].slot == 30);
+    CHECK(cursor == 7);
+
+    const int32_t v2[6] = { 20, 21, 22, 20, 21, 22 }; // 3 misses -> wraps cleanly to slots 31, 24, 25
+    CHECK(vlru.plan_verify(1, v2, 6, 3, 1, /*n_vstage=*/8, fills, out_slots, n_hit, nullptr, nullptr, 0, false, &cursor));
+    CHECK(fills.size() == 3);
+    CHECK(fills[0].slot == 31 && fills[1].slot == 24 && fills[2].slot == 25);
+    CHECK(cursor == 2);
+    CHECK(vlru.verify_invariants());
+
+    // Also test rollback_verify_to_snapshot() and reconcile_verify_commit() on hetero ne[2] group.
+    moe_cache_lru::policy_snapshot vsnap;
+    vlru.save_policy_snapshot(vsnap);
+    std::vector<moe_cache_lru::bank_reconcile_op> ops;
+    bool map_changed = false;
+    moe_cache_lru::verify_replay_step step;
+    step.ci = 0;
+    step.advance = true;
+    step.n_rows = 2;
+    step.n_guaranteed = 1;
+    step.n_used = 3;
+    step.ids = v0_clean;
+    vlru.reconcile_verify_commit(vsnap, &step, 1, /*n_accepted_rows=*/1, ops, map_changed);
+    CHECK(vlru.verify_invariants());
+    CHECK(vmap0[16] == -1);
+    CHECK(vlru.resident(0, 0) && vlru.resident(0, 1));
+    CHECK(!vlru.resident(0, 2)); // rejected speculative row must NOT be promoted!
+    vlru.rollback_verify_to_snapshot(vsnap, ops, map_changed);
+    CHECK(vlru.verify_invariants());
+    CHECK(vmap0[16] == -1);
+    printf("[test_tight_pack_hetero_ne2_and_vstage_ring] PASS (hetero ne[2]+sentinel bounds, snapshot, reconcile/rollback, vstage ring wrap)\n");
+}
+
 int main() {
     test_defaults_off();
     test_scan_resistance();
@@ -984,6 +1081,7 @@ int main() {
     test_snapshot_kvtail_and_resident_api();
     test_ghost_removed_on_external_move();
     test_multiuser_verify_not_scan();
+    test_tight_pack_hetero_ne2_and_vstage_ring();
     test_arc_vs_lru_mixed_zipf_benchmark();
     test_idle_prefetch_invariants();
 
