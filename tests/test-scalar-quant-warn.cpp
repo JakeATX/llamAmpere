@@ -1,10 +1,14 @@
-// Unit test for llama_type_is_trellis_or_ampint() and llama_model_is_scalar_quant().
+// Unit test for llama_type_is_trellis_or_ampint(), llama_type_is_low_bit_legacy_scalar_quant(),
+// and llama_model_is_scalar_quant() (declared in internal src/llama-ext.h).
 // Covers:
-//   (a) Full-precision F16/BF16 trunk -> no warn (false)
-//   (b) AmpInteger trunk + Q8_0 embd/output -> no warn (false)
-//   (c) EXL3 trunk + Q8_0 embd/output -> no warn (false)
-//   (d) Q4_K / IQ2_XS / NVFP4 / Q8_0 trunk -> warns (true)
+//   (a) Full-precision F16/BF16/F8 trunk -> no notice (false)
+//   (b) AmpInteger trunk + Q8_0 embd/output (or mixed scalar) -> no notice (false)
+//   (c) EXL3 trunk + Q8_0 embd/output -> no notice (false)
+//   (d) High-bit / first-party scalar trunks (NVFP4, MXFP4, Q8_0, Q6_K, IQ4_NL) -> no notice (false)
+//   (e) BF16 trunk + single Q8_0 blk.* tensor -> no notice (false)
+//   (f) Low-bit legacy scalar trunks (Q2_K..Q5_K, Q4_0..Q5_1, IQ1_*..IQ4_XS) -> notice (true)
 
+#include "../src/llama-ext.h"
 #include "../src/llama-model.h"
 #include "llama.h"
 #include "ggml.h"
@@ -55,94 +59,102 @@ int main() {
     // Null guard
     CHECK(!llama_model_is_scalar_quant(nullptr));
 
-    // Pure type classifier: trellis / AmpInteger / EXL3 -> true
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3_2));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3_4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3_8));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3B_4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3M_4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3T_4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3_2_5));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3_3_5));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3_MIX));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3N_4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_EXL3N128_4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT2));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT4));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT2P));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT5_U));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT4_U2_512));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF25_U));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF25_U2_512));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF175_U2));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AI65NL));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT5V_U2_512));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT4V_U2_512));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT2V));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT25V2));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT3V2));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT35V2));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT175V));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIT1V));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AI8H));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_S4G64));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF25_V3));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF25_V3_128));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF35_V3));
-    CHECK(llama_type_is_trellis_or_ampint(GGML_TYPE_AIF35_V3_128));
-
-    // Pure type classifier: scalar / float / scale types -> false
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_F32));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_F16));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_BF16));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_Q4_K));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_IQ2_XS));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_NVFP4));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_MXFP4));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_Q8_0));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_F8_E4M3));
-    CHECK(!llama_type_is_trellis_or_ampint(GGML_TYPE_F8_E8M0));
-
-    // (a) Full-precision F16 / BF16 trunk -> no warn
-    CHECK(!check_synthetic_model({
-        { "token_embd.weight",      GGML_TYPE_F16 },
-        { "blk.0.attn_q.weight",    GGML_TYPE_F16 },
-        { "blk.0.ffn_down.weight",  GGML_TYPE_BF16 },
-        { "output.weight",          GGML_TYPE_F16 },
-    }));
-
-    // (b) AmpInteger trunk + Q8_0 embd/output -> no warn
-    CHECK(!check_synthetic_model({
-        { "token_embd.weight",      GGML_TYPE_Q8_0 },
-        { "output.weight",          GGML_TYPE_Q8_0 },
-        { "blk.0.attn_q.weight",    GGML_TYPE_AI8H },
-        { "blk.0.ffn_gate.weight",  GGML_TYPE_AIT4_U2_512 },
-        { "blk.0.ffn_down.weight",  GGML_TYPE_Q8_0 }, // mixed Q8_0 layer OK if trunk has AmpInteger
-    }));
-
-    // (c) EXL3 trunk + Q8_0 embd/output -> no warn
-    CHECK(!check_synthetic_model({
-        { "token_embd.weight",      GGML_TYPE_Q8_0 },
-        { "output.weight",          GGML_TYPE_Q8_0 },
-        { "blk.0.attn_q.weight",    GGML_TYPE_EXL3_4 },
-        { "blk.0.ffn_up.weight",    GGML_TYPE_EXL3B_3 },
-    }));
-
-    // (d) Scalar quantized trunks (Q4_K, IQ2_XS, NVFP4, Q8_0) -> warns
-    for (enum ggml_type scalar_t : { GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q8_0 }) {
-        CHECK(check_synthetic_model({
-            { "token_embd.weight",     GGML_TYPE_Q8_0 },
-            { "output.weight",         GGML_TYPE_Q8_0 },
-            { "blk.0.attn_norm.weight", GGML_TYPE_F32 },
-            { "blk.0.attn_q.weight",   scalar_t },
-            { "blk.0.ffn_down.weight", scalar_t },
-        }));
+    // Trellis / AmpInteger / EXL3 types -> trellis=true, legacy_low_bit=false
+    for (enum ggml_type tt : {
+            GGML_TYPE_EXL3_2, GGML_TYPE_EXL3_4, GGML_TYPE_EXL3_8,
+            GGML_TYPE_EXL3B_4, GGML_TYPE_EXL3M_4, GGML_TYPE_EXL3T_4,
+            GGML_TYPE_EXL3_2_5, GGML_TYPE_EXL3_3_5, GGML_TYPE_EXL3_MIX,
+            GGML_TYPE_EXL3N_4, GGML_TYPE_EXL3N128_4,
+            GGML_TYPE_AIT2, GGML_TYPE_AIT4, GGML_TYPE_AIT2P,
+            GGML_TYPE_AIT5_U, GGML_TYPE_AIT4_U2_512,
+            GGML_TYPE_AIF25_U, GGML_TYPE_AIF25_U2_512, GGML_TYPE_AIF175_U2,
+            GGML_TYPE_AI65NL, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_AIT4V_U2_512,
+            GGML_TYPE_AIT2V, GGML_TYPE_AIT25V2, GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V2,
+            GGML_TYPE_AIT175V, GGML_TYPE_AIT1V,
+            GGML_TYPE_AI8H, GGML_TYPE_S4G64,
+            GGML_TYPE_AIF25_V3, GGML_TYPE_AIF25_V3_128,
+            GGML_TYPE_AIF35_V3, GGML_TYPE_AIF35_V3_128 }) {
+        CHECK(llama_type_is_trellis_or_ampint(tt));
+        CHECK(!llama_type_is_low_bit_legacy_scalar_quant(tt));
     }
 
-    // Only non-trunk Q8_0 (no quantized blk.* tensors) -> no warn
+    // Excluded non-trellis types (float, F8, high-bit, NVFP4, MXFP4, Q6_K, IQ4_NL) -> both false
+    for (enum ggml_type ex : {
+            GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
+            GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E8M0,
+            GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, GGML_TYPE_Q8_K,
+            GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL,
+            GGML_TYPE_NVFP4, GGML_TYPE_MXFP4 }) {
+        CHECK(!llama_type_is_trellis_or_ampint(ex));
+        CHECK(!llama_type_is_low_bit_legacy_scalar_quant(ex));
+    }
+
+    // (a) Full-precision F16 / BF16 / F8 trunk -> no notice
+    CHECK(!check_synthetic_model({
+        { "token_embd.weight",     GGML_TYPE_F16 },
+        { "blk.0.attn_q.weight",   GGML_TYPE_F16 },
+        { "blk.0.ffn_down.weight", GGML_TYPE_BF16 },
+        { "blk.0.scale.weight",    GGML_TYPE_F8_E4M3 },
+        { "output.weight",         GGML_TYPE_F16 },
+    }));
+
+    // (b) AmpInteger trunk + Q8_0 embd/output + mixed Q4_K -> no notice
     CHECK(!check_synthetic_model({
         { "token_embd.weight",     GGML_TYPE_Q8_0 },
         { "output.weight",         GGML_TYPE_Q8_0 },
+        { "blk.0.attn_q.weight",   GGML_TYPE_AI8H },
+        { "blk.0.ffn_gate.weight", GGML_TYPE_AIT4_U2_512 },
+        { "blk.0.ffn_down.weight", GGML_TYPE_Q4_K },
+    }));
+
+    // (c) EXL3 trunk + Q8_0 embd/output -> no notice
+    CHECK(!check_synthetic_model({
+        { "token_embd.weight",     GGML_TYPE_Q8_0 },
+        { "output.weight",         GGML_TYPE_Q8_0 },
+        { "blk.0.attn_q.weight",   GGML_TYPE_EXL3_4 },
+        { "blk.0.ffn_up.weight",   GGML_TYPE_EXL3B_3 },
+    }));
+
+    // (d) Excluded scalar trunks (NVFP4, MXFP4, Q8_0, Q6_K, IQ4_NL) -> NO notice
+    for (enum ggml_type ex_t : { GGML_TYPE_NVFP4, GGML_TYPE_MXFP4, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL }) {
+        CHECK(!check_synthetic_model({
+            { "token_embd.weight",      GGML_TYPE_Q8_0 },
+            { "output.weight",          GGML_TYPE_Q8_0 },
+            { "blk.0.attn_norm.weight", GGML_TYPE_F32 },
+            { "blk.0.attn_q.weight",    ex_t },
+            { "blk.0.ffn_down.weight",  ex_t },
+        }));
+    }
+
+    // (e) BF16 trunk + single Q8_0 blk.* tensor -> NO notice
+    CHECK(!check_synthetic_model({
+        { "token_embd.weight",     GGML_TYPE_BF16 },
+        { "output.weight",         GGML_TYPE_BF16 },
+        { "blk.0.attn_q.weight",   GGML_TYPE_BF16 },
+        { "blk.0.ffn_down.weight", GGML_TYPE_Q8_0 },
+    }));
+
+    // (f) Low-bit legacy scalar trunks -> notice (true)
+    for (enum ggml_type legacy_t : {
+            GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+            GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+            GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+            GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+            GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS }) {
+        CHECK(llama_type_is_low_bit_legacy_scalar_quant(legacy_t));
+        CHECK(check_synthetic_model({
+            { "token_embd.weight",      GGML_TYPE_Q8_0 },
+            { "output.weight",          GGML_TYPE_Q8_0 },
+            { "blk.0.attn_norm.weight", GGML_TYPE_F32 },
+            { "blk.0.attn_q.weight",    legacy_t },
+            { "blk.0.ffn_down.weight",  legacy_t },
+        }));
+    }
+
+    // Non-trunk-only Q4_K (embedding table only, BF16 trunk) -> NO notice
+    CHECK(!check_synthetic_model({
+        { "token_embd.weight",     GGML_TYPE_Q4_K },
+        { "output.weight",         GGML_TYPE_Q4_K },
         { "blk.0.attn_q.weight",   GGML_TYPE_BF16 },
     }));
 

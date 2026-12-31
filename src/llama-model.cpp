@@ -8429,11 +8429,35 @@ bool llama_type_is_trellis_or_ampint(enum ggml_type type) {
     }
 }
 
+bool llama_type_is_low_bit_legacy_scalar_quant(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ1_M:
+            return true;
+        default:
+            return false;
+    }
+}
+
 bool llama_model_is_scalar_quant(const llama_model * model) {
     if (model == nullptr) {
         return false;
     }
-    bool saw_quant_trunk = false;
+    bool saw_legacy_low_bit = false;
     for (const auto & [name, t] : model->tensors_by_name) {
         if (t == nullptr || name.compare(0, 4, "blk.") != 0) {
             continue;
@@ -8441,11 +8465,11 @@ bool llama_model_is_scalar_quant(const llama_model * model) {
         if (llama_type_is_trellis_or_ampint(t->type)) {
             return false;
         }
-        if (ggml_is_quantized(t->type)) {
-            saw_quant_trunk = true;
+        if (llama_type_is_low_bit_legacy_scalar_quant(t->type)) {
+            saw_legacy_low_bit = true;
         }
     }
-    return saw_quant_trunk;
+    return saw_legacy_low_bit;
 }
 
 size_t llama_model::moe_arena_size() const {

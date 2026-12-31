@@ -655,3 +655,8 @@ LLAMA_API bool llama_cal_get_layer_tensors(
 
 // Thread-local single-layer KV filter query (internal helper shared by llama-context.cpp and llama-model.cpp).
 LLAMA_API int32_t llama_cal_single_kv_layer_current(void);
+
+// Internal helpers for low-bit legacy scalar trunk quantization notice (kept out of public llama.h).
+LLAMA_API bool llama_type_is_trellis_or_ampint(enum ggml_type type);
+LLAMA_API bool llama_type_is_low_bit_legacy_scalar_quant(enum ggml_type type);
+LLAMA_API bool llama_model_is_scalar_quant(const struct llama_model * model);
