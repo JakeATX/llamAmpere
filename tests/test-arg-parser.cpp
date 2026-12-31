@@ -134,6 +134,7 @@ struct test_users_start {
     int      fail_at;     // this call (1 = first) throws, 0 = none
     int      calls;
     bool     rule_asked;
+    bool     switched_off = false; // LLAMA_FIT_CACHE_CTX=0
 };
 
 static common_fit_users_meas test_users_fit(test_users_start & s, uint32_t ctx_try, bool rule) {
@@ -178,8 +179,9 @@ static common_fit_users_meas test_users_fit(test_users_start & s, uint32_t ctx_t
 
 static common_fit_users_meas test_users_decide(test_users_start & s) {
     common_fit_users_opt opt;
-    opt.ctx_auto = s.given == 0;
-    s.calls      = 0;
+    opt.ctx_auto  = s.given == 0;
+    opt.cache_ctx = !s.switched_off && s.users > 1; // one user: test-smallfit
+    s.calls       = 0;
     std::string note;
     return common_fit_users_decide(opt, [&](uint32_t c, bool r) { return test_users_fit(s, c, r); }, note);
 }
@@ -231,8 +233,17 @@ static void test_fit_users_decision() {
         const auto got = test_users_decide(s);
         assert(got.n_ctx == base.n_ctx && got.ngl == base.ngl && !got.all_behind);
     }
-    // D2: a small card keeps the floor for any such model, also when layers leave; a 24 GiB card goes back
-    for (const size_t total : { 10240, 24576 }) {
+    // the rule "all experts behind the cache": not on 24 GiB class cards, not with LLAMA_FIT_CACHE_CTX=0 (legacy)
+    for (const bool off : { false, true }) {
+        const test_users_model big = { 2600, 420, 24, 2000, 200, 800, 2097152 };
+        test_users_start s = { big, off ? size_t(12288) : size_t(24576), 2, 0, 0, 0, false };
+        s.switched_off = off;
+        const auto got = test_users_decide(s);
+        assert(!s.rule_asked && !got.all_behind);
+    }
+    // D2: a small card keeps the floor where the file's shapes give the small-card floor, also when layers leave; else, and on a
+    // 24 GiB card, it goes back
+    for (const auto & [total, holds] : { std::make_pair(10240, true), std::make_pair(10240, false), std::make_pair(24576, true) }) {
         std::string note;
         common_fit_users_opt opt;
         const auto got = common_fit_users_decide(opt, [&](uint32_t c, bool) {
@@ -241,6 +252,7 @@ static void test_fit_users_decision() {
             m.n_ctx = c ? c : 16384;
             m.floor = 250880;
             m.gpu_total_mib = total;
+            m.floor_holds = holds;
             m.experts_in_host = m.cache_path = m.cache_allowed = true;
             m.ngl = c ? 20 : 25;
             m.left = 4096 * int64_t(MiB);
@@ -248,7 +260,7 @@ static void test_fit_users_decision() {
             m.host_experts = 8192 * MiB;
             return m;
         }, note);
-        assert(got.n_ctx == (total < 15616 ? 250880u : 16384u));
+        assert(got.n_ctx == (total < 15616 && holds ? 250880u : 16384u));
     }
     // D4: -c given: one fit, never the rule, for one user as for several
     for (const uint32_t users : { 1, 4 }) {

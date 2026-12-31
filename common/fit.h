@@ -366,6 +366,7 @@ struct common_fit_users_meas {
     bool     resident_majority = false; // common_fit_users_cache_over_resident: most expert layers in host memory, no cache
     bool     all_behind        = false; // that placement replaced: all experts in host memory behind the cache
     bool     kv_on_card        = true;
+    bool     floor_holds       = false; // common_fit_ctx_floor gives this file the small-card floor
     size_t   gpu_total_mib     = 0;
     uint32_t n_ubatch          = 512;
     uint32_t floor             = 0;     // common_fit_users_ctx_floor
@@ -381,7 +382,7 @@ struct common_fit_users_opt {
     bool     reducible   = true;  // no preset ceiling, --fit-ctx not UINT32_MAX
     bool     cache_first = false; // LLAMA_FIT_USERS_CACHE_FIRST=1
     uint32_t n_ctx_min   = 4096;
-    bool     cache_ctx   = false; // one user, card below 23,552 MiB: a shorter context for the expert cache
+    bool     cache_ctx   = false; // card below 23,552 MiB: the context gives way (one user), or the resident layers (several), for the expert cache
 };
 // the expert cache that results from a placement with all experts behind it
 size_t common_fit_users_cache_bytes(const common_fit_users_meas & m);

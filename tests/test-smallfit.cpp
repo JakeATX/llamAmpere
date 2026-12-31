@@ -29,14 +29,19 @@ static void set_env(const char * k, const char * v) {
 // one user without -c, experts in host memory without a cache: the context of the card's class, the experts behind the cache
 static void test_cache_ctx() {
     constexpr size_t G = size_t(1) << 30;
-    struct start { size_t total_mib; uint32_t ctx; size_t host; bool cache_on; uint32_t given; bool fails; };
+    struct start { size_t total_mib; uint32_t ctx; size_t host; bool cache_on; uint32_t given; bool fails; bool loses = false; bool most_host = false; };
+    int calls = 0;
     const auto decide = [&](const start & s, bool on) {
         common_fit_users_opt opt;
         opt.ctx_auto  = s.given == 0;
         opt.cache_ctx = on;
         std::string note;
+        calls = 0;
         return common_fit_users_decide(opt, [&](uint32_t c, bool rule) {
+            calls++;
             common_fit_users_meas m;
+            m.ngl               = rule && s.loses ? 20 : 25;
+            m.resident_majority = s.most_host;
             m.gpu_total_mib   = s.total_mib;
             m.n_ctx           = c ? c : s.given ? s.given : s.ctx;
             m.n_ctx_train     = s.ctx;
@@ -63,6 +68,10 @@ static void test_cache_ctx() {
     CHECK(decide({ 15950, 1048576, 10*G, false, 524288, false }, true).n_ctx == 524288);        // -c
     got = decide({ 15950, 1048576, 10*G, false, 0, true }, true);                               // no cache results: the first fit
     CHECK(got.n_ctx == 1048576 && !got.all_behind);
+    got = decide({ 15950, 1048576, 10*G, false, 0, false, true }, true);                        // a layer would leave the card
+    CHECK(got.n_ctx == 1048576 && got.ngl == 25 && !got.all_behind);
+    got = decide({ 15950, 131072,  10*G, false, 0, false, false, true }, true);                 // short already: one fit
+    CHECK(got.n_ctx == 131072 && !got.all_behind && calls == 1);
 }
 
 int main() {
