@@ -77,6 +77,10 @@ void ggml_cuda_amp_q8s_gates(ggml_backend_cuda_context & ctx, const ggml_tensor 
     g.dst[1]  = beta;
     g.rows    = (int) rows;
     g.nb      = (int) (w_alpha->ne[0]/QK8_0);
+    if (y->ne[1] > 8) {
+        ggml_cuda_amp_q8s_gates_wide(g, (int) y->ne[1], ctx.stream());
+        return;
+    }
     switch (y->ne[1]) {
         case 1: amp_q8s_gates_run<1>(g, ctx.stream()); break;
         case 2: amp_q8s_gates_run<2>(g, ctx.stream()); break;

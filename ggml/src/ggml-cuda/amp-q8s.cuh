@@ -4,6 +4,7 @@
 #include "common.cuh"
 
 struct q8a16_args;
+struct amp_q8s_gates_args;
 
 bool ggml_cuda_amp_q8s_on(); // the switch and the card
 
@@ -17,3 +18,8 @@ bool ggml_cuda_amp_q8s_gates_can(int device, const ggml_tensor * w, int64_t rows
 void ggml_cuda_amp_q8s_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * w_alpha, int64_t row_alpha, const ggml_tensor * w_beta,
                              int64_t row_beta, int64_t rows, const ggml_tensor * y, const ggml_tensor * dt, const ggml_tensor * a,
                              float * gate, float * beta);
+
+// How many columns the gates' launch takes: 8, or 32 with GGML_CUDA_AMP_GATES_WIDE=1 (off by default). With several users every check batch
+// has more than 8 rows; without it each gate matrix is a launch of its own there, 3 blocks for 48 rows, followed by those of the epilogue.
+int  ggml_cuda_amp_q8s_gates_cols();
+void ggml_cuda_amp_q8s_gates_wide(const amp_q8s_gates_args & a, int cols, cudaStream_t stream); // 9 to 32 columns, the same sums as with 8
