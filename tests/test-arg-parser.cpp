@@ -159,7 +159,7 @@ static common_fit_users_meas test_users_fit(test_users_start & s, uint32_t ctx_t
     m.compute       = d.comp_mib * MiB + size_t(ctx) * d.comp_bytes;
     const int64_t spare = room - int64_t(ctx) * int64_t(d.cell_bytes + d.comp_bytes);
     uint32_t on_card = uint32_t(std::min<int64_t>(d.n_layers, std::max<int64_t>(0, spare) / int64_t(d.layer_mib * MiB)));
-    const bool majority = common_fit_users_cache_over_resident(s.users, s.given == 0, false, d.n_layers - on_card, d.n_layers);
+    const bool majority = (s.users > 1) && common_fit_users_cache_over_resident(s.given == 0, false, d.n_layers - on_card, d.n_layers);
     m.resident_majority = majority;
     if (majority && rule) {
         on_card      = 0;
@@ -391,14 +391,13 @@ static void test_sjkvarn_unfit() {
     }
     // experts mostly in host memory and several users: the expert cache over all of them, not a few layers without it
     for (uint32_t users : { 2, 4 }) {
-        assert( common_fit_users_cache_over_resident(users, true,  false, 23, 24)); // 12 GiB, 2 users: one layer was resident
-        assert(!common_fit_users_cache_over_resident(users, true,  false, 24, 24)); // already all behind the cache
-        assert(!common_fit_users_cache_over_resident(users, true,  false,  3, 40)); // most layers on the card: as before
-        assert(!common_fit_users_cache_over_resident(users, true,  false, 12, 24));
-        assert(!common_fit_users_cache_over_resident(users, false, false, 23, 24)); // context given by hand
-        assert(!common_fit_users_cache_over_resident(users, true,  true,  23, 24)); // --n-cpu-moe auto
+        assert( common_fit_users_cache_over_resident(true,  false, 23, 24)); // 12 GiB, 2 users: one layer was resident
+        assert(!common_fit_users_cache_over_resident(true,  false, 24, 24)); // already all behind the cache
+        assert(!common_fit_users_cache_over_resident(true,  false,  3, 40)); // most layers on the card: as before
+        assert(!common_fit_users_cache_over_resident(true,  false, 12, 24));
+        assert(!common_fit_users_cache_over_resident(false, false, 23, 24)); // context given by hand
+        assert(!common_fit_users_cache_over_resident(true,  true,  23, 24)); // --n-cpu-moe auto
     }
-    assert(!common_fit_users_cache_over_resident(1, true, false, 23, 24));          // one user
     // a fit that only answers a question puts the expert cache's limit back
     llama_moe_cache_set_auto_keep_free(123);
     {

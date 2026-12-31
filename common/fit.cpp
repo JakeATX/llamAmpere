@@ -2784,11 +2784,15 @@ static void common_params_fit_impl(
                 return false;
             });
 
-            // several users, no context given, most expert layers in host memory anyway: an expert cache over all of them, in the
+            // no context given, most expert layers in host memory anyway: an expert cache over all of them, in the
             // room the few resident layers would take. common_fit_users_decide asks for it (users_rule) and keeps it only with a cache
-            const bool resident_majority = pick.prefix > 0 && !cache_off && !best.draft_in_host && common_fit_users_cache_over_resident(
-                    cparams->n_seq_max, ctx_left_to_fit, explicit_auto, best.n_host, best.n_layers);
-            if (resident_majority && users_rule) {
+            const bool partial = pick.prefix > 0 && !cache_off && !best.draft_in_host;
+            const bool resident_majority = partial && common_fit_users_cache_over_resident(
+                    ctx_left_to_fit, explicit_auto, best.n_host, best.n_layers);
+            // one user's rule takes any layer left in host memory, common_fit_users_decide has asked for the shorter context then
+            const bool move_all = users_rule && (resident_majority || (partial && cparams->n_seq_max <= 1 && ctx_left_to_fit &&
+                    !explicit_auto && best.n_host < best.n_layers));
+            if (move_all) {
                 const common_fit_moe_placement kept = best;
                 const uint32_t kept_rows = cparams->n_ubatch_reserve;
                 cparams->n_ubatch_reserve = 0;
@@ -2801,7 +2805,7 @@ static void common_params_fit_impl(
                             kept.n_host, kept.n_layers);
                 }
             }
-            const bool users_all_host = resident_majority && best.n_host == best.n_layers;
+            const bool users_all_host = (resident_majority || move_all) && best.n_host == best.n_layers;
 
             if (best.draft_in_host && !g_fit_draft_may_leave) {
                 g_fit_draft_needs_host = true; // the caller tries everything else first
@@ -4361,8 +4365,8 @@ common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint
     return explicit_auto || n_host < n_layers ? COMMON_FIT_MOE_PARTIAL_CACHE_OFF : COMMON_FIT_MOE_PARTIAL_CACHE_ON;
 }
 
-bool common_fit_users_cache_over_resident(uint32_t n_slots, bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers) {
-    return n_slots > 1 && ctx_left_to_fit && !explicit_auto && n_host < n_layers && uint64_t(n_host) * 2 > n_layers;
+bool common_fit_users_cache_over_resident(bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers) {
+    return ctx_left_to_fit && !explicit_auto && n_host < n_layers && uint64_t(n_host) * 2 > n_layers;
 }
 
 size_t common_fit_users_cache_bytes(const common_fit_users_meas & m) {
@@ -4478,6 +4482,29 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
         LOG_INF("%s: %" PRIu32 " users: the prompt buffer (%zu MiB) leaves no room for the expert cache: fitting again at ctx %"
                 PRIu32 " (-c sets it)\n", "common_fit_params", m.n_users, m.compute / MiB, ctx_try);
         refusal_note = refusal;
+    }
+
+    // one user, small card, experts in host memory without a cache: a context above that of the card's class gives way, and the
+    // experts go behind the cache. So does a placement with most expert layers in host memory, at its own context
+    if (opt.cache_ctx && !went_back && may_move && m.n_users <= 1 && !m.cpu_unsupported && m.left >= 0 && m.kv_on_card &&
+            m.experts_in_host && !m.cache_path && m.cache_allowed && m.gpu_total_mib > 0 && m.gpu_total_mib < 23552) {
+        const uint32_t most = std::max(common_fit_cells_ctx_min(m.gpu_total_mib, m.n_ctx_train, 256), opt.n_ctx_min);
+        if (m.n_ctx > most || m.resident_majority) {
+            const uint32_t was = m.n_ctx;
+            try {
+                const common_fit_users_meas t = fit(std::min(was, most), true);
+                const bool cached = t.cache_path &&
+                        common_fit_users_cache_bytes(t) >= std::min<size_t>(COMMON_FIT_USERS_CACHE_MIN, t.host_experts);
+                if (!t.cpu_unsupported && t.left >= 0 && (!t.experts_in_host || cached)) {
+                    LOG_INF("%s: experts in host memory: context %" PRIu32 " (%" PRIu32 " without this) leaves room for the expert cache "
+                            "(-c sets it, LLAMA_FIT_CACHE_CTX=0 = off)\n", "common_fit_params", t.n_ctx, was);
+                    return t;
+                }
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: %s\n", "common_fit_params", e.what());
+            }
+            return fit(ctx_try, false);
+        }
     }
 
     // most expert layers in host memory without a cache: all of them behind it, but only if a cache of the minimum size then
@@ -4817,8 +4844,7 @@ enum common_params_fit_status common_fit_params(
             m.cpu_unsupported = fit_take_cpu_unsupported();
             m.n_ctx   = cparams->n_ctx;
             m.n_users = cparams->n_seq_max;
-            // one user needs none of the rest
-            if (m.cpu_unsupported || cparams->n_seq_max <= 1 || cparams->ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            if (m.cpu_unsupported || cparams->ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
                     devs.size() != 1 || mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
                 return m;
             }
@@ -4842,11 +4868,12 @@ enum common_params_fit_status common_fit_params(
             m.compute           = memory[0].mb.compute;
             m.drafter           = size_t(std::max(0.0, drafter_env ? atof(drafter_env) : 0.0)) * MiB;
             m.host_experts      = host_expert_bytes;
-            if (!info_read) {
-                info = common_get_gguf_info(paths_model.empty() ? std::string() : paths_model.front());
+            if (!info_read && !paths_model.empty()) {
+                info = common_get_gguf_info(paths_model.front());
                 info_read = true;
             }
             // never under the fixed contexts, as the total of all users; the expert cache gives way instead
+            m.n_ctx_train = info.n_ctx_train;
             m.floor = common_fit_users_ctx_floor(m.gpu_total_mib, info.n_ctx_train, n_ctx_min, cparams->n_seq_max, cparams->kv_unified);
             return m;
         };
@@ -4856,8 +4883,11 @@ enum common_params_fit_status common_fit_params(
         opt.reducible   = n_ctx_preset_max == 0 && n_ctx_min != UINT32_MAX;
         opt.cache_first = first_env && std::strcmp(first_env, "1") == 0;
         opt.n_ctx_min   = n_ctx_min;
+        // LLAMA_FIT_CACHE_CTX=0 (or LLAMA_DEFAULTS=legacy): one user keeps the longest context, also without an expert cache
+        const char * cache_ctx_env = std::getenv("LLAMA_FIT_CACHE_CTX");
+        opt.cache_ctx   = cache_ctx_env && *cache_ctx_env ? std::strcmp(cache_ctx_env, "0") != 0 : !ggml_defaults_legacy();
         const common_fit_users_meas got = common_fit_users_decide(opt, fit_once, users_refusal);
-        llama_moe_cache_set_auto_keep_free(got.cache_path ? got.compute + got.margin : 0);
+        llama_moe_cache_set_auto_keep_free(got.cache_path && got.n_users > 1 ? got.compute + got.margin : 0);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
         if (ctx_auto && cparams->ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
             if (cparams->n_seq_max > 1) {

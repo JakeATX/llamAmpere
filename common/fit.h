@@ -374,12 +374,14 @@ struct common_fit_users_meas {
     size_t   compute           = 0;
     size_t   drafter           = 0;
     size_t   host_experts      = 0;
+    uint32_t n_ctx_train       = 0;
 };
 struct common_fit_users_opt {
     bool     ctx_auto    = true;  // no -c (or a preset's ceiling)
     bool     reducible   = true;  // no preset ceiling, --fit-ctx not UINT32_MAX
     bool     cache_first = false; // LLAMA_FIT_USERS_CACHE_FIRST=1
     uint32_t n_ctx_min   = 4096;
+    bool     cache_ctx   = false; // one user, card below 23,552 MiB: a shorter context for the expert cache
 };
 // the expert cache that results from a placement with all experts behind it
 size_t common_fit_users_cache_bytes(const common_fit_users_meas & m);
@@ -390,9 +392,9 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
 // the message with which a start is not loaded after its fits, or nullptr. Never for one user
 const char * common_fit_load_refusal(bool fit_ok, uint32_t n_users, const std::vector<std::string> & errors);
 
-// several users with no context given: true if a partial placement with more than half of the expert layers in host memory
-// (which runs without the expert cache) gives way to all of them in host memory behind the cache
-bool common_fit_users_cache_over_resident(uint32_t n_slots, bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers);
+// no context given: true if a partial placement with more than half of the expert layers in host memory (which runs without
+// the expert cache) may give way to all of them in host memory behind the cache
+bool common_fit_users_cache_over_resident(bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state
