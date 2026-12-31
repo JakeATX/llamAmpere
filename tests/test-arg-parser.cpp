@@ -527,6 +527,8 @@ static void test_small_dense_preset(void) {
     };
     assert(pick(model, 10240).empty()); // no map beside it
     std::ofstream(dir / "lsa-qwen38-27b-d2048.gguf") << "map";
+    assert(pick(model, 7859).empty()); // 8dense also names an overlay file: without it a plain start stays plain
+    std::ofstream(dir / "mtp-dm.gguf") << "overlay";
     assert(pick(model, 7859) == "8dense" && pick(model, 9871) == "10dense" && pick(model, 11909) == "12dense");
     assert(pick(model, 15950).empty() && pick(model, 24126).empty());
     assert(pick(no_mtp, 9871).empty());

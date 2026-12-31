@@ -203,12 +203,18 @@ static bool small_dense_file(const common_card_preset_auto_input & in, const std
     if (ec || host > bytes || (bytes - host) / (1024 * 1024) > in.gpu_mib[0]) {
         return false;
     }
+    // a preset refuses to start without a file it names beside the model: every one of them must be there
+    bool has_map = false;
     for (const auto & kv : card.env) {
-        if (kv.first == "LLAMA_LSA_MAP" && kv.second.compare(0, 7, "@model/") == 0) {
-            return std::filesystem::is_regular_file(model.parent_path() / kv.second.substr(7), ec);
+        if (kv.second.compare(0, 7, "@model/") != 0) {
+            continue;
         }
+        if (!std::filesystem::is_regular_file(model.parent_path() / kv.second.substr(7), ec)) {
+            return false;
+        }
+        has_map = has_map || kv.first == "LLAMA_LSA_MAP";
     }
-    return false;
+    return has_map;
 }
 
 std::string common_card_preset_small_moe(const common_card_preset_auto_input & in, std::string & why) {
