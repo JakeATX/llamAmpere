@@ -59,7 +59,7 @@ static std::string write_header(const std::string & arch, const shape & s, uint3
     for (const char * t : s.tensors) {
         ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
         memset(x->data, 0, ggml_nbytes(x));
-        ggml_set_name(x, (std::string("blk.0.") + t + ".weight").c_str());
+        ggml_set_name(x, ((std::strncmp(t, "blk.", 4) ? std::string("blk.0.") + t : t) + ".weight").c_str());
         gguf_add_tensor(g, x);
     }
     const std::string path = (std::filesystem::temp_directory_path() / ("arch-twin-" + arch + ".gguf")).string();
@@ -314,37 +314,145 @@ int main() {
             CHECK(!got.count("GGML_CUDA_Q4P_MU") && !got.count("GGML_CUDA_Q4P_MU_LID_FAST") &&
                   !got.count("GGML_CUDA_Q4P_MU_VGRAPH"), "small card: no Q4P_MU");
             common_arch_test_set_gpu_mib(24576);
-            // the drafter's part of the Qwen4 row: only for one in-model next-token layer on an indexer MoE, one slot, 24 GB
+            // the drafter's part of the Qwen4 row: only for one in-model next-token layer on an indexer MoE that drafts
             {
-                const std::set<std::string> draft = { "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_WIN", "LLAMA_MTP_DEVICE_FEEDBACK",
-                        "GGML_CUDA_MTP_DRAFT_FAST", "LLAMA_DRAFT_HEAD_Q4", "LLAMA_UB_SMALL_CARD_CAP" };
-                const std::string drafted = write_header("day0-mtp", { "",
-                        {{"expert_count", 64}, {"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} });
+                const std::set<std::string> draft = { "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_PIPESTOP_SURV",
+                        "LLAMA_Q4S_PIPESTOP_NMIN", "LLAMA_Q4S_PIPESTOP_NMAX", "LLAMA_Q4S_WIN", "LLAMA_TOPK_PLAIN",
+                        "LLAMA_Q4S_DQ", "LLAMA_MTP_DEVICE_FEEDBACK", "LLAMA_MTP_PIPELINE", "LLAMA_RTB_GDNSNAP",
+                        "GGML_CUDA_MTP_DRAFT_FAST", "GGML_CUDA_Q4F_MTP_HC", "LLAMA_UB_SMALL_CARD_CAP" };
+                const shape full = { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} };
+                const std::string drafted = write_header("day0-mtp", full);
                 common_params q;
                 q.model.path = drafted;
                 q.n_ctx = 114688;
+                q.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
                 CHECK(has(set_of(q), draft, true), "drafter part: set for the shape");
-                CHECK(has(set_of(p), draft, false), "drafter part: no next-token layer");
-                q.n_parallel = 2;
-                CHECK(has(set_of(q), draft, false), "drafter part: one slot only");
-                q.n_parallel = 1;
-                q.n_ctx = 200000;
-                CHECK(!set_of(q).count("LLAMA_UB_SMALL_CARD_CAP"), "ub cap kept above 160K");
-                q.n_ctx = 114688;
-                common_arch_test_set_gpu_mib(8192);
-                CHECK(has(set_of(q), draft, false), "drafter part: not on a small card");
-                common_arch_test_set_gpu_mib(24576);
-                // the draft depth follows the stop the base set, whatever the name; without it the structural depth stays
-                auto depth = [&]() {
-                    common_params_speculative spec;
-                    const auto * row = common_speculative_apply_family_default(spec, "step35", 1);
-                    return row ? spec.draft.n_max : -1;
+                CHECK(!set_of(q).count("LLAMA_DRAFT_HEAD_Q4") && !set_of(q).count("LLAMA_DRAFT_HOT_AI"), "no shortlist: no head entries");
+                for (const auto & d : common_arch_base_decide(q, true, true)) {
+                    if (d.env == "LLAMA_Q4S_PIPESTOP")      { CHECK(d.value == "0.88", d.value); }
+                    if (d.env == "LLAMA_Q4S_PIPESTOP_SURV") { CHECK(d.value == "0.70", d.value); }
+                    if (d.env == "LLAMA_Q4S_PIPESTOP_NMIN") { CHECK(d.value == "1", d.value); }
+                    if (d.env == "LLAMA_Q4S_PIPESTOP_NMAX") { CHECK(d.value == "7", d.value); }
+                    if (d.env == "LLAMA_UB_SMALL_CARD_CAP") { CHECK(d.value == "0", d.value); }
+                }
+                // one negative case per condition
+                auto none = [&](const common_params & x, const char * what) { CHECK(has(set_of(x), draft, false), what); };
+                const std::vector<std::pair<const char *, shape>> lacking = {
+                    { "no next-token layer",  { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}}, {"attn_q"} } },
+                    { "two next-token layers", { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}, {"nextn_predict_layers", 2}}, {"attn_q"} } },
+                    { "no experts",           { "", {{"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} } },
+                    { "no sparse index",      { "", {{"expert_count", 64}, {"nextn_predict_layers", 1}}, {"attn_q"} } },
                 };
-                CHECK(depth() == 3, "depth without the stop");
+                for (const auto & [what, sh] : lacking) {
+                    common_params x = q;
+                    x.model.path = write_header("day0-mtp-lacking", sh);
+                    none(x, what);
+                    std::filesystem::remove(x.model.path);
+                }
+                { common_params x = q; x.n_parallel = 2; none(x, "one slot only"); }
+                { common_params x = q; x.split_mode = LLAMA_SPLIT_MODE_TENSOR; none(x, "not under tensor split"); }
+                { common_params x = q; x.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE }; none(x, "no drafter"); }
+                { common_params x = q; x.speculative.draft.mparams.path = "other.gguf"; none(x, "a separate draft model"); }
+                { common_params x = q; x.embedding = true; none(x, "embedding mode"); }
+                common_arch_test_set_gpu_mib(8192);
+                none(q, "not on a small card");
+                common_arch_test_set_gpu_mib(24576);
+                common_arch_test_set_ampere(2);
+                none(q, "one card only");
+                common_arch_test_set_ampere(0);
+                // a model with a row of its own keeps its row
+                { common_params x = q; x.model.path = write_header("qwen4exp", full); none(x, "unrowed only"); std::filesystem::remove(x.model.path); }
+                // the prompt batch entry has the by-name rule's conditions
+                auto no_ub = [&](const common_params & x, const char * what) {
+                    CHECK(!set_of(x).count("LLAMA_UB_SMALL_CARD_CAP") && set_of(x).count("LLAMA_Q4S_WIN"), what);
+                };
+                { common_params x = q; x.n_ctx = 200000; no_ub(x, "ub: above 160K"); }
+                { common_params x = q; x.n_ctx = 0; no_ub(x, "ub: no -c"); }
+                { common_params x = q; x.n_cpu_moe_auto = true; no_ub(x, "ub: experts off the card"); }
+                { common_params x = q; x.n_gpu_layers = 0; no_ub(x, "ub: layers off the card"); }
+                { common_params x = q; x.replicas = 1; no_ub(x, "ub: replica"); }
+                common_arch_test_set_gpu_mib(32768);
+                no_ub(q, "ub: 32 GB card");
+                common_arch_test_set_gpu_mib(24576);
+                {
+                    common_params x = q;
+                    x.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE;
+                    const auto r = set_of(x);
+                    CHECK(!r.count("LLAMA_Q4S_PIPESTOP") && !r.count("LLAMA_Q4S_PIPESTOP_NMAX"), "typed min depth: no stop");
+                }
+                // the window's alias turned off is a user value, and takes its companions along
+                setenv("GGML_CUDA_Q4S_WIN", "0", 1);
                 common_arch_base_apply(q, true, true);
-                CHECK(depth() == 7, "depth with the base's stop");
+                CHECK(!getenv("LLAMA_Q4S_WIN") && !getenv("LLAMA_Q4S_DQ") && !getenv("LLAMA_TOPK_PLAIN"), "window alias off");
                 clear();
+
+                // the server's own order: drafter default (with its estimate), table apply, depth correction.
+                // step35: an unlisted architecture here whose builder has the MTP graph
+                const std::string served = write_header("step35", { "", full.kv, {"attn_q", "blk.3.nextn.eh_proj"} });
+                static std::string at_estimate;
+                static bool estimate_fits = true;
+                const auto estimate = +[](const common_params &) {
+                    auto v = [](const char * n) { const char * e = getenv(n); return std::string(e ? e : "-"); };
+                    at_estimate = v("LLAMA_UB_SMALL_CARD_CAP") + " " + v("LLAMA_Q4S_WIN");
+                    return estimate_fits;
+                };
+                common_speculative_test_set_base_card(24576, estimate);
+                common_arch_test_set_ampere(1);
+                auto start = [&](common_params & x) {
+                    clear();
+                    common_q4s_pipestop::refresh();
+                    common_arch_defaults_rearm();
+                    at_estimate.clear();
+                    x.model.path = served;
+                    CHECK(common_speculative_apply_model_default(x), "drafter default");
+                    common_arch_defaults_apply(x);
+                    common_arch_defaults_sync_spec(x);
+                };
+                {
+                    common_params x;
+                    x.n_ctx = 114688;
+                    start(x);
+                    CHECK(at_estimate == "0 1", "in force at the estimate: " + at_estimate);
+                    CHECK(x.speculative.draft.n_max == 7, std::to_string(x.speculative.draft.n_max));
+                    CHECK(getenv("LLAMA_Q4S_PIPESTOP") && getenv("LLAMA_UB_SMALL_CARD_CAP"), "set at a default start");
+                    CHECK(!common_arch_defaults_env_is_user("LLAMA_Q4S_PIPESTOP") &&
+                          !common_arch_defaults_env_is_user("LLAMA_UB_SMALL_CARD_CAP"), "still table values");
+                }
+                {
+                    common_params x;
+                    x.n_ctx = 114688;
+                    estimate_fits = false;
+                    start(x);
+                    estimate_fits = true;
+                    CHECK(!getenv("LLAMA_Q4S_PIPESTOP") && !getenv("LLAMA_Q4S_WIN") && !getenv("LLAMA_UB_SMALL_CARD_CAP"),
+                            "no drafter: nothing left set");
+                }
+                for (const bool typed_depth : { false, true }) {
+                    common_params x;
+                    x.n_ctx = 114688;
+                    x.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
+                    x.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE;
+                    x.speculative.draft.n_max = 3;
+                    if (typed_depth) {
+                        x.speculative.draft.n_max = 5;
+                        x.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX;
+                    }
+                    start(x);
+                    CHECK(x.speculative.draft.n_max == (typed_depth ? 5 : 7), "typed --spec-type: " + std::to_string(x.speculative.draft.n_max));
+                }
+                {
+                    common_params x;
+                    x.n_ctx = 114688;
+                    x.speculative.user_set |= COMMON_PARAMS_SPECULATIVE_USER_TYPE; // --spec-type none
+                    start(x);
+                    CHECK(!getenv("LLAMA_Q4S_PIPESTOP") && !getenv("LLAMA_Q4S_WIN"), "--spec-type none");
+                }
+                common_speculative_test_set_base_card(0, nullptr);
+                common_arch_test_set_ampere(0);
+                clear();
+                common_arch_defaults_rearm();
                 common_q4s_pipestop::refresh();
+                std::filesystem::remove(served);
                 std::filesystem::remove(drafted);
             }
             // tables off: nothing, unless LLAMA_BASE_ALONE=1, which also ignores the row of a known architecture

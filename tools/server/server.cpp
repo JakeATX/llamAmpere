@@ -893,7 +893,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     if (!common_speculative_apply_model_default(params)) {
         return 1;
     }
-    if (params.card_preset_today && !common_speculative_apply_model_default(*params.card_preset_today)) {
+    if (params.card_preset_today && !common_speculative_apply_model_default(*params.card_preset_today, nullptr, false)) {
         return 1;
     }
 

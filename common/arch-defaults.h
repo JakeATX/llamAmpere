@@ -38,6 +38,11 @@ bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legac
 std::string common_arch_family_of_header(const struct gguf_context * gguf, const std::string & arch, const std::string * builder = nullptr);
 // the base set (table "base"): applied with LLAMA_BASE_FAST=1 to every architecture without a row, on sm_80..sm_88 CUDA
 bool common_arch_base_enabled(const std::string & arch);
+// the base entries of the built-in next-token drafter ("builtin_head"), for a drafter of `type` that is about to be chosen:
+// they have to hold before the draft depth is picked and before a memory estimate builds a context. They stay table values.
+void common_arch_base_drafter_apply(const common_params & params, common_speculative_type type);
+void common_arch_base_drafter_revert(); // no default drafter after all
+void common_arch_test_set_ampere(int cards); // test hook: that many Ampere CUDA cards (0 = the real devices)
 // true: the variable is set and the table (row or base) set it
 bool common_arch_env_by_table(const char * name);
 // Every base entry for the model of params.model.path on the given card class: blocked = "" when it is set (user env still wins).
@@ -48,6 +53,7 @@ struct common_arch_base_entry {
     std::string value;
     std::string blocked;
     std::string with; // entry this one comes only with
+    bool        builtin_head = false; // only where the model's own next-token layer drafts
 };
 std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86);
 // sets what common_arch_base_decide() leaves unblocked and the environment does not hold yet (tests: the GPU class is given)

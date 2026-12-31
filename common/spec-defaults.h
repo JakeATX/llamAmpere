@@ -90,7 +90,10 @@ void common_speculative_drop_default(common_params_speculative & spec);
 // false: no default drafter. why (optional): the first condition that is not met
 bool common_speculative_qwen36_plain(const common_params & params, const common_spec_card & card, size_t file_mib, const char ** why = nullptr);
 // card: null = ask the devices
-bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card = nullptr);
+// base_env false: leave the environment alone (parameters that only stand by as a fallback)
+bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card = nullptr, bool base_env = true);
+// test hook: the card size and the memory estimate of the structural MTP drafter (0 / null = the real ones)
+void common_speculative_test_set_base_card(size_t mib, bool (*fits)(const common_params &));
 
 // a card preset's file drafter from the arch table (24dense: DSpine, opt-in) in place of the preset's own drafter; `given`
 // tells which flags the user set. Returns true when the drafter was swapped.
