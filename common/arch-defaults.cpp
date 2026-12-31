@@ -1463,11 +1463,34 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         const int32_t best_b = common_arch_batch_24g(arch);
         const uint32_t ub = llama_n_ubatch(ctx), nb = llama_n_batch(ctx);
         const std::string v = string_format("-ub %u -b %u", ub, nb);
-        if (cls != "24g") {
+        const llama_model * rm = llama_get_model(ctx);
+        bool ub_class_ok = (cls == "24g");
+        if (!ub_class_ok && rm != nullptr && llama_model_n_expert(rm) == 0 &&
+                params.split_mode == LLAMA_SPLIT_MODE_LAYER && params.card_preset.empty()) {
+            const size_t n_dev = common_arch_target_gpu_count(params);
+            const size_t min_mib = common_arch_min_gpu_total_mib(params);
+            size_t sum_mib = 0;
+            std::vector<ggml_backend_dev_t> gpus;
+            auto push_u = [&](ggml_backend_dev_t dev) {
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) { return; }
+                if (std::find(gpus.begin(), gpus.end(), dev) == gpus.end()) { gpus.push_back(dev); }
+            };
+            if (!params.devices.empty()) {
+                for (auto * d : params.devices) { if (!d) break; push_u(d); }
+            } else {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) { push_u(ggml_backend_dev_get(i)); }
+            }
+            for (auto * d : gpus) {
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(d, &f, &t);
+                sum_mib += t >> 20;
+            }
+            ub_class_ok = common_ub_auto_vram_qualifies(min_mib, sum_mib, (int) n_dev, params.split_mode, true);
+        }
+        if (!ub_class_ok) {
             add("N/A", "ub ceiling (24 GB)", v, "card below 23,552 MiB: preset/-ub value");
         } else {
             // NANODEF: the recommendation comes from model identity + placement + policy eligibility, not from the observed ub
-            const llama_model * rm = llama_get_model(ctx);
             const char * nub_env = getenv("LLAMA_NANO_UB_DEFAULT");
             const bool nano_rec = ggml_defaults_legacy() && llama_model_is_nano(rm) && llama_model_host_expert_bytes(rm) > 0 && !(nub_env && nub_env[0] && atoi(nub_env) == 0);
             const int32_t best_eff = nano_rec ? 1024 : best;

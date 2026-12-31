@@ -1775,7 +1775,12 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
     }
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // DFlash is marked has_encoder() for its context-feature encode pass, which emits 0 logits;
+    // its draft decode pass only emits <= block_size * n_parallel logits (already sized in params.n_outputs_max).
+    // Forcing n_outputs_max = n_batch for DFlash wastes up to 1.5+ GiB of logits VRAM on large-vocab models.
+    const bool force_batch_outputs = params.n_outputs_max == 0 ||
+            (llama_model_has_encoder(&model) && model.arch != LLM_ARCH_DFLASH);
+    cparams.n_outputs_max = force_batch_outputs ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 

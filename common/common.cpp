@@ -1673,6 +1673,398 @@ bool common_is_small_card_preset_or_gpu(const common_params & params) {
     return min_total != SIZE_MAX && min_total < (size_t(16) << 30);
 }
 
+bool common_ub_auto_vram_qualifies(
+        size_t min_gpu_mib,
+        size_t sum_gpu_mib,
+        int    n_gpus,
+        enum llama_split_mode split_mode,
+        bool   is_dense) {
+    if (n_gpus <= 0 || min_gpu_mib == 0) {
+        return false;
+    }
+    if (min_gpu_mib >= 23552) {
+        return true;
+    }
+    if (n_gpus > 1 && split_mode == LLAMA_SPLIT_MODE_LAYER && is_dense) {
+        return sum_gpu_mib >= 23552 || (min_gpu_mib >= 11264 && sum_gpu_mib >= 22528);
+    }
+    return false;
+}
+
+// collect active GPUs respecting params.devices and LLAMA_SPLIT_MODE_NONE
+static std::vector<ggml_backend_dev_t> common_active_gpu_devs(const common_params & params) {
+    std::vector<ggml_backend_dev_t> gpus;
+    auto push = [&](ggml_backend_dev_t dev) {
+        if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            return;
+        }
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        const bool dup = std::any_of(gpus.begin(), gpus.end(), [&](ggml_backend_dev_t ex) {
+            if (ex == dev) { return true; }
+            ggml_backend_dev_props ep = {};
+            ggml_backend_dev_get_props(ex, &ep);
+            return props.device_id != nullptr && ep.device_id != nullptr &&
+                   std::strcmp(props.device_id, ep.device_id) == 0;
+        });
+        if (!dup) {
+            gpus.push_back(dev);
+        }
+    };
+    if (!params.devices.empty()) {
+        for (auto * dev : params.devices) {
+            if (dev == nullptr) { break; }
+            push(dev);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            push(ggml_backend_dev_get(i));
+        }
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && params.main_gpu >= 0 &&
+            (size_t) params.main_gpu < gpus.size()) {
+        gpus = { gpus[(size_t) params.main_gpu] };
+    }
+    return gpus;
+}
+
+// min and sum VRAM (bytes) across the active GPUs; 0 = no GPU
+static void common_gpu_vram_totals(const common_params & params, size_t * min_total_out, size_t * sum_total_out, int * n_gpus_out) {
+    const auto gpus = common_active_gpu_devs(params);
+    size_t min_total = 0;
+    size_t sum_total = 0;
+    for (ggml_backend_dev_t dev : gpus) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(dev, &free, &total);
+        min_total = min_total ? std::min(min_total, total) : total;
+        sum_total = sum_total > SIZE_MAX - total ? SIZE_MAX : (sum_total + total);
+    }
+    if (min_total_out != nullptr) { *min_total_out = min_total; }
+    if (sum_total_out != nullptr) { *sum_total_out = sum_total; }
+    if (n_gpus_out    != nullptr) { *n_gpus_out    = (int) gpus.size(); }
+}
+
+common_layer_split_plan common_balance_dense_layer_split(
+        const std::vector<uint64_t> & layer_bytes,
+        uint64_t                      output_bytes,
+        const std::vector<uint64_t> & gpu_free_bytes) {
+    common_layer_split_plan plan;
+    const size_t n_layer = layer_bytes.size();
+    const size_t nd      = gpu_free_bytes.size();
+    if (n_layer == 0 || nd < 2) {
+        return plan;
+    }
+
+    // Prefix sums of per-layer bytes for O(1) range sums.
+    std::vector<uint64_t> pref(n_layer + 1, 0);
+    for (size_t i = 0; i < n_layer; ++i) {
+        pref[i + 1] = pref[i] + layer_bytes[i];
+    }
+
+    // Evaluate the default free-proportional split used by llama-model.cpp (n_layer + 1 uniform slots).
+    const size_t total_slots = n_layer + 1;
+    std::vector<double> def_splits(nd, 0.0);
+    double free_sum = 0.0;
+    for (size_t g = 0; g < nd; ++g) {
+        free_sum += (double) gpu_free_bytes[g];
+        def_splits[g] = free_sum;
+    }
+    if (free_sum <= 0.0) {
+        for (size_t g = 0; g < nd; ++g) {
+            def_splits[g] = double(g + 1) / double(nd);
+        }
+    } else {
+        for (size_t g = 0; g < nd; ++g) {
+            def_splits[g] /= free_sum;
+        }
+    }
+    std::vector<uint64_t> def_used(nd, 0);
+    for (size_t il = 0; il < n_layer; ++il) {
+        const float frac = float(il) / float(total_slots);
+        size_t g = (size_t) std::min<ptrdiff_t>(
+                std::upper_bound(def_splits.begin(), def_splits.end(), (double) frac) - def_splits.begin(),
+                (ptrdiff_t) (nd - 1));
+        def_used[g] += layer_bytes[il];
+    }
+    def_used[nd - 1] += output_bytes;
+
+    int64_t def_min_free = INT64_MAX;
+    for (size_t g = 0; g < nd; ++g) {
+        const int64_t rem = (int64_t) gpu_free_bytes[g] - (int64_t) def_used[g];
+        def_min_free = std::min(def_min_free, rem);
+    }
+    plan.default_min_free = def_min_free;
+
+    // Exact DP partitioning 0..n_layer across GPUs 0..nd-1 (last GPU also holds output_bytes),
+    // maximizing minimum remaining free VRAM across GPUs (tie-break: minimize max used imbalance).
+    const int64_t NEG_INF = INT64_MIN / 4;
+    std::vector<std::vector<int64_t>> dp(nd + 1, std::vector<int64_t>(n_layer + 1, NEG_INF));
+    std::vector<std::vector<int64_t>> spread(nd + 1, std::vector<int64_t>(n_layer + 1, INT64_MAX));
+    std::vector<std::vector<size_t>>  parent(nd + 1, std::vector<size_t>(n_layer + 1, 0));
+
+    // Base case: GPU 0 takes layers [0, end)
+    for (size_t end = 0; end <= n_layer; ++end) {
+        const uint64_t used = pref[end] + (nd == 1 ? output_bytes : 0);
+        dp[1][end]     = (int64_t) gpu_free_bytes[0] - (int64_t) used;
+        spread[1][end] = 0;
+        parent[1][end] = 0;
+    }
+
+    for (size_t g = 2; g <= nd; ++g) {
+        const bool is_last = (g == nd);
+        for (size_t end = 0; end <= n_layer; ++end) {
+            if (is_last && end != n_layer) {
+                continue;
+            }
+            for (size_t prev = 0; prev <= end; ++prev) {
+                if (dp[g - 1][prev] <= NEG_INF) {
+                    continue;
+                }
+                const uint64_t used = (pref[end] - pref[prev]) + (is_last ? output_bytes : 0);
+                const int64_t  rem  = (int64_t) gpu_free_bytes[g - 1] - (int64_t) used;
+                const int64_t  cand_min = std::min(dp[g - 1][prev], rem);
+                // Estimate spread between this card's headroom and the running min
+                const int64_t  cand_spread = std::max<int64_t>(spread[g - 1][prev], (int64_t) std::llabs(rem - dp[g - 1][prev]));
+                if (cand_min > dp[g][end] || (cand_min == dp[g][end] && cand_spread < spread[g][end])) {
+                    dp[g][end]     = cand_min;
+                    spread[g][end] = cand_spread;
+                    parent[g][end] = prev;
+                }
+            }
+        }
+    }
+
+    std::vector<size_t> cuts(nd + 1, 0);
+    cuts[nd] = n_layer;
+    for (size_t g = nd; g >= 1; --g) {
+        cuts[g - 1] = parent[g][cuts[g]];
+    }
+
+    plan.slots_per_gpu.assign(nd, 0);
+    plan.est_bytes_per_gpu.assign(nd, 0);
+    for (size_t g = 0; g < nd; ++g) {
+        const size_t n_blk = cuts[g + 1] - cuts[g];
+        plan.slots_per_gpu[g]     = (uint32_t) (n_blk + (g + 1 == nd ? 1u : 0u));
+        plan.est_bytes_per_gpu[g] = (pref[cuts[g + 1]] - pref[cuts[g]]) + (g + 1 == nd ? output_bytes : 0);
+    }
+    plan.balanced_min_free = dp[nd][n_layer];
+    constexpr int64_t k_min_gain = 128ll << 20;
+    plan.improved = (plan.balanced_min_free > plan.default_min_free + k_min_gain) ||
+                    (plan.default_min_free < 0 && plan.balanced_min_free > plan.default_min_free);
+    return plan;
+}
+
+static bool common_maybe_balance_dense_layer_split(
+        common_params & params,
+        llama_model_params & mparams,
+        const llama_context_params & cparams) {
+    if (ggml_defaults_legacy() || common_get_env("LLAMA_MGPU_BALANCE_SPLIT") == "0") {
+        return false;
+    }
+    if (mparams.split_mode != LLAMA_SPLIT_MODE_LAYER || !cparams.offload_kqv || params.model.path.empty()) {
+        return false;
+    }
+    const auto gpus = common_active_gpu_devs(params);
+    if (gpus.size() < 2) {
+        return false;
+    }
+    const common_gguf_info info = common_get_gguf_info(params.model.path);
+    if (info.n_layer == 0 || info.n_expert > 0) {
+        return false; // dense models only
+    }
+    if (mparams.n_gpu_layers >= 0 && (uint32_t) mparams.n_gpu_layers <= info.n_layer) {
+        return false; // partial GPU offload: leave placement alone
+    }
+
+    // Open GGUF metadata (no_alloc) to read exact per-layer weight sizes, output head size, and SWA pattern.
+    struct gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    struct gguf_context * gguf = gguf_init_from_file(params.model.path.c_str(), gp);
+    if (!gguf) {
+        return false;
+    }
+    const std::string arch = info.arch;
+    auto get_u32 = [&](const std::string & suffix, uint32_t def) -> uint32_t {
+        const int64_t id = gguf_find_key(gguf, (arch + "." + suffix).c_str());
+        if (id < 0) { return def; }
+        switch (gguf_get_kv_type(gguf, id)) {
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(gguf, id);
+            case GGUF_TYPE_INT32:  return (uint32_t) std::max(0, gguf_get_val_i32(gguf, id));
+            default:               return def;
+        }
+    };
+
+    const uint32_t n_layer = info.n_layer;
+    std::vector<uint64_t> layer_bytes(n_layer, 0);
+    uint64_t output_bytes = 0;
+    const int64_t n_tensors = gguf_get_n_tensors(gguf);
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gguf, i);
+        const uint64_t sz = (uint64_t) gguf_get_tensor_size(gguf, i);
+        int il = -1;
+        if (std::sscanf(name, "blk.%d.", &il) == 1 && il >= 0 && (uint32_t) il < n_layer) {
+            layer_bytes[(size_t) il] += sz;
+        } else if (std::strcmp(name, "output.weight") == 0 ||
+                   std::strncmp(name, "output_tier", 11) == 0 ||
+                   std::strcmp(name, "output_norm.weight") == 0) {
+            output_bytes += sz;
+        }
+    }
+
+    // Per-layer KV cache bytes (global vs SWA).
+    const uint32_t n_head_def    = get_u32("attention.head_count", 0);
+    const uint32_t n_head_kv_def = get_u32("attention.head_count_kv", n_head_def);
+    const uint32_t n_embd        = get_u32("embedding_length", 0);
+    const uint32_t head_k        = info.head_k > 0 ? info.head_k : (n_head_def > 0 ? n_embd / n_head_def : 0);
+    const uint32_t head_v        = info.head_v > 0 ? info.head_v : head_k;
+    const uint32_t n_swa         = info.n_swa;
+    const uint32_t n_vocab       = get_u32("vocab_size", 0);
+
+    std::vector<bool> is_swa(n_layer, false);
+    if (n_swa > 0) {
+        const int64_t pid = gguf_find_key(gguf, (arch + ".attention.sliding_window_pattern").c_str());
+        if (pid >= 0 && gguf_get_kv_type(gguf, pid) == GGUF_TYPE_ARRAY) {
+            const size_t n = std::min<size_t>(n_layer, gguf_get_arr_n(gguf, pid));
+            const gguf_type at = gguf_get_arr_type(gguf, pid);
+            const void * data  = gguf_get_arr_data(gguf, pid);
+            if (data != nullptr && at == GGUF_TYPE_BOOL) {
+                const auto * arr = static_cast<const int8_t *>(data);
+                for (size_t i = 0; i < n; ++i) { is_swa[i] = arr[i] != 0; }
+            }
+        } else if (pid >= 0 && (gguf_get_kv_type(gguf, pid) == GGUF_TYPE_UINT32 || gguf_get_kv_type(gguf, pid) == GGUF_TYPE_INT32)) {
+            const uint32_t pat = get_u32("attention.sliding_window_pattern", 0);
+            if (pat > 0) {
+                for (uint32_t i = 0; i < n_layer; ++i) { is_swa[i] = ((i + 1) % pat) != 0; }
+            }
+        } else {
+            is_swa.assign(n_layer, true);
+        }
+    }
+
+    std::vector<uint32_t> n_head_kv_arr(n_layer, n_head_kv_def);
+    {
+        const int64_t hkid = gguf_find_key(gguf, (arch + ".attention.head_count_kv").c_str());
+        if (hkid >= 0 && gguf_get_kv_type(gguf, hkid) == GGUF_TYPE_ARRAY) {
+            const size_t n = std::min<size_t>(n_layer, gguf_get_arr_n(gguf, hkid));
+            const void * data = gguf_get_arr_data(gguf, hkid);
+            if (data != nullptr && gguf_get_arr_type(gguf, hkid) == GGUF_TYPE_UINT32) {
+                const auto * arr = static_cast<const uint32_t *>(data);
+                for (size_t i = 0; i < n; ++i) { n_head_kv_arr[i] = arr[i]; }
+            }
+        }
+    }
+
+    gguf_free(gguf);
+
+    const uint32_t n_seq_max = std::max<uint32_t>(1, cparams.n_seq_max);
+    const uint32_t eff_ctx   = cparams.n_ctx > 0 ? cparams.n_ctx : info.n_ctx_train;
+    const uint32_t n_ctx_seq = cparams.kv_unified ? GGML_PAD(eff_ctx, 256) : GGML_PAD(eff_ctx / n_seq_max, 256);
+    const uint32_t n_streams = cparams.kv_unified ? 1u : n_seq_max;
+    const uint32_t n_ub      = std::max<uint32_t>(512u, cparams.n_ubatch);
+    const bool sj44          = cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4;
+    const bool glim_global_only = sj44 && info.arch == "muse-glimmer" &&
+            common_get_env("LLAMA_SJKV_GLIM_GLOBAL_ONLY") != "0";
+
+    if (head_k > 0 && head_v > 0 && eff_ctx > 0) {
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            const uint32_t hkv = n_head_kv_arr[il];
+            if (hkv == 0) { continue; }
+            if (is_swa[il] && !cparams.swa_full) {
+                const uint64_t cells = (uint64_t) GGML_PAD(std::min(n_ctx_seq, n_swa * (cparams.kv_unified ? n_seq_max : 1u) + n_ub), 256) * n_streams;
+                const ggml_type tk = glim_global_only ? GGML_TYPE_F16 : cparams.type_k;
+                const ggml_type tv = glim_global_only ? GGML_TYPE_F16 : cparams.type_v;
+                const uint64_t row_b = (uint64_t) ggml_row_size(tk, (int64_t) hkv * head_k) +
+                                       (uint64_t) ggml_row_size(tv, (int64_t) hkv * head_v);
+                layer_bytes[il] += cells * row_b;
+            } else {
+                const uint64_t cells = (uint64_t) n_ctx_seq * n_streams;
+                uint64_t row_b = 0;
+                if (sj44) {
+                    // SJ-KVaRN 4/4 effective footprint (~0.56 B/elem incl. scales, records, sink & warm ring)
+                    row_b = ((uint64_t) hkv * (head_k + head_v) * 9u) / 16u;
+                } else {
+                    row_b = (uint64_t) ggml_row_size(cparams.type_k, (int64_t) hkv * head_k) +
+                            (uint64_t) ggml_row_size(cparams.type_v, (int64_t) hkv * head_v);
+                }
+                layer_bytes[il] += cells * row_b;
+            }
+        }
+    }
+
+    // Account for output-GPU-resident buffers:
+    // (1) Non-server callers with n_outputs_max == 0 reserve n_ubatch full-vocab F32 logits on dev_output.
+    if (cparams.n_outputs_max == 0 && !cparams.embeddings && n_vocab > 0) {
+        const uint64_t full_logits = (uint64_t) n_vocab * n_ub * sizeof(float);
+        output_bytes += (full_logits * 3u) / 4u;
+    }
+    // (2) DFlash/DSpark target feature injection buffer (layer_inp_dev) lives on dev_output.
+    if (params.speculative.has_dft() && common_get_env("LLAMA_DSPARK_DEV_INJECT") != "0") {
+        const std::string darch = common_arch_of_model(params.speculative.draft.mparams.path);
+        if (darch == "dflash" && n_embd > 0) {
+            struct gguf_context * dg = gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gp);
+            uint32_t n_ext = 0;
+            if (dg) {
+                int64_t tid = gguf_find_key(dg, "dflash.target_layers");
+                if (tid < 0) {
+                    tid = gguf_find_key(dg, "dflash.target_layer_ids");
+                }
+                if (tid >= 0 && gguf_get_kv_type(dg, tid) == GGUF_TYPE_ARRAY) {
+                    n_ext = (uint32_t) gguf_get_arr_n(dg, tid);
+                }
+                gguf_free(dg);
+            }
+            if (n_ext > 0) {
+                output_bytes += (uint64_t) n_ext * n_embd * std::max<uint32_t>(512u, cparams.n_batch) * sizeof(float);
+            }
+        }
+    }
+
+    std::vector<uint64_t> gpu_free(gpus.size(), 0);
+    for (size_t g = 0; g < gpus.size(); ++g) {
+        size_t f = 0, t = 0;
+        ggml_backend_dev_memory(gpus[g], &f, &t);
+        gpu_free[g] = f;
+    }
+
+    // (3) If llama-server pinned a separate drafter to a single primary GPU (draft.devices[0]), account for its
+    // weight footprint on that card (adding to output_bytes when pinned to the last GPU so default-split
+    // comparison matches llama-model.cpp's actual equal-free split).
+    if (params.speculative.has_dft() && !params.speculative.draft.devices.empty() &&
+            params.speculative.draft.devices[0] != nullptr) {
+        std::error_code ec;
+        const auto d_sz = std::filesystem::file_size(params.speculative.draft.mparams.path, ec);
+        if (!ec && d_sz > 0) {
+            if (params.speculative.draft.devices[0] == gpus.back()) {
+                output_bytes += (uint64_t) d_sz;
+            } else {
+                for (size_t g = 0; g + 1 < gpus.size(); ++g) {
+                    if (gpus[g] == params.speculative.draft.devices[0]) {
+                        gpu_free[g] = gpu_free[g] > (uint64_t) d_sz ? gpu_free[g] - (uint64_t) d_sz : 0;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    const common_layer_split_plan plan = common_balance_dense_layer_split(layer_bytes, output_bytes, gpu_free);
+    if (!plan.improved) {
+        return false;
+    }
+
+    std::fill(params.tensor_split, params.tensor_split + llama_max_devices(), 0.0f);
+    std::string split_desc;
+    for (size_t g = 0; g < plan.slots_per_gpu.size() && g < llama_max_devices(); ++g) {
+        params.tensor_split[g] = (float) plan.slots_per_gpu[g];
+        if (!split_desc.empty()) { split_desc += "/"; }
+        split_desc += std::to_string(plan.slots_per_gpu[g]);
+    }
+    mparams.tensor_split = params.tensor_split;
+    LOG_INF("mgpu-balance: balanced -sm layer split [%s] across %zu GPUs (est min headroom %+.0f MiB -> %+.0f MiB; LLAMA_MGPU_BALANCE_SPLIT=0 disables)\n",
+            split_desc.c_str(), gpus.size(),
+            plan.default_min_free / 1048576.0, plan.balanced_min_free / 1048576.0);
+    return true;
+}
+
 common_kvgpu_joint_policy common_kvgpu_compute_joint_policy(
         size_t   fit_target_bytes,
         uint32_t n_seq_max,
@@ -1921,6 +2313,29 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
     } else if (has_draft && std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params.speculative.types.end()) {
         common_speculative_dspark_cparams(s.params_dft, s.cparams_dft);
+    }
+    // DFlash drafters (including when passed via -md without explicit --spec-type draft-dflash) emit logits only for
+    // their small draft block and chunk target-feature injection by n_ubatch; keep fit dry-run outputs/ubatch bounded
+    // so fit does not over-reserve >1.5 GiB of unused full-vocab logits on the output GPU.
+    if (has_draft && !spec_mtp && common_arch_of_model(s.params_dft.model.path) == "dflash") {
+        const uint32_t n_par   = std::max<uint32_t>(1u, s.cparams_dft.n_seq_max);
+        const uint32_t per_seq = (uint32_t) std::max(16, params.speculative.draft.n_max + 1);
+        const uint32_t max_out = n_par * per_seq;
+        if (s.cparams_dft.n_outputs_max == 0 || s.cparams_dft.n_outputs_max > max_out) {
+            s.cparams_dft.n_outputs_max = max_out;
+        }
+        if (s.cparams_dft.n_outputs_max_per_seq == 0 || s.cparams_dft.n_outputs_max_per_seq > per_seq) {
+            s.cparams_dft.n_outputs_max_per_seq = per_seq;
+        }
+        if (params.speculative.draft.n_ubatch < 0) {
+            const uint32_t ub_auto = std::max<uint32_t>(64u, 32u * n_par);
+            const char *   ub_env  = std::getenv("LLAMA_DFLASH_DRAFT_UB");
+            const uint32_t ub_cap  = (ub_env && *ub_env) ? (uint32_t) std::max(0, std::atoi(ub_env))
+                                                         : (common_is_small_card_preset_or_gpu(params) ? ub_auto : 0u);
+            if (ub_cap > 0 && s.cparams_dft.n_ubatch > ub_cap) {
+                s.cparams_dft.n_ubatch = ub_cap;
+            }
+        }
     }
     s.cparams_dft.n_rs_seq = 0;
     s.cparams_dft.no_lsa   = !spec_mtp; // as common_speculative_init_result: LSA is the target's only
@@ -3528,23 +3943,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     } else if (params.n_ubatch_auto && !ub_fixed_env) {
         size_t min_total = 0;
-        auto consider = [&](ggml_backend_dev_t dev) {
-            if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-                return;
-            }
-            size_t free = 0, total = 0;
-            ggml_backend_dev_memory(dev, &free, &total);
-            min_total = min_total ? std::min(min_total, total) : total;
-        };
-        if (!params.devices.empty()) {
-            for (auto * dev : params.devices) {
-                consider(dev);
-            }
-        } else {
-            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-                consider(ggml_backend_dev_get(i));
-            }
-        }
+        size_t sum_total = 0;
+        int    n_gpus    = 0;
+        common_gpu_vram_totals(params, &min_total, &sum_total, &n_gpus);
         const char * ladder = getenv("LLAMA_DEEPCTX_LADDER");
         const bool ladder_on = !ladder || !ladder[0] || strcmp(ladder, "0") != 0;
         // Inkling (iSWA + relative bias): each prompt row attends n_swa + n_ubatch SWA cells and the bias of those
@@ -3555,6 +3956,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // inkling2 1024 only with -c). Qwen3.5/3.8 27B (P76): 4096 vs 2048 no prefill gain, 16-token replies -26%/-29%.
         // Inkling: the SWA cache grows by the ub (n_swa + n_ubatch cells); at the fitted default ctx the 512-row boot
         // reserve leaves no room for wider prompt rows, so a wider ceiling would only cost context.
+        const common_gguf_info ub_info = params.model.path.empty() ? common_gguf_info{} : common_get_gguf_info(params.model.path);
+        const bool ub_is_dense = ub_info.n_expert == 0;
         const std::string ub_arch = common_arch_of_model(params.model.path);
         bool ub_needs_ctx = false;
         int32_t ceiling = common_arch_ub_ceiling_24g(ub_arch, &ub_needs_ctx);
@@ -3576,8 +3979,10 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
         const char * stream_env = getenv("LLAMA_INK_STREAM");
         const bool stream_on = !stream_env || !stream_env[0] || atoi(stream_env) != 0;
+        const bool ub_vram_ok = common_ub_auto_vram_qualifies(
+                min_total >> 20, sum_total >> 20, n_gpus, params.split_mode, ub_is_dense);
         if (ladder_on && params.n_gpu_layers != 0 && ceiling > params.n_ubatch) {
-            if ((min_total >> 20) >= 23552) {
+            if (ub_vram_ok) {
                 apply_auto_ub_ceiling(ceiling, batch_24g);
             } else if (stream_on && ub_arch == "qwen4exp") {
                 qwen4_stream_post_fit_check = true;
@@ -3585,8 +3990,12 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 qwen4_stream_batch_24g      = batch_24g;
             }
         }
-        LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
-                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
+        const std::string vram_desc = n_gpus > 1
+            ? string_format("smallest GPU total %zu MiB (%zu MiB across %d GPUs)", min_total >> 20, sum_total >> 20, n_gpus)
+            : string_format("smallest GPU total %zu MiB", min_total >> 20);
+        LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the %s (auto: no -ub/-b given; "
+                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n",
+                __func__, params.n_ubatch, params.n_batch, vram_desc.c_str());
     }
     // Plan Compact Partial MoE Drafter placement (10-12 GB cards, general across built-in MoE MTP & -md MoE drafters)
     // before fit & model load so both --fit dry-run and real allocation keep drafter routed experts in host RAM.
@@ -3630,6 +4039,18 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+    bool user_tensor_split_set = false;
+    for (size_t i = 0; i < llama_max_devices(); ++i) {
+        if (params.tensor_split[i] != 0.0f) {
+            user_tensor_split_set = true;
+            break;
+        }
+    }
+    // When --fit is off or -ngl is locked (so fit will not adjust layer splits), balance dense multi-GPU -sm layer
+    // splits upfront so output.weight + global KV + compute buffers do not stack unevenly on the last GPU.
+    if (!user_tensor_split_set && (!params.fit_params || mparams.n_gpu_layers != -1)) {
+        common_maybe_balance_dense_layer_split(params, mparams, cparams);
+    }
     bool verify_compact_fit_safe = false;
 
     // COPYFIX item 2 (LLAMA_RTB_COPYCTL_RSBUDGET, on unless 0): copy-first on a DFlash target raises n_rs_seq to the
@@ -3960,6 +4381,12 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         } else {
             COM_INF("MoE cache: mode=%s budget=free-minus-reserve%s; use -lv 4 for resolved backend state, actual pools, and statistics\n", mode, placement);
         }
+    }
+
+    // Balance dense multi-GPU -sm layer splits before loading weights when user did not set -ts and all layers
+    // remain on GPU (covers both ts==0 boot-fit passes and back-to-front Step 3 splits that pack the last GPU).
+    if (!user_tensor_split_set && mparams.split_mode == LLAMA_SPLIT_MODE_LAYER) {
+        common_maybe_balance_dense_layer_split(params, mparams, cparams);
     }
 
     llama_model * model = nullptr;
