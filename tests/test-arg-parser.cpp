@@ -812,6 +812,22 @@ static void test_small_dense_preset(void) {
     std::filesystem::remove_all(dir);
 }
 
+static void test_small_card_ub(void) {
+    printf("test-arg-parser: LLAMA_UB_SMALL_CARD_CEILING\n\n");
+    unsetenv("LLAMA_UB_SMALL_CARD_CEILING");
+    assert(common_ub_small_card_ceiling(16384, 4096) == 0); // off by default
+    for (const char * bad : {"", "0", "32", "-5", "2048x", "99999999"}) {
+        setenv("LLAMA_UB_SMALL_CARD_CEILING", bad, true);
+        assert(common_ub_small_card_ceiling(16384, 4096) == 0);
+    }
+    setenv("LLAMA_UB_SMALL_CARD_CEILING", "2048", true);
+    assert(common_ub_small_card_ceiling(16384, 4096) == 2048);
+    assert(common_ub_small_card_ceiling(8192, 1024) == 1024); // the model's own ceiling holds
+    assert(common_ub_small_card_ceiling(24126, 4096) == 0);   // the 24 GB class has its table
+    assert(common_ub_small_card_ceiling(0, 4096) == 0);       // no card
+    unsetenv("LLAMA_UB_SMALL_CARD_CEILING");
+}
+
 static void test_small_moe_preset(void) {
     printf("test-arg-parser: LLAMA_SMALL_CARD_MOE_PRESET\n\n");
     if (!common_arch_defaults_enabled()) {
@@ -4679,6 +4695,7 @@ static void test(void) {
     test_preset_auto_config();
     test_qwen36_drafter_default();
     test_small_dense_preset();
+    test_small_card_ub();
     test_small_moe_preset();
 #endif
 

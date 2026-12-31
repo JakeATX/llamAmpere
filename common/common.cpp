@@ -1448,6 +1448,20 @@ bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer) {
     return n_gpu_layers >= 0 && n_layer > 0 && (uint32_t) n_gpu_layers <= n_layer;
 }
 
+int32_t common_ub_small_card_ceiling(size_t gpu_total_mib, int32_t arch_ceiling) {
+    const char * e = getenv("LLAMA_UB_SMALL_CARD_CEILING");
+    if (!e || !e[0] || gpu_total_mib == 0 || gpu_total_mib >= 23552) {
+        return 0;
+    }
+    char * end = nullptr;
+    errno = 0;
+    const long rows = strtol(e, &end, 10);
+    if (errno != 0 || *end != '\0' || rows < 64 || rows > 65536) {
+        return 0;
+    }
+    return std::min((int32_t) rows, arch_ceiling);
+}
+
 // memory of the smallest GPU in use in bytes, 0 = no GPU
 static size_t common_min_gpu_total(const common_params & params, int * n_gpus = nullptr) {
     size_t min_total = 0;
@@ -4237,10 +4251,17 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 qwen4_stream_post_fit_check = true;
                 qwen4_stream_ceiling        = ceiling;
                 qwen4_stream_batch_24g      = batch_24g;
+            } else if (const int32_t small = common_ub_small_card_ceiling(min_total >> 20, ceiling); small > params.n_ubatch) {
+                // the ladder and the fit's own step down (LLAMA_FIT_UB_STEPDOWN) give the rows back where they do not fit
+                apply_auto_ub_ceiling(small, 0);
             }
         }
+        // say why the rows stay low: nothing else in the log tells it
+        const char * ub_kept = params.n_ubatch > 512 || qwen4_stream_post_fit_check || !ladder_on || params.n_gpu_layers == 0 ? "" :
+            (min_total >> 20) < 23552 ? "; the rows stay low because the card is below 24 GB (LLAMA_UB_SMALL_CARD_CEILING=2048 raises them)" :
+            ub_needs_ctx && !ub_ctx_waived ? "; the rows stay low because this model needs -c for more (or LLAMA_UB_KV_BOUND=1)" : "";
         LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
-                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
+                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)%s\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20, ub_kept);
     }
     // an explicit -ub/-b keeps that value: note the automatic ceiling it turned off, where there was one to lose
     params.ub_ceiling_lost = 0;

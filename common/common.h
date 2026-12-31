@@ -1671,6 +1671,10 @@ bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked
 // true: `a` keeps more on the card than `b` under the same rules (or b failed and a did not)
 bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked);
 
+// the prompt rows a start without -ub may go up to on a card below the 24 GB class: LLAMA_UB_SMALL_CARD_CEILING (unset or 0 =
+// off, -ub stays as it is), never above the model's own ceiling. 0 = nothing to raise
+int32_t common_ub_small_card_ceiling(size_t gpu_total_mib, int32_t arch_ceiling);
+
 // [FIT-SLOTS] the largest context (a multiple of align from n_min on, in at most five fits) whose KV cache stays on the card. n_had: the
 // context of a fit that lacks over_had > 0 bytes; over(n): bytes the card lacks at n, <= 0: left over, INT64_MAX: no fit. 0 = none
 uint32_t common_fit_slots_ctx(uint32_t n_had, int64_t over_had, uint32_t n_min, uint32_t align, const std::function<int64_t(uint32_t)> & over);
