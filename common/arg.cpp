@@ -1501,6 +1501,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             params.card_preset_plain_start = true;
         }
     }
+    // A small-card preset that keeps experts in host memory reads slower in total with several slots than one
+    // request after another (measured on 8, 10 and 12 GB): say so at such a start, whatever settings it takes.
+    // The rule reads the model file first and counts the cards only for an architecture it has a preset for
+    if (params.n_parallel > 1 && ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.model.path.empty()) {
+        std::string why;
+        const std::string name = common_card_preset_small_moe(params.model.path, why);
+        bool host_experts = false;
+        for (const auto & kv : name.empty() ? decltype(common_card_preset::options)() : common_card_preset_get(name).options) {
+            host_experts = host_experts || kv.first == "--cpu-moe" || kv.first == "--n-cpu-moe";
+        }
+        if (host_experts) {
+            LOG_WRN("experts in host memory on this card: one request at a time is faster in total than several at once: -np 1 (requests wait in line)\n");
+        }
+    }
     auto finish = [&]() {
     const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");
     params.speculative.draft.p_min_cli = p_min_opt != arg_to_options.end() && explicit_options.count(p_min_opt->second.first);
