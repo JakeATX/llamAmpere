@@ -4,6 +4,8 @@
 #include "kv-tier-buf.cuh"
 #include "fattn-sjkvarn-wide.cuh"
 #include "../ggml-sjkvarn.h"
+#include "sjkvarn-compact-rule.h"
+#include "ggml-defaults.h"
 
 #include <algorithm>
 #include <atomic>
@@ -953,12 +955,10 @@ static bool sj_kvarn_compact_direct_sel_want(const int dsel_mode, const int64_t 
     return fast_only ? (dsel_mode == 1) : (dsel_mode > 0);
 }
 
-static int sj_kvarn_compact_fast_gather_mode() {
-    static const int m = [] {
-        const char * e = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_FAST_GATHER");
-        return !e || !*e ? 0 : strcmp(e, "2") == 0 ? 2 : atoi(e) != 0 ? 1 : 0;
-    }();
-    return m;
+static int sj_kvarn_compact_fast_gather_mode(const bool q16_shape) {
+    static const char * const env = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_FAST_GATHER");
+    static const bool legacy = ggml_defaults_legacy();
+    return sj_compact_q16_switch(env, q16_shape, legacy);
 }
 
 static bool sj_kvarn_compact_clock_enabled() {
@@ -1258,22 +1258,20 @@ static bool sj_kvarn_compact_eligible(
         const char * value = getenv("GGML_SJKVARN_COMPACT_HEADS4");
         return value && strcmp(value, "1") == 0;
     }();
-    // [Q4_SJKVARN_COMPACT] Opt-in unlock for 16-query-head / 2-KV-head (gqa=8 == ncols2) QSA models (default OFF).
-    static const bool q4_heads16 = [] {
-        const char * value = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT");
-        return value && atoi(value) != 0;
-    }();
+    // [Q4_SJKVARN_COMPACT] 16 query heads / 2 KV heads (gqa=8): on by shape, see sjkvarn-compact-rule.h
+    static const char * const q4_compact_env = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT");
+    static const bool legacy = ggml_defaults_legacy();
+    const bool q4_heads16 = sj_compact_q16_switch(q4_compact_env, true, legacy) != 0;
     // [Q4_SJKVARN_COMPACT_MAX_Q] Maximum query rows (1..8, default 8) routed through compact for 16-head GQA-8 models.
     // Reuses the existing <256, 256, 8, 8> tile instance at 5..8 rows so deep speculative verifies avoid the dense cliff.
     static const int64_t q4_max_q = sj_compact_parse_env_i64("GGML_CUDA_Q4_SJKVARN_COMPACT_MAX_Q", 8, 1, 8);
-    // [Q4_SJKVARN_COMPACT_PACKED] Opt-in direct 1-bit packed mask path (skips mask_expand, 16x less mask scan BW, default OFF).
-    static const bool q4_packed = [] {
-        const char * value = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_PACKED");
-        return value && atoi(value) != 0;
-    }();
+    static const char * const q4_packed_env = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_PACKED");
     const int direct_sel_mode = sj_kvarn_compact_direct_sel_mode();
     mode_out = mode;
     q4_heads16_out = q4_heads16;
+    const bool q16_shape = sj_compact_q16_shape(dst->src[0]->ne[2], dst->src[1]->ne[2]);
+    // unset, the packed mask path follows the shape too; other head counts keep it off unless the variable asks
+    const bool q4_packed = sj_compact_q16_switch(q4_packed_env, q16_shape, legacy) != 0;
     if (mode == 0) {
         return false;
     }
@@ -1307,7 +1305,7 @@ static bool sj_kvarn_compact_eligible(
     const int cc = ggml_cuda_info().devices[device].cc;
     float max_bias;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(max_bias));
-    const bool is_q4_gqa8 = q4_heads16 && Q->ne[2] == 16 && K->ne[2] == 2;
+    const bool is_q4_gqa8 = q4_heads16 && q16_shape;
     const bool heads_ok = (Q->ne[2] == 24 && (K->ne[2] == 2 || (heads4 && K->ne[2] == 4))) || is_q4_gqa8;
     const int64_t max_q = is_q4_gqa8 ? q4_max_q : 5;
     // rot_unfused (fattn.cu:5406) always strips SJ_KVARN_ROT before dispatch for 4-cell QSA CLOCK (direct_supported
@@ -1461,7 +1459,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     const int64_t bound = ggml_get_op_params_i32(dst, 4);
     const int64_t positions = ggml_get_op_params_i32(dst, 6);
     const int direct_sel_mode  = sj_kvarn_compact_direct_sel_mode();
-    const int fast_gather_mode = sj_kvarn_compact_fast_gather_mode();
+    const bool q16_shape = sj_compact_q16_shape(Q->ne[2], K->ne[2]);
+    const int fast_gather_mode = sj_kvarn_compact_fast_gather_mode(q16_shape);
     const bool use_direct_sel  = packed_mask &&
             sj_kvarn_compact_direct_sel_want(direct_sel_mode, positions, /*fast_only=*/false) &&
             sj_kvarn_compact_direct_sel_rows_ok(ctx.device, dst, ctx.stream());
@@ -1591,13 +1590,9 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
         }
     }
     if (fast_gather_mode > 0 && fast_gather_aligned) {
-        static const int coal_mode = [] {
-            const char * e = getenv("GGML_CUDA_Q4_SJKVARN_GATHER_COAL");
-            if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
-                return 0;
-            }
-            return strcmp(e, "2") == 0 ? 2 : 1;
-        }();
+        static const char * const coal_env = getenv("GGML_CUDA_Q4_SJKVARN_GATHER_COAL");
+        static const bool coal_legacy = ggml_defaults_legacy();
+        const int coal_mode = sj_compact_q16_switch(coal_env, q16_shape, coal_legacy);
         const bool use_coal = coal_mode > 0 && (((uintptr_t) kv.ptr & 15u) == 0u);
         if (use_coal) {
             fattn_sj_compact_gather_fast<true><<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
