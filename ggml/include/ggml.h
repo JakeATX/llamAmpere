@@ -421,7 +421,10 @@ extern "C" {
         GGML_TYPE_PRQ1     = 163,
         GGML_TYPE_PRQ3     = 164,
         GGML_TYPE_PRQ3_G16 = 165,
-        GGML_TYPE_COUNT        = 166,
+        // FITQ 2.0 (ggml/src/ggml-fitq.h): self-describing blobs, ne = {K, N, n_experts, units of 256 bytes}
+        GGML_TYPE_FITQ      = 166, // matrix (MUL_MAT / MUL_MAT_ID)
+        GGML_TYPE_FITQ_ROWS = 167, // row lookup table (GET_ROWS)
+        GGML_TYPE_COUNT        = 168,
     };
 
     // [TAG_GGML_PREC]
@@ -892,6 +895,10 @@ extern "C" {
     // (row-major, y[col*K + k]); the rows stay in the trellis domain (suh/svh and both Hadamards not applied)
     GGML_API void    ggml_exl3_dequantize_row_group(const void * data, int64_t K, int64_t N, int bits, int64_t g, float * y);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+
+    static inline bool ggml_type_is_fitq(enum ggml_type type) {
+        return type == GGML_TYPE_FITQ || type == GGML_TYPE_FITQ_ROWS;
+    }
 
     static inline bool ggml_type_is_prq(enum ggml_type type) {
         return type >= GGML_TYPE_PRQ2 && type <= GGML_TYPE_PRQ3_G16;

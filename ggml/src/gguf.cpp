@@ -541,7 +541,12 @@ static bool gguf_check_tensor_type_set_nb(struct ggml_tensor & info, bool local_
 
     // check that the size of the tensor in bytes is representable
     const size_t row_bytes = ggml_row_size(info.type, info.ne[0]);
-    const int64_t n_rows   = info.ne[1] * info.ne[2] * info.ne[3];
+    // FITQ blobs: the data size is ne[3]*256 whatever the other dimensions are
+    const int64_t n_rows   = ggml_type_is_fitq(info.type) ? info.ne[3] : info.ne[1] * info.ne[2] * info.ne[3];
+    if (ggml_type_is_fitq(info.type) && (uint64_t) n_rows > SIZE_MAX / 256) {
+        GGML_LOG_ERROR("%s: tensor '%s' has a size in bytes > %zu\n", __func__, info.name, SIZE_MAX);
+        return false;
+    }
     if (n_rows > 0 && row_bytes > 0 && (uint64_t) n_rows > SIZE_MAX / row_bytes) {
         GGML_LOG_ERROR("%s: tensor '%s' with shape (%" PRIi64 ", %" PRIi64 ", %" PRIi64 ", %" PRIi64 ") has a size in bytes > %zu\n",
             __func__, info.name, info.ne[0], info.ne[1], info.ne[2], info.ne[3], SIZE_MAX);
