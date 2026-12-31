@@ -349,6 +349,18 @@ static std::string steady(const std::string & out) {
     return std::regex_replace(out, vary, "$1");
 }
 
+// the first line in which two starts differ, for the message
+static std::string first_change(const std::string & a, const std::string & b) {
+    std::istringstream x(steady(a)), y(steady(b));
+    std::string        l, m;
+    while (true) {
+        const bool more_x = bool(std::getline(x, l)), more_y = bool(std::getline(y, m));
+        if (!more_x || !more_y || l != m) {
+            return "\n     one:   " + (more_x ? l : "(end)") + "\n     other: " + (more_y ? m : "(end)");
+        }
+    }
+}
+
 // (4) out = the start without the switch, kept = the same with it
 static void check_dense(test_case & c, const std::string & kept, int mode) {
     const auto layers = [](const std::string & out, int & n_cpu, int & host_cache, int & sj) {
@@ -364,7 +376,7 @@ static void check_dense(test_case & c, const std::string & kept, int mode) {
     c.note = string_format("%d layers off the card, with the switch %d%s", cpu0, cpu1, host1 ? " and the cache in system memory" : sj1 ? ", 4-bit cache on the card" : "");
     if (cpu0 == 0) {
         if (steady(c.out) != steady(kept)) {
-            c.error = "all layers fit without the switch, but the start is another one with it";
+            c.error = "all layers fit without the switch, but the start is another one with it" + first_change(c.out, kept);
         }
         return;
     }
@@ -419,7 +431,7 @@ static void check_cache_ctx(test_case & c, const std::string & off) {
         }
     } else if (c.kind == "same") {
         if (steady(c.out) != steady(off)) {
-            c.error = "another start than with the switch";
+            c.error = "another start than with the switch" + first_change(c.out, off);
         }
     } else if (c.kind == "cpu-moe") { // the user's own list survives the refits
         if (on.whole != on.layers || on.host == 0) {
