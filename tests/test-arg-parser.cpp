@@ -265,6 +265,76 @@ static void test_fit_users_decision() {
     assert(common_fit_load_refusal(false, 4, errors) != nullptr);
 }
 
+// The fixed small-card contexts go by the shape of a file (experts, K and V widths, window pattern), never by its architecture name
+static common_gguf_info test_floor_shape(const std::string & arch, uint32_t n_expert, uint32_t n_layer, uint32_t kv_width, int64_t other_mib) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("floor-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    ggml_init_params ip = { 1024*1024, nullptr, /*no_alloc=*/ true };
+    ggml_context * meta = ggml_init(ip);
+    gguf_context * ctx  = gguf_init_empty();
+    gguf_set_val_str(ctx, "general.architecture", arch.c_str());
+    gguf_set_val_u32(ctx, (arch + ".context_length").c_str(), 1048576);
+    gguf_set_val_u32(ctx, (arch + ".block_count").c_str(), n_layer);
+    gguf_set_val_u32(ctx, (arch + ".attention.sliding_window").c_str(), 1024);
+    const bool window[6] = { true, true, true, true, true, false };
+    std::vector<int8_t> pattern;
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        pattern.push_back(window[i % 6]);
+    }
+    gguf_set_arr_data(ctx, (arch + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, pattern.data(), pattern.size());
+    if (n_expert > 0) {
+        gguf_set_val_u32(ctx, (arch + ".expert_count").c_str(), n_expert);
+    }
+    const auto add = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(meta, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(ctx, t);
+    };
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        const std::string blk = "blk." + std::to_string(i) + ".";
+        add(blk + "attn_k.weight", 2048, kv_width);
+        add(blk + "attn_v.weight", 2048, kv_width);
+        add(blk + (n_expert > 0 ? "ffn_up_exps.weight" : "ffn_up.weight"), 2048, 4096);
+    }
+    // a recurrent layer: fused projections that keep nothing per token
+    add("blk." + std::to_string(n_layer) + ".attn_qkv.weight", 2048, 8192);
+    add("blk." + std::to_string(n_layer) + ".ssm_conv1d.weight", 4, 4);
+    add("output.weight", 2048, other_mib * 128); // 2048 floats x 128 rows = 1 MiB
+    assert(gguf_write_to_file(ctx, path.c_str(), true));
+    gguf_free(ctx);
+    ggml_free(meta);
+    const common_gguf_info info = common_get_gguf_info(path);
+    std::filesystem::remove(path);
+    return info;
+}
+
+static void test_fit_ctx_floor() {
+    const common_gguf_info listed = test_floor_shape("inkling2",   128, 24, 1024, 512);
+    const common_gguf_info unseen = test_floor_shape("newmoe2027", 128, 24, 1024, 512);
+    assert(unseen.has_expert_tensors && unseen.kv_values == 4 * 2048 && unseen.card_bytes == listed.card_bytes);
+    for (const common_gguf_info & m : { listed, unseen }) {
+        assert(common_fit_ctx_floor(m, true, 8192,  1) == 204800);
+        assert(common_fit_ctx_floor(m, true, 10240, 4) >= 250000);
+        assert(common_fit_ctx_floor(m, true, 12288, 1) >= 250000);
+        assert(common_fit_ctx_floor(m, true, 16384, 1) == 32768);
+        assert(common_fit_ctx_floor(m, true, 24576, 1) == 32768);
+        assert(common_fit_ctx_floor(m, true, 0,     1) == 32768);  // no GPU found
+    }
+    // dense: layers would have to leave the card
+    assert(common_fit_ctx_floor(test_floor_shape("newdense", 0, 24, 1024, 512), true, 8192, 1) == 32768);
+    // experts, but the other weights or the cache do not fit beside the long context
+    assert(common_fit_ctx_floor(test_floor_shape("newmoe2027", 128, 24, 1024, 6144), true, 8192, 1) == 32768);
+    const common_gguf_info wide = test_floor_shape("newmoe2027", 128, 48, 8192, 512);
+    assert(common_fit_ctx_floor(wide, true, 12288, 1) == 32768);
+    // an F16 cache is over three times the size
+    assert(common_fit_ctx_floor(test_floor_shape("newmoe2027", 128, 48, 1024, 2048), false, 8192, 1) == 32768);
+    common_gguf_info small = unseen;
+    small.n_ctx_train = 8192;
+    assert(common_fit_ctx_floor(small, true, 8192, 1) == 8192);    // trained for less
+    small.n_ctx_train = 131072;
+    assert(common_fit_ctx_floor(small, true, 8192, 1) == 131072);
+    assert(common_fit_ctx_floor(common_gguf_info{}, true, 8192, 3) == 33024); // a multiple of 256 a user, never below
+}
+
 static void test_sjkvarn_unfit() {
     const std::string path = (std::filesystem::temp_directory_path() / ("sjfit-" + std::to_string(std::random_device{}()) + ".gguf")).string();
     const auto reason = [&](const std::string & arch, uint32_t k, uint32_t n_kv, const std::vector<std::pair<std::string, uint32_t>> & extra) {
@@ -337,14 +407,7 @@ static void test_sjkvarn_unfit() {
     }
     assert(llama_moe_cache_get_auto_keep_free() == 123);
     llama_moe_cache_set_auto_keep_free(0);
-    assert(common_fit_ctx_floor("qwen2",    8192,  131072,  1) == 32768);
-    assert(common_fit_ctx_floor("qwen2",    8192,  8192,    1) == 8192);   // trained for less
-    assert(common_fit_ctx_floor("qwen2",    8192,  131072,  3) == 33024);  // a multiple of 256 a user, never below
-    assert(common_fit_ctx_floor("inkling2", 8192,  1048576, 1) == 204800); // the small-card floors
-    assert(common_fit_ctx_floor("qwen4exp", 10240, 1048576, 4) >= 250000);
-    assert(common_fit_ctx_floor("qwen4exp", 12288, 1048576, 1) >= 250000);
-    assert(common_fit_ctx_floor("qwen4exp", 24576, 1048576, 1) == 32768);
-    assert(common_fit_ctx_floor("qwen4exp", 0,     1048576, 1) == 32768);  // no GPU found
+    test_fit_ctx_floor();
 }
 
 #ifdef __linux__

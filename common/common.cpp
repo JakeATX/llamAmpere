@@ -42,6 +42,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1494,15 +1495,67 @@ int common_fit_keep_ctx_mode(const char * env, bool defaults_legacy) {
     return defaults_legacy ? 0 : 3;
 }
 
-uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots) {
-    uint32_t n = 32768;
-    if (arch == "inkling2" || arch == "inkling2_loop" || arch == "qwen4exp") {
-        // their experts leave the card, never the context: 200K on the 8 GB class, 250K on 10 and 12 GB (classes as in --preset auto)
-        n = gpu_total_mib == 0 || gpu_total_mib >= 15616 ? n : gpu_total_mib < 9472 ? 204800 : 250112;
-    }
+uint32_t common_fit_ctx_floor(const common_gguf_info & info, bool kv_4bit, size_t gpu_total_mib, uint32_t n_slots) {
     const uint32_t step = 256 * std::max<uint32_t>(1, n_slots);
-    n = (n + step - 1) / step * step;
-    return n_ctx_train > 0 && n > n_ctx_train ? std::max<uint32_t>(1, n_ctx_train / step) * step : n;
+    const auto whole = [&](uint32_t n) {
+        n = (n + step - 1) / step * step;
+        return info.n_ctx_train > 0 && n > info.n_ctx_train ? std::max<uint32_t>(1, info.n_ctx_train / step) * step : n;
+    };
+    // 200K on the 8 GB class, 250K on 10 and 12 GB (classes as in --preset auto), only where experts leave the card, never the context.
+    // A dense model would have to move layers to the CPU for it.
+    if (gpu_total_mib > 0 && gpu_total_mib < 15616 && info.n_expert > 0 && info.has_expert_tensors && info.kv_values > 0) {
+        const uint32_t n = whole(gpu_total_mib < 9472 ? 204800 : 250112);
+        // 4/4: 4 bits and about half a bit of scales a value. 2 GiB: the margin and the smallest useful expert cache
+        const uint64_t kv = info.kv_values * n * (kv_4bit ? 9 : 32) / 16;
+        if (info.card_bytes + kv + (uint64_t(2) << 30) <= (uint64_t(gpu_total_mib) << 20)) {
+            return n;
+        }
+    }
+    return whole(32768);
+}
+
+// the shapes common_fit_ctx_floor needs
+static void common_gguf_floor_shape(const gguf_context * ctx, const std::string & arch, common_gguf_info & info) {
+    // layers with a sliding window keep a fixed number of tokens
+    const int64_t   pat_id = gguf_find_key(ctx, (arch + ".attention.sliding_window_pattern").c_str());
+    const int8_t  * window = nullptr;
+    size_t          n_pat  = 0;
+    if (info.n_swa > 0 && pat_id >= 0 && gguf_get_kv_type(ctx, pat_id) == GGUF_TYPE_ARRAY && gguf_get_arr_type(ctx, pat_id) == GGUF_TYPE_BOOL) {
+        window = static_cast<const int8_t *>(gguf_get_arr_data(ctx, pat_id));
+        n_pat  = gguf_get_arr_n(ctx, pat_id);
+    }
+    std::map<int, uint64_t> fused; // attn_qkv by layer
+    std::set<int>           recurrent;
+    for (int64_t i = 0; i < gguf_get_n_tensors(ctx); ++i) {
+        const std::string name = gguf_get_tensor_name(ctx, i);
+        if (name.find("_exps.") != std::string::npos) {
+            info.has_expert_tensors = true;
+            continue;
+        }
+        if (name.rfind("token_embd", 0) == 0 || name.rfind("per_layer_token_embd", 0) == 0) {
+            continue;
+        }
+        info.card_bytes += gguf_get_tensor_size(ctx, i);
+        int layer = -1;
+        char part[32] = {};
+        if (sscanf(name.c_str(), "blk.%d.%31s", &layer, part) != 2 || layer < 0 || ((size_t) layer < n_pat && window[layer])) {
+            continue;
+        }
+        // the width of the K and V projections is what a token takes in the cache. A recurrent layer keeps none: its projections are
+        // not attention ones, even where one of them is named attn_qkv
+        if (strncmp(part, "ssm_", 4) == 0) {
+            recurrent.insert(layer);
+        }
+        const uint64_t width = gguf_get_tensor_ne(ctx, i)[1];
+        if (strcmp(part, "attn_k.weight") == 0 || strcmp(part, "attn_v.weight") == 0) {
+            info.kv_values += width;
+        } else if (strcmp(part, "attn_qkv.weight") == 0) {
+            fused[layer] += width * 2 / 3; // at most
+        }
+    }
+    for (const auto & f : fused) {
+        info.kv_values += recurrent.count(f.first) ? 0 : f.second;
+    }
 }
 
 common_gguf_info common_get_gguf_info(const std::string & fname) {
@@ -1618,6 +1671,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+    common_gguf_floor_shape(gguf_ctx.get(), arch, info);
 
     return info;
 }
@@ -4881,7 +4935,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     bool sj_on_gpu = common_get_env("LLAMA_SJKV_ON_GPU") == "1" && common_gpu_count(params) == 1;
     if (keep_all == 3 && params.sj_kvarn_default && common_gpu_count(params) == 1) {
         const auto     info  = common_get_gguf_info(params.model.path);
-        const uint32_t floor = ctx_asked ? 0 : common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, std::max<uint32_t>(1, cparams.n_seq_max));
+        const uint32_t floor = ctx_asked ? 0 : common_fit_ctx_floor(info,
+                params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4, common_min_gpu_total(params) >> 20, cparams.n_seq_max);
         if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && (ctx_asked || cparams.n_ctx < floor)) {
             const common_params settled = params;
             const uint32_t      ctx_was = cparams.n_ctx;
@@ -4932,7 +4987,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     if (keep_mode > 0 && !sj_on_gpu) {
         const auto     info    = common_get_gguf_info(params.model.path);
         const uint32_t n_slots = std::max<uint32_t>(1, cparams.n_seq_max);
-        const uint32_t floor   = common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, n_slots);
+        // this step fits with f16_cache: a cache that is SJ-KVaRN by default only becomes F16
+        const bool     kv_4bit = !params.sj_kvarn_default && params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4;
+        const uint32_t floor   = common_fit_ctx_floor(info, kv_4bit, common_min_gpu_total(params) >> 20, n_slots);
         if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && cparams.n_ctx < floor) {
             const common_params settled = params;
             const uint32_t      ctx_was = cparams.n_ctx;

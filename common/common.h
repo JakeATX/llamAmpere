@@ -1575,6 +1575,10 @@ struct common_gguf_info {
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec          = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                               // general.architecture, empty if unknown
+    // from the tensor shapes of this file (first part of a split one), for common_fit_ctx_floor
+    bool                 has_expert_tensors  = false;                        // *_exps.* weights, which can stay in host memory
+    uint64_t             card_bytes          = 0;                            // all other weights but the input embeddings
+    uint64_t             kv_values           = 0;                            // K + V values per token, over the layers that keep every token
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1589,8 +1593,9 @@ size_t common_fit_work_bytes(uint32_t n_ubatch, uint32_t n_users);
 // LLAMA_FIT_KEEP_CTX (0 to 3, see common_init_result): unset = 3, with LLAMA_DEFAULTS=legacy 0
 int common_fit_keep_ctx_mode(const char * env, bool defaults_legacy);
 // [FIT-ORDER] the context below which the fit moves the cache or layers instead (all users together, a multiple of 256 a user): 32,768 tokens
-// or what the model was trained for; the small-card floor for the models that have one. gpu_total_mib: the smallest GPU in use, 0 = unknown
-uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots);
+// or what the model was trained for; the small-card floor where the experts can give way: the model has experts, and what stays on the card
+// (the other weights and that many tokens of KV cache, 4/4 or F16) leaves 2 GiB of the smallest GPU in use free. gpu_total_mib: 0 = unknown
+uint32_t common_fit_ctx_floor(const common_gguf_info & info, bool kv_4bit, size_t gpu_total_mib, uint32_t n_slots);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
