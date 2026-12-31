@@ -298,6 +298,12 @@ static void check_damage(const std::string & dir, const std::string & tmp) {
         f.write(h.data(), (std::streamsize) len);
     }
     check(open_throws(tmp), "damage: data offsets past the end are accepted");
+    fresh();
+    {
+        std::ofstream f(tmp + "/fitq_manifest.json", std::ios::binary | std::ios::trunc);
+        f << "{\"a\":" << std::string(100000, '[') << std::string(100000, ']') << "}";
+    }
+    check(open_throws(tmp), "damage: deeply nested manifest is accepted");
     fs::remove_all(tmp);
 
     const size_t table = ggml_fitq_table_bytes(1);
@@ -343,6 +349,16 @@ static void check_damage(const std::string & dir, const std::string & tmp) {
         ggml_fitq_table_set(v.data(), 0, table);
         ggml_fitq_record_init(v.data() + table, GGML_FITQ_PACKED, 0, 32, 32, 1.0f, 1, rot, 128);
         check(size != 0 && refused(v, 32, 32, 1), "damage: output rotation " + std::to_string(rot));
+    }
+    {
+        const auto * h = ggml_fitq_record(good.data(), 0);
+        std::vector<float> x(K, 1.0f), y(N);
+        std::vector<char> work(ggml_fitq_mul_work_size(h, 1));
+        x[0] = NAN;
+        if (h->rot_in > 1) {
+            ggml_fitq_record_mul(h, x.data(), 1, K, y.data(), N, 0, ggml_fitq_mul_blocks(h), work.data());
+            check(std::isnan(y[0]), "damage: a NaN activation is hidden");
+        }
     }
     check(ggml_fitq_check(good.data(), good.size(), K, N, 1, 1) != nullptr, "damage: matrix accepted as a row table");
 }

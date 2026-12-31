@@ -503,18 +503,20 @@ void ggml_fitq_record_mul(const struct ggml_fitq_hdr * h, const float * x, int64
         }
         for (size_t j = 0; j < n_a8; j++) {
             float amax = 1e-8f;
+            int finite = 1; // a NaN or Inf activation must reach the output, not be turned into a number
             for (size_t i = j*la; i < (j + 1)*la; i++) {
                 amax = fmaxf(amax, fabsf((float) tmp[i]));
+                finite &= isfinite((float) tmp[i]) != 0;
             }
             const float inv = 127.0f/amax;
             double sum = 0.0;
             for (size_t i = j*la; i < (j + 1)*la; i++) {
-                float v = nearbyintf((float) tmp[i]*inv);
+                float v = finite ? nearbyintf((float) tmp[i]*inv) : 0.0f;
                 v = v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v;
                 am[i] = v;
                 sum += v;
             }
-            scale[(size_t) m*n_a8 + j] = (double) (amax/127.0f);
+            scale[(size_t) m*n_a8 + j] = finite ? (double) (amax/127.0f) : (double) NAN;
             asum[(size_t) m*n_a8 + j]  = sum;
         }
     }

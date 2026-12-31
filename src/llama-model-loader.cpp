@@ -2925,7 +2925,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             tensor_source->bind(tn.str());
             size_data  += ggml_nbytes(ret);
             n_bytes    += ggml_nbytes(ret);
-            n_elements += ggml_nelements(ret);
+            // ne[3] of a FITQ blob counts 256-byte units, not weights
+            n_elements += fitq_blob ? ret->ne[0]*ret->ne[1]*ret->ne[2] : ggml_nelements(ret);
             n_created++;
         }
         return ret;
