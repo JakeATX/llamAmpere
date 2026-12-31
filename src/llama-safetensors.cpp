@@ -1885,6 +1885,7 @@ void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_
             if (n*(bits/8) != part.size) {
                 throw std::runtime_error("FITQ: " + name + ": shape does not match the data size");
             }
+            reader->parts(name); // checks the digest: these tensors are read straight from the file
         } else if (kind == "exact" && !record.contains("block_float")) {
             const std::string part = record.at("parts").at("data").get<std::string>();
             const llama_safetensors_tensor * source = find(part);

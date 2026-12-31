@@ -456,11 +456,17 @@ const llama_lsa_config & llama_lsa_cfg() {
 
 void llama_lsa_drop_map() {
     llama_lsa_config & c = llama_lsa_cfg_mutable();
+    c.dropped_map = c.map_path;
     c.mode = llama_lsa_config::OFF;
     c.adapt = false;
     c.j3 = c.j3_auto = c.j3_lead = c.j3_xlayer = false;
     c.multi = c.multi_batch = false;
     c.multi_reuse = 0;
+}
+
+const char * llama_lsa_dropped_map() {
+    const llama_lsa_config & c = llama_lsa_cfg();
+    return c.dropped_map.empty() ? nullptr : c.dropped_map.c_str();
 }
 
 static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {

@@ -405,6 +405,9 @@ LLAMA_API float llama_mtp_get_confidence(struct llama_context * ctx, int32_t idx
 LLAMA_API void   llama_kv_tier_set_compute(size_t bytes);
 // device memory an automatically sized MoE cache must leave free (the fit's measured compute buffer + margin), 0 = no limit
 LLAMA_API void   llama_moe_cache_set_auto_keep_free(size_t bytes);
+
+// the sparse-attention map that a card preset chose and a model load dropped, nullptr if none
+LLAMA_API const char * llama_lsa_dropped_map();
 LLAMA_API size_t llama_moe_cache_get_auto_keep_free(void);
 // (ONEKEEP) --fit-target as the user gave it, in MiB (0 = the default): the expert cache never keeps less than it free
 LLAMA_API void   llama_moe_cache_set_keep_target(size_t mib);

@@ -1274,6 +1274,7 @@ llama_model_loader::llama_model_loader(
             llama_gguf_check_type_ids(ctx_gguf.get());
 
             if (const char * error = llama_ait_format_error(ctx_gguf.get())) { throw std::runtime_error(error); }
+            llama_gguf_refuse_fitq(ctx_gguf.get(), fname_split);
 
             bool allow_override_tensor = false;
             if (idx < n_backbone) {

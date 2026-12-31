@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -85,7 +86,243 @@ bool pow2(int64_t x) {
     return x > 0 && (x & (x - 1)) == 0;
 }
 
+// a double as the writers of the digests print it: shortest digits that read back to the same value,
+// fixed notation for exponents -4..15, at least one decimal
+std::string canonical_float(double v) {
+    char buf[40];
+    for (int p = 0; p <= 16; p++) {
+        snprintf(buf, sizeof(buf), "%.*e", p, v);
+        if (std::strtod(buf, nullptr) == v) {
+            break;
+        }
+    }
+    std::string digits;
+    const char * c = buf;
+    for (; *c && *c != 'e'; c++) {
+        if (*c >= '0' && *c <= '9') {
+            digits += *c;
+        }
+    }
+    const int e = *c ? std::atoi(c + 1) : 0;
+    while (digits.size() > 1 && digits.back() == '0') {
+        digits.pop_back();
+    }
+    std::string out = std::signbit(v) ? "-" : "";
+    if (e >= 16 || e < -4) {
+        out += digits.substr(0, 1) + (digits.size() > 1 ? "." + digits.substr(1) : std::string());
+        snprintf(buf, sizeof(buf), "e%+03d", e);
+        return out + buf;
+    }
+    if (e < 0) {
+        return out + "0." + std::string((size_t) (-e - 1), '0') + digits;
+    }
+    if ((size_t) e + 1 >= digits.size()) {
+        return out + digits + std::string((size_t) e + 1 - digits.size(), '0') + ".0";
+    }
+    return out + digits.substr(0, (size_t) e + 1) + "." + digits.substr((size_t) e + 1);
+}
+
+// canonical JSON: sorted keys, no spaces, ASCII only
+void hash_canonical(const json & j, llama_sha256 & h) {
+    auto put = [&](const std::string & s) { h.update(s.data(), s.size()); };
+    if (j.is_object()) {
+        const char * sep = "{";
+        for (const auto & item : j.items()) {
+            put(sep + json(item.key()).dump(-1, ' ', true) + ":");
+            hash_canonical(item.value(), h);
+            sep = ",";
+        }
+        put(j.empty() ? "{}" : "}");
+    } else if (j.is_array()) {
+        const char * sep = "[";
+        for (const auto & v : j) {
+            put(sep);
+            hash_canonical(v, h);
+            sep = ",";
+        }
+        put(j.empty() ? "[]" : "]");
+    } else {
+        put(j.is_number_float() ? canonical_float(j.get<double>()) : j.dump(-1, ' ', true));
+    }
+}
+
+// the 1.0 meta.weights_sha256: the digest table and the records as the file holds them
+std::string weights_digest_v1(const json & digests, const json & records, bool without_vision) {
+    llama_sha256 h;
+    auto put = [&](const std::string & s) { h.update(s.data(), s.size()); };
+    auto table = [&](const json & t, const char * open) {
+        const char * sep = "";
+        put(open);
+        for (const auto & item : t.items()) {
+            const auto r = records.find(item.key());
+            if (without_vision && r != records.end() && r->value("role", "") == "vision") {
+                continue;
+            }
+            put(sep + json(item.key()).dump(-1, ' ', true) + ":");
+            hash_canonical(item.value(), h);
+            sep = ",";
+        }
+        put("}");
+    };
+    table(digests, "{\"tensor_sha256\":{");
+    table(records, ",\"tensors\":{");
+    put("}");
+    return hex(h.finish());
+}
+
+// header entries that change how the data must be read; anything but the one supported value stops the load
+void check_v1_layout(const json & j, const std::string & where) {
+    auto set = [&](const char * key) { return j.contains(key) && !j.at(key).is_null(); };
+    if (set("tile_order") && j.at("tile_order") != "output_major") {
+        fail(where + ": tile order " + j.at("tile_order").dump() + " is not supported in a 1.0 file (only output_major)");
+    }
+    for (const char * key : { "a8_block_size", "a8_block", "activation_block" }) {
+        if (set(key) && j.at(key) != 0) {
+            fail(where + ": activation blocks (" + key + ") are not supported in a 1.0 file");
+        }
+    }
+    if (set("shard") && j.at("shard") != 0) {
+        fail(where + ": sharded FITQ 1.0 models are not supported");
+    }
+    if (set("shards") && (!j.at("shards").is_array() || j.at("shards").size() > 1)) {
+        fail(where + ": sharded FITQ 1.0 models are not supported");
+    }
+}
+
+void check_v1_meta(const json & meta) {
+    check_v1_layout(meta, "meta");
+    if (meta.contains("required_features") && !meta.at("required_features").is_null() && !meta.at("required_features").empty()) {
+        fail("the model requires features which this build does not implement: " + meta.at("required_features").dump());
+    }
+    for (const char * key : { "partial", "trim" }) {
+        if (meta.contains(key) && !meta.at(key).is_null()) {
+            fail(std::string("partial or trimmed files (meta.") + key + ") are not complete models");
+        }
+    }
+    if (meta.contains("snapshot") && meta.at("snapshot") != "1.0") {
+        fail("unsupported snapshot " + meta.at("snapshot").dump() + " in a 1.0 file");
+    }
+    if (meta.contains("activation_route") && meta.at("activation_route") != "a8") {
+        fail("unsupported activation route " + meta.at("activation_route").dump());
+    }
+}
+
+// kind, code, parts and their sizes of one 1.0 record: everything that can be checked without the data
+void check_v1_record(const std::string & name, const json & r) {
+    check_v1_layout(r, name);
+    const std::string kind = r.at("kind").get<std::string>();
+    const bool linear = kind == "packed" || kind == "plain8";
+    const bool coded  = kind == "packed" || kind == "packedrow";
+    if (!linear && kind != "int8row" && kind != "packedrow" && kind != "exact" && kind != "signs") {
+        fail(name + ": unknown storage kind '" + kind + "'");
+    }
+    if (r.contains("block_float")) {
+        fail(name + ": block_float is not supported in a 1.0 file");
+    }
+    if (r.contains("s_row_dtype") && r.at("s_row_dtype") != "fp16") {
+        fail(name + ": row scales of type " + r.at("s_row_dtype").dump() + " are not supported in a 1.0 file");
+    }
+
+    int code = -1;
+    if (coded) {
+        const std::string s = r.at("code").get<std::string>();
+        code = s.empty() || s[0] != 't' ? -1 : ggml_fitq_code_by_name(s.c_str());
+        if (code < 0) {
+            fail(name + ": unsupported 1.0 code '" + s + "'");
+        }
+        // the record states the constants of its code; in 1.0 "kS" counts the fine bits too
+        const ggml_fitq_code * c = ggml_fitq_code_get(code);
+        const std::pair<const char *, double> own[] = {
+            { "L", (double) c->L }, { "V", (double) c->V }, { "kS", (double) (c->kS + c->V*c->f_bits) }, { "centre", (double) c->centre } };
+        for (const auto & [key, value] : own) {
+            if (r.contains(key) && r.at(key) != value) {
+                fail(name + ": code " + s + " with " + key + " = " + r.at(key).dump() +
+                     " is not the code this build implements");
+            }
+        }
+    }
+
+    const auto shape = r.at("shape").get<std::vector<int64_t>>();
+    uint64_t numel = 1;
+    for (int64_t d : shape) {
+        if (d < 0 || d > INT32_MAX || (d && numel > (1ull << 48)/(uint64_t) d)) {
+            fail(name + ": bad shape");
+        }
+        numel *= (uint64_t) d;
+    }
+
+    const int rot_in  = linear ? r.value("rot_in", 1)  : 1;
+    const int rot_out = linear ? r.value("rot_out", 1) : 1;
+    if (linear) {
+        const bool signs = r.contains("sign_in") && !r.at("sign_in").is_null();
+        if (signs != (rot_in > 1)) {
+            fail(name + (signs ? ": sign_in without rotation" : ": rotation without sign_in"));
+        }
+    } else if (r.value("rot_in", 1) != 1 || r.value("rot_out", 1) != 1 || (r.contains("sign_in") && !r.at("sign_in").is_null())) {
+        fail(name + ": rotation is not supported for kind " + kind);
+    }
+
+    std::map<std::string, uint64_t> want;
+    if (kind == "signs") {
+        const int64_t n = r.contains("n") ? r.at("n").get<int64_t>() : shape.at(0);
+        if (n <= 0 || n > INT32_MAX) {
+            fail(name + ": bad sign count");
+        }
+        want["bits"] = (uint64_t) (n + 31)/32*4;
+    } else if (kind == "exact") {
+        want["data"] = numel*dtype_size(r.at("dtype").get<std::string>());
+    } else {
+        if (shape.size() != 2 || shape[0] == 0 || shape[1] == 0) {
+            fail(name + ": not a matrix");
+        }
+        const uint64_t N = (uint64_t) shape[0], K = (uint64_t) shape[1];
+        if (kind == "packed") {
+            if (N % 16 || K % 16) {
+                fail(name + ": shape is not a whole number of tiles");
+            }
+            want["streams"] = (N/16)*(K/16)*ggml_fitq_code_get(code)->W*4;
+        } else if (kind == "packedrow") {
+            const int words = ggml_fitq_row_words(code, (int) K);
+            if (!words) {
+                fail(name + ": unsupported row length for its code");
+            }
+            want["streams"] = N*(uint64_t) words*4;
+        } else {
+            want["u8"] = N*K;
+        }
+        want[linear ? "s_row" : "scale"] = N*2;
+        if (rot_out > 1) {
+            want["out_signs"] = (N + 31)/32*4;
+        }
+    }
+    const json & parts = r.at("parts");
+    for (const auto & p : parts.items()) {
+        if (!want.count(p.key())) {
+            fail(name + ": unsupported part '" + p.key() + "' for kind " + kind +
+                 (p.key() == "out_signs" ? " without output rotation" : ""));
+        }
+    }
+    for (const auto & [what, size] : want) {
+        if (!parts.contains(what)) {
+            fail(name + ": part " + what + " is missing");
+        }
+        if (parts.at(what).get<std::vector<uint64_t>>().at(1) != size) {
+            fail(name + ": wrong size of " + what);
+        }
+    }
+}
+
+thread_local std::string named_file;
+
 } // namespace
+
+llama_fitq_named_file::llama_fitq_named_file(const std::string & path) : previous(named_file) {
+    named_file = std::filesystem::u8path(path).extension() == ".fitq" ? path : std::string();
+}
+
+llama_fitq_named_file::~llama_fitq_named_file() {
+    named_file = previous;
+}
 
 std::string llama_fitq_reader::find_v1(const std::string & path) {
     namespace fs = std::filesystem;
@@ -94,7 +331,20 @@ std::string llama_fitq_reader::find_v1(const std::string & path) {
     if (fs::is_regular_file(p, ec)) {
         return p.extension() == ".fitq" ? path : std::string();
     }
-    if (!fs::is_directory(p, ec) || fs::is_regular_file(p / "fitq_manifest.json", ec)) {
+    if (!fs::is_directory(p, ec)) {
+        return {};
+    }
+    // the file the user named stands for itself, whatever else its folder holds
+    if (!named_file.empty()) {
+        fs::path parent = fs::u8path(named_file).parent_path();
+        if (parent.empty()) {
+            parent = ".";
+        }
+        if (fs::equivalent(parent, p, ec) && fs::is_regular_file(fs::u8path(named_file), ec)) {
+            return named_file;
+        }
+    }
+    if (fs::is_regular_file(p / "fitq_manifest.json", ec)) {
         return {};
     }
     std::vector<std::string> found;
@@ -135,6 +385,30 @@ void llama_fitq_reader::open_v1(const std::string & file) {
     const json root = parse_bounded(raw.begin(), raw.end());
     const uint64_t begin = 16 + len, payload = size - begin;
 
+    if (root.value("format", "FITQ") != "FITQ" || root.value("version", 1) != 1) {
+        fail(file + ": the header is not that of a 1.0 file");
+    }
+    const json meta = root.value("meta", json::object());
+    check_v1_layout(root, "header");
+    check_v1_meta(meta);
+    // digests, when the file has them: the table of the records here, the data when it is read
+    const json digests = meta.value("tensor_sha256", json::object());
+    if (!digests.empty()) {
+        for (const auto & item : root.at("tensors").items()) {
+            if (!digests.contains(item.key())) {
+                fail(item.key() + ": the file has digests but none for this tensor");
+            }
+        }
+    }
+    if (meta.contains("weights_sha256")) {
+        // vision records added to a finished file are not part of its digest
+        const std::string want = meta.at("weights_sha256").get<std::string>();
+        if (weights_digest_v1(digests, root.at("tensors"), false) != want &&
+            weights_digest_v1(digests, root.at("tensors"), true) != want) {
+            fail(file + ": the header does not match its weights_sha256 (corrupt or edited file)");
+        }
+    }
+
     version  = 1;
     a8_block = 0; // the whole vector shares one activation scale
     json records = json::object();
@@ -142,16 +416,8 @@ void llama_fitq_reader::open_v1(const std::string & file) {
     for (const auto & item : root.at("tensors").items()) {
         const std::string & name = item.key();
         json r = item.value();
+        check_v1_record(name, r);
         const std::string kind = r.at("kind").get<std::string>();
-        if (kind != "packed" && kind != "plain8" && kind != "int8row" && kind != "packedrow" && kind != "exact" && kind != "signs") {
-            fail(name + ": unknown storage kind '" + kind + "'");
-        }
-        if (kind == "packed" || kind == "packedrow") {
-            const std::string code = r.at("code").get<std::string>();
-            if (code.empty() || code[0] != 't' || ggml_fitq_code_by_name(code.c_str()) < 0) {
-                fail(name + ": unsupported 1.0 code '" + code + "'");
-            }
-        }
         if (kind == "packed" || kind == "plain8") {
             r["rot_in"]  = r.value("rot_in", 1);
             r["rot_out"] = r.value("rot_out", 1);
@@ -190,7 +456,7 @@ void llama_fitq_reader::open_v1(const std::string & file) {
         records[name] = std::move(r);
     }
     manifest = { { "format", "FITQ" }, { "version", 1 }, { "tensors", std::move(records) },
-                 { "meta", { { "tensor_sha256", json::object() } } } };
+                 { "meta", { { "tensor_sha256", digests } } } };
     shard_files = { file };
     shard_parts = { std::move(parts) };
 }
@@ -391,7 +657,8 @@ std::map<std::string, std::vector<uint8_t>> llama_fitq_reader::parts(const std::
         hash.update(data.data(), data.size());
         out.emplace(item.first, std::move(data));
     }
-    if (version != 1 && hex(hash.finish()) != manifest.at("meta").at("tensor_sha256").at(name).get<std::string>()) {
+    const json & digests = manifest.at("meta").at("tensor_sha256");
+    if ((version != 1 || !digests.empty()) && hex(hash.finish()) != digests.at(name).get<std::string>()) {
         fail(name + ": data does not match its digest (corrupt file)");
     }
     return out;
@@ -894,7 +1161,7 @@ std::string llama_fitq_gguf_form(const char * path) {
     const uint64_t data = (pos + align - 1)/align*align;
     for (size_t i = 0; i < list.size(); i++) {
         const info & t = list[i];
-        if (t.type == GGML_TYPE_I8 && t.ne[1] == 1 && t.ne[0] >= 4 && data < size && t.off <= size - data - 4) {
+        if (t.type == GGML_TYPE_I8 && t.ne[1] == 1 && t.ne[0] >= 4 && data < size && size - data >= 4 && t.off <= size - data - 4) {
             char m[4];
             if (fseek(f, 0, SEEK_SET) == 0) {
                 pos = 0;
