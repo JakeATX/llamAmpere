@@ -337,6 +337,9 @@ struct llama_moe_boot_arm_in {
     bool phase_arena_exists = false;     // kv_stream_phase_arena.arena (allocated in the constructor)
     bool phase_arena_configured = false; // set only inside sched_reserve()
     bool moe_peer = false, compute_peer = false;
+    // fork (ONEKEEP): the cache took room that used to stay free, so the streamer, its loan, elastic KV and the KV tiers
+    // do not disarm the retry
+    bool one_keep = false;
 };
 bool llama_moe_boot_armed(const llama_moe_boot_arm_in & a);
 // the one INFO line saying whether the retry covers the automatic cache: never with the kill switch (=0 prints nothing)

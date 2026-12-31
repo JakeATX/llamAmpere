@@ -2831,7 +2831,7 @@ static void common_params_fit_impl(
                     apply_inkling_op_offload(*mparams, *cparams);
                     common_set_env("LLAMA_MOE_ARENA", "");    // as before the fit (the --cpu-moe path)
                     LOG_INF("%s: MoE placement: no expert layer would stay on the GPU: context kept, expert cache on for "
-                            "the %zu MiB left\n", __func__, best.free_bytes >> 20);
+                            "what the context's reserve leaves of %zu MiB\n", __func__, best.free_bytes >> 20);
                 }
                 moe_placement = best;
                 moe_placement.users_resident_majority = resident_majority;

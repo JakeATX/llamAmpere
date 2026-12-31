@@ -120,6 +120,69 @@ static inline output compute(const input & in) {
     return out;
 }
 
+// fork (ONEKEEP): the free memory the automatic expert cache leaves behind is one line, not a stack. The reserve keeps
+// moe_margin (256 + the fit target's extra) free and the KV tiers keep their own band on top of it (their reserve beyond that
+// margin and the trigger hysteresis; the driver's late bytes are real use); on an 8 GB card that is about 1,300 MiB held free
+// while the cache, with 58 MiB, stayed off. On cards up to 16 GB with KV tiers the cache takes what lies above the line:
+// 500 MiB free for one user, 700 for several, and never less than a kept target + 128 MiB: the fit target the user gave, or the
+// automatic floor of a card with a screen. Several users whose compute buffer the fit did not measure (--fit off) keep the old
+// cushion: nothing limits the cache there, and the estimate can be below the measured buffer. The estimate of what the context
+// itself uses (compute, context and batch terms, drafter, KV tier floor) is not touched.
+// Off by default; LLAMA_MOE_CACHE_ONE_KEEP=1 turns it on.
+struct one_keep_input {
+    double   total_mib        = 0.0;
+    double   moe_margin_mib   = 256.0;
+    double   tier_keep_mib    = 0.0; // the kept-free part of the KV tiers' reserve; 0 = no tiers
+    double   keep_target_mib  = 0.0; // --fit-target as given, else the screen floor; 0 = neither
+    uint32_t n_users          = 1;
+    bool     measured_limit   = false; // the fit's measured compute buffer caps the cache
+    bool     calibrated_floor = false; // large-graph floor, SMALLFIT, several cards: their own measured numbers stay
+};
+
+static inline double one_keep_line_mib(uint32_t n_users, double keep_target_mib) {
+    const double line = n_users > 1 ? 700.0 : 500.0;
+    return keep_target_mib > 0.0 ? std::max(line, keep_target_mib + 128.0) : line;
+}
+
+// MiB the reserve gives back to the expert cache (>= 0)
+static inline double one_keep_give_back_mib(const one_keep_input & in) {
+    if (in.calibrated_floor || in.tier_keep_mib <= 0.0 || in.total_mib <= 0.0 || in.total_mib > 16384.0) {
+        return 0.0;
+    }
+    if (in.n_users > 1 && !in.measured_limit) {
+        return 0.0;
+    }
+    return std::max(0.0, in.moe_margin_mib + in.tier_keep_mib - one_keep_line_mib(in.n_users, in.keep_target_mib));
+}
+
+// fork (PROMPTROWS): the rows a streamed or released prompt call asks for: its own size in steps of 512, never below the
+// reserve it has, at most the ubatch. One sequence or several.
+static inline uint32_t prompt_call_rows(uint32_t n_tokens, uint32_t n_ubatch, uint32_t reserved) {
+    const uint32_t padded = (uint32_t) std::min<uint64_t>(UINT32_MAX, ((uint64_t) n_tokens + 511) / 512 * 512);
+    return std::min(n_ubatch, std::max(padded, reserved));
+}
+
+// A streamed prompt takes two expert slots beside its compute buffer. Where the rows that fit without them would not fit
+// with them, the streamer gives fewer rows than a start without the cache: the cache is then released for the prompt, which
+// is read the plain way. rows / need / free are the exact fit's numbers in owned memory with the cache released and no
+// slots; need 0 = no such fit, keep streaming. The streamed fit asks for up to 128 MiB less headroom (192 vs 320 MiB of
+// slack) and lends the output head on top: release only where even so it cannot reach these rows, so it never gives fewer.
+static inline bool prompt_release_cache(uint32_t rows, uint32_t floor_rows, double need_mib, double slots_mib, double free_mib,
+        double head_mib) {
+    constexpr double slack_mib = 128.0;
+    return need_mib > 0.0 && rows > floor_rows && head_mib + slack_mib <= slots_mib &&
+            need_mib + slots_mib - slack_mib > free_mib + head_mib;
+}
+
+// off unless LLAMA_MOE_CACHE_ONE_KEEP=1: the cache it adds makes prompts run in smaller batches on a small card
+static inline bool one_keep_on(const char * env) {
+    return env && env[0] && std::atoi(env) != 0;
+}
+
+static inline bool one_keep_enabled() {
+    return one_keep_on(std::getenv("LLAMA_MOE_CACHE_ONE_KEEP"));
+}
+
 // Cap normal-path chunk size while a Nano MoE cache is resident.
 // With op_offload and the trimmed Nano B1 reserve floors (1,024 / 1,624 MiB), any 32..511-tok batch that
 // skips B1 hits GGML_OP_OFFLOAD_MIN_BATCH (default 32, >= comparison) / LLAMA_MOE_CACHE_MAX_BATCH (default 32)

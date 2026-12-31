@@ -2305,7 +2305,7 @@ public:
     // auto-sizing never starves Stage 2 cutover (controller hard VRAM margin gap + floor hot slots +
     // fixed meta + VMM rounding + hysteresis).
     size_t floor_reserve_extra_bytes(ggml_backend_device * dev, int64_t sinks_cells, int64_t tail_window_cells,
-            int64_t moe_margin_bytes = 0, int64_t lsa_window_cells = 0) const;
+            int64_t moe_margin_bytes = 0, int64_t lsa_window_cells = 0, size_t * keep_part_out = nullptr) const;
 
     // VRAM headroom needed on `dev` so dynamic prompt ubatch sizing (`ub_fit_rows`) never forces an active
     // Stage 1 full-VRAM KV cache into Stage 2/3 host-RAM spill (or shrinks an active Stage 3 hot pool).

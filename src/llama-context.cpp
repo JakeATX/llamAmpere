@@ -802,6 +802,12 @@ static int draft_room_env() {
 
 static std::atomic<size_t> g_moe_cache_auto_keep_free{0};
 
+static std::atomic<size_t> g_moe_cache_keep_target_mib{0};
+
+void llama_moe_cache_set_keep_target(size_t mib) {
+    g_moe_cache_keep_target_mib.store(mib);
+}
+
 void llama_moe_cache_set_auto_keep_free(size_t bytes) {
     g_moe_cache_auto_keep_free.store(bytes);
 }
@@ -3222,8 +3228,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     const double reserve0         = res.reserve0;
                     const double reserve          = res.reserve;
                     const double moe_margin_mib   = res.moe_margin_mib;
+                    double tier_keep_mib = 0.0;
                     const double kv_tier_extra = (kv_for_moe && kv_for_moe->kv_tier_on())
-                            ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib) : 0.0;
+                            ? kv_for_moe->kv_tier_moe_reserve_mib(gpu, moe_margin_mib, &tier_keep_mib) : 0.0;
                     const double host_cap_mib = (dsv41_ep2 ? 0.5 : 1.0) * (double) host_bytes / (1024.0 * 1024.0) + 64.0;
                     double free_mib = (double) free / (1024.0 * 1024.0);
                     double eff_reserve = reserve;
@@ -3267,7 +3274,25 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                             want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
                         }
                     } else {
-                        want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve, kv_tier_extra, host_cap_mib);
+                        // fork (ONEKEEP): one kept-free line instead of the margin plus the tiers' band
+                        llama_moe_reserve::one_keep_input keep_in;
+                        keep_in.total_mib        = res_in.total_mib;
+                        keep_in.moe_margin_mib   = moe_margin_mib;
+                        keep_in.tier_keep_mib    = tier_keep_mib;
+                        keep_in.keep_target_mib  = (double) g_moe_cache_keep_target_mib.load();
+                        keep_in.n_users          = cparams.n_seq_max;
+                        keep_in.measured_limit   = keep_free_mib > 0.0;
+                        keep_in.calibrated_floor = large_graph_floor || sf.on;
+                        const bool one_keep_opt = llama_moe_reserve::one_keep_enabled();
+                        const double give_back = one_keep_opt ? llama_moe_reserve::one_keep_give_back_mib(keep_in) : 0.0;
+                        moe_boot.one_keep = give_back > 0.0;
+                        eff_reserve = one_keep_opt ? reserve + kv_tier_extra - give_back : reserve;
+                        want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve - give_back, kv_tier_extra, host_cap_mib);
+                        if (one_keep_opt) {
+                            LLAMA_LOG_INFO("%s: MoE cache reserve: margin %.0f, KV tiers %.0f (%.0f of it kept free), given back %.0f, "
+                                           "total %.0f MiB (LLAMA_MOE_CACHE_ONE_KEEP=1)\n", __func__,
+                                           moe_margin_mib, kv_tier_extra, tier_keep_mib, give_back, eff_reserve);
+                        }
                     }
                     // the formula reserve can be below the measured compute buffer (more than one sequence): the fit's number wins
                     if (keep_free_mib > 0.0 && !is_tsplit_meta && want_mib > free_mib - keep_free_mib) {
@@ -6582,6 +6607,7 @@ void llama_context::sched_reserve_boot() {
     arm.phase_arena_configured = kv_stream_phase_arena.configured;
     arm.moe_peer     = moe_peer != nullptr;     // fork (MOECACHE-FIT): v0.9.3 owners of the scheduler/cache
     arm.compute_peer = compute_peer != nullptr;
+    arm.one_keep     = moe_boot.one_keep; // fork (ONEKEEP): a cache that took the given-back room is always retried
     moe_boot.armed = llama_moe_boot_armed(arm);
     if (llama_moe_boot_log_arming(arm)) { // fork (MOECACHE-FIT): say once whether the boot check covers this cache; =0: no line
         LLAMA_LOG_INFO("%s: [MOEOOM] boot retry %s for the automatic MoE cache (%.0f MiB)%s\n", __func__,
@@ -6621,8 +6647,8 @@ void llama_context::sched_reserve_boot() {
     ops.free_bytes = [this]() { size_t f = 0, t = 0; ggml_backend_dev_memory(moe_boot.dev, &f, &t); return f; };
     ops.rebuild = [this](size_t bytes) {
         // free everything the failed (or too tight) reserve built before the cache goes: the scheduler (graphs, plans,
-        // compute buffers), then the cache, then rebuild. Nothing else holds the cache here (no streamer, no loan, no
-        // peer context yet); sched_reserve() builds a fresh scheduler when `sched` is null.
+        // compute buffers), then the cache, then rebuild. No peer context holds it yet; a streamer and the cache loan
+        // (ONEKEEP) are pointed at the new cache below. sched_reserve() builds a fresh scheduler when `sched` is null.
         synchronize();
         sched.reset();
         for (auto & res : gf_res_prev) { res.reset(); }
@@ -6653,6 +6679,18 @@ void llama_context::sched_reserve_boot() {
         }
         if (moe_dual_pf) {
             moe_dual_pf->set_moe_cache(moe_cache.get());
+        }
+        if (ink_stream && llama_ink_ploan_on()) {
+            ink_stream->set_cache(moe_cache.get());
+        }
+        if (ink_loan) {
+            ink_loan      = moe_cache != nullptr;
+            ink_loan_boot = moe_cache ? moe_cache->size() : 0;
+        }
+        // no cache stays: end where the constructor ends without one (Qwen4: no prompt streamer, no 512-row cap)
+        if (!moe_cache && model.graph_family() == LLM_ARCH_QWEN4EXP) {
+            ink_stream.reset();
+            ink_rows_cap = false;
         }
         sched_need_reserve = true; // sched_reserve() cleared it before it failed
         return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;
@@ -14105,14 +14143,23 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         const bool stream_call = (alone || (ink_stream_mu && batch != nullptr)) &&
                 n_tokens > stream_min && phase != LLAMA_DECODE_PHASE_GENERATION;
         if (stream_call && !ink_stream->armed() && ink_stream->ok() && ink_stream_fails < 2) {
-            ink_stream_take(n_tokens, single_seq_batch ? seq : -1);
+            if (!ink_prompt_released && !ink_prompt_release(n_tokens, alone)) {
+                ink_stream_take(n_tokens, single_seq_batch ? seq : -1);
+            }
         } else if (ink_stream->armed() && !stream_call && (n_tokens <= 32 || phase == LLAMA_DECODE_PHASE_GENERATION)) {
             ink_refill = ink_stream_release(n_tokens == 0 ? "scratch return" : "writing call");
         }
         // a refill that failed earlier is retried on every call until the cache is back
         // (rate-limited: a failing multi-GB alloc and a graph reset per decode token would cost more than it saves)
         static uint32_t ink_retry = 0;
-        ink_refill = ink_refill || (!ink_stream->armed() && moe_cache && moe_cache->suspended() && (n_tokens == 0 || ++ink_retry % 64 == 0));
+        // (PROMPTROWS) a released cache comes back at the first writing call, not by the retry below
+        if (ink_prompt_released && !stream_call && (n_tokens <= 32 || phase == LLAMA_DECODE_PHASE_GENERATION)) {
+            ink_prompt_released = false;
+            ink_refill  = true;
+            ub_memo_want = 0;
+        }
+        ink_refill = ink_refill || (!ink_stream->armed() && !ink_prompt_released && moe_cache && moe_cache->suspended() &&
+                (n_tokens == 0 || ++ink_retry % 64 == 0));
         // fork (UBLOAN): a state read gave the loan back for the -ub KV; outside a streamed prompt the KV goes back to the
         // decode rows (refill path) and the cache regrows into the rest, as after a prompt
         // only on a call where the loan stays (generation, or a chunk at the small reserve): a larger prompt call would
@@ -14774,7 +14821,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
         // loan check sized at ub_peer_rows: stay there (larger prompt pieces run in several ubatches)
         rows = std::min(rows, compute_peer->ub_peer_rows);
     }
-    if (ink_rows_cap && !ink_armed) {
+    if (ink_rows_cap && !ink_armed && !ink_prompt_released) {
         rows = std::min(rows, 512u);
     }
     if (nano_b1_cap && moe_cache && (!moe_cache->suspended() || b1_ctx_moe_suspended || b1_ctx_moe_resume_pending)) {
@@ -14836,11 +14883,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
         }
     }
-    if (ink_armed && n_tokens > 32) {
+    // (PROMPTROWS) a released prompt asks for the same rows as a streamed one, for every call size and with other users
+    if ((ink_armed || ink_prompt_released) && n_tokens > 32) {
         // fork (INKSTREAM): each ubatch streams every visit's experts once, so the larger the ubatch the fewer bytes
         // per token. Rounded up to 512 and never below the current reserve (a batch tail keeps the scratch); the
         // dynamic ceiling below still gives rows back when the card runs short.
-        rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
+        rows = llama_moe_reserve::prompt_call_rows(n_tokens, cparams.n_ubatch, sched_reserve_tokens);
     }
     // fork: packed prefill grows single-layer graphs, not a full-model MoE graph.
     const char * packed = getenv("LLAMA_B1_FFN");
@@ -15758,6 +15806,62 @@ bool llama_context::ink_stream_take(uint32_t n_tokens, llama_seq_id seq) {
     return true;
 }
 
+// fork (PROMPTROWS): release the MoE cache for this prompt instead of streaming it, when the two expert slots would leave
+// fewer prompt rows than fit without them. The refill at the first writing call takes the cache again (CACHELOAN). Decided by
+// free memory and tensor sizes alone. One GPU, exact-fit ladder only. LLAMA_MOE_CACHE_PROMPT_RELEASE=1 turns it on.
+bool llama_context::ink_prompt_release(uint32_t n_tokens, bool alone) {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_PROMPT_RELEASE");
+        return e && atoi(e) != 0;
+    }();
+    // without op offload a released prompt runs its host experts on the CPU: keep streaming
+    if (!on || !cparams.op_offload || !moe_cache || moe_cache->suspended() || !ink_loan || llama_ink_ploan_on() || !ubdefault || !dynamic_ubatch ||
+            sched_cache_mode != 0) {
+        return false;
+    }
+    const uint32_t floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(cparams), cparams.n_seq_max));
+    const uint32_t top   = llama_moe_reserve::prompt_call_rows(n_tokens, cparams.n_ubatch, std::max(floor, sched_reserve_tokens));
+    if (top <= floor) {
+        return false;
+    }
+    synchronize();
+    if (!ink_stream->prepare()) {
+        return false; // the take reports it
+    }
+    pp_overlap_pending_loan = false;
+    const size_t size0 = moe_cache->size();
+    moe_cache->suspend();
+    sched_need_reserve = true; // any graph built so far reads the banks
+    if (!ink_swa_set(false, "prompt")) {
+        return false; // the take keeps the normal path and brings the cache back
+    }
+    ub_memo_want = 0;
+    ub_fit_need_mib = 0; // stays 0 when the fit returns without an owned-memory rung
+    ub_fit_free_mib = 0;
+    const uint32_t rows = ub_fit_rows(top, floor, n_tokens, /*allow_loan=*/false); // the decision must not take a KV loan
+    const double head_mib = ink_headloan && !model.output_borrowed && !ink_headloan->is_lent()
+            ? ggml_nbytes(model.output)/1048576.0 : 0.0; // the streamed path would lend the head
+    const double slots_mib = 2.0*ink_stream->slot_bytes()/1048576.0;
+    if (!llama_moe_reserve::prompt_release_cache(rows, floor, (double) ub_fit_need_mib, slots_mib,
+            (double) ub_fit_free_mib, head_mib)) {
+        return false; // the take finds the cache lent already
+    }
+    if (ink_loan_grown) {
+        moe_cache->resize(ink_loan_boot);
+        ink_loan_grown   = false;
+        ink_loan_regrown = false;
+    }
+    if (dynamic_ubatch_rows < rows) {
+        dynamic_ubatch_rows = rows;
+        dynamic_ubatch_pp_check_us = 0;
+    }
+    ink_prompt_released = true;
+    LLAMA_LOG_WARN("%s: [PROMPTROWS] MoE cache released (%.0f MiB) for a %u-token prompt: %u rows need %zu MiB, %zu MiB free, "
+            "two streamer slots would take %.0f MiB (LLAMA_MOE_CACHE_PROMPT_RELEASE=0 streams)\n", __func__, size0/1048576.0,
+            n_tokens, rows, ub_fit_need_mib, ub_fit_free_mib, slots_mib);
+    return true;
+}
+
 bool llama_context::ink_stream_release(const char * why) {
     synchronize();
     ink_stream->disarm();
@@ -16602,6 +16706,8 @@ uint32_t llama_context::ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_to
                 ub_kv_tier_protect_full_devs.clear();
             }
             ub_rows_in_draft_buffer = in_draft_buffer;
+            ub_fit_need_mib = need_mib;
+            ub_fit_free_mib = free_mib;
             return rows;
         }
         // The floor is the boot reserve size: it always fits in owned memory, never lend for it.
@@ -27270,6 +27376,9 @@ void llama_context::vram_borrow_try_restore() {
     }
     if (ink_stream && ink_stream->armed()) {
         return; // expert cache is lent to active prompt streaming; its own refill lifecycle owns resumption
+    }
+    if (ink_prompt_released) {
+        return; // (PROMPTROWS) the cache stays out until the first writing call
     }
     if (mtp_pipe.pending || (compute_peer != nullptr && compute_peer->mtp_pipe.pending)) {
         return;

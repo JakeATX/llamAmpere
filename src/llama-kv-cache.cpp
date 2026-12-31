@@ -7014,7 +7014,10 @@ void llama_kv_cache::kv_tier_init() {
     }
 }
 
-double llama_kv_cache::kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double moe_margin_mib) const {
+double llama_kv_cache::kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double moe_margin_mib, double * keep_part_mib) const {
+    if (keep_part_mib) {
+        *keep_part_mib = 0.0;
+    }
     if (!kv_tier.active() || !dev) {
         return 0.0;
     }
@@ -7031,7 +7034,11 @@ double llama_kv_cache::kv_tier_moe_reserve_mib(ggml_backend_dev_t dev, double mo
             max_extra = std::max(max_extra, kv_tier.floor_reserve_extra_bytes(sdev, sinks, tail_win, margin_bytes, lsa_win));
         }
     } else {
-        max_extra = kv_tier.floor_reserve_extra_bytes(dev, sinks, tail_win, margin_bytes, lsa_win);
+        size_t keep_part = 0;
+        max_extra = kv_tier.floor_reserve_extra_bytes(dev, sinks, tail_win, margin_bytes, lsa_win, &keep_part);
+        if (keep_part_mib) {
+            *keep_part_mib = double(keep_part) / (1024.0 * 1024.0);
+        }
     }
     return double(max_extra) / (1024.0 * 1024.0);
 }
