@@ -138,8 +138,14 @@ int ggml_fitq_decode_ring(int code, const uint32_t * w, int n_vals, uint8_t * q)
     }
     int pos = 0;
     for (int t = 0; t < n_steps; t++) {
-        for (int i = 0; i < c->kS; i++, pos++) {
-            s = ((s << 1) | ((w[pos >> 5] >> (31 - (pos & 31))) & 1u)) & mask;
+        {   // next kS bits (never past the last coarse word)
+            const int i = pos >> 5, o = pos & 31;
+            uint64_t two = (uint64_t) w[i] << 32;
+            if (o + c->kS > 32) {
+                two |= w[i + 1];
+            }
+            s = ((s << c->kS) | (uint32_t) ((two << o) >> (64 - c->kS))) & mask;
+            pos += c->kS;
         }
         const uint32_t A = s*K0[t & 3];
         const uint32_t B = s*K1[t & 3];
@@ -398,6 +404,145 @@ void ggml_fitq_record_row(const struct ggml_fitq_hdr * h, int64_t r, float * out
             const float a = (float) q[i] - h->centre;
             const float b = a*h->unit;
             out[k + i] = b*scale;
+        }
+    }
+}
+
+// largest block the activation quantizer may use for K inputs
+static size_t a8_len(const struct ggml_fitq_hdr * h) {
+    const size_t p2 = h->K & (~h->K + 1u);
+    return h->a8_block == 0 ? h->K : (h->a8_block < p2 ? h->a8_block : p2);
+}
+
+static size_t out_block(const struct ggml_fitq_hdr * h) {
+    return h->rot_out > 16 ? h->rot_out : 16;
+}
+
+uint32_t ggml_fitq_mul_blocks(const struct ggml_fitq_hdr * h) {
+    return (uint32_t) ((h->N + out_block(h) - 1)/out_block(h));
+}
+
+size_t ggml_fitq_mul_work_size(const struct ggml_fitq_hdr * h, int64_t M) {
+    const size_t K = h->K, B = out_block(h);
+    const size_t n_a8 = h->rot_in > 1 ? K/a8_len(h) : 1;
+    // x (float), block scales, block sums, K rows of doubles for rotation, q of one row block, y of one row block
+    return (size_t) M*K*sizeof(float) + (size_t) M*n_a8*2*sizeof(double) + K*sizeof(double) + B*K + (size_t) M*B*sizeof(double) + 64;
+}
+
+void ggml_fitq_record_mul(const struct ggml_fitq_hdr * h, const float * x, int64_t M, size_t x_stride,
+                          float * y, size_t y_stride, uint32_t blk0, uint32_t blk1, void * work) {
+    const size_t N = h->N, K = h->K, B = out_block(h);
+    const int quant = h->rot_in > 1;
+    const size_t la = quant ? a8_len(h) : K;
+    const size_t n_a8 = K/la;
+
+    double * scale = (double *) work;                 // [M][n_a8]
+    double * asum  = scale + (size_t) M*n_a8;         // [M][n_a8]
+    double * tmp   = asum  + (size_t) M*n_a8;         // [K]
+    double * yr    = tmp + K;                         // [B][M]
+    float  * a     = (float *) (yr + (size_t) M*B);   // [M][K]
+    uint8_t * q    = (uint8_t *) (a + (size_t) M*K);  // [B][K]
+
+    // activations: signs, Hadamard, then INT8 per block (round half to even); unrotated ones stay float
+    for (int64_t m = 0; m < M; m++) {
+        const float * xm = x + (size_t) m*x_stride;
+        float * am = a + (size_t) m*K;
+        if (!quant) {
+            double sum = 0.0;
+            for (size_t k = 0; k < K; k++) {
+                am[k] = xm[k];
+                sum += xm[k];
+            }
+            scale[m] = 1.0;
+            asum[m]  = sum;
+            continue;
+        }
+        const uint32_t * s_in = part_u32(h, h->off_sign_in);
+        for (size_t k = 0; k < K; k++) {
+            tmp[k] = neg(s_in, k) ? -(double) xm[k] : (double) xm[k];
+        }
+        for (size_t k = 0; k < K; k += h->rot_in) {
+            hadamard(tmp + k, h->rot_in, 1);
+        }
+        for (size_t j = 0; j < n_a8; j++) {
+            float amax = 1e-8f;
+            for (size_t i = j*la; i < (j + 1)*la; i++) {
+                amax = fmaxf(amax, fabsf((float) tmp[i]));
+            }
+            const float inv = 127.0f/amax;
+            double sum = 0.0;
+            for (size_t i = j*la; i < (j + 1)*la; i++) {
+                float v = nearbyintf((float) tmp[i]*inv);
+                v = v > 127.0f ? 127.0f : v < -127.0f ? -127.0f : v;
+                am[i] = v;
+                sum += v;
+            }
+            scale[(size_t) m*n_a8 + j] = (double) (amax/127.0f);
+            asum[(size_t) m*n_a8 + j]  = sum;
+        }
+    }
+
+    const float * s_row = (const float *) part_u32(h, h->off_srow);
+    const int plain = h->kind == GGML_FITQ_PLAIN8;
+    const double unit   = plain ? 1.0 : (double) h->unit;
+    const double centre = plain ? 128.0 : (double) h->centre;
+
+    for (uint32_t blk = blk0; blk < blk1; blk++) {
+        const size_t n0 = blk*B;
+        const size_t nn = N - n0 < B ? N - n0 : B;
+        const uint8_t * rows;
+        if (plain) {
+            rows = (const uint8_t *) part_u32(h, h->off_streams) + n0*K;
+        } else {
+            const uint32_t * w = part_u32(h, h->off_streams);
+            uint8_t tile[256];
+            for (size_t kt = 0; kt < K/16; kt++) {
+                for (size_t nt = 0; nt < nn/16; nt++) {
+                    ggml_fitq_decode_ring(h->code, w + (kt*(N/16) + n0/16 + nt)*h->W, 256, tile);
+                    for (int r = 0; r < 16; r++) {
+                        memcpy(q + (nt*16 + r)*K + kt*16, tile + 16*r, 16);
+                    }
+                }
+            }
+            rows = q;
+        }
+        for (size_t r = 0; r < nn; r++) {
+            const uint8_t * qr = rows + r*K;
+            for (int64_t m = 0; m < M; m++) {
+                const float * am = a + (size_t) m*K;
+                double acc = 0.0, sum = 0.0;
+                for (size_t j = 0; j < n_a8; j++) {
+                    double d = 0.0;
+                    if (quant) {
+                        int32_t di = 0;
+                        for (size_t i = j*la; i < (j + 1)*la; i++) {
+                            di += (int32_t) qr[i]*(int32_t) am[i];
+                        }
+                        d = di;
+                    } else {
+                        for (size_t i = 0; i < K; i++) {
+                            d += (double) qr[i]*am[i];
+                        }
+                    }
+                    acc += d*scale[(size_t) m*n_a8 + j];
+                    sum += asum[(size_t) m*n_a8 + j]*scale[(size_t) m*n_a8 + j];
+                }
+                yr[r*M + m] = (double) (float) ((double) s_row[n0 + r]*unit*(acc - centre*sum));
+            }
+        }
+        for (int64_t m = 0; m < M; m++) {
+            if (h->rot_out > 1) {
+                const uint32_t * s_out = part_u32(h, h->off_out_signs);
+                hadamard(yr + m, h->rot_out, (size_t) M);
+                for (size_t r = 0; r < nn; r++) {
+                    if (neg(s_out, n0 + r)) {
+                        yr[r*M + m] = -yr[r*M + m];
+                    }
+                }
+            }
+            for (size_t r = 0; r < nn; r++) {
+                y[(size_t) m*y_stride + n0 + r] = (float) yr[r*M + m];
+            }
         }
     }
 }

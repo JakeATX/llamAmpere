@@ -1997,3 +1997,6 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_include_directories(test-linattn-fuse6-overlap PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-linattn-fuse6-overlap PRIVATE cxx_std_17)
 endif()
+
+# [FITQ] without arguments it only prints its usage; give it the format's vector folder to check conformance
+llama_build_and_test(test-fitq.cpp)

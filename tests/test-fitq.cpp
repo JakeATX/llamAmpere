@@ -1,0 +1,191 @@
+// FITQ conformance: decodes the format's published vector folders and compares with their
+// expected digests. Usage: test-fitq <vectors_dir>
+//   <vectors_dir> holds EXPECTED.json, single/, sharded/, block_float/, e2e_256x512/
+// e2e_256x512/x.f32 (the 4x512 input, raw float32) is needed for the product check:
+//   python3 -c "import zipfile,sys;d=zipfile.ZipFile('e2e_reference.npz').read('X.npy');open('x.f32','wb').write(d[10+int.from_bytes(d[8:10],'little'):])"
+#include "llama-fitq-reader.h"
+#include "llama-sha256.h"
+#include "ggml-fitq.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using json = nlohmann::json;
+
+static int n_fail = 0;
+static int n_ok   = 0;
+
+static void check(bool ok, const std::string & what) {
+    if (ok) {
+        n_ok++;
+    } else {
+        n_fail++;
+        printf("FAIL %s\n", what.c_str());
+    }
+}
+
+static std::string sha(const void * p, size_t n) {
+    static const char * x = "0123456789abcdef";
+    std::string s;
+    for (uint8_t b : llama_sha256_digest(p, n)) {
+        s += x[b >> 4];
+        s += x[b & 15];
+    }
+    return s;
+}
+
+static json load(const std::string & p) {
+    std::ifstream f(p);
+    return json::parse(f);
+}
+
+static bool same_first(const json & want, const std::vector<float> & v) {
+    for (size_t i = 0; i < want.size(); i++) {
+        if (!want[i].is_number() || i >= v.size() || (float) want[i].get<double>() != v[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<float> from_b64(const std::string & s) {
+    std::vector<uint8_t> out;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char c : s) {
+        const char * a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const char * p = c ? strchr(a, c) : nullptr;
+        if (!p) {
+            continue;
+        }
+        acc = (acc << 6) | (uint32_t) (p - a);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((uint8_t) (acc >> bits));
+        }
+    }
+    std::vector<float> f(out.size()/4);
+    memcpy(f.data(), out.data(), f.size()*4);
+    return f;
+}
+
+static void check_folder(const std::string & dir, const json & want) {
+    llama_fitq_reader r;
+    r.open(dir);
+    check(r.manifest.at("meta").at("weights_sha256") == want.at("weights_sha256"), dir + " weights_sha256");
+    check(r.tensors().size() == want.at("tensors").size(), dir + " tensor count");
+
+    for (const auto & item : want.at("tensors").items()) {
+        const std::string name = item.key();
+        const json & e = item.value();
+        const std::string id = dir + " " + name;
+        const json & rec = r.record(name);
+        const std::string kind = rec.at("kind");
+
+        if (kind == "signs") {
+            const auto bits = r.parts(name).at("bits");
+            const size_t n = rec.at("n");
+            std::vector<uint8_t> neg(n);
+            for (size_t i = 0; i < n; i++) {
+                neg[i] = (bits[i/8] >> (i % 8)) & 1;
+            }
+            check(sha(neg.data(), n) == e.at("neg_sha256"), id + " signs");
+        } else if (kind == "exact") {
+            const auto data = r.parts(name).at("data");
+            check(sha(data.data(), data.size()) == e.at("raw_sha256"), id + " raw");
+            if (rec.contains("block_float")) {
+                int64_t N, K;
+                const auto v = r.block_float(name, N, K);
+                check(sha(v.data(), v.size()*4) == e.at("values_f32_sha256"), id + " block_float values");
+                check(same_first(e.at("first16"), v), id + " block_float first16");
+            }
+        } else {
+            const auto blob = r.blob(name);
+            const auto shape = rec.at("shape").get<std::vector<uint32_t>>();
+            check(ggml_fitq_check(blob.data(), blob.size(), shape[1], shape[0], 1) == nullptr, id + " blob check");
+            const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+            std::vector<float> w((size_t) h->N*h->K);
+            if (kind == "packedrow" || kind == "int8row") {
+                for (uint32_t i = 0; i < h->N; i++) {
+                    ggml_fitq_record_row(h, i, w.data() + (size_t) i*h->K);
+                }
+                check(sha(w.data(), w.size()*4) == e.at("values_f32_sha256"), id + " values");
+                check(same_first(e.at("first16"), w), id + " first16");
+            } else {
+                ggml_fitq_record_to_float(h, w.data(), 1);
+                check(sha(w.data(), w.size()*4) == e.at("rotated_f32_sha256"), id + " rotated");
+                check(same_first(e.at("first16_rotated"), w), id + " first16_rotated");
+                ggml_fitq_record_to_float(h, w.data(), 0);
+                if (sha(w.data(), w.size()*4) == e.at("orig_f32_sha256")) {
+                    check(true, id);
+                } else {
+                    // the format allows a row-wise rounding difference of 2^-22 in the original basis
+                    const auto ref = from_b64(e.at("orig_f32_b64"));
+                    bool ok = ref.size() == w.size();
+                    for (uint32_t n = 0; ok && n < h->N; n++) {
+                        float d = 0, m = 0;
+                        for (uint32_t k = 0; k < h->K; k++) {
+                            d = std::fmax(d, std::fabs(w[(size_t) n*h->K + k] - ref[(size_t) n*h->K + k]));
+                            m = std::fmax(m, std::fabs(ref[(size_t) n*h->K + k]));
+                        }
+                        ok = d <= std::ldexp(m, -22);
+                    }
+                    check(ok, id + " orig");
+                }
+            }
+        }
+    }
+}
+
+static void check_e2e(const std::string & dir) {
+    llama_fitq_reader r;
+    r.open(dir);
+    const json e = load(dir + "/e2e_expected.json");
+    const int M = e.at("batch"), N = e.at("shape")[0], K = e.at("shape")[1];
+    std::vector<float> x((size_t) M*K);
+    std::ifstream f(dir + "/x.f32", std::ios::binary);
+    f.read((char *) x.data(), x.size()*4);
+    check((bool) f, "e2e: x.f32 missing (see the head of this file)");
+    if (!f) {
+        return;
+    }
+    int codes = 0;
+    for (const auto & item : e.at("codes").items()) {
+        const auto blob = r.blob(item.value().at("tensor").get<std::string>());
+        const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+        std::vector<char> work(ggml_fitq_mul_work_size(h, M));
+        std::vector<float> y((size_t) M*N);
+        const uint32_t nb = ggml_fitq_mul_blocks(h);
+        // two shares, as two threads would take them
+        ggml_fitq_record_mul(h, x.data(), M, K, y.data(), N, 0, nb/2, work.data());
+        ggml_fitq_record_mul(h, x.data(), M, K, y.data(), N, nb/2, nb, work.data());
+        check(sha(y.data(), y.size()*4) == item.value().at("y_a8_sha256"), "e2e product " + item.key());
+        codes++;
+    }
+    check(codes == GGML_FITQ_N_CODES, "e2e code count");
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <vectors_dir>   (skipped)\n", argv[0]);
+        return 0;
+    }
+    const std::string root = argv[1];
+    try {
+        const json exp = load(root + "/EXPECTED.json");
+        for (const auto & item : exp.at("files").items()) {
+            check_folder(root + "/" + item.key(), item.value());
+        }
+        check_e2e(root + "/e2e_256x512");
+    } catch (const std::exception & ex) {
+        printf("FAIL %s\n", ex.what());
+        n_fail++;
+    }
+    printf("test-fitq: %d checks ok, %d failed\n", n_ok, n_fail);
+    return n_fail || !n_ok;
+}

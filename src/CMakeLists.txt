@@ -101,6 +101,7 @@ set(LLAMA_CORE_SOURCES
     llama-mmap.cpp
     llama-repack-cache.cpp
     llama-sha256.cpp
+    llama-fitq-reader.cpp
     llama-safetensors.cpp
     llama-safetensors-loader.cpp
     llama-safetensors-metadata.cpp
