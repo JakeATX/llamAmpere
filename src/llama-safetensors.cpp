@@ -1860,6 +1860,14 @@ void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_
                 throw std::runtime_error("FITQ: " + name + ": part " + part + " is not in the shards");
             }
             t = *source;
+            // norms, biases and mixers are read straight from the shard: verify them here, once
+            const auto & hashes = reader->manifest.at("meta").at("tensor_sha256");
+            if (hashes.contains(name)) {
+                reader->parts(name);
+            }
+            if (record.contains("shape") && record.at("shape").get<std::vector<uint64_t>>() != t.shape) {
+                throw std::runtime_error("FITQ: " + name + ": shape in the manifest differs from the shard");
+            }
         } else {
             const auto shape = record.at("shape").get<std::vector<uint64_t>>();
             t.shape  = shape;
