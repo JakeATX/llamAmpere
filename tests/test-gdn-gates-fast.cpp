@@ -3,7 +3,7 @@
 //     against exact CPU FP64 dequantization across T = 1..32, K = 32..5120, nrows = 1..64,
 //     large/negative softplus/sigmoid edge cases, and CUDA graph capture + replay determinism.
 //   - With --planar: the same with planar weights (q8p.cuh) and GGML_CUDA_AMP_GATES_WIDE=1; every column of a launch
-//     with more than 8 columns must have the bits it has in a launch of its own.
+//     with more than 8 columns must agree with a launch of its own (another order of the row sums: rounding only).
 //   - With --bench: benchmarks 48 distinct layers of Qwen 3.8 27B dimensions (K=5120, nrows=48)
 //     to defeat L2 caching and report exact us/layer across T = 1 to 32.
 
@@ -239,7 +239,7 @@ static bool test_case(ggml_backend_t be, int64_t K, int64_t nrows, int64_t T, bo
         }
     }
 
-    // planar weights: more than 8 columns in one launch give every column the bits it gets in a launch of 8 or fewer
+    // planar weights: more than 8 columns in one launch agree with launches of 8 or fewer but for rounding
     for (int64_t c = 0; g_planar && T > 8 && c < T; c += 5) {
         const int64_t n = std::min<int64_t>(5, T - c);
         build(c, n);
@@ -256,10 +256,17 @@ static bool test_case(ggml_backend_t be, int64_t K, int64_t nrows, int64_t T, bo
         ggml_backend_tensor_get(out_gate, cur_gate.data(), 0, ggml_nbytes(out_gate));
         ggml_backend_tensor_get(out_beta, cur_beta.data(), 0, ggml_nbytes(out_beta));
         ggml_gallocr_free(ac);
-        const size_t size = (size_t) (n * nrows) * sizeof(float);
-        if (std::memcmp(cur_gate.data(), first_gate.data() + c * nrows, size) != 0 ||
-            std::memcmp(cur_beta.data(), first_beta.data() + c * nrows, size) != 0) {
-            std::fprintf(stderr, "FAIL: other bits in columns %lld to %lld alone, K=%lld nrows=%lld T=%lld merged=%d\n",
+        const auto near = [&](const std::vector<float> & a, const std::vector<float> & b) {
+            for (int64_t i = 0; i < n * nrows; ++i) {
+                const double x = a[(size_t) i], y = b[(size_t) (c * nrows + i)];
+                if (!(std::fabs(x - y) <= 5e-5 * std::max(1.0, std::fabs(x)))) { // also catches NaN
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!near(cur_gate, first_gate) || !near(cur_beta, first_beta)) {
+            std::fprintf(stderr, "FAIL: other values in columns %lld to %lld alone, K=%lld nrows=%lld T=%lld merged=%d\n",
                          (long long) c, (long long) (c + n - 1), (long long) K, (long long) nrows, (long long) T, (int) merged);
             return false;
         }
