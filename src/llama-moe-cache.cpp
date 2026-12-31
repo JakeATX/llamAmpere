@@ -2257,15 +2257,15 @@ struct llama_moe_cache::impl {
         const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
         // fork: exact Nano lookups use the demand bank itself, with capacity checked for the entire ubatch.
         const char * spec = getenv("LLAMA_NANO_SPEC_CACHE");
-        og_verify = !compact_drafter && model.arch == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0;
+        og_verify = !compact_drafter && model.graph_family() == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0;
         arc_on = llama_moe_cache_arc_enabled();
         belady_cfg = llama_moe_belady_config::from_env();
-        const bool want_idle_pf = !compact_drafter && llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
+        const bool want_idle_pf = !compact_drafter && llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.graph_family() == LLM_ARCH_NEMOCHONK);
         if (!compact_drafter && llama_moe_idle_prefetch_enabled() && !want_idle_pf) {
             LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 ignored: this architecture submits ONEGRAPH prefetch only with --moe-prefetch\n", __func__);
         }
         const bool exact_placement = !compact_drafter && llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
-        const bool exact_pf_active_cfg = (!compact_drafter && model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement);
+        const bool exact_pf_active_cfg = (!compact_drafter && model.graph_family() == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() && exact_placement);
         if (want_idle_pf && exact_pf_active_cfg) {
             LLAMA_LOG_WARN("%s: [IDLE-PF] LLAMA_MOE_IDLE_PREFETCH=1 deferred while LLAMA_NANO_EXACT_PF=1 is active "
                     "(exact-PF uses its own router-first copy stream; idle-PF currently hooks the ONEGRAPH staging ring)\n", __func__);
@@ -2302,7 +2302,7 @@ struct llama_moe_cache::impl {
                 ram_tier == nullptr &&
                 !exact_pf_active_cfg &&
                 layers.size() <= GGML_MOE_OG_PF_MAX_LAYERS &&
-                llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
+                llama_moe_og::mode((model.graph_family() == LLM_ARCH_QWEN4EXP && !kvtail_ok) || (model.graph_family() == LLM_ARCH_NEMOCHONK && model.nano_og_auto)) == 1) {
             const char * kv = getenv("LLAMA_MOE_PREFETCH_K");
             const char * bv = getenv("LLAMA_MOE_PREFETCH_BUDGET");
             og_idle_pf_on = want_idle_pf;
@@ -2319,7 +2319,7 @@ struct llama_moe_cache::impl {
         }
         if (!compact_drafter && og_pf_k == 0 && !no_alloc && !tsplit && devices.size() == 1 && !kvtail_ok &&
                 n_zero == 0 && !round_on && !stage_on && fewrow_r == 0 && !trace_requested &&
-                model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && exact_placement &&
+                model.graph_family() == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_verify_enabled() && exact_placement &&
                 llama_moe_og::mode(model.nano_og_auto) == 1) {
             n_vstage = llama_moe_og_exact_vstage_slots();
             n_pf = n_vstage; // share bank tail-slot allocation (legacy ONEGRAPH-PF is off when exact-PF is on)
@@ -2952,10 +2952,10 @@ struct llama_moe_cache::impl {
     void og_init(const llama_model & model, bool no_alloc) {
         const bool explicit_og = llama_moe_og::is_explicit();
         // NANOOG: per model; the loader chose the anonymous load for this Nano, so a decline below is logged (explicit_og logs)
-        const bool nano_auto = model.arch == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
-        const bool want_exact_pf = !compact_drafter && model.arch == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
+        const bool nano_auto = model.graph_family() == LLM_ARCH_NEMOCHONK && model.nano_og_auto;
+        const bool want_exact_pf = !compact_drafter && model.graph_family() == LLM_ARCH_NEMOCHONK && llama_moe_og_exact_enabled() &&
                 llama_moe_og_exact_placement_ok(devices.size(), model.split_mode() == LLAMA_SPLIT_MODE_TENSOR, model.has_moe_bucket_splits, layers.size());
-        const int want_og = llama_moe_og::mode((model.arch == LLM_ARCH_QWEN4EXP && !(kvtail_ok && kvtail_blocks_og)) || nano_auto);
+        const int want_og = llama_moe_og::mode((model.graph_family() == LLM_ARCH_QWEN4EXP && !(kvtail_ok && kvtail_blocks_og)) || nano_auto);
         if (want_og == 0) {
             if (want_exact_pf && !no_alloc) {
                 LLAMA_LOG_WARN("%s: [NANO-EXACT-PF] off: requires LLAMA_MOE_ONEGRAPH=1\n", __func__);
@@ -3118,7 +3118,7 @@ struct llama_moe_cache::impl {
             auto merged = collect_merged_pins(-1);
             const bool exact_pf_arg = want_exact_pf && want_og == 1;
             const bool want_cs = !compact_drafter && llama_moe_og_cpu_pool::enabled() && want_og == 1 && !exact_pf_arg &&
-                    ram_tier == nullptr && model.arch == LLM_ARCH_NEMOCHONK;
+                    ram_tier == nullptr && model.graph_family() == LLM_ARCH_NEMOCHONK;
             og_devs[id].reset(llama_moe_og::create(devices[id].backend, devices[id].buft, og_n_expert, (int32_t) layers.size(), merged,
                 [this, id](const ggml_moe_og_rec & rec, std::vector<ggml_moe_og_copy> & copies,
                            std::vector<std::pair<int32_t, int32_t>> & upd,

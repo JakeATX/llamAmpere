@@ -23,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 
 using json = nlohmann::ordered_json;
@@ -56,6 +57,7 @@ R"ARCHJSON(
   "rows": [
     {
       "name": "Inkling 2 Mini",
+      "structure": {"keys": ["attention.relative_length", "attn_res.block_size", "expert_count"], "no_keys": ["hyper_connection.count", "ssm.state_size"], "tensors": ["attn_rel"]},
       "arch": ["inkling2", "inkling2_loop"],
       "shape": {"n_layer": 24, "n_embd": 2304},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": true, "batch_24g": 2048,
@@ -125,6 +127,7 @@ R"ARCHJSON(
 R"ARCHJSON(
     {
       "name": "Qwen3.8 27B (24dense)",
+      "structure": {"keys": ["ssm.state_size"], "no_keys": ["expert_count", "hyper_connection.count", "attention.indexer.top_k", "ple.layers"], "tensors": ["ssm_beta|ssm_ba"]},
       "arch": ["qwen35"],
       "shape": {"n_layer": 64, "n_embd": 5120},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 0,
@@ -201,6 +204,7 @@ R"ARCHJSON(
 R"ARCHJSON(
     {
       "name": "Mistral 5 NemoChonk (Nano, Flash)",
+      "structure": {"keys": ["ssm.state_size", "hyper_connection.count", "moe_latent_size", "attention.indexer.top_k"], "no_keys": ["ple.layers", "attention.compress_ratios"], "tensors": ["ssm_beta|ssm_ba", "hc_attn_mix"]},
       "arch": ["nemochonk"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "with --no-op-offload (moe_boot_rows_cap) or default-ON LLAMA_NANO_B1_PREFILL (nano_b1_cap), permanent MoE cache reserve stays capped at 512 rows while dynamic ub runs up to 4096; disabling B1 (=0 or LLAMA_DEFAULTS=legacy) with op-offload keeps the 1024 cap so decode expert cache is preserved"},
@@ -266,6 +270,7 @@ R"ARCHJSON(
 R"ARCHJSON(
     {
       "name": "Qwen3.8 Flash-Next",
+      "structure": {"keys": ["ssm.state_size", "expert_count"], "no_keys": ["hyper_connection.count", "attention.indexer.top_k", "ple.layers", "moe_latent_size"], "tensors": ["ssm_beta|ssm_ba"]},
       "arch": ["qwen35moe"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "UBDEFAULT generic 24 GB ceiling (no Flash-Next sweep yet)"},
@@ -289,6 +294,7 @@ R"ARCHJSON(
     },
     {
       "name": "Qwen4-35B-A3B (qwen4exp files)",
+      "structure": {"keys": ["ssm.state_size", "expert_count", "hyper_connection.count", "attention.indexer.top_k", "attention.compress_ratios"], "no_keys": ["moe_latent_size"], "tensors": ["ssm_beta|ssm_ba", "hc_attn_down"]},
       "arch": ["qwen4exp"],
       "shape": {"n_layer": 40, "n_embd": 2048},
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
@@ -404,6 +410,7 @@ R"ARCHJSON(
 R"ARCHJSON(
     {
       "name": "Nanbeige4.3-3B (looped dense)",
+      "structure": {"keys": ["num_loops"], "no_keys": ["expert_count", "ssm.state_size"], "tensors": []},
       "arch": ["nanbeige"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "generic 24 GB ceiling (same as with no row; no Nanbeige ub sweep yet)"},
@@ -427,6 +434,7 @@ R"ARCHJSON(
 R"ARCHJSON(
     {
       "name": "Muse Glimmer 1.5 30B (UD-IQ4_XS, INT4-Q4_K, 5bpw S4G64 mix)",
+      "structure": {"keys": ["attention.sliding_window", "logit_scale", "rope.freq_base_swa"], "no_keys": ["expert_count", "ssm.state_size", "hyper_connection.count", "embedding_length_per_layer_input", "attention.shared_kv_layers"], "tensors": ["post_attention_norm"]},
       "arch": ["muse-glimmer"],
       "shape": {"n_layer": 52, "n_embd": 6656},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 2048,
@@ -568,6 +576,97 @@ static const json * arch_row(const std::string & arch) {
     return nullptr;
 }
 
+// the header has the row's structure: every key (integers: not 0) and block tensor it lists, none of its no_keys
+static bool header_has_structure(const gguf_context * gguf, const std::string & arch, const json & st) {
+    auto has_key = [&](const std::string & suffix) {
+        const int64_t id = gguf_find_key(gguf, (arch + "." + suffix).c_str());
+        if (id < 0) {
+            return false;
+        }
+        switch (gguf_get_kv_type(gguf, id)) {
+            case GGUF_TYPE_UINT32: return gguf_get_val_u32(gguf, id) != 0;
+            case GGUF_TYPE_INT32:  return gguf_get_val_i32(gguf, id) != 0;
+            default:               return true;
+        }
+    };
+    for (const auto & k : st["keys"]) {
+        if (!has_key(k.get<std::string>())) {
+            return false;
+        }
+    }
+    for (const auto & k : st["no_keys"]) {
+        if (has_key(k.get<std::string>())) {
+            return false;
+        }
+    }
+    std::set<std::string> kinds; // "blk.12.ssm_beta.weight" -> "ssm_beta"
+    const int64_t n_tensors = gguf_get_n_tensors(gguf);
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const std::string name = gguf_get_tensor_name(gguf, i);
+        const size_t a = name.rfind("blk.", 0) == 0 ? name.find('.', 4) : std::string::npos;
+        if (a != std::string::npos) {
+            kinds.insert(name.substr(a + 1, name.find('.', a + 1) - a - 1));
+        }
+    }
+    for (const auto & t : st["tensors"]) { // "a|b" = either name
+        std::stringstream alts(t.get<std::string>());
+        bool found = false;
+        for (std::string alt; std::getline(alts, alt, '|');) {
+            found = found || kinds.count(alt) > 0;
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string common_arch_family_of_header(const gguf_context * gguf, const std::string & arch, const std::string * builder) {
+    const char * env = getenv("LLAMA_ARCH_TWIN");
+    if (!gguf || arch.empty() || arch_row(arch) || !arch_table().contains("rows") || (env && env[0] == '0')) {
+        return arch;
+    }
+    const std::string family = builder ? *builder : llama_arch_graph_family(arch);
+    if (family == arch) {
+        return arch; // its own graph builder: a switch measured on another graph is not known to be safe here
+    }
+    std::string twin;
+    for (const auto & row : arch_table()["rows"]) {
+        if (!row.contains("structure") || !header_has_structure(gguf, arch, row["structure"])) {
+            continue;
+        }
+        const std::string name = row["arch"][0].get<std::string>();
+        if (!family.empty() && family != name) {
+            continue;
+        }
+        if (!twin.empty()) {
+            return arch; // two rows fit: no pick
+        }
+        twin = name;
+    }
+    if (twin.empty()) {
+        return arch;
+    }
+    static std::set<std::string> logged;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
+    if (logged.insert(arch).second) {
+        LOG_WRN("arch-defaults: architecture '%s' has no defaults of its own; it has the structure of '%s' and takes its defaults "
+                "(LLAMA_ARCH_TWIN=0 turns this off)\n", arch.c_str(), twin.c_str());
+    }
+    return twin;
+}
+
+std::vector<std::string> common_arch_table_names() {
+    std::vector<std::string> names;
+    for (const auto & row : arch_table()["rows"]) {
+        for (const auto & a : row["arch"]) {
+            names.push_back(a.get<std::string>());
+        }
+    }
+    return names;
+}
+
 std::string common_arch_of_model(const std::string & path) {
     static std::mutex mu;
     static std::map<std::string, std::string> cache;
@@ -579,7 +678,7 @@ std::string common_arch_of_model(const std::string & path) {
     if (it != cache.end()) {
         return it->second;
     }
-    std::string arch = common_get_gguf_info(path).arch;
+    std::string arch = common_get_gguf_info(path).family;
     cache[path] = arch;
     return arch;
 }
@@ -956,13 +1055,13 @@ static common_runtime_caps probe_runtime_caps(const common_params & params) {
     common_runtime_caps caps;
     if (!params.model.path.empty()) {
         const common_gguf_info info = common_get_gguf_info(params.model.path);
-        caps.arch                = info.arch;
+        caps.arch                = info.family;
         caps.n_layer_nextn       = info.n_layer_nextn;
         caps.indexer_top_k       = info.indexer_top_k;
         caps.hc_streams          = info.hc_streams;
         caps.n_vocab             = info.n_vocab;
         caps.has_compress_ratios = info.has_compress_ratios;
-        caps.has_gdp_r3          = (info.arch == "nemochonk");
+        caps.has_gdp_r3          = (info.family == "nemochonk");
     }
     caps.single_slot     = params.n_parallel == 1;
     caps.is_tensor_split = params.split_mode == LLAMA_SPLIT_MODE_TENSOR;

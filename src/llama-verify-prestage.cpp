@@ -24,7 +24,7 @@ bool llama_context::set_verify_prestage(llama_verify_prestage_cb cb, void * user
         verify_prestage_cb_user = nullptr;
         return true;
     }
-    if (model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP) {
+    if (model.graph_family() != LLM_ARCH_INKLING2 && model.graph_family() != LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
     verify_prestage_cb      = cb;

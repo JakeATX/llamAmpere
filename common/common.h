@@ -1575,6 +1575,7 @@ struct common_gguf_info {
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec          = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                               // general.architecture, empty if unknown
+    std::string          family;                                             // architecture whose defaults this file takes (common_arch_family_of_header); == arch for every architecture with a table row
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);

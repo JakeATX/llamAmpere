@@ -1,0 +1,166 @@
+// fork V1-GENERIC: an architecture without a defaults row resolves to the same defaults as the known model with its structure.
+// CPU only: writes small GGUF headers (metadata and tensor names, no model) and compares what the tables resolve.
+#include "arch-defaults.h"
+#include "common.h"
+#include "spec-defaults.h"
+#include "speculative.h"
+#include "gguf.h"
+#include "ggml.h"
+#include "../src/llama-ext.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+extern char ** environ;
+#endif
+
+static int n_fail = 0;
+#define CHECK(x, what) do { if (!(x)) { n_fail++; printf("FAIL %s: %s (line %d)\n", std::string(what).c_str(), #x, __LINE__); } } while (0)
+
+struct shape {
+    const char * twin;
+    std::vector<std::pair<const char *, uint32_t>> kv;
+    std::vector<const char *> tensors;
+};
+
+static const std::vector<shape> shapes = {
+    { "qwen35",   {{"ssm.state_size", 16}, {"nextn_predict_layers", 1}, {"expert_count", 0}}, {"ssm_beta", "attn_q"} },
+    { "qwen35moe",{{"ssm.state_size", 16}, {"nextn_predict_layers", 1}, {"expert_count", 256}}, {"ssm_ba", "ffn_gate_exps"} },
+    { "qwen4exp", {{"ssm.state_size", 16}, {"nextn_predict_layers", 1}, {"expert_count", 256}, {"hyper_connection.count", 4},
+                   {"attention.indexer.top_k", 2048}, {"attention.compress_ratios", 4}, {"ple.layers", 1}}, {"ssm_beta", "hc_attn_down"} },
+    { "nemochonk",{{"ssm.state_size", 16}, {"nextn_predict_layers", 1}, {"expert_count", 128}, {"hyper_connection.count", 3},
+                   {"attention.indexer.top_k", 512}, {"moe_latent_size", 1024}}, {"ssm_beta", "hc_attn_mix"} },
+    { "inkling2", {{"attention.relative_length", 64}, {"attn_res.block_size", 4}, {"expert_count", 64}, {"attention.sliding_window", 512}}, {"attn_rel"} },
+    { "nanbeige", {{"num_loops", 2}}, {"attn_q"} },
+    { "muse-glimmer", {{"attention.sliding_window", 1024}, {"logit_scale", 1}, {"rope.freq_base_swa", 10000}}, {"post_attention_norm"} },
+};
+
+static std::string write_header(const std::string & arch, const shape & s) {
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", arch.c_str());
+    gguf_set_val_u32(g, (arch + ".block_count").c_str(), 4);
+    gguf_set_val_u32(g, (arch + ".embedding_length").c_str(), 64);
+    gguf_set_val_u32(g, (arch + ".context_length").c_str(), 262144);
+    gguf_set_val_u32(g, (arch + ".attention.key_length").c_str(), 256);
+    gguf_set_val_u32(g, (arch + ".attention.head_count_kv").c_str(), 4);
+    for (const auto & kv : s.kv) {
+        gguf_set_val_u32(g, (arch + "." + kv.first).c_str(), kv.second);
+    }
+    ggml_context * ctx = ggml_init({ 1u << 20, nullptr, false });
+    for (const char * t : s.tensors) {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+        memset(x->data, 0, ggml_nbytes(x));
+        ggml_set_name(x, (std::string("blk.0.") + t + ".weight").c_str());
+        gguf_add_tensor(g, x);
+    }
+    const std::string path = (std::filesystem::temp_directory_path() / ("arch-twin-" + arch + ".gguf")).string();
+    gguf_write_to_file(g, path.c_str(), false);
+    ggml_free(ctx);
+    gguf_free(g);
+    return path;
+}
+
+static std::map<std::string, std::string> env_now() {
+    std::map<std::string, std::string> m;
+#ifndef _WIN32
+    for (char ** e = environ; *e; ++e) {
+        const std::string s = *e;
+        if (s.rfind("LLAMA_", 0) != 0 && s.rfind("GGML_", 0) != 0) {
+            continue; // not ours: the CPU backend sets KMP_BLOCKTIME once, at its first use
+        }
+        m[s.substr(0, s.find('='))] = s.substr(s.find('=') + 1);
+    }
+#endif
+    return m;
+}
+
+// everything the tables decide for a file: the env they set, ub ceiling, batch, fit target, MTP drafter row
+static std::map<std::string, std::string> resolve(const std::string & path, int n_parallel, size_t gpu_mib) {
+    common_arch_test_set_gpu_mib(gpu_mib);
+    common_params params;
+    params.model.path = path;
+    params.n_parallel = n_parallel;
+    const auto before = env_now();
+    common_arch_defaults_rearm();
+    common_arch_defaults_apply(params);
+    std::map<std::string, std::string> out;
+    for (const auto & kv : env_now()) {
+        auto it = before.find(kv.first);
+        if (it == before.end() || it->second != kv.second) {
+            out[kv.first] = kv.second;
+#ifndef _WIN32
+            unsetenv(kv.first.c_str());
+#endif
+        }
+    }
+    const std::string fam = common_arch_of_model(path);
+    bool needs_ctx = false;
+    out["ub"]    = std::to_string(common_arch_ub_ceiling_24g(fam, &needs_ctx)) + (needs_ctx ? " needs -c" : "");
+    out["batch"] = std::to_string(common_arch_batch_24g(fam));
+    out["fit"]   = std::to_string(common_arch_fit_target_mib(fam));
+    const auto * d = common_speculative_family_default_find(fam, common_get_gguf_info(path).n_layer_nextn);
+    out["mtp"]   = d ? common_speculative_type_to_str(d->type) + " n_max " + std::to_string(d->n_max) + " map " + d->vocab_map : "none";
+    common_arch_spec_default row;
+    out["drafter file"] = common_arch_spec_default_get(fam, row) ? row.type + " " + row.model : "none";
+    return out;
+}
+
+int main() {
+    // known architectures: nothing moves
+    for (const std::string & a : common_arch_table_names()) {
+        CHECK(llama_arch_graph_family(a) == a, a);
+    }
+    for (llm_arch a : llm_arch_all()) {
+        const std::string name = llm_arch_name(a);
+        CHECK(a == LLM_ARCH_UNKNOWN || llama_arch_graph_family(name) == name, name);
+    }
+    CHECK(llama_arch_graph_family("no-such-arch").empty(), "unknown name");
+
+    size_t n_env = 0;
+    for (const auto & s : shapes) {
+        const std::string known = write_header(s.twin, s);
+        const std::string fresh = write_header(std::string("day0-") + s.twin, s);
+        CHECK(common_get_gguf_info(known).family == s.twin, s.twin);
+        CHECK(common_get_gguf_info(fresh).arch == std::string("day0-") + s.twin, s.twin);
+        CHECK(common_get_gguf_info(fresh).family == s.twin, s.twin);
+        for (int np : { 1, 4 }) {
+            for (size_t mib : { (size_t) 24576, (size_t) 10240 }) {
+                const auto a = resolve(known, np, mib);
+                const auto b = resolve(fresh, np, mib);
+                CHECK(a == b, std::string(s.twin) + " np " + std::to_string(np) + " MiB " + std::to_string(mib));
+                for (const auto & kv : a) { if (!b.count(kv.first) || b.at(kv.first) != kv.second) { printf("  only known: %s=%s\n", kv.first.c_str(), kv.second.c_str()); } }
+                for (const auto & kv : b) { if (!a.count(kv.first) || a.at(kv.first) != kv.second) { printf("  only twin:  %s=%s\n", kv.first.c_str(), kv.second.c_str()); } }
+                n_env += a.size();
+                if (np == 1 && mib == 24576) {
+                    printf("%-13s %zu settings, ub %s, mtp %s\n", s.twin, a.size(), a.at("ub").c_str(), a.at("mtp").c_str());
+                }
+            }
+        }
+        // a name the library builds with its own graph never takes a twin; the same builder does
+        gguf_context * g = llama_model_load_metadata(fresh.c_str());
+        const std::string own = std::string("day0-") + s.twin, same = s.twin, other = "llama";
+        CHECK(common_arch_family_of_header(g, own, &own)   == own, s.twin);
+        CHECK(common_arch_family_of_header(g, own, &same)  == same, s.twin);
+        CHECK(common_arch_family_of_header(g, own, &other) == own, s.twin);
+#ifndef _WIN32
+        setenv("LLAMA_ARCH_TWIN", "0", 1);
+        CHECK(common_arch_family_of_header(g, own, &same) == own, s.twin);
+        unsetenv("LLAMA_ARCH_TWIN");
+#endif
+        gguf_free(g);
+        std::filesystem::remove(known);
+        std::filesystem::remove(fresh);
+    }
+    // a plain dense model has no twin
+    const std::string plain = write_header("day0-plain", { "", {}, {"attn_q"} });
+    CHECK(common_get_gguf_info(plain).family == "day0-plain", "plain");
+    std::filesystem::remove(plain);
+    printf("%s: %d failures, %zu settings compared\n", n_fail ? "FAIL" : "PASS", n_fail, n_env);
+    return n_fail ? 1 : 0;
+}

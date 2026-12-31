@@ -823,7 +823,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     loras(std::make_unique<llama_adapter_loras>()),
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
-                llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+                llm_arch_supports_mixed_batch(model.graph_family()) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
@@ -853,7 +853,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // n_seq_max is known and before the meta backend first reads it. A value the user set is never replaced (=1 forces it
     // on for any slot count or model, =0 turns it off). The variable is process-wide.
     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && getenv("GGML_META_CONV_RING_DEPS") == nullptr) {
-        if (model.arch == LLM_ARCH_QWEN35 && cparams.n_seq_max == 1) {
+        if (model.graph_family() == LLM_ARCH_QWEN35 && cparams.n_seq_max == 1) {
             LLAMA_LOG_INFO("%s: [CONVRING2C] conv ring deps default on (1 slot, qwen35, -sm tensor; GGML_META_CONV_RING_DEPS=0 disables)\n", __func__);
         } else {
 #ifdef _WIN32
@@ -878,7 +878,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // the variable when this context creates its backends. A value the user set is never replaced (=0 disables, =1 forces
     // it on for any slot count). The variable is process-wide, and --fit probe contexts (same slot count, log muted) run
     // first, so the flag below lets the real context report a default that a probe applied.
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.arch == LLM_ARCH_QWEN35) {
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.graph_family() == LLM_ARCH_QWEN35) {
         static std::atomic<bool> fuse_norm_set_by_llama{false};
         if (getenv("GGML_CUDA_AR_FUSE_NORM") == nullptr) {
             if (cparams.n_seq_max == 1) {
@@ -903,13 +903,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     }
 
     cparams.n_rs_seq = params.n_rs_seq;
-    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.arch) || !hparams.causal_attn)) {
+    if (cparams.n_rs_seq > 0 && (!llm_arch_supports_rs_rollback(model.graph_family()) || !hparams.causal_attn)) {
         LLAMA_LOG_DEBUG("%s: n_rs_seq=%u requested but model does not support recurrent partial rollback; clamping to 0\n",
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
     }
     cparams.gdn_replay = params.gdn_replay;
-    if (cparams.gdn_replay && model.arch == LLM_ARCH_NEMOCHONK) {
+    if (cparams.gdn_replay && model.graph_family() == LLM_ARCH_NEMOCHONK) {
         // three chained updates per token have no ingredient ring: the memory keeps per-token snapshots (n_embd_s_ingredient() == 0)
         LLAMA_LOG_WARN("%s: --gdn-replay is not available for NemoChonk, using snapshot rollback\n", __func__);
         cparams.gdn_replay = false;
@@ -929,7 +929,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             cparams.gdn_replay = false;
         }
     } else if (!cparams.gdn_replay && cparams.n_rs_seq > 0 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
-            llama_memory_recurrent::replay_one_wanted(model.arch, false)) {
+            llama_memory_recurrent::replay_one_wanted(model.graph_family(), false)) {
         cparams.gdn_replay = true; // one state and the inputs of the last n_rs_seq tokens in place of 1 + n_rs_seq states
     }
 
@@ -1007,8 +1007,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         cparams.ctx_other = params.ctx_other;
     }
 
-    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) {
-        const bool qwen4_needs_other = model.arch == LLM_ARCH_QWEN4EXP &&
+    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH || model.graph_family() == LLM_ARCH_QWEN4EXP) {
+        const bool qwen4_needs_other = model.graph_family() == LLM_ARCH_QWEN4EXP &&
                 params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                 model.hparams.n_layer_nextn > 0 &&
                 model.hparams.n_layer() < model.layers.size() &&
@@ -1223,7 +1223,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     };
     if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
-            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) &&
+            (model.graph_family() == LLM_ARCH_QWEN35 || model.graph_family() == LLM_ARCH_QWEN4EXP || model.graph_family() == LLM_ARCH_NEMOCHONK) &&
             model.hparams.n_layer_nextn == 1 &&
             model.hparams.n_layer() < model.layers.size() &&
             !has_hadamard_weights(model) &&
@@ -1231,7 +1231,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const char * env_dev = getenv("GGML_TS_DRAFT_ONE_CARD");
         const bool env_set = env_dev != nullptr && env_dev[0] != '\0';
         const bool env_off = env_set && (std::strcmp(env_dev, "off") == 0 || std::strcmp(env_dev, "-1") == 0);
-        const bool auto_q4_one_card = !env_set && model.arch == LLM_ARCH_QWEN4EXP;
+        const bool auto_q4_one_card = !env_set && model.graph_family() == LLM_ARCH_QWEN4EXP;
         if (!env_off && (env_set || auto_q4_one_card)) {
             ggml_backend_dev_t meta_dev = model.dev_output();
             const size_t n_sub = meta_dev ? ggml_backend_meta_device_n_devs(meta_dev) : 0;
@@ -1448,7 +1448,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
         hparams_mut.rope_type     = llama_model_rope_type(&model);
         GGML_ASSERT(hparams.rope_type == LLAMA_ROPE_TYPE_MROPE);
-        balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
+        balloc = std::make_unique<llama_batch_allocr>(hparams.n_pos_per_embd(), llm_arch_supports_mixed_batch(model.graph_family()) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT);
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -1478,9 +1478,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 model.dflash_selector_hidden != nullptr &&
                 model.output == nullptr &&
                 cparams.ctx_other != nullptr &&
-                llama_get_model(cparams.ctx_other)->arch == LLM_ARCH_NEMOCHONK;
+                llama_get_model(cparams.ctx_other)->graph_family() == LLM_ARCH_NEMOCHONK;
         const bool nano_shortlist_slot =
-                ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_NEMOCHONK) ||
+                ((cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.graph_family() == LLM_ARCH_NEMOCHONK) ||
                  is_nano_dflash2_ctx) &&
                 (path == nullptr || path[0] == '\0' || std::strcmp(path, "auto") == 0 || std::strcmp(path, "auto:rm24h") == 0);
         const bool nano_shortlist_on = nano_shortlist_slot &&
@@ -2005,7 +2005,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with TurboQuant/TQ K/V types (%s/%s)\n",
                     __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
             cparams.auto_fkvr = false;
-        } else if (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) {
+        } else if (model.graph_family() == LLM_ARCH_QWEN4EXP || model.graph_family() == LLM_ARCH_NEMOCHONK) {
             LLAMA_LOG_WARN("%s: LLAMA_KV_ROWS=1 ignored: kv_rows cannot be combined with selected rows (QSA / NemoChonk top-k)\n", __func__);
             cparams.auto_fkvr = false;
         } else if (kv_rows_lsa) {
@@ -2394,7 +2394,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 }
             }
             prompt = prompt && prompt_dev;
-            switch (model.arch) {
+            switch (model.graph_family()) {
                 case LLM_ARCH_QWEN4EXP:
                 case LLM_ARCH_NEMOCHONK: // the top-k selection builds its own mask from the F16/F32 one
                 case LLM_ARCH_T5:
@@ -2430,7 +2430,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // CUDA/CPU only, flash attention, no ALiBi, no KV streaming, LSA off; the graph adds per-ubatch conditions.
         {
             const char * env = getenv("LLAMA_KQ_MASKFREE");
-            bool ok = (env == nullptr || atoi(env) != 0) && model.arch == LLM_ARCH_MUSE_GLIMMER;
+            bool ok = (env == nullptr || atoi(env) != 0) && model.graph_family() == LLM_ARCH_MUSE_GLIMMER;
             for (auto & backend : backends) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
                 ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
@@ -2554,7 +2554,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         // this is root-caused, not assumed safe by extension of Phase 4's
         // (inspection-only, never-tested) conclusion that MLA "just works"
         // via the generalized single-cache path.
-        const bool kv_stream_unified_kv_cache = !llm_arch_is_recurrent(model.arch) &&
+        const bool kv_stream_unified_kv_cache = !llm_arch_is_recurrent(model.graph_family()) &&
                                                 model.arch != LLM_ARCH_MINIMAX_M3 && model.arch != LLM_ARCH_GLM_DSA &&
                                                 model.arch != LLM_ARCH_DEEPSEEK32 && model.arch != LLM_ARCH_DEEPSEEK4 &&
                                                 (model.arch != LLM_ARCH_DFLASH || hparams.dsv4_hc_mult == 0) &&
@@ -2562,10 +2562,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                                                 // indexer cache beside the attention one), which does not carry the
                                                 // streaming parameters. with SWA it takes the hybrid-iswa path like
                                                 // any other hybrid model, which does stream.
-                                                (model.arch != LLM_ARCH_QWEN4EXP ||
+                                                (model.graph_family() != LLM_ARCH_QWEN4EXP ||
                                                  hparams.swa_type != LLAMA_SWA_TYPE_NONE) &&
                                                 // NemoChonk builds llama_memory_hybrid_idx the same way
-                                                model.arch != LLM_ARCH_NEMOCHONK;
+                                                model.graph_family() != LLM_ARCH_NEMOCHONK;
 
         const llama_kv_stream_config stream_config = {
             /*.arena_bytes         =*/kv_stream_arena_bytes,
@@ -2867,7 +2867,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                             "sequences, the streamer or cache loan is off, or SWA-GROW is on: off\n", __func__, cparams.n_ubatch);
                 }
             } else {
-                if (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) {
+                if (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) {
                     params_mem.sj_kvarn.ring_ubatch = rows;
                 } else {
                     LLAMA_LOG_WARN("%s: [UBLOAN] LLAMA_UBLOAN=1 but this model's KV is not managed (Inkling iSWA only): off\n", __func__);
@@ -3052,7 +3052,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
 
         // [HEADLOAN] (#247): the head the loader kept in host memory goes into a VRAM buffer of its own before the MoE cache
         // is sized, so the boot layout matches the head in the weight buffer; streamed prompts lend that buffer
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && llama_ink_headloan_wanted(model.arch) &&
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !model.no_alloc() && llama_ink_headloan_wanted(model.graph_family()) &&
                 !model.output_loaned && model.output && model.output->buffer && ggml_backend_buffer_is_host(model.output->buffer) &&
                 model.dev_output() && ggml_backend_dev_type(model.dev_output()) == GGML_BACKEND_DEVICE_TYPE_GPU) {
             ink_headloan = std::make_unique<llama_ink_headloan>(model.output, ggml_backend_dev_buffer_type(model.dev_output()));
@@ -3071,8 +3071,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const bool nano_reserve_v2 = llama_moe_reserve::nano_reserve_v2_enabled();
         nano_b1_cap = llama_b1::nano_prefill_eligible(model, cparams) &&
                 (nano_reserve_v2 ? cparams.n_ubatch >= 512 : cparams.n_ubatch > 512);
-        ink_rows_cap = (((model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
-                        (model.arch == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
+        ink_rows_cap = (((model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
+                        (model.graph_family() == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 cparams.causal_attn && !cparams.embeddings && !cparams.training;
         // Generalized single-GPU host-offloaded MoE boot reserve cap (512 rows) so raising dynamic ub ceiling to
@@ -3083,10 +3083,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const bool moe_cap_on = (moe_cap_env && moe_cap_env[0]) ? (atoi(moe_cap_env) != 0) : !ggml_defaults_legacy();
         const char * nano_ub_env_c = getenv("LLAMA_NANO_UB_DEFAULT");
         const bool nano_floor_off = nano_ub_env_c && nano_ub_env_c[0] && atoi(nano_ub_env_c) == 0;
-        const bool is_nano_arch = llama_arch_is_nano(model.arch, model.hparams.indexer_n_head);
+        const bool is_nano_arch = llama_arch_is_nano(model.graph_family(), model.hparams.indexer_n_head);
         const bool is_frozen_moe_ship =
-                model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP ||
-                model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP;
+                model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP ||
+                model.graph_family() == LLM_ARCH_QWEN35MOE || model.graph_family() == LLM_ARCH_QWEN4EXP;
         const bool moe_boot_cap_cand = !ink_rows_cap && !is_frozen_moe_ship && moe_cap_on &&
                 !(is_nano_arch && nano_floor_off) && !cparams.op_offload &&
                 ubdefault && dynamic_ubatch && cparams.n_ubatch > 512 &&
@@ -3533,7 +3533,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         ggml_backend_dev_get_props(model.dev_output(), &mtp_props);
         mtp_scratch_enabled = mtp_scratch && strcmp(mtp_scratch, "1") == 0 &&
             (!kv_only || strcmp(kv_only, "0") != 0) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP) && model.hparams.n_layer_nextn == 1 && params.ctx_other &&
+            (model.graph_family() == LLM_ARCH_QWEN35 || model.graph_family() == LLM_ARCH_QWEN4EXP) && model.hparams.n_layer_nextn == 1 && params.ctx_other &&
             model.dev_output() == params.ctx_other->model.dev_output() && model.n_devices() <= 1 &&
             params.ctx_other->model.n_devices() <= 1 && params.ctx_other->model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
             model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
@@ -3544,14 +3544,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         }
         mtp_reserve_tight = mtp_tight && strcmp(mtp_tight, "1") == 0 &&
             (!kv_only || strcmp(kv_only, "0") != 0) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP) && model.hparams.n_layer_nextn == 1;
+            (model.graph_family() == LLM_ARCH_QWEN35 || model.graph_family() == LLM_ARCH_QWEN4EXP) && model.hparams.n_layer_nextn == 1;
         mtp_reserve_tight = mtp_reserve_tight || mtp_scratch_enabled;
         if (mtp_reserve_tight) {
             LLAMA_LOG_INFO("%s: LLAMA_MTP_RESERVE_TIGHT=1: reserve KV-only prefill and deferred generation rows\n", __func__);
         }
         mtp_prefill_async = !mtp_scratch_enabled && mtp_async && strcmp(mtp_async, "1") == 0 &&
             (!kv_only || strcmp(kv_only, "0") != 0) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            model.arch == LLM_ARCH_QWEN35 &&
+            model.graph_family() == LLM_ARCH_QWEN35 &&
             model.hparams.n_layer_nextn == 1 && params.ctx_other && model.n_devices() <= 1 &&
             model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
         if (mtp_prefill_async) {
@@ -3750,7 +3750,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     __func__, sched_reserve_tokens, cparams.n_ubatch);
         }
         ink_rows_cap = ink_rows_cap && !kv_stream_phase_arena.configured &&
-                !(model.arch == LLM_ARCH_QWEN4EXP && moe_cache == nullptr);
+                !(model.graph_family() == LLM_ARCH_QWEN4EXP && moe_cache == nullptr);
         if (ink_rows_cap) {
             if (sched_reserve_tokens == 0) {
                 sched_reserve_tokens = 512;
@@ -4106,7 +4106,7 @@ static bool llama_ple_hint_env_enabled() {
 
 bool llama_context::ple_hint_needed() const {
     return llama_ple_hint_env_enabled() &&
-           (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_DEEPSEEK41) &&
+           (model.graph_family() == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_DEEPSEEK41) &&
            model.per_layer_tok_embd && model.hparams.ple_n_heads > 0 &&
            !model.ple_cache &&
            !(model.ple_warm && model.ple_warm->is_complete()) &&
@@ -4126,7 +4126,7 @@ void llama_ple_hint(llama_context * ctx, const llama_token * window, int32_t n_w
 void llama_context::ple_hint_add(const llama_token * window, int32_t n_window) {
     if (!ple_hint_tried) {
         const bool static_ok = llama_ple_hint_env_enabled() &&
-                (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_DEEPSEEK41) &&
+                (model.graph_family() == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_DEEPSEEK41) &&
                 model.per_layer_tok_embd && model.hparams.ple_n_heads > 0 &&
                 !model.ple_cache &&
                 model.can_prefetch.count(model.per_layer_tok_embd) != 0;
@@ -4928,7 +4928,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
     // [DSPINE2] a DFlash/Qwen4 MTP drafter without its own head scores the target's head via ctx_other:
     // the shortlist rows are copied from that head
     if ((head == nullptr || head->buffer == nullptr) &&
-            (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) &&
+            (model.arch == LLM_ARCH_DFLASH || model.graph_family() == LLM_ARCH_QWEN4EXP) &&
             cparams.ctx_other != nullptr) {
         const llama_model * model_other = llama_get_model(cparams.ctx_other);
         if (model_other != nullptr) {
@@ -4940,7 +4940,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                     head = it->second;
                 }
             }
-            if (head == nullptr && (model.arch == LLM_ARCH_DFLASH || model.arch == LLM_ARCH_QWEN4EXP) && model_other->output_tier[0] != nullptr) {
+            if (head == nullptr && (model.arch == LLM_ARCH_DFLASH || model.graph_family() == LLM_ARCH_QWEN4EXP) && model_other->output_tier[0] != nullptr) {
                 tiered = model_other;
                 head   = model_other->output_tier[0];
             }
@@ -5138,7 +5138,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         } else if (!ai_head && (ggml_get_type_traits(head->type)->to_float == nullptr ||
                 ggml_exl3_bits(head->type) != 0 || ggml_type_is_exl3_nt(head->type) ||
                 ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 || llama_draft_vocab_aif_head(head->type) ||
-                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)))) {
+                (head_model->graph_family() == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)))) {
             why = "head type has no plain rows (EXL3 / AI+ slabs)";
         } else if (head_model->hadamard_rotations.count(head) || head_model->hadamard_inverses.count(head)) {
             why = "the output head is Hadamard-rotated";
@@ -5238,7 +5238,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
                 (cparams.output_dev != nullptr && (head_model->hadamard_rotations.count(head_model->output) || head_model->hadamard_inverses.count(head_model->output))) ||
                 ggml_exl3_bits(head->type) != 0 || ggml_type_is_exl3_nt(head->type) ||
                 ggml_ai4_rate(head->type) != 0 || ggml_ait_rate(head->type) != 0 ||
-                (head_model->arch == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)) ||
+                (head_model->graph_family() == LLM_ARCH_QWEN4EXP && llama_is_ai_slab_type(head->type)) ||
                 (!ggml_backend_buft_is_host(hb) && (hd == nullptr || ggml_backend_dev_buffer_type(hd) != hb))) {
             LLAMA_LOG_WARN("%s: DSpine draft vocabulary shortlist not applied (head %s %s), the lattice scores the full head\n",
                     __func__, ggml_get_name(head), ggml_type_name(head->type));
@@ -5303,7 +5303,7 @@ void llama_context::init_draft_vocab(const char * path, int32_t n_hot, size_t * 
         const int force = env != nullptr && env[0] != '\0' ? atoi(env) : (compact_same_type ? 1 : -1);
         is_exl3 = ggml_exl3_bits(head->type) != 0;
         const bool is_exl3_nt = ggml_type_is_exl3_nt(head->type);
-        is_ai   = llama_draft_head_is_ai(head_model->arch == LLM_ARCH_QWEN4EXP || head->type == GGML_TYPE_S4G64, head->type); // [M5-RES] AI8H of other archs: opt-in; S4G64 slabs supported
+        is_ai   = llama_draft_head_is_ai(head_model->graph_family() == LLM_ARCH_QWEN4EXP || head->type == GGML_TYPE_S4G64, head->type); // [M5-RES] AI8H of other archs: opt-in; S4G64 slabs supported
         // Keep Inkling 2 Mini on v1 slab behavior; allow Qwen4 on v1/v2/AI8H slabs
         const bool full_head = llama_draft_vocab_full_head(head);
         // fork (Q4ARCH-G4): LLAMA_DRAFT_HEAD_Q4=1 builds a Q4_0 compact head when it shrinks plain or AI+ rows
@@ -6044,7 +6044,7 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_flash_attn_probe, cparams.flash_attn);
         cparams.auto_fa = false;
     }
-    if (!cparams.flash_attn && model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_top_k > 0) {
+    if (!cparams.flash_attn && model.graph_family() == LLM_ARCH_QWEN4EXP && model.hparams.indexer_top_k > 0) {
         throw std::runtime_error("Qwen4 QSA sparse attention requires Flash Attention (-fa on or -fa auto)");
     }
 
@@ -6373,11 +6373,11 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
 
 // fork (Q4ARCH-G4): Qwen4 MTP prompt ubatch lever (shared cuBLAS + compact MTP indexer + B1-safe mixed KV loan); LLAMA_Q4_MTP_UB=0 off
 static bool llama_q4_mtp_ub_enabled(const llama_model & model) {
-    const char * env = model.arch == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
+    const char * env = model.graph_family() == LLM_ARCH_QWEN4EXP ? getenv("LLAMA_Q4_MTP_UB") : "0";
     return !(env && strcmp(env, "0") == 0);
 }
 static int64_t llama_b1_min_tokens(const llama_model & model, uint32_t n_seq_max = 1, bool dual_pf_ready = false) {
-    if (llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) && llama_b1::nano_prefill_enabled()) {
+    if (llama_arch_is_nano(model.graph_family(), model.hparams.indexer_n_head) && llama_b1::nano_prefill_enabled()) {
         const int64_t base = n_seq_max > 1 ? llama_b1::nano_mu_min_tokens() : llama_b1::nano_min_tokens();
         return dual_pf_ready ? llama_moe_dual_prefill::b1_crossover_tokens(base) : base;
     }
@@ -7262,7 +7262,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
     // [MTPKVC] reserve the worst-case mixed MTP graph (defer_max = 64 catch-up rows + output rows)
     if (!cparams.training && llama_mtp_mixed_kvonly_enabled() &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            model.arch == LLM_ARCH_QWEN35 &&
+            model.graph_family() == LLM_ARCH_QWEN35 &&
             !cparams.mtp_chain &&
             !cparams.embeddings &&
             (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) &&
@@ -7310,7 +7310,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
         ggml_cgraph * gf = nullptr;
-        switch (model.arch) {
+        switch (model.graph_family()) {
             case LLM_ARCH_KIMI_LINEAR:
             case LLM_ARCH_MINIMAX_01:
                 // [TAG_RESERVE_DIAG_DECAY]
@@ -9622,7 +9622,7 @@ bool llama_context::mtp_prefill_init() {
     mtp_hidden.enabled = !(scratch && strcmp(scratch, "1") == 0) &&
         (props.type == GGML_BACKEND_DEVICE_TYPE_CPU || props.caps.events) &&
         ((device && strcmp(device, "1") == 0) || (async && strcmp(async, "1") == 0)) &&
-        model.arch == LLM_ARCH_QWEN35 &&
+        model.graph_family() == LLM_ARCH_QWEN35 &&
         model.hparams.n_layer_nextn == 1 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
         model.n_devices() <= 1 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
         cparams.n_batch <= (uint32_t) INT32_MAX - cparams.n_seq_max;
@@ -10313,7 +10313,7 @@ bool llama_context::mtp_device_feedback_init() {
     const char * def_env = getenv("LLAMA_DEFAULTS");
     const bool is_legacy = def_env != nullptr && strcmp(def_env, "legacy") == 0;
     const bool gemma_assistant = model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
-    const bool is_nemochonk    = model.arch == LLM_ARCH_NEMOCHONK;
+    const bool is_nemochonk    = model.graph_family() == LLM_ARCH_NEMOCHONK;
     const char * fuse_d0 = getenv("LLAMA_NANO_FUSE_DRAFT0");
     const bool nano_fb_on = is_nemochonk && !is_legacy &&
             !(value && strcmp(value, "0") == 0) &&
@@ -10368,7 +10368,7 @@ bool llama_context::mtp_device_feedback_init() {
                 model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
             return false;
         }
-    } else if ((!model.mtp_rounds() && model.arch != LLM_ARCH_NEMOCHONK) ||
+    } else if ((!model.mtp_rounds() && model.graph_family() != LLM_ARCH_NEMOCHONK) ||
             model.no_alloc() || model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_max != 1 ||
             cparams.training || cparams.embeddings || !cparams.embeddings_nextn ||
@@ -10420,14 +10420,14 @@ void llama_context::mtp_device_feedback_capture(ggml_tensor * hidden, const llam
     auto & stage = mtp_feedback;
     auto * backend = hidden ? ggml_backend_sched_get_tensor_backend(sched.get(), hidden) : nullptr;
     GGML_ASSERT(stage.active && stage.rows);
-    if ((model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.arch == LLM_ARCH_NEMOCHONK) &&
+    if ((model.arch == LLM_ARCH_GEMMA4_ASSISTANT || model.graph_family() == LLM_ARCH_NEMOCHONK) &&
             (!hidden || backend != stage.backend ||
              (!stage.capture_only && ubatch.n_tokens != 1) ||
              hidden->type != GGML_TYPE_F32 ||
              !ggml_is_contiguous(hidden) || hidden->ne[0] != stage.rows->ne[0] || hidden->ne[1] != 1)) {
         // Never abort from a placement or multi-ubatch split the init check could not see:
         // leave the stage invalid so host extraction runs and the next continuation falls back cleanly.
-        if (model.arch == LLM_ARCH_NEMOCHONK) {
+        if (model.graph_family() == LLM_ARCH_NEMOCHONK) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true, std::memory_order_relaxed)) {
                 LLAMA_LOG_WARN("%s: [NANO-FUSE-DRAFT0] device feedback capture deferred to host "
@@ -10649,7 +10649,7 @@ void llama_mtp_device_feedback_set_src_row(llama_context * draft, int32_t src_ro
 // fork (Q4ARCH-G4): LLAMA_MTP_PROMPT_INGRAPH=1: run the Qwen4exp MTP K/V prompt pass inside the target ubatch graph
 bool llama_context::mtp_ingraph_can_use(const llama_context & draft) const {
     const int il_mtp = (int) model.hparams.n_layer();
-    if (&model != &draft.model || model.arch != LLM_ARCH_QWEN4EXP || model.hparams.n_layer_nextn != 1 ||
+    if (&model != &draft.model || model.graph_family() != LLM_ARCH_QWEN4EXP || model.hparams.n_layer_nextn != 1 ||
             model.hparams.n_embd_nextn() == 0 || model.no_alloc() || model.n_devices() > 1 ||
             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || draft.draft_one_card_dev != nullptr ||
             model.n_layer_loop_slots != 0 || il_mtp >= (int) model.layers.size() ||
@@ -10895,7 +10895,7 @@ bool llama_context::mtp_pipe_init() {
     const ggml_tensor * tok_embd_w = (model.hparams.n_layer() < model.layers.size() && model.layers[model.hparams.n_layer()].nextn.embed_tokens)
         ? model.layers[model.hparams.n_layer()].nextn.embed_tokens
         : model.tok_embd;
-    if (!enabled || model.arch != LLM_ARCH_QWEN4EXP || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
+    if (!enabled || model.graph_family() != LLM_ARCH_QWEN4EXP || (upload && atoi(upload) == 0) || !mtp_feedback.rows || !mtp_feedback.backend || !tok_embd_w ||
             !tok_embd_w->buffer || !ggml_backend_buffer_is_host(tok_embd_w->buffer) || !tok_embd_w->data ||
             (tok_embd_w->type != GGML_TYPE_F32 &&
              (ggml_type_is_exl3_nt(tok_embd_w->type) || !ggml_get_type_traits(tok_embd_w->type)->to_float))) {
@@ -11092,7 +11092,7 @@ bool llama_context::mtp_ahead_init(llama_context & target) {
         LLAMA_LOG_WARN("%s: [DRAFT-AHEAD] disabled because GGML_SCHED_UPLOAD_KERNEL=0\n", __func__);
         return false;
     }
-    if (model.arch != LLM_ARCH_NEMOCHONK || target.model.arch != LLM_ARCH_NEMOCHONK ||
+    if (model.graph_family() != LLM_ARCH_NEMOCHONK || target.model.graph_family() != LLM_ARCH_NEMOCHONK ||
             model.hparams.n_layer_nextn != 1 || model.hparams.n_embd_nextn() == 0 ||
             model.no_alloc() || target.model.no_alloc() ||
             model.n_devices() != 1 || target.model.n_devices() != 1 ||
@@ -11948,7 +11948,7 @@ void llama_context::set_mtp_chain(bool value) {
     // scalar (non-chain) decode always clears it
     const char * merge = std::getenv("LLAMA_MTP_CHAIN_MERGE");
     cparams.mtp_chain_merge = value && merge && std::strcmp(merge, "1") == 0;
-    if (value && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP) {
+    if (value && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.graph_family() == LLM_ARCH_QWEN4EXP) {
         mtp_chain_qwen4exp_reserve = true;
         const uint32_t reserve_tokens = sched_reserve_tokens ? std::min(cparams.n_ubatch, sched_reserve_tokens) : cparams.n_ubatch;
         const size_t metadata_capacity = graph_max_nodes(std::min(cparams.n_ctx, reserve_tokens));
@@ -11972,7 +11972,7 @@ void llama_context::set_mtp_chain_sampling(int32_t top_k, float temp, float top_
 }
 
 bool llama_context::supports_mtp_batch_draft() const {
-    return model.arch == LLM_ARCH_QWEN35 &&
+    return model.graph_family() == LLM_ARCH_QWEN35 &&
            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
            cparams.kv_unified &&
            cparams.causal_attn &&
@@ -12117,7 +12117,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    if (sampler && (d1 || (model.arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active))) {
+    if (sampler && (d1 || (model.graph_family() == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active))) {
         // [LOOPCD] LoopCD-Logits adjusts logits on the CPU, so backend sampling is refused the same way
         // [D1] backend sampling (-bs, GPU greedy/sampled verify, top-K verify) would sample coarse logits on the card
         static std::atomic<int> warned{-1};
@@ -12210,7 +12210,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 }
 
 bool llama_context::logit_filter_supported() const {
-    if (d1 || (model.arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active)) {
+    if (d1 || (model.graph_family() == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active)) {
         return false;
     }
     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
@@ -12701,7 +12701,7 @@ build_graph:
         }
         const bool mtp_mixed_slot = llama_mtp_mixed_kvonly_enabled() &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                model.arch == LLM_ARCH_QWEN35 && !cparams.mtp_chain &&
+                model.graph_family() == LLM_ARCH_QWEN35 && !cparams.mtp_chain &&
                 n_outputs > 0 && n_outputs < ubatch.n_tokens;
         int want = want_slot;
         if (selfdraft.two_pass) {
@@ -12723,7 +12723,7 @@ build_graph:
                     n_outputs == ubatch.n_tokens;
             want = verify ? (slot_off + (int) ubatch.n_tokens - 1) : 0;
         } else if (chain_plan_slots_env && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain &&
+                model.graph_family() == LLM_ARCH_QWEN4EXP && cparams.mtp_chain &&
                 n_outputs >= 1 && n_outputs <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX &&
                 ubatch.n_tokens >= (uint32_t) n_outputs) {
             const int64_t n_catchup = (int64_t) ubatch.n_tokens - (int64_t) n_outputs;
@@ -12734,7 +12734,7 @@ build_graph:
                 }
             }
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                model.arch == LLM_ARCH_QWEN35 && cparams.mtp_chain &&
+                model.graph_family() == LLM_ARCH_QWEN35 && cparams.mtp_chain &&
                 ubatch.n_seqs_unq > 1 &&
                 n_outputs >= 2 && n_outputs <= 30 && ubatch.n_tokens == (uint32_t) n_outputs &&
                 33 + (int) n_outputs < LLAMA_PLAN_SLOTS_MAX) {
@@ -12829,7 +12829,7 @@ build_graph:
                 if (llama_log_once(catchup_slots_logged)) {
                     LLAMA_LOG_INFO("%s: MTP per-width catch-up graph plan slots enabled (slots 2..32; LLAMA_MTP_CATCHUP_PLAN_SLOTS=0 disables)\n", __func__);
                 }
-            } else if (dg_slot >= 2 && model.arch == LLM_ARCH_QWEN4EXP) {
+            } else if (dg_slot >= 2 && model.graph_family() == LLM_ARCH_QWEN4EXP) {
                 static std::atomic<int> chain_slots_logged{-1};
                 if (llama_log_once(chain_slots_logged)) {
                     LLAMA_LOG_INFO("%s: [MTP-CHAIN] bucketed (n_catchup, n_chain) CUDA graph plan slots enabled (slots 2..49)\n", __func__);
@@ -14611,7 +14611,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     }();
     const bool ink_small_prompt = ink_small_rows && decode_rows && alone && !moe_cache && !ink_stream &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && phase != LLAMA_DECODE_PHASE_GENERATION &&
-            (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
+            (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) &&
             sched_reserve_tokens <= decode_rows && n_tokens > decode_rows && n_tokens <= ink_small_rows;
     static std::atomic<int> ink_small_logged{-1};
     if (ink_small_prompt && llama_log_once(ink_small_logged)) {
@@ -14707,14 +14707,14 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             const long value = text && text[0] ? strtol(text, nullptr, 10) : 0;
             return value > 0 && value <= 16384 ? (uint32_t) value : 0u;
         }();
-        if (ink_rows && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
+        if (ink_rows && (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active) {
             // only ever raises rows (never below the rule above); no expert-cache borrow on small cards
             rows = std::max(rows, std::min({cparams.n_ubatch, ink_rows, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens)}));
         }
     } else if (llama_ub_swa_full_rows_applies(rows, start_rows, n_tokens,
                 alone && dynamic_ubatch && model.hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
-                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active && swa_full_rows_enabled(model.arch))) {
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !b1_cache_device_active && swa_full_rows_enabled(model.graph_family()))) {
         // fork INKPREFILL: the SWA cache is sized n_swa + n_ubatch, so 512-row pieces of a server batch still attend
         // over all n_swa + n_ubatch cells (Inkling 2 Mini at ub 2048: 3,072 cells, not 1,536) and pay that mask and
         // attention work twice. Run the batch at its own size up to n_ubatch; the dynamic ceiling below still caps it.
@@ -14830,7 +14830,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
     // the single-layer graphs below need B1, which needs one GPU
     const bool one_gpu = model.n_devices() <= 1;
     if (one_gpu && !ink_armed && alone && n_tokens >= 16384 && packed && packed[0] == '1' &&
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN4EXP &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.graph_family() == LLM_ARCH_QWEN4EXP &&
             loras->empty() && model.exl3_sides.empty() && model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0) {
         rows = std::min(512u, cparams.n_ubatch);
         b1_ffn_scratch_active = true;
@@ -14847,7 +14847,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             model.exl3_sides.empty() && model.hadamard_inverses.empty() && model.n_layer_loop_slots == 0 &&
             (nano_b1_layer_reserve ||
              (alone && n_tokens >= 16384 && layer_reserve && layer_reserve[0] == '1' &&
-              layer_major && layer_major[0] == '1' && model.arch == LLM_ARCH_QWEN4EXP))) {
+              layer_major && layer_major[0] == '1' && model.graph_family() == LLM_ARCH_QWEN4EXP))) {
         // For Nano layer-major prefill, keep the pre-B1 reserve at <= 16 rows so sched_reserve()
         // never allocates the 1.63 GiB full-layer host-expert copy scratch before b1_prepare() runs.
         rows = std::min(nano_b1_layer_reserve ? 16u : 512u, cparams.n_ubatch);
@@ -17695,7 +17695,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         LLAMA_LOG_INFO("%s: layer-sized B1 fallback uses %u-token normal chunks\n", __func__, sched_reserve_tokens);
     }
-    if (b1_mode == 0 && model.arch == LLM_ARCH_NEMOCHONK && b1_layer_scratch_active) {
+    if (b1_mode == 0 && model.graph_family() == LLM_ARCH_NEMOCHONK && b1_layer_scratch_active) {
         b1_layer_scratch_active = false;
     }
     // [PP12] a long prompt on the normal path: log chunks, expert bytes uploaded and wall time when the call ends
@@ -17767,7 +17767,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!b1_kv_scratch_release()) { throw std::runtime_error("cannot return B1 KV scratch"); }
         b1_kv_scratch_enabled = false; b1_lend_scratch = false;
         b1_end(true);
-        if (model.arch == LLM_ARCH_NEMOCHONK) {
+        if (model.graph_family() == LLM_ARCH_NEMOCHONK) {
             b1_layer_scratch_active = false;
         }
         b1_cache_counts.clear();
@@ -18126,7 +18126,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // [B1] the last range holds a streamed layer only when it is the last layer; match the normal path's CPU
         // choice for an ubatch whose last-layer FFN rows are too few to offload (Nano keeps streamed experts on GPU)
-        const bool b1_home = !mtp_ig_prep_fail && b1_mode == 1 && model.arch != LLM_ARCH_NEMOCHONK &&
+        const bool b1_home = !mtp_ig_prep_fail && b1_mode == 1 && model.graph_family() != LLM_ARCH_NEMOCHONK &&
             b1->layer_streamed(b1_final_l0) &&
             !b1->host_rows_on_gpu(b1_final_rows(n_outputs, ubatch.n_tokens));
         if (b1_home) {
@@ -18673,7 +18673,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 mtp_feedback.n_host_extract++; // test counter: one per host hidden-row extraction
                 bool staged_chain_h_dev = false;
                 if ((llama_q4p_round_enabled() || llama_q4s_win_enabled()) && cparams.mtp_chain && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-                        model.arch == LLM_ARCH_QWEN4EXP && masked && !output_file && offset == 0 &&
+                        model.graph_family() == LLM_ARCH_QWEN4EXP && masked && !output_file && offset == 0 &&
                         n_rows <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX && t_h_nextn->type == GGML_TYPE_F32 &&
                         ggml_is_contiguous(t_h_nextn) &&
                         std::strncmp(ggml_backend_name(backend_h), "CUDA", 4) == 0) {
@@ -18945,7 +18945,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (!b1_kv_scratch_release()) { return b1_fail(GGML_STATUS_FAILED); }
         b1_kv_scratch_enabled = false; b1_lend_scratch = false;
         b1_end(false);
-        if (model.arch == LLM_ARCH_NEMOCHONK) {
+        if (model.graph_family() == LLM_ARCH_NEMOCHONK) {
             b1_layer_scratch_active = false;
         }
         LLAMA_LOG_INFO("%s: [B1] graph compute calls host wall %.3f ms (includes routing readbacks; overlaps expert copies)\n",
@@ -19306,7 +19306,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, int32_t n_tokens) {
     if (d1) {
         d1->reset(n_outputs_max); // [D1] like the logits, every row of the previous call is invalid now
     }
-    if (model.arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active) {
+    if (model.graph_family() == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active) {
         const size_t need = (size_t) n_outputs_max * model.vocab.n_tokens();
         if (logits_ref.size() < need) {
             synchronize(); // drain any in-flight async DMA before reallocating host buffer
@@ -19481,23 +19481,23 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         model.arch == LLM_ARCH_KIMI_LINEAR ||
         model.arch == LLM_ARCH_METIS16 ||
         model.arch == LLM_ARCH_BAILINGMOE3 ||
-        model.arch == LLM_ARCH_QWEN35 ||
-        model.arch == LLM_ARCH_QWEN35MOE ||
+        model.graph_family() == LLM_ARCH_QWEN35 ||
+        model.graph_family() == LLM_ARCH_QWEN35MOE ||
         model.arch == LLM_ARCH_CLEF ||
         model.arch == LLM_ARCH_CLOVER_MOE ||
-        model.arch == LLM_ARCH_QWEN4EXP ||
+        model.graph_family() == LLM_ARCH_QWEN4EXP ||
         model.arch == LLM_ARCH_DEEPSEEK4 ||
         model.arch == LLM_ARCH_DFLASH ||
         model.arch == LLM_ARCH_DEEPSEEK41 ||
         model.arch == LLM_ARCH_XING4_0 ||
-        model.arch == LLM_ARCH_NANBEIGE ||
+        model.graph_family() == LLM_ARCH_NANBEIGE ||
         model.arch == LLM_ARCH_MINIMAX_01 ||
         model.arch == LLM_ARCH_MINIMAX_M3 ||
         model.arch == LLM_ARCH_HY_V4 ||
-        model.arch == LLM_ARCH_INKLING2 ||
-        model.arch == LLM_ARCH_INKLING2_LOOP) {
+        model.graph_family() == LLM_ARCH_INKLING2 ||
+        model.graph_family() == LLM_ARCH_INKLING2_LOOP) {
         res = std::max<uint32_t>(n_tokens * 40, 32u * model.n_tensors());
-    } else if (model.arch == LLM_ARCH_NEMOCHONK) {
+    } else if (model.graph_family() == LLM_ARCH_NEMOCHONK) {
         // [M5-PORT] sized from the shape, not from the tensor count: the plain (padded) linear attention builds a chunked
         // delta-net of 3 updates per token (64-step chunks, ~48 nodes per chunk) plus one chained call per kept rollback
         // token, and the plain-op indexer scorer (heads the fused CUDA op does not take, Flash: 8) builds ~16 nodes per tile
@@ -19551,7 +19551,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
         res *= LLAMA_MTP_QWEN4EXP_CHAIN_MAX + 1;
     }
 
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN35 && cparams.n_seq_max > 1) {
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.graph_family() == LLM_ARCH_QWEN35 && cparams.n_seq_max > 1) {
         static const bool batch_draft_env = [] {
             const char * e = std::getenv("LLAMA_MTP_BATCH_DRAFT");
             return e != nullptr && std::atoi(e) != 0;
@@ -19794,7 +19794,7 @@ ggml_cgraph * llama_context::graph_reserve(
         }
         return gn;
     }
-    const bool qwen_chain = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP && cparams.mtp_chain;
+    const bool qwen_chain = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.graph_family() == LLM_ARCH_QWEN4EXP && cparams.mtp_chain;
     if (qwen_chain) {
         GGML_ASSERT(n_seqs == 1);
         n_outputs = std::min(n_outputs, uint32_t(LLAMA_MTP_QWEN4EXP_CHAIN_MAX));
@@ -19832,7 +19832,7 @@ ggml_cgraph * llama_context::graph_reserve(
     // output chain (Qwen35 too, not only Qwen4exp); a generic outputs-first mask made Qwen35 reserve all rows
     // as chain steps after a restored prompt tail and exhausted graph metadata.
     const bool qwen_mixed_reserve = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
-            model.arch == LLM_ARCH_QWEN35 &&
+            model.graph_family() == LLM_ARCH_QWEN35 &&
             !cparams.mtp_chain &&
             n_outputs > 0 && n_outputs < n_tokens &&
             (n_seqs == 1 || cparams.kv_unified) &&
@@ -20272,7 +20272,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
             }
             // [B1SPLIT] one (backend, first layer) per GPU, when the layers of each GPU are one run
             std::vector<std::pair<ggml_backend_t, int>> runs;
-            if (n_gpu > 1 && llama_b1::split_enabled() && model.arch == LLM_ARCH_QWEN4EXP &&
+            if (n_gpu > 1 && llama_b1::split_enabled() && model.graph_family() == LLM_ARCH_QWEN4EXP &&
                     model.split_mode() == LLAMA_SPLIT_MODE_LAYER && !cparams.pipeline_parallel) {
                 std::set<ggml_backend_dev_t> seen;
                 ggml_backend_dev_t last = nullptr;
@@ -20295,7 +20295,7 @@ int llama_context::b1_prepare(llama_memory_context_i * mctx, const llama_batch_e
                     last = d;
                 }
             }
-            if (model.arch != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
+            if (model.graph_family() != LLM_ARCH_QWEN4EXP && !nano_b1_want) {
                 why = "only qwen4exp (LLAMA_B1=1) and Nano (LLAMA_NANO_B1_PREFILL) build layer-range graphs";
             } else if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
                 why = "this is a draft (MTP) context; only the main context reads prompts layer-major";
@@ -21298,7 +21298,7 @@ void llama_context::b1_cache_device_prepare() {
 }
 
 int64_t llama_context::b1_final_rows(int64_t n_out, int64_t n_tok) const {
-    if (model.arch == LLM_ARCH_NEMOCHONK) {
+    if (model.graph_family() == LLM_ARCH_NEMOCHONK) {
         // NemoChonk runs layer n_layer - 1 over all tokens and crops only after hc_head_read.
         return n_tok;
     }
@@ -21588,7 +21588,7 @@ bool llama_context::b1_run_prefix(llama_memory_context_i * mctx, size_t ub0, ggm
             b1_cur = { true, l0, l1, part.own_carry(u), b1->ffn(u), b1->ffn_enabled() ? 1 : 0 };
             // a short ubatch: the normal path computes the RAM experts of this layer on the CPU, so B1 does too
             // (Nano keeps streamed experts on the GPU slot to match decode MoE cache execution)
-            const bool home = model.arch != LLM_ARCH_NEMOCHONK && b1->layer_streamed(l0) &&
+            const bool home = model.graph_family() != LLM_ARCH_NEMOCHONK && b1->layer_streamed(l0) &&
                     !b1->host_rows_on_gpu(mctx->get_ubatch().n_tokens);
             if (home) {
                 b1->ubatch_home(l0, true);
@@ -25502,7 +25502,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         }
     }
 
-    if (model->arch == LLM_ARCH_QWEN4EXP && model->hparams.indexer_top_k > 0) {
+    if (model->graph_family() == LLM_ARCH_QWEN4EXP && model->hparams.indexer_top_k > 0) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for Qwen4 QSA attention\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -25590,7 +25590,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
         // INKKV (opt-in until gated): LLAMA_INKKV_RING=q8_0 keeps the Inkling SJ-KVaRN ring/tail (and sink) in q8_0
         // instead of the TQ6_0 ring + F16 sink default; unset or any other value keeps the default. An explicit F16
         // staging type is kept.
-        if ((model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP) &&
+        if ((model->graph_family() == LLM_ARCH_INKLING2 || model->graph_family() == LLM_ARCH_INKLING2_LOOP) &&
                 params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0) {
             const char * e = getenv("LLAMA_INKKV_RING");
             if (e && std::string(e) == "q8_0") {
@@ -25599,7 +25599,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
             }
         }
         if (llama_inkkv_kunrot_switch() && !llama_inkkv_kunrot_tq6_ring() && params.sj_kvarn_staging_type == GGML_TYPE_TQ6_0 &&
-                (model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP)) {
+                (model->graph_family() == LLM_ARCH_INKLING2 || model->graph_family() == LLM_ARCH_INKLING2_LOOP)) {
             // INKKV candidate A: the TQ6 ring codes the rotated basis; an un-rotated K goes to a q8_0 ring (sink inherits)
             LLAMA_LOG_INFO("%s: LLAMA_INKKV_KUNROT: SJ-KVaRN staging tq6_0 -> q8_0 (K un-rotated)\n", __func__);
             params.sj_kvarn_staging_type = GGML_TYPE_Q8_0;
@@ -25660,8 +25660,8 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
             }
         }
         if (why.empty() && sj && llama_lsa_cfg().mode != llama_lsa_config::OFF && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE &&
-                model->arch != LLM_ARCH_INKLING2 && model->arch != LLM_ARCH_INKLING2_LOOP && model->arch != LLM_ARCH_DFLASH &&
-                model->arch != LLM_ARCH_MUSE_GLIMMER) {
+                model->graph_family() != LLM_ARCH_INKLING2 && model->graph_family() != LLM_ARCH_INKLING2_LOOP && model->arch != LLM_ARCH_DFLASH &&
+                model->graph_family() != LLM_ARCH_MUSE_GLIMMER) {
             // SJ on both iSWA halves: the SWA half is a bounded ring, and LSA-SJ assumes one cell per position
             // (Muse Glimmer 1.5 keeps SWA-2048 layers dense Q8_0 and applies LSA only to its 13 full-attention layers).
             why = "SJ-KVaRN on a sliding-window (iSWA) model";
@@ -25677,7 +25677,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
     // (after the LSA check, so a refusal reports the LSA reason first)
     bool sj_pair_expected = false; // SJKV128: a 128-wide layer passed the gate, so the memory must hold a head-pair cache
     if (params.sj_kvarn_bits_k > 0 || params.sj_kvarn_bits_v > 0) {
-        const bool inkling = model->arch == LLM_ARCH_INKLING2 || model->arch == LLM_ARCH_INKLING2_LOOP ||
+        const bool inkling = model->graph_family() == LLM_ARCH_INKLING2 || model->graph_family() == LLM_ARCH_INKLING2_LOOP ||
                 (model->arch == LLM_ARCH_DFLASH && model->hparams.dspark_markov_rank > 0 && model->hparams.swa_type != LLAMA_SWA_TYPE_NONE);
         if (!inkling && model->hparams.n_layer_kv_from_start >= 0 &&
                 (uint32_t) model->hparams.n_layer_kv_from_start < model->hparams.n_layer_all) {
@@ -25724,13 +25724,13 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
                 } else if (params.sj_kvarn_transform && params.sj_kvarn_transform[0]) {
                     why = "--sjkvarn-transform (WUSH)";
                 } else if (const std::string lsa_pair_why = llama_lsa_check_pair128(
-                        model->arch == LLM_ARCH_MUSE_GLIMMER,
+                        model->graph_family() == LLM_ARCH_MUSE_GLIMMER,
                         params.ctx_type == LLAMA_CONTEXT_TYPE_MTP || llama_ctx_no_lsa(*model, params)); !lsa_pair_why.empty()) {
                     LLAMA_LOG_ERROR("%s: SJ-KVaRN cache: 128-channel K/V heads (layer %u, %u KV heads) are stored as head pairs, "
                             "which does not support %s; supported: 128-channel heads with an even KV head count, 256- or 512-channel heads\n",
                             __func__, il, n_kv_h, lsa_pair_why.c_str());
                     return nullptr;
-                } else if (model->arch == LLM_ARCH_QWEN35 || model->arch == LLM_ARCH_QWEN35MOE || model->arch == LLM_ARCH_QWEN4EXP ||
+                } else if (model->graph_family() == LLM_ARCH_QWEN35 || model->graph_family() == LLM_ARCH_QWEN35MOE || model->graph_family() == LLM_ARCH_QWEN4EXP ||
                         model->arch == LLM_ARCH_DFLASH) {
                     why = "this architecture (its graph builds its own 256/512-channel SJ-KVaRN attention)";
                 } else if (model->arch == LLM_ARCH_MINIMAX_M3 || model->arch == LLM_ARCH_MOSHI ||
@@ -25806,7 +25806,7 @@ llama_context * llama_init_from_model(llama_model * model, llama_context_params 
             model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
             model->arch == LLM_ARCH_HY_V4 ||
             model->arch == LLM_ARCH_MINIMAX_M3 ||
-            model->arch == LLM_ARCH_QWEN4EXP ||
+            model->graph_family() == LLM_ARCH_QWEN4EXP ||
             model->arch == LLM_ARCH_DFLASH)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
         return nullptr;
@@ -25959,7 +25959,7 @@ static bool llama_context_vgraph_env_enabled(
     if (v != nullptr && *v != '\0') {
         return atoi(v) != 0;
     }
-    if (model.arch == LLM_ARCH_QWEN35 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.n_seq_max == 1) {
+    if (model.graph_family() == LLM_ARCH_QWEN35 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.n_seq_max == 1) {
         if (log_vgraph2c) {
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) {
@@ -25972,7 +25972,7 @@ static bool llama_context_vgraph_env_enabled(
         }
         return true;
     }
-    if (model.arch == LLM_ARCH_NEMOCHONK && llama_nano_hybrid_tree_enabled()) {
+    if (model.graph_family() == LLM_ARCH_NEMOCHONK && llama_nano_hybrid_tree_enabled()) {
         const int maxw = std::min(vgraph_default_maxw(), 32);
         if (log_vgraph2c) {
             static std::atomic<bool> logged{false};
@@ -25990,7 +25990,7 @@ static bool llama_context_vgraph_env_enabled(
     // widths a drafter actually verifies get a graph. Never on CPU-only or small cards <16 GiB, or under tensor split.
     // Kill switches: LLAMA_SPEC_VGRAPH=0 or LLAMA_DEFAULTS=legacy.
     if (!ggml_defaults_legacy() &&
-            (model.arch == LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) &&
+            (model.graph_family() == LLM_ARCH_MUSE_GLIMMER || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) &&
             (cparams.n_seq_max == 1 || llama_context_vgraph_users(model, cparams)) &&
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.pipeline_parallel) {
         size_t min_gpu_total = SIZE_MAX;
@@ -26358,8 +26358,8 @@ size_t llama_model_rs_seq_bytes(const llama_model * model, ggml_type type_s, boo
     if (model == nullptr) {
         return 0;
     }
-    const bool all = llm_arch_is_recurrent(model->arch);
-    if (!all && !llm_arch_is_hybrid(model->arch)) {
+    const bool all = llm_arch_is_recurrent(model->graph_family());
+    if (!all && !llm_arch_is_hybrid(model->graph_family())) {
         return 0;
     }
     const auto & hp = model->hparams;
@@ -27349,7 +27349,7 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
 }
 
 bool llama_loopcd_is_active(const llama_context * ctx) {
-    return ctx != nullptr && ctx->get_model().arch == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active;
+    return ctx != nullptr && ctx->get_model().graph_family() == LLM_ARCH_INKLING2_LOOP && llama_loopcd_logits_cfg().active;
 }
 
 void llama_loopcd_apply_ith(llama_context * ctx, int32_t i, bool is_thinking) {
@@ -27481,8 +27481,8 @@ bool llama_model_supports_mtp_chain(const llama_model * model) {
     const char * enabled = std::getenv("LLAMA_MTP_QWEN4EXP_CHAIN");
     const bool qwen_on = (enabled && std::strcmp(enabled, "1") == 0) ||
         (llama_q4p_round_enabled() && !(enabled && std::strcmp(enabled, "0") == 0));
-    return model != nullptr && (model->arch == LLM_ARCH_QWEN35 ||
-            (model->arch == LLM_ARCH_QWEN4EXP && qwen_on));
+    return model != nullptr && (model->graph_family() == LLM_ARCH_QWEN35 ||
+            (model->graph_family() == LLM_ARCH_QWEN4EXP && qwen_on));
 }
 
 bool llama_model_mtp_rounds(const llama_model * model) {

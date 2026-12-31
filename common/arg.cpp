@@ -619,8 +619,8 @@ void common_ink_kv44_default(common_params & params) {
     }
     // Inkling 2 and Qwen4 took this default before it became general and keep it under every condition below, as NemoChonk
     // does without a CUDA GPU
-    const bool inkling = info.arch == "inkling2" || info.arch == "inkling2_loop";
-    const bool prior   = inkling || info.arch == "qwen4exp";
+    const bool inkling = info.family == "inkling2" || info.family == "inkling2_loop";
+    const bool prior   = inkling || info.family == "qwen4exp";
     std::string why;
     if (!prior && !kv44_explicit_on) {
         bool cuda = false;
@@ -629,12 +629,12 @@ void common_ink_kv44_default(common_params & params) {
             cuda = cuda || std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "CUDA";
         }
         // legacy = what this engine did before SJ-KVaRN became general: Gemma 4 31B at one slot already had it
-        if (ggml_defaults_legacy() && !(info.arch == "gemma4" && info.head_k == 512 && info.head_v == 512 &&
+        if (ggml_defaults_legacy() && !(info.family == "gemma4" && info.head_k == 512 && info.head_v == 512 &&
                 common_gemma4_one_slot_default(params))) {
             return;
         } else if (params.kv_default_plain || params.embedding) {
             return;
-        } else if (info.arch != "nemochonk" && (!cuda || params.n_gpu_layers == 0 || params.no_kv_offload)) {
+        } else if (info.family != "nemochonk" && (!cuda || params.n_gpu_layers == 0 || params.no_kv_offload)) {
             why = "the KV cache is not on a CUDA GPU";
         } else if (params.ctx_shift) {
             why = "--context-shift";
@@ -667,11 +667,11 @@ void common_ink_kv44_default(common_params & params) {
     }
     params.sj_kvarn_bits_k = params.sj_kvarn_bits_v = 4;
     params.sj_kvarn_set_by_default = true;
-    params.sj_kvarn_default = !prior && info.arch != "nemochonk" && !kv44_explicit_on && !ggml_defaults_legacy();
+    params.sj_kvarn_default = !prior && info.family != "nemochonk" && !kv44_explicit_on && !ggml_defaults_legacy();
     if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO && !inkling) {
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }
-    if (info.arch == "qwen4exp" &&
+    if (info.family == "qwen4exp" &&
             (!common_gguf_qsa_clock_capable(info) || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) && !params.kv_gpu_tokens_set) {
         params.kv_gpu_tokens = 0;
     }

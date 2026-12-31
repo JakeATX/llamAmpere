@@ -1796,7 +1796,7 @@ llama_kv_cache::llama_kv_cache(
                  type_k == GGML_TYPE_TQ6_0 && type_v == GGML_TYPE_TQ6_0 &&
                  llama_sj_kvarn_fused_rot_switch())) && n_stream > 1 &&
                 !v_trans && !other && !ggml_backend_buft_is_host(buft) && model.devices.size() == 1 &&
-                model.arch == LLM_ARCH_QWEN4EXP && buft == ggml_backend_dev_buffer_type(model.devices.front().dev)) {
+                model.graph_family() == LLM_ARCH_QWEN4EXP && buft == ggml_backend_dev_buffer_type(model.devices.front().dev)) {
             auto * dev = ggml_backend_buft_get_device(buft);
             auto * reg = ggml_backend_dev_backend_reg(dev);
             using buffer_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
@@ -2248,7 +2248,7 @@ llama_kv_cache::llama_kv_cache(
                     const bool defer_inklsa_host = !kv_tier_force_on && llama_inklsa_cfg().host &&
                             n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged &&
                             layer_new.sj_kvarn_bits_k == 4 && layer_new.sj_kvarn_bits_v == 4 &&
-                            (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) &&
+                            (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) &&
                             !hparams.is_swa(il) && (!hparams.is_lsa_any() || hparams.is_lsa_layer(il)) &&
                             ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU;
                     // H1-R11: Non-4-cell QSA layers (e.g. ratio=8 or lowbit QSA) fall through cleanly to legacy QSA handling.
@@ -2693,7 +2693,7 @@ llama_kv_cache::llama_kv_cache(
             // pinned host RAM; the sparse far leg reads only the picked records through the host pointer
             if (body_ctx == ctx && llama_inklsa_cfg().host && offload && n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !other &&
                     layer_new.sj_kvarn_bits_k == 4 && layer_new.sj_kvarn_bits_v == 4 &&
-                    (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !hparams.is_swa(il) &&
+                    (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) && !hparams.is_swa(il) &&
                     (!hparams.is_lsa_any() || hparams.is_lsa_layer(il)) &&
                     ggml_backend_dev_type(model.dev_layer(il)) == GGML_BACKEND_DEVICE_TYPE_GPU) {
                 auto * dev = model.dev_layer(il);
@@ -2924,7 +2924,7 @@ llama_kv_cache::llama_kv_cache(
                 __func__, ggml_type_name(type_k), sj_kvarn_fused_rot_on ? "fused into" : "NOT fused into");
     }
 
-    if (sj_kvarn.enabled() && llama_inkkv_kunrot_switch() && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
+    if (sj_kvarn.enabled() && llama_inkkv_kunrot_switch() && (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP)) {
         const bool tq6_ok = llama_inkkv_kunrot_tq6_ring();
         if ((!tq6_ok && (type_k == GGML_TYPE_TQ6_0 || type_v == GGML_TYPE_TQ6_0)) || !sj_wush.empty() || sj_kvarn.body_type == GGML_TYPE_TURBO4_0) {
             throw std::runtime_error("LLAMA_INKKV_KUNROT needs a q8_0/f16 SJ-KVaRN staging ring (=2: TQ6 ring, K coded raw) and the plain Hadamard body");
@@ -3817,14 +3817,14 @@ llama_kv_cache::llama_kv_cache(
         //  - Inkling loop models (the shipped Inkling-2-Mini files are inkling2_loop) with LLAMA_INK_LOOPCD_MODE=coda: the
         //    read-only Coda pass (inkling2-loop.cpp, mode 4) asserts an unrotated cache (llama-graph.cpp Case C
         //    GGML_ASSERT(!rot ...)). Without coda mode loop models rotate like any other model.
-        const bool ink_arch = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        const bool ink_arch = model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP;
         const char * inkkv_swa_type = getenv("LLAMA_INKKV_SWA_TYPE");
         const char * loopcd_mode = getenv("LLAMA_INK_LOOPCD_MODE");
         const bool rot_default_exempt = g_kv_rot_drafter ||
-            (model.arch == LLM_ARCH_INKLING2_LOOP && loopcd_mode && strcmp(loopcd_mode, "coda") == 0) ||
+            (model.graph_family() == LLM_ARCH_INKLING2_LOOP && loopcd_mode && strcmp(loopcd_mode, "coda") == 0) ||
             (ink_arch && swa_type != LLAMA_SWA_TYPE_NONE &&
              ((type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0) || (inkkv_swa_type && *inkkv_swa_type))) ||
-            (model.arch == LLM_ARCH_MUSE_GLIMMER && !sj_kvarn.enabled() && swa_type == LLAMA_SWA_TYPE_NONE &&
+            (model.graph_family() == LLM_ARCH_MUSE_GLIMMER && !sj_kvarn.enabled() && swa_type == LLAMA_SWA_TYPE_NONE &&
              type_k == GGML_TYPE_Q8_0 && llama_lsa_cfg().mode != llama_lsa_config::OFF);
         if (rot_default_on && rot_default_exempt && !attn_rot_disable && !sj_kvarn.enabled() &&
                 (plain_block_quant(type_k) || plain_block_quant(type_v))) {

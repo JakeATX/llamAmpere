@@ -47,7 +47,7 @@ std::string llama_context::selfdraft_init(const llama_adapter_lora * adapter, in
         return "the draft length must be at least 1";
     }
 
-    if (!memory || llm_arch_is_recurrent(model.arch) || llm_arch_is_hybrid(model.arch) ||
+    if (!memory || llm_arch_is_recurrent(model.graph_family()) || llm_arch_is_hybrid(model.graph_family()) ||
             dynamic_cast<llama_memory_recurrent *>(memory.get()) || dynamic_cast<llama_memory_hybrid *>(memory.get())) {
         return "recurrent and hybrid targets are not supported yet, Stage 2 support is required (Stage 1 covers pure attention models)";
     }

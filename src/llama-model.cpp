@@ -448,8 +448,8 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
         if (params.split_mode == LLAMA_SPLIT_MODE_REPLICA) {
             throw std::runtime_error("LLAMA_SPLIT_MODE_REPLICA is only supported in llama-server multi-replica mode");
         }
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(arch)) {
-            const bool ink = arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && !llm_arch_supports_sm_tensor(model->graph_family())) {
+            const bool ink = model->graph_family() == LLM_ARCH_INKLING2 || model->graph_family() == LLM_ARCH_INKLING2_LOOP;
             throw std::runtime_error(std::string("LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '") + llm_arch_name(arch) + "'" +
                 (ink ? " (Inkling 2 tensor split is opt-in: LLAMA_INK_TSPLIT=1)" : ""));
         }
@@ -458,7 +458,7 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
         // Read later by the meta backend and the CUDA AllReduce pipeline when the context is created. The variable is
         // process-wide: a second model on -sm tensor in the same process gets the fusion too (the matcher declines any
         // graph that is not the exact pattern, and the fused result is bit-identical where it matches).
-        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && arch == LLM_ARCH_GEMMA4 && getenv("GGML_CUDA_AR_FUSE_SANDWICH") == nullptr) {
+        if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR && model->graph_family() == LLM_ARCH_GEMMA4 && getenv("GGML_CUDA_AR_FUSE_SANDWICH") == nullptr) {
 #ifdef _WIN32
             _putenv_s("GGML_CUDA_AR_FUSE_SANDWICH", "1");
 #else
@@ -469,7 +469,7 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
         // across AllReduce (BF16 wire truncation diverges greedy output on mHC; FP32 P2P AllReduce preserves
         // 100% parity with Layer-Split). User-set GGML_CUDA_AR_BF16_THRESHOLD still wins.
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
-                ((arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on()) || arch == LLM_ARCH_NEMOCHONK) &&
+                ((arch == LLM_ARCH_DEEPSEEK41 && llm_dsv41_ep2_on()) || model->graph_family() == LLM_ARCH_NEMOCHONK) &&
                 getenv("GGML_CUDA_AR_BF16_THRESHOLD") == nullptr) {
 #ifdef _WIN32
             _putenv_s("GGML_CUDA_AR_BF16_THRESHOLD", "0");
@@ -538,13 +538,13 @@ bool llama_tsplit_sjkv_heads_enabled(const llama_model & model) {
         return false;
     }
     if (v == 1) {
-        return llama_tsplit_sjkv_heads_arch_supported(model.arch);
+        return llama_tsplit_sjkv_heads_arch_supported(model.graph_family());
     }
     // default ON for Qwen 3.5 and Gemma 4: SJ attention no longer runs replicated on every card;
     // LLAMA_TSPLIT_SJKV_HEADS=0 restores replicated attention. Settings the split cannot serve were found before
     // the load (common: -nkvo, edge layers, WUSH, elastic KV, drafter; load_tensors: partial -ngl, -ot on
     // attention, LSA, elastic KV) and set sjkv_heads_veto so the default stays replicated instead of a load error.
-    return llama_tsplit_sjkv_default_arch(model.arch);
+    return llama_tsplit_sjkv_default_arch(model.graph_family());
 }
 
 bool llama_model_sj_kvarn_planned(const llama_model * model) {
@@ -579,11 +579,11 @@ bool llama_tsplit_mtp_sjkv_heads_enabled(const llama_model & model) {
         return false;
     }
     if (v == 1) {
-        return llama_tsplit_sjkv_heads_arch_supported(model.arch);
+        return llama_tsplit_sjkv_heads_arch_supported(model.graph_family());
     }
     // default ON for Qwen 3.5 built-in MTP when trunk SJ-KVaRN head-split is active;
     // LLAMA_TSPLIT_MTP_SJKV_HEADS=0 keeps MTP attention replicated while trunk stays split.
-    return model.arch == LLM_ARCH_QWEN35;
+    return model.graph_family() == LLM_ARCH_QWEN35;
 }
 
 bool llama_tsplit_mtp_sjkv_heads_explicit() {
@@ -831,9 +831,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
-    const bool is_nemochonk = ud->model->arch == LLM_ARCH_NEMOCHONK;
+    const bool is_nemochonk = ud->model->graph_family() == LLM_ARCH_NEMOCHONK;
     // [INKTSPLIT] only reached with LLAMA_INK_TSPLIT=1 (llm_arch_supports_sm_tensor refuses the load otherwise)
-    const bool is_inkling2 = ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP;
+    const bool is_inkling2 = ud->model->graph_family() == LLM_ARCH_INKLING2 || ud->model->graph_family() == LLM_ARCH_INKLING2_LOOP;
 
     // [NANO-HYBRID-TP] Alternating-card DSA attention (Variant A): assign each n_head_kv=1 DSA layer's
     // weights and KV/SJ-KVaRN/indexer caches to a single owning GPU via SPLIT_AXIS_NONE (0 bytes on peer GPUs),
@@ -984,7 +984,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
         };
         const char * exact_refuse = nullptr;
-        if (ud->model->arch != LLM_ARCH_QWEN35) {
+        if (ud->model->graph_family() != LLM_ARCH_QWEN35) {
             exact_refuse = "unsupported arch";
         } else if (hparams.mix_enabled) {
             exact_refuse = "mixed-shape pruned model not supported";
@@ -1115,7 +1115,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
 
                 const char * refuse = llama_tsplit_half_sync_check(
-                    ud->model->arch,
+                    ud->model->graph_family(),
                     ud->n_devices,
                     hparams.mix_enabled,
                     hparams.n_ff_par,
@@ -1175,7 +1175,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         //     but it cannot see the target's layer layout when its weights are split,
         //     so count the layers with own KV from the end for the target: the shared layers then always get rotation 0
         auto get_il_eff_kv = [&](const size_t il){
-            if (ud->model->arch != LLM_ARCH_GEMMA4) {
+            if (ud->model->graph_family() != LLM_ARCH_GEMMA4) {
                 return get_il_eff(il);
             }
             size_t ret = 0;
@@ -1543,8 +1543,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
         // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
         // zonos3 has the qwen35 GDN layout, its attention layers have no fused qkv
-        if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
-                ud->model->arch == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_ZONOS3) {
+        if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->graph_family() == LLM_ARCH_QWEN35 || ud->model->graph_family() == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                ud->model->graph_family() == LLM_ARCH_QWEN4EXP || ud->model->arch == LLM_ARCH_ZONOS3) {
 
             // fused full attention layers with Q gate tensors that need n_embd doubled:
             if (!hparams.is_recr(il) && (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias))) {
@@ -2013,8 +2013,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 GGML_ASSERT(segments.size() == 1);
                 // some models have Q gate tensors, for those cases the granularity needs to be doubled:
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
-                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
-                        ud->model->arch == LLM_ARCH_QWEN4EXP) {
+                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->graph_family() == LLM_ARCH_QWEN35 || ud->model->graph_family() == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                        ud->model->graph_family() == LLM_ARCH_QWEN4EXP) {
                     return {granularity_qg};
                 }
                 return {granularity_q};
@@ -2057,8 +2057,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
                 // fused full attention layers need Q gate tensors handled like above:
                 // TODO: deduplicate condition [TAG_SPLIT_QGATE_QWEN]
-                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->arch == LLM_ARCH_QWEN35 || ud->model->arch == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
-                        ud->model->arch == LLM_ARCH_QWEN4EXP) {
+                if (ud->model->arch == LLM_ARCH_QWEN3NEXT || ud->model->graph_family() == LLM_ARCH_QWEN35 || ud->model->graph_family() == LLM_ARCH_QWEN35MOE || ud->model->arch == LLM_ARCH_CLEF || ud->model->arch == LLM_ARCH_CLOVER_MOE ||
+                        ud->model->graph_family() == LLM_ARCH_QWEN4EXP) {
                     return {granularity_qg, granularity_kv};
                 }
                 if (segments.size() == 3) {
@@ -2134,10 +2134,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     const bool arch_splits_attention_by_kv_group =
             ud->model->arch == LLM_ARCH_QWEN3NEXT ||
-            ud->model->arch == LLM_ARCH_QWEN35     ||
-            ud->model->arch == LLM_ARCH_QWEN35MOE  ||
-            ud->model->arch == LLM_ARCH_QWEN4EXP   ||
-            ud->model->arch == LLM_ARCH_GEMMA4     ||
+            ud->model->graph_family() == LLM_ARCH_QWEN35     ||
+            ud->model->graph_family() == LLM_ARCH_QWEN35MOE  ||
+            ud->model->graph_family() == LLM_ARCH_QWEN4EXP   ||
+            ud->model->graph_family() == LLM_ARCH_GEMMA4     ||
             ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT;
     const bool is_attention_tensor =
             std::regex_match(tensor_name, pattern_q_weight)        ||
@@ -3360,7 +3360,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_ATTENTION_HEAD_COUNT_KV, hparams.n_head_kv_arr, hparams.n_layer_all, false);
 
     // If a qwen4exp NextN layer omitted trailing array entries, mirror the final trunk layer's head counts.
-    if (arch == LLM_ARCH_QWEN4EXP && hparams.n_layer_nextn > 0 && hparams.n_layer() > 0) {
+    if (graph_family() == LLM_ARCH_QWEN4EXP && hparams.n_layer_nextn > 0 && hparams.n_layer() > 0) {
         const uint32_t last_trunk = hparams.n_layer() - 1;
         for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
             if (hparams.n_head_arr[il] == 0 && hparams.n_head_arr[last_trunk] > 0) {
@@ -5074,7 +5074,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // waits on a disk read or loses the table to page-cache eviction. On by default when the table fits with the RAM
     // headroom left free; otherwise (or LLAMA_PLE_RESIDENT=0) the old on-demand reads stay. LLAMA_PLE_RESIDENT=1 skips
     // the RAM check. A LLAMA_PLE_PROFILE row cache takes precedence.
-    if (per_layer_tok_embd && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41) &&
+    if (per_layer_tok_embd && (graph_family() == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41) &&
             can_prefetch.count(per_layer_tok_embd) &&
             !(getenv("LLAMA_PLE_PROFILE") && *getenv("LLAMA_PLE_PROFILE"))) {
         const char * env = getenv("LLAMA_PLE_RESIDENT");
@@ -5110,7 +5110,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (const char * profile = getenv("LLAMA_PLE_PROFILE"); profile && *profile && per_layer_tok_embd) {
-        if (arch != LLM_ARCH_QWEN4EXP || !can_prefetch.count(per_layer_tok_embd)) {
+        if (graph_family() != LLM_ARCH_QWEN4EXP || !can_prefetch.count(per_layer_tok_embd)) {
             throw std::runtime_error("PLE RAM profile requires a lazily mapped qwen4exp table");
         }
         ple_cache = llama_ple_cache::load(per_layer_tok_embd, profile);
@@ -5129,7 +5129,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         std::map<uint16_t, int> fd_of;
         for (const auto & [name, w] : ml.weights_map) {
             if (name.find("_exps") == std::string::npos ||
-                    (arch == LLM_ARCH_NEMOCHONK && name.find("_exps_perm") != std::string::npos)) {
+                    (graph_family() == LLM_ARCH_NEMOCHONK && name.find("_exps_perm") != std::string::npos)) {
                 continue;
             }
             auto it = fd_of.find(w.idx);
@@ -5613,7 +5613,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         ml.get_key(LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED, hdmd.gdn_v_grouped, false);
 
         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
-        switch (arch) {
+        switch (graph_family()) {
             case LLM_ARCH_LFM3:
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_QWEN3:
@@ -6677,8 +6677,8 @@ void llama_model::print_info() const {
                 arch == LLM_ARCH_PLAMO2 ||
                 arch == LLM_ARCH_GRANITE_HYBRID ||
                 arch == LLM_ARCH_QWEN3NEXT ||
-                arch == LLM_ARCH_QWEN35 ||
-                arch == LLM_ARCH_QWEN35MOE ||
+                graph_family() == LLM_ARCH_QWEN35 ||
+                graph_family() == LLM_ARCH_QWEN35MOE ||
                 arch == LLM_ARCH_CLOVER_MOE ||
                 arch == LLM_ARCH_ZONOS3 ||
                 arch == LLM_ARCH_NEMOTRON_H ||
@@ -7034,6 +7034,7 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
 }
 
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    const llm_arch arch = graph_family(); // the memory type follows the graph builder
     llama_memory_i * res;
 
     // KVROT: caches built here for a drafter context skip the KV rotation default (llama-kv-cache.h)
@@ -8083,7 +8084,7 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
 }
 
 llama_rope_type llama_model_rope_type(const llama_model * model) {
-    switch (model->arch) {
+    switch (model->graph_family()) {
         // these models do not use RoPE
         case LLM_ARCH_CLIP:
         case LLM_ARCH_GPT2:
@@ -8505,7 +8506,7 @@ uint64_t llama_model_n_params(const llama_model * model) {
 }
 
 bool llama_model_has_encoder(const llama_model * model) {
-    switch (model->arch) {
+    switch (model->graph_family()) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
         case LLM_ARCH_COHERE_ASR_V2:
@@ -8516,7 +8517,7 @@ bool llama_model_has_encoder(const llama_model * model) {
 }
 
 bool llama_model_has_decoder(const llama_model * model) {
-    switch (model->arch) {
+    switch (model->graph_family()) {
         case LLM_ARCH_T5ENCODER: return false;
         default:                 return true;
     }
@@ -8527,15 +8528,15 @@ llama_token llama_model_decoder_start_token(const llama_model * model) {
 }
 
 bool llama_model_is_recurrent(const llama_model * model) {
-    return llm_arch_is_recurrent(model->arch);
+    return llm_arch_is_recurrent(model->graph_family());
 }
 
 bool llama_model_is_hybrid(const llama_model * model) {
-    return llm_arch_is_hybrid(model->arch);
+    return llm_arch_is_hybrid(model->graph_family());
 }
 
 bool llama_model_is_diffusion(const llama_model * model) {
-    return llm_arch_is_diffusion(model->arch);
+    return llm_arch_is_diffusion(model->graph_family());
 }
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
@@ -8704,10 +8705,10 @@ void llama_model_base::create_tensor_qkv(llama_layer & layer, int bid,
 }
 
 bool llama_model::mtp_rounds() const {
-    if (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP) {
+    if (graph_family() == LLM_ARCH_QWEN35 || graph_family() == LLM_ARCH_QWEN4EXP) {
         return true;
     }
-    if (arch != LLM_ARCH_QWEN35MOE) {
+    if (graph_family() != LLM_ARCH_QWEN35MOE) {
         return false;
     }
     static const int env = [] {
@@ -8836,7 +8837,7 @@ void llama_ple_refresh_prefetch_budget(const struct llama_model * model) {
 }
 
 bool llama_model_is_nano(const struct llama_model * model) {
-    return model != nullptr && llama_arch_is_nano(model->arch, model->hparams.indexer_n_head);
+    return model != nullptr && llama_arch_is_nano(model->graph_family(), model->hparams.indexer_n_head);
 }
 
 bool llama_model_nano_anon_loaded(const struct llama_model * model) {
@@ -8874,4 +8875,17 @@ bool llama_cal_get_layer_tensors(struct llama_model * model, int32_t layer_idx, 
         }
     }
     return !out.empty();
+}
+
+std::string llama_arch_graph_family(const std::string & arch_name) {
+    const llm_arch arch = llm_arch_from_string(arch_name);
+    if (arch == LLM_ARCH_UNKNOWN) {
+        return "";
+    }
+    try {
+        const std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+        return model ? llm_arch_name(model->graph_family()) : arch_name;
+    } catch (const std::exception &) {
+        return arch_name; // no text model builder (e.g. clip)
+    }
 }

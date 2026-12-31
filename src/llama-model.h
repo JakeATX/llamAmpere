@@ -1364,6 +1364,10 @@ struct llama_model {
     uint32_t n_layer_loop_slots = 0;
     // Dynamic loop-adapter pass bounds (1 when no scalable loop adapter is loaded)
     virtual uint32_t loop_passes_min() const { return 1; }
+    // fork V1-GENERIC: which tuned graph family this model's builder belongs to. Defaults and fast paths that depend on what
+    // the graph builder does (MTP chain, hybrid memory, kernel pairs) ask this, not `arch`: a new architecture registered
+    // with one of the tuned builder classes gets them all. Equal to `arch` for every architecture without such a class.
+    virtual llm_arch graph_family() const { return arch; }
     virtual uint32_t loop_passes_default() const { return 1; }
     virtual uint32_t loop_passes_max() const { return 1; }
     llama_split_mode split_mode() const;

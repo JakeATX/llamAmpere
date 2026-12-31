@@ -511,6 +511,7 @@ struct llama_model_mellum : public llama_model_base {
 
 struct llama_model_nanbeige : public llama_model_base {
     llama_model_nanbeige(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_NANBEIGE; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
@@ -957,6 +958,7 @@ struct llama_model_gemma3n : public llama_model_base {
 
 struct llama_model_gemma4 : public llama_model_base {
     llama_model_gemma4(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_GEMMA4; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
@@ -1187,6 +1189,7 @@ struct llama_model_muse_spark : public llama_model_base {
 
 struct llama_model_muse_glimmer : public llama_model_base {
     llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_MUSE_GLIMMER; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check
@@ -2475,6 +2478,7 @@ struct llama_model_falcon_h1 : public llama_model_base {
 
 struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_INKLING2; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check + [EXPMIX] bank map check
@@ -2580,6 +2584,7 @@ struct llama_model_inkling2 : public llama_model_base {
 // the cache slots after the physical layers repeat the core [core_start, core_end) for each later pass
 struct llama_model_inkling2_loop : public llama_model_inkling2 {
     llama_model_inkling2_loop(const struct llama_model_params & params) : llama_model_inkling2(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_INKLING2_LOOP; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_tensors_post(llama_model_loader & ml) override;
@@ -2824,6 +2829,7 @@ struct llama_model_qwen3next : public llama_model_base {
 
 struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_QWEN35; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_tensors_post(llama_model_loader & ml) override;
@@ -2939,6 +2945,7 @@ struct llama_model_qwen35 : public llama_model_base {
 // Qwen3.5 backbone evaluated without memory, with a joint decision head on top of its hidden states
 struct llama_model_clef : public llama_model_qwen35 {
     llama_model_clef(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    llm_arch graph_family() const override { return arch; } // own decision heads: not gated on the qwen35 defaults
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
@@ -3067,6 +3074,7 @@ struct llm_build_nemochonk_base : public llm_build_delta_net_base {
 
 struct llama_model_nemochonk : public llama_model_base {
     llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_NEMOCHONK; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void load_arch_data_post() override; // [HEADTIERS] output_tier_map range check
@@ -3085,6 +3093,7 @@ struct llama_model_nemochonk : public llama_model_base {
 
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_QWEN4EXP; }
 
     class llm_graph_input_kpool;
 
@@ -3296,6 +3305,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
 struct llama_model_qwen35moe : public llama_model_base {
     llama_model_qwen35moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    llm_arch graph_family() const override { return LLM_ARCH_QWEN35MOE; }
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 

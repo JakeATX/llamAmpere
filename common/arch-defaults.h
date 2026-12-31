@@ -30,7 +30,15 @@
 bool common_arch_defaults_enabled();
 bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legacy);
 
-// general.architecture of the GGUF header (cached per path); empty if unreadable
+// fork V1-GENERIC: the architecture whose defaults a file takes. An architecture with its own table row keeps it. Any other one
+// takes the row of its twin: the same structure in the header (the row's "structure": GGUF keys and block tensors it must and must
+// not have) and, when the library has a builder for it, a builder of the same graph family (llama_arch_graph_family). No twin, or
+// LLAMA_ARCH_TWIN=0: the name itself. `builder` is a test hook (nullptr = ask the library).
+std::string common_arch_family_of_header(const struct gguf_context * gguf, const std::string & arch, const std::string * builder = nullptr);
+// every architecture name of the table, for tests
+std::vector<std::string> common_arch_table_names();
+
+// the defaults family (common_gguf_info::family) of the GGUF header, i.e. general.architecture or its twin's (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);
 // why the draft file the user named (-md) cannot be used: it does not open or is no model file ("" = usable, or no such
 // file named, or a --spec-type that uses no draft model: a drafter that a preset, a download or the server itself found is not checked here)

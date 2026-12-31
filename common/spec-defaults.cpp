@@ -198,16 +198,17 @@ static bool common_speculative_read_arch_nextn(
         return false;
     }
 
-    arch    = gguf_get_val_str(ctx.get(), arch_id);
-    n_nextn = spec_gguf_get_uint(ctx.get(), arch + ".nextn_predict_layers");
+    const std::string file_arch = gguf_get_val_str(ctx.get(), arch_id);
+    arch = common_arch_family_of_header(ctx.get(), file_arch); // the defaults family; keys are read under the name in the file
+    n_nextn = spec_gguf_get_uint(ctx.get(), file_arch + ".nextn_predict_layers");
     if (out_info != nullptr) {
         *out_info = {};
-        out_info->n_embd  = spec_gguf_get_uint(ctx.get(), arch + ".embedding_length");
-        out_info->n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
-        const int64_t exp_id = gguf_find_key(ctx.get(), (arch + ".expert_count").c_str());
+        out_info->n_embd  = spec_gguf_get_uint(ctx.get(), file_arch + ".embedding_length");
+        out_info->n_block = spec_gguf_get_uint(ctx.get(), file_arch + ".block_count");
+        const int64_t exp_id = gguf_find_key(ctx.get(), (file_arch + ".expert_count").c_str());
         if (exp_id >= 0) {
             out_info->has_expert_key = true;
-            out_info->n_expert       = spec_gguf_get_uint(ctx.get(), arch + ".expert_count");
+            out_info->n_expert       = spec_gguf_get_uint(ctx.get(), file_arch + ".expert_count");
         }
     }
     if (n_nextn == 0) {
@@ -221,7 +222,7 @@ static bool common_speculative_read_arch_nextn(
     }
 
     // the MTP blocks are the last ones: look for the eh_proj of the last block, in every split
-    const uint32_t n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
+    const uint32_t n_block = spec_gguf_get_uint(ctx.get(), file_arch + ".block_count");
     const std::string name = "blk." + std::to_string(n_block > 0 ? n_block - 1 : 0) + ".nextn.eh_proj.weight";
 
     bool found = gguf_find_tensor(ctx.get(), name.c_str()) >= 0;

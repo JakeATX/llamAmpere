@@ -30,7 +30,7 @@ static size_t b1_align_up(size_t x, size_t a) {
 }
 
 bool llama_b1::nano_prefill_eligible(const llama_model & model, const llama_cparams & cparams) {
-    if (!llama_arch_is_nano(model.arch, model.hparams.indexer_n_head) || !nano_prefill_enabled()) {
+    if (!llama_arch_is_nano(model.graph_family(), model.hparams.indexer_n_head) || !nano_prefill_enabled()) {
         return false;
     }
     return nano_prefill_eligible_raw(
@@ -48,7 +48,7 @@ bool llama_b1::nano_prefill_eligible(const llama_model & model, const llama_cpar
 
 bool llama_model_nano_b1_eligible(const struct llama_model * model, const struct llama_context_params * cparams) {
     if (model == nullptr || cparams == nullptr ||
-            !llama_arch_is_nano(model->arch, model->hparams.indexer_n_head) ||
+            !llama_arch_is_nano(model->graph_family(), model->hparams.indexer_n_head) ||
             !llama_b1::nano_prefill_enabled()) {
         return false;
     }
@@ -216,7 +216,7 @@ llama_b1::llama_b1(const llama_model & model, ggml_backend_t backend_gpu, int lo
         if (name.find("_exps") == std::string::npos || il < lo_ || il >= hi_) {
             continue; // not an expert tensor, or a layer the prefill does not run (MTP)
         }
-        if (model.arch == LLM_ARCH_NEMOCHONK &&
+        if (model.graph_family() == LLM_ARCH_NEMOCHONK &&
                 (name.find("_exps_perm") != std::string::npos ||
                  name.find("_map") != std::string::npos ||
                  name.find("_slot") != std::string::npos ||
@@ -1354,7 +1354,7 @@ bool llama_b1::begin_one(const std::vector<uint32_t> & ub_tokens, uint32_t group
     carries.resize(nub);
     for (size_t u = 0; u < nub; ++u) {
         const placement & p = carry_place[carry_host ? u % n_host_slots() : u % g_sel];
-        ggml_tensor * t = model.arch == LLM_ARCH_NEMOCHONK
+        ggml_tensor * t = model.graph_family() == LLM_ARCH_NEMOCHONK
             ? ggml_new_tensor_2d(ctx_meta, GGML_TYPE_F32, n_hc, n_embd * ub_n[u])
             : ggml_new_tensor_3d(ctx_meta, GGML_TYPE_F32, n_embd, n_hc, ub_n[u]);
         t->buffer = regions[p.region].buf;

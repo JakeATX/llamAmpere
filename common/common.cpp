@@ -1522,6 +1522,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         return info;
     }
     info.arch = arch;
+    info.family = common_arch_family_of_header(gguf_ctx.get(), arch);
 
     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
     if (type_id < 0) {
@@ -1850,7 +1851,7 @@ bool common_gguf_qsa_clock_capable(const common_gguf_info & info) {
     if (info.has_compress_ratios) {
         return info.has_qsa_clock_pool;
     }
-    return info.arch == "qwen4exp" || info.arch == "deepseek4" || info.arch == "deepseek41";
+    return info.family == "qwen4exp" || info.arch == "deepseek4" || info.arch == "deepseek41";
 }
 
 uint32_t common_qsa_clock_min_cells(uint32_t sink, uint32_t tail, uint32_t tail_max, uint32_t indexer_top_k) {
@@ -2814,7 +2815,7 @@ static void common_apply_qwen4_mtp_draft_cap(
     // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
     // Never assign a window or step-down ladder when SJ-KVaRN drafting is explicitly requested (incompatible).
     if (!cap_off && !params.speculative.draft.sj_kvarn && params.speculative.draft.attn_window == 0 &&
-            info.arch == "qwen4exp" && n_slot > 0) {
+            info.family == "qwen4exp" && n_slot > 0) {
         const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
         const int default_cap  = card_16g_mu
                 ? std::max(4096, ((65536 / np) / 1024) * 1024)
@@ -5484,7 +5485,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     // a layout that keeps KV layers on the CPU takes F16 anyway (the fallback above): the cache arguments cost nothing there
     if (!params.sj_kvarn_lost_by.empty()) {
         const common_gguf_info info = common_get_gguf_info(params.model.path);
-        const bool keeps = info.arch == "inkling2" || info.arch == "inkling2_loop" || info.arch == "qwen4exp" || info.arch == "nemochonk";
+        const bool keeps = info.family == "inkling2" || info.family == "inkling2_loop" || info.family == "qwen4exp" || info.family == "nemochonk";
         if (!keeps && common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer)) {
             params.sj_kvarn_lost_by.clear();
         }
