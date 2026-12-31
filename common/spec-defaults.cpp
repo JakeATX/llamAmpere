@@ -1460,9 +1460,18 @@ void common_speculative_drop_default(common_params_speculative & spec) {
     spec.auto_base_default   = false;
     spec.auto_file_default   = false;
     spec.default_dropped     = true;
+    common_arch_base_drafter_revert();
 }
 
-bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card) {
+static size_t g_test_base_mib = 0;
+static bool (*g_test_base_fits)(const common_params &) = nullptr;
+
+void common_speculative_test_set_base_card(size_t mib, bool (*fits)(const common_params &)) {
+    g_test_base_mib  = mib;
+    g_test_base_fits = fits;
+}
+
+bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card, bool base_env) {
     auto & spec = params.speculative;
 
     // no I/O when embedding mode is active
@@ -1485,7 +1494,7 @@ bool common_speculative_apply_model_default(common_params & params, const common
         return true; // the model load reports an unreadable file
     }
 
-    const size_t min_gpu_mib = common_arch_min_gpu_total_mib(params);
+    const size_t min_gpu_mib = g_test_base_mib != 0 ? g_test_base_mib : common_arch_min_gpu_total_mib(params);
     if (llama_arch_byname() && arch == "qwen4exp" && common_speculative_apply_qwen4_dflash2_default(params, n_nextn, min_gpu_mib)) {
         return true;
     }
@@ -1510,17 +1519,30 @@ bool common_speculative_apply_model_default(common_params & params, const common
         LOG_INF("speculative: default MTP drafter off for %s: %s; --spec-type draft-mtp-adaptive turns it on\n", arch.c_str(), why);
     }
     // the base drafter only where memory permits: one slot, a 24 GB-class card, and the memory fit's own estimate fits
-    const bool is_base = common_speculative_family_default_find(arch, n_nextn) == &common_speculative_base_default;
+    const common_speculative_family_default * found = common_speculative_family_default_find(arch, n_nextn);
+    const bool is_base = found == &common_speculative_base_default;
+    // the structural base's drafter switches, before the estimate and the depth (not under a preset or in a replica)
+    const bool early = base_env && found != nullptr && found->mtp_head && !not_plain && params.card_preset.empty() &&
+            params.replicas != 1;
     bool base_unfit = false;
     if (is_base) {
         const char * why_not = spec_base_drafter_why_not(params, min_gpu_mib);
         if (why_not != nullptr) {
             LOG_INF("speculative: no default drafter for %s: %s; --spec-type draft-mtp-adaptive turns it on\n", arch.c_str(), why_not);
         }
-        base_unfit = why_not != nullptr || !spec_base_drafter_fits(params);
+        base_unfit = why_not != nullptr;
+    }
+    if (early && !base_unfit) {
+        common_arch_base_drafter_apply(params, found->type);
+    }
+    if (is_base && !base_unfit) {
+        base_unfit = !(g_test_base_fits ? g_test_base_fits(params) : spec_base_drafter_fits(params));
     }
     const common_speculative_family_default * row = not_plain || base_unfit ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {
+        if (early) {
+            common_arch_base_drafter_revert();
+        }
         common_speculative_apply_file_default(params, arch);
         if (spec.auto_file_default) {
             common_speculative_tune_chosen_dflash(params);
