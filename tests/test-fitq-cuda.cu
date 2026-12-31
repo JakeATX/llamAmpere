@@ -102,8 +102,11 @@ static bool bit(const std::vector<uint32_t> & s, const int i) { return !s.empty(
 
 // the reference product. acc: also the integer sums, with the card's own rounded activations card_a (off by at most one step
 // at a rounding tie), so that they must agree exactly
+// an input that single precision may round to its other neighbour: what the output changes by if it does
+struct tie_t { int k; double dist; std::vector<double> d; };
+
 static void ref_mul(const ref_mat & m, const float * x, const int a8_block, const bool a16, std::vector<double> & y,
-                    std::vector<int64_t> * acc, const int * card_a, std::vector<std::vector<double>> * ties = nullptr) {
+                    std::vector<int64_t> * acc, const int * card_a, std::vector<tie_t> * ties = nullptr) {
     std::vector<double> v(m.K);
     for (int k = 0; k < m.K; ++k) v[k] = bit(m.si, k) ? -double(x[k]) : double(x[k]);
     ref_had(v, m.rot_in);
@@ -112,6 +115,9 @@ static void ref_mul(const ref_mat & m, const float * x, const int a8_block, cons
     std::vector<int> a(m.K);
     std::vector<double> sc(nb);
     std::vector<std::pair<int, int>> tie; // input, step to its other neighbour
+    std::vector<double> dist;             // and how far from the tie it is, in steps
+    // t = v*(qmax/max) is two roundings in single precision on the card, qmax*2^-23 steps: 0.0039 for 16 bit; 8 bit keeps 2e-4
+    const double win = std::max(2e-4, qmax/8388608.0);
     for (int b = 0; b < nb; ++b) {
         double mx = 1e-8;
         for (int i = 0; i < bs; ++i) mx = std::max(mx, std::fabs(v[b*bs + i]));
@@ -119,7 +125,7 @@ static void ref_mul(const ref_mat & m, const float * x, const int a8_block, cons
         sc[b] = mx/qmax;
         for (int i = 0; ties && i < bs; ++i) { // so close to a tie that single precision may round it the other way
             const double t = v[b*bs + i]*(qmax/mx), d = t - a[b*bs + i];
-            if (0.5 - std::fabs(d) < 2e-4) tie.push_back({b*bs + i, d > 0 ? 1 : -1});
+            if (0.5 - std::fabs(d) < win) { tie.push_back({b*bs + i, d > 0 ? 1 : -1}); dist.push_back(0.5 - std::fabs(d)); }
         }
     }
     y.assign(m.N, 0.0);
@@ -144,12 +150,13 @@ static void ref_mul(const ref_mat & m, const float * x, const int a8_block, cons
     ref_had(y, m.rot_out);
     for (int r = 0; r < m.N; ++r) if (bit(m.so, r)) y[r] = -y[r];
     if (ties) ties->clear();
-    for (const auto & t : tie) { // what the output changes by if this one input takes the other step
+    for (size_t j = 0; j < tie.size(); ++j) { // what the output changes by if this one input takes the other step
+        const auto & t = tie[j];
         std::vector<double> d(m.N);
         for (int r = 0; r < m.N; ++r) d[r] = t.second*sc[t.first/bs]*(double(m.q[size_t(r)*m.K + t.first]) - m.centre)*double(m.unit)*double(m.srow[r]);
         ref_had(d, m.rot_out);
         for (int r = 0; r < m.N; ++r) if (bit(m.so, r)) d[r] = -d[r];
-        ties->push_back(std::move(d));
+        ties->push_back({t.first, dist[j], std::move(d)});
     }
 }
 
@@ -295,8 +302,9 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     CK(cudaMemcpy(y.data(), dy, y.size()*sizeof(float), cudaMemcpyDeviceToHost));
 
     double err = 0;
+    std::string why;
     int64_t bad = 0, n_int = 0, n_tie = 0, n_flip = 0;
-    std::vector<std::vector<double>> ties;
+    std::vector<tie_t> ties;
     std::vector<double> ry;
     std::vector<uint32_t> xq;
     std::vector<int> ca(K);
@@ -319,14 +327,26 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
             ca[k] = ((const int8_t *) xq.data())[(size_t(p/8)*(K/16) + k/16)*128 + (p%8)*16 + k%16];
         }
         ref_mul(m, x.data() + size_t(moe && !shared_x ? p : p/nu)*K, a8, o.a16, ry, exact ? &acc : nullptr, exact ? ca.data() : nullptr,
-                exact || o.a16 ? nullptr : &ties);
-        // an input on a tie may have taken the other step: accept that only where it explains the difference
-        for (const auto & d : ties) {
-            double dd = 0, de = 0;
-            for (int r = 0; r < N; ++r) { dd += d[r]*d[r]; de += d[r]*(double(y[size_t(p)*N + r]) - ry[r]); }
-            ++n_tie;
-            if (de > 0.5*dd) { ++n_flip; for (int r = 0; r < N; ++r) ry[r] += d[r]; }
+                exact ? nullptr : &ties);
+        // Inputs on a tie may have taken the other step. Their effects overlap, so one pass over them can pick a wrong one:
+        // take or undo, one at a time, the step that lowers the squared difference most, until none lowers it. It only goes down.
+        std::vector<char> flip(ties.size(), 0);
+        for (;;) {
+            size_t best = 0;
+            double gain = 0;
+            for (size_t j = 0; j < ties.size(); ++j) {
+                double dd = 0, de = 0;
+                for (int r = 0; r < N; ++r) { dd += ties[j].d[r]*ties[j].d[r]; de += ties[j].d[r]*(double(y[size_t(p)*N + r]) - ry[r]); }
+                const double g = (flip[j] ? -2*de : 2*de) - dd;
+                if (g > gain) { gain = g; best = j; }
+            }
+            if (!(gain > 0)) break;
+            const double sg = flip[best] ? -1 : 1;
+            for (int r = 0; r < N; ++r) ry[r] += sg*ties[best].d[r];
+            flip[best] ^= 1;
         }
+        n_tie += int64_t(ties.size());
+        for (const char f : flip) n_flip += f;
         double e2 = 0, r2 = 0;
         for (int r = 0; r < N; ++r) {
             const double d = double(y[size_t(p)*N + r]) - ry[r];
@@ -334,6 +354,22 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
             r2 += ry[r]*ry[r];
         }
         const double e = std::sqrt(e2/r2);
+        if (!(e <= err) && err < 1e30) { // the worst token so far: keep what a failure needs for a decision
+            int wr = 0;
+            for (int r = 1; r < N; ++r) if (!(std::fabs(double(y[size_t(p)*N + r]) - ry[r]) <= std::fabs(double(y[size_t(p)*N + wr]) - ry[wr]))) wr = r;
+            const double rms = std::sqrt(r2/N);
+            char line[256];
+            snprintf(line, sizeof(line), "  token %d expert %d: worst row %d card %.9g ref %.9g, difference %.3g of the rms %.3g; %zu inputs on a tie\n",
+                     p, moe ? ids[p] : 0, wr, double(y[size_t(p)*N + wr]), ry[wr], std::fabs(double(y[size_t(p)*N + wr]) - ry[wr])/rms, rms, ties.size());
+            why = line;
+            for (size_t j = 0; j < ties.size() && j < 24; ++j) {
+                double dd = 0;
+                for (int r = 0; r < N; ++r) dd += ties[j].d[r]*ties[j].d[r];
+                snprintf(line, sizeof(line), "    input %d, %.2g steps from the tie, moves the output by %.3g, %s\n", ties[j].k, ties[j].dist,
+                         std::sqrt(dd/r2), flip[j] ? "taken the other way" : "kept");
+                why += line;
+            }
+        }
         err = e == e ? std::max(err, e) : 1e30;
         if (exact) for (int r = 0; r < N; ++r) for (int z = 0; z < a.nblk; ++z) {
             const float s = gsc[(size_t(p/8)*a.nblk + z)*8 + p%8];
@@ -345,6 +381,7 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
              err, bad, n_int, n_flip, n_tie);
     all_ties += n_tie; all_flips += n_flip;
     verdict(err < 3e-5 && bad == 0, what);
+    if (!(err < 3e-5 && bad == 0)) fputs(why.c_str(), stdout);
     if (err < 1e29) worst_err = std::max(worst_err, err);
     if (exact) printf("%s\n", what);
     cudaFree(b.dev); cudaFree(dx); cudaFree(dy); cudaFree(scratch);
