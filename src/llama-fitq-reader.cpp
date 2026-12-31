@@ -270,8 +270,17 @@ std::map<std::string, std::vector<uint8_t>> llama_fitq_reader::parts(const std::
     return out;
 }
 
-std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
-    const json & r = record(name);
+namespace {
+
+struct record_info {
+    int k, code, rot_in, rot_out;
+    bool linear;
+    uint32_t N, K;
+    float unit;
+};
+
+record_info read_info(const llama_fitq_reader & reader, const std::string & name) {
+    const json & r = reader.record(name);
     const std::string kind = r.at("kind").get<std::string>();
     const auto shape = r.at("shape").get<std::vector<int64_t>>();
     if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 || shape[0] > INT32_MAX || shape[1] > INT32_MAX) {
@@ -294,6 +303,26 @@ std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
     if (rot_in > 32768 || rot_out > 32768) {
         fail(name + ": rotation too large");
     }
+    return { k, code, rot_in, rot_out, linear, N, K, unit };
+}
+
+size_t record_bytes(const record_info & i, const std::string & name, int a8_block) {
+    const size_t size = ggml_fitq_record_init(nullptr, i.k, i.code, i.N, i.K, i.unit, i.rot_in, i.rot_out, a8_block);
+    if (!size) {
+        fail(name + ": unsupported shape, rotation or code");
+    }
+    return size;
+}
+
+} // namespace
+
+size_t llama_fitq_reader::blob_bytes(const std::string & name) const {
+    return ggml_fitq_table_bytes(1) + record_bytes(read_info(*this, name), name, a8_block);
+}
+
+std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
+    const json & r = record(name);
+    const auto [k, code, rot_in, rot_out, linear, N, K, unit] = read_info(*this, name);
 
     auto p = parts(name);
     std::vector<uint8_t> sign_in;
@@ -308,10 +337,7 @@ std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
         fail(name + ": sign_in without rotation");
     }
 
-    const size_t size = ggml_fitq_record_init(nullptr, k, code, N, K, unit, rot_in, rot_out, a8_block);
-    if (!size) {
-        fail(name + ": unsupported shape, rotation or code for " + kind);
-    }
+    const size_t size = record_bytes(read_info(*this, name), name, a8_block);
     const size_t table = ggml_fitq_table_bytes(1);
     std::vector<uint8_t> out(table + size);
     ggml_fitq_table_init(out.data(), 1);

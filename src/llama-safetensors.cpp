@@ -1,6 +1,8 @@
 // Native .safetensors directory loader & EXL3/EXL3-KFC importer.
 // Ported from spiritbuun/buun-llama-cpp (MIT License).
 #include "llama-safetensors.h"
+
+#include "llama-fitq-reader.h"
 #include "llama-impl.h"
 
 #include "nlohmann/json.hpp"
@@ -252,6 +254,9 @@ const json & require_json_value(const json & object, const char * key, const std
 
 size_t llama_safetensors_dtype_size(llama_safetensors_dtype dtype) {
     switch (dtype) {
+        case llama_safetensors_dtype::FITQ:
+        case llama_safetensors_dtype::FITQ_ROWS:
+        case llama_safetensors_dtype::FITQ_BLOCKFP:
         case llama_safetensors_dtype::BOOL:
         case llama_safetensors_dtype::U8:
         case llama_safetensors_dtype::I8:
@@ -436,6 +441,11 @@ llama_safetensors_quant_config llama_safetensors_quant_config::load(const std::f
 llama_safetensors_quant_config llama_safetensors_quant_config::from_json(const llama_safetensors_json & root) {
     llama_safetensors_quant_config result;
     if (!root.contains("quantization_config")) {
+        return result;
+    }
+    // FITQ folders: the manifest describes every tensor, the registry presents them
+    if (root.at("quantization_config").is_object() &&
+            root.at("quantization_config").value("quant_method", std::string()) == "fitq") {
         return result;
     }
     const json                     quant = require_json_value(root, "quantization_config", "config.json");
@@ -1821,7 +1831,65 @@ llama_safetensors_registry llama_safetensors_registry::load(
     }
 
     result.open_files(io_mode);
+    if (std::filesystem::is_regular_file(base_dir / "fitq_manifest.json")) {
+        result.index_fitq(base_dir);
+    }
     return result;
+}
+
+// Replace the index of part tensors by one of the checkpoint's own tensor names, so that the
+// architecture adapters see an ordinary model.
+void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_dir) {
+    auto reader = std::make_shared<llama_fitq_reader>();
+    reader->open(llama_safetensors_u8str(model_dir));
+    const auto & names = reader->manifest.at("meta").at("names");
+    const std::string experts = "." + names.at("experts").get<std::string>() + ".";
+
+    std::vector<llama_safetensors_tensor>   tensors;
+    std::unordered_map<std::string, size_t> index;
+    for (const auto & item : reader->tensors().items()) {
+        const std::string & name = item.key();
+        const auto & record = item.value();
+        const std::string kind = record.at("kind").get<std::string>();
+        if (kind == "signs") {
+            continue;
+        }
+        llama_safetensors_tensor t;
+        if (kind == "exact" && !record.contains("block_float")) {
+            const std::string part = record.at("parts").at("data").get<std::string>();
+            const llama_safetensors_tensor * source = find(part);
+            if (!source) {
+                throw std::runtime_error("FITQ: " + name + ": part " + part + " is not in the shards");
+            }
+            t = *source;
+        } else {
+            if (kind != "exact" && name.find(experts) != std::string::npos) {
+                throw std::runtime_error("FITQ: quantized expert (MoE) weights are not supported yet (" + name + ")");
+            }
+            const auto shape = record.at("shape").get<std::vector<uint64_t>>();
+            t.shape  = shape;
+            t.shard  = UINT32_MAX;
+            t.offset = 0;
+            if (kind == "exact") {
+                if (shape.size() != 2) {
+                    throw std::runtime_error("FITQ: " + name + ": block_float record is not a matrix");
+                }
+                t.dtype = llama_safetensors_dtype::FITQ_BLOCKFP;
+                t.shape[1] *= record.at("block_float").at("format") == "fp4" ? 2 : 1;
+                t.size = t.shape[0] * t.shape[1] * sizeof(float);
+            } else {
+                t.dtype = kind == "packed" || kind == "plain8" ?
+                    llama_safetensors_dtype::FITQ : llama_safetensors_dtype::FITQ_ROWS;
+                t.size = reader->blob_bytes(name);
+            }
+        }
+        t.name = name;
+        index.emplace(name, tensors.size());
+        tensors.push_back(std::move(t));
+    }
+    tensors_      = std::move(tensors);
+    tensor_index_ = std::move(index);
+    fitq_         = std::move(reader);
 }
 
 void llama_safetensors_registry::add_from(
@@ -1927,7 +1995,7 @@ void llama_safetensors_registry::read_into(
         uint64_t offset,
         void * destination,
         size_t size) const {
-    if (tensor.shard >= shards_.size() || offset > tensor.size || size > tensor.size - offset) {
+    if (tensor.shard >= shards_.size() || llama_safetensors_is_virtual(tensor.dtype) || offset > tensor.size || size > tensor.size - offset) {
         throw std::runtime_error("invalid read range for safetensors tensor '" + tensor.name + "'");
     }
     if (const uint8_t * mapped = data(tensor)) {
@@ -1942,6 +2010,15 @@ void llama_safetensors_registry::read_into(
 }
 
 std::vector<uint8_t> llama_safetensors_registry::read(const llama_safetensors_tensor & tensor) const {
+    if (llama_safetensors_is_fitq(tensor.dtype)) {
+        return fitq_->blob(tensor.name);
+    }
+    if (tensor.dtype == llama_safetensors_dtype::FITQ_BLOCKFP) {
+        int64_t N = 0, K = 0;
+        const std::vector<float> values = fitq_->block_float(tensor.name, N, K);
+        const uint8_t * p = reinterpret_cast<const uint8_t *>(values.data());
+        return std::vector<uint8_t>(p, p + values.size() * sizeof(float));
+    }
     if (tensor.shard >= shards_.size()) {
         throw std::runtime_error("invalid shard index for safetensors tensor '" + tensor.name + "'");
     }

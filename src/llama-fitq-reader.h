@@ -35,6 +35,8 @@ struct llama_fitq_reader {
 
     // FITQ blob with one record (packed, plain8, int8row, packedrow)
     std::vector<uint8_t> blob(const std::string & name) const;
+    // size of blob(name), from the manifest alone
+    size_t blob_bytes(const std::string & name) const;
     // one blob with one record per expert from single-record blobs
     static std::vector<uint8_t> join(const std::vector<std::vector<uint8_t>> & blobs);
 

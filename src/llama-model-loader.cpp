@@ -242,6 +242,22 @@ static void llama_gguf_check_type_ids(const gguf_context * ctx) {
     llama_model_loader_check_type_ids(llama_gguf_tensor_types(ctx), -1);
 }
 
+// GGUF files that carry FITQ data in private layouts would load as plain integer or unrelated
+// quantized tensors and give wrong numbers: refuse them by their own marks.
+static void llama_gguf_refuse_fitq(const gguf_context * meta) {
+    bool fitq = false;
+    for (int64_t i = 0; i < gguf_get_n_kv(meta) && !fitq; ++i) {
+        const std::string key = gguf_get_key(meta, i);
+        fitq = key.rfind("snap.fitq", 0) == 0 ||
+            (key.size() > 13 && key.compare(key.size() - 13, 13, ".quant.format") == 0 &&
+             gguf_get_kv_type(meta, i) == GGUF_TYPE_STRING && std::string(gguf_get_val_str(meta, i)).rfind("fitq", 0) == 0);
+    }
+    if (fitq) {
+        throw std::runtime_error("this GGUF file stores FITQ weights in a private layout that this build cannot read; "
+                                 "use the FITQ 2.0 safetensors folder of the model");
+    }
+}
+
 // Raw scan of a GGUF header (v2/v3, little endian) for its tensor types and general.file_type. Used only after
 // gguf_init_from_file refused a file, because gguf's own block-size and offset checks run with this build's type
 // sizes and fail first on an upstream FP8 file. Returns false when the header cannot be parsed.
@@ -1132,6 +1148,7 @@ llama_model_loader::llama_model_loader(
         n_type_remapped += gguf_get_n_type_remapped(metadata);
 
         if (const char * error = llama_ait_format_error(metadata)) { throw std::runtime_error(error); }
+        llama_gguf_refuse_fitq(metadata);
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
@@ -1343,6 +1360,7 @@ llama_model_loader::llama_model_loader(
         }
 
         if (const char * error = llama_ait_format_error(metadata)) { throw std::runtime_error(error); }
+        llama_gguf_refuse_fitq(metadata);
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
@@ -1362,6 +1380,7 @@ llama_model_loader::llama_model_loader(
         }
     } else {
         if (const char * error = llama_ait_format_error(metadata)) { throw std::runtime_error(error); }
+        llama_gguf_refuse_fitq(metadata);
         n_type_remapped += gguf_get_n_type_remapped(metadata);
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
@@ -2801,9 +2820,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        const bool fitq_blob = ggml_type_is_fitq(type);
+        if (fitq_blob) {
+            if (ne.size() != 2 || source_ne[0] != ne.begin()[0] || source_ne[1] != ne.begin()[1] || source_ne[2] != 1) {
+                throw std::runtime_error(format("FITQ tensor '%s' has the wrong shape", tn.str().c_str()));
+            }
+            if (type == GGML_TYPE_FITQ_ROWS && (flags & TENSOR_DUPLICATED)) {
+                throw std::runtime_error(format("FITQ: '%s' is a row table that is also the output matrix (tied embeddings); not supported yet", tn.str().c_str()));
+            }
+        }
         const bool exl3_mix_blob = ggml_type_is_exl3_mixed(type);
         if (tensor_source != nullptr) {
-            if (exl3_mix_blob) {
+            if (fitq_blob) {
+                // checked above; ne[3] is the blob size
+            } else if (exl3_mix_blob) {
                 if (source_ne[0] <= 0 || source_ne[1] != 1 || source_ne[2] != 1 || source_ne[3] != 1) {
                     throw std::runtime_error(format("invalid packed EXL3_MIX blob shape for tensor '%s'", tn.str().c_str()));
                 }
@@ -2839,7 +2869,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         memset(&t_meta, 0, sizeof(ggml_tensor));
         t_meta.type = type;
         for (size_t dim = 0; dim < GGML_MAX_DIMS; dim++) {
-            t_meta.ne[dim] = exl3_mix_blob ? source_ne[dim] : (dim < ne.size() ? ne.begin()[dim] : 1);
+            t_meta.ne[dim] = exl3_mix_blob || fitq_blob ? source_ne[dim] : (dim < ne.size() ? ne.begin()[dim] : 1);
             GGML_ASSERT(t_meta.ne[dim] >= 1);
             if (dim == 0) {
                 t_meta.nb[dim] = ggml_type_size(type);
