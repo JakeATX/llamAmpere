@@ -29,10 +29,11 @@ static_assert(offsetof(block_q5_K, scales) % 4 == 0, "block_q5_K::scales must be
 static_assert(offsetof(block_q5_K, qh)     % 4 == 0, "block_q5_K::qh must be 4-byte aligned");
 static_assert(offsetof(block_q5_K, qs)     % 4 == 0, "block_q5_K::qs must be 4-byte aligned");
 
+// off unless asked for: with check batches of 2..8 rows the general product is about 1 % faster a round
 static int kqtcf_mode() {
     static const int v = []() -> int {
         const char * e = std::getenv("GGML_CUDA_KQ_TC_FAST");
-        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 1;
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
     }();
     return v;
 }
