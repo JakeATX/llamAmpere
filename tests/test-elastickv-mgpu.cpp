@@ -20,6 +20,7 @@
 
 #include "../src/llama-arch.h"
 #include "../src/llama-context.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-kv-cache.h"
 #include "../src/llama-kv-cache-iswa.h"
 #include "../src/llama-model.h"
@@ -58,6 +59,7 @@ static void set_env_var(const char * name, const char * val) {
 
 static void clear_elastic_envs() {
     set_env_var("LLAMA_ELASTIC_KV", nullptr);
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", nullptr);
     set_env_var("LLAMA_ELASTIC_KV_STEP", nullptr);
     set_env_var("LLAMA_ELASTIC_KV_MU", nullptr);
     set_env_var("LLAMA_ELASTIC_KV_MU_PCT", nullptr);
@@ -297,6 +299,23 @@ static void test_policy_defaults_and_kill_switch() {
     require(llama_elastic_kv_boot_pos_from(16384u, false, true,  524288u) == 16384u,
             "MoE kv_lend keeps 16K 1-step boot backing");
 
+    // Card rule: preset and user set the same LLAMA_ELASTIC_KV, so 2 cards need LLAMA_ELASTIC_KV_MGPU=1 as well
+    for (const char * kv : { (const char *) nullptr, "0", "1" }) {
+        for (const char * mgpu : { (const char *) nullptr, "0", "1" }) {
+            const bool opt_in = llama_env_01_from(mgpu, false, nullptr);
+            const bool off    = kv != nullptr && kv[0] == '0';
+            require(llama_elastic_kv_cards_ok(1, kv, opt_in) == !off, "1 card: only LLAMA_ELASTIC_KV=0 stops elastic KV");
+            require(llama_elastic_kv_cards_ok(2, kv, opt_in) == (!off && mgpu != nullptr && mgpu[0] == '1'),
+                    "2 cards: LLAMA_ELASTIC_KV_MGPU=1 needed, LLAMA_ELASTIC_KV=0 stops it");
+        }
+    }
+    bool bad = false;
+    require(!llama_env_01_from("on", false, &bad) && bad, "a value that is not 0 or 1 keeps the default (off)");
+    require( llama_env_01_from("2",  true,  &bad) && bad, "a value that is not 0 or 1 keeps the default (on)");
+    require(!llama_env_01_from("0",  true,  &bad) && !bad, "0 is off");
+    require( llama_env_01_from("1",  false, &bad) && !bad, "1 is on");
+    require( llama_env_01_from("",   true,  &bad) && !bad, "empty is the default");
+
     printf("test_policy_defaults_and_kill_switch: PASS\n");
 }
 
@@ -340,6 +359,7 @@ static void test_mgpu_sjkvarn_lifecycle_522k(llama_model * model_52, const std::
     }
     // Explicit opt-in LLAMA_ELASTIC_KV=1 exercises full 2-GPU VMM lifecycle at 522K.
     set_env_var("LLAMA_ELASTIC_KV", "1");
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
     llama_context * ctx = make_ctx(model_52, /*n_ctx=*/524288, /*n_seq_max=*/1, /*use_sjkvarn=*/true);
     require(ctx != nullptr, "mgpu sjkvarn 522k: ctx init failed");
     try {
@@ -427,6 +447,7 @@ static void test_mgpu_sjkvarn_paged_mu(llama_model * model_52, const std::vector
     }
     clear_elastic_envs();
     set_env_var("LLAMA_ELASTIC_KV", "1");
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
     set_env_var("LLAMA_ELASTIC_KV_MU", "1");
     set_env_var("LLAMA_ELASTIC_KV_MU_PCT", "25");
     set_env_var("LLAMA_ELASTIC_KV_KEEP_MIB", "512");
@@ -492,6 +513,7 @@ static void test_mgpu_plain_kv_muse_glimmer(
     }
     // Explicit opt-in LLAMA_ELASTIC_KV=1 exercises full 2-GPU plain VMM lifecycle at 522K.
     set_env_var("LLAMA_ELASTIC_KV", "1");
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
     llama_context * ctx = make_ctx(model_52, /*n_ctx=*/524288, /*n_seq_max=*/1, /*use_sjkvarn=*/false, kv_type, kv_type);
     require(ctx != nullptr, std::string("mgpu plain ") + label + ": ctx init failed");
     try {
@@ -568,6 +590,7 @@ static void test_mgpu_kill_switch_and_greedy_parity(
     auto run_arm = [&](bool elastic_on, std::vector<llama_token> & out_toks, std::vector<float> & out_logits) {
         clear_elastic_envs();
         set_env_var("LLAMA_ELASTIC_KV", elastic_on ? "1" : "0");
+        set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
         set_env_var("LLAMA_ELASTIC_KV_STEP", "4096");
         llama_context * ctx = make_ctx(model_16, n_ctx, /*n_seq_max=*/1, use_sjkvarn, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
         require(ctx != nullptr, std::string("parity ") + label + ": ctx init failed");

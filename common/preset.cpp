@@ -211,7 +211,7 @@ const common_card_preset & common_card_preset_get(const std::string & name, bool
                 // VMM buffer and are unmapped; the cache loan grows the expert cache onto them and gives them back (cache first,
                 // then the grown prompt rows) before the KV maps them (llama-kv-elastic.cpp). Boot and the fit run with every page
                 // mapped, so the worst case is today's footprint; KV contents are untouched. One sequence, one GPU, plain body only
-                // (-np > 1, LSA resident/host bodies, multi-GPU: off by construction). Same tokens (greedy identity 8/10/12ink at
+                // (-np > 1, LSA resident/host bodies: off by construction; multi-GPU: off without LLAMA_ELASTIC_KV_MGPU=1). Same tokens (greedy identity 8/10/12ink at
                 // 100K, 10ink at 200K). S34d, chat, temp 1, 5,120 tok: 10ink HOME 3090 Ti 350 W 100K +16.2% / 205K +4.5% (3 seeds,
                 // real peak 10,016 <= 10,240 MiB; Vast 3090 +17.0%); 10ink 6-seed ABBA +15.0% / +17.1%; 8ink 6-seed ABBA +14.2%
                 // (real 7,982 <= 8,192); 12ink 6-seed ABBA +15.8% (real 11,046 <= 11,264). Kill switch: LLAMA_ELASTIC_KV=0.

@@ -218,6 +218,7 @@ static bool has_cuda_vmm_device() {
 // Test 1: Single-slot 2D M-RoPE multi-image prompt crossing 16,384 physical KV cells while pos[0] < 16,384.
 static void test_single_slot_2d_mrope_16k(llama_model * model) {
     set_env_var("LLAMA_ELASTIC_KV", "1");
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
     set_env_var("LLAMA_KV_MOE_LEND", "1");
     set_env_var("LLAMA_KV_MOE_LEND_STEP", "16384");
     set_env_var("LLAMA_ELASTIC_KV_STEP", "16384");
@@ -288,6 +289,7 @@ static void test_single_slot_2d_mrope_16k(llama_model * model) {
 // run >4 steps ahead of pos[0], verifying both growth and no false shrink of live sealed groups.
 static void test_single_slot_3d_mrope_multistep(llama_model * model) {
     set_env_var("LLAMA_ELASTIC_KV", "1");
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
     set_env_var("LLAMA_KV_MOE_LEND", "1");
     set_env_var("LLAMA_KV_MOE_LEND_STEP", "4096");
     set_env_var("LLAMA_ELASTIC_KV_STEP", "4096");
@@ -344,6 +346,7 @@ static void test_single_slot_3d_mrope_multistep(llama_model * model) {
 // Test 3: Multi-slot paged [ELASTICKV-MU] (n_seq_max = 2) with multi-image M-RoPE crossing 16,384 physical cells.
 static void test_multi_slot_paged_mrope_16k(llama_model * model) {
     set_env_var("LLAMA_ELASTIC_KV", "1");
+    set_env_var("LLAMA_ELASTIC_KV_MGPU", "1");
     set_env_var("LLAMA_KV_MOE_LEND", "1");
     set_env_var("LLAMA_KV_MOE_LEND_STEP", "4096");
     set_env_var("LLAMA_ELASTIC_KV_STEP", "4096");

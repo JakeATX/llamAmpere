@@ -137,6 +137,16 @@ bool llama_nc_seq_group_on(const llama_model & model);
 static constexpr uint32_t LLAMA_ELASTIC_KV_AUTO_CTX_THRESHOLD = 65536u;
 static constexpr uint32_t LLAMA_ELASTIC_KV_DENSE_BOOT_TOKENS  = 32768u;
 
+// The card rule of every elastic KV path (record body, shared pool, plain cache, MoE indexer). LLAMA_ELASTIC_KV=0 stops
+// all of them. On more than one card they also need the user's own LLAMA_ELASTIC_KV_MGPU=1: LLAMA_ELASTIC_KV=1 alone is
+// not enough, because card presets set it. true does not turn a path on, its own conditions still apply.
+static inline bool llama_elastic_kv_cards_ok(size_t n_devices, const char * elastic_env, bool mgpu_opt_in) {
+    if (elastic_env != nullptr && elastic_env[0] != '\0' && std::atoi(elastic_env) == 0) {
+        return false;
+    }
+    return n_devices <= 1 || mgpu_opt_in;
+}
+
 static inline bool llama_elastic_kv_step_explicit(const char * lend_step_env, const char * elastic_step_env) {
     return (lend_step_env != nullptr && lend_step_env[0] != '\0') ||
            (elastic_step_env != nullptr && elastic_step_env[0] != '\0');
