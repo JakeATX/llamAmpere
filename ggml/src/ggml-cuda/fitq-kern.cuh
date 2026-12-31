@@ -12,6 +12,7 @@
 // are two columns of the same integer product.
 #include "fitq-dec.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
