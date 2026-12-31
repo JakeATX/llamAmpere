@@ -19,6 +19,7 @@
 #include "server-par-sample.h"
 #include "server-bookkeep-clock.h"
 #include "speculative-forced.h"
+#include "speculative-wide-cost.h"
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-heat-gate.h"
@@ -4876,6 +4877,7 @@ private:
     common_init_result_ptr llama_init;
 
     llama_context * ctx_tgt = nullptr;
+    common_spec_wide_cost vg_wide_cost; // LLAMA_SPEC_VGRAPH_WIDE=2 (one slot)
 
     server_batch batch;
     size_t verify_budget_next = 0;
@@ -6220,6 +6222,10 @@ private:
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
+        vg_wide_cost = common_spec_wide_cost();
+        if (llama_context_vgraph_wide_trial(ctx_tgt)) {
+            vg_wide_cost.start();
+        }
 
         if (model_tgt == nullptr) {
             SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
@@ -18574,6 +18580,7 @@ private:
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
             const size_t verify_width = slot.spec_smpl_after_verify ? slot.spec_verify_width : n_draft;
+            const bool replay_pass = slot.spec_smpl_after_verify != nullptr || slot.spec_is_replay; // decodes the accepted rows only, not verify_width + 1
             std::vector<completion_token_output> pre_sample_probs;
             std::vector<common_pit_value> pit_res; // served-distribution calibration gate, parallel to the committed ids
 
@@ -19245,6 +19252,14 @@ private:
                     slot.spec_draft_us_by_w[w]  += (uint64_t) slot.spec_draft_us_pending;
                     slot.spec_verify_us_by_w[w] += (uint64_t) t_decode_pass;
                     if (t_decode_pass > 0 && decode_pass_solo_seq == slot.id) {
+                        if (!replay_pass && slot.spec_tree1_b0 < 0 && vg_wide_cost.observe((int) w + 1, t_decode_pass)) {
+                            SLT_INF(slot, " [VGRAPH] wide check graphs %s: they save %.1f %% of the time of 16 to 32 row checks (needed: %.1f %%)\n",
+                                    vg_wide_cost.wide_on() ? "kept" : "not kept", 100.0*vg_wide_cost.saving,
+                                    100.0/common_spec_wide_cost::min_saving_div);
+                        }
+                        if (vg_wide_cost.phase != common_spec_wide_cost::INACTIVE) {
+                            llama_context_set_vgraph_wide(ctx_tgt, vg_wide_cost.wide_on());
+                        }
                         const float obs_draft_ms = (slot.spec_draft_solo_pending && slot.spec_draft_us_pending > 0)
                                 ? (float) slot.spec_draft_us_pending * 1e-3f : -1.0f;
                         // XTREE: the verify pass held the whole tree (also a declined one: its rows were decoded)

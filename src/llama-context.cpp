@@ -12717,7 +12717,7 @@ build_graph:
             const bool tree_live = mctx != nullptr && mctx->tree1seq_live(&ubatch);
             const int  slot_off  = tree_live ? 32 : 0;
             const int  max_w     = std::min(vgraph_maxw, (int) LLAMA_PLAN_SLOTS_MAX - slot_off);
-            const bool wide      = llama_context_vgraph_wide_enabled(model, cparams) && !tree_live && (ubatch.n_tokens == 16 || ubatch.n_tokens == 24 || ubatch.n_tokens == 32);
+            const bool wide      = (vg_wide_on || llama_context_vgraph_wide_enabled(model, cparams)) && !tree_live && (ubatch.n_tokens == 16 || ubatch.n_tokens == 24 || ubatch.n_tokens == 32);
             const bool verify    = ubatch.n_tokens >= 2 && (ubatch.n_tokens <= (uint32_t) max_w || wide) &&
                     n_outputs == ubatch.n_tokens;
             want = verify ? (slot_off + (int) ubatch.n_tokens - 1) : 0;
@@ -26033,14 +26033,15 @@ static bool llama_context_vgraph_env_enabled(
 }
 
 // Keep a verify graph for 16, 24 and 32 rows too? LLAMA_SPEC_VGRAPH_WIDE=1 or 0 decides; unset: on for one slot, a model
-// without experts and no tensor split. File edits of a 27B gain about 3 % there, chat has no such rounds. With experts the
+// without experts and no tensor split. =2: as unset, and for one slot and a model with experts the server tries the
+// graphs and keeps them only if the checks get cheaper (llama_context_vgraph_wide_trial). File edits of a 27B gain about 3 % there, chat has no such rounds. With experts the
 // gain is there too, but the effect on chat is not settled. Read only where per-width graphs are on.
 static bool llama_context_vgraph_wide_enabled(const llama_model & model, const llama_cparams & cparams) {
     static const int env = [] {
         const char * v = getenv("LLAMA_SPEC_VGRAPH_WIDE");
-        return v == nullptr || *v == '\0' ? -1 : atoi(v) != 0 ? 1 : 0;
+        return v == nullptr || *v == '\0' ? -1 : atoi(v);
     }();
-    if (env >= 0) {
+    if (env >= 0 && env != 2) {
         return env != 0;
     }
     const bool on = !ggml_defaults_legacy() && cparams.n_seq_max == 1 && model.hparams.n_expert == 0 &&
@@ -26115,6 +26116,20 @@ bool llama_context::pp_pipe_set_active(bool on, const char * reason) {
 
 bool llama_context_uses_pipeline_parallel(const llama_context * ctx) {
     return ctx != nullptr && ctx->get_cparams().pipeline_parallel;
+}
+
+bool llama_context_vgraph_wide_trial(const llama_context * ctx) {
+    const char * v = getenv("LLAMA_SPEC_VGRAPH_WIDE");
+    if (v == nullptr || atoi(v) != 2 || !llama_context_vgraph_enabled(ctx)) {
+        return false;
+    }
+    const auto & model = ctx->get_model();
+    return !ggml_defaults_legacy() && ctx->get_cparams().n_seq_max == 1 && model.hparams.n_expert != 0 &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+}
+
+void llama_context_set_vgraph_wide(llama_context * ctx, bool on) {
+    ctx->vg_wide_on = on;
 }
 
 bool llama_context_vgraph_enabled(const llama_context * ctx) {
