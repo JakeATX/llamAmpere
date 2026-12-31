@@ -57,7 +57,9 @@ const common_speculative_family_default * common_speculative_family_default_find
             return &row;
         }
     }
-    if (n_nextn > 0 && common_arch_base_enabled(arch) && llama_arch_has_mtp_graph(arch)) {
+    const auto rowed = common_arch_table_names(); // a row keeps its own drafting decision
+    if (n_nextn > 0 && common_arch_base_enabled(arch) && std::find(rowed.begin(), rowed.end(), arch) == rowed.end() &&
+            llama_arch_has_mtp_graph(arch)) {
         return &common_speculative_base_default;
     }
     return nullptr;
@@ -207,8 +209,11 @@ static bool common_speculative_read_arch_nextn(
     }
 
     const std::string file_arch = gguf_get_val_str(ctx.get(), arch_id);
-    arch = common_arch_family_of_header(ctx.get(), file_arch); // the defaults family; keys are read under the name in the file
     n_nextn = spec_gguf_get_uint(ctx.get(), file_arch + ".nextn_predict_layers");
+    // drafter values: the defaults family only at its measured shape; keys are read under the name in the file
+    arch = common_arch_memory_family(file_arch, common_arch_family_of_header(ctx.get(), file_arch),
+            spec_gguf_get_uint(ctx.get(), file_arch + ".block_count"), n_nextn,
+            spec_gguf_get_uint(ctx.get(), file_arch + ".embedding_length"));
     if (out_info != nullptr) {
         *out_info = {};
         out_info->n_embd  = spec_gguf_get_uint(ctx.get(), file_arch + ".embedding_length");

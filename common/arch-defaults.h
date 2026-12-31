@@ -53,6 +53,12 @@ std::vector<std::string> common_arch_table_names();
 
 // the defaults family (common_gguf_info::family) of the GGUF header, i.e. general.architecture or its twin's (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);
+// A twin takes switches only: memory and drafter values (ub ceiling, batch, preset caps, drafter, draft tuning) belong to the
+// measured shape. Returns `family` for the row's own architecture and for a twin with the row's n_layer (MTP layers aside) and
+// n_embd, else `arch` (no row: engine defaults).
+std::string common_arch_memory_family(const std::string & arch, const std::string & family, uint32_t n_block, uint32_t n_nextn,
+        uint32_t n_embd);
+std::string common_arch_memory_of_model(const std::string & path);
 // why the draft file the user named (-md) cannot be used: it does not open or is no model file ("" = usable, or no such
 // file named, or a --spec-type that uses no draft model: a drafter that a preset, a download or the server itself found is not checked here)
 std::string common_draft_file_error(const common_params & params);

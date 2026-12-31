@@ -242,6 +242,7 @@ R"ARCHJSON(
       "name": "Mistral 5 NemoChonk (Nano, Flash)",
       "structure": {"keys": ["ssm.state_size", "hyper_connection.count", "moe_latent_size", "attention.indexer.top_k"], "no_keys": ["ple.layers", "attention.compress_ratios"], "tensors": ["ssm_beta|ssm_ba", "hc_attn_mix"]},
       "arch": ["nemochonk"],
+      "veto": ["GGML_CUDA_Q8P"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "with --no-op-offload (moe_boot_rows_cap) or default-ON LLAMA_NANO_B1_PREFILL (nano_b1_cap), permanent MoE cache reserve stays capped at 512 rows while dynamic ub runs up to 4096; disabling B1 (=0 or LLAMA_DEFAULTS=legacy) with op-offload keeps the 1024 cap so decode expert cache is preserved"},
       "lean_prompt": {"24g": "auto", "small": "auto",
@@ -446,7 +447,9 @@ R"ARCHJSON(
 R"ARCHJSON(
     {
       "name": "Nanbeige4.3-3B (looped dense)",
-      "structure": {"keys": ["num_loops"], "no_keys": ["expert_count", "ssm.state_size"], "tensors": []},
+      "structure": {"keys": ["num_loops"], "no_keys": ["expert_count", "ssm.state_size"],
+                    "tensors": ["attn_norm", "attn_output", "ffn_norm", "ffn_gate"],
+                    "no_tensors": ["post_attention_norm", "post_ffw_norm", "attn_q_norm", "attn_k_norm", "ffn_gate_inp"]},
       "arch": ["nanbeige"],
       "ub": {"ladder": true, "ceiling_24g": 4096, "needs_ctx": false, "batch_24g": 0,
              "why": "generic 24 GB ceiling (same as with no row; no Nanbeige ub sweep yet)"},
@@ -472,6 +475,7 @@ R"ARCHJSON(
       "name": "Muse Glimmer 1.5 30B (UD-IQ4_XS, INT4-Q4_K, 5bpw S4G64 mix)",
       "structure": {"keys": ["attention.sliding_window", "logit_scale", "rope.freq_base_swa"], "no_keys": ["expert_count", "ssm.state_size", "hyper_connection.count", "embedding_length_per_layer_input", "attention.shared_kv_layers"], "tensors": ["post_attention_norm"]},
       "arch": ["muse-glimmer"],
+      "veto": ["GGML_CUDA_Q4_AI4_FAST"],
       "shape": {"n_layer": 52, "n_embd": 6656},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": false, "batch_24g": 2048,
              "why": "G15 lane E HP1 12-25 (HOME 3090 Ti 350 W, 95.6K plain prefill, ABBA, 2 reps per arm): ladder ceiling 2048 vs 4096: 5bpw trellis f16 1,723 -> 1,841 tok/s (+6.8%, 4/4 reps above), SJ 4/4 1,684 -> 1,785 (+6.0%), INT4-Q4_K f16 1,434 -> 1,499 (+4.5%), 3072 in between (1,807); at the same 347 W the 4096 rows run at ~1,385 MHz vs ~1,565, peak VRAM -1.2 GiB. Ladder still steps down when 2048 does not fit; LLAMA_UB_CEILING=4096 restores the old ceiling"},
@@ -644,6 +648,11 @@ static bool header_has_structure(const gguf_context * gguf, const std::string & 
             kinds.insert(name.substr(a + 1, name.find('.', a + 1) - a - 1));
         }
     }
+    for (const auto & t : st.value("no_tensors", std::vector<std::string>())) {
+        if (kinds.count(t) > 0) {
+            return false;
+        }
+    }
     for (const auto & t : st["tensors"]) { // "a|b" = either name
         std::stringstream alts(t.get<std::string>());
         bool found = false;
@@ -659,7 +668,9 @@ static bool header_has_structure(const gguf_context * gguf, const std::string & 
 
 std::string common_arch_family_of_header(const gguf_context * gguf, const std::string & arch, const std::string * builder) {
     const char * env = getenv("LLAMA_ARCH_TWIN");
-    if (!gguf || arch.empty() || arch_row(arch) || !arch_table().contains("rows") || (env && env[0] == '0')) {
+    const std::string off = env ? env : "";
+    if (!gguf || arch.empty() || arch_row(arch) || !arch_table().contains("rows") || off == "0" || off == "off" || off == "false" ||
+            off == "no") {
         return arch;
     }
     const std::string family = builder ? *builder : llama_arch_graph_family(arch);
@@ -701,6 +712,26 @@ std::vector<std::string> common_arch_table_names() {
         }
     }
     return names;
+}
+
+std::string common_arch_memory_family(const std::string & arch, const std::string & family, uint32_t n_block,
+        uint32_t n_nextn, uint32_t n_embd) {
+    int32_t want_layer = 0, want_embd = 0;
+    std::string name;
+    if (arch == family) {
+        return family;
+    }
+    const bool same = common_arch_shape(family, want_layer, want_embd, name) && (int32_t) n_embd == want_embd &&
+            ((int32_t) n_block == want_layer || (int32_t) (n_block - n_nextn) == want_layer);
+    return same ? family : arch;
+}
+
+std::string common_arch_memory_of_model(const std::string & path) {
+    if (path.empty()) {
+        return {};
+    }
+    const common_gguf_info info = common_get_gguf_info(path);
+    return common_arch_memory_family(info.arch, info.family, info.n_layer, info.n_layer_nextn, info.n_embd);
 }
 
 std::string common_arch_of_model(const std::string & path) {
@@ -1344,7 +1375,8 @@ static bool apply_env_entry_skipped(
 }
 
 bool common_arch_base_enabled(const std::string & arch) {
-    return env_explicitly_on("LLAMA_BASE_FAST") && common_arch_defaults_enabled() && !arch.empty() && !arch_row(arch);
+    // legacy keeps the base off, LLAMA_ARCH_DEFAULTS=1 included
+    return env_explicitly_on("LLAMA_BASE_FAST") && !ggml_defaults_legacy() && common_arch_defaults_enabled() && !arch.empty();
 }
 
 // what the row says about a base entry ("" = nothing): a veto, a value of its own, or its own condition that keeps it off
@@ -1506,6 +1538,39 @@ static void apply_capability_defaults(const common_params & params, const common
     }
 }
 
+static void apply_row_defaults(const json & row, const common_params & params, const common_runtime_caps & caps,
+        const std::string & arch) {
+    const std::string lean = row["lean_prompt"].value(card_class(params), "auto");
+    if ((lean == "on" || lean == "off") && !getenv("LLAMA_LEAN_PROMPT")) {
+        common_set_env("LLAMA_LEAN_PROMPT", lean == "on" ? "1" : "0");
+        env_by_table().insert("LLAMA_LEAN_PROMPT");
+    }
+    const uint32_t effective_ctx = params.n_ctx > 0 ? (uint32_t) params.n_ctx : 0u;
+    for (const auto & e : row["apply_env"]) {
+        if (apply_env_entry_skipped(e, params, caps, effective_ctx)) {
+            continue;
+        }
+        const std::string name = e["env"].get<std::string>();
+        if (!getenv(name.c_str())) {
+            common_set_env(name, apply_env_value(e, params));
+            env_by_table().insert(name);
+        }
+    }
+    const bool drafter_values = common_arch_memory_of_model(params.model.path) == arch;
+    if (const json * senv = drafter_values ? spec_env_for_run(&row, params) : nullptr) {
+        for (const auto & e : *senv) {
+            if (e.value("single_slot", false) && params.n_parallel > 1) {
+                continue; // measured at one slot only
+            }
+            const std::string name = e["env"].get<std::string>();
+            if (!getenv(name.c_str())) {
+                common_set_env(name, e["value"].get<std::string>());
+                env_by_table().insert(name);
+            }
+        }
+    }
+}
+
 void common_arch_defaults_apply(const common_params & params) {
     bool & done = arch_defaults_done();
     if (done) {
@@ -1530,7 +1595,7 @@ void common_arch_defaults_apply(const common_params & params) {
         note_env(cap_env);
     }
     const json * row = arch_row(arch);
-    if (!row && env_explicitly_on("LLAMA_BASE_FAST")) {
+    if (env_explicitly_on("LLAMA_BASE_FAST")) {
         for (const auto & e : arch_table()["base"]) {
             note_env(e["env"].get<std::string>());
         }
@@ -1552,55 +1617,26 @@ void common_arch_defaults_apply(const common_params & params) {
     }
     // Apply universal / model-capability defaults first (covers models with or without an arch row).
     apply_capability_defaults(params, caps);
-    if (!row) {
-        // the base set: switches whose own guard decides by tensor type, shape and graph pattern (LLAMA_BASE_FAST=1)
-        int n_base = 0;
-        for (const auto & d : base_decide(arch, params, caps)) {
-            if (d.blocked.empty() && !getenv(d.env.c_str())) {
-                common_set_env(d.env.c_str(), d.value);
-                env_by_table().insert(d.env);
-                n_base++;
-            }
-        }
-        if (n_base > 0) {
-            LOG_INF("arch-defaults: LLAMA_BASE_FAST: %d base switches set for '%s'\n", n_base, arch.c_str());
-        }
-        common_q4s_pipestop::refresh();
-        return;
+    // the row first, then the base under it: precedence is user env or flag > card preset > row (value or veto) > base
+    if (row) {
+        apply_row_defaults(*row, params, caps, arch);
     }
-    const std::string lean = (*row)["lean_prompt"].value(card_class(params), "auto");
-    if ((lean == "on" || lean == "off") && !getenv("LLAMA_LEAN_PROMPT")) {
-        common_set_env("LLAMA_LEAN_PROMPT", lean == "on" ? "1" : "0");
-        env_by_table().insert("LLAMA_LEAN_PROMPT");
-    }
-    const uint32_t effective_ctx = params.n_ctx > 0 ? (uint32_t) params.n_ctx : 0u;
-    for (const auto & e : (*row)["apply_env"]) {
-        if (apply_env_entry_skipped(e, params, caps, effective_ctx)) {
-            continue;
-        }
-        const std::string name = e["env"].get<std::string>();
-        if (!getenv(name.c_str())) {
-            common_set_env(name, apply_env_value(e, params));
-            env_by_table().insert(name);
+    int n_base = 0;
+    for (const auto & d : base_decide(arch, params, caps)) {
+        if (d.blocked.empty() && !getenv(d.env.c_str())) {
+            common_set_env(d.env.c_str(), d.value);
+            env_by_table().insert(d.env);
+            n_base++;
         }
     }
-    if (const json * senv = spec_env_for_run(row, params)) {
-        for (const auto & e : *senv) {
-            if (e.value("single_slot", false) && params.n_parallel > 1) {
-                continue; // measured at one slot only
-            }
-            const std::string name = e["env"].get<std::string>();
-            if (!getenv(name.c_str())) {
-                common_set_env(name, e["value"].get<std::string>());
-                env_by_table().insert(name);
-            }
-        }
+    if (n_base > 0) {
+        LOG_INF("arch-defaults: LLAMA_BASE_FAST: %d base switches set for '%s'\n", n_base, arch.c_str());
     }
     common_q4s_pipestop::refresh();
 }
 
 void common_arch_defaults_sync_spec(common_params & params) {
-    const std::string arch = common_arch_of_model(params.model.path);
+    const std::string arch = common_arch_memory_of_model(params.model.path);
     if (!common_arch_defaults_enabled() || (arch != "qwen4exp" && arch != "qwen35")) {
         return;
     }

@@ -37,15 +37,15 @@ static const std::vector<shape> shapes = {
     { "nemochonk",{{"ssm.state_size", 16}, {"nextn_predict_layers", 1}, {"expert_count", 128}, {"hyper_connection.count", 3},
                    {"attention.indexer.top_k", 512}, {"moe_latent_size", 1024}}, {"ssm_beta", "hc_attn_mix"} },
     { "inkling2", {{"attention.relative_length", 64}, {"attn_res.block_size", 4}, {"expert_count", 64}, {"attention.sliding_window", 512}}, {"attn_rel"} },
-    { "nanbeige", {{"num_loops", 2}}, {"attn_q"} },
+    { "nanbeige", {{"num_loops", 2}}, {"attn_norm", "attn_output", "ffn_norm", "ffn_gate"} },
     { "muse-glimmer", {{"attention.sliding_window", 1024}, {"logit_scale", 1}, {"rope.freq_base_swa", 10000}}, {"post_attention_norm"} },
 };
 
-static std::string write_header(const std::string & arch, const shape & s) {
+static std::string write_header(const std::string & arch, const shape & s, uint32_t n_block = 4, uint32_t n_embd = 64) {
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", arch.c_str());
-    gguf_set_val_u32(g, (arch + ".block_count").c_str(), 4);
-    gguf_set_val_u32(g, (arch + ".embedding_length").c_str(), 64);
+    gguf_set_val_u32(g, (arch + ".block_count").c_str(), n_block);
+    gguf_set_val_u32(g, (arch + ".embedding_length").c_str(), n_embd);
     gguf_set_val_u32(g, (arch + ".context_length").c_str(), 262144);
     gguf_set_val_u32(g, (arch + ".attention.key_length").c_str(), 256);
     gguf_set_val_u32(g, (arch + ".attention.head_count_kv").c_str(), 4);
@@ -99,7 +99,7 @@ static std::map<std::string, std::string> resolve(const std::string & path, int 
 #endif
         }
     }
-    const std::string fam = common_arch_of_model(path);
+    const std::string fam = common_arch_memory_of_model(path);
     bool needs_ctx = false;
     out["ub"]    = std::to_string(common_arch_ub_ceiling_24g(fam, &needs_ctx)) + (needs_ctx ? " needs -c" : "");
     out["batch"] = std::to_string(common_arch_batch_24g(fam));
@@ -124,21 +124,31 @@ int main() {
 
     size_t n_env = 0;
     for (const auto & s : shapes) {
-        const std::string known = write_header(s.twin, s);
-        const std::string fresh = write_header(std::string("day0-") + s.twin, s);
+        // at the row's measured shape a twin takes everything; a row without a shape hands its twin the switches only
+        int32_t n_layer = 0, n_embd = 0;
+        std::string row_name;
+        const bool shaped = common_arch_shape(s.twin, n_layer, n_embd, row_name);
+        uint32_t nextn = 0;
+        for (const auto & kv : s.kv) { nextn = std::string(kv.first) == "nextn_predict_layers" ? kv.second : nextn; }
+        const uint32_t blocks = shaped ? (uint32_t) n_layer + nextn : 4, width = shaped ? (uint32_t) n_embd : 64;
+        const std::string known = write_header(s.twin, s, blocks, width);
+        const std::string fresh = write_header(std::string("day0-") + s.twin, s, blocks, width);
         CHECK(common_get_gguf_info(known).family == s.twin, s.twin);
         CHECK(common_get_gguf_info(fresh).arch == std::string("day0-") + s.twin, s.twin);
         CHECK(common_get_gguf_info(fresh).family == s.twin, s.twin);
         for (int np : { 1, 4 }) {
             for (size_t mib : { (size_t) 24576, (size_t) 10240 }) {
-                const auto a = resolve(known, np, mib);
-                const auto b = resolve(fresh, np, mib);
+                auto a = resolve(known, np, mib);
+                auto b = resolve(fresh, np, mib);
+                if (!shaped) {
+                    for (const char * k : { "ub", "batch", "fit", "mtp", "drafter file" }) { a.erase(k); b.erase(k); }
+                }
                 CHECK(a == b, std::string(s.twin) + " np " + std::to_string(np) + " MiB " + std::to_string(mib));
                 for (const auto & kv : a) { if (!b.count(kv.first) || b.at(kv.first) != kv.second) { printf("  only known: %s=%s\n", kv.first.c_str(), kv.second.c_str()); } }
                 for (const auto & kv : b) { if (!a.count(kv.first) || a.at(kv.first) != kv.second) { printf("  only twin:  %s=%s\n", kv.first.c_str(), kv.second.c_str()); } }
                 n_env += a.size();
                 if (np == 1 && mib == 24576) {
-                    printf("%-13s %zu settings, ub %s, mtp %s\n", s.twin, a.size(), a.at("ub").c_str(), a.at("mtp").c_str());
+                    printf("%-13s %zu settings, %s\n", s.twin, a.size(), shaped ? "shape-matched" : "switches only");
                 }
             }
         }
@@ -154,6 +164,11 @@ int main() {
         unsetenv("LLAMA_ARCH_TWIN");
 #endif
         gguf_free(g);
+        // another size: switches only
+        const std::string big = write_header(std::string("day0b-") + s.twin, s, blocks * 2, width * 2);
+        CHECK(common_get_gguf_info(big).family == s.twin, s.twin);
+        CHECK(common_arch_memory_of_model(big) == std::string("day0b-") + s.twin, s.twin);
+        std::filesystem::remove(big);
         std::filesystem::remove(known);
         std::filesystem::remove(fresh);
     }

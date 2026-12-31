@@ -2818,7 +2818,7 @@ static void common_apply_qwen4_mtp_draft_cap(
     // left attn_window == 0 because the trunk uses SJ-KVaRN while the QSA MTP drafter uses tq5_0/turbo4).
     // Never assign a window or step-down ladder when SJ-KVaRN drafting is explicitly requested (incompatible).
     if (!cap_off && !params.speculative.draft.sj_kvarn && params.speculative.draft.attn_window == 0 &&
-            info.family == "qwen4exp" && n_slot > 0) {
+            common_arch_memory_family(info.arch, info.family, info.n_layer, info.n_layer_nextn, info.n_embd) == "qwen4exp" && n_slot > 0) {
         const bool cap_default = cap_env.empty() || cap_env == "on" || cap_env == "true" || cap_env == "yes";
         const int default_cap  = card_16g_mu
                 ? std::max(4096, ((65536 / np) / 1024) * 1024)
@@ -4046,7 +4046,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         preset_ub_cap = params.n_parallel > 1 && card.ub_cap_mu > 0 ? card.ub_cap_mu : card.ub_cap;
         preset_ub_src = "preset " + card.name;
         if (params.n_ubatch_auto && params.ub_auto && !ub_fixed_env && common_arch_defaults_enabled()) {
-            const std::string ub_arch = common_arch_of_model(params.model.path);
+            const std::string ub_arch = common_arch_memory_of_model(params.model.path);
             if (const int32_t a = common_arch_preset_ub_cap(ub_arch, card.name); a > 0) {
                 preset_ub_cap = a;
                 preset_ub_src = "arch " + ub_arch + " x preset " + card.name;
@@ -4143,7 +4143,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         // inkling2 1024 only with -c). Qwen3.5/3.8 27B (P76): 4096 vs 2048 no prefill gain, 16-token replies -26%/-29%.
         // Inkling: the SWA cache grows by the ub (n_swa + n_ubatch cells); at the fitted default ctx the 512-row boot
         // reserve leaves no room for wider prompt rows, so a wider ceiling would only cost context.
-        const std::string ub_arch = common_arch_of_model(params.model.path);
+        const std::string ub_arch = common_arch_memory_of_model(params.model.path);
         bool ub_needs_ctx = false;
         int32_t ceiling = common_arch_ub_ceiling_24g(ub_arch, &ub_needs_ctx);
         // fork UBDEFAULT: with LLAMA_UB_KV_BOUND=1 (prompt reserves sized over used cells, llama-context) the wider rows
@@ -4188,7 +4188,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const char * ladder    = getenv("LLAMA_DEEPCTX_LADDER");
         const char * ceil_env  = getenv("LLAMA_UB_CEILING");
         const char * kv_bound  = getenv("LLAMA_UB_KV_BOUND");
-        const std::string arch = common_arch_of_model(params.model.path);
+        const std::string arch = common_arch_memory_of_model(params.model.path);
         int32_t ceiling = preset_ub_cap;
         if (!params.card_preset.empty()) {
             if (const int32_t a = common_arch_preset_ub_cap(arch, params.card_preset); a > 0) {
