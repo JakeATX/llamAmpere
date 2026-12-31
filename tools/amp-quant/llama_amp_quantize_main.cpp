@@ -581,6 +581,7 @@ static std::string shard_env_tag() {
             "AMP_AITVL_NO_HREFINE", "AMP_AIT175V_KEEP", "AMP_AIT2V_KEEP", "AMP_AIT3V_KEEP",
             "AI4_V3_AIF35_EDGES",
             "AMP_AITVL_PAR_ENC", "AMP_AIT25V2_SKIP_HREF", "AMP_AIT2V_COOP_G",
+            "AMP_AITVL_V2_EXACT", "AMP_AITVL_V2_P1", "AMP_AITVL_V2_COOP_G",
             "AMP_AIT5V_LEGACY_ENC", "AMP_CHOLESKY_HOST_FALLBACK" }) {
         const char * v = std::getenv(k);
         t += ";";
