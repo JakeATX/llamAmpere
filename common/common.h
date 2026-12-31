@@ -1572,10 +1572,13 @@ struct common_gguf_info {
     uint32_t             hc_streams          = 0;                            // <arch>.hyper_connection.count, 0 if unknown/absent
     uint32_t             n_vocab             = 0;                            // tokenizer.ggml.tokens count, 0 if unknown/absent
     bool                 has_compress_ratios = false;                        // GGUF declares <arch>.attention.compress_ratios
+    bool                 has_ssm_state       = false;                        // recurrent state: <arch>.ssm.state_size
+    bool                 has_latent          = false;                        // <arch>.moe_latent_size or expert_latent_length
     bool                 has_qsa_clock_pool  = false;                        // any layer uses a 4-cell QSA CLOCK pool (compress_ratio == 4)
     bool                 has_chat_tmpl       = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec          = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                               // general.architecture, empty if unknown
+    std::string          family;                                             // architecture whose defaults this file takes (common_arch_family_of_header); == arch for every architecture with a table row
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);

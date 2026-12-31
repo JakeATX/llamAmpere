@@ -258,18 +258,6 @@ static bool q8p_name_is_gdn_gates(const char * name) {
            strstr(name, "ssm_beta") != nullptr;
 }
 
-static bool q8p_name_is_embedding(const char * name) {
-    if (name == nullptr) {
-        return false;
-    }
-    return strstr(name, "token_embd") != nullptr ||
-           strstr(name, "embed_tokens") != nullptr ||
-           strstr(name, "tok_embd") != nullptr ||
-           strstr(name, "selector_predecessor") != nullptr ||
-           strstr(name, "selector_successor") != nullptr ||
-           strstr(name, "dspine_codebook") != nullptr;
-}
-
 static bool q8p_name_is_output_head(const char * name) {
     return name != nullptr && (strcmp(name, "output.weight") == 0 || strstr(name, "shared_head.head") != nullptr);
 }
@@ -508,11 +496,6 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor * w, int * out
         return GGML_CUDA_Q8P_EXCL_ALIGN_OR_SHAPE;
     }
 
-    // Embedding tables are read via GET_ROWS (not MUL_MAT).
-    if (q8p_name_is_embedding(w->name)) {
-        return GGML_CUDA_Q8P_EXCL_EMBEDDING;
-    }
-
     // Output heads claimed by HEAD2, HEAD_TOPK, DFLASH2_HEAD_TOPK, or NK_DENSE_TC stay in GGUF layout.
     if ((ggml_cuda_head2_active() && q8p_name_is_output_head(w->name)) ||
             (ggml_cuda_head_topk_mode() >= 2 && q8p_name_is_output_head(w->name)) ||
@@ -715,6 +698,33 @@ void ggml_cuda_q8p_ensure_blocks(const ggml_tensor * t) {
     }
 }
 
+void ggml_cuda_q8p_restore_for_graph(const ggml_cgraph * cgraph) {
+    if (!ggml_cuda_q8p_active()) {
+        return;
+    }
+    auto restore = [](const ggml_tensor * t) {
+        if (t != nullptr && ggml_cuda_q8p_touches(t)) {
+            ggml_cuda_q8p_ensure_blocks(t);
+        }
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_NONE || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE || n->op == GGML_OP_TRANSPOSE ||
+                n->op == GGML_OP_PERMUTE || ggml_is_empty(n)) {
+            continue;
+        }
+        const bool mm = n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID;
+        // a matmul keeps its planar weight (src0) unless the view of it cannot be read planar
+        if (!mm || (n->src[0] != nullptr && ggml_cuda_q8p_classify(n->src[0]) == GGML_CUDA_Q8P_INCOMPAT)) {
+            restore(n->src[0]);
+        }
+        for (int s = 1; s < GGML_MAX_SRC; ++s) {
+            restore(n->src[s]);
+        }
+        restore(n);
+    }
+}
+
 static void q8p_purge_buffer(ggml_backend_buffer_t buffer) {
     if (!ggml_cuda_q8p_active() || buffer == nullptr) {
         return;
@@ -899,6 +909,7 @@ ggml_cuda_q8p_excl ggml_cuda_q8p_check_eligible(const ggml_tensor *, int * out_d
 void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const *, size_t) {}
 bool ggml_cuda_q8p_repack_test(ggml_tensor *, int) { return false; }
 void ggml_cuda_q8p_ensure_blocks(const ggml_tensor *) {}
+void ggml_cuda_q8p_restore_for_graph(const ggml_cgraph *) {}
 void ggml_cuda_q8p_on_buffer_clear(ggml_backend_buffer_t) {}
 void ggml_cuda_q8p_on_buffer_free(ggml_backend_buffer_t) {}
 bool ggml_cuda_q8p_launch_a16(const q8a16_args &, int, int, cudaStream_t) { return false; }

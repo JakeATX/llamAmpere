@@ -357,7 +357,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // fork (UBLOAN): with an SJ-KVaRN base and a plain window cache (Inkling), the window cache is created for the
     // decode-size rows; the context grows it for a prompt (SWA-GROW resize) and gives the cells back after
     const uint32_t n_ub_swa = sj_kvarn.enabled() && llama_ubloan_kv_ok(sj_kvarn, unified ? 1 : n_seq_max) && !swa_full &&
-            (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) ? std::min(n_ubatch, sj_kvarn.ring_ubatch) : n_ubatch;
+            (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) ? std::min(n_ubatch, sj_kvarn.ring_ubatch) : n_ubatch;
     // in one pool a sequence keeps its window behind its drafts until they are accepted (llama_kv_cache::prepare): room for these rows
     // beside the windows and one ubatch, else such batches need smaller ubatches. LLAMA_SWA_DRAFT_ROOM=0 = no room
     const uint32_t n_room = n_seq_max > 1 && !(getenv("LLAMA_SWA_DRAFT_ROOM") && atoi(getenv("LLAMA_SWA_DRAFT_ROOM")) == 0) ? std::min(n_draft_rows, n_ubatch) : 0;
@@ -415,8 +415,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // full-attention half and keep bounded, unsealed SJ staging slots on the SWA half (256- or 512-channel heads; 128-channel
     // heads as head pairs, see llama_kv_cache).
     static const bool glim_global_only = getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY") != nullptr && atoi(getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY")) != 0;
-    const bool sj_both = sj_kvarn.enabled() && model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP &&
-            model.arch != LLM_ARCH_DFLASH && !(glim_global_only && model.arch == LLM_ARCH_MUSE_GLIMMER);
+    const bool sj_both = sj_kvarn.enabled() && model.graph_family() != LLM_ARCH_INKLING2 && model.graph_family() != LLM_ARCH_INKLING2_LOOP &&
+            model.arch != LLM_ARCH_DFLASH && !(glim_global_only && model.graph_family() == LLM_ARCH_MUSE_GLIMMER);
     if (sj_both && (has_swa_mid || base_ring)) {
         throw std::runtime_error("SJ-KVaRN on both iSWA halves: no mid sliding tier or windowed full-attention cache");
     }
@@ -428,7 +428,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                 pack = true;
             }
         }
-        if (glim_global_only && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+        if (glim_global_only && model.graph_family() == LLM_ARCH_MUSE_GLIMMER) {
             pack = false; // let llama_kv_cache pack 128->256 head pairs on kv_base while kv_swa stays plain F16
         }
         if (sj_kvarn.bits_k != 4 || sj_kvarn.bits_v != 4 || sj_kvarn.body_type == GGML_TYPE_I16 ||

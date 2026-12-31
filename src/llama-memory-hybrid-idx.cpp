@@ -181,7 +181,7 @@ static llama_sj_kvarn_config count_indexer(llama_sj_kvarn_config cfg, const llam
         return cfg;
     }
     const char * compact = std::getenv("LLAMA_QSA_POOL_COMPACT");
-    const bool pooled = compact && std::atoi(compact) != 0 && model.arch == LLM_ARCH_QWEN4EXP && hp.indexer_kpool > 1;
+    const bool pooled = compact && std::atoi(compact) != 0 && model.graph_family() == LLM_ARCH_QWEN4EXP && hp.indexer_kpool > 1;
     const size_t rows = pooled ? size_t(kv_size/hp.indexer_kpool)*n_seq_max + 2 : size_t(kv_size)*n_seq_max*std::max<uint32_t>(1, hp.indexer_kpool_row);
     for (uint32_t il = 0; il < hp.n_layer_all; ++il) {
         ggml_backend_dev_t dev = filter_idx(il) ? (dev_override ? dev_override : model.dev_layer(il)) : nullptr;
@@ -240,7 +240,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // Allow compact GPU indexer pool + host raw keys even on windowed QSA rings (n_swa > 0, e.g. MTP
         // draft windows) so windowed MTP does not fall back to uncompacted 2x F16 GPU indexer storage.
         return value && std::atoi(value) != 0 && incremental && filter_idx &&
-                model.arch == LLM_ARCH_QWEN4EXP && (!filter_idx(model.hparams.n_layer()) || mtp_compact) &&
+                model.graph_family() == LLM_ARCH_QWEN4EXP && (!filter_idx(model.hparams.n_layer()) || mtp_compact) &&
                 model.hparams.indexer_kpool_by_order && model.hparams.indexer_kpool > 1 &&
                 model.hparams.indexer_kpool_row == 2 &&
                 (sj_kvarn.enabled() || rotating || type_k == GGML_TYPE_F16);
@@ -345,7 +345,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         // Q8_0 and Q4_0 both have GET_ROWS / SET_ROWS kernels and Ampere INT8 TC / DP4A lightning-indexer scorers on CUDA
         // (plus CPU reference support), and are non-rotating so they sit cleanly beside an SJ-KVaRN 4/4 attention cache.
         // Opt-in override: LLAMA_NANO_IDX_KV_TYPE=f16|q8_0|q4_0 (legacy LLAMA_NC_IDX_TYPE also honored when unset).
-        if (model.arch == LLM_ARCH_NEMOCHONK) {
+        if (model.graph_family() == LLM_ARCH_NEMOCHONK) {
             const char * env_nano = std::getenv("LLAMA_NANO_IDX_KV_TYPE");
             const char * env_nc   = std::getenv("LLAMA_NC_IDX_TYPE");
             bool invalid_env = false;
@@ -365,7 +365,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
         const bool      unified_idx = unified && !sj_kvarn.enabled();
 
-        if (llama_nemochonk_idx_unified_trap(model.arch, model.split_mode(), unified, sj_kvarn.enabled(), sj_kvarn.shared_pool, n_seq_max)) {
+        if (llama_nemochonk_idx_unified_trap(model.graph_family(), model.split_mode(), unified, sj_kvarn.enabled(), sj_kvarn.shared_pool, n_seq_max)) {
             const char * ok_env = std::getenv("LLAMA_NC_IDX_UNIFIED_OK");
             const bool allow_override = ok_env != nullptr && std::atoi(ok_env) != 0;
             LLAMA_LOG_WARN("%s: --kv-unified with SJ-KVaRN on nemochonk -sm tensor allocates %u separate indexer streams "

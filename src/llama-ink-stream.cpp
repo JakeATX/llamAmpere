@@ -48,7 +48,7 @@ bool llama_ink_stream::wanted(const llama_model & model) {
     if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0 || model.has_moe_bucket_splits) {
         return false;
     }
-    return model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_QWEN4EXP;
+    return model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP || model.graph_family() == LLM_ARCH_QWEN4EXP;
 }
 
 llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t backend_gpu) : backend_gpu(backend_gpu) {
@@ -292,7 +292,7 @@ llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t bac
     }
 
     const char * direct_env = getenv("LLAMA_INK_STREAM_DIRECT");
-    const int direct_def = model.arch == LLM_ARCH_QWEN4EXP ? 1 : 0;
+    const int direct_def = model.graph_family() == LLM_ARCH_QWEN4EXP ? 1 : 0;
     direct_on = (direct_env && direct_env[0] ? atoi(direct_env) : direct_def) != 0;
     n_workers = std::clamp(ink_stream_env("LLAMA_INK_STREAM_THREADS", 4), 1, 32);
     piece_max = (size_t) std::clamp(ink_stream_env("LLAMA_INK_STREAM_PIECE_MIB", 8), 1, 256) << 20;

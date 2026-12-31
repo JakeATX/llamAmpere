@@ -972,7 +972,12 @@ bool ggml_cuda_q4p_mu_top_k_try(
 
     // (2a) Range-aware top-k for pooled QSA lightning-indexer scores when ncols > 32768
     // (or any multi-user range-masked indexer score where [lo, hi) skips dead users' pools).
-    if (src0->op == GGML_OP_LIGHTNING_INDEXER && src0->view_src == nullptr &&
+    // GGML_CUDA_Q4P_MU_TOPK=0 (set by the base): this part keeps the TOPK_AMPERE tie order, not the default route's
+    static const bool range_topk = [] {
+        const char * e = getenv("GGML_CUDA_Q4P_MU_TOPK");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    if (range_topk && src0->op == GGML_OP_LIGHTNING_INDEXER && src0->view_src == nullptr &&
         src0->ne[1] == nrows && src0->ne[2] == 1 && src0->ne[3] == 1 &&
         ncols > 8192 && src0->src[3] != nullptr) {
         const ggml_tensor * mask = src0->src[3];

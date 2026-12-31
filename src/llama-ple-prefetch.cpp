@@ -100,7 +100,7 @@ std::unique_ptr<llama_ple_prefetch> llama_ple_prefetch::create(const llama_model
     }
     const ggml_tensor * t = model.per_layer_tok_embd;
     const bool is_dsv41 = model.arch == LLM_ARCH_DEEPSEEK41;
-    const bool arch_ok  = model.arch == LLM_ARCH_QWEN4EXP || is_dsv41;
+    const bool arch_ok  = model.graph_family() == LLM_ARCH_QWEN4EXP || is_dsv41;
     const bool explicit_thr = user || getenv("LLAMA_PLE_PF_THREADS") != nullptr;
     if (!explicit_thr && arch_ok && t) {
         const int64_t avail = ple_pf_mem_avail_mib();

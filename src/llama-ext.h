@@ -15,6 +15,12 @@
 #include <string>
 #include <vector>
 
+// fork V1-GENERIC: the tuned graph family of the builder that `arch_name` is registered with (llama_model::graph_family), as an
+// architecture name. Equal to arch_name when the architecture has its own builder; "" when the library does not know the name.
+LLAMA_API std::string llama_arch_graph_family(const std::string & arch_name);
+// whether that builder has the MTP draft graph (LLM_GRAPH_TYPE_DECODER_MTP, for the model's nextn layers)
+LLAMA_API bool llama_arch_has_mtp_graph(const std::string & arch_name);
+
 // Last load error recorded in llama_model_load() on the calling thread (empty on success or pre-load failure).
 LLAMA_API const char * llama_model_last_load_error();
 

@@ -3,6 +3,7 @@
 #include "common.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // fork DEFPATH: per-arch best-config reference (common/arch-defaults.cpp, one JSON row per model family).
@@ -30,8 +31,37 @@
 bool common_arch_defaults_enabled();
 bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legacy);
 
-// general.architecture of the GGUF header (cached per path); empty if unreadable
+// fork V1-GENERIC: the architecture whose defaults a file takes. An architecture with its own table row keeps it. Any other one
+// takes the row of its twin: the same structure in the header (the row's "structure": GGUF keys and block tensors it must and must
+// not have) and, when the library has a builder for it, a builder of the same graph family (llama_arch_graph_family). No twin, or
+// LLAMA_ARCH_TWIN=0: the name itself. `builder` is a test hook (nullptr = ask the library).
+std::string common_arch_family_of_header(const struct gguf_context * gguf, const std::string & arch, const std::string * builder = nullptr);
+// the base set (table "base"): applied with LLAMA_BASE_FAST=1 to every architecture without a row, on sm_80..sm_88 CUDA
+bool common_arch_base_enabled(const std::string & arch);
+// Every base entry for the model of params.model.path on the given card class: blocked = "" when it is set (user env still wins).
+// Entries carry the same conditions rows have (single_slot, single_card, small_skip, kv_sj44, ampere_only, sm86_only, ...) and
+// "needs" / "not" structure tags from the header (moe, window, recurrent, latent, sparse_index, d128, d256).
+struct common_arch_base_entry {
+    std::string env;
+    std::string value;
+    std::string blocked;
+    std::string with; // entry this one comes only with
+};
+std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86);
+// sets what common_arch_base_decide() leaves unblocked and the environment does not hold yet (tests: the GPU class is given)
+void common_arch_base_apply(const common_params & params, bool all_ampere, bool all_sm86);
+
+// every architecture name of the table, for tests
+std::vector<std::string> common_arch_table_names();
+
+// the defaults family (common_gguf_info::family) of the GGUF header, i.e. general.architecture or its twin's (cached per path); empty if unreadable
 std::string common_arch_of_model(const std::string & path);
+// A twin takes switches only: memory and drafter values (ub ceiling, batch, preset caps, drafter, draft tuning) belong to the
+// measured shape. Returns `family` for the row's own architecture and for a twin with the row's n_layer (MTP layers aside) and
+// n_embd, else `arch` (no row: engine defaults).
+std::string common_arch_memory_family(const std::string & arch, const std::string & family, uint32_t n_block, uint32_t n_nextn,
+        uint32_t n_embd);
+std::string common_arch_memory_of_model(const std::string & path);
 // why the draft file the user named (-md) cannot be used: it does not open or is no model file ("" = usable, or no such
 // file named, or a --spec-type that uses no draft model: a drafter that a preset, a download or the server itself found is not checked here)
 std::string common_draft_file_error(const common_params & params);

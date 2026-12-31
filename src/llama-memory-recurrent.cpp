@@ -97,14 +97,14 @@ llama_memory_recurrent::llama_memory_recurrent(
     {
         const char * env = getenv("LLAMA_RS_RING");
         const bool   env_off = env != nullptr && strcmp(env, "0") == 0;
-        const bool   arch_ok = model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
+        const bool   arch_ok = model.graph_family() == LLM_ARCH_QWEN35 || model.graph_family() == LLM_ARCH_QWEN35MOE ||
                                model.arch == LLM_ARCH_QWEN3NEXT;
         const char * env_q4s_tree = getenv("LLAMA_Q4S_TREE");
         const char * env_nano_ht  = getenv("LLAMA_NANO_HYBRID_TREE");
         this->nano_hybrid_tree_on = env_nano_ht != nullptr && atoi(env_nano_ht) != 0;
         this->q4s_tree_on = (env_q4s_tree != nullptr && atoi(env_q4s_tree) != 0) || this->nano_hybrid_tree_on;
-        this->tree1seq_arch_ok = arch_ok || (this->q4s_tree_on && model.arch == LLM_ARCH_QWEN4EXP);
-        if (this->q4s_tree_on && model.arch == LLM_ARCH_QWEN4EXP && !no_alloc) {
+        this->tree1seq_arch_ok = arch_ok || (this->q4s_tree_on && model.graph_family() == LLM_ARCH_QWEN4EXP);
+        if (this->q4s_tree_on && model.graph_family() == LLM_ARCH_QWEN4EXP && !no_alloc) {
             static std::atomic<bool> q4s_tree_logged{false};
             if (!q4s_tree_logged.exchange(true)) {
                 LLAMA_LOG_INFO("%s: [Q4S-TREE] engaged: stage=3 (qwen4exp parent-indexed GDN + short-conv + dilated PLE-conv + PLE n-gram + QSA k-pool/indexer tree ops)\n", __func__);
@@ -137,8 +137,8 @@ llama_memory_recurrent::llama_memory_recurrent(
             const char * e = getenv("LLAMA_GDN_REPLAY_MOVE");
             return e == nullptr || atoi(e) != 0;
         }();
-        this->gdn_replay_move = this->gdn_replay && move_on && (arch_ok || model.arch == LLM_ARCH_QWEN4EXP);
-        this->gdn_replay_one = this->gdn_replay && replay_one_wanted(model.arch, true);
+        this->gdn_replay_move = this->gdn_replay && move_on && (arch_ok || model.graph_family() == LLM_ARCH_QWEN4EXP);
+        this->gdn_replay_one = this->gdn_replay && replay_one_wanted(model.graph_family(), true);
         if (this->gdn_replay_one) {
             LLAMA_LOG_INFO("%s: [GDNONE] gdn_replay keeps one recurrent state per sequence (LLAMA_GDN_REPLAY_ONE=0 = two)\n", __func__);
         }
@@ -150,7 +150,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         // [CONVSPAN] LLAMA_INKLING2_CONV_SPAN=1 (default off): single-plane wide span conv-state layout for Inkling 2
         const char * env_span = getenv("LLAMA_INKLING2_CONV_SPAN");
         const bool   span_req = env_span != nullptr && atoi(env_span) != 0;
-        const bool   span_arch_ok = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        const bool   span_arch_ok = model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP;
         this->conv_span = span_req && span_arch_ok && n_rs_seq > 0 && !this->gdn_replay && !this->rs_ring &&
                           hparams.n_sconv_channels > 0 && hparams.n_shortconv_l_cache > 1 &&
                           type_r == GGML_TYPE_F32 && hparams.ple_conv_state() == 0;
@@ -158,7 +158,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         // [GDP-TAPEFOLD] LLAMA_M5_GDP_TAPEFOLD=1 (NemoChonk, default off): 1-plane committed state/conv +
         // fixed-capacity 2x8 verify tape (0 prefill scaling, 0 snapshot planes, 0 rollback copies).
-        this->gdp_tapefold = hparams.ssm_gdp_tapefold && model.arch == LLM_ARCH_NEMOCHONK &&
+        this->gdp_tapefold = hparams.ssm_gdp_tapefold && model.graph_family() == LLM_ARCH_NEMOCHONK &&
                              model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
                              type_r == GGML_TYPE_F32 && type_s == GGML_TYPE_F32 &&
                              hparams.ssm_d_state == 128 &&
@@ -181,7 +181,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             this->rs_shift_skip = false;
             this->conv_span     = false;
             this->conv_span_cols = 0;
-            if (this->nano_hybrid_tree_on && model.arch == LLM_ARCH_NEMOCHONK) {
+            if (this->nano_hybrid_tree_on && model.graph_family() == LLM_ARCH_NEMOCHONK) {
                 this->tree1seq_arch_ok = true;
             }
         }
@@ -334,7 +334,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     // (llm_graph_context::build_rs_all). Same bytes, same layout per layer; only where the planes sit changes.
     {
         static const bool conv_gather = [] { const char * e = getenv("LLAMA_INKLING2_CONV_GATHER"); return e && atoi(e) != 0; }();
-        bool all = conv_gather && (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && n_layer > 1 &&
+        bool all = conv_gather && (model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) && n_layer > 1 &&
                 model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && hparams.ple_conv_state() == 0 && hparams.n_embd_r(0) > 0;
         for (int i = 0; i < n_layer && all; i++) {
             all = (!filter || filter(i)) && hparams.n_embd_r(i) == hparams.n_embd_r(0) &&
@@ -533,8 +533,8 @@ llama_memory_recurrent::llama_memory_recurrent(
     fast_verify.resize(n_seq_max);
     if (!no_alloc && !is_empty() && n_rs_seq >= 2 && !gdn_replay && !rs_ring && !conv_span && rs_shift_skip &&
             r_all == nullptr && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
-            (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 ||
-             model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN3NEXT) &&
+            (model.graph_family() == LLM_ARCH_QWEN4EXP || model.graph_family() == LLM_ARCH_QWEN35 ||
+             model.graph_family() == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN3NEXT) &&
             hparams.wkv_head_size == 0 && hparams.n_embd_head_kda == 0 && hparams.n_embd_head_la == 0 &&
             !hparams.mix_enabled && hparams.ssm_d_state == 128 && type_s == GGML_TYPE_F32) {
         ggml_backend_dev_t         dev0   = nullptr;

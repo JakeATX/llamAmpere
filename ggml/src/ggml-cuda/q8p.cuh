@@ -76,6 +76,8 @@ const char *       ggml_cuda_q8p_excl_name(ggml_cuda_q8p_excl reason);
 
 // Load-time repack entry point (called once after model upload completes, outside CUDA graph capture).
 void ggml_cuda_q8p_prepare_tensors(ggml_tensor * const * tensors, size_t n_tensors);
+// before a graph runs (outside capture): a planar weight that any op other than a matmul reads goes back to blocks
+void ggml_cuda_q8p_restore_for_graph(const ggml_cgraph * cgraph);
 
 // Test-only repack entry point using the exact same in-place pack kernel and registry.
 bool ggml_cuda_q8p_repack_test(ggml_tensor * w, int device);

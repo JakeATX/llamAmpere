@@ -11,6 +11,7 @@
 
 #include "arch-defaults.h"
 #include "preset.h"
+#include "fit.h"
 
 #include "common.h"
 #include "ggml-cpp.h"
@@ -18,6 +19,7 @@
 #include "llama.h"
 #include "log.h"
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,11 +48,20 @@ static const common_speculative_family_default common_speculative_family_default
     { "nemochonk", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" },
 };
 
+// LLAMA_BASE_FAST=1: any other architecture with an MTP head whose builder has the MTP graph, no defaults row of its own
+static const common_speculative_family_default common_speculative_base_default =
+    { "", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" };
+
 const common_speculative_family_default * common_speculative_family_default_find(const std::string & arch, uint32_t n_nextn) {
     for (const auto & row : common_speculative_family_defaults) {
         if (arch == row.arch && (n_nextn > 0) == row.mtp_head) {
             return &row;
         }
+    }
+    const auto rowed = common_arch_table_names(); // a row keeps its own drafting decision
+    if (n_nextn > 0 && common_arch_base_enabled(arch) && std::find(rowed.begin(), rowed.end(), arch) == rowed.end() &&
+            llama_arch_has_mtp_graph(arch)) {
+        return &common_speculative_base_default;
     }
     return nullptr;
 }
@@ -198,16 +209,20 @@ static bool common_speculative_read_arch_nextn(
         return false;
     }
 
-    arch    = gguf_get_val_str(ctx.get(), arch_id);
-    n_nextn = spec_gguf_get_uint(ctx.get(), arch + ".nextn_predict_layers");
+    const std::string file_arch = gguf_get_val_str(ctx.get(), arch_id);
+    n_nextn = spec_gguf_get_uint(ctx.get(), file_arch + ".nextn_predict_layers");
+    // drafter values: the defaults family only at its measured shape; keys are read under the name in the file
+    arch = common_arch_memory_family(file_arch, common_arch_family_of_header(ctx.get(), file_arch),
+            spec_gguf_get_uint(ctx.get(), file_arch + ".block_count"), n_nextn,
+            spec_gguf_get_uint(ctx.get(), file_arch + ".embedding_length"));
     if (out_info != nullptr) {
         *out_info = {};
-        out_info->n_embd  = spec_gguf_get_uint(ctx.get(), arch + ".embedding_length");
-        out_info->n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
-        const int64_t exp_id = gguf_find_key(ctx.get(), (arch + ".expert_count").c_str());
+        out_info->n_embd  = spec_gguf_get_uint(ctx.get(), file_arch + ".embedding_length");
+        out_info->n_block = spec_gguf_get_uint(ctx.get(), file_arch + ".block_count");
+        const int64_t exp_id = gguf_find_key(ctx.get(), (file_arch + ".expert_count").c_str());
         if (exp_id >= 0) {
             out_info->has_expert_key = true;
-            out_info->n_expert       = spec_gguf_get_uint(ctx.get(), arch + ".expert_count");
+            out_info->n_expert       = spec_gguf_get_uint(ctx.get(), file_arch + ".expert_count");
         }
     }
     if (n_nextn == 0) {
@@ -221,7 +236,7 @@ static bool common_speculative_read_arch_nextn(
     }
 
     // the MTP blocks are the last ones: look for the eh_proj of the last block, in every split
-    const uint32_t n_block = spec_gguf_get_uint(ctx.get(), arch + ".block_count");
+    const uint32_t n_block = spec_gguf_get_uint(ctx.get(), file_arch + ".block_count");
     const std::string name = "blk." + std::to_string(n_block > 0 ? n_block - 1 : 0) + ".nextn.eh_proj.weight";
 
     bool found = gguf_find_tensor(ctx.get(), name.c_str()) >= 0;
@@ -1351,6 +1366,39 @@ static size_t spec_file_mib(const std::string & path) {
     return ec || path.find("-of-") != std::string::npos ? 0 : (size_t) (bytes / (1024 * 1024)) + 1;
 }
 
+// The fit's own estimate (no-allocation load) of model + context + compute on the GPUs, against their FREE memory, with the
+// context asked for (none: the fit's floor) plus the vision projector and 1,024 MiB for the drafter's context. False when the
+// estimate cannot be made.
+static bool spec_base_drafter_fits(const common_params & params) {
+    try {
+        common_params p = params;
+        const common_gguf_info info = common_get_gguf_info(p.model.path);
+        if (p.n_ctx <= 0) {
+            p.n_ctx = (int32_t) common_fit_ctx_floor(info.arch, common_arch_min_gpu_total_mib(p), info.n_ctx_train, 1);
+        }
+        const llama_model_params mparams = common_model_params_to_llama(p);
+        const llama_context_params cparams = common_context_params_to_llama(p);
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t ngl = 0, ngl_skip = 0, n_ctx_train = 0, n_expert = 0;
+        const auto mem = common_get_device_memory_data({ p.model.path }, &mparams, &cparams, devs, ngl, ngl_skip, n_ctx_train,
+                n_expert, GGML_LOG_LEVEL_ERROR);
+        size_t need = 0, have = 0;
+        for (size_t i = 0; i < devs.size() && i < mem.size(); ++i) {
+            if (ggml_backend_dev_type(devs[i]) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                need += mem[i].model + mem[i].context + mem[i].compute;
+                have += (size_t) std::max<int64_t>(mem[i].free, 0);
+            }
+        }
+        if (!p.mmproj.path.empty()) {
+            need += spec_file_mib(p.mmproj.path) << 20;
+        }
+        return have > 0 && need + (size_t(1024) << 20) <= have;
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: no memory estimate, no default drafter: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
 bool common_speculative_apply_model_default(common_params & params, const common_spec_card * card) {
     auto & spec = params.speculative;
 
@@ -1398,7 +1446,11 @@ bool common_speculative_apply_model_default(common_params & params, const common
     if (not_plain) {
         LOG_INF("speculative: default MTP drafter off for %s: %s; --spec-type draft-mtp-adaptive turns it on\n", arch.c_str(), why);
     }
-    const common_speculative_family_default * row = not_plain ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
+    // the base drafter only where memory permits: one slot, a 24 GB-class card, and the memory fit's own estimate fits
+    const bool base_unfit = common_arch_base_enabled(arch) &&
+        common_speculative_family_default_find(arch, n_nextn) == &common_speculative_base_default &&
+        (params.n_parallel > 1 || min_gpu_mib < 23552 || !spec_base_drafter_fits(params));
+    const common_speculative_family_default * row = not_plain || base_unfit ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {
         common_speculative_apply_file_default(params, arch);
         if (spec.auto_file_default) {

@@ -6524,7 +6524,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // always-built branch cost three extra blocking H2D copies per decode on every text-only round (~30 us/round
     // on a 5800X3D, more on slower hosts). The graph params compare is_mixed(), so a mixed ubatch still gets a
     // fresh graph (and, the first time, a larger compute buffer).
-    const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+    const bool has_mixed = llm_arch_supports_mixed_batch(model.graph_family()) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
         ubatch.is_mixed();
 
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
@@ -11906,7 +11906,7 @@ ggml_tensor * llm_graph_context::build_attn(
                 v_cur->ne[1] == sj_pair_Hkv && k_cur->ne[3] == 1 && v_cur->ne[3] == 1);
         GGML_ASSERT(mctx_cur->get_sj_wush(il) == nullptr &&
                 ((inp->lsa_cell_pos == nullptr && inp->lsa_streams.empty()) ||
-                 (model.arch == LLM_ARCH_MUSE_GLIMMER && !llama_lsa_cfg().per_head && !llama_lsa_cfg().vk && !llama_lsa_cfg().blk_list)) &&
+                 (model.graph_family() == LLM_ARCH_MUSE_GLIMMER && !llama_lsa_cfg().per_head && !llama_lsa_cfg().vk && !llama_lsa_cfg().blk_list)) &&
                 "SJ-KVaRN head pairs: no WUSH transforms, and LSA only on Muse Glimmer shared masked mode (refused at context creation)");
         if (!ggml_is_contiguous(q_cur)) { q_cur = ggml_cont(ctx0, q_cur); }
         q_cur = llm_graph_sj_pair_pack_q(ctx0, q_cur, sj_pair_Hkv);
@@ -13061,7 +13061,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
     // Plain (non-SJ) KV cache with LSA on Muse Glimmer 1.5: route full-attention layers through
     // build_attn_inp_kv_impl so plain q8_0/f16 KV caches engage LSA identically to SJ-KVaRN 4/4,
     // while leaving the 39 SWA-2048 layers dense with zero LSA inputs.
-    const bool use_plain_base_lsa = model.arch == LLM_ARCH_MUSE_GLIMMER &&
+    const bool use_plain_base_lsa = model.graph_family() == LLM_ARCH_MUSE_GLIMMER &&
             !mctx_cur->get_base()->is_sj_kvarn() && !mctx_cur->get_swa()->is_sj_kvarn() &&
             mctx_cur->get_base()->get_swa_type() == LLAMA_SWA_TYPE_NONE &&
             mctx_cur->get_swa_mid() == nullptr &&

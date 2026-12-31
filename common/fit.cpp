@@ -2270,7 +2270,7 @@ static void common_params_fit_impl(
     // [Q4P_KVFIT] Opt-in (LLAMA_Q4P_KVFIT=1, default off): when SJ-KVaRN KV for the full context fits on the GPU
     // alongside all experts, default --kv-gpu-tokens to 0 instead of 32768 (which forces host CLOCK paging).
     const common_gguf_info kvfit_info = paths_model.empty() ? common_gguf_info{} : common_get_gguf_info(paths_model.front());
-    const std::string & kvfit_arch = kvfit_info.arch;
+    const std::string & kvfit_arch = kvfit_info.family;
     const bool inkling_arch = kvfit_arch == "inkling2" || kvfit_arch == "inkling2_loop";
     auto has_cpu_ffn_override = [](const llama_model_tensor_buft_override * tbo) {
         for (; tbo && (tbo->pattern || tbo->buft); ++tbo) {

@@ -2939,7 +2939,7 @@ bool llama_moe_dual_prefill::eligible(const llama_model & model, const llama_cpa
     if (!enabled()) {
         return false;
     }
-    if (!llama_arch_is_nano(model.arch, model.hparams.indexer_n_head)) {
+    if (!llama_arch_is_nano(model.graph_family(), model.hparams.indexer_n_head)) {
         return false;
     }
     if (!llama_b1::nano_model_single_gpu(model) || llama_model_host_expert_bytes(&model) == 0) {

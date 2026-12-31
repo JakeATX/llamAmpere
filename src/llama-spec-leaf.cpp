@@ -34,7 +34,7 @@ bool llama_spec_leaf_set(llama_context * ctx, llama_pos leaf_pos, int32_t n_skip
     const llama_hparams & hparams = model.hparams;
     // the only graphs with the leaf's conv window (models/inkling2.cpp and inkling2-loop.cpp); inputs that read
     // previous tokens from the cache (n-gram hashes), non-standard SWA eviction, or a second position axis are not covered
-    if ((model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP) ||
+    if ((model.graph_family() != LLM_ARCH_INKLING2 && model.graph_family() != LLM_ARCH_INKLING2_LOOP) ||
             (hparams.swa_type != LLAMA_SWA_TYPE_NONE && hparams.swa_type != LLAMA_SWA_TYPE_STANDARD) ||
             hparams.is_lsa_any() || hparams.ple_n_heads > 0 || hparams.n_pos_per_embd() > 1) {
         return false;

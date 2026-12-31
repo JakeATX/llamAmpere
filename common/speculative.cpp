@@ -1713,7 +1713,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         char tgt_arch_buf[64] = {};
         is_nemochonk_tgt =
                 llama_model_meta_val_str(model_tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) >= 0 &&
-                std::strcmp(tgt_arch_buf, "nemochonk") == 0;
+                llama_arch_graph_family(tgt_arch_buf) == "nemochonk";
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
         if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS");
@@ -4931,11 +4931,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const bool q4p_round = common_speculative_q4p_round_enabled();
         const bool qwen_chain_on = (qwen_chain && std::strcmp(qwen_chain, "1") == 0) ||
                 (q4p_round && !(qwen_chain && std::strcmp(qwen_chain, "0") == 0));
-        const bool is_qwen4exp = has_arch_name && std::strcmp(arch_name, "qwen4exp") == 0;
+        const bool is_qwen4exp = has_arch_name && llama_arch_graph_family(arch_name) == "qwen4exp";
         // the dense model and the one with experts (see llama_model::mtp_rounds): the same block around another feed-forward part
-        const bool is_qwen35   = has_arch_name && (std::strcmp(arch_name, "qwen35") == 0 ||
-                (std::strcmp(arch_name, "qwen35moe") == 0 && llama_model_mtp_rounds(llama_get_model(ctx_dft))));
-        is_nemochonk           = has_arch_name && std::strcmp(arch_name, "nemochonk") == 0;
+        const bool is_qwen35   = has_arch_name && (llama_arch_graph_family(arch_name) == "qwen35" ||
+                (llama_arch_graph_family(arch_name) == "qwen35moe" && llama_model_mtp_rounds(llama_get_model(ctx_dft))));
+        is_nemochonk           = has_arch_name && llama_arch_graph_family(arch_name) == "nemochonk";
         llama_mtp_set_confidence(ctx_dft, head_confidence);
         chain_qwen4exp = qwen_chain_on && is_qwen4exp;
         const bool chain_enabled = common_speculative_mtp_chain_enabled(this->params) || chain_qwen4exp;
@@ -10713,7 +10713,7 @@ common_speculative_init_result::common_speculative_init_result(
                 char arch_buf[32] = {};
                 const bool is_nemochonk = model_tgt != nullptr &&
                         llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) >= 0 &&
-                        std::strcmp(arch_buf, "nemochonk") == 0;
+                        llama_arch_graph_family(arch_buf) == "nemochonk";
                 if (is_nemochonk) {
                     const bool had_sj = cparams.sj_kvarn_bits_k > 0 || cparams.sj_kvarn_bits_v > 0;
                     if (had_sj) {
