@@ -1486,6 +1486,9 @@ private:
     std::array<uint64_t, LLAMA_PLAN_SLOTS_MAX>           plan_serial = {};
     std::array<llm_graph_result_ptr, LLAMA_PLAN_SLOTS_MAX> gf_res_vg; // VGRAPH graph results, slot >= 1
     int      vg_slot         = -1; // VGRAPH slot of the ubatch being processed (-1 off)
+public:
+    bool     vg_wide_on      = false; // llama_context_set_vgraph_wide
+private:
     uint64_t vg_logged_alloc = 0;
     uint64_t vg_logged_reuse = 0;
     size_t   vg_free0        = 0;

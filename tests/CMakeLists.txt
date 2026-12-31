@@ -192,6 +192,7 @@ llama_build_and_test(test-gdn-ingredient-replay.cpp LABEL "turbo")
 llama_build_and_test(test-spec-shared-gumbel.cpp LABEL "turbo")
 target_include_directories(test-spec-shared-gumbel PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-spec-adaptive-width.cpp LABEL "turbo")
+llama_build_and_test(test-spec-wide-cost.cpp LABEL "turbo") # LLAMA_SPEC_VGRAPH_WIDE=2 decision rule, pure CPU
 llama_build_and_test(test-feature-status.cpp) # [FEATLOG] LLAMA_LOG_FEATURES decision table, pure CPU
 # [KLM-TYPECOV] type x op x width coverage: "selftest" is pure CPU (GGUF header reader + plan + classifier); "run MODEL.gguf" needs a CUDA device
 llama_build_and_test(test-typecov.cpp ARGS selftest --allow-file ${CMAKE_CURRENT_SOURCE_DIR}/typecov-allow.txt)

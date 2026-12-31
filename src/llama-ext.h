@@ -199,6 +199,9 @@ LLAMA_API bool    llama_split_overlap_set_window(struct llama_context * ctx, int
 
 LLAMA_API bool    llama_context_uses_pipeline_parallel(const struct llama_context * ctx);
 LLAMA_API bool    llama_context_vgraph_enabled(const struct llama_context * ctx);
+// LLAMA_SPEC_VGRAPH_WIDE=2 and a context whose wide verify graphs (16, 24, 32 rows) the caller should try and decide on
+LLAMA_API bool    llama_context_vgraph_wide_trial(const struct llama_context * ctx);
+LLAMA_API void    llama_context_set_vgraph_wide(struct llama_context * ctx, bool on);
 
 // [INKCACHEUX] a request finished on ctx: with LLAMA_MOE_CACHE_REQ_STATS=1 logs that request's MoE cache hits,
 // misses and uploads (WARN level); with LLAMA_MOE_CACHE_HEAT set, saves the expert heat profile (at most every
