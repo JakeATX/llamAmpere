@@ -1499,7 +1499,7 @@ bool amp_polish_cuda_elem_enabled() {
 bool amp_polish_gpu_tape_enabled() {
     static const bool on = []() {
         const char * e = std::getenv("AMP_POLISH_GPU_TAPE");
-        return !(e && std::strcmp(e, "0") == 0);
+        return e && std::strcmp(e, "1") == 0; // off until files made with it are measured: rounds differently, in polish and in YAQA
     }();
     return on;
 }

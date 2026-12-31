@@ -5,7 +5,7 @@
 // (tools/amp-quant/amp_polish_elem_cuda.cu).
 // All CUDA entry points return false cleanly when built without CUDA or on invalid inputs, so callers
 // fall back seamlessly to CPU. The elementwise backward kernels also do so without AMP_POLISH_ELEM_CUDA=1
-// (opt-in); the GPU tape is on unless AMP_POLISH_GPU_TAPE=0.
+// (opt-in); the GPU tape is opt-in too (AMP_POLISH_GPU_TAPE=1).
 
 #include <algorithm>
 #include <cmath>
