@@ -1,6 +1,6 @@
 #pragma once
 
-// fork (EXPTRACE-REPLAY): offline replay of recorded MoE routing traces (LLAMA_MOE_CACHE_TRACE, format MCT1) through the
+// fork (EXPTRACE-REPLAY): offline replay of recorded MoE routing traces (LLAMA_MOE_CACHE_TRACE, formats MCT1 and MCT2) through the
 // expert-cache policy the server runs (moe_cache_lru in src/llama-moe-cache-lru.h: ClassLRU, ARC, the PFPRIOR class floor
 // and, when the build has it, the soft-decay multiplier; NEXTPF with the real predictor of src/llama-moe-prefetch.h).
 //
@@ -42,6 +42,7 @@ struct mct_group {
     uint32_t device   = 0;
     uint32_t n_expert = 0;
     std::vector<int32_t>  layers;
+    std::vector<uint32_t> layer_n_expert; // one per entry of layers, <= n_expert (the group's largest)
     double   split     = 0.0;
     double   split_sum = 0.0;
     uint64_t host_bytes     = 0;
@@ -50,6 +51,25 @@ struct mct_group {
     std::vector<uint64_t> nb2;      // bytes of one expert of each tensor
     uint64_t expert_bytes   = 0;    // sum of nb2: bytes uploaded per missed expert
 };
+
+// experts of layer il in group g (the group's largest count for a layer not listed)
+static inline uint32_t mct_layer_experts(const mct_group & g, int32_t il) {
+    for (size_t i = 0; i < g.layers.size() && i < g.layer_n_expert.size(); ++i) {
+        if (g.layers[i] == il) {
+            return g.layer_n_expert[i];
+        }
+    }
+    return g.n_expert;
+}
+
+// slots that hold every expert of every listed layer
+static inline int64_t mct_max_slots(const mct_group & g) {
+    int64_t n = 0;
+    for (int32_t il : g.layers) {
+        n += mct_layer_experts(g, il);
+    }
+    return n;
+}
 
 struct mct_record {
     int32_t  il;
@@ -93,8 +113,9 @@ static bool mct_read(const std::string & path, mct_trace & tr, std::string & err
     auto u32 = [&]() { uint32_t v = 0; take(&v, 4); return v; };
     auto u64 = [&]() { uint64_t v = 0; take(&v, 8); return v; };
     auto f64 = [&]() { double   v = 0; take(&v, 8); return v; };
-    if (data.size() < 4 || memcmp(data.data(), "MCT1", 4) != 0) {
-        err = path + ": not an MCT1 MoE cache trace";
+    const bool mixed = data.size() >= 4 && memcmp(data.data(), "MCT2", 4) == 0;
+    if (data.size() < 4 || (!mixed && memcmp(data.data(), "MCT1", 4) != 0)) {
+        err = path + ": not an MCT1/MCT2 MoE cache trace";
         return false;
     }
     pos = 4;
@@ -123,6 +144,14 @@ static bool mct_read(const std::string & path, mct_trace & tr, std::string & err
             }
             g.layers.push_back((int32_t) il);
         }
+        for (uint32_t i = 0; i < n_layers; ++i) {
+            const uint32_t ne = mixed ? u32() : g.n_expert;
+            if (ne == 0 || ne > g.n_expert) {
+                err = path + ": bad layer expert count";
+                return false;
+            }
+            g.layer_n_expert.push_back(ne);
+        }
         g.split          = f64();
         g.split_sum      = f64();
         g.host_bytes     = u64();
@@ -147,6 +176,7 @@ static bool mct_read(const std::string & path, mct_trace & tr, std::string & err
         bool same = tr.n_layer == h.n_layer && tr.n_expert_used == h.n_expert_used && tr.groups.size() == h.groups.size();
         for (size_t ig = 0; same && ig < h.groups.size(); ++ig) {
             same = tr.groups[ig].n_expert == h.groups[ig].n_expert && tr.groups[ig].layers == h.groups[ig].layers &&
+                   tr.groups[ig].layer_n_expert == h.groups[ig].layer_n_expert &&
                    tr.groups[ig].nb2 == h.groups[ig].nb2;
         }
         if (!same) {
@@ -164,7 +194,7 @@ static bool mct_read(const std::string & path, mct_trace & tr, std::string & err
         max_expert = std::max(max_expert, g.n_expert);
         for (int32_t il : g.layers) {
             if (il >= 0 && (uint32_t) il < tr.n_layer) {
-                layer_expert[il] = g.n_expert;
+                layer_expert[il] = mct_layer_experts(g, il);
             }
         }
     }
@@ -334,7 +364,7 @@ static int32_t mct_slots_for_mib(const mct_group & g, double mib, int32_t n_extr
         }
         return res;
     };
-    const int64_t max_slots = (int64_t) g.layers.size() * g.n_expert;
+    const int64_t max_slots = mct_max_slots(g);
     int64_t lo = 0, hi = max_slots;
     if (alloc_size(0) > budget) {
         return 0;
@@ -429,7 +459,7 @@ private:
         for (size_t ig = 0; ig < tr.groups.size(); ++ig) {
             const mct_group & tg = tr.groups[ig];
             cgroup & g = groups[ig];
-            const int32_t max_slots = (int32_t) std::min<int64_t>((int64_t) tg.layers.size() * tg.n_expert, INT32_MAX);
+            const int32_t max_slots = (int32_t) std::min<int64_t>(mct_max_slots(tg), INT32_MAX);
             int32_t n = 0;
             if (cfg.slots > 0) {
                 n = std::min(cfg.slots, max_slots);
@@ -452,8 +482,10 @@ private:
             }
             g.lru.init((int32_t) tr.n_layer, (int32_t) tg.n_expert, n);
             g.maps.assign(tr.n_layer, {});
+            g.lru.layer_n_expert.assign(tr.n_layer, 0);
             for (int32_t il : tg.layers) {
-                g.maps[il].assign(tg.n_expert, g.lru.empty);
+                g.lru.layer_n_expert[il] = (int32_t) mct_layer_experts(tg, il);
+                g.maps[il].assign(mct_layer_experts(tg, il), g.lru.empty);
                 g.lru.slot_map[il] = g.maps[il].data();
                 group_of[il] = (int32_t) ig;
                 if (first_layer < 0 || il < first_layer) {
@@ -487,7 +519,7 @@ private:
             res_snap.assign(tr.n_layer, {});
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 for (int32_t il : tr.groups[ig].layers) {
-                    res_snap[il].assign(tr.groups[ig].n_expert, 0);
+                    res_snap[il].assign(mct_layer_experts(tr.groups[ig], il), 0);
                 }
             }
         }
@@ -525,7 +557,7 @@ private:
                 continue;
             }
             const int32_t ig = group_of[il];
-            if (ig < 0 || e < 0 || e >= groups[ig].lru.n_expert) {
+            if (ig < 0 || e < 0 || e >= groups[ig].lru.exp_limit(il)) {
                 continue;
             }
             double & total = cand[ig][groups[ig].lru.make_key(il, e)];
@@ -599,7 +631,7 @@ private:
         cgroup & g = groups[ig];
         const mct_group & tg = tr.groups[ig];
         // mirrors get_slot_map(): the cache serves a lookup only up to max_batch tokens and when its experts fit the slots
-        if (n_tok == 0 || n_tok > cfg.max_batch || std::min<int64_t>(n_tok * n_used, tg.n_expert) > g.n_slots) {
+        if (n_tok == 0 || n_tok > cfg.max_batch || std::min<int64_t>(n_tok * n_used, mct_layer_experts(tg, r.il)) > g.n_slots) {
             res.bypassed += count ? 1 : 0;
             return;
         }
@@ -686,7 +718,7 @@ private:
         const int32_t n_sc   = tr.score_n[irec];
         const int64_t n_tok  = r.n_ids / n_used;
         const int32_t * rec_ids = tr.ids.data() + r.off;
-        if (n_sc != (int32_t) tg.n_expert || n_sc < n_used) {
+        if (n_sc != (int32_t) mct_layer_experts(tg, r.il) || n_sc < n_used) {
             if (!warned_scores) {
                 warned_scores = true;
                 add_warn(res, "score rows do not match the group's experts (bucket split?): those lookups keep the recorded ids; ");
@@ -771,7 +803,7 @@ private:
         pf_fills.clear();
         pf_experts.clear();
         for (int32_t e : pred) {
-            if (e < 0 || e >= lru.n_expert || slots[e] < g.n_slots) {
+            if (e < 0 || e >= lru.exp_limit(nl) || slots[e] < g.n_slots) {
                 continue;
             }
             if ((int32_t) pf_fills.size() >= prefetch->budget()) {

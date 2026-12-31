@@ -59,7 +59,7 @@ static bool parse_doubles(const std::string & s, std::vector<double> & out) {
 static void usage(const char * argv0) {
     fprintf(stderr,
         "usage: %s -t TRACE [-t TRACE ...] (--cache-mib L | --slots L | --frac L) [options]\n"
-        "  replays MCT1 traces (LLAMA_MOE_CACHE_TRACE=<file> on llama-server/llama-cli) through the server's expert-cache policy\n"
+        "  replays MCT1/MCT2 traces (LLAMA_MOE_CACHE_TRACE=<file> on llama-server/llama-cli) through the server's expert-cache policy\n"
         "  L = comma list; every list option multiplies the arms\n"
         "  --cache-mib L        cache size in MiB as --moe-cache-mib (one device / tensor split budget rule)\n"
         "  --slots L            fixed slots per cache group (LLAMA_MOE_CACHE_SLOTS)\n"
