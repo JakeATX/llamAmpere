@@ -149,7 +149,17 @@ static inline double one_keep_give_back_mib(const one_keep_input & in) {
     if (in.calibrated_floor || in.tier_keep_mib <= 0.0 || in.total_mib <= 0.0 || in.total_mib > 16384.0) {
         return 0.0;
     }
-    return std::max(0.0, in.moe_margin_mib + in.tier_keep_mib - one_keep_line_mib(in.n_users, in.user_target_mib));
+    if (in.n_users > 1 && !in.measured_limit) {
+        return 0.0;
+    }
+    return std::max(0.0, in.moe_margin_mib + in.tier_keep_mib - one_keep_line_mib(in.n_users, in.keep_target_mib));
+}
+
+// fork (PROMPTROWS): a streamed prompt takes two expert slots beside its compute buffer. Where the rows that fit without them
+// would not fit with them, the streamer gives fewer rows than a start without the cache: the cache is then released for the
+// prompt, which is read the plain way. rows / need / free are the exact fit's numbers with the cache released and no slots.
+static inline bool prompt_release_cache(uint32_t rows, uint32_t floor_rows, double need_mib, double slots_mib, double free_mib) {
+    return rows > floor_rows && need_mib + slots_mib > free_mib;
 }
 
 static inline bool one_keep_enabled() {

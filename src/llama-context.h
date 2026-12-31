@@ -1238,6 +1238,9 @@ private:
     // fork (CACHELOAN): after a streamed prompt, decode keeps a small reserve and the MoE cache takes the rest of the card
     bool     ink_loan       = false;  // LLAMA_INK_CACHE_LOAN=0 = off
     bool     ink_loan_grown = false;  // the cache holds the loan (sized from free VRAM at the small reserve)
+    // fork (PROMPTROWS, LLAMA_MOE_CACHE_PROMPT_RELEASE=1): the cache is released and the prompt is read without the streamer
+    bool     ink_prompt_released = false;
+    bool     ink_prompt_release(uint32_t n_tokens, bool alone);
     bool     ink_loan_regrown = false; // fork (ING-S1c, LLAMA_MOE_KVTAIL_REGROW): the loan came back by a take-again from the floor
     uint32_t ink_loan_rows  = 32;     // reserve while grown (LLAMA_INK_DECODE_ROWS); short prompts run in chunks of it
     size_t   ink_loan_boot  = 0;      // cache bytes at boot
@@ -1390,6 +1393,8 @@ private:
     void ub_loan_end();
     uint32_t ub_fit_rows(uint32_t rows, uint32_t floor, uint32_t n_tokens, bool allow_loan = true,
             const uint32_t * seq_pending = nullptr, size_t n_seq_pending = 0);
+    size_t ub_fit_need_mib = 0; // the last exact fit: need with headroom at the rows it returned
+    size_t ub_fit_free_mib = 0; // and what was free for it
     // fork (UBPEER): an MTP helper that shares this context's compute cannot use a lent (KV-tail) buffer, so during the
     // loan it allocates its own compute buffer; its reserve size per backend, measured once (0 = not measured yet)
     std::vector<size_t> ub_peer_need;

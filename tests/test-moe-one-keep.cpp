@@ -50,6 +50,10 @@ int main() {
     check("24 GB stays", one_keep_give_back_mib(in), 0);
     in.total_mib = 0;
     check("unknown card stays", one_keep_give_back_mib(in), 0);
+    // prompt rows, 8 GB card (need 1,024 rows 3,959, two slots 984, free with the cache released about 4,100)
+    check("8 GB releases the cache", prompt_release_cache(1024, 512, 3959, 984, 4100), 1);
+    check("a large card streams", prompt_release_cache(2048, 512, 6376, 984, 8000), 0);
+    check("nothing above the boot rows: stream", prompt_release_cache(512, 512, 2309, 984, 3000), 0);
     if (fails == 0) {
         printf("test-moe-one-keep: OK\n");
     }
