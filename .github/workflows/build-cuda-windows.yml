@@ -111,7 +111,7 @@ jobs:
           $d = "pack\$n"
           New-Item -ItemType Directory -Force $d, "$d\licenses" | Out-Null
           Copy-Item build\bin\*.exe, build\bin\*.dll $d
-          foreach ($p in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll") {
+          foreach ($p in "cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll") {
             $f = Get-ChildItem -Path "$env:CUDA_PATH\bin" -Filter $p
             if (-not $f) { throw "missing $p" }
             Copy-Item $f.FullName $d
@@ -125,7 +125,7 @@ jobs:
           $ssl = Get-ChildItem build -Recurse -Filter LICENSE -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'boringssl' } | Select-Object -First 1
           if ($ssl) { Copy-Item $ssl.FullName "$d\licenses\LICENSE-boringssl" }
           @(
-            "cudart64_12.dll, cublas64_12.dll and cublasLt64_12.dll are NVIDIA CUDA 12.4 redistributables under the",
+            "cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll and cusolver64_*.dll are NVIDIA CUDA 12.4 redistributables under the",
             "NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/), Attachment A.",
             "msvcp140*.dll, vcruntime140*.dll, concrt140.dll and vcomp140.dll are Microsoft Visual C++ redistributables",
             "under the Microsoft Visual Studio license terms for redistributable code."
@@ -151,6 +151,11 @@ jobs:
           foreach ($dll in "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "ggml-cuda.dll", "llama.dll") {
             if (-not (Test-Path "pack\$n\$dll")) { throw "missing $dll in the zip" }
           }
+          $cusolver = Get-ChildItem -Path "pack\$n" -Filter "cusolver64_*.dll"
+          if (-not $cusolver -or $cusolver.Count -lt 1) {
+            throw "missing cusolver64_*.dll in the zip (required for GPU Cholesky cusolverDnDpotrf)"
+          }
+          Write-Host "cusolver DLL verified: $($cusolver.Name -join ', ')"
           # no NVIDIA driver on the runner, so --version may fail to load nvcuda.dll; the strings check above decides
           exit 0
 
