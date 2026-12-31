@@ -206,7 +206,7 @@ R"ARCHJSON(
       "apply_env": [
         {"env": "GGML_CUDA_AIT_V8",           "value": "1",    "why": "warp-pair cp.async SMEM ring kernel for AIT3/AIT4 at NT=7..8, bit-exact (=0 kill switch)"},
         {"env": "GGML_CUDA_Q4P_EW",           "value": "1",    "why": "fused elementwise decode ops (=0 kill switch)"},
-        {"env": "GGML_CUDA_Q8P",              "value": "1",    "why": "fast Q8_0 decode matvec (=0 kill switch)"},
+        {"env": "GGML_CUDA_Q8P",              "value": "0",    "why": "off: the standard Q8_0 kernels take 3.9% less time a round on UD-Q5_K_XL at 100K (3090 Ti 350 W, one user, drafter on), level on P76, -1.5% with four users without a drafter; KLD unchanged (=1 planar Q8_0)"},
         {"env": "GGML_CUDA_SMALLGEMV",        "value": "1",    "why": "small-dimension decode GEMV (=0 kill switch)"},
         {"env": "GGML_CUDA_VGEMV_EXP",        "value": "1",    "why": "expanded vector GEMV (=0 kill switch)"},
         {"env": "GGML_CUDA_Q4P_GDNR",         "value": "1",    "why": "fused GDN recurrence + row norm, 0-ULP (=0 kill switch; 27B 24dense 100K 6/6 faster +0.20%, replies identical 6/6, CYCLE1B 12-17)"},
