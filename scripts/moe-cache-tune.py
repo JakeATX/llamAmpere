@@ -50,6 +50,7 @@ def pad(x, n):
 class Group:
     n_expert: int
     layers: list
+    layer_n_expert: list  # per listed layer, MCT1: all n_expert
     split: float
     split_sum: float
     host_bytes: int
@@ -62,7 +63,7 @@ class Group:
 def read_trace(path):
     with open(path, "rb") as f:
         data = f.read()
-    if data[:4] != b"MCT1":
+    if data[:4] not in (b"MCT1", b"MCT2"):  # MCT2: one expert count per listed layer
         sys.exit(f"{path}: not a MoE cache trace")
     pos = 4
 
@@ -78,6 +79,7 @@ def read_trace(path):
         g = Group()
         _, g.n_expert, n_layers = take("3I")
         g.layers = list(take(f"{n_layers}I"))
+        g.layer_n_expert = list(take(f"{n_layers}I")) if data[:4] == b"MCT2" else [g.n_expert] * n_layers
         g.split, g.split_sum = take("2d")
         g.host_bytes, g.dev_host_bytes, g.alignment = take("3Q")
         (n_tensors,) = take("I")
@@ -115,7 +117,7 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
 
     if alloc(0) > budget:
         return 0
-    lo, hi = 0, len(g.layers) * g.n_expert
+    lo, hi = 0, sum(g.layer_n_expert)
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if alloc(mid) <= budget:
@@ -131,7 +133,7 @@ def full_mib(trace, share):
     n_zero = min(n_expert_used, 64) if f32(share) > 0.0 else 0
     res = 0.0
     for g in groups:
-        alloc = sum(pad(nb2 * (len(g.layers) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
+        alloc = sum(pad(nb2 * (sum(g.layer_n_expert) + n_zero + 1), g.alignment) for nb2 in g.nb2)
         res = max(res, alloc / (g.split / g.split_sum * g.host_bytes / g.dev_host_bytes))
     return math.ceil(res / 2**20) + 1
 
