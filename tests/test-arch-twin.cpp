@@ -241,6 +241,69 @@ int main() {
             if (name == "muse-glimmer") { CHECK(by_reason["vetoed by the row"].size() == 1, name); }
             std::filesystem::remove(path);
         }
+        // the base entries added for the Qwen4 gap: chosen by structure; each CHECK fails without the entry or its condition
+        {
+            const std::set<std::string> any_moe = { "GGML_CUDA_Q4_AI4_MOE_GLU", "GGML_CUDA_Q4F_MOEGLU_FAST", "GGML_CUDA_ROUTERGATE",
+                    "GGML_CUDA_Q4_HC_AIPREP" };
+            const std::set<std::string> indexer = { "GGML_CUDA_Q4P_MU", "GGML_CUDA_Q4P_MU_LID_FAST", "GGML_CUDA_Q4_QSA_TOPK_SPLIT" };
+            const std::set<std::string> pad = { "LLAMA_NK_KV_PAD", "LLAMA_NK_KV_PAD_MIN" };
+            auto set_of = [](const common_params & p) {
+                std::set<std::string> r;
+                for (const auto & d : common_arch_base_decide(p, true, true)) {
+                    if (d.blocked.empty()) { r.insert(d.env); }
+                }
+                return r;
+            };
+            auto has = [](const std::set<std::string> & got, const std::set<std::string> & want, bool all) {
+                size_t n = 0;
+                for (const auto & e : want) { n += got.count(e); }
+                return n == (all ? want.size() : 0);
+            };
+            const std::string sparse = write_header("day0-sparse", { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}}, {"attn_q"} });
+            const std::string window = write_header("day0-window2", { "", {{"attention.sliding_window", 512}}, {"attn_q"} });
+            common_params p;
+            p.model.path = sparse;
+            auto got = set_of(p);
+            CHECK(has(got, any_moe, true) && has(got, indexer, true) && has(got, pad, true), "sparse structure");
+            CHECK(!got.count("GGML_CUDA_Q4F_GDN_NORM") && !got.count("GGML_CUDA_TOPK_AMPERE"), "left out");
+            p.n_parallel = 4;
+            got = set_of(p);
+            CHECK(has(got, pad, false) && has(got, indexer, true), "4 slots: no pad");
+            p.n_parallel = 1;
+            p.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+            got = set_of(p);
+            CHECK(has(got, any_moe, false) && has(got, indexer, false) && has(got, pad, false), "tensor split");
+            p.split_mode = LLAMA_SPLIT_MODE_LAYER;
+            p.model.path = window;
+            got = set_of(p);
+            CHECK(has(got, indexer, false) && has(got, pad, false), "window, no indexer");
+            // a user value wins over the base
+            p.model.path = sparse;
+            setenv("GGML_CUDA_ROUTERGATE", "0", 1);
+            common_arch_base_apply(p, true, true);
+            CHECK(std::string(getenv("GGML_CUDA_ROUTERGATE")) == "0", "user value");
+            CHECK(getenv("LLAMA_NK_KV_PAD") && std::string(getenv("LLAMA_NK_KV_PAD")) == "4096", "base applied");
+            auto clear = [&]() {
+                for (const auto & kv : env_now()) {
+                    if (kv.first != "LLAMA_BASE_FAST") { unsetenv(kv.first.c_str()); }
+                }
+            };
+            clear();
+            // tables off: nothing, unless LLAMA_BASE_ALONE=1, which also ignores the row of a known architecture
+            const std::string q4 = write_header("qwen4exp", shapes[2]);
+            p.model.path = q4;
+            setenv("LLAMA_ARCH_DEFAULTS", "0", 1);
+            CHECK(set_of(p).empty(), "tables off");
+            setenv("LLAMA_BASE_ALONE", "1", 1);
+            got = set_of(p);
+            CHECK(has(got, any_moe, true) && got.count("GGML_CUDA_Q4P_HC"), "base alone ignores the row");
+            common_arch_base_apply(p, true, true);
+            CHECK(getenv("GGML_CUDA_Q4P_HC") && getenv("GGML_CUDA_ROUTERGATE"), "base alone applies");
+            CHECK(!getenv("GGML_CUDA_MTP_DRAFT_FAST"), "base alone: no row switch");
+            clear();
+            setenv("LLAMA_BASE_FAST", "1", 1);
+            for (const auto & f : { sparse, window, q4 }) { std::filesystem::remove(f); }
+        }
         // a user value and legacy
         const std::string path = write_header("day0-legacy", { "", {}, {"attn_q"} });
         common_params params;

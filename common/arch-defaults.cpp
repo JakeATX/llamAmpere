@@ -84,6 +84,15 @@ R"ARCHJSON(
     {"env": "LLAMA_KQ_POSMASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "LLAMA_NK_DEV_MASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "LLAMA_P35_RBAN", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_Q4_AI4_MOE_GLU", "value": "1", "why": "two AI+ expert MUL_MAT_ID + SWIGLU in one launch; matches by graph pattern, type and shape; same-text / KL not run off qwen4exp", "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4F_MOEGLU_FAST", "value": "1", "why": "the K=2048 kernel inside GGML_CUDA_Q4_AI4_MOE_GLU (inert without it); kernel header: 0-ULP against it", "no_tsplit": true},
+    {"env": "GGML_CUDA_ROUTERGATE", "value": "1", "why": "router MUL_MAT + shared-expert gate row in one launch, K=2048, T<=4; matches by graph, type and shape; header: 0-ULP", "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4_HC_AIPREP", "value": "1", "why": "hyper-connection up also writes the int8 input of its AI+ consumer; matches by op, type and shape; same-text / KL not run off qwen4exp", "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4P_MU", "value": "1", "why": "range-aware multi-user lightning indexer and top-k (128x4 queries, [lo,hi) mask); header: bit-identical per user", "needs": ["sparse_index"], "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4P_MU_LID_FAST", "value": "1", "why": "faster F16 kernel inside GGML_CUDA_Q4P_MU; rounding-level differences only", "needs": ["sparse_index"], "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4_QSA_TOPK_SPLIT", "value": "1", "why": "split top-k for wide indexer rows, bit-exact against GGML_CUDA_TOPK_AMPERE=1 and inert without it (the base never sets that: it changes tie order)", "needs": ["sparse_index"], "no_tsplit": true},
+    {"env": "LLAMA_NK_KV_PAD", "value": "4096", "why": "coarser n_kv padding step, fewer graph rebuilds; padded cells are masked (rounding only)", "single_slot": true, "no_tsplit": true, "not": ["window"]},
+    {"env": "LLAMA_NK_KV_PAD_MIN", "value": "0", "why": "the step of LLAMA_NK_KV_PAD from the first decode step", "single_slot": true, "no_tsplit": true, "not": ["window"]},
     {"env": "GGML_CUDA_Q4_FA_FIXUP_FAST", "value": "1", "gate": "LLAMA_BASE_FIXUP", "needs": ["d256"], "why": "split-KV attention fixup, 256-wide heads (fattn-common.cuh); kernel header: matches stock bitwise for finite inputs"},
     {"env": "LLAMA_G15_VERIFY_MMA", "value": "1", "gate": "LLAMA_BASE_G15_MMA", "why": "few-row K-quant / IQ matmul at 2..16 columns (g15-verify-mma.cuh); NOT bit-identical, over-bar risk"},
     {"env": "GGML_CUDA_AMP_EVICT_FIRST", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
@@ -1380,9 +1389,16 @@ static bool apply_env_entry_skipped(
     return false;
 }
 
+// LLAMA_BASE_ALONE=1 (measurement only, default off): with LLAMA_ARCH_DEFAULTS=0 the base still applies and ignores every row,
+// so "tables off" and "tables off + base" differ by the base alone. Does nothing while the tables are on.
+static bool base_alone() {
+    return !common_arch_defaults_enabled() && env_explicitly_on("LLAMA_BASE_ALONE");
+}
+
 bool common_arch_base_enabled(const std::string & arch) {
     // legacy keeps the base off, LLAMA_ARCH_DEFAULTS=1 included
-    return env_explicitly_on("LLAMA_BASE_FAST") && !ggml_defaults_legacy() && common_arch_defaults_enabled() && !arch.empty();
+    return env_explicitly_on("LLAMA_BASE_FAST") && !ggml_defaults_legacy() && (common_arch_defaults_enabled() || base_alone()) &&
+            !arch.empty();
 }
 
 // what the row says about a base entry ("" = nothing): a veto, a value of its own, or its own condition that keeps it off
@@ -1416,7 +1432,7 @@ static std::vector<common_arch_base_entry> base_decide(const std::string & arch,
     if (!common_arch_base_enabled(arch) || !caps.all_ampere || !arch_table().contains("base")) {
         return res;
     }
-    const json * row = arch_row(arch);
+    const json * row = base_alone() ? nullptr : arch_row(arch);
     const uint32_t n_ctx = params.n_ctx > 0 ? (uint32_t) params.n_ctx : 0u;
     for (const auto & e : arch_table()["base"]) {
         common_arch_base_entry d;
@@ -1577,6 +1593,27 @@ static void apply_row_defaults(const json & row, const common_params & params, c
     }
 }
 
+static void apply_base_defaults(const common_params & params, const common_runtime_caps & caps, const std::string & arch) {
+    int n_base = 0;
+    for (const auto & d : base_decide(arch, params, caps)) {
+        if (d.blocked.empty() && !getenv(d.env.c_str())) {
+            common_set_env(d.env.c_str(), d.value);
+            env_by_table().insert(d.env);
+            n_base++;
+        }
+    }
+    if (n_base > 0) {
+        LOG_INF("arch-defaults: LLAMA_BASE_FAST: %d base switches set for '%s'\n", n_base, arch.c_str());
+    }
+}
+
+void common_arch_base_apply(const common_params & params, bool all_ampere, bool all_sm86) {
+    common_runtime_caps caps = probe_runtime_caps(params);
+    caps.all_cuda = caps.all_sm80_plus = caps.all_ampere = all_ampere;
+    caps.all_sm86 = all_ampere && all_sm86;
+    apply_base_defaults(params, caps, caps.arch);
+}
+
 void common_arch_defaults_apply(const common_params & params) {
     bool & done = arch_defaults_done();
     if (done) {
@@ -1619,6 +1656,7 @@ void common_arch_defaults_apply(const common_params & params) {
         }
     }
     if (!common_arch_defaults_enabled()) {
+        apply_base_defaults(params, caps, arch); // sets nothing without LLAMA_BASE_ALONE=1
         return;
     }
     // Apply universal / model-capability defaults first (covers models with or without an arch row).
@@ -1627,17 +1665,7 @@ void common_arch_defaults_apply(const common_params & params) {
     if (row) {
         apply_row_defaults(*row, params, caps, arch);
     }
-    int n_base = 0;
-    for (const auto & d : base_decide(arch, params, caps)) {
-        if (d.blocked.empty() && !getenv(d.env.c_str())) {
-            common_set_env(d.env.c_str(), d.value);
-            env_by_table().insert(d.env);
-            n_base++;
-        }
-    }
-    if (n_base > 0) {
-        LOG_INF("arch-defaults: LLAMA_BASE_FAST: %d base switches set for '%s'\n", n_base, arch.c_str());
-    }
+    apply_base_defaults(params, caps, arch);
     common_q4s_pipestop::refresh();
 }
 

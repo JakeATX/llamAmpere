@@ -47,6 +47,8 @@ struct common_arch_base_entry {
     std::string blocked;
 };
 std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86);
+// sets what common_arch_base_decide() leaves unblocked and the environment does not hold yet (tests: the GPU class is given)
+void common_arch_base_apply(const common_params & params, bool all_ampere, bool all_sm86);
 
 // every architecture name of the table, for tests
 std::vector<std::string> common_arch_table_names();
