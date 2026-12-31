@@ -18,7 +18,7 @@
 | **Muse Glimmer 1.5 30B** | Standard GGUFs (`INT4-Q4_K`, `UD-IQ4_XS`) & Ampere mixed-precision (`5 bpw` / `10 GB`) + **DFlash 2** drafter + vision `mmproj` | 4-bit `SJ-KVaRN` KV cache by default (global layers 4-bit, sliding window `F16`; `-ctk f16 -ctv f16` for `F16` everywhere, which fits ~110K on 24 GB with DFlash 2), **Dynamic Tiered Memory + Adaptive Sparse Attention** on 10 GB cards (`50K/100K/250K` with 0 OOMs), exact lossless tree speculation (`--spec-tree`, `+16.8%` 5-bit decode), default-ON multi-user shared draft planner (`+31.0%` 4u / `+15.2%` 2u), compact `Q4U` + `s4` verify GEMM (`+21.5%` decode, `-1,054 MiB` VRAM), native 128×128 integer tensor-core prefill, and direct 8-bit/4-bit KV verify FlashAttention |
 | **Gemma 4 31B, Mistral 5 (NemoChonk) & Nanbeige 4.3 3B** | Standard GGUF files (e.g., Gemma 4 `IQ4_XS` + MTP + `mmproj-F16.gguf`; Mistral 5 Nano 41.3 GiB + Pixtral `mmproj`; Nanbeige `Q4_K_M` + DFlash 2) | Automatic 4-bit `SJ-KVaRN` KV cache across all three; on Mistral 5 Nano: single-sync batched GPU logit filter (`+2.1%–4.3%` bit-exact decode), Split-BF16 tensor-core recurrent prefill (`+9.4%` at 30K), lossless ReLU² activation-sparse MoE down-projection (`2.8×–4.1×`), hybrid dual-engine interactive prefill (`2.26×–2.85×` at 1.5K), `T=8` MTP + lookup tail chaining, persistent hot-expert warm-boot profiles (`--moe-warmboot-profile`), 1-card **108.0+ tok/s** 96K decode · **107.5** (2u) · **129.8** (4u), and 2-card hybrid P2P (**129.7** 1u / **251.6 tok/s** 4u at 100K); automatic DFlash 2 + 128-wide split-half attention on Nanbeige 4.3 3B (`5.31×` faster than stock 8-bit KV at 100K) |
 
-## Verified Speeds & Quality (v0.9.6.1)
+## Verified Speeds & Quality (v0.9.6.3)
 
 Benchmarked at ~96K–100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -105,23 +105,31 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
-## What's New in v0.9.6.2
+## What's New in v0.9.6.3
 
-Bug fix for **Muse Glimmer 1.5 30B on two cards** with `-sm tensor`. Without `-sm tensor` nothing changes for you.
+Reliability, low-VRAM streaming, checkpoint durability, and encoder fixes on top of `v0.9.6.2`. No changes to default serving behavior or speeds.
 
-- **Glimmer 5.0 bpw with `-sm tensor`:** replies failed with "the model produced non-finite logits", or came out as garbage at temperature 0. One tensor type was cut in the wrong place when the file was split over two cards. Present since `v0.9.5`.
-- **Glimmer INT4-Q4_K with `-sm tensor`:** the server stopped while loading the model. Present since `v0.9.6`.
-- **Files in formats that can't be split by tensor** now stop with a clear message before loading and point to `-sm layer`.
-- **Wrong hint in three messages:** `v0.9.6.1` suggested `--no-mmap`, which the server doesn't accept. The messages now name the right option, `--load-mode none`.
+- **Calibration startup guards:** `llama-amp-cal` now detects missing document delimiters and insufficient short- or long-context token pools up front, stopping immediately instead of spending hours repeating text.
+- **Streaming low-VRAM calibration:** New layer-by-layer streaming calibration mode (`--stream-layers`) calibrates large models within tight GPU memory and host RAM budgets, with resumable per-layer checkpoints.
+- **Double-buffered async calibration checkpoints:** Pass-1 checkpoints write in the background so GPU calibration does not stall on disk flushes.
+- **Resumable encoder checkpoints across RAM changes:** Finished layers are now preserved when resuming after free-RAM shifts or container memory-limit changes (checkpoint format bumped to v2; older pre-`v0.9.6.3` partial checkpoints are rejected cleanly).
+- **Backward-pass & newer-format encoder fixes:** Adds GPU backward-pass kernels for `MXFP4` and the v2 `2.5 / 3.0 / 3.5`-bit trellis formats, fixes v2 structure-of-arrays (`SOA-16`) CPU packing, adds slab-arena memory reuse with pinned async copies and GPU elementwise backward kernels for KL polish, and supports fused `relu²` activations.
 
-## What's New in v0.9.6 & v0.9.6.1
+### Earlier in v0.9.6.2
 
-- **Unified 2.5 / 3.0 / 3.5-bit `IH4_ALT` Codecs:** Upgrades the low-bit Ampere trellis family to unified `IH4_ALT` layouts reaching **`91.5%` / `91.5%` / `90.9%`** of the theoretical compression ceiling while delivering **`-29 W` to `-49 W`** power headroom on RTX 3090 (paired with fast shared-memory activation verify kernels).
-- **On-the-Fly Integer Tensor-Core Prefill Default:** Enables the 2-kernel on-the-fly integer tensor-core prefill path automatically for wide shapes (`N <= 512`, `K >= 16384`) as well as `N <= 256`, delivering **`+4.4%` to `+16.0%`** faster `N=512` prompt reading without the 48 MiB DRAM decode strip.
-- **35% Long-Context Coding Polish Default & Calibration Guard:** Sets the default KL-polish long-context share to **`35%`** at **`4,608`** tokens (pass `--polish-deep-frac 0` / `--deep-frac 0` to opt out) and adds a loud warning when a custom calibration file contains no documents meeting the long-context threshold.
-- **5 Accuracy & Server Bugfixes:** F32 accumulation enabled by default for int8 prompt attention, prompt-cache keys now include control-vector layer ranges, requests without their own LoRA scales no longer reuse another request's cells, single-user speculative tree-or-chain selection counts tokens won on a branch accurately, and server shutdown now waits for any in-flight background checkpoint copy to finish before freeing its buffer (fixing a crash when exiting after a client disconnects mid-prompt).
-- **CLI Warning Fix:** Replaced stale `--load-mode none` hints with `--no-mmap` across loader and host-expert messages.
-- **Prebuilt Linux Encoder Package:** Download `llamampere-v0.9.6.1-linux-x86_64-cuda12-encoder.tar` from [Releases](https://github.com/JakeATX/llamAmpere/releases) — bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide so Linux users no longer need to compile the encoder from source.
+Bug fix for **Muse Glimmer 1.5 30B on two cards** with `-sm tensor`.
+
+- **Glimmer 5.0 bpw with `-sm tensor`:** fixed tensor-split cut boundaries that caused non-finite logits or garbled greedy output.
+- **Glimmer INT4-Q4_K with `-sm tensor`:** fixed server stop while loading the model.
+- **Unsupported split formats** now fail early with a clear message pointing to `-sm layer`, and loader messages name `--load-mode none`.
+
+### Earlier in v0.9.6 & v0.9.6.1
+
+- **Unified 2.5 / 3.0 / 3.5-bit Codecs:** Upgrades the low-bit Ampere trellis family to unified layouts reaching **`91.5%` / `91.5%` / `90.9%`** of the theoretical compression ceiling while delivering **`-29 W` to `-49 W`** power headroom on RTX 3090.
+- **On-the-Fly Integer Tensor-Core Prefill Default:** Enables the 2-kernel on-the-fly integer tensor-core prefill path automatically for wide shapes (`N <= 512`, `K >= 16384`) as well as `N <= 256`, delivering **`+4.4%` to `+16.0%`** faster `N=512` prompt reading.
+- **35% Long-Context Coding Polish Default & Calibration Guard:** Sets the default KL-polish long-context share to **`35%`** at **`4,608`** tokens and warns when a custom calibration file lacks documents meeting the long-context threshold.
+- **5 Accuracy & Server Bugfixes:** F32 accumulation enabled by default for int8 prompt attention, prompt-cache keys include control-vector layer ranges, isolated per-request LoRA scales, accurate single-user speculative branch counting, and clean shutdown waiting for in-flight checkpoint copies.
+- **Prebuilt Linux Encoder Package:** Download `llamampere-v0.9.6.3-linux-x86_64-cuda12-encoder.tar` from [Releases](https://github.com/JakeATX/llamAmpere/releases) — bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide.
 
 ### AmpInteger+ vs. Other Quantization Formats (RTX 3090, 300 W, 6656×19968)
 
@@ -150,7 +158,7 @@ Full release notes, contributors, and downloads: **[Releases](https://github.com
 
 ## Encoding (AmpInteger+ Encoder, Sizing Wizard & Agent Setup Guide)
 
-Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.2-linux-x86_64-cuda12-encoder.tar`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
+Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.3-linux-x86_64-cuda12-encoder.tar`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
 
 - **Start with the Sizing Wizard:** [`tools/amp-quant/amp_plan_wizard.py`](tools/amp-quant/amp_plan_wizard.py) inspects your GGUF header (or Hugging Face `config.json`) without using the GPU and computes the exact VRAM budget, target bit-rate, calibration method recommendation, and ready-to-run commands for 8 / 10 / 12 / 16 / 24+ GB cards (including multi-GPU encoding and small-card MoE streaming).
 - **Agent Setup Guide & Skill:** Point a coding agent at [`tools/amp-quant/AGENT_SETUP_GUIDE.md`](tools/amp-quant/AGENT_SETUP_GUIDE.md) or install [`tools/amp-quant/skills/amp-quant-advisor/SKILL.md`](tools/amp-quant/skills/amp-quant-advisor/SKILL.md) to walk through sizing, calibration, encoding, and verification step by step.

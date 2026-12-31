@@ -59,20 +59,29 @@ static void stream_fsync_dir(const std::filesystem::path & dir) {
 #endif
 }
 
+static FILE * stream_fopen(const std::filesystem::path & path, const char * mode) {
+#if defined(_WIN32)
+    return _wfopen(path.c_str(), (mode && mode[0] == 'r') ? L"rb" : L"wb");
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
+}
+
 static bool stream_write_raw_atomic(
         const std::filesystem::path & path,
         const void * data,
         size_t nbytes,
         std::string * err) {
     namespace fsx = std::filesystem;
-    const fsx::path tmp = path.string() + ".tmp";
+    fsx::path tmp = path;
+    tmp += ".tmp";
     std::error_code ec;
     fsx::create_directories(path.parent_path(), ec);
     if (ec) {
         if (err) *err = "cannot create directory '" + path.parent_path().string() + "': " + ec.message();
         return false;
     }
-    FILE * fp = std::fopen(tmp.c_str(), "wb");
+    FILE * fp = stream_fopen(tmp, "wb");
     if (!fp) {
         if (err) *err = "cannot open temp file '" + tmp.string() + "' for writing";
         return false;
@@ -100,21 +109,20 @@ static bool stream_write_raw_atomic(
 
 static bool stream_read_raw_all(const std::filesystem::path & path, std::vector<uint8_t> & out, std::string * err) {
     out.clear();
-    FILE * fp = std::fopen(path.c_str(), "rb");
+    std::error_code ec;
+    const uintmax_t fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz > (uintmax_t) std::numeric_limits<size_t>::max()) {
+        if (err) *err = "cannot stat '" + path.string() + "'";
+        return false;
+    }
+    FILE * fp = stream_fopen(path, "rb");
     if (!fp) {
         if (err) *err = "cannot open '" + path.string() + "'";
         return false;
     }
-    std::fseek(fp, 0, SEEK_END);
-    const long sz = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    if (sz < 0) {
-        std::fclose(fp);
-        if (err) *err = "cannot stat '" + path.string() + "'";
-        return false;
-    }
-    out.resize((size_t) sz);
-    const bool rok = (sz == 0) || (std::fread(out.data(), 1, (size_t) sz, fp) == (size_t) sz);
+    const size_t sz = (size_t) fsz;
+    out.resize(sz);
+    const bool rok = (sz == 0) || (std::fread(out.data(), 1, sz, fp) == sz);
     std::fclose(fp);
     if (!rok) {
         out.clear();
@@ -484,7 +492,7 @@ struct StreamHiddenStore {
         }
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        fp_w = std::fopen(slot_path(ws).c_str(), "wb");
+        fp_w = stream_fopen(slot_path(ws), "wb");
         if (!fp_w) {
             if (err) *err = "cannot open stream cache file for write: " + slot_path(ws).string();
             return false;
@@ -502,12 +510,12 @@ struct StreamHiddenStore {
         }
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        fp_r = std::fopen(slot_path(in_slot).c_str(), "rb");
+        fp_r = stream_fopen(slot_path(in_slot), "rb");
         if (!fp_r) {
             if (err) *err = "cannot open stream cache file for read: " + slot_path(in_slot).string();
             return false;
         }
-        fp_w = std::fopen(slot_path(1 - in_slot).c_str(), "wb");
+        fp_w = stream_fopen(slot_path(1 - in_slot), "wb");
         if (!fp_w) {
             close_files();
             if (err) *err = "cannot open stream cache file for write: " + slot_path(1 - in_slot).string();
@@ -520,7 +528,7 @@ struct StreamHiddenStore {
         close_files();
         pos_r = 0;
         if (use_ram) return true;
-        fp_r = std::fopen(slot_path(in_slot).c_str(), "rb");
+        fp_r = stream_fopen(slot_path(in_slot), "rb");
         if (!fp_r) {
             if (err) *err = "cannot open stream cache file for read: " + slot_path(in_slot).string();
             return false;
@@ -1364,7 +1372,8 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
     man.layer_done.assign((size_t) n_layer, 0u);
 
     int32_t start_layer = 0;
-    if (ckpt_on && std::filesystem::exists(manifest_path)) {
+    std::error_code manifest_ec;
+    if (ckpt_on && std::filesystem::exists(manifest_path, manifest_ec) && !manifest_ec) {
         StreamManifest prev;
         std::string merr;
         if (!load_stream_manifest(manifest_path, prev, &merr)) {

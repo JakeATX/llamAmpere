@@ -92,6 +92,7 @@ struct llama_context::b1_warm_job {
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <condition_variable>
 #include <thread>
