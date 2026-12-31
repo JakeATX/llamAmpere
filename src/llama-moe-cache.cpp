@@ -19,6 +19,7 @@
 #include "llama-moe-og-exact.h"
 #include "llama-moe-og-cpu-split.h"
 #include "llama-moe-cache-lru.h"
+#include "llama-moe-cache-pack.h"
 #include "llama-moe-cache-code-det.h"
 #include "llama-moe-idle-prefetch.h"
 #include "llama-compact-draft-moe.h"
@@ -80,92 +81,18 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts_bucket(const lla
     return res;
 }
 
+// Both switches are OFF when unset (gate pending), so LLAMA_DEFAULTS=legacy is the old path without a check here. A default flip
+// must return !ggml_defaults_legacy() when unset and move the row in common/arch-defaults.cpp from "watch" to a legacy_off row.
+// LLAMA_MOE_CACHE_TIGHT_PACK=1 changes which experts are resident. It is token-exact only with the prior bonus 0
+// (--moe-cache-prior 0) and the CPU split 0 (GGML_MOE_CPU_SPLIT=0): both make the output depend on residency.
 static bool llama_moe_cache_tight_pack_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_MOE_CACHE_TIGHT_PACK");
-        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
-    }();
+    static const bool on = llama_moe_cache_switch_on(getenv("LLAMA_MOE_CACHE_TIGHT_PACK"));
     return on;
 }
 
 static bool llama_moe_cache_verify_d2d_enabled() {
-    static const bool on = [] {
-        const char * e = getenv("LLAMA_MOE_VERIFY_D2D_PROMOTE");
-        return e == nullptr || e[0] == '\0' || atoi(e) != 0;
-    }();
+    static const bool on = llama_moe_cache_switch_on(getenv("LLAMA_MOE_VERIFY_D2D_PROMOTE"));
     return on;
-}
-
-static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b, bool merge_ne2 = false) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i]->type != b[i]->type || a[i]->nb[1] != b[i]->nb[1] || a[i]->nb[2] != b[i]->nb[2]) {
-            return false;
-        }
-        if (merge_ne2) {
-            if (a[i]->ne[0] != b[i]->ne[0] || a[i]->ne[1] != b[i]->ne[1] || a[i]->ne[3] != b[i]->ne[3]) {
-                return false;
-            }
-        } else if (!ggml_are_same_shape(a[i], b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// Recover fractional leftover bytes across groups on one device after proportional sizing.
-// Iteratively awards +1 slot to the eligible group with the lowest residency fraction (n_slots + 1) / max_slots
-// while cost <= remaining bytes (never exceeding max_slots or device budget).
-template <typename GroupVec, typename CostFn>
-static size_t llama_moe_cache_fill_leftover(
-        const GroupVec & groups,
-        int32_t dev_id,
-        size_t cap_bytes,
-        std::vector<int32_t> & slots,
-        CostFn && alloc_cost) {
-    size_t used = 0;
-    for (size_t ig = 0; ig < groups.size(); ++ig) {
-        if (groups[ig].id == dev_id && slots[ig] > 0) {
-            used += alloc_cost(groups[ig], slots[ig]);
-        }
-    }
-    if (cap_bytes <= used) {
-        return 0;
-    }
-    size_t rem = cap_bytes - used;
-    size_t added = 0;
-    for (;;) {
-        size_t best_ig = groups.size();
-        double best_frac = 2.0;
-        size_t best_cost = 0;
-        for (size_t ig = 0; ig < groups.size(); ++ig) {
-            const auto & g = groups[ig];
-            if (g.id != dev_id || slots[ig] <= 0 || g.max_slots_cap <= 0 || slots[ig] >= g.max_slots_cap) {
-                continue;
-            }
-            const size_t cur_c = alloc_cost(g, slots[ig]);
-            const size_t nxt_c = alloc_cost(g, slots[ig] + 1);
-            const size_t cost  = nxt_c > cur_c ? (nxt_c - cur_c) : 0;
-            if (cost > rem) {
-                continue;
-            }
-            const double frac = (double) (slots[ig] + 1) / (double) g.max_slots_cap;
-            if (best_ig == groups.size() || frac < best_frac || (frac == best_frac && cost < best_cost)) {
-                best_ig   = ig;
-                best_frac = frac;
-                best_cost = cost;
-            }
-        }
-        if (best_ig == groups.size()) {
-            break;
-        }
-        slots[best_ig]++;
-        rem -= best_cost;
-        added++;
-    }
-    return added;
 }
 
 static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
@@ -1856,6 +1783,7 @@ struct llama_moe_cache::impl {
     int32_t og_n_expert = 0;
     bool    og_early = false;
     bool    og_verify = false;
+    bool    spec_cache_on = false; // LLAMA_MOE_SPEC_CACHE=1
     bool    verify_d2d_logged = false;
     const bool tight_pack_on = llama_moe_cache_tight_pack_enabled();
     const bool verify_d2d_on = llama_moe_cache_verify_d2d_enabled();
@@ -2364,11 +2292,16 @@ struct llama_moe_cache::impl {
         const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
         const bool trace_requested = trace_env != nullptr && trace_env[0] != '\0';
         // fork: exact Nano lookups use the demand bank itself, with capacity checked for the entire ubatch.
-        // LLAMA_MOE_SPEC_CACHE=1 generalizes accepted-only speculative verify refresh to non-Nano, non-ONEGRAPH, and EP2 paths.
+        // LLAMA_MOE_SPEC_CACHE=1 extends accepted-only verify refresh to other models and to lookups without ONEGRAPH.
+        // One device only: every device's worker appends to the one verify_routes list under its own lock.
         const char * spec = getenv("LLAMA_NANO_SPEC_CACHE");
         const char * spec_gen = getenv("LLAMA_MOE_SPEC_CACHE");
         const bool spec_gen_on = spec_gen && strcmp(spec_gen, "1") == 0;
-        og_verify = !compact_drafter && (spec_gen_on || (model.arch == LLM_ARCH_NEMOCHONK && devices.size() == 1 && spec && strcmp(spec, "1") == 0));
+        spec_cache_on = spec_gen_on && devices.size() == 1;
+        if (spec_gen_on && devices.size() != 1 && !compact_drafter) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_SPEC_CACHE=1 ignored: %zu devices, verify refresh runs on one device only\n", __func__, devices.size());
+        }
+        og_verify = !compact_drafter && devices.size() == 1 && (spec_cache_on || (model.arch == LLM_ARCH_NEMOCHONK && spec && strcmp(spec, "1") == 0));
         arc_on = llama_moe_cache_arc_enabled();
         belady_cfg = llama_moe_belady_config::from_env();
         const bool want_idle_pf = !compact_drafter && llama_moe_idle_prefetch_enabled() && (moe_prefetch != 0 || model.arch == LLM_ARCH_NEMOCHONK);
@@ -5708,7 +5641,14 @@ struct llama_moe_cache::impl {
         auto u32 = [&](uint32_t v) { fwrite(&v, sizeof(v), 1, trace); };
         auto u64 = [&](uint64_t v) { fwrite(&v, sizeof(v), 1, trace); };
         auto f64 = [&](double   v) { fwrite(&v, sizeof(v), 1, trace); };
-        fwrite("MCT1", 1, 4, trace);
+        // MCT2 = MCT1 plus one expert count per listed layer, written only when a group mixes counts
+        bool mixed = false;
+        for (const group & g : groups) {
+            for (int32_t il : g.layers) {
+                mixed = mixed || layers[il].n_expert != g.max_n_expert;
+            }
+        }
+        fwrite(mixed ? "MCT2" : "MCT1", 1, 4, trace);
         u32(layers.size());
         u32(n_expert_used);
         u32(groups.size());
@@ -5719,6 +5659,11 @@ struct llama_moe_cache::impl {
             u32(g.layers.size());
             for (int32_t il : g.layers) {
                 u32(il);
+            }
+            for (int32_t il : g.layers) {
+                if (mixed) {
+                    u32(layers[il].n_expert);
+                }
             }
             f64(d.split);
             f64(split_sum);
@@ -8576,7 +8521,7 @@ struct llama_moe_cache::impl {
         if (og_verify) {
             LLAMA_LOG_INFO("llama_moe_cache: verify lookups = %zu, accepted suffix promotions = %zu\n", verify_lookups, verify_promotions);
         }
-        if (verify_d2d_slots + verify_reread_slots > 0) {
+        if (verify_d2d_on && verify_d2d_slots + verify_reread_slots > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: [VERIFY-D2D] commit materializations: %llu D2D promoted (%.2f MiB), %llu host/RAM/NVMe re-read (%.2f MiB)\n",
                     (unsigned long long) verify_d2d_slots, verify_d2d_bytes / 1048576.0,
                     (unsigned long long) verify_reread_slots, verify_reread_bytes / 1048576.0);
@@ -9540,6 +9485,9 @@ bool llama_moe_cache::verify(int32_t root, int32_t width, int32_t kept) {
     auto * og = pimpl->og_for_dev(0);
     if (og && og->active_mode() != 1) {
         og = nullptr;
+    }
+    if (!og && !pimpl->spec_cache_on) {
+        return false; // without ONEGRAPH only with LLAMA_MOE_SPEC_CACHE=1
     }
     auto & widths = pimpl->verify_widths;
     if (og && width == 0 && !widths.empty()) {

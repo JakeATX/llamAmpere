@@ -105,6 +105,7 @@ R"ARCHJSON(
         {"env": "LLAMA_INKFA_RELF",     "value": "1",    "why": "relative-bias factor form, no [n_head, extent, T] table (0.7.5 default)"}
       ],
       "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"},
         {"env": "LLAMA_DSPARK_DRAFT_SJKVARN", "why": "measured slower (-3.0% at 100K): keep off"},
         {"env": "LLAMA_HEAD2",                "why": "SURGE-HEAD: not a speedup on Inkling: keep off"},
         {"env": "LLAMA_ELASTIC_KV",           "why": "SURGE-cache: elastic KV, default on in the 8ink/10ink/12ink presets (ELASTICON, kill switch LLAMA_ELASTIC_KV=0); 24ink/24ink-mu4 off (whole model on the card, no expert cache loan)"},
@@ -249,6 +250,8 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_AMP_QPTX",         "value": "1",     "cap_default": true, "sm86_only": true, "why": "sm_86 bit-exact activation-quantizer PTX (=0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"},
+        {"env": "LLAMA_MOE_VERIFY_D2D_PROMOTE", "why": "accepted verify misses copied on the card; acts only with LLAMA_NANO_EXACT_PF=1 + LLAMA_NANO_EXACT_PF_VERIFY=1 and draft-ahead, gate pending"},
         {"env": "GGML_CUDA_ROUTERT_V2",      "why": "solo slowdown on Nano: keep OFF"},
         {"env": "LLAMA_MOE_IDLE_PREFETCH",   "why": "-10.3 tok/s regression on Nano: keep OFF"},
         {"env": "LLAMA_SPEC_XBYTE",          "why": "-3.5 tok/s regression on Nano: keep OFF"},
@@ -280,7 +283,9 @@ R"ARCHJSON(
         {"env": "LLAMA_UB_SMALL_CARD_CAP", "off": "0", "why": "-ub 6144 cap below 14,336 MiB free"}
       ],
       "apply_env": [],
-      "watch": [],
+      "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"}
+      ],
       "best": {
         "24g": null,
         "small": null
@@ -388,6 +393,7 @@ R"ARCHJSON(
         {"env": "LLAMA_SPEC_COPY_FIRST_COOL",         "value": "2",    "single_slot": true, "why": "copy-first cooldown rounds after poor span (-np 1 only)"}
       ],
       "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"},
         {"env": "GGML_CUDA_Q4_QKNR_QWHT",       "why": "Wave 7.2 fused Q plain256 WHT in the QK norm + RoPE kernel: never printed its engaged line in the Wave 7.2 trap or speed arms on the ship config, so it stays opt-in =1 until it engages and passes its =2 check"},
         {"env": "GGML_CUDA_AI5_VERIFY_W2",       "why": "Wave 7.1 AI5 verify W2: opt-in =1 only; about -10% vs baseline and not output-identical (greedy diverged at char 166 and 225 on the two test prompts)"},
         {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
