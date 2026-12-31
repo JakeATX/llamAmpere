@@ -148,7 +148,9 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
             (common_arch_base_enabled(arch) && common_arch_env_by_table("LLAMA_Q4S_PIPESTOP")))) {
         n_max = common_q4s_pipestop::cfg().n_max_default;
     }
+    int32_t n_max_solo = 0;
     if (!user_n_max && llama_arch_byname() && common_spec_row_cost::applies((int) n_nextn)) {
+        n_max_solo = n_max;
         n_max = name == "qwen4exp" ? 6 : 7; // LLAMA_SPEC_ROW_COST finds the depth below that itself; the chained graph of qwen4exp holds 6
     }
     if (!user_n_max && name == "nemochonk" && common_spec_chain_config::default_enabled_for_arch(name)) {
@@ -166,6 +168,7 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     spec.types.push_back(row->type);
 
     spec.draft.n_max          = n_max;
+    spec.draft.n_max_solo     = n_max_solo > 0 && user_n_min_adaptive ? std::max(n_max_solo, spec.draft.n_min_adaptive) : n_max_solo;
     spec.draft.n_min_adaptive = user_n_min_adaptive ? spec.draft.n_min_adaptive : std::min(row->n_min_adaptive, n_max);
 
     if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_P_MIN)) {
