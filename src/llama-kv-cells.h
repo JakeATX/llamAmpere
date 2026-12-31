@@ -7,10 +7,13 @@
 #include <bitset>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <new>
 #include <set>
+#include <utility>
 #include <vector>
 
 #if defined(__GNUC__)
@@ -69,6 +72,36 @@ class llama_kv_cells {
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
+private:
+    // zeroed memory from calloc, and no write when a vector value-initializes its elements in it. Only for types whose
+    // value-initialized state is all zero bytes. A vector that shrinks and grows again keeps the old values: reset() after it
+    template <typename T>
+    struct zero_alloc {
+        using value_type = T;
+
+        zero_alloc() = default;
+        template <typename U> zero_alloc(const zero_alloc<U> &) {}
+
+        T * allocate(size_t n) {
+            void * p = std::calloc(n, sizeof(T));
+            if (p == nullptr) {
+                throw std::bad_alloc();
+            }
+            return static_cast<T *>(p);
+        }
+        void deallocate(T * p, size_t) { std::free(p); }
+
+        template <typename U> void construct(U *) {}
+        template <typename U, typename A, typename... Args> void construct(U * p, A && a, Args &&... args) {
+            ::new (static_cast<void *>(p)) U(std::forward<A>(a), std::forward<Args>(args)...);
+        }
+
+        bool operator==(const zero_alloc &) const { return true; }
+        bool operator!=(const zero_alloc &) const { return false; }
+    };
+
+public:
+
     void reset() {
         for (uint32_t i = 0; i < pos.size(); ++i) {
             pos[i]   = -1;
@@ -101,7 +134,11 @@ public:
     }
 
     void resize(uint32_t n) {
-        pos.resize(n);
+        // new arrays are built empty: `shift` and `seq` come zeroed and stay untouched pages, which makes a context with
+        // millions of cells cheap to create (the memory fit creates one per measurement)
+        const bool fresh = pos.capacity() == 0;
+
+        pos.resize(n, -1);
         ext.resize(n);
         shift.resize(n);
         seq.resize(n);
@@ -110,7 +147,9 @@ public:
             seq_bits[s].clear();
         }
 
-        reset();
+        if (!fresh) {
+            reset();
+        }
     }
 
     bool is_empty(uint32_t i) const {
@@ -750,10 +789,10 @@ private:
     //      cells.reset_shift();
     //   }
     //
-    std::vector<llama_pos> shift;
+    std::vector<llama_pos, zero_alloc<llama_pos>> shift;
 
     // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
-    std::vector<seq_set_t> seq;
+    std::vector<seq_set_t, zero_alloc<seq_set_t>> seq;
 
     // the set seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
     // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache

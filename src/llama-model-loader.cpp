@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <map>
 #include <regex>
 #include <sstream>
 #include <fstream>
@@ -2309,6 +2310,17 @@ static std::string nc_override_match_name(llm_arch arch, const std::string & nam
     return name;
 }
 
+// compiling a pattern costs far more than matching with it, and every tensor of every load asks for every override:
+// keep the compiled ones (the pattern text is all that a regex depends on)
+static const std::regex & override_regex(const char * pattern) {
+    static thread_local std::map<std::string, std::regex> compiled;
+    auto it = compiled.find(pattern);
+    if (it == compiled.end()) {
+        it = compiled.emplace(pattern, std::regex(pattern)).first;
+    }
+    return it->second;
+}
+
 // [NANOOG shared] A blanket or trunk-wide CPU/host override does not move a kept-on-GPU MTP block: it applies only when the pattern
 // names the block ("nextn" or the block id token, without a wildcard block index). One rule for the loader and the Nano RAM estimator.
 bool llama_ot_skipped_for_kept_mtp(const char * pat, ggml_backend_buffer_type_t buft, int bid) {
@@ -2583,7 +2595,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (mtp_keep_gpu && llama_ot_skipped_for_kept_mtp(overrides->pattern, overrides->buft, tn.bid)) {
                     continue;
                 }
-                std::regex pattern(overrides->pattern);
+                const std::regex & pattern = override_regex(overrides->pattern);
                 if (std::regex_search(nc_override_match_name(llm_kv.arch, tensor_name), pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
@@ -2749,7 +2761,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
         const std::string tensor_name = tn.str();
         for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
-            std::regex pattern(overrides->pattern);
+            const std::regex & pattern = override_regex(overrides->pattern);
             if (std::regex_search(nc_override_match_name(llm_kv.arch, tensor_name), pattern)) {
                 return overrides->buft != ggml_backend_cpu_buffer_type();
             }
@@ -4243,9 +4255,9 @@ bool llama_model_loader::arena_takes(const char * name) const {
 
 size_t llama_model_loader::expert_places(int n_layer_all, int n_gpu_layers, std::set<int> & on_gpu, std::set<int> & on_host,
         std::map<int, size_t> & layer_bytes) const {
-    std::vector<std::pair<std::regex, bool>> overrides; // pattern, on the GPU
+    std::vector<std::pair<const std::regex &, bool>> overrides; // pattern, on the GPU
     for (const auto * o = tensor_buft_overrides; o != nullptr && o->pattern != nullptr; ++o) {
-        overrides.emplace_back(std::regex(o->pattern), !ggml_backend_buft_is_host(o->buft));
+        overrides.emplace_back(override_regex(o->pattern), !ggml_backend_buft_is_host(o->buft));
     }
     // the output layer counts as one layer, as in load_tensors
     const int first_gpu_layer = std::max(n_layer_all + 1 - n_gpu_layers, 0);
