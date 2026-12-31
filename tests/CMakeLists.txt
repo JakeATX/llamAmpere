@@ -960,6 +960,9 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-arch-twin.cpp    LABEL behavior)
+if (NOT WIN32)
+    llama_build_and_test(test-arch-byname.cpp  LABEL behavior)
+endif()
 llama_build_and_test(test-sjkvarn-compact-rule.cpp LABEL behavior)
 llama_build_and_test(test-visspec.cpp     LABEL behavior)
 if (NOT WIN32)

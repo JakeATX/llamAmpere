@@ -20,6 +20,9 @@
 LLAMA_API std::string llama_arch_graph_family(const std::string & arch_name);
 // whether that builder has the MTP draft graph (LLM_GRAPH_TYPE_DECODER_MTP, for the model's nextn layers)
 LLAMA_API bool llama_arch_has_mtp_graph(const std::string & arch_name);
+// fork V1-GENERIC: false with LLAMA_ARCH_BYNAME=0 (measurement only): every default chosen by a model's name is off (arch
+// table rows and twins, the Qwen4 / Flash-Next runtime tables, the by-name drafter rows); structural rules stay.
+LLAMA_API bool llama_arch_byname();
 
 // Last load error recorded in llama_model_load() on the calling thread (empty on success or pre-load failure).
 LLAMA_API const char * llama_model_last_load_error();

@@ -6360,6 +6360,24 @@ private:
                         params_base.speculative.draft.ctx_tgt = nullptr;
                         params_base.speculative.draft.ctx_dft = nullptr;
                     }
+                } else if (!draft_ok && (params_base.speculative.auto_family_default || params_base.speculative.auto_file_default)) {
+                    // fork V1-GENERIC: a drafter nobody asked for never stops the start
+                    SRV_WRN("%s", "speculative: the default drafter could not be created; starting without a drafter "
+                            "(an explicit --spec-type keeps the error)\n");
+                    spec_init.reset();
+                    model_dft = nullptr;
+                    ctx_dft   = nullptr;
+                    params_base.speculative.types               = { COMMON_SPECULATIVE_TYPE_NONE };
+                    params_base.speculative.draft.mparams       = {};
+                    params_base.speculative.draft.dflash        = false;
+                    params_base.speculative.draft.ctx_tgt       = nullptr;
+                    params_base.speculative.draft.ctx_dft       = nullptr;
+                    params_base.speculative.auto_family_default = false;
+                    params_base.speculative.auto_file_default   = false;
+                    if (!is_resume) {
+                        params_load.speculative = params_base.speculative;
+                    }
+                    has_spec = false;
                 } else {
                     if (has_draft && model_dft == nullptr) {
                         SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());

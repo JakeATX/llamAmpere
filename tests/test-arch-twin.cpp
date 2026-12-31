@@ -193,7 +193,7 @@ int main() {
         { "day0-hybrid", { "", {{"ssm.state_size", 16}, {"expert_count", 64}}, {"attn_q", "ssm_x_proj"} } },
     };
     unsetenv("LLAMA_BASE_FAST");
-    CHECK(common_speculative_family_default_find("step35", 1) == nullptr, "base MTP is off by default");
+    CHECK(common_speculative_family_default_find("step35", 1) != nullptr, "the structural MTP drafter needs no switch");
     setenv("LLAMA_BASE_FAST", "1", 1);
     size_t n80 = 0, n86 = 0;
     for (const auto & [name, s] : made_up) {

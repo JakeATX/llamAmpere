@@ -25,7 +25,7 @@
 // (examples, bindings, tests) gets the engine defaults: every apply_env value unset.
 //
 // Kill switches: LLAMA_ARCH_DEFAULTS=0 (table applies nothing: no env, no auto drafter, no table ub ceiling),
-// LLAMA_ENGAGED_REPORT=0 (no report block). LLAMA_UBDEFAULT=0 is UBDEFAULT's own switch (see llama-context.cpp).
+// LLAMA_ARCH_BYNAME=0 (measurement only: no rows at all, and no other by-name default), LLAMA_ENGAGED_REPORT=0 (no report block). LLAMA_UBDEFAULT=0 is UBDEFAULT's own switch (see llama-context.cpp).
 
 // false with LLAMA_ARCH_DEFAULTS=0 (or LLAMA_DEFAULTS=legacy when LLAMA_ARCH_DEFAULTS is unset)
 bool common_arch_defaults_enabled();
@@ -49,6 +49,9 @@ struct common_arch_base_entry {
 std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86);
 // sets what common_arch_base_decide() leaves unblocked and the environment does not hold yet (tests: the GPU class is given)
 void common_arch_base_apply(const common_params & params, bool all_ampere, bool all_sm86);
+
+// the row's presets below the 16 GB class are taken without --preset (row field "small_card_auto": measured preset data)
+bool common_arch_small_card_auto(const std::string & arch);
 
 // every architecture name of the table, for tests
 std::vector<std::string> common_arch_table_names();

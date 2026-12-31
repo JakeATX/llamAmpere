@@ -48,18 +48,21 @@ static const common_speculative_family_default common_speculative_family_default
     { "nemochonk", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" },
 };
 
-// LLAMA_BASE_FAST=1: any other architecture with an MTP head whose builder has the MTP graph, no defaults row of its own
+// any other architecture with an MTP head whose builder has the MTP graph and no defaults row of its own (chosen by structure;
+// one slot, a 24 GB-class card and a passing memory estimate only; LLAMA_DEFAULTS=legacy: off)
 static const common_speculative_family_default common_speculative_base_default =
     { "", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" };
 
 const common_speculative_family_default * common_speculative_family_default_find(const std::string & arch, uint32_t n_nextn) {
+    const bool byname = llama_arch_byname();
     for (const auto & row : common_speculative_family_defaults) {
-        if (arch == row.arch && (n_nextn > 0) == row.mtp_head) {
+        if (byname && arch == row.arch && (n_nextn > 0) == row.mtp_head) {
             return &row;
         }
     }
-    const auto rowed = common_arch_table_names(); // a row keeps its own drafting decision
-    if (n_nextn > 0 && common_arch_base_enabled(arch) && std::find(rowed.begin(), rowed.end(), arch) == rowed.end() &&
+    // a row keeps its own drafting decision
+    const auto rowed = byname ? common_arch_table_names() : std::vector<std::string>();
+    if (n_nextn > 0 && !ggml_defaults_legacy() && std::find(rowed.begin(), rowed.end(), arch) == rowed.end() &&
             llama_arch_has_mtp_graph(arch)) {
         return &common_speculative_base_default;
     }
@@ -100,7 +103,7 @@ bool common_speculative_family_default_skip_small_gpu(
         const std::string & arch,
         uint32_t n_nextn,
         size_t min_gpu_mib) {
-    if (ggml_defaults_legacy() || arch != "nemochonk" || n_nextn == 0) {
+    if (ggml_defaults_legacy() || !llama_arch_byname() || arch != "nemochonk" || n_nextn == 0) {
         return false;
     }
     if (!common_speculative_family_default_allowed(spec)) {
@@ -137,14 +140,16 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     const bool user_n_max          = spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX;
     const bool user_n_min_adaptive = spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE;
 
+    const std::string name = llama_arch_byname() ? arch : std::string(); // the by-name depth rules below
+
     int32_t n_max = user_n_max ? spec.draft.n_max : row->n_max;
-    if (!user_n_max && common_q4s_pipestop::cfg().on && (arch == "qwen4exp" || arch == "qwen35")) {
+    if (!user_n_max && common_q4s_pipestop::cfg().on && (name == "qwen4exp" || name == "qwen35")) {
         n_max = common_q4s_pipestop::cfg().n_max_default;
     }
-    if (!user_n_max && common_spec_row_cost::applies((int) n_nextn)) {
-        n_max = arch == "qwen4exp" ? 6 : 7; // LLAMA_SPEC_ROW_COST finds the depth below that itself; the chained graph of qwen4exp holds 6
+    if (!user_n_max && llama_arch_byname() && common_spec_row_cost::applies((int) n_nextn)) {
+        n_max = name == "qwen4exp" ? 6 : 7; // LLAMA_SPEC_ROW_COST finds the depth below that itself; the chained graph of qwen4exp holds 6
     }
-    if (!user_n_max && arch == "nemochonk" && common_spec_chain_config::default_enabled_for_arch(arch)) {
+    if (!user_n_max && name == "nemochonk" && common_spec_chain_config::default_enabled_for_arch(name)) {
         n_max = std::max(n_max, common_spec_chain_config::from_env(/*default_on=*/true).max_total_drafts);
     }
     if (!user_n_max && user_n_min_adaptive) {
@@ -1052,7 +1057,7 @@ bool common_speculative_fallback_qwen4_mtp(common_params & params) {
 }
 
 bool common_speculative_family_default_skip_mu_offload(const common_params & params, const std::string & arch) {
-    if (arch != "nemochonk" || params.n_parallel <= 1) {
+    if (!llama_arch_byname() || arch != "nemochonk" || params.n_parallel <= 1) {
         return false;
     }
     if (params.n_gpu_layers == 0 || params.n_cpu_moe_auto ||
@@ -1423,7 +1428,7 @@ bool common_speculative_apply_model_default(common_params & params, const common
     }
 
     const size_t min_gpu_mib = common_arch_min_gpu_total_mib(params);
-    if (arch == "qwen4exp" && common_speculative_apply_qwen4_dflash2_default(params, n_nextn, min_gpu_mib)) {
+    if (llama_arch_byname() && arch == "qwen4exp" && common_speculative_apply_qwen4_dflash2_default(params, n_nextn, min_gpu_mib)) {
         return true;
     }
 
@@ -1441,14 +1446,13 @@ bool common_speculative_apply_model_default(common_params & params, const common
     }
 
     const char * why = nullptr;
-    const bool not_plain = arch == "qwen35moe" && n_nextn > 0 &&
+    const bool not_plain = llama_arch_byname() && arch == "qwen35moe" && n_nextn > 0 &&
         !common_speculative_qwen36_plain(params, card ? *card : spec_query_card(params), spec_file_mib(params.model.path), &why);
     if (not_plain) {
         LOG_INF("speculative: default MTP drafter off for %s: %s; --spec-type draft-mtp-adaptive turns it on\n", arch.c_str(), why);
     }
     // the base drafter only where memory permits: one slot, a 24 GB-class card, and the memory fit's own estimate fits
-    const bool base_unfit = common_arch_base_enabled(arch) &&
-        common_speculative_family_default_find(arch, n_nextn) == &common_speculative_base_default &&
+    const bool base_unfit = common_speculative_family_default_find(arch, n_nextn) == &common_speculative_base_default &&
         (params.n_parallel > 1 || min_gpu_mib < 23552 || !spec_base_drafter_fits(params));
     const common_speculative_family_default * row = not_plain || base_unfit ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {

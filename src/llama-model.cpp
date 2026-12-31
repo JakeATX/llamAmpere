@@ -8877,6 +8877,11 @@ bool llama_cal_get_layer_tensors(struct llama_model * model, int32_t layer_idx, 
     return !out.empty();
 }
 
+bool llama_arch_byname() {
+    const char * env = std::getenv("LLAMA_ARCH_BYNAME");
+    return !(env && std::strcmp(env, "0") == 0);
+}
+
 bool llama_arch_has_mtp_graph(const std::string & arch_name) {
     const llm_arch arch = llm_arch_from_string(arch_name);
     if (arch == LLM_ARCH_UNKNOWN) {
