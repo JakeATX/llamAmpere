@@ -18,7 +18,7 @@
 | **Muse Glimmer 1.5 30B** | Standard GGUFs (`INT4-Q4_K`, `UD-IQ4_XS`) & Ampere mixed-precision (`5 bpw` / `10 GB`) + **DFlash 2** drafter + vision `mmproj` | 4-bit `SJ-KVaRN` KV cache by default (global layers 4-bit, sliding window `F16`; `-ctk f16 -ctv f16` for `F16` everywhere, which fits ~110K on 24 GB with DFlash 2), **Dynamic Tiered Memory + Adaptive Sparse Attention** on 10 GB cards (`50K/100K/250K` with 0 OOMs), exact lossless tree speculation (`--spec-tree`, `+16.8%` 5-bit decode), default-ON multi-user shared draft planner (`+31.0%` 4u / `+15.2%` 2u), compact `Q4U` + `s4` verify GEMM (`+21.5%` decode, `-1,054 MiB` VRAM), native 128×128 integer tensor-core prefill, and direct 8-bit/4-bit KV verify FlashAttention |
 | **Gemma 4 31B, Mistral 5 (NemoChonk) & Nanbeige 4.3 3B** | Standard GGUF files (e.g., Gemma 4 `IQ4_XS` + MTP + `mmproj-F16.gguf`; Mistral 5 Nano 41.3 GiB + Pixtral `mmproj`; Nanbeige `Q4_K_M` + DFlash 2) | Automatic 4-bit `SJ-KVaRN` KV cache across all three; on Mistral 5 Nano: single-sync batched GPU logit filter (`+2.1%–4.3%` bit-exact decode), Split-BF16 tensor-core recurrent prefill (`+9.4%` at 30K), lossless ReLU² activation-sparse MoE down-projection (`2.8×–4.1×`), hybrid dual-engine interactive prefill (`2.26×–2.85×` at 1.5K), `T=8` MTP + lookup tail chaining, persistent hot-expert warm-boot profiles (`--moe-warmboot-profile`), 1-card **108.0+ tok/s** 96K decode · **107.5** (2u) · **129.8** (4u), and 2-card hybrid P2P (**129.7** 1u / **251.6 tok/s** 4u at 100K); automatic DFlash 2 + 128-wide split-half attention on Nanbeige 4.3 3B (`5.31×` faster than stock 8-bit KV at 100K) |
 
-## Verified Speeds & Quality (v0.9.6.4)
+## Verified Speeds & Quality (v0.9.6.5)
 
 Benchmarked at ~96K–100K-token prompts (chat template, temperature 1.0, 5,120-token natural replies, never greedy) with 4-bit **SJ-KVaRN** KV cache. Our published 24 GB speeds come from tensor-unlocked cards. Full methodology and historical rows: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -105,28 +105,26 @@ Use only one tensor unlock at a time.
 - **Multi-user (`-np`):** Presets default to `-np 1` for peak single-user speed. Explicit `-np 2..4` (or `--slot-ctx`) works on `24dense`, `16dense`, `12dense`, `16qwen4`, `12qwen4`, and `24ink`; on 2× 24 GB GPUs, Qwen 4 automatically spawns per-GPU replicas (`--slot-ctx` supports asymmetric slot sizes with tightest-fit routing).
 - **Full guide:** [WHATS_NEW.md](WHATS_NEW.md) · [docs/CHANGELOG.md](docs/CHANGELOG.md) · [docs/SETUP.md](docs/SETUP.md) · [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/AI_SETUP.md](docs/AI_SETUP.md)
 
-## What's New in v0.9.6.4
+## What's New in v0.9.6.5
 
-Blackwell (`sm_120`) compatibility fixes, major GPU speedups across calibration, trellis encoding, and KL-guarded polish, plus checkpoint/packaging hardening on top of `v0.9.6.3`. No regressions to Ampere (`sm_86`) default serving behavior or speeds.
+Default-ON async disk prompt caching with media support and adaptive divergence checkpoints, community bug fixes for `ricursive` / `DFlash 2` and ultra-long-context prefill allocation, major `1.25×–6.5×` GPU encoder speedups, `1.0`-bit trellis strip-sink compression, and calibration/polish diagnostic upgrades on top of `v0.9.6.4`.
 
-- **Blackwell (`sm_120`, RTX 50-series) CUDA fixes:** Guards `cp.async` L2 cache hints on `sm_120+` so Ampere-built CUDA 12 releases JIT-compile cleanly on RTX 50-series GPUs without illegal-instruction crashes (zero change on `sm_86`), and fixes quantized matrix-multiply (`mmq`) LIFO allocation order for Blackwell native FP4 paths.
-- **GPU-resident calibration & Cholesky solves:** Accelerates Pass-1 FP64 Hessian accumulation, TF32 cuBLAS projections, streaming Pass-0 MoE probing, and cuSOLVER double-precision Cholesky solves on the GPU (with automatic final-pivot NaN detection and ridge retry), plus differenced long-context probe defaults and template-aware chat-marker handling.
-- **Faster GPU trellis encoding (1.75–5 bit):** Moves two-sided quantization loops, rotation/scaling, cuBLAS LDLQ column feedback, dead-row skipping, and warp-broadcast v2 trellis DP kernels (`2.5 / 3.0 / 3.5`-bit) onto the GPU with persistent per-device caches, dynamic SM wave sizing, and full Hessian refinement on `2.5`-bit v2.
-- **KL-guarded polish upgrades:** Adds a GPU-resident forward activation slab, backward gradient tape, and GPU loss/norm-row/Vernier scale patching alongside unfrozen `output.weight` scale tuning, deep-tail loss weighting, chat-mix guards, flip telemetry, v2 checkpoint momentum, and crash-safe rollback journaling.
-- **Checkpoint, low-VRAM & packaging hardening:** Tightens low-VRAM encoder residency, shard and polish checkpoint fingerprinting, stale rollback-journal detection, and Windows/Linux `cusolver` CUDA 12.4 runtime bundling.
+- **Default-ON async disk prompt cache & adaptive checkpoints (#320, #143):** Disk prompt-cache writes now run asynchronously in the background by default (preserving free-RAM floors with automatic synchronous fallback when RAM is tight), handle media/image chunks, and place adaptive divergence checkpoints so long agentic chats hit the prompt cache reliably without redundant re-prefill.
+- **Community server bug fixes (#318, #310):** Records `t_layer_inp` in `ricursive` graphs so `DFlash 2` / `EAGLE 3` draft tapping runs cleanly without null-tensor assertions (#318), and adds an intermediate batch rung in device layer-input allocation to smooth ultra-long-context prefill memory usage (#310).
+- **Much faster GPU trellis encoding (`1.25×–6.5×`):** Accelerates `4/5`-bit inner beam search (`1.25×–1.64×`) with `O(K)` hash beam passes and batched metric finishes, and speeds up v2 `2.5 / 3.0 / 3.5`-bit exact `S=32768` trellis encoding (`3.1×–3.3×` end-to-end, `4.5×–6.5×` on `br=16`) with lookup tables, streaming backtracking, cooperative warps, and faster Hessian refinement.
+- **Trellis precision tiers & `1.0`-bit strip-sink codec:** Fixes low-variance FP16 Viterbi cost scaling, adds shifted-target beam search, wires full Vernier precision tiers plus a floor meter, and introduces `AIT1V` (`1.004` bpw maximal trellis) for strip-sink tiers.
+- **Calibration, polish & thinking-drift diagnostics:** Fixes a null-pointer edge case on diagonal-Hessian GPU encodes with error sinks, adds automated exact-zero dead-column gating and zero-hit MoE expert prior floors, moves Pass-2 FP64 outer-product accumulation onto the GPU, adds opt-in input-side log-scale optimization in KL polish, and ships `amp_think_drift.py` to detect reasoning-length drift.
 
-### Earlier in v0.9.6.2 & v0.9.6.3
+### Earlier in v0.9.6.3 & v0.9.6.4
 
-- **Calibration & Encoder Reliability (`v0.9.6.3`):** Added up-front document-delimiter and token-pool checks in `llama-amp-cal`, layer-by-layer low-VRAM streaming calibration (`--stream-layers`), double-buffered async Pass-1 checkpoints, resumable encoder checkpoints across RAM/cgroup changes, and GPU backward-pass kernels for `MXFP4` and v2 `2.5 / 3.0 / 3.5`-bit trellis formats.
+- **Blackwell (`sm_120`) & End-to-End GPU Encoder (`v0.9.6.4`):** Guarded `cp.async` L2 cache hints on `sm_120+`, fixed quantized `mmq` LIFO allocation order, accelerated Pass-1 calibration / cuSOLVER Cholesky / trellis encoding / KL polish on GPU, hardened checkpoints, and bundled CUDA `cusolver` runtime libraries.
+- **Calibration & Encoder Reliability (`v0.9.6.3`):** Added up-front document-delimiter and token-pool checks in `llama-amp-cal`, layer-by-layer streaming calibration (`--stream-layers`), double-buffered async Pass-1 checkpoints, resumable encoder checkpoints across RAM/cgroup changes, and GPU backward-pass kernels for `MXFP4` and v2 `2.5 / 3.0 / 3.5`-bit trellis formats.
+
+### Earlier in v0.9.6–v0.9.6.2
+
 - **2-Card Muse Glimmer Tensor Split (`v0.9.6.2`):** Fixed `-sm tensor` cut boundaries for Glimmer 5.0 bpw and loading for Glimmer `INT4-Q4_K`, with clear early errors for non-splittable formats.
-
-### Earlier in v0.9.6 & v0.9.6.1
-
-- **Unified 2.5 / 3.0 / 3.5-bit Codecs:** Upgrades the low-bit Ampere trellis family to unified layouts reaching **`91.5%` / `91.5%` / `90.9%`** of the theoretical compression ceiling while delivering **`-29 W` to `-49 W`** power headroom on RTX 3090.
-- **On-the-Fly Integer Tensor-Core Prefill Default:** Enables the 2-kernel on-the-fly integer tensor-core prefill path automatically for wide shapes (`N <= 512`, `K >= 16384`) as well as `N <= 256`, delivering **`+4.4%` to `+16.0%`** faster `N=512` prompt reading.
-- **35% Long-Context Coding Polish Default & Calibration Guard:** Sets the default KL-polish long-context share to **`35%`** at **`4,608`** tokens and warns when a custom calibration file lacks documents meeting the long-context threshold.
-- **5 Accuracy & Server Bugfixes:** F32 accumulation enabled by default for int8 prompt attention, prompt-cache keys include control-vector layer ranges, isolated per-request LoRA scales, accurate single-user speculative branch counting, and clean shutdown waiting for in-flight checkpoint copies.
-- **Prebuilt Linux Encoder Package:** Download `llamampere-v0.9.6.4-linux-x86_64-cuda12-encoder.tar` from [Releases](https://github.com/JakeATX/llamAmpere/releases) — bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide.
+- **Unified 2.5 / 3.0 / 3.5-bit Codecs & Prefill Defaults (`v0.9.6` / `v0.9.6.1`):** Unified low-bit trellis layouts reaching `91.5%` / `91.5%` / `90.9%` of the theoretical compression ceiling (`-29 W` to `-49 W` power headroom), automatic on-the-fly integer tensor-core prefill for wide `N <= 512` shapes (`+4.4%` to `+16.0%`), `35%` long-context KL-polish default, and 5 accuracy/server bugfixes.
+- **Prebuilt Linux Encoder Package:** Download `llamampere-v0.9.6.5-linux-x86_64-cuda12-encoder.tar.gz` from [Releases](https://github.com/JakeATX/llamAmpere/releases) — bundles `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide.
 
 ### AmpInteger+ vs. Other Quantization Formats (RTX 3090, 300 W, 6656×19968)
 
@@ -155,7 +153,7 @@ Full release notes, contributors, and downloads: **[Releases](https://github.com
 
 ## Encoding (AmpInteger+ Encoder, Sizing Wizard & Agent Setup Guide)
 
-Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.4-linux-x86_64-cuda12-encoder.tar`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
+Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.5-linux-x86_64-cuda12-encoder.tar.gz`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
 
 - **Start with the Sizing Wizard:** [`tools/amp-quant/amp_plan_wizard.py`](tools/amp-quant/amp_plan_wizard.py) inspects your GGUF header (or Hugging Face `config.json`) without using the GPU and computes the exact VRAM budget, target bit-rate, calibration method recommendation, and ready-to-run commands for 8 / 10 / 12 / 16 / 24+ GB cards (including multi-GPU encoding and small-card MoE streaming).
 - **Agent Setup Guide & Skill:** Point a coding agent at [`tools/amp-quant/AGENT_SETUP_GUIDE.md`](tools/amp-quant/AGENT_SETUP_GUIDE.md) or install [`tools/amp-quant/skills/amp-quant-advisor/SKILL.md`](tools/amp-quant/skills/amp-quant-advisor/SKILL.md) to walk through sizing, calibration, encoding, and verification step by step.
