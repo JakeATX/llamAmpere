@@ -1846,6 +1846,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     const bool force_batch_outputs = params.n_outputs_max == 0 ||
             (llama_model_has_encoder(&model) && model.arch != LLM_ARCH_DFLASH);
     cparams.n_outputs_max = force_batch_outputs ? cparams.n_batch : params.n_outputs_max;
+    if (!force_batch_outputs && model.arch == LLM_ARCH_DFLASH && llama_model_has_encoder(&model) && cparams.n_outputs_max < cparams.n_batch) {
+        const double row_mib = (double) model.vocab.n_tokens()*sizeof(float)/(1024.0*1024.0);
+        LLAMA_LOG_INFO("%s: DFlash logits reserve (computed): before n_outputs_max %u = %.1f MiB, now %u = %.1f MiB\n", __func__,
+                cparams.n_batch, cparams.n_batch*row_mib, cparams.n_outputs_max, cparams.n_outputs_max*row_mib);
+    }
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
