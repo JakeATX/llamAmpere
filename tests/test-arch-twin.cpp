@@ -1,6 +1,7 @@
 // fork V1-GENERIC: an architecture without a defaults row resolves to the same defaults as the known model with its structure.
 // CPU only: writes small GGUF headers (metadata and tensor names, no model) and compares what the tables resolve.
 #include "arch-defaults.h"
+#include "ggml-defaults.h"
 #include "common.h"
 #include "spec-defaults.h"
 #include "speculative.h"
@@ -205,6 +206,50 @@ int main() {
         n86 = common_arch_base_decide(params, true, true).size();
         CHECK(n80 > 0 && n86 == n80, name);
         CHECK(common_arch_base_decide(params, false, false).empty(), name);
+        std::filesystem::remove(path);
+    }
+    // which base entries are set, vetoed or blocked, and why: made-up structures and every row (one slot, 24 GB, sm_86)
+    {
+        std::vector<std::pair<std::string, shape>> cases = {
+            { "day0-dense",        { "", {}, {"attn_q"} } },
+            { "day0-moe",          { "", {{"expert_count", 64}}, {"attn_q", "ffn_gate_exps"} } },
+            { "day0-window",       { "", {{"attention.sliding_window", 512}}, {"attn_q"} } },
+            { "day0-dense-hybrid", { "", {{"ssm.state_size", 16}}, {"attn_q", "ssm_x_proj"} } },
+            { "day0-moe-hybrid",   { "", {{"ssm.state_size", 16}, {"expert_count", 64}}, {"attn_q", "ssm_x_proj"} } },
+            { "day0-latent",       { "", {{"expert_count", 64}, {"moe_latent_size", 512}}, {"attn_q", "ffn_latent_down"} } },
+        };
+        for (const auto & sh : shapes) {
+            cases.emplace_back(sh.twin, sh);
+        }
+        cases.emplace_back("gemma4", shape{ "", {{"attention.sliding_window", 1024}}, {"attn_q"} });
+        common_arch_test_set_gpu_mib(24576);
+        for (const auto & [name, sh] : cases) {
+            const std::string path = write_header(name, sh);
+            common_params params;
+            params.model.path = path;
+            std::map<std::string, std::vector<std::string>> by_reason;
+            for (const auto & d : common_arch_base_decide(params, true, true)) {
+                by_reason[d.blocked.empty() ? "set" : d.blocked].push_back(d.env);
+            }
+            printf("== %s\n", name.c_str());
+            for (const auto & [why, envs] : by_reason) {
+                printf("  %s (%zu):", why.c_str(), envs.size());
+                for (const auto & e : envs) { printf(" %s", e.c_str()); }
+                printf("\n");
+            }
+            if (name == "nemochonk") { CHECK(by_reason["set"].size() < n86, name); }
+            if (name == "muse-glimmer") { CHECK(by_reason["vetoed by the row"].size() == 1, name); }
+            std::filesystem::remove(path);
+        }
+        // a user value and legacy
+        const std::string path = write_header("day0-legacy", { "", {}, {"attn_q"} });
+        common_params params;
+        params.model.path = path;
+        setenv("LLAMA_DEFAULTS", "legacy", 1);
+        setenv("LLAMA_ARCH_DEFAULTS", "1", 1);
+        CHECK(common_arch_base_decide(params, true, true).empty() == ggml_defaults_legacy(), "legacy");
+        unsetenv("LLAMA_DEFAULTS");
+        unsetenv("LLAMA_ARCH_DEFAULTS");
         std::filesystem::remove(path);
     }
     CHECK(llama_arch_has_mtp_graph("step35") && !llama_arch_has_mtp_graph("llama") && !llama_arch_has_mtp_graph("day0-dense"), "mtp graph");
