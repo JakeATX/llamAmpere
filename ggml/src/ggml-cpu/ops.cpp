@@ -1,4 +1,5 @@
 #include "ops.h"
+#include "fitq.h"
 #include "ggml-inksj.h" // INKKV candidate A K-domain flag
 #include "ggml-inkrel.h"
 #include "../ggml-sjkvarn-fp32.h"
@@ -5772,6 +5773,11 @@ void ggml_compute_forward_get_rows(
         ggml_tensor * dst) {
 
     const ggml_tensor * src0 = dst->src[0];
+
+    if (src0->type == GGML_TYPE_FITQ_ROWS) {
+        ggml_cpu_fitq_get_rows(params, dst);
+        return;
+    }
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:

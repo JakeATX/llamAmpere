@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
+#include "fitq.h"
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "quants.h"
@@ -2075,6 +2076,10 @@ void ggml_compute_forward_mul_mat(
         ggml_cpu_aif25v3_mul_mat(params, dst);
         return;
     }
+    if (src0->type == GGML_TYPE_FITQ) {
+        ggml_cpu_fitq_mul_mat(params, dst);
+        return;
+    }
     if (ggml_is_aif35_v3(src0->type)) {
         ggml_cpu_aif35v3_mul_mat(params, dst);
         return;
@@ -2910,6 +2915,10 @@ static void ggml_compute_forward_mul_mat_id(
               struct ggml_tensor * dst) {
     if (ggml_is_aif25_v3(dst->src[0]->type)) {
         ggml_cpu_aif25v3_mul_mat_id(params, dst);
+        return;
+    }
+    if (dst->src[0]->type == GGML_TYPE_FITQ) {
+        ggml_cpu_fitq_mul_mat_id(params, dst);
         return;
     }
     if (ggml_is_aif35_v3(dst->src[0]->type)) {
@@ -4195,7 +4204,9 @@ struct ggml_cplan ggml_graph_plan(
 
         size_t cur = 0;
 
-        if (!ggml_cpu_extra_work_size(n_threads, node, &cur)) {
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]->type == GGML_TYPE_FITQ) {
+            cur = ggml_cpu_fitq_work_size(node, n_tasks);
+        } else if (!ggml_cpu_extra_work_size(n_threads, node, &cur)) {
             switch (node->op) {
                 case GGML_OP_CPY:
                 case GGML_OP_DUP:
