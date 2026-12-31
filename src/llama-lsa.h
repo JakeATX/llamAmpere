@@ -25,6 +25,8 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include "llama.h"
+
 #include <map>
 #include <cstdint>
 #include <map>
@@ -37,6 +39,7 @@ struct llama_lsa_config {
     mode_t      mode      = OFF;
     std::string map_path;           // LLAMA_LSA_MAP
     std::string missing_map;        // T20-FIXES: map_path when LSA was turned off because it could not be read (reason for the warning)
+    std::string dropped_map;        // map_path when a preset's map was dropped (FITQ folder key order)
     int64_t     keep      = 4096;   // LLAMA_LSA_KEEP: long-range cells kept per query row
     bool        keep_set  = false;  // true when LLAMA_LSA_KEEP was explicitly provided in env
     double      keep_frac = 0.0;    // LLAMA_LSA_KEEP_FRAC: if > 0, keep = frac * n_kv instead
@@ -307,6 +310,8 @@ llama_lsa_config llama_lsa_cfg_from_env();
 const llama_lsa_config & llama_lsa_cfg();
 // turns LSA off for the whole process (a preset's map that does not fit the loaded model)
 void llama_lsa_drop_map();
+// the dropped map, nullptr if none was (declared for common/ in llama-ext.h)
+LLAMA_API const char * llama_lsa_dropped_map();
 
 // Config-level guard for LLAMA_LSA_R2_FUSED: nullptr if active, else reason string for the one-shot inactive log line.
 const char * llama_lsa_r2_inactive_reason(const llama_lsa_config & c, int n_seq_max, bool one_seq);

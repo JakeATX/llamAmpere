@@ -1,5 +1,6 @@
 // Reader of FITQ 2.0 folders (safetensors + fitq_manifest.json) and of FITQ 1.0 single files
-// (*.fitq): validates the manifest (2.0: and its digests; 1.0 files carry none) and turns tensor records into the FITQ blobs of ggml/src/ggml-fitq.h.
+// (*.fitq): validates the manifest and the digests it carries and turns tensor records into the FITQ
+// blobs of ggml/src/ggml-fitq.h.
 // All functions throw std::runtime_error with a message that names the problem.
 #pragma once
 
@@ -21,6 +22,19 @@ struct llama_fitq_part {
 // "" when the GGUF file at path holds no FITQ data in a form this build knows about, else a message
 // that names the form and says which forms load. Reads the header only (and four bytes of a tensor).
 std::string llama_fitq_gguf_form(const char * path);
+
+// While an object lives, the folder of `path` (a .fitq file) stands for that file on this thread: the
+// importers take a folder for config and tokenizer, and the file the user named must be the one that loads.
+// Any other path has no effect.
+struct llama_fitq_named_file {
+    explicit llama_fitq_named_file(const std::string & path);
+    ~llama_fitq_named_file();
+    llama_fitq_named_file(const llama_fitq_named_file &) = delete;
+    llama_fitq_named_file & operator=(const llama_fitq_named_file &) = delete;
+
+  private:
+    std::string previous;
+};
 
 struct llama_fitq_reader {
     std::string dir;

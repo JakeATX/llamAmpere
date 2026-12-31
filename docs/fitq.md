@@ -19,9 +19,14 @@ download stops with a message.
 
 ## FITQ 1.0 files
 
-A single `.fitq` file next to `config.json` and the tokenizer files loads the same way: pass the folder
-or the file. Its codes are t2, t2p5, t3, t3p5, t4, t5 and t6. These files carry no digests, so only the
-sizes and offsets are checked at load.
+A single `.fitq` file next to `config.json` and the tokenizer files loads the same way: pass the file, or
+the folder if it holds one `.fitq` file and no 2.0 manifest or `*.safetensors`. A file you name is the one
+that loads, whatever else its folder holds. Its codes are t2, t2p5, t3, t3p5, t4, t5 and t6.
+
+A 1.0 file may carry digests (`meta.tensor_sha256`, `meta.weights_sha256`). When it does, the header is
+checked against `weights_sha256` at open and the data of every tensor that is read against its own digest.
+Vision records added to a finished file are not covered by `weights_sha256`. Without digests only the
+sizes and offsets are checked. `meta.source_files` and `meta.signature` of a 1.0 file are not checked.
 
 ## What has an importer
 
@@ -46,7 +51,9 @@ with its DFlash drafters. Support for a particular model is proven only by runni
 - FITQ tensor types in a GGUF file, and GGUF files that carry FITQ data in other layouts.
 - FITQ GGUF files of every kind (the message names the form): private tensor type ids without a full description of
   their layout, and FITQ 2 containers stored in GGUF.
-- FITQ 2.0 folders that are partial or trimmed, or that require a feature this build lacks.
+- FITQ 2.0 folders and 1.0 files that are partial or trimmed, or that require a feature this build lacks.
+- 1.0 files in several parts, with another tile order or activation block, with FP32 row scales or block
+  scales, with parts this build does not know, or whose code constants differ from the built-in ones.
 - Output rotations of size 2, 4 or 8 (1 and 16 or more are read).
 - Architectures whose import would need attention rows reordered inside a rotation block.
 - A row table that is also the output matrix (tied embeddings).

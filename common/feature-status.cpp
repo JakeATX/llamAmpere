@@ -5,6 +5,7 @@
 
 #include "log.h"
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include "gguf.h"
 
@@ -327,7 +328,9 @@ common_feature_eval common_feature_status_eval(const common_params & params, uin
         const std::string mode = m ? m : "";
         auto in = [&](const auto & list) { return std::any_of(std::begin(list), std::end(list), [&](const char * s) { return mode == s; }); };
         std::error_code ec;
-        if (mode.empty() || mode == "0" || mode == "off" || mode == "none") {
+        if (llama_lsa_dropped_map() != nullptr) {
+            row("OFF", "LSA", "the card preset's map was made for the GGUF key order, not for a FITQ folder");
+        } else if (mode.empty() || mode == "0" || mode == "off" || mode == "none") {
             row("OFF", "LSA", "--attn-sparse none");
         } else if (!in(k_on) && !in(k_nomap)) {
             no_op("LSA", string_format("unknown LLAMA_LSA_MODE=%s: LSA stays off (lsa, lsa-pos, lsa-oracle, ...)", m));

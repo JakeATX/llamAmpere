@@ -1,6 +1,7 @@
 #include "llama.h"
 
 #include "llama-ext.h"
+#include "llama-fitq-reader.h"
 #include "llama-impl.h"
 #include "llama-version.h"
 
@@ -569,6 +570,7 @@ gguf_context * llama_model_load_metadata(const char * path) {
     try {
         std::error_code ec;
         if (llama_is_safetensors_path(path, ec)) {
+            const llama_fitq_named_file named(path);
             return llama_safetensors_load_metadata(llama_fitq_model_dir(path));
         }
         return gguf_init_from_file(path, { /*no_alloc=*/ true, /*ctx=*/ nullptr });
@@ -585,6 +587,7 @@ struct llama_model * llama_model_load_from_file(
     std::error_code ec;
     if (llama_is_safetensors_path(path_model, ec)) {
         try {
+            const llama_fitq_named_file named(path_model);
             return llama_model_load_from_safetensors_dir(llama_fitq_model_dir(path_model), params);
         } catch (const std::exception & err) {
             g_llama_model_last_load_error = err.what();

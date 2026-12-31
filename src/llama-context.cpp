@@ -853,13 +853,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (model.hparams.rope_half_layout && llama_lsa_cfg().mode != llama_lsa_config::OFF && !llama_lsa_cfg().map_path.empty()) {
         // a map that a card preset chose (the preset notes it) is dropped, a map the user named is an error
         const char * preset_map = std::getenv("LLAMA_LSA_MAP_PRESET");
-        if (preset_map != nullptr && llama_lsa_cfg().map_path == preset_map) {
-            LLAMA_LOG_WARN("%s: sparse attention is off: the card preset's map %s was made for the key order of the GGUF files, "
-                           "not for this FITQ folder\n", __func__, preset_map);
-            llama_lsa_drop_map();
-        } else
-        throw std::runtime_error("this model was loaded from its FITQ folder, whose attention key order differs from the GGUF file: "
-                                 "the sparse-attention map (" + llama_lsa_cfg().map_path + ") does not fit it. Turn sparse attention off");
+        if (preset_map == nullptr || llama_lsa_cfg().map_path != preset_map) {
+            throw std::runtime_error("this model was loaded from its FITQ folder, whose attention key order differs from the GGUF file: "
+                                     "the sparse-attention map (" + llama_lsa_cfg().map_path + ") does not fit it. Turn sparse attention off");
+        }
+        llama_lsa_drop_map();
+    }
+    // said by every context: the first one is often the memory fit's trial run, whose log is hidden
+    if (const char * dropped = llama_lsa_dropped_map()) {
+        LLAMA_LOG_WARN("%s: sparse attention is off: the card preset's map %s was made for the key order of the GGUF files%s\n",
+                       __func__, dropped, model.hparams.rope_half_layout ? ", not for this FITQ folder" :
+                       "; it was dropped when a FITQ folder was loaded earlier in this process");
     }
 
     // [CONVRING2C] the -sm tensor conv ring allocation deps (GGML_META_CONV_RING_DEPS, ggml-backend-meta.cpp) stay on by

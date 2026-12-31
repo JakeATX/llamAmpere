@@ -415,6 +415,7 @@ static void ref10_tile(const ref10 & c, const uint32_t * w, uint8_t * q) {
 struct made_v1 {
     json tensors = json::object();
     std::string data;
+    json meta; // left out of the header when null
     void add(const std::string & name, json rec, const std::vector<std::pair<std::string, std::string>> & parts) {
         for (const auto & p : parts) {
             rec["parts"][p.first] = { data.size(), p.second.size() };
@@ -423,7 +424,11 @@ struct made_v1 {
         tensors[name] = rec;
     }
     void write(const std::string & path, uint32_t version = 1, const char * magic = "FITQ", size_t cut = 0) const {
-        const std::string h = json{ { "tensors", tensors } }.dump();
+        json root = { { "tensors", tensors } };
+        if (!meta.is_null()) {
+            root["meta"] = meta;
+        }
+        const std::string h = root.dump();
         const uint64_t n = h.size();
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f.write(magic, 4);
@@ -591,6 +596,155 @@ static void check_v1(const std::string & tmp) {
     fs::remove_all(tmp);
 }
 
+// required features, layouts, parts and digests of the 1.0 header
+static void check_v1_header(const std::string & tmp) {
+    namespace fs = std::filesystem;
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    const std::string file = tmp + "/model.fitq";
+    const std::vector<float> a = { 1.0f, -2.0f, 3.5f }, b = { 4.0f, 5.0f, 6.0f };
+    const std::vector<uint8_t> u8(16*16, 130);
+    const std::vector<uint16_t> s16(16, 0x3C00);
+    std::vector<uint32_t> w(32, 0);
+
+    made_v1 m;
+    m.add("p", { { "kind", "packed" }, { "shape", { 16, 16 } }, { "code", "t4" }, { "unit", 0.5 }, { "L", 32 }, { "V", 4 },
+                 { "kS", 16 }, { "centre", 28.5 } }, { { "streams", bytes(w) }, { "s_row", bytes(s16) } });
+    m.add("u", { { "kind", "plain8" }, { "shape", { 16, 16 } } }, { { "u8", bytes(u8) }, { "s_row", bytes(s16) } });
+    m.add("x", { { "kind", "exact" }, { "shape", { 3 } }, { "dtype", "F32" } }, { { "data", bytes(a) } });
+    m.add("signs", { { "kind", "signs" }, { "shape", { 16 } } }, { { "bits", bytes(std::vector<uint32_t>{ 1u }) } });
+
+    // message of the error that open() plus one blob gives, "" if none
+    auto error = [&](const made_v1 & d, const std::string & name) {
+        d.write(file);
+        try {
+            llama_fitq_reader r;
+            r.open(file);
+            r.blob(name);
+        } catch (const std::exception & ex) {
+            return std::string(ex.what());
+        }
+        return std::string();
+    };
+    check(error(m, "p").empty() && error(m, "u").empty(), "v1 header: the good file loads");
+    auto refused = [&](const char * word, void (* edit)(made_v1 &), const char * name = "p") {
+        made_v1 d = m;
+        edit(d);
+        const std::string e = error(d, name);
+        check(e.find(word) != std::string::npos, std::string("v1 refusal: ") + word + " got: " + e);
+    };
+    refused("requires features",   [](made_v1 & d) { d.meta["required_features"] = { "fp32_scales" }; });
+    refused("meta.partial",        [](made_v1 & d) { d.meta["partial"] = { { "ends", true } }; });
+    refused("meta.trim",           [](made_v1 & d) { d.meta["trim"] = 1; });
+    refused("tile order",          [](made_v1 & d) { d.meta["tile_order"] = "input_major"; });
+    refused("tile order",          [](made_v1 & d) { d.tensors["p"]["tile_order"] = "input_major"; });
+    refused("activation blocks",   [](made_v1 & d) { d.meta["a8_block_size"] = 128; });
+    refused("activation route",    [](made_v1 & d) { d.meta["activation_route"] = "a16"; });
+    refused("unsupported snapshot",[](made_v1 & d) { d.meta["snapshot"] = "1.1"; });
+    refused("sharded",             [](made_v1 & d) { d.tensors["p"]["shard"] = 2; });
+    refused("sharded",             [](made_v1 & d) { d.meta["shards"] = { 1, 2 }; });
+    refused("block_float",         [](made_v1 & d) { d.tensors["x"]["block_float"] = { { "format", "fp8" } }; }, "p");
+    refused("row scales of type",  [](made_v1 & d) { d.tensors["p"]["s_row_dtype"] = "fp32"; });
+    refused("unsupported part",    [](made_v1 & d) { d.tensors["p"]["parts"]["bias"] = { 0, 4 }; });
+    refused("without output rotation", [](made_v1 & d) { d.tensors["p"]["parts"]["out_signs"] = { 0, 4 }; });
+    refused("sign_in without rotation", [](made_v1 & d) { d.tensors["u"]["sign_in"] = "signs"; }, "u");
+    refused("rotation without sign_in", [](made_v1 & d) { d.tensors["u"]["rot_in"] = 16; }, "u");
+    refused("with centre",         [](made_v1 & d) { d.tensors["p"]["centre"] = 28.0; });
+    refused("with kS",             [](made_v1 & d) { d.tensors["p"]["kS"] = 8; });
+    refused("with L",              [](made_v1 & d) { d.tensors["p"]["L"] = 24; });
+    refused("wrong size of",       [](made_v1 & d) { d.tensors["u"]["shape"] = { 65536, 65520 }; }, "u");
+
+    // digests: one per record over its parts in the order of their names
+    made_v1 h = m;
+    json digests = json::object();
+    for (const auto & item : h.tensors.items()) {
+        std::string all;
+        for (const auto & part : item.value()["parts"].items()) {
+            all += h.data.substr(part.value()[0].get<size_t>(), part.value()[1].get<size_t>());
+        }
+        digests[item.key()] = sha(all.data(), all.size());
+    }
+    h.meta["tensor_sha256"] = digests;
+    check(error(h, "p").empty() && error(h, "u").empty(), "v1 digests: the good file loads");
+    made_v1 flipped = h;
+    flipped.data[flipped.tensors["p"]["parts"]["streams"][0].get<size_t>() + 5] ^= 1;
+    check(error(flipped, "p").find("digest") != std::string::npos, "v1 digests: a flipped bit in the weights");
+    flipped = h;
+    flipped.data[flipped.tensors["x"]["parts"]["data"][0].get<size_t>()] ^= 1;
+    flipped.write(file);
+    bool threw = false;
+    try {
+        llama_safetensors_registry::load(std::filesystem::path(file));
+    } catch (const std::exception &) {
+        threw = true;
+    }
+    check(threw, "v1 digests: a flipped bit in an exact tensor");
+    made_v1 missing = h;
+    missing.meta["tensor_sha256"].erase("u");
+    check(error(missing, "p").find("none for this tensor") != std::string::npos, "v1 digests: one digest missing");
+
+    // weights_sha256: digest table and records, in the writers' canonical JSON
+    made_v1 v;
+    v.add("data", { { "kind", "exact" }, { "shape", { 3 } }, { "dtype", "F32" }, { "unit", 0.12019883841276169 } },
+          { { "data", bytes(a) } });
+    v.add("e", { { "kind", "exact" }, { "shape", { 3 } }, { "dtype", "F32" },
+                 { "unit", { 1e-05, 28.5, 100.0, 1e16, 0.0001, -2.5e-07, 1234567.0 } } }, { { "data", bytes(b) } });
+    const std::string da = sha(a.data(), 12), db = sha(b.data(), 12);
+    const std::string pre = "{\"tensor_sha256\":{\"data\":\"" + da + "\",\"e\":\"" + db + "\"},\"tensors\":" +
+        R"({"data":{"dtype":"F32","kind":"exact","parts":{"data":[0,12]},"shape":[3],"unit":0.12019883841276169},"e":{"dtype":"F32","kind":"exact","parts":{"data":[12,12]},"shape":[3],"unit":[1e-05,28.5,100.0,1e+16,0.0001,-2.5e-07,1234567.0]}})" + "}";
+    v.meta = { { "tensor_sha256", { { "data", da }, { "e", db } } }, { "weights_sha256", sha(pre.data(), pre.size()) } };
+    check(error(v, "data").find("has no blob form") != std::string::npos, "v1 weights_sha256: canonical form");
+    made_v1 edited = v;
+    edited.tensors["e"]["unit"][1] = 28.0;
+    check(error(edited, "data").find("weights_sha256") != std::string::npos, "v1 weights_sha256: an edited record");
+    // a vision record added later is not part of the digest
+    made_v1 eyes = v;
+    eyes.add("v", { { "kind", "exact" }, { "shape", { 3 } }, { "dtype", "F32" }, { "role", "vision" } }, { { "data", bytes(a) } });
+    eyes.meta["tensor_sha256"]["v"] = da;
+    check(error(eyes, "data").find("has no blob form") != std::string::npos, "v1 weights_sha256: added vision records");
+
+    // the file the user names loads, whatever else is in its folder
+    made_v1 other = m;
+    other.data.replace(other.tensors["x"]["parts"]["data"][0].get<size_t>(), 12, bytes(b));
+    other.write(tmp + "/other.fitq");
+    m.write(file);
+    std::ofstream(tmp + "/fitq_manifest.json") << "{}";
+    std::ofstream(tmp + "/model.safetensors") << "";
+    for (const auto & pick : { std::make_pair(std::string("model.fitq"), a), std::make_pair(std::string("other.fitq"), b) }) {
+        const llama_fitq_named_file named(tmp + "/" + pick.first);
+        const auto reg = llama_safetensors_registry::load(std::filesystem::path(tmp));
+        const auto * t = reg.find("x");
+        check(t != nullptr && reg.read(*t) == std::vector<uint8_t>((const uint8_t *) pick.second.data(),
+              (const uint8_t *) (pick.second.data() + 3)), "v1: named file " + pick.first);
+    }
+    check(llama_fitq_reader::find_v1(tmp).empty(), "v1: the name does not outlive its scope");
+    fs::remove_all(tmp);
+}
+
+// stand-ins of published files (real headers over sparse data): every record must pass the header rules
+static void check_headers(const std::string & dir) {
+    for (const auto & e : std::filesystem::directory_iterator(dir)) {
+        if (e.path().extension() != ".fitq") {
+            continue;
+        }
+        const std::string name = e.path().filename().string();
+        try {
+            llama_fitq_reader r;
+            r.open(e.path().string());
+            for (const auto & item : r.tensors().items()) {
+                const std::string kind = item.value().at("kind").get<std::string>();
+                if (kind != "exact" && kind != "signs") {
+                    r.blob_bytes(item.key());
+                }
+            }
+            check(true, name);
+            printf("ok      %s\n", name.c_str());
+        } catch (const std::exception & ex) {
+            printf("refused %s: %s\n", name.c_str(), ex.what());
+        }
+    }
+}
+
 // a GGUF with string / uint32 keys and tensors given as (type, ne0, ne1, bytes)
 static void write_gguf(const std::string & path, const std::vector<std::pair<std::string, std::string>> & kv,
                        const std::vector<std::array<int64_t, 4>> & tensors, const std::string & data = "", size_t cut = 0) {
@@ -653,6 +807,11 @@ static void check_gguf(const std::string & path) {
 }
 
 int main(int argc, char ** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--headers") {
+        check_headers(argv[2]);
+        printf("test-fitq: %d files pass\n", n_ok);
+        return 0;
+    }
     if (argc != 2) {
         fprintf(stderr, "usage: %s <vectors_dir>   (skipped)\n", argv[0]);
         return 0;
@@ -667,6 +826,7 @@ int main(int argc, char ** argv) {
         check_control(root + "/single", root + "/control_tmp");
         check_damage(root + "/single", root + "/damage_tmp");
         check_v1(root + "/v1_tmp");
+        check_v1_header(root + "/v1_head_tmp");
         check_gguf(root + "/form_tmp.gguf");
     } catch (const std::exception & ex) {
         printf("FAIL %s\n", ex.what());
