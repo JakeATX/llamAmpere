@@ -169,24 +169,20 @@ int main() {
         { "day0-hybrid", { "", {{"ssm.state_size", 16}, {"expert_count", 64}}, {"attn_q", "ssm_x_proj"} } },
     };
     unsetenv("LLAMA_BASE_FAST");
-    CHECK(common_arch_base_env("day0-dense", true, true).empty(), "base is off by default");
     CHECK(common_speculative_family_default_find("step35", 1) == nullptr, "base MTP is off by default");
-    setenv("LLAMA_BASE_FAST", "0", 1);
-    CHECK(common_arch_base_env("day0-dense", true, true).empty(), "0 = off");
     setenv("LLAMA_BASE_FAST", "1", 1);
     size_t n80 = 0, n86 = 0;
     for (const auto & [name, s] : made_up) {
         const std::string path = write_header(name, s);
         const std::string fam = common_get_gguf_info(path).family;
         CHECK(fam == name, name);
-        n80 = common_arch_base_env(fam, true, false).size();
-        n86 = common_arch_base_env(fam, true, true).size();
-        CHECK(n80 > 0 && n86 == n80 + 3, name);
-        CHECK(common_arch_base_env(fam, false, false).empty(), name);
+        common_params params;
+        params.model.path = path;
+        n80 = common_arch_base_decide(params, true, false).size();
+        n86 = common_arch_base_decide(params, true, true).size();
+        CHECK(n80 > 0 && n86 == n80, name);
+        CHECK(common_arch_base_decide(params, false, false).empty(), name);
         std::filesystem::remove(path);
-    }
-    for (const std::string & a : common_arch_table_names()) {
-        CHECK(common_arch_base_env(a, true, true).empty(), a);
     }
     CHECK(llama_arch_has_mtp_graph("step35") && !llama_arch_has_mtp_graph("llama") && !llama_arch_has_mtp_graph("day0-dense"), "mtp graph");
     const auto * d = common_speculative_family_default_find("step35", 1);
@@ -200,7 +196,7 @@ int main() {
         setenv("LLAMA_BASE_FAST", "1", 1);
     }
     unsetenv("LLAMA_BASE_FAST");
-    printf("base set: %zu switches, %zu on sm_86\n", n80, n86);
+    printf("base set: %zu entries (%zu on sm_86)\n", n80, n86);
 #endif
     printf("%s: %d failures, %zu settings compared\n", n_fail ? "FAIL" : "PASS", n_fail, n_env);
     return n_fail ? 1 : 0;

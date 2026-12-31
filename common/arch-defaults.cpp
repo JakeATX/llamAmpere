@@ -72,13 +72,13 @@ R"ARCHJSON(
     {"env": "GGML_CUDA_VGEMV_EXP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "GGML_CUDA_P35_AI65PF", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "GGML_CUDA_Q4_ATTN_OUT_PREP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_HC_FUSE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_HC_FUSE_EXT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_BUCKET_REMAP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_RELU_SQR_PREP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_SMQA_MERGE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_SMQA_SORT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
-    {"env": "GGML_CUDA_NANO_TOPK_SORT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_HC_FUSE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
+    {"env": "GGML_CUDA_NANO_HC_FUSE_EXT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
+    {"env": "GGML_CUDA_NANO_BUCKET_REMAP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
+    {"env": "GGML_CUDA_NANO_RELU_SQR_PREP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
+    {"env": "GGML_CUDA_NANO_SMQA_MERGE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
+    {"env": "GGML_CUDA_NANO_SMQA_SORT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
+    {"env": "GGML_CUDA_NANO_TOPK_SORT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape", "single_card": true, "no_tsplit": true},
     {"env": "GGML_CUDA_AI_FUSE_GLU", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "LLAMA_G15_FUSE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "LLAMA_KQ_POSMASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
@@ -1075,6 +1075,12 @@ struct common_runtime_caps {
     uint32_t    indexer_top_k       = 0;
     uint32_t    hc_streams          = 0;
     uint32_t    n_vocab             = 0;
+    uint32_t    n_expert            = 0;
+    uint32_t    n_swa               = 0;
+    uint32_t    head_k              = 0;
+    uint32_t    head_v              = 0;
+    bool        is_recurrent        = false; // <arch>.ssm.state_size
+    bool        is_latent           = false; // <arch>.moe_latent_size or expert_latent_length
     bool        has_compress_ratios = false;
     bool        has_gdp_r3          = false;
     bool        single_slot         = true;
@@ -1096,6 +1102,12 @@ static common_runtime_caps probe_runtime_caps(const common_params & params) {
         caps.indexer_top_k       = info.indexer_top_k;
         caps.hc_streams          = info.hc_streams;
         caps.n_vocab             = info.n_vocab;
+        caps.n_expert            = info.n_expert;
+        caps.n_swa               = info.n_swa;
+        caps.head_k              = info.head_k;
+        caps.head_v              = info.head_v;
+        caps.is_recurrent        = info.has_ssm_state;
+        caps.is_latent           = info.has_latent;
         caps.has_compress_ratios = info.has_compress_ratios;
         caps.has_gdp_r3          = (info.family == "nemochonk");
     }
@@ -1224,6 +1236,18 @@ static bool q4k_uniform_files(const common_params & params) {
     return verdict == 1;
 }
 
+// structure tags of an entry's "needs" / "not" lists, read from the file header
+static bool header_has_tag(const common_runtime_caps & caps, const std::string & tag) {
+    if (tag == "moe")          return caps.n_expert > 0;
+    if (tag == "window")       return caps.n_swa > 0;
+    if (tag == "recurrent")    return caps.is_recurrent;
+    if (tag == "latent")       return caps.is_latent;
+    if (tag == "sparse_index") return caps.indexer_top_k > 0;
+    if (tag == "d128")         return caps.head_k == 128 && caps.head_v == 128;
+    if (tag == "d256")         return caps.head_k == 256 && caps.head_v == 256;
+    GGML_ABORT("arch-defaults: unknown structure tag '%s'", tag.c_str());
+}
+
 static bool apply_env_entry_skipped(
         const json & e, const common_params & params, const common_runtime_caps & caps,
         uint32_t effective_ctx, std::string * reason_out = nullptr) {
@@ -1262,6 +1286,16 @@ static bool apply_env_entry_skipped(
     }
     if (e.value("q4k_uniform", false) && !q4k_uniform_files(params)) {
         return skip("Q4_K weights not uniform per 256 block (or no Q4_K)");
+    }
+    for (const auto & t : e.value("needs", std::vector<std::string>())) {
+        if (!header_has_tag(caps, t)) {
+            return skip(("needs structure: " + t).c_str());
+        }
+    }
+    for (const auto & t : e.value("not", std::vector<std::string>())) {
+        if (header_has_tag(caps, t)) {
+            return skip(("not on structure: " + t).c_str());
+        }
     }
     const uint32_t max_ctx = e.value("max_ctx", (uint32_t) 0);
     // LLAMA_NANO_DA_ANYCTX=1 (default off): the reserved-context bound does not apply to the paired draft-ahead trio on nemochonk
@@ -1313,17 +1347,60 @@ bool common_arch_base_enabled(const std::string & arch) {
     return env_explicitly_on("LLAMA_BASE_FAST") && common_arch_defaults_enabled() && !arch.empty() && !arch_row(arch);
 }
 
-std::vector<std::pair<std::string, std::string>> common_arch_base_env(const std::string & arch, bool all_ampere, bool all_sm86) {
-    std::vector<std::pair<std::string, std::string>> res;
-    if (!common_arch_base_enabled(arch) || !all_ampere || !arch_table().contains("base")) {
-        return res;
-    }
-    for (const auto & e : arch_table()["base"]) {
-        if (!e.value("sm86_only", false) || all_sm86) {
-            res.emplace_back(e["env"].get<std::string>(), e["value"].get<std::string>());
+// what the row says about a base entry ("" = nothing): a veto, a value of its own, or its own condition that keeps it off
+static std::string row_blocks_base(const json & row, const std::string & name, const common_params & params,
+        const common_runtime_caps & caps) {
+    for (const auto & v : row.value("veto", std::vector<std::string>())) {
+        if (v == name) {
+            return "vetoed by the row";
         }
     }
+    for (const auto & e : row["apply_env"]) {
+        if (e["env"].get<std::string>() == name) {
+            std::string why;
+            const uint32_t n_ctx = params.n_ctx > 0 ? (uint32_t) params.n_ctx : 0u;
+            return apply_env_entry_skipped(e, params, caps, n_ctx, &why) ? "row condition: " + why : "the row sets it";
+        }
+    }
+    if (row.contains("spec") && row["spec"].is_object() && row["spec"].contains("env")) {
+        for (const auto & e : row["spec"]["env"]) {
+            if (e["env"].get<std::string>() == name) {
+                return "set with the row's drafter only";
+            }
+        }
+    }
+    return "";
+}
+
+static std::vector<common_arch_base_entry> base_decide(const std::string & arch, const common_params & params,
+        const common_runtime_caps & caps) {
+    std::vector<common_arch_base_entry> res;
+    if (!common_arch_base_enabled(arch) || !caps.all_ampere || !arch_table().contains("base")) {
+        return res;
+    }
+    const json * row = arch_row(arch);
+    const uint32_t n_ctx = params.n_ctx > 0 ? (uint32_t) params.n_ctx : 0u;
+    for (const auto & e : arch_table()["base"]) {
+        common_arch_base_entry d;
+        d.env   = e["env"].get<std::string>();
+        d.value = apply_env_value(e, params);
+        if (row) {
+            d.blocked = row_blocks_base(*row, d.env, params, caps);
+        }
+        std::string why;
+        if (d.blocked.empty() && apply_env_entry_skipped(e, params, caps, n_ctx, &why)) {
+            d.blocked = why;
+        }
+        res.push_back(d);
+    }
     return res;
+}
+
+std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86) {
+    common_runtime_caps caps = probe_runtime_caps(params);
+    caps.all_cuda = caps.all_sm80_plus = caps.all_ampere = all_ampere;
+    caps.all_sm86 = all_ampere && all_sm86;
+    return base_decide(caps.arch, params, caps);
 }
 
 static void apply_capability_defaults(const common_params & params, const common_runtime_caps & caps) {
@@ -1478,10 +1555,10 @@ void common_arch_defaults_apply(const common_params & params) {
     if (!row) {
         // the base set: switches whose own guard decides by tensor type, shape and graph pattern (LLAMA_BASE_FAST=1)
         int n_base = 0;
-        for (const auto & [name, value] : common_arch_base_env(arch, caps.all_ampere, caps.all_sm86)) {
-            if (!getenv(name.c_str())) {
-                common_set_env(name.c_str(), value);
-                env_by_table().insert(name);
+        for (const auto & d : base_decide(arch, params, caps)) {
+            if (d.blocked.empty() && !getenv(d.env.c_str())) {
+                common_set_env(d.env.c_str(), d.value);
+                env_by_table().insert(d.env);
                 n_base++;
             }
         }

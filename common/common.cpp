@@ -1523,6 +1523,9 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     }
     info.arch = arch;
     info.family = common_arch_family_of_header(gguf_ctx.get(), arch);
+    info.has_ssm_state = gguf_find_key(gguf_ctx.get(), (arch + ".ssm.state_size").c_str()) >= 0;
+    info.has_latent    = gguf_find_key(gguf_ctx.get(), (arch + ".moe_latent_size").c_str()) >= 0 ||
+                         gguf_find_key(gguf_ctx.get(), (arch + ".expert_latent_length").c_str()) >= 0;
 
     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
     if (type_id < 0) {
