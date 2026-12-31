@@ -44,7 +44,7 @@ static float ue4m3_to_f32_host(uint8_t u) {
 
 static void fill_nvfp4(std::vector<uint8_t> & buf, int M, int K, uint32_t seed) {
     std::mt19937 rng(seed);
-    std::uniform_int_distribution<int> d_dist(24, 64); // realistic UE4M3 range (~0.008..0.5, tight spread ~2x)
+    std::uniform_int_distribution<int> d_dist(24, 64); // UE4M3 codes 24..64 span ~32x across rows (0.0078..0.25)
     std::uniform_int_distribution<int> q_dist(0, 255);
     const int nb = K / 64;
     buf.resize((size_t) M * nb * 36);
@@ -128,6 +128,291 @@ static __global__ void k_ref_gemm_g128_exact(
         acc = fmaf((float) s, sw[(int64_t) g * M + m] * sa[(int64_t) g * N + n], acc);
     }
     Y[(int64_t) n * M + m] = acc;
+}
+
+static __global__ void k_ref_gemm_g64_exact(
+        const int8_t * __restrict__ W, const float * __restrict__ sw,
+        const int8_t * __restrict__ X, const float * __restrict__ sa,
+        float * __restrict__ Y, int M, int N, int K) {
+    int m = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.y;
+    if (m >= M || n >= N) return;
+    const int n_grp = K >> 6;
+    const int8_t * wr = W + (int64_t) m * K;
+    const int8_t * xr = X + (int64_t) n * K;
+    float acc = 0.0f;
+    for (int g = 0; g < n_grp; ++g) {
+        int s = 0;
+        const int base = g * 64;
+        for (int k = 0; k < 64; ++k) {
+            s += (int) wr[base + k] * (int) xr[base + k];
+        }
+        acc = fmaf((float) s, sw[(int64_t) g * M + m] * sa[(int64_t) g * N + n], acc);
+    }
+    Y[(int64_t) n * M + m] = acc;
+}
+
+static bool test_unpack_cpu_oracle(int grp, int wceil) {
+    const int M = 16, K = 512;
+    const int nb = K / 64;
+    const int n_grp = K / grp;
+    const float s_t = -0.375f; // negative tensor scale
+    std::vector<uint8_t> h_w;
+    fill_nvfp4(h_w, M, K, 777 + grp * 17 + wceil);
+
+    // Inject edge cases into rows 0..3:
+    // Row 0: dominant + half-scale exactness (WCEIL=120 -> {0,10,20,30,40,60,80,120} and {0,5,10,15,20,30,40,60})
+    for (int b = 0; b < nb; ++b) {
+        uint8_t * bp = h_w.data() + b * 36;
+        bp[0] = 0x38; // d=1.0
+        bp[1] = 0x30; // d=0.5 (exact half)
+        bp[2] = 0x00; // zero sub-block
+        bp[3] = 0x7F; // NaN code -> mapped to 0
+        for (int j = 0; j < 8; ++j) {
+            bp[4 + j] = (uint8_t) (j | ((j + 8) << 4));
+        }
+    }
+    // Row 1: all-zero group
+    for (int b = 0; b < 2; ++b) {
+        memset(h_w.data() + ((size_t) 1 * nb + b) * 36, 0, 4);
+    }
+    // Row 2: subnormal scales 1..7 + 0xFF (sign bit masked -> 0x7F -> 0)
+    for (int b = 0; b < nb; ++b) {
+        uint8_t * bp = h_w.data() + ((size_t) 2 * nb + b) * 36;
+        bp[0] = (uint8_t) (1 + (b % 7));
+        bp[1] = 0xFF;
+        bp[2] = (uint8_t) ((b + 2) % 8);
+        bp[3] = 0x07;
+    }
+
+    // Independent CPU oracle
+    std::vector<int8_t> ref_i8((size_t) M * K, 0);
+    std::vector<float>  ref_sw((size_t) n_grp * M, 0.0f);
+    for (int m = 0; m < M; ++m) {
+        for (int g = 0; g < n_grp; ++g) {
+            const int blk0 = (g * grp) / 64;
+            const int nblk = grp / 64;
+            float d_max = 0.0f;
+            for (int bi = 0; bi < nblk; ++bi) {
+                const uint8_t * bp = h_w.data() + ((size_t) m * nb + blk0 + bi) * 36;
+                for (int s = 0; s < 4; ++s) {
+                    d_max = std::max(d_max, ue4m3_to_f32_host(bp[s]));
+                }
+            }
+            const bool ok = d_max > 0.0f;
+            const float step = (wceil == 120) ? (d_max * 0.1f) : (d_max * 12.0f * (1.0f / 127.0f));
+            ref_sw[(size_t) g * M + m] = ok ? (step * s_t) : 0.0f;
+            const float inv_s = ok ? (127.0f / (d_max * 12.0f)) : 0.0f;
+            for (int bi = 0; bi < nblk; ++bi) {
+                const uint8_t * bp = h_w.data() + ((size_t) m * nb + blk0 + bi) * 36;
+                for (int s = 0; s < 4; ++s) {
+                    const float d_j = ue4m3_to_f32_host(bp[s]);
+                    const float f = ok ? ((wceil == 120) ? (10.0f * (d_j / d_max)) : (d_j * inv_s)) : 0.0f;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t q = bp[4 + s * 8 + j];
+                        const int base = m * K + (blk0 + bi) * 64 + s * 16;
+                        ref_i8[base + j]     = (int8_t) std::lrintf(f * k_fp4[q & 0x0F]);
+                        ref_i8[base + 8 + j] = (int8_t) std::lrintf(f * k_fp4[q >> 4]);
+                    }
+                }
+            }
+        }
+    }
+
+    uint8_t * dw = nullptr; int8_t * dwi = nullptr; float * dsw = nullptr, * dst = nullptr;
+    CHECK(cudaMalloc(&dw, h_w.size()));
+    CHECK(cudaMalloc(&dwi, (size_t) M * K));
+    CHECK(cudaMalloc(&dsw, (size_t) n_grp * M * 4));
+    CHECK(cudaMalloc(&dst, 4));
+    CHECK(cudaMemcpy(dw, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dst, &s_t, 4, cudaMemcpyHostToDevice));
+    if (grp == 128) {
+        nvfp4_w8a8_pf::launch_unpack_g128_i8(dw, nb, dwi, dsw, M, K, dst, 0, wceil);
+    } else {
+        nvfp4_w8a8_pf::launch_unpack_g64_i8(dw, nb, dwi, dsw, M, K, dst, 0, wceil);
+    }
+    CHECK(cudaDeviceSynchronize());
+
+    std::vector<int8_t> got_i8((size_t) M * K);
+    std::vector<float>  got_sw((size_t) n_grp * M);
+    CHECK(cudaMemcpy(got_i8.data(), dwi, got_i8.size(), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(got_sw.data(), dsw, got_sw.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK(cudaFree(dw)); CHECK(cudaFree(dwi)); CHECK(cudaFree(dsw)); CHECK(cudaFree(dst));
+
+    int byte_diff = 0, byte_gt1 = 0, scale_diff = 0;
+    for (size_t i = 0; i < got_i8.size(); ++i) {
+        int d = abs((int) got_i8[i] - (int) ref_i8[i]);
+        if (d > 0) byte_diff++;
+        if (d > 1) byte_gt1++;
+    }
+    for (size_t i = 0; i < got_sw.size(); ++i) {
+        if (fabsf(got_sw[i] - ref_sw[i]) > 1e-6f * (1.0f + fabsf(ref_sw[i]))) scale_diff++;
+    }
+    // Check row 0 dominant/half-scale exactness when wceil==120
+    int exact_ok = 1;
+    if (wceil == 120) {
+        const int exp_dom[8]  = {0, 10, 20, 30, 40, 60, 80, 120};
+        const int exp_half[8] = {0,  5, 10, 15, 20, 30, 40,  60};
+        for (int j = 0; j < 8; ++j) {
+            if (got_i8[j] != exp_dom[j] || got_i8[8 + j] != -exp_dom[j]) exact_ok = 0;
+            if (got_i8[16 + j] != exp_half[j] || got_i8[24 + j] != -exp_half[j]) exact_ok = 0;
+            if (got_i8[32 + j] != 0 || got_i8[48 + j] != 0) exact_ok = 0;
+        }
+    }
+    const bool pass = (byte_gt1 == 0 && scale_diff == 0 && exact_ok == 1);
+    printf("TEST_UNPACK_ORACLE G%3d W%3d | byte_diff=%d(gt1=%d) scale_diff=%d exact120=%d (%s)\n",
+           grp, wceil, byte_diff, byte_gt1, scale_diff, exact_ok, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool test_g64_correctness(int M, int N, int K, int nsm, int wceil, bool use_scale_t, bool inject_nan) {
+    std::vector<uint8_t> h_w_nvfp4;
+    fill_nvfp4(h_w_nvfp4, M, K, 6400 + M + K + wceil);
+    float s_t = use_scale_t ? 0.375f : 1.0f;
+    std::vector<float> h_w_f32;
+    dequant_nvfp4_host(h_w_nvfp4, M, K, s_t, h_w_f32);
+
+    std::mt19937 rng(9900 + N + K);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> h_x((size_t) N * K);
+    for (int n = 0; n < N; ++n) {
+        if (n == 7 && N > 7) {
+            for (int k = 0; k < K; ++k) h_x[(size_t) n * K + k] = 0.0f;
+            continue;
+        }
+        for (int k = 0; k < K; ++k) {
+            float v = nd(rng);
+            if (k % 256 == 17) v *= 10.0f;
+            h_x[(size_t) n * K + k] = v;
+        }
+    }
+    // Inject NaN in group 0 of token 5 and Inf in group 3 of token 12 (tests group-local 16-lane vote!)
+    if (inject_nan && N > 12 && K >= 256) {
+        h_x[(size_t) 5 * K + 3] = NAN;
+        h_x[(size_t) 12 * K + 3 * 64 + 19] = INFINITY;
+    }
+
+    const int n_grp = K / 64;
+    uint8_t * dw = nullptr; int8_t * dwi = nullptr, * dxi = nullptr;
+    float * dsw = nullptr, * dsa = nullptr, * dx = nullptr, * dy = nullptr, * dy_ref = nullptr, * dwf = nullptr, * dst = nullptr;
+    CHECK(cudaMalloc(&dw, h_w_nvfp4.size()));
+    CHECK(cudaMalloc(&dwi, (size_t) M * K));
+    CHECK(cudaMalloc(&dxi, (size_t) N * K));
+    CHECK(cudaMalloc(&dsw, (size_t) n_grp * M * 4));
+    CHECK(cudaMalloc(&dsa, (size_t) n_grp * N * 4));
+    CHECK(cudaMalloc(&dx, h_x.size() * 4));
+    CHECK(cudaMalloc(&dy, (size_t) M * N * 4));
+    CHECK(cudaMalloc(&dy_ref, (size_t) M * N * 4));
+    CHECK(cudaMalloc(&dwf, h_w_f32.size() * 4));
+    if (use_scale_t) {
+        CHECK(cudaMalloc(&dst, 4));
+        CHECK(cudaMemcpy(dst, &s_t, 4, cudaMemcpyHostToDevice));
+    }
+    CHECK(cudaMemcpy(dw, h_w_nvfp4.data(), h_w_nvfp4.size(), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dwf, h_w_f32.data(), h_w_f32.size() * 4, cudaMemcpyHostToDevice));
+
+    nvfp4_w8a8_pf::launch_unpack_g64_i8(dw, K / 64, dwi, dsw, M, K, dst, 0, wceil);
+    nvfp4_w8a8_pf::launch_quant_act_g64_i8(dx, dxi, dsa, N, K, 0);
+    nvfp4_w8a8_pf::launch_gemm_g64_i8(dwi, dsw, dxi, dsa, dy, M, M, N, K, nsm, 0, 0);
+    CHECK(cudaDeviceSynchronize());
+
+    // Check group-local NaN isolation: group 1 of token 5 MUST remain finite!
+    bool nan_iso_ok = true;
+    if (inject_nan && N > 12 && K >= 256) {
+        std::vector<float> h_sa((size_t) n_grp * N);
+        CHECK(cudaMemcpy(h_sa.data(), dsa, h_sa.size() * 4, cudaMemcpyDeviceToHost));
+        if (!std::isnan(h_sa[0 * N + 5]) || !std::isfinite(h_sa[1 * N + 5])) nan_iso_ok = false;
+        if (!std::isnan(h_sa[3 * N + 12]) || !std::isfinite(h_sa[2 * N + 12])) nan_iso_ok = false;
+    }
+
+    dim3 g((M + 127) / 128, N);
+    k_ref_gemm_g64_exact<<<g, 128>>>(dwi, dsw, dxi, dsa, dy_ref, M, N, K);
+    CHECK(cudaDeviceSynchronize());
+    std::vector<float> h_y((size_t) M * N), h_ref((size_t) M * N);
+    CHECK(cudaMemcpy(h_y.data(), dy, h_y.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(h_ref.data(), dy_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost));
+
+    int mismatch = 0;
+    for (size_t i = 0; i < h_y.size(); ++i) {
+        if (std::isnan(h_ref[i])) {
+            if (!std::isnan(h_y[i])) mismatch++;
+        } else if (fabsf(h_y[i] - h_ref[i]) > 1e-5f * (1.0f + fabsf(h_ref[i]))) {
+            if (mismatch < 3) {
+                fprintf(stderr, "  G64 MISMATCH M=%d N=%d K=%d w=%d idx=%zu got=%.9g ref=%.9g\n", M, N, K, wceil, i, h_y[i], h_ref[i]);
+            }
+            mismatch++;
+        }
+    }
+
+    double rel = 0.0, cos_sim = 1.0;
+    if (!inject_nan) {
+        k_ref_gemm_f32<<<g, 128>>>(dwf, dx, dy_ref, M, N, K);
+        CHECK(cudaDeviceSynchronize());
+        CHECK(cudaMemcpy(h_ref.data(), dy_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost));
+        double num = 0.0, den = 0.0, dot = 0.0, ny = 0.0;
+        for (size_t i = 0; i < h_y.size(); ++i) {
+            double a = h_y[i], b = h_ref[i];
+            num += (a - b) * (a - b); den += b * b; dot += a * b; ny += a * a;
+        }
+        rel = sqrt(num / (den + 1e-30));
+        cos_sim = dot / sqrt((ny + 1e-30) * (den + 1e-30));
+    }
+
+    CHECK(cudaFree(dw)); CHECK(cudaFree(dwi)); CHECK(cudaFree(dxi));
+    CHECK(cudaFree(dsw)); CHECK(cudaFree(dsa)); CHECK(cudaFree(dx));
+    CHECK(cudaFree(dy)); CHECK(cudaFree(dy_ref)); CHECK(cudaFree(dwf));
+    if (dst) CHECK(cudaFree(dst));
+
+    const bool ok = (mismatch == 0 && nan_iso_ok && (inject_nan || (rel < 0.03 && cos_sim > 0.999)));
+    printf("TEST_G64 W%3d M=%4d N=%4d K=%5d st=%d nan=%d | mismatch=%d nan_iso=%d rel=%.4f cos=%.6f (%s)\n",
+           wceil, M, N, K, (int) use_scale_t, (int) inject_nan, mismatch, (int) nan_iso_ok, rel, cos_sim, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool test_g64_swiglu_kernel(int N, int K, bool write_f32) {
+    std::mt19937 rng(7001 + N + K);
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+    std::vector<float> hg((size_t) N * K), hu((size_t) N * K), hglu((size_t) N * K);
+    for (size_t i = 0; i < hg.size(); ++i) {
+        hg[i] = nd(rng);
+        hu[i] = nd(rng);
+        hglu[i] = (hg[i] / (1.0f + expf(-hg[i]))) * hu[i];
+    }
+    const int n_grp = K / 64;
+    float * dg = nullptr, * du = nullptr, * dglu = nullptr, * dsa = nullptr, * dsa_ref = nullptr;
+    int8_t * dxq = nullptr, * dxq_ref = nullptr;
+    CHECK(cudaMalloc(&dg, hg.size() * 4));
+    CHECK(cudaMalloc(&du, hu.size() * 4));
+    CHECK(cudaMalloc(&dglu, hglu.size() * 4));
+    CHECK(cudaMalloc(&dxq, hg.size()));
+    CHECK(cudaMalloc(&dxq_ref, hg.size()));
+    CHECK(cudaMalloc(&dsa, (size_t) n_grp * N * 4));
+    CHECK(cudaMalloc(&dsa_ref, (size_t) n_grp * N * 4));
+    CHECK(cudaMemcpy(dg, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(du, hu.data(), hu.size() * 4, cudaMemcpyHostToDevice));
+    nvfp4_w8a8_pf::launch_swiglu_quant_act_g64_i8(dg, du, write_f32 ? dglu : nullptr, dxq, dsa, N, K, 0);
+    if (write_f32) {
+        nvfp4_w8a8_pf::launch_quant_act_g64_i8(dglu, dxq_ref, dsa_ref, N, K, 0);
+    } else {
+        CHECK(cudaMemcpy(dglu, hglu.data(), hglu.size() * 4, cudaMemcpyHostToDevice));
+        nvfp4_w8a8_pf::launch_quant_act_g64_i8(dglu, dxq_ref, dsa_ref, N, K, 0);
+    }
+    CHECK(cudaDeviceSynchronize());
+    std::vector<int8_t> hq(hg.size()), hqr(hg.size());
+    std::vector<float> hs((size_t) n_grp * N), hsr((size_t) n_grp * N);
+    CHECK(cudaMemcpy(hq.data(), dxq, hq.size(), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(hqr.data(), dxq_ref, hqr.size(), cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(hs.data(), dsa, hs.size() * 4, cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(hsr.data(), dsa_ref, hsr.size() * 4, cudaMemcpyDeviceToHost));
+    int qd = 0, sd = 0;
+    for (size_t i = 0; i < hq.size(); ++i) if (abs((int) hq[i] - (int) hqr[i]) > 1) qd++;
+    for (size_t i = 0; i < hs.size(); ++i) if (fabsf(hs[i] - hsr[i]) > 1e-5f * (1.0f + fabsf(hsr[i]))) sd++;
+    CHECK(cudaFree(dg)); CHECK(cudaFree(du)); CHECK(cudaFree(dglu));
+    CHECK(cudaFree(dxq)); CHECK(cudaFree(dxq_ref)); CHECK(cudaFree(dsa)); CHECK(cudaFree(dsa_ref));
+    printf("TEST_SWIGLU_G64 N=%4d K=%5d write_f32=%d | q_diff=%d s_diff=%d (%s)\n",
+           N, K, (int) write_f32, qd, sd, (qd == 0 && sd == 0) ? "PASS" : "FAIL");
+    return qd == 0 && sd == 0;
 }
 
 static bool test_per_row_correctness(int M, int N, int K, int cfg, bool use_scale_t) {
@@ -440,6 +725,34 @@ static bool test_can_run_guards(int cc) {
         return true;
     };
 
+    auto check_named = [&](int M, int N, int K, const char * name, int test_cc, bool expect) -> bool {
+        ggml_tensor src0 = {}, src1 = {}, dst = {};
+        src0.type = GGML_TYPE_NVFP4;
+        src0.ne[0] = K; src0.ne[1] = M; src0.ne[2] = 1; src0.ne[3] = 1;
+        src0.nb[0] = 36; src0.nb[1] = (size_t) (K / 64) * 36;
+        src0.nb[2] = src0.nb[1] * M; src0.nb[3] = src0.nb[2];
+        if (name) { strncpy(src0.name, name, GGML_MAX_NAME - 1); }
+
+        src1.type = GGML_TYPE_F32;
+        src1.ne[0] = K; src1.ne[1] = N; src1.ne[2] = 1; src1.ne[3] = 1;
+        src1.nb[0] = 4; src1.nb[1] = (size_t) K * 4;
+        src1.nb[2] = src1.nb[1] * N; src1.nb[3] = src1.nb[2];
+
+        dst.type = GGML_TYPE_F32;
+        dst.op = GGML_OP_MUL_MAT;
+        dst.ne[0] = M; dst.ne[1] = N; dst.ne[2] = 1; dst.ne[3] = 1;
+        dst.nb[0] = 4; dst.nb[1] = (size_t) M * 4;
+        dst.nb[2] = dst.nb[1] * N; dst.nb[3] = dst.nb[2];
+
+        bool got = ggml_cuda_nvfp4_w8a8_pf_can_run(&src0, &src1, &dst, test_cc);
+        if (got != expect) {
+            fprintf(stderr, "  CAN_RUN FAIL M=%d N=%d K=%d name=%s cc=%d got=%d expect=%d\n",
+                    M, N, K, name ? name : "", test_cc, (int) got, (int) expect);
+            return false;
+        }
+        return true;
+    };
+
     bool ok = true;
     ok &= check_case(256, 255, 1024, false); // below default MIN_N=256
     ok &= check_case(256, 256, 1024, true);  // exact boundary
@@ -447,6 +760,11 @@ static bool test_can_run_guards(int cc) {
     ok &= check_case(256, 256,  192, false); // K % 128 != 0 MUST be refused in default GRP=128
     ok &= check_case(256, 256,   64, false); // K < 128 MUST be refused in default GRP=128
     ok &= check_case(256, 256,  128, true);
+    // Output head exclusion (default HEAD=0) & tested arch scoping (sm_80/86/89 only)
+    ok &= check_named(202048, 512, 6656, "", cc, false);
+    ok &= check_named(32000,  512, 6656, "output.weight", cc, false);
+    ok &= check_named(256, 256, 1024, "", 900,  false); // Hopper excluded
+    ok &= check_named(256, 256, 1024, "", 1200, false); // Blackwell excluded
     printf("TEST_CAN_RUN_GUARDS: %s\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -1028,7 +1346,13 @@ int main(int argc, char ** argv) {
 
     bool ok = true;
 
-    // 1) Group-128 (default) kernel tests
+    // 0) Independent CPU unpack oracle for G128 & G64 at WCEIL=120 & 127
+    ok &= test_unpack_cpu_oracle(128, 120);
+    ok &= test_unpack_cpu_oracle(128, 127);
+    ok &= test_unpack_cpu_oracle(64,  120);
+    ok &= test_unpack_cpu_oracle(64,  127);
+
+    // 1) Group-128 kernel tests
     ok &= test_g128_correctness(137, 255,  128, prop.multiProcessorCount, false, false);
     ok &= test_g128_correctness(137, 256,  128, prop.multiProcessorCount, true,  false);
     ok &= test_g128_correctness(257, 300,  512, prop.multiProcessorCount, true,  false);
@@ -1038,6 +1362,18 @@ int main(int argc, char ** argv) {
     ok &= test_g128_swiglu_kernel(256, 1024, true);
     ok &= test_g128_swiglu_kernel(256, 1024, false);
     ok &= test_g128_swiglu_kernel(300, 2048, true);
+
+    // 1b) Group-64 kernel tests (incl. K=64/192, tails, group-local NaN isolation, WCEIL=120 & 127)
+    ok &= test_g64_correctness(137, 255,    64, prop.multiProcessorCount, 120, false, false);
+    ok &= test_g64_correctness(137, 256,   128, prop.multiProcessorCount, 120, true,  false);
+    ok &= test_g64_correctness(257, 300,   192, prop.multiProcessorCount, 120, true,  false);
+    ok &= test_g64_correctness(256, 256,   512, prop.multiProcessorCount, 127, true,  false);
+    ok &= test_g64_correctness(256, 256,  1024, prop.multiProcessorCount, 120, false, true); // group-local NaN/Inf isolation
+    ok &= test_g64_correctness(257, 513,  6656, prop.multiProcessorCount, 120, true,  false);
+    ok &= test_g64_correctness(256, 256, 19968, prop.multiProcessorCount, 120, false, false);
+    ok &= test_g64_swiglu_kernel(256, 1024, true);
+    ok &= test_g64_swiglu_kernel(256, 1024, false);
+    ok &= test_g64_swiglu_kernel(300, 2048, true);
 
     // 2) Per-row (opt-in GRP=0) kernel tests
     for (int cfg : {1, 2, 3, 4, 5, 6, 7}) {
