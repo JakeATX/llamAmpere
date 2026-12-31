@@ -1,5 +1,5 @@
-// Reader of FITQ 2.0 folders (safetensors + fitq_manifest.json): validates the manifest and its
-// digests and turns tensor records into the FITQ blobs of ggml/src/ggml-fitq.h.
+// Reader of FITQ 2.0 folders (safetensors + fitq_manifest.json) and of FITQ 1.0 single files
+// (*.fitq): validates the manifest (2.0: and its digests; 1.0 files carry none) and turns tensor records into the FITQ blobs of ggml/src/ggml-fitq.h.
 // All functions throw std::runtime_error with a message that names the problem.
 #pragma once
 
@@ -18,17 +18,29 @@ struct llama_fitq_part {
     uint64_t size   = 0;
 };
 
+// "" when the GGUF file at path holds no FITQ data in a form this build knows about, else a message
+// that names the form and says which forms load. Reads the header only (and four bytes of a tensor).
+std::string llama_fitq_gguf_form(const char * path);
+
 struct llama_fitq_reader {
     std::string dir;
     nlohmann::json manifest;
+    int version  = 2;   // 1 = a single .fitq file
     int a8_block = 128; // 0 = whole vector
     std::vector<std::string> shard_files;
     std::vector<std::map<std::string, llama_fitq_part>> shard_parts;
 
+    // a 2.0 folder, a .fitq file, or a folder that holds exactly one .fitq file and no manifest
     void open(const std::string & path);
+    // the .fitq file that open(path) would read, "" when path is not a 1.0 model
+    static std::string find_v1(const std::string & path);
 
     const nlohmann::json & tensors() const { return manifest.at("tensors"); }
     const nlohmann::json & record(const std::string & name) const;
+
+  private:
+    void open_v1(const std::string & file);
+  public:
 
     // bytes of every part of a record; the record's digest is checked
     std::map<std::string, std::vector<uint8_t>> parts(const std::string & name) const;

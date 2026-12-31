@@ -445,9 +445,22 @@ void llama_lsa_warn_missing_map_once() {
                    __func__, cfg.missing_map.c_str());
 }
 
-const llama_lsa_config & llama_lsa_cfg() {
-    static const llama_lsa_config cfg = llama_lsa_cfg_from_env();
+static llama_lsa_config & llama_lsa_cfg_mutable() {
+    static llama_lsa_config cfg = llama_lsa_cfg_from_env();
     return cfg;
+}
+
+const llama_lsa_config & llama_lsa_cfg() {
+    return llama_lsa_cfg_mutable();
+}
+
+void llama_lsa_drop_map() {
+    llama_lsa_config & c = llama_lsa_cfg_mutable();
+    c.mode = llama_lsa_config::OFF;
+    c.adapt = false;
+    c.j3 = c.j3_auto = c.j3_lead = c.j3_xlayer = false;
+    c.multi = c.multi_batch = false;
+    c.multi_reuse = 0;
 }
 
 static std::string llama_lsa_describe_cfg(const llama_lsa_config & c) {

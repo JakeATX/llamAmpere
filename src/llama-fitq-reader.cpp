@@ -2,10 +2,12 @@
 
 #include "llama-sha256.h"
 #include "ggml-fitq.h"
+#include "ggml.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <stdexcept>
@@ -85,7 +87,121 @@ bool pow2(int64_t x) {
 
 } // namespace
 
+std::string llama_fitq_reader::find_v1(const std::string & path) {
+    namespace fs = std::filesystem;
+    const fs::path p = fs::u8path(path);
+    std::error_code ec;
+    if (fs::is_regular_file(p, ec)) {
+        return p.extension() == ".fitq" ? path : std::string();
+    }
+    if (!fs::is_directory(p, ec) || fs::is_regular_file(p / "fitq_manifest.json", ec)) {
+        return {};
+    }
+    std::vector<std::string> found;
+    for (const auto & e : fs::directory_iterator(p, ec)) {
+        const auto ext = e.path().extension();
+        if (ext == ".safetensors") {
+            return {};
+        }
+        if (ext == ".fitq" && e.is_regular_file(ec)) {
+            found.push_back(e.path().u8string());
+        }
+    }
+    if (found.size() > 1) {
+        fail("the folder holds several .fitq files, give one of them as the model");
+    }
+    return found.empty() ? std::string() : found[0];
+}
+
+// 1.0 container: "FITQ", u32 1, u64 header bytes, JSON header, payload. The header is turned into the
+// form of a 2.0 manifest so that one converter serves both.
+void llama_fitq_reader::open_v1(const std::string & file) {
+    const uint64_t size = file_size(file);
+    if (size < 16) {
+        fail(file + " is too short");
+    }
+    const auto head = read_at(file, 0, 16);
+    uint32_t ver;
+    uint64_t len;
+    std::memcpy(&ver, head.data() + 4, 4);
+    std::memcpy(&len, head.data() + 8, 8);
+    if (std::memcmp(head.data(), "FITQ", 4) != 0 || ver != 1) {
+        fail(file + " is not a FITQ 1.0 file");
+    }
+    if (len == 0 || len > size - 16 || len > (1u << 30)) {
+        fail(file + ": bad header length");
+    }
+    const auto raw = read_at(file, 16, len);
+    const json root = parse_bounded(raw.begin(), raw.end());
+    const uint64_t begin = 16 + len, payload = size - begin;
+
+    version  = 1;
+    a8_block = 0; // the whole vector shares one activation scale
+    json records = json::object();
+    std::map<std::string, llama_fitq_part> parts;
+    for (const auto & item : root.at("tensors").items()) {
+        const std::string & name = item.key();
+        json r = item.value();
+        const std::string kind = r.at("kind").get<std::string>();
+        if (kind != "packed" && kind != "plain8" && kind != "int8row" && kind != "packedrow" && kind != "exact" && kind != "signs") {
+            fail(name + ": unknown storage kind '" + kind + "'");
+        }
+        if (kind == "packed" || kind == "packedrow") {
+            const std::string code = r.at("code").get<std::string>();
+            if (code.empty() || code[0] != 't' || ggml_fitq_code_by_name(code.c_str()) < 0) {
+                fail(name + ": unsupported 1.0 code '" + code + "'");
+            }
+        }
+        if (kind == "packed" || kind == "plain8") {
+            r["rot_in"]  = r.value("rot_in", 1);
+            r["rot_out"] = r.value("rot_out", 1);
+            if (!r.contains("sign_in")) {
+                r["sign_in"] = nullptr;
+            }
+        }
+        json names = json::object();
+        for (const auto & pi : r.at("parts").items()) {
+            const auto a = pi.value().get<std::vector<uint64_t>>();
+            if (a.size() != 2 || a[0] > payload || a[1] > payload - a[0]) {
+                fail(name + ": part " + pi.key() + " is outside the file (incomplete download?)");
+            }
+            llama_fitq_part part;
+            const std::string & what = pi.key();
+            part.dtype  = what == "streams" ? (kind == "exact" ? "U8" : "U32") :
+                          what == "bits" || what == "out_signs" ? "U32" :
+                          what == "s_row" || what == "scale" ? "F16" :
+                          what == "data" ? r.at("dtype").get<std::string>() : "U8";
+            const size_t ts = dtype_size(part.dtype);
+            if (a[1] % ts) {
+                fail(name + ": part " + what + " has a partial element");
+            }
+            part.shape  = { (int64_t) (a[1]/ts) };
+            part.offset = begin + a[0];
+            part.size   = a[1];
+            const std::string key = name + "\n" + what;
+            names[what] = key;
+            parts.emplace(key, std::move(part));
+        }
+        if (kind == "signs" && !r.contains("n")) {
+            r["n"] = r.at("shape").get<std::vector<int64_t>>().at(0);
+        }
+        r["parts"] = std::move(names);
+        r["shard"] = 0;
+        records[name] = std::move(r);
+    }
+    manifest = { { "format", "FITQ" }, { "version", 1 }, { "tensors", std::move(records) },
+                 { "meta", { { "tensor_sha256", json::object() } } } };
+    shard_files = { file };
+    shard_parts = { std::move(parts) };
+}
+
 void llama_fitq_reader::open(const std::string & path) {
+    const std::string v1 = find_v1(path);
+    if (!v1.empty()) {
+        dir = std::filesystem::u8path(v1).parent_path().u8string();
+        open_v1(v1);
+        return;
+    }
     dir = path;
     const uint64_t n = file_size(dir + "/fitq_manifest.json");
     if (n > (1u << 30)) {
@@ -231,7 +347,7 @@ void llama_fitq_reader::open(const std::string & path) {
         }
         if (kind == "packed" || kind == "packedrow") {
             const std::string code = item.value().at("code").get<std::string>();
-            if (ggml_fitq_code_by_name(code.c_str()) < 0) {
+            if (code.rfind("fq", 0) != 0 || ggml_fitq_code_by_name(code.c_str()) < 0) {
                 fail(item.key() + ": unsupported code '" + code + "'");
             }
         }
@@ -275,7 +391,7 @@ std::map<std::string, std::vector<uint8_t>> llama_fitq_reader::parts(const std::
         hash.update(data.data(), data.size());
         out.emplace(item.first, std::move(data));
     }
-    if (hex(hash.finish()) != manifest.at("meta").at("tensor_sha256").at(name).get<std::string>()) {
+    if (version != 1 && hex(hash.finish()) != manifest.at("meta").at("tensor_sha256").at(name).get<std::string>()) {
         fail(name + ": data does not match its digest (corrupt file)");
     }
     return out;
@@ -441,6 +557,36 @@ std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
     const auto [k, code, rot_in, rot_out, linear, N, K, unit] = read_info(*this, name);
 
     auto p = parts(name);
+    if (version == 1 && linear) {
+        // 1.0 keeps its tiles in [N/16][K/16] order and its row scales in FP16
+        std::vector<uint8_t> & s = p.at("s_row");
+        if (s.size() != (size_t) N*2) {
+            fail(name + ": wrong size of s_row");
+        }
+        std::vector<uint8_t> f((size_t) N*4);
+        for (uint32_t i = 0; i < N; i++) {
+            uint16_t h16;
+            std::memcpy(&h16, s.data() + (size_t) i*2, 2);
+            const float v = ggml_fitq_f16(h16);
+            std::memcpy(f.data() + (size_t) i*4, &v, 4);
+        }
+        s = std::move(f);
+        if (k == GGML_FITQ_PACKED) {
+            std::vector<uint8_t> & src = p.at("streams");
+            const size_t tile = (size_t) ggml_fitq_code_get(code)->W*4;
+            const size_t nt = N/16, kt = K/16;
+            if (N % 16 || K % 16 || src.size() != nt*kt*tile) {
+                fail(name + ": wrong size of weights");
+            }
+            std::vector<uint8_t> dst(src.size());
+            for (size_t i = 0; i < nt; i++) {
+                for (size_t j = 0; j < kt; j++) {
+                    std::memcpy(dst.data() + (j*nt + i)*tile, src.data() + (i*kt + j)*tile, tile);
+                }
+            }
+            src = std::move(dst);
+        }
+    }
     std::vector<uint8_t> sign_in;
     if (linear && rot_in > 1) {
         const std::string s = r.at("sign_in").get<std::string>();
@@ -629,4 +775,145 @@ std::vector<float> llama_fitq_reader::block_float(const std::string & name, int6
         }
     }
     return out;
+}
+
+std::string llama_fitq_gguf_form(const char * path) {
+    FILE * f = path ? ggml_fopen(path, "rb") : nullptr;
+    if (!f) {
+        return {};
+    }
+    struct closer { FILE * f; ~closer() { fclose(f); } } close { f };
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(std::filesystem::u8path(path), ec);
+    if (ec) {
+        return {};
+    }
+    uint64_t pos = 0;
+    auto rd = [&](void * dst, uint64_t n) {
+        if (n > size - pos || fread(dst, 1, n, f) != n) {
+            return false;
+        }
+        pos += n;
+        return true;
+    };
+    auto skip = [&](uint64_t n) {
+        if (n > size - pos) {
+            return false;
+        }
+        pos += n;
+        for (; n > 0; n -= n < (1u << 30) ? n : (1u << 30)) {
+            if (fseek(f, (long) (n < (1u << 30) ? n : (1u << 30)), SEEK_CUR) != 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto str = [&](std::string & out) {
+        uint64_t n = 0;
+        if (!rd(&n, 8) || n > size - pos) {
+            return false;
+        }
+        if (n > 256) { // nothing looked for here is longer
+            out.clear();
+            return skip(n);
+        }
+        out.resize((size_t) n);
+        return n == 0 || rd(&out[0], n);
+    };
+    static const uint64_t scalar[13] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 };
+
+    char magic[4];
+    uint32_t ver = 0;
+    uint64_t n_tensors = 0, n_kv = 0, align = 32;
+    if (!rd(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 || !rd(&ver, 4) || ver < 2 || ver > 3 ||
+            !rd(&n_tensors, 8) || !rd(&n_kv, 8) || n_tensors > (1u << 24) || n_kv > (1u << 24)) {
+        return {};
+    }
+    std::string mark;
+    const std::string load = ". What loads: a FITQ 2.0 safetensors folder (with fitq_manifest.json) or a FITQ 1.0 .fitq file";
+    for (uint64_t i = 0; i < n_kv; i++) {
+        std::string key, val;
+        uint32_t t = 0;
+        if (!str(key) || !rd(&t, 4)) {
+            return mark;
+        }
+        if (key.rfind("snap.fitq", 0) == 0) {
+            mark = "this GGUF file holds a FITQ 2 container (snap.fitq2 metadata) under tensor type ids that mean other things here; it is not read" + load;
+        } else if (key.rfind("vx.fitq.", 0) == 0) {
+            mark = "this GGUF file holds FITQ 1.0 records under private tensor type ids (vx.fitq metadata). Its header does not give "
+                   "the layout of the row scales, the weight unit, the rotation or the activation scale, so it is not read" + load;
+        }
+        if (t == 8) {
+            if (!str(val)) {
+                return mark;
+            }
+            if (key.size() > 13 && key.compare(key.size() - 13, 13, ".quant.format") == 0 && val.rfind("fitq", 0) == 0) {
+                mark = "this GGUF file holds FITQ data in I8 tensors (format '" + val + "'); it is not read" + load;
+            }
+        } else if (t == 9) {
+            uint32_t at = 0;
+            uint64_t n = 0;
+            if (!rd(&at, 4) || !rd(&n, 8)) {
+                return mark;
+            }
+            if (at == 8) {
+                for (uint64_t j = 0; j < n; j++) {
+                    uint64_t l = 0;
+                    if (!rd(&l, 8) || !skip(l)) {
+                        return mark;
+                    }
+                }
+            } else if (at > 12 || !scalar[at] || n > size || !skip(n*scalar[at])) {
+                return mark;
+            }
+        } else if (key == "general.alignment" && t == 4) {
+            uint32_t a = 0;
+            if (!rd(&a, 4)) {
+                return mark;
+            }
+            align = a ? a : 32;
+        } else if (t > 12 || !scalar[t] || !skip(scalar[t])) {
+            return mark;
+        }
+    }
+    if (!mark.empty()) {
+        return mark;
+    }
+
+    // no metadata mark: look at the tensors
+    struct info { std::string name; int64_t ne[4]; uint32_t type; uint64_t off; };
+    std::vector<info> list;
+    for (uint64_t i = 0; i < n_tensors; i++) {
+        info t = { {}, { 1, 1, 1, 1 }, 0, 0 };
+        uint32_t nd = 0;
+        if (!str(t.name) || !rd(&nd, 4) || nd > 4 || !rd(t.ne, 8*nd) || !rd(&t.type, 4) || !rd(&t.off, 8)) {
+            return {};
+        }
+        list.push_back(std::move(t));
+    }
+    const uint64_t data = (pos + align - 1)/align*align;
+    for (size_t i = 0; i < list.size(); i++) {
+        const info & t = list[i];
+        if (t.type == GGML_TYPE_I8 && t.ne[1] == 1 && t.ne[0] >= 4 && data < size && t.off <= size - data - 4) {
+            char m[4];
+            if (fseek(f, 0, SEEK_SET) == 0) {
+                pos = 0;
+                if (skip(data + t.off) && rd(m, 4) && (std::memcmp(m, "FTQ2", 4) == 0 || std::memcmp(m, "FTQG", 4) == 0)) {
+                    return "this GGUF file holds " + std::string(m, 4) + " (FITQ 2) records in I8 tensors; it is not read" + load;
+                }
+            }
+        }
+        // ids 61 and 62 with far more data than the types of this build have: another publisher's layout
+        if ((t.type == 61 || t.type == 62) && i + 1 < list.size() && list[i + 1].off > t.off) {
+            const int64_t blk = ggml_blck_size((ggml_type) t.type);
+            const bool fits = t.ne[0] > 0 && t.ne[0] % blk == 0;
+            const uint64_t ours = fits ? ggml_row_size((ggml_type) t.type, t.ne[0])*(uint64_t) (t.ne[1]*t.ne[2]*t.ne[3]) : 0;
+            if (list[i + 1].off - t.off >= ours + align) {
+                return "tensor '" + t.name + "' of this GGUF file has type id " + std::to_string(t.type) + " with " +
+                       std::to_string(list[i + 1].off - t.off) + " bytes, which is not this build's type of that id (some publishers "
+                       "use ids 61 and 62 for FITQ 1.0 records) and the header does not describe the layout; it is not read" + load;
+            }
+        }
+    }
+    return {};
 }

@@ -1728,6 +1728,12 @@ llama_safetensors_registry llama_safetensors_registry::load(
     llama_safetensors_registry result;
     result.io_mode_ = io_mode;
 
+    // a FITQ 1.0 single file holds every tensor itself
+    if (!llama_fitq_reader::find_v1(llama_safetensors_u8str(model_dir)).empty()) {
+        result.index_fitq(model_dir);
+        return result;
+    }
+
     std::filesystem::path base_dir = model_dir;
     std::map<std::string, std::string> expected_shards;
     std::set<std::string>              shard_names;
@@ -1842,6 +1848,14 @@ llama_safetensors_registry llama_safetensors_registry::load(
 void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_dir) {
     auto reader = std::make_shared<llama_fitq_reader>();
     reader->open(llama_safetensors_u8str(model_dir));
+    const bool v1 = reader->version == 1;
+    const size_t v1_shard = shards_.size();
+    if (v1) {
+        llama_safetensors_shard shard;
+        shard.path      = llama_safetensors_u8path(reader->shard_files.at(0));
+        shard.file_size = std::filesystem::file_size(shard.path);
+        shards_.push_back(std::move(shard));
+    }
 
     std::vector<llama_safetensors_tensor>   tensors;
     std::unordered_map<std::string, size_t> index;
@@ -1853,7 +1867,25 @@ void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_
             continue;
         }
         llama_safetensors_tensor t;
-        if (kind == "exact" && !record.contains("block_float")) {
+        if (v1 && kind == "exact") {
+            const llama_fitq_part & part = reader->shard_parts.at(0).at(record.at("parts").at("data").get<std::string>());
+            const auto [dtype, bits] = parse_dtype(part.dtype);
+            t.dtype  = dtype;
+            t.shape  = record.at("shape").get<std::vector<uint64_t>>();
+            t.shard  = (uint32_t) v1_shard;
+            t.offset = part.offset;
+            t.size   = part.size;
+            uint64_t n = 1;
+            for (uint64_t d : t.shape) {
+                if (d && n > part.size/d) {
+                    throw std::runtime_error("FITQ: " + name + ": shape does not match the data size");
+                }
+                n *= d;
+            }
+            if (n*(bits/8) != part.size) {
+                throw std::runtime_error("FITQ: " + name + ": shape does not match the data size");
+            }
+        } else if (kind == "exact" && !record.contains("block_float")) {
             const std::string part = record.at("parts").at("data").get<std::string>();
             const llama_safetensors_tensor * source = find(part);
             if (!source) {
@@ -1893,6 +1925,9 @@ void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_
     tensors_      = std::move(tensors);
     tensor_index_ = std::move(index);
     fitq_         = std::move(reader);
+    if (v1) {
+        open_files(io_mode_);
+    }
 }
 
 void llama_safetensors_registry::add_from(

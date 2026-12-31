@@ -305,6 +305,8 @@ llama_lsa_config llama_lsa_cfg_from_env();
 
 // parsed once from the environment
 const llama_lsa_config & llama_lsa_cfg();
+// turns LSA off for the whole process (a preset's map that does not fit the loaded model)
+void llama_lsa_drop_map();
 
 // Config-level guard for LLAMA_LSA_R2_FUSED: nullptr if active, else reason string for the one-shot inactive log line.
 const char * llama_lsa_r2_inactive_reason(const llama_lsa_config & c, int n_seq_max, bool one_seq);
