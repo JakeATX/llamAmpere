@@ -168,8 +168,10 @@ static bool test_unpack_cpu_oracle(int grp, int wceil) {
         bp[1] = 0x30; // d=0.5 (exact half)
         bp[2] = 0x00; // zero sub-block
         bp[3] = 0x7F; // NaN code -> mapped to 0
-        for (int j = 0; j < 8; ++j) {
-            bp[4 + j] = (uint8_t) (j | ((j + 8) << 4));
+        for (int s = 0; s < 4; ++s) {
+            for (int j = 0; j < 8; ++j) {
+                bp[4 + s * 8 + j] = (uint8_t) (j | ((j + 8) << 4));
+            }
         }
     }
     // Row 1: all-zero group
@@ -756,10 +758,11 @@ static bool test_can_run_guards(int cc) {
     bool ok = true;
     ok &= check_case(256, 255, 1024, false); // below default MIN_N=256
     ok &= check_case(256, 256, 1024, true);  // exact boundary
-    ok &= check_case(256, 256, 1088, false); // K % 128 != 0 MUST be refused in default GRP=128
-    ok &= check_case(256, 256,  192, false); // K % 128 != 0 MUST be refused in default GRP=128
-    ok &= check_case(256, 256,   64, false); // K < 128 MUST be refused in default GRP=128
+    ok &= check_case(256, 256, 1088, true);  // K % 64 == 0 allowed in default GRP=64
+    ok &= check_case(256, 256,  192, true);  // K % 64 == 0 allowed in default GRP=64
+    ok &= check_case(256, 256,   64, true);  // K == 64 allowed in default GRP=64
     ok &= check_case(256, 256,  128, true);
+    ok &= check_case(256, 256,   32, false); // K < 64 refused
     // Output head exclusion (default HEAD=0) & tested arch scoping (sm_80/86/89 only)
     ok &= check_named(202048, 512, 6656, "", cc, false);
     ok &= check_named(32000,  512, 6656, "output.weight", cc, false);
@@ -802,10 +805,10 @@ static bool test_swiglu_fusion_graph(ggml_backend_t be, int nsm) {
     }
     std::vector<float> h_sentinel(h_gate.size(), -999.0f);
 
-    // Independent Group-128 reference from host SwiGLU output (does NOT depend on the graph under test).
+    // Independent Group-64/WCEIL=120 reference from host SwiGLU output (matches default GRP=64).
     std::vector<float> mm_ref((size_t) M * N);
     {
-        const int n_grp = K / 128;
+        const int n_grp = K / 64;
         uint8_t * dw = nullptr;
         int8_t  * dwi = nullptr, * dxi = nullptr;
         float   * dsw = nullptr, * dsa = nullptr, * dx = nullptr, * dy = nullptr;
@@ -818,9 +821,9 @@ static bool test_swiglu_fusion_graph(ggml_backend_t be, int nsm) {
         CHECK(cudaMalloc(&dy, mm_ref.size() * 4));
         CHECK(cudaMemcpy(dw, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
         CHECK(cudaMemcpy(dx, h_glu_ref.data(), h_glu_ref.size() * 4, cudaMemcpyHostToDevice));
-        nvfp4_w8a8_pf::launch_unpack_g128_i8(dw, K / 64, dwi, dsw, M, K, nullptr, 0);
-        nvfp4_w8a8_pf::launch_quant_act_g128_i8(dx, dxi, dsa, N, K, 0);
-        nvfp4_w8a8_pf::launch_gemm_g128_i8(dwi, dsw, dxi, dsa, dy, M, M, N, K, nsm, 0, 0);
+        nvfp4_w8a8_pf::launch_unpack_g64_i8(dw, K / 64, dwi, dsw, M, K, nullptr, 0, 120);
+        nvfp4_w8a8_pf::launch_quant_act_g64_i8(dx, dxi, dsa, N, K, 0);
+        nvfp4_w8a8_pf::launch_gemm_g64_i8(dwi, dsw, dxi, dsa, dy, M, M, N, K, nsm, 0, 0);
         CHECK(cudaDeviceSynchronize());
         CHECK(cudaMemcpy(mm_ref.data(), dy, mm_ref.size() * 4, cudaMemcpyDeviceToHost));
         CHECK(cudaFree(dw)); CHECK(cudaFree(dwi)); CHECK(cudaFree(dxi));
@@ -1135,7 +1138,7 @@ static bool test_multi_strip_g128(ggml_backend_t be, int nsm) {
 
     std::vector<float> h_ref((size_t) M * N);
     {
-        const int n_grp = K / 128;
+        const int n_grp = K / 64;
         uint8_t * dw = nullptr;
         int8_t  * dwi = nullptr, * dxi = nullptr;
         float   * dsw = nullptr, * dsa = nullptr, * dx = nullptr, * dy = nullptr;
@@ -1148,9 +1151,9 @@ static bool test_multi_strip_g128(ggml_backend_t be, int nsm) {
         CHECK(cudaMalloc(&dy, h_ref.size() * 4));
         CHECK(cudaMemcpy(dw, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
         CHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
-        nvfp4_w8a8_pf::launch_unpack_g128_i8(dw, K / 64, dwi, dsw, M, K, nullptr, 0);
-        nvfp4_w8a8_pf::launch_quant_act_g128_i8(dx, dxi, dsa, N, K, 0);
-        nvfp4_w8a8_pf::launch_gemm_g128_i8(dwi, dsw, dxi, dsa, dy, M, M, N, K, nsm, 0, 0);
+        nvfp4_w8a8_pf::launch_unpack_g64_i8(dw, K / 64, dwi, dsw, M, K, nullptr, 0, 120);
+        nvfp4_w8a8_pf::launch_quant_act_g64_i8(dx, dxi, dsa, N, K, 0);
+        nvfp4_w8a8_pf::launch_gemm_g64_i8(dwi, dsw, dxi, dsa, dy, M, M, N, K, nsm, 0, 0);
         CHECK(cudaDeviceSynchronize());
         CHECK(cudaMemcpy(h_ref.data(), dy, h_ref.size() * 4, cudaMemcpyDeviceToHost));
         CHECK(cudaFree(dw)); CHECK(cudaFree(dwi)); CHECK(cudaFree(dxi));

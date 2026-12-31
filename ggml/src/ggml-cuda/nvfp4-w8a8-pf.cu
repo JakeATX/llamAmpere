@@ -2080,7 +2080,7 @@ static int parse_grp_env(const char * name, const int def_val) {
 }
 
 static int w8a8_grp() {
-    static const int v = parse_grp_env("GGML_CUDA_NVFP4_W8A8_PF_GRP", 128);
+    static const int v = parse_grp_env("GGML_CUDA_NVFP4_W8A8_PF_GRP", 64);
     return v;
 }
 
@@ -2426,7 +2426,7 @@ bool ggml_cuda_nvfp4_w8a8_pf_try_glu_mm(
         }
     }
     const int64_t stride_blk = w_down->nb[1] / 36;
-    if (stride_blk * 36 != w_down->nb[1]) {
+    if (static_cast<size_t>(stride_blk) * 36 != w_down->nb[1]) {
         return false;
     }
     const int M = static_cast<int>(w_down->ne[1]);
@@ -2587,7 +2587,7 @@ bool ggml_cuda_nvfp4_w8a8_pf_try(
     const int K = static_cast<int>(src0->ne[0]);
     const int N = static_cast<int>(src1->ne[1] * src1->ne[2] * src1->ne[3]);
     const int64_t stride_blk = src0->nb[1] / 36;
-    if (stride_blk * 36 != src0->nb[1]) {
+    if (static_cast<size_t>(stride_blk) * 36 != src0->nb[1]) {
         return false;
     }
 
