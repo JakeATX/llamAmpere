@@ -8878,31 +8878,15 @@ bool llama_cal_get_layer_tensors(struct llama_model * model, int32_t layer_idx, 
 }
 
 bool llama_arch_has_mtp_graph(const std::string & arch_name) {
-    switch (llm_arch_from_string(llama_arch_graph_family(arch_name))) {
-        // the builders in src/models with an LLM_GRAPH_TYPE_DECODER_MTP branch
-        case LLM_ARCH_BAILINGMOE3:
-        case LLM_ARCH_COHERE2MOE:
-        case LLM_ARCH_DEEPSEEK2:
-        case LLM_ARCH_DEEPSEEK32:
-        case LLM_ARCH_DEEPSEEK4:
-        case LLM_ARCH_DEEPSEEK41:
-        case LLM_ARCH_GLM_DSA:
-        case LLM_ARCH_GLM4_MOE:
-        case LLM_ARCH_GLM5_NEXT:
-        case LLM_ARCH_HY_V3:
-        case LLM_ARCH_MELLUM:
-        case LLM_ARCH_MIMO2:
-        case LLM_ARCH_NEMOCHONK:
-        case LLM_ARCH_NEMOTRON_H_MOE:
-        case LLM_ARCH_QWEN35:
-        case LLM_ARCH_QWEN35MOE:
-        case LLM_ARCH_QWEN3NEXT:
-        case LLM_ARCH_QWEN4EXP:
-        case LLM_ARCH_STEP35:
-        case LLM_ARCH_XING4_0:
-            return true;
-        default:
-            return false;
+    const llm_arch arch = llm_arch_from_string(arch_name);
+    if (arch == LLM_ARCH_UNKNOWN) {
+        return false;
+    }
+    try {
+        const std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+        return model && model->has_mtp_graph();
+    } catch (const std::exception &) {
+        return false; // no text model builder
     }
 }
 

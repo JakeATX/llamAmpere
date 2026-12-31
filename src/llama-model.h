@@ -1368,6 +1368,9 @@ struct llama_model {
     // the graph builder does (MTP chain, hybrid memory, kernel pairs) ask this, not `arch`: a new architecture registered
     // with one of the tuned builder classes gets them all. Equal to `arch` for every architecture without such a class.
     virtual llm_arch graph_family() const { return arch; }
+
+    // the builder has an LLM_GRAPH_TYPE_DECODER_MTP branch: declared by the builder class that builds it
+    virtual bool has_mtp_graph() const { return false; }
     virtual uint32_t loop_passes_default() const { return 1; }
     virtual uint32_t loop_passes_max() const { return 1; }
     llama_split_mode split_mode() const;

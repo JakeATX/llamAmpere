@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <map>
 #include <string>
 #include <vector>
@@ -121,6 +122,13 @@ int main() {
         CHECK(a == LLM_ARCH_UNKNOWN || llama_arch_graph_family(name) == name, name);
     }
     CHECK(llama_arch_graph_family("no-such-arch").empty(), "unknown name");
+    // the builders that declare an MTP graph
+    std::set<std::string> mtp;
+    for (llm_arch a : llm_arch_all()) {
+        if (llama_arch_has_mtp_graph(llm_arch_name(a))) { mtp.insert(llm_arch_name(a)); }
+    }
+    CHECK(mtp.size() == 20 && mtp.count("qwen35") && mtp.count("deepseek41") && !mtp.count("mistral4") && !mtp.count("clef"),
+            std::to_string(mtp.size()));
 
     size_t n_env = 0;
     for (const auto & s : shapes) {
