@@ -886,6 +886,13 @@ extern "C" {
     // Get the model file type (quantization), e.g. LLAMA_FTYPE_MOSTLY_Q8_0
     LLAMA_API enum llama_ftype llama_model_ftype(const struct llama_model * model);
 
+    // True when `type` is an AmpInteger / trellis / EXL3 weight format.
+    LLAMA_API bool llama_type_is_trellis_or_ampint(enum ggml_type type);
+
+    // True iff the model has at least one quantized transformer trunk weight (blk.*)
+    // and none of those quantized trunk weights use AmpInteger / EXL3 / trellis formats.
+    LLAMA_API bool llama_model_is_scalar_quant(const struct llama_model * model);
+
     // Returns the total size of all the tensors in the model in bytes
     LLAMA_API uint64_t llama_model_size(const struct llama_model * model);
     // Resident pinned expert storage, excluded from prompt-cache RAM budgets.

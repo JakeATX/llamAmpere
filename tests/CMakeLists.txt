@@ -375,6 +375,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     if (NOT WIN32)
         llama_build_and_test(test-glimmer-2x12-fit.cpp) # multi-GPU 2x12 GB dynamic ub ceiling and balanced dense layer split
     endif()
+    llama_build_and_test(test-scalar-quant-warn.cpp LINK llama) # boot warning classifier for scalar vs AmpInteger/EXL3 trunk weights
+    target_include_directories(test-scalar-quant-warn PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
