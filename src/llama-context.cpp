@@ -6669,6 +6669,11 @@ void llama_context::sched_reserve_boot() {
             ink_loan      = moe_cache != nullptr;
             ink_loan_boot = moe_cache ? moe_cache->size() : 0;
         }
+        // no cache stays: end where the constructor ends without one (Qwen4: no prompt streamer, no 512-row cap)
+        if (!moe_cache && model.graph_family() == LLM_ARCH_QWEN4EXP) {
+            ink_stream.reset();
+            ink_rows_cap = false;
+        }
         sched_need_reserve = true; // sched_reserve() cleared it before it failed
         return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;
     };
