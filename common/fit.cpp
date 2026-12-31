@@ -4390,10 +4390,12 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
     bool     raise_done = false;
     int32_t  under_ngl  = -1;    // layers on the card before the floor attempt
     const bool may_move = opt.ctx_auto && opt.reducible;
+    bool       went_back = false; // a later attempt failed: the first result stands, nothing else is tried
     const auto go_back = [&](const char * why) {
         LOG_WRN("%s: %s: back to the first fit\n", "common_fit_params", why);
         refusal_note.clear();
-        ctx_try = first_try;
+        went_back = true;
+        ctx_try   = first_try;
         m = fit(first_try, false);
     };
     for (int attempt = 0; ; ++attempt) {
@@ -4480,14 +4482,14 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
 
     // most expert layers in host memory without a cache: all of them behind it, but only if a cache of the minimum size then
     // results beside the context. The context goes down to the floor for that, never below; else the placement above stays
-    if (!may_move || m.cpu_unsupported || !m.resident_majority || !m.cache_allowed || m.n_users <= 1 || m.left < 0) {
+    if (went_back || !may_move || m.cpu_unsupported || !m.resident_majority || !m.cache_allowed || m.n_users <= 1 || m.left < 0) {
         return m;
     }
     const uint32_t kept_try = ctx_try;
     const uint32_t floor    = m.floor;
     const uint32_t step     = 256u * m.n_users;
     uint32_t c = std::max(m.n_ctx, floor);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 12; ++i) {
         common_fit_users_meas t;
         try {
             t = fit(c, true);
@@ -4505,12 +4507,8 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
         if (c <= floor) {
             break;
         }
-        // the prompt buffer grows with the context; where that says nothing, a quarter less. The last try is the floor
-        uint32_t next = c / 4 * 3;
-        if (t.all_behind && cache < want && t.compute > want - cache) {
-            next = std::min<uint32_t>(c / 8 * 7, uint32_t(double(c) * double(t.compute - (want - cache)) / double(t.compute)));
-        }
-        c = i >= 6 ? floor : std::max(floor, next / step * step);
+        // small steps first, so that little context is lost; then larger ones. The last try is the floor
+        c = i >= 10 ? floor : std::max(floor, (i < 4 ? c / 8 * 7 : c / 4 * 3) / step * step);
     }
     LOG_WRN("%s: %" PRIu32 " users: no cache of %zu MiB beside the context even at %" PRIu32 " tokens: experts stay as placed\n",
             "common_fit_params", m.n_users, COMMON_FIT_USERS_CACHE_MIN / MiB, floor);
