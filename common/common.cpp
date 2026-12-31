@@ -4892,7 +4892,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
         const char * stream_env = getenv("LLAMA_INK_STREAM");
         const bool stream_on = !stream_env || !stream_env[0] || atoi(stream_env) != 0;
-        const bool mgpu_ub_env_on = common_get_env("LLAMA_MGPU_UB_AUTO") != "0";
+        const bool mgpu_ub_env_on = common_get_env("LLAMA_MGPU_UB_AUTO") == "1"; // opt-in: not measured on two cards yet
         const bool is_single_24g = (min_total >> 20) >= 23552;
         const bool mgpu_ub_policy_ok = is_single_24g ||
                 (!ggml_defaults_legacy() && params.fit_params && mgpu_ub_env_on);

@@ -112,7 +112,7 @@ Use only one tensor unlock at a time.
 - **Opt-in: Ampere INT8 prefill for dense `NVFP4`** (`GGML_CUDA_NVFP4_W8A8_PF=1`). Faster prompt reading, but not the same output quality as the default path, so it is off.
 - **Opt-in: multi-GPU Elastic KV, and Elastic KV for plain/dense caches above 64K** (`LLAMA_ELASTIC_KV=1`).
 - **Opt-in: balanced `-sm layer` split for dense models** (`LLAMA_MGPU_BALANCE_SPLIT=1`).
-- **Multi-GPU dense micro-batch:** 2+ cards with 24 GB combined now get the automatic micro-batch ceiling (`LLAMA_MGPU_UB_AUTO=0` turns it off).
+- **Opt-in: automatic micro-batch ceiling for dense models on 2+ cards with 24 GB combined** (`LLAMA_MGPU_UB_AUTO=1`).
 
 ## Encoder and calibration additions
 

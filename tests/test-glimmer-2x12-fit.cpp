@@ -456,6 +456,7 @@ static int run_forked_case(
     if (pid == 0) {
         close(pfd[0]);
         setenv("LLAMA_MGPU_BALANCE_SPLIT", "1", 1); // off by default in 1.0
+        setenv("LLAMA_MGPU_UB_AUTO",       "1", 1); // off by default in 1.0
         for (const auto & [k, v] : envs) {
             setenv(k.c_str(), v.c_str(), 1);
         }
@@ -661,6 +662,14 @@ int main() {
     failed += run_forked_case("2x12 LLAMA_MGPU_UB_AUTO=0", 2, 12288, 11412, 1,
         { "-m", mpath, "-c", "131072", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
         { { "LLAMA_MGPU_UB_AUTO", "0" } },
+        [](const fit_check_result & r) {
+            return r.n_ubatch == 512;
+        });
+
+    // 10b. Unset LLAMA_MGPU_UB_AUTO (empty reads the same) keeps ub=512
+    failed += run_forked_case("2x12 LLAMA_MGPU_UB_AUTO not set", 2, 12288, 11412, 1,
+        { "-m", mpath, "-c", "131072", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
+        { { "LLAMA_MGPU_UB_AUTO", "" } },
         [](const fit_check_result & r) {
             return r.n_ubatch == 512;
         });
