@@ -37,6 +37,13 @@ struct llama_fitq_reader {
     std::vector<uint8_t> blob(const std::string & name) const;
     // size of blob(name), from the manifest alone
     size_t blob_bytes(const std::string & name) const;
+    // size of the blob of a record when only n_rows of its rows are kept
+    size_t blob_bytes(const std::string & name, uint32_t n_rows) const;
+    // Reorder or slice a single-record PACKED / PLAIN8 blob: rows[i] is the source row of row i
+    // (empty = all), cols likewise (empty = all, else a permutation). Exact: only whole tiles and
+    // whole rotation blocks may move, anything else throws.
+    static std::vector<uint8_t> select(const std::vector<uint8_t> & blob,
+                                       const std::vector<uint32_t> & rows, const std::vector<uint32_t> & cols);
     // one blob with one record per expert from single-record blobs
     static std::vector<uint8_t> join(const std::vector<std::vector<uint8_t>> & blobs);
 

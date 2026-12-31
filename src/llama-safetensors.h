@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -80,6 +81,9 @@ enum class llama_safetensors_dtype {
 };
 
 struct llama_fitq_reader;
+
+// offline name check only: when set, every name looked up in a registry is recorded
+extern std::set<std::string> * llama_safetensors_find_trace;
 
 inline bool llama_safetensors_is_fitq(llama_safetensors_dtype t) {
     return t == llama_safetensors_dtype::FITQ || t == llama_safetensors_dtype::FITQ_ROWS;
@@ -230,6 +234,7 @@ class llama_safetensors_registry {
     void add_from(const std::filesystem::path & dir, const std::vector<std::string> & tensor_names);
 
     const llama_safetensors_tensor * find(const std::string & name) const;
+    const llama_fitq_reader * fitq() const { return fitq_.get(); }
     const uint8_t *                  data(const llama_safetensors_tensor & tensor) const;
     void                             read_into(
                                         const llama_safetensors_tensor & tensor,

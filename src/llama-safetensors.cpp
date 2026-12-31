@@ -1842,8 +1842,6 @@ llama_safetensors_registry llama_safetensors_registry::load(
 void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_dir) {
     auto reader = std::make_shared<llama_fitq_reader>();
     reader->open(llama_safetensors_u8str(model_dir));
-    const auto & names = reader->manifest.at("meta").at("names");
-    const std::string experts = "." + names.at("experts").get<std::string>() + ".";
 
     std::vector<llama_safetensors_tensor>   tensors;
     std::unordered_map<std::string, size_t> index;
@@ -1863,9 +1861,6 @@ void llama_safetensors_registry::index_fitq(const std::filesystem::path & model_
             }
             t = *source;
         } else {
-            if (kind != "exact" && name.find(experts) != std::string::npos) {
-                throw std::runtime_error("FITQ: quantized expert (MoE) weights are not supported yet (" + name + ")");
-            }
             const auto shape = record.at("shape").get<std::vector<uint64_t>>();
             t.shape  = shape;
             t.shard  = UINT32_MAX;
@@ -1938,7 +1933,12 @@ void llama_safetensors_registry::open_files(llama_safetensors_io_mode io_mode) {
     }
 }
 
+std::set<std::string> * llama_safetensors_find_trace = nullptr;
+
 const llama_safetensors_tensor * llama_safetensors_registry::find(const std::string & name) const {
+    if (llama_safetensors_find_trace) {
+        llama_safetensors_find_trace->insert(name);
+    }
     const auto it = tensor_index_.find(name);
     return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
 }

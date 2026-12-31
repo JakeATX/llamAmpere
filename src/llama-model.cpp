@@ -8084,6 +8084,9 @@ const char * llama_model_decision_label(const struct llama_model * model, uint32
 }
 
 llama_rope_type llama_model_rope_type(const llama_model * model) {
+    if (model->hparams.rope_half_layout) {
+        return LLAMA_ROPE_TYPE_NEOX;
+    }
     switch (model->graph_family()) {
         // these models do not use RoPE
         case LLM_ARCH_CLIP:

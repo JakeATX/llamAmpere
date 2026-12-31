@@ -2000,3 +2000,5 @@ endif()
 
 # [FITQ] without arguments it only prints its usage; give it the format's vector folder to check conformance
 llama_build_and_test(test-fitq.cpp)
+# needs published manifests, run it through fitq-names.py
+llama_build(test-fitq-names.cpp)

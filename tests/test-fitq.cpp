@@ -8,6 +8,7 @@
 #include "ggml-fitq.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -75,6 +76,38 @@ static std::vector<float> from_b64(const std::string & s) {
     return f;
 }
 
+// whole blocks of a matrix record moved around: the decode must move exactly the same way
+static void check_select(const std::vector<uint8_t> & blob, const std::string & id) {
+    const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+    if (h->kind != GGML_FITQ_PACKED && h->kind != GGML_FITQ_PLAIN8) {
+        return;
+    }
+    const uint32_t gr = std::max<uint32_t>(16, h->rot_out), gc = std::max<uint32_t>(16, h->rot_in);
+    if (h->N % gr || h->K % gc) {
+        return;
+    }
+    std::vector<uint32_t> rows, cols;
+    for (uint32_t i = 0; i < h->N; i++) {
+        rows.push_back((h->N/gr - 1 - i/gr)*gr + i%gr); // row blocks in reverse order
+    }
+    rows.resize(h->N > gr ? h->N - gr : h->N);          // and one of them dropped
+    for (uint32_t i = 0; i < h->K; i++) {
+        cols.push_back((h->K/gc - 1 - i/gc)*gc + i%gc);
+    }
+    const auto moved = llama_fitq_reader::select(blob, rows, cols);
+    const ggml_fitq_hdr * m = ggml_fitq_record(moved.data(), 0);
+    std::vector<float> a((size_t) h->N*h->K), b((size_t) m->N*m->K);
+    ggml_fitq_record_to_float(h, a.data(), 0);
+    ggml_fitq_record_to_float(m, b.data(), 0);
+    bool ok = m->N == rows.size() && m->K == h->K;
+    for (size_t n = 0; ok && n < rows.size(); n++) {
+        for (size_t k = 0; k < cols.size(); k++) {
+            ok = ok && std::memcmp(&b[n*h->K + k], &a[(size_t) rows[n]*h->K + cols[k]], 4) == 0;
+        }
+    }
+    check(ok, id + " select");
+}
+
 static void check_folder(const std::string & dir, const json & want) {
     llama_fitq_reader r;
     r.open(dir);
@@ -107,6 +140,7 @@ static void check_folder(const std::string & dir, const json & want) {
             }
         } else {
             const auto blob = r.blob(name);
+            check_select(blob, name);
             const auto shape = rec.at("shape").get<std::vector<uint32_t>>();
             check(ggml_fitq_check(blob.data(), blob.size(), shape[1], shape[0], 1) == nullptr, id + " blob check");
             const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);

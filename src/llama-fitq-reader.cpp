@@ -3,6 +3,7 @@
 #include "llama-sha256.h"
 #include "ggml-fitq.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -318,6 +319,97 @@ size_t record_bytes(const record_info & i, const std::string & name, int a8_bloc
 
 size_t llama_fitq_reader::blob_bytes(const std::string & name) const {
     return ggml_fitq_table_bytes(1) + record_bytes(read_info(*this, name), name, a8_block);
+}
+
+size_t llama_fitq_reader::blob_bytes(const std::string & name, uint32_t n_rows) const {
+    record_info info = read_info(*this, name);
+    info.N = n_rows;
+    return ggml_fitq_table_bytes(1) + record_bytes(info, name, a8_block);
+}
+
+std::vector<uint8_t> llama_fitq_reader::select(const std::vector<uint8_t> & blob,
+        const std::vector<uint32_t> & rows, const std::vector<uint32_t> & cols) {
+    if (ggml_fitq_n_records(blob.data()) != 1) {
+        fail("select expects a single-record blob");
+    }
+    const size_t table = ggml_fitq_table_bytes(1);
+    const uint8_t * src = blob.data() + table;
+    ggml_fitq_hdr h;
+    std::memcpy(&h, src, sizeof(h));
+    if (h.kind != GGML_FITQ_PACKED && h.kind != GGML_FITQ_PLAIN8) {
+        fail("select: not a matrix record");
+    }
+    const bool packed = h.kind == GGML_FITQ_PACKED;
+    const uint32_t N = rows.empty() ? h.N : (uint32_t) rows.size();
+    const uint32_t K = h.K;
+    if (!cols.empty() && cols.size() != K) {
+        fail("select: the column map must be a permutation");
+    }
+    // indices must move in groups that keep tiles and rotation blocks together
+    auto check = [&](const std::vector<uint32_t> & map, uint32_t limit, uint32_t rot) {
+        const uint32_t g = std::max(packed ? 16u : 1u, rot);
+        if (map.size() % g) {
+            fail("select: selection splits a rotation block or tile");
+        }
+        for (size_t i = 0; i < map.size(); i++) {
+            const size_t first = i - i % g;
+            if (map[i] >= limit || map[first] % g || map[i] != map[first] + (uint32_t) (i - first)) {
+                fail("select: selection splits a rotation block or tile");
+            }
+        }
+    };
+    check(rows, h.N, h.rot_out);
+    check(cols, K, h.rot_in);
+
+    const size_t size = ggml_fitq_record_init(nullptr, h.kind, packed ? h.code : -1, N, K, h.unit, h.rot_in, h.rot_out, h.a8_block);
+    if (!size) {
+        fail("select: unsupported shape");
+    }
+    std::vector<uint8_t> out(table + size);
+    ggml_fitq_table_init(out.data(), 1);
+    ggml_fitq_table_set(out.data(), 0, table);
+    uint8_t * dst = out.data() + table;
+    ggml_fitq_record_init(dst, h.kind, packed ? h.code : -1, N, K, h.unit, h.rot_in, h.rot_out, h.a8_block);
+    ggml_fitq_hdr d;
+    std::memcpy(&d, dst, sizeof(d));
+
+    auto row = [&](uint32_t i) { return rows.empty() ? i : rows[i]; };
+    auto col = [&](uint32_t i) { return cols.empty() ? i : cols[i]; };
+    if (packed) {
+        const size_t tile = (size_t) h.W*4;
+        for (uint32_t kt = 0; kt < K/16; kt++) {
+            for (uint32_t nt = 0; nt < N/16; nt++) {
+                std::memcpy(dst + d.off_streams + ((size_t) kt*(N/16) + nt)*tile,
+                            src + h.off_streams + ((size_t) (col(kt*16)/16)*(h.N/16) + row(nt*16)/16)*tile, tile);
+            }
+        }
+    } else {
+        for (uint32_t n = 0; n < N; n++) {
+            for (uint32_t k = 0; k < K; k++) {
+                dst[d.off_streams + (size_t) n*K + k] = src[h.off_streams + (size_t) row(n)*K + col(k)];
+            }
+        }
+    }
+    for (uint32_t n = 0; n < N; n++) {
+        std::memcpy(dst + d.off_srow + (size_t) n*4, src + h.off_srow + (size_t) row(n)*4, 4);
+    }
+    auto move_bits = [&](uint32_t from, uint32_t to, uint32_t n, auto && map) {
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t j = map(i);
+            uint32_t a, b;
+            std::memcpy(&a, src + from + j/32*4, 4);
+            std::memcpy(&b, dst + to + i/32*4, 4);
+            b |= ((a >> (j % 32)) & 1u) << (i % 32);
+            std::memcpy(dst + to + i/32*4, &b, 4);
+        }
+    };
+    if (h.rot_in > 1) {
+        move_bits(h.off_sign_in, d.off_sign_in, K, col);
+    }
+    if (h.rot_out > 1) {
+        move_bits(h.off_out_signs, d.off_out_signs, N, row);
+    }
+    return out;
 }
 
 std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {

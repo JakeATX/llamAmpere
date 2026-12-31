@@ -2822,7 +2822,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         const bool fitq_blob = ggml_type_is_fitq(type);
         if (fitq_blob) {
-            if (ne.size() != 2 || source_ne[0] != ne.begin()[0] || source_ne[1] != ne.begin()[1] || source_ne[2] != 1) {
+            if (ne.size() < 2 || ne.size() > 3 || source_ne[0] != ne.begin()[0] || source_ne[1] != ne.begin()[1] ||
+                source_ne[2] != (ne.size() == 3 ? ne.begin()[2] : 1)) {
                 throw std::runtime_error(format("FITQ tensor '%s' has the wrong shape", tn.str().c_str()));
             }
             if (type == GGML_TYPE_FITQ_ROWS && (flags & TENSOR_DUPLICATED)) {

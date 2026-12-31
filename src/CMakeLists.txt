@@ -111,6 +111,7 @@ set(LLAMA_CORE_SOURCES
     llama-safetensors-qwen3.cpp
     llama-safetensors-qwen35.cpp
     llama-safetensors-qwen4exp.cpp
+    llama-safetensors-muse-glimmer.cpp
     llama-safetensors-deepseek4.cpp
     llama-safetensors-glm5next.cpp
     llama-safetensors-inkling2.cpp
