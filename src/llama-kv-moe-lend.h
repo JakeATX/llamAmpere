@@ -474,6 +474,23 @@ static inline void llama_kv_moe_lend_align_shared_batch_want(
     }
 }
 
+// Growth of the elastic KV that only the --fit-target margin refuses may eat into that margin, down to this much
+// free VRAM. Windows keeps the margin used there with a display.
+#ifdef _WIN32
+static constexpr size_t LLAMA_KV_ELASTIC_HARD_FLOOR_MIB = 800;
+#else
+static constexpr size_t LLAMA_KV_ELASTIC_HARD_FLOOR_MIB = 500;
+#endif
+
+// The free VRAM a growth has to leave once nothing else can give room. `min_keep` (today's line) when nothing changes:
+// switched off, or a --fit-target at or under `hard_floor`. Never under `margin` (the elastic KV's own margin).
+static inline size_t llama_kv_elastic_soft_floor(size_t fit_floor, size_t min_keep, size_t margin, size_t hard_floor, bool on) {
+    if (!on || fit_floor <= hard_floor) {
+        return min_keep;
+    }
+    return std::min(min_keep, std::max(hard_floor, margin));
+}
+
 // Cap gate for elastic indexer KV mapping under a fit margin target:
 // returns true when either no explicit fit floor is configured (fit_floor == 0) or
 // dev_free retains at least min_keep bytes AFTER mapping `need + cushion` bytes.

@@ -1208,6 +1208,18 @@ static void test_reg_gh282_mrope_elastic_body_cells() {
     CHECK(llama_kv_moe_lend_elastic_groups_for(UINT32_MAX, sink, group, step_g, max_groups) == max_groups);
 }
 
+static void test_elastic_soft_floor() {
+    const size_t MiB  = size_t(1) << 20;
+    const size_t hard = 500*MiB, margin = 128*MiB;
+    CHECK(llama_kv_elastic_soft_floor(1024*MiB, 1024*MiB, margin, hard, true)  == hard);       // below the target, down to the hard floor
+    CHECK(llama_kv_elastic_soft_floor(1024*MiB, 1024*MiB, margin, hard, false) == 1024*MiB);   // switched off
+    CHECK(llama_kv_elastic_soft_floor(500*MiB,  500*MiB,  margin, hard, true)  == 500*MiB);    // target at the hard floor
+    CHECK(llama_kv_elastic_soft_floor(300*MiB,  300*MiB,  margin, hard, true)  == 300*MiB);    // and under it
+    CHECK(llama_kv_elastic_soft_floor(0,        margin,   margin, hard, true)  == margin);     // no target
+    CHECK(llama_kv_elastic_soft_floor(1024*MiB, 1024*MiB, 700*MiB, hard, true) == 700*MiB);    // a larger own margin stays
+    CHECK(llama_kv_elastic_soft_floor(1024*MiB, 2048*MiB, 2048*MiB, hard, true) == 2048*MiB);  // never above today's line
+}
+
 int main() {
     test_kill_switch_and_defaults();
     test_kvmu27_dense_pool_ctx();
@@ -1227,6 +1239,7 @@ int main() {
     test_reg_p1_7_live_cap_and_graph_reset();
     test_reg_idx_shared_batch_no_thrash();
     test_reg_gh282_mrope_elastic_body_cells();
+    test_elastic_soft_floor();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "test-kv-moe-lend: %d FAILED\n", g_fail);

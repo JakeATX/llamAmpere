@@ -14,6 +14,7 @@
 #include "llama-vram-ledger.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -30,6 +31,21 @@ static void * elastic_proc(ggml_backend_buffer_t buf, const char * name) {
 
 // fork (ELASTICMEM): true when the fit (or user) set a runtime keep line (LLAMA_ELASTIC_KV_KEEP_MIB).
 static bool elastic_has_keep_env() { const char * e = getenv("LLAMA_ELASTIC_KV_KEEP_MIB"); return e != nullptr && e[0] != '\0'; }
+
+// LLAMA_ELASTIC_KV_SOFT_FLOOR=0: the --fit-target margin is never used for KV growth (the call fails instead).
+static size_t elastic_soft_floor(size_t fit_floor, size_t min_keep) {
+    static const bool on = [] { const char * e = getenv("LLAMA_ELASTIC_KV_SOFT_FLOOR"); return !(e && strcmp(e, "0") == 0); }();
+    return llama_kv_elastic_soft_floor(fit_floor, min_keep, llama_vram_ledger::keep_margin_bytes(),
+            LLAMA_KV_ELASTIC_HARD_FLOOR_MIB << 20, on);
+}
+
+static void elastic_warn_soft_floor(size_t fit_floor, size_t soft) {
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        LLAMA_LOG_WARN("[ELASTICKV] VRAM is short: the KV cache grows into the --fit-target margin of %zu MiB, down to %zu MiB free "
+                "(LLAMA_ELASTIC_KV_SOFT_FLOOR=0 fails the request instead)\n", fit_floor >> 20, soft >> 20);
+    }
+}
 
 // fork (ELASTICMEM): read LLAMA_ELASTIC_KV_MU_PCT dynamically (default 80) so fit step-down propagates to boot.
 static long elastic_mu_pct_env() {
@@ -182,11 +198,12 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
     if (ctxs_bufs.no_alloc || bname == nullptr) {
         return nullptr;
     }
-    // On-demand KV->MoE lending (v0.9.3): 8-bit indexer KV (non-SJ-KVaRN contiguous K tensors in _Elastic VMM buffer).
-    // Map only stream 0 [0, boot_cells) at boot so unused reserved indexer tail VRAM is lent to the MoE cache immediately.
+    // Contiguous elastic VMM backing for plain long-ctx KV (q8_0/f16/etc.) and 8-bit indexer KV across 1..N GPUs.
+    // Map only stream 0 [0, boot_cells) at boot on each GPU independently so unused reserved tail stays 0 MiB physical.
     if (sj_kvarn_n_groups == 0 && elastic_idx_step > 0 && strstr(bname, "_Elastic") != nullptr) {
         const uint32_t kv_rows    = get_size();
-        const uint32_t boot_cells = std::min<uint32_t>(kv_rows, elastic_idx_step);
+        const uint32_t boot_pref  = elastic_idx_boot_target > 0 ? elastic_idx_boot_target : elastic_idx_step;
+        const uint32_t boot_cells = std::min<uint32_t>(kv_rows, boot_pref);
         if (boot_cells >= kv_rows && n_stream <= 1) {
             return nullptr;
         }
@@ -204,8 +221,13 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
                 continue;
             }
             const size_t t_bytes = ggml_nbytes(t);
-            const size_t row_b   = elastic_idx_row_bytes > 0 ? elastic_idx_row_bytes : t->nb[1];
-            const size_t pad_b   = elastic_idx_row_bytes > 0 ? 512 : 0;
+            size_t row_b = elastic_idx_row_bytes > 0 ? elastic_idx_row_bytes : t->nb[1];
+            size_t pad_b = elastic_idx_row_bytes > 0 ? 512 : 0;
+            auto mit = elastic_idx_raw_meta.find(t);
+            if (mit != elastic_idx_raw_meta.end()) {
+                row_b = mit->second.first;
+                pad_b = mit->second.second;
+            }
             if (boot_cells > 0 && row_b > 0 && t_bytes > 0) {
                 const size_t map_b = std::min<size_t>(t_bytes, (size_t) boot_cells * row_b + pad_b);
                 off.push_back(total);
@@ -215,6 +237,7 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
         }
         first_fn(off.data(), len.data(), (int) off.size());
         elastic_idx_boot_partial = true;
+        elastic_idx_boot_partial_cnt++;
         elastic_idx_boot_cells   = boot_cells;
         return first_fn;
     }
@@ -259,12 +282,17 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
         }
         return nullptr;
     }
-    // On-demand KV->MoE lending (v0.9.3): single-sequence SJ-KVaRN body maps only one step at boot
-    // so unused reserved KV tail VRAM is immediately available to MoE cache auto-sizing.
-    if (!sj_kvarn_paged && elastic_kv_lend_active && strstr(bname, "_Elastic") != nullptr) {
-        const uint32_t step_pos    = llama_kv_moe_lend_step_pos();
-        const uint32_t step_g      = std::max<uint32_t>(1u, (step_pos + sj_kvarn.group - 1u) / sj_kvarn.group);
-        const uint32_t boot_groups = std::min(sj_kvarn_n_groups, step_g);
+    // Single-sequence SJ-KVaRN body: arm compact boot ranges on every GPU independently so
+    // unused reserved KV tail stays 0 MiB physical at boot (32K default for dense models, 16K or
+    // LLAMA_ELASTIC_KV_STEP when explicit or lending KV tail to MoE cache).
+    if (!sj_kvarn_paged && strstr(bname, "_Elastic") != nullptr) {
+        const uint32_t step_pos      = llama_kv_moe_lend_step_pos();
+        const bool     step_explicit = llama_elastic_kv_step_explicit(
+                std::getenv("LLAMA_KV_MOE_LEND_STEP"), std::getenv("LLAMA_ELASTIC_KV_STEP"));
+        const uint32_t boot_pos      = llama_elastic_kv_boot_pos_from(
+                step_pos, step_explicit, elastic_kv_lend_active, get_size());
+        const uint32_t boot_g        = std::max<uint32_t>(1u, (boot_pos + sj_kvarn.group - 1u) / sj_kvarn.group);
+        const uint32_t boot_groups   = std::min(sj_kvarn_n_groups, boot_g);
         if (boot_groups < sj_kvarn_n_groups) {
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
             auto first_fn = dev ? (elastic_first_fn) ggml_backend_reg_get_proc_address(
@@ -274,6 +302,7 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
                 elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
                 first_fn(off.data(), len.data(), (int) off.size());
                 elastic_boot_partial = true;
+                elastic_boot_partial_cnt++;
                 elastic_boot_groups  = boot_groups;
                 return first_fn;
             }
@@ -292,75 +321,100 @@ llama_kv_cache::elastic_first_fn llama_kv_cache::elastic_arm_boot_ranges(const g
     elastic_plan_boot_ranges(ctx, buft, sj_kvarn_n_groups, boot_groups, off, len);
     first_fn(off.data(), len.data(), (int) off.size());
     elastic_boot_partial = true;
+    elastic_boot_partial_cnt++;
     elastic_boot_groups  = boot_groups;
     return first_fn;
 }
 
 void llama_kv_cache::elastic_init() {
-    elastic_buf     = nullptr;
+    elastic_bufs.clear();
+    elastic_buf = nullptr;
+    elastic_idx_bufs.clear();
     elastic_idx_buf = nullptr;
     if (ctxs_bufs.no_alloc) {
         return;
     }
-    // Check for elastic 8-bit indexer KV buffer (non-SJ-KVaRN contiguous K tensors in _Elastic VMM buffer).
+    auto add_unique_buf = [](std::vector<elastic_buf_entry> & list, ggml_backend_buffer_t buf) {
+        if (buf == nullptr) { return; }
+        const char * name = ggml_backend_buffer_name(buf);
+        if (name == nullptr || strstr(name, "_Elastic") == nullptr) { return; }
+        for (const auto & e : list) {
+            if (e.buf == buf) { return; }
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+        list.push_back({ dev, buf, nullptr });
+    };
+    // Check for contiguous elastic plain / 8-bit indexer KV buffers across 1..N GPUs.
     if (!sj_kvarn.enabled() && elastic_idx_step > 0) {
         for (const auto & layer : layers) {
-            if (layer.k == nullptr || layer.k->buffer == nullptr) {
-                continue;
+            if (layer.k != nullptr && layer.k->buffer != nullptr) {
+                add_unique_buf(elastic_idx_bufs, layer.k->buffer);
             }
-            const char * name = ggml_backend_buffer_name(layer.k->buffer);
-            if (name == nullptr || strstr(name, "_Elastic") == nullptr) {
-                continue;
+            if (layer.v != nullptr && layer.v->buffer != nullptr) {
+                add_unique_buf(elastic_idx_bufs, layer.v->buffer);
             }
-            GGML_ASSERT(elastic_idx_buf == nullptr || elastic_idx_buf == layer.k->buffer);
-            elastic_idx_buf = layer.k->buffer;
         }
-        if (elastic_idx_buf != nullptr) {
-            if (elastic_proc(elastic_idx_buf, "ggml_backend_cuda_elastic_set_ranges") == nullptr) {
-                elastic_idx_buf = nullptr;
-            } else {
-                const uint32_t kv_rows = get_size();
-                elastic_idx_mapped_cells.assign(n_stream, 0);
-                if (elastic_idx_boot_partial) {
-                    if (n_stream > 0) {
-                        elastic_idx_mapped_cells[0] = std::min(kv_rows, elastic_idx_boot_cells);
-                    }
-                } else {
-                    std::fill(elastic_idx_mapped_cells.begin(), elastic_idx_mapped_cells.end(), kv_rows);
-                    elastic_idx_boot_cells = std::min(kv_rows, elastic_idx_step);
-                }
-                LLAMA_LOG_INFO("%s: [ELASTICKV-IDX] on: %.1f/%.1f MiB mapped at boot in a VMM buffer (%u/%u cells on stream 0, "
-                        "step %u cells, %u stream(s); LLAMA_KV_MOE_LEND_IDX=0 off)\n", __func__,
-                        elastic_idx_mapped() / 1048576.0, elastic_idx_reserved() / 1048576.0,
-                        n_stream > 0 ? elastic_idx_mapped_cells[0] : 0u, kv_rows, elastic_idx_step, n_stream);
+        bool all_ok = !elastic_idx_bufs.empty();
+        for (const auto & e : elastic_idx_bufs) {
+            if (elastic_proc(e.buf, "ggml_backend_cuda_elastic_set_ranges") == nullptr) {
+                all_ok = false;
+                break;
             }
+        }
+        if (!all_ok) {
+            elastic_idx_bufs.clear();
+        } else {
+            elastic_idx_buf = elastic_idx_bufs[0].buf;
+            const uint32_t kv_rows  = get_size();
+            const uint32_t boot_pref = elastic_idx_boot_target > 0 ? elastic_idx_boot_target : elastic_idx_step;
+            const uint32_t boot_c   = std::min<uint32_t>(kv_rows, boot_pref);
+            elastic_idx_mapped_cells.assign(n_stream, 0);
+            if (elastic_idx_boot_partial && elastic_idx_boot_partial_cnt >= elastic_idx_bufs.size()) {
+                if (n_stream > 0) {
+                    elastic_idx_mapped_cells[0] = std::min(kv_rows, elastic_idx_boot_cells);
+                }
+            } else {
+                std::fill(elastic_idx_mapped_cells.begin(), elastic_idx_mapped_cells.end(), kv_rows);
+                elastic_idx_boot_cells = boot_c;
+                if (boot_c < kv_rows || n_stream > 1) {
+                    std::vector<uint32_t> target(n_stream, 0);
+                    if (n_stream > 0) { target[0] = boot_c; }
+                    (void) elastic_idx_fit_cells(target, /*allow_unmap=*/true);
+                }
+            }
+            LLAMA_LOG_INFO("%s: [%s] on across %zu GPU(s): %.1f/%.1f MiB mapped at boot in VMM (%u/%u cells on stream 0, "
+                    "step %u cells, %u stream(s); %s=0 off)\n", __func__,
+                    elastic_plain_active ? "ELASTICKV" : "ELASTICKV-IDX",
+                    elastic_idx_bufs.size(),
+                    elastic_idx_mapped() / 1048576.0, elastic_idx_reserved() / 1048576.0,
+                    n_stream > 0 ? elastic_idx_mapped_cells[0] : 0u, kv_rows, elastic_idx_step, n_stream,
+                    elastic_plain_active ? "LLAMA_ELASTIC_KV" : "LLAMA_KV_MOE_LEND_IDX");
         }
     }
     for (const auto & layer : layers) {
-        if (layer.body == nullptr || layer.body->buffer == nullptr) {
-            continue;
+        if (layer.body != nullptr && layer.body->buffer != nullptr) {
+            add_unique_buf(elastic_bufs, layer.body->buffer);
         }
-        const char * name = ggml_backend_buffer_name(layer.body->buffer);
-        if (name == nullptr || strstr(name, "_Elastic") == nullptr) {
-            continue;
-        }
-        GGML_ASSERT(elastic_buf == nullptr || elastic_buf == layer.body->buffer);
-        elastic_buf = layer.body->buffer;
     }
-    if (elastic_buf == nullptr) {
+    if (elastic_bufs.empty()) {
         return;
     }
-    if (elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges") == nullptr) {
-        elastic_buf = nullptr;
-        return;
+    for (const auto & e : elastic_bufs) {
+        if (elastic_proc(e.buf, "ggml_backend_cuda_elastic_set_ranges") == nullptr) {
+            elastic_bufs.clear();
+            return;
+        }
     }
-    const uint32_t step_pos = llama_kv_moe_lend_step_pos();
+    elastic_buf = elastic_bufs[0].buf;
+    const uint32_t step_pos      = llama_kv_moe_lend_step_pos();
+    const bool     step_explicit = llama_elastic_kv_step_explicit(
+            std::getenv("LLAMA_KV_MOE_LEND_STEP"), std::getenv("LLAMA_ELASTIC_KV_STEP"));
     elastic_step     = std::max<uint32_t>(1, (uint32_t) ((step_pos + sj_kvarn.group - 1)/sj_kvarn.group));
     elastic_n_groups = sj_kvarn_n_groups; // all mapped at boot unless partial boot ranges armed
     if (sj_kvarn_paged) {
         // fork (ELASTICMEM): the shared pool maps only its boot share at boot and keeps it as the floor.
         elastic_floor_groups = elastic_mu_boot_groups();
-        if (elastic_boot_partial) {
+        if (elastic_boot_partial && elastic_boot_partial_cnt >= elastic_bufs.size()) {
             elastic_n_groups = elastic_boot_groups;
         } else if (elastic_floor_groups < sj_kvarn_n_groups) {
             elastic_fit_groups(elastic_floor_groups, true);
@@ -370,50 +424,116 @@ void llama_kv_cache::elastic_init() {
                 : 100l;
         // the free list is a stack: lowest id on top (it starts that way; sj_kvarn_free_put keeps it so)
         std::sort(sj_kvarn_free.begin(), sj_kvarn_free.end(), std::greater<int32_t>());
-        LLAMA_LOG_WARN("%s: [ELASTICKV-MU] shared record pool of %u slots: %.0f/%.0f MiB mapped at boot in a VMM buffer (%u/%u groups/head, "
-                "%ld%% floor, step %u groups; LLAMA_ELASTIC_KV_MU=0 off)\n", __func__, n_stream,
+        LLAMA_LOG_WARN("%s: [ELASTICKV-MU] shared record pool of %u slots across %zu GPU(s): %.0f/%.0f MiB mapped at boot in VMM "
+                "(%u/%u groups/head, %ld%% floor, step %u groups; LLAMA_ELASTIC_KV_MU=0 off)\n", __func__, n_stream,
+                elastic_bufs.size(),
                 elastic_mapped()/1048576.0, elastic_bytes(sj_kvarn_n_groups)/1048576.0,
                 elastic_n_groups, sj_kvarn_n_groups, pct, elastic_step);
         return;
     }
-    if (elastic_boot_partial) {
+    const uint32_t boot_pos = llama_elastic_kv_boot_pos_from(
+            step_pos, step_explicit, elastic_kv_lend_active, get_size());
+    const uint32_t boot_g = std::min(sj_kvarn_n_groups,
+            std::max<uint32_t>(1u, (boot_pos + sj_kvarn.group - 1u) / sj_kvarn.group));
+    if (elastic_boot_partial && elastic_boot_partial_cnt >= elastic_bufs.size()) {
         elastic_n_groups = elastic_boot_groups;
+    } else {
+        elastic_boot_groups = boot_g;
+        if (boot_g < sj_kvarn_n_groups) {
+            (void) elastic_fit_groups(boot_g, true);
+        }
     }
-    LLAMA_LOG_WARN("%s: [ELASTICKV] on: %.1f/%.1f MiB of SJ-KVaRN record pools mapped at boot in a VMM buffer (%u/%u groups/head, step %u groups); "
-            "pages past the live context go to the MoE cache\n", __func__,
+    LLAMA_LOG_WARN("%s: [ELASTICKV] on across %zu GPU(s): %.1f/%.1f MiB of SJ-KVaRN record pools mapped at boot in VMM "
+            "(%u/%u groups/head, step %u groups; LLAMA_ELASTIC_KV=0 off)\n", __func__,
+            elastic_bufs.size(),
             elastic_mapped()/1048576.0, elastic_bytes(sj_kvarn_n_groups)/1048576.0,
             elastic_n_groups, sj_kvarn_n_groups, elastic_step);
 }
 
-// ---- 8-bit indexer KV elastic VMM helpers (v0.9.3) -------------------------------------------------------------------
+// ---- contiguous plain KV & 8-bit indexer KV elastic VMM helpers (1..N GPUs) ------------------------------------------
 
 ggml_backend_dev_t llama_kv_cache::elastic_idx_device() const {
-    if (elastic_idx_buf == nullptr) {
-        return nullptr;
+    return elastic_idx_bufs.empty() ? nullptr : elastic_idx_bufs[0].dev;
+}
+
+std::vector<ggml_backend_dev_t> llama_kv_cache::elastic_idx_devices() const {
+    std::vector<ggml_backend_dev_t> devs;
+    for (const auto & e : elastic_idx_bufs) {
+        if (e.dev && std::find(devs.begin(), devs.end(), e.dev) == devs.end()) {
+            devs.push_back(e.dev);
+        }
     }
-    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(elastic_idx_buf));
+    return devs;
 }
 
 size_t llama_kv_cache::elastic_idx_mapped() const {
-    if (elastic_idx_buf == nullptr) {
-        return 0;
+    size_t total = 0;
+    for (const auto & e : elastic_idx_bufs) {
+        auto fn = (elastic_mapped_fn) elastic_proc(e.buf, "ggml_backend_cuda_elastic_mapped");
+        if (fn) { total += fn(e.buf); }
     }
-    auto fn = (elastic_mapped_fn) elastic_proc(elastic_idx_buf, "ggml_backend_cuda_elastic_mapped");
-    return fn ? fn(elastic_idx_buf) : 0;
+    return total;
+}
+
+size_t llama_kv_cache::elastic_idx_mapped_dev(ggml_backend_dev_t dev) const {
+    size_t total = 0;
+    for (const auto & e : elastic_idx_bufs) {
+        if (e.dev != dev) { continue; }
+        auto fn = (elastic_mapped_fn) elastic_proc(e.buf, "ggml_backend_cuda_elastic_mapped");
+        if (fn) { total += fn(e.buf); }
+    }
+    return total;
 }
 
 size_t llama_kv_cache::elastic_idx_reserved() const {
-    return elastic_idx_buf != nullptr ? ggml_backend_buffer_get_size(elastic_idx_buf) : 0;
+    size_t total = 0;
+    for (const auto & e : elastic_idx_bufs) {
+        total += ggml_backend_buffer_get_size(e.buf);
+    }
+    return total;
+}
+
+size_t llama_kv_cache::elastic_idx_reserved_dev(ggml_backend_dev_t dev) const {
+    size_t total = 0;
+    for (const auto & e : elastic_idx_bufs) {
+        if (e.dev == dev) {
+            total += ggml_backend_buffer_get_size(e.buf);
+        }
+    }
+    return total;
 }
 
 size_t llama_kv_cache::elastic_idx_live_bytes() const {
-    if (elastic_idx_buf == nullptr) {
+    if (elastic_idx_bufs.empty()) {
         return 0;
     }
     size_t row_sum = 0;
     for (const auto & layer : layers) {
-        if (layer.k != nullptr && layer.k->buffer == elastic_idx_buf) {
+        if (layer.k != nullptr && is_elastic_idx_buf(layer.k->buffer)) {
             row_sum += layer.k->nb[1];
+        }
+        if (layer.v != nullptr && is_elastic_idx_buf(layer.v->buffer)) {
+            row_sum += layer.v->nb[1];
+        }
+    }
+    uint64_t live_cells = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        live_cells += v_cells[s].used_max_p1();
+    }
+    return (size_t) live_cells * row_sum;
+}
+
+size_t llama_kv_cache::elastic_idx_live_bytes_dev(ggml_backend_dev_t dev) const {
+    if (elastic_idx_bufs.empty() || dev == nullptr) {
+        return 0;
+    }
+    size_t row_sum = 0;
+    for (const auto & layer : layers) {
+        for (ggml_tensor * t : { layer.k, layer.v }) {
+            if (t != nullptr && is_elastic_idx_buf(t->buffer) &&
+                    ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) == dev) {
+                row_sum += t->nb[1];
+            }
         }
     }
     uint64_t live_cells = 0;
@@ -427,59 +547,82 @@ uint32_t llama_kv_cache::elastic_idx_used_max_p1(uint32_t strm) const {
     return strm < n_stream ? v_cells[strm].used_max_p1() : 0u;
 }
 
-size_t llama_kv_cache::elastic_idx_need_bytes(const std::vector<uint32_t> & want_cells) const {
-    if (elastic_idx_buf == nullptr) {
-        return 0;
+std::vector<llama_kv_cache::elastic_dev_need> llama_kv_cache::elastic_idx_need_per_device(
+        const std::vector<uint32_t> & want_cells) const {
+    std::vector<elastic_dev_need> res;
+    if (elastic_idx_bufs.empty()) {
+        return res;
     }
     using elastic_page_fn = size_t (*)(ggml_backend_buffer_t);
-    auto page_fn = (elastic_page_fn) elastic_proc(elastic_idx_buf, "ggml_backend_cuda_elastic_page");
-    size_t page_sz = page_fn != nullptr ? page_fn(elastic_idx_buf) : 0;
-    if (page_sz == 0) {
-        page_sz = size_t(2) << 20;
-    }
-    auto align_down = [page_sz](size_t v) { return (v / page_sz) * page_sz; };
-    auto align_up   = [page_sz](size_t v) { return ((v + page_sz - 1) / page_sz) * page_sz; };
+    const uint32_t kv_rows = get_size();
+    for (const auto & entry : elastic_idx_bufs) {
+        auto page_fn = (elastic_page_fn) elastic_proc(entry.buf, "ggml_backend_cuda_elastic_page");
+        size_t page_sz = page_fn != nullptr ? page_fn(entry.buf) : 0;
+        if (page_sz == 0) {
+            page_sz = size_t(2) << 20;
+        }
+        auto align_down = [page_sz](size_t v) { return (v / page_sz) * page_sz; };
+        auto align_up   = [page_sz](size_t v) { return ((v + page_sz - 1) / page_sz) * page_sz; };
 
-    const uint8_t * base     = (const uint8_t *) ggml_backend_buffer_get_base(elastic_idx_buf);
-    const size_t    buf_size = ggml_backend_buffer_get_size(elastic_idx_buf);
-    const uint32_t  kv_rows  = get_size();
-    size_t total_add = 0;
-    for (const auto & layer : layers) {
-        if (layer.k == nullptr || layer.k->buffer != elastic_idx_buf) {
-            continue;
+        const uint8_t * base     = (const uint8_t *) ggml_backend_buffer_get_base(entry.buf);
+        const size_t    buf_size = ggml_backend_buffer_get_size(entry.buf);
+        size_t dev_add = 0;
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (t == nullptr || t->buffer != entry.buf) {
+                    continue;
+                }
+                const size_t t_off = (size_t) ((const uint8_t *) t->data - base);
+                const size_t raw_b = t->view_src != nullptr ? ggml_nbytes(t->view_src) : ggml_nbytes(t);
+                const size_t pad_b = ggml_is_quantized(t->type) ? 512 : 0;
+                for (uint32_t s = 0; s < n_stream && s < want_cells.size(); ++s) {
+                    const uint32_t cur = s < elastic_idx_mapped_cells.size() ? elastic_idx_mapped_cells[s] : 0u;
+                    const uint32_t w   = std::min<uint32_t>(want_cells[s], kv_rows);
+                    if (w <= cur) {
+                        continue;
+                    }
+                    const size_t s_off = (size_t) s * t->nb[2];
+                    const size_t max_l = (t_off + s_off < buf_size)
+                            ? std::min(raw_b > s_off ? raw_b - s_off : 0, buf_size - (t_off + s_off))
+                            : 0;
+                    const size_t cur_l = cur > 0 ? std::min<size_t>(max_l, (size_t) cur * t->nb[1] + pad_b) : 0;
+                    const size_t new_l = std::min<size_t>(max_l, (size_t) w * t->nb[1] + pad_b);
+                    if (new_l <= cur_l) {
+                        continue;
+                    }
+                    const size_t off0 = t_off + s_off;
+                    const size_t pg_lo = align_down(off0);
+                    const size_t cur_pg = cur_l > 0 ? (align_up(off0 + cur_l) - pg_lo) : 0;
+                    const size_t new_pg = align_up(off0 + new_l) - pg_lo;
+                    if (new_pg > cur_pg) {
+                        dev_add += (new_pg - cur_pg);
+                    }
+                }
+            }
         }
-        const size_t k_off = (size_t) ((const uint8_t *) layer.k->data - base);
-        const size_t raw_b = layer.k->view_src != nullptr ? ggml_nbytes(layer.k->view_src) : ggml_nbytes(layer.k);
-        const size_t pad_b = ggml_is_quantized(layer.k->type) ? 512 : 0;
-        for (uint32_t s = 0; s < n_stream && s < want_cells.size(); ++s) {
-            const uint32_t cur = s < elastic_idx_mapped_cells.size() ? elastic_idx_mapped_cells[s] : 0u;
-            const uint32_t w   = std::min<uint32_t>(want_cells[s], kv_rows);
-            if (w <= cur) {
-                continue;
-            }
-            const size_t s_off = (size_t) s * layer.k->nb[2];
-            const size_t max_l = (k_off + s_off < buf_size)
-                    ? std::min(raw_b > s_off ? raw_b - s_off : 0, buf_size - (k_off + s_off))
-                    : 0;
-            const size_t cur_l = cur > 0 ? std::min<size_t>(max_l, (size_t) cur * layer.k->nb[1] + pad_b) : 0;
-            const size_t new_l = std::min<size_t>(max_l, (size_t) w * layer.k->nb[1] + pad_b);
-            if (new_l <= cur_l) {
-                continue;
-            }
-            const size_t off0 = k_off + s_off;
-            const size_t pg_lo = align_down(off0);
-            const size_t cur_pg = cur_l > 0 ? (align_up(off0 + cur_l) - pg_lo) : 0;
-            const size_t new_pg = align_up(off0 + new_l) - pg_lo;
-            if (new_pg > cur_pg) {
-                total_add += (new_pg - cur_pg);
+        if (dev_add > 0 && entry.dev != nullptr) {
+            auto it = std::find_if(res.begin(), res.end(),
+                    [dev = entry.dev](const elastic_dev_need & x) { return x.dev == dev; });
+            if (it != res.end()) {
+                it->bytes += dev_add;
+            } else {
+                res.push_back({ entry.dev, dev_add });
             }
         }
     }
-    return total_add;
+    return res;
+}
+
+size_t llama_kv_cache::elastic_idx_need_bytes(const std::vector<uint32_t> & want_cells) const {
+    size_t total = 0;
+    for (const auto & dn : elastic_idx_need_per_device(want_cells)) {
+        total += dn.bytes;
+    }
+    return total;
 }
 
 bool llama_kv_cache::elastic_idx_fit_cells(const std::vector<uint32_t> & want_cells, bool allow_unmap) {
-    if (elastic_idx_buf == nullptr) {
+    if (elastic_idx_bufs.empty()) {
         return true;
     }
     const uint32_t kv_rows = get_size();
@@ -496,38 +639,55 @@ bool llama_kv_cache::elastic_idx_fit_cells(const std::vector<uint32_t> & want_ce
     if (!changed) {
         return true;
     }
-    std::vector<size_t> off;
-    std::vector<size_t> len;
-    const uint8_t * base     = (const uint8_t *) ggml_backend_buffer_get_base(elastic_idx_buf);
-    const size_t    buf_size = ggml_backend_buffer_get_size(elastic_idx_buf);
-    for (const auto & layer : layers) {
-        if (layer.k == nullptr || layer.k->buffer != elastic_idx_buf) {
-            continue;
-        }
-        const size_t k_off = (size_t) ((const uint8_t *) layer.k->data - base);
-        const size_t raw_b = layer.k->view_src != nullptr ? ggml_nbytes(layer.k->view_src) : ggml_nbytes(layer.k);
-        const size_t pad_b = ggml_is_quantized(layer.k->type) ? 512 : 0;
-        for (uint32_t s = 0; s < n_stream; ++s) {
-            if (target[s] == 0) {
-                continue;
+    auto apply_entry = [&](const elastic_buf_entry & entry, const std::vector<uint32_t> & cells_vec) -> bool {
+        std::vector<size_t> off;
+        std::vector<size_t> len;
+        const uint8_t * base     = (const uint8_t *) ggml_backend_buffer_get_base(entry.buf);
+        const size_t    buf_size = ggml_backend_buffer_get_size(entry.buf);
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (t == nullptr || t->buffer != entry.buf) {
+                    continue;
+                }
+                const size_t t_off = (size_t) ((const uint8_t *) t->data - base);
+                const size_t raw_b = t->view_src != nullptr ? ggml_nbytes(t->view_src) : ggml_nbytes(t);
+                const size_t pad_b = ggml_is_quantized(t->type) ? 512 : 0;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const uint32_t cs = s < cells_vec.size() ? cells_vec[s] : 0u;
+                    if (cs == 0) {
+                        continue;
+                    }
+                    const size_t s_off = (size_t) s * t->nb[2];
+                    const size_t max_l = (t_off + s_off < buf_size)
+                            ? std::min(raw_b > s_off ? raw_b - s_off : 0, buf_size - (t_off + s_off))
+                            : 0;
+                    const size_t req_l = std::min<size_t>(max_l, (size_t) cs * t->nb[1] + pad_b);
+                    if (req_l > 0) {
+                        off.push_back(t_off + s_off);
+                        len.push_back(req_l);
+                    }
+                }
             }
-            const size_t s_off = (size_t) s * layer.k->nb[2];
-            const size_t max_l = (k_off + s_off < buf_size)
-                    ? std::min(raw_b > s_off ? raw_b - s_off : 0, buf_size - (k_off + s_off))
-                    : 0;
-            const size_t req_l = std::min<size_t>(max_l, (size_t) target[s] * layer.k->nb[1] + pad_b);
-            if (req_l > 0) {
-                off.push_back(k_off + s_off);
-                len.push_back(req_l);
-            }
         }
-    }
-    using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);
-    auto set_stream = elastic_be ? (elastic_set_stream_fn) elastic_proc(elastic_idx_buf, "ggml_backend_cuda_elastic_set_ranges_stream") : nullptr;
-    auto set        = (elastic_set_fn) elastic_proc(elastic_idx_buf, "ggml_backend_cuda_elastic_set_ranges");
-    if (!(set_stream ? set_stream(elastic_be, elastic_idx_buf, off.data(), len.data(), (int) off.size())
-                     : (set != nullptr && set(elastic_idx_buf, off.data(), len.data(), (int) off.size())))) {
-        return false;
+        ggml_backend_t be = entry.be;
+        if (be == nullptr && elastic_be != nullptr && ggml_backend_get_device(elastic_be) == entry.dev) {
+            be = elastic_be;
+        }
+        using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);
+        auto set_stream = be ? (elastic_set_stream_fn) elastic_proc(entry.buf, "ggml_backend_cuda_elastic_set_ranges_stream") : nullptr;
+        auto set        = (elastic_set_fn) elastic_proc(entry.buf, "ggml_backend_cuda_elastic_set_ranges");
+        return set_stream ? set_stream(be, entry.buf, off.data(), len.data(), (int) off.size())
+                          : (set != nullptr && set(entry.buf, off.data(), len.data(), (int) off.size()));
+    };
+
+    // Atomic across all GPUs: if GPU i fails to map, roll back GPUs 0..i-1 cleanly.
+    for (size_t i = 0; i < elastic_idx_bufs.size(); ++i) {
+        if (!apply_entry(elastic_idx_bufs[i], target)) {
+            for (size_t j = 0; j < i; ++j) {
+                (void) apply_entry(elastic_idx_bufs[j], elastic_idx_mapped_cells);
+            }
+            return false;
+        }
     }
     elastic_idx_mapped_cells = std::move(target);
     return true;
@@ -537,7 +697,7 @@ std::vector<uint32_t> llama_kv_cache::elastic_idx_compute_want(
         const slot_info             * active_sinfo,
         const std::vector<uint32_t> * extra_raw,
         bool                        * full_reset_out) const {
-    if (elastic_idx_buf == nullptr) {
+    if (elastic_idx_bufs.empty()) {
         if (full_reset_out != nullptr) {
             *full_reset_out = true;
         }
@@ -586,39 +746,66 @@ std::vector<uint32_t> llama_kv_cache::elastic_idx_compute_want(
             full_reset_out);
 }
 
+static bool elastic_idx_all_devs_fit_cap(
+        const std::vector<llama_kv_cache::elastic_dev_need> & needs,
+        size_t fit_floor, size_t min_keep, size_t cushion) {
+    for (const auto & dn : needs) {
+        if (!llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(dn.dev), fit_floor, min_keep, dn.bytes, cushion)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename F>
+static bool elastic_idx_below_floor_multi(
+        const std::vector<llama_kv_cache::elastic_dev_need> & needs,
+        size_t fit_floor, size_t min_keep, size_t cushion, F fit) {
+    const size_t soft = elastic_soft_floor(fit_floor, min_keep);
+    if (soft >= min_keep || !elastic_idx_all_devs_fit_cap(needs, soft, soft, cushion) || !fit()) {
+        return false;
+    }
+    elastic_warn_soft_floor(fit_floor, soft);
+    return true;
+}
+
 bool llama_kv_cache::elastic_idx_sync(const slot_info * active_sinfo, bool allow_unmap) {
-    if (elastic_idx_buf == nullptr) {
+    if (elastic_idx_bufs.empty()) {
         return true;
     }
     const std::vector<uint32_t> want = elastic_idx_compute_want(active_sinfo, nullptr, nullptr);
-    // Strict evict-before-map: if any stream grows, ensure VRAM headroom (reclaiming MoE tail first) BEFORE mapping.
-    const size_t need = elastic_idx_need_bytes(want);
-    if (need > 0) {
-        ggml_backend_dev_t dev = elastic_idx_device();
+    const auto needs = elastic_idx_need_per_device(want);
+    if (!needs.empty()) {
         const size_t fit_floor = elastic_fit_keep_mib > 0 ? ((size_t) elastic_fit_keep_mib << 20) : 0;
         const size_t min_keep  = std::max(llama_vram_ledger::keep_margin_bytes(), fit_floor);
         const size_t cushion   = size_t(64) << 20;
-        const size_t req       = need + cushion;
-        const size_t free0     = llama_vram_ledger::dev_free(dev);
         const auto & mr        = elastic_make_room_prepare ? elastic_make_room_prepare : elastic_make_room;
-        if (mr && (free0 < min_keep || free0 - min_keep < req)) {
-            const size_t ask = (free0 < min_keep + req) ? (min_keep + req - free0) : req;
-            mr(dev, ask);
+        if (mr) {
+            for (const auto & dn : needs) {
+                const size_t req   = dn.bytes + cushion;
+                const size_t free0 = llama_vram_ledger::dev_free(dn.dev);
+                if (free0 < min_keep || free0 - min_keep < req) {
+                    const size_t ask = (free0 < min_keep + req) ? (min_keep + req - free0) : req;
+                    mr(dn.dev, ask);
+                }
+            }
         }
         auto fits_cap = [&]() {
-            return llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(dev), fit_floor, min_keep, need, cushion);
+            return elastic_idx_all_devs_fit_cap(needs, fit_floor, min_keep, cushion);
         };
-        if (!(fits_cap() && elastic_idx_fit_cells(want, false))) {
-            if (mr) {
-                const size_t f1 = llama_vram_ledger::dev_free(dev);
+        bool ok = fits_cap() && elastic_idx_fit_cells(want, false);
+        if (!ok && mr) {
+            for (const auto & dn : needs) {
+                const size_t req = dn.bytes + cushion;
+                const size_t f1  = llama_vram_ledger::dev_free(dn.dev);
                 const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
-                mr(dev, ask);
-                if (!(fits_cap() && elastic_idx_fit_cells(want, false))) {
-                    return false;
-                }
-            } else {
-                return false;
+                mr(dn.dev, ask);
             }
+            ok = fits_cap() && elastic_idx_fit_cells(want, false);
+        }
+        if (!ok && !elastic_idx_below_floor_multi(needs, fit_floor, min_keep, cushion,
+                [&]() { return elastic_idx_fit_cells(want, false); })) {
+            return false;
         }
     }
     if (allow_unmap) {
@@ -628,7 +815,7 @@ bool llama_kv_cache::elastic_idx_sync(const slot_info * active_sinfo, bool allow
 }
 
 bool llama_kv_cache::elastic_idx_ensure_stream_cells(uint32_t strm, uint32_t n_cells) {
-    if (elastic_idx_buf == nullptr || strm >= n_stream || n_cells == 0) {
+    if (elastic_idx_bufs.empty() || strm >= n_stream || n_cells == 0) {
         return true;
     }
     const uint32_t kv_rows  = get_size();
@@ -641,30 +828,36 @@ bool llama_kv_cache::elastic_idx_ensure_stream_cells(uint32_t strm, uint32_t n_c
         want.resize(n_stream, 0);
     }
     want[strm] = std::max(want[strm], target_c);
-    const size_t need = elastic_idx_need_bytes(want);
-    if (need > 0) {
-        ggml_backend_dev_t dev = elastic_idx_device();
+    const auto needs = elastic_idx_need_per_device(want);
+    if (!needs.empty()) {
         const size_t fit_floor = elastic_fit_keep_mib > 0 ? ((size_t) elastic_fit_keep_mib << 20) : 0;
         const size_t min_keep  = std::max(llama_vram_ledger::keep_margin_bytes(), fit_floor);
         const size_t cushion   = size_t(64) << 20;
-        const size_t req       = need + cushion;
-        const size_t free0     = llama_vram_ledger::dev_free(dev);
         const auto & mr        = elastic_make_room_prepare ? elastic_make_room_prepare : elastic_make_room;
-        if (mr && (free0 < min_keep || free0 - min_keep < req)) {
-            mr(dev, min_keep + req - free0);
+        if (mr) {
+            for (const auto & dn : needs) {
+                const size_t req   = dn.bytes + cushion;
+                const size_t free0 = llama_vram_ledger::dev_free(dn.dev);
+                if (free0 < min_keep || free0 - min_keep < req) {
+                    mr(dn.dev, min_keep + req - free0);
+                }
+            }
         }
         auto fits_cap = [&]() {
-            return llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(dev), fit_floor, min_keep, need, cushion);
+            return elastic_idx_all_devs_fit_cap(needs, fit_floor, min_keep, cushion);
         };
-        if (!(fits_cap() && elastic_idx_fit_cells(want, false))) {
-            if (mr) {
-                const size_t f1 = llama_vram_ledger::dev_free(dev);
+        bool ok = fits_cap() && elastic_idx_fit_cells(want, false);
+        if (!ok && mr) {
+            for (const auto & dn : needs) {
+                const size_t req = dn.bytes + cushion;
+                const size_t f1  = llama_vram_ledger::dev_free(dn.dev);
                 const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
-                mr(dev, ask);
-                return fits_cap() && elastic_idx_fit_cells(want, false);
+                mr(dn.dev, ask);
             }
-            return false;
+            ok = fits_cap() && elastic_idx_fit_cells(want, false);
         }
+        return ok || elastic_idx_below_floor_multi(needs, fit_floor, min_keep, cushion,
+                [&]() { return elastic_idx_fit_cells(want, false); });
     }
     return true;
 }
@@ -704,14 +897,16 @@ uint32_t llama_kv_cache::elastic_used_cells_max() const {
 
 uint32_t llama_kv_cache::elastic_groups_for(uint32_t n_cells) const {
     // a cell seals only once it is `tail` cells behind the end, so this over-counts by the tail at most
-    return llama_kv_moe_lend_elastic_groups_for(
+    const uint32_t min_g = elastic_boot_groups > 0 ? elastic_boot_groups : elastic_step;
+    const uint32_t g = llama_kv_moe_lend_elastic_groups_for(
             n_cells, sj_kvarn.sink, sj_kvarn.group, elastic_step, sj_kvarn_n_groups);
+    return std::min(sj_kvarn_n_groups, std::max(g, min_g));
 }
 
 size_t llama_kv_cache::elastic_bytes(uint32_t g) const {
     size_t res = 0;
     for (const auto & layer : layers) {
-        if (layer.body != nullptr && layer.body->buffer == elastic_buf) {
+        if (layer.body != nullptr && is_elastic_buf(layer.body->buffer)) {
             res += (size_t) g*hparams.n_head_kv(layer.il)*layer.sj_kvarn_rec_bytes;
         }
     }
@@ -719,26 +914,78 @@ size_t llama_kv_cache::elastic_bytes(uint32_t g) const {
 }
 
 size_t llama_kv_cache::elastic_mapped() const {
-    if (elastic_buf == nullptr) {
-        return 0;
+    size_t total = 0;
+    for (const auto & e : elastic_bufs) {
+        auto fn = (elastic_mapped_fn) elastic_proc(e.buf, "ggml_backend_cuda_elastic_mapped");
+        if (fn) { total += fn(e.buf); }
     }
-    auto fn = (elastic_mapped_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_mapped");
-    return fn ? fn(elastic_buf) : 0;
+    return total;
+}
+
+size_t llama_kv_cache::elastic_mapped_dev(ggml_backend_dev_t dev) const {
+    size_t total = 0;
+    for (const auto & e : elastic_bufs) {
+        if (e.dev != dev) { continue; }
+        auto fn = (elastic_mapped_fn) elastic_proc(e.buf, "ggml_backend_cuda_elastic_mapped");
+        if (fn) { total += fn(e.buf); }
+    }
+    return total;
 }
 
 ggml_backend_dev_t llama_kv_cache::elastic_device() const {
-    if (elastic_buf == nullptr) {
-        return nullptr;
+    return elastic_bufs.empty() ? nullptr : elastic_bufs[0].dev;
+}
+
+std::vector<ggml_backend_dev_t> llama_kv_cache::elastic_devices() const {
+    std::vector<ggml_backend_dev_t> devs;
+    for (const auto & e : elastic_bufs) {
+        if (e.dev && std::find(devs.begin(), devs.end(), e.dev) == devs.end()) {
+            devs.push_back(e.dev);
+        }
     }
-    return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(elastic_buf));
+    return devs;
+}
+
+void llama_kv_cache::elastic_bind_backend(ggml_backend_t be) {
+    if (be == nullptr) {
+        return;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(be);
+    for (auto & e : elastic_bufs) {
+        if (e.dev == dev && e.be == nullptr) {
+            e.be = be;
+        }
+    }
+    for (auto & e : elastic_idx_bufs) {
+        if (e.dev == dev && e.be == nullptr) {
+            e.be = be;
+        }
+    }
+    if (elastic_be == nullptr && (elastic_device() == dev || elastic_idx_device() == dev)) {
+        elastic_be = be;
+    }
 }
 
 size_t llama_kv_cache::elastic_reserved() const {
-    return elastic_buf != nullptr ? ggml_backend_buffer_get_size(elastic_buf) : 0;
+    size_t total = 0;
+    for (const auto & e : elastic_bufs) {
+        total += ggml_backend_buffer_get_size(e.buf);
+    }
+    return total;
+}
+
+size_t llama_kv_cache::elastic_reserved_dev(ggml_backend_dev_t dev) const {
+    size_t total = 0;
+    for (const auto & e : elastic_bufs) {
+        if (e.dev == dev) {
+            total += ggml_backend_buffer_get_size(e.buf);
+        }
+    }
+    return total;
 }
 
 size_t llama_kv_cache::elastic_live_bytes() const {
-    if (elastic_buf == nullptr) {
+    if (elastic_bufs.empty()) {
         return 0;
     }
     if (sj_kvarn_paged) {
@@ -756,16 +1003,43 @@ size_t llama_kv_cache::elastic_live_bytes() const {
     return elastic_bytes(std::min(sj_kvarn_n_groups, g));
 }
 
+size_t llama_kv_cache::elastic_live_bytes_dev(ggml_backend_dev_t dev) const {
+    if (elastic_bufs.empty() || dev == nullptr) {
+        return 0;
+    }
+    uint32_t g = 0;
+    if (sj_kvarn_paged) {
+        uint64_t live = elastic_records_hw();
+        for (const auto & st : sj_kvarn_st) {
+            const uint32_t base = std::max(st.B, sj_kvarn.sink);
+            if (st.N > base) {
+                live += (st.N - base + sj_kvarn.group - 1) / sj_kvarn.group;
+            }
+        }
+        g = (uint32_t) std::min<uint64_t>(sj_kvarn_n_groups, live);
+    } else {
+        const uint32_t n_pos = sj_kvarn_st.empty() ? 0 : sj_kvarn_st[0].N;
+        const uint32_t raw_g = n_pos > sj_kvarn.sink ? (n_pos - sj_kvarn.sink + sj_kvarn.group - 1) / sj_kvarn.group : 0;
+        g = std::min(sj_kvarn_n_groups, raw_g);
+    }
+    size_t res = 0;
+    for (const auto & layer : layers) {
+        if (layer.body != nullptr && is_elastic_buf(layer.body->buffer) &&
+                ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.body->buffer)) == dev) {
+            res += (size_t) g * hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
+        }
+    }
+    return res;
+}
+
 // fork (ELASTICMEM): per-device bytes still to map to grow from elastic_n_groups to target_groups
 std::vector<llama_kv_cache::elastic_dev_need> llama_kv_cache::elastic_need_per_device(uint32_t target_groups) const {
     std::vector<elastic_dev_need> res;
     const uint32_t g = std::min(target_groups, sj_kvarn_n_groups);
-    if (elastic_buf == nullptr || g <= elastic_n_groups) { return res; }
+    if (elastic_bufs.empty() || g <= elastic_n_groups) { return res; }
     const uint32_t dg = g - elastic_n_groups;
     for (const auto & layer : layers) {
-        if (layer.body == nullptr || layer.body->buffer == nullptr) { continue; }
-        const char * name = ggml_backend_buffer_name(layer.body->buffer);
-        if (layer.body->buffer != elastic_buf && (!name || strstr(name, "_Elastic") == nullptr)) { continue; }
+        if (layer.body == nullptr || !is_elastic_buf(layer.body->buffer)) { continue; }
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.body->buffer));
         const size_t bytes = (size_t) dg * hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes;
         if (!dev || bytes == 0) { continue; }
@@ -1040,7 +1314,7 @@ void llama_kv_cache::elastic_require_groups(uint32_t g) {
 }
 
 bool llama_kv_cache::elastic_fit_groups(uint32_t g, bool shrink) {
-    if (elastic_buf == nullptr) {
+    if (elastic_bufs.empty()) {
         return true;
     }
     if (g == elastic_n_groups || (g < elastic_n_groups && !shrink)) {
@@ -1051,24 +1325,39 @@ bool llama_kv_cache::elastic_fit_groups(uint32_t g, bool shrink) {
         LLAMA_LOG_DEBUG("%s: [ELASTICKV-MU] map %u -> %u groups capped by keep line\n", __func__, elastic_n_groups, g);
         return false;
     }
-    std::vector<size_t> off;
-    std::vector<size_t> len;
-    const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(elastic_buf);
-    for (const auto & layer : layers) {
-        if (layer.body != nullptr && layer.body->buffer == elastic_buf) {
-            off.push_back((size_t) ((const uint8_t *) layer.body->data - base));
-            len.push_back((size_t) g*hparams.n_head_kv(layer.il)*layer.sj_kvarn_rec_bytes);
+    auto apply_entry = [&](const elastic_buf_entry & entry, uint32_t target_g) -> bool {
+        std::vector<size_t> off;
+        std::vector<size_t> len;
+        const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(entry.buf);
+        for (const auto & layer : layers) {
+            if (layer.body != nullptr && layer.body->buffer == entry.buf) {
+                off.push_back((size_t) ((const uint8_t *) layer.body->data - base));
+                len.push_back((size_t) target_g * hparams.n_head_kv(layer.il) * layer.sj_kvarn_rec_bytes);
+            }
+        }
+        // fork (ELASTICMEM): prefer stream-scoped VMM map/unmap (no cudaDeviceSynchronize) when owning backend is bound
+        ggml_backend_t be = entry.be;
+        if (be == nullptr && elastic_be != nullptr && ggml_backend_get_device(elastic_be) == entry.dev) {
+            be = elastic_be;
+        }
+        using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);
+        auto set_stream = be ? (elastic_set_stream_fn) elastic_proc(entry.buf, "ggml_backend_cuda_elastic_set_ranges_stream") : nullptr;
+        auto set        = (elastic_set_fn) elastic_proc(entry.buf, "ggml_backend_cuda_elastic_set_ranges");
+        return set_stream ? set_stream(be, entry.buf, off.data(), len.data(), (int) off.size())
+                          : (set != nullptr && set(entry.buf, off.data(), len.data(), (int) off.size()));
+    };
+    const uint32_t prev_g = elastic_n_groups;
+    // Atomic across all GPUs: if GPU i fails to map, roll back GPUs 0..i-1 to prev_g cleanly.
+    for (size_t i = 0; i < elastic_bufs.size(); ++i) {
+        if (!apply_entry(elastic_bufs[i], g)) {
+            for (size_t j = 0; j < i; ++j) {
+                (void) apply_entry(elastic_bufs[j], prev_g);
+            }
+            return false;
         }
     }
-    // fork (ELASTICMEM): prefer stream-scoped VMM map/unmap (no cudaDeviceSynchronize) when owning backend is bound
-    using elastic_set_stream_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, const size_t *, const size_t *, int);
-    auto set_stream = elastic_be ? (elastic_set_stream_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges_stream") : nullptr;
-    auto set        = (elastic_set_fn) elastic_proc(elastic_buf, "ggml_backend_cuda_elastic_set_ranges");
-    if (!(set_stream ? set_stream(elastic_be, elastic_buf, off.data(), len.data(), (int) off.size())
-                     : (set != nullptr && set(elastic_buf, off.data(), len.data(), (int) off.size())))) {
-        return false;
-    }
-    LLAMA_LOG_DEBUG("%s: [ELASTICKV] %u -> %u groups/head mapped (%.0f MiB)\n", __func__, elastic_n_groups, g, elastic_mapped()/1048576.0);
+    LLAMA_LOG_DEBUG("%s: [ELASTICKV] %u -> %u groups/head mapped across %zu GPU(s) (%.0f MiB)\n",
+            __func__, elastic_n_groups, g, elastic_bufs.size(), elastic_mapped()/1048576.0);
     elastic_n_groups   = g;
     elastic_map_capped = false;
     return true;
@@ -1112,6 +1401,11 @@ void llama_kv_cache::elastic_require(uint32_t n_cells) {
         }
     }
     if (keep > min_keep && elastic_devices_fit(needs, min_keep) && elastic_fit(n_cells, false)) {
+        return;
+    }
+    const size_t soft = elastic_soft_floor(min_keep, min_keep);
+    if (soft < min_keep && elastic_devices_fit(needs, soft) && elastic_fit(n_cells, false)) {
+        elastic_warn_soft_floor(min_keep, soft);
         return;
     }
     LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records of %u cells (%.0f MiB more)\n", __func__, n_cells, total_need/1048576.0);
@@ -1274,12 +1568,12 @@ void llama_context::vram_ledger_init() {
                 for (const auto & [buft, sz] : memory->memory_breakdown()) {
                     if (!ggml_backend_buft_is_host(buft) && ggml_backend_buft_get_device(buft) == dev) { total += sz; }
                 }
-                if (elastic_kv && elastic_kv->elastic_device() == dev) {
-                    const size_t res = elastic_kv->elastic_reserved();
+                if (elastic_kv && elastic_kv->elastic_on()) {
+                    const size_t res = elastic_kv->elastic_reserved_dev(dev);
                     total = total > res ? total - res : 0;
                 }
-                if (elastic_idx_kv && elastic_idx_kv->elastic_idx_device() == dev) {
-                    const size_t res = elastic_idx_kv->elastic_idx_reserved();
+                if (elastic_idx_kv && elastic_idx_kv->elastic_idx_on()) {
+                    const size_t res = elastic_idx_kv->elastic_idx_reserved_dev(dev);
                     total = total > res ? total - res : 0;
                 }
                 return total;
@@ -1289,17 +1583,27 @@ void llama_context::vram_ledger_init() {
     }
 
     if (elastic_kv && elastic_kv->elastic_on()) {
-        if (ggml_backend_dev_t edev = elastic_kv->elastic_device()) {
+        for (ggml_backend_t be : backend_ptrs) {
+            if (be != backend_tsplit_sampler) {
+                elastic_kv->elastic_bind_backend(be);
+            }
+        }
+        for (ggml_backend_dev_t edev : elastic_kv->elastic_devices()) {
             vram_ledger->add_entry({ "kv_elastic", edev, LLAMA_VRAM_KV_OWNER, 0,
-                [this]() -> size_t { return elastic_kv ? elastic_kv->elastic_mapped()     : 0; },
-                [this]() -> size_t { return elastic_kv ? elastic_kv->elastic_live_bytes() : 0; }, nullptr });
+                [this, edev]() -> size_t { return elastic_kv ? elastic_kv->elastic_mapped_dev(edev)     : 0; },
+                [this, edev]() -> size_t { return elastic_kv ? elastic_kv->elastic_live_bytes_dev(edev) : 0; }, nullptr });
         }
     }
     if (elastic_idx_kv && elastic_idx_kv->elastic_idx_on()) {
-        if (ggml_backend_dev_t idev = elastic_idx_kv->elastic_idx_device()) {
+        for (ggml_backend_t be : backend_ptrs) {
+            if (be != backend_tsplit_sampler) {
+                elastic_idx_kv->elastic_bind_backend(be);
+            }
+        }
+        for (ggml_backend_dev_t idev : elastic_idx_kv->elastic_idx_devices()) {
             vram_ledger->add_entry({ "kv_idx_elastic", idev, LLAMA_VRAM_KV_OWNER, 0,
-                [this]() -> size_t { return elastic_idx_kv ? elastic_idx_kv->elastic_idx_mapped()     : 0; },
-                [this]() -> size_t { return elastic_idx_kv ? elastic_idx_kv->elastic_idx_live_bytes() : 0; }, nullptr });
+                [this, idev]() -> size_t { return elastic_idx_kv ? elastic_idx_kv->elastic_idx_mapped_dev(idev)     : 0; },
+                [this, idev]() -> size_t { return elastic_idx_kv ? elastic_idx_kv->elastic_idx_live_bytes_dev(idev) : 0; }, nullptr });
         }
     }
 
@@ -1923,7 +2227,7 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         return idx_kv->elastic_idx_compute_want(nullptr, &extra_raw, &full_reset_out);
     };
 
-    // Helper: grow/shrink elastic 8-bit indexer KV with strict evict-before-map ordering.
+    // Helper: grow/shrink elastic contiguous/indexer KV with strict evict-before-map ordering across 1..N GPUs.
     auto sync_idx_kv = [&](bool allow_shrink, bool body_reset) -> bool {
         if (!idx_on) {
             return true;
@@ -1931,30 +2235,40 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
         bool idx_reset = false;
         std::vector<uint8_t> in_batch;
         const std::vector<uint32_t> idx_want = compute_idx_want(idx_reset, allow_shrink ? &in_batch : nullptr);
-        const size_t need = idx_kv->elastic_idx_need_bytes(idx_want);
-        if (need > 0) {
-            ggml_backend_dev_t idev = idx_kv->elastic_idx_device();
+        const auto idx_needs = idx_kv->elastic_idx_need_per_device(idx_want);
+        if (!idx_needs.empty()) {
             const size_t fit_floor  = cparams.fit_margin_free_mib > 0 ? ((size_t) cparams.fit_margin_free_mib << 20) : 0;
             const size_t min_keep   = std::max(llama_vram_ledger::keep_margin_bytes(), fit_floor);
             const size_t cushion    = size_t(64) << 20;
-            const size_t req        = need + cushion;
-            const size_t free0      = llama_vram_ledger::dev_free(idev);
-            if (free0 < min_keep + req) {
-                elastic_kv_make_room_loan(idev, (min_keep + req) - free0);
+            for (const auto & dn : idx_needs) {
+                const size_t req   = dn.bytes + cushion;
+                const size_t free0 = llama_vram_ledger::dev_free(dn.dev);
+                if (free0 < min_keep + req) {
+                    elastic_kv_make_room_loan(dn.dev, (min_keep + req) - free0);
+                }
             }
             auto fits_cap = [&]() {
-                return llama_kv_moe_lend_idx_fits_cap(llama_vram_ledger::dev_free(idev), fit_floor, min_keep, need, cushion);
+                return elastic_idx_all_devs_fit_cap(idx_needs, fit_floor, min_keep, cushion);
             };
             bool ok = fits_cap() && idx_kv->elastic_idx_fit_cells(idx_want, false);
             if (!ok) {
-                const size_t f1 = llama_vram_ledger::dev_free(idev);
-                const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
-                elastic_kv_make_room(idev, ask);
+                for (const auto & dn : idx_needs) {
+                    const size_t req = dn.bytes + cushion;
+                    const size_t f1  = llama_vram_ledger::dev_free(dn.dev);
+                    const size_t ask = (f1 < min_keep + req) ? (min_keep + req - f1) : req;
+                    elastic_kv_make_room(dn.dev, ask);
+                }
                 ok = fits_cap() && idx_kv->elastic_idx_fit_cells(idx_want, false);
             }
             if (!ok) {
+                ok = elastic_idx_below_floor_multi(idx_needs, fit_floor, min_keep, cushion,
+                        [&]() { return idx_kv->elastic_idx_fit_cells(idx_want, false); });
+            }
+            if (!ok) {
+                size_t total_need = 0;
+                for (const auto & dn : idx_needs) { total_need += dn.bytes; }
                 LLAMA_LOG_ERROR("%s: [ELASTICKV-IDX] no VRAM to map indexer KV cells (%.1f MiB more)\n",
-                        __func__, need / 1048576.0);
+                        __func__, total_need / 1048576.0);
                 return false;
             }
             LLAMA_LOG_INFO("%s: [ELASTICKV-IDX] indexer KV mapped: %.1f/%.1f MiB\n",
@@ -2065,17 +2379,14 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                     return;
                 }
                 bool idx_r = false;
-                const size_t idx_need = idx_kv->elastic_idx_need_bytes(compute_idx_want(idx_r));
-                if (idx_need == 0) {
-                    return;
-                }
-                ggml_backend_dev_t idev = idx_kv->elastic_idx_device();
-                auto it = std::find_if(dev_needs.begin(), dev_needs.end(),
-                        [idev](const llama_kv_cache::elastic_dev_need & x) { return x.dev == idev; });
-                if (it != dev_needs.end()) {
-                    it->bytes += idx_need;
-                } else if (idev != nullptr) {
-                    dev_needs.push_back({ idev, idx_need });
+                for (const auto & idn : idx_kv->elastic_idx_need_per_device(compute_idx_want(idx_r))) {
+                    auto it = std::find_if(dev_needs.begin(), dev_needs.end(),
+                            [idev = idn.dev](const llama_kv_cache::elastic_dev_need & x) { return x.dev == idev; });
+                    if (it != dev_needs.end()) {
+                        it->bytes += idn.bytes;
+                    } else if (idn.dev != nullptr) {
+                        dev_needs.push_back(idn);
+                    }
                 }
             };
             auto refresh_target = [&]() -> uint32_t {
@@ -2183,15 +2494,13 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
             auto out = kv->elastic_need_per_device(cur_want);
             if (idx_on) {
                 bool idx_r = false;
-                const size_t idx_need = idx_kv->elastic_idx_need_bytes(compute_idx_want(idx_r));
-                if (idx_need > 0) {
-                    ggml_backend_dev_t idev = idx_kv->elastic_idx_device();
+                for (const auto & idn : idx_kv->elastic_idx_need_per_device(compute_idx_want(idx_r))) {
                     auto it = std::find_if(out.begin(), out.end(),
-                            [idev](const llama_kv_cache::elastic_dev_need & x) { return x.dev == idev; });
+                            [idev = idn.dev](const llama_kv_cache::elastic_dev_need & x) { return x.dev == idev; });
                     if (it != out.end()) {
-                        it->bytes += idx_need;
-                    } else if (idev != nullptr) {
-                        out.push_back({ idev, idx_need });
+                        it->bytes += idn.bytes;
+                    } else if (idn.dev != nullptr) {
+                        out.push_back(idn);
                     }
                 }
             }
@@ -2209,6 +2518,14 @@ bool llama_context::elastic_kv_prepare(const llama_batch_ext & batch) {
                     [this](ggml_backend_dev_t d, size_t b) { elastic_kv_make_room(d, b); },
                     [](size_t) { return size_t(64) << 20; });
             mapped = elastic_devices_fit(needs_with_idx(want), min_keep) && kv->elastic_fit(n_cells, false);
+        }
+        if (!mapped) {
+            // nothing else can give room: the margin of --fit-target is not worth a failed request
+            const size_t soft = elastic_soft_floor(fit_floor, min_keep);
+            if (soft < min_keep && elastic_devices_fit(needs_with_idx(want), soft) && kv->elastic_fit(n_cells, false)) {
+                elastic_warn_soft_floor(fit_floor, soft);
+                mapped = true;
+            }
         }
         if (!mapped) {
             LLAMA_LOG_ERROR("%s: [ELASTICKV] no VRAM to map the KV records for %u cells\n", __func__, n_cells);
