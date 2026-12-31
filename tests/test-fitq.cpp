@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -170,6 +171,48 @@ static void check_e2e(const std::string & dir) {
     check(codes == GGML_FITQ_N_CODES, "e2e code count");
 }
 
+// planted control: one flipped weight bit must be caught by the digest and must change the decode
+static void check_control(const std::string & dir, const std::string & tmp) {
+    namespace fs = std::filesystem;
+    fs::remove_all(tmp);
+    fs::copy(dir, tmp, fs::copy_options::recursive);
+    llama_fitq_reader r;
+    r.open(tmp);
+    std::string name;
+    for (const auto & item : r.tensors().items()) {
+        if (item.value().at("kind") == "packed") {
+            name = item.key();
+            break;
+        }
+    }
+    auto blob = r.blob(name);
+    const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+    std::vector<float> w0((size_t) h->N*h->K), w1(w0.size());
+    ggml_fitq_record_to_float(h, w0.data(), 1);
+    blob[(size_t) ((const uint8_t *) h - blob.data()) + h->off_streams] ^= 1;
+    ggml_fitq_record_to_float(h, w1.data(), 1);
+    check(sha(w0.data(), w0.size()*4) != sha(w1.data(), w1.size()*4), "control: flipped bit does not change the decode");
+
+    const auto & rec = r.record(name);
+    const auto & part = r.shard_parts.at(rec.at("shard").get<size_t>()).at(rec.at("parts").at("streams").get<std::string>());
+    {
+        std::fstream f(r.shard_files.at(part.shard), std::ios::binary | std::ios::in | std::ios::out);
+        char c = 0;
+        f.seekg((std::streamoff) part.offset);
+        f.get(c);
+        f.seekp((std::streamoff) part.offset);
+        f.put((char) (c ^ 1));
+    }
+    bool caught = false;
+    try {
+        r.blob(name);
+    } catch (const std::exception &) {
+        caught = true;
+    }
+    check(caught, "control: flipped bit in the file is accepted");
+    fs::remove_all(tmp);
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <vectors_dir>   (skipped)\n", argv[0]);
@@ -182,6 +225,7 @@ int main(int argc, char ** argv) {
             check_folder(root + "/" + item.key(), item.value());
         }
         check_e2e(root + "/e2e_256x512");
+        check_control(root + "/single", root + "/control_tmp");
     } catch (const std::exception & ex) {
         printf("FAIL %s\n", ex.what());
         n_fail++;
