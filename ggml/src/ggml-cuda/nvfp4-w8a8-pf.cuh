@@ -3,14 +3,17 @@
 //
 // Motivation:
 //   On Ampere (sm_80/sm_86), dense GGML_TYPE_NVFP4 MUL_MAT with K >= 1024 bypasses FP16 HMMA and falls back
-//   to legacy 16-element Q8_1 + m16n8k16 MMQ. By default this path uses Group-128 symmetric INT8 quantization
-//   for both weights and activations (one FP32 scale per 128 elements along K, absorbing any fused tensor
-//   scale_2 once per group) and runs m16n8k32.s8 cp.async + ldmatrix INT32-accumulated GEMM on RTX 3090 (sm_86).
-//   An opt-in per-row/per-token mode is available via GGML_CUDA_NVFP4_W8A8_PF_GRP=0.
+//   to legacy 16-element Q8_1 + m16n8k16 MMQ. By default this path uses Group-64 symmetric INT8 quantization
+//   (weight ceiling 120 so dominant and half-scale NVFP4 sub-blocks are exact integers) for both weights and
+//   activations (one FP32 scale per 64 elements along K, absorbing any fused tensor scale_2 once per group)
+//   and runs m16n8k32.s8 cp.async + ldmatrix INT32-accumulated GEMM on Ampere/Ada (sm_80 / sm_86 / sm_89).
+//   Group-128 (higher throughput) and per-row modes are opt-in via GGML_CUDA_NVFP4_W8A8_PF_GRP=128|0.
+//   Huge vocab/output heads (M > 65536 or output.weight) are excluded by default.
 //
 // Precision:
-//   - Group-128 mode (default): K % 128 == 0 required; INT32 accumulation within each 128-element group,
+//   - Group-64 mode (default): K % 64 == 0 required; INT32 accumulation within each 64-element group,
 //     FP32 FMA epilogue per group using s_w[g, row] * s_a[g, col].
+//   - Group-128 mode (GGML_CUDA_NVFP4_W8A8_PF_GRP=128): K % 128 == 0 required; higher throughput, coarser grouping.
 //   - Per-row mode (GGML_CUDA_NVFP4_W8A8_PF_GRP=0): K % 64 == 0 and K <= 131072 so K * 127 * 127 < INT32_MAX;
 //     single epilogue scale Y[col * M + row] = (float)acc * s_w[row] * s_a[col].
 //   - Per-(context, device, stream) symmetric INT8 activation cache shares quantized activations across sibling
@@ -21,7 +24,7 @@
 //
 // Environment controls:
 //   GGML_CUDA_NVFP4_W8A8_PF=0|1        kill switch (default ON unless LLAMA_DEFAULTS=legacy; =0 falls back to legacy MMQ)
-//   GGML_CUDA_NVFP4_W8A8_PF_GRP        group size: 128 (default), 64, or 0 (opt-in per-row/per-token mode); invalid ignored w/ warn
+//   GGML_CUDA_NVFP4_W8A8_PF_GRP        group size: 64 (default), 128 (opt-in perf), or 0 (opt-in per-row); invalid ignored w/ warn
 //   GGML_CUDA_NVFP4_W8A8_PF_GRP_DOWN   optional ffn_down group override: 64 | 128 | 0 (unset follows PF_GRP)
 //   GGML_CUDA_NVFP4_W8A8_PF_WCEIL      weight quantization ceiling: 120 (default, exact dominant/half sub-block) or 127
 //   GGML_CUDA_NVFP4_W8A8_PF_HEAD=0|1   allow output head / M > 65536 on W8A8 (default 0 = exclude head)
