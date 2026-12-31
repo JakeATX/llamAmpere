@@ -272,6 +272,7 @@ extern "C" bool ggml_cuda_wide64_verify_enabled(void);
 #include "ggml-cuda/ait-fuse.cuh"
 #include "ggml-cuda/g15-fuse.cuh"
 #include "ggml-cuda/exl3.cuh"
+#include "ggml-cuda/fitq.cuh"
 #include "ggml-cuda/chain.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
 #include "ggml-cuda/solve_tri.cuh"
@@ -2206,6 +2207,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_cuda_moe_sparse_down_on_buffer_free(buffer);
     ggml_cuda_sj_kvarn_seal_keep_on_buffer_free(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_fitq_forget(ggml_backend_buffer_get_base(buffer), ggml_backend_buffer_get_size(buffer));
     delete ctx;
 }
 
@@ -2369,6 +2371,9 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
+    if (ggml_type_is_fitq(tensor->type)) {
+        ggml_cuda_fitq_forget(tensor->data, 1);
+    }
     ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
     if (ggml_cuda_moe_sparse_down_write(tensor, data, offset, size, cudaStreamPerThread)) {
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -5914,6 +5919,9 @@ static ggml_cuda_mm_route ggml_cuda_mul_mat_route(const ggml_tensor * src0, cons
 
     const int64_t ne11 = src1->ne[1];
 
+    if (ggml_type_is_fitq(src0->type)) {
+        return GGML_CUDA_MM_ROUTE_OTHER;
+    }
     if (ggml_cuda_nano_fpmv_wants(src0, src1, dst, cc)) {
         return GGML_CUDA_MM_ROUTE_NANO_FPMV;
     }
@@ -6152,6 +6160,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && ggml_cuda_op_fwht(ctx, src1, dst)) {
         GGML_CUDA_PATH_FAM("fwht", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        return;
+    }
+
+    if (src0->type == GGML_TYPE_FITQ) {
+        GGML_CUDA_PATH_FAM("fitq", "mul_mat", src0_, src1_->ne[1]*src1_->ne[2]*src1_->ne[3]);
+        ggml_cuda_fitq_mul_mat(ctx, dst);
         return;
     }
 
@@ -6566,6 +6580,9 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
+    if (src0->type == GGML_TYPE_FITQ) {
+        return false; // sorts the experts on the card
+    }
     if (ggml_cuda_is_exl3(src0->type)) {
         return !ggml_cuda_exl3_mul_mat_id_fast(dst);
     }
@@ -6714,6 +6731,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     // TQ weights: small batch uses the capture-safe device-routed matvec (ggml_cuda_mul_mat_id_tq);
     // large batch falls through to the dequant-to-f16 cuBLAS path, which synchronizes the stream.
     const bool is_tq_weight_id = (src0->type == GGML_TYPE_TQ4_1S || src0->type == GGML_TYPE_TQ3_1S);
+    if (src0->type == GGML_TYPE_FITQ) {
+        GGML_CUDA_PATH_FAM("fitq", "mul_mat_id", src0, ne2);
+        ggml_cuda_fitq_mul_mat(ctx, dst);
+        return;
+    }
     if (ggml_cuda_is_exl3(src0->type)) {
         GGML_CUDA_PATH_FAM("exl3-nt", "mul_mat_id", src0, ne2);
         ggml_cuda_op_mul_mat_id_exl3_nt(ctx, dst);
@@ -7215,6 +7237,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_repeat_back(ctx, dst);
             break;
         case GGML_OP_GET_ROWS:
+            if (dst->src[0]->type == GGML_TYPE_FITQ_ROWS) {
+                ggml_cuda_fitq_get_rows(ctx, dst);
+                break;
+            }
             ggml_cuda_op_get_rows(ctx, dst);
             break;
         case GGML_OP_GET_ROWS_BACK:
@@ -32598,6 +32624,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     !(is_hadamard && a->type == GGML_TYPE_F32)) {
                     return false;
                 }
+                if (ggml_type_is_fitq(a->type)) {
+                    return ggml_cuda_fitq_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+                }
                 if (ggml_is_aif25_v3(a->type)) {
                     const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
                     return ggml_cuda_aif25_v3_supported(op, cc);
@@ -32740,6 +32769,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {
+                if (ggml_type_is_fitq(op->src[0]->type)) {
+                    return ggml_cuda_fitq_supported(op, ggml_cuda_info().devices[dev_ctx->device].cc);
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
@@ -33267,6 +33299,10 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+
+    if (op->src[0] && ggml_type_is_fitq(op->src[0]->type)) {
+        return false; // layers in host memory run there
+    }
 
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
