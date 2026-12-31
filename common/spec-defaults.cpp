@@ -1374,7 +1374,7 @@ static bool spec_base_drafter_fits(const common_params & params) {
         common_params p = params;
         const common_gguf_info info = common_get_gguf_info(p.model.path);
         if (p.n_ctx <= 0) {
-            p.n_ctx = (int32_t) common_fit_ctx_floor(info.arch, common_arch_min_gpu_total_mib(p), info.n_ctx_train, 1);
+            p.n_ctx = (int32_t) common_fit_ctx_floor(info, p.sj_kvarn_bits_k == 4 && p.sj_kvarn_bits_v == 4, common_arch_min_gpu_total_mib(p), 1);
         }
         const llama_model_params mparams = common_model_params_to_llama(p);
         const llama_context_params cparams = common_context_params_to_llama(p);
