@@ -1974,6 +1974,13 @@ if (LLAMA_BUILD_COMMON)
     llama_build_and_test(test-gpu-logit-filter.cpp)
 endif()
 
+if (NOT WIN32) # setenv
+    add_executable(test-vwide-rows test-vwide-rows.cpp)
+    target_include_directories(test-vwide-rows PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    target_compile_features(test-vwide-rows PRIVATE cxx_std_17)
+    llama_test(test-vwide-rows LABEL "main;cpu")
+endif()
+
 if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda directly and uses internals a Windows DLL does not export
     # GPU parity & microbench harness for NANOSPD-EXPERTS sparse-attention levers
     add_executable(test-nano-sparse-attn-gpu test-nano-sparse-attn-gpu.cpp)

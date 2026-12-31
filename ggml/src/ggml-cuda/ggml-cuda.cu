@@ -18501,7 +18501,7 @@ static int ggml_cuda_try_fuse_ink_mmgroup(ggml_backend_cuda_context * ctx, ggml_
 static int ggml_cuda_try_fuse_ink_lgmulti(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     static const bool on = ggml_cuda_inkglue_on("GGML_CUDA_INKGLUE_LGM");
     ggml_tensor * g0 = cgraph->nodes[i];
-    if (!on || g0->op != GGML_OP_LOOP_GATE || !ggml_cuda_loop_gate_supported(g0) || g0->src[0]->ne[1] < 1 ||
+    if (!on || g0->op != GGML_OP_LOOP_GATE || !ggml_cuda_loop_gate_group_supported(g0) || g0->src[0]->ne[1] < 1 ||
             g0->type != GGML_TYPE_F32 || !ggml_is_contiguous(g0)) {
         return 0;
     }
@@ -18511,7 +18511,7 @@ static int ggml_cuda_try_fuse_ink_lgmulti(ggml_backend_cuda_context * ctx, ggml_
     for (int j = i + 1; j < cgraph->n_nodes && G < INK_MULTI_MAX; ++j) {
         ggml_tensor * t = cgraph->nodes[j];
         if (t->op == GGML_OP_LOOP_GATE) {
-            if (!ggml_cuda_loop_gate_supported(t) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
+            if (!ggml_cuda_loop_gate_group_supported(t) || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
                     t->src[0]->ne[0] != g0->src[0]->ne[0] || t->src[0]->ne[1] != g0->src[0]->ne[1] ||
                     t->src[2]->ne[1] != g0->src[2]->ne[1] || t->src[2]->type != g0->src[2]->type ||
                     t->src[4]->type != g0->src[2]->type) {

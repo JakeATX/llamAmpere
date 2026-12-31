@@ -20,10 +20,12 @@
 #include "wstable-winattn.cuh"
 #include "inkrel-bias.cuh"
 #include "inkrel-i8qk.cuh"
+#include "vwide-rows.h"
 #include "ggml-fa-mask.h"
 #include "ggml-inkrel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -694,6 +696,9 @@ static void gq_run(ggml_backend_cuda_context & ctx, gq_params & p, const char * 
     // key split: about 3 waves of 1-block-per-SM blocks, at least 8 tiles per split of a full row block
     int split = split_env > 0 ? split_env : (int) ((3*nsm + (int64_t) p.Hkv*n_rb - 1)/((int64_t) p.Hkv*n_rb));
     split = std::max(1, std::min({split, 16, std::max(1, p.NT/8)}));
+    if (p.T < GGML_CUDA_INKGQA_MIN_T && MODE == GQ_TABLE && split_env <= 0) { // only reached under GGML_CUDA_VWIDE_GQA
+        split = std::min(split, GGML_CUDA_VWIDE_GQA_SPLIT);
+    }
     p.split = split;
     ggml_cuda_pool_alloc<float>  part_o(ctx.pool());
     ggml_cuda_pool_alloc<float2> part_ml(ctx.pool());
@@ -737,7 +742,7 @@ static bool gq_device_ok(const int device) {
 }
 
 // common shape checks of the Q / K / V / mask / dst tensors (no data pointers needed)
-static bool gq_check_qkv(const ggml_tensor * dst) {
+static bool gq_check_qkv(const ggml_tensor * dst, const int64_t min_t = GGML_CUDA_INKGQA_MIN_T) {
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * V    = dst->src[2];
@@ -755,7 +760,7 @@ static bool gq_check_qkv(const ggml_tensor * dst) {
     }
     const int64_t T = Q->ne[1], H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1];
     if (Q->ne[0] != GQ_D || K->ne[0] != GQ_D || V->ne[0] != GQ_D || V->ne[1] != n_kv || V->ne[2] != Hkv || n_kv < 1 ||
-            Hkv < 1 || H != GQ_G*Hkv || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || T < 64 || (T + 31)/32 > 65535 ||
+            Hkv < 1 || H != GQ_G*Hkv || Q->ne[3] != 1 || K->ne[3] != 1 || V->ne[3] != 1 || T < min_t || (T + 31)/32 > 65535 ||
             Hkv > 65535 || n_kv > INT32_MAX/2) {
         return false;
     }
@@ -793,16 +798,18 @@ static void gq_fill_qkv(gq_params & p, const ggml_tensor * dst) {
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
 }
 
-static bool gq_inkrel_check(const int device, const ggml_tensor * dst) {
+// vwide: the GGML_CUDA_VWIDE_GQA route (table form, 9..63 rows, no GGML_CUDA_INKGQA_SWA needed)
+static bool gq_inkrel_check(const int device, const ggml_tensor * dst, const bool vwide = false) {
     if (ggml_cuda_wstable_winattn_block_factor(dst)) {
         return false;
     }
-    if (!ggml_flash_attn_ext_is_inkrel(dst) || !gq_device_ok(device) || !gq_check_qkv(dst) ||
+    if (!ggml_flash_attn_ext_is_inkrel(dst) || !gq_device_ok(device) ||
+            !gq_check_qkv(dst, ggml_cuda_inkgqa_min_t(ggml_flash_attn_ext_is_inkrel_factor(dst), vwide)) ||
             dst->src[3]->type != GGML_TYPE_F16) {
         return false;
     }
     const bool factor = ggml_flash_attn_ext_is_inkrel_factor(dst);
-    if (!factor && !ggml_cuda_inkgqa_swa_enabled()) {
+    if (!factor && !vwide && !ggml_cuda_inkgqa_swa_enabled()) {
         return false;
     }
     if (dst->src[6] != nullptr || dst->src[9] != nullptr) {
@@ -908,10 +915,8 @@ bool ggml_cuda_inkgqa_inkrel_supported(int device, const ggml_tensor * dst) {
     return gq_inkrel_check(device, dst);
 }
 
-bool ggml_cuda_inkgqa_inkrel_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!gq_inkrel_check(ctx.device, dst)) {
-        return false;
-    }
+// a node gq_inkrel_check has accepted
+static bool gq_inkrel_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const bool factor = ggml_flash_attn_ext_is_inkrel_factor(dst);
     const ggml_tensor * snk  = dst->src[4];
     const ggml_tensor * tab  = ggml_flash_attn_ext_inkrel_table(dst);
@@ -944,6 +949,29 @@ bool ggml_cuda_inkgqa_inkrel_try(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (!noted[factor]) {
         noted[factor] = true;
         GGML_LOG_WARN("[INKGQA] INKREL %s form: T %d, n_kv %d, %d KV heads\n", factor ? "factor" : "table", p.T, p.n_kv, p.Hkv);
+    }
+    return true;
+}
+
+bool ggml_cuda_inkgqa_inkrel_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    return gq_inkrel_check(ctx.device, dst) && gq_inkrel_run(ctx, dst);
+}
+
+// GGML_CUDA_VWIDE_GQA=1 (default off). ggml_cuda_inkgqa_inkrel_supported does not know about it on purpose: what the
+// backend reports as supported, and so the graph, stays as without the switch; only the kernel of a node changes.
+// Rows of the last 16-row group past T: queries are zero, their mask reads clamp to row T - 1 and are replaced by
+// -inf, and neither the kernel nor the combine step writes them.
+bool ggml_cuda_inkgqa_vwide_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool on = ggml_cuda_vwide_env_on("GGML_CUDA_VWIDE_GQA");
+    if (!on || !ggml_flash_attn_ext_is_inkrel(dst) ||
+            !ggml_cuda_vwide_gqa_wants(ggml_flash_attn_ext_is_inkrel_factor(dst), dst->src[0]->ne[1], on) ||
+            !gq_inkrel_check(ctx.device, dst, true) || !gq_inkrel_run(ctx, dst)) {
+        return false;
+    }
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true)) {
+        GGML_LOG_WARN("[VWIDE_GQA] engaged: T=%d rows, %d cells, one launch of the GQA-group kernel\n",
+            (int) dst->src[0]->ne[1], (int) dst->src[1]->ne[1]);
     }
     return true;
 }

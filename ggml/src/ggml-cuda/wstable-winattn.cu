@@ -1,5 +1,7 @@
 #include "wstable-winattn.cuh"
 #include "wstable.cuh"
+#include "vwide-rows.h"
+#include <atomic>
 #include "inkattn.cuh"
 #include "ggml-inkrel.h"
 
@@ -92,8 +94,21 @@ static void wstable_winattn_make_slice(
     }
 }
 
+// GGML_CUDA_VWIDE_ATTN=1 (default off): a window attention node of 9..32 rows runs as slices on the narrow-batch
+// kernels, chosen by type and shape only. Unlike WSTABLE bit 8 it leaves narrower nodes alone. Nodes with an LSE output
+// (src[9]) are declined by both, here as before.
+static bool vwide_attn_on() {
+    static const bool on = ggml_cuda_vwide_env_on("GGML_CUDA_VWIDE_ATTN");
+    return on;
+}
+
 bool ggml_cuda_wstable_winattn_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_WIN_ATTN) || !dst) {
+    const bool wstable = ggml_cuda_wstable_has(GGML_CUDA_WSTABLE_WIN_ATTN);
+    if ((!wstable && !vwide_attn_on()) || !dst) {
+        return false;
+    }
+    const bool vwide = vwide_attn_on() && ggml_cuda_vwide_rows(dst->src[0]->ne[1]);
+    if (!wstable && !vwide) {
         return false;
     }
     const bool inkrel = ggml_flash_attn_ext_is_inkrel(dst);
@@ -143,10 +158,12 @@ bool ggml_cuda_wstable_winattn_try(ggml_backend_cuda_context & ctx, ggml_tensor 
     if (g < 1 || g > 16 || T < t_min) {
         return false;
     }
-    const int max_w = std::min<int>(8, 16 / g);
-    // For GQA g = 3 (Inkling), min_w = 3 guarantees g * tc >= 9 > 8 (rows16 = true on every slice).
-    const int min_w = g == 3 ? 3 : std::min<int>(max_w, g <= 2 ? 4 : 1);
-
+    if (!wstable && !ggml_cuda_vwide_attn_wants(g, T)) {
+        return false; // the switch alone leaves a node one decode launch holds where it is
+    }
+    int max_w = 0;
+    int min_w = 0;
+    ggml_cuda_vwide_attn_widths(g, max_w, min_w);
     ggml_cuda_wstable_plan plan{};
     if (!ggml_cuda_wstable_make_plan(T, max_w, min_w, plan, t_min)) {
         return false;
@@ -161,7 +178,15 @@ bool ggml_cuda_wstable_winattn_try(ggml_backend_cuda_context & ctx, ggml_tensor 
         }
     }
 
-    ggml_cuda_wstable_log_once(GGML_CUDA_WSTABLE_WIN_ATTN, inkrel ? "win-inkrel" : "win-attn", T, plan);
+    if (vwide) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            GGML_LOG_WARN("[VWIDE_ATTN] engaged: T=%d window attention as %d slices of %d..%d rows (GQA %d, %s)\n",
+                (int) T, plan.n, plan.len[plan.n - 1], plan.len[0], g, inkrel ? "INKREL" : "plain");
+        }
+    } else {
+        ggml_cuda_wstable_log_once(GGML_CUDA_WSTABLE_WIN_ATTN, inkrel ? "win-inkrel" : "win-attn", T, plan);
+    }
     for (int s = 0; s < plan.n; ++s) {
         ggml_tensor d_s, q_s, m_s, tab_s, rp_s, gate_s;
         wstable_winattn_make_slice(dst, plan.off[s], plan.len[s], inkrel, d_s, q_s, m_s, tab_s, rp_s, gate_s);

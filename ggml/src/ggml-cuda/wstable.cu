@@ -1,4 +1,5 @@
 #include "wstable.cuh"
+#include "vwide-rows.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -21,27 +22,11 @@ uint32_t ggml_cuda_wstable_mask() {
 }
 
 bool ggml_cuda_wstable_make_plan(int64_t T, int max_w, int min_w, ggml_cuda_wstable_plan & plan, int64_t t_min) {
-    if (t_min < 2 || T < t_min || T > GGML_CUDA_WSTABLE_MAX_T || max_w < 1 || max_w > 8 || min_w < 1 || min_w > max_w) {
+    if (t_min < 2 || T < t_min || T > GGML_CUDA_WSTABLE_MAX_T || max_w > 8) {
         return false;
     }
-    const int n = (int) ((T + max_w - 1) / max_w);
-    if (n < 1 || n > GGML_CUDA_WSTABLE_MAX_SLICES) {
-        return false;
-    }
-    const int base = (int) (T / n);
-    const int rem  = (int) (T % n);
-    if (base < min_w || base + (rem > 0 ? 1 : 0) > max_w) {
-        return false;
-    }
-    plan.n = n;
-    int cur = 0;
-    for (int s = 0; s < n; ++s) {
-        const int w = base + (s < rem ? 1 : 0);
-        plan.off[s] = cur;
-        plan.len[s] = w;
-        cur += w;
-    }
-    return cur == (int) T;
+    plan.n = ggml_cuda_rows_plan(T, max_w, min_w, plan.off, plan.len, GGML_CUDA_WSTABLE_MAX_SLICES);
+    return plan.n > 0;
 }
 
 void ggml_cuda_wstable_log_once(uint32_t bit, const char * tag, int64_t T, const ggml_cuda_wstable_plan & plan) {

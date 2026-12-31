@@ -31,3 +31,6 @@ bool ggml_cuda_inkgqa_fa_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 // INKREL node (table or factor form)
 bool ggml_cuda_inkgqa_inkrel_supported(int device, const ggml_tensor * dst);
 bool ggml_cuda_inkgqa_inkrel_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// GGML_CUDA_VWIDE_GQA=1 (default off): table-form INKREL nodes of 9..63 rows; false: not this route
+bool ggml_cuda_inkgqa_vwide_try(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

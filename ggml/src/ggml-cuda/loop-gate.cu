@@ -4,6 +4,8 @@
 #include "inklg_pp.cuh"
 #include "inklg-tc.cuh"
 #include "convert.cuh"
+#include "vwide-rows.h"
+#include <atomic>
 
 #define LOOP_GATE_CHUNKS 8   // chunks per input half (x, m); one warp each
 #define LOOP_GATE_WARPS  4
@@ -143,10 +145,18 @@ static __global__ void k_loop_gate_apply(
     }
 }
 
-bool ggml_cuda_loop_gate_supported(const ggml_tensor * op) {
+static bool loop_gate_weights_ok(const ggml_tensor * op) {
     const ggml_type wt = op->src[2]->type;
     return (wt == GGML_TYPE_F32 || wt == GGML_TYPE_F16 || wt == GGML_TYPE_BF16) && op->src[3]->type == wt &&
-        op->src[0]->ne[1] <= LOOP_GATE_MAX_T && op->src[2]->ne[1] <= LOOP_GATE_MAX_R;
+        op->src[2]->ne[1] <= LOOP_GATE_MAX_R;
+}
+
+bool ggml_cuda_loop_gate_supported(const ggml_tensor * op) {
+    return loop_gate_weights_ok(op) && op->src[0]->ne[1] <= LOOP_GATE_MAX_T;
+}
+
+bool ggml_cuda_loop_gate_group_supported(const ggml_tensor * op) {
+    return loop_gate_weights_ok(op) && ggml_cuda_vwide_lg_group_rows(op->src[0]->ne[1], ggml_cuda_loop_gate_vwide_on());
 }
 
 bool ggml_cuda_loop_gate_op_supported(const ggml_tensor * op) {
@@ -214,12 +224,18 @@ static int loop_gate_split_max_t() {
 
 #define LOOP_GATE_SPLIT_MAX_G 4
 
+bool ggml_cuda_loop_gate_vwide_on() {
+    static const bool on = ggml_cuda_vwide_env_on("GGML_CUDA_VWIDE_LG");
+    return on;
+}
+
 bool ggml_cuda_loop_gate_split(ggml_backend_cuda_context & ctx, ggml_tensor * const * gates, int G, ggml_cuda_loop_gate_run_t run) {
     if (G < 1 || G > LOOP_GATE_SPLIT_MAX_G) {
         return false;
     }
     const int64_t T = gates[0]->src[0]->ne[1];
-    const int max_t = std::max(loop_gate_split_max_t(), ggml_cuda_wstable_loop_gate_max_t());
+    const int max_t = ggml_cuda_vwide_lg_split_max_t(std::max(loop_gate_split_max_t(), ggml_cuda_wstable_loop_gate_max_t()),
+        ggml_cuda_loop_gate_vwide_on());
     if (T <= LOOP_GATE_MAX_T || T > max_t) {
         return false;
     }
@@ -232,6 +248,12 @@ bool ggml_cuda_loop_gate_split(ggml_backend_cuda_context & ctx, ggml_tensor * co
         }
     }
     const int nc = (int) ((T + LOOP_GATE_MAX_T - 1)/LOOP_GATE_MAX_T);
+    if (ggml_cuda_loop_gate_vwide_on()) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            GGML_LOG_WARN("[VWIDE_LG] engaged: %d loop gate(s) of T=%d as %d chunks of <= %d rows\n", G, (int) T, nc, LOOP_GATE_MAX_T);
+        }
+    }
     ggml_tensor xs[LOOP_GATE_SPLIT_MAX_G], ms[LOOP_GATE_SPLIT_MAX_G], ds[LOOP_GATE_SPLIT_MAX_G];
     ggml_tensor * cg[LOOP_GATE_SPLIT_MAX_G];
     int64_t t0 = 0;
