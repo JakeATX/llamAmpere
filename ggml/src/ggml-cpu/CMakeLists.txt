@@ -51,6 +51,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/mxfp4-mt.cpp
         ggml-cpu/iq1-mt.cpp
         ggml-cpu/ai4-avx2.h
+        ggml-cpu/aitv-avx2.cpp
+        ggml-cpu/aitv-avx2.h
         ggml-cpu/aif25v3-avx2.cpp
         ggml-cpu/aif25v3-avx2.h
         ggml-cpu/aif35v3-avx2.cpp
