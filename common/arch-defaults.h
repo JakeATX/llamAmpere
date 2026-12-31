@@ -3,6 +3,7 @@
 #include "common.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 // fork DEFPATH: per-arch best-config reference (common/arch-defaults.cpp, one JSON row per model family).
@@ -35,6 +36,10 @@ bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legac
 // not have) and, when the library has a builder for it, a builder of the same graph family (llama_arch_graph_family). No twin, or
 // LLAMA_ARCH_TWIN=0: the name itself. `builder` is a test hook (nullptr = ask the library).
 std::string common_arch_family_of_header(const struct gguf_context * gguf, const std::string & arch, const std::string * builder = nullptr);
+// the base set (table "base"): applied with LLAMA_BASE_FAST=1 to every architecture without a row, on sm_80..sm_88 CUDA
+bool common_arch_base_enabled(const std::string & arch);
+std::vector<std::pair<std::string, std::string>> common_arch_base_env(const std::string & arch, bool all_ampere, bool all_sm86);
+
 // every architecture name of the table, for tests
 std::vector<std::string> common_arch_table_names();
 

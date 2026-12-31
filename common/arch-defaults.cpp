@@ -54,6 +54,53 @@ R"ARCHJSON(
   "version": "2026-11-27.1",
   "protocol": {"chat": true, "temp": 1.0, "npred": 5120, "fill": 100000, "seeds": 6, "order": "ABBA",
                "fail_if_default_slower_pct": 1.0},
+  "base": [
+    {"env": "GGML_CUDA_AIT_V8", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_EW", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_GDNR", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_GDN_REC_SIDE", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_HC", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_HC_EXACT", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4F_Q8P_GLU", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4F_Q8P_MMGV24", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4F_Q8P_NOSPILL", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4F_DGROUP_M4", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4F_MOEGLU_FAST", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4F_AI5_K2048", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4_AI4_FAST", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4_AI65_GLU", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4_GDNG_BF16", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_GDNR_COLS", "value": "2", "why": "state tiling of GGML_CUDA_Q4P_GDNR"},
+    {"env": "GGML_CUDA_P35_HC_DOWN", "value": "3", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_Q8P", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_SMALLGEMV", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_VGEMV_EXP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_P35_AI65PF", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_Q4_ATTN_OUT_PREP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_Q4_QSA_TOPK_SPLIT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_TOPK_SELECT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_TOPK_HIST_DIRECT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_HC_FUSE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_HC_FUSE_EXT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_BUCKET_REMAP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_RELU_SQR_PREP", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_SMQA_MERGE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_SMQA_SORT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_SMQA_ATTN", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_NANO_TOPK_SORT", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_MMQ_ACT_SHARE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_AI_FUSE_GLU", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_AI8H_KV_FUSE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "LLAMA_G15_FUSE", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "LLAMA_KQ_POSMASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "LLAMA_NK_DEV_MASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "LLAMA_P35_RBAN", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_AMP_EVICT_FIRST", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
+    {"env": "GGML_CUDA_AMP_L2_SWIZZLE", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
+    {"env": "GGML_CUDA_AMP_QPTX", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true}
+  ],
+)ARCHJSON",
+R"ARCHJSON(
   "rows": [
     {
       "name": "Inkling 2 Mini",
@@ -1273,6 +1320,23 @@ static bool apply_env_entry_skipped(
     return false;
 }
 
+bool common_arch_base_enabled(const std::string & arch) {
+    return env_explicitly_on("LLAMA_BASE_FAST") && common_arch_defaults_enabled() && !arch.empty() && !arch_row(arch);
+}
+
+std::vector<std::pair<std::string, std::string>> common_arch_base_env(const std::string & arch, bool all_ampere, bool all_sm86) {
+    std::vector<std::pair<std::string, std::string>> res;
+    if (!common_arch_base_enabled(arch) || !all_ampere || !arch_table().contains("base")) {
+        return res;
+    }
+    for (const auto & e : arch_table()["base"]) {
+        if (!e.value("sm86_only", false) || all_sm86) {
+            res.emplace_back(e["env"].get<std::string>(), e["value"].get<std::string>());
+        }
+    }
+    return res;
+}
+
 static void apply_capability_defaults(const common_params & params, const common_runtime_caps & caps) {
     if (ggml_defaults_legacy()) {
         return;
@@ -1400,6 +1464,11 @@ void common_arch_defaults_apply(const common_params & params) {
         note_env(cap_env);
     }
     const json * row = arch_row(arch);
+    if (!row && env_explicitly_on("LLAMA_BASE_FAST")) {
+        for (const auto & e : arch_table()["base"]) {
+            note_env(e["env"].get<std::string>());
+        }
+    }
     if (row) {
         for (const char * list : {"env_on", "apply_env", "watch"}) {
             for (const auto & e : (*row)[list]) {
@@ -1418,6 +1487,18 @@ void common_arch_defaults_apply(const common_params & params) {
     // Apply universal / model-capability defaults first (covers models with or without an arch row).
     apply_capability_defaults(params, caps);
     if (!row) {
+        // the base set: switches whose own guard decides by tensor type, shape and graph pattern (LLAMA_BASE_FAST=1)
+        int n_base = 0;
+        for (const auto & [name, value] : common_arch_base_env(arch, caps.all_ampere, caps.all_sm86)) {
+            if (!getenv(name.c_str())) {
+                common_set_env(name.c_str(), value);
+                env_by_table().insert(name);
+                n_base++;
+            }
+        }
+        if (n_base > 0) {
+            LOG_INF("arch-defaults: LLAMA_BASE_FAST: %d base switches set for '%s'\n", n_base, arch.c_str());
+        }
         common_q4s_pipestop::refresh();
         return;
     }

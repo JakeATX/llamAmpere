@@ -18,6 +18,7 @@
 #include "llama.h"
 #include "log.h"
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cctype>
@@ -46,11 +47,18 @@ static const common_speculative_family_default common_speculative_family_default
     { "nemochonk", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" },
 };
 
+// LLAMA_BASE_FAST=1: any other architecture with an MTP head whose builder has the MTP graph, no defaults row of its own
+static const common_speculative_family_default common_speculative_base_default =
+    { "", true, "MTP drafter", COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, 3, 2, 0.0f, "" };
+
 const common_speculative_family_default * common_speculative_family_default_find(const std::string & arch, uint32_t n_nextn) {
     for (const auto & row : common_speculative_family_defaults) {
         if (arch == row.arch && (n_nextn > 0) == row.mtp_head) {
             return &row;
         }
+    }
+    if (n_nextn > 0 && common_arch_base_enabled(arch) && llama_arch_has_mtp_graph(arch)) {
+        return &common_speculative_base_default;
     }
     return nullptr;
 }
@@ -1399,7 +1407,12 @@ bool common_speculative_apply_model_default(common_params & params, const common
     if (not_plain) {
         LOG_INF("speculative: default MTP drafter off for %s: %s; --spec-type draft-mtp-adaptive turns it on\n", arch.c_str(), why);
     }
-    const common_speculative_family_default * row = not_plain ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
+    // the base drafter only where memory permits: one slot, one-shard file that leaves 4 GiB of a 24 GB-class card free
+    const bool base_unfit = common_arch_base_enabled(arch) &&
+        common_speculative_family_default_find(arch, n_nextn) == &common_speculative_base_default &&
+        (params.n_parallel > 1 || min_gpu_mib < 23552 || spec_file_mib(params.model.path) == 0 ||
+         spec_file_mib(params.model.path) + 4096 > min_gpu_mib);
+    const common_speculative_family_default * row = not_plain || base_unfit ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {
         common_speculative_apply_file_default(params, arch);
         if (spec.auto_file_default) {
