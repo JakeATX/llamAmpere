@@ -103,7 +103,7 @@ static bool bit(const std::vector<uint32_t> & s, const int i) { return !s.empty(
 // the reference product. acc: also the integer sums, with the card's own rounded activations card_a (off by at most one step
 // at a rounding tie), so that they must agree exactly
 static void ref_mul(const ref_mat & m, const float * x, const int a8_block, const bool a16, std::vector<double> & y,
-                    std::vector<int64_t> * acc, const int * card_a) {
+                    std::vector<int64_t> * acc, const int * card_a, std::vector<std::vector<double>> * ties = nullptr) {
     std::vector<double> v(m.K);
     for (int k = 0; k < m.K; ++k) v[k] = bit(m.si, k) ? -double(x[k]) : double(x[k]);
     ref_had(v, m.rot_in);
@@ -111,11 +111,16 @@ static void ref_mul(const ref_mat & m, const float * x, const int a8_block, cons
     const double qmax = a16 ? 32512 : 127;
     std::vector<int> a(m.K);
     std::vector<double> sc(nb);
+    std::vector<std::pair<int, int>> tie; // input, step to its other neighbour
     for (int b = 0; b < nb; ++b) {
         double mx = 1e-8;
         for (int i = 0; i < bs; ++i) mx = std::max(mx, std::fabs(v[b*bs + i]));
         for (int i = 0; i < bs; ++i) a[b*bs + i] = int(std::max(-qmax, std::min(qmax, std::nearbyint(v[b*bs + i]*(qmax/mx)))));
         sc[b] = mx/qmax;
+        for (int i = 0; ties && i < bs; ++i) { // so close to a tie that single precision may round it the other way
+            const double t = v[b*bs + i]*(qmax/mx), d = t - a[b*bs + i];
+            if (0.5 - std::fabs(d) < 2e-4) tie.push_back({b*bs + i, d > 0 ? 1 : -1});
+        }
     }
     y.assign(m.N, 0.0);
     if (acc) acc->assign(size_t(m.N)*nb, 0);
@@ -138,6 +143,14 @@ static void ref_mul(const ref_mat & m, const float * x, const int a8_block, cons
     }
     ref_had(y, m.rot_out);
     for (int r = 0; r < m.N; ++r) if (bit(m.so, r)) y[r] = -y[r];
+    if (ties) ties->clear();
+    for (const auto & t : tie) { // what the output changes by if this one input takes the other step
+        std::vector<double> d(m.N);
+        for (int r = 0; r < m.N; ++r) d[r] = t.second*sc[t.first/bs]*(double(m.q[size_t(r)*m.K + t.first]) - m.centre)*double(m.unit)*double(m.srow[r]);
+        ref_had(d, m.rot_out);
+        for (int r = 0; r < m.N; ++r) if (bit(m.so, r)) d[r] = -d[r];
+        ties->push_back(std::move(d));
+    }
 }
 
 // ---- matrices
@@ -233,6 +246,8 @@ template <typename T> static T * to_dev(const std::vector<T> & v) {
 
 static double worst_err = 0;
 
+static int64_t all_ties = 0, all_flips = 0;
+
 // ids empty: dense
 static void check_mul(const std::vector<int> & codes, const int N, const int K, const int rot_in, const int rot_out, const int a8,
                       const int n_tok, const int n_used, const bool shared_x, const fitq_tune tune, const bool exact) {
@@ -260,7 +275,7 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     o.a16 = rot_in == 1 || (b.codes & FITQ_BIT_BYTES);
     o.codes = b.codes; o.x = dx; o.x_tok = size_t(K)*(moe && !shared_x ? nu : 1); o.x_used = moe && !shared_x ? K : 0;
     o.y = dy; o.n_tok = n_tok; o.n_used = nu; o.ids = di; o.ids_tok = nu;
-    char what[256];
+    char what[384];
     snprintf(what, sizeof(what), "%s%s N %d K %d rot %d/%d a8 %d tokens %d experts %zu used %d ks %d nb %d ahead %d",
              codes[0] == FITQ_BYTES ? "bytes" : REF[codes[0]].name, codes.size() > 1 ? "+" : "", N, K, rot_in, rot_out, a8, n_tok, codes.size(), n_used,
              tune.ks, tune.nb, tune.ahead);
@@ -280,7 +295,8 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     CK(cudaMemcpy(y.data(), dy, y.size()*sizeof(float), cudaMemcpyDeviceToHost));
 
     double err = 0;
-    int64_t bad = 0, n_int = 0;
+    int64_t bad = 0, n_int = 0, n_tie = 0, n_flip = 0;
+    std::vector<std::vector<double>> ties;
     std::vector<double> ry;
     std::vector<uint32_t> xq;
     std::vector<int> ca(K);
@@ -302,7 +318,15 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
         for (int k = 0; exact && k < K; ++k) {
             ca[k] = ((const int8_t *) xq.data())[(size_t(p/8)*(K/16) + k/16)*128 + (p%8)*16 + k%16];
         }
-        ref_mul(m, x.data() + size_t(moe && !shared_x ? p : p/nu)*K, a8, o.a16, ry, exact ? &acc : nullptr, exact ? ca.data() : nullptr);
+        ref_mul(m, x.data() + size_t(moe && !shared_x ? p : p/nu)*K, a8, o.a16, ry, exact ? &acc : nullptr, exact ? ca.data() : nullptr,
+                exact || o.a16 ? nullptr : &ties);
+        // an input on a tie may have taken the other step: accept that only where it explains the difference
+        for (const auto & d : ties) {
+            double dd = 0, de = 0;
+            for (int r = 0; r < N; ++r) { dd += d[r]*d[r]; de += d[r]*(double(y[size_t(p)*N + r]) - ry[r]); }
+            ++n_tie;
+            if (de > 0.5*dd) { ++n_flip; for (int r = 0; r < N; ++r) ry[r] += d[r]; }
+        }
         double e2 = 0, r2 = 0;
         for (int r = 0; r < N; ++r) {
             const double d = double(y[size_t(p)*N + r]) - ry[r];
@@ -317,8 +341,9 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
             bad += int64_t(std::llround(double(part[(size_t(z)*a.n_slots + p)*N + r])/double(s))) != acc[size_t(r)*a.nblk + z];
         }
     }
-    // the activation of a tie can round the other way in single precision: one step of one input, far below this bar
-    snprintf(what + strlen(what), sizeof(what) - strlen(what), ": error %.3g, %" PRId64 " of %" PRId64 " integer sums differ", err, bad, n_int);
+    snprintf(what + strlen(what), sizeof(what) - strlen(what), ": error %.3g, %" PRId64 " of %" PRId64 " integer sums differ, %" PRId64 " of %" PRId64 " ties the other way",
+             err, bad, n_int, n_flip, n_tie);
+    all_ties += n_tie; all_flips += n_flip;
     verdict(err < 3e-5 && bad == 0, what);
     if (err < 1e29) worst_err = std::max(worst_err, err);
     if (exact) printf("%s\n", what);
@@ -535,12 +560,13 @@ int main(int argc, char ** argv) {
     for (const bool shared : {false, true}) {
         for (const int M : {1, 5, 64, 700}) {
             check_mul({8, 8, 8, 8, 8, 8, 8, 8, 8}, 144, 512, 128, 16, 128, M, 4, shared, {}, false);
-            check_mul({6, 8, 9, 10, 0, 14, 8, 8, 6, 6, 12, 2, 3}, 144, 512, 128, 128, 128, M, 8, shared, {}, false);
+            check_mul({6, 8, 9, 10, 0, 14, 8, 8, 6, 6, 12, 2, 3}, 256, 512, 128, 128, 128, M, 8, shared, {}, false);
             check_mul({8, FITQ_BYTES, 10}, 144, 512, 128, 1, 128, M, 2, shared, {}, false);
             check_mul({8, 9}, 144, 512, 1, 1, 128, M, 1, shared, {}, false);
         }
     }
     if (!plant) check_rows();
+    printf("%" PRId64 " inputs on a tie, %" PRId64 " rounded the other way\n", all_ties, all_flips);
     printf("%d ok, %d failed, largest relative error of a passing or failing product %.3g\n", n_ok, n_fail, worst_err);
     return n_fail != 0;
 }
