@@ -287,10 +287,15 @@ static double logits_diff(const float * a, const float * b, size_t n) {
 }
 
 // joint against alone. The attention cells of a unified cache lie in another order then, and 1 token alone takes another
-// CPU path than 1 token per seq, so equal bits cannot be asked for; a card rounds by the width of a ubatch as well
+// CPU path than 1 token per seq, so equal bits cannot be asked for.
+// A card takes the kernel of an F32 matrix by the number of columns, which is the tokens of all seqs of a ubatch: FP32 products up to 3,
+// TF32 ones (10 mantissa bits) from 4 on, the tile kernel up to 16 and cuBLAS above, which round differently. 3 tokens alone and 2 x 3
+// joint are then equal to about 1e-3 only, without any wrong row. With FP32 products at every width all rounds are within 1e-4. A wrong
+// row differs by about 0.5, so 1e-2 still finds it
+static bool on_card = false;
 static double moved_tol() {
     const char * e = getenv("LLAMA_TEST_LANES_TOL");
-    return e != nullptr ? std::max(1e-2, atof(e)) : 1e-4;
+    return e != nullptr ? std::max(1e-2, atof(e)) : on_card ? 1e-2 : 1e-4;
 }
 
 enum between_kind { BETWEEN_PENDING, BETWEEN_IDLE, MEMBERS_REVERSED, MEMBERS_GAP, MEMBERS_EARLIER, MEMBERS_SAME_GRAPH };
@@ -1196,6 +1201,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (only_cells) {
+        on_card = params.n_gpu_layers != 0 && llama_model_n_devices(model) > 0;
         const bool ok = run_cells(params, model, llama_vocab_n_tokens(llama_model_get_vocab(model)));
         printf("%s\n", ok ? "OK" : "FAIL");
         return ok ? 0 : 1;
