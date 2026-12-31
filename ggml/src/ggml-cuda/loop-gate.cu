@@ -5,6 +5,7 @@
 #include "inklg-tc.cuh"
 #include "convert.cuh"
 #include "vwide-rows.h"
+#include <atomic>
 
 #define LOOP_GATE_CHUNKS 8   // chunks per input half (x, m); one warp each
 #define LOOP_GATE_WARPS  4
@@ -248,9 +249,8 @@ bool ggml_cuda_loop_gate_split(ggml_backend_cuda_context & ctx, ggml_tensor * co
     }
     const int nc = (int) ((T + LOOP_GATE_MAX_T - 1)/LOOP_GATE_MAX_T);
     if (ggml_cuda_loop_gate_vwide_on()) {
-        static bool said = false;
-        if (!said) {
-            said = true;
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
             GGML_LOG_WARN("[VWIDE_LG] engaged: %d loop gate(s) of T=%d as %d chunks of <= %d rows\n", G, (int) T, nc, LOOP_GATE_MAX_T);
         }
     }
