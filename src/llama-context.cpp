@@ -8621,10 +8621,13 @@ void llama_context::layer_inp_dev_alloc() {
     const bool   forced  = force_e != nullptr && std::atoi(force_e) > 0;
     const char * min_e   = std::getenv("LLAMA_DSPARK_DEV_INJECT_MIN_FREE_MIB");
 
-    // Try full n_batch rows first so prompt prefills stay on device; under LLAMA_DSPINE_PIPE>0,
-    // fall back to a 64-row decode-only buffer only if the full buffer does not fit VRAM headroom.
+    // Try full n_batch rows first so prompt prefills stay on device; if that does not fit VRAM
+    // headroom, try an intermediate n_ubatch rung before falling back to a 64-row decode-only buffer
+    // under LLAMA_DSPINE_PIPE>0.
     const int64_t full_rows    = (int64_t) cparams.n_batch;
     const int64_t compact_rows = (dspine_pipe_mode() > 0 && full_rows > 64) ? 64 : 0;
+    const int64_t ubatch_rows  = ((int64_t) cparams.n_ubatch > compact_rows && (int64_t) cparams.n_ubatch < full_rows)
+        ? (int64_t) cparams.n_ubatch : 0;
 
     auto try_alloc_rows = [&](int64_t rows, int default_headroom_mib, bool log_skip) -> bool {
         ctx_layer_inp_dev.reset();
@@ -8683,15 +8686,18 @@ void llama_context::layer_inp_dev_alloc() {
         return true;
     };
 
-    if (!try_alloc_rows(full_rows, 512, compact_rows == 0)) {
-        if (compact_rows == 0 || !try_alloc_rows(compact_rows, 64, true)) {
+    if (!try_alloc_rows(full_rows, 512, ubatch_rows == 0 && compact_rows == 0)) {
+        if (ubatch_rows > 0 && try_alloc_rows(ubatch_rows, 256, compact_rows == 0)) {
+            LLAMA_LOG_INFO("%s: fell back to %" PRId64 "-row ubatch layer_inp_dev\n", __func__, ubatch_rows);
+        } else if (compact_rows > 0 && try_alloc_rows(compact_rows, 64, true)) {
+            LLAMA_LOG_INFO("%s: fell back to compact %" PRId64 "-row layer_inp_dev for decode\n", __func__, compact_rows);
+        } else {
             cparams.embeddings_layer_inp_dev = false;
             layer_inp_dev     = nullptr;
             layer_inp_dev_dev = nullptr;
             ctx_layer_inp_dev.reset();
             return;
         }
-        LLAMA_LOG_INFO("%s: fell back to compact %" PRId64 "-row layer_inp_dev for decode\n", __func__, compact_rows);
     }
 
     LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
