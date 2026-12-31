@@ -1896,7 +1896,7 @@ void common_arch_defaults_report(const common_params & params, const llama_model
         const std::string v = string_format("-ub %u -b %u", ub, nb);
         const llama_model * rm = llama_get_model(ctx);
         bool ub_class_ok = (cls == "24g");
-        if (!ub_class_ok && common_get_env("LLAMA_MGPU_UB_AUTO") == "1" && rm != nullptr && llama_model_n_expert(rm) == 0 &&
+        if (!ub_class_ok && llama_env_01("LLAMA_MGPU_UB_AUTO", false) && rm != nullptr && llama_model_n_expert(rm) == 0 &&
                 params.split_mode == LLAMA_SPLIT_MODE_LAYER && params.card_preset.empty()) {
             const size_t n_dev = common_arch_target_gpu_count(params);
             const size_t min_mib = common_arch_min_gpu_total_mib(params);

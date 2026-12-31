@@ -9,6 +9,9 @@
 #include "llama-arch.h"
 
 #include <cctype>
+#include <cstdio>
+#include <mutex>
+#include <set>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -625,6 +628,33 @@ LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * m
 LLAMA_API void llama_set_ubatch_abort_callback(struct llama_context * ctx, bool (*cb)(void * user), void * user);
 // true when the context's recurrent or hybrid memory uses GDN ingredient replay (--gdn-replay)
 LLAMA_API bool llama_gdn_replay_enabled(const struct llama_context * ctx);
+
+// fork: on/off switch value. "0" = off, "1" = on, unset or empty = def, anything else = def and *bad.
+static inline bool llama_env_01_from(const char * v, bool def, bool * bad) {
+    const bool set = v != nullptr && v[0] != '\0';
+    const bool on  = set && v[0] == '1' && v[1] == '\0';
+    const bool off = set && v[0] == '0' && v[1] == '\0';
+    if (bad != nullptr) {
+        *bad = set && !on && !off;
+    }
+    return on || (!off && def);
+}
+
+// the same for an environment variable, with one warning per name for a value that is not 0 or 1
+inline bool llama_env_01(const char * name, bool def) {
+    const char * v = std::getenv(name);
+    bool bad = false;
+    const bool res = llama_env_01_from(v, def, &bad);
+    if (bad) {
+        static std::mutex mtx;
+        static std::set<std::string> warned;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (warned.insert(name).second) {
+            std::fprintf(stderr, "warning: %s='%s' ignored (expected 0 or 1); using %d\n", name, v, def ? 1 : 0);
+        }
+    }
+    return res;
+}
 
 // fork (ELASTICMEM): shared case-insensitive parser for LLAMA_ELASTIC_KV_MU (0/off/false/no = off,
 // 1/on/true/yes = on, unset = default: off on Windows until VMM probe + Windows smoke exist, on elsewhere).

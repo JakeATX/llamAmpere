@@ -2288,7 +2288,7 @@ static bool common_maybe_balance_dense_layer_split(
         const llama_context_params & cparams,
         bool verify_with_fit = false,
         const std::vector<size_t> * targets_in = nullptr) {
-    if (ggml_defaults_legacy() || common_get_env("LLAMA_MGPU_BALANCE_SPLIT") != "1") {
+    if (ggml_defaults_legacy() || !llama_env_01("LLAMA_MGPU_BALANCE_SPLIT", false)) {
         return false;
     }
     if (mparams.split_mode != LLAMA_SPLIT_MODE_LAYER || !cparams.offload_kqv || params.model.path.empty()) {
@@ -4892,7 +4892,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
         const char * stream_env = getenv("LLAMA_INK_STREAM");
         const bool stream_on = !stream_env || !stream_env[0] || atoi(stream_env) != 0;
-        const bool mgpu_ub_env_on = common_get_env("LLAMA_MGPU_UB_AUTO") == "1"; // opt-in: not measured on two cards yet
+        const bool mgpu_ub_env_on = llama_env_01("LLAMA_MGPU_UB_AUTO", false); // opt-in: not measured on two cards yet
         const bool is_single_24g = (min_total >> 20) >= 23552;
         const bool mgpu_ub_policy_ok = is_single_24g ||
                 (!ggml_defaults_legacy() && params.fit_params && mgpu_ub_env_on);
@@ -5843,7 +5843,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
 
     // LLAMA_MGPU_BALANCE_SPLIT=1 (off by default): balance dense multi-GPU -sm layer splits before loading weights when user did not set -ts and all layers
     // remain on GPU (preserves per-card --fit-target margins & vision projector room, and verifies via dry fit).
-    if (common_get_env("LLAMA_MGPU_BALANCE_SPLIT") == "1" && !user_tensor_split_set && mparams.split_mode == LLAMA_SPLIT_MODE_LAYER && params.fit_params) {
+    if (llama_env_01("LLAMA_MGPU_BALANCE_SPLIT", false) && !user_tensor_split_set && mparams.split_mode == LLAMA_SPLIT_MODE_LAYER && params.fit_params) {
         size_t vram_floor = 0;
         auto fit_targets = common_fit_detect_targets(params, cparams.n_seq_max, &vram_floor);
         const bool server_has_mmproj = std::any_of(
