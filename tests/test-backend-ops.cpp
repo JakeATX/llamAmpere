@@ -47172,14 +47172,15 @@ struct test_flash_attn_ext_inkrel : public test_case {
     const bool gate;
     const int64_t win; // > 0: sliding-window band mask, row r sees keys [kv - T + r - win, kv - T + r] (whole tiles masked)
     const ggml_type tkv; // K/V cache type (F16, or Q8_0: the Inkling SWA window at q8_0)
+    const bool lse; // the node also writes its [H, T] log-sum-exp output, compared after the two halves
 
     test_flash_attn_ext_inkrel(int64_t H, int64_t Hkv, int64_t kv, int64_t T, int64_t rows, bool gate, int64_t win = 0,
-            ggml_type tkv = GGML_TYPE_F16)
-        : H(H), Hkv(Hkv), kv(kv), T(T), rows(rows), gate(gate), win(win), tkv(tkv) {}
+            ggml_type tkv = GGML_TYPE_F16, bool lse = false)
+        : H(H), Hkv(Hkv), kv(kv), T(T), rows(rows), gate(gate), win(win), tkv(tkv), lse(lse) {}
 
     std::string vars() override {
         return VARS_TO_STR6(H, Hkv, kv, T, rows, gate) + (win ? ",win=" + std::to_string(win) : "") + ",inkrel=1" +
-            (tkv == GGML_TYPE_F16 ? "" : std::string(",kv=") + ggml_type_name(tkv));
+            (tkv == GGML_TYPE_F16 ? "" : std::string(",kv=") + ggml_type_name(tkv)) + (lse ? ",lse=1" : "");
     }
     std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_EXT"; }
     bool run_whole_graph() override { return true; }
@@ -47207,6 +47208,12 @@ struct test_flash_attn_ext_inkrel : public test_case {
         ggml_flash_attn_ext_set_sinks(a, sk);
         ggml_prec_set_acc(a, GGML_PREC_F32);
         ggml_flash_attn_ext_set_inkrel(a, tb, rp, gt);
+        ggml_tensor * l = nullptr;
+        if (lse) {
+            l = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, T, 1);
+            ggml_set_name(l, "lse");
+            ggml_flash_attn_ext_set_lse(a, l);
+        }
         a = ggml_reshape_2d(ctx, a, D*H, T);
 
         // the dense path: kq_b = permute(get_rows(table, rel_pos)), mask = f16(kq_b + mask)
@@ -47221,6 +47228,9 @@ struct test_flash_attn_ext_inkrel : public test_case {
             b = ggml_mul(ctx, b, ggml_sigmoid(ctx, gt));
         }
         ggml_tensor * out = ggml_concat(ctx, a, b, 0);
+        if (l) {
+            out = ggml_concat(ctx, ggml_reshape_1d(ctx, out, ggml_nelements(out)), ggml_reshape_1d(ctx, l, ggml_nelements(l)), 0);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -47258,6 +47268,9 @@ struct test_flash_attn_ext_inkrel : public test_case {
 
     double err(const float * a, const float * b, size_t n) override {
         const size_t row = 2*128*H;
+        if (lse) {
+            return nmse(a, b, n);
+        }
         GGML_ASSERT(n % row == 0);
         double dmax[2] = {0.0, 0.0};
         for (int w = 0; w < 2; ++w) {
@@ -50480,6 +50493,24 @@ static void add_v78_cases(std::vector<std::unique_ptr<test_case>> & cases, bool 
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // [VWIDE] GGML_TEST_VWIDE=1 limits the eval list to window attention and loop gates of 8..32 rows; run with
+    // GGML_CUDA_VWIDE_ATTN / GGML_CUDA_VWIDE_LG unset and =1
+    if (getenv("GGML_TEST_VWIDE") != nullptr) {
+        for (int64_t T : {8, 9, 16, 17, 24, 32}) {
+            for (ggml_type tkv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                for (bool lse : {false, true}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_inkrel(24, 8, 1536, T, 1025, true, 0, tkv, lse));
+                    test_cases.emplace_back(new test_flash_attn_ext_inkrel(24, 8, 1536, T, 1025, false, 1024, tkv, lse));
+                }
+            }
+            for (ggml_type wt : {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16}) {
+                test_cases.emplace_back(new test_loop_gate(2304, 64, T, wt));
+            }
+            test_cases.emplace_back(new test_loop_gate_exact(2304, 64, T, 3));
+        }
+        return test_cases;
+    }
 
     // [SJPF512] GGML_TEST_SJPF512=1 limits the eval list to D 512 SJ-KVaRN 4/4 prefill cases (Gemma 4 global shape, GQA 8);
     // run with LLAMA_SJ_PF512=0 (mma_sj_kvarn<512>) and unset/=1 (default: expand once + plain f16 route), and GGML_SJ_PF512_MIB=1
@@ -59256,6 +59287,10 @@ static void add_inkdense_cases(std::vector<std::unique_ptr<test_case>> & tc) {
 
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    if (getenv("GGML_TEST_VWIDE") != nullptr) { // the same list as the eval mode, timed
+        return make_test_cases_eval();
+    }
     // SMQA_PERF=1 (perf mode): GGML_OP_SPARSE_MQA at ~256K and ~1M sealed positions (2000 / 8000 records of 128 tokens), top 2048,
     // decode widths 1 and 4, four users on one pool, and a 512-token prefill batch at 64K. M5-ATTN: time these against the masked
     // flash attention path of the same context for the gather-versus-masked crossover (GGML_SMQA_XOVER).
