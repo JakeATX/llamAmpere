@@ -34,8 +34,20 @@ static void test_attn() {
     }
 }
 
+static void test_loop_gate() {
+    const int g = 0;
+    for (int T = 1; T <= 64; ++T) {
+        CHECK(ggml_cuda_vwide_lg_group_rows(T, false) == (T <= 8));
+        CHECK(ggml_cuda_vwide_lg_group_rows(T, true) == (T <= 32));
+        CHECK(ggml_cuda_vwide_lg_split_max_t(0, false) == 0);
+        CHECK(ggml_cuda_vwide_lg_split_max_t(0, true) == 32);
+        CHECK(ggml_cuda_vwide_lg_split_max_t(64, true) == 64);
+    }
+}
+
 int main() {
     test_attn();
+    test_loop_gate();
     const int T = 0, g = 0;
     CHECK(!ggml_cuda_vwide_env_on("VWIDE_TEST_UNSET"));
     setenv("VWIDE_TEST_UNSET", "0", 1);

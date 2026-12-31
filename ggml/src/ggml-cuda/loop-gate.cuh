@@ -6,6 +6,11 @@ void ggml_cuda_loop_gate(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_loop_gate_supported(const ggml_tensor * op);
 
+// GGML_CUDA_VWIDE_LG=1 (default off): 9..32 rows split into chunks (no other setting needed), and grouped like <= 8
+bool ggml_cuda_loop_gate_vwide_on();
+// a gate the grouped launch may take: <= 8 rows, or 9..32 with the switch (it then splits them)
+bool ggml_cuda_loop_gate_group_supported(const ggml_tensor * op);
+
 // fork: any width; rows past LOOP_GATE_MAX_T take the prompt-width kernels (inklg_pp.cu)
 bool ggml_cuda_loop_gate_op_supported(const ggml_tensor * op);
 

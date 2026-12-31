@@ -61,3 +61,13 @@ static inline int ggml_cuda_rows_plan(int64_t T, int max_w, int min_w, int * off
     }
     return (int) n;
 }
+
+// loop gate: the widest batch split into <= 8-row chunks, from the older settings and the VWIDE switch
+static inline int ggml_cuda_vwide_lg_split_max_t(int older_max_t, bool on) {
+    return on && older_max_t < GGML_CUDA_VWIDE_MAX_T ? GGML_CUDA_VWIDE_MAX_T : older_max_t;
+}
+
+// loop gate: may a run of gates of T rows be grouped (one launch per chunk for G gates)
+static inline bool ggml_cuda_vwide_lg_group_rows(int64_t T, bool on) {
+    return T <= 8 || (on && ggml_cuda_vwide_rows(T));
+}
