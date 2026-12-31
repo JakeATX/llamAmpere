@@ -1,9 +1,9 @@
 #pragma once
 
 // LLAMA_SPEC_VGRAPH_WIDE=2, models with experts: are kept verify graphs for 16, 24 and 32 rows worth having? The server
-// feeds the decode time of every such check: first n_trial with building as before (off), then n_trial with kept graphs
-// (on). The first check of each width in a phase is left out (first build). Times are compared width by width, without
-// the slowest one of each, so a different mix of widths in the two phases does not count. Kept graphs stay only if they
+// feeds the decode time of every such check: n_trial with building as before (off) and n_trial with kept graphs (on), in
+// turns of n_turn, so that a prompt that gets longer or another text meets both alike. The first check of each width in each arm is left out (first build). Times are compared width by width, without
+// the slowest one of each, so a different mix of widths in the two arms does not count. Kept graphs stay only if they
 // save at least 1 / min_saving_div of the time; the answer is final for the life of the context.
 // The two numbers come from one run of one model that gains (saving 0.14 or more) and one that does not (0.06 or less).
 
@@ -12,6 +12,7 @@
 
 struct common_spec_wide_cost {
     static constexpr int n_trial        = 64;
+    static constexpr int n_turn         = 16;
     static constexpr int min_saving_div = 10;
 
     enum phase_t { INACTIVE, TRIAL_OFF, TRIAL_ON, KEPT, DROPPED };
@@ -24,7 +25,7 @@ struct common_spec_wide_cost {
     };
 
     phase_t phase  = INACTIVE;
-    int     n_seen = 0;
+    int     n_seen = 0; // both arms
     double  saving = 0.0;
     bucket  b[2][3]; // [off, on][16, 24, 32 rows]
 
@@ -51,12 +52,8 @@ struct common_spec_wide_cost {
         c.n   += 1;
         c.sum += us;
         c.max  = std::max(c.max, us);
-        if (++n_seen < n_trial) {
-            return false;
-        }
-        n_seen = 0;
-        if (phase == TRIAL_OFF) {
-            phase = TRIAL_ON;
+        if (++n_seen < 2*n_trial) {
+            phase = (n_seen/n_turn) % 2 == 0 ? TRIAL_OFF : TRIAL_ON;
             return false;
         }
         double num = 0.0;

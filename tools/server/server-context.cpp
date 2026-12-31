@@ -18580,6 +18580,7 @@ private:
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
             const size_t verify_width = slot.spec_smpl_after_verify ? slot.spec_verify_width : n_draft;
+            const bool replay_pass = slot.spec_smpl_after_verify != nullptr || slot.spec_is_replay; // decodes the accepted rows only, not verify_width + 1
             std::vector<completion_token_output> pre_sample_probs;
             std::vector<common_pit_value> pit_res; // served-distribution calibration gate, parallel to the committed ids
 
@@ -19251,7 +19252,7 @@ private:
                     slot.spec_draft_us_by_w[w]  += (uint64_t) slot.spec_draft_us_pending;
                     slot.spec_verify_us_by_w[w] += (uint64_t) t_decode_pass;
                     if (t_decode_pass > 0 && decode_pass_solo_seq == slot.id) {
-                        if (slot.spec_tree1_b0 < 0 && vg_wide_cost.observe((int) w + 1, t_decode_pass)) {
+                        if (!replay_pass && slot.spec_tree1_b0 < 0 && vg_wide_cost.observe((int) w + 1, t_decode_pass)) {
                             SLT_INF(slot, " [VGRAPH] wide check graphs %s: they save %.1f %% of the time of 16 to 32 row checks (needed: %.1f %%)\n",
                                     vg_wide_cost.wide_on() ? "kept" : "not kept", 100.0*vg_wide_cost.saving,
                                     100.0/common_spec_wide_cost::min_saving_div);
