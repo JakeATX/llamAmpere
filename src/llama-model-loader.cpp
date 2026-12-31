@@ -1865,11 +1865,11 @@ llama_model_loader::llama_model_loader(
 #endif
             }
         }
-        if (use_moe_arena && llm_kv.arch == LLM_ARCH_QWEN4EXP) {
+        if (use_moe_arena && llm_kv.arch == LLM_ARCH_QWEN4EXP && llama_arch_byname()) {
             llama_moe_arena_apply_flashnext_defaults();
         }
     }
-    if (llm_kv.arch == LLM_ARCH_QWEN4EXP) {
+    if (llm_kv.arch == LLM_ARCH_QWEN4EXP && llama_arch_byname()) {
         std::string pre;
         get_key("tokenizer.ggml.pre", pre, false);
         if (pre == "qwen4") {

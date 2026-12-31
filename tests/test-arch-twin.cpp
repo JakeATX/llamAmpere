@@ -128,7 +128,7 @@ int main() {
     for (llm_arch a : llm_arch_all()) {
         if (llama_arch_has_mtp_graph(llm_arch_name(a))) { mtp.insert(llm_arch_name(a)); }
     }
-    CHECK(mtp.size() == 20 && mtp.count("qwen35") && mtp.count("deepseek41") && !mtp.count("mistral4") && !mtp.count("clef"),
+    CHECK(mtp.size() == 19 && mtp.count("qwen35") && !mtp.count("deepseek41") && !mtp.count("mistral4") && !mtp.count("clef"),
             std::to_string(mtp.size()));
 
     size_t n_env = 0;
@@ -193,7 +193,7 @@ int main() {
         { "day0-hybrid", { "", {{"ssm.state_size", 16}, {"expert_count", 64}}, {"attn_q", "ssm_x_proj"} } },
     };
     unsetenv("LLAMA_BASE_FAST");
-    CHECK(common_speculative_family_default_find("step35", 1) == nullptr, "base MTP is off by default");
+    CHECK(common_speculative_family_default_find("step35", 1) != nullptr, "the structural MTP drafter needs no switch");
     setenv("LLAMA_BASE_FAST", "1", 1);
     size_t n80 = 0, n86 = 0;
     for (const auto & [name, s] : made_up) {

@@ -201,6 +201,11 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 // models
 //
 
+// for the MTP branches: a model the branch cannot take is an exception (context creation fails, a default drafter is dropped),
+// never an abort
+#define LLM_MTP_REQUIRE(...) \
+    do { if (!(__VA_ARGS__)) { throw std::runtime_error("MTP draft graph, requirement not met: " #__VA_ARGS__); } } while (0)
+
 struct llama_model_llama : public llama_model_base {
     llama_model_llama(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -1509,7 +1514,7 @@ struct llama_model_xing4_0 : public llama_model_base {
 
 
 struct llama_model_deepseek41 : public llama_model_deepseek4 {
-    bool has_mtp_graph() const override { return true; }
+    bool has_mtp_graph() const override { return false; } // own graph: no MTP branch
     llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -2345,6 +2350,7 @@ struct llama_model_hunyuan_moe : public llama_model_base {
 
 struct llama_model_hy_v3 : public llama_model_base {
     bool has_mtp_graph() const override { return true; }
+    uint32_t mtp_graph_max_layers() const override { return UINT32_MAX; } // one head per block (nextn_layer_offset)
     llama_model_hy_v3(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3399,6 +3405,7 @@ struct llama_model_mistral3 : public llama_model_base {
 
 struct llama_model_mimo2 : public llama_model_base {
     bool has_mtp_graph() const override { return true; }
+    uint32_t mtp_graph_max_layers() const override { return UINT32_MAX; } // one head per block (nextn_layer_offset)
     llama_model_mimo2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3620,6 +3627,7 @@ struct llama_model_kimi_linear : public llama_model_base {
 
 struct llama_model_step35 : public llama_model_base {
     bool has_mtp_graph() const override { return true; }
+    uint32_t mtp_graph_max_layers() const override { return UINT32_MAX; } // one head per block (nextn_layer_offset)
     llama_model_step35(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

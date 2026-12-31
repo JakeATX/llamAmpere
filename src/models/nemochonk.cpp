@@ -1680,7 +1680,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     llm_build_nemochonk_base(params) {
     nanopf_exact  = {};
     nanopf_logits = nullptr;
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "NemoChonk MTP has a single block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "NemoChonk MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
     const int il = hparams.n_layer();
@@ -1716,7 +1716,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * head_w     = remap_weight(model.output);
     ggml_tensor * head_s     = remap_weight(model.output_s);
 
-    GGML_ASSERT(l.nextn.eh_proj && l.nextn.enorm && l.nextn.hnorm && l.nextn.shared_head_norm &&
+    LLM_MTP_REQUIRE(l.nextn.eh_proj && l.nextn.enorm && l.nextn.hnorm && l.nextn.shared_head_norm &&
             "MTP block missing, load the model with MTP enabled");
 
     const bool use_ahead = params.mtp_ahead_active && params.mtp_ahead_h != nullptr && params.mtp_ahead_mask != nullptr;
@@ -1728,7 +1728,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
             e = ggml_view_2d(ctx0, params.mtp_ahead_embd, hparams.n_embd_inp(), n_tokens,
                     params.mtp_ahead_embd->nb[1], 0);
         } else {
-            GGML_ASSERT(params.mtp_ahead_tokens != nullptr);
+            LLM_MTP_REQUIRE(params.mtp_ahead_tokens != nullptr);
             ggml_tensor * tok_v = ggml_view_1d(ctx0, params.mtp_ahead_tokens, n_tokens, 0);
             e = ggml_get_rows(ctx0, tok_embd_w, tok_v);
         }
@@ -1760,7 +1760,7 @@ llama_model_nemochonk::graph_mtp::graph_mtp(const llm_graph_params & params) :
     if (use_ahead) {
         auto * inp_attn = inp_hyb->get_attn();
         const int64_t n_kv_ahead = (int64_t) mctx_hyb->get_attn()->get_n_kv();
-        GGML_ASSERT(params.mtp_ahead_mask->type == GGML_TYPE_F16 &&
+        LLM_MTP_REQUIRE(params.mtp_ahead_mask->type == GGML_TYPE_F16 &&
                 params.mtp_ahead_mask->ne[0] >= n_kv_ahead &&
                 params.mtp_ahead_mask->ne[1] >= n_tokens);
         inp_attn->skip_kq_mask = true;

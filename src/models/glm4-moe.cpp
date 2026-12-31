@@ -125,23 +125,23 @@ std::unique_ptr<llm_graph_context> llama_model_glm4_moe::build_arch_graph(const 
 
 llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM4_MOE MTP requires n_layer_nextn > 0");
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "GLM4_MOE MTP currently only supports a single MTP block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "GLM4_MOE MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "GLM4_MOE MTP currently only supports a single MTP block");
 
     const int64_t n_embd_head = hparams.n_embd_head_v();
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+    LLM_MTP_REQUIRE(n_embd_head == hparams.n_embd_head_k());
 
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
 
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
-    GGML_ASSERT(layer.ffn_gate_inp  && "MTP block missing ffn_gate_inp");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.ffn_gate_inp  && "MTP block missing ffn_gate_inp");
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
@@ -250,7 +250,7 @@ llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : model.output_norm;
-    GGML_ASSERT(head_norm_w && "GLM4_MOE MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm_w && "GLM4_MOE MTP: missing both nextn.shared_head_norm and output_norm");
 
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
@@ -267,7 +267,7 @@ llama_model_glm4_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_s = layer.nextn.shared_head_head
             ? layer.nextn.shared_head_head_s
             : model.output_s;
-    GGML_ASSERT(head_w && "GLM4_MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
+    LLM_MTP_REQUIRE(head_w && "GLM4_MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
 
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);

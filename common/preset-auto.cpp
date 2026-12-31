@@ -168,7 +168,7 @@ std::string common_card_preset_auto_resolve(const common_card_preset_auto_input 
 }
 
 static bool small_moe_arch(const std::string & arch) {
-    return arch == "inkling2" || arch == "inkling2_loop";
+    return common_arch_small_card_auto(arch);
 }
 
 // bytes of the embedding table that the preset leaves in host memory. A file without its own output matrix also

@@ -1607,8 +1607,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_ffn(ggml_tensor * cur, cons
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Qwen3.5/3.6 dense series
 llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "QWEN35 MTP requires n_layer_nextn > 0");
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "QWEN35 MTP currently only supports a single MTP block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "QWEN35 MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "QWEN35 MTP currently only supports a single MTP block");
 
     // hparams.n_layer includes both main model layers and MTP layers. The MTP
     // layer is stored immediately after the main layers in model.layers[].
@@ -1641,11 +1641,11 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     const int64_t n_embd_head = hparams.n_embd_head_v(il);
     const int64_t n_head = hparams.n_head(il);
     const int64_t n_head_kv = hparams.n_head_kv(il);
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k(il));
+    LLM_MTP_REQUIRE(n_embd_head == hparams.n_embd_head_k(il));
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
 
     // TODO: extract in a common llm_graph_context::build_inp_embd_h()
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
@@ -1763,9 +1763,9 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
         // per-step causal masks: row j of the stock kq mask (the mask builder pads
         // masks to exactly n_tokens rows, so plain row views work)
-        GGML_ASSERT(inp_attn->self_attn_mask.rows == nullptr && "the MTP chain needs the plain [n_kv, n_tokens] mask");
+        LLM_MTP_REQUIRE(inp_attn->self_attn_mask.rows == nullptr && "the MTP chain needs the plain [n_kv, n_tokens] mask");
         ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
-        GGML_ASSERT(kq_mask != nullptr && kq_mask->ne[3] == 1 && "the MTP chain needs a unified [n_kv, n_tokens] mask");
+        LLM_MTP_REQUIRE(kq_mask != nullptr && kq_mask->ne[3] == 1 && "the MTP chain needs a unified [n_kv, n_tokens] mask");
         const int64_t n_kv = kq_mask->ne[0];
 
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
@@ -1895,25 +1895,25 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
             n_catchup++;
         }
         const int64_t n_chain_rows = n_tokens - n_catchup;
-        GGML_ASSERT(n_chain_rows >= 1);
+        LLM_MTP_REQUIRE(n_chain_rows >= 1);
 
         int64_t n_chain_seqs = 1;
         if (ubatch.n_seqs_unq > 1) {
-            GGML_ASSERT(ubatch.seq_id && ubatch.n_seq_id && ubatch.output);
+            LLM_MTP_REQUIRE(ubatch.seq_id && ubatch.n_seq_id && ubatch.output);
             const llama_seq_id first_seq = ubatch.seq_id[n_catchup][0];
             while (n_catchup + n_chain_seqs < n_tokens &&
                     ubatch.seq_id[n_catchup + n_chain_seqs][0] != first_seq) {
                 ++n_chain_seqs;
             }
-            GGML_ASSERT(n_chain_seqs >= 1 && n_chain_rows % n_chain_seqs == 0);
+            LLM_MTP_REQUIRE(n_chain_seqs >= 1 && n_chain_rows % n_chain_seqs == 0);
         }
         const int64_t n_chain = n_chain_rows / n_chain_seqs;
-        GGML_ASSERT(n_chain >= 1);
+        LLM_MTP_REQUIRE(n_chain >= 1);
         if (n_chain_seqs > 1) {
             for (int64_t j = 0; j < n_chain; ++j) {
                 for (int64_t s = 0; s < n_chain_seqs; ++s) {
                     const int64_t row = n_catchup + j * n_chain_seqs + s;
-                    GGML_ASSERT(ubatch.output[row] != 0 && ubatch.n_seq_id[row] == 1 &&
+                    LLM_MTP_REQUIRE(ubatch.output[row] != 0 && ubatch.n_seq_id[row] == 1 &&
                             ubatch.seq_id[row][0] == ubatch.seq_id[n_catchup + s][0]);
                 }
             }
@@ -2245,7 +2245,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : output_norm_w;
-    GGML_ASSERT(head_norm_w && "QWEN35 MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm_w && "QWEN35 MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
@@ -2273,7 +2273,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
         ggml_tensor * logits = build_draft_vocab_logits(tiers[0], nullptr, cur);
         cur = logits ? logits : llama_head_tiers_logits(ctx0, tiers, n_tiers, tmap, cur);
     } else {
-        GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+        LLM_MTP_REQUIRE(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
         // draft-only vocabulary shortlist (when the context carries a map): score only the
         // shortlisted head rows; the backend sampler maps its picks back to token ids
         ggml_tensor * logits = build_draft_vocab_logits(head_w, head_s, cur);

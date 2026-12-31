@@ -95,6 +95,19 @@ R"ARCHJSON(
     {"env": "GGML_CUDA_Q4_QSA_TOPK_SPLIT", "value": "1", "why": "split top-k for wide indexer rows, bit-exact against GGML_CUDA_TOPK_AMPERE=1 and inert without it (the base never sets that: it changes tie order)", "needs": ["sparse_index"], "no_tsplit": true},
     {"env": "LLAMA_NK_KV_PAD", "value": "4096", "why": "coarser n_kv padding step, fewer graph rebuilds; padded cells are masked (rounding only)", "single_slot": true, "no_tsplit": true, "not": ["window"]},
     {"env": "LLAMA_NK_KV_PAD_MIN", "value": "0", "with": "LLAMA_NK_KV_PAD", "why": "the step of LLAMA_NK_KV_PAD from the first decode step", "single_slot": true, "no_tsplit": true, "not": ["window"]},
+    {"env": "GGML_CUDA_CONCAT_TILE", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_NORM_CAST", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_GET_ROWS_NARROW", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_LID_EXACT", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["sparse_index"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_FA_SPARSE_G16", "value": "4", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["sparse_index"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_QSA_POOL_RANGE", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["sparse_index"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_QSA_SEL_DIRECT", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["sparse_index"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_QSA_POOL_COMPACT", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["sparse_index"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_GDN_R16", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["recurrent"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_GATED_NORM_SILU", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["recurrent"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_HC_BF16_ONCE", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["hc"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_HC_UP_Q8", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["hc"], "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_KQ_ROWS", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "needs": ["moe"], "no_tsplit": true, "unrowed_only": true},
     {"env": "GGML_CUDA_Q4_FA_FIXUP_FAST", "value": "1", "gate": "LLAMA_BASE_FIXUP", "needs": ["d256"], "why": "split-KV attention fixup, 256-wide heads (fattn-common.cuh); kernel header: matches stock bitwise for finite inputs"},
     {"env": "LLAMA_G15_VERIFY_MMA", "value": "1", "gate": "LLAMA_BASE_G15_MMA", "why": "few-row K-quant / IQ matmul at 2..16 columns (g15-verify-mma.cuh); NOT bit-identical, over-bar risk"},
     {"env": "GGML_CUDA_AMP_EVICT_FIRST", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
@@ -108,6 +121,7 @@ R"ARCHJSON(
       "name": "Inkling 2 Mini",
       "structure": {"keys": ["attention.relative_length", "attn_res.block_size", "expert_count"], "no_keys": ["hyper_connection.count", "ssm.state_size"], "tensors": ["attn_rel"]},
       "arch": ["inkling2", "inkling2_loop"],
+      "small_card_auto": true,
       "shape": {"n_layer": 24, "n_embd": 2304},
       "ub": {"ladder": true, "ceiling_24g": 2048, "needs_ctx": true, "batch_24g": 2048,
              "why": "INKUB 12-03: after the BM128W/NK_PF_MM v3/GATE_PP prompt kernels the 3090 Ti 24ink screen had 2048 ahead of 1024 at 32K/100K; ladder steps down when 2048 does not fit. Pre-BM128W UBDEFAULT sweep picked 1024; INKCOMP F262: -b 2048 +3% decode"},
@@ -622,7 +636,7 @@ static const json & arch_table() {
 
 static const json * arch_row(const std::string & arch) {
     const json & t = arch_table();
-    if (arch.empty() || !t.contains("rows")) {
+    if (arch.empty() || !t.contains("rows") || !llama_arch_byname()) {
         return nullptr;
     }
     for (const auto & row : t["rows"]) {
@@ -688,7 +702,7 @@ static bool header_has_structure(const gguf_context * gguf, const std::string & 
 std::string common_arch_family_of_header(const gguf_context * gguf, const std::string & arch, const std::string * builder) {
     const char * env = getenv("LLAMA_ARCH_TWIN");
     const std::string off = env ? env : "";
-    if (!gguf || arch.empty() || arch_row(arch) || !arch_table().contains("rows") || off == "0" || off == "off" || off == "false" ||
+    if (!gguf || arch.empty() || !llama_arch_byname() || arch_row(arch) || !arch_table().contains("rows") || off == "0" || off == "off" || off == "false" ||
             off == "no") {
         return arch;
     }
@@ -721,6 +735,11 @@ std::string common_arch_family_of_header(const gguf_context * gguf, const std::s
                 "(LLAMA_ARCH_TWIN=0 turns this off)\n", arch.c_str(), twin.c_str());
     }
     return twin;
+}
+
+bool common_arch_small_card_auto(const std::string & arch) {
+    const json * row = arch_row(arch);
+    return row && row->value("small_card_auto", false);
 }
 
 std::vector<std::string> common_arch_table_names() {
@@ -1303,6 +1322,7 @@ static bool header_has_tag(const common_runtime_caps & caps, const std::string &
     if (tag == "window")       return caps.n_swa > 0;
     if (tag == "recurrent")    return caps.is_recurrent;
     if (tag == "latent")       return caps.is_latent;
+    if (tag == "hc")           return caps.hc_streams > 0;
     if (tag == "sparse_index") return caps.indexer_top_k > 0;
     if (tag == "d128")         return caps.head_k == 128 && caps.head_v == 128;
     if (tag == "d256")         return caps.head_k == 256 && caps.head_v == 256;
@@ -1460,6 +1480,10 @@ static std::vector<common_arch_base_entry> base_decide(const std::string & arch,
         if (row) {
             d.blocked = row_blocks_base(*row, d.env, params, caps);
         }
+        // the by-name Qwen4 table's own switches: an architecture with a row keeps the settings it was measured with
+        if (d.blocked.empty() && row && e.value("unrowed_only", false)) {
+            d.blocked = "the architecture has a row of its own";
+        }
         std::string why;
         if (d.blocked.empty() && apply_env_entry_skipped(e, params, caps, n_ctx, &why)) {
             d.blocked = why;
@@ -1486,6 +1510,8 @@ static void apply_capability_defaults(const common_params & params, const common
     if (ggml_defaults_legacy()) {
         return;
     }
+    // the name checks below are by-name data: LLAMA_ARCH_BYNAME=0 leaves only the capability conditions
+    const std::string arch = llama_arch_byname() ? caps.arch : std::string();
     auto set_if_unset = [&](const char * name, const char * val) {
         if (!getenv(name)) {
             common_set_env(name, val);
@@ -1495,7 +1521,7 @@ static void apply_capability_defaults(const common_params & params, const common
     // Allow-list models whose Ampere/GPU-mask/HC-fuse/hist-topk capability defaults have been gated
     // (nemochonk) so already-shipped models (including un-rowed deepseek41 and other DSA models) stay untouched
     // until each passes its own ABBA + KLD gate.
-    const bool cap_arch_ok = (caps.arch == "nemochonk");
+    const bool cap_arch_ok = (arch == "nemochonk");
 
     // Hardware-gated sm_86 Ampere bit-exact kernel defaults
     if (cap_arch_ok && caps.all_sm86) {
@@ -1520,34 +1546,34 @@ static void apply_capability_defaults(const common_params & params, const common
         set_if_unset("LLAMA_M5_GDP_TAPEFOLD", "1");
     }
     // Keep hybrid 4-gram relay strictly in-place (<= rs_cap) on NemoChonk (avoids 286-544 ms wide w15/w23/w31 spikes)
-    if (caps.arch == "nemochonk") {
+    if (arch == "nemochonk") {
         set_if_unset("LLAMA_SPEC_HYBRID_NGRAM_RS_WIDE", "0");
         set_if_unset("LLAMA_MOE_CACHE_PRIOR_BONUS", "0.04");
     }
     // T=8 verify window + MTP-to-suffix-lookup tail chaining + cost-aware depth policy (single-slot nemochonk)
-    if (caps.arch == "nemochonk" && caps.single_slot) {
+    if (arch == "nemochonk" && caps.single_slot) {
         set_if_unset("LLAMA_SPEC_MTP_LOOKUP_CHAIN", "1");
     }
     // Native ONEGRAPH CPU-split for Mistral 5 Nano (scoped strictly to np=1, single-card, layer-split)
-    if (caps.arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split) {
+    if (arch == "nemochonk" && caps.single_slot && caps.single_card && !caps.is_tensor_split) {
         set_if_unset("GGML_MOE_CPU_SPLIT", "1");
     }
     // Frequency-ranked Tekken 262K BPE draft shortlist (nemochonk single-block MTP)
-    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536) &&
+    if (arch == "nemochonk" && caps.n_layer_nextn == 1 && (caps.n_vocab == 0 || caps.n_vocab > 65536) &&
             !env_explicitly_zero("LLAMA_NANO_SHORTLIST_FORCE")) {
         set_if_unset("LLAMA_NANO_DRAFT_SHORTLIST", "65536");
     }
     // Fused catch-up + draft-0 single-launch MTP & GPU compact nucleus sampler
-    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1) {
+    if (arch == "nemochonk" && caps.n_layer_nextn == 1) {
         set_if_unset("LLAMA_NANO_FUSE_DRAFT0", "1");
     }
-    if (caps.arch == "nemochonk" && caps.all_cuda && !env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
+    if (arch == "nemochonk" && caps.all_cuda && !env_explicitly_zero("LLAMA_NANO_COMPACT_NUCLEUS")) {
         set_if_unset("GGML_CUDA_COMPACT_NUCLEUS", "1");
     }
     // Nano decode kernel set (one sm_80+ card, single or multi-slot): dedicated FP matvecs, small-op fusions,
     // and cooperative SMEM sparse-attention kernels. Coarse n_kv pad (LLAMA_NANO_KVPAD_AUTO) stays single-slot
     // only. Each variable =0 turns one off; LLAMA_DEFAULTS=legacy turns all off.
-    if (caps.arch == "nemochonk" && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
+    if (arch == "nemochonk" && caps.single_card && !caps.is_tensor_split && caps.all_cuda &&
             caps.all_sm80_plus) {
         for (const char * e : { "GGML_CUDA_NANO_FPMV", "GGML_CUDA_NANO_BUCKET_REMAP", "GGML_CUDA_NANO_HC_FUSE_EXT",
                 "GGML_CUDA_NANO_RELU_SQR_PREP", "GGML_CUDA_NANO_SMQA_MERGE", "GGML_CUDA_NANO_SMQA_SORT",
@@ -1563,13 +1589,13 @@ static void apply_capability_defaults(const common_params & params, const common
     // verify and draft graphs every 256 positions (a rebuild plus CUDA graph recapture of 28-60 ms, about 1.0 ms/round
     // at 96K); the existing NEONKERN step (LLAMA_NK_KV_PAD) makes that once per 4,096. LLAMA_NK_KV_PAD_MIN stays at its
     // default (4,096 used cells): below that n_kv stays on the 256 pad, so a prompt of up to 2,048 tokens keeps the dense attention path.
-    if (caps.arch == "nemochonk" && caps.single_slot && env_explicitly_on("LLAMA_NANO_KVPAD_AUTO")) {
+    if (arch == "nemochonk" && caps.single_slot && env_explicitly_on("LLAMA_NANO_KVPAD_AUTO")) {
         set_if_unset("LLAMA_NK_KV_PAD", "4096");
     }
     // Paired-only GPU draft-ahead + exact p/q + GPU verify (nemochonk, 24 GB 1-card 1-slot <=160K ctx).
     // When params.n_ctx == 0 (auto-fit), also publish LLAMA_MTP_AUTO_CTX_MAX=163840 so both llama-context
     // (mtp_draft_ahead_init) and server-context disable ALL THREE together if --fit expands past 160K.
-    if (caps.arch == "nemochonk" && caps.n_layer_nextn == 1 && caps.single_slot && caps.single_card &&
+    if (arch == "nemochonk" && caps.n_layer_nextn == 1 && caps.single_slot && caps.single_card &&
             caps.card_24g && !caps.is_tensor_split && caps.all_cuda &&
             (params.n_ctx <= 0 || params.n_ctx <= 163840 || env_explicitly_on("LLAMA_NANO_DA_ANYCTX")) &&
             !mtp_draft_ahead_pair_killed()) {

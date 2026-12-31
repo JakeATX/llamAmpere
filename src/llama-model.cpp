@@ -8877,17 +8877,30 @@ bool llama_cal_get_layer_tensors(struct llama_model * model, int32_t layer_idx, 
     return !out.empty();
 }
 
-bool llama_arch_has_mtp_graph(const std::string & arch_name) {
+bool llama_arch_byname() {
+    const char * env = std::getenv("LLAMA_ARCH_BYNAME");
+    return !(env && std::strcmp(env, "0") == 0);
+}
+
+static uint32_t llama_arch_mtp_graph_max(const std::string & arch_name) {
     const llm_arch arch = llm_arch_from_string(arch_name);
     if (arch == LLM_ARCH_UNKNOWN) {
-        return false;
+        return 0;
     }
     try {
         const std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
-        return model && model->has_mtp_graph();
+        return model ? model->mtp_graph_max_layers() : 0;
     } catch (const std::exception &) {
-        return false; // no text model builder
+        return 0; // no text model builder
     }
+}
+
+bool llama_arch_has_mtp_graph(const std::string & arch_name) {
+    return llama_arch_mtp_graph_max(arch_name) > 0;
+}
+
+bool llama_arch_mtp_graph_takes(const std::string & arch_name, uint32_t n_layers) {
+    return n_layers > 0 && n_layers <= llama_arch_mtp_graph_max(arch_name);
 }
 
 std::string llama_arch_graph_family(const std::string & arch_name) {
