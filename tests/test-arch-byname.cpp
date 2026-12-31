@@ -181,6 +181,29 @@ int main(int argc, char ** argv) {
     CHECK(d && d->n_max == 3 && d->n_min_adaptive == 2, "structural drafter");
     CHECK(!common_speculative_family_default_find("step35", 0) && !common_speculative_family_default_find("llama", 1), "no head");
 
+    // only as many MTP blocks as the builder takes: one, unless it says it indexes several heads
+    for (const char * a : { "glm4moe", "deepseek2", "qwen3next", "mellum2" }) {
+        CHECK(!common_speculative_family_default_find(a, 2), a);
+    }
+    for (const char * a : { "mimo2", "step35" }) {
+        CHECK(common_speculative_family_default_find(a, 2), a);
+    }
+    CHECK(!llama_arch_has_mtp_graph("deepseek41"), "no graph, not declared");
+
+    // room is judged card by card, not as a sum; a card that holds nothing does not count
+    CHECK(common_speculative_cards_hold({ { 10, 2, 20 }, { 10, 2, 20 } }), "both have room");
+    CHECK(!common_speculative_cards_hold({ { 5, 2, 30 }, { 20, 2, 10 } }), "one is over, the sum passes");
+    CHECK(common_speculative_cards_hold({ { 10, 2, 20 }, { 0, 2, 0 } }), "idle card");
+    CHECK(!common_speculative_cards_hold({}), "no card");
+
+    // a dropped default leaves nothing behind that sizes a context
+    common_params_speculative ds;
+    ds.types               = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
+    ds.auto_family_default = ds.auto_base_default = true;
+    common_speculative_drop_default(ds);
+    CHECK(ds.types == std::vector<enum common_speculative_type>{ COMMON_SPECULATIVE_TYPE_NONE }, "types");
+    CHECK(!ds.auto_family_default && !ds.auto_base_default && ds.default_dropped, "flags");
+
     // the exact switches of the by-name runtime table come by structure
     common_params p;
     p.model.path = write_header(dir, "day0-all");

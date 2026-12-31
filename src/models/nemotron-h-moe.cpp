@@ -10,20 +10,20 @@ std::unique_ptr<llm_graph_context> llama_model_nemotron_h_moe::build_arch_graph(
 // MTP draft head for Nemotron-H MoE
 llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "NEMOTRON_H_MOE MTP currently supports a single MTP block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "NEMOTRON_H_MOE MTP currently supports a single MTP block");
 
     const int64_t n_embd_head = hparams.n_embd_head_v();
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+    LLM_MTP_REQUIRE(n_embd_head == hparams.n_embd_head_k());
 
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm);
-    GGML_ASSERT(layer.ffn_gate_inp);
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm);
+    LLM_MTP_REQUIRE(layer.ffn_gate_inp);
 
     // token embedding weights
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
-    GGML_ASSERT(tok_embd_w != nullptr && "NEMOTRON_H_MOE MTP requires token embeddings");
+    LLM_MTP_REQUIRE(tok_embd_w != nullptr && "NEMOTRON_H_MOE MTP requires token embeddings");
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
@@ -136,7 +136,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
     cb(cur, "mtp_post_ffn", il);
 
     // final head norm: the MTP head has its own LayerNorm
-    GGML_ASSERT(layer.nextn.shared_head_norm && "NEMOTRON_H_MOE MTP: missing final head norm");
+    LLM_MTP_REQUIRE(layer.nextn.shared_head_norm && "NEMOTRON_H_MOE MTP: missing final head norm");
     cur = build_norm(cur, layer.nextn.shared_head_norm, nullptr, LLM_NORM, -1);
 
     cb(cur, "h_nextn", -1);
@@ -149,7 +149,7 @@ llama_model_nemotron_h_moe::graph_mtp::graph_mtp(const llm_graph_params & params
     // LM head
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
-    GGML_ASSERT(head_w != nullptr && "NEMOTRON_H_MOE MTP requires an output projection");
+    LLM_MTP_REQUIRE(head_w != nullptr && "NEMOTRON_H_MOE MTP requires an output projection");
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
 

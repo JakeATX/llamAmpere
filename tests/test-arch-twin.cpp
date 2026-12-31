@@ -128,7 +128,7 @@ int main() {
     for (llm_arch a : llm_arch_all()) {
         if (llama_arch_has_mtp_graph(llm_arch_name(a))) { mtp.insert(llm_arch_name(a)); }
     }
-    CHECK(mtp.size() == 20 && mtp.count("qwen35") && mtp.count("deepseek41") && !mtp.count("mistral4") && !mtp.count("clef"),
+    CHECK(mtp.size() == 19 && mtp.count("qwen35") && !mtp.count("deepseek41") && !mtp.count("mistral4") && !mtp.count("clef"),
             std::to_string(mtp.size()));
 
     size_t n_env = 0;

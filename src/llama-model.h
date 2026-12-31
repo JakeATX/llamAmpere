@@ -1371,6 +1371,8 @@ struct llama_model {
 
     // the builder has an LLM_GRAPH_TYPE_DECODER_MTP branch: declared by the builder class that builds it
     virtual bool has_mtp_graph() const { return false; }
+    // the most MTP blocks (nextn layers) that branch takes; a builder that indexes several heads says so
+    virtual uint32_t mtp_graph_max_layers() const { return has_mtp_graph() ? 1 : 0; }
     virtual uint32_t loop_passes_default() const { return 1; }
     virtual uint32_t loop_passes_max() const { return 1; }
     llama_split_mode split_mode() const;

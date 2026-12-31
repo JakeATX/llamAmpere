@@ -484,20 +484,20 @@ llama_model_deepseek32::graph::graph(const llm_graph_params & params) :
 // The DSA indexer is not used at runtime.
 llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "DEEPSEEK32 MTP requires n_layer_nextn > 0");
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "DEEPSEEK32 MTP currently only supports a single MTP block");
-    GGML_ASSERT(hparams.is_mla() && "DEEPSEEK32 MTP requires MLA");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "DEEPSEEK32 MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "DEEPSEEK32 MTP currently only supports a single MTP block");
+    LLM_MTP_REQUIRE(hparams.is_mla() && "DEEPSEEK32 MTP requires MLA");
 
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
-    GGML_ASSERT(layer.ffn_gate_inp  && "MTP block missing ffn_gate_inp");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.ffn_gate_inp  && "MTP block missing ffn_gate_inp");
 
     // note: these are the actual head sizes you get when treating as MHA or after "decompression" using wv_b for MLA
     const int64_t n_embd_head_k = hparams.n_embd_head_k_mla();
@@ -509,7 +509,7 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     // We have to pre-scale kq_scale and attn_factor to make the YaRN RoPE work correctly.
     // See the deepseek2 trunk graph for the detailed explanation - this must match it EXACTLY.
-    GGML_ASSERT(ext_factor >= 0.0f);
+    LLM_MTP_REQUIRE(ext_factor >= 0.0f);
     const float attn_factor_org = attn_factor * (1.0f + 0.1f * logf(1.0f / freq_scale));
 
     const float mscale   = attn_factor_org * (1.0f + 0.1f * hparams.rope_yarn_log_mul * logf(1.0f / freq_scale));
@@ -692,7 +692,7 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : model.output_norm;
-    GGML_ASSERT(head_norm_w && "DEEPSEEK32 MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm_w && "DEEPSEEK32 MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
@@ -703,7 +703,7 @@ llama_model_deepseek32::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
-    GGML_ASSERT(head_w && "DEEPSEEK32 MTP: missing LM head (nextn.shared_head_head or model.output)");
+    LLM_MTP_REQUIRE(head_w && "DEEPSEEK32 MTP: missing LM head (nextn.shared_head_head or model.output)");
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
 

@@ -4343,6 +4343,40 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         common_params_should_fit_device_memory(params) ? common_fit_keep_ctx_mode(getenv("LLAMA_FIT_KEEP_CTX"), ggml_defaults_legacy()) : 0;
     const int    keep_mode = ctx_asked ? 0 : keep_all;
     const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0;
+    // V1-GENERIC: the drafter of an unlisted architecture must never cost context. The memory fit of this start runs once with
+    // it and once without; a smaller context (or fewer layers) with it, and the start goes on as one without a drafter.
+    // (also with -ngl at or above all layers, where the ladder below does not run)
+    if (params.speculative.auto_base_default && common_params_should_fit_device_memory(params)) {
+        common_fit_env_snapshot env;
+        env.save();
+        const auto try_fit = [&](bool drafter) {
+            common_params p = params;
+            if (!drafter) {
+                common_speculative_drop_default(p.speculative);
+                p.draft_window_ladder.clear();
+            }
+            auto mp = common_model_params_to_llama(p);
+            auto cp = common_context_params_to_llama(p);
+            common_fit_outcome o;
+            try {
+                common_fit_apply(p, mp, cp, nullptr, nullptr, nullptr, nullptr, &o);
+            } catch (const std::exception & e) {
+                LOG_WRN("%s: %s\n", __func__, e.what());
+                o = {};
+            }
+            env.restore();
+            return o;
+        };
+        const common_fit_outcome with    = try_fit(true);
+        const common_fit_outcome without = try_fit(false);
+        const auto layers = [](const common_fit_outcome & o) { return o.n_gpu_layers < 0 ? INT32_MAX : o.n_gpu_layers; };
+        if (!with.success || with.n_ctx < without.n_ctx || (without.success && layers(with) < layers(without))) {
+            LOG_WRN("speculative: default drafter off: context %u with it, %u without it (layers %d and %d, -1 = all); "
+                    "--spec-type draft-mtp-adaptive forces it\n", with.n_ctx, without.n_ctx, with.n_gpu_layers, without.n_gpu_layers);
+            common_speculative_drop_default(params.speculative);
+            params.draft_window_ladder.clear();
+        }
+    }
     const common_params params_pre_df2 = snap ? params : common_params{};
     const std::string pre_df2_arena   = snap ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
     const std::string pre_df2_mupct   = snap ? common_get_env("LLAMA_ELASTIC_KV_MU_PCT") : std::string{};
@@ -4700,6 +4734,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                     spec.draft.compact_moe_non_exp_mib = 0;
                     spec.draft.compact_moe_exp_mib     = 0;
                     spec.auto_family_default = false;
+                    spec.auto_base_default   = false;
                     spec.auto_file_default   = false;
                     spec.auto_qwen4_dflash2  = false;
                     spec.default_dropped     = true;

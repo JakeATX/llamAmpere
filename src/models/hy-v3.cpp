@@ -225,21 +225,21 @@ llama_model_hy_v3::graph::graph(const llm_graph_params & params) : llm_graph_con
 //   MTP head or MTP embeddings).
 llama_model_hy_v3::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "HY_V3 MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "HY_V3 MTP requires n_layer_nextn > 0");
 
     const int64_t n_embd_head = hparams.n_embd_head_v();
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
-    GGML_ASSERT(n_embd_head == n_rot);
+    LLM_MTP_REQUIRE(n_embd_head == hparams.n_embd_head_k());
+    LLM_MTP_REQUIRE(n_embd_head == n_rot);
 
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
@@ -353,7 +353,7 @@ llama_model_hy_v3::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : model.output_norm;
-    GGML_ASSERT(head_norm_w && "HY_V3 MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm_w && "HY_V3 MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
@@ -364,7 +364,7 @@ llama_model_hy_v3::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
-    GGML_ASSERT(head_w && "HY_V3 MTP: missing LM head (nextn.shared_head_head or model.output)");
+    LLM_MTP_REQUIRE(head_w && "HY_V3 MTP: missing LM head (nextn.shared_head_head or model.output)");
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
 

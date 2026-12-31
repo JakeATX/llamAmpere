@@ -338,6 +338,35 @@ static std::string run(const std::string & cmd) {
 }
 
 // (4) out = the start without the switch, kept = the same with it
+// V1-GENERIC: the drafter of an unlisted architecture (day0 files with LLAMA_ARCH_BYNAME=0). `ref` is the same start with
+// --spec-type none. `drafts`: it must be on; else off or on, but never with less context; `off`: it must be off.
+static void check_day0(test_case & c, const std::string & ref, bool drafts, bool off) {
+    const auto ctx = [](const std::string & out) {
+        const size_t at = out.rfind("MoE placement: ctx ");
+        unsigned from = 0, to = 0;
+        return at != std::string::npos && sscanf(out.c_str() + at, "MoE placement: ctx %u -> %u", &from, &to) == 2 ? to : 0u;
+    };
+    const auto draft = [](const std::string & out) {
+        const size_t at = out.rfind("\nPLACED draft ");
+        int n = -1;
+        return at != std::string::npos && sscanf(out.c_str() + at, "\nPLACED draft %d", &n) == 1 ? n : -1;
+    };
+    const int n = draft(c.out);
+    c.note = string_format("draft tensors %d, context %u, without a drafter %u", n, ctx(c.out), ctx(ref));
+    if (n < 0 || draft(ref) != 0) {
+        c.error = "a start failed";
+    } else if (ctx(c.out) != ctx(ref)) {
+        c.error = "the default drafter changed the context";
+    } else if (drafts && n == 0) {
+        c.error = "no drafter";
+    } else if (off && n != 0) {
+        c.error = "the default drafter must be off";
+    }
+    if (!c.error.empty()) {
+        c.out += ref;
+    }
+}
+
 static void check_dense(test_case & c, const std::string & kept, int mode) {
     const auto layers = [](const std::string & out, int & n_cpu, int & host_cache, int & sj) {
         const size_t at = out.rfind("\nLAYERS ");
@@ -468,6 +497,18 @@ int main(int argc, char ** argv) {
     write_model(nano,        dir + "/nano.gguf");
     write_model(nano_tiers().c_str(), dir + "/nano-tiers.gguf");
     write_model(qwen25_7b,   dir + "/dense.gguf");
+    // the Qwen4 file with its n-gram table in it: with LLAMA_ARCH_BYNAME=0 it is an unlisted architecture with a draft layer
+    std::string qwen4_one = qwen4_24gb;
+    const std::string ngram_spec = qwen4_ngram;
+    for (const char * key : { "K qwen4exp.ple.", "K qwen4exp.embedding_length_per_layer_input", "T per_layer_token_embd" }) {
+        for (size_t at = ngram_spec.find(key); at != std::string::npos; at = ngram_spec.find(key, at + 1)) {
+            const std::string line = ngram_spec.substr(at, ngram_spec.find('\n', at) + 1 - at);
+            if (qwen4_one.find(line) == std::string::npos) {
+                qwen4_one += line;
+            }
+        }
+    }
+    write_model(qwen4_one.c_str(), dir + "/day0.gguf");
     if (only_write) {
         return 0;
     }
@@ -504,6 +545,16 @@ int main(int argc, char ** argv) {
         add("nano-tiers",  24, 0,      "-np 1 -ncmoe 20");
         add("nano-tiers",  24, 0,      "-np 1 --cpu-moe");
     }
+    const std::string day0 = "LLAMA_ARCH_BYNAME=0";
+    for (const int used : { 0, 2000 }) {
+        add("day0", 24, used, "-np 1 -lv 4", day0);
+    }
+    add("day0", 24, 0, "-np 1 -lv 4 -c 8192", day0);
+    add("day0", 24, 0, "-np 1 -lv 4 -ngl 999", day0);
+    for (const char * a : { "-sm tensor", "-ngl 10", "--cpu-moe", "-ot blk.1.ffn=CPU", "--mmproj none.gguf", "--fit off -c 8192" }) {
+        add("day0", 24, 0, std::string("-np 1 -lv 4 ") + a, day0);
+    }
+    add("day0", 24, 0, "-np 1 -lv 4", day0 + " LLAMA_ARCH_DEFAULTS=0");
     for (int used = 0; used <= 3000; used += all ? 100 : 500) {
         for (const char * keep : { "1", "2", "3" }) {
             add("dense", 8, used, "-np 1 -lv 4", std::string("LLAMA_FIT_KEEP_CTX=") + keep);
@@ -541,8 +592,14 @@ int main(int argc, char ** argv) {
             for (size_t i; (i = next++) < cases.size(); ) {
                 auto & c = cases[i];
                 const std::string start = " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
-                        (c.model.rfind("nano", 0) == 0 || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
-                if (c.model == "dense") {
+                        (c.model.rfind("nano", 0) == 0 || c.model.rfind("day0", 0) == 0 || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
+                if (c.model.rfind("day0", 0) == 0) {
+                    const bool may = c.env == "LLAMA_ARCH_BYNAME=0" && (c.args == "-np 1 -lv 4" || c.args == "-np 1 -lv 4 -ngl 999");
+                    const bool must = c.env == "LLAMA_ARCH_BYNAME=0" && c.args == "-np 1 -lv 4 -c 8192";
+                    const std::string ref = run(c.env + start + " --spec-type none");
+                    c.out = run(c.env + start);
+                    check_day0(c, ref, must, !may && !must);
+                } else if (c.model == "dense") {
                     c.out = run("LLAMA_FIT_KEEP_CTX=0" + start);
                     check_dense(c, run(c.env + start), c.env.back() - '0');
                 } else {

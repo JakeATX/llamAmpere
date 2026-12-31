@@ -354,21 +354,21 @@ llama_model_step35::graph::graph(const llm_graph_params & params) : llm_graph_co
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Step3p5 (MoE)
 llama_model_step35::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "STEP35 MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "STEP35 MTP requires n_layer_nextn > 0");
 
     // Multi-block MTP: the DECODER_MTP graph runs the MTP head selected by
     // cparams.nextn_layer_offset (0 = first trained head). The speculative driver
     // bumps the offset per draft step to chain heads 45->46->47. offset 0 keeps
     // single-block behavior identical to before.
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
 
     const uint32_t n_head_l    = hparams.n_head(il);
     const uint32_t n_head_kv_l = hparams.n_head_kv(il);
@@ -521,12 +521,12 @@ llama_model_step35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : model.output_norm;
-    GGML_ASSERT(head_norm_w && "STEP35 MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm_w && "STEP35 MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    GGML_ASSERT(head_w && "STEP35 MTP: missing LM head (nextn.shared_head_head or model.output)");
+    LLM_MTP_REQUIRE(head_w && "STEP35 MTP: missing LM head (nextn.shared_head_head or model.output)");
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 

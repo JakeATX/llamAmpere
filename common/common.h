@@ -603,6 +603,7 @@ struct common_params_speculative {
 
     // True when a built-in MTP family default was applied automatically (no explicit user spec choice).
     bool        auto_family_default         = false;
+    bool        auto_base_default           = false; // ... of an unlisted architecture: it must never cost context (V1-GENERIC)
     bool        auto_coverage_rule          = false; // the family drops its default drafter when few experts are on the card
     bool        auto_file_default           = false; // a drafter file found beside the model was switched on by the arch table
     bool        default_dropped             = false; // the memory fit removed a defaulted drafter

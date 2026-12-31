@@ -535,20 +535,20 @@ llama_model_glm5_next::graph::graph(const llm_graph_params & params, no_build) :
 llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
 
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM5-Next MTP requires n_layer_nextn > 0");
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "GLM5-Next MTP currently supports a single NextN block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "GLM5-Next MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "GLM5-Next MTP currently supports a single NextN block");
 
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
 
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm &&
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm &&
                 "GLM5-Next MTP block is missing - load the model with MTP enabled");
 
-    GGML_ASSERT(hparams.n_embd_out() == (uint32_t) n_embd && "GLM5-Next MTP hidden width mismatch");
+    LLM_MTP_REQUIRE(hparams.n_embd_out() == (uint32_t) n_embd && "GLM5-Next MTP hidden width mismatch");
 
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
 
@@ -641,7 +641,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "mtp_post_ffn", il);
 
     ggml_tensor * head_norm = layer.nextn.shared_head_norm ? layer.nextn.shared_head_norm : model.output_norm;
-    GGML_ASSERT(head_norm && "GLM5-Next MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm && "GLM5-Next MTP: missing both nextn.shared_head_norm and output_norm");
     cur = build_norm(cur, head_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
@@ -653,7 +653,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
-    GGML_ASSERT(head_w && "GLM5-Next MTP: missing both nextn.shared_head_head and output");
+    LLM_MTP_REQUIRE(head_w && "GLM5-Next MTP: missing both nextn.shared_head_head and output");
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
 

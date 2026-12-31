@@ -249,18 +249,18 @@ llama_model_mimo2::graph::graph(const llm_graph_params & params) : llm_graph_con
 // Converted checkpoints may store that shared norm as layer_out_norm, so it remains in the fallback chain.
 llama_model_mimo2::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "MIMO2 MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "MIMO2 MTP requires n_layer_nextn > 0");
 
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range [0, n_layer_nextn)");
 
     const auto & layer = model.layers[il];
-    GGML_ASSERT(layer.nextn.eh_proj && "MIMO2 MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MIMO2 MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MIMO2 MTP block missing nextn.hnorm");
-    GGML_ASSERT(layer.wqkv          && "MIMO2 MTP requires fused attn_qkv");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MIMO2 MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MIMO2 MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MIMO2 MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.wqkv          && "MIMO2 MTP requires fused attn_qkv");
 
     const uint32_t n_head_l    = hparams.n_head(il);
     const uint32_t n_head_kv_l = hparams.n_head_kv(il);
@@ -342,7 +342,7 @@ llama_model_mimo2::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
     cb(cur, "mtp_ffn_norm", il);
 
-    GGML_ASSERT(layer.ffn_gate && layer.ffn_down && layer.ffn_up && "MIMO2 MTP requires dense FFN tensors");
+    LLM_MTP_REQUIRE(layer.ffn_gate && layer.ffn_down && layer.ffn_up && "MIMO2 MTP requires dense FFN tensors");
     cur = build_ffn(cur,
             layer.ffn_up,   layer.ffn_up_b,   nullptr,
             layer.ffn_gate, layer.ffn_gate_b, nullptr,
@@ -362,13 +362,13 @@ llama_model_mimo2::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : (layer.layer_out_norm ? layer.layer_out_norm : model.output_norm);
-    GGML_ASSERT(head_norm_w && "MIMO2 MTP missing head norm fallback");
+    LLM_MTP_REQUIRE(head_norm_w && "MIMO2 MTP missing head norm fallback");
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
-    GGML_ASSERT(head_w && "MIMO2 MTP missing LM head fallback");
+    LLM_MTP_REQUIRE(head_w && "MIMO2 MTP missing LM head fallback");
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
 

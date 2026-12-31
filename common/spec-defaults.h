@@ -77,6 +77,16 @@ struct common_spec_card {
     size_t total_mib = 0; // of the first
     size_t free_mib  = 0;
 };
+// one GPU for the base drafter's estimate: bytes the model, context and compute need there, bytes on top, bytes free
+struct common_spec_card_need {
+    size_t need  = 0;
+    size_t extra = 0;
+    size_t free  = 0;
+};
+// every card that holds something has room, each on its own; false with none
+bool common_speculative_cards_hold(const std::vector<common_spec_card_need> & cards);
+// takes a defaulted drafter out of the settings
+void common_speculative_drop_default(common_params_speculative & spec);
 // false: no default drafter. why (optional): the first condition that is not met
 bool common_speculative_qwen36_plain(const common_params & params, const common_spec_card & card, size_t file_mib, const char ** why = nullptr);
 // card: null = ask the devices

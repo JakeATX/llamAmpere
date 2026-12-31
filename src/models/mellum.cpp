@@ -242,20 +242,20 @@ llama_model_mellum::graph<iswa>::graph(const llm_graph_params & params) : llm_gr
 
 template <bool iswa>
 llama_model_mellum::graph_mtp<iswa>::graph_mtp(const llm_graph_params & params) : llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "MELLUM MTP currently only supports a single MTP block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "MELLUM MTP currently only supports a single MTP block");
 
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
-    GGML_ASSERT(n_embd_head == n_rot);
+    LLM_MTP_REQUIRE(n_embd_head == hparams.n_embd_head_k());
+    LLM_MTP_REQUIRE(n_embd_head == n_rot);
 
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj          && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm            && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm            && "MTP block missing nextn.hnorm");
-    GGML_ASSERT(layer.nextn.shared_head_norm && "MTP block missing nextn.shared_head_norm");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj          && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm            && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm            && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.nextn.shared_head_norm && "MTP block missing nextn.shared_head_norm");
 
     // TODO: extract in a common llm_graph_context::build_inp_embd_h()
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);

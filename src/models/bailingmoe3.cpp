@@ -403,18 +403,18 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
 
 llama_model_bailingmoe3::graph_mtp::graph_mtp(const llm_graph_params & params) :
     llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "BailingMoE3 MTP requires one NextN layer");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "BailingMoE3 MTP requires one NextN layer");
 
     const int il = hparams.n_layer() + cparams.nextn_layer_offset;
-    GGML_ASSERT(cparams.nextn_layer_offset >= 0 &&
+    LLM_MTP_REQUIRE(cparams.nextn_layer_offset >= 0 &&
                 cparams.nextn_layer_offset < (int) hparams.n_layer_nextn &&
                 "nextn_layer_offset out of range");
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm && "MTP block missing nextn.hnorm");
-    GGML_ASSERT(layer.nextn.shared_head_norm && "MTP block missing final norm");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.nextn.shared_head_norm && "MTP block missing final norm");
 
     const int64_t n_head = hparams.n_head();
     const int64_t qk_head_dim = hparams.n_embd_head_k_mla();

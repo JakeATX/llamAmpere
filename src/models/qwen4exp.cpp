@@ -2173,11 +2173,11 @@ public:
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
     ASSERT_EMBD_OR_TOKEN(ubatch);
 
     const int64_t hc = hparams.dsv4_hc_mult;
-    GGML_ASSERT(hparams.n_embd_nextn() == (uint32_t) (n_embd*hc) && "qwen4exp MTP hidden width mismatch");
+    LLM_MTP_REQUIRE(hparams.n_embd_nextn() == (uint32_t) (n_embd*hc) && "qwen4exp MTP hidden width mismatch");
 
     const int il = hparams.n_layer();
     if (weight_remap != nullptr && !weight_remap->empty()) {
@@ -2245,14 +2245,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const int head_n_tiers = head_tiers[2] ? 3 : head_tiers[1] ? 2 : head_tiers[0] ? 1 : 0;
     auto eval_full_head = [&](ggml_tensor * h_in) -> ggml_tensor * {
         if (head_w) return build_lora_mm(head_w, h_in, head_s);
-        GGML_ASSERT(head_n_tiers > 0 && head_tier_map != nullptr && "MTP block missing LM head");
+        LLM_MTP_REQUIRE(head_n_tiers > 0 && head_tier_map != nullptr && "MTP block missing LM head");
         return llama_head_tiers_logits(ctx0, head_tiers, head_n_tiers, head_tier_map, h_in);
     };
     ggml_tensor * w_head_norm = layer.nextn.hc_head_norm ? layer.nextn.hc_head_norm : remap_weight(other_model ? other_model->hc_head_norm : model.hc_head_norm);
     ggml_tensor * w_head_down = layer.nextn.hc_head_down ? layer.nextn.hc_head_down : remap_weight(other_model ? other_model->hc_head_down : model.hc_head_down);
     ggml_tensor * w_head_up   = layer.nextn.hc_head_up   ? layer.nextn.hc_head_up   : remap_weight(other_model ? other_model->hc_head_up   : model.hc_head_up);
 
-    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm &&
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm &&
             w_head_norm && w_head_down && w_head_up &&
             "MTP block missing, load the model with MTP enabled");
 
@@ -2286,7 +2286,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     if (mtp_tok_row) {
         // [RTPORT] LLAMA_MTP_PIPELINE: the context writes this step's token row on the stream (same f32 values the
         // host get_rows produces), so the step can be queued before its token is known
-        GGML_ASSERT(n_tokens == 1 && tok_embd_w);
+        LLM_MTP_REQUIRE(n_tokens == 1 && tok_embd_w);
         inp->tok_row = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, tok_embd_w->ne[0], 1);
         ggml_set_input(inp->tok_row);
         ggml_set_name(inp->tok_row, "mtp_tok_row");
@@ -2324,7 +2324,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         // Keep inp->tokens allocated on host so llm_graph_input_embd_h::set_input can write to it.
         ggml_build_forward_expand(gf, inp_tokens);
     } else if (ubatch.token) {
-        GGML_ASSERT(tok_embd_w && "MTP block missing token embeddings");
+        LLM_MTP_REQUIRE(tok_embd_w && "MTP block missing token embeddings");
         tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
         cb(tok_embd, "mtp_tok_embd", il);
     } else {
@@ -2364,7 +2364,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->get_idx() && hparams.indexer_kpool > 0 && hparams.dsv4_compress_ratios[il] > 0) {
-        GGML_ASSERT(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
+        LLM_MTP_REQUIRE(mctx_hyb->get_idx()->get_n_kv() == mctx_hyb->get_attn()->get_n_kv() &&
                 "the indexer cache must track the attention cache cell for cell");
         inp_kpool = build_inp_kpool(mctx_hyb, kv_only || cparams.mtp_chain);
     }
@@ -2401,17 +2401,17 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         const char * q4p_round = std::getenv("GGML_CUDA_Q4P_ROUND");
         const bool chain_ok = (enabled && std::strcmp(enabled, "1") == 0) ||
             (q4p_round && std::atoi(q4p_round) != 0 && !(enabled && std::strcmp(enabled, "0") == 0));
-        GGML_ASSERT(chain_ok);
-        GGML_ASSERT(ubatch.n_seqs_unq == 1 && mctx_hyb->get_n_stream() == 1 && !cparams.training && !cparams.embeddings);
-        GGML_ASSERT(!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
+        LLM_MTP_REQUIRE(chain_ok);
+        LLM_MTP_REQUIRE(ubatch.n_seqs_unq == 1 && mctx_hyb->get_n_stream() == 1 && !cparams.training && !cparams.embeddings);
+        LLM_MTP_REQUIRE(!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
         int64_t n_catchup = 0;
         while (n_catchup < n_tokens && ubatch.output && !ubatch.output[n_catchup]) {
             ++n_catchup;
         }
         const int64_t n_chain = n_tokens - n_catchup;
-        GGML_ASSERT(n_chain >= 1 && n_chain <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX && n_chain == n_outputs);
+        LLM_MTP_REQUIRE(n_chain >= 1 && n_chain <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX && n_chain == n_outputs);
         for (int64_t row = n_catchup; row < n_tokens; ++row) {
-            GGML_ASSERT(!ubatch.output || ubatch.output[row]);
+            LLM_MTP_REQUIRE(!ubatch.output || ubatch.output[row]);
         }
 
         auto build_proj = [&](ggml_tensor * token, ggml_tensor * hidden, int64_t width) {
@@ -2474,8 +2474,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             const int64_t v_stride = attn.self_v_idxs->ne[0]/n_tokens;
             attn.self_v_idxs = ggml_view_1d(ctx0, attn.self_v_idxs, width*v_stride, row0*v_stride*attn.self_v_idxs->nb[0]);
             ggml_tensor * mask = attn.self_attn_mask.raw;
-            GGML_ASSERT(attn.self_attn_mask.rows == nullptr && "qwen4exp MTP chain needs the plain [n_kv, n_tokens] mask");
-            GGML_ASSERT(mask->ne[2] == 1 && mask->ne[3] == 1);
+            LLM_MTP_REQUIRE(attn.self_attn_mask.rows == nullptr && "qwen4exp MTP chain needs the plain [n_kv, n_tokens] mask");
+            LLM_MTP_REQUIRE(mask->ne[2] == 1 && mask->ne[3] == 1);
             attn.self_attn_mask.raw = ggml_view_4d(ctx0, mask, mask->ne[0], width, 1, 1,
                     mask->nb[1], mask->nb[2], mask->nb[3], row0*mask->nb[1]);
             ggml_tensor * pos = build_pos(row0, width);
@@ -2546,7 +2546,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         const int32_t chain_k = cparams.mtp_chain_top_k;
         // FULL_HEAD always emits the full-vocabulary q, even when a mapped rollout cannot be built.
         // Only the bounded sampled rollout uses the map, solely to guess its next conditioning token.
-        GGML_ASSERT((head_w || head_n_tiers > 0) && "MTP block missing LM head");
+        LLM_MTP_REQUIRE((head_w || head_n_tiers > 0) && "MTP block missing LM head");
         bool batch_full_head = full_head_mode && chain_k > 0 && chain_k <= LLAMA_MTP_CHAIN_TOP_K_MAX &&
                 hparams.n_layer_nextn == 1 && n_chain <= LLAMA_MTP_QWEN4EXP_CHAIN_MAX &&
                 head_w && head_w->ne[0] == n_embd && head_w->ne[2] == 1 &&
@@ -2567,16 +2567,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                     char * end = nullptr;
                     errno = 0;
                     const long long token = std::strtoll(next, &end, 10);
-                    GGML_ASSERT(errno != ERANGE && end != next && token >= 0 && token < head_w->ne[1]);
-                    GGML_ASSERT(*end == '\0' || *end == ',');
+                    LLM_MTP_REQUIRE(errno != ERANGE && end != next && token >= 0 && token < head_w->ne[1]);
+                    LLM_MTP_REQUIRE(*end == '\0' || *end == ',');
                     test_ids.push_back((int32_t) token);
-                    GGML_ASSERT(test_ids.size() <= (size_t) n_chain);
+                    LLM_MTP_REQUIRE(test_ids.size() <= (size_t) n_chain);
                     if (*end == '\0') {
                         break;
                     }
                     next = end + 1;
                 }
-                GGML_ASSERT(test_ids.size() == (size_t) (n_chain - 1) || test_ids.size() == (size_t) n_chain);
+                LLM_MTP_REQUIRE(test_ids.size() == (size_t) (n_chain - 1) || test_ids.size() == (size_t) n_chain);
             }
         }
         ggml_tensor * chain_samp = nullptr;
@@ -2612,7 +2612,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 if (!provisional_logits) {
                     // Layout/backend eligibility is checked by the existing map helper. It is invariant across
                     // these columns, so only the first step may fall back, before any provisional conditioning.
-                    GGML_ASSERT(j == 0);
+                    LLM_MTP_REQUIRE(j == 0);
                     batch_full_head = false;
                 }
             }
@@ -2620,7 +2620,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 // Save the already computed post-HC head input without batching any of the autoregressive block.
                 head_all = head_all ? ggml_concat(ctx0, head_all, head, 1) : head;
                 if (j + 1 < n_chain) {
-                    GGML_ASSERT(provisional_logits->ne[0] == draft_vocab_ids->ne[0]);
+                    LLM_MTP_REQUIRE(provisional_logits->ne[0] == draft_vocab_ids->ne[0]);
                     ggml_tensor * u = ggml_view_1d(ctx0, chain_u, 1, j*chain_u->nb[0]);
                     (void) llama_mtp_chain_sample_graph(ctx0, provisional_logits, chain_k, chain_samp, u, draft_vocab_ids, &id, true);
                     if (!test_ids.empty()) {
@@ -2661,7 +2661,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
                 logits_all = logits_all ? ggml_concat(ctx0, logits_all, output, 1) : output;
             }
             if (j + 1 < n_chain) {
-                GGML_ASSERT(id && tok_embd_w);
+                LLM_MTP_REQUIRE(id && tok_embd_w);
                 projected_cur = build_proj(ggml_get_rows(ctx0, tok_embd_w, id), hidden, 1);
             }
         }
@@ -2672,7 +2672,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
             if (full_logits && full_logits->op == GGML_OP_MUL_MAT) {
                 full_logits->op_params[4] = chain_k > 0 ? (int32_t) chain_k : -1;
             }
-            GGML_ASSERT(full_logits->ne[0] == head_w->ne[1] && full_logits->ne[1] == n_chain);
+            LLM_MTP_REQUIRE(full_logits->ne[0] == head_w->ne[1] && full_logits->ne[1] == n_chain);
             cb(full_logits, "mtp_chain_full_logits", il);
             for (int64_t j = 0; j < n_chain; ++j) {
                 ggml_tensor * logits = ggml_view_2d(ctx0, full_logits, full_logits->ne[0], 1,
@@ -2735,7 +2735,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         }();
         const bool eh_batched = ((batch_eh && kv_only) || layer.nextn.eh_proj->type == GGML_TYPE_Q8_0) && n_tokens > 1 && ggml_is_contiguous(eh_input);
         if (eh_batched) {
-            GGML_ASSERT(ggml_is_contiguous(eh_input));
+            LLM_MTP_REQUIRE(ggml_is_contiguous(eh_input));
             eh_input = ggml_reshape_2d(ctx0, eh_input, 2*n_embd, hc*n_tokens);
             static std::atomic_flag noted = ATOMIC_FLAG_INIT;
             if (!noted.test_and_set()) {
@@ -2814,7 +2814,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    GGML_ASSERT((head_w || head_n_tiers > 0) && "MTP block missing LM head");
+    LLM_MTP_REQUIRE((head_w || head_n_tiers > 0) && "MTP block missing LM head");
     // draft-only vocabulary shortlist (when the context carries a map, e.g. the built-in flash-next-65536):
     // score only the shortlisted head rows; the backend sampler maps its picks back to token ids.
     // head_s is null except for an NVFP4 head; both calls accept a null scale.

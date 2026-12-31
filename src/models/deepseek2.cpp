@@ -163,34 +163,34 @@ std::unique_ptr<llm_graph_context> llama_model_deepseek2::build_arch_graph(const
 
 llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
     llm_graph_context(params) {
-    GGML_ASSERT(hparams.n_layer_nextn > 0 && "GLM4 MTP requires n_layer_nextn > 0");
-    GGML_ASSERT(hparams.n_layer_nextn == 1 && "GLM4 MTP currently only supports a single MTP block");
-    GGML_ASSERT(hparams.is_mla() && "GLM4 MTP requires MLA");
-    GGML_ASSERT(hparams.f_attn_temp_scale == 0.0f && "GLM4 MTP does not support attention temperature scaling");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn > 0 && "GLM4 MTP requires n_layer_nextn > 0");
+    LLM_MTP_REQUIRE(hparams.n_layer_nextn == 1 && "GLM4 MTP currently only supports a single MTP block");
+    LLM_MTP_REQUIRE(hparams.is_mla() && "GLM4 MTP requires MLA");
+    LLM_MTP_REQUIRE(hparams.f_attn_temp_scale == 0.0f && "GLM4 MTP does not support attention temperature scaling");
 
     // The appended MTP block is stored immediately after the main decoder layers.
     const int il = hparams.n_layer();
     const auto & layer = model.layers[il];
 
-    GGML_ASSERT(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
-    GGML_ASSERT(layer.nextn.enorm   && "MTP block missing nextn.enorm");
-    GGML_ASSERT(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
+    LLM_MTP_REQUIRE(layer.nextn.eh_proj && "MTP block missing nextn.eh_proj");
+    LLM_MTP_REQUIRE(layer.nextn.enorm   && "MTP block missing nextn.enorm");
+    LLM_MTP_REQUIRE(layer.nextn.hnorm   && "MTP block missing nextn.hnorm");
 
-    GGML_ASSERT((uint32_t) il >= hparams.n_layer_dense_lead && "GLM4 MTP block expected to use MoE FFN");
+    LLM_MTP_REQUIRE((uint32_t) il >= hparams.n_layer_dense_lead && "GLM4 MTP block expected to use MoE FFN");
 
     const int64_t n_embd_head_k_mla   = hparams.n_embd_head_k_mla();
     const int64_t n_embd_head_qk_rope = hparams.n_rot();
     const int64_t n_embd_head_qk_nope = n_embd_head_k_mla - n_embd_head_qk_rope;
     const int64_t kv_lora_rank        = hparams.n_lora_kv;
 
-    GGML_ASSERT(n_embd_head_qk_nope >= 1);
-    GGML_ASSERT(hparams.n_lora_q > 0);
-    GGML_ASSERT(layer.wq_a);
-    GGML_ASSERT(layer.attn_q_a_norm);
-    GGML_ASSERT(layer.wq_b);
-    GGML_ASSERT(layer.wkv_a_mqa);
-    GGML_ASSERT(layer.attn_kv_a_norm);
-    GGML_ASSERT(layer.wk_b);
+    LLM_MTP_REQUIRE(n_embd_head_qk_nope >= 1);
+    LLM_MTP_REQUIRE(hparams.n_lora_q > 0);
+    LLM_MTP_REQUIRE(layer.wq_a);
+    LLM_MTP_REQUIRE(layer.attn_q_a_norm);
+    LLM_MTP_REQUIRE(layer.wq_b);
+    LLM_MTP_REQUIRE(layer.wkv_a_mqa);
+    LLM_MTP_REQUIRE(layer.attn_kv_a_norm);
+    LLM_MTP_REQUIRE(layer.wk_b);
 
     const bool has_split_exps =
             layer.ffn_up_exps   != nullptr &&
@@ -198,13 +198,13 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     const bool has_fused_exps = layer.ffn_gate_up_exps != nullptr;
 
-    GGML_ASSERT(has_split_exps || has_fused_exps);
-    GGML_ASSERT(layer.ffn_norm);
-    GGML_ASSERT(layer.ffn_gate_inp);
-    GGML_ASSERT(layer.ffn_down_exps);
-    GGML_ASSERT(layer.ffn_gate_shexp);
-    GGML_ASSERT(layer.ffn_down_shexp);
-    GGML_ASSERT(layer.ffn_up_shexp);
+    LLM_MTP_REQUIRE(has_split_exps || has_fused_exps);
+    LLM_MTP_REQUIRE(layer.ffn_norm);
+    LLM_MTP_REQUIRE(layer.ffn_gate_inp);
+    LLM_MTP_REQUIRE(layer.ffn_down_exps);
+    LLM_MTP_REQUIRE(layer.ffn_gate_shexp);
+    LLM_MTP_REQUIRE(layer.ffn_down_shexp);
+    LLM_MTP_REQUIRE(layer.ffn_up_shexp);
 
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
 
@@ -295,7 +295,7 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
     kv_cmpr = build_norm(kv_cmpr, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
     cb(kv_cmpr, "mtp_kv_cmpr_norm", il);
 
-    GGML_ASSERT(ext_factor >= 0.0f);
+    LLM_MTP_REQUIRE(ext_factor >= 0.0f);
 
     const float attn_factor_org =
             attn_factor * (1.0f + 0.1f * logf(1.0f / freq_scale));
@@ -375,7 +375,7 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : model.output_norm;
-    GGML_ASSERT(head_norm_w && "GLM4 MTP: missing both nextn.shared_head_norm and output_norm");
+    LLM_MTP_REQUIRE(head_norm_w && "GLM4 MTP: missing both nextn.shared_head_norm and output_norm");
 
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "h_nextn", -1);
@@ -394,7 +394,7 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ? layer.nextn.shared_head_head_s
             : model.output_s;
 
-    GGML_ASSERT(head_w && "GLM4 MTP: missing LM head (nextn.shared_head_head or model.output)");
+    LLM_MTP_REQUIRE(head_w && "GLM4 MTP: missing LM head (nextn.shared_head_head or model.output)");
 
     cur = build_lora_mm(head_w, cur, head_s);
     cb(cur, "result_output", -1);
