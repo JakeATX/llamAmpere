@@ -22123,7 +22123,33 @@ bool llama_context::sched_copy_mtp_inputs(ggml_backend_t backend, const ggml_ten
             fill_pm_fn fill_pm = reg && !ggml_backend_is_meta(backend)
                     ? (fill_pm_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_pos_mask_fill")
                     : nullptr;
-            if (fill_pm && ggml_nbytes(dst) == ggml_nbytes(src) && fill_pm(backend, dst, &pm, pm_desc.data())) {
+            const bool pm_usable = fill_pm && ggml_nbytes(dst) == ggml_nbytes(src);
+            if (pipe_tail_capturing) {
+                // as the other two mask fills: the tail worker may be capturing a CUDA graph on that stream, so the fill
+                // runs from its input list. A refused card fill writes the host expansion there instead.
+                if (pm_usable) {
+                    struct pm_tail_job {
+                        fill_pm_fn fn;
+                        ggml_pos_mask_params pm;
+                        std::vector<int32_t> desc;
+                    };
+                    auto * pj = new pm_tail_job{ fill_pm, pm, pm_desc };
+                    auto run_fn = [](ggml_backend_t b, ggml_tensor * d, void * p) -> bool {
+                        auto * j = (pm_tail_job *) p;
+                        if (!j->fn(b, d, &j->pm, j->desc.data())) {
+                            std::vector<uint8_t> host(ggml_nbytes(d));
+                            ggml_pos_mask_fill_host(j->pm, j->desc.data(), host.data(), (int) ggml_type_size(d->type), d->type == GGML_TYPE_I32);
+                            ggml_backend_tensor_set(d, host.data(), 0, host.size());
+                        }
+                        return true;
+                    };
+                    auto destroy_fn = [](void * p) { delete (pm_tail_job *) p; };
+                    if (ggml_backend_sched_pipe_tail_defer_input_cb(dst, pj, run_fn, destroy_fn)) {
+                        return true;
+                    }
+                    delete pj;
+                }
+            } else if (pm_usable && fill_pm(backend, dst, &pm, pm_desc.data())) {
                 return true;
             }
             llama_pos_mask_deferred_fill_host(src);
