@@ -26056,7 +26056,10 @@ static bool llama_context_vgraph_env_enabled(
             return true;
         }
     }
-    return llama_q4p_round_enabled() || llama_q4p_mu_enabled() || llama_q4s_pipestop_enabled() || llama_q4s_win_enabled();
+    // GGML_CUDA_Q4P_MU_VGRAPH=0 (set by the base with Q4P_MU): the indexer switch alone adds no verify graphs
+    const char * mu_vgraph = std::getenv("GGML_CUDA_Q4P_MU_VGRAPH");
+    const bool mu = llama_q4p_mu_enabled() && !(mu_vgraph && std::strcmp(mu_vgraph, "0") == 0);
+    return llama_q4p_round_enabled() || mu || llama_q4s_pipestop_enabled() || llama_q4s_win_enabled();
 }
 
 // Keep a verify graph for 16, 24 and 32 rows too? LLAMA_SPEC_VGRAPH_WIDE=1 or 0 decides; unset: on for one slot, a model

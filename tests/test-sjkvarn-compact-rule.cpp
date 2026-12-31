@@ -19,6 +19,27 @@ int main() {
     CHECK(sj_compact_q16_switch("",    true,  false) == 0);
     CHECK(sj_compact_q16_switch("1",   false, true)  == 1);
     CHECK(sj_compact_q16_switch("2",   false, false) == 2);
+    // the sub-switches follow the shape only while COMPACT is unset: setting one never turns another on
+    CHECK(sj_compact_q16_sub_switch(nullptr, nullptr, true,  false) == 1);
+    CHECK(sj_compact_q16_sub_switch(nullptr, "1",     true,  false) == 0);
+    CHECK(sj_compact_q16_sub_switch(nullptr, "0",     true,  false) == 0);
+    CHECK(sj_compact_q16_sub_switch("1",     "1",     false, false) == 1);
+    CHECK(sj_compact_q16_sub_switch("0",     nullptr, true,  false) == 0);
+    CHECK(sj_compact_q16_coal_switch(nullptr, nullptr, true, false) == 1);
+    CHECK(sj_compact_q16_coal_switch(nullptr, "1",     true, false) == 0);
+    // COAL keeps its old parse: empty, 0, off = off; 2 = check; anything else = on
+    CHECK(sj_compact_q16_coal_switch("on",   nullptr, true, false) == 1);
+    CHECK(sj_compact_q16_coal_switch("true", nullptr, true, false) == 1);
+    CHECK(sj_compact_q16_coal_switch("yes",  "1",     true, false) == 1);
+    CHECK(sj_compact_q16_coal_switch("off",  nullptr, true, false) == 0);
+    CHECK(sj_compact_q16_coal_switch("0",    nullptr, true, false) == 0);
+    CHECK(sj_compact_q16_coal_switch("",     nullptr, true, false) == 0);
+    CHECK(sj_compact_q16_coal_switch("2",    nullptr, true, false) == 2);
+    // ROUTERGATE steps aside only when MOEG is on and may take the gate
+    CHECK(routergate_yields_to_moeg(1, nullptr));
+    CHECK(routergate_yields_to_moeg(2, "1"));
+    CHECK(!routergate_yields_to_moeg(0, nullptr));
+    CHECK(!routergate_yields_to_moeg(1, "0"));
     printf("test-sjkvarn-compact-rule OK\n");
     return 0;
 }

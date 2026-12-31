@@ -261,6 +261,7 @@ int main() {
             };
             const std::string sparse = write_header("day0-sparse", { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}}, {"attn_q"} });
             const std::string window = write_header("day0-window2", { "", {{"attention.sliding_window", 512}}, {"attn_q"} });
+            common_arch_test_set_gpu_mib(24576); // Q4P_MU is for 24 GB cards
             common_params p;
             p.model.path = sparse;
             auto got = set_of(p);
@@ -289,6 +290,29 @@ int main() {
                 }
             };
             clear();
+            // the LLAMA_ alias of a base switch is a user value too, also when it is 0
+            setenv("LLAMA_Q4P_MU", "0", 1);
+            common_arch_base_apply(p, true, true);
+            CHECK(!getenv("GGML_CUDA_Q4P_MU"), "alias beats the base");
+            CHECK(!getenv("GGML_CUDA_Q4P_MU_TOPK") && !getenv("GGML_CUDA_Q4P_MU_VGRAPH"), "no companion without it");
+            clear();
+            // Q4P_MU from the base: no range top-k (other tie order), no extra verify graphs
+            common_arch_base_apply(p, true, true);
+            CHECK(getenv("GGML_CUDA_Q4P_MU_TOPK") && std::string(getenv("GGML_CUDA_Q4P_MU_TOPK")) == "0", "base: no range top-k");
+            CHECK(getenv("GGML_CUDA_Q4P_MU_VGRAPH") && std::string(getenv("GGML_CUDA_Q4P_MU_VGRAPH")) == "0", "base: no vgraph");
+            CHECK(getenv("LLAMA_NK_KV_PAD_MIN"), "pad min with the pad");
+            clear();
+            // LLAMA_NK_KV_PAD_MIN only comes with the base's own LLAMA_NK_KV_PAD
+            setenv("LLAMA_NK_KV_PAD", "1024", 1);
+            common_arch_base_apply(p, true, true);
+            CHECK(!getenv("LLAMA_NK_KV_PAD_MIN"), "no pad min under a user pad");
+            clear();
+            // a small card keeps its previous behaviour
+            common_arch_test_set_gpu_mib(8192);
+            got = set_of(p);
+            CHECK(!got.count("GGML_CUDA_Q4P_MU") && !got.count("GGML_CUDA_Q4P_MU_LID_FAST") &&
+                  !got.count("GGML_CUDA_Q4P_MU_VGRAPH"), "small card: no Q4P_MU");
+            common_arch_test_set_gpu_mib(24576);
             // tables off: nothing, unless LLAMA_BASE_ALONE=1, which also ignores the row of a known architecture
             const std::string q4 = write_header("qwen4exp", shapes[2]);
             p.model.path = q4;

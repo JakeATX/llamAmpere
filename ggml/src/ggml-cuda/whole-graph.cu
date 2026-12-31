@@ -6,6 +6,7 @@
 #include "ggml-backend-impl.h"
 #include "mmvq-q8dense.cuh"
 #include "moe-cache.cuh"
+#include "q8p.cuh"
 #include "small-gemv.cuh"
 #include "win-vram.h"
 
@@ -1151,6 +1152,9 @@ int ggml_backend_cuda_whole_graph_try_compute(
     }
 
     const uint64_t q8p_gen = ggml_cuda_whole_graph_q8p_gen();
+    // GGML_CUDA_Q8P: graph_compute skips this inside our capture, and a replay never gets there
+    ggml_cuda_q8p_restore_for_graph(logical_cgraph);
+
     const uint64_t uid     = logical_cgraph->uid;
     wg->tick++;
 

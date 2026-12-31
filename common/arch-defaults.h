@@ -45,6 +45,7 @@ struct common_arch_base_entry {
     std::string env;
     std::string value;
     std::string blocked;
+    std::string with; // entry this one comes only with
 };
 std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86);
 // sets what common_arch_base_decide() leaves unblocked and the environment does not hold yet (tests: the GPU class is given)

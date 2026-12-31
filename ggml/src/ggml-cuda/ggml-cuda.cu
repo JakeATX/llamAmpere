@@ -238,6 +238,7 @@ extern "C" bool ggml_cuda_wide64_verify_enabled(void);
 #include "ggml-cuda/hc-mega-q4f.cuh"
 #include "ggml-cuda/q8p-glu-q4f.cuh"
 #include "ggml-cuda/moeg-q4p.cuh"
+#include "ggml-cuda/sjkvarn-compact-rule.h"
 #include "ggml-cuda/mtp-draft-fast.cuh"
 #include "ggml-cuda/dflash2-sel.cuh"
 #include "ggml-cuda/set.cuh"
@@ -28935,7 +28936,8 @@ static bool ggml_cuda_try_routergate(
         bool pf_on) {
     if (!ggml_cuda_routergate_enabled() || shexp_state == 1 || ctx.curr_stream_no != 0 ||
             !ctx.stream_context().concurrent_events.empty() || ggml_cuda_head2_active() ||
-            ggml_cuda_hotcold_head_active()) {
+            ggml_cuda_hotcold_head_active() ||
+            routergate_yields_to_moeg(ggml_cuda_q4p_moeg_mode(), getenv("GGML_CUDA_SHEXP_GATE"))) {
         return false;
     }
 

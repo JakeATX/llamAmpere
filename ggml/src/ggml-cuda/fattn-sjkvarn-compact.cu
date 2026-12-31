@@ -958,7 +958,8 @@ static bool sj_kvarn_compact_direct_sel_want(const int dsel_mode, const int64_t 
 static int sj_kvarn_compact_fast_gather_mode(const bool q16_shape) {
     static const char * const env = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT_FAST_GATHER");
     static const bool legacy = ggml_defaults_legacy();
-    return sj_compact_q16_switch(env, q16_shape, legacy);
+    static const char * const compact_env = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT");
+    return sj_compact_q16_sub_switch(env, compact_env, q16_shape, legacy);
 }
 
 static bool sj_kvarn_compact_clock_enabled() {
@@ -1271,7 +1272,7 @@ static bool sj_kvarn_compact_eligible(
     q4_heads16_out = q4_heads16;
     const bool q16_shape = sj_compact_q16_shape(dst->src[0]->ne[2], dst->src[1]->ne[2]);
     // unset, the packed mask path follows the shape too; other head counts keep it off unless the variable asks
-    const bool q4_packed = sj_compact_q16_switch(q4_packed_env, q16_shape, legacy) != 0;
+    const bool q4_packed = sj_compact_q16_sub_switch(q4_packed_env, q4_compact_env, q16_shape, legacy) != 0;
     if (mode == 0) {
         return false;
     }
@@ -1592,7 +1593,8 @@ bool ggml_cuda_flash_attn_ext_sj_kvarn_compact(ggml_backend_cuda_context & ctx, 
     if (fast_gather_mode > 0 && fast_gather_aligned) {
         static const char * const coal_env = getenv("GGML_CUDA_Q4_SJKVARN_GATHER_COAL");
         static const bool coal_legacy = ggml_defaults_legacy();
-        const int coal_mode = sj_compact_q16_switch(coal_env, q16_shape, coal_legacy);
+        static const char * const compact_env = getenv("GGML_CUDA_Q4_SJKVARN_COMPACT");
+        const int coal_mode = sj_compact_q16_coal_switch(coal_env, compact_env, q16_shape, coal_legacy);
         const bool use_coal = coal_mode > 0 && (((uintptr_t) kv.ptr & 15u) == 0u);
         if (use_coal) {
             fattn_sj_compact_gather_fast<true><<<dim3((capacity + 3)/4, hkv), dim3(32, 4), 0, ctx.stream()>>>(
