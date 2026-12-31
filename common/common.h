@@ -1066,6 +1066,7 @@ struct common_params {
     int32_t cache_ram_mib       = COMMON_CACHE_RAM_AUTO; // auto = sized from host RAM (see common_prompt_cache_ram_auto_mib),
                                                              // -1 = half of the free host memory, 0 = disable, N = N MiB
     bool        cache_disk      = true;  // prompt-cache disk tier (--no-cache-disk turns it off)
+    bool        cache_disk_async = true; // background prompt-cache disk writes (--no-cache-disk-async turns it off)
     std::string cache_disk_path;         // disk tier directory (empty = common_prompt_cache_default_dir())
     int32_t cache_disk_mib      = 16384; // disk tier size limit in MiB, -1 = no limit (free-space guard only), 0 = disable
     int32_t cache_disk_max_age_days = 0; // disk tier entries not written or restored for this many days are deleted, 0 = keep
