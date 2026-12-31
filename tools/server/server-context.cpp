@@ -4873,6 +4873,10 @@ private:
     common_params params_base;
     common_params params_load;
 
+    // V1-GENERIC: the start without the default drafter that could not be created happens once
+    bool                    default_drafter_reloaded = false;
+    common_fit_env_snapshot default_drafter_env; // before the first memory fit
+
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
 
@@ -6182,6 +6186,9 @@ private:
             }
             params_base.card_preset_today = today;
         }
+        if (!default_drafter_reloaded) {
+            default_drafter_env.save();
+        }
         try {
             llama_init = common_init_from_params(params_base);
         } catch (const std::exception & e) {
@@ -6371,7 +6378,8 @@ private:
                         params_base.speculative.draft.ctx_tgt = nullptr;
                         params_base.speculative.draft.ctx_dft = nullptr;
                     }
-                } else if (!draft_ok && (params_base.speculative.auto_family_default || params_base.speculative.auto_file_default)) {
+                } else if (!draft_ok && !default_drafter_reloaded &&
+                        (params_base.speculative.auto_family_default || params_base.speculative.auto_file_default)) {
                     // fork V1-GENERIC: a drafter nobody asked for never stops the start. The output rows and the context were
                     // sized with it: everything is loaded again as a start without a drafter.
                     SRV_WRN("%s", "speculative: the default drafter could not be created; loading again without a drafter "
@@ -6382,11 +6390,25 @@ private:
                     model_tgt = nullptr;
                     ctx_tgt   = nullptr;
                     llama_init.reset();
+                    default_drafter_reloaded = true;
+                    default_drafter_env.restore(); // what the first fit wrote would read as the user's own choice
+                    const auto drop = [](common_params & p) {
+                        common_speculative_drop_default(p.speculative);
+                        p.draft_window_ladder.clear();
+                        // also what is loaded when the preset does not fit (a copy: others share it)
+                        if (p.card_preset_today) {
+                            auto today = std::make_shared<common_params>(*p.card_preset_today);
+                            const auto & spec = today->speculative;
+                            if (spec.auto_family_default || spec.auto_base_default || spec.auto_file_default) {
+                                common_speculative_drop_default(today->speculative);
+                                today->draft_window_ladder.clear();
+                            }
+                            p.card_preset_today = today;
+                        }
+                    };
                     common_params again = params;
-                    common_speculative_drop_default(again.speculative);
-                    again.draft_window_ladder.clear();
-                    common_speculative_drop_default(params_load.speculative); // a wake-up takes its settings from here
-                    params_load.draft_window_ladder.clear();
+                    drop(again);
+                    drop(params_load); // a wake-up takes its settings from here
                     return load_model(again);
                 } else {
                     if (has_draft && model_dft == nullptr) {

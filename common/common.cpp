@@ -4344,7 +4344,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     const int    keep_mode = ctx_asked ? 0 : keep_all;
     const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0;
     // V1-GENERIC: the drafter of an unlisted architecture must never cost context. The memory fit of this start runs once with
-    // it and once without; a smaller context (or fewer layers) with it, and the start goes on as one without a drafter.
+    // it and once without; a smaller context, fewer layers or more experts in host memory with it, and the start goes on as one without a drafter.
     // (also with -ngl at or above all layers, where the ladder below does not run)
     if (params.speculative.auto_base_default && common_params_should_fit_device_memory(params)) {
         common_fit_env_snapshot env;
@@ -4370,9 +4370,11 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         const common_fit_outcome with    = try_fit(true);
         const common_fit_outcome without = try_fit(false);
         const auto layers = [](const common_fit_outcome & o) { return o.n_gpu_layers < 0 ? INT32_MAX : o.n_gpu_layers; };
-        if (!with.success || with.n_ctx < without.n_ctx || (without.success && layers(with) < layers(without))) {
-            LOG_WRN("speculative: default drafter off: context %u with it, %u without it (layers %d and %d, -1 = all); "
-                    "--spec-type draft-mtp-adaptive forces it\n", with.n_ctx, without.n_ctx, with.n_gpu_layers, without.n_gpu_layers);
+        const bool experts = with.n_tbo > without.n_tbo || with.n_cpu_moe > without.n_cpu_moe; // more tensors in host memory
+        if (!with.success || with.n_ctx < without.n_ctx || (without.success && (layers(with) < layers(without) || experts))) {
+            LOG_WRN("speculative: default drafter off: context %u with it, %u without it (layers %d and %d, -1 = all; tensors kept off the "
+                    "card %zu and %zu, expert layers %u and %u); --spec-type draft-mtp-adaptive forces it\n", with.n_ctx, without.n_ctx,
+                    with.n_gpu_layers, without.n_gpu_layers, with.n_tbo, without.n_tbo, with.n_cpu_moe, without.n_cpu_moe);
             common_speculative_drop_default(params.speculative);
             params.draft_window_ladder.clear();
         }

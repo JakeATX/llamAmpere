@@ -351,12 +351,20 @@ static void check_day0(test_case & c, const std::string & ref, bool drafts, bool
         int n = -1;
         return at != std::string::npos && sscanf(out.c_str() + at, "\nPLACED draft %d", &n) == 1 ? n : -1;
     };
+    const auto experts = [](const std::string & out) { // layers with experts in system memory, whole or in part
+        const size_t at = out.rfind("\nPLACED draft ");
+        int d, off, host, whole = -1, part = 0;
+        return at != std::string::npos && sscanf(out.c_str() + at, "\nPLACED draft %d off %d host %d whole %d part %d", &d, &off, &host, &whole, &part) == 5 ? whole + part : -1;
+    };
     const int n = draft(c.out);
-    c.note = string_format("draft tensors %d, context %u, without a drafter %u", n, ctx(c.out), ctx(ref));
+    c.note = string_format("draft tensors %d, context %u, without a drafter %u; experts of %d layers in system memory, without %d", n, ctx(c.out), ctx(ref),
+            experts(c.out), experts(ref));
     if (n < 0 || draft(ref) != 0) {
         c.error = "a start failed";
     } else if (ctx(c.out) != ctx(ref)) {
         c.error = "the default drafter changed the context";
+    } else if (experts(c.out) > experts(ref)) {
+        c.error = "the default drafter moved experts to system memory";
     } else if (drafts && n == 0) {
         c.error = "no drafter";
     } else if (off && n != 0) {
@@ -551,6 +559,9 @@ int main(int argc, char ** argv) {
     }
     add("day0", 24, 0, "-np 1 -lv 4 -c 8192", day0);
     add("day0", 24, 0, "-np 1 -lv 4 -ngl 999", day0);
+    for (const int used : { 0, 1000, 2000, 3000 }) { // near the edge of the card with an asked context
+        add("day0", 24, used, "-np 1 -lv 4 -c 131072", day0);
+    }
     for (const char * a : { "-sm tensor", "-ngl 10", "--cpu-moe", "-ot blk.1.ffn=CPU", "--mmproj none.gguf", "--fit off -c 8192" }) {
         add("day0", 24, 0, std::string("-np 1 -lv 4 ") + a, day0);
     }
@@ -594,7 +605,7 @@ int main(int argc, char ** argv) {
                 const std::string start = " '" + self + "' --start " + std::to_string(c.total_mib) + " " + std::to_string(c.used_mib) + " -m '" + dir + "/" + c.model + ".gguf'" +
                         (c.model.rfind("nano", 0) == 0 || c.model.rfind("day0", 0) == 0 || c.model == "dense" ? "" : " --ple '" + dir + "/ngram.gguf'") + " " + c.args + " 2>&1";
                 if (c.model.rfind("day0", 0) == 0) {
-                    const bool may = c.env == "LLAMA_ARCH_BYNAME=0" && (c.args == "-np 1 -lv 4" || c.args == "-np 1 -lv 4 -ngl 999");
+                    const bool may = c.env == "LLAMA_ARCH_BYNAME=0" && (c.args == "-np 1 -lv 4" || c.args == "-np 1 -lv 4 -ngl 999" || c.args == "-np 1 -lv 4 -c 131072");
                     const bool must = c.env == "LLAMA_ARCH_BYNAME=0" && c.args == "-np 1 -lv 4 -c 8192";
                     const std::string ref = run(c.env + start + " --spec-type none");
                     c.out = run(c.env + start);
