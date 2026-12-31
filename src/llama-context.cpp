@@ -14860,11 +14860,12 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             }
         }
     }
-    if (ink_armed && n_tokens > 32) {
+    // (PROMPTROWS) a released prompt asks for the same rows as a streamed one, for every call size and with other users
+    if ((ink_armed || ink_prompt_released) && n_tokens > 32) {
         // fork (INKSTREAM): each ubatch streams every visit's experts once, so the larger the ubatch the fewer bytes
         // per token. Rounded up to 512 and never below the current reserve (a batch tail keeps the scratch); the
         // dynamic ceiling below still gives rows back when the card runs short.
-        rows = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), sched_reserve_tokens));
+        rows = llama_moe_reserve::prompt_call_rows(n_tokens, cparams.n_ubatch, sched_reserve_tokens);
     }
     // fork: packed prefill grows single-layer graphs, not a full-model MoE graph.
     const char * packed = getenv("LLAMA_B1_FFN");
@@ -15790,12 +15791,13 @@ bool llama_context::ink_prompt_release(uint32_t n_tokens, bool alone) {
         const char * e = getenv("LLAMA_MOE_CACHE_PROMPT_RELEASE");
         return e && atoi(e) != 0;
     }();
-    if (!on || !moe_cache || moe_cache->suspended() || !ink_loan || llama_ink_ploan_on() || !ubdefault || !dynamic_ubatch ||
+    // without op offload a released prompt runs its host experts on the CPU: keep streaming
+    if (!on || !cparams.op_offload || !moe_cache || moe_cache->suspended() || !ink_loan || llama_ink_ploan_on() || !ubdefault || !dynamic_ubatch ||
             sched_cache_mode != 0) {
         return false;
     }
     const uint32_t floor = std::min(cparams.n_ubatch, std::max(llama_ub_fit_rows_cfg(cparams), cparams.n_seq_max));
-    const uint32_t top   = std::min(cparams.n_ubatch, std::max(GGML_PAD(n_tokens, 512u), floor));
+    const uint32_t top   = llama_moe_reserve::prompt_call_rows(n_tokens, cparams.n_ubatch, std::max(floor, sched_reserve_tokens));
     if (top <= floor) {
         return false;
     }
@@ -15811,12 +15813,14 @@ bool llama_context::ink_prompt_release(uint32_t n_tokens, bool alone) {
         return false; // the take keeps the normal path and brings the cache back
     }
     ub_memo_want = 0;
-    const uint32_t rows = ub_fit_rows(top, floor, n_tokens, alone);
+    ub_fit_need_mib = 0; // stays 0 when the fit returns without an owned-memory rung
+    ub_fit_free_mib = 0;
+    const uint32_t rows = ub_fit_rows(top, floor, n_tokens, /*allow_loan=*/false); // the decision must not take a KV loan
     const double head_mib = ink_headloan && !model.output_borrowed && !ink_headloan->is_lent()
             ? ggml_nbytes(model.output)/1048576.0 : 0.0; // the streamed path would lend the head
     const double slots_mib = 2.0*ink_stream->slot_bytes()/1048576.0;
     if (!llama_moe_reserve::prompt_release_cache(rows, floor, (double) ub_fit_need_mib, slots_mib,
-            (double) ub_fit_free_mib + head_mib)) {
+            (double) ub_fit_free_mib, head_mib)) {
         return false; // the take finds the cache lent already
     }
     if (ink_loan_grown) {
@@ -27325,6 +27329,9 @@ void llama_context::vram_borrow_try_restore() {
     }
     if (ink_stream && ink_stream->armed()) {
         return; // expert cache is lent to active prompt streaming; its own refill lifecycle owns resumption
+    }
+    if (ink_prompt_released) {
+        return; // (PROMPTROWS) the cache stays out until the first writing call
     }
     if (mtp_pipe.pending || (compute_peer != nullptr && compute_peer->mtp_pipe.pending)) {
         return;

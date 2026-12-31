@@ -155,11 +155,23 @@ static inline double one_keep_give_back_mib(const one_keep_input & in) {
     return std::max(0.0, in.moe_margin_mib + in.tier_keep_mib - one_keep_line_mib(in.n_users, in.keep_target_mib));
 }
 
-// fork (PROMPTROWS): a streamed prompt takes two expert slots beside its compute buffer. Where the rows that fit without them
-// would not fit with them, the streamer gives fewer rows than a start without the cache: the cache is then released for the
-// prompt, which is read the plain way. rows / need / free are the exact fit's numbers with the cache released and no slots.
-static inline bool prompt_release_cache(uint32_t rows, uint32_t floor_rows, double need_mib, double slots_mib, double free_mib) {
-    return rows > floor_rows && need_mib + slots_mib > free_mib;
+// fork (PROMPTROWS): the rows a streamed or released prompt call asks for: its own size in steps of 512, never below the
+// reserve it has, at most the ubatch. One sequence or several.
+static inline uint32_t prompt_call_rows(uint32_t n_tokens, uint32_t n_ubatch, uint32_t reserved) {
+    const uint32_t padded = (uint32_t) std::min<uint64_t>(UINT32_MAX, ((uint64_t) n_tokens + 511) / 512 * 512);
+    return std::min(n_ubatch, std::max(padded, reserved));
+}
+
+// A streamed prompt takes two expert slots beside its compute buffer. Where the rows that fit without them would not fit
+// with them, the streamer gives fewer rows than a start without the cache: the cache is then released for the prompt, which
+// is read the plain way. rows / need / free are the exact fit's numbers in owned memory with the cache released and no
+// slots; need 0 = no such fit, keep streaming. The streamed fit asks for up to 128 MiB less headroom (192 vs 320 MiB of
+// slack) and lends the output head on top: release only where even so it cannot reach these rows, so it never gives fewer.
+static inline bool prompt_release_cache(uint32_t rows, uint32_t floor_rows, double need_mib, double slots_mib, double free_mib,
+        double head_mib) {
+    constexpr double slack_mib = 128.0;
+    return need_mib > 0.0 && rows > floor_rows && head_mib + slack_mib <= slots_mib &&
+            need_mib + slots_mib - slack_mib > free_mib + head_mib;
 }
 
 // off unless LLAMA_MOE_CACHE_ONE_KEEP=1: the cache it adds makes prompts run in smaller batches on a small card

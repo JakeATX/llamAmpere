@@ -54,10 +54,21 @@ int main() {
     check("24 GB stays", one_keep_give_back_mib(in), 0);
     in.total_mib = 0;
     check("unknown card stays", one_keep_give_back_mib(in), 0);
-    // prompt rows, 8 GB card (need 1,024 rows 3,959, two slots 984, free with the cache released about 4,100)
-    check("8 GB releases the cache", prompt_release_cache(1024, 512, 3959, 984, 4100), 1);
-    check("a large card streams", prompt_release_cache(2048, 512, 6376, 984, 8000), 0);
-    check("nothing above the boot rows: stream", prompt_release_cache(512, 512, 2309, 984, 3000), 0);
+    // prompt call rows: the same rule streamed and released, whatever other users hold
+    check("513 tokens", prompt_call_rows(513, 4096, 16), 1024);
+    check("2,048 tokens", prompt_call_rows(2048, 4096, 16), 2048);
+    check("3,072 tokens", prompt_call_rows(3072, 4096, 512), 3072);
+    check("4,096 tokens", prompt_call_rows(4096, 4096, 512), 4096);
+    check("the ubatch caps", prompt_call_rows(9000, 2048, 512), 2048);
+    check("a small call keeps the reserve", prompt_call_rows(100, 4096, 1024), 1024);
+    // release or stream, 8 GB card (1,024 rows need 3,959, two slots 984, free with the cache released about 4,100)
+    check("8 GB releases the cache", prompt_release_cache(1024, 512, 3959, 984, 4100, 100), 1);
+    check("a large card streams", prompt_release_cache(2048, 512, 6376, 984, 8000, 100), 0);
+    check("nothing above the boot rows: stream", prompt_release_cache(512, 512, 2309, 984, 3000, 100), 0);
+    check("no owned-memory fit (KV loan): stream", prompt_release_cache(1024, 512, 0, 984, 0, 100), 0);
+    // two users: a release must never leave fewer rows than the streamer, which may need 128 MiB less and lends the head
+    check("the streamer may still fit these rows: stream", prompt_release_cache(1024, 512, 3959, 984, 4820, 0), 0);
+    check("a head larger than the slots: stream", prompt_release_cache(1024, 512, 3959, 984, 3000, 900), 0);
     if (fails == 0) {
         printf("test-moe-one-keep: OK\n");
     }
