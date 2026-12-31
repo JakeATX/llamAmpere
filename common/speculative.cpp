@@ -4525,7 +4525,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // the adaptive controller's ceiling: DEEP16 bounds it at the base depth, so it climbs as with n_max = base
     int ctrl_n_max() const {
-        return d16.on ? std::max(std::min(params.n_max, d16.base), params.n_min_adaptive) : params.n_max;
+        return d16.on ? std::max(std::min(solo_n_max(), d16.base), params.n_min_adaptive) : solo_n_max();
     }
     std::vector<common_speculative_adaptive> adaptive_ctrl; // [n_seq] per-seq adaptive depth controller
     std::vector<common_speculative_posgate>  pos_gate;      // [n_seq] fork AIPFIX POSGATE (LLAMA_SPEC_POS_GATE, default off)
@@ -4536,8 +4536,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (xbyte && xb[s].pend) {
             return std::max(1, params.n_max); // [XBYTE] the server hands the round's depth in dp.n_max
         }
-        if (rc.on && rc.want > 0) {
-            return rc.want; // [ROW_COST]
+        if (rc.on && rc.g.want > 0) {
+            return rc.g.want; // [ROW_COST] several users draft together
         }
         const int n = adaptive_ctrl[s].n_cur;
         if (common_speculative_tpm::enabled() && s < (llama_seq_id) tpm.size()) {
@@ -4601,54 +4601,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<common_q4s_pipestop::stats> ps_req;
     common_q4s_pipestop::stats              ps_total;
 
-    // [ROW_COST] LLAMA_SPEC_ROW_COST=1 (default off): the draft depth from the measured time of a round at each depth
+    // [ROW_COST] LLAMA_SPEC_ROW_COST=1 (default off): the depth of users who draft together, from the measured time of a
+    // round at each depth (common/spec-row-cost.h). One user drafts as without the switch
     struct row_cost_state {
         bool on = false;
-        common_spec_row_cost::table              table;
-        std::vector<common_spec_row_cost::reply> reply; // [n_seq]
-        int      want    = 0; // depth of this round, 0 = none
-        // the round in flight, timed from its draft start to the next one
-        int64_t  t_start = -1;
-        uint64_t users   = 0;
-        int      n_users = 0;
-        int      band    = 0;
-        int      depth   = 0; // drafted
-        int      same    = 0; // rounds in a row drafted that deep
-        int      rows    = 0; // target rows since
+        int  solo_n_max = 0; // n_max without the switch, 0 = the switch did not raise it
+        common_spec_row_cost::group g;
+        std::vector<uint8_t> drafting; // [n_seq] scratch
     } rc;
+
+    // n_max of a round whose depth the switch does not choose
+    int solo_n_max() const {
+        return rc.on && rc.solo_n_max > 0 ? std::min(params.n_max, rc.solo_n_max) : params.n_max;
+    }
 
     // a new round: the time of the one before, then the depth of this one
     void row_cost_plan(const common_speculative_draft_params_vec & dparams) {
-        uint64_t  users   = 0;
-        int       n_users = 0;
         llama_pos longest = 0;
+        int       min_cap = 0;
+        rc.drafting.assign(n_seq, 0);
         for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
             if (dparams[s].drafting) {
-                users  |= 1ull << (s % 64);
+                rc.drafting[s] = 1;
                 longest = std::max(longest, dparams[s].pos0);
-                n_users++;
+                if (dparams[s].n_max > 0 && (min_cap == 0 || dparams[s].n_max < min_cap)) {
+                    min_cap = dparams[s].n_max;
+                }
             }
         }
-        const int64_t now = ggml_time_us();
-        if (rc.t_start >= 0 && rc.users == users && rc.depth > 0 && rc.same >= common_spec_row_cost::SETTLE &&
-                rc.rows == rc.n_users*(rc.depth + 1)) {
-            rc.table.at(rc.n_users, rc.band).add(rc.depth, (double) (now - rc.t_start)*1e-3);
-        }
-        rc.t_start = now;
-        rc.users   = users;
-        rc.n_users = n_users;
-        rc.band    = common_spec_row_cost::len_band(longest);
-        rc.rows    = 0;
-
-        // drafts stay equally deep for all users: the mean of what their replies hold
-        int sum = 0;
-        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
-            if (dparams[s].drafting) {
-                sum += rc.reply[s].choose(rc.table.at(n_users, rc.band), params.n_min_adaptive > 0 ? params.n_min_adaptive : 3,
-                        params.n_max);
-            }
-        }
-        rc.want = n_users > 0 ? (2*sum + n_users)/(2*n_users) : 0;
+        rc.g.plan(ggml_time_us(), rc.drafting, longest, params.n_min_adaptive > 0 ? params.n_min_adaptive : 3,
+                params.n_max, min_cap);
     }
 
     // after the drafts of a round: how deep they are
@@ -4661,14 +4643,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 hi = std::max(hi, n);
             }
         }
-        const int depth = lo == hi ? hi : 0; // unequal depths are several passes, no time of one depth
-        rc.same  = depth == rc.depth ? rc.same + 1 : 1;
-        rc.depth = depth;
+        rc.g.drafted(lo, hi);
     }
 
     void print_extra_stats() const override {
         if (rc.on) {
-            LOG_INF("[ROW_COST] %s\n", rc.table.summary().c_str());
+            LOG_INF("[ROW_COST] %s\n", rc.g.t.summary().c_str());
         }
         if (!pipestop_on) {
             return;
@@ -5228,14 +5208,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             rc.on = common_spec_row_cost::enabled() && adaptive && !cdepth && !chain_heads && !same_position_draft && !is_mem_shared &&
                     equal_depth_enabled();
             if (rc.on) {
-                rc.reply.assign(n_seq, {});
-                LOG_INF("[ROW_COST] engaged: draft depth 1..%d from the measured time of a round at each depth, start %d\n",
-                        this->params.n_max, this->params.n_min_adaptive > 0 ? this->params.n_min_adaptive : 3);
+                rc.g.init(n_seq);
+                rc.solo_n_max = this->params.n_max_solo;
+                LOG_INF("[ROW_COST] engaged: with 2 or more users drafting, depth 1..%d from the measured time of a round at "
+                        "each depth, start %d\n", this->params.n_max, this->params.n_min_adaptive > 0 ? this->params.n_min_adaptive : 3);
             } else if (common_spec_row_cost::enabled()) {
                 LOG_WRN("[ROW_COST] LLAMA_SPEC_ROW_COST has no effect on this drafter, its depth stays as it is\n");
             }
-            pipestop_on = pc.on && !rc.on && // [ROW_COST] holds a depth, no confidence stop
-                          !chain_heads && !same_position_draft && !is_mem_shared;
+            pipestop_on = pc.on && !chain_heads && !same_position_draft && !is_mem_shared;
             if (pipestop_on) {
                 const int eff_nmin = std::min(pc.n_min, std::max(1, this->params.n_max));
                 const int vg_on = llama_context_vgraph_enabled(ctx_tgt) ? 1 : 0;
@@ -5703,8 +5683,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (pipestop_on && seq_id >= 0 && seq_id < (llama_seq_id) ps_req.size()) {
             ps_req[seq_id].reset();
         }
-        if (rc.on && seq_id >= 0 && seq_id < (llama_seq_id) rc.reply.size()) {
-            rc.reply[seq_id] = {};
+        if (rc.on && seq_id >= 0 && seq_id < (llama_seq_id) rc.g.r.size()) {
+            rc.g.begin(seq_id);
         }
         if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_len_hint.size()) {
             prompt_len_hint[seq_id] = -1; // [MTPPROMPT] the prompt is done: later batches (generation, context shift) are never skipped
@@ -6004,7 +5984,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.n_tokens;
-        rc.rows += n_tokens;
+        rc.g.rows(n_tokens);
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -6680,10 +6660,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 break;
             }
         }
-        const bool pipestop_round = pipestop_on && !cdepth;
         if (rc.on && any_drafting) {
             row_cost_plan(dparams);
         }
+        // [ROW_COST] a round at a shared depth has no confidence stop
+        const bool pipestop_round = pipestop_on && !cdepth && !(rc.on && rc.g.want > 0);
         const auto & ps_cfg = common_q4s_pipestop::cfg();
 
         if (chain_graph && chain_qwen4exp && any_drafting) {
@@ -6778,7 +6759,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // effective draft cap: adaptive depth (or n_max), then clamped by the
                 // per-call context bound from the server (same as the sequential path)
-                n_cap[seq_one] = (adaptive && !pipestop_round) ? adaptive_depth(seq_one) : params.n_max;
+                n_cap[seq_one] = (adaptive && !pipestop_round) ? adaptive_depth(seq_one) : solo_n_max();
                 if (cdepth && !cd_chain_warned) {
                     cd_chain_warned = true;
                     LOG_WRN("%s: --spec-depth-policy cdepth applies to the per-token draft loop; the chained-graph draft path keeps the streak controller\n", __func__);
@@ -7213,7 +7194,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     int c_max = 0;
                     for (llama_seq_id seq_id : active_seqs) {
                         const auto & dp = dparams[seq_id];
-                        int cap = (adaptive && !pipestop_round) ? adaptive_depth(seq_id) : params.n_max;
+                        int cap = (adaptive && !pipestop_round) ? adaptive_depth(seq_id) : solo_n_max();
                         if (dp.n_max > 0 && dp.n_max < cap) {
                             cap = dp.n_max;
                         }
@@ -7608,7 +7589,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // effective draft cap for this step: adaptive depth (or the user n_max),
             // then clamped by the per-call context bound from the server
             if (!batch_caps_precomputed) {
-                n_cap[seq_id] = (adaptive && !cdepth && !pipestop_round) ? adaptive_depth(seq_id) : params.n_max;
+                n_cap[seq_id] = (adaptive && !cdepth && !pipestop_round) ? adaptive_depth(seq_id) : solo_n_max();
                 if (cdepth) {
                     cd_state[seq_id].begin_round();
                 }
@@ -8393,7 +8374,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (is_other) {
-            rc.t_start = -1; // the round had drafts of someone else, its time says nothing about ours
+            rc.g.cancel(); // the round had drafts of someone else, its time says nothing about ours
         }
 
         // update the adaptive controller only when this implementation produced the
@@ -8411,7 +8392,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
             if (rc.on && attempted > 0) {
                 const int kept = n_accepted_real >= 0 ? n_accepted_real : n_accepted;
-                rc.reply[seq_id].accept(attempted, kept);
+                rc.g.accept(seq_id, attempted, kept);
             }
             // [WEAKCUT] a cut round is judged as the uncut round would have been: a miss inside the cut draft is the
             // same miss at the controller's own depth; a fully accepted cut draft says nothing about the 2 tokens
