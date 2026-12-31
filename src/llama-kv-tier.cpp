@@ -829,11 +829,11 @@ size_t llama_kv_tier_runtime::floor_reserve_extra_bytes(
         }
         // the caller compares with the whole card: what the driver takes late, as far as that margin does not cover it already
         extra_total = sat_add_size(extra_total, size_t(std::max<int64_t>(0, late - std::max<int64_t>(0, covered - eff_res))));
-        // (ONEKEEP) of the above, what is only held free: the band beyond the margin, the hysteresis and the late driver bytes
+        // (ONEKEEP) of the above, what is only held free: the band beyond the margin and the hysteresis
+        // (the driver's late bytes are real use and stay in the reserve)
         if (keep_part_out) {
             const int64_t hyst = hyst_added ? std::max<int64_t>(0, cfg.hysteresis_mib) << 20 : 0;
-            *keep_part_out = size_t(std::max<int64_t>(0, eff_res - covered) + hyst +
-                    std::max<int64_t>(0, late - std::max<int64_t>(0, covered - eff_res)));
+            *keep_part_out = size_t(std::max<int64_t>(0, eff_res - covered) + hyst);
         }
     }
     return extra_total;

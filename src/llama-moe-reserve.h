@@ -122,9 +122,9 @@ static inline output compute(const input & in) {
 
 // fork (ONEKEEP): the free memory the automatic expert cache leaves behind is one line, not a stack. The reserve keeps
 // moe_margin (256 + the fit target's extra) free and the KV tiers keep their own band on top of it (their reserve beyond that
-// margin, the trigger hysteresis and the driver's late bytes); on an 8 GB card that is about 1,300 MiB held free while the
-// cache, with 58 MiB, stayed off. On cards up to 16 GB with KV tiers the cache takes what lies above the line: 500 MiB free
-// for one user, 700 for several, and never less than a fit target the user gave + 128 MiB. The estimate of what the context
+// margin and the trigger hysteresis; the driver's late bytes are real use); on an 8 GB card that is about 1,300 MiB held free
+// while the cache, with 58 MiB, stayed off. On cards up to 16 GB with KV tiers the cache takes what lies above the line:
+// 500 MiB free for one user, 700 for several, and never less than a fit target the user gave + 128 MiB. The estimate of what the context
 // itself uses (compute, context and batch terms, drafter, KV tier floor) is not touched.
 // LLAMA_MOE_CACHE_ONE_KEEP=0 or LLAMA_DEFAULTS=legacy: off.
 struct one_keep_input {

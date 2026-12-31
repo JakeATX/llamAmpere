@@ -19,28 +19,28 @@ int main() {
     one_keep_input in;
     in.total_mib      = 7859;
     in.moe_margin_mib = 544; // 256 + 288 of the fit target
-    in.tier_keep_mib  = 784; // 1024 - 544, + 256 hysteresis, + 48 late driver bytes
-    check("8 GB, one user", one_keep_give_back_mib(in), 828);
-    // free 4,682, reserve 3,748, tiers 876: 58 MiB before, 886 after
-    check("8 GB cache", 4682.0 - (3748 - one_keep_give_back_mib(in)) - 876, 886);
+    in.tier_keep_mib  = 736; // 1024 - 544, + 256 hysteresis (the 48 MiB of late driver bytes are not given back)
+    check("8 GB, one user", one_keep_give_back_mib(in), 780);
+    // free 4,682, reserve 3,748, tiers 876: 58 MiB before, 838 after
+    check("8 GB cache", 4682.0 - (3748 - one_keep_give_back_mib(in)) - 876, 838);
     in.total_mib = 11909;
-    check("12 GB cache", 8688.0 - (3748 - one_keep_give_back_mib(in)) - 876, 4892);
+    check("12 GB cache", 8688.0 - (3748 - one_keep_give_back_mib(in)) - 876, 4844);
     in.n_users = 4;
-    check("several users keep 700", one_keep_give_back_mib(in), 628);
+    check("several users keep 700", one_keep_give_back_mib(in), 580);
     in.n_users         = 1;
     in.user_target_mib = 1024;
-    check("a given fit target is kept", one_keep_give_back_mib(in), 176);
+    check("a given fit target is kept", one_keep_give_back_mib(in), 128);
     in.user_target_mib = 4096;
     check("a large target gives nothing back and takes nothing", one_keep_give_back_mib(in), 0);
     in.user_target_mib = 100;
-    check("a small target keeps the line", one_keep_give_back_mib(in), 828);
+    check("a small target keeps the line", one_keep_give_back_mib(in), 780);
     in.user_target_mib  = 0;
     in.calibrated_floor = true;
     check("calibrated reserves stay", one_keep_give_back_mib(in), 0);
     in.calibrated_floor = false;
     in.tier_keep_mib    = 0;
     check("no KV tiers", one_keep_give_back_mib(in), 0);
-    in.tier_keep_mib = 784;
+    in.tier_keep_mib = 736;
     in.total_mib     = 24576;
     check("24 GB stays", one_keep_give_back_mib(in), 0);
     in.total_mib = 0;
