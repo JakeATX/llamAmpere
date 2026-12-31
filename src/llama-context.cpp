@@ -3265,14 +3265,16 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         keep_in.n_users          = cparams.n_seq_max;
                         keep_in.measured_limit   = keep_free_mib > 0.0;
                         keep_in.calibrated_floor = large_graph_floor || sf.on;
-                        const double give_back = llama_moe_reserve::one_keep_enabled()
-                                ? llama_moe_reserve::one_keep_give_back_mib(keep_in) : 0.0;
+                        const bool one_keep_opt = llama_moe_reserve::one_keep_enabled();
+                        const double give_back = one_keep_opt ? llama_moe_reserve::one_keep_give_back_mib(keep_in) : 0.0;
                         moe_boot.one_keep = give_back > 0.0;
-                        eff_reserve = reserve + kv_tier_extra - give_back;
+                        eff_reserve = one_keep_opt ? reserve + kv_tier_extra - give_back : reserve;
                         want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve - give_back, kv_tier_extra, host_cap_mib);
-                        LLAMA_LOG_INFO("%s: MoE cache reserve: margin %.0f, KV tiers %.0f (%.0f of it kept free), given back %.0f, "
-                                       "total %.0f MiB (LLAMA_MOE_CACHE_ONE_KEEP=0 gives nothing back)\n", __func__,
-                                       moe_margin_mib, kv_tier_extra, tier_keep_mib, give_back, eff_reserve);
+                        if (one_keep_opt) {
+                            LLAMA_LOG_INFO("%s: MoE cache reserve: margin %.0f, KV tiers %.0f (%.0f of it kept free), given back %.0f, "
+                                           "total %.0f MiB (LLAMA_MOE_CACHE_ONE_KEEP=1)\n", __func__,
+                                           moe_margin_mib, kv_tier_extra, tier_keep_mib, give_back, eff_reserve);
+                        }
                     }
                     // the formula reserve can be below the measured compute buffer (more than one sequence): the fit's number wins
                     if (keep_free_mib > 0.0 && !is_tsplit_meta && want_mib > free_mib - keep_free_mib) {

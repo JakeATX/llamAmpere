@@ -128,7 +128,7 @@ static inline output compute(const input & in) {
 // automatic floor of a card with a screen. Several users whose compute buffer the fit did not measure (--fit off) keep the old
 // cushion: nothing limits the cache there, and the estimate can be below the measured buffer. The estimate of what the context
 // itself uses (compute, context and batch terms, drafter, KV tier floor) is not touched.
-// LLAMA_MOE_CACHE_ONE_KEEP=0 or LLAMA_DEFAULTS=legacy: off.
+// Off by default; LLAMA_MOE_CACHE_ONE_KEEP=1 turns it on.
 struct one_keep_input {
     double   total_mib        = 0.0;
     double   moe_margin_mib   = 256.0;
@@ -162,12 +162,13 @@ static inline bool prompt_release_cache(uint32_t rows, uint32_t floor_rows, doub
     return rows > floor_rows && need_mib + slots_mib > free_mib;
 }
 
+// off unless LLAMA_MOE_CACHE_ONE_KEEP=1: the cache it adds makes prompts run in smaller batches on a small card
+static inline bool one_keep_on(const char * env) {
+    return env && env[0] && std::atoi(env) != 0;
+}
+
 static inline bool one_keep_enabled() {
-    const char * e = std::getenv("LLAMA_MOE_CACHE_ONE_KEEP");
-    if (e && e[0]) {
-        return std::atoi(e) != 0;
-    }
-    return !ggml_defaults_legacy();
+    return one_keep_on(std::getenv("LLAMA_MOE_CACHE_ONE_KEEP"));
 }
 
 // Cap normal-path chunk size while a Nano MoE cache is resident.

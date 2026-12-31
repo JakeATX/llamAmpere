@@ -16,6 +16,10 @@ static void check(const char * what, double got, double want) {
 
 int main() {
     using namespace llama_moe_reserve;
+    check("off unless asked: unset", one_keep_on(nullptr), 0);
+    check("off unless asked: empty", one_keep_on(""), 0);
+    check("=0 stays off", one_keep_on("0"), 0);
+    check("=1 turns it on", one_keep_on("1"), 1);
     one_keep_input in;
     in.total_mib      = 7859;
     in.moe_margin_mib = 544; // 256 + 288 of the fit target
