@@ -5034,19 +5034,13 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
-    // no fit succeeded and one found no place for weights the CPU cannot run, or no room for the users: loading would only run out of memory
-    // (some ATX weight types have a GPU kernel only, so the layers that hold them cannot leave the card to make room)
-    if (params.fit_params && !fit_ok) {
-        for (const std::string & err : { first_fit_err, fub_first_err, std::string(common_fit_last_error()) }) {
-            if (err.find("weights the CPU cannot run") != std::string::npos) {
-                LOG_ERR("%s: the model does not fit on the card with these settings, not loading it; start with -np 1, or a smaller "
-                        "context (-c)\n", __func__);
-                return;
-            }
-            if (err.find("users do not fit at") != std::string::npos) {
-                LOG_ERR("%s: %s\n", __func__, err.c_str());
-                return;
-            }
+    // several users: no fit succeeded and one found no place for weights the CPU cannot run, or no room for the users: loading
+    // would only run out of memory (some ATX weight types have a GPU kernel only, so their layers cannot leave the card)
+    if (params.fit_params) {
+        const std::vector<std::string> errors = { first_fit_err, fub_first_err, std::string(common_fit_last_error()) };
+        if (const char * why = common_fit_load_refusal(fit_ok, cparams.n_seq_max, errors)) {
+            LOG_ERR("%s: %s\n", __func__, why);
+            return;
         }
     }
 
