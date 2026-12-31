@@ -20,20 +20,38 @@ struct TierRow {
 };
 
 const TierRow k_tiers[] = {
-    // name     up                        down                       native repack bits
-    { "mx4",    GGML_TYPE_MXFP4,          GGML_TYPE_MXFP4,           true,  false, 4.25000 },
-    { "nv4",    GGML_TYPE_NVFP4,          GGML_TYPE_NVFP4,           false, true,  4.50000 },
-    { "ait4",   GGML_TYPE_AIT4_U,         GGML_TYPE_AIT4_U,          false, false, 4.12500 },
-    { "ait4m",  GGML_TYPE_AIT4_U,         GGML_TYPE_AIT4_U2_512,     false, false, 4.07813 },
-    { "aif35",  GGML_TYPE_AIF35_V3,       GGML_TYPE_AIF35_V3,        false, false, 3.56250 },
-    { "ait3",   GGML_TYPE_AIT3_U,         GGML_TYPE_AIT3_U,          false, false, 3.12500 },
-    { "ait3m",  GGML_TYPE_AIT3_U,         GGML_TYPE_AIT3_U2_512,     false, false, 3.07813 },
-    { "aif25",  GGML_TYPE_AIF25_V3,       GGML_TYPE_AIF25_V3,        false, false, 2.56250 },
-    { "ait2",   GGML_TYPE_AIT2_U,         GGML_TYPE_AIT2_U,          false, false, 2.12500 },
-    { "ait2m",  GGML_TYPE_AIT2_U,         GGML_TYPE_AIT2_U2_512,     false, false, 2.07813 },
+    // name       up                        down                       native repack bits
+    { "mx4",      GGML_TYPE_MXFP4,          GGML_TYPE_MXFP4,           true,  false, 4.25000 },
+    { "nv4",      GGML_TYPE_NVFP4,          GGML_TYPE_NVFP4,           false, true,  4.50000 },
+    { "ait5v",    GGML_TYPE_AIT5V_U2_512,   GGML_TYPE_AIT5V_U2_512,    false, false, 5.03125 },
+    { "ait4v",    GGML_TYPE_AIT4V_U2_512,   GGML_TYPE_AIT4V_U2_512,    false, false, 4.03125 },
+    { "ait4",     GGML_TYPE_AIT4_U,         GGML_TYPE_AIT4_U,          false, false, 4.12500 },
+    { "ait4m",    GGML_TYPE_AIT4_U,         GGML_TYPE_AIT4_U2_512,     false, false, 4.07813 },
+    { "aif35",    GGML_TYPE_AIF35_V3,       GGML_TYPE_AIF35_V3,        false, false, 3.56250 },
+    { "ait35v2",  GGML_TYPE_AIT35V2,        GGML_TYPE_AIT35V2,         false, false, 3.50160 },
+    { "ait35v",   GGML_TYPE_AIT35V,         GGML_TYPE_AIT35V,          false, false, 3.50160 },
+    { "ait3",     GGML_TYPE_AIT3_U,         GGML_TYPE_AIT3_U,          false, false, 3.12500 },
+    { "ait3m",    GGML_TYPE_AIT3_U,         GGML_TYPE_AIT3_U2_512,     false, false, 3.07813 },
+    { "ait3v2",   GGML_TYPE_AIT3V2,         GGML_TYPE_AIT3V2,          false, false, 3.00080 },
+    { "ait3v",    GGML_TYPE_AIT3V,          GGML_TYPE_AIT3V,           false, false, 3.00080 },
+    { "aif25",    GGML_TYPE_AIF25_V3,       GGML_TYPE_AIF25_V3,        false, false, 2.56250 },
+    { "ait25v2",  GGML_TYPE_AIT25V2,        GGML_TYPE_AIT25V2,         false, false, 2.50160 },
+    { "ait25v",   GGML_TYPE_AIT25V,         GGML_TYPE_AIT25V,          false, false, 2.50781 },
+    { "ait2",     GGML_TYPE_AIT2_U,         GGML_TYPE_AIT2_U,          false, false, 2.12500 },
+    { "ait2m",    GGML_TYPE_AIT2_U,         GGML_TYPE_AIT2_U2_512,     false, false, 2.07813 },
+    { "ait2v",    GGML_TYPE_AIT2V,          GGML_TYPE_AIT2V,           false, false, 2.00240 },
+    { "ait175v",  GGML_TYPE_AIT175V,        GGML_TYPE_AIT175V,         false, false, 1.75241 },
 };
 
 } // namespace
+
+bool amp_m5_tier_is_planned_only(const std::string & name) {
+    return name == "ait15v" || name == "ait1.5v";
+}
+
+double amp_m5_planned_tier_nominal_bpw(const std::string & name) {
+    return amp_m5_tier_is_planned_only(name) ? 1.502 : 0.0;
+}
 
 std::string amp_m5_tier_names() {
     std::string s;
@@ -45,6 +63,13 @@ std::string amp_m5_tier_names() {
 }
 
 bool amp_m5_find_tier(const std::string & name, AmpM5Tier & out, std::string * err) {
+    if (amp_m5_tier_is_planned_only(name)) {
+        if (err) {
+            *err = "tier '" + name + "' is a planned ~1.5 bpw cold-tier hook (no ggml_type/codec yet); "
+                   "use 'ait175v' for encodable runs";
+        }
+        return false;
+    }
     for (const auto & r : k_tiers) {
         if (name == r.name) {
             out.name         = r.name;
@@ -72,8 +97,8 @@ bool amp_m5_validate_tier(const AmpM5Tier & tier, const AmpM5ExpertShape & shape
             if (err) {
                 *err = std::string("tier '") + tier.name + "': " + ggml_type_name(m.t) + " does not fit " + m.what +
                        " (K=" + std::to_string((long long) m.K) + ", M=" + std::to_string((long long) m.M) + "): " + why +
-                       ". Pick a tier whose type fits both matrices; 256-wide formats (aif25, aif35) and the _U formats fit both, "
-                       "512-wide shared-header formats (*_U2_512) fit only the matrix with K a multiple of 512";
+                       ". Pick a tier whose type fits both matrices; Vernier (ait175v..ait35v2), 256-wide formats (aif25, aif35) and _U formats fit K % 256 == 0 (M % 16 == 0); "
+                       "512-wide shared-header formats (*_U2_512, ait4v, ait5v) require K % 512 == 0";
             }
             return false;
         }
