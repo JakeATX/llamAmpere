@@ -346,6 +346,10 @@ common_fit_moe_pick common_fit_moe_pick_prefix(const std::vector<common_fit_moe_
         const std::function<common_fit_moe_probe_result(const common_fit_moe_try &, size_t)> & probe,
         const std::function<bool(const common_fit_moe_try &, size_t)> & accept);
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
+
+// several users with no context given: true if a partial placement with more than half of the expert layers in host memory
+// (which runs without the expert cache) gives way to all of them in host memory behind the cache
+bool common_fit_users_cache_over_resident(uint32_t n_slots, bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

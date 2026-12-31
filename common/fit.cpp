@@ -1851,7 +1851,8 @@ static void common_params_fit_impl(
         bool preset_total_margin, size_t * verified_free_min, size_t * extra_device_bytes, bool allow_kv_share_stepdown,
         size_t * elastic_keep_bytes, common_fit_moe_mode moe_mode, common_fit_moe_placement & moe_placement,
         bool kv_gpu_tokens_explicit, bool op_offload_explicit, size_t * verified_full_kv_past_margin,
-        std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name) {
+        std::vector<std::pair<std::string, size_t>> * extra_device_bytes_by_name,
+        bool ctx_left_to_fit) {
     // tensor split: every device holds a slice of every layer, so the only free variable is the context. The model is one
     // meta device whose buffers report their largest per-device slice and whose memory is that of the smallest card
     // (common_get_device_memory_data_impl), so the single-device context fit applies. LLAMA_FIT_SM_TENSOR=0: old refusal.
@@ -2721,10 +2722,7 @@ static void common_params_fit_impl(
             // slow CPU experts behind the cache: no layer is worth leaving on the CPU path, only try all of them
             const size_t first_prefix = all_host ? std::min<size_t>(last_prefix, n_expert_main) : 1;
             // VRAM use is monotone across prefixes, and only an added expert layer changes placement.
-            const auto pick = common_fit_moe_pick_prefix(tries, first_prefix, last_prefix, [&](const common_fit_moe_try & rule) {
-                cparams->n_ubatch_reserve = rule.room_rows;
-                best = {};
-            }, [&](const common_fit_moe_try & rule, size_t mid) {
+            const auto probe = [&](const common_fit_moe_try & rule, size_t mid) {
                 const uint32_t n = expert_layers[mid - 1] + 1;
                 for (uint32_t layer = 0; layer < n; ++layer) {
                     overrides[layer] = {patterns[layer].c_str(), cpu_buft};
@@ -2771,7 +2769,11 @@ static void common_params_fit_impl(
                 dmds_extra_best = std::move(dmds_extra);
                 dmds_extra_unmapped_best = std::move(dmds_extra_unmapped);
                 return COMMON_FIT_MOE_FITS;
-            }, [&](const common_fit_moe_try & rule, size_t) {
+            };
+            const auto pick = common_fit_moe_pick_prefix(tries, first_prefix, last_prefix, [&](const common_fit_moe_try & rule) {
+                cparams->n_ubatch_reserve = rule.room_rows;
+                best = {};
+            }, probe, [&](const common_fit_moe_try & rule, size_t) {
                 if (!best.draft_in_host && (cache_off ||
                         common_fit_moe_partial_cache(best.n_host, best.n_layers, explicit_auto) == COMMON_FIT_MOE_PARTIAL_CACHE_OFF)) {
                     return true;
@@ -2780,6 +2782,23 @@ static void common_params_fit_impl(
                         rule.room_rows ? rule.room_rows : 512, rule.full_ctx ? " and the whole context" : "");
                 return false;
             });
+
+            // several users, no context given, most expert layers in host memory anyway: an expert cache over all of them, in the
+            // room the few resident layers would take, instead of those layers and no cache
+            if (pick.prefix > 0 && !cache_off && !best.draft_in_host && common_fit_users_cache_over_resident(cparams->n_seq_max,
+                        ctx_left_to_fit, explicit_auto, best.n_host, best.n_layers)) {
+                const common_fit_moe_placement kept = best;
+                const uint32_t kept_rows = cparams->n_ubatch_reserve;
+                cparams->n_ubatch_reserve = 0;
+                if (probe(common_fit_moe_try{}, n_expert_main) != COMMON_FIT_MOE_FITS) {
+                    best = kept;
+                    cparams->n_ubatch_reserve = kept_rows;
+                } else {
+                    LOG_INF("%s: %" PRIu32 " users: experts of %" PRIu32 " of %" PRIu32 " layers would be in host memory without a cache: "
+                            "all of them behind the expert cache instead (-c sets the context)\n", __func__, cparams->n_seq_max,
+                            kept.n_host, kept.n_layers);
+                }
+            }
 
             if (best.draft_in_host && !g_fit_draft_may_leave) {
                 g_fit_draft_needs_host = true; // the caller tries everything else first
@@ -4337,6 +4356,10 @@ common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint
     return explicit_auto || n_host < n_layers ? COMMON_FIT_MOE_PARTIAL_CACHE_OFF : COMMON_FIT_MOE_PARTIAL_CACHE_ON;
 }
 
+bool common_fit_users_cache_over_resident(uint32_t n_slots, bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers) {
+    return n_slots > 1 && ctx_left_to_fit && !explicit_auto && n_host < n_layers && uint64_t(n_host) * 2 > n_layers;
+}
+
 std::vector<uint32_t> common_fit_moe_room_rows(const char * room_env, const char * fit_rows_env, uint32_t n_ubatch, bool legacy) {
     std::vector<uint32_t> rows;
     const long most = fit_rows_env && *fit_rows_env ? 0 : room_env && *room_env ? std::strtol(room_env, nullptr, 10) : legacy ? 0 : 4096;
@@ -4622,7 +4645,9 @@ enum common_params_fit_status common_fit_params(
         };
         for (int attempt = 0; ; ++attempt) {
             try {
-                common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, ctx_try ? 0 : n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name);
+                common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level, margins_verified, ctx_try ? 0 : n_ctx_preset_max, preset_total_margin, verified_free_min, extra_device_bytes, allow_kv_share_stepdown, &fit_keep_bytes, moe_mode, placement, kv_gpu_tokens_explicit, op_offload_explicit, verified_full_kv_past_margin, extra_device_bytes_by_name,
+                        // no context from the user or a preset; a later attempt at another context is still such a start
+                        cparams_in.n_ctx == 0 && n_ctx_preset_max == 0 && n_ctx_min != UINT32_MAX);
             } catch (const std::exception & e) {
                 if (under_ctx == 0) {
                     throw;

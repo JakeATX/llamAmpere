@@ -164,6 +164,21 @@ static void test_sjkvarn_unfit() {
     assert(common_fit_users_ctx_floor(10240, 1048576, 4096, 4, false) >= 250000);
     assert(common_fit_users_ctx_floor(10240, 131072,  4096, 2, true)  == 131072);
     assert(common_fit_users_ctx_floor(10240, 1048576, 32768, 2, false) == 65536);
+    for (size_t gib : { 10, 12 }) {
+        // several users on a small card: a total that holds a real prompt for each of them
+        assert(common_fit_users_ctx_floor(gib*1024, 1048576, 4096, 2, false) / 2 >= 100000);
+        assert(common_fit_users_ctx_floor(gib*1024, 1048576, 4096, 4, false) / 4 >= 50000);
+    }
+    // experts mostly in host memory and several users: the expert cache over all of them, not a few layers without it
+    for (uint32_t users : { 2, 4 }) {
+        assert( common_fit_users_cache_over_resident(users, true,  false, 23, 24)); // 12 GiB, 2 users: one layer was resident
+        assert(!common_fit_users_cache_over_resident(users, true,  false, 24, 24)); // already all behind the cache
+        assert(!common_fit_users_cache_over_resident(users, true,  false,  3, 40)); // most layers on the card: as before
+        assert(!common_fit_users_cache_over_resident(users, true,  false, 12, 24));
+        assert(!common_fit_users_cache_over_resident(users, false, false, 23, 24)); // context given by hand
+        assert(!common_fit_users_cache_over_resident(users, true,  true,  23, 24)); // --n-cpu-moe auto
+    }
+    assert(!common_fit_users_cache_over_resident(1, true, false, 23, 24));          // one user
     // a fit that only answers a question puts the expert cache's limit back
     llama_moe_cache_set_auto_keep_free(123);
     {
