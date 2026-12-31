@@ -542,6 +542,12 @@ llama_model * llama_model_init_from_source(
         metadata, nullptr, nullptr, source, path_model, splits, /*file*/ nullptr, params);
 }
 
+// the folder with config.json and tokenizer: a .fitq file stands for the folder that holds it
+static std::filesystem::path llama_fitq_model_dir(const char * path) {
+    const std::filesystem::path p = llama_safetensors_u8path(path);
+    return p.extension() == ".fitq" ? (p.has_parent_path() ? p.parent_path() : std::filesystem::path(".")) : p;
+}
+
 static bool llama_is_safetensors_path(const char * path, std::error_code & ec) {
     if (path == nullptr) {
         return false;
@@ -550,7 +556,7 @@ static bool llama_is_safetensors_path(const char * path, std::error_code & ec) {
     if (std::filesystem::is_directory(p, ec)) {
         return true;
     }
-    if (!ec && std::filesystem::is_regular_file(p, ec) && p.extension() == ".safetensors") {
+    if (!ec && std::filesystem::is_regular_file(p, ec) && (p.extension() == ".safetensors" || p.extension() == ".fitq")) {
         return true;
     }
     return false;
@@ -563,7 +569,7 @@ gguf_context * llama_model_load_metadata(const char * path) {
     try {
         std::error_code ec;
         if (llama_is_safetensors_path(path, ec)) {
-            return llama_safetensors_load_metadata(llama_safetensors_u8path(path));
+            return llama_safetensors_load_metadata(llama_fitq_model_dir(path));
         }
         return gguf_init_from_file(path, { /*no_alloc=*/ true, /*ctx=*/ nullptr });
     } catch (const std::exception & err) {
@@ -579,7 +585,7 @@ struct llama_model * llama_model_load_from_file(
     std::error_code ec;
     if (llama_is_safetensors_path(path_model, ec)) {
         try {
-            return llama_model_load_from_safetensors_dir(llama_safetensors_u8path(path_model), params);
+            return llama_model_load_from_safetensors_dir(llama_fitq_model_dir(path_model), params);
         } catch (const std::exception & err) {
             g_llama_model_last_load_error = err.what();
             LLAMA_LOG_ERROR("%s: error loading safetensors model '%s': %s\n", __func__, path_model, err.what());

@@ -851,6 +851,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // sparse-attention map made for the GGUF order would project the wrong dimensions and pick wrong tokens, and nothing
     // in a map file says which order it was made for
     if (model.hparams.rope_half_layout && llama_lsa_cfg().mode != llama_lsa_config::OFF && !llama_lsa_cfg().map_path.empty()) {
+        // a map that a card preset chose (the preset notes it) is dropped, a map the user named is an error
+        const char * preset_map = std::getenv("LLAMA_LSA_MAP_PRESET");
+        if (preset_map != nullptr && llama_lsa_cfg().map_path == preset_map) {
+            LLAMA_LOG_WARN("%s: sparse attention is off: the card preset's map %s was made for the key order of the GGUF files, "
+                           "not for this FITQ folder\n", __func__, preset_map);
+            llama_lsa_drop_map();
+        } else
         throw std::runtime_error("this model was loaded from its FITQ folder, whose attention key order differs from the GGUF file: "
                                  "the sparse-attention map (" + llama_lsa_cfg().map_path + ") does not fit it. Turn sparse attention off");
     }

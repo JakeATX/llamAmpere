@@ -584,6 +584,9 @@ std::string common_card_preset_apply_env(const common_params & params) {
                 value = model_path(kv.second);
             }
             common_set_env(kv.first, value);
+            if (kv.first == "LLAMA_LSA_MAP") {
+                common_set_env("LLAMA_LSA_MAP_PRESET", value); // chosen by the preset, not typed by the user
+            }
         }
         const char * value = std::getenv(kv.first.c_str());
         if (!value) {

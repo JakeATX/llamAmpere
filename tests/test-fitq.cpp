@@ -4,11 +4,14 @@
 // e2e_256x512/x.f32 (the 4x512 input, raw float32) is needed for the product check:
 //   python3 -c "import zipfile,sys;d=zipfile.ZipFile('e2e_reference.npz').read('X.npy');open('x.f32','wb').write(d[10+int.from_bytes(d[8:10],'little'):])"
 #include "llama-fitq-reader.h"
+#include "llama-safetensors.h"
+#include "ggml.h"
 #include "llama-sha256.h"
 #include "ggml-fitq.h"
 
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -202,7 +205,7 @@ static void check_e2e(const std::string & dir) {
         check(sha(y.data(), y.size()*4) == item.value().at("y_a8_sha256"), "e2e product " + item.key());
         codes++;
     }
-    check(codes == GGML_FITQ_N_CODES, "e2e code count");
+    check(codes == GGML_FITQ_N_CODES_20, "e2e code count");
 }
 
 // planted control: one flipped weight bit must be caught by the digest and must change the decode
@@ -363,6 +366,292 @@ static void check_damage(const std::string & dir, const std::string & tmp) {
     check(ggml_fitq_check(good.data(), good.size(), K, N, 1, 1) != nullptr, "damage: matrix accepted as a row table");
 }
 
+// ---- FITQ 1.0 files and GGUF forms, on made-up files with known content ----
+
+struct ref10 { const char * name; int L, kS, fb, sc, delta, fam; float centre; int W; }; // fam: 0 byte hash, 1 two, 2 three nibbles
+static const ref10 REF10[7] = {
+    {"t2",   32,  8, 0, 1, 0, 0, 32347.0f/256, 16}, {"t2p5", 32, 10, 0, 1, 0, 0, 32347.0f/256, 20},
+    {"t3",   32, 12, 0, 1, 0, 0, 32347.0f/256, 24}, {"t3p5", 24,  6, 2, 1, 4, 1, 21.0f, 28},
+    {"t4",   32,  8, 2, 1, 4, 2, 28.5f, 32},        {"t5",   32,  8, 3, 4, 7, 2, 114.5f, 40},
+    {"t6",   32,  8, 4, 4, 3, 2, 112.5f, 48},
+};
+
+// a ring of 256 values, bit by bit
+static void ref10_tile(const ref10 & c, const uint32_t * w, uint8_t * q) {
+    static const uint32_t KT[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu};
+    static const uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+    static const uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+    const int bits = 64*c.kS;
+    const uint32_t * wf = w + bits/32;
+    for (int t = 0; t < 64; t++) {
+        uint32_t st = 0;
+        for (int i = 0; i < c.L; i++) {
+            const int p = ((t + 1)*c.kS - c.L + i + bits) % bits;
+            st = st << 1 | ((w[p/32] >> (31 - p%32)) & 1u);
+        }
+        for (int e = 0; e < 4; e++) {
+            const int sh = 8*e;
+            uint32_t v, f = 0;
+            if (c.fam == 0) {
+                const uint32_t r = st*KT[t%4];
+                v = (((r & 0x87878787u)*0x11u + r) >> sh) & 255u;
+            } else {
+                const uint32_t a = (st*K0[t%4]) >> sh, b = (st*K1[t%4]) >> sh;
+                v = (a & 15) + ((a >> 4) & 15) + (c.fam == 2 ? (b & 15) : 0);
+            }
+            const int m = t%8, g = 3*(t/8);
+            if (c.fb == 2) f = (wf[t/4] >> (sh + 2*(t%4))) & 3;
+            if (c.fb == 4) f = (wf[t/2] >> (sh + 4*(t%2))) & 15;
+            if (c.fb == 3) {
+                f = m < 6  ? (wf[g + m/2] >> (sh + 3*(m%2))) & 7 :
+                    m == 6 ? ((wf[g] >> (sh + 6)) & 3) | (((wf[g + 1] >> (sh + 6)) & 1) << 2) :
+                             ((wf[g + 1] >> (sh + 7)) & 1) | (((wf[g + 2] >> (sh + 6)) & 3) << 1);
+            }
+            q[4*t + e] = (uint8_t) (c.sc*v + c.delta*f);
+        }
+    }
+}
+
+struct made_v1 {
+    json tensors = json::object();
+    std::string data;
+    void add(const std::string & name, json rec, const std::vector<std::pair<std::string, std::string>> & parts) {
+        for (const auto & p : parts) {
+            rec["parts"][p.first] = { data.size(), p.second.size() };
+            data += p.second;
+        }
+        tensors[name] = rec;
+    }
+    void write(const std::string & path, uint32_t version = 1, const char * magic = "FITQ", size_t cut = 0) const {
+        const std::string h = json{ { "tensors", tensors } }.dump();
+        const uint64_t n = h.size();
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(magic, 4);
+        f.write((const char *) &version, 4);
+        f.write((const char *) &n, 8);
+        f << h << data.substr(0, data.size() - cut);
+    }
+};
+
+template <typename T> static std::string bytes(const std::vector<T> & v) {
+    return std::string((const char *) v.data(), v.size()*sizeof(T));
+}
+
+static bool v1_throws(const std::string & path, const std::string & name) {
+    try {
+        llama_fitq_reader r;
+        r.open(path);
+        r.blob(name);
+    } catch (const std::exception &) {
+        return true;
+    }
+    return false;
+}
+
+static void check_v1(const std::string & tmp) {
+    namespace fs = std::filesystem;
+    fs::remove_all(tmp);
+    fs::create_directories(tmp);
+    uint32_t rng = 12345;
+    auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+
+    const int N = 48, K = 32; // 3 x 2 tiles: a wrong tile order cannot pass
+    const std::vector<uint16_t> s16 = [&]() {
+        std::vector<uint16_t> v(N);
+        for (int i = 0; i < N; i++) v[i] = (uint16_t) (0x3400 + 37*i); // FP16 values from 0.25 up
+        return v;
+    }();
+    made_v1 m;
+    std::vector<std::vector<uint32_t>> streams;
+    for (const ref10 & c : REF10) {
+        std::vector<uint32_t> w((size_t) (N/16)*(K/16)*c.W);
+        for (auto & x : w) x = next();
+        streams.push_back(w);
+        m.add(c.name, { { "kind", "packed" }, { "shape", { N, K } }, { "code", c.name }, { "unit", 0.125 } },
+              { { "streams", bytes(w) }, { "s_row", bytes(s16) } });
+    }
+    std::vector<uint8_t> u8((size_t) N*K);
+    for (auto & x : u8) x = (uint8_t) next();
+    m.add("plain", { { "kind", "plain8" }, { "shape", { N, K } } }, { { "u8", bytes(u8) }, { "s_row", bytes(s16) } });
+    m.add("rows", { { "kind", "int8row" }, { "shape", { N, K } } }, { { "u8", bytes(u8) }, { "scale", bytes(s16) } });
+    std::vector<uint32_t> rw((size_t) N*ggml_fitq_row_words(ggml_fitq_code_by_name("t4"), 256));
+    for (auto & x : rw) x = next();
+    m.add("prow", { { "kind", "packedrow" }, { "shape", { N, 256 } }, { "code", "t4" }, { "unit", 0.25 } },
+          { { "streams", bytes(rw) }, { "scale", bytes(s16) } });
+    const std::vector<float> vec = { 1.0f, -2.0f, 3.5f };
+    m.add("norm", { { "kind", "exact" }, { "shape", { 3 } }, { "dtype", "F32" } }, { { "data", bytes(vec) } });
+    m.add("signs", { { "kind", "signs" }, { "shape", { K } } }, { { "bits", bytes(std::vector<uint32_t>{ 0x5A5A0F0Fu }) } });
+    m.add("rot", { { "kind", "plain8" }, { "shape", { N, K } }, { "rot_in", 16 }, { "sign_in", "signs" } },
+          { { "u8", bytes(u8) }, { "s_row", bytes(s16) } });
+    const std::string file = tmp + "/model.fitq";
+    m.write(file);
+
+    llama_fitq_reader r;
+    r.open(tmp); // the folder that holds one .fitq
+    check(r.version == 1 && r.a8_block == 0, "v1: folder is read as a 1.0 file");
+    std::vector<float> x(2*K);
+    for (auto & v : x) v = (float) ((int) (next() % 200) - 100)/64.0f;
+    for (size_t i = 0; i < 7; i++) {
+        const ref10 & c = REF10[i];
+        std::vector<float> want((size_t) N*K), got((size_t) N*K);
+        for (int nt = 0; nt < N/16; nt++) {
+            for (int kt = 0; kt < K/16; kt++) {
+                uint8_t q[256];
+                ref10_tile(c, streams[i].data() + (size_t) (nt*(K/16) + kt)*c.W, q); // 1.0: output-major tiles
+                for (int a = 0; a < 256; a++) {
+                    const int row = 16*nt + a/16;
+                    want[(size_t) row*K + 16*kt + a%16] = ((float) q[a] - c.centre)*0.125f*ggml_fitq_f16(s16[row]);
+                }
+            }
+        }
+        const auto blob = r.blob(c.name);
+        const auto * h = ggml_fitq_record(blob.data(), 0);
+        check(blob.size() == r.blob_bytes(c.name), std::string("v1: size ") + c.name);
+        ggml_fitq_record_to_float(h, got.data(), 0);
+        check(got == want, std::string("v1: decode ") + c.name);
+        std::vector<char> work(ggml_fitq_mul_work_size(h, 2));
+        std::vector<float> y(2*N);
+        ggml_fitq_record_mul(h, x.data(), 2, K, y.data(), N, 0, ggml_fitq_mul_blocks(h), work.data());
+        double worst = 0;
+        for (int mm = 0; mm < 2; mm++) {
+            for (int row = 0; row < N; row++) {
+                double d = 0, mag = 1e-9;
+                for (int k = 0; k < K; k++) {
+                    d   += (double) x[mm*K + k]*want[(size_t) row*K + k];
+                    mag += std::fabs((double) x[mm*K + k]*want[(size_t) row*K + k]);
+                }
+                worst = std::max(worst, std::fabs(y[mm*N + row] - d)/mag);
+            }
+        }
+        check(worst < 1e-5, std::string("v1: product ") + c.name + " error " + std::to_string(worst));
+    }
+    {
+        const auto blob = r.blob("plain");
+        std::vector<float> got((size_t) N*K);
+        ggml_fitq_record_to_float(ggml_fitq_record(blob.data(), 0), got.data(), 0);
+        bool ok = true;
+        for (int i = 0; i < N*K; i++) ok &= got[i] == (float) (u8[i] - 128)*ggml_fitq_f16(s16[i/K]);
+        check(ok, "v1: plain8");
+        const auto rows = r.blob("rows");
+        std::vector<float> one(K);
+        ggml_fitq_record_row(ggml_fitq_record(rows.data(), 0), 5, one.data());
+        check(one[3] == (float) (u8[5*K + 3] - 128)*ggml_fitq_f16(s16[5]), "v1: int8row");
+        const auto prow = r.blob("prow");
+        std::vector<float> long_row(256);
+        ggml_fitq_record_row(ggml_fitq_record(prow.data(), 0), 2, long_row.data());
+        uint8_t q[256];
+        ref10_tile(REF10[4], rw.data() + 2*32, q);
+        bool same = true;
+        for (int i = 0; i < 256; i++) same &= long_row[i] == ((float) q[i] - 28.5f)*0.25f*ggml_fitq_f16(s16[2]);
+        check(same, "v1: packedrow");
+        r.blob("rot");
+        const auto reg = llama_safetensors_registry::load(std::filesystem::path(file));
+        const auto * t = reg.find("norm");
+        check(t != nullptr && reg.read(*t) == std::vector<uint8_t>((const uint8_t *) vec.data(), (const uint8_t *) (vec.data() + 3)),
+              "v1: exact tensor through the registry");
+        const auto * p = reg.find("t4");
+        check(p != nullptr && reg.read(*p) == r.blob("t4") && reg.find("signs") == nullptr, "v1: FITQ tensor through the registry");
+    }
+
+    // damaged files
+    const std::string bad = tmp + "/bad.fitq";
+    m.write(bad, 1, "FITX");
+    check(v1_throws(bad, "t2"), "v1 damage: magic");
+    m.write(bad, 3);
+    check(v1_throws(bad, "t2"), "v1 damage: version");
+    m.write(bad, 1, "FITQ", 1);
+    check(v1_throws(bad, "t2"), "v1 damage: cut payload");
+    auto edited = [&](const char * what, const std::string & name, void (* edit)(json &)) {
+        made_v1 d = m;
+        edit(d.tensors);
+        d.write(bad);
+        check(v1_throws(bad, name), std::string("v1 damage: ") + what);
+    };
+    edited("part offset", "t2", [](json & t) { t["t2"]["parts"]["streams"][0] = 1u << 30; });
+    edited("part size", "t2", [](json & t) { t["t2"]["parts"]["streams"][1] = 64; });
+    edited("s_row size", "t2", [](json & t) { t["t2"]["parts"]["s_row"][1] = 2; });
+    edited("2.0 code name", "t4", [](json & t) { t["t4"]["code"] = "fq4"; });
+    edited("unknown code", "t4", [](json & t) { t["t4"]["code"] = "t7"; });
+    edited("huge shape", "t4", [](json & t) { t["t4"]["shape"] = { 1u << 30, 1u << 30 }; });
+    edited("missing part", "t4", [](json & t) { t["t4"]["parts"].erase("s_row"); });
+    edited("missing signs", "rot", [](json & t) { t.erase("signs"); });
+    edited("short signs", "rot", [](json & t) { t["signs"]["shape"] = { 16 }; });
+    {
+        std::ofstream f(bad, std::ios::binary | std::ios::trunc);
+        const uint32_t ver = 1;
+        const uint64_t n = 1ull << 62;
+        f.write("FITQ", 4).write((const char *) &ver, 4).write((const char *) &n, 8);
+    }
+    check(v1_throws(bad, "t2"), "v1 damage: header length");
+    {
+        bool threw = false;
+        try { llama_fitq_reader::find_v1(tmp); } catch (const std::exception &) { threw = true; }
+        check(threw, "v1: two .fitq files in one folder");
+    }
+    fs::remove_all(tmp);
+}
+
+// a GGUF with string / uint32 keys and tensors given as (type, ne0, ne1, bytes)
+static void write_gguf(const std::string & path, const std::vector<std::pair<std::string, std::string>> & kv,
+                       const std::vector<std::array<int64_t, 4>> & tensors, const std::string & data = "", size_t cut = 0) {
+    std::string o = "GGUF";
+    auto put = [&](const auto v) { o.append((const char *) &v, sizeof(v)); };
+    auto str = [&](const std::string & s) { put((uint64_t) s.size()); o += s; };
+    put((uint32_t) 3);
+    put((uint64_t) tensors.size());
+    put((uint64_t) kv.size() + 1);
+    str("tokens"); put((uint32_t) 9); put((uint32_t) 8); put((uint64_t) 2); str("a"); str("bb");
+    for (const auto & p : kv) {
+        str(p.first);
+        put((uint32_t) 8);
+        str(p.second);
+    }
+    uint64_t off = 0;
+    for (size_t i = 0; i < tensors.size(); i++) {
+        str("t" + std::to_string(i));
+        put((uint32_t) 2);
+        put(tensors[i][1]);
+        put(tensors[i][2]);
+        put((uint32_t) tensors[i][0]);
+        put(off);
+        off += (tensors[i][3] + 31)/32*32;
+    }
+    o.resize((o.size() + 31)/32*32);
+    o += data;
+    o.resize(o.size() + (data.size() < off ? off - data.size() : 0));
+    std::ofstream(path, std::ios::binary | std::ios::trunc).write(o.data(), (std::streamsize) (o.size() - cut));
+}
+
+static void check_gguf(const std::string & path) {
+    auto form = [&](const char * word) {
+        const std::string f = llama_fitq_gguf_form(path.c_str());
+        return *word ? f.find(word) != std::string::npos : f.empty();
+    };
+    write_gguf(path, { { "snap.fitq2.swizzle", "x" } }, { { 14, 256, 4, 128 } });
+    check(form("snap.fitq2"), "gguf: container metadata");
+    write_gguf(path, { { "abc.quant.format", "fitq2_v2_pad" } }, {});
+    check(form("fitq2_v2_pad") && form(".fitq file"), "gguf: quant format");
+    write_gguf(path, { { "vx.fitq.tier", "4" } }, { { 62, 64, 4, 4096 } });
+    check(form("vx.fitq"), "gguf: publisher metadata");
+    write_gguf(path, {}, { { GGML_TYPE_I8, 64, 1, 64 } }, "FTQG....");
+    check(form("FTQG"), "gguf: record magic");
+    write_gguf(path, {}, { { GGML_TYPE_I8, 64, 1, 64 } }, "abcdefgh");
+    check(form(""), "gguf: ordinary I8 tensor");
+    write_gguf(path, {}, { { 61, 5120, 16, 59392 }, { GGML_TYPE_F32, 4, 1, 16 } });
+    check(form("type id 61"), "gguf: id 61 with another layout");
+    const int64_t own = (int64_t) ggml_row_size((ggml_type) 61, 5120)*16;
+    write_gguf(path, {}, { { 61, 5120, 16, own }, { GGML_TYPE_F32, 4, 1, 16 } });
+    check(form(""), "gguf: this build's type 61");
+    write_gguf(path, { { "vx.fitq.tier", "4" } }, { { 62, 64, 4, 4096 } });
+    const size_t full = (size_t) std::filesystem::file_size(path);
+    for (size_t cut = 1; cut < full; cut += 7) {
+        write_gguf(path, { { "vx.fitq.tier", "4" } }, { { 62, 64, 4, 4096 } }, "", cut);
+        llama_fitq_gguf_form(path.c_str());
+    }
+    check(true, "gguf: cut files");
+    std::filesystem::remove(path);
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <vectors_dir>   (skipped)\n", argv[0]);
@@ -377,6 +666,8 @@ int main(int argc, char ** argv) {
         check_e2e(root + "/e2e_256x512");
         check_control(root + "/single", root + "/control_tmp");
         check_damage(root + "/single", root + "/damage_tmp");
+        check_v1(root + "/v1_tmp");
+        check_gguf(root + "/form_tmp.gguf");
     } catch (const std::exception & ex) {
         printf("FAIL %s\n", ex.what());
         n_fail++;

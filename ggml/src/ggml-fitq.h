@@ -85,12 +85,16 @@ struct ggml_fitq_code {
 
 enum ggml_fitq_family {
     GGML_FITQ_V16_LIN, GGML_FITQ_V16_TERN, GGML_FITQ_U4_V8, GGML_FITQ_Q2, GGML_FITQ_Q3, GGML_FITQ_Q4,
+    GGML_FITQ_HASH1, // FITQ 1.0 t2, t2p5, t3: one hash per step, byte values
 };
 
-#define GGML_FITQ_N_CODES 15
+// 0..14: the 2.0 codes fq*. 15..18: the 1.0 codes t2, t2p5, t3, t6 (1.0 t3p5, t4, t5 are fq3p5, fq4, fq5)
+#define GGML_FITQ_N_CODES_20 15
+#define GGML_FITQ_N_CODES    19
 // hash constants, indexed by (step & 3)
 #define GGML_FITQ_K0 { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u }
 #define GGML_FITQ_K1 { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u }
+#define GGML_FITQ_KT { 0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu } // GGML_FITQ_HASH1
 
 GGML_FITQ_API const struct ggml_fitq_code * ggml_fitq_code_get(int code);          // NULL if unknown
 GGML_FITQ_API int ggml_fitq_code_by_name(const char * name);                       // -1 if unknown

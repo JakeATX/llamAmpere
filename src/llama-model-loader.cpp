@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-fitq-reader.h"
 #include "llama-ext.h"
 #include "llama-ait-format.h"
 
@@ -252,7 +253,11 @@ static void llama_gguf_check_type_ids(const gguf_context * ctx) {
 
 // GGUF files that carry FITQ data in private layouts would load as plain integer or unrelated
 // quantized tensors and give wrong numbers: refuse them by their own marks.
-static void llama_gguf_refuse_fitq(const gguf_context * meta) {
+static void llama_gguf_refuse_fitq(const gguf_context * meta, const char * path = nullptr) {
+    const std::string form = llama_fitq_gguf_form(path);
+    if (!form.empty()) {
+        throw std::runtime_error(form);
+    }
     bool fitq = false;
     for (int64_t i = 0; i < gguf_get_n_kv(meta) && !fitq; ++i) {
         const std::string key = gguf_get_key(meta, i);
@@ -262,7 +267,7 @@ static void llama_gguf_refuse_fitq(const gguf_context * meta) {
     }
     if (fitq) {
         throw std::runtime_error("this GGUF file stores FITQ weights in a private layout that this build cannot read; "
-                                 "use the FITQ 2.0 safetensors folder of the model");
+                                 "use the FITQ 2.0 safetensors folder of the model or a FITQ 1.0 .fitq file");
     }
 }
 
@@ -382,6 +387,10 @@ static bool llama_gguf_scan_type_ids(const char * path, std::vector<std::pair<st
 
 // gguf_init_from_file refused `path`: explain an upstream FP8 file (throws), else return so the caller reports its own error
 static void llama_gguf_explain_load_failure(const char * path) {
+    const std::string form = llama_fitq_gguf_form(path);
+    if (!form.empty()) {
+        throw std::runtime_error(form);
+    }
     std::vector<std::pair<std::string, ggml_type>> tensors;
     int32_t file_type = -1;
     if (path != nullptr && llama_gguf_scan_type_ids(path, tensors, file_type)) {
@@ -1156,7 +1165,7 @@ llama_model_loader::llama_model_loader(
         n_type_remapped += gguf_get_n_type_remapped(metadata);
 
         if (const char * error = llama_ait_format_error(metadata)) { throw std::runtime_error(error); }
-        llama_gguf_refuse_fitq(metadata);
+        llama_gguf_refuse_fitq(metadata, fname.c_str());
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 

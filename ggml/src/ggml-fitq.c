@@ -21,6 +21,10 @@ static const struct ggml_fitq_code CODES[GGML_FITQ_N_CODES] = {
     { "fq5",     4, 32,  8, 3, 4, 7, 40, GGML_FITQ_Q3,       114.5f },
     { "fq5p5",   4, 24,  6, 4, 3, 4, 44, GGML_FITQ_Q3,        97.5f },
     { "fq6",     4, 32,  8, 4, 3, 4, 48, GGML_FITQ_Q4,       120.0f },
+    { "t2",      4, 32,  8, 0, 1, 0, 16, GGML_FITQ_HASH1,    32347.0f/256 },
+    { "t2p5",    4, 32, 10, 0, 1, 0, 20, GGML_FITQ_HASH1,    32347.0f/256 },
+    { "t3",      4, 32, 12, 0, 1, 0, 24, GGML_FITQ_HASH1,    32347.0f/256 },
+    { "t6",      4, 32,  8, 4, 4, 3, 48, GGML_FITQ_Q3,       112.5f },
 };
 
 const struct ggml_fitq_code * ggml_fitq_code_get(int code) {
@@ -28,6 +32,10 @@ const struct ggml_fitq_code * ggml_fitq_code_get(int code) {
 }
 
 int ggml_fitq_code_by_name(const char * name) {
+    // 1.0 names of codes that are the same as a 2.0 code
+    if (strcmp(name, "t3p5") == 0 || strcmp(name, "t4") == 0 || strcmp(name, "t5") == 0) {
+        name = name[1] == '4' ? "fq4" : name[1] == '5' ? "fq5" : "fq3p5";
+    }
     for (int i = 0; i < GGML_FITQ_N_CODES; i++) {
         if (strcmp(CODES[i].name, name) == 0) {
             return i;
@@ -116,6 +124,7 @@ static int unpack_fine(int f_bits, const uint32_t * p, int n_steps, uint32_t * f
 int ggml_fitq_decode_ring(int code, const uint32_t * w, int n_vals, uint8_t * q) {
     static const uint32_t K0[4] = GGML_FITQ_K0;
     static const uint32_t K1[4] = GGML_FITQ_K1;
+    static const uint32_t KT[4] = GGML_FITQ_KT;
 
     const struct ggml_fitq_code * c = &CODES[code];
     const int n_steps = n_vals/c->V;
@@ -158,6 +167,7 @@ int ggml_fitq_decode_ring(int code, const uint32_t * w, int n_vals, uint8_t * q)
                 case GGML_FITQ_U4_V8:    cw = (A >> (4*quad)) & 0x0F0F0F0Fu; break;
                 case GGML_FITQ_Q2:       cw = X - 15u*((X >> 4) & 0x0F0F0F0Fu); break;
                 case GGML_FITQ_Q3:       cw = (A - 15u*((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu); break;
+                case GGML_FITQ_HASH1:    { const uint32_t r = s*KT[t & 3]; cw = (r & 0x87878787u)*0x11u + r; } break;
                 case GGML_FITQ_Q4:       cw = (A - 15u*((A >> 4) & 0x0F0F0F0Fu)) + (B - 15u*((B >> 4) & 0x0F0F0F0Fu)); break;
             }
             for (int e = 0; e < 4; e++) {

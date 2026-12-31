@@ -17,6 +17,12 @@ At load the manifest signature and digest and the digests of the tensor records 
 every tensor is checked against the layout this build writes itself. A damaged or incomplete
 download stops with a message.
 
+## FITQ 1.0 files
+
+A single `.fitq` file next to `config.json` and the tokenizer files loads the same way: pass the folder
+or the file. Its codes are t2, t2p5, t3, t3p5, t4, t5 and t6. These files carry no digests, so only the
+sizes and offsets are checked at load.
+
 ## What has an importer
 
 The layers above are only the storage format. A model also needs an importer that knows its tensor
@@ -32,12 +38,14 @@ with its DFlash drafters. Support for a particular model is proven only by runni
 - Vision parts of a folder are not loaded.
 - Muse Glimmer from a FITQ folder stores attention keys in another order than its GGUF files. Files
   made for the GGUF form do not fit it and are refused: sparse-attention maps, LoRA adapters and
-  saved states.
+  saved states. A sparse-attention map chosen by a card preset is ignored (with a log line); one you name
+  yourself stops the load.
 
 ## Refused
 
 - FITQ tensor types in a GGUF file, and GGUF files that carry FITQ data in other layouts.
-- FITQ 1.0 single files.
+- FITQ GGUF files of every kind (the message names the form): private tensor type ids without a full description of
+  their layout, and FITQ 2 containers stored in GGUF.
 - FITQ 2.0 folders that are partial or trimmed, or that require a feature this build lacks.
 - Output rotations of size 2, 4 or 8 (1 and 16 or more are read).
 - Architectures whose import would need attention rows reordered inside a rotation block.
