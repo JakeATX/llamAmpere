@@ -345,7 +345,7 @@ static std::string run(const std::string & cmd) {
 
 // times, process numbers and free system memory differ from start to start
 static std::string steady(const std::string & out) {
-    const std::regex vary("(^|\n)[0-9.]+ |[0-9.]+ (seconds|ms|s)\\b|[0-9.]+ GiB available|0x[0-9a-f]+");
+    const std::regex vary("(^|\n)[0-9.]+ |[0-9.]+ (seconds|ms|s)\\b|[0-9.]+ GiB available|0x[0-9a-f]+|malloc_trim after load:[^\n]*"); // the loader's own memory differs from run to run
     return std::regex_replace(out, vary, "$1");
 }
 
