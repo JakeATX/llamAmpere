@@ -290,8 +290,14 @@ static __device__ __forceinline__ uint64_t amp_l2_policy_evict_first() {
 static __device__ __forceinline__ void amp_cp_async_cg16_ef_u32(
         uint32_t sm_addr, const void * src_gmem, uint64_t policy) {
 #ifdef GGML_CUDA_AMP_OPT_SM80
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(sm_addr), "l"(src_gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
+#endif
 #else
     (void) sm_addr; (void) src_gmem; (void) policy;
 #if defined(__CUDA_ARCH__)
@@ -306,11 +312,23 @@ static __device__ __forceinline__ void amp_cp_async_cg16_ef256_u32(
         uint32_t sm_addr, const void * src_gmem, uint64_t policy) {
 #ifdef GGML_CUDA_AMP_OPT_SM80
 #if CUDART_VERSION >= 11040
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(sm_addr), "l"(src_gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;"
         :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
+#endif
+#else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(sm_addr), "l"(src_gmem) : "memory");
 #else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(sm_addr), "l"(src_gmem), "l"(policy) : "memory");
+#endif
 #endif
 #else
     (void) sm_addr; (void) src_gmem; (void) policy;

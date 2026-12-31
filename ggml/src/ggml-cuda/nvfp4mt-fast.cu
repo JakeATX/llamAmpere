@@ -36,8 +36,14 @@ static __device__ __forceinline__ void nvf_cp16(void * s, const void * g, const 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned sa = (unsigned) __cvta_generic_to_shared(s);
     if constexpr (EVICT) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+            :: "r"(sa), "l"(g) : "memory");
+#else
         asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
             :: "r"(sa), "l"(g), "l"(policy) : "memory");
+#endif
     } else {
         GGML_UNUSED(policy);
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"

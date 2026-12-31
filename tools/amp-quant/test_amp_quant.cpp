@@ -15778,7 +15778,9 @@ static bool check_direct_bwd(ggml_type type, const uint8_t * raw, const void * d
     const size_t slice = amp::amp_exact_tensor_nbytes(type, K, M, 1);
     std::vector<float> w((size_t) E * M * K);
     const auto * traits = ggml_get_type_traits(type);
-    if (traits->to_float) {
+    if (type == GGML_TYPE_F32) {
+        std::memcpy(w.data(), raw, w.size() * sizeof(float));
+    } else if (traits->to_float) {
         traits->to_float(raw, w.data(), E * M * K);
     } else {
         for (int64_t g = 0; g < E * M / 16; ++g) {
@@ -15831,9 +15833,13 @@ static int run_directbwd_check(const char * path) {
     bool ok = true;
     for (int64_t i = 0; i < gguf_get_n_tensors(gguf) && ok; ++i) {
         const auto type = gguf_get_tensor_type(gguf, i);
-        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64 && !ggml_is_aitvl(type)) || checked.count(type)) continue;
+        if ((!ai4_v3_is_slab16_decode_type(type) && type != GGML_TYPE_S4G64 && !ggml_is_aitvl(type) &&
+             type != GGML_TYPE_MXFP4 && type != GGML_TYPE_Q8_0 &&
+             type != GGML_TYPE_F16 && type != GGML_TYPE_BF16 && type != GGML_TYPE_F32) || checked.count(type)) continue;
         const auto * t = ggml_get_tensor(meta, gguf_get_tensor_name(gguf, i));
-        if (!t || t->ne[1] < 16 || t->ne[1] % 16 || t->ne[0] <= 0 || t->ne[0] > 65536) continue;
+        const bool is_std_type = (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q8_0 ||
+                                  type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32);
+        if (!t || t->ne[1] < 16 || (!is_std_type && t->ne[1] % 16) || t->ne[0] <= 0 || t->ne[0] > 65536) continue;
         const int64_t K = t->ne[0], M = std::min<int64_t>(t->ne[1], std::min<int64_t>(4112, (1 << 25) / K / 16 * 16));
         const size_t bytes = amp::amp_exact_tensor_nbytes(type, K, M, 1);
         const size_t base = gguf_get_data_offset(gguf), off = gguf_get_tensor_offset(gguf, i);
@@ -15857,14 +15863,38 @@ static void test_cuda_full_depth(bool cpu_only) {
     int ndev = 0;
     if (cpu_only || cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return;
     std::mt19937 rng(34);
-    for (const auto type : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0 }) {
+    for (const auto type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4 }) {
         constexpr int E = 3, M = 32, K = 64;
         std::vector<uint8_t> raw(amp::amp_exact_tensor_nbytes(type, K, M, E));
         std::vector<float> w(E * M * K);
         for (float & x : w) x = (int(rng() % 101) - 50) * 0.01f;
-        ggml_quantize_init(type);
-        AMP_CHECK(ggml_quantize_chunk(type, w.data(), raw.data(), 0, E * M, K, nullptr) == raw.size(), "encode standard direct weights");
+        if (type == GGML_TYPE_F32) {
+            std::memcpy(raw.data(), w.data(), raw.size());
+        } else {
+            ggml_quantize_init(type);
+            AMP_CHECK(ggml_quantize_chunk(type, w.data(), raw.data(), 0, E * M, K, nullptr) == raw.size(), "encode standard direct weights");
+        }
         AMP_CHECK(check_direct_bwd(type, raw.data(), nullptr, M, K, E), "standard dense and routed dX");
+    }
+    for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
+        const auto type = (ggml_type) id;
+        if (!ggml_is_aitvl(type)) continue;
+        constexpr int E = 3, M = 32, K = 512;
+        const size_t slab_b = ggml_aitvl_slab_nbytes(type, K);
+        const size_t total_b = (size_t) E * (size_t) (M / 16) * slab_b;
+        std::vector<float> w((size_t) E * M * K);
+        for (float & x : w) x = (int(rng() % 101) - 50) * 0.01f;
+        std::vector<uint8_t> raw(total_b);
+        bool enc_ok = true;
+        for (int64_t g = 0; g < E * M / 16 && enc_ok; ++g) {
+            enc_ok = ggml_aitvl_quantize_slab_cpu(type, w.data() + (size_t) g * 16 * K, K, raw.data() + (size_t) g * slab_b, slab_b);
+        }
+        AMP_CHECK(enc_ok, "encode aitvl vernier direct weights");
+        void * dev = nullptr;
+        if (cudaMalloc(&dev, raw.size()) != cudaSuccess) { AMP_CHECK(false, "allocate aitvl test weights"); return; }
+        AMP_CHECK(cudaMemcpy(dev, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess, "upload aitvl test weights");
+        AMP_CHECK(check_direct_bwd(type, raw.data(), dev, M, K, E), "aitvl vernier dense and routed dX match CPU");
+        cudaFree(dev);
     }
     for (int id = 0; id < GGML_TYPE_COUNT; ++id) {
         const auto type = (ggml_type) id;
@@ -16620,6 +16650,15 @@ static void test_stream_layers_parity_and_resume() {
     fs::remove_all(tmpdir, ec);
 }
 
+#ifdef GGML_USE_CUDA
+namespace amp {
+bool amp_yaqa_cuda_eval_loss_batch(
+        const float * const * logit_ptrs_host,
+        const AmpReverseTape::CudaLogitTargets & loss_targets,
+        std::vector<double> & out_loss);
+}
+#endif
+
 static void test_polish_elem_arena_and_ref(bool cpu_only) {
     printf("[test] polish_elem: slab arena reuse + CPU reference math + optional CUDA parity...\n");
     amp::AmpPolishFloatArena arena;
@@ -16663,12 +16702,154 @@ static void test_polish_elem_arena_and_ref(bool cpu_only) {
         setenv("AMP_POLISH_ELEM_CUDA", "1", 1);
 #endif
         const bool ok = amp::amp_polish_cuda_self_test(&max_err);
+        AMP_CHECK(ok && max_err < 1e-5, ("polish_elem CUDA parity max_err=" + std::to_string(max_err)).c_str());
+        double tape_err = 0.0;
+        const bool tok = amp::amp_polish_gpu_tape_self_test(&tape_err);
+        AMP_CHECK(tok && tape_err < 1e-5, ("polish_gpu_tape CUDA chain/fanout/fallback max_err=" + std::to_string(tape_err)).c_str());
 #ifdef _WIN32
         _putenv_s("AMP_POLISH_ELEM_CUDA", "");
 #else
         unsetenv("AMP_POLISH_ELEM_CUDA");
 #endif
-        AMP_CHECK(ok && max_err < 1e-5, ("polish_elem CUDA parity max_err=" + std::to_string(max_err)).c_str());
+
+        // v0.9.6.4: output.weight row-scale grad + KL_TOPK_MASS m>1024 + SOFT_EAR20 mode=4 + d=512 FA bwd parity
+        {
+            constexpr int32_t T = 2, V = 2048, K = 32;
+            std::vector<float> logits(T * V), W_lm(V * K);
+            for (int i = 0; i < T * V; ++i) logits[i] = 1.5f * std::sin(0.031f * i + 0.2f);
+            for (int i = 0; i < V * K; ++i) W_lm[i]   = 0.05f * std::cos(0.017f * i - 0.1f);
+            std::vector<const float *> lptrs(T);
+            for (int32_t t = 0; t < T; ++t) lptrs[t] = logits.data() + t * V;
+
+            // (a) KL_TOPK_MASS with m = 1200 > 1024 + g_scale_out verification vs CPU reference
+            amp::AmpKlPolishOptions popts;
+            popts.loss_type = amp::AMP_POLISH_KL_TOPK_MASS;
+            popts.kl_topk = 1200;
+            popts.kl_mass = 1.0;
+            amp::AmpReverseTape::CudaLogitTargets tg;
+            tg.n_tok = T; tg.n_vocab = V; tg.mode = 0; tg.inv_temp = 1.0;
+            tg.offsets.assign(T + 1, 0);
+            tg.p_tail.resize(T, 0.0f);
+            std::vector<amp::AmpTeacherPosCache> tpos(T);
+            for (int32_t t = 0; t < T; ++t) {
+                std::vector<float> tl(V);
+                for (int32_t v = 0; v < V; ++v) tl[v] = logits[t * V + v] + 0.25f * std::sin(0.07f * (v + t * 13));
+                tpos[t] = amp::amp_extract_teacher_pos(tl.data(), V, 1200);
+                tg.offsets[t] = (int32_t) tg.ids.size();
+                for (size_t i = 0; i < tpos[t].ids.size(); ++i) {
+                    tg.ids.push_back(tpos[t].ids[i]);
+                    tg.probs.push_back(tpos[t].probs[i]);
+                }
+                tg.p_tail[t] = (float) tpos[t].tail_prob;
+            }
+            tg.offsets[T] = (int32_t) tg.ids.size();
+            std::vector<float> ref_gz(T * V, 0.0f), ref_sg(V, 0.0f), gpu_ge(T * K, 0.0f), gpu_sg(V, 0.0f);
+            double ref_loss = 0.0, gpu_loss = 0.0;
+            for (int32_t t = 0; t < T; ++t) {
+                ref_loss += amp::amp_compute_polish_loss_and_grad(lptrs[t], V, tpos[t], popts, ref_gz.data() + t * V);
+                for (int32_t v = 0; v < V; ++v) ref_sg[v] += ref_gz[t * V + v] * lptrs[t][v];
+            }
+            const bool lm_ok = amp::amp_yaqa_cuda_logit_grad_and_lm_head(
+                lptrs.data(), tg, (int) GGML_TYPE_F32, W_lm.data(), K, gpu_ge.data(), &gpu_loss, gpu_sg.data());
+            double max_sg_err = 0.0;
+            for (int32_t v = 0; v < V; ++v) max_sg_err = std::max(max_sg_err, (double) std::fabs(ref_sg[v] - gpu_sg[v]));
+            AMP_CHECK(lm_ok && std::fabs(ref_loss - gpu_loss) < 1e-4 && max_sg_err < 1e-4,
+                      ("lm_head scale_grad + m=1200 KL parity loss_diff=" + std::to_string(std::fabs(ref_loss - gpu_loss)) +
+                       " max_sg_err=" + std::to_string(max_sg_err)).c_str());
+
+            // (b) AMP_POLISH_SOFT_EAR20 GPU mode=4 parity vs CPU reference (including scale_grad!)
+            amp::AmpKlPolishOptions sopts;
+            sopts.loss_type = amp::AMP_POLISH_SOFT_EAR20;
+            sopts.sampler_top_k = 20;
+            sopts.sampler_temp = 1.0;
+            sopts.sampler_top_p = 0.95;
+            sopts.sampler_min_p = 0.0;
+            sopts.soft_topk_beta = 4.0;
+            sopts.cutoff_margin_w = 0.25;
+            sopts.anti_collapse_kl = 0.10;
+            sopts.ear_smooth_eps = 1e-4;
+            amp::AmpReverseTape::CudaLogitTargets stg;
+            stg.n_tok = T; stg.n_vocab = V; stg.mode = 4; stg.inv_temp = 1.0;
+            stg.smooth_eps = sopts.ear_smooth_eps;
+            stg.soft_k = 20; stg.soft_beta = sopts.soft_topk_beta;
+            stg.cutoff_margin_w = sopts.cutoff_margin_w;
+            stg.anti_collapse_kl = sopts.anti_collapse_kl;
+            stg.offsets.assign(T + 1, 0);
+            stg.p_tail.assign(T, 0.0f);
+            stg.soft_theta_t.assign(T, 0.0f);
+            stg.soft_anchor_offsets.assign(T + 1, 0);
+            stg.soft_anchor_p_tail.assign(T, 0.0f);
+            auto sp_soft = [](double xv) { return xv > 30.0 ? xv : (xv < -30.0 ? std::exp(xv) : std::log1p(std::exp(xv))); };
+            for (int32_t t = 0; t < T; ++t) {
+                std::vector<float> tl(V);
+                for (int32_t v = 0; v < V; ++v) tl[v] = logits[t * V + v] + 0.3f * std::cos(0.05f * (v + t * 17));
+                tpos[t] = amp::amp_extract_teacher_pos(tl.data(), V, 256);
+                const int32_t Kt = (int32_t) tpos[t].ids.size();
+                const double th_t = 0.5 * ((double) tpos[t].logits_shifted[19] + (double) tpos[t].logits_shifted[20]);
+                stg.soft_theta_t[t] = (float) th_t;
+                stg.offsets[t] = (int32_t) stg.ids.size();
+                std::vector<double> ps(Kt);
+                double mxu = -1e30, seu = 0.0;
+                for (int32_t i = 0; i < Kt; ++i) {
+                    const double av = sopts.soft_topk_beta * ((double) tpos[t].logits_shifted[i] - th_t);
+                    ps[i] = (double) tpos[t].logits_shifted[i] - sp_soft(-av);
+                    mxu = std::max(mxu, ps[i]);
+                }
+                for (int32_t i = 0; i < Kt; ++i) seu += (ps[i] = std::exp(ps[i] - mxu));
+                for (int32_t i = 0; i < Kt; ++i) {
+                    stg.ids.push_back(tpos[t].ids[i]);
+                    stg.probs.push_back((float) (ps[i] / seu));
+                    stg.soft_logits_shifted.push_back(tpos[t].logits_shifted[i]);
+                }
+                stg.soft_anchor_offsets[t] = (int32_t) stg.soft_anchor_ids.size();
+                double amass = 0.0;
+                int32_t ak = 0;
+                for (int32_t i = 0; i < std::min<int32_t>(20, Kt); ++i) {
+                    stg.soft_anchor_ids.push_back(tpos[t].ids[i]);
+                    stg.soft_anchor_probs.push_back(tpos[t].probs[i]);
+                    amass += tpos[t].probs[i];
+                    ++ak;
+                    if (amass >= 0.95) break;
+                }
+                (void) ak;
+                stg.soft_anchor_p_tail[t] = (float) std::max(0.0, 1.0 - amass);
+            }
+            stg.offsets[T] = (int32_t) stg.ids.size();
+            stg.soft_anchor_offsets[T] = (int32_t) stg.soft_anchor_ids.size();
+            std::vector<float> sref_gz(T * V, 0.0f), sref_sg(V, 0.0f), sgpu_ge(T * K, 0.0f), sgpu_sg(V, 0.0f);
+            double sref_loss = 0.0, sgpu_loss = 0.0;
+            for (int32_t t = 0; t < T; ++t) {
+                sref_loss += amp::amp_compute_polish_loss_and_grad(lptrs[t], V, tpos[t], sopts, sref_gz.data() + t * V);
+                for (int32_t v = 0; v < V; ++v) sref_sg[v] += sref_gz[t * V + v] * lptrs[t][v];
+            }
+            const bool se_ok = amp::amp_yaqa_cuda_logit_grad_and_lm_head(
+                lptrs.data(), stg, (int) GGML_TYPE_F32, W_lm.data(), K, sgpu_ge.data(), &sgpu_loss, sgpu_sg.data());
+            double max_se_sg = 0.0;
+            for (int32_t v = 0; v < V; ++v) max_se_sg = std::max(max_se_sg, (double) std::fabs(sref_sg[v] - sgpu_sg[v]));
+            std::vector<double> se_ev;
+            const bool se_ev_ok = amp::amp_yaqa_cuda_eval_loss_batch(lptrs.data(), stg, se_ev) && se_ev.size() == (size_t) T;
+            const double se_ev_sum = se_ev_ok ? (se_ev[0] + se_ev[1]) : -1.0;
+            AMP_CHECK(se_ok && se_ev_ok && std::fabs(sref_loss - sgpu_loss) < 1e-4 &&
+                      std::fabs(sref_loss - se_ev_sum) < 1e-4 && max_se_sg < 1e-4,
+                      ("soft_ear20 GPU mode=4 parity loss_diff=" + std::to_string(std::fabs(sref_loss - sgpu_loss)) +
+                       " eval_diff=" + std::to_string(std::fabs(sref_loss - se_ev_sum)) +
+                       " max_sg_err=" + std::to_string(max_se_sg)).c_str());
+
+            // (c) d=512 host-wrapper amp_yaqa_cuda_flash_attn_bwd parity
+            const int64_t fT = 2, fKV = 4, fNH = 2, fNHKV = 1, fD = 512;
+            const int64_t nq = fNH * fT * fD, nk = fNHKV * fKV * fD, no = fT * fNH * fD;
+            std::vector<float> hQ(nq), hK(nk), hV(nk), hO(no), hM(fT * fKV, 0.0f);
+            for (int64_t i = 0; i < nq; ++i) hQ[i] = 0.07f * std::sin(0.09f * i);
+            for (int64_t i = 0; i < nk; ++i) { hK[i] = 0.07f * std::cos(0.04f * i); hV[i] = 0.07f * std::sin(0.06f * i); }
+            for (int64_t i = 0; i < no; ++i) hO[i] = 0.09f * std::cos(0.05f * i);
+            for (int64_t q = 0; q < fT; ++q) for (int64_t k = q + 1; k < fKV; ++k) hM[q * fKV + k] = -INFINITY;
+            std::vector<float> gq(nq), gk(nk), gv(nk);
+            const float fs = 1.0f / std::sqrt((float) fD);
+            const bool fa512_ok = amp::amp_yaqa_cuda_flash_attn_bwd(
+                hQ.data(), hK.data(), hV.data(), hM.data(), hO.data(),
+                fT, fKV, fNH, fNHKV, fD, fD, fs, 0, gq.data(), gk.data(), gv.data(), 0.0f, 0.0f);
+            AMP_CHECK(fa512_ok, "amp_yaqa_cuda_flash_attn_bwd d=512 returns true");
+        }
     }
 #else
     (void) cpu_only;

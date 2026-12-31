@@ -207,8 +207,14 @@ template <bool L2_EF>
 static __device__ __forceinline__ void nk_head_cp16(uint32_t smem_addr, const void * gmem, uint64_t l2_pol) {
 #if defined(AMPERE_MMA_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     if constexpr (L2_EF) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) l2_pol;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+            :: "r"(smem_addr), "l"(gmem));
+#else
         asm volatile("cp.async.cg.shared.global.L2::128B.L2::cache_hint [%0], [%1], 16, %2;\n"
             :: "r"(smem_addr), "l"(gmem), "l"(l2_pol));
+#endif
     } else {
         asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n"
             :: "r"(smem_addr), "l"(gmem));

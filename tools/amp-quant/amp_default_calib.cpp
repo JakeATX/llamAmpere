@@ -1,6 +1,7 @@
 #include "amp_default_calib.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <set>
@@ -1057,6 +1058,74 @@ std::vector<AmpSelfGenPrompt> get_self_gen_seed_prompts() {
         { "rag", "You are a meticulous legal and compliance reviewer.",
           "Summarize the key differences between MIT, Apache-2.0, and GPL-3.0 licenses regarding patent grants and derivative static linking." },
     };
+}
+
+static size_t amp_count_substr(const std::string & hay, const std::string & needle, size_t stop_at) {
+    if (needle.empty() || hay.size() < needle.size()) return 0u;
+    size_t count = 0u, pos = 0u;
+    while (count < stop_at) {
+        pos = hay.find(needle, pos);
+        if (pos == std::string::npos) break;
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+std::string amp_detect_chat_template_text(
+        const std::string & text,
+        const char * chat_template,
+        double min_hits_per_100kb) {
+    if (text.empty()) return {};
+    std::vector<std::string> markers = {
+        "<|im_start|>",
+        "<|start_header_id|>",
+        "[INST]",
+        "<|user|>",
+        "<|message_user|>",
+        "<|start|>",
+        "\"role\": \"user\"",
+        "\"role\":\"user\"",
+    };
+    auto add_unique = [&](const std::string & mk) {
+        if (mk.size() < 4u || mk.size() > 64u) return;
+        for (const auto & e : markers) {
+            if (e == mk) return;
+        }
+        markers.push_back(mk);
+    };
+    if (chat_template && chat_template[0]) {
+        const std::string tmpl(chat_template);
+        size_t pos = 0u;
+        while ((pos = tmpl.find("<|", pos)) != std::string::npos) {
+            const size_t end = tmpl.find("|>", pos + 2u);
+            if (end == std::string::npos) break;
+            const size_t len = (end + 2u) - pos;
+            if (len >= 5u && len <= 40u) {
+                const std::string tag = tmpl.substr(pos, len);
+                if (tag.find("user") != std::string::npos ||
+                    tag.find("assistant") != std::string::npos ||
+                    tag.find("message") != std::string::npos ||
+                    tag.find("header") != std::string::npos ||
+                    tag.find("turn") != std::string::npos ||
+                    tag.find("start") != std::string::npos) {
+                    add_unique(tag);
+                }
+            }
+            pos = end + 2u;
+        }
+    }
+    // Scale minimum hit count: tiny smoke corpora (<16 KB) only need 2 hits; larger corpora need 4+ hits
+    // AND >= min_hits_per_100kb density so sparse JSON examples in retrieval docs don't trigger false skips.
+    const size_t abs_min = (text.size() < 16384u) ? 2u : 4u;
+    const size_t density_min = (size_t) std::ceil(min_hits_per_100kb * (double) text.size() / 100000.0);
+    const size_t req_hits = std::max(abs_min, density_min);
+    for (const auto & mk : markers) {
+        if (amp_count_substr(text, mk, req_hits) >= req_hits) {
+            return mk;
+        }
+    }
+    return {};
 }
 
 } // namespace amp

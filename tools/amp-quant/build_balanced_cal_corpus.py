@@ -446,6 +446,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
 
     total_used = sum(used_tokens.values())
+    has_chat_mix = (not args.chat_out) and (len(selected["chat_reasoning"]) > 0)
     manifest = {
         "seed": args.seed,
         "target_tokens": target_tokens,
@@ -454,10 +455,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "out": str(out_path),
         "out_sha256": out_sha,
         "chat_out": args.chat_out,
+        "has_chat_mix": has_chat_mix,
         "note_chat_mix": (
-            "Model-native chat/reasoning docs are kept off the raw 20% Pass-2 probe tail; "
-            "when using llama-amp-cal without --chat-out, built-in native-chat mix adds up to "
-            "20% templated turns (262,144 dense / 524,288 MoE) unless AMP_CAL_NO_CHAT_MIX=1."
+            "has_chat_mix=true: model-native chat/reasoning docs are already mixed into --out "
+            "(kept off the raw 20% Pass-2 probe tail). Pass AMP_CAL_NO_CHAT_MIX=1 to downstream "
+            "calibration/polish so chat turns are never double-stacked."
+            if has_chat_mix else
+            "Model-native chat/reasoning docs are kept separate from --out "
+            "(via --chat-out or zero chat docs selected); downstream calibration/polish may add "
+            "built-in native-chat mix unless AMP_CAL_NO_CHAT_MIX=1."
         ),
         "buckets": {
             b: {
@@ -483,6 +489,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mp = Path(args.manifest_out)
         mp.parent.mkdir(parents=True, exist_ok=True)
         mp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if has_chat_mix:
+        print(
+            f"NOTE: has_chat_mix=true — {len(selected['chat_reasoning'])} chat/reasoning doc(s) "
+            f"({used_tokens['chat_reasoning']} est. tokens) were mixed into '{out_path}'. "
+            "Pass AMP_CAL_NO_CHAT_MIX=1 (or use --chat-out) in downstream calibration/polish "
+            "so chat turns are never double-stacked.",
+            file=sys.stderr,
+        )
     print(json.dumps(manifest, indent=2))
     return 0
 

@@ -204,7 +204,12 @@ static __device__ __forceinline__ uint64_t l2_evict_first_pol() {
 }
 
 static __device__ __forceinline__ void cp_async_cg16_ef(uint32_t sm_addr, const void * src, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(sm_addr), "l"(src) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" :: "r"(sm_addr), "l"(src), "l"(pol) : "memory");
+#endif
 }
 
 // zero-fills the 16 B destination when !valid (src is not read)

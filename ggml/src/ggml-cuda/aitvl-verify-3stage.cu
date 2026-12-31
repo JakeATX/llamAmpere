@@ -138,12 +138,24 @@ static __device__ __forceinline__ uint64_t l2_evict_first_pol() {
     return pol;
 }
 static __device__ __forceinline__ void cp16_ef(void * sm, const void * g, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(sm_u32(sm)), "l"(g) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
                  :: "r"(sm_u32(sm)), "l"(g), "l"(pol) : "memory");
+#endif
 }
 static __device__ __forceinline__ void cp4_ef(void * sm, const void * g, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
+                 :: "r"(sm_u32(sm)), "l"(g) : "memory");
+#else
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 4, %2;"
                  :: "r"(sm_u32(sm)), "l"(g), "l"(pol) : "memory");
+#endif
 }
 static __device__ __forceinline__ void cp16_z(void * sm, const void * g, bool pred) {
     const int sz = pred ? 16 : 0;

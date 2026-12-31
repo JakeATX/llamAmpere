@@ -75,4 +75,13 @@ std::vector<AmpCalibSegment> build_calibration_segments(
 // Curated seed prompts for `--self-gen` on-policy generation from the target 8-bit/16-bit/NVFP4 model.
 std::vector<AmpSelfGenPrompt> get_self_gen_seed_prompts();
 
+// Shared chat-marker detector for Pass-1 calibration and KL polish.
+// Extracts role/turn control tags from `chat_template` when provided, checks canonical chat markers
+// (including <|message_user|> and <|start|>), and applies a density threshold so incidental JSON
+// snippets (e.g. `"role": "user"` inside retrieval payloads) do not false-disable the built-in chat mix.
+std::string amp_detect_chat_template_text(
+        const std::string & text,
+        const char * chat_template = nullptr,
+        double min_hits_per_100kb = 2.0);
+
 } // namespace amp

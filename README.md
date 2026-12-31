@@ -108,10 +108,15 @@ Use only one tensor unlock at a time.
 ## Encoder and calibration additions
 
 - **Calibration startup guards:** `llama-amp-cal` detects missing document delimiters and too small short- or long-context token pools up front, and stops instead of spending hours repeating text.
-- **Streaming low-VRAM calibration:** layer-by-layer mode (`--stream-layers`) calibrates large models within tight GPU memory and host RAM budgets, with resumable per-layer checkpoints. Checkpoints of this mode written by `v0.9.6.3` are refused; start such a run again.
+- **Streaming low-VRAM calibration:** layer-by-layer mode (`--stream-layers`) calibrates large models within tight GPU memory and host RAM budgets, with resumable per-layer checkpoints. Checkpoints of this mode written by `v0.9.6.3` or `v0.9.6.4` are refused; start such a run again.
 - **Resumable encoder checkpoints across RAM changes:** finished layers are kept when a run resumes after free-RAM shifts or container memory-limit changes.
 - **Encoder fixes:** GPU backward-pass kernels for `MXFP4` and the v2 `2.5 / 3.0 / 3.5`-bit trellis formats, fixed v2 structure-of-arrays (`SOA-16`) CPU packing, and fused `relu²` activation support.
 - **Opt-in, off by default:** background Pass-1 checkpoint writes (`AMP_CAL_ASYNC_CKPT=1`), GPU elementwise backward kernels for KL polish (`AMP_POLISH_ELEM_CUDA=1`; rounds differently from the CPU), and pinned GPU-to-host copies (`AMP_POLISH_PINNED_D2H=1`).
+- **Blackwell (`sm_120`, RTX 50-series) CUDA fixes:** `cp.async` L2 cache hints are left out when a kernel is built for `sm_120` or newer (no change on `sm_86`), and the scratch allocation order of quantized matrix multiply (`mmq`) is fixed for Blackwell's native FP4 paths.
+- **GPU-resident calibration and Cholesky solves:** FP64 Hessian sums, TF32 cuBLAS projections, streaming Pass-0 MoE probing and double-precision cuSOLVER Cholesky solves (with a final-pivot NaN check and ridge retry) run on the GPU, plus differenced long-context probe defaults and template-aware chat-marker handling.
+- **Faster GPU trellis encoding (1.75 to 5 bit):** two-sided quantization loops, rotation and scaling, cuBLAS LDLQ column feedback, dead-row skipping and the v2 `2.5 / 3.0 / 3.5`-bit trellis kernels run on the GPU, with per-device caches, wave sizing by GPU and full Hessian refinement on `2.5`-bit v2.
+- **KL-guarded polish upgrades:** GPU activation slab, backward gradient tape and GPU loss, norm-row and Vernier scale patching, `output.weight` scale tuning, deep-tail loss weighting, chat-mix guards, flip telemetry, checkpointed momentum and a rollback journal.
+- **Checkpoint, low-VRAM and packaging hardening:** tighter low-VRAM encoder residency, shard and polish checkpoint fingerprints, stale rollback-journal detection, and the `cusolver` CUDA 12.4 runtime in the Windows and Linux packages.
 
 ## What's New in v0.9.6.2
 
@@ -158,7 +163,7 @@ Full release notes, contributors, and downloads: **[Releases](https://github.com
 
 ## Encoding (AmpInteger+ Encoder, Sizing Wizard & Agent Setup Guide)
 
-Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.2-linux-x86_64-cuda12-encoder.tar`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
+Quantize your own BF16/F16/Q8_0 models into Ampere-aligned **AmpInteger+ (AI+)** GGUFs with the native C++/CUDA encoder (`tools/amp-quant/`, Linux/CUDA with CPU fallback; encoder tools are not supported on Windows yet). A prebuilt Linux archive (`llamampere-v0.9.6.4-linux-x86_64-cuda12-encoder.tar`) is available on [Releases](https://github.com/JakeATX/llamAmpere/releases) bundling `llama-amp-cal`, `llama-amp-quantize`, `llama-kl-polish`, the Sizing Wizard, and the Agent Setup Guide — no source build required:
 
 - **Start with the Sizing Wizard:** [`tools/amp-quant/amp_plan_wizard.py`](tools/amp-quant/amp_plan_wizard.py) inspects your GGUF header (or Hugging Face `config.json`) without using the GPU and computes the exact VRAM budget, target bit-rate, calibration method recommendation, and ready-to-run commands for 8 / 10 / 12 / 16 / 24+ GB cards (including multi-GPU encoding and small-card MoE streaming).
 - **Agent Setup Guide & Skill:** Point a coding agent at [`tools/amp-quant/AGENT_SETUP_GUIDE.md`](tools/amp-quant/AGENT_SETUP_GUIDE.md) or install [`tools/amp-quant/skills/amp-quant-advisor/SKILL.md`](tools/amp-quant/skills/amp-quant-advisor/SKILL.md) to walk through sizing, calibration, encoding, and verification step by step.
