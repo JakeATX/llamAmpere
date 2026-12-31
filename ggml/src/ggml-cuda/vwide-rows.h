@@ -62,6 +62,23 @@ static inline int ggml_cuda_rows_plan(int64_t T, int max_w, int min_w, int * off
     return (int) n;
 }
 
+// GGML_CUDA_VWIDE_GQA=1: the GQA-group prefill kernel (inkgqa.cu) also takes table-form window attention of 9..63 rows,
+// in one launch. Without the switch, and always for the factor form, it starts at 64 rows: the graph asks it at 64 or
+// more whether it runs the factor form, so that floor decides the form of the graph.
+#define GGML_CUDA_INKGQA_MIN_T 64
+// most key splits below 64 rows: one row block has little work, and every split adds a partial of all rows to merge
+// (an estimate, not timed; GGML_CUDA_INKGQA_SPLIT overrides it)
+#define GGML_CUDA_VWIDE_GQA_SPLIT 4
+
+static inline bool ggml_cuda_vwide_gqa_wants(bool factor, int64_t T, bool on) {
+    return on && !factor && T >= GGML_CUDA_VWIDE_MIN_T && T < GGML_CUDA_INKGQA_MIN_T;
+}
+
+// fewest rows of an INKREL node the kernel takes
+static inline int64_t ggml_cuda_inkgqa_min_t(bool factor, bool on) {
+    return on && !factor ? GGML_CUDA_VWIDE_MIN_T : GGML_CUDA_INKGQA_MIN_T;
+}
+
 // loop gate: the widest batch split into <= 8-row chunks, from the older settings and the VWIDE switch
 static inline int ggml_cuda_vwide_lg_split_max_t(int older_max_t, bool on) {
     return on && older_max_t < GGML_CUDA_VWIDE_MAX_T ? GGML_CUDA_VWIDE_MAX_T : older_max_t;

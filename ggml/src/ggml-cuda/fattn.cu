@@ -5580,6 +5580,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (ggml_cuda_inkattn_ragrel_try(ctx, dst)) { // [INKRAGREL] ragged multi-stream INKREL (inkattn-ragrel.cu, GGML_CUDA_INKATTN_RAGREL=1)
             return;
         }
+        if (ggml_cuda_inkgqa_vwide_try(ctx, dst)) { // GGML_CUDA_VWIDE_GQA=1: ahead of the slicing of VWIDE_ATTN
+            return;
+        }
         if (ggml_cuda_wstable_winattn_try(ctx, dst)) {
             return;
         }

@@ -3,6 +3,7 @@
 #include "vwide-rows.h"
 
 #include <cstdio>
+#include <initializer_list>
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s (T=%d g=%d)\n", __FILE__, __LINE__, #c, T, g); fails++; } } while (0)
@@ -45,7 +46,25 @@ static void test_loop_gate() {
     }
 }
 
+static void test_gqa() {
+    const int g = 3;
+    for (int T : {8, 9, 16, 24, 32, 63, 64}) {
+        const bool mid = T >= 9 && T <= 63;
+        // unset: nothing new, and the floor of the kernel is 64 rows for both forms
+        for (bool factor : {false, true}) {
+            CHECK(!ggml_cuda_vwide_gqa_wants(factor, T, false));
+            CHECK(ggml_cuda_inkgqa_min_t(factor, false) == 64);
+        }
+        // set: the table form only; the factor form (and its probe in the graph) keeps 64
+        CHECK(ggml_cuda_vwide_gqa_wants(false, T, true) == mid);
+        CHECK(!ggml_cuda_vwide_gqa_wants(true, T, true));
+        CHECK((T >= ggml_cuda_inkgqa_min_t(false, true)) == (T >= 9));
+        CHECK((T >= ggml_cuda_inkgqa_min_t(true, true)) == (T >= 64));
+    }
+}
+
 int main() {
+    test_gqa();
     test_attn();
     test_loop_gate();
     const int T = 0, g = 0;
