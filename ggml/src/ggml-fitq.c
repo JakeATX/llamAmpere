@@ -312,6 +312,10 @@ const char * ggml_fitq_check(const void * data, size_t nbytes, uint32_t K, uint3
         }
         // every field, the part offsets included, must be what our own writer makes for this shape
         struct ggml_fitq_hdr want;
+        // no published vector covers these sizes, and the CPU product and the card disagreed on them
+        if (h->rot_out == 2 || h->rot_out == 4 || h->rot_out == 8) {
+            return "FITQ output rotation of size 2, 4 or 8 is not supported";
+        }
         if (!record_layout(&want, h->kind, h->code, h->N, h->K, h->unit, h->rot_in, h->rot_out, h->a8_block)) {
             return "unsupported FITQ shape, rotation or code";
         }

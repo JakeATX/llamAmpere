@@ -308,6 +308,9 @@ record_info read_info(const llama_fitq_reader & reader, const std::string & name
 }
 
 size_t record_bytes(const record_info & i, const std::string & name, int a8_block) {
+    if (i.rot_out == 2 || i.rot_out == 4 || i.rot_out == 8) {
+        fail(name + ": output rotation of size " + std::to_string(i.rot_out) + " is not supported (1 and 16 or more are)");
+    }
     const size_t size = ggml_fitq_record_init(nullptr, i.k, i.code, i.N, i.K, i.unit, i.rot_in, i.rot_out, a8_block);
     if (!size) {
         fail(name + ": unsupported shape, rotation or code");

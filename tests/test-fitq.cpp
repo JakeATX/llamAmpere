@@ -336,6 +336,14 @@ static void check_damage(const std::string & dir, const std::string & tmp) {
     check(ggml_fitq_record_init(nullptr, GGML_FITQ_PLAIN8, -1, 0xFFFFFFF0u, 0xFFFFFFF0u, 1.0f, 1, 1, 128) == 0 &&
           ggml_fitq_record_init(nullptr, GGML_FITQ_PACKED, 0, 0x7FFFFFF0u, 0x7FFFFFF0u, 1.0f, 1, 1, 128) == 0,
           "damage: overflowing shape has a size");
+    for (int rot : { 2, 4, 8 }) {
+        const size_t size = ggml_fitq_record_init(nullptr, GGML_FITQ_PACKED, 0, 32, 32, 1.0f, 1, rot, 128);
+        std::vector<uint8_t> v(table + size);
+        ggml_fitq_table_init(v.data(), 1);
+        ggml_fitq_table_set(v.data(), 0, table);
+        ggml_fitq_record_init(v.data() + table, GGML_FITQ_PACKED, 0, 32, 32, 1.0f, 1, rot, 128);
+        check(size != 0 && refused(v, 32, 32, 1), "damage: output rotation " + std::to_string(rot));
+    }
     check(ggml_fitq_check(good.data(), good.size(), K, N, 1, 1) != nullptr, "damage: matrix accepted as a row table");
 }
 
