@@ -3,7 +3,7 @@
 
 usage: fitq-names.py TEST_BINARY DIR
 DIR holds, per model, X.config.json, X.fitq_manifest.json and X.model.safetensors.index.json.
-A sparse stand-in folder is made for each (real names, shapes and shard sizes, no data), every
+A sparse stand-in folder is made for each (real names and shapes, no data), every
 tensor the model asks for is described, and every weight record must be used (vision excepted).
 """
 import collections
@@ -23,18 +23,12 @@ def stand_in(base, out):
     manifest = json.load(open(base + '.fitq_manifest.json'))
     index = json.load(open(base + '.model.safetensors.index.json'))
     meta = manifest['meta']
-    meta.pop('source_files', None)
-    meta['signature'] = '0' * 64
-    text = json.dumps(manifest, separators=(',', ':'))
-    text = text.replace('"signature":"' + '0' * 64 + '"',
-                        '"signature":"' + hashlib.sha256(text.encode()).hexdigest() + '"')
-    open(out + '/fitq_manifest.json', 'w').write(text)
     json.dump(config, open(out + '/config.json', 'w'))
     json.dump(index, open(out + '/model.safetensors.index.json', 'w'))
     tc = config.get('text_config', config)
     json.dump({'eos_token_id': tc.get('eos_token_id'), 'bos_token_id': tc.get('bos_token_id')},
               open(out + '/generation_config.json', 'w'))
-    json.dump({'model': {'type': 'BPE', 'vocab': {}, 'merges': []}, 'added_tokens': []},
+    json.dump({'model': {'type': 'BPE', 'vocab': {}, 'merges': []}, 'added_tokens': [{'id': 0, 'content': '<|vision_pad|>', 'special': True}]},
               open(out + '/tokenizer.json', 'w'))
     plain = {}
     for r in manifest['tensors'].values():
@@ -55,7 +49,15 @@ def stand_in(base, out):
         h = json.dumps(header).encode()
         with open(out + '/' + s['file'], 'wb') as f:
             f.write(len(h).to_bytes(8, 'little') + h)
+            s['bytes'] = 8 + len(h) + at
             f.truncate(s['bytes'])
+    # the manifest names the stand-in shard sizes, so it is signed again
+    meta.pop('source_files', None)
+    meta['signature'] = '0' * 64
+    text = json.dumps(manifest, separators=(',', ':'))
+    text = text.replace('"signature":"' + '0' * 64 + '"',
+                        '"signature":"' + hashlib.sha256(text.encode()).hexdigest() + '"')
+    open(out + '/fitq_manifest.json', 'w').write(text)
     return config, manifest
 
 

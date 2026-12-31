@@ -2002,3 +2002,4 @@ endif()
 llama_build_and_test(test-fitq.cpp)
 # needs published manifests, run it through fitq-names.py
 llama_build(test-fitq-names.cpp)
+target_include_directories(test-fitq PRIVATE ../src ../ggml/src)
