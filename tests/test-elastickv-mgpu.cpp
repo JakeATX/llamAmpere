@@ -247,15 +247,15 @@ static llama_token argmax_token(const std::vector<float> & logits) {
 
 // 1. Pure CPU policy tests (always run; exercises ASan/UBSan cleanly).
 static void test_policy_defaults_and_kill_switch() {
-    // SJ-KVaRN single-sequence default-ON policy
+    // SJ-KVaRN single-sequence policy (opt-in by default for new >64K dense paths; kv_lend/vmm_pool stay ON)
     require(!llama_elastic_kv_auto_enabled_from(nullptr, false, false, false, false, 32768u),
             "Linux <=64K dense should stay off by default");
     require(!llama_elastic_kv_auto_enabled_from(nullptr, false, false, false, false, 65536u),
             "Linux ==64K dense should stay off by default");
-    require( llama_elastic_kv_auto_enabled_from(nullptr, false, false, false, false, 65537u),
-            "Linux >64K dense should auto-enable");
-    require( llama_elastic_kv_auto_enabled_from(nullptr, false, false, false, false, 524288u),
-            "Linux 512K dense should auto-enable");
+    require(!llama_elastic_kv_auto_enabled_from(nullptr, false, false, false, false, 65537u),
+            "Linux >64K dense must stay opt-in (off by default)");
+    require(!llama_elastic_kv_auto_enabled_from(nullptr, false, false, false, false, 524288u),
+            "Linux 512K dense must stay opt-in (off by default)");
     require(!llama_elastic_kv_auto_enabled_from("0",     false, false, false, true,  524288u),
             "LLAMA_ELASTIC_KV=0 kill switch must override everything");
     require( llama_elastic_kv_auto_enabled_from("1",     true,  true,  false, false, 4096u),
@@ -267,13 +267,13 @@ static void test_policy_defaults_and_kill_switch() {
     require( llama_elastic_kv_auto_enabled_from(nullptr, false, true,  false, true,  4096u),
             "MoE kv_lend_req keeps elastic KV enabled");
 
-    // Plain (q8_0/f16) elastic KV policy
+    // Plain (q8_0/f16) elastic KV policy (opt-in by default)
     require(!llama_elastic_plain_kv_enabled_from(nullptr, false, false, 65536u,  16384u),
             "plain KV <=64K stays off by default");
-    require( llama_elastic_plain_kv_enabled_from(nullptr, false, false, 131072u, 16384u),
-            "plain KV >64K auto-enables on Linux");
-    require( llama_elastic_plain_kv_enabled_from(nullptr, false, false, 524288u, 16384u),
-            "plain KV 512K auto-enables on Linux");
+    require(!llama_elastic_plain_kv_enabled_from(nullptr, false, false, 131072u, 16384u),
+            "plain KV >64K stays opt-in (off by default)");
+    require(!llama_elastic_plain_kv_enabled_from(nullptr, false, false, 524288u, 16384u),
+            "plain KV 512K stays opt-in (off by default)");
     require(!llama_elastic_plain_kv_enabled_from("0",     false, false, 524288u, 16384u),
             "plain KV honors LLAMA_ELASTIC_KV=0 kill switch");
     require(!llama_elastic_plain_kv_enabled_from(nullptr, false, true,  524288u, 16384u),
@@ -330,7 +330,16 @@ static void test_cpu_synthetic_muse_glimmer_iswa() {
 // 3a. Live 2-GPU (-sm layer) SJ-KVaRN 4/4 at c=524288 on synthetic Muse Glimmer 1.5 (13 global + 39 SWA).
 static void test_mgpu_sjkvarn_lifecycle_522k(llama_model * model_52, const std::vector<ggml_backend_dev_t> & devs) {
     clear_elastic_envs();
-    // Auto-ON on Linux at c=524288 (LLAMA_ELASTIC_KV unset!)
+    // Default (LLAMA_ELASTIC_KV unset) must stay non-elastic on 2+ GPUs.
+    {
+        llama_context * def_ctx = make_ctx(model_52, /*n_ctx=*/131072, /*n_seq_max=*/1, /*use_sjkvarn=*/true);
+        require(def_ctx != nullptr, "mgpu sjkvarn default-off: ctx init failed");
+        const bool on = iswa_of(def_ctx)->get_base()->elastic_on();
+        llama_free(def_ctx);
+        require(!on, "mgpu sjkvarn >64K must stay OFF by default until opt-in");
+    }
+    // Explicit opt-in LLAMA_ELASTIC_KV=1 exercises full 2-GPU VMM lifecycle at 522K.
+    set_env_var("LLAMA_ELASTIC_KV", "1");
     llama_context * ctx = make_ctx(model_52, /*n_ctx=*/524288, /*n_seq_max=*/1, /*use_sjkvarn=*/true);
     require(ctx != nullptr, "mgpu sjkvarn 522k: ctx init failed");
     try {
@@ -339,7 +348,7 @@ static void test_mgpu_sjkvarn_lifecycle_522k(llama_model * model_52, const std::
         auto * swa  = iswa->get_swa();
 
         require(base->is_sj_kvarn(), "mgpu sjkvarn 522k: base must be SJ-KVaRN");
-        require(base->elastic_on(), "mgpu sjkvarn 522k: elastic KV must auto-enable on Linux at 512K");
+        require(base->elastic_on(), "mgpu sjkvarn 522k: elastic KV must enable with LLAMA_ELASTIC_KV=1 at 512K");
         require(!base->elastic_paged(), "mgpu sjkvarn 522k: single-seq must be non-paged");
         require(!swa->elastic_on() && !swa->elastic_idx_on(), "mgpu sjkvarn 522k: 39 SWA layers must stay non-elastic");
 
@@ -407,6 +416,17 @@ static void test_mgpu_sjkvarn_lifecycle_522k(llama_model * model_52, const std::
 // 3b. Live 2-GPU (-sm layer) paged multi-user [ELASTICKV-MU] with OOM cap handling.
 static void test_mgpu_sjkvarn_paged_mu(llama_model * model_52, const std::vector<ggml_backend_dev_t> & devs) {
     clear_elastic_envs();
+    set_env_var("LLAMA_ELASTIC_KV", "0");
+    set_env_var("LLAMA_ELASTIC_KV_MU", "1");
+    {
+        llama_context * off_ctx = make_ctx(model_52, /*n_ctx=*/32768, /*n_seq_max=*/4, /*use_sjkvarn=*/true);
+        require(off_ctx != nullptr, "mgpu paged kill-switch ctx init failed");
+        const bool on = iswa_of(off_ctx)->get_base()->elastic_on();
+        llama_free(off_ctx);
+        require(!on, "LLAMA_ELASTIC_KV=0 must override LLAMA_ELASTIC_KV_MU=1 on 2+ GPUs");
+    }
+    clear_elastic_envs();
+    set_env_var("LLAMA_ELASTIC_KV", "1");
     set_env_var("LLAMA_ELASTIC_KV_MU", "1");
     set_env_var("LLAMA_ELASTIC_KV_MU_PCT", "25");
     set_env_var("LLAMA_ELASTIC_KV_KEEP_MIB", "512");
@@ -462,7 +482,16 @@ static void test_mgpu_plain_kv_muse_glimmer(
         ggml_type kv_type,
         const char * label) {
     clear_elastic_envs();
-    // Linux auto-ON at 524288 (LLAMA_ELASTIC_KV unset!)
+    // Default (LLAMA_ELASTIC_KV unset) must stay non-elastic for plain KV >64K.
+    {
+        llama_context * def_ctx = make_ctx(model_52, /*n_ctx=*/131072, /*n_seq_max=*/1, /*use_sjkvarn=*/false, kv_type, kv_type);
+        require(def_ctx != nullptr, std::string("mgpu plain ") + label + " default-off: ctx init failed");
+        const bool on = iswa_of(def_ctx)->get_base()->elastic_plain_on();
+        llama_free(def_ctx);
+        require(!on, std::string("mgpu plain ") + label + " >64K must stay OFF by default until opt-in");
+    }
+    // Explicit opt-in LLAMA_ELASTIC_KV=1 exercises full 2-GPU plain VMM lifecycle at 522K.
+    set_env_var("LLAMA_ELASTIC_KV", "1");
     llama_context * ctx = make_ctx(model_52, /*n_ctx=*/524288, /*n_seq_max=*/1, /*use_sjkvarn=*/false, kv_type, kv_type);
     require(ctx != nullptr, std::string("mgpu plain ") + label + ": ctx init failed");
     try {
@@ -470,7 +499,7 @@ static void test_mgpu_plain_kv_muse_glimmer(
         auto * base = iswa->get_base();
         auto * swa  = iswa->get_swa();
 
-        require(base->elastic_plain_on(), std::string("mgpu plain ") + label + ": base must auto-enable elastic VMM at 512K");
+        require(base->elastic_plain_on(), std::string("mgpu plain ") + label + ": base must enable elastic VMM with LLAMA_ELASTIC_KV=1");
         require(!swa->elastic_idx_on() && !swa->elastic_on(),
                 std::string("mgpu plain ") + label + ": 39 SWA layers must stay non-elastic");
 

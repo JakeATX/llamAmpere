@@ -156,16 +156,18 @@ static inline bool llama_elastic_kv_auto_enabled_from(
         bool         vmm_pool_on,
         bool         kv_lend_req,
         uint32_t     kv_size) {
+    (void) defaults_legacy;
+    (void) is_windows;
+    (void) kv_size;
     if (env_val != nullptr && env_val[0] != '\0') {
         return std::atoi(env_val) != 0;
     }
     if (vmm_pool_on || kv_lend_req) {
         return true;
     }
-    if (defaults_legacy || is_windows) {
-        return false;
-    }
-    return kv_size > LLAMA_ELASTIC_KV_AUTO_CTX_THRESHOLD;
+    // New automatic elastic paths (>64K dense / plain / multi-GPU) remain opt-in (LLAMA_ELASTIC_KV=1)
+    // until full VRAM ledger accounting and shift/reuse parity are wired.
+    return false;
 }
 
 static inline bool llama_elastic_plain_kv_enabled_from(
@@ -174,16 +176,16 @@ static inline bool llama_elastic_plain_kv_enabled_from(
         bool         is_windows,
         uint32_t     kv_size,
         uint32_t     step_pos) {
+    (void) defaults_legacy;
+    (void) is_windows;
     if (kv_size <= step_pos) {
         return false;
     }
     if (env_val != nullptr && env_val[0] != '\0') {
         return std::atoi(env_val) != 0;
     }
-    if (defaults_legacy || is_windows) {
-        return false;
-    }
-    return kv_size > LLAMA_ELASTIC_KV_AUTO_CTX_THRESHOLD;
+    // Plain contiguous q8_0/f16 elastic KV is opt-in (LLAMA_ELASTIC_KV=1) by default.
+    return false;
 }
 
 class llama_kv_cache : public llama_memory_i {

@@ -2721,28 +2721,37 @@ llama_kv_cache::llama_kv_cache(
                 }
             }
             // fork (SURGE-cache, elastic KV): puts the SJ-KVaRN record pools in per-GPU CUDA VMM buffers across N >= 1 GPUs
-            // under -sm layer (auto-ON on Linux for kv_size > 65536; LLAMA_ELASTIC_KV=0 disables; Windows stays opt-in).
+            // under -sm layer (multi-GPU and >64K plain/dense paths are opt-in via LLAMA_ELASTIC_KV=1; LLAMA_ELASTIC_KV=0 disables).
             ggml_backend_dev_t dev_il_elastic = offload ? (dev_override ? dev_override : model.dev_layer(il)) : nullptr;
-            // fork (ELASTICMEM): shared record pool is default ON for the target context (elastic_mu_owner:
-            // LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1) on 1..N layer-split GPUs (off by default on Windows); LLAMA_ELASTIC_KV_MU=0 off.
+            // fork (ELASTICMEM): shared record pool is default ON for single-GPU target context (elastic_mu_owner:
+            // LLAMA_CONTEXT_TYPE_DEFAULT with n_parallel > 1; off by default on Windows and on 2+ GPUs unless LLAMA_ELASTIC_KV=1).
+            // LLAMA_ELASTIC_KV=0 explicitly disables both single-seq and shared elastic KV; LLAMA_ELASTIC_KV_MU=0 also disables shared.
 #if defined(_WIN32)
             bool elastic_mu_explicit = false;
             const bool elastic_mu = llama_elastic_kv_mu_enabled(&elastic_mu_explicit);
 #else
             const bool elastic_mu = llama_elastic_kv_mu_enabled();
 #endif
+            const char * elastic_env = getenv("LLAMA_ELASTIC_KV");
+            const bool elastic_env_set = elastic_env != nullptr && elastic_env[0] != '\0';
+            const bool elastic_on_explicit = elastic_env_set && atoi(elastic_env) != 0;
+            const bool elastic_off_explicit = elastic_env_set && atoi(elastic_env) == 0;
+            const bool is_mgpu = model.devices.size() > 1;
             const bool elastic_single = n_stream == 1 && n_seq_max == 1 && !sj_kvarn_paged && !sj_kvarn_swa &&
                     sj_kvarn_hkv_local == 0;
             // LLAMA_TSPLIT_SJKV_HEADS: a head-split body stays a plain per-device pool (the elastic pool is not split-aware)
             const bool elastic_mu_eligible = sj_kvarn.elastic_mu_owner && sj_kvarn_paged && sj_kvarn_shared_pool && !sj_kvarn_swa &&
                     sj_kvarn_hkv_local == 0;
-            const bool elastic_shared = elastic_mu && elastic_mu_eligible;
+            const bool elastic_shared = elastic_mu && elastic_mu_eligible && !elastic_off_explicit &&
+                    (!is_mgpu || elastic_on_explicit);
             if (body_ctx == ctx && offload && (elastic_single || elastic_shared) && !other &&
                     !is_tensor_split_mgpu && !ggml_backend_buft_is_host(buft) &&
                     ggml_backend_dev_type(dev_il_elastic) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                const bool elastic = llama_elastic_kv_auto_enabled_from(
-                        getenv("LLAMA_ELASTIC_KV"), ggml_defaults_legacy(), k_elastic_is_win,
-                        llama_kv_vmm_pool_enabled(), kv_lend_req, kv_size);
+                const bool elastic = is_mgpu
+                        ? elastic_on_explicit
+                        : llama_elastic_kv_auto_enabled_from(
+                                elastic_env, ggml_defaults_legacy(), k_elastic_is_win,
+                                llama_kv_vmm_pool_enabled(), kv_lend_req, kv_size);
                 if (elastic_single ? elastic : elastic_shared) {
                     auto * dev = dev_il_elastic;
                     using elastic_type_fn = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
