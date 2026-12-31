@@ -1,0 +1,47 @@
+// Route selection of the 9..32-row verify switches (ggml/src/ggml-cuda/vwide-rows.h). CPU only:
+//   g++ -std=c++17 -I ggml/src/ggml-cuda tests/test-vwide-rows.cpp -o /tmp/test-vwide-rows && /tmp/test-vwide-rows
+#include "vwide-rows.h"
+
+#include <cstdio>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s (T=%d g=%d)\n", __FILE__, __LINE__, #c, T, g); fails++; } } while (0)
+
+static void test_attn() {
+    for (int g = 1; g <= 16; ++g) {
+        for (int T = 1; T <= 64; ++T) {
+            CHECK(ggml_cuda_vwide_rows(T) == (T >= 9 && T <= 32));
+            CHECK(ggml_cuda_vwide_attn_wants(g, T) == (T >= 9 && T <= 32 && g*T > 16));
+            if (!ggml_cuda_vwide_rows(T)) {
+                continue;
+            }
+            int max_w = 0, min_w = 0, off[64], len[64];
+            CHECK(ggml_cuda_vwide_attn_widths(g, max_w, min_w));
+            const int n = ggml_cuda_rows_plan(T, max_w, min_w, off, len, 64);
+            if (g <= 3) {
+                CHECK(n > 0); // the usual GQA factors slice every width of the range
+            }
+            int cur = 0;
+            for (int s = 0; s < n; ++s) {
+                CHECK(off[s] == cur && len[s] >= 1 && len[s] <= 8 && g*len[s] <= 16);
+                if (g == 3) {
+                    CHECK(g*len[s] > 8);
+                }
+                cur += len[s];
+            }
+            CHECK(n == 0 || cur == T);
+        }
+    }
+}
+
+int main() {
+    test_attn();
+    const int T = 0, g = 0;
+    CHECK(!ggml_cuda_vwide_env_on("VWIDE_TEST_UNSET"));
+    setenv("VWIDE_TEST_UNSET", "0", 1);
+    CHECK(!ggml_cuda_vwide_env_on("VWIDE_TEST_UNSET"));
+    setenv("VWIDE_TEST_UNSET", "1", 1);
+    CHECK(ggml_cuda_vwide_env_on("VWIDE_TEST_UNSET"));
+    printf("%s\n", fails ? "FAILED" : "PASSED");
+    return fails != 0;
+}
