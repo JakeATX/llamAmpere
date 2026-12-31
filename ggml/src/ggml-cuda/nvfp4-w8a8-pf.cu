@@ -12,9 +12,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <vector>
 
 #ifndef GGML_CUDA_NVFP4_W8A8_STANDALONE
+#include "ggml-defaults.h"
 #include "mmq-nvfp4-ampere.cuh"
 #include "whole-graph.cuh"
 #endif
@@ -969,21 +972,21 @@ static void prewarm_g128_attrs(const int device) {
     g_g128_attrs_set.fetch_or(bit, std::memory_order_relaxed);
 }
 
-static void launch_unpack_g128_i8(
+void launch_unpack_g128_i8(
         const void * w_nvfp4, int64_t stride_blk, int8_t * w_i8, float * s_w,
         int M, int K, const float * s_tensor, cudaStream_t stream) {
     k_nvfp4_unpack_g128_i8<<<static_cast<unsigned>((M + 3) / 4), 128, 0, stream>>>(
         static_cast<const uint8_t *>(w_nvfp4), stride_blk, w_i8, s_w, M, K, s_tensor);
 }
 
-static void launch_quant_act_g128_i8(
+void launch_quant_act_g128_i8(
         const float * x_f32, int8_t * x_i8, float * s_a, int N, int K, cudaStream_t stream) {
     const int n_warps = N * (K >> 7);
     k_quant_act_g128_i8<<<static_cast<unsigned>((n_warps + 7) / 8), 256, 0, stream>>>(
         x_f32, x_i8, s_a, K, N);
 }
 
-static void launch_swiglu_quant_act_g128_i8(
+void launch_swiglu_quant_act_g128_i8(
         const float * gate_f32, const float * up_f32, float * glu_f32_opt,
         int8_t * x_i8, float * s_a, int N, int K, cudaStream_t stream) {
     const int n_warps = N * (K >> 7);
@@ -991,7 +994,7 @@ static void launch_swiglu_quant_act_g128_i8(
         gate_f32, up_f32, glu_f32_opt, x_i8, s_a, K, N);
 }
 
-static void launch_gemm_g128_i8(
+void launch_gemm_g128_i8(
         const int8_t * w_i8, const float * s_w, const int8_t * x_i8, const float * s_a,
         float * y_f32, int64_t ldy, int M, int N, int K, int nsm, int device, cudaStream_t stream) {
     if (!stream_is_capturing(stream)) {
@@ -1472,8 +1475,9 @@ static void w8a8_log_stats() {
 static int w8a8_env_on() {
     static const int on = []() {
         const char * e = std::getenv("GGML_CUDA_NVFP4_W8A8_PF");
-        const int v = (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 1;
-        if (v) {
+        const int v = (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : 1);
+        const char * dbg = std::getenv("GGML_CUDA_NVFP4_W8A8_PF_DEBUG");
+        if (v && dbg && *dbg && std::atoi(dbg) != 0) {
             std::atexit(w8a8_log_stats);
         }
         return v;
@@ -1533,65 +1537,48 @@ static size_t w8a8_strip_cap_bytes(const int device) {
     return size_t(64) << 20;
 }
 
-struct w8a8_dev_act_buf {
-    void * ptr = nullptr;
-    size_t cap = 0;
-};
-
-static std::mutex       g_dev_act_mu;
-static w8a8_dev_act_buf g_dev_act_bufs[GGML_CUDA_MAX_DEVICES];
-
-struct w8a8_act_cache_entry {
+struct w8a8_buf_key {
     const ggml_backend_cuda_context * ctx    = nullptr;
     int                               device = -1;
     cudaStream_t                      stream = nullptr;
-    const void *                      src    = nullptr;
-    size_t                            src_nb = 0;
-    int64_t                           N      = 0;
-    int64_t                           K      = 0;
-    int8_t *                          xq     = nullptr;
-    float *                           xs     = nullptr;
+
+    bool operator<(const w8a8_buf_key & o) const {
+        if (ctx != o.ctx)       { return ctx < o.ctx; }
+        if (device != o.device) { return device < o.device; }
+        return stream < o.stream;
+    }
 };
 
-static thread_local w8a8_act_cache_entry g_act_cache;
+struct w8a8_ctx_act_state {
+    void *                ptr    = nullptr;
+    size_t                cap    = 0;
+    const void *          src    = nullptr;
+    size_t                src_nb = 0;
+    int64_t               N      = 0;
+    int64_t               K      = 0;
+    int8_t *              xq     = nullptr;
+    float *               xs     = nullptr;
+    bool                  live   = false;
+    // Buffers replaced during growth are kept alive until ggml_cuda_nvfp4_w8a8_pf_free(ctx)
+    // (which runs under ggml_cuda_lock with ggml_cuda_lock_counter == 0), so no sync or free
+    // ever happens during another thread's CUDA graph capture and captured graphs remain valid.
+    std::vector<void *>   retired;
+};
 
-static void w8a8_cache_clear() {
-    g_act_cache = {};
-    g_w8a8_cache_live.store(0, std::memory_order_relaxed);
-}
+static std::mutex                                 g_act_mu;
+static std::map<w8a8_buf_key, w8a8_ctx_act_state> g_act_states;
 
-// Allocate/reuse per-device scratch for the sibling activation cache outside ggml_cuda_pool
-// so intervening ops can never violate the pool's strict LIFO stack invariant.
-static bool w8a8_dev_act_ensure(const int device, const size_t need_bytes, const bool is_capturing, void ** out_ptr) {
-    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || need_bytes == 0) {
-        return false;
+static void w8a8_clear_entry_meta_locked(w8a8_ctx_act_state & b) {
+    if (b.live) {
+        b.live = false;
+        g_w8a8_cache_live.fetch_sub(1, std::memory_order_relaxed);
     }
-    std::lock_guard<std::mutex> lock(g_dev_act_mu);
-    auto & b = g_dev_act_bufs[device];
-    if (b.cap < need_bytes) {
-        if (is_capturing) {
-            return false; // never call cudaMalloc/cudaFree/sync during stream capture
-        }
-        ggml_cuda_set_device(device);
-        // Never cudaFree on an active async path while previous work might read it; only grow via
-        // device-synchronized swap when a larger prompt chunk is first encountered.
-        if (b.ptr != nullptr) {
-            cudaDeviceSynchronize();
-            cudaFree(b.ptr);
-            b.ptr = nullptr;
-            b.cap = 0;
-        }
-        const size_t alloc_bytes = (need_bytes + ((size_t(1) << 20) - 1)) & ~((size_t(1) << 20) - 1);
-        void * p = nullptr;
-        if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || p == nullptr) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        b.ptr = p;
-        b.cap = alloc_bytes;
-    }
-    *out_ptr = b.ptr;
-    return true;
+    b.src    = nullptr;
+    b.src_nb = 0;
+    b.N      = 0;
+    b.K      = 0;
+    b.xq     = nullptr;
+    b.xs     = nullptr;
 }
 
 static bool w8a8_ptrs_overlap(const void * a, const size_t na, const void * b, const size_t nb) {
@@ -1610,21 +1597,89 @@ bool ggml_cuda_nvfp4_w8a8_pf_enabled() {
 }
 
 void ggml_cuda_nvfp4_w8a8_pf_reset(ggml_backend_cuda_context * ctx) {
-    if (!ctx) {
+    if (!ctx || g_w8a8_cache_live.load(std::memory_order_relaxed) == 0) {
         return;
     }
-    if (g_act_cache.ctx == ctx) {
-        w8a8_cache_clear();
+    std::lock_guard<std::mutex> lock(g_act_mu);
+    for (auto & kv : g_act_states) {
+        if (kv.first.ctx == ctx) {
+            w8a8_clear_entry_meta_locked(kv.second);
+        }
     }
 }
 
-void ggml_cuda_nvfp4_w8a8_pf_invalidate(ggml_backend_cuda_context & ctx, const void * ptr, const size_t nbytes) {
-    if (g_w8a8_cache_live.load(std::memory_order_relaxed) == 0) {
+void ggml_cuda_nvfp4_w8a8_pf_free(ggml_backend_cuda_context * ctx) {
+    if (!ctx) {
         return;
     }
-    auto & c = g_act_cache;
-    if (c.ctx == &ctx && c.src != nullptr && w8a8_ptrs_overlap(ptr, nbytes, c.src, c.src_nb)) {
-        w8a8_cache_clear();
+    struct freed_item {
+        void * ptr;
+        int    device;
+    };
+    std::vector<freed_item> to_free;
+    {
+        std::lock_guard<std::mutex> lock(g_act_mu);
+        for (auto it = g_act_states.begin(); it != g_act_states.end(); ) {
+            if (it->first.ctx == ctx) {
+                w8a8_clear_entry_meta_locked(it->second);
+                if (it->second.ptr != nullptr) {
+                    to_free.push_back({ it->second.ptr, it->first.device });
+                    it->second.ptr = nullptr;
+                    it->second.cap = 0;
+                }
+                for (void * r : it->second.retired) {
+                    if (r != nullptr) {
+                        to_free.push_back({ r, it->first.device });
+                    }
+                }
+                it->second.retired.clear();
+                it = g_act_states.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    bool freed_dev[GGML_CUDA_MAX_DEVICES] = {};
+    for (const auto & item : to_free) {
+        if (item.device >= 0 && item.device < GGML_CUDA_MAX_DEVICES) {
+            ggml_cuda_set_device(item.device);
+            (void) cudaFree(item.ptr);
+            (void) cudaGetLastError();
+            freed_dev[item.device] = true;
+        }
+    }
+    for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+        if (freed_dev[d]) {
+            ggml_cuda_nvfp4_w8a8_pf_note_freed(d);
+        }
+    }
+}
+
+size_t ggml_cuda_nvfp4_w8a8_pf_retired_count(const int device) {
+    std::lock_guard<std::mutex> lock(g_act_mu);
+    size_t total = 0;
+    for (const auto & kv : g_act_states) {
+        if (kv.first.device == device) {
+            total += kv.second.retired.size();
+        }
+    }
+    return total;
+}
+
+size_t ggml_cuda_nvfp4_w8a8_pf_strip_count() {
+    return static_cast<size_t>(g_w8a8_strips.load(std::memory_order_relaxed));
+}
+
+void ggml_cuda_nvfp4_w8a8_pf_invalidate(ggml_backend_cuda_context & ctx, const void * ptr, const size_t nbytes) {
+    if (!ptr || nbytes == 0 || g_w8a8_cache_live.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_act_mu);
+    for (auto & kv : g_act_states) {
+        if (kv.first.ctx == &ctx && kv.second.live && kv.second.src != nullptr &&
+                w8a8_ptrs_overlap(ptr, nbytes, kv.second.src, kv.second.src_nb)) {
+            w8a8_clear_entry_meta_locked(kv.second);
+        }
     }
 }
 
@@ -1656,8 +1711,19 @@ bool ggml_cuda_nvfp4_w8a8_pf_can_run(
     const int64_t K = src0->ne[0];
     const int64_t M = src0->ne[1];
     const int64_t N = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    // K % 64 == 0 (NVFP4 block size & cp.async 16B alignment); K <= 131072 guarantees INT32 acc never overflows.
-    if (K < 64 || (K & 63) != 0 || K > 131072 || M < 1 || M > INT32_MAX || N < w8a8_min_n() || N > INT32_MAX) {
+    // Group-128 requires K % 128 == 0 (never silently fall back to per-row mode).
+    // Per-row mode (GGML_CUDA_NVFP4_W8A8_PF_GRP=0) requires K % 64 == 0 and K <= 131072.
+    const bool use_g128 = (w8a8_grp() == 128);
+    if (use_g128) {
+        if (K < 128 || (K & 127) != 0) {
+            return false;
+        }
+    } else {
+        if (K < 64 || (K & 63) != 0) {
+            return false;
+        }
+    }
+    if (K > 131072 || M < 1 || M > INT32_MAX || N < w8a8_min_n() || N > INT32_MAX) {
         return false;
     }
     if (src1->ne[0] != K || dst->ne[0] != M || dst->ne[1] * dst->ne[2] * dst->ne[3] != N) {
@@ -1719,12 +1785,19 @@ bool ggml_cuda_nvfp4_w8a8_pf_try_glu_mm(
                reinterpret_cast<uintptr_t>(glu_dst->data)) & 15u) != 0u)) {
         return false;
     }
-    // Disallow aliasing between mm_dst and any input.
+    // Disallow aliasing between mm_dst and any input, and disallow partial overlap with glu_dst when writing it.
     if (w8a8_ptrs_overlap(mm_dst->data, ggml_nbytes(mm_dst), gate->data, ggml_nbytes(gate)) ||
             w8a8_ptrs_overlap(mm_dst->data, ggml_nbytes(mm_dst), up->data, ggml_nbytes(up)) ||
             w8a8_ptrs_overlap(mm_dst->data, ggml_nbytes(mm_dst), glu_dst->data, ggml_nbytes(glu_dst)) ||
             w8a8_ptrs_overlap(mm_dst->data, ggml_nbytes(mm_dst), w_down->data, ggml_nbytes(w_down))) {
         return false;
+    }
+    if (!skip_f32_out) {
+        if ((glu_dst->data != gate->data && w8a8_ptrs_overlap(glu_dst->data, ggml_nbytes(glu_dst), gate->data, ggml_nbytes(gate))) ||
+                (glu_dst->data != up->data && w8a8_ptrs_overlap(glu_dst->data, ggml_nbytes(glu_dst), up->data, ggml_nbytes(up))) ||
+                w8a8_ptrs_overlap(glu_dst->data, ggml_nbytes(glu_dst), w_down->data, ggml_nbytes(w_down))) {
+            return false;
+        }
     }
     const int64_t stride_blk = w_down->nb[1] / 36;
     if (stride_blk * 36 != w_down->nb[1]) {
@@ -1733,16 +1806,25 @@ bool ggml_cuda_nvfp4_w8a8_pf_try_glu_mm(
     cudaStream_t stream = ctx.stream();
     const bool is_capturing = nvfp4_w8a8_pf::stream_is_capturing(stream);
     const uint64_t dev_bit = (ctx.device >= 0 && ctx.device < 64) ? (uint64_t(1) << ctx.device) : 0;
+    const bool use_g128 = (w8a8_grp() == 128);
     if (!is_capturing) {
-        nvfp4_w8a8_pf::prewarm_smem_attrs(ctx.device);
-    } else if (dev_bit && (nvfp4_w8a8_pf::g_all_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0) {
+        if (use_g128) {
+            nvfp4_w8a8_pf::prewarm_g128_attrs(ctx.device);
+        } else {
+            nvfp4_w8a8_pf::prewarm_smem_attrs(ctx.device);
+        }
+    } else if (dev_bit && (use_g128
+            ? (nvfp4_w8a8_pf::g_g128_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0
+            : (nvfp4_w8a8_pf::g_all_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0)) {
         return false; // SMEM attrs not yet set on this device
     }
 
     const int M = static_cast<int>(w_down->ne[1]);
     const int K = static_cast<int>(w_down->ne[0]);
     const int N = static_cast<int>(glu_dst->ne[1] * glu_dst->ne[2] * glu_dst->ne[3]);
-    const bool use_g128 = (w8a8_grp() == 128) && ((K & 127) == 0);
+    if (use_g128 && (K & 127) != 0) {
+        return false;
+    }
     const size_t n_grp  = use_g128 ? static_cast<size_t>(K >> 7) : 1u;
 
     ggml_cuda_pool & pool = ctx.pool();
@@ -1766,8 +1848,11 @@ bool ggml_cuda_nvfp4_w8a8_pf_try_glu_mm(
         return false;
     }
 
-    // Drop any previous sibling activation cache (we don't overwrite pool until after all allocs succeeded).
-    w8a8_cache_clear();
+    // Drop any previous sibling activation cache entry overlapping written outputs (or on this context).
+    if (!skip_f32_out) {
+        ggml_cuda_nvfp4_w8a8_pf_invalidate(ctx, glu_dst->data, ggml_nbytes(glu_dst));
+    }
+    ggml_cuda_nvfp4_w8a8_pf_invalidate(ctx, mm_dst->data, ggml_nbytes(mm_dst));
 
     if (use_g128) {
         nvfp4_w8a8_pf::launch_swiglu_quant_act_g128_i8(
@@ -1859,20 +1944,28 @@ bool ggml_cuda_nvfp4_w8a8_pf_try(
     cudaStream_t stream = ctx.stream();
     const bool is_capturing = nvfp4_w8a8_pf::stream_is_capturing(stream);
     const uint64_t dev_bit = (ctx.device >= 0 && ctx.device < 64) ? (uint64_t(1) << ctx.device) : 0;
+    const bool use_g128 = (w8a8_grp() == 128);
+    if (use_g128 && (K & 127) != 0) {
+        return false;
+    }
     if (!is_capturing) {
-        nvfp4_w8a8_pf::prewarm_smem_attrs(ctx.device);
-        nvfp4_w8a8_pf::prewarm_g128_attrs(ctx.device);
-    } else if (dev_bit && ((nvfp4_w8a8_pf::g_all_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0 ||
-                           (nvfp4_w8a8_pf::g_g128_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0)) {
+        if (use_g128) {
+            nvfp4_w8a8_pf::prewarm_g128_attrs(ctx.device);
+        } else {
+            nvfp4_w8a8_pf::prewarm_smem_attrs(ctx.device);
+        }
+    } else if (dev_bit && (use_g128
+            ? (nvfp4_w8a8_pf::g_g128_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0
+            : (nvfp4_w8a8_pf::g_all_attrs_set.load(std::memory_order_relaxed) & dev_bit) == 0)) {
         return false; // SMEM attrs not yet set on this device
     }
 
     ggml_cuda_pool & pool = ctx.pool();
 
-    const bool use_g128 = (w8a8_grp() == 128) && ((K & 127) == 0);
     const size_t n_grp  = use_g128 ? static_cast<size_t>(K >> 7) : 1u;
 
     // Reuse quantized activation buffer across sibling projections (Q/K/V/gate, ffn_gate/ffn_up).
+    // Scoped per (ctx, device, stream) so concurrent contexts and side streams never share or race on scratch.
     const size_t xq_bytes   = static_cast<size_t>(N) * static_cast<size_t>(K);
     const size_t xs_off     = (xq_bytes + 255u) & ~size_t(255u);
     const size_t xs_bytes   = static_cast<size_t>(N) * n_grp * sizeof(float);
@@ -1880,37 +1973,93 @@ bool ggml_cuda_nvfp4_w8a8_pf_try(
     int8_t * x_i8 = nullptr;
     float *  s_a  = nullptr;
 
-    auto & c = g_act_cache;
-    if (c.ctx == &ctx && c.device == ctx.device && c.stream == stream &&
-            c.src == src1->data && c.src_nb == src1_bytes && c.N == N && c.K == K &&
-            c.xq != nullptr && c.xs != nullptr) {
-        x_i8 = c.xq;
-        s_a  = c.xs;
-        g_w8a8_act_hits.fetch_add(1, std::memory_order_relaxed);
-    } else {
-        // Cache activations for sibling projections (K <= 8192 keeps per-device buffer tiny, <= ~27 MiB at N=4096).
-        const bool want_cache = (K <= 8192);
-        if (want_cache) {
-            void * base = nullptr;
-            if (w8a8_dev_act_ensure(ctx.device, xs_off + xs_bytes, is_capturing, &base) &&
-                    ((reinterpret_cast<uintptr_t>(base) & 15u) == 0u)) {
-                c.ctx    = &ctx;
-                c.device = ctx.device;
-                c.stream = stream;
-                c.src    = src1->data;
-                c.src_nb = src1_bytes;
-                c.N      = N;
-                c.K      = K;
-                c.xq     = static_cast<int8_t *>(base);
-                c.xs     = reinterpret_cast<float *>(static_cast<uint8_t *>(base) + xs_off);
-                g_w8a8_cache_live.store(1, std::memory_order_relaxed);
-                x_i8 = c.xq;
-                s_a  = c.xs;
-                if (use_g128) {
-                    nvfp4_w8a8_pf::launch_quant_act_g128_i8(static_cast<const float *>(src1->data), x_i8, s_a, N, K, stream);
-                } else {
-                    nvfp4_w8a8_pf::launch_quant_act_i8(static_cast<const float *>(src1->data), x_i8, s_a, N, K, stream);
+    // Cache activations for sibling projections (K <= 8192 keeps per-(ctx, stream) buffer tiny).
+    const bool want_cache = (K <= 8192);
+    if (want_cache) {
+        bool cache_hit = false;
+        bool need_quant = false;
+        bool need_grow = false;
+        size_t alloc_bytes = 0;
+        const size_t need_bytes = xs_off + xs_bytes;
+        {
+            std::lock_guard<std::mutex> lock(g_act_mu);
+            const w8a8_buf_key key{ &ctx, ctx.device, stream };
+            w8a8_ctx_act_state & b = g_act_states[key];
+            if (b.live && b.ptr != nullptr && b.src == src1->data && b.src_nb == src1_bytes &&
+                    b.N == N && b.K == K && b.xq != nullptr && b.xs != nullptr) {
+                x_i8 = b.xq;
+                s_a  = b.xs;
+                cache_hit = true;
+            } else if (need_bytes > 0 && b.cap < need_bytes) {
+                if (!is_capturing) {
+                    // Clear cache metadata before growing so failed allocation never leaves a stale pointer.
+                    // Never sync or cudaFree on growth (another thread may be capturing a CUDA graph on this GPU);
+                    // instead double capacity and retire the old buffer until ggml_cuda_nvfp4_w8a8_pf_free(ctx).
+                    w8a8_clear_entry_meta_locked(b);
+                    const size_t doubled = b.cap > (SIZE_MAX / 2) ? need_bytes : std::max(need_bytes, b.cap * 2);
+                    alloc_bytes = (doubled + ((size_t(1) << 20) - 1)) & ~((size_t(1) << 20) - 1);
+                    need_grow = true;
                 }
+            } else if (need_bytes > 0 && b.ptr != nullptr && ((reinterpret_cast<uintptr_t>(b.ptr) & 15u) == 0u)) {
+                b.src    = src1->data;
+                b.src_nb = src1_bytes;
+                b.N      = N;
+                b.K      = K;
+                b.xq     = static_cast<int8_t *>(b.ptr);
+                b.xs     = reinterpret_cast<float *>(static_cast<uint8_t *>(b.ptr) + xs_off);
+                if (!b.live) {
+                    b.live = true;
+                    g_w8a8_cache_live.fetch_add(1, std::memory_order_relaxed);
+                }
+                x_i8 = b.xq;
+                s_a  = b.xs;
+                need_quant = true;
+            }
+        }
+        if (need_grow) {
+            ggml_cuda_set_device(ctx.device);
+            void * p = nullptr;
+            if (cudaMalloc(&p, alloc_bytes) != cudaSuccess || p == nullptr) {
+                (void) cudaGetLastError();
+            } else {
+                std::lock_guard<std::mutex> lock(g_act_mu);
+                const w8a8_buf_key key{ &ctx, ctx.device, stream };
+                w8a8_ctx_act_state & b = g_act_states[key];
+                if (b.cap < alloc_bytes) {
+                    if (b.ptr != nullptr) {
+                        b.retired.push_back(b.ptr);
+                    }
+                    b.ptr = p;
+                    b.cap = alloc_bytes;
+                } else {
+                    // Never cudaFree outside pf_free (another thread may be capturing a CUDA graph on this GPU).
+                    b.retired.push_back(p);
+                }
+                if (b.ptr != nullptr && b.cap >= need_bytes &&
+                        ((reinterpret_cast<uintptr_t>(b.ptr) & 15u) == 0u)) {
+                    b.src    = src1->data;
+                    b.src_nb = src1_bytes;
+                    b.N      = N;
+                    b.K      = K;
+                    b.xq     = static_cast<int8_t *>(b.ptr);
+                    b.xs     = reinterpret_cast<float *>(static_cast<uint8_t *>(b.ptr) + xs_off);
+                    if (!b.live) {
+                        b.live = true;
+                        g_w8a8_cache_live.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    x_i8 = b.xq;
+                    s_a  = b.xs;
+                    need_quant = true;
+                }
+            }
+        }
+        if (cache_hit) {
+            g_w8a8_act_hits.fetch_add(1, std::memory_order_relaxed);
+        } else if (need_quant) {
+            if (use_g128) {
+                nvfp4_w8a8_pf::launch_quant_act_g128_i8(static_cast<const float *>(src1->data), x_i8, s_a, N, K, stream);
+            } else {
+                nvfp4_w8a8_pf::launch_quant_act_i8(static_cast<const float *>(src1->data), x_i8, s_a, N, K, stream);
             }
         }
     }
@@ -1989,6 +2138,7 @@ bool ggml_cuda_nvfp4_w8a8_pf_can_run(const ggml_tensor *, const ggml_tensor *, c
 bool ggml_cuda_nvfp4_w8a8_pf_try_glu_mm(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *, bool) { return false; }
 bool ggml_cuda_nvfp4_w8a8_pf_try(ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *, const ggml_tensor *) { return false; }
 void ggml_cuda_nvfp4_w8a8_pf_reset(ggml_backend_cuda_context *) {}
+void ggml_cuda_nvfp4_w8a8_pf_free(ggml_backend_cuda_context *) {}
 void ggml_cuda_nvfp4_w8a8_pf_invalidate(ggml_backend_cuda_context &, const void *, size_t) {}
 #endif
 

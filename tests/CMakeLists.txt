@@ -1428,6 +1428,27 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     llama_test(test-magic2-v2 LABEL "cuda")
     set_tests_properties(test-magic2-v2 PROPERTIES SKIP_RETURN_CODE 77)
 
+    if (NOT (WIN32 AND BUILD_SHARED_LIBS)) # internal nvfp4-w8a8-pf launchers are not exported from a DLL
+        add_executable(test-nvfp4-w8a8-pf test-nvfp4-w8a8-pf.cu)
+        target_link_libraries(test-nvfp4-w8a8-pf PRIVATE ggml ggml-base ggml-cuda ggml-cpu)
+        target_include_directories(test-nvfp4-w8a8-pf PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+        set_target_properties(test-nvfp4-w8a8-pf PROPERTIES CUDA_STANDARD 17)
+        llama_test(test-nvfp4-w8a8-pf LABEL "cuda")
+        set_tests_properties(test-nvfp4-w8a8-pf PROPERTIES SKIP_RETURN_CODE 77)
+        add_test(NAME test-nvfp4-w8a8-pf-legacy COMMAND $<TARGET_FILE:test-nvfp4-w8a8-pf> --expect-disabled)
+        set_tests_properties(test-nvfp4-w8a8-pf-legacy PROPERTIES
+            ENVIRONMENT "LLAMA_DEFAULTS=legacy" SKIP_RETURN_CODE 77 LABELS cuda)
+        add_test(NAME test-nvfp4-w8a8-pf-killswitch COMMAND $<TARGET_FILE:test-nvfp4-w8a8-pf> --expect-disabled)
+        set_tests_properties(test-nvfp4-w8a8-pf-killswitch PROPERTIES
+            ENVIRONMENT "GGML_CUDA_NVFP4_W8A8_PF=0" SKIP_RETURN_CODE 77 LABELS cuda)
+        add_test(NAME test-nvfp4-w8a8-pf-legacy-override COMMAND $<TARGET_FILE:test-nvfp4-w8a8-pf> --expect-enabled)
+        set_tests_properties(test-nvfp4-w8a8-pf-legacy-override PROPERTIES
+            ENVIRONMENT "LLAMA_DEFAULTS=legacy;GGML_CUDA_NVFP4_W8A8_PF=1" SKIP_RETURN_CODE 77 LABELS cuda)
+        add_test(NAME test-nvfp4-w8a8-pf-strips COMMAND $<TARGET_FILE:test-nvfp4-w8a8-pf> --test-strips)
+        set_tests_properties(test-nvfp4-w8a8-pf-strips PROPERTIES
+            ENVIRONMENT "GGML_CUDA_NVFP4_W8A8_PF_STRIP_MB=16" SKIP_RETURN_CODE 77 LABELS cuda)
+    endif()
+
     add_executable(bench-prefill-glue bench-prefill-glue.cu)
     target_link_libraries(bench-prefill-glue PRIVATE ggml-base ggml-cuda)
     target_include_directories(bench-prefill-glue PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
