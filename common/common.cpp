@@ -1952,7 +1952,8 @@ static const common_fit_extra_model * common_fit_build_draft_extra(
 static bool common_fit_off_probe_gpu_resident(
         const common_params & params_in,
         const llama_model_params & mparams_in,
-        const llama_context_params & cparams_in) {
+        const llama_context_params & cparams_in,
+        bool say = true) {
     std::lock_guard<std::recursive_mutex> fit_env_lock(common_fit_env_mutex());
     if (mparams_in.no_alloc || mparams_in.vocab_only ||
             !common_get_env("LLAMA_MOE_ARENA").empty() ||
@@ -2031,11 +2032,56 @@ static bool common_fit_off_probe_gpu_resident(
         !p_probe.moe_cache.fit_selected &&
         common_fit_tbo_count(p_probe.tensor_buft_overrides) == common_fit_tbo_count(params_in.tensor_buft_overrides) &&
         ctx_unreduced;
-    if (fit_ok) {
+    if (fit_ok && say) {
         COM_INF("--fit off: model fits in GPU memory at ctx %u; keeping routed experts on GPU for this load\n",
                 c_probe.n_ctx);
     }
     return fit_ok;
+}
+
+// A separate draft model (--spec-type draft-simple) keeps a cache of its own over the whole context, F16 unless -ctkd / -ctvd
+// say otherwise. When that cache would push weights of the main model into host RAM or cut the context, and a q8_0 one would
+// not, take q8_0 for it. The draft cache never changes what is answered, only how many drafts are kept.
+// On by default; LLAMA_DRAFT_KV_Q8_BEFORE_SPILL=0 or LLAMA_DEFAULTS=legacy turns it off. Qwen3-30B-A3B with a 0.6B draft model, 40,960
+// cells, RTX 3090 300 W: replies +84% behind 3,000 tokens and +68% behind 13,000, the experts of 7 layers stay on the card.
+static void common_draft_kv_q8_before_spill(common_params & params, const llama_model_params & mparams, const llama_context_params & cparams) {
+    const char * env = std::getenv("LLAMA_DRAFT_KV_Q8_BEFORE_SPILL");
+    auto & draft = params.speculative.draft;
+    if (!((env && env[0]) ? std::atoi(env) != 0 : !ggml_defaults_legacy()) || params.model.path.empty() || !params.speculative.has_dft() || params.no_kv_offload ||
+            params.embedding || draft.cache_type_k != GGML_TYPE_COUNT || draft.cache_type_v != GGML_TYPE_COUNT || draft.sj_kvarn) {
+        return;
+    }
+    bool simple = false;
+    for (const auto t : params.speculative.types) {
+        simple = simple || t == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+        if (t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE ||
+                t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+            return;
+        }
+    }
+    if (!simple) {
+        return;
+    }
+    try {
+        const common_params p_dft = common_base_params_to_speculative(params);
+        if (p_dft.cache_type_k != GGML_TYPE_F16 || p_dft.cache_type_v != GGML_TYPE_F16 ||
+                p_dft.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED ||
+                common_fit_off_probe_gpu_resident(params, mparams, cparams, false)) {
+            return;
+        }
+        common_params p_q8 = params;
+        p_q8.speculative.draft.cache_type_k = p_q8.speculative.draft.cache_type_v = GGML_TYPE_Q8_0;
+        if (!common_fit_off_probe_gpu_resident(p_q8, mparams, cparams, false)) {
+            return;
+        }
+    } catch (const std::exception & e) {
+        COM_TRC("q8_0 KV cache of the draft model not tried: %s\n", e.what());
+        return;
+    }
+    draft.cache_type_k     = draft.cache_type_v = GGML_TYPE_Q8_0;
+    draft.cache_type_k_row = true; // not the user's choice
+    COM_INF("%s", "q8_0 KV cache for the draft model: with F16 the main model and its context would not all fit on the GPU "
+            "(-ctkd f16 -ctvd f16 keeps F16)\n");
 }
 
 static bool common_fit_probe_auto_dflash2(
@@ -2633,6 +2679,7 @@ static void common_fit_apply_pass(common_params & params, llama_model_params & m
         }
         COM_TRC("%s", "fitting params to device memory ...\n");
         COM_TRC("%s", "(for bugs during this step try to reproduce them with -fit off, or provide --verbose logs if the bug only occurs with -fit on)\n");
+        common_draft_kv_q8_before_spill(params, mparams, cparams);
         // Snapshot the pre-fit state before any temporary fit mutations so failed-fit rollback is exact.
         const llama_model_params mparams_before = mparams;
         llama_context_params cparams_before = cparams; // n_ubatch: the SWA reserve step below may lower it
