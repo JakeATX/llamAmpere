@@ -127,20 +127,38 @@ static __device__ __forceinline__ void cp_async16(void * dst, const void * src, 
 
 static __device__ __forceinline__ void cp_async16_pol(void * dst, const void * src, bool ok, uint64_t pol) {
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(sa), "l"(src), "r"(ok ? 16 : 0) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
                  :: "r"(sa), "l"(src), "r"(ok ? 16 : 0), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async8_pol(void * dst, const void * src, bool ok, uint64_t pol) {
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :: "r"(sa), "l"(src), "r"(ok ? 8 : 0) : "memory");
+#else
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, %3;\n"
                  :: "r"(sa), "l"(src), "r"(ok ? 8 : 0), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async4_pol(void * dst, const void * src, bool ok, uint64_t pol) {
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                 :: "r"(sa), "l"(src), "r"(ok ? 4 : 0) : "memory");
+#else
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 4, %2, %3;\n"
                  :: "r"(sa), "l"(src), "r"(ok ? 4 : 0), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async4(void * dst, const void * src, bool ok) {

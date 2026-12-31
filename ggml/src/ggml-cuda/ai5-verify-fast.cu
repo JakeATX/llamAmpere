@@ -179,15 +179,29 @@ static __device__ __forceinline__ uint64_t l2_evict_first() {
 
 static __device__ __forceinline__ void cp_async16_ef(void * dst, const void * src, uint64_t pol) {
     const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :: "r"(smem_addr), "l"(src) : "memory");
+#else
     asm volatile(
         "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
         :: "r"(smem_addr), "l"(src), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async16_ef_s(uint32_t smem_addr, const void * src, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile(
+        "cp.async.cg.shared.global [%0], [%1], 16;\n"
+        :: "r"(smem_addr), "l"(src) : "memory");
+#else
     asm volatile(
         "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
         :: "r"(smem_addr), "l"(src), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ uint32_t lds_u32(uint32_t smem_addr) {

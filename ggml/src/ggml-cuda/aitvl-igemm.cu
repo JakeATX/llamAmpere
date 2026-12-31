@@ -90,22 +90,40 @@ static __device__ __forceinline__ void cp_async16(void * dst, const void * src, 
 // 16-byte async global->shared bypassing L1 (.cg == L1::no_allocate) with Ampere L2 eviction policy hint.
 static __device__ __forceinline__ void cp_async16_pol(void * dst, const void * src, bool ok, uint64_t pol) {
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(sa), "l"(src), "r"(ok ? 16 : 0) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
                  :: "r"(sa), "l"(src), "r"(ok ? 16 : 0), "l"(pol) : "memory");
+#endif
 }
 
 // 4B/8B async global->shared (.ca) with L2 cache hint. Note: .ca remains eligible for L1 caching on SM 8.x;
 // the L2::cache_hint policy governs L2 eviction priority only.
 static __device__ __forceinline__ void cp_async8_pol(void * dst, const void * src, bool ok, uint64_t pol) {
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n"
+                 :: "r"(sa), "l"(src), "r"(ok ? 8 : 0) : "memory");
+#else
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, %3;\n"
                  :: "r"(sa), "l"(src), "r"(ok ? 8 : 0), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async4_pol(void * dst, const void * src, bool ok, uint64_t pol) {
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(dst);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) pol;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n"
+                 :: "r"(sa), "l"(src), "r"(ok ? 4 : 0) : "memory");
+#else
     asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 4, %2, %3;\n"
                  :: "r"(sa), "l"(src), "r"(ok ? 4 : 0), "l"(pol) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async4(void * dst, const void * src, bool ok) {

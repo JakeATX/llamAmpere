@@ -958,7 +958,20 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         meta.n_layers = (uint32_t) n_layer;
         sum.arch = meta.arch;
     }
-    const bool cal_all_out = opts.cal_all_outputs || amp_model_has_routed_experts(model);
+    const bool has_routed = amp_model_has_routed_experts(model);
+    bool cal_all_out = opts.cal_all_outputs || has_routed;
+    const std::filesystem::path ckpt_dir(opts.out_path + ".layerckpt");
+    const std::filesystem::path manifest_path = ckpt_dir / "manifest.bin";
+    bool prev_stream_all_out = false;
+    bool has_prev_stream_manifest = false;
+    if (opts.ckpt_enable && std::filesystem::exists(manifest_path)) {
+        StreamManifest prev_peek;
+        if (load_stream_manifest(manifest_path, prev_peek, nullptr)) {
+            has_prev_stream_manifest = true;
+            if (prev_peek.cfg.find(";all_outputs=1") != std::string::npos) prev_stream_all_out = true;
+            else if (prev_peek.cfg.find(";all_outputs=0") != std::string::npos) prev_stream_all_out = false;
+        }
+    }
 
     // Find primary GPU device (if not --cpu-only).
     ggml_backend_dev_t gpu_dev = nullptr;
@@ -1011,6 +1024,101 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
     const int32_t model_ctx_train = llama_model_n_ctx_train(model);
     const int32_t raw_short_want  = opts.legacy_mix ? std::max<int32_t>(512, chunk_sz) : std::max<int32_t>(8192, chunk_sz);
     const int32_t short_ctx_cap   = (model_ctx_train > 0) ? std::min<int32_t>(raw_short_want, model_ctx_train) : raw_short_want;
+
+    const double eff_struct_w = std::clamp(opts.structural_token_weight, 1.0, 16.0);
+    const bool weighting_active = (eff_struct_w > 1.0 + 1e-6);
+
+    // Pass 0: Fast 32-token Graph Topology Discovery + MoE crop probe (0 GiB VRAM).
+    // Run BEFORE building `plan` / `corpus_sha` / `cfg_str` so uncropped MoE archs disable cal_all_out cleanly!
+    CalCallbackContext cb_ctx;
+    cb_ctx.n_threads        = n_threads;
+    cb_ctx.weighting_active = weighting_active;
+#ifdef GGML_USE_CUDA
+    AmpCalCudaCtx cuda_ctx;
+    if (!opts.cpu_only && gpu_dev) {
+        std::string cerr;
+        if (cuda_ctx.init(-1, &cerr)) {
+            cb_ctx.use_cuda = true;
+            cb_ctx.cuda_ctx = &cuda_ctx;
+        } else {
+            printf("[llama-amp-cal] WARNING: CUDA SYRK init failed (%s); using CPU FP64 accumulation\n", cerr.c_str());
+        }
+    }
+#endif
+    {
+        llama_context_params dparams = llama_context_default_params();
+        dparams.n_ctx             = 64;
+        dparams.n_batch           = 64;
+        dparams.n_ubatch          = 64;
+        dparams.n_threads         = n_threads;
+        dparams.n_threads_batch   = n_threads;
+        dparams.op_offload        = false;
+        dparams.moe_cache_size    = SIZE_MAX;
+        dparams.cb_eval           = cal_eval_callback;
+        dparams.cb_eval_user_data = &cb_ctx;
+
+        llama_context * lctx_disc = llama_init_from_model(model, dparams);
+        if (!lctx_disc) {
+            llama_model_free(model);
+            sum.error_msg = "llama_init_from_model failed for stream Pass 0 graph discovery";
+            return sum;
+        }
+        common_batch disc_batch(lctx_disc);
+        cb_ctx.phase = CalCallbackContext::PHASE_DISCOVER;
+        cb_ctx.inspector.reset(/*require_weights_buffer=*/true);
+        cb_ctx.inspector.set_allowed_weight_names(model_src.tensor_names);
+        llama_memory_clear(llama_get_memory(lctx_disc), true);
+        disc_batch.clear();
+        const int32_t disc_n = std::min<int32_t>(32, (int32_t) tokens.size());
+        for (int32_t k = 0; k < disc_n; ++k) {
+            disc_batch.add(apply_sink_if_needed(k, tokens[(size_t) k]), k, 0, true);
+        }
+        if (llama_process(lctx_disc, LLAMA_PROCESS_TYPE_DECODE, disc_batch.get()) != 0) {
+            llama_free(lctx_disc);
+            llama_model_free(model);
+            sum.error_msg = "stream Pass 0 graph discovery forward pass failed";
+            return sum;
+        }
+        llama_synchronize(lctx_disc);
+        meta.topology = cb_ctx.inspector.finalize();
+
+        if (has_routed && !opts.cal_all_outputs && has_prev_stream_manifest) {
+            cal_all_out = prev_stream_all_out;
+        } else if (has_routed && !opts.cal_all_outputs && disc_n >= 8) {
+            cb_ctx.probe_moe_min_ntok.clear();
+            cb_ctx.phase = CalCallbackContext::PHASE_PROBE_CROP;
+            llama_memory_clear(llama_get_memory(lctx_disc), true);
+            disc_batch.clear();
+            for (int32_t k = 0; k < disc_n; ++k) {
+                disc_batch.add(apply_sink_if_needed(k, tokens[(size_t) k]), k, 0, /*output=*/(k == 0 || k + 1 == disc_n));
+            }
+            if (llama_process(lctx_disc, LLAMA_PROCESS_TYPE_DECODE, disc_batch.get()) == 0 && !cb_ctx.probe_moe_min_ntok.empty()) {
+                llama_synchronize(lctx_disc);
+                bool all_uncropped = true;
+                int worst_layer = -1;
+                int64_t worst_ntok = disc_n;
+                for (const auto & kv : cb_ctx.probe_moe_min_ntok) {
+                    if (kv.second < disc_n) {
+                        all_uncropped = false;
+                        if (kv.second < worst_ntok || worst_layer < 0) {
+                            worst_layer = kv.first;
+                            worst_ntok  = kv.second;
+                        }
+                    }
+                }
+                if (all_uncropped) {
+                    cal_all_out = false;
+                    printf("[llama-amp-cal] STREAM Pass 0 crop probe: all %zu MoE layer(s) see all %d/%d tokens even with 2 outputs -> disabling cal_all_out (lm_head strided to <=256/ubatch)\n",
+                           cb_ctx.probe_moe_min_ntok.size(), (int) disc_n, (int) disc_n);
+                } else {
+                    printf("[llama-amp-cal] STREAM Pass 0 crop probe: MoE layer blk.%d cropped to %lld/%d tokens -> keeping cal_all_out=1\n",
+                           worst_layer, (long long) worst_ntok, (int) disc_n);
+                }
+            }
+            cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+        }
+        llama_free(lctx_disc);
+    }
 
     const bool want_deep = (!opts.legacy_mix && recipe.frac_deep_100k > 0.0 && opts.n_tokens >= 32768);
     const int32_t deep_ctx_cap = want_deep
@@ -1149,9 +1257,6 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
         corpus_sha = ch.finish();
     }
 
-    const double eff_struct_w = std::clamp(opts.structural_token_weight, 1.0, 16.0);
-    const bool weighting_active = (eff_struct_w > 1.0 + 1e-6);
-
     char cfg_buf[640];
     std::snprintf(cfg_buf, sizeof(cfg_buf),
                   "stream=1;n_tokens=%lld;chunk=%d;legacy_mix=%d;deep_frac=%.17g;deep_ctx=%d;compact=%d;"
@@ -1161,61 +1266,6 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
                   (long long) opts.max_full_k, (long long) opts.moe_small_k_cap, eff_struct_w,
                   (int) cal_all_out, stream_dtype_name(sdtype), (int) opts.cpu_only);
     const std::string cfg_str(cfg_buf);
-
-    // Pass 0: Fast 32-token Graph Topology Discovery (0 GiB VRAM).
-    CalCallbackContext cb_ctx;
-    cb_ctx.n_threads        = n_threads;
-    cb_ctx.weighting_active = weighting_active;
-#ifdef GGML_USE_CUDA
-    AmpCalCudaCtx cuda_ctx;
-    if (!opts.cpu_only && gpu_dev) {
-        std::string cerr;
-        if (cuda_ctx.init(-1, &cerr)) {
-            cb_ctx.use_cuda = true;
-            cb_ctx.cuda_ctx = &cuda_ctx;
-        } else {
-            printf("[llama-amp-cal] WARNING: CUDA SYRK init failed (%s); using CPU FP64 accumulation\n", cerr.c_str());
-        }
-    }
-#endif
-    {
-        llama_context_params dparams = llama_context_default_params();
-        dparams.n_ctx             = 64;
-        dparams.n_batch           = 64;
-        dparams.n_ubatch          = 64;
-        dparams.n_threads         = n_threads;
-        dparams.n_threads_batch   = n_threads;
-        dparams.op_offload        = false;
-        dparams.moe_cache_size    = SIZE_MAX;
-        dparams.cb_eval           = cal_eval_callback;
-        dparams.cb_eval_user_data = &cb_ctx;
-
-        llama_context * lctx_disc = llama_init_from_model(model, dparams);
-        if (!lctx_disc) {
-            llama_model_free(model);
-            sum.error_msg = "llama_init_from_model failed for stream Pass 0 graph discovery";
-            return sum;
-        }
-        common_batch disc_batch(lctx_disc);
-        cb_ctx.phase = CalCallbackContext::PHASE_DISCOVER;
-        cb_ctx.inspector.reset(/*require_weights_buffer=*/true);
-        cb_ctx.inspector.set_allowed_weight_names(model_src.tensor_names);
-        llama_memory_clear(llama_get_memory(lctx_disc), true);
-        disc_batch.clear();
-        const int32_t disc_n = std::min<int32_t>(32, (int32_t) tokens.size());
-        for (int32_t k = 0; k < disc_n; ++k) {
-            disc_batch.add(apply_sink_if_needed(k, tokens[(size_t) k]), k, 0, true);
-        }
-        if (llama_process(lctx_disc, LLAMA_PROCESS_TYPE_DECODE, disc_batch.get()) != 0) {
-            llama_free(lctx_disc);
-            llama_model_free(model);
-            sum.error_msg = "stream Pass 0 graph discovery forward pass failed";
-            return sum;
-        }
-        llama_synchronize(lctx_disc);
-        meta.topology = cb_ctx.inspector.finalize();
-        llama_free(lctx_disc);
-    }
 
     // Plan Hessian group kinds (NO full-model RAM downgrade needed — only 1 layer is live at a time!).
     uint32_t max_gid = 0;
@@ -1306,8 +1356,6 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
 
     // Check / initialize atomic per-layer checkpoint directory.
     const bool ckpt_on = opts.ckpt_enable;
-    const std::filesystem::path ckpt_dir(opts.out_path + ".layerckpt");
-    const std::filesystem::path manifest_path = ckpt_dir / "manifest.bin";
     StreamManifest man;
     man.model_sha  = meta.model_sha256;
     man.model_size = meta.model_file_size;
@@ -1639,6 +1687,53 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             }
         }
         cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+#ifdef GGML_USE_CUDA
+        if (cb_ctx.use_cuda && cb_ctx.cuda_ctx && cb_ctx.cuda_ctx->is_ready()) {
+            bool nonfinite = false;
+            uint64_t gate_nf = 0, diag_bad = 0;
+            if (!cb_ctx.cuda_ctx->flush_gpu_acc(/*release=*/true, &nonfinite, &gate_nf, &diag_bad) || nonfinite) {
+                llama_free(lctx);
+                stager.release();
+                llama_model_free(model);
+                sum.error_msg = nonfinite
+                    ? ("non-finite Hessian value detected on GPU in stream layer " + std::to_string(il))
+                    : ("GPU accumulator flush failed in stream layer " + std::to_string(il));
+                return sum;
+            }
+            if (diag_bad > 0) {
+                fprintf(stderr, "[llama-amp-cal] WARN: skipped %llu non-finite activation row(s) on GPU in stream layer %d\n",
+                        (unsigned long long) diag_bad, (int) il);
+                const uint64_t bad_limit = std::max<uint64_t>(64u, total_toks / 100u);
+                if (diag_bad > bad_limit) {
+                    llama_free(lctx);
+                    stager.release();
+                    llama_model_free(model);
+                    sum.error_msg = "non-finite activation rows on GPU exceeded threshold in stream layer " + std::to_string(il);
+                    return sum;
+                }
+            }
+            for (uint32_t gid : layer_gids[(size_t) il]) {
+                const auto & g = cb_ctx.groups[gid];
+                bool bad = false;
+                for (double dv : g.diag_f64) { if (!std::isfinite(dv)) { bad = true; break; } }
+                if (!bad && !g.shared_triu_f64.empty()) {
+                    size_t pos = 0;
+                    for (int64_t r = 0; r < g.K; ++r) {
+                        if (!std::isfinite(g.shared_triu_f64[pos])) { bad = true; break; }
+                        pos += (size_t) (g.K - r);
+                    }
+                }
+                if (bad) {
+                    llama_free(lctx);
+                    stager.release();
+                    llama_model_free(model);
+                    sum.error_msg = "non-finite Hessian diagonal detected after GPU flush on '" + g.rep_name + "'";
+                    return sum;
+                }
+            }
+            cb_ctx.gpu_acc_dirty_groups = false;
+        }
+#endif
         if (!hstore.flush_write(&err)) {
             llama_free(lctx);
             stager.release();
@@ -1794,6 +1889,27 @@ AmpCalSummary amp_run_streaming_calibration(const AmpCalOptions & opts) {
             cb_ctx.cur_batch_out_sqrt_w = nullptr;
         }
         cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+#ifdef GGML_USE_CUDA
+        if (cb_ctx.use_cuda && cb_ctx.cuda_ctx && cb_ctx.cuda_ctx->is_ready()) {
+            bool nonfinite = false;
+            uint64_t gate_nf = 0, diag_bad = 0;
+            if (!cb_ctx.cuda_ctx->flush_gpu_acc(/*release=*/true, &nonfinite, &gate_nf, &diag_bad) || nonfinite) {
+                hstore.close_files();
+                llama_free(lctx_h);
+                stager.release();
+                llama_model_free(model);
+                sum.error_msg = nonfinite
+                    ? "non-finite Hessian value detected on GPU in stream HEAD pass"
+                    : "GPU accumulator flush failed in stream HEAD pass";
+                return sum;
+            }
+            if (diag_bad > 0) {
+                fprintf(stderr, "[llama-amp-cal] WARN: skipped %llu non-finite dense diag-only row(s) on GPU in stream HEAD pass\n",
+                        (unsigned long long) diag_bad);
+            }
+            cb_ctx.gpu_acc_dirty_groups = false;
+        }
+#endif
         hstore.close_files();
         llama_free(lctx_h);
         if (ckpt_on) {
