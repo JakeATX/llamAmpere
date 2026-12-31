@@ -84,6 +84,8 @@ R"ARCHJSON(
     {"env": "LLAMA_KQ_POSMASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "LLAMA_NK_DEV_MASK", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
     {"env": "LLAMA_P35_RBAN", "value": "1", "why": "bit-identical to the unfused or stock path; matches by graph pattern, type and shape"},
+    {"env": "GGML_CUDA_Q4_FA_FIXUP_FAST", "value": "1", "gate": "LLAMA_BASE_FIXUP", "needs": ["d256"], "why": "split-KV attention fixup, 256-wide heads (fattn-common.cuh); kernel header: matches stock bitwise for finite inputs"},
+    {"env": "LLAMA_G15_VERIFY_MMA", "value": "1", "gate": "LLAMA_BASE_G15_MMA", "why": "few-row K-quant / IQ matmul at 2..16 columns (g15-verify-mma.cuh); NOT bit-identical, over-bar risk"},
     {"env": "GGML_CUDA_AMP_EVICT_FIRST", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
     {"env": "GGML_CUDA_AMP_L2_SWIZZLE", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
     {"env": "GGML_CUDA_AMP_QPTX", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true}
@@ -1317,6 +1319,10 @@ static bool apply_env_entry_skipped(
     }
     if (e.value("q4k_uniform", false) && !q4k_uniform_files(params)) {
         return skip("Q4_K weights not uniform per 256 block (or no Q4_K)");
+    }
+    // a candidate base entry runs only with its own gate on, so it can be tested alone
+    if (const std::string gate = e.value("gate", ""); !gate.empty() && !env_explicitly_on(gate.c_str())) {
+        return skip(("candidate, off without " + gate + "=1").c_str());
     }
     for (const auto & t : e.value("needs", std::vector<std::string>())) {
         if (!header_has_tag(caps, t)) {
