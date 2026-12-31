@@ -5048,7 +5048,9 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
             }
             case GGML_OP_SOFT_MAX: {
                 if ((size_t) idx < imp.used_mask.size()) imp.used_mask[(size_t) idx] |= Impl::CAP_NEED_VAL;
-                if (nd.src[0] && nd.has_val && (int64_t) nd.val_f32.size() == nel) {
+                int64_t yn[4] = {};
+                const auto * yv = imp.get_val(nd.ptr, yn);
+                if (nd.src[0] && yv && (int64_t) yv->size() == nel) {
                     float scale = 1.0f;
                     std::memcpy(&scale, &nd.op_params[0], sizeof(float));
                     if (!std::isfinite(scale)) break;
@@ -5056,7 +5058,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                     const int64_t nr = nel / K;
                     std::vector<float> gx((size_t) nel);
                     for (int64_t r = 0; r < nr; ++r) {
-                        const float * pr = nd.val_f32.data() + (size_t) r * (size_t) K;
+                        const float * pr = yv->data() + (size_t) r * (size_t) K;
                         const float * gr = g_out.data() + (size_t) r * (size_t) K;
                         float *       dx = gx.data() + (size_t) r * (size_t) K;
                         double dot = 0.0;

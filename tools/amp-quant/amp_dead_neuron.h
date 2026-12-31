@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -70,7 +71,7 @@ inline AmpDeadNeuronResult amp_detect_dead_cols(
         return res;
     }
 
-    std::nth_element(positives.begin(), positives.begin() + (ptrdiff_t) (positives.size() / 2), positives.end());
+    std::nth_element(positives.begin(), positives.begin() + (std::ptrdiff_t) (positives.size() / 2), positives.end());
     const double med = positives[positives.size() / 2];
     res.median_live = med;
 
@@ -156,7 +157,7 @@ inline AmpExpertPriorFloorStats amp_apply_expert_prior_floors(
     }
     double med_trace = 1.0;
     if (!pos_traces.empty()) {
-        std::nth_element(pos_traces.begin(), pos_traces.begin() + (ptrdiff_t) (pos_traces.size() / 2), pos_traces.end());
+        std::nth_element(pos_traces.begin(), pos_traces.begin() + (std::ptrdiff_t) (pos_traces.size() / 2), pos_traces.end());
         med_trace = pos_traces[pos_traces.size() / 2];
     }
     st.trace_prior = med_trace;
