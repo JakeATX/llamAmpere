@@ -6706,7 +6706,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-draft-cpu-range-batch", "-Crbd", "--cpu-range-batch-draft"}, "lo-hi",
-        "Ranges of CPUs for affinity. Complements --cpu-mask-draft-batch)",
+        "Ranges of CPUs for affinity. Complements --cpu-mask-batch-draft)",
         [](common_params & params, const std::string & range) {
             params.speculative.draft.cpuparams_batch.mask_valid = true;
             if (!parse_cpu_range(range, params.speculative.draft.cpuparams_batch.cpumask)) {
@@ -6854,7 +6854,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
     add_opt(common_arg(
         {"--spec-draft-n-ubatch"}, "N",
-        string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM; same field as --spec-draft-ubatch (default: %d = auto, 0 = same as --n-ubatch)", params.speculative.draft.n_ubatch),
+        string_format("physical maximum batch size of the draft context, use a smaller value to spare VRAM; same field as --spec-draft-ubatch (default: %d = auto, 0 = same as --ubatch-size)", params.speculative.draft.n_ubatch),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");

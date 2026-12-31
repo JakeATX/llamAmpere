@@ -8084,7 +8084,7 @@ private:
             return "sliding-window attention (LLAMA_CACHE_BORROW_SWA=1 borrows with the window rows of the checkpoint)";
         }
         if (params_base.kv_stream_arena_mib > 0) {
-            return "--kv-stream-arena";
+            return "--kv-stream-arena-mib";
         }
         if (!params_base.slot_ctx.empty()) {
             return "--slot-ctx (per-slot context sizes)";
