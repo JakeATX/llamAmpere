@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -14,8 +16,27 @@ static constexpr int     AMP_CAL_RING_SLOTS         = 4;
 static constexpr size_t  AMP_CAL_GATHER_CHUNK_BYTES = 8u * 1024u * 1024u; // 8 MiB chunk cap for on-device HESSDOWN row gather
 
 // Environment kill-switch helpers (shared by amp_cal_cuda.cu and amp_cal_engine.cpp plan_string).
+#ifdef GGML_USE_CUDA
 bool amp_cal_pedantic_math_env();
 bool amp_cal_host_acc_env();
+#else
+inline bool amp_cal_pedantic_math_env() {
+    const char * pm = std::getenv("AMP_CAL_PEDANTIC_MATH");
+    if (pm && (std::strcmp(pm, "1") == 0 || std::strcmp(pm, "true") == 0)) {
+        return true;
+    }
+    const char * cm = std::getenv("AMP_CAL_CUBLAS_MATH");
+    if (cm && std::strcmp(cm, "pedantic") == 0) {
+        return true;
+    }
+    return false;
+}
+
+inline bool amp_cal_host_acc_env() {
+    const char * e = std::getenv("AMP_CAL_HOST_ACC");
+    return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0);
+}
+#endif
 
 // Pure-CPU exact FP64 upper-triangle SYRK accumulator:
 bool amp_cal_cpu_syrk_upper(
