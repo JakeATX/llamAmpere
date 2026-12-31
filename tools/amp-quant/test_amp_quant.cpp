@@ -6508,7 +6508,7 @@ static void test_v10_sprint1_alloc_corpus_and_kld_cli(const std::string & self_e
         { std::ofstream pf(pfile, std::ios::binary | std::ios::trunc); pf.write(pbody.data(), (std::streamsize) pbody.size()); }
         const std::string h2 = amp::amp_compute_cal_cache_hex(msha, co);
         AMP_CHECK(h1 != h2, "cal cache key invalidates when --probe-file tail mutates at identical size");
-        co.probe_long_frac = 0.25;
+        co.probe_long_frac = 0.5; // not the default (0.25)
         const std::string h3 = amp::amp_compute_cal_cache_hex(msha, co);
         co.probe_long_ctx = 4096;
         AMP_CHECK(h3 != h2 && h3 != amp::amp_compute_cal_cache_hex(msha, co), "long fraction and context affect the probe cache");
