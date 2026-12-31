@@ -3252,6 +3252,15 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
         gguf_kv.emplace(name, value);
     }
 
+    // FITQ blobs cannot be cut into device slices: refuse the splits that would, before any buffer is made
+    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR || split_mode() == LLAMA_SPLIT_MODE_ROW) {
+        for (const auto & [name, weight] : ml.weights_map) {
+            if (ggml_type_is_fitq(weight.tensor->type)) {
+                throw std::runtime_error(std::string(split_mode() == LLAMA_SPLIT_MODE_TENSOR ? "-sm tensor" : "-sm row") +
+                    " is not supported for FITQ models, use -sm layer or one card");
+            }
+        }
+    }
     load_hparams_hadamard(ml);
 
     // get general kv
