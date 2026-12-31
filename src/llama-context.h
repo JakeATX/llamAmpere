@@ -1179,6 +1179,7 @@ private:
         bool                armed      = false;   // inside sched_reserve_boot(): a failed pp reserve may measure and throw
         ggml_backend_dev_t  dev        = nullptr; // the cache's GPU
         double              later_mib  = 0.0;     // drafter + vision projector + KV-tier reserve (allocated after this context)
+        bool                one_keep   = false;   // (ONEKEEP) the cache took room that used to stay free: always retried
     } moe_boot;
     // The scheduler owns expert residency independently of its compute allocator.
     // Reuse it for graph-shape changes while its fixed capacity/configuration fits.

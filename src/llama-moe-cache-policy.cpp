@@ -673,7 +673,8 @@ bool llama_moe_boot_log_arming(const llama_moe_boot_arm_in & a) {
 }
 
 bool llama_moe_boot_armed(const llama_moe_boot_arm_in & a) {
-    return llama_moe_boot_log_arming(a) && !a.ink_stream && !a.ink_loan && !a.elastic_kv && !a.ub_loan && !a.kv_tier &&
+    const bool owned = !a.one_keep && (a.ink_stream || a.ink_loan || a.elastic_kv || a.kv_tier);
+    return llama_moe_boot_log_arming(a) && !owned && !a.ub_loan &&
             !a.phase_arena_exists && !a.phase_arena_configured && !a.moe_peer && !a.compute_peer;
 }
 

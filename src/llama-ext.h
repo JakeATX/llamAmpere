@@ -404,7 +404,7 @@ LLAMA_API void   llama_kv_tier_set_compute(size_t bytes);
 LLAMA_API void   llama_moe_cache_set_auto_keep_free(size_t bytes);
 LLAMA_API size_t llama_moe_cache_get_auto_keep_free(void);
 // (ONEKEEP) --fit-target as the user gave it, in MiB (0 = the default): the expert cache never keeps less than it free
-LLAMA_API void   llama_moe_cache_set_user_target(size_t mib);
+LLAMA_API void   llama_moe_cache_set_keep_target(size_t mib);
 LLAMA_API size_t llama_kv_tier_compute();
 // The fit could not place the whole cache of the asked context beside the layers: --kv-tier auto then moves old cells to
 // host memory, even where its own limit would still call the cache small enough.

@@ -357,6 +357,11 @@ static void test_review_fixes() {
         *f[i] = true;
         CHECK(!llama_moe_boot_armed(b));
     }
+    llama_moe_boot_arm_in o = a; o.one_keep = true; // ONEKEEP: streamer, loan, elastic KV and tiers do not disarm
+    o.ink_stream = o.ink_loan = o.elastic_kv = o.kv_tier = true;
+    CHECK(llama_moe_boot_armed(o));
+    o.compute_peer = true;
+    CHECK(!llama_moe_boot_armed(o));
     llama_moe_boot_arm_in e = a; e.auto_sized = false; CHECK(!llama_moe_boot_armed(e) && !llama_moe_boot_log_arming(e)); // explicit size
 
     // P1 #5: LLAMA_MOE_CACHE_BOOT_RETRY=0: not armed and no log line at all

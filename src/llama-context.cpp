@@ -802,10 +802,10 @@ static int draft_room_env() {
 
 static std::atomic<size_t> g_moe_cache_auto_keep_free{0};
 
-static std::atomic<size_t> g_moe_cache_user_target_mib{0};
+static std::atomic<size_t> g_moe_cache_keep_target_mib{0};
 
-void llama_moe_cache_set_user_target(size_t mib) {
-    g_moe_cache_user_target_mib.store(mib);
+void llama_moe_cache_set_keep_target(size_t mib) {
+    g_moe_cache_keep_target_mib.store(mib);
 }
 
 void llama_moe_cache_set_auto_keep_free(size_t bytes) {
@@ -3261,11 +3261,13 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                         keep_in.total_mib        = res_in.total_mib;
                         keep_in.moe_margin_mib   = moe_margin_mib;
                         keep_in.tier_keep_mib    = tier_keep_mib;
-                        keep_in.user_target_mib  = (double) g_moe_cache_user_target_mib.load();
+                        keep_in.keep_target_mib  = (double) g_moe_cache_keep_target_mib.load();
                         keep_in.n_users          = cparams.n_seq_max;
+                        keep_in.measured_limit   = keep_free_mib > 0.0;
                         keep_in.calibrated_floor = large_graph_floor || sf.on;
                         const double give_back = llama_moe_reserve::one_keep_enabled()
                                 ? llama_moe_reserve::one_keep_give_back_mib(keep_in) : 0.0;
+                        moe_boot.one_keep = give_back > 0.0;
                         eff_reserve = reserve + kv_tier_extra - give_back;
                         want_mib = llama_moe_cache_auto_size_mib(free_mib, reserve - give_back, kv_tier_extra, host_cap_mib);
                         LLAMA_LOG_INFO("%s: MoE cache reserve: margin %.0f, KV tiers %.0f (%.0f of it kept free), given back %.0f, "
@@ -6585,6 +6587,7 @@ void llama_context::sched_reserve_boot() {
     arm.phase_arena_configured = kv_stream_phase_arena.configured;
     arm.moe_peer     = moe_peer != nullptr;     // fork (MOECACHE-FIT): v0.9.3 owners of the scheduler/cache
     arm.compute_peer = compute_peer != nullptr;
+    arm.one_keep     = moe_boot.one_keep; // fork (ONEKEEP): a cache that took the given-back room is always retried
     moe_boot.armed = llama_moe_boot_armed(arm);
     if (llama_moe_boot_log_arming(arm)) { // fork (MOECACHE-FIT): say once whether the boot check covers this cache; =0: no line
         LLAMA_LOG_INFO("%s: [MOEOOM] boot retry %s for the automatic MoE cache (%.0f MiB)%s\n", __func__,
@@ -6624,8 +6627,8 @@ void llama_context::sched_reserve_boot() {
     ops.free_bytes = [this]() { size_t f = 0, t = 0; ggml_backend_dev_memory(moe_boot.dev, &f, &t); return f; };
     ops.rebuild = [this](size_t bytes) {
         // free everything the failed (or too tight) reserve built before the cache goes: the scheduler (graphs, plans,
-        // compute buffers), then the cache, then rebuild. Nothing else holds the cache here (no streamer, no loan, no
-        // peer context yet); sched_reserve() builds a fresh scheduler when `sched` is null.
+        // compute buffers), then the cache, then rebuild. No peer context holds it yet; a streamer and the cache loan
+        // (ONEKEEP) are pointed at the new cache below. sched_reserve() builds a fresh scheduler when `sched` is null.
         synchronize();
         sched.reset();
         for (auto & res : gf_res_prev) { res.reset(); }
@@ -6656,6 +6659,13 @@ void llama_context::sched_reserve_boot() {
         }
         if (moe_dual_pf) {
             moe_dual_pf->set_moe_cache(moe_cache.get());
+        }
+        if (ink_stream && llama_ink_ploan_on()) {
+            ink_stream->set_cache(moe_cache.get());
+        }
+        if (ink_loan) {
+            ink_loan      = moe_cache != nullptr;
+            ink_loan_boot = moe_cache ? moe_cache->size() : 0;
         }
         sched_need_reserve = true; // sched_reserve() cleared it before it failed
         return moe_cache ? moe_cache->allocated_bytes() : (size_t) 0;

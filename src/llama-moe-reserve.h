@@ -124,21 +124,24 @@ static inline output compute(const input & in) {
 // moe_margin (256 + the fit target's extra) free and the KV tiers keep their own band on top of it (their reserve beyond that
 // margin and the trigger hysteresis; the driver's late bytes are real use); on an 8 GB card that is about 1,300 MiB held free
 // while the cache, with 58 MiB, stayed off. On cards up to 16 GB with KV tiers the cache takes what lies above the line:
-// 500 MiB free for one user, 700 for several, and never less than a fit target the user gave + 128 MiB. The estimate of what the context
+// 500 MiB free for one user, 700 for several, and never less than a kept target + 128 MiB: the fit target the user gave, or the
+// automatic floor of a card with a screen. Several users whose compute buffer the fit did not measure (--fit off) keep the old
+// cushion: nothing limits the cache there, and the estimate can be below the measured buffer. The estimate of what the context
 // itself uses (compute, context and batch terms, drafter, KV tier floor) is not touched.
 // LLAMA_MOE_CACHE_ONE_KEEP=0 or LLAMA_DEFAULTS=legacy: off.
 struct one_keep_input {
     double   total_mib        = 0.0;
     double   moe_margin_mib   = 256.0;
     double   tier_keep_mib    = 0.0; // the kept-free part of the KV tiers' reserve; 0 = no tiers
-    double   user_target_mib  = 0.0; // --fit-target as the user gave it; 0 = the default
+    double   keep_target_mib  = 0.0; // --fit-target as given, else the screen floor; 0 = neither
     uint32_t n_users          = 1;
+    bool     measured_limit   = false; // the fit's measured compute buffer caps the cache
     bool     calibrated_floor = false; // large-graph floor, SMALLFIT, several cards: their own measured numbers stay
 };
 
-static inline double one_keep_line_mib(uint32_t n_users, double user_target_mib) {
+static inline double one_keep_line_mib(uint32_t n_users, double keep_target_mib) {
     const double line = n_users > 1 ? 700.0 : 500.0;
-    return user_target_mib > 0.0 ? std::max(line, user_target_mib + 128.0) : line;
+    return keep_target_mib > 0.0 ? std::max(line, keep_target_mib + 128.0) : line;
 }
 
 // MiB the reserve gives back to the expert cache (>= 0)

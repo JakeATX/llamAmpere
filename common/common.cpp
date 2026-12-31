@@ -2742,7 +2742,7 @@ static void common_fit_apply_default_margin(
         return;
     }
     common_fit_detect_floor(params); // also with --fit-target or --fit off: the KV tier reads its answer
-    llama_moe_cache_set_user_target(params.fit_params_target_explicit && !params.fit_params_target.empty()
+    llama_moe_cache_set_keep_target(params.fit_params_target_explicit && !params.fit_params_target.empty()
             ? *std::max_element(params.fit_params_target.begin(), params.fit_params_target.end()) >> 20 : 0);
     size_t keep_bytes = 0;
     if (params.fit_params_target_explicit && !params.fit_params_target.empty()) {
@@ -2756,6 +2756,10 @@ static void common_fit_apply_default_margin(
     } else {
         size_t vram_floor = 0;
         common_fit_detect_targets(params, cparams.n_seq_max, &vram_floor);
+        // fork (ONEKEEP): the floor of a card with a screen counts for the expert cache like a typed target
+        if (vram_floor >= common_fit_vram_floor(true)) {
+            llama_moe_cache_set_keep_target(vram_floor >> 20);
+        }
         keep_bytes = cparams.n_parallel > 1
             ? std::max<size_t>(vram_floor, size_t(1024) << 20)
             : common_fit_vram_margin_auto(vram_floor);
