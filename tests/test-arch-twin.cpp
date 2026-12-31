@@ -1,6 +1,7 @@
 // fork V1-GENERIC: an architecture without a defaults row resolves to the same defaults as the known model with its structure.
 // CPU only: writes small GGUF headers (metadata and tensor names, no model) and compares what the tables resolve.
 #include "arch-defaults.h"
+#include "spec-pipestop.h"
 #include "ggml-defaults.h"
 #include "common.h"
 #include "spec-defaults.h"
@@ -313,6 +314,39 @@ int main() {
             CHECK(!got.count("GGML_CUDA_Q4P_MU") && !got.count("GGML_CUDA_Q4P_MU_LID_FAST") &&
                   !got.count("GGML_CUDA_Q4P_MU_VGRAPH"), "small card: no Q4P_MU");
             common_arch_test_set_gpu_mib(24576);
+            // the drafter's part of the Qwen4 row: only for one in-model next-token layer on an indexer MoE, one slot, 24 GB
+            {
+                const std::set<std::string> draft = { "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_WIN", "LLAMA_MTP_DEVICE_FEEDBACK",
+                        "GGML_CUDA_MTP_DRAFT_FAST", "LLAMA_DRAFT_HEAD_Q4", "LLAMA_UB_SMALL_CARD_CAP" };
+                const std::string drafted = write_header("day0-mtp", { "",
+                        {{"expert_count", 64}, {"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} });
+                common_params q;
+                q.model.path = drafted;
+                q.n_ctx = 114688;
+                CHECK(has(set_of(q), draft, true), "drafter part: set for the shape");
+                CHECK(has(set_of(p), draft, false), "drafter part: no next-token layer");
+                q.n_parallel = 2;
+                CHECK(has(set_of(q), draft, false), "drafter part: one slot only");
+                q.n_parallel = 1;
+                q.n_ctx = 200000;
+                CHECK(!set_of(q).count("LLAMA_UB_SMALL_CARD_CAP"), "ub cap kept above 160K");
+                q.n_ctx = 114688;
+                common_arch_test_set_gpu_mib(8192);
+                CHECK(has(set_of(q), draft, false), "drafter part: not on a small card");
+                common_arch_test_set_gpu_mib(24576);
+                // the draft depth follows the stop the base set, whatever the name; without it the structural depth stays
+                auto depth = [&]() {
+                    common_params_speculative spec;
+                    const auto * row = common_speculative_apply_family_default(spec, "step35", 1);
+                    return row ? spec.draft.n_max : -1;
+                };
+                CHECK(depth() == 3, "depth without the stop");
+                common_arch_base_apply(q, true, true);
+                CHECK(depth() == 7, "depth with the base's stop");
+                clear();
+                common_q4s_pipestop::refresh();
+                std::filesystem::remove(drafted);
+            }
             // tables off: nothing, unless LLAMA_BASE_ALONE=1, which also ignores the row of a known architecture
             const std::string q4 = write_header("qwen4exp", shapes[2]);
             p.model.path = q4;
@@ -323,7 +357,7 @@ int main() {
             CHECK(has(got, any_moe, true) && got.count("GGML_CUDA_Q4P_HC"), "base alone ignores the row");
             common_arch_base_apply(p, true, true);
             CHECK(getenv("GGML_CUDA_Q4P_HC") && getenv("GGML_CUDA_ROUTERGATE"), "base alone applies");
-            CHECK(!getenv("GGML_CUDA_MTP_DRAFT_FAST"), "base alone: no row switch");
+            CHECK(!getenv("GGML_CUDA_Q4F_Q8P_GLU"), "base alone: no row switch");
             clear();
             setenv("LLAMA_BASE_FAST", "1", 1);
             for (const auto & f : { sparse, window, q4 }) { std::filesystem::remove(f); }

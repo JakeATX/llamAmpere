@@ -112,7 +112,22 @@ R"ARCHJSON(
     {"env": "LLAMA_G15_VERIFY_MMA", "value": "1", "gate": "LLAMA_BASE_G15_MMA", "why": "few-row K-quant / IQ matmul at 2..16 columns (g15-verify-mma.cuh); NOT bit-identical, over-bar risk"},
     {"env": "GGML_CUDA_AMP_EVICT_FIRST", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
     {"env": "GGML_CUDA_AMP_L2_SWIZZLE", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
-    {"env": "GGML_CUDA_AMP_QPTX", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true}
+    {"env": "GGML_CUDA_AMP_QPTX", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
+    {"env": "LLAMA_Q4S_PIPESTOP", "value": "0.88", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_Q4S_PIPESTOP_SURV", "value": "0.70", "with": "LLAMA_Q4S_PIPESTOP", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_Q4S_PIPESTOP_NMIN", "value": "1", "with": "LLAMA_Q4S_PIPESTOP", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_Q4S_PIPESTOP_NMAX", "value": "7", "with": "LLAMA_Q4S_PIPESTOP", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_Q4S_WIN", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_TOPK_PLAIN", "value": "0", "with": "LLAMA_Q4S_WIN", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_Q4S_DQ", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_MTP_DEVICE_FEEDBACK", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_MTP_PIPELINE", "value": "0", "with": "LLAMA_MTP_DEVICE_FEEDBACK", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_RTB_GDNSNAP", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_MTP_DRAFT_FAST", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_Q4F_MTP_HC", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_DRAFT_HEAD_Q4", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_DRAFT_HOT_AI", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "max_ctx": 163840}
   ],
 )ARCHJSON",
 R"ARCHJSON(
@@ -1319,6 +1334,7 @@ static bool q4k_uniform_files(const common_params & params) {
 // structure tags of an entry's "needs" / "not" lists, read from the file header
 static bool header_has_tag(const common_runtime_caps & caps, const std::string & tag) {
     if (tag == "moe")          return caps.n_expert > 0;
+    if (tag == "mtp1")         return caps.n_layer_nextn == 1;
     if (tag == "window")       return caps.n_swa > 0;
     if (tag == "recurrent")    return caps.is_recurrent;
     if (tag == "latent")       return caps.is_latent;
@@ -1665,6 +1681,11 @@ void common_arch_base_apply(const common_params & params, bool all_ampere, bool 
     caps.all_cuda = caps.all_sm80_plus = caps.all_ampere = all_ampere;
     caps.all_sm86 = all_ampere && all_sm86;
     apply_base_defaults(params, caps, caps.arch);
+    common_q4s_pipestop::refresh();
+}
+
+bool common_arch_env_by_table(const char * name) {
+    return env_by_table().count(name) != 0 && getenv(name) != nullptr;
 }
 
 void common_arch_defaults_apply(const common_params & params) {

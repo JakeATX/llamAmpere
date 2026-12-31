@@ -143,7 +143,9 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
     const std::string name = llama_arch_byname() ? arch : std::string(); // the by-name depth rules below
 
     int32_t n_max = user_n_max ? spec.draft.n_max : row->n_max;
-    if (!user_n_max && common_q4s_pipestop::cfg().on && (name == "qwen4exp" || name == "qwen35")) {
+    // the confidence stop needs its deeper cap: by name, or because the structural base set the stop for this model's shape
+    if (!user_n_max && common_q4s_pipestop::cfg().on && (name == "qwen4exp" || name == "qwen35" ||
+            (common_arch_base_enabled(arch) && common_arch_env_by_table("LLAMA_Q4S_PIPESTOP")))) {
         n_max = common_q4s_pipestop::cfg().n_max_default;
     }
     if (!user_n_max && llama_arch_byname() && common_spec_row_cost::applies((int) n_nextn)) {
