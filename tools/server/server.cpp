@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <clocale>
 #include <exception>
 #include <mutex>
@@ -43,7 +44,8 @@ static inline void signal_handler(int signal) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
         fprintf(stderr, "Received second interrupt, terminating immediately.\n");
-        exit(1);
+        // no destructors here: the first interrupt is already tearing down and may hold the locks they need
+        std::_Exit(1);
     }
 
     shutdown_handler(signal);
