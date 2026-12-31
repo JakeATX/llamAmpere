@@ -2493,8 +2493,7 @@ static void common_draft_kv_q8_before_spill(common_params & params, const llama_
         COM_TRC("q8_0 KV cache of the draft model not tried: %s\n", e.what());
         return;
     }
-    draft.cache_type_k     = draft.cache_type_v = GGML_TYPE_Q8_0;
-    draft.cache_type_k_row = true; // not the user's choice
+    draft.cache_type_k = draft.cache_type_v = GGML_TYPE_Q8_0;
     COM_INF("%s", "q8_0 KV cache for the draft model: with F16 the main model and its context would not all fit on the GPU "
             "(-ctkd f16 -ctvd f16 keeps F16)\n");
 }
