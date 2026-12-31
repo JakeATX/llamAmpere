@@ -41,6 +41,7 @@ const TierRow k_tiers[] = {
     { "ait2m",    GGML_TYPE_AIT2_U,         GGML_TYPE_AIT2_U2_512,     false, false, 2.07813 },
     { "ait2v",    GGML_TYPE_AIT2V,          GGML_TYPE_AIT2V,           false, false, 2.00240 },
     { "ait175v",  GGML_TYPE_AIT175V,        GGML_TYPE_AIT175V,         false, false, 1.75241 },
+    { "ait1v",    GGML_TYPE_AIT1V,          GGML_TYPE_AIT1V,           false, false, 1.00391 },
 };
 
 } // namespace

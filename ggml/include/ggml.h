@@ -341,6 +341,7 @@ extern "C" {
         GGML_TYPE_AIT25V2 = 141, // 2.502 bpw tail-biting V=2,k=5 IH4_ALT trellis, R=512/256, L=20 (row_size = 5K/16 + 4 B)
         GGML_TYPE_PQ2_0   = 142, // Prism group-128 ternary weights
         GGML_TYPE_PTQ1_0  = 143, // Prism packed group-128 ternary weights
+        GGML_TYPE_AIT1V   = 144, // 1.004 bpw tail-biting V=4,k=4 IH4_ROT_0C trellis, R=512/256, L=18 (row_size = K/8 + 2 B)
         // FP8 E4M3 weights/KV (upstream ggml 68d20b884 uses 43, which is our TURBO2_0 - local ID 60 here;
         // an unstamped upstream F8_E4M3 GGUF has 43 on disk and is read as this type, see gguf.cpp [TYPEMAP])
         GGML_TYPE_F8_E4M3 = 60,

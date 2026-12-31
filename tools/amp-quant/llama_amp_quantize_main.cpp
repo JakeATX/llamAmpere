@@ -413,6 +413,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT2_U2:
             case GGML_TYPE_AIT2_U2_512:  return 0.8700;
             case GGML_TYPE_AIT175V:      return 0.8400;
+            case GGML_TYPE_AIT1V:        return 0.7200;
             default:                     return 0.9000;
         }
     }
@@ -441,6 +442,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIF25_V3_128: return 0.9500;
         case GGML_TYPE_AIT2V:        return 0.9200;
         case GGML_TYPE_AIT175V:      return 0.8900;
+        case GGML_TYPE_AIT1V:        return 0.8200;
         default:                     return 0.9200;
     }
 }
@@ -6410,6 +6412,7 @@ int main(int argc, char ** argv) {
     bool promo_reassembly = false;
     auto is_lt4_promotable_type = [](ggml_type dt) -> bool {
         switch (dt) {
+            case GGML_TYPE_AIT1V:
             case GGML_TYPE_AIT175V:
             case GGML_TYPE_AIT2V:
             case GGML_TYPE_AIT25V:

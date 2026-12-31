@@ -41,6 +41,11 @@
 //     Per 16-row slab: [n_blk * ((R/256)*1280) B SOA-16 words][D_row: 16*f32]
 //     (row_size = (K*5)/16 + 4 B)
 //
+//   GGML_TYPE_AIT1V   (type 144): 1.004 bpw tail-biting V=4,k=4 IH4_ROT_0C trellis (K % 256 == 0, M % 16 == 0)
+//     R = 512 if K % 512 == 0 else 256. L = 18 bits (S = 16,384, 16 branches/step), SOA-16 words, zero LUT, q in [0..60].
+//     Per 16-row slab: [n_blk * ((R/256)*512) B SOA-16 words][D_row: 16*f16]
+//     (row_size = K/8 + 2 B)
+//
 // Every slab size is a multiple of 32 bytes (>= 16 B aligned for uint4 / cp.async.cg).
 // =================================================================================================
 
@@ -134,6 +139,15 @@
 #define AIT25V2_SIG          9.219544f
 #define AIT25V2_DEFAULT_UNIT (1.0f / 9.219544f)
 
+// ---- AIT1V (type 144, V=4, k=4, L=18, S=16384, IH4_ROT_0C [0..60], 0.5 mul/wt, 1.004 bpw) ----
+#define AIT1V_L_BITS         18
+#define AIT1V_MASK           ((1u << AIT1V_L_BITS) - 1u)
+#define AIT1V_K0             0x84C93B9Bu
+#define AIT1V_K1             0xABC250A3u
+#define AIT1V_CENTRE         30.0f
+#define AIT1V_SIG            9.219544f
+#define AIT1V_DEFAULT_UNIT   (1.0f / 9.219544f)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -146,7 +160,8 @@ static inline bool ggml_is_aitvl(enum ggml_type type) {
            type == GGML_TYPE_AIT175V ||
            type == GGML_TYPE_AIT3V2  ||
            type == GGML_TYPE_AIT35V2 ||
-           type == GGML_TYPE_AIT25V2;
+           type == GGML_TYPE_AIT25V2 ||
+           type == GGML_TYPE_AIT1V;
 }
 
 static inline int ggml_aitvl_ring_k(int64_t K) {
@@ -169,6 +184,7 @@ static inline size_t ggml_aitvl_row_size(enum ggml_type type, int64_t K) {
         case GGML_TYPE_AIT3V2:  return (size_t) ((K * 3) / 8) + 2u;
         case GGML_TYPE_AIT35V2: return (size_t) ((K * 7) / 16) + 4u;
         case GGML_TYPE_AIT25V2: return (size_t) ((K * 5) / 16) + 4u;
+        case GGML_TYPE_AIT1V:   return (size_t) (K / 8) + 2u;
         default: return 0;
     }
 }
@@ -349,6 +365,35 @@ static inline void ait25v2_decode_pair_row_c(const uint32_t * rw, int p, int R, 
     ait25v2_decode_state_c(s, q0, q1);
 }
 
+static inline uint32_t ait1v_decode_q4_c(uint32_t st_masked) {
+    const uint32_t a  = (st_masked & AIT1V_MASK) * AIT1V_K0;
+    const uint32_t r  = (a >> 16) | (a << 16);
+    const uint32_t b  = r * AIT1V_K1;
+    const uint32_t qa = a - 15u * ((a >> 4) & 0x0F0F0F0Fu);
+    const uint32_t qb = b - 15u * ((b >> 4) & 0x0F0F0F0Fu);
+    return qa + qb;
+}
+
+static inline uint32_t ait1v_ring_state_soa_c(const uint32_t * bw_soa, int row, int step, int R) {
+    const int n_words = (R == 512) ? 16 : 8;
+    const int wi = step >> 3;
+    const int sh = (step & 7) << 2;
+    const uint32_t lo = bw_soa[wi * AITVL_SLAB_ROWS + row];
+    if (sh <= 12) return (lo >> sh) & AIT1V_MASK;
+    const uint32_t hi = bw_soa[((wi + 1 == n_words) ? 0 : (wi + 1)) * AITVL_SLAB_ROWS + row];
+    return ((lo >> sh) | (hi << (32 - sh))) & AIT1V_MASK;
+}
+
+static inline uint32_t ait1v_ring_state_row_c(const uint32_t * rw, int step, int R) {
+    const int n_words = (R == 512) ? 16 : 8;
+    const int wi = step >> 3;
+    const int sh = (step & 7) << 2;
+    const uint32_t lo = rw[wi];
+    if (sh <= 12) return (lo >> sh) & AIT1V_MASK;
+    const uint32_t hi = rw[(wi + 1 == n_words) ? 0 : (wi + 1)];
+    return ((lo >> sh) | (hi << (32 - sh))) & AIT1V_MASK;
+}
+
 // ---- Validation & Dequantization ----
 
 GGML_API bool ggml_aitvl_validate_data(enum ggml_type type, const void * data, size_t nbytes, int64_t K);
@@ -368,6 +413,7 @@ GGML_API size_t quantize_ait175v(const float * src, void * dst, int64_t nrows, i
 GGML_API size_t quantize_ait3v2 (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 GGML_API size_t quantize_ait35v2(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 GGML_API size_t quantize_ait25v2(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+GGML_API size_t quantize_ait1v  (const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 
 // Helper used by CUDA/CPU encoders to quantize a single rotated row with fast greedy/beam search.
 GGML_API bool ggml_ait2v_encode_row_rotated_cpu(
@@ -399,6 +445,10 @@ GGML_API bool ggml_ait35v2_encode_ring_rotated_cpu(
         uint32_t * out_w_row, float * out_q);
 
 GGML_API bool ggml_ait25v2_encode_ring_rotated_cpu(
+        const float * x_rot, int R, const float * col_w, float d_f32,
+        uint32_t * out_w_row, float * out_q);
+
+GGML_API bool ggml_ait1v_encode_ring_rotated_cpu(
         const float * x_rot, int R, const float * col_w, float d_f32,
         uint32_t * out_w_row, float * out_q);
 
