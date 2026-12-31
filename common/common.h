@@ -1591,7 +1591,9 @@ struct common_layer_split_plan {
 common_layer_split_plan common_balance_dense_layer_split(
         const std::vector<uint64_t> & layer_bytes,
         uint64_t                      output_bytes,
-        const std::vector<uint64_t> & gpu_free_bytes);
+        const std::vector<uint64_t> & gpu_free_bytes,
+        const std::vector<uint64_t> * gpu_target_bytes = nullptr,
+        const std::vector<float>    * baseline_split   = nullptr);
 
 // The steps tried after the draft-window ladder when a defaulted drafter does not fit, in order.
 enum common_fit_drafter_rung {

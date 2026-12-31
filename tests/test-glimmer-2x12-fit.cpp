@@ -12,6 +12,7 @@ int main() { return 0; } // calls internals that the DLLs do not export
 #include "gguf.h"
 #include "log.h"
 #include "spec-defaults.h"
+#include "speculative.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -259,8 +260,8 @@ static void write_dflash_mock_gguf(const std::string & path) {
         ggml_set_name(x, name.c_str());
         gguf_add_tensor(g.get(), x);
     };
-    add2("dflash.fc.weight", GGML_TYPE_Q4_K, 5 * 6656, 6656);
-    add1("dflash.hidden_norm.weight", GGML_TYPE_F32, 6656);
+    add2("fc.weight", GGML_TYPE_Q4_K, 5 * 6656, 6656);
+    add1("enc.output_norm.weight", GGML_TYPE_F32, 6656);
     add1("output_norm.weight", GGML_TYPE_F32, 6656);
     for (int i = 0; i < 5; ++i) {
         const std::string p = "blk." + std::to_string(i) + ".";
@@ -373,6 +374,54 @@ static int test_balance_dense_layer_split_unit() {
         std::vector<uint64_t> lb(32, 200 * MiB);
         const auto plan = common_balance_dense_layer_split(lb, 150 * MiB, { 12288 * MiB, 12288 * MiB });
         CHECK(!plan.improved);
+    }
+
+    // Tied embeddings (Review B #3): 62 layers x 250 MiB, tied head 1,430 MiB on last GPU, 2x11,412 MiB
+    // Default 32/30 leaves 2,482 MiB on GPU1; exact DP picks 34/28 (+430 MiB headroom).
+    {
+        std::vector<uint64_t> lb(62, 250 * MiB);
+        const auto plan = common_balance_dense_layer_split(lb, 1430 * MiB, { 11412 * MiB, 11412 * MiB });
+        CHECK(plan.improved);
+        CHECK(plan.slots_per_gpu[0] == 34);
+        CHECK(plan.slots_per_gpu[1] == 29); // 28 layers + tied output
+        CHECK(plan.balanced_min_free > plan.default_min_free + (int64_t)(400 * MiB));
+    }
+
+    // Per-card fit targets / vision projector margin (Review B #2):
+    // 2x11,412 MiB free, GPU0 reserves 2,500 MiB (500 margin + 2,000 vision projector), GPU1 reserves 500 MiB.
+    // GPU0 effective budget (8,912) < GPU1 (9,549 after 1,363 MiB output head), so balancer shifts layers to GPU1.
+    {
+        std::vector<uint64_t> lb(52, 260 * MiB);
+        const std::vector<uint64_t> gfree = { 11412 * MiB, 11412 * MiB };
+        const std::vector<uint64_t> gtgt  = { 2500 * MiB, 500 * MiB };
+        const auto plan = common_balance_dense_layer_split(lb, 1363 * MiB, gfree, &gtgt, nullptr);
+        CHECK(plan.improved);
+        const int64_t rem0 = (int64_t) gfree[0] - (int64_t) plan.est_bytes_per_gpu[0];
+        const int64_t rem1 = (int64_t) gfree[1] - (int64_t) plan.est_bytes_per_gpu[1];
+        CHECK(rem0 >= (int64_t) gtgt[0]);
+        CHECK(rem1 >= (int64_t) gtgt[1]);
+        CHECK(plan.slots_per_gpu[0] < 26); // fewer layers on projector card
+    }
+
+    // Baseline split comparison (Review B #2): when fit already passed [28/25], balancer must NOT claim improvement.
+    {
+        std::vector<uint64_t> lb(52, 260 * MiB + 2 * MiB);
+        for (size_t i = 3; i < 52; i += 4) {
+            lb[i] = 260 * MiB + 277 * MiB;
+        }
+        const std::vector<float> fit_base = { 28.0f, 25.0f };
+        const auto plan = common_balance_dense_layer_split(lb, 1363 * MiB, { 11412 * MiB, 11412 * MiB }, nullptr, &fit_base);
+        CHECK(!plan.improved);
+    }
+
+    // Unequal cards (12+24 GB, Review B #7): places substantially more layers on the 24 GB card.
+    {
+        std::vector<uint64_t> lb(52, 300 * MiB);
+        const std::vector<uint64_t> gfree = { 11412 * MiB, 23552 * MiB };
+        const std::vector<uint64_t> gtgt  = { 500 * MiB, 500 * MiB };
+        const auto plan = common_balance_dense_layer_split(lb, 1400 * MiB, gfree, &gtgt, nullptr);
+        CHECK(plan.slots_per_gpu[0] < plan.slots_per_gpu[1]);
+        CHECK(plan.slots_per_gpu[0] + plan.slots_per_gpu[1] == 53);
     }
 
     printf("ok   test_balance_dense_layer_split_unit\n");
@@ -547,7 +596,7 @@ int main() {
 
     // 4. 2x12 GB, 522K q8_0 + DFlash 2 drafter: ub=2048, 0 CPU layers (no 1.58 GiB DFlash logit over-reservation)
     failed += run_forked_case("2x12 522K q8_0 srv+DF2", 2, 12288, 11412, 1,
-        { "-m", mpath, "-md", dpath, "-c", "534528", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
+        { "-m", mpath, "-md", dpath, "--spec-type", "draft-dflash", "-c", "534528", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
         {},
         [](const fit_check_result & r) {
             return r.n_ctx >= 534528 && r.n_ubatch == 2048 && r.cpu_layers == 0 &&
@@ -556,7 +605,7 @@ int main() {
 
     // 5. 2x12 GB, 522K SJ-KVaRN 4/4 + DFlash 2 drafter: ub=2048, 0 CPU layers (no F16 KV spill)
     failed += run_forked_case("2x12 522K sj44 srv+DF2", 2, 12288, 11412, 1,
-        { "-m", mpath, "-md", dpath, "-c", "534528", "-np", "1" },
+        { "-m", mpath, "-md", dpath, "--spec-type", "draft-dflash", "-c", "534528", "-np", "1" },
         {},
         [](const fit_check_result & r) {
             return r.n_ctx >= 534528 && r.n_ubatch == 2048 && r.cpu_layers == 0 &&
@@ -605,6 +654,77 @@ int main() {
         [](const fit_check_result & r) {
             return r.n_ubatch == 2048 && r.cpu_layers == 0 &&
                    r.gpu_layers[0] == 27 && r.gpu_layers[1] == 25;
+        });
+
+    // 10. Multi-GPU ub kill switch LLAMA_MGPU_UB_AUTO=0 keeps ub=512
+    failed += run_forked_case("2x12 LLAMA_MGPU_UB_AUTO=0", 2, 12288, 11412, 1,
+        { "-m", mpath, "-c", "131072", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
+        { { "LLAMA_MGPU_UB_AUTO", "0" } },
+        [](const fit_check_result & r) {
+            return r.n_ubatch == 512;
+        });
+
+    // 11. LLAMA_DEFAULTS=legacy disables multi-GPU ub bump AND balancer
+    failed += run_forked_case("2x12 LLAMA_DEFAULTS=legacy", 2, 12288, 11412, 1,
+        { "-m", mpath, "-c", "534528", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
+        { { "LLAMA_DEFAULTS", "legacy" } },
+        [](const fit_check_result & r) {
+            return r.n_ubatch == 512 && r.gpu_layers[0] == 27 && r.gpu_layers[1] == 25;
+        });
+
+    // 12. --fit off disables multi-GPU auto ub bump (keeps ub=512) and skips unchecked balancer (default 27/25 split)
+    failed += run_forked_case("2x12 --fit off keeps ub=512", 2, 12288, 11412, 1,
+        { "-m", mpath, "-fit", "off", "-c", "16384", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "1" },
+        {},
+        [](const fit_check_result & r) {
+            return r.n_ubatch == 512 && r.gpu_layers[0] == 27 && r.gpu_layers[1] == 25;
+        });
+
+    // 13. Multi-user -np 2 on 2x12 GB fits cleanly with balanced split
+    failed += run_forked_case("2x12 262K q8_0 -np 2", 2, 12288, 11412, 2,
+        { "-m", mpath, "-c", "262144", "-ctk", "q8_0", "-ctv", "q8_0", "-np", "2" },
+        {},
+        [](const fit_check_result & r) {
+            return r.n_ctx >= 262144 && r.cpu_layers == 0 &&
+                   r.gpu_total_mib[0] < 11412.0 && r.gpu_total_mib[1] < 11412.0;
+        });
+
+    // 14. DSpark (arch "dflash", type draft-dspark) on 1x12 GB must NOT shrink draft ubatch to 64
+    {
+        common_params p_ds;
+        p_ds.model.path = mpath;
+        p_ds.speculative.draft.mparams.path = dpath;
+        p_ds.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+        p_ds.speculative.draft.n_ubatch = -1;
+        p_ds.n_batch = 512;
+        p_ds.n_ubatch = 512;
+        p_ds.n_parallel = 1;
+        p_ds.card_preset = "12dense";
+        const common_params p_dft = common_base_params_to_speculative(p_ds);
+        if (p_dft.n_ubatch == 64) {
+            fprintf(stderr, "FAIL DSpark 1x12: n_ubatch must not be cut to 64\n");
+            failed++;
+        } else {
+            printf("ok   DSpark 1x12 keeps n_ubatch=%d\n", p_dft.n_ubatch);
+        }
+    }
+
+    // 15. Omitted -c (n_ctx == 0) where full training context does not fit on 2x12 GB:
+    // verify SWA ctx guard keeps auto-ub from silently shrinking ctx below the ub=512 baseline.
+    uint32_t no_c_ctx_512 = 0;
+    failed += run_forked_case("2x12 no -c f16 ub=512 ref", 2, 12288, 11412, 1,
+        { "-m", mpath, "-ctk", "f16", "-ctv", "f16", "-np", "1" },
+        { { "LLAMA_MGPU_UB_AUTO", "0" } },
+        [&](const fit_check_result & r) {
+            no_c_ctx_512 = r.n_ctx;
+            return r.n_ctx > 0 && r.n_ubatch == 512 && r.cpu_layers == 0;
+        });
+    failed += run_forked_case("2x12 no -c f16 SWA guard", 2, 12288, 11412, 1,
+        { "-m", mpath, "-ctk", "f16", "-ctv", "f16", "-np", "1" },
+        {},
+        [&](const fit_check_result & r) {
+            return r.n_ctx >= no_c_ctx_512 && r.cpu_layers == 0 &&
+                   r.gpu_total_mib[0] < 11412.0 && r.gpu_total_mib[1] < 11412.0;
         });
 
     std::filesystem::remove_all(dir);
