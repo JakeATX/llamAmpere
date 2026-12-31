@@ -73,6 +73,9 @@ std::vector<ggml_tensor *> ink_host_layer_experts_impl(const llama_layer & layer
     }
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
         if (t != nullptr) {
+            if (ggml_type_is_fitq(t->type)) { // FITQ experts are not streamed or pinned, see llama-moe-cache.cpp
+                return {};
+            }
             res.push_back(t);
         }
     }

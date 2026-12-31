@@ -69,6 +69,16 @@ size_t dtype_size(const std::string & t) {
     fail("unknown dtype " + t);
 }
 
+// the records are copied and written out again recursively, so deeply nested input must not get in
+template <typename It> json parse_bounded(It first, It last) {
+    return json::parse(first, last, [](int depth, json::parse_event_t, json &) {
+        if (depth > 32) {
+            fail("JSON is nested too deeply");
+        }
+        return true;
+    });
+}
+
 bool pow2(int64_t x) {
     return x > 0 && (x & (x - 1)) == 0;
 }
@@ -83,7 +93,7 @@ void llama_fitq_reader::open(const std::string & path) {
     }
     const auto raw_bytes = read_at(dir + "/fitq_manifest.json", 0, n);
     const std::string raw(raw_bytes.begin(), raw_bytes.end());
-    manifest = json::parse(raw);
+    manifest = parse_bounded(raw.begin(), raw.end());
 
     if (manifest.value("format", "") != "FITQ") {
         fail("fitq_manifest.json is not a FITQ manifest");
@@ -191,7 +201,7 @@ void llama_fitq_reader::open(const std::string & path) {
             fail(file + ": bad safetensors header");
         }
         const auto h = read_at(p, 8, len);
-        const json header = json::parse(h.begin(), h.end());
+        const json header = parse_bounded(h.begin(), h.end());
         std::map<std::string, llama_fitq_part> parts;
         for (const auto & item : header.items()) {
             if (item.key() == "__metadata__") {
@@ -308,9 +318,12 @@ record_info read_info(const llama_fitq_reader & reader, const std::string & name
 }
 
 size_t record_bytes(const record_info & i, const std::string & name, int a8_block) {
+    if (i.rot_out == 2 || i.rot_out == 4 || i.rot_out == 8) {
+        fail(name + ": output rotation of size " + std::to_string(i.rot_out) + " is not supported (1 and 16 or more are)");
+    }
     const size_t size = ggml_fitq_record_init(nullptr, i.k, i.code, i.N, i.K, i.unit, i.rot_in, i.rot_out, a8_block);
     if (!size) {
-        fail(name + ": unsupported shape, rotation or code");
+        fail(name + ": unsupported shape, rotation or code, or a record of 4 GiB or more");
     }
     return size;
 }
@@ -325,6 +338,16 @@ size_t llama_fitq_reader::blob_bytes(const std::string & name, uint32_t n_rows) 
     record_info info = read_info(*this, name);
     info.N = n_rows;
     return ggml_fitq_table_bytes(1) + record_bytes(info, name, a8_block);
+}
+
+// every blob built here passes the same check before it can reach a tensor
+static void check_blob(const std::vector<uint8_t> & blob, const std::string & what) {
+    const uint32_t n = ggml_fitq_n_records(blob.data());
+    const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+    const bool rows = h->kind == GGML_FITQ_PACKEDROW || h->kind == GGML_FITQ_INT8ROW;
+    if (const char * why = ggml_fitq_check(blob.data(), blob.size(), h->K, h->N, n, rows)) {
+        fail(what + ": " + why);
+    }
 }
 
 std::vector<uint8_t> llama_fitq_reader::select(const std::vector<uint8_t> & blob,
@@ -409,6 +432,7 @@ std::vector<uint8_t> llama_fitq_reader::select(const std::vector<uint8_t> & blob
     if (h.rot_out > 1) {
         move_bits(h.off_out_signs, d.off_out_signs, N, row);
     }
+    check_blob(out, "select");
     return out;
 }
 
@@ -497,6 +521,7 @@ std::vector<uint8_t> llama_fitq_reader::blob(const std::string & name) const {
             }
         }
     }
+    check_blob(out, name);
     return out;
 }
 
@@ -518,6 +543,7 @@ std::vector<uint8_t> llama_fitq_reader::join(const std::vector<std::vector<uint8
         std::memcpy(out.data() + at, blobs[i].data() + head, blobs[i].size() - head);
         at += blobs[i].size() - head;
     }
+    check_blob(out, "join");
     return out;
 }
 

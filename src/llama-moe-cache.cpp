@@ -48,6 +48,21 @@
 
 namespace {
 
+// A FITQ blob holds one record per expert, each with its own code, at offsets from a table at the start of the blob: nb[2] is
+// not an expert's size and a bank made from the tensor's shape is not large enough. Neither the cache nor the streamer takes them.
+// A real FITQ expert cache would need per-expert record sizes, slots sized for the largest record, a table in the bank
+// that is rewritten when residency changes, and kernels that accept records of different codes placed in any order.
+static bool llama_moe_cache_decline_fitq(const ggml_tensor * t) {
+    if (!ggml_type_is_fitq(t->type)) {
+        return false;
+    }
+    static std::once_flag logged;
+    std::call_once(logged, []() {
+        LLAMA_LOG_INFO("llama_moe_cache: FITQ expert tensors are not cached or streamed; experts kept in host memory run on the CPU\n");
+    });
+    return true;
+}
+
 // gate, up, down or gate_up, down (for B2 / N-bucket split layers, each bucket b in [0, bucket_count())
 // is resolved independently so models with multiple buckets on host cache all of them).
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts_bucket(const llama_layer & layer, int bucket_idx) {
@@ -59,7 +74,7 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts_bucket(const lla
         for (ggml_tensor * t : { layer.bucket_gate_up(bucket_idx), layer.bucket_gate(bucket_idx),
                                  layer.bucket_up(bucket_idx), layer.bucket_down(bucket_idx) }) {
             if (t != nullptr) {
-                if (ggml_type_is_exl3_nt(t->type)) {
+                if (ggml_type_is_exl3_nt(t->type) || llama_moe_cache_decline_fitq(t)) {
                     return {};
                 }
                 res.push_back(t);
@@ -72,7 +87,7 @@ static std::vector<ggml_tensor *> llama_moe_cache_layer_experts_bucket(const lla
     }
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
         if (t != nullptr) {
-            if (ggml_type_is_exl3_nt(t->type)) {
+            if (ggml_type_is_exl3_nt(t->type) || llama_moe_cache_decline_fitq(t)) {
                 return {};
             }
             res.push_back(t);

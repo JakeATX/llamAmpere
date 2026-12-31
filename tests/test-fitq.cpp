@@ -142,7 +142,7 @@ static void check_folder(const std::string & dir, const json & want) {
             const auto blob = r.blob(name);
             check_select(blob, name);
             const auto shape = rec.at("shape").get<std::vector<uint32_t>>();
-            check(ggml_fitq_check(blob.data(), blob.size(), shape[1], shape[0], 1) == nullptr, id + " blob check");
+            check(ggml_fitq_check(blob.data(), blob.size(), shape[1], shape[0], 1, kind == "packedrow" || kind == "int8row") == nullptr, id + " blob check");
             const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
             std::vector<float> w((size_t) h->N*h->K);
             if (kind == "packedrow" || kind == "int8row") {
@@ -247,6 +247,122 @@ static void check_control(const std::string & dir, const std::string & tmp) {
     fs::remove_all(tmp);
 }
 
+static bool open_throws(const std::string & dir) {
+    try {
+        llama_fitq_reader r;
+        r.open(dir);
+    } catch (const std::exception &) {
+        return true;
+    }
+    return false;
+}
+
+// damaged files and damaged blobs must all be refused
+static void check_damage(const std::string & dir, const std::string & tmp) {
+    namespace fs = std::filesystem;
+    auto fresh = [&]() {
+        fs::remove_all(tmp);
+        fs::copy(dir, tmp, fs::copy_options::recursive);
+    };
+    fresh();
+    llama_fitq_reader r;
+    r.open(tmp);
+    std::string name;
+    for (const auto & item : r.tensors().items()) {
+        if (item.value().at("kind") == "packed") {
+            name = item.key();
+            break;
+        }
+    }
+    const auto good  = r.blob(name);
+    const auto shard = r.shard_files.at(r.record(name).at("shard").get<size_t>());
+    const auto shape = r.record(name).at("shape").get<std::vector<uint32_t>>();
+    const uint32_t N = shape[0], K = shape[1];
+
+    fs::resize_file(shard, fs::file_size(shard) - 1);
+    check(open_throws(tmp), "damage: truncated file is accepted");
+
+    // the last data offset of the header made larger than the file, without changing any length
+    fresh();
+    {
+        std::fstream f(shard, std::ios::binary | std::ios::in | std::ios::out);
+        uint64_t len = 0;
+        f.read((char *) &len, 8);
+        std::string h(len, ' ');
+        f.read(&h[0], (std::streamsize) len);
+        const size_t end = h.find(']', h.rfind("\"data_offsets\""));
+        for (size_t i = end; i-- > 0 && h[i] >= '0' && h[i] <= '9';) {
+            h[i] = '9';
+        }
+        f.seekp(8);
+        f.write(h.data(), (std::streamsize) len);
+    }
+    check(open_throws(tmp), "damage: data offsets past the end are accepted");
+    fresh();
+    {
+        std::ofstream f(tmp + "/fitq_manifest.json", std::ios::binary | std::ios::trunc);
+        f << "{\"a\":" << std::string(100000, '[') << std::string(100000, ']') << "}";
+    }
+    check(open_throws(tmp), "damage: deeply nested manifest is accepted");
+    fs::remove_all(tmp);
+
+    const size_t table = ggml_fitq_table_bytes(1);
+    auto refused = [&](const std::vector<uint8_t> & b, uint32_t k, uint32_t n, uint32_t n_exp) {
+        return ggml_fitq_check(b.data(), b.size(), k, n, n_exp, 0) != nullptr;
+    };
+    check(!refused(good, K, N, 1), "damage: the undamaged blob is refused");
+    auto with_hdr = [&](void (* edit)(ggml_fitq_hdr &)) {
+        auto b = good;
+        ggml_fitq_hdr h;
+        memcpy(&h, b.data() + table, sizeof(h));
+        edit(h);
+        memcpy(b.data() + table, &h, sizeof(h));
+        return b;
+    };
+
+    auto b = good;
+    ggml_fitq_table_set(b.data(), 0, 0x7fffffff0000ull);
+    check(refused(b, K, N, 1), "damage: record offset past the end");
+    ggml_fitq_table_set(b.data(), 0, 0);
+    check(refused(b, K, N, 1), "damage: record offset inside the table");
+    check(refused(good, K, N, 2) && refused(good, K, N, 0), "damage: wrong record count");
+    b = good;
+    ((ggml_fitq_table *) b.data())->n_records = 0x40000000u;
+    check(refused(b, K, N, 0x40000000u), "damage: huge record count");
+    b = good;
+    b.resize(b.size() - GGML_FITQ_ALIGN);
+    check(refused(b, K, N, 1), "damage: short blob");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.code = 200; }), K, N, 1), "damage: unknown code");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.off_streams = 0xFFFFFF00u; }), K, N, 1), "damage: stream offset");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.off_srow += 256; }), K, N, 1), "damage: s_row offset");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.off_sign_in = 0xFFFFFF00u; }), K, N, 1), "damage: sign offset");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.W = 1000000; }), K, N, 1), "damage: words per tile");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.bytes = 0xFFFFFF00u; }), K, N, 1), "damage: record size");
+    check(refused(with_hdr([](ggml_fitq_hdr & h) { h.K = h.N = 0x7FFFFFF0u; }), 0x7FFFFFF0u, 0x7FFFFFF0u, 1), "damage: overflowing sizes");
+    check(ggml_fitq_record_init(nullptr, GGML_FITQ_PLAIN8, -1, 0xFFFFFFF0u, 0xFFFFFFF0u, 1.0f, 1, 1, 128) == 0 &&
+          ggml_fitq_record_init(nullptr, GGML_FITQ_PACKED, 0, 0x7FFFFFF0u, 0x7FFFFFF0u, 1.0f, 1, 1, 128) == 0,
+          "damage: overflowing shape has a size");
+    for (int rot : { 2, 4, 8 }) {
+        const size_t size = ggml_fitq_record_init(nullptr, GGML_FITQ_PACKED, 0, 32, 32, 1.0f, 1, rot, 128);
+        std::vector<uint8_t> v(table + size);
+        ggml_fitq_table_init(v.data(), 1);
+        ggml_fitq_table_set(v.data(), 0, table);
+        ggml_fitq_record_init(v.data() + table, GGML_FITQ_PACKED, 0, 32, 32, 1.0f, 1, rot, 128);
+        check(size != 0 && refused(v, 32, 32, 1), "damage: output rotation " + std::to_string(rot));
+    }
+    {
+        const auto * h = ggml_fitq_record(good.data(), 0);
+        std::vector<float> x(K, 1.0f), y(N);
+        std::vector<char> work(ggml_fitq_mul_work_size(h, 1));
+        x[0] = NAN;
+        if (h->rot_in > 1) {
+            ggml_fitq_record_mul(h, x.data(), 1, K, y.data(), N, 0, ggml_fitq_mul_blocks(h), work.data());
+            check(std::isnan(y[0]), "damage: a NaN activation is hidden");
+        }
+    }
+    check(ggml_fitq_check(good.data(), good.size(), K, N, 1, 1) != nullptr, "damage: matrix accepted as a row table");
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <vectors_dir>   (skipped)\n", argv[0]);
@@ -260,6 +376,7 @@ int main(int argc, char ** argv) {
         }
         check_e2e(root + "/e2e_256x512");
         check_control(root + "/single", root + "/control_tmp");
+        check_damage(root + "/single", root + "/damage_tmp");
     } catch (const std::exception & ex) {
         printf("FAIL %s\n", ex.what());
         n_fail++;

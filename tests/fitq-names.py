@@ -11,11 +11,29 @@ import glob
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 
 ITEM = {'BF16': 2, 'F16': 2, 'F32': 4, 'I64': 8, 'U8': 1, 'I8': 1, 'F8_E4M3': 1}
+
+
+def resign(meta, manifest):
+    """signature and weights digest of an edited manifest"""
+    logical = {}
+    for name, r in manifest['tensors'].items():
+        r = {k: v for k, v in r.items() if k not in ('parts', 'shard')}
+        if isinstance(r.get('unit'), (int, float)):
+            r['unit'] = struct.pack('>f', r['unit']).hex()
+        logical[name] = r
+    pre = {'tensor_sha256': meta['tensor_sha256'], 'tensors': logical}
+    meta['weights_sha256'] = hashlib.sha256(
+        json.dumps(pre, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
+    meta['signature'] = '0' * 64
+    text = json.dumps(manifest, separators=(',', ':'))
+    return text.replace('"signature":"' + '0' * 64 + '"',
+                        '"signature":"' + hashlib.sha256(text.encode()).hexdigest() + '"')
 
 
 def stand_in(base, out):
@@ -51,14 +69,33 @@ def stand_in(base, out):
             f.write(len(h).to_bytes(8, 'little') + h)
             s['bytes'] = 8 + len(h) + at
             f.truncate(s['bytes'])
-    # the manifest names the stand-in shard sizes, so it is signed again
+    # exact records are verified when the folder is opened: their digests become those of the stand-in zeros
+    for name, r in manifest['tensors'].items():
+        if r['kind'] == 'exact' and 'block_float' not in r and name in meta['tensor_sha256']:
+            size = ITEM[r['dtype']]
+            for d in r['shape']:
+                size *= d
+            meta['tensor_sha256'][name] = hashlib.sha256(bytes(size)).hexdigest()
+    # the manifest names the stand-in shard sizes and digests, so it is signed again
     meta.pop('source_files', None)
-    meta['signature'] = '0' * 64
-    text = json.dumps(manifest, separators=(',', ':'))
-    text = text.replace('"signature":"' + '0' * 64 + '"',
-                        '"signature":"' + hashlib.sha256(text.encode()).hexdigest() + '"')
-    open(out + '/fitq_manifest.json', 'w').write(text)
+    open(out + '/fitq_manifest.json', 'w').write(resign(meta, manifest))
     return config, manifest
+
+
+def flip_norm(model, manifest):
+    """one bit of one exact record changed in its shard; returns the record name"""
+    shards = [s['file'] for s in manifest['meta']['shards']]
+    for name, r in manifest['tensors'].items():
+        if r['kind'] == 'exact' and 'block_float' not in r and name in manifest['meta']['tensor_sha256']:
+            with open(model + '/' + shards[r['shard']], 'r+b') as f:
+                n = int.from_bytes(f.read(8), 'little')
+                at = 8 + n + json.loads(f.read(n))[r['parts']['data']]['data_offsets'][0]
+                f.seek(at)
+                c = f.read(1)[0]
+                f.seek(at)
+                f.write(bytes([c ^ 1]))
+            return name
+    return None
 
 
 def wanted_glimmer(tc):
@@ -183,6 +220,9 @@ def main():
                 for line in wanted:
                     f.write('%s %s %d %d %d\n' % line)
             run = subprocess.run([binary, tmp + '/model', tmp + '/wanted'], capture_output=True, text=True)
+            flipped = flip_norm(tmp + '/model', manifest)
+            bad = subprocess.run([binary, tmp + '/model', tmp + '/wanted'], capture_output=True, text=True)
+        caught = flipped is not None and bad.returncode != 0 and 'digest' in bad.stdout + bad.stderr
         lines = run.stdout.splitlines()
         used = {x[5:] for x in lines if x.startswith('used ')}
         left = [n for n, r in tensors.items()
@@ -193,7 +233,8 @@ def main():
         print('  records %d, unused %d (vision not counted), FITQ tensor bytes %d' % (len(tensors), len(left), nbytes))
         for x in [x for x in lines if x.startswith(('bad ', 'checked '))][-12:] + ['unused ' + n for n in left[:12]]:
             print('  ' + x)
-        if run.returncode or left:
+        print('  control: flipped bit in %s %s' % (flipped, 'refused' if caught else 'ACCEPTED'))
+        if run.returncode or left or not caught:
             print('  FAILED ' + run.stderr.strip()[-600:])
             failed += 1
     print('%d models, %d failed' % (len(found), failed))

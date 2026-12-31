@@ -697,6 +697,12 @@ static bool llama_adapter_selfdraft_stack_enabled() {
 }
 
 static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama_adapter_lora & adapter, const char * path_lora) {
+    // q/k rows are in another order than in the GGUF file, which adapters are made for: the deltas would land on wrong rows
+    if (model.hparams.rope_half_layout) {
+        throw std::runtime_error("LoRA adapters are not supported on the FITQ folder form of this model "
+                                 "(its attention key order differs from the GGUF file the adapter was made for)");
+    }
+
     ggml_context * ctx_init;
     gguf_init_params meta_gguf_params = {
         /* .no_alloc = */ true,

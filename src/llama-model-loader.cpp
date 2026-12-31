@@ -239,7 +239,15 @@ static int32_t llama_gguf_file_type(const gguf_context * ctx) {
 
 // per-file part of the check (tensor types only): Q8_CR tensors of a split model can live in any split
 static void llama_gguf_check_type_ids(const gguf_context * ctx) {
-    llama_model_loader_check_type_ids(llama_gguf_tensor_types(ctx), -1);
+    const auto types = llama_gguf_tensor_types(ctx);
+    // FITQ blobs carry offsets and sizes that only the folder reader builds and checks: never take one from a GGUF file
+    for (const auto & [name, type] : types) {
+        if (ggml_type_is_fitq(type)) {
+            throw std::runtime_error(format("tensor '%s' has GGML type %d (FITQ): FITQ weights are only read from a FITQ 2.0 "
+                                            "safetensors folder, not from a GGUF file", name.c_str(), (int) type));
+        }
+    }
+    llama_model_loader_check_type_ids(types, -1);
 }
 
 // GGUF files that carry FITQ data in private layouts would load as plain integer or unrelated
@@ -2917,7 +2925,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             tensor_source->bind(tn.str());
             size_data  += ggml_nbytes(ret);
             n_bytes    += ggml_nbytes(ret);
-            n_elements += ggml_nelements(ret);
+            // ne[3] of a FITQ blob counts 256-byte units, not weights
+            n_elements += fitq_blob ? ret->ne[0]*ret->ne[1]*ret->ne[2] : ggml_nelements(ret);
             n_created++;
         }
         return ret;

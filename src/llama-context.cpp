@@ -847,6 +847,14 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
         throw std::runtime_error("n_seq_max must be <= " + std::to_string(LLAMA_MAX_SEQ));
     }
+    // Weights loaded with q/k as rotate-half pairs (the FITQ folder of a model whose GGUF files hold them re-ordered): a
+    // sparse-attention map made for the GGUF order would project the wrong dimensions and pick wrong tokens, and nothing
+    // in a map file says which order it was made for
+    if (model.hparams.rope_half_layout && llama_lsa_cfg().mode != llama_lsa_config::OFF && !llama_lsa_cfg().map_path.empty()) {
+        throw std::runtime_error("this model was loaded from its FITQ folder, whose attention key order differs from the GGUF file: "
+                                 "the sparse-attention map (" + llama_lsa_cfg().map_path + ") does not fit it. Turn sparse attention off");
+    }
+
     // [CONVRING2C] the -sm tensor conv ring allocation deps (GGML_META_CONV_RING_DEPS, ggml-backend-meta.cpp) stay on by
     // default only for a single-slot Qwen 3.5 dense context, the measured case (2x RTX 3090: +3.7% at 100K, +4.3% at 32K,
     // same tokens). Multi-slot servers and other models are not gated, so the variable is set to 0 for them here, where
@@ -24903,6 +24911,14 @@ size_t llama_context::state_seq_save_file(llama_seq_id        seq_id,
     return res;
 }
 
+// the model identity written into state files: the key order of the FITQ folder form is part of it
+static std::string state_arch_text(const llama_model & model) {
+    return std::string(llm_arch_name(model.arch)) + (model.hparams.rope_half_layout ? " (FITQ folder key order)" : "");
+}
+
+// sequence states carry no model identity; the folder form puts this word and the identity in front of its own
+static constexpr uint32_t STATE_SEQ_KEY_ORDER_MARK = 0x484B5146; // "FQKH"
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
@@ -24910,7 +24926,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     {
         LLAMA_LOG_DEBUG("%s: - writing model info\n", __func__);
 
-        const std::string arch_str = llm_arch_name(model.arch);
+        const std::string arch_str = state_arch_text(model);
         io.write_string(arch_str);
         // TODO: add more model-specific info which should prevent loading the session file if not identical
     }
@@ -24938,7 +24954,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     {
         LLAMA_LOG_DEBUG("%s: - reading model info\n", __func__);
 
-        const std::string cur_arch_str = llm_arch_name(model.arch);
+        const std::string cur_arch_str = state_arch_text(model);
 
         std::string arch_str;
         io.read_string(arch_str);
@@ -24959,6 +24975,10 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 }
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (model.hparams.rope_half_layout) {
+        io.write(&STATE_SEQ_KEY_ORDER_MARK, sizeof(STATE_SEQ_KEY_ORDER_MARK));
+        io.write_string(state_arch_text(model));
+    }
     if (memory) {
         memory->state_write(io, seq_id, flags);
     }
@@ -24977,6 +24997,18 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
         mtp_hidden.carry_pos[seq_id] = -2;
     }
     mtp_hidden.captured.clear();
+    if (model.hparams.rope_half_layout) {
+        uint32_t mark = 0;
+        std::string text;
+        io.read(&mark, sizeof(mark));
+        if (mark == STATE_SEQ_KEY_ORDER_MARK) {
+            io.read_string(text);
+        }
+        if (text != state_arch_text(model)) {
+            throw std::runtime_error("this sequence state was not made with the FITQ folder form of this model "
+                                     "(another attention key order), it cannot be restored");
+        }
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
     }

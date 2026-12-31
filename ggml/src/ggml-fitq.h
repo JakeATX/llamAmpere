@@ -112,8 +112,8 @@ GGML_FITQ_API void   ggml_fitq_table_init(void * data, uint32_t n_records);     
 GGML_FITQ_API void   ggml_fitq_table_set(void * data, uint32_t i, uint64_t off);
 GGML_FITQ_API uint32_t ggml_fitq_n_records(const void * data);                     // 0 if not a FITQ blob
 GGML_FITQ_API const struct ggml_fitq_hdr * ggml_fitq_record(const void * data, uint32_t i);
-// NULL if the blob is consistent, else a message
-GGML_FITQ_API const char * ggml_fitq_check(const void * data, size_t nbytes, uint32_t K, uint32_t N, uint32_t n_experts);
+// NULL if the blob is consistent, else a message. rows != 0 for a row table (GET_ROWS), 0 for a matrix.
+GGML_FITQ_API const char * ggml_fitq_check(const void * data, size_t nbytes, uint32_t K, uint32_t N, uint32_t n_experts, int rows);
 
 // CPU reference decoder. out: N*K floats row-major.
 // rotated != 0 gives the stored (rotated) matrix, else the matrix in the original basis.
