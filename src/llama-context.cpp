@@ -25000,7 +25000,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     if (model.hparams.rope_half_layout) {
         uint32_t mark = 0;
         std::string text;
-        io.read_to(&mark, sizeof(mark));
+        io.read(&mark, sizeof(mark));
         if (mark == STATE_SEQ_KEY_ORDER_MARK) {
             io.read_string(text);
         }
