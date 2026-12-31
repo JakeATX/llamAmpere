@@ -38,6 +38,8 @@ bool common_arch_defaults_enabled_from(const char * env_val, bool defaults_legac
 std::string common_arch_family_of_header(const struct gguf_context * gguf, const std::string & arch, const std::string * builder = nullptr);
 // the base set (table "base"): applied with LLAMA_BASE_FAST=1 to every architecture without a row, on sm_80..sm_88 CUDA
 bool common_arch_base_enabled(const std::string & arch);
+// true: the variable is set and the table (row or base) set it
+bool common_arch_env_by_table(const char * name);
 // Every base entry for the model of params.model.path on the given card class: blocked = "" when it is set (user env still wins).
 // Entries carry the same conditions rows have (single_slot, single_card, small_skip, kv_sj44, ampere_only, sm86_only, ...) and
 // "needs" / "not" structure tags from the header (moe, window, recurrent, latent, sparse_index, d128, d256).
