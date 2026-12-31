@@ -30705,6 +30705,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     if (!outer_wg_capture) {
         ggml_backend_cuda_upload_flush(backend);  // no-op unless GGML_SCHED_UPLOAD_BATCH=1 staged copies are waiting
+        ggml_cuda_q8p_restore_for_graph(cgraph);  // GGML_CUDA_Q8P: planar weights read by another op go back to blocks
         ggml_cuda_lsa_ahead_graph_begin(*cuda_ctx, cgraph); // GGML_CUDA_LSA_STAGE_AHEAD: none applied across graphs; first layer queued here
         if (ggml_cuda_nvfp4_planar_enabled()) {
             ggml_cuda_nvfp4p_prepare(*cuda_ctx, cgraph);

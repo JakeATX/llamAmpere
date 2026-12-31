@@ -3530,7 +3530,7 @@ static bool llama_outcold_is_prepared(const ggml_tensor * output);
 static void llama_head2_release(const ggml_tensor * output);
 static void llama_hotcold_head_release(const ggml_tensor * output);
 static void llama_outcold_release(const llama_model * model, const ggml_tensor * output);
-static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs);
+static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs, const std::unordered_set<const ggml_tensor *> & not_weights);
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
@@ -5184,7 +5184,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 q8p_ctxs.push_back(ctx.get());
             }
         }
-        llama_q8p_prepare(q8p_ctxs);
+        llama_q8p_prepare(q8p_ctxs, ml.non_matmul_tensors);
     }
 
     return true;
@@ -5509,7 +5509,7 @@ static void llama_outcold_release(const llama_model * model, const ggml_tensor *
 }
 
 // [Q8P] GGML_CUDA_Q8P=1 (default off): lossless in-place load-time repack of eligible Q8_0 matrices into row-local planes.
-static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs) {
+static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs, const std::unordered_set<const ggml_tensor *> & not_weights) {
     using prepare_fn = void (*)(ggml_tensor * const *, size_t);
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
     prepare_fn fn = reg ? (prepare_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q8p_prepare_tensors") : nullptr;
@@ -5519,7 +5519,7 @@ static void llama_q8p_prepare(const std::vector<ggml_context *> & ctxs) {
     std::vector<ggml_tensor *> q8_tensors;
     for (ggml_context * ctx : ctxs) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type == GGML_TYPE_Q8_0) {
+            if (t->type == GGML_TYPE_Q8_0 && !not_weights.count(t)) {
                 q8_tensors.push_back(t);
             }
         }

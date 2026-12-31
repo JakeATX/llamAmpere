@@ -266,6 +266,9 @@ struct llama_model_loader {
 
     std::map<ctx_key, ggml_context_ptr, ctx_key_comparator> ctx_map;
 
+    // tensors the arch table declares for another op than a matmul (lookup tables, biases, scales): read as blocks
+    std::unordered_set<const ggml_tensor *> non_matmul_tensors;
+
     // buffer types of the matmul weights, their scales are placed with them
     std::unordered_map<std::string, ggml_backend_buffer_type_t> matmul_weight_bufts;
 

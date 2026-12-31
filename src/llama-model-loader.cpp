@@ -2993,6 +2993,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     struct ggml_tensor * tensor = ggml_dup_tensor(ctx, &t_meta);
     ggml_set_name(tensor, ggml_get_name(&t_meta));
+    if (const ggml_op read_by = llm_tensor_info_for(tn.tensor).op; read_by != GGML_OP_MUL_MAT && read_by != GGML_OP_MUL_MAT_ID) {
+        non_matmul_tensors.insert(tensor);
+    }
     if (mtp_q4) {
         mtp_q4_tensors.insert(tensor);
     }
