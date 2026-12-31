@@ -224,8 +224,14 @@ static __device__ __forceinline__ uint64_t l2_evict_first() {
 
 static __device__ __forceinline__ void cp_async16_ef(void * smem, const void * gmem, uint64_t policy) {
     const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(dst), "l"(gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(dst), "l"(gmem), "l"(policy) : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void cp_async_commit() {

@@ -26,8 +26,14 @@ static __device__ __forceinline__ uint64_t q8db_ia_evict_policy() {
 static __device__ __forceinline__ void q8db_ia_cp16(void * smem, const void * gmem, const uint64_t policy) {
 #if defined(AMPERE_MMA_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t sa = (uint32_t) __cvta_generic_to_shared(smem);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(sa), "l"(gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(sa), "l"(gmem), "l"(policy) : "memory");
+#endif
 #else
     GGML_UNUSED_VARS(smem, gmem, policy);
 #endif

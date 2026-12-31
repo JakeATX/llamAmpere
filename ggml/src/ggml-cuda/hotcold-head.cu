@@ -258,8 +258,14 @@ static __device__ __forceinline__ uint32_t hc_ld_na_ef_u32(const uint32_t * p, u
 static __device__ __forceinline__ void hc_cp_async16_ef(void * smem, const void * gmem, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const uint32_t dst = (uint32_t) __cvta_generic_to_shared(smem);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+        :: "r"(dst), "l"(gmem) : "memory");
+#else
     asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
         :: "r"(dst), "l"(gmem), "l"(policy) : "memory");
+#endif
 #else
     (void) policy;
     *reinterpret_cast<uint4 *>(smem) = *reinterpret_cast<const uint4 *>(gmem);

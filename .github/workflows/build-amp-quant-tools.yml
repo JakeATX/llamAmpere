@@ -32,11 +32,14 @@ jobs:
   tools-linux:
     name: linux-encoder-tools (GGML_BACKEND_DL=OFF)
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v6
 
       - name: Configure
+        timeout-minutes: 5
         run: |
           cmake -S . -B build-tools \
             -DCMAKE_BUILD_TYPE=Release \
@@ -47,6 +50,7 @@ jobs:
             -DLLAMA_AMP_TRAIN=ON
 
       - name: Build encoder tools & tests
+        timeout-minutes: 30
         run: |
           cmake --build build-tools -j "$(nproc)" --target \
             llama-amp-cal \
@@ -74,6 +78,7 @@ jobs:
             test-amp-multigpu
 
       - name: Check Python encoder & train scripts syntax
+        timeout-minutes: 5
         run: |
           python3 -m py_compile tools/ai4-v3-encode/*.py tools/amp-quant/*.py tools/amp-train/amp_train/*.py
           python3 tools/amp-quant/test_hessdown_splice.py
@@ -81,7 +86,15 @@ jobs:
             python3 tools/amp-quant/test_paired_score.py
           fi
 
+      - name: Run v0.9.6.4 encoder contract tests (fast CPU)
+        timeout-minutes: 5
+        run: |
+          build-tools/bin/test-amp-quant --only-polish-elem --cpu-only
+          ctest --test-dir build-tools --output-on-failure --no-tests=error --timeout 180 \
+            -R "^test-cal-ckpt$"
+
       - name: Run encoder CPU tests
+        timeout-minutes: 120
         run: |
           ctest --test-dir build-tools --output-on-failure --no-tests=error \
             -R "^(test-amp-quant-cpu|test-enc-v2|test-encfix-a|test-encfix-b|test-encfix-c|test-v3-encoder-cpu|test-cal-ckpt|test-dkl-alloc|test-hessdown|test-kld-topk|test-amp-train-cpu|test-amp-multigpu)$"
@@ -89,17 +102,21 @@ jobs:
   tools-linux-cuda:
     name: linux-cuda-encoder-tools (compile-only, sm_86, GGML_BACKEND_DL=OFF)
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     container: nvidia/cuda:12.6.2-devel-ubuntu24.04
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v6
 
       - name: Install build dependencies
+        timeout-minutes: 10
         run: |
           apt-get update -qq
           apt-get install -y --no-install-recommends cmake ninja-build g++ libgomp1 git
 
       - name: Configure (CUDA, sm_86)
+        timeout-minutes: 5
         run: |
           CUDA_STUB="/usr/local/cuda/lib64/stubs/libcuda.so"
           EXE_LINKER_FLAGS=""
@@ -122,6 +139,7 @@ jobs:
             -DLLAMA_AMP_TRAIN=ON
 
       - name: Build CUDA encoder tools
+        timeout-minutes: 45
         run: |
           cmake --build build-tools-cuda -j "$(nproc)" --target \
             llama-amp-cal \
@@ -142,11 +160,14 @@ jobs:
   tools-windows:
     name: windows-msvc-encoder-tools (GGML_BACKEND_DL=OFF)
     runs-on: windows-2022
+    timeout-minutes: 180
     steps:
       - name: Checkout
+        timeout-minutes: 5
         uses: actions/checkout@v6
 
       - name: Configure
+        timeout-minutes: 10
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -159,6 +180,7 @@ jobs:
             -DLLAMA_AMP_TRAIN=ON
 
       - name: Build encoder tools & tests
+        timeout-minutes: 45
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -188,13 +210,23 @@ jobs:
             test-amp-multigpu
 
       - name: Check Python encoder & train scripts syntax
+        timeout-minutes: 5
         shell: cmd
         run: |
           python -c "import glob, py_compile; files = sorted(glob.glob('tools/ai4-v3-encode/*.py') + glob.glob('tools/amp-quant/*.py') + glob.glob('tools/amp-train/amp_train/*.py')); [py_compile.compile(f, doraise=True) for f in files]"
           python tools\amp-quant\test_hessdown_splice.py
           if exist tools\amp-quant\test_paired_score.py python tools\amp-quant\test_paired_score.py
 
+      - name: Run v0.9.6.4 encoder contract tests (fast CPU)
+        timeout-minutes: 5
+        shell: cmd
+        run: |
+          build-tools\bin\test-amp-quant.exe --only-polish-elem --cpu-only
+          ctest --test-dir build-tools --output-on-failure --no-tests=error --timeout 180 ^
+            -R "^test-cal-ckpt$"
+
       - name: Run encoder CPU tests
+        timeout-minutes: 120
         shell: cmd
         run: |
           ctest --test-dir build-tools --output-on-failure --no-tests=error ^

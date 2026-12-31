@@ -17,6 +17,9 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifdef AMP_HAVE_CUSOLVER
+#include <cusolverDn.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +39,17 @@ struct YaqaScratch {
     std::mutex     mu;
     cublasHandle_t handle = nullptr;
     int            device = -1;
+#ifdef AMP_HAVE_CUSOLVER
+    cusolverDnHandle_t cusolver = nullptr;
+    int *          d_chol_info = nullptr;
+    int *          d_chol_nonfin = nullptr;
+    double *       d_chol_A = nullptr;
+    size_t         cap_chol_A = 0;
+    double *       d_chol_P = nullptr;
+    size_t         cap_chol_P = 0;
+    double *       d_chol_work = nullptr;
+    size_t         cap_chol_work = 0;
+#endif
     float *        d_a    = nullptr;
     size_t         cap_a  = 0;
     float *        d_b    = nullptr;
@@ -48,6 +62,10 @@ struct YaqaScratch {
     size_t         cap_aux2 = 0;
     float *        d_aux3 = nullptr;
     size_t         cap_aux3 = 0;
+    float *        d_z_orig = nullptr;
+    size_t         cap_z_orig = 0;
+    float *        d_lm_sg  = nullptr;
+    size_t         cap_lm_sg  = 0;
     uint8_t *      d_wslice = nullptr;
     size_t         cap_wslice = 0;
     std::vector<float> h_xw;
@@ -59,6 +77,19 @@ struct YaqaScratch {
         int64_t    K      = 0;
     };
     std::unordered_map<const void *, CachedFp16Weight> wcache;
+
+    struct CachedF32Matrix {
+        float * d_mat = nullptr;
+        int64_t rows  = 0;
+        int64_t cols  = 0;
+    };
+    std::unordered_map<const void *, CachedF32Matrix> ab_cache;
+
+    struct GpuAccEntry {
+        double * d_acc = nullptr; // [D, D] FP64 upper-triangle accumulator on GPU
+        int64_t  D     = 0;
+    };
+    std::unordered_map<const void *, GpuAccEntry> acc_map;
 
     ~YaqaScratch() {
         // Intentionally do not call cudaFree/cublasDestroy during process-exit static teardown:
@@ -75,7 +106,47 @@ struct YaqaScratch {
             return false;
         }
         device = current;
-        (void) cublasSetMathMode(handle, CUBLAS_PEDANTIC_MATH);
+        const char * ped = std::getenv("AMP_YAQA_PEDANTIC_MATH");
+        const bool use_pedantic = ped && (ped[0] == '1' || ped[0] == 'y' || ped[0] == 'Y');
+        (void) cublasSetMathMode(handle, use_pedantic ? CUBLAS_PEDANTIC_MATH : CUBLAS_TF32_TENSOR_OP_MATH);
+        return true;
+    }
+
+#ifdef AMP_HAVE_CUSOLVER
+    bool ensure_cusolver() {
+        if (cusolver && d_chol_info && d_chol_nonfin) return true;
+        if (!cusolver) {
+            if (cusolverDnCreate(&cusolver) != CUSOLVER_STATUS_SUCCESS) {
+                cusolver = nullptr;
+                return false;
+            }
+        }
+        if (!d_chol_info) {
+            if (cudaMalloc(&d_chol_info, sizeof(int)) != cudaSuccess) {
+                d_chol_info = nullptr;
+                return false;
+            }
+        }
+        if (!d_chol_nonfin) {
+            if (cudaMalloc(&d_chol_nonfin, sizeof(int)) != cudaSuccess) {
+                d_chol_nonfin = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+#endif
+
+    bool reserve_bytes_vram_safe(void ** ptr, size_t * cap, size_t need_bytes, size_t headroom_bytes) {
+        if (need_bytes <= *cap) return true;
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return false;
+        const size_t grow = need_bytes > *cap ? (need_bytes - *cap) : 0;
+        if (free_b < need_bytes + headroom_bytes && free_b < grow + headroom_bytes) return false;
+        if (*ptr) { cudaFree(*ptr); *ptr = nullptr; *cap = 0; }
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + headroom_bytes) return false;
+        if (cudaMalloc(ptr, need_bytes) != cudaSuccess) { *ptr = nullptr; *cap = 0; return false; }
+        *cap = need_bytes;
         return true;
     }
 
@@ -168,13 +239,239 @@ bool amp_yaqa_cuda_gemm_nn(
     return cudaMemcpy(C_host, s.d_c, nc * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-// Blocked right-looking FP64 Cholesky on device (column-major lower; the symmetric row-major input is its own
-// column-major image), host-factored diagonal blocks, then Y = L^-1 by TRSM on identity column panels.
+namespace {
+
+__global__ void k_yaqa_check_chol_diag_f64(
+        const double * __restrict__ d_L, int64_t K, int * __restrict__ nonfin) {
+    const int64_t i = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    if (i < K) {
+        const double d = d_L[(size_t) i * (size_t) K + (size_t) i];
+        if (!isfinite(d) || !(d > 0.0)) atomicExch(nonfin, 1);
+    }
+}
+
+__global__ void k_yaqa_init_identity_panel_f64(double * __restrict__ P, int64_t K, int64_t c0, int64_t w) {
+    const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    const int64_t total = K * w;
+    if (idx >= total) return;
+    const int64_t c = idx / K;
+    const int64_t r = idx - c * K;
+    P[idx] = (r == c0 + c) ? 1.0 : 0.0;
+}
+
+// Transpose column-major lower-triangular L^-1 [K, K] -> row-major lower-triangular Y [K, K] + finite check.
+__global__ void k_yaqa_transpose_lower_check_f64(
+        const double * __restrict__ src_cm, double * __restrict__ dst_rm,
+        int64_t K, int * __restrict__ nonfin) {
+    __shared__ double smem[32][33];
+    const int64_t bx = (int64_t) blockIdx.x * 32; // original col index j
+    const int64_t by = (int64_t) blockIdx.y * 32; // original row index i
+    const int64_t tx = (int64_t) threadIdx.x;
+    const int64_t ty = (int64_t) threadIdx.y;
+
+    // Fast skip for tiles strictly in upper triangle (i < j everywhere)
+    if (by + 31 < bx) {
+        const int64_t i = by + ty;
+        const int64_t j = bx + tx;
+        if (i < K && j < K) dst_rm[(size_t) i * (size_t) K + (size_t) j] = 0.0;
+        return;
+    }
+
+    // Coalesced read from src_cm[i, j] where i is contiguous (i = by + tx, j = bx + ty)
+    const int64_t si = by + tx;
+    const int64_t sj = bx + ty;
+    double v = 0.0;
+    if (si < K && sj < K) {
+        if (sj <= si) {
+            v = src_cm[(size_t) si + (size_t) sj * (size_t) K];
+            if (!isfinite(v)) atomicExch(nonfin, 1);
+        }
+    }
+    smem[tx][ty] = v;
+    __syncthreads();
+
+    // Coalesced write to dst_rm[i, j] where j is contiguous (i = by + ty, j = bx + tx)
+    const int64_t di = by + ty;
+    const int64_t dj = bx + tx;
+    if (di < K && dj < K) {
+        dst_rm[(size_t) di * (size_t) K + (size_t) dj] = (dj <= di) ? smem[ty][tx] : 0.0;
+    }
+}
+
+__global__ void k_yaqa_scale_rows_sqrtw(
+        const float * __restrict__ X,
+        const float * __restrict__ w,
+        float * __restrict__ Xw,
+        int64_t T, int64_t D) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+    const float wt = w[t];
+    const float sw = (wt > 0.0f) ? sqrtf(wt) : 0.0f;
+    const float * src = X + (size_t) t * (size_t) D;
+    float * dst = Xw + (size_t) t * (size_t) D;
+    for (int64_t c = (int64_t) threadIdx.x; c < D; c += (int64_t) blockDim.x) {
+        dst[c] = src[c] * sw;
+    }
+}
+
+__global__ void k_yaqa_add_upper_tile_f32_to_f64(
+        const float * __restrict__ tile,
+        int64_t r0, int64_t mr, int64_t c0, int64_t mc,
+        double * __restrict__ acc, int64_t D) {
+    const int64_t dr = (int64_t) blockIdx.x;
+    if (dr >= mr) return;
+    const int64_t start_dc = (c0 == r0) ? dr : 0;
+    const float * src = tile + (size_t) dr * (size_t) mc;
+    double * dst = acc + (size_t) (r0 + dr) * (size_t) D + (size_t) c0;
+    for (int64_t dc = start_dc + (int64_t) threadIdx.x; dc < mc; dc += (int64_t) blockDim.x) {
+        dst[dc] += (double) src[dc];
+    }
+}
+
+__global__ void k_yaqa_symmetrize_upper_to_lower_f64(double * __restrict__ acc, int64_t D) {
+    __shared__ double smem[32][33];
+    const int64_t bx = (int64_t) blockIdx.x * 32;
+    const int64_t by = (int64_t) blockIdx.y * 32;
+    const int64_t tx = (int64_t) threadIdx.x;
+    const int64_t ty = (int64_t) threadIdx.y;
+    if (by > bx + 31) return; // Only launch/process upper tiles (r <= c)
+
+    const int64_t r = by + ty;
+    const int64_t c = bx + tx;
+    double v = 0.0;
+    if (r < D && c < D && r <= c) {
+        v = acc[(size_t) r * (size_t) D + (size_t) c];
+    }
+    smem[tx][ty] = v;
+    __syncthreads();
+
+    const int64_t lr = bx + ty;
+    const int64_t lc = by + tx;
+    if (lr < D && lc < D && lr > lc) {
+        acc[(size_t) lr * (size_t) D + (size_t) lc] = smem[ty][tx];
+    }
+}
+
+static inline bool yaqa_chol_host_fallback_env() {
+    const char * e = std::getenv("AMP_CHOLESKY_HOST_FALLBACK");
+    return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
+}
+
+} // namespace
+
+// GPU-resident FP64 Cholesky inverse Y = L^-1 (row-major lower triangular) using persistent scratch
+// + cusolverDnDpotrf + cublasDtrsm (automatic fallback to legacy blocked loop on insufficient VRAM or kill switch).
 int amp_yaqa_cuda_chol_inverse_f64(const double * A_host, int64_t K, double * Y_host) {
     if (!A_host || !Y_host || K <= 0 || K > 65536) return -1;
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.ensure_init()) return -1;
+
+#ifdef AMP_HAVE_CUSOLVER
+    if (!yaqa_chol_host_fallback_env() && s.ensure_cusolver()) {
+        size_t init_free_b = 0, init_total_b = 0;
+        if (cudaMemGetInfo(&init_free_b, &init_total_b) != cudaSuccess || init_total_b == 0) return -1;
+        // Scale headroom, retained scratch, and single-panel threshold dynamically across 24-96 GB GPUs.
+        const size_t kHeadroom = std::min<size_t>(512ULL << 20, std::max<size_t>(64ULL << 20, init_total_b / 16u));
+        const size_t kMaxKeep  = std::max<size_t>(512ULL << 20, init_total_b / 32u);
+        const size_t n2 = (size_t) K * (size_t) K;
+        const size_t need_A = n2 * sizeof(double);
+        const bool single_panel = (K <= 16384) &&
+                                  (init_free_b > kHeadroom + need_A + need_A + (need_A / 2u));
+        const int64_t pw = single_panel ? K : std::min<int64_t>(2048, K);
+        const size_t need_P = (size_t) K * (size_t) pw * sizeof(double);
+
+        auto release_oversized = [&]() {
+            if (s.cap_chol_A > kMaxKeep && s.d_chol_A) { cudaFree(s.d_chol_A); s.d_chol_A = nullptr; s.cap_chol_A = 0; }
+            if (s.cap_chol_P > kMaxKeep && s.d_chol_P) { cudaFree(s.d_chol_P); s.d_chol_P = nullptr; s.cap_chol_P = 0; }
+            if (s.cap_chol_work > kMaxKeep && s.d_chol_work) { cudaFree(s.d_chol_work); s.d_chol_work = nullptr; s.cap_chol_work = 0; }
+        };
+
+        int lwork = 0;
+        bool alloc_ok = s.reserve_bytes_vram_safe((void **) &s.d_chol_A, &s.cap_chol_A, need_A, kHeadroom);
+        if (alloc_ok) {
+            if (cusolverDnDpotrf_bufferSize(s.cusolver, CUBLAS_FILL_MODE_LOWER, (int) K, s.d_chol_A, (int) K, &lwork) != CUSOLVER_STATUS_SUCCESS || lwork < 0) {
+                alloc_ok = false;
+            }
+        }
+        const size_t need_work = (size_t) std::max<int>(1, lwork) * sizeof(double);
+        if (alloc_ok) {
+            alloc_ok = s.reserve_bytes_vram_safe((void **) &s.d_chol_work, &s.cap_chol_work, need_work, kHeadroom) &&
+                       s.reserve_bytes_vram_safe((void **) &s.d_chol_P,    &s.cap_chol_P,    need_P,    kHeadroom);
+        }
+        if (alloc_ok) {
+            int rc = 1;
+            const double one = 1.0;
+            do {
+                if (cudaMemcpy(s.d_chol_A, A_host, need_A, cudaMemcpyHostToDevice) != cudaSuccess) { rc = -1; break; }
+                if (cusolverDnDpotrf(s.cusolver, CUBLAS_FILL_MODE_LOWER, (int) K,
+                                     s.d_chol_A, (int) K, s.d_chol_work, lwork, s.d_chol_info) != CUSOLVER_STATUS_SUCCESS) {
+                    rc = -1; break;
+                }
+                int dev_info = 0;
+                if (cudaMemcpy(&dev_info, s.d_chol_info, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                if (dev_info < 0) { rc = -1; break; }
+                if (dev_info > 0) { rc = 0; break; } // Non-SPD -> caller increases ridge
+
+                // Guard against CUDA 12.4 cusolverDnDpotrf returning dev_info==0 with NaN on the final pivot.
+                if (cudaMemsetAsync(s.d_chol_nonfin, 0, sizeof(int)) != cudaSuccess) { rc = -1; break; }
+                k_yaqa_check_chol_diag_f64<<<(unsigned int) ((K + 255) / 256), 256>>>(s.d_chol_A, K, s.d_chol_nonfin);
+                if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                int diag_bad = 0;
+                if (cudaMemcpy(&diag_bad, s.d_chol_nonfin, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                if (diag_bad != 0) { rc = 0; break; }
+
+                if (single_panel) {
+                    const int64_t total = (int64_t) n2;
+                    k_yaqa_init_identity_panel_f64<<<(unsigned int) ((total + 255) / 256), 256>>>(s.d_chol_P, K, 0, K);
+                    if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                    if (cublasDtrsm(s.handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                                    (int) K, (int) K, &one, s.d_chol_A, (int) K, s.d_chol_P, (int) K) != CUBLAS_STATUS_SUCCESS) {
+                        rc = -1; break;
+                    }
+                    // Transpose col-major lower L^-1 (in d_chol_P) -> row-major lower Y (in d_chol_A) + finite check
+                    if (cudaMemsetAsync(s.d_chol_nonfin, 0, sizeof(int)) != cudaSuccess) { rc = -1; break; }
+                    dim3 grid((unsigned int) ((K + 31) / 32), (unsigned int) ((K + 31) / 32));
+                    dim3 block(32, 32);
+                    k_yaqa_transpose_lower_check_f64<<<grid, block>>>(s.d_chol_P, s.d_chol_A, K, s.d_chol_nonfin);
+                    if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                    int nonfin = 0;
+                    if (cudaMemcpy(&nonfin, s.d_chol_nonfin, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                    if (nonfin != 0) { rc = 0; break; }
+                    if (cudaMemcpy(Y_host, s.d_chol_A, need_A, cudaMemcpyDeviceToHost) != cudaSuccess) { rc = -1; break; }
+                } else {
+                    std::vector<double> pan;
+                    for (int64_t c0 = 0; rc == 1 && c0 < K; c0 += pw) {
+                        const int64_t w = std::min<int64_t>(pw, K - c0);
+                        const int64_t total = K * w;
+                        k_yaqa_init_identity_panel_f64<<<(unsigned int) ((total + 255) / 256), 256>>>(s.d_chol_P, K, c0, w);
+                        if (cudaGetLastError() != cudaSuccess) { rc = -1; break; }
+                        if (cublasDtrsm(s.handle, CUBLAS_SIDE_LEFT, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N, CUBLAS_DIAG_NON_UNIT,
+                                        (int) K, (int) w, &one, s.d_chol_A, (int) K, s.d_chol_P, (int) K) != CUBLAS_STATUS_SUCCESS) {
+                            rc = -1; break;
+                        }
+                        pan.resize((size_t) total);
+                        if (cudaMemcpy(pan.data(), s.d_chol_P, (size_t) total * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            rc = -1; break;
+                        }
+                        for (int64_t i = 0; i < K; ++i) {
+                            double * yi = Y_host + (size_t) i * (size_t) K + (size_t) c0;
+                            for (int64_t c = 0; c < w; ++c) {
+                                const double v = pan[(size_t) i + (size_t) c * (size_t) K];
+                                if (!std::isfinite(v)) rc = 0;
+                                yi[c] = (c0 + c <= i) ? v : 0.0;
+                            }
+                        }
+                    }
+                }
+            } while (0);
+            release_oversized();
+            return rc;
+        }
+        release_oversized();
+        // Fall through to legacy blocked path if cuSOLVER workspace did not fit in VRAM.
+    }
+#endif
 
     constexpr int64_t NB = 256;
     constexpr int64_t PW = 1024;
@@ -275,25 +572,38 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.ensure_init()) return false;
 
-    // Scale rows by sqrt(w_t) into persistent scratch buffer (avoids per-call malloc/page-fault storms).
     const size_t n_xw = (size_t) T * (size_t) D;
-    if (s.h_xw.size() < n_xw) s.h_xw.resize(n_xw);
-    float * Xw = s.h_xw.data();
-    for (int64_t t = 0; t < T; ++t) {
-        const float wt = w_host ? std::max(0.0f, w_host[t]) : 1.0f;
-        const float sw = std::sqrt(wt);
-        const float * src = X_host + (size_t) t * (size_t) D;
-        float *       dst = Xw + (size_t) t * (size_t) D;
-        for (int64_t c = 0; c < D; ++c) dst[c] = src[c] * sw;
+    // Dynamically choose tile size up to 8192 when VRAM allows (e.g., D=6656 runs as 1 single GEMM on 24-96 GB GPUs).
+    int64_t tile = std::min<int64_t>(D, 4096);
+    if (D > 4096) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const int64_t cand = std::min<int64_t>(D, 8192);
+            const size_t need_t = (size_t) cand * (size_t) cand * sizeof(float);
+            const size_t need_x = n_xw * sizeof(float) * (w_host ? 2u : 1u);
+            const size_t headroom = std::min<size_t>(512ULL << 20, total_b / 16u);
+            if (free_b > need_t + need_x + headroom) tile = cand;
+        }
     }
-
-    const int64_t tile = std::min<int64_t>(D, 4096);
     if (!s.reserve(s.d_a, s.cap_a, n_xw) ||
         !s.reserve(s.d_c, s.cap_c, (size_t) tile * (size_t) tile)) {
         return false;
     }
-    if (cudaMemcpy(s.d_a, Xw, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        return false;
+    if (w_host) {
+        if (!s.reserve(s.d_b, s.cap_b, n_xw) ||
+            !s.reserve(s.d_aux1, s.cap_aux1, (size_t) T)) {
+            return false;
+        }
+        if (cudaMemcpy(s.d_b, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(s.d_aux1, w_host, (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        k_yaqa_scale_rows_sqrtw<<<(unsigned int) T, 256>>>(s.d_b, s.d_aux1, s.d_a, T, D);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+        if (cudaMemcpy(s.d_a, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
     }
 
     // Transactional: every tile is computed and copied to host staging first; acc_full_f64 is touched only after the
@@ -319,18 +629,11 @@ bool amp_yaqa_cuda_weighted_syrk_f64(
         for (int64_t c0 = r0; c0 < D; c0 += tile) {
             const int64_t mc = std::min<int64_t>(tile, D - c0);
             if (fail_after >= 0 && n_tiles >= fail_after) return false;   // test hook: simulated mid-update failure
-            if (c0 == r0) {
-                // Diagonal tile via cublasSsyrk: d_c [mr, mr] lower col-major = Xw[:, r0:r0+mr]^T @ Xw[:, r0:r0+mr]
-                if (cublasSsyrk(s.handle, CUBLAS_FILL_MODE_LOWER, CUBLAS_OP_N,
-                                (int) mr, (int) T,
-                                &one, s.d_a + r0, (int) D,
-                                &zero, s.d_c, (int) mr) != CUBLAS_STATUS_SUCCESS) {
-                    return false;
-                }
-            } else if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
-                                   (int) mc, (int) mr, (int) T,
-                                   &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
-                                   &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
+            // Use cublasSgemm for BOTH diagonal and off-diagonal tiles (cublasSsyrk is ~14x slower on Ampere!).
+            if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                            (int) mc, (int) mr, (int) T,
+                            &one, s.d_a + c0, (int) D, s.d_a + r0, (int) D,
+                            &zero, s.d_c, (int) mc) != CUBLAS_STATUS_SUCCESS) {
                 return false;
             }
             if (cudaMemcpy(stage + off, s.d_c, (size_t) mr * (size_t) mc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -453,15 +756,28 @@ __global__ void amp_patch_v3_scales_kernel(
         int64_t n_sp,
         size_t slab_b,
         size_t blk_b,
+        size_t tail_off,
         int hdr_kind) {
     const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
     const int64_t total = n_slabs * n_sp * 16;
     if (idx >= total) return;
 
-    const int r = (int) (idx & 15);
-    const int64_t span_idx = idx >> 4;
-    const int64_t g  = span_idx / n_sp;
-    const int64_t sp = span_idx - g * n_sp;
+    int64_t g = 0;
+    int64_t sp = 0;
+    int r = 0;
+    if (hdr_kind == 4) {
+        // AIT25V: row-major [g][r][s] FP16 tail scales
+        const int64_t seg_stride = n_sp * 16;
+        g = idx / seg_stride;
+        const int64_t local = idx - g * seg_stride;
+        r = (int) (local / n_sp);
+        sp = local - (int64_t) r * n_sp;
+    } else {
+        r = (int) (idx & 15);
+        const int64_t span_idx = idx >> 4;
+        g  = span_idx / n_sp;
+        sp = span_idx - g * n_sp;
+    }
 
     const uint16_t h_raw = d0_u16[idx];
     __half h_in;
@@ -478,7 +794,13 @@ __global__ void amp_patch_v3_scales_kernel(
         if ((h_out & 0x7FFFu) >= 0x7C00u) h_out = (uint16_t) ((h_out & 0x8000u) | 0x7BFFu);
     }
 
-    if (hdr_kind == 2) {
+    if (hdr_kind == 4) {
+        uint16_t * dst = reinterpret_cast<uint16_t *>(tensor_bytes + (size_t) g * slab_b + tail_off);
+        dst[(size_t) r * (size_t) n_sp + (size_t) sp] = h_out;
+    } else if (hdr_kind == 3) {
+        uint16_t * dst = reinterpret_cast<uint16_t *>(tensor_bytes + (size_t) g * slab_b + tail_off);
+        dst[r] = h_out;
+    } else if (hdr_kind == 2) {
         uint16_t * dst = reinterpret_cast<uint16_t *>(tensor_bytes + (size_t) g * slab_b + (size_t) sp * blk_b);
         dst[2 * r] = h_out;
     } else {
@@ -488,22 +810,75 @@ __global__ void amp_patch_v3_scales_kernel(
     }
 }
 
+__global__ void amp_patch_v3_scales_f32_kernel(
+        uint8_t * __restrict__ tensor_bytes,
+        const uint32_t * __restrict__ d0_f32_bits,
+        const float * __restrict__ row_mul,
+        int64_t n_slabs,
+        size_t slab_b,
+        size_t tail_off) {
+    const int64_t idx = (int64_t) blockIdx.x * (int64_t) blockDim.x + (int64_t) threadIdx.x;
+    const int64_t total = n_slabs * 16;
+    if (idx >= total) return;
+
+    const int64_t g = idx >> 4;
+    const int r = (int) (idx & 15);
+    const uint32_t f_raw = d0_f32_bits[idx];
+    float v = __uint_as_float(f_raw);
+    uint32_t f_out = f_raw;
+    if (isfinite(v) && v != 0.0f) {
+        float nv = v * row_mul[idx];
+        if (!isfinite(nv)) nv = v;
+        f_out = __float_as_uint(nv);
+    }
+    uint32_t * dst = reinterpret_cast<uint32_t *>(tensor_bytes + (size_t) g * slab_b + tail_off);
+    dst[r] = f_out;
+}
+
 } // namespace
 
-bool amp_yaqa_cuda_patch_v3_scales(
+bool amp_yaqa_cuda_patch_v3_scales_ex(
         void * dev_tensor_ptr,
-        const uint16_t * d0_u16_host,
+        const void * d0_host,
         const float * row_mul_host,
         int64_t n_slabs,
         int64_t n_sp,
         size_t slab_b,
         size_t blk_b,
+        size_t tail_off,
         int hdr_kind) {
-    if (!dev_tensor_ptr || !d0_u16_host || !row_mul_host || n_slabs <= 0 || n_sp <= 0) return false;
-    const size_t header_end = hdr_kind == 1 ? 1696u : (hdr_kind == 2 ? 64u : 32u);
-    if (hdr_kind < 0 || hdr_kind > 2 || blk_b < header_end || blk_b % 2 != 0 ||
-        (uint64_t) n_sp > SIZE_MAX / blk_b || slab_b != (size_t) n_sp * blk_b ||
-        (uint64_t) n_slabs > SIZE_MAX / slab_b || n_slabs > (int64_t) INT32_MAX * 16 / n_sp) return false;
+    if (!dev_tensor_ptr || !d0_host || !row_mul_host || n_slabs <= 0 || n_sp <= 0) return false;
+    if (hdr_kind < 0 || hdr_kind > 5) return false;
+    if (hdr_kind <= 2) {
+        const size_t header_end = hdr_kind == 1 ? 1696u : (hdr_kind == 2 ? 64u : 32u);
+        if (blk_b < header_end || blk_b % 2 != 0 ||
+            (uint64_t) n_sp > SIZE_MAX / blk_b || slab_b != (size_t) n_sp * blk_b ||
+            (uint64_t) n_slabs > SIZE_MAX / slab_b || n_slabs > (int64_t) INT32_MAX * 16 / n_sp) {
+            return false;
+        }
+    } else if (hdr_kind == 3) {
+        if (n_sp != 1 || slab_b < 32u || (slab_b % 2u) != 0 || (tail_off % 2u) != 0 ||
+            tail_off > slab_b - 32u || (uint64_t) n_slabs > SIZE_MAX / slab_b ||
+            n_slabs > (int64_t) INT32_MAX * 16) {
+            return false;
+        }
+    } else if (hdr_kind == 4) {
+        if ((uint64_t) n_sp > SIZE_MAX / 32u) return false;
+        const size_t seg_b = (size_t) n_sp * 32u;
+        if (slab_b < seg_b || (slab_b % 2u) != 0 || (tail_off % 2u) != 0 ||
+            tail_off > slab_b - seg_b || (uint64_t) n_slabs > SIZE_MAX / slab_b ||
+            n_slabs > (int64_t) INT32_MAX * 16 / n_sp) {
+            return false;
+        }
+    } else { // hdr_kind == 5
+        if (n_sp != 1 || slab_b < 64u || (slab_b % 4u) != 0 || (tail_off % 4u) != 0 ||
+            tail_off > slab_b - 64u || (uint64_t) n_slabs > SIZE_MAX / slab_b ||
+            n_slabs > (int64_t) INT32_MAX * 16) {
+            return false;
+        }
+    }
+    const size_t req_align = (hdr_kind == 5) ? 4u : 2u;
+    if ((reinterpret_cast<uintptr_t>(dev_tensor_ptr) % req_align) != 0) return false;
     cudaPointerAttributes attr{};
     int cur_dev = 0;
     if (cudaGetDevice(&cur_dev) != cudaSuccess ||
@@ -517,23 +892,48 @@ bool amp_yaqa_cuda_patch_v3_scales(
     if (!s.ensure_init()) return false;
 
     const int64_t total = n_slabs * n_sp * 16;
-    const size_t d0_f32_slots = ((size_t) total * sizeof(uint16_t) + sizeof(float) - 1u) / sizeof(float);
+    const size_t d0_bytes = (size_t) total * (hdr_kind == 5 ? sizeof(uint32_t) : sizeof(uint16_t));
+    const size_t d0_f32_slots = (d0_bytes + sizeof(float) - 1u) / sizeof(float);
     const size_t mul_slots    = (size_t) (n_slabs * 16);
     if (!s.reserve(s.d_a, s.cap_a, d0_f32_slots) || !s.reserve(s.d_b, s.cap_b, mul_slots)) {
         return false;
     }
-    if (cudaMemcpy(s.d_a, d0_u16_host, (size_t) total * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+    if (cudaMemcpy(s.d_a, d0_host, d0_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(s.d_b, row_mul_host, mul_slots * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
         return false;
     }
     const int threads = 256;
     const int blocks  = (int) ((total + threads - 1) / threads);
-    amp_patch_v3_scales_kernel<<<blocks, threads>>>(
-        reinterpret_cast<uint8_t *>(dev_tensor_ptr),
-        reinterpret_cast<const uint16_t *>(s.d_a),
-        s.d_b,
-        n_slabs, n_sp, slab_b, blk_b, hdr_kind);
+    if (hdr_kind == 5) {
+        amp_patch_v3_scales_f32_kernel<<<blocks, threads>>>(
+            reinterpret_cast<uint8_t *>(dev_tensor_ptr),
+            reinterpret_cast<const uint32_t *>(s.d_a),
+            s.d_b,
+            n_slabs, slab_b, tail_off);
+    } else {
+        amp_patch_v3_scales_kernel<<<blocks, threads>>>(
+            reinterpret_cast<uint8_t *>(dev_tensor_ptr),
+            reinterpret_cast<const uint16_t *>(s.d_a),
+            s.d_b,
+            n_slabs, n_sp, slab_b, blk_b, tail_off, hdr_kind);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
     return cudaDeviceSynchronize() == cudaSuccess;
+}
+
+bool amp_yaqa_cuda_patch_v3_scales(
+        void * dev_tensor_ptr,
+        const uint16_t * d0_u16_host,
+        const float * row_mul_host,
+        int64_t n_slabs,
+        int64_t n_sp,
+        size_t slab_b,
+        size_t blk_b,
+        int hdr_kind) {
+    if (hdr_kind < 0 || hdr_kind > 2) return false;
+    return amp_yaqa_cuda_patch_v3_scales_ex(
+        dev_tensor_ptr, d0_u16_host, row_mul_host,
+        n_slabs, n_sp, slab_b, blk_b, /*tail_off=*/0u, hdr_kind);
 }
 
 namespace {
@@ -1341,9 +1741,12 @@ static __device__ double amp_kl_tail_mass(
     return fmax(1e-300, sums[0]);
 }
 
-// In-place per-token tail-lumped KL (mode=0), smooth Charbonnier EAR (mode=1), or hybrid KL + w*EAR (mode=2).
+// In-place per-token tail-lumped KL (mode=0), smooth Charbonnier EAR (mode=1), hybrid KL + w*EAR (mode=2),
+// or sym-KL (mode=3). Supports arbitrary n_t > 1024 when d_z_orig != nullptr, and optional exact
+// output.weight row-scale gradient accumulation via d_scale_grad (zero extra weight copies / GEMMs).
 __global__ void amp_lumped_logit_grad_kernel(
         float * __restrict__ d_gz,
+        const float * __restrict__ d_z_orig,
         int32_t n_vocab,
         int32_t mode,
         double inv_temp,
@@ -1356,10 +1759,14 @@ __global__ void amp_lumped_logit_grad_kernel(
         const int32_t * __restrict__ ids,
         const float * __restrict__ probs,
         const float * __restrict__ p_tail,
+        const float * __restrict__ d_tw,
+        float * __restrict__ d_scale_grad,
         double * __restrict__ loss_out) {
     const int32_t t = (int32_t) blockIdx.x;
     const int tid = (int) threadIdx.x;
     float * z = d_gz + (size_t) t * (size_t) n_vocab;
+    const float * z_orig_row = d_z_orig ? (d_z_orig + (size_t) t * (size_t) n_vocab) : nullptr;
+    const float tw = d_tw ? d_tw[t] : 1.0f;
 
     __shared__ double sm_red[256];
     __shared__ double sm_red2[256];
@@ -1367,6 +1774,7 @@ __global__ void amp_lumped_logit_grad_kernel(
     __shared__ int    sm_bad;
     __shared__ double sm_qs[1024];
     __shared__ float  sm_gin[1024];
+    __shared__ float  sm_zv[1024];
 
     if (tid == 0) sm_bad = 0;
     __syncthreads();
@@ -1420,9 +1828,10 @@ __global__ void amp_lumped_logit_grad_kernel(
         for (int32_t i = tid; i < n_t; i += 256) {
             const int32_t vid = ids[off + i];
             const double pt = (double) probs[off + i];
-            const double lp_s = (double) z[vid] * inv_temp - lse;
+            const float zv_i = z[vid];
+            const double lp_s = (double) zv_i * inv_temp - lse;
             const double qs = exp(lp_s);
-            if (i < 1024) sm_qs[i] = qs;
+            if (i < 1024) { sm_qs[i] = qs; if (d_scale_grad) sm_zv[i] = zv_i; }
             l_qin += qs;
             if (pt > 1e-30) l_kl += pt * (log(pt) - lp_s);
             if (wr > 0.0 && qs > 0.0) l_rev += qs * (lp_s - log(fmax(pt, AmpReverseTape::REV_KL_P_FLOOR)));
@@ -1449,22 +1858,29 @@ __global__ void amp_lumped_logit_grad_kernel(
         const double tail_ratio = (pt_tail > 1e-15) ? (pt_tail / q_tail) : 0.0;
         const double tail_rev   = wr > 0.0 ? wr * (l_tail - rev_tot) : 0.0;
         for (int32_t v = tid; v < n_vocab; v += 256) {
-            const double qv = exp((double) z[v] * inv_temp - lse);
+            const float zv0 = z[v];
+            const double qv = exp((double) zv0 * inv_temp - lse);
             // Outside the support qv <= q_tail. Bound the temporary for active ids, overwritten below.
             const double g_fwd = qv - tail_ratio * fmin(qv, q_tail);
-            z[v] = (float) (wr > 0.0 ? inv_temp * ((1.0 - wr) * g_fwd + tail_rev * qv) : inv_temp * g_fwd);
+            const float g_bulk = (float) (wr > 0.0 ? inv_temp * ((1.0 - wr) * g_fwd + tail_rev * qv) : inv_temp * g_fwd);
+            z[v] = g_bulk;
+            if (d_scale_grad && tw != 0.0f) atomicAdd(&d_scale_grad[v], tw * g_bulk * zv0);
         }
         __syncthreads();
         for (int32_t i = tid; i < n_t; i += 256) {
             const int32_t vid = ids[off + i];
-            const double qs = (i < 1024) ? (double) sm_qs[i] : 0.0;
+            const float zv_i = z_orig_row ? z_orig_row[vid] : ((i < 1024) ? sm_zv[i] : 0.0f);
+            const double qs = (i < 1024) ? (double) sm_qs[i] : (z_orig_row ? exp((double) zv_i * inv_temp - lse) : 0.0);
             const double pt = (double) probs[off + i];
             double g = qs - pt;
             if (wr > 0.0) {
                 g *= 1.0 - wr;
                 if (qs > 0.0) g += wr * qs * (log(qs) - log(fmax(pt, AmpReverseTape::REV_KL_P_FLOOR)) - rev_tot);
             }
-            z[vid] = (float) (inv_temp * g);
+            const float g_old = z[vid];
+            const float g_act = (float) (inv_temp * g);
+            z[vid] = g_act;
+            if (d_scale_grad && tw != 0.0f) atomicAdd(&d_scale_grad[vid], tw * (g_act - g_old) * zv_i);
         }
     } else if (mode == 1) {
         // Tail-lumped Smooth Charbonnier EAR
@@ -1474,11 +1890,12 @@ __global__ void amp_lumped_logit_grad_kernel(
         for (int32_t i = tid; i < n_t; i += 256) {
             const int32_t vid = ids[off + i];
             const double pt = (double) probs[off + i];
-            const double qv = exp((double) z[vid] * inv_temp - lse);
+            const float zv_i = z[vid];
+            const double qv = exp((double) zv_i * inv_temp - lse);
             const double d  = qv - pt;
             const double r  = sqrt(d * d + eps2);
             const double gv = 0.5 * d / r;
-            if (i < 1024) { sm_qs[i] = qv; sm_gin[i] = (float) gv; }
+            if (i < 1024) { sm_qs[i] = qv; sm_gin[i] = (float) gv; if (d_scale_grad) sm_zv[i] = zv_i; }
             l_loss += 0.5 * (r - eps);
             l_qin  += qv;
             l_qdg  += qv * gv;
@@ -1504,15 +1921,23 @@ __global__ void amp_lumped_logit_grad_kernel(
         const double c = sm_red3[0] + q_tail * g_tail;
         const double tail_coeff = inv_temp * (g_tail - c);
         for (int32_t v = tid; v < n_vocab; v += 256) {
-            const double qv = exp((double) z[v] * inv_temp - lse);
-            z[v] = (float) (tail_coeff * qv);
+            const float zv0 = z[v];
+            const double qv = exp((double) zv0 * inv_temp - lse);
+            const float g_bulk = (float) (tail_coeff * qv);
+            z[v] = g_bulk;
+            if (d_scale_grad && tw != 0.0f) atomicAdd(&d_scale_grad[v], tw * g_bulk * zv0);
         }
         __syncthreads();
         for (int32_t i = tid; i < n_t; i += 256) {
             const int32_t vid = ids[off + i];
-            const double qv = (i < 1024) ? (double) sm_qs[i] : 0.0;
-            const double gv = (i < 1024) ? (double) sm_gin[i] : 0.0;
-            z[vid] = (float) (inv_temp * (gv - c) * qv);
+            const float zv_i = z_orig_row ? z_orig_row[vid] : ((i < 1024) ? sm_zv[i] : 0.0f);
+            const double pt = (double) probs[off + i];
+            const double qv = (i < 1024) ? (double) sm_qs[i] : (z_orig_row ? exp((double) zv_i * inv_temp - lse) : 0.0);
+            const double gv = (i < 1024) ? (double) sm_gin[i] : (z_orig_row ? (0.5 * (qv - pt) / sqrt((qv - pt) * (qv - pt) + eps2)) : 0.0);
+            const float g_old = z[vid];
+            const float g_act = (float) (inv_temp * (gv - c) * qv);
+            z[vid] = g_act;
+            if (d_scale_grad && tw != 0.0f) atomicAdd(&d_scale_grad[vid], tw * (g_act - g_old) * zv_i);
         }
     } else {
         // Mode 2: Exact Hybrid Tail-Lumped KL (first n_kl tokens) + hybrid_ear_w * Tail-Lumped Smooth EAR (first n_ear tokens)
@@ -1527,9 +1952,10 @@ __global__ void amp_lumped_logit_grad_kernel(
         for (int32_t i = tid; i < n_t; i += 256) {
             const int32_t vid = ids[off + i];
             const double pt = (double) probs[off + i];
-            const double lp_s = (double) z[vid] * inv_temp - lse;
+            const float zv_i = z[vid];
+            const double lp_s = (double) zv_i * inv_temp - lse;
             const double qv = exp(lp_s);
-            if (i < 1024) sm_qs[i] = qv;
+            if (i < 1024) { sm_qs[i] = qv; if (d_scale_grad) sm_zv[i] = zv_i; }
             if (i < n_kl) {
                 l_qin_kl += qv;
                 if (pt > 1e-30) l_kl += pt * (log(pt) - lp_s);
@@ -1598,21 +2024,400 @@ __global__ void amp_lumped_logit_grad_kernel(
         const double tail_coeff_ear = ew * inv_temp * (g_tail_ear - c_ear);
 
         for (int32_t v = tid; v < n_vocab; v += 256) {
-            const double qv = exp((double) z[v] * inv_temp - lse);
-            z[v] = (float) (inv_temp * (qv - tail_ratio_kl * fmin(qv, q_tail_kl)) + tail_coeff_ear * qv);
+            const float zv0 = z[v];
+            const double qv = exp((double) zv0 * inv_temp - lse);
+            const float g_bulk = (float) (inv_temp * (qv - tail_ratio_kl * fmin(qv, q_tail_kl)) + tail_coeff_ear * qv);
+            z[v] = g_bulk;
+            if (d_scale_grad && tw != 0.0f) atomicAdd(&d_scale_grad[v], tw * g_bulk * zv0);
         }
         __syncthreads();
         for (int32_t i = tid; i < n_t; i += 256) {
             const int32_t vid = ids[off + i];
-            const double qv = (i < 1024) ? (double) sm_qs[i] : 0.0;
+            const float zv_i = z_orig_row ? z_orig_row[vid] : ((i < 1024) ? sm_zv[i] : 0.0f);
             const double pt = (double) probs[off + i];
+            const double qv = (i < 1024) ? (double) sm_qs[i] : (z_orig_row ? exp((double) zv_i * inv_temp - lse) : 0.0);
+            const double gv = (i < 1024) ? (double) sm_gin[i] : (z_orig_row ? (0.5 * (qv - pt) / sqrt((qv - pt) * (qv - pt) + eps2)) : 0.0);
             const double g_kl_part = (i < n_kl)
                 ? (inv_temp * (qv - pt))
                 : (tail_mul_kl * qv);
             const double g_ear_part = (i < n_ear)
-                ? (ew * inv_temp * (((i < 1024) ? (double) sm_gin[i] : 0.0) - c_ear) * qv)
+                ? (ew * inv_temp * (gv - c_ear) * qv)
                 : (tail_coeff_ear * qv);
-            z[vid] = (float) (g_kl_part + g_ear_part);
+            const float g_old = z[vid];
+            const float g_act = (float) (g_kl_part + g_ear_part);
+            z[vid] = g_act;
+            if (d_scale_grad && tw != 0.0f) atomicAdd(&d_scale_grad[vid], tw * (g_act - g_old) * zv_i);
+        }
+    }
+}
+
+static __device__ __forceinline__ double amp_softplus_stable(double x) {
+    if (x > 30.0) return x;
+    if (x < -30.0) return exp(x);
+    return log1p(exp(x));
+}
+static __device__ __forceinline__ double amp_sigmoid_stable(double x) {
+    if (x >= 0.0) {
+        const double e = exp(-x);
+        return 1.0 / (1.0 + e);
+    }
+    const double e = exp(x);
+    return e / (1.0 + e);
+}
+
+// Mode 4: exact GPU AMP_POLISH_SOFT_EAR20 (soft top-k EAR + cutoff margin + anti-collapse KL anchor).
+// Matches compute_soft_ear20_and_cutoff() in amp_kl_polish.cpp with zero CPU fallback.
+__global__ void amp_soft_ear20_logit_grad_kernel(
+        const float * __restrict__ d_z_orig,
+        float * __restrict__ d_gz_out, // nullptr => loss-only evaluation
+        int32_t n_vocab,
+        int32_t k_top,
+        double inv_temp,
+        double beta,
+        double smooth_eps,
+        double cutoff_margin_w,
+        double anti_collapse_kl,
+        const int32_t * __restrict__ offsets,
+        const int32_t * __restrict__ ids,
+        const float * __restrict__ p_soft,
+        const float * __restrict__ logits_shifted,
+        const float * __restrict__ theta_t_arr,
+        const int32_t * __restrict__ anc_offsets,
+        const int32_t * __restrict__ anc_ids,
+        const float * __restrict__ anc_probs,
+        const float * __restrict__ anc_p_tail,
+        const float * __restrict__ d_tw,
+        float * __restrict__ d_scale_grad,
+        double * __restrict__ loss_out) {
+    const int32_t t = (int32_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * z = d_z_orig + (size_t) t * (size_t) n_vocab;
+    float * gz = d_gz_out ? (d_gz_out + (size_t) t * (size_t) n_vocab) : nullptr;
+    const float tw = d_tw ? d_tw[t] : 1.0f;
+
+    __shared__ double sm_r1[256];
+    __shared__ double sm_r2[256];
+    __shared__ float  sm_max_v[256];
+    __shared__ int32_t sm_max_i[256];
+    __shared__ int32_t sm_top_i[128];
+    __shared__ int    sm_bad;
+    __shared__ double sm_theta_d;
+
+    if (tid == 0) sm_bad = 0;
+    __syncthreads();
+
+    int bad = 0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        if (!isfinite(z[v])) { bad = 1; break; }
+    }
+    if (bad) atomicExch(&sm_bad, 1);
+    __syncthreads();
+    if (sm_bad) {
+        if (tid == 0) loss_out[t] = -1.0;
+        return;
+    }
+
+    const int32_t off = offsets[t];
+    const int32_t Kt  = offsets[t + 1] - off;
+    const int32_t k   = min(k_top, max(1, n_vocab - 1));
+    const bool has_cutoff = (n_vocab > k) && (Kt > k) && (k < 127);
+    const double eps  = fmax(1e-7, smooth_eps);
+    const double eps2 = eps * eps;
+    const double theta_t = (double) theta_t_arr[t];
+
+    // Step 1: exact student top-(k+1) extraction (identical tie-breaking: first larger value wins).
+    int32_t idx_k = 0, idx_k1 = 0;
+    double theta_s = 0.0;
+    if (has_cutoff) {
+        const int32_t need = k + 1;
+        for (int32_t step = 0; step < need; ++step) {
+            float bv = -INFINITY;
+            int32_t bi = -1;
+            for (int32_t v = tid; v < n_vocab; v += 256) {
+                bool taken = false;
+                for (int32_t p = 0; p < step; ++p) {
+                    if (sm_top_i[p] == v) { taken = true; break; }
+                }
+                if (taken) continue;
+                const float zv = z[v];
+                if (bi < 0 || zv > bv || (zv == bv && v < bi)) {
+                    bv = zv;
+                    bi = v;
+                }
+            }
+            sm_max_v[tid] = bv;
+            sm_max_i[tid] = bi;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {
+                if (tid < s) {
+                    const float vr = sm_max_v[tid + s];
+                    const int32_t ir = sm_max_i[tid + s];
+                    const float vl = sm_max_v[tid];
+                    const int32_t il = sm_max_i[tid];
+                    if (il < 0 || (ir >= 0 && (vr > vl || (vr == vl && ir < il)))) {
+                        sm_max_v[tid] = vr;
+                        sm_max_i[tid] = ir;
+                    }
+                }
+                __syncthreads();
+            }
+            if (tid == 0) sm_top_i[step] = sm_max_i[0];
+            __syncthreads();
+        }
+        idx_k   = sm_top_i[k - 1];
+        idx_k1  = sm_top_i[k];
+        theta_s = 0.5 * ((double) z[idx_k] + (double) z[idx_k1]);
+    }
+
+    // Step 2: max_u and sum-exp for soft-top-k student distribution q_soft.
+    double l_mxu = -1e30;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        double uv = (double) z[v] * inv_temp;
+        if (has_cutoff && beta > 0.0) {
+            const double av = beta * ((double) z[v] - theta_s) * inv_temp;
+            uv -= amp_softplus_stable(-av);
+        }
+        if (uv > l_mxu) l_mxu = uv;
+    }
+    sm_r1[tid] = l_mxu;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && sm_r1[tid + s] > sm_r1[tid]) sm_r1[tid] = sm_r1[tid + s];
+        __syncthreads();
+    }
+    const double max_u = sm_r1[0];
+    __syncthreads();
+
+    double l_seu = 0.0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        double uv = (double) z[v] * inv_temp;
+        if (has_cutoff && beta > 0.0) {
+            const double av = beta * ((double) z[v] - theta_s) * inv_temp;
+            uv -= amp_softplus_stable(-av);
+        }
+        l_seu += exp(uv - max_u);
+    }
+    sm_r1[tid] = l_seu;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm_r1[tid] += sm_r1[tid + s];
+        __syncthreads();
+    }
+    const double inv_se = 1.0 / fmax(sm_r1[0], 1e-30);
+    __syncthreads();
+
+    // Step 3: loss_ear and q_dot_g via dense-zero + sparse-p_soft delta trick (exact!).
+    double l_ear = 0.0, l_qdg = 0.0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        double uv = (double) z[v] * inv_temp;
+        if (has_cutoff && beta > 0.0) {
+            const double av = beta * ((double) z[v] - theta_s) * inv_temp;
+            uv -= amp_softplus_stable(-av);
+        }
+        const double qv = exp(uv - max_u) * inv_se;
+        const double r0 = sqrt(qv * qv + eps2);
+        l_ear += 0.5 * (r0 - eps);
+        if (gz) l_qdg += qv * (0.5 * qv / r0);
+    }
+    for (int32_t i = tid; i < Kt; i += 256) {
+        const int32_t vid = ids[off + i];
+        const double pv = (double) p_soft[off + i];
+        double uv = (double) z[vid] * inv_temp;
+        if (has_cutoff && beta > 0.0) {
+            const double av = beta * ((double) z[vid] - theta_s) * inv_temp;
+            uv -= amp_softplus_stable(-av);
+        }
+        const double qv = exp(uv - max_u) * inv_se;
+        const double d  = qv - pv;
+        const double r  = sqrt(d * d + eps2);
+        const double r0 = sqrt(qv * qv + eps2);
+        l_ear += 0.5 * (r - r0);
+        if (gz) l_qdg += qv * (0.5 * d / r - 0.5 * qv / r0);
+    }
+    sm_r1[tid] = l_ear;
+    sm_r2[tid] = l_qdg;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sm_r1[tid] += sm_r1[tid + s];
+            sm_r2[tid] += sm_r2[tid + s];
+        }
+        __syncthreads();
+    }
+    const double loss_ear = sm_r1[0];
+    const double q_dot_g  = sm_r2[0];
+    __syncthreads();
+
+    // Step 4: bulk gradient write into gz + dL_dtheta reduction.
+    double l_dth = 0.0;
+    if (gz) {
+        for (int32_t v = tid; v < n_vocab; v += 256) {
+            double uv = (double) z[v] * inv_temp;
+            double om = 0.0;
+            if (has_cutoff && beta > 0.0) {
+                const double av = beta * ((double) z[v] - theta_s) * inv_temp;
+                uv -= amp_softplus_stable(-av);
+                om  = amp_sigmoid_stable(-av);
+            }
+            const double qv = exp(uv - max_u) * inv_se;
+            const double r0 = sqrt(qv * qv + eps2);
+            const double gq = 0.5 * qv / r0;
+            const double du = qv * (gq - q_dot_g);
+            gz[v] = (float) (du * inv_temp * (1.0 + beta * om));
+            if (has_cutoff && beta > 0.0) l_dth += du * (-beta * inv_temp * om);
+        }
+        __syncthreads();
+        // Sparse p_soft correction at active Kt indices (replace p=0 term with p=p_soft[i]).
+        for (int32_t i = tid; i < Kt; i += 256) {
+            const int32_t vid = ids[off + i];
+            const double pv = (double) p_soft[off + i];
+            double uv = (double) z[vid] * inv_temp;
+            double om = 0.0;
+            if (has_cutoff && beta > 0.0) {
+                const double av = beta * ((double) z[vid] - theta_s) * inv_temp;
+                uv -= amp_softplus_stable(-av);
+                om  = amp_sigmoid_stable(-av);
+            }
+            const double qv = exp(uv - max_u) * inv_se;
+            const double d  = qv - pv;
+            const double r  = sqrt(d * d + eps2);
+            const double r0 = sqrt(qv * qv + eps2);
+            const double gq = 0.5 * d / r;
+            const double g0 = 0.5 * qv / r0;
+            const double du_diff = qv * (gq - g0);
+            gz[vid] += (float) (du_diff * inv_temp * (1.0 + beta * om));
+            if (has_cutoff && beta > 0.0) l_dth += du_diff * (-beta * inv_temp * om);
+        }
+    }
+    sm_r1[tid] = l_dth;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm_r1[tid] += sm_r1[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) sm_theta_d = sm_r1[0];
+    __syncthreads();
+
+    // Step 5: cutoff-boundary smooth hinge-squared margin loss (single thread: <= 16 entries).
+    double loss_cut = 0.0;
+    if (tid == 0 && has_cutoff && cutoff_margin_w > 0.0) {
+        const int32_t r_lo = max(0, k - 6);
+        const int32_t r_hi = min(Kt, k + 10);
+        const double w_in  = 0.5 * cutoff_margin_w / (double) max(1, k - r_lo);
+        const double w_out = 0.5 * cutoff_margin_w / (double) max(1, r_hi - k);
+        double dth = sm_theta_d;
+        for (int32_t r = r_lo; r < k; ++r) {
+            const int32_t vid = ids[off + r];
+            const double target_gap  = ((double) logits_shifted[off + r] - theta_t) * inv_temp;
+            const double student_gap = ((double) z[vid] - theta_s) * inv_temp;
+            const double sf = target_gap - student_gap;
+            if (sf > 0.0) {
+                loss_cut += 0.5 * w_in * sf * sf;
+                if (gz) {
+                    const double ds = w_in * sf;
+                    gz[vid] -= (float) (ds * inv_temp);
+                    dth     += ds * inv_temp;
+                }
+            }
+        }
+        for (int32_t r = k; r < r_hi; ++r) {
+            const int32_t vid = ids[off + r];
+            const double target_gap  = (theta_t - (double) logits_shifted[off + r]) * inv_temp;
+            const double student_gap = (theta_s - (double) z[vid]) * inv_temp;
+            const double intr = target_gap - student_gap;
+            if (intr > 0.0) {
+                loss_cut += 0.5 * w_out * intr * intr;
+                if (gz) {
+                    const double ds = w_out * intr;
+                    gz[vid] += (float) (ds * inv_temp);
+                    dth     -= ds * inv_temp;
+                }
+            }
+        }
+        if (gz && dth != 0.0) {
+            gz[idx_k]  += (float) (0.5 * dth);
+            gz[idx_k1] += (float) (0.5 * dth);
+        }
+    }
+    __syncthreads();
+
+    // Step 6: unbiased tail-lumped KL anchor on teacher sampler support S.
+    double loss_kl = 0.0;
+    const int32_t aoff = anc_offsets ? anc_offsets[t] : 0;
+    const int32_t a_n  = anc_offsets ? (anc_offsets[t + 1] - aoff) : 0;
+    if (anti_collapse_kl > 0.0 && a_n > 0) {
+        double l_mxa = -1e30;
+        for (int32_t v = tid; v < n_vocab; v += 256) {
+            const double zt = (double) z[v] * inv_temp;
+            if (zt > l_mxa) l_mxa = zt;
+        }
+        sm_r1[tid] = l_mxa;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s && sm_r1[tid + s] > sm_r1[tid]) sm_r1[tid] = sm_r1[tid + s];
+            __syncthreads();
+        }
+        const double mx_a = sm_r1[0];
+        __syncthreads();
+
+        double l_sea = 0.0;
+        for (int32_t v = tid; v < n_vocab; v += 256) {
+            l_sea += exp((double) z[v] * inv_temp - mx_a);
+        }
+        sm_r1[tid] = l_sea;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) sm_r1[tid] += sm_r1[tid + s];
+            __syncthreads();
+        }
+        const double lse_a = mx_a + log(fmax(sm_r1[0], 1e-30));
+        __syncthreads();
+
+        double l_kl = 0.0, l_qin = 0.0;
+        for (int32_t i = tid; i < a_n; i += 256) {
+            const int32_t vid = anc_ids[aoff + i];
+            const double pt = (double) anc_probs[aoff + i];
+            const double lp = (double) z[vid] * inv_temp - lse_a;
+            l_qin += exp(lp);
+            if (pt > 1e-30) l_kl += pt * (log(pt) - lp);
+        }
+        sm_r1[tid] = l_kl;
+        sm_r2[tid] = l_qin;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; }
+            __syncthreads();
+        }
+        const double pt_tail_a = (double) anc_p_tail[t];
+        const double q_tail_a  = amp_kl_tail_mass(sm_r2[0], pt_tail_a > 1e-15, z, n_vocab, inv_temp, lse_a, anc_ids + aoff, a_n);
+        double kl_tot = sm_r1[0];
+        if (pt_tail_a > 1e-15) kl_tot += pt_tail_a * log(pt_tail_a / q_tail_a);
+        loss_kl = anti_collapse_kl * fmax(0.0, kl_tot);
+
+        if (gz) {
+            const double tail_ratio = (pt_tail_a > 1e-15) ? (pt_tail_a / q_tail_a) : 0.0;
+            for (int32_t v = tid; v < n_vocab; v += 256) {
+                const double qv = exp((double) z[v] * inv_temp - lse_a);
+                gz[v] += (float) (anti_collapse_kl * inv_temp * (qv - tail_ratio * fmin(qv, q_tail_a)));
+            }
+            __syncthreads();
+            for (int32_t i = tid; i < a_n; i += 256) {
+                const int32_t vid = anc_ids[aoff + i];
+                const double qv = exp((double) z[vid] * inv_temp - lse_a);
+                const double pt = (double) anc_probs[aoff + i];
+                const double old_term = anti_collapse_kl * inv_temp * (qv - tail_ratio * fmin(qv, q_tail_a));
+                const double new_term = anti_collapse_kl * inv_temp * (qv - pt);
+                gz[vid] += (float) (new_term - old_term);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) loss_out[t] = loss_ear + loss_cut + loss_kl;
+
+    if (gz && d_scale_grad && tw != 0.0f) {
+        for (int32_t v = tid; v < n_vocab; v += 256) {
+            atomicAdd(&d_scale_grad[v], tw * gz[v] * z[v]);
         }
     }
 }
@@ -1633,7 +2438,9 @@ static __device__ __forceinline__ double amp_attn_score(float dot, float scale, 
 }
 
 // FLASH_ATTN_EXT backward (grid: (T, n_h), block: 256 = 8 warps).
-__global__ void amp_flash_attn_bwd_kernel(
+// Templated over MAX_D (256 or 512) to support Gemma 4 d=512 full-attention without blowing shared memory for d<=256.
+template <int MAX_D>
+__global__ void amp_flash_attn_bwd_kernel_t(
         const float * __restrict__ Q,
         const float * __restrict__ K,
         const float * __restrict__ V,
@@ -1656,17 +2463,17 @@ __global__ void amp_flash_attn_bwd_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ float sm_q[256];
-    __shared__ float sm_do[256];
-    __shared__ float sm_gq[8][256];
+    __shared__ float sm_q[MAX_D];
+    __shared__ float sm_do[MAX_D];
+    __shared__ float sm_gq[8][MAX_D];
     __shared__ double sm_w_mx[8];
     __shared__ double sm_w_se[8];
     __shared__ double sm_w_pdp[8];
 
     const float * q_vec  = Q + (size_t) ((h * T + qi) * d);
     const float * do_vec = g_out + (size_t) ((qi * n_h + h) * dv);
-    if (tid < d)  sm_q[tid]  = q_vec[tid];
-    if (tid < dv) sm_do[tid] = do_vec[tid];
+    for (int c = tid; c < (int) d;  c += blockDim.x) sm_q[c]  = q_vec[c];
+    for (int c = tid; c < (int) dv; c += blockDim.x) sm_do[c] = do_vec[c];
     for (int c = lane; c < (int) d; c += 32) sm_gq[warp][c] = 0.0f;
     __syncthreads();
 
@@ -1780,10 +2587,10 @@ __global__ void amp_flash_attn_bwd_kernel(
         }
     }
     __syncthreads();
-    if (tid < d) {
+    for (int c = tid; c < (int) d; c += blockDim.x) {
         float acc = 0.0f;
-        for (int w = 0; w < 8; ++w) acc += sm_gq[w][tid];
-        gq[(size_t) ((h * T + qi) * d + tid)] = acc;
+        for (int w = 0; w < 8; ++w) acc += sm_gq[w][c];
+        gq[(size_t) ((h * T + qi) * d + c)] = acc;
     }
 }
 
@@ -2037,7 +2844,7 @@ static bool valid_kl_targets(
         probs.size() != ids.size() || tail.size() != (size_t) T) return false;
     for (int32_t t = 0; t < T; ++t) {
         const int64_t n = (int64_t) offsets[t + 1] - offsets[t];
-        if (n < 0 || n > 1024) return false;
+        if (n < 0 || n > V) return false;
     }
     for (int32_t id : ids) {
         if (id < 0 || id >= V) return false;
@@ -2052,7 +2859,8 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         const void * lm_head_dev_ptr,
         int64_t K_embd,
         float * G_embd_host,
-        double * loss_sum_out) {
+        double * loss_sum_out,
+        float * g_scale_out_host) {
     if (!logit_ptrs_host || !G_embd_host || !loss_sum_out || targets.n_tok <= 0 || targets.n_vocab <= 0 || K_embd <= 0) {
         return false;
     }
@@ -2060,17 +2868,37 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
     const ggml_type lm_wt = (ggml_type) lm_head_type_id;
     if (amp_exact_tensor_nbytes(lm_wt, K_embd, targets.n_vocab, 1) == 0) return false;
     if (!valid_kl_targets(targets.n_tok, targets.n_vocab, targets.offsets, targets.ids, targets.probs, targets.p_tail) ||
-        targets.mode < 0 || targets.mode > 3 || !(targets.rev_kl_w >= 0.0 && targets.rev_kl_w <= 1.0)) return false;
+        targets.mode < 0 || targets.mode > 4 || !(targets.rev_kl_w >= 0.0 && targets.rev_kl_w <= 1.0)) return false;
     const PtrKind pkind = classify_ptr(lm_head_dev_ptr);
     if (pkind != PTR_DEV_CUR && pkind != PTR_HOST) return false;
     const bool w_on_dev = (pkind == PTR_DEV_CUR);
+
+    const int32_t T = targets.n_tok;
+    const int32_t V = targets.n_vocab;
+    int32_t max_nt = 0;
+    for (int32_t t = 0; t < T; ++t) {
+        max_nt = std::max(max_nt, targets.offsets[(size_t) t + 1u] - targets.offsets[(size_t) t]);
+    }
+    const bool is_soft = (targets.mode == 4);
+    if (is_soft) {
+        if ((int32_t) targets.soft_theta_t.size() != T ||
+            targets.soft_logits_shifted.size() != targets.ids.size() ||
+            targets.soft_k <= 0 || targets.soft_k >= 127) {
+            return false;
+        }
+        if (targets.anti_collapse_kl > 0.0) {
+            if (!valid_kl_targets(T, V, targets.soft_anchor_offsets, targets.soft_anchor_ids,
+                                  targets.soft_anchor_probs, targets.soft_anchor_p_tail)) {
+                return false;
+            }
+        }
+    }
+    const bool need_z_orig = is_soft || (max_nt > 1024);
 
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lock(s.mu);
     if (!s.ensure_init()) return false;
 
-    const int32_t T = targets.n_tok;
-    const int32_t V = targets.n_vocab;
     const size_t n_gz = (size_t) T * (size_t) V;
     constexpr int64_t kVocabBlk = 8192;
     const int64_t mr_cap = std::min<int64_t>(kVocabBlk, V);
@@ -2083,10 +2911,17 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
     const size_t n_ids = std::max<size_t>(1, targets.ids.size());
     const bool has_klc = (targets.mode == 2 && (int32_t) targets.kl_counts.size() == T);
     const size_t n_klc = has_klc ? (size_t) T : 0u;
-    const size_t n_aux_ints = n_off + n_ids + n_klc;
+    const bool has_anc = is_soft && targets.anti_collapse_kl > 0.0 && !targets.soft_anchor_offsets.empty();
+    const size_t n_aoff = has_anc ? targets.soft_anchor_offsets.size() : 0u;
+    const size_t n_aids = has_anc ? std::max<size_t>(1, targets.soft_anchor_ids.size()) : 0u;
+    const size_t n_aux_ints = n_off + n_ids + n_klc + n_aoff + n_aids;
     const bool has_tw = !targets.token_w.empty();
     if (has_tw && (int32_t) targets.token_w.size() != T) return false;
-    const size_t n_aux_flts = n_ids + (size_t) T + (has_tw ? (size_t) T : 0u);
+    const size_t n_soft_ls = is_soft ? n_ids : 0u;
+    const size_t n_soft_th = is_soft ? (size_t) T : 0u;
+    const size_t n_aprb    = has_anc ? n_aids : 0u;
+    const size_t n_aptl    = has_anc ? (size_t) T : 0u;
+    const size_t n_aux_flts = n_ids + (size_t) T + (has_tw ? (size_t) T : 0u) + n_soft_ls + n_soft_th + n_aprb + n_aptl;
     const size_t n_loss_f32 = (size_t) T * 2u;
 
     if (!s.reserve(s.d_a, s.cap_a, n_gz) ||
@@ -2095,43 +2930,76 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         !s.reserve(s.d_aux1, s.cap_aux1, n_aux_ints) ||
         !s.reserve(s.d_aux2, s.cap_aux2, n_aux_flts) ||
         !s.reserve(s.d_aux3, s.cap_aux3, n_loss_f32) ||
+        (need_z_orig && !s.reserve(s.d_z_orig, s.cap_z_orig, n_gz)) ||
+        (g_scale_out_host && !s.reserve(s.d_lm_sg, s.cap_lm_sg, (size_t) V)) ||
         (!w_on_dev && !s.reserve_bytes(max_blk_bytes))) {
         return false;
     }
 
+    float * d_logits_in = is_soft ? s.d_z_orig : s.d_a;
     // Fast path when llama_get_logits_ith is contiguous (always true in llama.cpp batch decode!)
     bool contig = (logit_ptrs_host[0] != nullptr);
     for (int32_t t = 1; t < T && contig; ++t) {
         if (logit_ptrs_host[t] != logit_ptrs_host[0] + (size_t) t * (size_t) V) contig = false;
     }
     if (contig) {
-        if (cudaMemcpy(s.d_a, logit_ptrs_host[0], n_gz * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        if (cudaMemcpy(d_logits_in, logit_ptrs_host[0], n_gz * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
     } else {
         for (int32_t t = 0; t < T; ++t) {
             if (!logit_ptrs_host[t]) return false;
-            if (cudaMemcpy(s.d_a + (size_t) t * (size_t) V, logit_ptrs_host[t], (size_t) V * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (cudaMemcpy(d_logits_in + (size_t) t * (size_t) V, logit_ptrs_host[t], (size_t) V * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
         }
     }
+    if (!is_soft && need_z_orig) {
+        if (cudaMemcpy(s.d_z_orig, s.d_a, n_gz * sizeof(float), cudaMemcpyDeviceToDevice) != cudaSuccess) return false;
+    }
 
-    int32_t * d_off = reinterpret_cast<int32_t *>(s.d_aux1);
-    int32_t * d_ids = d_off + n_off;
-    int32_t * d_klc = has_klc ? (d_ids + n_ids) : nullptr;
-    float *   d_prb = s.d_aux2;
-    float *   d_ptl = d_prb + n_ids;
-    double *  d_los = reinterpret_cast<double *>(s.d_aux3);
+    int32_t * d_off  = reinterpret_cast<int32_t *>(s.d_aux1);
+    int32_t * d_ids  = d_off + n_off;
+    int32_t * d_klc  = has_klc ? (d_ids + n_ids) : nullptr;
+    int32_t * d_aoff = has_anc ? (d_ids + n_ids + n_klc) : nullptr;
+    int32_t * d_aids = has_anc ? (d_aoff + n_aoff) : nullptr;
+
+    float * d_prb   = s.d_aux2;
+    float * d_ptl   = d_prb + n_ids;
+    float * d_tw    = has_tw ? (d_ptl + (size_t) T) : nullptr;
+    float * d_sls   = is_soft ? (d_ptl + (size_t) T + (has_tw ? (size_t) T : 0u)) : nullptr;
+    float * d_sth   = is_soft ? (d_sls + n_soft_ls) : nullptr;
+    float * d_aprb  = has_anc ? (d_sth + n_soft_th) : nullptr;
+    float * d_aptl  = has_anc ? (d_aprb + n_aprb) : nullptr;
+    double * d_los  = reinterpret_cast<double *>(s.d_aux3);
+    float * d_sg    = g_scale_out_host ? s.d_lm_sg : nullptr;
 
     if (cudaMemcpy(d_off, targets.offsets.data(), n_off * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
         (!targets.ids.empty() && cudaMemcpy(d_ids, targets.ids.data(), targets.ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
         (has_klc && cudaMemcpy(d_klc, targets.kl_counts.data(), n_klc * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
         (!targets.probs.empty() && cudaMemcpy(d_prb, targets.probs.data(), targets.probs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
-        cudaMemcpy(d_ptl, targets.p_tail.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaMemcpy(d_ptl, targets.p_tail.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        (has_tw && cudaMemcpy(d_tw, targets.token_w.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (is_soft && !targets.soft_logits_shifted.empty() &&
+         cudaMemcpy(d_sls, targets.soft_logits_shifted.data(), targets.soft_logits_shifted.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (is_soft && cudaMemcpy(d_sth, targets.soft_theta_t.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && cudaMemcpy(d_aoff, targets.soft_anchor_offsets.data(), n_aoff * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && !targets.soft_anchor_ids.empty() &&
+         cudaMemcpy(d_aids, targets.soft_anchor_ids.data(), targets.soft_anchor_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && !targets.soft_anchor_probs.empty() &&
+         cudaMemcpy(d_aprb, targets.soft_anchor_probs.data(), targets.soft_anchor_probs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && cudaMemcpy(d_aptl, targets.soft_anchor_p_tail.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (d_sg && cudaMemset(d_sg, 0, (size_t) V * sizeof(float)) != cudaSuccess)) {
         return false;
     }
 
-    amp_lumped_logit_grad_kernel<<<T, 256>>>(
-        s.d_a, V, targets.mode, targets.inv_temp, targets.smooth_eps,
-        targets.hybrid_ear_w, targets.hybrid_ear_n, targets.rev_kl_w,
-        d_off, d_klc, d_ids, d_prb, d_ptl, d_los);
+    if (is_soft) {
+        amp_soft_ear20_logit_grad_kernel<<<T, 256>>>(
+            s.d_z_orig, s.d_a, V, targets.soft_k, targets.inv_temp, targets.soft_beta,
+            targets.smooth_eps, targets.cutoff_margin_w, targets.anti_collapse_kl,
+            d_off, d_ids, d_prb, d_sls, d_sth, d_aoff, d_aids, d_aprb, d_aptl, d_tw, d_sg, d_los);
+    } else {
+        amp_lumped_logit_grad_kernel<<<T, 256>>>(
+            s.d_a, need_z_orig ? s.d_z_orig : nullptr, V, targets.mode, targets.inv_temp, targets.smooth_eps,
+            targets.hybrid_ear_w, targets.hybrid_ear_n, targets.rev_kl_w,
+            d_off, d_klc, d_ids, d_prb, d_ptl, d_tw, d_sg, d_los);
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
 
     std::vector<double> h_loss((size_t) T, 0.0);
@@ -2142,10 +3010,12 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         lsum += has_tw ? (double) targets.token_w[(size_t) t] * h_loss[(size_t) t] : h_loss[(size_t) t];
     }
     if (has_tw) {
-        float * d_tw = d_ptl + (size_t) T;
-        if (cudaMemcpy(d_tw, targets.token_w.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
         amp_tmask_row_scale_kernel<<<T, 256>>>(s.d_a, V, d_tw);
         if (cudaGetLastError() != cudaSuccess) return false;
+    }
+
+    if (d_sg && cudaMemcpy(g_scale_out_host, d_sg, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return false;
     }
 
     // Stream lm_head from GPU VRAM (or host-staged via d_wslice) into d_b and accumulate d_Gz @ d_b -> d_c [T, K_embd]
@@ -2192,7 +3062,7 @@ bool amp_yaqa_cuda_flash_attn_bwd(
         float * gv_host,
         float softcap, float max_bias) {
     if (!Q_host || !K_host || !V_host || !g_out_host || !gq_host || !gk_host || !gv_host) return false;
-    if (T <= 0 || T > INT32_MAX || kv_len <= 0 || n_h <= 0 || n_h > 65535 || n_h_kv <= 0 || (n_h % n_h_kv) != 0 || d <= 0 || dv <= 0 || d > 256 || dv > 256) {
+    if (T <= 0 || T > INT32_MAX || kv_len <= 0 || n_h <= 0 || n_h > 65535 || n_h_kv <= 0 || (n_h % n_h_kv) != 0 || d <= 0 || dv <= 0 || d > 512 || dv > 512) {
         return false;
     }
     auto & s = get_scratch();
@@ -2229,10 +3099,17 @@ bool amp_yaqa_cuda_flash_attn_bwd(
     if (cudaMemset(d_gk, 0, (nk + nv) * sizeof(float)) != cudaSuccess) return false;
 
     dim3 grid((unsigned int) T, (unsigned int) n_h);
-    amp_flash_attn_bwd_kernel<<<grid, 256>>>(
-        d_Q, d_K, d_V, d_mk, d_go,
-        T, kv_len, n_h, n_h_kv, d, dv, scale, pos_off, softcap, max_bias,
-        d_gq, d_gk, d_gv);
+    if (d <= 256 && dv <= 256) {
+        amp_flash_attn_bwd_kernel_t<256><<<grid, 256>>>(
+            d_Q, d_K, d_V, d_mk, d_go,
+            T, kv_len, n_h, n_h_kv, d, dv, scale, pos_off, softcap, max_bias,
+            d_gq, d_gk, d_gv);
+    } else {
+        amp_flash_attn_bwd_kernel_t<512><<<grid, 256>>>(
+            d_Q, d_K, d_V, d_mk, d_go,
+            T, kv_len, n_h, n_h_kv, d, dv, scale, pos_off, softcap, max_bias,
+            d_gq, d_gk, d_gv);
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
 
     if (cudaMemcpy(gq_host, d_gq, nq * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
@@ -3099,6 +3976,485 @@ bool amp_yaqa_cuda_mul_1d_bwd(
     if (cudaGetLastError() != cudaSuccess) return false;
     return cudaMemcpy(g0_host, d_g0, nel * sizeof(float),        cudaMemcpyDeviceToHost) == cudaSuccess &&
            cudaMemcpy(gw_host, d_gw, (size_t) s0 * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+// =================================================================================================
+// Pass-2 Cached FP32 Matrix API (d_A_cur_f32 / d_B_cur_f32) & GPU-Resident FP64 Accumulator API
+// =================================================================================================
+bool amp_yaqa_cuda_cache_matrix_f32(const void * key, const float * M_host, int64_t rows, int64_t cols) {
+    if (!key || !M_host || rows <= 0 || cols <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+    const size_t n = (size_t) rows * (size_t) cols;
+    const size_t bytes = n * sizeof(float);
+    auto & e = s.ab_cache[key];
+    if (!e.d_mat || e.rows != rows || e.cols != cols) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < bytes + (512ULL << 20)) return false;
+        if (e.d_mat) { cudaFree(e.d_mat); e.d_mat = nullptr; }
+        if (cudaMalloc(&e.d_mat, bytes) != cudaSuccess) {
+            s.ab_cache.erase(key);
+            return false;
+        }
+        e.rows = rows;
+        e.cols = cols;
+    }
+    return cudaMemcpy(e.d_mat, M_host, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+
+void amp_yaqa_cuda_cache_matrix_clear() {
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (auto & kv : s.ab_cache) {
+        if (kv.second.d_mat) cudaFree(kv.second.d_mat);
+    }
+    s.ab_cache.clear();
+}
+
+bool amp_yaqa_cuda_gemm_nn_cached_b(
+        const float * A_host, int64_t M, int64_t K,
+        const void * B_key, int64_t N,
+        float * C_host) {
+    if (!A_host || !B_key || !C_host || M <= 0 || K <= 0 || N <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+    auto it = s.ab_cache.find(B_key);
+    if (it == s.ab_cache.end() || !it->second.d_mat || it->second.rows != K || it->second.cols != N) return false;
+    const size_t na = (size_t) M * (size_t) K;
+    const size_t nc = (size_t) M * (size_t) N;
+    if (!s.reserve(s.d_a, s.cap_a, na) || !s.reserve(s.d_c, s.cap_c, nc)) return false;
+    if (cudaMemcpy(s.d_a, A_host, na * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    (int) N, (int) M, (int) K,
+                    &one, it->second.d_mat, (int) N, s.d_a, (int) K, &zero, s.d_c, (int) N) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    return cudaMemcpy(C_host, s.d_c, nc * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool amp_yaqa_cuda_acc_weighted_outer_f64(
+        const void * key, const float * X_host, const float * w_host, int64_t T, int64_t D) {
+    if (!key || !X_host || T <= 0 || D <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+
+    auto & ent = s.acc_map[key];
+    const size_t d2_bytes = (size_t) D * (size_t) D * sizeof(double);
+    if (!ent.d_acc || ent.D != D) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < d2_bytes + (512ULL << 20)) {
+            if (!ent.d_acc) s.acc_map.erase(key);
+            return false;
+        }
+        if (ent.d_acc) { cudaFree(ent.d_acc); ent.d_acc = nullptr; }
+        if (cudaMalloc(&ent.d_acc, d2_bytes) != cudaSuccess ||
+            cudaMemset(ent.d_acc, 0, d2_bytes) != cudaSuccess) {
+            if (ent.d_acc) cudaFree(ent.d_acc);
+            s.acc_map.erase(key);
+            return false;
+        }
+        ent.D = D;
+    }
+
+    const size_t n_xw = (size_t) T * (size_t) D;
+    // Dynamically choose tile size up to 8192 when VRAM allows (e.g., D=6656 runs as 1 single GEMM on 24-96 GB GPUs).
+    int64_t tile = std::min<int64_t>(D, 4096);
+    if (D > 4096) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            const int64_t cand = std::min<int64_t>(D, 8192);
+            const size_t need_t = (size_t) cand * (size_t) cand * sizeof(float);
+            const size_t need_x = n_xw * sizeof(float) * (w_host ? 2u : 1u);
+            const size_t headroom = std::min<size_t>(512ULL << 20, total_b / 16u);
+            if (free_b > need_t + need_x + headroom) tile = cand;
+        }
+    }
+    if (!s.reserve(s.d_a, s.cap_a, n_xw) ||
+        !s.reserve(s.d_c, s.cap_c, (size_t) tile * (size_t) tile)) {
+        return false;
+    }
+    if (w_host) {
+        if (!s.reserve(s.d_b, s.cap_b, n_xw) || !s.reserve(s.d_aux1, s.cap_aux1, (size_t) T)) return false;
+        if (cudaMemcpy(s.d_b, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(s.d_aux1, w_host, (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            return false;
+        }
+        k_yaqa_scale_rows_sqrtw<<<(unsigned int) T, 256>>>(s.d_b, s.d_aux1, s.d_a, T, D);
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else {
+        if (cudaMemcpy(s.d_a, X_host, n_xw * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+
+    // Transactional: compute ALL tile GEMMs into GPU staging BEFORE touching ent.d_acc.
+    // If any cublasSgemm fails, ent.d_acc is untouched (safe for caller CPU fallback + later finalize).
+    struct GpuStagedTile { int64_t r0, mr, c0, mc; size_t off; };
+    std::vector<GpuStagedTile> tiles;
+    size_t total_tile_elems = 0;
+    for (int64_t r0 = 0; r0 < D; r0 += tile) {
+        const int64_t mr = std::min<int64_t>(tile, D - r0);
+        for (int64_t c0 = r0; c0 < D; c0 += tile) {
+            const int64_t mc = std::min<int64_t>(tile, D - c0);
+            tiles.push_back({ r0, mr, c0, mc, total_tile_elems });
+            total_tile_elems += (size_t) mr * (size_t) mc;
+        }
+    }
+    const bool single_tile = (tiles.size() == 1u);
+    float * d_stage_base = nullptr;
+    if (single_tile) {
+        d_stage_base = s.d_c;
+    } else {
+        size_t cap_aux2_bytes = s.cap_aux2 * sizeof(float);
+        if (!s.reserve_bytes_vram_safe((void **) &s.d_aux2, &cap_aux2_bytes, total_tile_elems * sizeof(float), 512ULL << 20)) {
+            s.cap_aux2 = cap_aux2_bytes / sizeof(float);
+            return false;
+        }
+        s.cap_aux2 = cap_aux2_bytes / sizeof(float);
+        d_stage_base = s.d_aux2;
+    }
+
+    const float one = 1.0f, zero = 0.0f;
+    for (const auto & st : tiles) {
+        float * dst_tile = d_stage_base + st.off;
+        if (cublasSgemm(s.handle, CUBLAS_OP_N, CUBLAS_OP_T,
+                        (int) st.mc, (int) st.mr, (int) T,
+                        &one, s.d_a + st.c0, (int) D, s.d_a + st.r0, (int) D,
+                        &zero, dst_tile, (int) st.mc) != CUBLAS_STATUS_SUCCESS) {
+            return false; // ent.d_acc completely untouched
+        }
+    }
+    // Commit all staged upper-triangle tiles into GPU FP64 accumulator.
+    for (const auto & st : tiles) {
+        k_yaqa_add_upper_tile_f32_to_f64<<<(unsigned int) st.mr, 256>>>(
+            d_stage_base + st.off, st.r0, st.mr, st.c0, st.mc, ent.d_acc, D);
+        if (cudaGetLastError() != cudaSuccess) {
+            // Invalidate entry on rare commit launch error so finalize cannot silently double-count.
+            cudaFree(ent.d_acc);
+            s.acc_map.erase(key);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool amp_yaqa_cuda_acc_has(const void * key) {
+    if (!key) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    auto it = s.acc_map.find(key);
+    return it != s.acc_map.end() && it->second.d_acc != nullptr && it->second.D > 0;
+}
+
+bool amp_yaqa_cuda_acc_finalize_f64(const void * key, double * acc_full_f64, int64_t D, bool add_to_host) {
+    if (!key || !acc_full_f64 || D <= 0) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    auto it = s.acc_map.find(key);
+    if (it == s.acc_map.end() || !it->second.d_acc || it->second.D != D) return false;
+
+    double * d_acc = it->second.d_acc;
+    dim3 grid((unsigned int) ((D + 31) / 32), (unsigned int) ((D + 31) / 32));
+    dim3 block(32, 32);
+    k_yaqa_symmetrize_upper_to_lower_f64<<<grid, block>>>(d_acc, D);
+    bool ok = false;
+    if (cudaGetLastError() == cudaSuccess) {
+        const size_t n2 = (size_t) D * (size_t) D;
+        if (!add_to_host) {
+            ok = cudaMemcpy(acc_full_f64, d_acc, n2 * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess;
+        } else {
+            std::vector<double> tmp(n2);
+            if (cudaMemcpy(tmp.data(), d_acc, n2 * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                for (size_t i = 0; i < n2; ++i) acc_full_f64[i] += tmp[i];
+                ok = true;
+            }
+        }
+    }
+    cudaFree(d_acc);
+    s.acc_map.erase(it);
+    return ok;
+}
+
+void amp_yaqa_cuda_acc_clear() {
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    for (auto & kv : s.acc_map) {
+        if (kv.second.d_acc) cudaFree(kv.second.d_acc);
+    }
+    s.acc_map.clear();
+}
+
+// =================================================================================================
+// Fast Loss-Only GPU Full-Vocab Softmax Kernel (eliminates CPU std::exp() in batch_loss & kl_mass)
+// =================================================================================================
+__global__ void amp_eval_loss_batch_kernel(
+        const float * __restrict__ d_logits,
+        int32_t n_vocab,
+        int32_t mode,
+        double  inv_temp,
+        double  smooth_eps,
+        double  hybrid_ear_w,
+        int32_t hybrid_ear_n,
+        double  rev_w,
+        const int32_t * __restrict__ loss_off,
+        const int32_t * __restrict__ loss_klc,
+        const int32_t * __restrict__ loss_ids,
+        const float * __restrict__   loss_probs,
+        const float * __restrict__   loss_ptail,
+        double * __restrict__ out_loss) {
+    const int32_t t = (int32_t) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const float * z = d_logits + (size_t) t * (size_t) n_vocab;
+
+    __shared__ double  sm_r1[256];
+    __shared__ double  sm_r2[256];
+    __shared__ double  sm_r3[256];
+    __shared__ int32_t sm_bad;
+
+    if (tid == 0) sm_bad = 0;
+    __syncthreads();
+
+    double l_mx = -1e30;
+    int bad = 0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        const float zv = z[v];
+        if (!isfinite(zv)) { bad = 1; break; }
+        const double dv = (double) zv * inv_temp;
+        if (dv > l_mx) l_mx = dv;
+    }
+    if (bad) atomicExch(&sm_bad, 1);
+    sm_r1[tid] = l_mx;
+    __syncthreads();
+    if (sm_bad) {
+        if (tid == 0) out_loss[t] = -1.0;
+        return;
+    }
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && sm_r1[tid + s] > sm_r1[tid]) sm_r1[tid] = sm_r1[tid + s];
+        __syncthreads();
+    }
+    const double mxT = sm_r1[0];
+    __syncthreads();
+
+    double l_seT = 0.0;
+    for (int32_t v = tid; v < n_vocab; v += 256) {
+        l_seT += exp((double) z[v] * inv_temp - mxT);
+    }
+    sm_r1[tid] = l_seT;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) sm_r1[tid] += sm_r1[tid + s];
+        __syncthreads();
+    }
+    const double lseT = mxT + log(fmax(sm_r1[0], 1e-30));
+    __syncthreads();
+
+    const int32_t loff = loss_off[t];
+    const int32_t ln   = loss_off[t + 1] - loff;
+    const double lpt   = (double) loss_ptail[t];
+    if (mode == 0 || mode == 3) {
+        const double wr = mode == 3 ? rev_w : 0.0;
+        double a_kl = 0.0, a_q = 0.0, a_rev = 0.0;
+        for (int32_t i = tid; i < ln; i += 256) {
+            const int32_t vid = loss_ids[loff + i];
+            const double pt = (double) loss_probs[loff + i];
+            const double lp = (double) z[vid] * inv_temp - lseT;
+            const double qv = exp(lp);
+            a_q += qv;
+            if (pt > 1e-30) a_kl += pt * (log(pt) - lp);
+            if (wr > 0.0 && qv > 0.0) a_rev += qv * (lp - log(fmax(pt, AmpReverseTape::REV_KL_P_FLOOR)));
+        }
+        sm_r1[tid] = a_kl; sm_r2[tid] = a_q; sm_r3[tid] = a_rev;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; sm_r3[tid] += sm_r3[tid + s]; }
+            __syncthreads();
+        }
+        const double qt = amp_kl_tail_mass(sm_r2[0], lpt > 1e-15 || wr > 0.0, z, n_vocab, inv_temp, lseT, loss_ids + loff, ln);
+        if (tid == 0) {
+            double kt = sm_r1[0] + ((lpt > 1e-15) ? (lpt * log(lpt / qt)) : 0.0);
+            if (wr > 0.0) {
+                const double rt = sm_r3[0] + qt * (log(qt) - log(fmax(lpt, AmpReverseTape::REV_KL_P_FLOOR)));
+                kt = (1.0 - wr) * kt + wr * rt;
+            }
+            out_loss[t] = fmax(0.0, kt);
+        }
+    } else if (mode == 1) {
+        const double eps = fmax(1e-7, smooth_eps), eps2 = eps * eps;
+        double a_l = 0.0, a_q = 0.0;
+        for (int32_t i = tid; i < ln; i += 256) {
+            const int32_t vid = loss_ids[loff + i];
+            const double pt = (double) loss_probs[loff + i];
+            const double qv = exp((double) z[vid] * inv_temp - lseT);
+            const double d = qv - pt;
+            a_l += 0.5 * (sqrt(d * d + eps2) - eps);
+            a_q += qv;
+        }
+        sm_r1[tid] = a_l; sm_r2[tid] = a_q;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const double qt = fmax(0.0, 1.0 - sm_r2[0]);
+            const double dt = qt - lpt;
+            out_loss[t] = sm_r1[0] + 0.5 * (sqrt(dt * dt + eps2) - eps);
+        }
+    } else {
+        const int32_t n_kl  = (loss_klc != nullptr) ? min(ln, max(0, loss_klc[t])) : ln;
+        const int32_t n_ear = min(ln, max(1, hybrid_ear_n));
+        const double eps = fmax(1e-7, smooth_eps), eps2 = eps * eps;
+        const double ew = fmax(0.0, hybrid_ear_w);
+        double a_kl = 0.0, a_qkl = 0.0, a_ear = 0.0, a_qear = 0.0, a_pear = 0.0;
+        for (int32_t i = tid; i < ln; i += 256) {
+            const int32_t vid = loss_ids[loff + i];
+            const double pt = (double) loss_probs[loff + i];
+            const double lp = (double) z[vid] * inv_temp - lseT;
+            const double qv = exp(lp);
+            if (i < n_kl) {
+                a_qkl += qv;
+                if (pt > 1e-30) a_kl += pt * (log(pt) - lp);
+            }
+            if (i < n_ear) {
+                const double d = qv - pt;
+                a_ear += 0.5 * (sqrt(d * d + eps2) - eps);
+                a_qear += qv;
+                a_pear += pt;
+            }
+        }
+        sm_r1[tid] = a_kl; sm_r2[tid] = a_qkl; sm_r3[tid] = a_ear;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; sm_r3[tid] += sm_r3[tid + s]; }
+            __syncthreads();
+        }
+        const double kl_s = sm_r1[0], qkl_s = sm_r2[0], ear_s = sm_r3[0];
+        __syncthreads();
+        sm_r1[tid] = a_qear; sm_r2[tid] = a_pear;
+        __syncthreads();
+        for (int s = 128; s > 0; s >>= 1) {
+            if (tid < s) { sm_r1[tid] += sm_r1[tid + s]; sm_r2[tid] += sm_r2[tid + s]; }
+            __syncthreads();
+        }
+        const double qt_kl = amp_kl_tail_mass(qkl_s, lpt > 1e-15, z, n_vocab, inv_temp, lseT, loss_ids + loff, n_kl);
+        if (tid == 0) {
+            double kt = fmax(0.0, kl_s + ((lpt > 1e-15) ? (lpt * log(lpt / qt_kl)) : 0.0));
+            const double pt_e = fmax(0.0, 1.0 - sm_r2[0]);
+            const double qt_e = fmax(0.0, 1.0 - sm_r1[0]);
+            const double dt_e = qt_e - pt_e;
+            const double et   = ear_s + 0.5 * (sqrt(dt_e * dt_e + eps2) - eps);
+            out_loss[t] = kt + ew * et;
+        }
+    }
+}
+
+bool amp_yaqa_cuda_eval_loss_batch(
+        const float * const * logit_ptrs_host,
+        const AmpReverseTape::CudaLogitTargets & loss_targets,
+        std::vector<double> & out_loss) {
+    const int32_t T = loss_targets.n_tok;
+    const int32_t V = loss_targets.n_vocab;
+    if (!logit_ptrs_host || T <= 0 || V <= 0) return false;
+    if (!valid_kl_targets(T, V, loss_targets.offsets, loss_targets.ids, loss_targets.probs, loss_targets.p_tail) ||
+        loss_targets.mode < 0 || loss_targets.mode > 4 || !(loss_targets.rev_kl_w >= 0.0 && loss_targets.rev_kl_w <= 1.0)) return false;
+
+    const bool is_soft = (loss_targets.mode == 4);
+    const bool has_anc = is_soft && loss_targets.anti_collapse_kl > 0.0 && !loss_targets.soft_anchor_offsets.empty();
+    if (is_soft) {
+        if ((int32_t) loss_targets.soft_theta_t.size() != T ||
+            loss_targets.soft_logits_shifted.size() != loss_targets.ids.size() ||
+            loss_targets.soft_k <= 0 || loss_targets.soft_k >= 127) {
+            return false;
+        }
+        if (has_anc && !valid_kl_targets(T, V, loss_targets.soft_anchor_offsets, loss_targets.soft_anchor_ids,
+                                         loss_targets.soft_anchor_probs, loss_targets.soft_anchor_p_tail)) {
+            return false;
+        }
+    }
+
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+
+    const size_t n_lg = (size_t) T * (size_t) V;
+    const bool has_klc = (loss_targets.mode == 2 && (int32_t) loss_targets.kl_counts.size() == T);
+    const size_t n_loff = loss_targets.offsets.size();
+    const size_t n_lids = std::max<size_t>(1, loss_targets.ids.size());
+    const size_t n_klc  = has_klc ? (size_t) T : 0u;
+    const size_t n_aoff = has_anc ? loss_targets.soft_anchor_offsets.size() : 0u;
+    const size_t n_aids = has_anc ? std::max<size_t>(1, loss_targets.soft_anchor_ids.size()) : 0u;
+    const size_t n_aux1 = n_loff + n_klc + n_lids + n_aoff + n_aids;
+    const size_t n_aux2 = n_lids + (size_t) T + (is_soft ? (n_lids + (size_t) T) : 0u) + (has_anc ? (n_aids + (size_t) T) : 0u);
+    const size_t n_aux3 = (size_t) T * 2u;
+
+    if (!s.reserve(s.d_a, s.cap_a, n_lg) ||
+        !s.reserve(s.d_aux1, s.cap_aux1, n_aux1) ||
+        !s.reserve(s.d_aux2, s.cap_aux2, n_aux2) ||
+        !s.reserve(s.d_aux3, s.cap_aux3, n_aux3)) {
+        return false;
+    }
+
+    bool contig = (logit_ptrs_host[0] != nullptr);
+    for (int32_t t = 1; t < T && contig; ++t) {
+        if (logit_ptrs_host[t] != logit_ptrs_host[0] + (size_t) t * (size_t) V) contig = false;
+    }
+    if (contig) {
+        if (cudaMemcpy(s.d_a, logit_ptrs_host[0], n_lg * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    } else {
+        for (int32_t t = 0; t < T; ++t) {
+            if (!logit_ptrs_host[t]) return false;
+            if (cudaMemcpy(s.d_a + (size_t) t * (size_t) V, logit_ptrs_host[t], (size_t) V * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        }
+    }
+
+    int32_t * d_loff = reinterpret_cast<int32_t *>(s.d_aux1);
+    int32_t * d_klc  = has_klc ? (d_loff + n_loff) : nullptr;
+    int32_t * d_lids = d_loff + n_loff + n_klc;
+    int32_t * d_aoff = has_anc ? (d_lids + n_lids) : nullptr;
+    int32_t * d_aids = has_anc ? (d_aoff + n_aoff) : nullptr;
+    float *   d_lprb = s.d_aux2;
+    float *   d_lptl = d_lprb + n_lids;
+    float *   d_sls  = is_soft ? (d_lptl + (size_t) T) : nullptr;
+    float *   d_sth  = is_soft ? (d_sls + n_lids) : nullptr;
+    float *   d_aprb = has_anc ? (d_sth + (size_t) T) : nullptr;
+    float *   d_aptl = has_anc ? (d_aprb + n_aids) : nullptr;
+    double *  d_oloss = reinterpret_cast<double *>(s.d_aux3);
+
+    if (cudaMemcpy(d_loff, loss_targets.offsets.data(), n_loff * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
+        (has_klc && cudaMemcpy(d_klc, loss_targets.kl_counts.data(), n_klc * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (!loss_targets.ids.empty() && cudaMemcpy(d_lids, loss_targets.ids.data(), loss_targets.ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (!loss_targets.probs.empty() && cudaMemcpy(d_lprb, loss_targets.probs.data(), loss_targets.probs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        cudaMemcpy(d_lptl, loss_targets.p_tail.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        (is_soft && !loss_targets.soft_logits_shifted.empty() &&
+         cudaMemcpy(d_sls, loss_targets.soft_logits_shifted.data(), loss_targets.soft_logits_shifted.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (is_soft && cudaMemcpy(d_sth, loss_targets.soft_theta_t.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && cudaMemcpy(d_aoff, loss_targets.soft_anchor_offsets.data(), n_aoff * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && !loss_targets.soft_anchor_ids.empty() &&
+         cudaMemcpy(d_aids, loss_targets.soft_anchor_ids.data(), loss_targets.soft_anchor_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && !loss_targets.soft_anchor_probs.empty() &&
+         cudaMemcpy(d_aprb, loss_targets.soft_anchor_probs.data(), loss_targets.soft_anchor_probs.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) ||
+        (has_anc && cudaMemcpy(d_aptl, loss_targets.soft_anchor_p_tail.data(), (size_t) T * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)) {
+        return false;
+    }
+
+    if (is_soft) {
+        amp_soft_ear20_logit_grad_kernel<<<T, 256>>>(
+            s.d_a, nullptr, V, loss_targets.soft_k, loss_targets.inv_temp, loss_targets.soft_beta,
+            loss_targets.smooth_eps, loss_targets.cutoff_margin_w, loss_targets.anti_collapse_kl,
+            d_loff, d_lids, d_lprb, d_sls, d_sth, d_aoff, d_aids, d_aprb, d_aptl, nullptr, nullptr, d_oloss);
+    } else {
+        amp_eval_loss_batch_kernel<<<T, 256>>>(
+            s.d_a, V, loss_targets.mode, loss_targets.inv_temp, loss_targets.smooth_eps,
+            loss_targets.hybrid_ear_w, loss_targets.hybrid_ear_n, loss_targets.rev_kl_w,
+            d_loff, d_klc, d_lids, d_lprb, d_lptl, d_oloss);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+
+    out_loss.resize((size_t) T);
+    return cudaMemcpy(out_loss.data(), d_oloss, (size_t) T * sizeof(double), cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 } // namespace amp

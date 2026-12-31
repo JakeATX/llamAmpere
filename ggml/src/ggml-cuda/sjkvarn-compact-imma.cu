@@ -79,9 +79,16 @@ template <bool EVICT>
 static __device__ __forceinline__ void cp_async_16(const uint32_t saddr, const void * gaddr, const uint64_t policy) {
 #if defined(CP_ASYNC_AVAILABLE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (EVICT) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    (void) policy;
+        asm volatile(
+            "cp.async.cg.shared.global [%0], [%1], 16;"
+            :: "r"(saddr), "l"(gaddr) : "memory");
+#else
         asm volatile(
             "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;"
             :: "r"(saddr), "l"(gaddr), "l"(policy) : "memory");
+#endif
     } else {
         GGML_UNUSED(policy);
         asm volatile(

@@ -137,9 +137,9 @@ static void print_usage(const char * prog) {
            "  --probe-max-pos <N>        Max scored probe positions (default: 512; liftable up to RAM budget, max 16384)\n"
            "  --probe-max <N>            Max tensors to directly probe (0 = all, default: 0)\n"
            "  --probe-long-ctx <N>       Continuous document window (default 2048, 0 disables)\n"
-           "  --probe-long-frac <f>      Fraction of scored positions at long context (coarse default 0.25, otherwise 0)\n"
+           "  --probe-long-frac <f>      Fraction of scored positions at long context (default: 0.25; 0 disables)\n"
            "  --probe-diff-mult <M>      Differenced probe: probe each tensor at rel_mse and M x rel_mse and keep the slope,\n"
-           "                             which cancels the forward-pass rounding floor (0 = off; --coarse-cal default 10)\n"
+           "                             which cancels the forward-pass rounding floor (default: 10; 0 disables)\n"
            "  --probe-stratified         Stratified probe panel covering all depth bands x projection roles (up/gate/down/attn/router/shared/ssm/output)\n"
            "  --probe-bands <N>          Number of depth bands for --probe-stratified (default: 4)\n"
            "  --fisher-trace-sens <path> Stage-1 scalable trace-only Fisher downstream sensitivity pass -> <path> (bypasses coupled-ALS & dense A/B)\n"
@@ -631,10 +631,9 @@ int main(int argc, char ** argv) {
         // the whole 64K budget); the probe still runs on every eligible tensor.
         opts.compact_cal = true;
         if (!has_deep_frac) opts.deep_frac = 0.0;
+        // Global defaults already enable long-context (0.25) and differenced (10x) probing across
+        // standard/moe4m/flagship/coarse unless explicitly overridden (0 = kill switch).
         if (!has_long_frac) opts.probe_long_frac = 0.25;
-        // Stage 1 probes are differenced by default: a single-strength probe carries a KLD floor from rounding in the forward
-        // pass (bf16/q8 activation rounding re-rolls under any perturbation) that is the same size for every tensor and
-        // swamps the small ones. rel_mse and 10x rel_mse share one noise direction; the difference is the tensor's own slope.
         if (!has_diff_mult) opts.probe_diff_mult = 10.0;
         if (!opts.run_probe) {
             fprintf(stderr, "ERROR: --coarse-cal needs the sensitivity probe (drop --no-probe)\n");

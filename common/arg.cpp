@@ -1501,6 +1501,20 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             params.card_preset_plain_start = true;
         }
     }
+    // A small-card preset that keeps experts in host memory reads slower in total with several slots than one
+    // request after another (measured on 8, 10 and 12 GB): say so at such a start, whatever settings it takes.
+    // The rule reads the model file first and counts the cards only for an architecture it has a preset for
+    if (params.n_parallel > 1 && ctx_arg.ex == LLAMA_EXAMPLE_SERVER && !params.model.path.empty()) {
+        std::string why;
+        const std::string name = common_card_preset_small_moe(params.model.path, why);
+        bool host_experts = false;
+        for (const auto & kv : name.empty() ? decltype(common_card_preset::options)() : common_card_preset_get(name).options) {
+            host_experts = host_experts || kv.first == "--cpu-moe" || kv.first == "--n-cpu-moe";
+        }
+        if (host_experts) {
+            LOG_WRN("experts in host memory on this card: one request at a time is faster in total than several at once: -np 1 (requests wait in line)\n");
+        }
+    }
     auto finish = [&]() {
     const auto p_min_opt = arg_to_options.find("--spec-draft-p-min");
     params.speculative.draft.p_min_cli = p_min_opt != arg_to_options.end() && explicit_options.count(p_min_opt->second.first);
@@ -2514,7 +2528,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
 
     // a preset nobody named has today's parameters beside it, for common_init_from_params
     if (ctx_arg.params.card_preset_plain_start) {
-        LOG_INF("small card with experts in RAM: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
+        LOG_INF("small card: using the %s preset's settings (LLAMA_SMALL_CARD_MOE_PRESET=0 = off):%s\n",
                 ctx_arg.params.card_preset.c_str(), ctx_arg.params.card_preset_flags.c_str());
         // noted here: the caller may set the preset's environment before the load decides
         ctx_arg.params.card_preset_env_added.clear();
@@ -3232,6 +3246,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_disk = false;
         }
     ).set_env("LLAMA_ARG_NO_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-async"},
+        {"--no-cache-disk-async"},
+        "write entries evicted from the RAM prompt cache to the disk tier on a background thread "
+        "(default: enabled when the disk tier is enabled; LLAMA_CACHE_DISK_ASYNC=0/1 overrides)",
+        [](common_params & params, bool value) {
+            params.cache_disk_async = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_ASYNC").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},

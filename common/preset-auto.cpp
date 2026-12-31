@@ -171,13 +171,65 @@ static bool small_moe_arch(const std::string & arch) {
     return common_arch_small_card_auto(arch);
 }
 
+// bytes of the embedding table that the preset leaves in host memory. A file without its own output matrix also
+// builds the output from the table, on the card: then nothing is left out
+static uint64_t small_host_embd_bytes(const std::string & model_path, const common_card_preset & card) {
+    bool host = false;
+    for (const auto & kv : card.options) {
+        host = host || (kv.first == "--override-tensor" && kv.second.find("token_embd.weight=CPU") != std::string::npos);
+    }
+    if (!host) {
+        return 0;
+    }
+    gguf_context_ptr g(llama_model_load_metadata(model_path.c_str()));
+    if (!g || gguf_find_tensor(g.get(), "output.weight") < 0) {
+        return 0;
+    }
+    const int64_t id = gguf_find_tensor(g.get(), "token_embd.weight");
+    return id < 0 ? 0 : (uint64_t) gguf_get_tensor_size(g.get(), id);
+}
+
+// A dense file made for a card preset is known by the preset's sparse-attention map beside it. It also needs its MTP
+// block (the preset drafts with it) and a size the card can hold. Every value comes from the preset's own entry
+static bool small_dense_file(const common_card_preset_auto_input & in, const std::string & name) {
+    if (!string_ends_with(name, "dense") || common_get_gguf_info(in.model_path).n_layer_nextn == 0) {
+        return false;
+    }
+    std::error_code ec;
+    const auto model = std::filesystem::u8path(in.model_path);
+    const auto bytes = std::filesystem::file_size(model, ec);
+    const common_card_preset card = common_card_preset_get(name);
+    const uint64_t host = ec ? 0 : small_host_embd_bytes(in.model_path, card);
+    if (ec || host > bytes || (bytes - host) / (1024 * 1024) > in.gpu_mib[0]) {
+        return false;
+    }
+    // a preset refuses to start without a file it names beside the model: every one of them must be there
+    bool        has_map = false;
+    std::string missing;
+    for (const auto & kv : card.env) {
+        if (kv.second.compare(0, 7, "@model/") != 0) {
+            continue;
+        }
+        if (!std::filesystem::is_regular_file(model.parent_path() / kv.second.substr(7), ec)) {
+            missing = kv.second.substr(7);
+        } else if (kv.first == "LLAMA_LSA_MAP") {
+            has_map = true;
+        }
+    }
+    if (has_map && !missing.empty()) {
+        LOG_WRN("the %s preset is not used: %s is not beside the model\n", name.c_str(), missing.c_str());
+    }
+    return has_map && missing.empty();
+}
+
 std::string common_card_preset_small_moe(const common_card_preset_auto_input & in, std::string & why) {
     // one card below the 16 GB class (there is no 16ink to take for a 16 GB card)
-    if (!small_moe_arch(in.arch) || in.gpu_mib.size() != 1 || in.gpu_mib[0] >= 15616) {
+    if (in.gpu_mib.size() != 1 || in.gpu_mib[0] >= 15616) {
         return {};
     }
     try {
-        return common_card_preset_auto_resolve(in, why);
+        const std::string name = common_card_preset_auto_resolve(in, why);
+        return small_moe_arch(in.arch) || small_dense_file(in, name) ? name : std::string();
     } catch (const std::exception &) {
         return {};
     }
@@ -348,9 +400,18 @@ std::string common_card_preset_auto(const std::string & model_path, const std::s
     return common_card_preset_auto_resolve(in, why);
 }
 
+// the architectures the small-card rule may have a preset for
+static bool small_rule_arch(const std::string & arch) {
+    std::string name = common_arch_best_preset(arch, true);
+    if (name.empty()) {
+        name = common_arch_best_preset(arch, false);
+    }
+    return small_moe_arch(arch) || string_ends_with(name, "dense");
+}
+
 std::string common_card_preset_small_moe(const std::string & model_path, std::string & why) {
     try {
-        return common_card_preset_small_moe(common_card_preset_auto_read(model_path, "", small_moe_arch), why);
+        return common_card_preset_small_moe(common_card_preset_auto_read(model_path, "", small_rule_arch), why);
     } catch (const std::exception &) {
         return {};
     }

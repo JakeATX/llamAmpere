@@ -305,7 +305,9 @@ struct HessAccumState {
     // AMP_HESS_MOE_SUBSET_FULL (HESSDOWN): full fp32 Gram of the selected experts only, fed through per-expert row buffers
     std::vector<int32_t>  subset_ids;          // ascending ORIGINAL expert ids
     std::vector<int32_t>  subset_slot_of;      // [E] -> slot in subset_ids, -1 = not selected
-    std::vector<float>    subset_triu_f32;     // n_sel * K*(K+1)/2 (sums until normalisation)
+    std::vector<float>    subset_triu_f32;     // n_sel * K*(K+1)/2 (FP32 fallback when RAM tight or AMP_HESSDOWN_FP32=1)
+    std::vector<double>   subset_triu_f64;     // n_sel * K*(K+1)/2 (exact FP64 accumulator when RAM permits)
+    bool                  subset_use_f64 = false;
     std::vector<float>    subset_buf;          // n_sel * buf_rows * K pending rows
     std::vector<int64_t>  subset_buf_n;        // [n_sel] rows pending per slot (int64: saved in the checkpoint's diag slot)
     int32_t               subset_buf_rows = 0;
@@ -328,9 +330,10 @@ struct RouteIdStash {
 
 struct CalCallbackContext {
     enum Phase {
-        PHASE_DISCOVER = 0,
-        PHASE_COLLECT  = 1,
-        PHASE_OFF      = 2,
+        PHASE_DISCOVER   = 0,
+        PHASE_COLLECT    = 1,
+        PHASE_OFF        = 2,
+        PHASE_PROBE_CROP = 3,
     };
 
     Phase                                          phase = PHASE_OFF;
@@ -339,8 +342,11 @@ struct CalCallbackContext {
     std::vector<HessAccumState>                    groups;
     std::vector<char>                              host_src1_buf;
     std::vector<char>                              host_ids_buf;
+    std::vector<char>                              host_gate_w_buf;
     std::vector<float>                             host_contig_f32;
     std::vector<float>                             host_weighted_f32;
+    std::map<int, int64_t>                         probe_moe_min_ntok;
+    bool                                           gpu_acc_dirty_groups = false;
     bool                                           weighting_active     = false;
     const std::vector<float> *                     cur_batch_sqrt_w     = nullptr;
     double                                         cur_batch_w_sum      = 0.0;
@@ -425,6 +431,23 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
         }
         return false; // Zero mid-graph syncs during discovery!
     }
+    if (ctx->phase == CalCallbackContext::PHASE_PROBE_CROP) {
+        if (ask && t->op == GGML_OP_MUL_MAT_ID && t->src[2] && t->src[2]->ne[1] > 0) {
+            const ggml_tensor * w = t->src[0];
+            while (w && (w->view_src != nullptr || w->op == GGML_OP_VIEW || w->op == GGML_OP_RESHAPE || w->op == GGML_OP_CONT)) {
+                w = w->view_src ? w->view_src : w->src[0];
+            }
+            const int32_t il = w ? amp_parse_layer_idx(GraphInspector::canonical_tensor_name(w->name)) : -1;
+            if (il >= 0) {
+                const int64_t nt = t->src[2]->ne[1];
+                auto pit = ctx->probe_moe_min_ntok.find((int) il);
+                if (pit == ctx->probe_moe_min_ntok.end() || nt < pit->second) {
+                    ctx->probe_moe_min_ntok[(int) il] = nt;
+                }
+            }
+        }
+        return false; // Shape-only check: zero syncs, zero D2H!
+    }
 
     // PHASE_COLLECT
     // Router ids are taken where the router produces them ("ffn_moe_topk-<il>"), which is before BOTH weighting orders: the weights are applied after
@@ -437,14 +460,25 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
         if (ask) return true;
         if (t->type != GGML_TYPE_I32 || !t->buffer || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] != 1 || t->ne[3] != 1) return true;
         std::lock_guard<std::mutex> lock(ctx->mu);
-        std::vector<char> idb(ggml_nbytes(t));
-        ggml_backend_tensor_get(t, idb.data(), 0, idb.size());
+#ifdef GGML_USE_CUDA
+        if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready() && !ggml_backend_buffer_is_host(t->buffer)) {
+            if (ctx->cuda_ctx->stash_gate_ids(
+                    (int) til, reinterpret_cast<const int32_t *>(t->data),
+                    t->ne[0], t->ne[1], t->nb[0], t->nb[1], ctx->layer_n_expert[(int) til])) {
+                ctx->id_stash.erase((int) til);
+                return true;
+            }
+        }
+#endif
+        const size_t idnb = ggml_nbytes(t);
+        ctx->host_ids_buf.resize(idnb);
+        ggml_backend_tensor_get(t, ctx->host_ids_buf.data(), 0, idnb);
         RouteIdStash & st = ctx->id_stash[(int) til];   // overwritten by every batch: a stale entry can never survive into the next one
         st.n_used = t->ne[0]; st.n_tok = t->ne[1]; st.n_expert = ctx->layer_n_expert[(int) til];
         st.ids.resize((size_t) (st.n_used * st.n_tok));
         for (int64_t tk = 0; tk < st.n_tok; ++tk)
             for (int64_t k = 0; k < st.n_used; ++k)
-                std::memcpy(&st.ids[(size_t) (tk * st.n_used + k)], idb.data() + (size_t) tk * t->nb[1] + (size_t) k * t->nb[0], sizeof(int32_t));
+                std::memcpy(&st.ids[(size_t) (tk * st.n_used + k)], ctx->host_ids_buf.data() + (size_t) tk * t->nb[1] + (size_t) k * t->nb[0], sizeof(int32_t));
         return true;
     }
     if (t->op == GGML_OP_MUL && std::strncmp(t->name, "ffn_moe_weighted-", 17) == 0) {
@@ -454,8 +488,43 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
         if (ask) return true;
         std::lock_guard<std::mutex> lock(ctx->mu);
         if (!ctx->moe_layers_active.count((int) il)) return true; // layer outside the calibrated range
-        auto sit = ctx->id_stash.find((int) il);
         const ggml_tensor * wt = (t->src[1] && t->src[1]->ne[0] == 1) ? t->src[1] : ((t->src[0] && t->src[0]->ne[0] == 1) ? t->src[0] : nullptr);
+#ifdef GGML_USE_CUDA
+        if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready() &&
+            wt && wt->type == GGML_TYPE_F32 && wt->buffer && !ggml_backend_buffer_is_host(wt->buffer) &&
+            wt->ne[3] == 1 && !ctx->id_stash.count((int) il)) {
+            const int64_t n_exp = ctx->layer_n_expert[(int) il];
+            GateLayerAcc & ga = ctx->gate_layers[(int) il];
+            if (ga.n_expert == 0 && n_exp > 0) {
+                ga.n_expert = n_exp;
+                ga.hits.assign((size_t) n_exp, 0u);
+                ga.sum.assign((size_t) n_exp, 0.0);
+                ga.sq.assign((size_t) n_exp, 0.0);
+            }
+            bool matched = false;
+            if (ga.n_expert > 0 && ctx->cuda_ctx->accumulate_gate_mass(
+                    (int) il, reinterpret_cast<const float *>(wt->data),
+                    wt->ne[1], wt->ne[2], wt->nb[1], wt->nb[2],
+                    ga.hits.data(), ga.sum.data(), ga.sq.data(), &ga.events, &ctx->gate_nonfinite, &matched)) {
+                ctx->gpu_acc_dirty_groups = true;
+                return true;
+            }
+            ctx->cuda_ctx->clear_gate_stash((int) il);
+            if (!ctx->cuda_ctx->flush_and_release_gate_acc((int) il)) {
+                ctx->had_error = true;
+                ctx->error_msg = "failed flushing GPU gate-mass state on fallback for layer " + std::to_string((int) il);
+                return false;
+            }
+        } else if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
+            ctx->cuda_ctx->clear_gate_stash((int) il);
+            if (!ctx->cuda_ctx->flush_and_release_gate_acc((int) il)) {
+                ctx->had_error = true;
+                ctx->error_msg = "failed flushing GPU gate-mass state on fallback for layer " + std::to_string((int) il);
+                return false;
+            }
+        }
+#endif
+        auto sit = ctx->id_stash.find((int) il);
         if (sit == ctx->id_stash.end() || !wt || wt->type != GGML_TYPE_F32 || !wt->buffer ||
             wt->ne[1] != sit->second.n_used || wt->ne[2] != sit->second.n_tok || wt->ne[3] != 1) {
             ++ctx->gate_unmatched;
@@ -464,8 +533,8 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
         }
         RouteIdStash & st = sit->second;
         const size_t nbw = ggml_nbytes(wt);
-        std::vector<char> wbuf(nbw);
-        ggml_backend_tensor_get(wt, wbuf.data(), 0, nbw);
+        ctx->host_gate_w_buf.resize(nbw);
+        ggml_backend_tensor_get(wt, ctx->host_gate_w_buf.data(), 0, nbw);
         GateLayerAcc & ga = ctx->gate_layers[(int) il];
         if (ga.n_expert == 0) {
             ga.n_expert = st.n_expert;
@@ -480,7 +549,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                 for (int64_t k = 0; k < st.n_used; ++k) {
                     const int32_t id = st.ids[(size_t) (tk * st.n_used + k)];
                     float wv = 0.0f;
-                    std::memcpy(&wv, wbuf.data() + (size_t) k * wt->nb[1] + (size_t) tk * wt->nb[2], sizeof(float));
+                    std::memcpy(&wv, ctx->host_gate_w_buf.data() + (size_t) k * wt->nb[1] + (size_t) tk * wt->nb[2], sizeof(float));
                     if (id < 0 || id >= (int32_t) ga.n_expert) continue;
                     if (!std::isfinite(wv)) { ++ctx->gate_nonfinite; continue; }
                     ga.hits[(size_t) id] += 1u;
@@ -599,7 +668,13 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
             }
         }
         const bool apply_tok_w = (sel_sqrt_w != nullptr && sel_has_w);
-        if (apply_tok_w) {
+        const float * gpu_sqrt_w = apply_tok_w ? sel_sqrt_w->data() : nullptr;
+#ifdef GGML_USE_CUDA
+        const bool can_gpu_mul_mat = (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready());
+#else
+        const bool can_gpu_mul_mat = false;
+#endif
+        if (apply_tok_w && !(can_gpu_mul_mat && x_is_dev)) {
             if (x_is_dev) {
                 const size_t nb = ggml_nbytes(src1);
                 ctx->host_src1_buf.resize(nb);
@@ -618,15 +693,19 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
             x_ptr    = ctx->host_weighted_f32.data();
             x_is_dev = false;
             eff_lda  = K;
+            gpu_sqrt_w = nullptr;
         }
 
         if (g.kind == AMP_HESS_FULL_TRIU) {
             bool ok = false;
+            bool used_gpu_path = false;
 #ifdef GGML_USE_CUDA
-            if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
+            if (can_gpu_mul_mat) {
+                used_gpu_path = true;
                 ok = ctx->cuda_ctx->accumulate_syrk_upper(
                     x_ptr, x_is_dev, K, n_tok, eff_lda,
-                    g.shared_triu_f64.data(), g.diag_f64.data());
+                    g.shared_triu_f64.data(), g.diag_f64.data(), 0, gpu_sqrt_w);
+                if (ok) ctx->gpu_acc_dirty_groups = true;
             } else
 #endif
             {
@@ -657,7 +736,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     s_ptr, K, s_rows, s_lda,
                     g.shared_triu_f64.data(), g.diag_f64.data(), ctx->n_threads);
             }
-            if (ok && !g.diag_f64.empty()) {
+            if (ok && !used_gpu_path && !g.diag_f64.empty()) {
                 for (int64_t ci = 0; ci < K; ++ci) {
                     if (!std::isfinite(g.diag_f64[(size_t) ci])) {
                         ctx->had_error = true;
@@ -673,56 +752,73 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
             }
             g.shared_ntok += sel_w_sum;
         } else if (g.kind == AMP_HESS_DIAG_ONLY) {
-            if (x_is_dev) {
-                const size_t nb = ggml_nbytes(src1);
-                ctx->host_src1_buf.resize(nb);
-                ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
-                x_ptr = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
-            }
-            int64_t n_bad = 0;
-            double clean_w_sum  = 0.0;
-            double clean_w2_sum = 0.0;
-            const float * sw_diag = apply_tok_w ? sel_sqrt_w->data() : nullptr;
-            for (int64_t r = 0; r < n_tok; ++r) {
-                const float * xr = x_ptr + (size_t) r * (size_t) eff_lda;
-                bool finite_row = true;
-                for (int64_t c = 0; c < K; ++c) {
-                    if (!std::isfinite(xr[c])) { finite_row = false; break; }
-                }
-                if (!finite_row) { ++n_bad; continue; }
-                const double wr = sw_diag ? ((double) sw_diag[(size_t) r] * (double) sw_diag[(size_t) r]) : 1.0;
-                clean_w_sum  += wr;
-                clean_w2_sum += wr * wr;
-                for (int64_t c = 0; c < K; ++c) {
-                    const double v = (double) xr[c];
-                    g.diag_f64[(size_t) c] += v * v;
+            bool gpu_diag_done = false;
+#ifdef GGML_USE_CUDA
+            if (can_gpu_mul_mat && x_is_dev) {
+                double * w_ptr  = (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && !ctx->group_expert_w_sums[it->second].empty())
+                    ? &ctx->group_expert_w_sums[it->second][0] : nullptr;
+                double * w2_ptr = (ctx->weighting_active && it->second < ctx->group_expert_w2_sums.size() && !ctx->group_expert_w2_sums[it->second].empty())
+                    ? &ctx->group_expert_w2_sums[it->second][0] : nullptr;
+                if (ctx->cuda_ctx->accumulate_diag_only(
+                        x_ptr, x_is_dev, K, n_tok, eff_lda, gpu_sqrt_w,
+                        g.diag_f64.data(), &g.expert_counts[0], w_ptr, w2_ptr)) {
+                    gpu_diag_done = true;
+                    ctx->gpu_acc_dirty_groups = true;
+                    g.shared_ntok += sel_w_sum;
                 }
             }
-            if (n_bad > std::max<int64_t>(64, n_tok / 100) || n_bad == n_tok) {
-                ctx->had_error = true;
-                ctx->error_msg = "non-finite activation rows (" + std::to_string((long long) n_bad) + "/" + std::to_string((long long) n_tok) + ") exceeded threshold on '" + g.rep_name + "'";
-                return false;
-            }
-            if (n_bad > 0) {
-                fprintf(stderr, "[llama-amp-cal] WARN: dropped %lld/%lld non-finite activation row(s) on '%s'\n",
-                        (long long) n_bad, (long long) n_tok, g.rep_name.c_str());
-            }
-            for (int64_t c = 0; c < K; ++c) {
-                if (!std::isfinite(g.diag_f64[(size_t) c])) {
+#endif
+            if (!gpu_diag_done) {
+                if (x_is_dev) {
+                    const size_t nb = ggml_nbytes(src1);
+                    ctx->host_src1_buf.resize(nb);
+                    ggml_backend_tensor_get(src1, ctx->host_src1_buf.data(), 0, nb);
+                    x_ptr = reinterpret_cast<const float *>(ctx->host_src1_buf.data());
+                }
+                int64_t n_bad = 0;
+                double clean_w_sum  = 0.0;
+                double clean_w2_sum = 0.0;
+                const float * sw_diag = apply_tok_w ? sel_sqrt_w->data() : nullptr;
+                for (int64_t r = 0; r < n_tok; ++r) {
+                    const float * xr = x_ptr + (size_t) r * (size_t) eff_lda;
+                    bool finite_row = true;
+                    for (int64_t c = 0; c < K; ++c) {
+                        if (!std::isfinite(xr[c])) { finite_row = false; break; }
+                    }
+                    if (!finite_row) { ++n_bad; continue; }
+                    const double wr = sw_diag ? ((double) sw_diag[(size_t) r] * (double) sw_diag[(size_t) r]) : 1.0;
+                    clean_w_sum  += wr;
+                    clean_w2_sum += wr * wr;
+                    for (int64_t c = 0; c < K; ++c) {
+                        const double v = (double) xr[c];
+                        g.diag_f64[(size_t) c] += v * v;
+                    }
+                }
+                if (n_bad > std::max<int64_t>(64, n_tok / 100) || n_bad == n_tok) {
                     ctx->had_error = true;
-                    ctx->error_msg = "non-finite Hessian diagonal detected on '" + g.rep_name + "' (NaN/Inf activation poisoned accumulation)";
+                    ctx->error_msg = "non-finite activation rows (" + std::to_string((long long) n_bad) + "/" + std::to_string((long long) n_tok) + ") exceeded threshold on '" + g.rep_name + "'";
                     return false;
                 }
-            }
-            g.expert_counts[0] += (uint64_t) (n_tok - n_bad);
-            // P0-2 + P1-1: update BOTH w_sum and w2_sum using finite rows only so Kish n_eff is preserved!
-            if (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && !ctx->group_expert_w_sums[it->second].empty()) {
-                ctx->group_expert_w_sums[it->second][0] += clean_w_sum;
-                if (it->second < ctx->group_expert_w2_sums.size() && !ctx->group_expert_w2_sums[it->second].empty()) {
-                    ctx->group_expert_w2_sums[it->second][0] += clean_w2_sum;
+                if (n_bad > 0) {
+                    fprintf(stderr, "[llama-amp-cal] WARN: dropped %lld/%lld non-finite activation row(s) on '%s'\n",
+                            (long long) n_bad, (long long) n_tok, g.rep_name.c_str());
                 }
+                for (int64_t c = 0; c < K; ++c) {
+                    if (!std::isfinite(g.diag_f64[(size_t) c])) {
+                        ctx->had_error = true;
+                        ctx->error_msg = "non-finite Hessian diagonal detected on '" + g.rep_name + "' (NaN/Inf activation poisoned accumulation)";
+                        return false;
+                    }
+                }
+                g.expert_counts[0] += (uint64_t) (n_tok - n_bad);
+                if (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && !ctx->group_expert_w_sums[it->second].empty()) {
+                    ctx->group_expert_w_sums[it->second][0] += clean_w_sum;
+                    if (it->second < ctx->group_expert_w2_sums.size() && !ctx->group_expert_w2_sums[it->second].empty()) {
+                        ctx->group_expert_w2_sums[it->second][0] += clean_w2_sum;
+                    }
+                }
+                g.shared_ntok += clean_w_sum;
             }
-            g.shared_ntok += clean_w_sum;
         }
     } else if (t->op == GGML_OP_MUL_MAT_ID) {
         const ggml_tensor * ids = t->src[2];
@@ -789,7 +885,17 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
             }
         }
         const bool apply_moe_w = (sel_moe_sqrt_w != nullptr && sel_moe_has_w);
-        if (apply_moe_w) {
+        const float * gpu_moe_sqrt_w = apply_moe_w ? sel_moe_sqrt_w->data() : nullptr;
+#ifdef GGML_USE_CUDA
+        const bool can_gpu_moe = (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready());
+#else
+        const bool can_gpu_moe = false;
+#endif
+        const bool gpu_handles_moe_w = can_gpu_moe && eff_s1_dev &&
+            (g.kind == AMP_HESS_DIAG_ONLY ||
+             (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG && (src1_ne1 == 1 || nb2_f == src1_ne1 * nb1_f)) ||
+             g.kind == AMP_HESS_MOE_PER_EXPERT_FULL);
+        if (apply_moe_w && !gpu_handles_moe_w) {
             const float * hs = s1_ptr;
             if (eff_s1_dev) {
                 const size_t nb = ggml_nbytes(src1);
@@ -811,6 +917,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
             eff_s1_dev = false;
             nb1_f      = K;
             nb2_f      = src1_ne1 * K;
+            gpu_moe_sqrt_w = nullptr;
         }
 
         const int32_t * id_ptr = reinterpret_cast<const int32_t *>(ids->data);
@@ -850,17 +957,32 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
         };
 
         bool ok = true;
+        bool used_gpu_moe_path = false;
+        bool gpu_w_sums_done   = false;
         if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG || g.kind == AMP_HESS_FULL_TRIU) {
             // 1) Shared full Hessian across tokens (when src1_ne1 == 1, each token appears once; else flatten n_tok * src1_ne1).
             const int64_t n_rows_shared = (src1_ne1 == 1) ? n_tok : (n_tok * src1_ne1);
             const int64_t lda_shared    = (src1_ne1 == 1) ? nb2_f : nb1_f;
             double * diag_out_shared    = (g.kind == AMP_HESS_FULL_TRIU && !g.diag_f64.empty()) ? g.diag_f64.data() : nullptr;
 #ifdef GGML_USE_CUDA
-            if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
+            if (can_gpu_moe) {
+                used_gpu_moe_path = true;
                 if (src1_ne1 == 1 || nb2_f == src1_ne1 * nb1_f) {
-                    ok = ctx->cuda_ctx->accumulate_syrk_upper(
-                        s1_ptr, eff_s1_dev, K, n_rows_shared, lda_shared,
-                        g.shared_triu_f64.data(), diag_out_shared);
+                    // For src1_ne1 > 1 with gpu_moe_sqrt_w, we must avoid passing n_tok-length sqrt_w to n_rows_shared unless src1_ne1 == 1.
+                    // If src1_ne1 == 1, pass gpu_moe_sqrt_w directly into accumulate_syrk_upper!
+                    if (gpu_moe_sqrt_w && src1_ne1 > 1) {
+                        std::vector<float> rep_sw((size_t) n_rows_shared);
+                        for (int64_t tk = 0; tk < n_tok; ++tk)
+                            for (int64_t i11 = 0; i11 < src1_ne1; ++i11)
+                                rep_sw[(size_t) tk * (size_t) src1_ne1 + (size_t) i11] = gpu_moe_sqrt_w[(size_t) tk];
+                        ok = ctx->cuda_ctx->accumulate_syrk_upper(
+                            s1_ptr, eff_s1_dev, K, n_rows_shared, lda_shared,
+                            g.shared_triu_f64.data(), diag_out_shared, 0, rep_sw.data());
+                    } else {
+                        ok = ctx->cuda_ctx->accumulate_syrk_upper(
+                            s1_ptr, eff_s1_dev, K, n_rows_shared, lda_shared,
+                            g.shared_triu_f64.data(), diag_out_shared, 0, gpu_moe_sqrt_w);
+                    }
                 } else {
                     const size_t nb = ggml_nbytes(src1);
                     const float * hs = s1_ptr;
@@ -879,11 +1001,17 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                         g.shared_triu_f64.data(), diag_out_shared);
                 }
                 if (ok && g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG) {
+                    double * w_ptr  = (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && ctx->group_expert_w_sums[it->second].size() == (size_t) g.n_experts)
+                        ? ctx->group_expert_w_sums[it->second].data() : nullptr;
+                    double * w2_ptr = (ctx->weighting_active && it->second < ctx->group_expert_w2_sums.size() && ctx->group_expert_w2_sums[it->second].size() == (size_t) g.n_experts)
+                        ? ctx->group_expert_w2_sums[it->second].data() : nullptr;
                     ok = ctx->cuda_ctx->accumulate_moe_diag(
                         s1_ptr, eff_s1_dev, id_ptr, ids_is_dev,
                         K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
-                        g.diag_f64.data(), g.expert_counts.data());
+                        g.diag_f64.data(), g.expert_counts.data(),
+                        gpu_moe_sqrt_w, w_ptr, w2_ptr, &gpu_w_sums_done);
                 }
+                if (ok) ctx->gpu_acc_dirty_groups = true;
             } else
 #endif
             {
@@ -950,7 +1078,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                         g.diag_f64.data(), g.expert_counts.data());
                 }
             }
-            if (ok && !g.diag_f64.empty()) {
+            if (ok && !used_gpu_moe_path && !g.diag_f64.empty()) {
                 for (double dv : g.diag_f64) {
                     if (!std::isfinite(dv)) {
                         ctx->had_error = true;
@@ -959,17 +1087,26 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     }
                 }
             }
-            if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG && ctx->weighting_active) {
+            if (g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG && ctx->weighting_active && !gpu_w_sums_done) {
                 (void) accum_expert_w_sums();
             }
             g.shared_ntok += sel_moe_w_sum * (double) src1_ne1;
         } else if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
 #ifdef GGML_USE_CUDA
-            if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
+            if (can_gpu_moe) {
+                used_gpu_moe_path = true;
+                double * w_ptr  = (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && ctx->group_expert_w_sums[it->second].size() == (size_t) g.n_experts)
+                    ? ctx->group_expert_w_sums[it->second].data() : nullptr;
+                double * w2_ptr = (ctx->weighting_active && it->second < ctx->group_expert_w2_sums.size() && ctx->group_expert_w2_sums[it->second].size() == (size_t) g.n_experts)
+                    ? ctx->group_expert_w2_sums[it->second].data() : nullptr;
                 ok = ctx->cuda_ctx->accumulate_moe_small_k_full(
                     s1_ptr, eff_s1_dev, id_ptr, ids_is_dev,
                     K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
-                    g.shared_triu_f64.data(), g.expert_triu_f64.data(), g.expert_counts.data());
+                    g.shared_triu_f64.data(), g.expert_triu_f64.data(), g.expert_counts.data(),
+                    gpu_moe_sqrt_w, w_ptr, w2_ptr, &gpu_w_sums_done);
+                if (ok) {
+                    ctx->gpu_acc_dirty_groups = true;
+                }
             } else
 #endif
             {
@@ -991,7 +1128,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     hs, hi, K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
                     g.shared_triu_f64.data(), g.expert_triu_f64.data(), g.expert_counts.data());
             }
-            if (ok) {
+            if (ok && !used_gpu_moe_path) {
                 const size_t n_tri = (size_t) K * (size_t) (K + 1) / 2u;
                 auto triu_diag_finite = [&](const double * triu) -> bool {
                     size_t pos = 0;
@@ -1016,14 +1153,21 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     }
                 }
             }
-            g.shared_ntok += ctx->weighting_active ? accum_expert_w_sums() : (double) (n_tok * n_top_k);
+            g.shared_ntok += (ctx->weighting_active && !gpu_w_sums_done) ? accum_expert_w_sums() : (ctx->weighting_active ? sel_moe_w_sum * (double) n_top_k : (double) (n_tok * n_top_k));
         } else if (g.kind == AMP_HESS_DIAG_ONLY) {
 #ifdef GGML_USE_CUDA
-            if (ctx->use_cuda && ctx->cuda_ctx && ctx->cuda_ctx->is_ready()) {
+            if (can_gpu_moe) {
+                used_gpu_moe_path = true;
+                double * w_ptr  = (ctx->weighting_active && it->second < ctx->group_expert_w_sums.size() && ctx->group_expert_w_sums[it->second].size() == (size_t) g.n_experts)
+                    ? ctx->group_expert_w_sums[it->second].data() : nullptr;
+                double * w2_ptr = (ctx->weighting_active && it->second < ctx->group_expert_w2_sums.size() && ctx->group_expert_w2_sums[it->second].size() == (size_t) g.n_experts)
+                    ? ctx->group_expert_w2_sums[it->second].data() : nullptr;
                 ok = ctx->cuda_ctx->accumulate_moe_diag(
                     s1_ptr, eff_s1_dev, id_ptr, ids_is_dev,
                     K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
-                    g.diag_f64.data(), g.expert_counts.data());
+                    g.diag_f64.data(), g.expert_counts.data(),
+                    gpu_moe_sqrt_w, w_ptr, w2_ptr, &gpu_w_sums_done);
+                if (ok) ctx->gpu_acc_dirty_groups = true;
             } else
 #endif
             {
@@ -1045,7 +1189,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     hs, hi, K, src1_ne1, nb1_f, nb2_f, n_top_k, n_tok, ids_nb1_i, g.n_experts,
                     g.diag_f64.data(), g.expert_counts.data());
             }
-            if (ok && !g.diag_f64.empty()) {
+            if (ok && !used_gpu_moe_path && !g.diag_f64.empty()) {
                 for (double dv : g.diag_f64) {
                     if (!std::isfinite(dv)) {
                         ctx->had_error = true;
@@ -1054,7 +1198,7 @@ static bool cal_eval_callback_impl(struct ggml_tensor * t, bool ask, void * user
                     }
                 }
             }
-            g.shared_ntok += ctx->weighting_active ? accum_expert_w_sums() : (double) (n_tok * n_top_k);
+            g.shared_ntok += (ctx->weighting_active && !gpu_w_sums_done) ? accum_expert_w_sums() : (ctx->weighting_active ? sel_moe_w_sum * (double) n_top_k : (double) (n_tok * n_top_k));
         } else if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
             // HESSDOWN: every routed event is counted (cross-check against the main calibration's counts); rows of selected experts are
             // buffered and folded into their fp32 Gram buf_rows at a time. When CUDA calibration is active and src1 resides on device,
@@ -1497,9 +1641,14 @@ static bool probe_resolve_callback(struct ggml_tensor * t, bool ask, void * user
     return false; // Zero mid-graph syncs!
 }
 
-static uint64_t subset_acc_bytes(const HessAccumState & g) {
-    const uint64_t per = hd_bytes_per_expert(g.K) + (uint64_t) g.subset_buf_rows * (uint64_t) g.K * sizeof(float) + sizeof(int64_t) + sizeof(int32_t);
+static uint64_t subset_acc_bytes(const HessAccumState & g, bool use_f64) {
+    const uint64_t gram_b = hd_bytes_per_expert(g.K) * (use_f64 ? 2ull : 1ull);
+    const uint64_t per = gram_b + (uint64_t) g.subset_buf_rows * (uint64_t) g.K * sizeof(float) + sizeof(int64_t) + sizeof(int32_t);
     return per * g.subset_ids.size() + (uint64_t) g.n_experts * (sizeof(uint64_t) + sizeof(int32_t));
+}
+
+static uint64_t subset_acc_bytes(const HessAccumState & g) {
+    return subset_acc_bytes(g, g.subset_use_f64);
 }
 
 static size_t group_acc_bytes(const HessAccumState & g) {
@@ -1520,13 +1669,15 @@ static size_t group_acc_bytes(const HessAccumState & g) {
     }
 }
 
-// HESSDOWN: fold the pending rows of one selected expert (or all of them) into its fp32 Gram.
+// HESSDOWN: fold the pending rows of one selected expert (or all of them) into its FP64 (or FP32 fallback) Gram.
 static bool subset_flush_slot(HessAccumState & g, size_t slot, int n_threads) {
     const int64_t n = g.subset_buf_n[slot];
     if (n <= 0) return true;
     const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
-    const bool ok = hd_rank_update_f32(g.subset_triu_f32.data() + slot * n_tri, g.K,
-                                       g.subset_buf.data() + slot * (size_t) g.subset_buf_rows * (size_t) g.K, n, n_threads);
+    const float * rows = g.subset_buf.data() + slot * (size_t) g.subset_buf_rows * (size_t) g.K;
+    const bool ok = g.subset_use_f64
+        ? amp_cal_cpu_syrk_upper(rows, g.K, n, g.K, g.subset_triu_f64.data() + slot * n_tri, nullptr, n_threads)
+        : hd_rank_update_f32(g.subset_triu_f32.data() + slot * n_tri, g.K, rows, n, n_threads);
     g.subset_buf_n[slot] = 0;
     return ok;
 }
@@ -2788,9 +2939,14 @@ std::string amp_compute_cal_cache_hex(
     s.update_pod(bflags);
     const char * no_chat_ck = std::getenv("AMP_CAL_NO_CHAT_MIX");
     const uint8_t no_chat_b = (no_chat_ck && std::strcmp(no_chat_ck, "1") == 0) ? 1u : 0u;
+    const char * force_chat_ck = std::getenv("AMP_CAL_FORCE_CHAT_MIX");
+    const uint8_t force_chat_b = (force_chat_ck && std::strcmp(force_chat_ck, "1") == 0) ? 1u : 0u;
     s.update_pod(no_chat_b); // P1-2: include AMP_CAL_NO_CHAT_MIX in calibration cache key
     if (!no_chat_b) {
         s.update_str("chat20-cap-262k-524k"); // invalidate pre-v0.9.6 64K-capped native-chat caches
+    }
+    if (force_chat_b) {
+        s.update_str("force-chat-mix-1");
     }
     const uint32_t pm = (uint32_t) opts.probe_metric;
     s.update_pod(pm);
@@ -3560,10 +3716,20 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     // only a fraction of the calibration tokens (routing counts, gate mass, Hessians) and the routed-coverage check below aborts the run.
     // Any model with routed experts gets an output row for every token; any other with --cal-all-outputs.
     const bool has_routed = amp_model_has_routed_experts(model);
-    const bool cal_all_out = opts.cal_all_outputs || has_routed;
-    if (cal_all_out) {
-        printf("[llama-amp-cal] output rows requested for EVERY calibration token (%s; final-FFN output cropping would otherwise starve the last MoE layer)\n",
-               opts.cal_all_outputs ? "--cal-all-outputs" : "automatic for models with routed experts");
+    bool cal_all_out = opts.cal_all_outputs || has_routed;
+    // On resume, adopt the saved cal_all_out value (unless the user explicitly forced --cal-all-outputs)
+    // so auto-probed cal_all_out=0 runs resume cleanly instead of tripping the plan mismatch guard.
+    if (resuming && has_routed && !opts.cal_all_outputs) {
+        if (ck_in.plan.find(";cal_all_out=0") != std::string::npos) {
+            cal_all_out = false;
+        } else if (ck_in.plan.find(";cal_all_out=1") != std::string::npos) {
+            cal_all_out = true;
+        }
+    }
+    if (cal_all_out && !opts.cal_all_outputs) {
+        printf("[llama-amp-cal] routed experts detected: will probe MoE layers in Pass 0 to avoid unnecessary lm_head compute on all tokens\n");
+    } else if (cal_all_out) {
+        printf("[llama-amp-cal] output rows requested for EVERY calibration token (--cal-all-outputs)\n");
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -3621,7 +3787,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             file_flat_toks = std::move(tc.flat);
             tokens_tgt = std::move(tc.flat_tgt);
         } else {
-            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text, !(mixed_probe && opts.probe_text_path.empty()));
+            const std::vector<AmpCalibDocSplit> doc_splits = amp_split_calib_text_docs_with_delims(calib_text, /*split_paragraphs=*/true);
             amp_tokenize_calib_docs_preserving_controls(vocab, doc_splits, split_toks, file_flat_toks);
         }
         tokens.insert(tokens.end(), file_flat_toks.begin(), file_flat_toks.end());
@@ -3655,11 +3821,23 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         // Default balanced 80/20 calibration mix: when using an external raw-text corpus on a chat-templated model,
         // interleave ~20% generic model-native chat/tool-calling turns rendered via the model's OWN chat_template
-        // (zero benchmark prompts; AMP_CAL_NO_CHAT_MIX=1 disables).
-        const char * no_chat_env = std::getenv("AMP_CAL_NO_CHAT_MIX");
+        // (zero benchmark prompts; AMP_CAL_NO_CHAT_MIX=1 disables, AMP_CAL_FORCE_CHAT_MIX=1 forces even if --file
+        // already contains chat markers).
+        const char * no_chat_env    = std::getenv("AMP_CAL_NO_CHAT_MIX");
+        const char * force_chat_env = std::getenv("AMP_CAL_FORCE_CHAT_MIX");
+        const bool no_chat_flag     = (no_chat_env && std::strcmp(no_chat_env, "1") == 0);
+        const bool force_chat_flag  = (force_chat_env && std::strcmp(force_chat_env, "1") == 0);
+        const std::string chat_marker_str = (!no_chat_flag && !force_chat_flag)
+            ? amp_detect_chat_template_text(calib_text, chat_tmpl)
+            : std::string();
+        if (!chat_marker_str.empty()) {
+            printf("[llama-amp-cal] Chat-template markers detected in --file ('%s'); skipping built-in synthetic chat-mix (set AMP_CAL_FORCE_CHAT_MIX=1 to override)\n",
+                   chat_marker_str.c_str());
+            fflush(stdout);
+        }
         const bool want_builtin_chat = !opts.tmask && !opts.legacy_mix && opts.n_tokens >= 16384 &&
                                        chat_tmpl && chat_tmpl[0] &&
-                                       !(no_chat_env && std::strcmp(no_chat_env, "1") == 0);
+                                       !no_chat_flag && (force_chat_flag || chat_marker_str.empty());
         if (want_builtin_chat && !short_docs.empty()) {
             const bool is_moe_chat = amp_model_has_routed_experts(model);
             const int64_t chat_tok_cap = is_moe_chat ? 524288 : 262144; // 20% share: up to 262,144 dense / 524,288 MoE
@@ -3799,7 +3977,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         if ((depth_on && opts.depth_probe) || mixed_probe) {
             std::vector<llama_token> pflat_unused;
             amp_tokenize_calib_docs_preserving_controls(
-                vocab, amp_split_calib_text_docs_with_delims(probe_text, !mixed_probe), probe_file_docs, pflat_unused);
+                vocab, amp_split_calib_text_docs_with_delims(probe_text, /*split_paragraphs=*/true), probe_file_docs, pflat_unused);
         }
         probe_file_tokens = common_tokenize(vocab, probe_text, /*add_special=*/false, /*parse_special=*/true);
         probe_text.clear();
@@ -3867,10 +4045,13 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
 #endif
     plan_string = [&]() {
         const char * sy = std::getenv("AMP_CAL_SYRK");
-        const char * cm = std::getenv("AMP_CAL_CUBLAS_MATH");
+        const bool pedantic_mm = amp_cal_pedantic_math_env();
+        const bool host_acc_mm = amp_cal_host_acc_env();
         char b[384];
-        std::snprintf(b, sizeof(b), "cuda=%d;gram=%s;cublas_math=%s;cpu_only=%d;cpu_moe=%d;cal_all_out=%d;arch=%s;ub_policy=%s",
-                      (int) cb_ctx.use_cuda, (sy && std::strcmp(sy, "syrk") == 0) ? "syrk" : "gemm", (cm && std::strcmp(cm, "default") == 0) ? "default" : "pedantic",
+        std::snprintf(b, sizeof(b), "cuda=%d;gram=%s;cublas_math=%s;gpu_acc=%d;cpu_only=%d;cpu_moe=%d;cal_all_out=%d;arch=%s;ub_policy=%s",
+                      (int) cb_ctx.use_cuda, (sy && std::strcmp(sy, "syrk") == 0) ? "syrk" : "gemm",
+                      pedantic_mm ? "pedantic" : "tf32",
+                      (cb_ctx.use_cuda && !host_acc_mm) ? 1 : 0,
                       (int) opts.cpu_only, (int) opts.cpu_moe, (int) cal_all_out, meta.arch.c_str(), dyn_ub ? "dynamic" : "fixed");
         std::string r(b);
         // execution switches that change Nano's graph (indexer cache type, expert cache / onegraph paths) and the real device layout
@@ -3926,7 +4107,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         r += ";devs=" + dev_str + ";tsplit=" + tsplit_str;
         return r;
     };
-    const std::string plan_cached = plan_string();   // computed ONCE while the model is alive (it dereferences the model); every later use is this string
+    std::string plan_cached = plan_string();   // computed ONCE while the model is alive (it dereferences the model); every later use is this string
     const auto strip_exe = [](std::string x) { const size_t k = x.find(";exe="); if (k != std::string::npos) { const size_t e = x.find(';', k + 1); x.erase(k, e == std::string::npos ? std::string::npos : e - k); } return x; };
     const bool exe_waived = [] { const char * w = std::getenv("AMP_CAL_ALLOW_EXE_CHANGE"); return w && std::strcmp(w, "1") == 0; }();
     if (opts.ckpt_strict && !exe_waived && plan_cached.find(";exe=unknown") != std::string::npos) {
@@ -4088,6 +4269,48 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         }
         llama_synchronize(lctx_disc);
         meta.topology = cb_ctx.inspector.finalize();
+
+        // Task 3: Dynamically detect whether this MoE architecture actually crops the last MoE layer to inp_out_ids.
+        // Architectures that do NOT crop the last MoE layer (e.g. granite-moe, lfm2moe, inkling2, deepseek4, kimi-k3,
+        // nemotron-h-moe, phimoe) do not need cal_all_out=true, saving ~16x lm_head FLOPs and logits VRAM!
+        if (!resuming && has_routed && !opts.cal_all_outputs && disc_n >= 8) {
+            cb_ctx.probe_moe_min_ntok.clear();
+            cb_ctx.phase = CalCallbackContext::PHASE_PROBE_CROP;
+            llama_memory_clear(llama_get_memory(lctx_disc), true);
+            disc_batch.clear();
+            for (int32_t k = 0; k < disc_n; ++k) {
+                const llama_token tk = apply_sink_if_needed(k, tokens[(size_t) k]);
+                disc_batch.add(tk, k, 0, /*output=*/(k == 0 || k + 1 == disc_n));
+            }
+            if (llama_process(lctx_disc, LLAMA_PROCESS_TYPE_DECODE, disc_batch.get()) == 0 && !cb_ctx.probe_moe_min_ntok.empty()) {
+                llama_synchronize(lctx_disc);
+                bool all_uncropped = true;
+                int worst_layer = -1;
+                int64_t worst_ntok = disc_n;
+                for (const auto & kv : cb_ctx.probe_moe_min_ntok) {
+                    if (kv.second < disc_n) {
+                        all_uncropped = false;
+                        if (kv.second < worst_ntok || worst_layer < 0) {
+                            worst_layer = kv.first;
+                            worst_ntok  = kv.second;
+                        }
+                    }
+                }
+                if (all_uncropped) {
+                    cal_all_out = false;
+                    const size_t pos_cao = plan_cached.find("cal_all_out=1");
+                    if (pos_cao != std::string::npos) {
+                        plan_cached.replace(pos_cao, 13, "cal_all_out=0");
+                    }
+                    printf("[llama-amp-cal] Pass 0 crop probe: all %zu MoE layer(s) see all %d/%d tokens even with 2 outputs -> disabling cal_all_out (lm_head strided to <=256/ubatch)\n",
+                           cb_ctx.probe_moe_min_ntok.size(), (int) disc_n, (int) disc_n);
+                } else {
+                    printf("[llama-amp-cal] Pass 0 crop probe: MoE layer blk.%d cropped to %lld/%d tokens -> keeping cal_all_out=1\n",
+                           worst_layer, (long long) worst_ntok, (int) disc_n);
+                }
+            }
+            cb_ctx.phase = CalCallbackContext::PHASE_OFF;
+        }
         llama_free(lctx_disc);
     }
 
@@ -4167,6 +4390,8 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 g.kind = AMP_HESS_MOE_SUBSET_FULL;
                 g.subset_ids = hit->second;
                 g.subset_buf_rows = opts.hessdown_buf_rows;
+                const char * hd_fp32_env = std::getenv("AMP_HESSDOWN_FP32");
+                g.subset_use_f64 = !(hd_fp32_env && std::strcmp(hd_fp32_env, "1") == 0);
                 const uint64_t bytes = subset_acc_bytes(g);
                 if (bytes > SIZE_MAX - total_acc_bytes) {
                     llama_model_free(model);
@@ -4373,6 +4598,50 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
     }
 
+    // HESSDOWN FP64->FP32 fallback if FP64 subset accumulators exceed host RAM budget (or on resume of an FP32 ckpt).
+    if (hessdown && resuming) {
+        size_t f64_cnt = 0, f32_cnt = 0;
+        for (size_t gi = 0; gi < cb_ctx.groups.size(); ++gi) {
+            auto & g = cb_ctx.groups[gi];
+            if (g.kind != AMP_HESS_MOE_SUBSET_FULL) continue;
+            const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
+            const uint64_t f32_elems = (uint64_t) g.subset_ids.size() * (uint64_t) n_tri;
+            if (ck_in.groups[gi].n_etriu == f32_elems) {
+                g.subset_use_f64 = false;
+                ++f32_cnt;
+            } else if (ck_in.groups[gi].n_etriu == f32_elems * 2ull) {
+                g.subset_use_f64 = true;
+                ++f64_cnt;
+            }
+        }
+        total_acc_bytes = 0;
+        for (const auto & g : cb_ctx.groups) total_acc_bytes += group_acc_bytes(g);
+        if (f32_cnt > 0 || f64_cnt > 0) {
+            printf("[llama-amp-cal] HESSDOWN resume precision: %zu FP64 group(s), %zu FP32 group(s)\n", f64_cnt, f32_cnt);
+        }
+    } else if (hessdown && total_acc_bytes > (size_t) ram_budget) {
+        size_t downgraded_hd = 0;
+        for (auto & g : cb_ctx.groups) {
+            if (g.kind != AMP_HESS_MOE_SUBSET_FULL || !g.subset_use_f64) continue;
+            const size_t old_b = (size_t) subset_acc_bytes(g, true);
+            const size_t new_b = (size_t) subset_acc_bytes(g, false);
+            g.subset_use_f64 = false;
+            total_acc_bytes = (total_acc_bytes >= old_b) ? (total_acc_bytes - old_b + new_b) : new_b;
+            ++downgraded_hd;
+        }
+        if (downgraded_hd > 0) {
+            printf("[llama-amp-cal] WARNING: HESSDOWN FP64 accumulators exceeded RAM budget (%.2f GiB); fell back to FP32 on %zu group(s) -> %.2f GiB\n",
+                   (double) ram_budget / (1024.0 * 1024.0 * 1024.0), downgraded_hd, (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+    } else if (hessdown) {
+        size_t f64_cnt = 0;
+        for (const auto & g : cb_ctx.groups) if (g.kind == AMP_HESS_MOE_SUBSET_FULL && g.subset_use_f64) ++f64_cnt;
+        if (f64_cnt > 0) {
+            printf("[llama-amp-cal] HESSDOWN accumulator precision: exact FP64 on %zu group(s) (%.2f GiB / budget %.2f GiB; AMP_HESSDOWN_FP32=1 reverts to FP32)\n",
+                   f64_cnt, (double) total_acc_bytes / (1024.0 * 1024.0 * 1024.0), (double) ram_budget / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+
     if (opts.max_acc_ram_gib > 0.0 && (uint64_t) total_acc_bytes > ram_budget) {
         llama_model_free(model);
         sum.error_msg = "Pass 1 accumulators require " +
@@ -4425,7 +4694,13 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             g.expert_counts.assign((size_t) g.n_experts, 0u);
             g.subset_slot_of.assign((size_t) g.n_experts, -1);
             for (size_t si = 0; si < g.subset_ids.size(); ++si) g.subset_slot_of[(size_t) g.subset_ids[si]] = (int32_t) si;
-            g.subset_triu_f32.assign(g.subset_ids.size() * n_tri, 0.0f);
+            if (g.subset_use_f64) {
+                g.subset_triu_f64.assign(g.subset_ids.size() * n_tri, 0.0);
+                g.subset_triu_f32.clear();
+            } else {
+                g.subset_triu_f32.assign(g.subset_ids.size() * n_tri, 0.0f);
+                g.subset_triu_f64.clear();
+            }
             g.subset_buf.assign(g.subset_ids.size() * (size_t) g.subset_buf_rows * (size_t) g.K, 0.0f);
             g.subset_buf_n.assign(g.subset_ids.size(), 0);
         }
@@ -4449,8 +4724,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 sp.push_back({ g.diag_f64.data(),         g.diag_f64.size()         * 8ull });
             }
             sp.push_back({ g.expert_counts.data(),    g.expert_counts.size()    * 8ull });
-            if (g.kind == AMP_HESS_MOE_SUBSET_FULL) sp.push_back({ g.subset_triu_f32.data(), g.subset_triu_f32.size() * 4ull });   // fp32 (CkptHeader::payload_bytes knows)
-            else                                    sp.push_back({ g.expert_triu_f64.data(), g.expert_triu_f64.size() * 8ull });
+            if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
+                if (g.subset_use_f64) sp.push_back({ g.subset_triu_f64.data(), g.subset_triu_f64.size() * 8ull }); // stored as 2x f32 count in CkptHeader
+                else                  sp.push_back({ g.subset_triu_f32.data(), g.subset_triu_f32.size() * 4ull });
+            } else {
+                sp.push_back({ g.expert_triu_f64.data(), g.expert_triu_f64.size() * 8ull });
+            }
             sp.push_back({ w  ? w->data()  : nullptr, w  ? w->size()  * 8ull : 0ull });
             sp.push_back({ w2 ? w2->data() : nullptr, w2 ? w2->size() * 8ull : 0ull });
         }
@@ -4470,8 +4749,9 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             const size_t nw  = (gi < cb_ctx.group_expert_w_sums.size())  ? cb_ctx.group_expert_w_sums[gi].size()  : 0u;
             const size_t nw2 = (gi < cb_ctx.group_expert_w2_sums.size()) ? cb_ctx.group_expert_w2_sums[gi].size() : 0u;
             const bool k5 = g.kind == AMP_HESS_MOE_SUBSET_FULL;
+            const uint64_t exp_etriu = k5 ? (g.subset_use_f64 ? g.subset_triu_f64.size() * 2ull : g.subset_triu_f32.size()) : g.expert_triu_f64.size();
             if (c.n_triu != (k5 ? g.subset_buf.size() : g.shared_triu_f64.size()) || c.n_diag != (k5 ? g.subset_buf_n.size() : g.diag_f64.size()) || c.n_counts != g.expert_counts.size() ||
-                c.n_etriu != (g.kind == AMP_HESS_MOE_SUBSET_FULL ? g.subset_triu_f32.size() : g.expert_triu_f64.size()) || c.n_w != nw || c.n_w2 != nw2) why = "group " + std::to_string(gi) + " ('" + g.rep_name + "') array sizes differ";
+                c.n_etriu != exp_etriu || c.n_w != nw || c.n_w2 != nw2) why = "group " + std::to_string(gi) + " ('" + g.rep_name + "') array sizes differ";
         }
         if (why.empty()) {
             // gate layers are created empty here and sized from the checkpoint; the payload loader then fills them
@@ -4703,6 +4983,85 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
     };
     std::function<void(const AmpAsyncCkptResult &)> record_ckpt_fn = record_ckpt_done;
     AsyncCkptFlushGuard async_ckpt_guard{ async_ckpt, record_ckpt_fn };
+    const auto flush_and_check_gpu_acc = [&](bool release, const char * where) -> bool {
+#ifdef GGML_USE_CUDA
+        if (!cb_ctx.use_cuda || !cb_ctx.cuda_ctx || !cb_ctx.cuda_ctx->is_ready()) return true;
+        bool nonfinite = false;
+        uint64_t gate_nf = 0, diag_bad = 0;
+        if (!cb_ctx.cuda_ctx->flush_gpu_acc(release, &nonfinite, &gate_nf, &diag_bad)) {
+            cb_ctx.had_error = true;
+            cb_ctx.error_msg = std::string("GPU Hessian accumulator flush failed at ") + where;
+            sum.error_msg = cb_ctx.error_msg;
+            return false;
+        }
+        cb_ctx.gpu_acc_dirty_groups = false;
+        if (diag_bad > 0) {
+            const uint64_t bad_limit = std::max<uint64_t>(64u, std::max<uint64_t>(1u, total_toks) / 100u);
+            fprintf(stderr, "[llama-amp-cal] WARN: skipped %llu non-finite activation row(s) on GPU before %s\n",
+                    (unsigned long long) diag_bad, where);
+            if (diag_bad > bad_limit) {
+                cb_ctx.had_error = true;
+                cb_ctx.error_msg = "non-finite activation rows on GPU (" + std::to_string((unsigned long long) diag_bad) + ") exceeded threshold before " + where;
+                sum.error_msg = cb_ctx.error_msg;
+                return false;
+            }
+        }
+        if (nonfinite) {
+            cb_ctx.had_error = true;
+            cb_ctx.error_msg = std::string("non-finite Hessian value detected on GPU before ") + where;
+            sum.error_msg = cb_ctx.error_msg;
+            return false;
+        }
+        for (const auto & g : cb_ctx.groups) {
+            if (g.kind == AMP_HESS_NONE) continue;
+            if (g.kind == AMP_HESS_DIAG_ONLY && g.n_experts == 1 && !g.expert_counts.empty() && total_toks > 0 && diag_bad > 0 && g.expert_counts[0] == 0u) {
+                cb_ctx.had_error = true;
+                cb_ctx.error_msg = "all activation rows were non-finite on dense diag-only group '" + g.rep_name + "' before " + where;
+                sum.error_msg = cb_ctx.error_msg;
+                return false;
+            }
+            for (double dv : g.diag_f64) {
+                if (!std::isfinite(dv)) {
+                    cb_ctx.had_error = true;
+                    cb_ctx.error_msg = "non-finite Hessian diagonal detected on '" + g.rep_name + "' before " + where;
+                    sum.error_msg = cb_ctx.error_msg;
+                    return false;
+                }
+            }
+            if (g.kind == AMP_HESS_FULL_TRIU || g.kind == AMP_HESS_MOE_SHARED_PLUS_DIAG || g.kind == AMP_HESS_MOE_PER_EXPERT_FULL) {
+                const size_t n_tri = (size_t) g.K * (size_t) (g.K + 1) / 2u;
+                auto chk = [&](const double * t) {
+                    size_t pos = 0;
+                    for (int64_t r = 0; r < g.K; ++r) {
+                        if (!std::isfinite(t[pos])) return false;
+                        pos += (size_t) (g.K - r);
+                    }
+                    return true;
+                };
+                if (!g.shared_triu_f64.empty() && !chk(g.shared_triu_f64.data())) {
+                    cb_ctx.had_error = true;
+                    cb_ctx.error_msg = "non-finite shared Hessian diagonal detected on '" + g.rep_name + "' before " + where;
+                    sum.error_msg = cb_ctx.error_msg;
+                    return false;
+                }
+                if (g.kind == AMP_HESS_MOE_PER_EXPERT_FULL && !g.expert_triu_f64.empty()) {
+                    for (int64_t ex = 0; ex < g.n_experts; ++ex) {
+                        if (!chk(g.expert_triu_f64.data() + (size_t) ex * n_tri)) {
+                            cb_ctx.had_error = true;
+                            cb_ctx.error_msg = "non-finite MoE expert Hessian diagonal detected on '" + g.rep_name + "' expert " + std::to_string((long long) ex);
+                            sum.error_msg = cb_ctx.error_msg;
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+#else
+        (void) release; (void) where;
+#endif
+        return true;
+    };
+
     const auto ckpt_maybe = [&](uint32_t phase, uint64_t next_seq, bool force, uint64_t upcoming = 0) {
         if (!ckpt_on || ckpt_fatal) return;
         if (phase == 3 && (int64_t) total_toks != opts.n_tokens) {   // Pass 1 ended with the wrong token count: never save it as a finished Pass 1
@@ -4719,6 +5078,11 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             total_toks - last_ckpt_toks, upcoming, since, last_ckpt_dur,
             ckpt_tok_every, opts.ckpt_every_sec, opts.ckpt_every_sec_explicit);
         if (!due) return;
+        // Flush GPU-resident FP64 Hessian & gate-mass accumulators D2H before snapshotting checkpoint state!
+        if (!flush_and_check_gpu_acc(/*release=*/false, "checkpoint")) {
+            ckpt_fatal = true;
+            return;
+        }
         // Drain any earlier background write first so free-disk, ownership, and error state are exact.
         if (async_ckpt.has_pending()) {
             AmpAsyncCkptResult prev;
@@ -4744,7 +5108,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             if (g.kind != AMP_HESS_NONE) {
                 const bool k5 = g.kind == AMP_HESS_MOE_SUBSET_FULL;
                 c.n_triu = k5 ? g.subset_buf.size() : g.shared_triu_f64.size(); c.n_diag = k5 ? g.subset_buf_n.size() : g.diag_f64.size(); c.n_counts = g.expert_counts.size();
-                c.n_etriu = (g.kind == AMP_HESS_MOE_SUBSET_FULL) ? g.subset_triu_f32.size() : g.expert_triu_f64.size();
+                c.n_etriu = (g.kind == AMP_HESS_MOE_SUBSET_FULL) ? (g.subset_use_f64 ? g.subset_triu_f64.size() * 2ull : g.subset_triu_f32.size()) : g.expert_triu_f64.size();
                 c.n_w  = (gi < cb_ctx.group_expert_w_sums.size())  ? cb_ctx.group_expert_w_sums[gi].size()  : 0u;
                 c.n_w2 = (gi < cb_ctx.group_expert_w2_sums.size()) ? cb_ctx.group_expert_w2_sums[gi].size() : 0u;
             }
@@ -4946,8 +5310,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 ++chunks_done;
 
                 if (chunks_done == 1 && !opts.allow_incomplete_routed_cal) {
-                    // Fail after the FIRST chunk, not after hours: every routed layer must already show tokens x top-k events and a consistent gate
-                    // capture. A layer whose final FFN is cropped to the output rows shows a fraction of that (fix: --cal-all-outputs).
+                    // Fail after the FIRST chunk, not after hours: flush GPU accumulators first so counts & gate capture are exact!
+                    if (!flush_and_check_gpu_acc(/*release=*/false, "first-chunk check")) {
+                        llama_free(lctx_cal);
+                        llama_model_free(model);
+                        return false;
+                    }
                     AmpCalMetadata m1 = meta;
                     m1.n_tokens_cal = total_toks;
                     std::string e1; size_t n_mtp1 = 0;
@@ -4977,6 +5345,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 }
             }
             ++short_doc_idx;
+        }
+        // Flush and release GPU accumulator pool before freeing lctx_cal so deep-context KV cache sees full free VRAM.
+        if (!flush_and_check_gpu_acc(/*release=*/true, "end of short pass")) {
+            llama_free(lctx_cal);
+            llama_model_free(model);
+            return false;
         }
         llama_free(lctx_cal);
         return true;
@@ -5248,6 +5622,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                 if (ckpt_fatal) { llama_free(lctx_deep); llama_model_free(model); return sum; }
             }
             sum.deep_ctx_achieved = max_depth_seen;
+            // Release GPU accumulator pool before freeing lctx_deep / entering short top-up so lctx_cal sees full VRAM.
+            if (!flush_and_check_gpu_acc(/*release=*/true, "end of deep pass")) {
+                llama_free(lctx_deep);
+                llama_model_free(model);
+                return sum;
+            }
             llama_free(lctx_deep);
             printf("[llama-amp-cal] Pass 1B deep summary: unique=%llu repeated=%llu max_depth=%d\n",
                    (unsigned long long) sum.deep_unique_tokens,
@@ -5330,6 +5710,12 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                (unsigned long long) cb_ctx.unmatched_weight_ops);
     }
 
+    // Flush and release all GPU-resident Hessian & gate-mass accumulators before terminal checkpoint & normalization.
+    if (!flush_and_check_gpu_acc(/*release=*/true, "end of Pass 1")) {
+        llama_model_free(model);
+        return sum;
+    }
+
     {
         const double since_last = std::chrono::duration<double>(std::chrono::steady_clock::now() - last_ckpt_t).count();
         const bool need_terminal_ckpt = opts.run_probe || opts.ckpt_keep || !degraded_fail_msg.empty() ||
@@ -5409,9 +5795,15 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             for (size_t si = 0; si < g.subset_ids.size(); ++si) {
                 const double denom = expert_denom(g.subset_ids[si]);
                 if (denom <= 0.0) continue;   // never routed: stays zero, counts say 0, readers refuse it
-                const float inv = (float) (1.0 / denom);
-                float * et = g.subset_triu_f32.data() + si * n_tri;
-                for (size_t i = 0; i < n_tri; ++i) et[i] *= inv;
+                if (g.subset_use_f64) {
+                    const double inv = 1.0 / denom;
+                    double * et = g.subset_triu_f64.data() + si * n_tri;
+                    for (size_t i = 0; i < n_tri; ++i) et[i] *= inv;
+                } else {
+                    const float inv = (float) (1.0 / denom);
+                    float * et = g.subset_triu_f32.data() + si * n_tri;
+                    for (size_t i = 0; i < n_tri; ++i) et[i] *= inv;
+                }
             }
             g.subset_buf.clear(); g.subset_buf.shrink_to_fit();
         }
@@ -5530,11 +5922,29 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         const bool deep_probe_on = depth_on && opts.depth_probe;
         const std::vector<llama_token> * long_doc = nullptr;
         if (mixed_probe && opts.probe_long_ctx <= llama_model_n_ctx_train(model)) {
-            const auto & docs = probe_file_tokens.empty() ? short_docs : probe_file_docs;
-            for (const auto & doc : docs) {
-                if (doc.size() >= (size_t) opts.probe_long_ctx) {
-                    long_doc = &doc;
-                    break;
+            if (!probe_file_tokens.empty()) {
+                for (auto it = probe_file_docs.rbegin(); it != probe_file_docs.rend(); ++it) {
+                    if (it->size() >= (size_t) opts.probe_long_ctx) {
+                        long_doc = &(*it);
+                        break;
+                    }
+                }
+            } else {
+                // Prefer held-out deep_docs (tail first) or the end of short_docs rather than docs[0]
+                // so the long probe window avoids overlapping Pass-1's primary prefix pool.
+                for (auto it = deep_docs.rbegin(); it != deep_docs.rend(); ++it) {
+                    if (it->size() >= (size_t) opts.probe_long_ctx) {
+                        long_doc = &(*it);
+                        break;
+                    }
+                }
+                if (!long_doc) {
+                    for (auto it = short_docs.rbegin(); it != short_docs.rend(); ++it) {
+                        if (it->size() >= (size_t) opts.probe_long_ctx) {
+                            long_doc = &(*it);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -6468,8 +6878,16 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             }
         }
         if (g.kind == AMP_HESS_MOE_SUBSET_FULL) {
-            out_g.subset_ids      = g.subset_ids;
-            out_g.expert_triu_f32 = std::move(g.subset_triu_f32);
+            out_g.subset_ids = g.subset_ids;
+            if (g.subset_use_f64) {
+                out_g.expert_triu_f32.resize(g.subset_triu_f64.size());
+                for (size_t i = 0; i < g.subset_triu_f64.size(); ++i) {
+                    out_g.expert_triu_f32[i] = (float) g.subset_triu_f64[i];
+                }
+                g.subset_triu_f64.clear(); g.subset_triu_f64.shrink_to_fit();
+            } else {
+                out_g.expert_triu_f32 = std::move(g.subset_triu_f32);
+            }
         }
 
         if (!writer.write_hess_group(out_g, &io_err)) {

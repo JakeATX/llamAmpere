@@ -88,11 +88,13 @@ R"ARCHJSON(
     {"env": "GGML_CUDA_Q4F_MOEGLU_FAST", "value": "1", "why": "the K=2048 kernel inside GGML_CUDA_Q4_AI4_MOE_GLU (inert without it); kernel header: 0-ULP against it", "no_tsplit": true},
     {"env": "GGML_CUDA_ROUTERGATE", "value": "1", "why": "router MUL_MAT + shared-expert gate row in one launch, K=2048, T<=4; matches by graph, type and shape; header: 0-ULP", "no_tsplit": true},
     {"env": "GGML_CUDA_Q4_HC_AIPREP", "value": "1", "why": "hyper-connection up also writes the int8 input of its AI+ consumer; matches by op, type and shape; same-text / KL not run off qwen4exp", "no_tsplit": true},
-    {"env": "GGML_CUDA_Q4P_MU", "value": "1", "why": "range-aware multi-user lightning indexer and top-k (128x4 queries, [lo,hi) mask); header: bit-identical per user", "needs": ["sparse_index"], "no_tsplit": true},
-    {"env": "GGML_CUDA_Q4P_MU_LID_FAST", "value": "1", "why": "faster F16 kernel inside GGML_CUDA_Q4P_MU; rounding-level differences only", "needs": ["sparse_index"], "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4P_MU", "value": "1", "why": "range-aware multi-user lightning indexer and top-k (128x4 queries, [lo,hi) mask); header: bit-identical per user", "needs": ["sparse_index"], "no_tsplit": true, "small_skip": true},
+    {"env": "GGML_CUDA_Q4P_MU_TOPK", "value": "0", "with": "GGML_CUDA_Q4P_MU", "why": "leaves out the range top-k of Q4P_MU: it keeps another tie order than the default route", "needs": ["sparse_index"], "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4P_MU_VGRAPH", "value": "0", "with": "GGML_CUDA_Q4P_MU", "why": "Q4P_MU from the base adds no per-width verify graphs", "needs": ["sparse_index"], "no_tsplit": true},
+    {"env": "GGML_CUDA_Q4P_MU_LID_FAST", "value": "1", "why": "faster F16 kernel inside GGML_CUDA_Q4P_MU; rounding-level differences only", "needs": ["sparse_index"], "no_tsplit": true, "small_skip": true},
     {"env": "GGML_CUDA_Q4_QSA_TOPK_SPLIT", "value": "1", "why": "split top-k for wide indexer rows, bit-exact against GGML_CUDA_TOPK_AMPERE=1 and inert without it (the base never sets that: it changes tie order)", "needs": ["sparse_index"], "no_tsplit": true},
     {"env": "LLAMA_NK_KV_PAD", "value": "4096", "why": "coarser n_kv padding step, fewer graph rebuilds; padded cells are masked (rounding only)", "single_slot": true, "no_tsplit": true, "not": ["window"]},
-    {"env": "LLAMA_NK_KV_PAD_MIN", "value": "0", "why": "the step of LLAMA_NK_KV_PAD from the first decode step", "single_slot": true, "no_tsplit": true, "not": ["window"]},
+    {"env": "LLAMA_NK_KV_PAD_MIN", "value": "0", "with": "LLAMA_NK_KV_PAD", "why": "the step of LLAMA_NK_KV_PAD from the first decode step", "single_slot": true, "no_tsplit": true, "not": ["window"]},
     {"env": "GGML_CUDA_CONCAT_TILE", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
     {"env": "GGML_CUDA_NORM_CAST", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
     {"env": "GGML_CUDA_GET_ROWS_NARROW", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
@@ -168,6 +170,7 @@ R"ARCHJSON(
         {"env": "LLAMA_INKFA_RELF",     "value": "1",    "why": "relative-bias factor form, no [n_head, extent, T] table (0.7.5 default)"}
       ],
       "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"},
         {"env": "LLAMA_DSPARK_DRAFT_SJKVARN", "why": "measured slower (-3.0% at 100K): keep off"},
         {"env": "LLAMA_HEAD2",                "why": "SURGE-HEAD: not a speedup on Inkling: keep off"},
         {"env": "LLAMA_ELASTIC_KV",           "why": "SURGE-cache: elastic KV, default on in the 8ink/10ink/12ink presets (ELASTICON, kill switch LLAMA_ELASTIC_KV=0); 24ink/24ink-mu4 off (whole model on the card, no expert cache loan)"},
@@ -315,6 +318,8 @@ R"ARCHJSON(
         {"env": "GGML_CUDA_AMP_QPTX",         "value": "1",     "cap_default": true, "sm86_only": true, "why": "sm_86 bit-exact activation-quantizer PTX (=0 or LLAMA_DEFAULTS=legacy off)"}
       ],
       "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"},
+        {"env": "LLAMA_MOE_VERIFY_D2D_PROMOTE", "why": "accepted verify misses copied on the card; acts only with LLAMA_NANO_EXACT_PF=1 + LLAMA_NANO_EXACT_PF_VERIFY=1 and draft-ahead, gate pending"},
         {"env": "GGML_CUDA_ROUTERT_V2",      "why": "solo slowdown on Nano: keep OFF"},
         {"env": "LLAMA_MOE_IDLE_PREFETCH",   "why": "-10.3 tok/s regression on Nano: keep OFF"},
         {"env": "LLAMA_SPEC_XBYTE",          "why": "-3.5 tok/s regression on Nano: keep OFF"},
@@ -347,7 +352,9 @@ R"ARCHJSON(
         {"env": "LLAMA_UB_SMALL_CARD_CAP", "off": "0", "why": "-ub 6144 cap below 14,336 MiB free"}
       ],
       "apply_env": [],
-      "watch": [],
+      "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"}
+      ],
       "best": {
         "24g": null,
         "small": null
@@ -456,6 +463,7 @@ R"ARCHJSON(
         {"env": "LLAMA_SPEC_COPY_FIRST_COOL",         "value": "2",    "single_slot": true, "why": "copy-first cooldown rounds after poor span (-np 1 only)"}
       ],
       "watch": [
+        {"env": "LLAMA_MOE_CACHE_TIGHT_PACK", "why": "mixed expert counts share a bank group + leftover bytes become slots; token-exact only with prior bonus 0 and CPU split 0, KLD + speed gate pending"},
         {"env": "GGML_CUDA_Q4_QKNR_QWHT",       "why": "Wave 7.2 fused Q plain256 WHT in the QK norm + RoPE kernel: never printed its engaged line in the Wave 7.2 trap or speed arms on the ship config, so it stays opt-in =1 until it engages and passes its =2 check"},
         {"env": "GGML_CUDA_AI5_VERIFY_W2",       "why": "Wave 7.1 AI5 verify W2: opt-in =1 only; about -10% vs baseline and not output-identical (greedy diverged at char 166 and 225 on the two test prompts)"},
         {"env": "GGML_CUDA_AI4_ID_TOKEN_FIRST", "why": "BC-251: gate and up expert matmuls share one activation quantize (_VIEW, _WIDE extend it); exact, gate pending"},
@@ -842,11 +850,14 @@ size_t common_arch_min_gpu_total_mib(const common_params & params) {
     return min_total >> 20;
 }
 
+static size_t g_test_gpu_mib = (size_t) -1; // tests only: the GPU memory to decide with
+
 static const char * card_class(const common_params & params) {
     if (!params.card_preset.empty() && !string_starts_with(params.card_preset, "24")) {
         return "small";
     }
-    return common_arch_min_gpu_total_mib(params) >= 23552 ? "24g" : "small";
+    const size_t mib = g_test_gpu_mib != (size_t) -1 ? g_test_gpu_mib : common_arch_min_gpu_total_mib(params);
+    return mib >= 23552 ? "24g" : "small";
 }
 
 int32_t common_arch_ub_ceiling_24g(const std::string & arch, bool * needs_ctx) {
@@ -1061,7 +1072,6 @@ static bool spec_drafter_is_row_drafter(const json & s, const common_params & pa
 }
 
 // test hook: a fixed total-GPU-memory figure (MiB) for the spec env gate; SIZE_MAX = use the real devices
-static size_t g_test_gpu_mib = (size_t) -1;
 void common_arch_test_set_gpu_mib(size_t mib) { g_test_gpu_mib = mib; }
 
 bool common_frnn_dev_direct_ok(bool pending_valid, size_t n_rows, size_t n_row_seqs) {
@@ -1259,6 +1269,15 @@ static common_runtime_caps probe_runtime_caps(const common_params & params) {
 static bool env_explicitly_zero(const char * name) {
     const char * v = getenv(name);
     return v != nullptr && v[0] != '\0' && (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0);
+}
+
+// The user (or a preset, or a row before us) has a value for this switch, under its own name or the alias its reader takes.
+static bool env_is_set(const std::string & name) {
+    if (getenv(name.c_str())) {
+        return true;
+    }
+    const char * alias = name == "GGML_CUDA_Q4P_MU" ? getenv("LLAMA_Q4P_MU") : nullptr;
+    return alias != nullptr && alias[0] != '\0';
 }
 
 // Opt-in switch: set and not 0/off/false/no.
@@ -1469,6 +1488,12 @@ static std::vector<common_arch_base_entry> base_decide(const std::string & arch,
         if (d.blocked.empty() && apply_env_entry_skipped(e, params, caps, n_ctx, &why)) {
             d.blocked = why;
         }
+        // "with": only together with that entry, which stands before it
+        d.with = e.value("with", std::string());
+        if (d.blocked.empty() && !d.with.empty() && std::none_of(res.begin(), res.end(),
+                    [&](const common_arch_base_entry & o) { return o.env == d.with && o.blocked.empty(); })) {
+            d.blocked = "comes only with " + d.with + " from the base";
+        }
         res.push_back(d);
     }
     return res;
@@ -1599,7 +1624,7 @@ static void apply_row_defaults(const json & row, const common_params & params, c
             continue;
         }
         const std::string name = e["env"].get<std::string>();
-        if (!getenv(name.c_str())) {
+        if (!env_is_set(name)) {
             common_set_env(name, apply_env_value(e, params));
             env_by_table().insert(name);
         }
@@ -1611,7 +1636,7 @@ static void apply_row_defaults(const json & row, const common_params & params, c
                 continue; // measured at one slot only
             }
             const std::string name = e["env"].get<std::string>();
-            if (!getenv(name.c_str())) {
+            if (!env_is_set(name)) {
                 common_set_env(name, e["value"].get<std::string>());
                 env_by_table().insert(name);
             }
@@ -1621,8 +1646,10 @@ static void apply_row_defaults(const json & row, const common_params & params, c
 
 static void apply_base_defaults(const common_params & params, const common_runtime_caps & caps, const std::string & arch) {
     int n_base = 0;
+    std::set<std::string> mine; // set here: a companion follows only the base's own value
     for (const auto & d : base_decide(arch, params, caps)) {
-        if (d.blocked.empty() && !getenv(d.env.c_str())) {
+        if (d.blocked.empty() && !env_is_set(d.env) && (d.with.empty() || mine.count(d.with))) {
+            mine.insert(d.env);
             common_set_env(d.env.c_str(), d.value);
             env_by_table().insert(d.env);
             n_base++;

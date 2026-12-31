@@ -35,23 +35,30 @@ static void print_usage(const char * prog) {
            "  --margin-w <f>        Top-1 margin hinge weight (default: 0 = off)\n"
            "  --tmask               --calib is masked agent sessions; score model-written positions only\n"
            "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
-           "  --deep-ctx <N>        Max prefix + window length for --deep-frac (default: 4608)\n"
+           "  --deep-ctx <N>        Max prefix + window length for --deep-frac (default: 4608, max 16384; auto-capped by VRAM)\n"
+           "  --loss-start <N>      Deep-tail scoring start position (0 = score all; >0 = score abs_pos >= N)\n"
+           "  --polish-recipe <r>   Preset recipe: 'nov' (262144 train tokens, deep_ctx=12288, loss_start=8192, VRAM-capped)\n"
            "  --depth-sample <MIN:MAX>  Take polish windows from positions [MIN, MAX) of long documents\n"
            "  --l2-anchor <f>       L2 pull toward the pre-polish parameters (default: 5e-4)\n"
            "  --polish-biases       Also polish 1D F32/F16/BF16 bias tensors\n"
            "  --polish-bias-pattern <p>  Comma-separated substring filter for --polish-biases\n"
+           "  --polish-input-scales Opt-in: optimize input-side log-scales (suh); folds into float weights, exports sidecar for quantized\n"
+           "  --lr-input-scales <f> LR for input-side log-scales (default: 1.5e-3)\n"
+           "  --max-input-scale-delta <f> Max abs input log-scale delta (default: 0.25)\n"
+           "  --input-scales-out <path>   Optional JSON sidecar exporting learned input-side scales (suh)\n"
            "  --skip-ssm            Freeze recurrent SSM parameters\n"
            "  --guard-val-kl-tol <f>  Require validation KL256+tail <= baseline * (1 + f)\n"
            "  --vram-cap-gib <f>    Peak VRAM cap for streamed weights (default: 20.0)\n"
            "  --no-gdn-grad         Drop the GDN + SSM_CONV backward (diagnostic)\n"
-           "  --steps <N>           Adam steps (default: 48)\n"
+           "  --steps <N>           Adam steps (default: 96)\n"
            "  --seqs-per-step <N>   Sequences per step (default: 4)\n"
            "  --val-every <N>       Validation cadence in steps (default: 8)\n"
            "  --seq-len <N>         Window length (default: 512)\n"
-           "  --train-tokens <N>    Train token pool (default: 98304)\n"
+           "  --train-tokens <N>    Train token pool (default: 196608)\n"
            "  --val-tokens <N>      Held-out validation tokens (default: 8192 = 16 seqs @ 512)\n"
            "  --lr-norms <float>    LR for 1D norms (default: 1.8e-3)\n"
            "  --lr-scales <float>   LR for FP16 row scales (default: 1.5e-3)\n"
+           "  --lr-scales-moe <f>   Optional LR for 3D MoE row scales (default: 0 = inherit --lr-scales)\n"
            "  --max-scale-delta <f> Max abs log-scale delta (default: 0.25)\n"
            "  --warmup-steps <N>    Linear LR warmup over the first N steps (default: 4)\n"
            "  --min-layer <N>       Polish only blk.N.* with N >= this (plus output_norm) (default: 0 = all)\n"
@@ -63,8 +70,11 @@ static void print_usage(const char * prog) {
            "  --norms-only          Polish 1D norms only (skip row scales)\n"
            "  --scales-only         Polish row scales only (skip 1D norms)\n"
            "  --ffn-only            Polish token-local FFN blocks only\n"
+           "  --freeze-output       Keep output.weight row scales fixed (default: unfrozen when row-scale-patchable)\n"
            "  --freeze-output-norm  Keep final output_norm.weight fixed\n"
-           "  --guard-val-kl        Require validation KL <= pre-polish KL\n"
+           "  --guard-val-kl        Require validation KL <= pre-polish KL (default: ON)\n"
+           "  --no-guard-val-kl     Disable validation KL regression guard\n"
+           "  --polish-safe-copy    Use full-file GGUF copy on commit instead of rollback-journal seek-patch\n"
            "  --no-strict-tape      Do not abort on dropped non-zero grads\n"
            "  -ngl <N>              GPU layers (-1 = auto VRAM fit)\n"
            "  -t <N>                CPU threads (0 = auto)\n"
@@ -103,9 +113,10 @@ static bool parse_loss(const std::string & s, amp::AmpPolishLoss & out) {
 int main(int argc, char ** argv) {
     amp::amp_install_log_filter(argc, argv);
     amp::AmpKlPolishOptions opts;
-    opts.n_steps = 48;
-    opts.train_tokens = 98304;
+    opts.n_steps = 96;
+    opts.train_tokens = 196608;
     opts.val_tokens = 8192;
+    bool has_steps = false, has_train_tokens = false, has_deep_ctx = false, has_loss_start = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -130,14 +141,15 @@ int main(int argc, char ** argv) {
         else if (a == "--guard-text" && i + 1 < argc) opts.guard_text_path = argv[++i];
         else if (a == "--guard-tokens" && i + 1 < argc) opts.guard_tokens = std::atoll(argv[++i]);
         else if (a == "--guard-max-regress-pct" && i + 1 < argc) opts.guard_max_regress_pct = std::atof(argv[++i]);
-        else if (a == "--steps" && i + 1 < argc) opts.n_steps = std::atoi(argv[++i]);
+        else if (a == "--steps" && i + 1 < argc) { opts.n_steps = std::atoi(argv[++i]); has_steps = true; }
         else if (a == "--seqs-per-step" && i + 1 < argc) opts.seqs_per_step = std::atoi(argv[++i]);
         else if (a == "--val-every" && i + 1 < argc) opts.val_every = std::atoi(argv[++i]);
         else if (a == "--seq-len" && i + 1 < argc) opts.seq_len = std::atoi(argv[++i]);
-        else if (a == "--train-tokens" && i + 1 < argc) opts.train_tokens = std::atoll(argv[++i]);
+        else if (a == "--train-tokens" && i + 1 < argc) { opts.train_tokens = std::atoll(argv[++i]); has_train_tokens = true; }
         else if (a == "--val-tokens" && i + 1 < argc) opts.val_tokens = std::atoll(argv[++i]);
         else if (a == "--lr-norms" && i + 1 < argc) opts.lr_norms = std::atof(argv[++i]);
         else if (a == "--lr-scales" && i + 1 < argc) opts.lr_scales = std::atof(argv[++i]);
+        else if (a == "--lr-scales-moe" && i + 1 < argc) opts.lr_scales_moe = std::atof(argv[++i]);
         else if (a == "--max-scale-delta" && i + 1 < argc) opts.max_scale_delta = std::atof(argv[++i]);
         else if (a == "--warmup-steps" && i + 1 < argc) opts.warmup_steps = std::atoi(argv[++i]);
         else if (a == "--min-layer" && i + 1 < argc) opts.min_layer = std::atoi(argv[++i]);
@@ -156,8 +168,11 @@ int main(int argc, char ** argv) {
         else if (a == "--norms-only") { opts.polish_norms = true; opts.polish_row_scales = false; }
         else if (a == "--scales-only") { opts.polish_norms = false; opts.polish_row_scales = true; }
         else if (a == "--ffn-only") opts.ffn_only = true;
+        else if (a == "--freeze-output") opts.freeze_output = true;
         else if (a == "--freeze-output-norm") opts.freeze_output_norm = true;
         else if (a == "--guard-val-kl") opts.guard_val_kl = true;
+        else if (a == "--no-guard-val-kl") opts.guard_val_kl = false;
+        else if (a == "--polish-safe-copy" || a == "--safe-copy") opts.safe_full_copy = true;
         else if ((a == "--rev-kl-w" || a == "--chat-mix-frac" || a == "--kl-mass" || a == "--hybrid-ear-w" || a == "--margin-w" || a == "--deep-frac" ||
                   a == "--l2-anchor" || a == "--guard-val-kl-tol" || a == "--vram-cap-gib") && i + 1 < argc) {
             double v = 0.0;
@@ -192,18 +207,30 @@ int main(int argc, char ** argv) {
                 opts.polish_vram_cap_gib = v;
             }
         }
-        else if ((a == "--kl-topk" || a == "--deep-ctx") && i + 1 < argc) {
+        else if ((a == "--kl-topk" || a == "--deep-ctx" || a == "--loss-start") && i + 1 < argc) {
             int64_t v = 0;
-            if (!parse_i64(argv[++i], v) || v <= 0 || v > INT32_MAX) {
-                fprintf(stderr, "ERROR: %s expects a positive integer\n", a.c_str());
+            if (!parse_i64(argv[++i], v) || v < (a == "--loss-start" ? 0 : 1) || v > INT32_MAX) {
+                fprintf(stderr, "ERROR: %s expects a %s integer\n", a.c_str(), a == "--loss-start" ? "non-negative" : "positive");
                 return 2;
             }
             if (a == "--kl-topk") {
                 if (v > 1024) { fprintf(stderr, "ERROR: --kl-topk must be in [1, 1024]\n"); return 2; }
                 opts.kl_topk = (int32_t) v;
+            } else if (a == "--loss-start") {
+                opts.loss_start = (int32_t) v;
+                has_loss_start = true;
             } else {
                 opts.deep_ctx = (int32_t) v;
+                has_deep_ctx = true;
             }
+        }
+        else if (a == "--polish-recipe" && i + 1 < argc) {
+            const std::string r = argv[++i];
+            if (r != "nov") {
+                fprintf(stderr, "ERROR: --polish-recipe must be 'nov' (got '%s')\n", r.c_str());
+                return 2;
+            }
+            opts.recipe = r;
         }
         else if (a == "--depth-sample" && i + 1 < argc) {
             std::string err;
@@ -215,6 +242,20 @@ int main(int argc, char ** argv) {
         else if (a == "--tmask") opts.tmask = true;
         else if (a == "--polish-biases") opts.polish_biases = true;
         else if (a == "--polish-bias-pattern" && i + 1 < argc) { opts.polish_bias_pattern = argv[++i]; opts.polish_biases = true; }
+        else if (a == "--polish-input-scales") opts.polish_input_scales = true;
+        else if (a == "--lr-input-scales" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.lr_input_scales) || !(opts.lr_input_scales > 0.0)) {
+                fprintf(stderr, "ERROR: invalid --lr-input-scales\n");
+                return 2;
+            }
+        }
+        else if (a == "--max-input-scale-delta" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.max_input_scale_delta) || !(opts.max_input_scale_delta > 0.0)) {
+                fprintf(stderr, "ERROR: invalid --max-input-scale-delta\n");
+                return 2;
+            }
+        }
+        else if (a == "--input-scales-out" && i + 1 < argc) { opts.input_scales_out_path = argv[++i]; opts.polish_input_scales = true; }
         else if (a == "--skip-ssm") opts.skip_ssm_layers = true;
         else if (a == "--no-gdn-grad") opts.enable_gdn_grad = false;
         else if (a == "--no-strict-tape") opts.strict_tape = false;
@@ -235,10 +276,18 @@ int main(int argc, char ** argv) {
         print_usage(argv[0]);
         return 1;
     }
+    if (opts.recipe == "nov") {
+        if (!has_train_tokens) opts.train_tokens = 262144;
+        if (!has_steps)        opts.n_steps      = 128;
+        if (!has_deep_ctx)     opts.deep_ctx     = 12288;
+        if (!has_loss_start)   opts.loss_start   = 8192;
+        printf("[llama-kl-polish] recipe=nov: train_tokens=%lld steps=%d deep_ctx=%d loss_start=%d (auto-capped by VRAM)\n",
+               (long long) opts.train_tokens, opts.n_steps, opts.deep_ctx, opts.loss_start);
+    }
 
     const auto sum = amp::amp_run_kl_polish(opts);
     printf("[llama-kl-polish] ok=%d applied=%d val_loss=%.6f->%.6f val_kl=%.6f->%.6f trim1=%.6f->%.6f "
-           "flip90=%.3f%%->%.3f%% red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) elapsed=%.1fs\n",
+           "flip90=%.3f%%->%.3f%% red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) in_scales=%u/%u/%u elapsed=%.1fs\n",
            sum.ok ? 1 : 0, sum.applied ? 1 : 0,
            sum.val_loss_before, sum.val_loss_after,
            sum.val_kl_before, sum.val_kl_after,
@@ -247,6 +296,7 @@ int main(int argc, char ** argv) {
            sum.kl_reduction_pct,
            sum.n_norms_patched, sum.n_norms_captured, sum.n_norms_requested,
            sum.n_tensors_scaled, sum.n_scales_captured, sum.n_scales_requested, sum.n_scales_updated,
+           sum.n_input_scales_captured, sum.n_input_scales_folded, sum.n_input_scales_exported,
            sum.elapsed_sec);
     if (!sum.ok) {
         fprintf(stderr, "ERROR: %s\n", sum.error_msg.c_str());

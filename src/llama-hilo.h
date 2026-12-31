@@ -49,7 +49,7 @@ static inline bool llama_hilo_is_slab_type(ggml_type t) {
     switch (t) {
         case GGML_TYPE_AIT5V_U2_512: case GGML_TYPE_AIT4V_U2_512: case GGML_TYPE_AI8H: case GGML_TYPE_AI65NL:
         case GGML_TYPE_AIT2V: case GGML_TYPE_AIT25V: case GGML_TYPE_AIT3V: case GGML_TYPE_AIT35V: case GGML_TYPE_AIT175V:
-        case GGML_TYPE_AIT3V2: case GGML_TYPE_AIT35V2: case GGML_TYPE_AIT25V2:
+        case GGML_TYPE_AIT3V2: case GGML_TYPE_AIT35V2: case GGML_TYPE_AIT25V2: case GGML_TYPE_AIT1V:
         case GGML_TYPE_AIF25_V3: case GGML_TYPE_AIF25_V3_128: case GGML_TYPE_AIF35_V3: case GGML_TYPE_AIF35_V3_128:
         case GGML_TYPE_AIF175_U2: case GGML_TYPE_AIF25_U2: case GGML_TYPE_AIF25_U2_512:
             return true;

@@ -1,6 +1,6 @@
 #pragma once
 
-// Building blocks of the asynchronous prompt-cache disk spill (LLAMA_CACHE_DISK_ASYNC, default off).
+// Building blocks of the asynchronous prompt-cache disk spill (on by default; LLAMA_CACHE_DISK_ASYNC=0 turns it off).
 // Header-only and free of llama / ggml types, so the queue and rate limit are unit tested with a fake store
 // (tests/test-prompt-cache-async.cpp).
 //

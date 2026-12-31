@@ -606,20 +606,49 @@ static bool pc_unpack(llama_tokens stored, llama_tokens & cells, std::shared_ptr
 }
 
 // a media cell (LLAMA_TOKEN_NULL) against a text token ends the prefix; two media prompts compare their chunks
-static size_t pc_entry_lcp(const server_prompt_disk_entry & e, const llama_tokens & cells, const server_tokens * media) {
-    if (e.media && media) {
-        return e.media->get_common_prefix(*media);
+static size_t pc_tokens_lcp(const llama_tokens & a_cells, const server_tokens * a_media,
+                            const llama_tokens & b_cells, const server_tokens * b_media) {
+    if (a_media && b_media) {
+        return a_media->get_common_prefix(*b_media);
     }
-    return pc_common_prefix(e.tokens, cells);
+    const bool one_media = (a_media != nullptr) != (b_media != nullptr);
+    const size_t n = std::min(a_cells.size(), b_cells.size());
+    size_t i = 0;
+    while (i < n && a_cells[i] == b_cells[i] && (!one_media || a_cells[i] != LLAMA_TOKEN_NULL)) {
+        ++i;
+    }
+    return i;
+}
+
+static size_t pc_entry_lcp(const server_prompt_disk_entry & e, const llama_tokens & cells, const server_tokens * media) {
+    return pc_tokens_lcp(e.tokens, e.media.get(), cells, media);
 }
 
 size_t server_prompt_disk_lcp(const server_prompt_disk_entry & e, const server_tokens & tokens) {
     if (e.media && tokens.has_media()) {
         return e.media->get_common_prefix(tokens);
     }
+    const bool one_media = (e.media != nullptr) != tokens.has_media();
     const size_t n = std::min(e.tokens.size(), tokens.size());
     size_t i = 0;
-    while (i < n && e.tokens[i] == tokens[i]) {
+    while (i < n && e.tokens[i] == tokens[i] && (!one_media || e.tokens[i] != LLAMA_TOKEN_NULL)) {
+        ++i;
+    }
+    return i;
+}
+
+size_t server_prompt_disk_plan_lcp(const llama_tokens & plan_idx, const server_tokens * plan_media, const llama_tokens & tokens) {
+    return pc_tokens_lcp(plan_idx, plan_media, tokens, nullptr);
+}
+
+size_t server_prompt_disk_plan_lcp(const llama_tokens & plan_idx, const server_tokens * plan_media, const server_tokens & tokens) {
+    if (plan_media && tokens.has_media()) {
+        return plan_media->get_common_prefix(tokens);
+    }
+    const bool one_media = (plan_media != nullptr) != tokens.has_media();
+    const size_t n = std::min(plan_idx.size(), tokens.size());
+    size_t i = 0;
+    while (i < n && plan_idx[i] == tokens[i] && (!one_media || plan_idx[i] != LLAMA_TOKEN_NULL)) {
         ++i;
     }
     return i;
@@ -1603,14 +1632,18 @@ server_prompt_disk_async::server_prompt_disk_async(server_prompt_disk_tier & t, 
     tier.unlink_wait  = [this]() { unlinker->wait(); };
 }
 
-bool server_prompt_disk_async::config_from_env(config & c) {
+bool server_prompt_disk_async::config_from_env(config & c, bool default_enabled) {
     const char * e = getenv("LLAMA_CACHE_DISK_ASYNC");
     c.timing = server_prompt_disk_timing();
-    if (!e || !*e || strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
-        return false;
-    }
-    if (strcmp(e, "1") != 0 && strcmp(e, "on") != 0 && strcmp(e, "spill") != 0) {
-        SRV_WRN("LLAMA_CACHE_DISK_ASYNC=%s is not off | 1 | spill, async disk tier stays off\n", e);
+    if (e && *e) {
+        if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0) {
+            return false;
+        }
+        if (strcmp(e, "1") != 0 && strcmp(e, "on") != 0 && strcmp(e, "spill") != 0) {
+            SRV_WRN("LLAMA_CACHE_DISK_ASYNC=%s is not off | 1 | spill, async disk tier stays off\n", e);
+            return false;
+        }
+    } else if (!default_enabled) {
         return false;
     }
     if ((e = getenv("LLAMA_CACHE_DISK_ASYNC_MBPS")) && *e) {
@@ -1663,7 +1696,8 @@ void server_prompt_disk_async::poll() {
     }
 }
 
-bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget) {
+bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes, spill_payload && p, size_t ram_budget,
+                                     const server_tokens * prompt) {
     const int64_t t0 = ggml_time_us();
     const auto log_blocked = [&](const char * how, uint64_t bytes) {
         const int64_t dt = ggml_time_us() - t0;
@@ -1676,22 +1710,30 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
 
     poll();
 
+    const bool with_media = prompt != nullptr && prompt->has_media();
+    const size_t n_cells  = with_media ? prompt->size() : tokens.size();
+
     // a queued write already holds this prompt (as a prefix of a longer one, or equal)
     bool dup = false;
-    if (writer) {
+    if (writer && n_cells > 0) {
         writer->for_each_pending([&](uint64_t, const server_prompt_disk_tier::write_plan & q, uint64_t) {
-            dup = dup || (q.loop_passes == loop_passes && !q.media && q.idx.size() >= tokens.size() &&
-                          std::equal(tokens.begin(), tokens.end(), q.idx.begin()));
+            if (dup || q.loop_passes != loop_passes || q.idx.size() < n_cells) {
+                return;
+            }
+            const size_t lcp = with_media
+                ? server_prompt_disk_plan_lcp(q.idx, q.media.get(), *prompt)
+                : server_prompt_disk_plan_lcp(q.idx, q.media.get(), tokens);
+            dup = (lcp == n_cells);
         });
     }
     if (dup) {
-        SRV_TRC("prompt cache disk tier: prompt with %zu tokens is already queued for writing\n", tokens.size());
+        SRV_TRC("prompt cache disk tier: prompt with %zu tokens is already queued for writing\n", n_cells);
         n_spill_dup++;
         return true;
     }
 
     server_prompt_disk_tier::write_plan plan;
-    switch (tier.prepare_write(tokens, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, ram_budget, nullptr, loop_passes,
+    switch (tier.prepare_write(tokens, p.main, p.drft, p.checkpoints, p.spec, p.lora_scales, ram_budget, prompt, loop_passes,
                                writer != nullptr, plan)) {
         case server_prompt_disk_tier::write_prep::DONE:
             log_blocked("(already on disk)", 0);
@@ -1705,9 +1747,39 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
 
     if (writer) {
         const uint64_t total = plan.total;
+        // In fit-ram mode (ram_budget != SIZE_MAX), only queue when live_ram_budget() safely covers
+        // already-queued bytes plus this entry's file/held bytes and writer I/O overhead; otherwise
+        // fall back cleanly to synchronous write so the 5 GiB host-RAM floor stays protected.
+        bool ram_ok = true;
+        uint64_t pend_now = 0;
+        uint64_t held     = total;
+        if (ram_budget != SIZE_MAX) {
+            auto add_sat = [](uint64_t a, uint64_t b) { return b > UINT64_MAX - a ? UINT64_MAX : a + b; };
+            uint64_t cap_sum = 0;
+            cap_sum = add_sat(cap_sum, p.main.capacity());
+            cap_sum = add_sat(cap_sum, p.drft.capacity());
+            cap_sum = add_sat(cap_sum, p.spec.capacity());
+            for (const auto & cp : p.checkpoints) {
+                cap_sum = add_sat(cap_sum, cp.data_tgt.capacity());
+                cap_sum = add_sat(cap_sum, cp.data_dft.capacity());
+                cap_sum = add_sat(cap_sum, cp.data_spec.capacity());
+            }
+            cap_sum = add_sat(cap_sum, p.lora_scales.capacity() * sizeof(float));
+            cap_sum = add_sat(cap_sum, plan.stored.capacity() * sizeof(llama_token));
+            cap_sum = add_sat(cap_sum, plan.idx.capacity() * sizeof(llama_token));
+            if (plan.media) {
+                cap_sum = add_sat(cap_sum, plan.media->media_placeholder_ram_bytes());
+            }
+            held = std::max(held, cap_sum);
+            const uint64_t io_overhead = (4u << 20) + 8192;
+            pend_now = writer->pending_bytes();
+            ram_ok = ram_budget >= io_overhead &&
+                     pend_now <= ram_budget - io_overhead &&
+                     held <= (ram_budget - io_overhead) - pend_now;
+        }
         uint64_t pending_after = 0;
         bool     overshoot = false;
-        if (writer->submit(std::move(p), plan, total, nullptr, &pending_after, &overshoot)) {
+        if (ram_ok && writer->submit(std::move(p), plan, total, nullptr, &pending_after, &overshoot)) {
             if (overshoot) {
                 n_spill_overshoot++;
                 if ((n_spill_overshoot & (n_spill_overshoot - 1)) == 0) { // 1st, 2nd, 4th ...
@@ -1719,11 +1791,18 @@ bool server_prompt_disk_async::spill(llama_tokens && tokens, int32_t loop_passes
             log_blocked("queued", total);
             return true;
         }
-        // queue full: write here, as without the layer; the RAM the queue may hold stays bounded
+        // queue full or fit-ram budget too tight: write here, as without the layer; the 5 GiB floor and RAM cap stay bounded
         if (((n_spill_sync_fallback + 1) & n_spill_sync_fallback) == 0) { // 1st, 2nd, 4th, 8th ... fallback
-            SRV_WRN("prompt cache disk tier: async write queue full or entry above its cap (%.1f MiB pending), writing %.1f MiB synchronously "
-                    "(fallback #%" PRIu64 "; each one stalls the main loop like the synchronous tier)\n",
-                    writer->pending_bytes() / (1024.0 * 1024.0), total / (1024.0 * 1024.0), n_spill_sync_fallback + 1);
+            if (!ram_ok) {
+                SRV_WRN("prompt cache disk tier: fit-ram live budget %.1f MiB cannot cover %.1f MiB pending + %.1f MiB entry + writer overhead, "
+                        "writing %.1f MiB synchronously (fallback #%" PRIu64 ")\n",
+                        ram_budget / (1024.0 * 1024.0), pend_now / (1024.0 * 1024.0), held / (1024.0 * 1024.0),
+                        total / (1024.0 * 1024.0), n_spill_sync_fallback + 1);
+            } else {
+                SRV_WRN("prompt cache disk tier: async write queue full or entry above its cap (%.1f MiB pending), writing %.1f MiB synchronously "
+                        "(fallback #%" PRIu64 "; each one stalls the main loop like the synchronous tier)\n",
+                        writer->pending_bytes() / (1024.0 * 1024.0), total / (1024.0 * 1024.0), n_spill_sync_fallback + 1);
+            }
         }
         tier.inflight_bytes = tier.inflight_bytes > total ? tier.inflight_bytes - total : 0;
         plan.async = false;

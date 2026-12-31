@@ -58,10 +58,13 @@ struct AmpKlPolishOptions {
     double        deep_frac          = 0.35;   // Fraction [0..0.75] of polish seqs run as prefilled long-context windows (default 0.35; pass 0 to opt out)
     AmpDepthSchedule depth_sched;            // EXTREV-LONGCAL (default off): deep polish windows sit at positions [min_pos, max_pos) of long docs
     int32_t       deep_ctx           = 4608;   // Max total context length (prefix + seq_len) for long-context polish windows
+    int32_t       loss_start         = 0;      // Deep-tail scoring start position (0 = score all positions; >0 = score abs_pos >= loss_start)
+    std::string   recipe;                      // Optional recipe preset (e.g. "nov": 262144 tok, deep_ctx=12288, loss_start=8192, VRAM-capped)
     int64_t       train_tokens       = 196608; // Training token pool for polishing (96 * 4 * 512)
     int64_t       val_tokens         = 8192;   // Disjoint held-out validation tokens for strict early-stop/revert guard (16 seqs @ 512)
     double        lr_norms           = 1.8e-3; // Learning rate for 1D norm weights
     double        lr_scales          = 1.5e-3; // Learning rate for per-row FP16 slab log-scales
+    double        lr_scales_moe      = 0.0;    // Optional LR for 3D MoE row scales (0.0 = inherit lr_scales)
     double        l2_anchor          = 5e-4;   // Gentle L2 anchor toward pre-polish values (prevents overfitting)
     double        max_scale_delta    = 0.25;  // Max abs log-scale change for per-row FP16 slab scales (default +/-0.25)
     double        hybrid_ear_w       = 1.0;   // Weight on smooth EAR@100 inside AMP_POLISH_KL_EAR100
@@ -72,12 +75,17 @@ struct AmpKlPolishOptions {
     AmpPolishNormMode norm_mode      = AMP_POLISH_NORM_MULT; // Sign-preserving log coordinates by default
     bool          polish_norms       = true;  // Polish 1D RMSNorm / LayerNorm weights
     bool          polish_row_scales  = true;  // Polish per-row FP16 slab scales inside AITk/AIF25/AI65NL tensors
+    bool          polish_input_scales = false; // Opt-in: optimize input-side log-scales (suh); folds into float weights, exports sidecar for quantized
+    double        lr_input_scales    = 1.5e-3; // Learning rate for opt-in input-side log-scales (suh)
+    double        max_input_scale_delta = 0.25; // Max abs log-scale delta for input-side scales (suh)
+    std::string   input_scales_out_path;      // Optional JSON sidecar path exporting learned input-side scales (suh)
     bool          polish_biases      = false; // Opt-in: polish 1D F32/F16/BF16 bias tensors (flag-OFF, 0 extra bytes)
     std::string   polish_bias_pattern;        // Optional comma-separated substring filter for --polish-biases
     bool          skip_ssm_layers    = false; // Opt-in: freeze recurrent SSM params (ssm_*, attn_qkv, attn_gate, SSM attn_norm)
     bool          ffn_only           = false; // Opt-in: polish ONLY token-local exact-gradient FFN blocks (ffn_* + post_attention_norm)
+    bool          freeze_output      = false; // Opt-in: freeze output.weight row scales (default OFF when row-scale-patchable)
     bool          freeze_output_norm = false; // Opt-in: freeze final output_norm.weight (prevents global logit-temp sharpening)
-    bool          guard_val_kl       = false; // Opt-in: require validation KL <= pre-polish KL * (1 + guard_val_kl_tol)
+    bool          guard_val_kl       = true;  // Require validation KL <= pre-polish KL * (1 + guard_val_kl_tol); opt out via --no-guard-val-kl
     double        guard_val_kl_tol   = 0.0;   // Allowed relative val KL256+tail tolerance (e.g. 0.02 = +2%) when guarded
     std::string   guard_text_path;            // Optional general-domain text for TRUE full-vocab rollback guard
     std::string   guard_text;                 // Guard text itself, used when guard_text_path is empty
@@ -95,7 +103,9 @@ struct AmpKlPolishOptions {
     bool          tmask            = false; // EXTREV-MTOKLOSS: calib_text_path is masked agent sessions (amp_tmask.h); train loss
                                             // and validation metrics use model-written positions only
     std::string   ckpt_path;                // Optional atomic best-step checkpoint path (saved on validation updates)
+    std::string   ckpt_student_key;         // Optional stable identity hashed in ckpt config SHA when student_gguf_path is a temp copy
     bool          ckpt_resume      = true;  // Resume from ckpt_path when present and config matches
+    bool          safe_full_copy   = false; // Use full-file GGUF copy on commit instead of rollback-journal seek-patch
 };
 
 struct AmpKlPolishSummary {
@@ -129,6 +139,9 @@ struct AmpKlPolishSummary {
     uint32_t    n_scales_captured     = 0;
     uint32_t    n_tensors_scaled      = 0;
     uint32_t    n_scales_updated      = 0;
+    uint32_t    n_input_scales_captured = 0;
+    uint32_t    n_input_scales_folded   = 0;
+    uint32_t    n_input_scales_exported = 0;
     uint32_t    fd_groups              = 0;
     uint32_t    fd_sign_agree          = 0;
     uint32_t    fd_random_agree        = 0;
@@ -186,6 +199,68 @@ void amp_polish_round_tied_row_scales_fp16(
         float alpha,
         float max_delta_clamp,
         std::vector<uint16_t> & d_out_u16);
+
+struct AmpPolishTokenStats;
+
+// Input-side log-scale (suh) state and pure math helpers for linear y = (x * exp(delta_in)) @ W^T.
+struct AmpInputScaleState {
+    std::string        name;
+    int64_t            K         = 0;
+    int64_t            M         = 0;
+    bool               foldable  = false; // true for F32/F16/BF16 weights where column fold is exact (0 extra bytes)
+    std::vector<float> delta;             // [K] log-space multiplier delta_in (s_in = exp(clamp(delta, -max, +max)))
+    std::vector<float> best_delta;        // [K] best validated delta_in
+    std::vector<float> grad;              // [K] accumulated dL/d(delta_in) = sum_t x_scaled[t,c] * g_x[t,c]
+    std::vector<float> m;                 // [K] Adam first moment
+    std::vector<float> v;                 // [K] Adam second moment
+};
+
+// Apply input-side scaling: x_out[t, c] = x[t, c] * exp(clamp(delta_in[c], -max_delta, +max_delta)).
+void amp_polish_apply_input_scale_fwd(
+        const float * x,
+        const float * delta_in,
+        int64_t T,
+        int64_t K,
+        float max_delta,
+        float * x_out);
+
+// Accumulate exact analytical input-scale gradient: grad_delta[c] += sum_t x_scaled[t, c] * g_x[t, c].
+// When cap_mult > 0, applies per-token outlier capping matching row-scale gradient accumulation.
+AmpPolishTokenStats amp_polish_input_scale_grad(
+        const float * x_scaled,
+        const float * g_x,
+        int64_t T,
+        int64_t K,
+        float * grad_delta_out,
+        double cap_mult = 0.0,
+        int n_threads = 1);
+
+// One AdamW step in log-space for input-side scales (suh), clamped to [-max_delta, +max_delta].
+void amp_polish_input_scale_adam_step(
+        AmpInputScaleState & st,
+        double lr,
+        double l2_anchor,
+        float max_delta,
+        int32_t step,
+        double beta1 = 0.9,
+        double beta2 = 0.999,
+        double eps   = 1e-8);
+
+// Exact zero-byte column fold into an FP32 weight matrix W [M, K] row-major:
+// W[r, c] *= exp(clamp(delta_in[c], -max_delta, +max_delta)).
+void amp_polish_fold_input_scales_f32(
+        float * W,
+        int64_t M,
+        int64_t K,
+        const float * delta_in,
+        float max_delta);
+
+// Export learned input-side scales (exp(clamp(best_delta, -max_delta, +max_delta))) as JSON.
+bool amp_polish_save_input_scales_json(
+        const std::string & path,
+        const std::vector<AmpInputScaleState> & states,
+        float max_delta,
+        std::string * err_out = nullptr);
 
 // True full-vocabulary general-domain rollback guard with alpha-blend sweep {1.0, 0.75, 0.5}.
 // `eval_alpha_fn(alpha)` MUST apply FP16-rounded candidate scales/norms and return mean true full-vocab KL (amp_kl_full_vocab).
@@ -300,6 +375,8 @@ struct AmpPolishCkptParam {
     int64_t            E     = 1;
     std::vector<float> best_w;
     std::vector<float> best_delta;
+    std::vector<float> m;
+    std::vector<float> v;
 };
 
 struct AmpPolishCkptState {
@@ -326,6 +403,7 @@ struct AmpPolishCkptState {
     std::vector<AmpPolishCkptParam> norms;
     std::vector<AmpPolishCkptParam> biases;
     std::vector<AmpPolishCkptParam> scales;
+    bool                            has_moments        = false;
 };
 
 bool amp_polish_ckpt_save_atomic(const std::string & path, const AmpPolishCkptState & state, std::string * err = nullptr);

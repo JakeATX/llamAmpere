@@ -40,6 +40,8 @@ struct Args {
     std::string model, cal, plan, err_table, out_tsv, out_sel;
     bool        no_err_table = false;
     bool        allow_degraded_cal = false;
+    bool        allow_ineligible_full_h = false;
+    bool        strict_full_h = false;
     double      frac = 0.10;
     int64_t     top = 0;
     double      budget_gib = 0.0;
@@ -49,7 +51,19 @@ struct Args {
 
 void usage() {
     printf("llama-hessdown-rank --model native.gguf --cal main.ampcal --plan p.m5plan (--err-table scan.tsv | --no-err-table)\n"
-           "                    --out-tsv ranked.tsv --out-sel sel.hdsel [--frac 0.10 | --top N | --budget-gib G] [--threads 8] [--score-norm none|layer] [--allow-degraded-cal]\n");
+           "                    --out-tsv ranked.tsv --out-sel sel.hdsel [--frac 0.10 | --top N | --budget-gib G] [--threads 8] [--score-norm none|layer] [--allow-degraded-cal] [--allow-ineligible-full-h]\n");
+}
+
+const char * expert_hess_action_name(amp::AmpExpertHessAction a) {
+    switch (a) {
+        case amp::AMP_EXPERT_HESS_PRIOR:          return "prior";
+        case amp::AMP_EXPERT_HESS_RANK_DEFICIENT: return "rank_deficient";
+        case amp::AMP_EXPERT_HESS_SHRUNK_OR_POOL: return "shrunk_or_pool";
+        case amp::AMP_EXPERT_HESS_ELIGIBLE_FULL:  return "eligible_full";
+        case amp::AMP_EXPERT_HESS_LOW_PR:         return "low_pr";
+        case amp::AMP_EXPERT_HESS_LOW_DOC_DIV:    return "low_doc_div";
+    }
+    return "unknown";
 }
 
 bool parse(int argc, char ** argv, Args & a) {
@@ -67,6 +81,8 @@ bool parse(int argc, char ** argv, Args & a) {
         else if (k == "--err-table" && (v = nx())) a.err_table = v;
         else if (k == "--no-err-table") a.no_err_table = true;
         else if (k == "--allow-degraded-cal") a.allow_degraded_cal = true;
+        else if (k == "--allow-ineligible-full-h") a.allow_ineligible_full_h = true;
+        else if (k == "--strict-full-h") a.strict_full_h = true;
         else if (k == "--out-tsv" && (v = nx())) a.out_tsv = v;
         else if (k == "--out-sel" && (v = nx())) a.out_sel = v;
         else if (k == "--frac" && (v = nx())) { if (!number(v, a.frac)) return false; }
@@ -273,33 +289,82 @@ int main(int argc, char ** argv) {
         printf("[hessdown-rank] --score-norm layer: score = share of the layer's total raw x rel_err x energy\n");
     }
     amp::hd_rank(rows);
+    // Gate degenerate per-expert Hessians using amp_check_expert_full_h_eligibility().
+    std::vector<amp::AmpExpertHessEligibility> eligs(rows.size());
+    std::map<amp::AmpExpertHessAction, size_t> elig_all_hist;
+    std::vector<amp::HdRankRow> eligible_rows;
+    std::vector<size_t> eligible_idx;
+    eligible_rows.reserve(rows.size());
+    eligible_idx.reserve(rows.size());
+    // Warn by default when cold experts fall below n_eff >= 4K (the reader already shrinks off-diagonals
+    // by n/(n+aK)); pass --strict-full-h to hard-fail and exclude ineligible experts.
+    const bool enforce_full_h = a.strict_full_h && !a.allow_ineligible_full_h;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        eligs[i] = amp::amp_check_expert_full_h_eligibility(
+                rows[i].n_eff, K_down, /*pr_ratio=*/-1.0, /*n_docs=*/0, /*max_doc_share=*/0.0, /*is_aligned=*/false);
+        elig_all_hist[eligs[i].action]++;
+        if (eligs[i].allow_individual_full || !enforce_full_h) {
+            eligible_rows.push_back(rows[i]);
+            eligible_idx.push_back(i);
+        }
+    }
+    const size_t n_gated_out = rows.size() - eligible_rows.size();
+    printf("[hessdown-rank] full-H eligibility (K=%lld, threshold n_eff>=4K=%lld, mode=%s): eligible_full=%zu shrunk_or_pool=%zu rank_deficient=%zu prior=%zu low_pr=%zu low_doc_div=%zu\n",
+           (long long) K_down, (long long) (4 * K_down),
+           enforce_full_h ? "strict" : "warn",
+           elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL],
+           elig_all_hist[amp::AMP_EXPERT_HESS_SHRUNK_OR_POOL],
+           elig_all_hist[amp::AMP_EXPERT_HESS_RANK_DEFICIENT],
+           elig_all_hist[amp::AMP_EXPERT_HESS_PRIOR],
+           elig_all_hist[amp::AMP_EXPERT_HESS_LOW_PR],
+           elig_all_hist[amp::AMP_EXPERT_HESS_LOW_DOC_DIV]);
+    if (!enforce_full_h && elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL] < rows.size()) {
+        printf("[hessdown-rank] WARNING: %zu/%zu cold expert(s) are below n_eff >= 4*K=%lld (off-diagonals shrunk via n/(n+aK); pass --strict-full-h to exclude them)\n",
+               rows.size() - elig_all_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL], rows.size(), (long long) (4 * K_down));
+    }
+    if (eligible_rows.empty()) {
+        fprintf(stderr, "ERROR: no cold down experts pass strict full-H eligibility (n_eff >= 4*K=%lld); gather more calibration tokens or omit --strict-full-h\n",
+                (long long) (4 * K_down));
+        return 2;
+    }
+
     int64_t top = a.top;
     if (top <= 0 && a.budget_gib <= 0.0) top = std::max<int64_t>(1, std::llround(a.frac * (double) rows.size()));
     const uint64_t budget = a.budget_gib > 0.0 ? (uint64_t) (a.budget_gib * 1073741824.0) : 0u;
-    size_t n_sel = amp::hd_select_count(rows, K_down, budget, top);
-    while (n_sel > 0 && rows[n_sel - 1].score <= 0.0) --n_sel;
+    size_t n_sel = amp::hd_select_count(eligible_rows, K_down, budget, top);
+    while (n_sel > 0 && eligible_rows[n_sel - 1].score <= 0.0) --n_sel;
     if (n_sel == 0) { fprintf(stderr, "ERROR: the selection is empty (no positive scores or budget too small)\n"); return 2; }
 
+    std::vector<uint8_t> selected(rows.size(), 0);
+    std::map<amp::AmpExpertHessAction, size_t> elig_sel_hist;
     double tot = 0.0, sel_tot = 0.0;
-    for (size_t i = 0; i < rows.size(); ++i) { tot += rows[i].score; if (i < n_sel) sel_tot += rows[i].score; }
+    for (size_t i = 0; i < n_sel; ++i) {
+        const size_t ri = eligible_idx[i];
+        selected[ri] = 1;
+        elig_sel_hist[eligs[ri].action]++;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) { tot += rows[i].score; if (selected[i]) sel_tot += rows[i].score; }
     size_t n_def = 0;
     {
         std::ofstream o(a.out_tsv, std::ios::trunc);
         if (!o) { fprintf(stderr, "ERROR: cannot write '%s'\n", a.out_tsv.c_str()); return 2; }
         o << "# model " << model_hex << "\n# cal " << cal_hex << "\n# score = raw x rel_err x energy (diag-weighted), cold tier " << plan.tier_cold
-          << ", score normalization " << a.score_norm << (a.no_err_table ? " (no error table: rel_err=1)" : "") << "\n";
-        o << "# rank\tlayer\texpert\traw\tn_eff\trel_err\tenergy\tabs_err\tscore\tcum_share\tselected\trank_deficient(raw<K)\n";
+          << ", score normalization " << a.score_norm << (a.no_err_table ? " (no error table: rel_err=1)" : "")
+          << ", full_h_gate=" << (enforce_full_h ? "strict" : "warn_only") << "\n";
+        o << "# rank\tlayer\texpert\traw\tn_eff\trel_err\tenergy\tabs_err\tscore\tcum_share\tselected\trank_deficient(raw<K)\tfull_h_action\tfull_h_eligible\toffdiag_shrink_w\n";
         double cum = 0.0;
-        char line[512];
+        char line[640];
         for (size_t i = 0; i < rows.size(); ++i) {
             const auto & r = rows[i];
+            const auto & el = eligs[i];
             cum += r.score;
-            const bool sel = i < n_sel;
+            const bool sel = selected[i] != 0;
             const bool def = r.raw < (uint64_t) K_down;
             if (sel && def) ++n_def;
-            std::snprintf(line, sizeof(line), "%zu\t%d\t%d\t%llu\t%llu\t%.6g\t%.6g\t%.6g\t%.6g\t%.6f\t%d\t%d\n", i, r.layer, r.expert,
+            std::snprintf(line, sizeof(line), "%zu\t%d\t%d\t%llu\t%llu\t%.6g\t%.6g\t%.6g\t%.6g\t%.6f\t%d\t%d\t%s\t%d\t%.4f\n", i, r.layer, r.expert,
                           (unsigned long long) r.raw, (unsigned long long) r.n_eff, r.rel_err, r.energy, r.abs_err, r.score,
-                          tot > 0.0 ? cum / tot : 0.0, sel ? 1 : 0, def ? 1 : 0);
+                          tot > 0.0 ? cum / tot : 0.0, sel ? 1 : 0, def ? 1 : 0,
+                          expert_hess_action_name(el.action), el.allow_individual_full ? 1 : 0, el.offdiag_shrink_w);
             o << line;
         }
         o.close();
@@ -307,13 +372,20 @@ int main(int argc, char ** argv) {
     }
     amp::HdSelection sel;
     sel.model_hex = model_hex; sel.cal_hex = cal_hex; sel.K = K_down;
-    for (size_t i = 0; i < n_sel; ++i) sel.entries.push_back({ rows[i].layer, rows[i].expert, rows[i].score });
+    for (size_t i = 0; i < n_sel; ++i) {
+        const auto & r = eligible_rows[i];
+        sel.entries.push_back({ r.layer, r.expert, r.score });
+    }
     if (!amp::hd_write_selection(a.out_sel, sel, &err)) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2; }
     std::map<int, int> per_layer;
     for (const auto & e : sel.entries) per_layer[e.layer]++;
-    printf("[hessdown-rank] %zu cold down experts ranked; selected %zu (%.1f%%) = %.2f GiB of fp32 full Hessians; they carry %.1f%% of the total score; "
+    printf("[hessdown-rank] %zu cold down experts ranked (%zu gated out by eligibility); selected %zu (%.1f%%; eligible=%zu shrunk_or_pool=%zu rank_deficient=%zu) = %.2f GiB of fp32 full Hessians; they carry %.1f%% of the total score; "
            "%zu selected experts have fewer hits than K=%lld (rank-deficient raw Gram, the shrink + damping handle it); layers %zu, min/max per layer %d/%d; digest %s\n",
-           rows.size(), n_sel, 100.0 * (double) n_sel / (double) rows.size(), (double) (n_sel * amp::hd_bytes_per_expert(K_down)) / 1073741824.0,
+           rows.size(), n_gated_out, n_sel, 100.0 * (double) n_sel / (double) rows.size(),
+           elig_sel_hist[amp::AMP_EXPERT_HESS_ELIGIBLE_FULL],
+           elig_sel_hist[amp::AMP_EXPERT_HESS_SHRUNK_OR_POOL],
+           elig_sel_hist[amp::AMP_EXPERT_HESS_RANK_DEFICIENT],
+           (double) (n_sel * amp::hd_bytes_per_expert(K_down)) / 1073741824.0,
            tot > 0.0 ? 100.0 * sel_tot / tot : 0.0, n_def, (long long) K_down, per_layer.size(),
            per_layer.empty() ? 0 : std::min_element(per_layer.begin(), per_layer.end(), [](auto & x, auto & y) { return x.second < y.second; })->second,
            per_layer.empty() ? 0 : std::max_element(per_layer.begin(), per_layer.end(), [](auto & x, auto & y) { return x.second < y.second; })->second,

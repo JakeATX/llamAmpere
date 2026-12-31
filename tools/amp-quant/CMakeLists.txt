@@ -79,6 +79,10 @@ endif()
 
 if (GGML_CUDA)
     target_link_libraries(amp-quant-core PUBLIC CUDA::cudart CUDA::cublas)
+    if (TARGET CUDA::cusolver)
+        target_link_libraries(amp-quant-core PUBLIC CUDA::cusolver)
+        target_compile_definitions(amp-quant-core PUBLIC AMP_HAVE_CUSOLVER=1)
+    endif()
     if (GGML_OPENMP AND OpenMP_CXX_FOUND)
         target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
     endif()
@@ -244,6 +248,14 @@ target_link_libraries(test-cal-ckpt PRIVATE amp-quant-core)
 target_compile_features(test-cal-ckpt PRIVATE cxx_std_17)
 if (BUILD_TESTING)
     add_test(NAME test-cal-ckpt COMMAND test-cal-ckpt)
+endif()
+
+# v0.9.6.5 Cal/Polish/Diagnostics unit & GPU FP64 accumulator parity tests
+add_executable(test-v0965-cal-polish test_v0965_cal_polish.cpp)
+target_link_libraries(test-v0965-cal-polish PRIVATE amp-quant-core)
+target_compile_features(test-v0965-cal-polish PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-v0965-cal-polish COMMAND test-v0965-cal-polish)
 endif()
 
 # [HESSDOWN] full per-expert Hessians for the top cold ffn_down_exps experts: ranking tool + CPU tests

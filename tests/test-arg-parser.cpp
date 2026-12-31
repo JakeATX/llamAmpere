@@ -491,6 +491,102 @@ static void test_qwen36_drafter_default(void) {
     std::filesystem::remove(path);
 }
 
+// a plain start of a dense file made for a preset (map beside it, MTP block, fits the card) takes that preset
+static void test_small_dense_preset(void) {
+    printf("test-arg-parser: plain start of a dense file with its sparse-attention map\n\n");
+    if (!common_arch_defaults_enabled()) {
+        return;
+    }
+    const auto dir = std::filesystem::temp_directory_path() / ("llama-small-dense-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(dir);
+    int32_t n_layer = 0, n_embd = 0;
+    std::string row;
+    assert(common_arch_shape("qwen35", n_layer, n_embd, row));
+    const auto write = [&](const char * name, uint32_t nextn) {
+        const std::string path = (dir / name).string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen35");
+        gguf_set_val_u32(g, "qwen35.block_count", n_layer + nextn);
+        gguf_set_val_u32(g, "qwen35.embedding_length", n_embd);
+        gguf_set_val_u32(g, "qwen35.nextn_predict_layers", nextn);
+        assert(gguf_write_to_file(g, path.c_str(), false));
+        gguf_free(g);
+        return path;
+    };
+    const std::string model = write("m.gguf", 1);
+    const std::string no_mtp = write("no-mtp.gguf", 0);
+    const auto pick = [&](const std::string & path, size_t mib) {
+        common_card_preset_auto_input in;
+        std::string why;
+        in.model_path = path;
+        in.arch = "qwen35";
+        in.n_layer = n_layer;
+        in.n_embd = n_embd;
+        in.gpu_mib = {mib};
+        return common_card_preset_small_moe(in, why);
+    };
+    assert(pick(model, 10240).empty()); // no map beside it
+    std::ofstream(dir / "lsa-qwen38-27b-d2048.gguf") << "map";
+    assert(pick(model, 7859).empty()); // 8dense also names an overlay file: without it a plain start stays plain
+    std::ofstream(dir / "mtp-dm.gguf") << "overlay";
+    assert(pick(model, 7859) == "8dense" && pick(model, 9871) == "10dense" && pick(model, 11909) == "12dense");
+    assert(pick(model, 15950).empty() && pick(model, 24126).empty());
+    assert(pick(no_mtp, 9871).empty());
+
+    // a launch of its own: no option left in the environment by the cases above or by the machine
+    for (const auto & entry : common_small_moe_environment()) {
+        if (entry.compare(0, 6, "LLAMA_") == 0 || entry.compare(0, 5, "GGML_") == 0) {
+            unsetenv(entry.substr(0, entry.find('=')).c_str());
+        }
+    }
+    common_card_preset_test_gpus({9871});
+    common_params plain;
+    assert(test_parse_server({"-m", model}, plain));
+    // the plain start is the named preset: every value comes from the preset's own entry
+    common_params named;
+    assert(test_parse_server({"-m", model, "--preset", "10dense"}, named));
+    assert(plain.card_preset == "10dense" && plain.card_preset_plain_start && plain.n_ctx > 0);
+    assert(plain.n_ctx == named.n_ctx && plain.n_ubatch == named.n_ubatch && plain.cache_type_s == named.cache_type_s &&
+           plain.speculative.types == named.speculative.types && plain.speculative.draft.n_max == named.speculative.draft.n_max);
+    common_params own;
+    assert(test_parse_server({"-m", model, "-ngl", "20"}, own));
+    assert(own.card_preset.empty());
+    common_card_preset_test_gpus({});
+
+    // a file the card cannot hold (a sparse file: nothing is written)
+    std::filesystem::resize_file(model, 20ull << 30);
+    assert(pick(model, 9871).empty());
+
+    // the embedding table stays in host memory and does not count, unless the output is built from it on the card
+    const auto write_tensors = [&](const char * name, bool own_output) {
+        const std::string path = (dir / name).string();
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str(g, "general.architecture", "qwen35");
+        gguf_set_val_u32(g, "qwen35.block_count", n_layer + 1);
+        gguf_set_val_u32(g, "qwen35.embedding_length", n_embd);
+        gguf_set_val_u32(g, "qwen35.nextn_predict_layers", 1);
+        ggml_context * c = ggml_init({ 8u << 20, nullptr, false });
+        const auto add = [&](const char * tensor_name, int64_t n) {
+            ggml_tensor * t = ggml_new_tensor_1d(c, GGML_TYPE_I8, n);
+            ggml_set_name(t, tensor_name);
+            std::memset(t->data, 0, n);
+            gguf_add_tensor(g, t);
+        };
+        add("token_embd.weight", 4 << 20);
+        if (own_output) {
+            add("output.weight", 32);
+        }
+        assert(gguf_write_to_file(g, path.c_str(), false));
+        gguf_free(g);
+        ggml_free(c);
+        std::filesystem::resize_file(path, (9871ull + 2) << 20); // 2 MiB over the card, 4 MiB of it the table
+        return path;
+    };
+    assert(pick(write_tensors("embd.gguf", true), 9871) == "10dense");
+    assert(pick(write_tensors("tied.gguf", false), 9871).empty());
+    std::filesystem::remove_all(dir);
+}
+
 static void test_small_moe_preset(void) {
     printf("test-arg-parser: LLAMA_SMALL_CARD_MOE_PRESET\n\n");
     if (!common_arch_defaults_enabled()) {
@@ -1798,10 +1894,12 @@ static void test(void) {
         assert(tiny.speculative.draft.n_max == 3 && tiny.speculative.draft.n_ubatch == 8);
         assert(tiny.speculative.n_rs_seq_override == 3);
         // 8dense keeps the RAM + disk prompt cache defaults and turns warm-prefill on; the kill switches still win
-        assert(tiny.warm_prefill && tiny.cache_disk && tiny.cache_ram_mib == COMMON_CACHE_RAM_AUTO && !tiny.cache_ram_explicit);
+        assert(tiny.warm_prefill && tiny.cache_disk && tiny.cache_disk_async && tiny.cache_ram_mib == COMMON_CACHE_RAM_AUTO && !tiny.cache_ram_explicit);
         common_params tiny_off;
-        assert(parse_card({"--preset", "8dense", "--no-warm-prefill", "--cache-ram", "0", "--no-cache-disk"}, tiny_off));
-        assert(!tiny_off.warm_prefill && !tiny_off.cache_disk && tiny_off.cache_ram_mib == 0);
+        assert(parse_card({"--preset", "8dense", "--no-warm-prefill", "--cache-ram", "0", "--no-cache-disk", "--no-cache-disk-async"}, tiny_off));
+        assert(!tiny_off.warm_prefill && !tiny_off.cache_disk && !tiny_off.cache_disk_async && tiny_off.cache_ram_mib == 0);
+        common_params tiny_async_on;
+        assert(parse_card({"--preset", "8dense", "--no-cache-disk-async", "--cache-disk-async"}, tiny_async_on) && tiny_async_on.cache_disk_async);
         common_params tiny_off_first;
         assert(parse_card({"--no-warm-prefill", "8dense"}, tiny_off_first) && !tiny_off_first.warm_prefill);
 #ifndef _WIN32
@@ -4357,6 +4455,7 @@ static void test(void) {
     test_glimmer_drafter_parity();
     test_preset_auto_config();
     test_qwen36_drafter_default();
+    test_small_dense_preset();
     test_small_moe_preset();
 #endif
 

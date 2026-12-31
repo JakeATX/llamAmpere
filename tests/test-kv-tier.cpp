@@ -1277,6 +1277,14 @@ static void test_setenv(const char * k, const char * v) {
 #endif
 }
 
+static void test_unsetenv(const char * k) {
+#ifdef _WIN32
+    _putenv_s(k, "");
+#else
+    unsetenv(k);
+#endif
+}
+
 // Point 1: begin_cutover must cover the batch's need (meta_records) when it is above the Stage 1 high-water, across
 // a capacity step (high-water 8 groups, need 300 records: 256 -> 512), and roll back when that reserve fails.
 // Point 2: a per-batch metadata growth failure in Stage 2/3 must make llama_kv_tier_runtime::evaluate() refuse the
@@ -5816,8 +5824,60 @@ static void test_margin_in_ub_headroom() {
     ggml_backend_buffer_free(buf);
 }
 
-int main() {
+// A cache mapped whole at boot (no first ranges armed) on a card with less than the reserve beside it: the boot
+// calibration lets it start, a hand-set LLAMA_KV_TIER_RESERVE_MIB stays strict. The free memory is made with a ballast
+static void test_cuda_boot_whole_map_calibrates(const cuda_tier_procs & p) {
+    printf("[BOOTWHOLE] a cache mapped whole starts with less than the reserve beside it\n");
+    test_unsetenv("LLAMA_KV_TIER_RESERVE_MIB"); // set, also to nothing, is strict
+    constexpr uint32_t n_records = 320;
+    const uint32_t heads = 2;
+    const size_t stride = ggml_sj_kvarn_rec_bytes(256, 128, 4, 4) * heads;
+    const llama_kv_tier_spec spec = llama_kv_tier_spec_qsa(heads, stride);
+    ggml_backend_buffer_type_t buft = p.get_buft(p.dev, &spec);
+    CHECK(buft != nullptr);
+    ggml_init_params gip = { ggml_tensor_overhead() * 8, nullptr, true };
+    ggml_context * ctx = ggml_init(gip);
+    ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records) * int64_t(stride));
+    const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
+
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(p.dev, &free_b, &total_b);
+    const size_t want = size + size_t(500 * MiB); // between size + 128 MiB and size + 1,024 MiB
+    CHECK(free_b > want);
+    ggml_backend_buffer_t ballast = free_b > want ?
+            ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(p.dev), free_b - want) : nullptr;
+    CHECK(ballast != nullptr);
+    if (ballast) {
+        ggml_backend_dev_memory(p.dev, &free_b, &total_b);
+        printf("  cache %.1f MiB, %.1f MiB free\n", size / double(MiB), free_b / double(MiB));
+        CHECK(free_b >= size + size_t(128 * MiB) && free_b < size + size_t(1024 * MiB));
+
+        test_setenv("LLAMA_KV_TIER_RESERVE_MIB", "1024");
+        ggml_backend_buffer_t strict = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        CHECK(strict == nullptr);
+        ggml_backend_buffer_free(strict);
+        test_unsetenv("LLAMA_KV_TIER_RESERVE_MIB");
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        CHECK(buf != nullptr);
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_backend_buffer_free(ballast);
+    ggml_free(ctx);
+}
+
+int main(int argc, char ** argv) {
     test_setenv("LLAMA_KV_TIER_HEADLESS", "0"); // the numbers below hold for a card with a screen, also on a machine without one
+    if (argc > 1 && std::strcmp(argv[1], "boot-whole") == 0) { // this card test alone; no card = failure
+        cuda_tier_procs procs{};
+        if (load_cuda_tier_procs(procs) != proc_load_status::OK) {
+            fprintf(stderr, "FAIL: no CUDA VMM device\n");
+            return 1;
+        }
+        test_cuda_boot_whole_map_calibrates(procs);
+        printf("boot-whole: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_least_bytes();
     test_meta_plan_matches_reserve();
     test_compact_stage_ladder_and_demand_stats();
@@ -5860,6 +5920,7 @@ int main() {
         test_cuda_chunked_64m_boundary(procs);
         test_cuda_gh233_soft_vs_explicit_ceiling(procs);
         test_cuda_boot_baseline_reconcile(procs);
+        test_cuda_boot_whole_map_calibrates(procs);
         test_cuda_margin_gives_way(procs);
         test_cuda_pair128_lifecycle_and_lsa_prefetch(procs);
     } else if (lstat == proc_load_status::MISSING_PROCS) {

@@ -61,6 +61,16 @@ struct moe_cache_lru {
     int32_t n_expert = 0;
     int32_t n_slots  = 0;
     int32_t empty    = 0; // slot of the experts that are not cached
+    // Optional per-layer expert count (<= n_expert) when layers with differing ne[2] share a bank group.
+    // Empty = every layer uses n_expert.
+    std::vector<int32_t> layer_n_expert;
+
+    int32_t exp_limit(int32_t il) const {
+        if (il >= 0 && (size_t) il < layer_n_expert.size() && layer_n_expert[(size_t) il] > 0 && layer_n_expert[(size_t) il] < n_expert) {
+            return layer_n_expert[(size_t) il];
+        }
+        return n_expert;
+    }
 
     // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
     // the experts computed on the CPU read zero slots after the cached ones on the device
@@ -390,7 +400,7 @@ struct moe_cache_lru {
 
     // [XBYTE]/[MOE-ARC] read-only: whether expert e of layer il is resident (no LRU, CRF, clock or slot change)
     bool resident(int32_t il, int32_t e) const {
-        if (il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr || e < 0 || e >= n_expert) {
+        if (il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr || e < 0 || e >= exp_limit(il)) {
             return false;
         }
         const int32_t s = slot_map[il][e];
@@ -405,8 +415,9 @@ struct moe_cache_lru {
                 il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr) {
             return false;
         }
+        const int32_t lim = exp_limit(il);
         const int32_t * slots = slot_map[il];
-        for (int32_t e = 0; e < n_expert; ++e) {
+        for (int32_t e = 0; e < lim; ++e) {
             const int32_t s = slots[e];
             if (s < 0 || s >= n_slots) {
                 return false;
@@ -667,7 +678,7 @@ struct moe_cache_lru {
         GGML_ASSERT(s >= 0 && s < n_slots);
         GGML_ASSERT(list_of[s] == list_pending && key_of[s] < 0);
         GGML_ASSERT(il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr);
-        GGML_ASSERT(e >= 0 && e < n_expert && slot_map[il][e] == empty);
+        GGML_ASSERT(e >= 0 && e < exp_limit(il) && slot_map[il][e] == empty);
         const int32_t key = make_key(il, e);
         push_empty_slot(s);
         key_of[s]       = key;
@@ -1174,7 +1185,7 @@ struct moe_cache_lru {
             if (key_of[s] >= 0) {
                 const int32_t il = key_layer(key_of[s]);
                 const int32_t e  = key_expert(key_of[s]);
-                if (il < 0 || il >= (int32_t) slot_map.size() || e < 0 || e >= n_expert ||
+                if (il < 0 || il >= (int32_t) slot_map.size() || e < 0 || e >= exp_limit(il) ||
                         slot_map[il] == nullptr || slot_map[il][e] != s) {
                     return false;
                 }
@@ -1188,7 +1199,8 @@ struct moe_cache_lru {
             if (slot_map[il] == nullptr) {
                 continue;
             }
-            for (int32_t e = 0; e < n_expert; ++e) {
+            const int32_t lim = exp_limit(il);
+            for (int32_t e = 0; e < lim; ++e) {
                 const int32_t s = slot_map[il][e];
                 if (s >= 0 && s < n_slots) {
                     if (key_of[s] != make_key(il, e)) {
@@ -1239,7 +1251,7 @@ struct moe_cache_lru {
                     const int32_t il = key_layer(cur);
                     const int32_t e  = key_expert(cur);
                     if (il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr &&
-                            e >= 0 && e < n_expert && slot_map[il][e] >= 0 && slot_map[il][e] < n_slots) {
+                            e >= 0 && e < exp_limit(il) && slot_map[il][e] >= 0 && slot_map[il][e] < n_slots) {
                         return false; // ghost key must never be resident
                     }
                     walked++;
@@ -1308,10 +1320,11 @@ struct moe_cache_lru {
             std::fill(seen.begin(), seen.end(), 0);
             seen_gen = 1;
         }
+        const int32_t lim = exp_limit(il);
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
-            // [B2] Skipped routes (< 0 or sentinel == n_expert) belong to the other bucket and do not touch cache slots.
-            if (ids[i] < 0 || ids[i] >= n_expert) {
+            // [B2] Skipped routes (< 0 or sentinel >= layer's expert count) belong to the other bucket and do not touch cache slots.
+            if (ids[i] < 0 || ids[i] >= lim) {
                 continue;
             }
             if (seen[ids[i]] != seen_gen) {
@@ -1388,7 +1401,7 @@ struct moe_cache_lru {
         if (few_rows > 0) {
             miss_rows.assign(n_expert, 0);
             for (size_t i = 0; i < n_ids; ++i) {
-                if (ids[i] >= 0 && ids[i] < n_expert) {
+                if (ids[i] >= 0 && ids[i] < lim) {
                     miss_rows[ids[i]]++;
                 }
             }
@@ -1659,7 +1672,7 @@ struct moe_cache_lru {
         snap.slot_maps.assign(n_layers * (size_t) n_expert, empty);
         for (size_t il = 0; il < n_layers; ++il) {
             if (slot_map[il] != nullptr) {
-                std::copy_n(slot_map[il], n_expert, snap.slot_maps.data() + il * (size_t) n_expert);
+                std::copy_n(slot_map[il], exp_limit((int32_t) il), snap.slot_maps.data() + il * (size_t) n_expert);
             }
         }
         snap.arc_saved = arc_enabled;
@@ -1697,7 +1710,7 @@ struct moe_cache_lru {
         const size_t n_layers = slot_map.size();
         for (size_t il = 0; il < n_layers; ++il) {
             if (slot_map[il] != nullptr) {
-                std::copy_n(snap.slot_maps.data() + il * (size_t) n_expert, n_expert, slot_map[il]);
+                std::copy_n(snap.slot_maps.data() + il * (size_t) n_expert, exp_limit((int32_t) il), slot_map[il]);
             }
         }
         if (arc_enabled && snap.arc_saved) {
@@ -1730,7 +1743,7 @@ struct moe_cache_lru {
     bool plan_verify(int32_t il, const int32_t * ids, int32_t n_ids, int32_t n_used, int32_t n_guaranteed,
             int32_t n_vstage, std::vector<fill> & fills, int32_t * out_slots, size_t & n_hit,
             std::vector<std::pair<int32_t, int32_t>> * upd, llama_moe_og_verify_stats * vstats,
-            int32_t n_skip_prefix = 0, bool is_replay = false) {
+            int32_t n_skip_prefix = 0, bool is_replay = false, int32_t * vstage_cursor = nullptr) {
         fills.clear();
         n_hit = 0;
 
@@ -1739,10 +1752,11 @@ struct moe_cache_lru {
             seen_gen = 1;
         }
 
+        const int32_t lim = exp_limit(il);
         int32_t * slots = slot_map[il];
         llama_moe_og_verify_entry entries[GGML_MOE_OG_MAX_IDS];
         const int32_t n_uniq = llama_moe_og_verify_classify(
-                ids, n_ids, n_used, n_expert, slots, n_slots, n_guaranteed, entries, GGML_MOE_OG_MAX_IDS, n_skip_prefix);
+                ids, n_ids, n_used, lim, slots, n_slots, n_guaranteed, entries, GGML_MOE_OG_MAX_IDS, n_skip_prefix);
 
         for (int32_t i = 0; i < n_uniq; ++i) {
             seen[entries[i].expert] = seen_gen;
@@ -1851,13 +1865,19 @@ struct moe_cache_lru {
         int32_t staged_exp[GGML_MOE_OG_MAX_IDS];
         int32_t staged_slt[GGML_MOE_OG_MAX_IDS];
         int32_t n_staged = 0;
+        const int32_t vs_base = (vstage_cursor != nullptr && n_vstage > 0)
+                ? ((*vstage_cursor % n_vstage) + n_vstage) % n_vstage
+                : 0;
         for (int32_t i = 0; i < n_stage_list; ++i) {
             const int32_t e  = stage_list[i];
-            const int32_t vs = n_slots + n_staged;
+            const int32_t vs = n_slots + ((vs_base + n_staged) % n_vstage);
             staged_exp[n_staged] = e;
             staged_slt[n_staged] = vs;
             n_staged++;
             fills.push_back({ e, vs });
+        }
+        if (vstage_cursor != nullptr && n_vstage > 0 && n_staged > 0) {
+            *vstage_cursor = (vs_base + n_staged) % n_vstage;
         }
         if (vstats) {
             vstats->staged_spec += (uint64_t) n_spec_m;
@@ -1866,7 +1886,7 @@ struct moe_cache_lru {
         if (out_slots != nullptr) {
             for (int32_t i = 0; i < n_ids; ++i) {
                 const int32_t e = ids[i];
-                if (e < 0 || e >= n_expert) {
+                if (e < 0 || e >= lim) {
                     out_slots[i] = -1;
                     continue;
                 }
@@ -2011,6 +2031,7 @@ struct moe_cache_lru {
         if (il < 0 || il >= (int32_t) slot_map.size() || slot_map[il] == nullptr || n_used <= 0 || n_accepted_rows <= 0) {
             return;
         }
+        const int32_t lim = exp_limit(il);
         int32_t * slots = slot_map[il];
         for (int32_t r = 0; r < n_accepted_rows; ++r) {
             if (++seen_gen == 0) {
@@ -2020,7 +2041,7 @@ struct moe_cache_lru {
             const int32_t base = r * n_used;
             for (int32_t j = 0; j < n_used; ++j) {
                 const int32_t e = ids[base + j];
-                if (e < 0 || e >= n_expert || seen[e] == seen_gen) {
+                if (e < 0 || e >= lim || seen[e] == seen_gen) {
                     continue;
                 }
                 seen[e] = seen_gen;

@@ -40,6 +40,10 @@ struct AmpM5Tier {
 // Known tiers. Returns false and fills *err with the list of valid names when `name` is unknown.
 bool amp_m5_find_tier(const std::string & name, AmpM5Tier & out, std::string * err = nullptr);
 
+// Planned-only cold tier hooks (named for planning/allocation previews before a ggml_type/codec exists).
+bool amp_m5_tier_is_planned_only(const std::string & name);
+double amp_m5_planned_tier_nominal_bpw(const std::string & name);
+
 // Comma separated tier names for help text.
 std::string amp_m5_tier_names();
 

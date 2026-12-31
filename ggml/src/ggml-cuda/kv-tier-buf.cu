@@ -4000,10 +4000,11 @@ static ggml_backend_buffer_t kv_tier_buft_alloc(ggml_backend_buffer_type_t buft,
         return nullptr;
     }
     // Tight-card Stage 1 boot calibration: when the desktop / weights already occupy most of VRAM on a small card
-    // (dfree < nominal 1,024 MiB reserve + small initial VMM prefix), calibrate the boot reserve smoothly (matching
+    // (dfree < nominal 1,024 MiB reserve + the pages mapped at boot: a small first prefix, or the whole of a cache that
+    // is mapped whole), calibrate the boot reserve smoothly (matching
     // llama_kv_tier_calibrate_triggers) unless the user explicitly pinned LLAMA_KV_TIER_RESERVE_MIB; attach() and
     // post-load baseline reconciliation immediately sync the authoritative runtime reserve right after alloc.
-    if (boot_map_bytes > 0 && has_first && std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr &&
+    if (boot_map_bytes > 0 && std::getenv("LLAMA_KV_TIER_RESERVE_MIB") == nullptr &&
         (dfree < b->hard_reserve_bytes || (dfree - b->hard_reserve_bytes) < boot_map_bytes)) {
         constexpr size_t k_boot_min_res = size_t(128) << 20;
         constexpr size_t k_boot_cap_res = size_t(320) << 20;

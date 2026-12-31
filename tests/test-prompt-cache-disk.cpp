@@ -1678,6 +1678,157 @@ static void test_cvec_key(const std::string & root) {
     p = params; p.control_vectors.push_back({ 1.0f, b });                     differs(p);
 }
 
+static void test_ckpt_div_plan_helpers() {
+    // GH #143: common_prefix 10,188 with earliest checkpoint above it (e.g. 10,240 -> restarted at 0)
+    // snaps down to ubatch boundary 8,192 (for both ub 2048 and ub 4096).
+    CHECK(server_ckpt_div_should_hint(10188, 0, 20000, 2048));
+    CHECK(server_ckpt_plan_div_target(0, 20000, 2048, 10188) == 8192);
+    CHECK(server_ckpt_div_should_hint(10188, 0, 20000, 4096));
+    CHECK(server_ckpt_plan_div_target(0, 20000, 4096, 10188) == 8192);
+
+    // Restart already at or above the snapped ubatch boundary: no hint needed
+    CHECK(!server_ckpt_div_should_hint(10188, 8192, 20000, 2048));
+    CHECK(!server_ckpt_div_should_hint(10188, 10188, 20000, 2048));
+
+    // Restart at 4,096 with ub 2,048 still benefits from pinning 8,192
+    CHECK(server_ckpt_div_should_hint(10188, 4096, 20000, 2048));
+    CHECK(server_ckpt_plan_div_target(4096, 20000, 2048, 10188) == 8192);
+
+    // Non-aligned plan_base snaps relative to plan_base so batch.size() % n_ubatch == 0
+    CHECK(server_ckpt_plan_div_target(5000, 20000, 2048, 10188) == 9096);
+
+    // Substantial-prefix guard (>= max(2048, n_ubatch))
+    CHECK(!server_ckpt_div_should_hint(1500, 0, 20000, 512));
+    CHECK(!server_ckpt_div_should_hint(2047, 0, 20000, 512));
+    CHECK(server_ckpt_div_should_hint(2048, 0, 20000, 512));
+
+    // Cold plan_base == 0 guard when snapped boundary < n_ubatch (e.g. 2500 with ub 4096)
+    CHECK(server_ckpt_plan_div_target(0, 20000, 4096, 2500) == -1);
+    CHECK(!server_ckpt_div_should_hint(2500, 0, 20000, 4096));
+
+    // Invalid / out-of-range guards
+    CHECK(server_ckpt_plan_div_target(0, 20000, 2048, -1) == -1);
+    CHECK(server_ckpt_plan_div_target(0, 20000, 0, 10188) == -1);
+    CHECK(server_ckpt_plan_div_target(0, 8192, 2048, 10188) == -1);
+    CHECK(server_ckpt_plan_div_target(8192, 20000, 2048, 9000) == -1);
+
+    // Insert helper: appends (pos, 5) once and skips duplicates at the same position
+    std::vector<std::pair<int64_t, int>> targets = { {4096, 0}, {16384, 4} };
+    CHECK(server_ckpt_plan_insert_div_target(targets, 0, 20000, 2048, 10188, 5) == 8192);
+    CHECK(targets.size() == 3 && targets.back().first == 8192 && targets.back().second == 5);
+    // Duplicate at 8192 skipped
+    CHECK(server_ckpt_plan_insert_div_target(targets, 0, 20000, 2048, 10188, 5) == -1);
+    CHECK(targets.size() == 3);
+    // Duplicate against existing sys-pin at 4096 skipped
+    CHECK(server_ckpt_plan_insert_div_target(targets, 0, 20000, 2048, 5000, 5) == -1);
+    CHECK(targets.size() == 3);
+}
+
+static void test_ram_pin_hit_below_25pct() {
+    // GH #143 parity with disk tier: a RAM entry with ANY valid saved checkpoint >= pin_hit_min()
+    // (even unpinned!) inside the common prefix must qualify below 25% overlap and beat a shorter slot prefix,
+    // without removing the entry from RAM.
+    auto make_big_prompt = [](int seed, bool pinned, bool has_tgt, bool has_dft) {
+        server_prompt p;
+        llama_tokens toks(51200);
+        for (size_t i = 0; i < toks.size(); ++i) {
+            toks[i] = (llama_token) (seed * 100000 + i);
+        }
+        p.tokens = server_tokens(toks, true);
+        common_prompt_checkpoint ck;
+        ck.n_tokens = 6000;
+        ck.id_task  = 1;
+        ck.pos_min  = 0;
+        ck.pos_max  = 5999;
+        ck.pinned   = pinned;
+        if (has_tgt) { ck.data_tgt.assign(256, 0x42); }
+        if (has_dft) { ck.data_dft.assign(64, 0x24); }
+        p.checkpoints.push_back(std::move(ck));
+        return p;
+    };
+
+    // 1. Unpinned valid saved checkpoint hits below 25% (f_keep = 6000/51200 = 0.117 < 0.25)
+    {
+        server_prompt_cache pc(64, 0);
+        pc.require_ckpt_on_cut = true;
+        server_prompt big = make_big_prompt(71, /*pinned=*/ false, /*has_tgt=*/ true, /*has_dft=*/ false);
+        auto * ent = pc.alloc(big, 128, 0);
+        CHECK(ent != nullptr);
+        std::fill(ent->data.main.begin(), ent->data.main.end(), uint8_t(5));
+
+        llama_tokens tab_toks(big.tokens.size());
+        tab_toks.resize(8000);
+        for (int i = 0; i < 6000; ++i) { tab_toks[i] = big.tokens[i]; }
+        for (int i = 6000; i < 8000; ++i) { tab_toks[i] = 900000 + i; }
+        server_tokens req_hit(tab_toks, true);
+
+        bool saw_hit = false;
+        pc.admit = [&](const server_prompt & pr, uint64_t, uint64_t, bool, int32_t, common_speculative *) {
+            saw_hit = pr.tokens.size() == 51200;
+            return pc_admit::reason::empty_target_state; // stop before restore() touches null ctx_tgt
+        };
+
+        server_prompt prompt_empty;
+        CHECK(pc.load(prompt_empty, req_hit, nullptr, nullptr, 0));
+        CHECK(saw_hit);
+        CHECK(pc.states.size() == 1);
+
+        // Even when the slot already holds a 3K prompt sharing 500 tokens (f_keep = 0.167 > 0.117),
+        // the 6K unpinned RAM checkpoint still wins (matches disk tier beats_best rule).
+        llama_tokens slot_toks(3000);
+        for (int i = 0; i < 500; ++i) { slot_toks[i] = big.tokens[i]; }
+        for (int i = 500; i < 3000; ++i) { slot_toks[i] = 800000 + i; }
+        server_prompt prompt_slot;
+        prompt_slot.tokens = server_tokens(slot_toks, true);
+        saw_hit = false;
+        CHECK(pc.load(prompt_slot, req_hit, nullptr, nullptr, 0));
+        CHECK(saw_hit);
+        CHECK(pc.states.size() == 1);
+
+        // Sharing only 1,500 tokens (< 2,048 pin_hit_min and < 6,000 checkpoint) must NOT hit
+        llama_tokens short_toks(4000);
+        for (int i = 0; i < 1500; ++i) { short_toks[i] = big.tokens[i]; }
+        for (int i = 1500; i < 4000; ++i) { short_toks[i] = 950000 + i; }
+        saw_hit = false;
+        CHECK(pc.load(prompt_empty, server_tokens(short_toks, true), nullptr, nullptr, 0));
+        CHECK(!saw_hit);
+
+        // When ckpt_needs_dft is true, empty data_dft must disqualify the checkpoint
+        pc.ckpt_needs_dft = true;
+        saw_hit = false;
+        CHECK(pc.load(prompt_empty, req_hit, nullptr, nullptr, 0));
+        CHECK(!saw_hit);
+    }
+
+    // 2. Empty data_tgt disqualifies; non-empty data_dft qualifies when ckpt_needs_dft is true
+    {
+        server_prompt_cache pc(64, 0);
+        pc.require_ckpt_on_cut = true;
+        pc.ckpt_needs_dft = true;
+        server_prompt empty_tgt = make_big_prompt(72, false, false, true);
+        auto * ent = pc.alloc(empty_tgt, 128, 0);
+        CHECK(ent != nullptr);
+        std::fill(ent->data.main.begin(), ent->data.main.end(), uint8_t(5));
+
+        llama_tokens tab_toks(8000);
+        for (int i = 0; i < 6000; ++i) { tab_toks[i] = empty_tgt.tokens[i]; }
+        for (int i = 6000; i < 8000; ++i) { tab_toks[i] = 900000 + i; }
+        bool saw_hit = false;
+        pc.admit = [&](const server_prompt &, uint64_t, uint64_t, bool, int32_t, common_speculative *) {
+            saw_hit = true;
+            return pc_admit::reason::empty_target_state;
+        };
+        server_prompt prompt_empty;
+        CHECK(pc.load(prompt_empty, server_tokens(tab_toks, true), nullptr, nullptr, 0));
+        CHECK(!saw_hit);
+
+        pc.states.front().prompt.checkpoints.front().data_tgt.assign(256, 0x42);
+        CHECK(pc.load(prompt_empty, server_tokens(tab_toks, true), nullptr, nullptr, 0));
+        CHECK(saw_hit);
+        CHECK(pc.states.size() == 1);
+    }
+}
+
 int main() {
     // Windows ggml_time_us() divides by the timer frequency set here; the server gets it from backend init.
     ggml_time_init();
@@ -1710,6 +1861,8 @@ int main() {
     test_max_age_and_touch(root);
     test_media_entries(root);
     test_skip_unresumable_restore();
+    test_ckpt_div_plan_helpers();
+    test_ram_pin_hit_below_25pct();
 
     std::error_code ec;
     fs::remove_all(root, ec);

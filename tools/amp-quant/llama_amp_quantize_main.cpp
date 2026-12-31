@@ -1,4 +1,5 @@
 #include "ai4_v3_encode.h"
+#include "ait5v_encode.h"
 #include "amp_cal_engine.h"
 #include "amp_cal_preset.h"
 #include "amp_log_filter.h"
@@ -20,6 +21,7 @@
 #include "../../src/llama-hilo.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
+#include "amp_dead_neuron.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -99,7 +101,7 @@ static void print_usage(const char * prog) {
            "Targeting options:\n"
            "  --tui                      Launch zero-dependency interactive terminal UI wizard\n"
            "  --preset <name>            v1.0 preset: small35 (3.5 bpw), balanced46 (4.6 bpw), dense55 (5.5 bpw + AI8H non-FFN), hq65 (6.5 bpw), agentic (4.6 bpw + 4.0/3.0 token weights)\n"
-           "                             Unless --draft-encode or --scalar-sketch: also --yaqa, --kl-polish with deep sequences (0.15) and the\n"
+           "                             Unless --draft-encode or --scalar-sketch: also --yaqa, --kl-polish with deep sequences (0.35) and the\n"
            "                             KL guard on the built-in general-domain text (--guard-text overrides; --no-yaqa / --no-kl-polish opt out of a step and need --draft-encode)\n"
            "                             Presets enable quant-unobserved, agentic-protect, final-2 floor, unpair-swiglu-hi, Q8_0 token_embd, and balanced 1.5/1.5 (or 4.0/3.0 for agentic) weights (override via --no-* flags)\n"
            "  -m, --model <path>         Input BF16/F16/F32/Q8_0/NVFP4/MXFP4 GGUF model (required)\n"
@@ -175,6 +177,11 @@ static void print_usage(const char * prog) {
            "                             per layer (default: 2 where per-expert routing or sensitivity is ranked and the runtime loader\n"
            "                             takes the split, else 1)\n"
            "  --cal-all-outputs          Automatic calibration requests an output row for every token (needed when a final FFN is cropped to output rows; automatic for models with routed experts)\n"
+           "  --auto-errsink             Auto-mask verified exact-zero dead columns for live-only ridge + optional error sinking (default: ON; env AMP_AUTO_ERRSINK)\n"
+           "  --no-auto-errsink          Disable automated dead-column masking\n"
+           "  --auto-errsink-min-obs <N> Minimum calibration tokens before dead-column masking activates (default: 1000000)\n"
+           "  --sink-cap <f>             Bounded nullspace error-sinking cap |Delta| <= f * rms(W_r) (default: 0.0 = live-only ridge; env AMP_SINK_CAP)\n"
+           "  --zero-hit-prior-floor <f> Non-zero routing-weight prior floor as fraction of uniform expert share (default: 0.05; env AMP_ZERO_HIT_PRIOR_FLOOR)\n"
            "  --expert-id-map <file>     Per layer (or '*'): 'layer id0 id1 ...' = original expert id of each local expert of a subset/permuted GGUF; required when --cal has more experts than the tensor\n"
            "\nCalibration options:\n"
            "  --cal <file.ampcal>        Reuse precomputed .ampcal calibration file (skips auto-calibration). Repeat it (or give a\n"
@@ -261,8 +268,14 @@ static void print_usage(const char * prog) {
            "  --polish-seqs-per-step <N> Sequences per AdamW step for polishing (default: 4)\n"
            "  --polish-seq-len <N>       Sequence length per polish backward pass (32..512, default: 512)\n"
            "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
-           "  --polish-deep-ctx <N>      Max total context length for long-context polish windows (1024..8192, default: 4608)\n"
+           "  --polish-deep-ctx <N>      Max total context length for long-context polish windows (1024..16384, default: 4608; VRAM-capped)\n"
+           "  --polish-loss-start <N>    Deep-tail scoring start position (0 = score all; >0 = score abs_pos >= N)\n"
+           "  --polish-recipe <r>        Preset recipe: 'nov' (262144 train tokens, deep_ctx=12288, loss_start=8192, VRAM-capped)\n"
            "  --kl-polish-lr <float>     Base learning rate for post-encode polishing (default: 0.0015)\n"
+           "  --polish-lr-moe <float>    Optional LR for 3D MoE row scales (default: 0 = inherit --kl-polish-lr)\n"
+           "  --polish-ckpt <path>       Resumable KL polish checkpoint path (default: <out>.polish.ckpt)\n"
+           "  --no-polish-resume         Ignore any existing polish checkpoint and start fresh\n"
+           "  --polish-safe-copy         Use full-file GGUF copy on polish commit instead of rollback-journal seek-patch\n"
            "  --polish-l2 <float>        L2 anchor weight toward pre-polish params (default: 0.0005)\n"
            "  --polish-max-delta <float> Max abs log-scale change for row scales (default: 0.25)\n"
            "  --polish-hybrid-ear-w <f>  Weight on EAR@100 inside --polish-loss kl-ear100 (default: 1.0)\n"
@@ -270,6 +283,7 @@ static void print_usage(const char * prog) {
            "  --polish-skip-ssm          Opt-in: freeze recurrent SSM layers during polishing (polish only FFN + full-attn)\n"
            "  --polish-ffn-only          Opt-in: polish ONLY token-local FFN blocks (ffn_* + post_attention_norm; freezes attn/SSM/output_norm)\n"
            "  --polish-val-every <N>     Evaluate validation revert guard every N polish steps (default: 8)\n"
+           "  --polish-freeze-output     Opt-in: freeze output.weight row scales (default: unfrozen when row-scale-patchable)\n"
            "  --polish-freeze-output-norm Opt-in: freeze final output_norm.weight during polishing\n"
            "  --polish-guard-kl          Opt-in: require validation KL256+tail <= baseline in early-stop/revert guard\n"
            "                             (teacher top-256 + one lumped tail bucket: a LOWER BOUND on full-vocab KL; it cannot\n"
@@ -405,6 +419,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT2_U2:
             case GGML_TYPE_AIT2_U2_512:  return 0.8700;
             case GGML_TYPE_AIT175V:      return 0.8400;
+            case GGML_TYPE_AIT1V:        return 0.7200;
             default:                     return 0.9000;
         }
     }
@@ -433,6 +448,7 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIF25_V3_128: return 0.9500;
         case GGML_TYPE_AIT2V:        return 0.9200;
         case GGML_TYPE_AIT175V:      return 0.8900;
+        case GGML_TYPE_AIT1V:        return 0.8200;
         default:                     return 0.9200;
     }
 }
@@ -546,25 +562,42 @@ struct ShardHeader {
 
 static std::string g_expert_map_canon;   // canonical --expert-id-map text, mixed into shard config hashes
 
-static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.2-block-metric";
+static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.3-v0964";
 
 static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) only
+
+static int32_t amp_effective_yaqa_row_blk(ggml_type type, int64_t M, int32_t yaqa_row_blk, bool yaqa_row_blk_set) {
+    // Only true cross-block trellis formats (AITk, AIT4V, AIT5V) raise default row_blk to 512.
+    // Vernier (AITVL), AIF25/35_V3, AI65NL, and AI8H keep yaqa_row_blk (default 16) so output-side A coupling stays intact.
+    const bool is_cross_blk_fmt = ai4_v3_is_aitk_type(type) ||
+                                  type == GGML_TYPE_AIT5V_U2_512 ||
+                                  type == GGML_TYPE_AIT4V_U2_512;
+    if (!yaqa_row_blk_set && is_cross_blk_fmt) {
+        return (int32_t) std::min<int64_t>(M, std::max<int64_t>(yaqa_row_blk, 512));
+    }
+    return yaqa_row_blk;
+}
 
 // Encode-time switches that change shard bytes without changing the inputs hashed below.
 static std::string shard_env_tag() {
     std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
     if (g_diag_h_only) t += ";diag-h-only";
-    for (const char * k : { "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK", "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS" }) {
+    for (const char * k : {
+            "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK",
+            "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR",
+            "AMP_AIT4V_KEEP", "AMP_AIT4V_STARTS", "AMP_AIT175V_BEAM", "AMP_AIT175V_EXACT",
+            "AMP_AITVL_NO_HREFINE", "AMP_AIT175V_KEEP", "AMP_AIT2V_KEEP", "AMP_AIT3V_KEEP",
+            "AI4_V3_AIF35_EDGES",
+            "AMP_AITVL_PAR_ENC", "AMP_AIT25V2_SKIP_HREF", "AMP_AIT2V_COOP_G",
+            "AMP_AITVL_V2_EXACT", "AMP_AITVL_V2_P1", "AMP_AITVL_V2_COOP_G",
+            "AMP_AITVL_LEGACY_FP16_U2", "AMP_AITVL_SHIFTED_BEAM",
+            "AMP_AIT5V_LEGACY_ENC", "AMP_AIT5V_LEGACY_BEAM", "AMP_CHOLESKY_HOST_FALLBACK",
+            "AMP_AUTO_ERRSINK", "AMP_SINK_CAP", "AMP_ZERO_HIT_PRIOR_FLOOR", "AMP_YAQA_GPU_ACC" }) {
         const char * v = std::getenv(k);
         t += ";";
         t += k;
         t += "=";
         t += v ? v : "";
-    }
-    // named only when set, so that shards made without it stay valid
-    if (const char * v = std::getenv("AMP_AITVL_MAX_BR")) {
-        t += ";AMP_AITVL_MAX_BR=";
-        t += v;
     }
     return t;
 }
@@ -1664,7 +1697,7 @@ struct MultiGpuEncode {
     int                      n_threads    = 1;
 };
 
-// One shard worker per GPU, then one assembling pass that sees all of them (it encodes HiLo splits and runs the KL polish).
+// One shard worker per GPU (including HiLo splits via atomic .hshard files), then one assembling pass that writes the GGUF and runs KL polish.
 static int run_multi_gpu_encode(const MultiGpuEncode & mg) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::vector<std::string> & gpus = mg.gpus.resolved_gpu_tokens;
@@ -1833,6 +1866,10 @@ int main(int argc, char ** argv) {
     bool        allow_incomplete_routed_cal = false;
     bool        allow_degraded_cal = false;
     bool        cal_all_outputs = false;
+    bool        auto_errsink    = [] { const char * v = std::getenv("AMP_AUTO_ERRSINK"); return !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')); }(); // --auto-errsink / --no-auto-errsink
+    int64_t     auto_errsink_min_obs = 1000000; // --auto-errsink-min-obs <N>
+    float       sink_cap        = [] { const char * v = std::getenv("AMP_SINK_CAP"); return (v && v[0]) ? std::max(0.0f, (float) std::atof(v)) : 0.0f; }(); // --sink-cap <f>
+    double      zero_hit_prior_floor = [] { const char * v = std::getenv("AMP_ZERO_HIT_PRIOR_FLOOR"); return (v && v[0]) ? std::max(0.0, std::atof(v)) : 0.05; }(); // --zero-hit-prior-floor <f>
     int64_t     cal_tokens    = 1048576;
     bool        has_cal_tokens = false;
     bool        has_cal_tier   = false;
@@ -1902,9 +1939,19 @@ int main(int argc, char ** argv) {
     double      kl_deep_frac  = 0.35;
     bool        has_kl_deep_frac = false;
     int32_t     kl_deep_ctx   = 4608;
+    bool        has_kl_deep_ctx = false;
+    int32_t     kl_loss_start = 0;
+    bool        has_kl_loss_start = false;
+    std::string kl_recipe;
+    bool        has_kl_steps  = false;
+    bool        has_kl_tokens = false;
     int32_t     kl_warmup     = 4;
     int32_t     kl_min_layer  = 0;
     double      kl_lr         = 0.0015;
+    double      kl_lr_moe     = 0.0;
+    std::string kl_ckpt_path;
+    bool        kl_ckpt_resume = true;
+    bool        kl_safe_copy   = false;
     double      kl_l2         = 5e-4;
     double      kl_max_delta  = 0.25;
     double      kl_hybrid_w   = 1.0;
@@ -1922,6 +1969,7 @@ int main(int argc, char ** argv) {
     bool        kl_ffn_only   = false;
     int32_t     kl_val_every  = 8;
     bool        kl_freeze_out = false;
+    bool        kl_freeze_out_w = false;
     bool        kl_guard_kl   = false;
     double      kl_guard_kl_tol = 0.0;
     std::string kl_guard_text;
@@ -2106,6 +2154,11 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-incomplete-routed-cal")              allow_incomplete_routed_cal = true;
         else if (a == "--allow-degraded-cal")                       allow_degraded_cal = true;
         else if (a == "--cal-all-outputs")                          cal_all_outputs = true;
+        else if (a == "--auto-errsink")                             auto_errsink = true;
+        else if (a == "--no-auto-errsink")                          auto_errsink = false;
+        else if (a == "--auto-errsink-min-obs" && i + 1 < argc)     auto_errsink_min_obs = std::max<int64_t>(256, std::atoll(argv[++i]));
+        else if (a == "--sink-cap" && i + 1 < argc)                 sink_cap = std::max(0.0f, (float) std::atof(argv[++i]));
+        else if (a == "--zero-hit-prior-floor" && i + 1 < argc)     zero_hit_prior_floor = std::max(0.0, std::atof(argv[++i]));
         else if (a == "--cal" && i + 1 < argc) {
             const std::string v = argv[++i];
             size_t start = 0;
@@ -2365,8 +2418,8 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-only" && i + 1 < argc)              { polish_only_in = argv[++i]; enable_kl_pol = true; }
         else if (a == "--kl-polish-warmup" && i + 1 < argc)         kl_warmup     = std::atoi(argv[++i]);
         else if (a == "--kl-polish-min-layer" && i + 1 < argc)      kl_min_layer  = std::atoi(argv[++i]);
-        else if (a == "--kl-polish-steps" && i + 1 < argc)          kl_steps      = std::atoi(argv[++i]);
-        else if (a == "--kl-polish-tokens" && i + 1 < argc)         kl_tokens     = std::atoll(argv[++i]);
+        else if (a == "--kl-polish-steps" && i + 1 < argc)          { kl_steps      = std::atoi(argv[++i]); has_kl_steps = true; }
+        else if (a == "--kl-polish-tokens" && i + 1 < argc)         { kl_tokens     = std::atoll(argv[++i]); has_kl_tokens = true; }
         else if (a == "--polish-val-tokens" && i + 1 < argc)        kl_val_tokens = std::atoll(argv[++i]);
         else if (a == "--polish-seqs-per-step" && i + 1 < argc)     kl_sps        = std::atoi(argv[++i]);
         else if (a == "--polish-seq-len" && i + 1 < argc) {
@@ -2385,8 +2438,38 @@ int main(int argc, char ** argv) {
             has_kl_seq_len = true;
         }
         else if (a == "--polish-deep-frac" && i + 1 < argc)         { kl_deep_frac = std::atof(argv[++i]); has_kl_deep_frac = true; }
-        else if (a == "--polish-deep-ctx" && i + 1 < argc)          kl_deep_ctx   = std::atoi(argv[++i]);
+        else if (a == "--polish-deep-ctx" && i + 1 < argc)          { kl_deep_ctx   = std::atoi(argv[++i]); has_kl_deep_ctx = true; }
+        else if (a == "--polish-loss-start" && i + 1 < argc) {
+            const char * s = argv[++i]; char * endp = nullptr; errno = 0;
+            const long v = std::strtol(s, &endp, 10);
+            if (!s[0] || !endp || *endp != '\0' || errno == ERANGE || v < 0 || v > INT32_MAX) {
+                fprintf(stderr, "ERROR: --polish-loss-start expects a non-negative integer (got '%s')\n", s);
+                return 2;
+            }
+            kl_loss_start = (int32_t) v;
+            has_kl_loss_start = true;
+        }
+        else if (a == "--polish-recipe" && i + 1 < argc) {
+            const std::string r = argv[++i];
+            if (r != "nov") {
+                fprintf(stderr, "ERROR: --polish-recipe must be 'nov' (got '%s')\n", r.c_str());
+                return 2;
+            }
+            kl_recipe = r;
+        }
         else if (a == "--kl-polish-lr" && i + 1 < argc)             kl_lr         = std::atof(argv[++i]);
+        else if (a == "--polish-lr-moe" && i + 1 < argc) {
+            const char * s = argv[++i]; char * endp = nullptr; errno = 0;
+            const double v = std::strtod(s, &endp);
+            if (!s[0] || !endp || *endp != '\0' || errno == ERANGE || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+                fprintf(stderr, "ERROR: --polish-lr-moe must be a finite float in [0, 1] (got '%s')\n", s);
+                return 2;
+            }
+            kl_lr_moe = v;
+        }
+        else if (a == "--polish-ckpt" && i + 1 < argc)              kl_ckpt_path   = argv[++i];
+        else if (a == "--no-polish-resume")                         kl_ckpt_resume = false;
+        else if (a == "--polish-safe-copy")                         kl_safe_copy   = true;
         else if (a == "--kl-polish-warmup" && i + 1 < argc)         kl_warmup     = std::atoi(argv[++i]);
         else if (a == "--polish-l2" && i + 1 < argc)                kl_l2         = std::atof(argv[++i]);
         else if (a == "--polish-max-delta" && i + 1 < argc)         kl_max_delta  = std::atof(argv[++i]);
@@ -2417,6 +2500,7 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-skip-ssm")                          kl_skip_ssm   = true;
         else if (a == "--polish-ffn-only")                          kl_ffn_only   = true;
         else if (a == "--polish-val-every" && i + 1 < argc)         kl_val_every  = std::atoi(argv[++i]);
+        else if (a == "--polish-freeze-output")                     kl_freeze_out_w = true;
         else if (a == "--polish-freeze-output-norm")                kl_freeze_out = true;
         else if (a == "--polish-guard-kl")                          kl_guard_kl   = true;
         else if (a == "--guard-val-kl-tol" && i + 1 < argc) {
@@ -3133,9 +3217,13 @@ int main(int argc, char ** argv) {
         kopts.val_every          = kl_val_every;
         kopts.seq_len            = kl_seq_len;
         kopts.deep_frac          = kl_deep_frac;
-        kopts.deep_ctx           = kl_deep_ctx;
+        kopts.deep_ctx           = (kl_recipe == "nov" && !has_kl_deep_ctx) ? 12288 : kl_deep_ctx;
+        kopts.loss_start         = (kl_recipe == "nov" && !has_kl_loss_start) ? 8192 : kl_loss_start;
+        kopts.recipe             = kl_recipe;
+        kopts.freeze_output      = kl_freeze_out_w;
         if (depth_polish) kopts.depth_sched = depth_sched;
-        kopts.train_tokens       = kl_tokens;
+        kopts.train_tokens       = (kl_recipe == "nov" && !has_kl_tokens) ? 262144 : kl_tokens;
+        if (kl_recipe == "nov" && !has_kl_steps) kopts.n_steps = 128;
         kopts.val_tokens         = kl_val_tokens;
         kopts.lr_norms           = kl_lr * 1.2;
         kopts.lr_scales          = kl_lr;
@@ -3172,6 +3260,11 @@ int main(int argc, char ** argv) {
         kopts.cpu_only           = cpu_only;
         kopts.verbose            = verbose;
         kopts.progress_cb        = progress_cb;
+        kopts.lr_scales_moe      = kl_lr_moe;
+        kopts.ckpt_path          = !kl_ckpt_path.empty() ? kl_ckpt_path : (out_path + ".polish.ckpt");
+        kopts.ckpt_student_key   = polish_only_in;
+        kopts.ckpt_resume        = kl_ckpt_resume;
+        kopts.safe_full_copy     = kl_safe_copy;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
         if (!ksum.ok) {
             fs::remove(tmp_pol_p, ec);
@@ -6189,9 +6282,17 @@ int main(int argc, char ** argv) {
             uint64_t moe_shared_full_slices = 0;
             uint64_t diag_rw_eff_slices     = 0;
             uint64_t b_fallback_slices      = 0;
+            uint64_t row_w_invariant_slices = 0;
             uint64_t noop_slices            = 0;
             uint64_t moe_diag_noop_slices   = 0;
             uint64_t dense_diag_noop_slices = 0;
+        };
+        auto is_row_w_invariant_fmt = [](ggml_type t) -> bool {
+            return ggml_is_aitvl(t) ||
+                   t == GGML_TYPE_AIT4V_U2_512 ||
+                   t == GGML_TYPE_AIT5V_U2_512 ||
+                   t == GGML_TYPE_AI65NL ||
+                   t == GGML_TYPE_AI8H;
         };
         AmpYaqaCoveragePlan cov;
         auto tally_slice_cov = [&](const std::string & tname, ggml_type stype, int64_t n_sl, bool is_moe, bool has_full_a, bool has_moe_shared_full_a, bool has_diag_a, bool has_cal_b_for_slice) -> bool {
@@ -6203,6 +6304,8 @@ int main(int argc, char ** argv) {
                 cov.diag_rw_eff_slices += (uint64_t) n_sl;
             } else if (!has_cal_b_for_slice && !amp::amp_is_unaligned_moe_name(tname) && yaqa_reader.tensor_has_b(tname)) {
                 cov.b_fallback_slices += (uint64_t) n_sl;
+            } else if (has_diag_a && is_row_w_invariant_fmt(stype)) {
+                cov.row_w_invariant_slices += (uint64_t) n_sl;
             } else {
                 cov.noop_slices += (uint64_t) n_sl;
                 if (is_moe) cov.moe_diag_noop_slices += (uint64_t) n_sl;
@@ -6244,10 +6347,11 @@ int main(int argc, char ** argv) {
         }
         if (cov.eligible_slices > 0) {
             const double noop_pct = 100.0 * (double) cov.noop_slices / (double) cov.eligible_slices;
-            printf("[llama-amp-quantize] YAQA startup coverage check: eligible=%llu slices (%llu tensors) | full_A=%llu (moe_shared_A=%llu) | diag_row_w=%llu | B_fallback=%llu | silent_noop=%llu (%.1f%%) [moe_diag=%llu, dense_diag=%llu]\n",
+            printf("[llama-amp-quantize] YAQA startup coverage check: eligible=%llu slices (%llu tensors) | full_A=%llu (moe_shared_A=%llu) | diag_row_w=%llu | B_fallback=%llu | row_w_invariant=%llu | silent_noop=%llu (%.1f%%) [moe_diag=%llu, dense_diag=%llu]\n",
                    (unsigned long long) cov.eligible_slices, (unsigned long long) cov.eligible_tensors,
                    (unsigned long long) cov.full_a_slices, (unsigned long long) cov.moe_shared_full_slices,
                    (unsigned long long) cov.diag_rw_eff_slices, (unsigned long long) cov.b_fallback_slices,
+                   (unsigned long long) cov.row_w_invariant_slices,
                    (unsigned long long) cov.noop_slices, noop_pct,
                    (unsigned long long) cov.moe_diag_noop_slices, (unsigned long long) cov.dense_diag_noop_slices);
             fflush(stdout);
@@ -6325,12 +6429,15 @@ int main(int argc, char ** argv) {
     bool promo_reassembly = false;
     auto is_lt4_promotable_type = [](ggml_type dt) -> bool {
         switch (dt) {
+            case GGML_TYPE_AIT1V:
             case GGML_TYPE_AIT175V:
             case GGML_TYPE_AIT2V:
             case GGML_TYPE_AIT25V:
             case GGML_TYPE_AIT25V2:
             case GGML_TYPE_AIT3V:
+            case GGML_TYPE_AIT3V2:
             case GGML_TYPE_AIT35V:
+            case GGML_TYPE_AIT35V2:
             case GGML_TYPE_AIF175_U2:
             case GGML_TYPE_AIT2_U:
             case GGML_TYPE_AIT2_U2:
@@ -6562,7 +6669,113 @@ auto_promote_retry:
         return (bool) sf && (size_t) sf.gcount() == nbytes;
     };
 
+    // 1-deep background checkpoint shard writer (overlaps SHA-256 + disk write with next tensor's GPU encode).
+    // Strictly bounded to 1 swapped payload buffer; errors propagate on the next enqueue or flush().
+    struct AsyncShardWriter {
+        struct Task {
+            fs::path                shard_p;
+            ggml_type               dst_type = GGML_TYPE_COUNT;
+            int64_t                 K = 0, M = 0, E = 0;
+            std::array<uint8_t, 32> cfg_bound{};
+            std::vector<uint8_t>    payload;
+            bool                    write_yadrop = false;
+            bool                    write_hd = false;
+            std::vector<int32_t>    hd_ids;
+            bool                    touch_yaqa = false;
+            bool                    require_save = false;
+            std::string             tname;
+        };
+        std::thread          worker;
+        bool                 active = false;
+        bool                 save_failed = false;
+        std::string          fatal_err;
+        std::vector<uint8_t> spare_buf;
+
+        bool flush(uint32_t & save_failures_out, std::string & err_out) {
+            if (active && worker.joinable()) {
+                worker.join();
+                active = false;
+                if (save_failed) {
+                    ++save_failures_out;
+                    save_failed = false;
+                }
+                if (!fatal_err.empty()) {
+                    err_out = std::move(fatal_err);
+                    fatal_err.clear();
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        void flush_quiet() {
+            if (active && worker.joinable()) {
+                worker.join();
+                active = false;
+            }
+        }
+
+        bool submit(Task && task, std::vector<uint8_t> & caller_payload,
+                    uint32_t & save_failures_out, std::string & err_out) {
+            if (!flush(save_failures_out, err_out)) return false;
+            task.payload.swap(caller_payload);
+            // Reuse prior buffer if spare_buf was kept (avoids repeated multi-MiB mmap/free churn).
+            caller_payload.swap(spare_buf);
+            active = true;
+            save_failed = false;
+            fatal_err.clear();
+            worker = std::thread([this, t = std::move(task)]() mutable {
+                if (t.write_yadrop) {
+                    std::ofstream f(t.shard_p.string() + ".yadrop", std::ios::trunc);
+                    f.put('1'); f.flush();
+                    if (!f) {
+                        fatal_err = "could not write .yadrop marker for '" + t.tname + "'";
+                        spare_buf = std::move(t.payload);
+                        return;
+                    }
+                }
+                if (t.write_hd) {
+                    std::vector<int32_t> ids = t.hd_ids;
+                    std::sort(ids.begin(), ids.end());
+                    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+                    std::string body = "AMPHD01\t" + t.tname + "\n";
+                    for (int32_t id : ids) body += std::to_string(id) + "\n";
+                    const fs::path p = t.shard_p.string() + ".hdapplied";
+                    const fs::path tmp = amp::make_unique_tmp_path(p);
+                    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                    f.write(body.data(), (std::streamsize) body.size());
+                    f.flush();
+                    const bool ok = (bool) f;
+                    f.close();
+                    if (!ok || !amp::atomic_replace_file(tmp, p)) {
+                        std::error_code ec; fs::remove(tmp, ec);
+                        fatal_err = "could not write .hdapplied ledger for '" + t.tname + "'";
+                        spare_buf = std::move(t.payload);
+                        return;
+                    }
+                }
+                if (!save_shard_atomic(t.shard_p, t.dst_type, t.K, t.M, t.E, t.cfg_bound, t.payload)) {
+                    save_failed = true;
+                    if (t.require_save) {
+                        fatal_err = "could not save resume shard for '" + t.tname + "' (disk full or I/O error)";
+                    } else {
+                        fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", t.tname.c_str());
+                    }
+                } else if (t.touch_yaqa) {
+                    std::ofstream(t.shard_p.string() + ".yaqa", std::ios::trunc).put('1');
+                }
+                spare_buf = std::move(t.payload);
+            });
+            return true;
+        }
+
+        ~AsyncShardWriter() {
+            flush_quiet();
+        }
+    } bg_shard_writer;
+
     auto fail_write = [&](const std::string & msg) -> int {
+        bg_shard_writer.flush_quiet();
         fprintf(stderr, "ERROR: %s\n", msg.c_str());
         if (fout.is_open()) fout.close();
         if (shard_worker_m == 0) {
@@ -6761,6 +6974,29 @@ auto_promote_retry:
     auto yadrop_marker_touch = [](const fs::path & shard) -> bool { std::ofstream f(shard.string() + ".yadrop", std::ios::trunc); f.put('1'); f.flush(); return (bool) f; };
     auto yadrop_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yadrop", ec); };
     auto yadrop_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yadrop", ec); };
+    struct CachedHessPlanEntry {
+        uint32_t         gid = UINT32_MAX;
+        int64_t          K = 0;
+        int              rb = 0;
+        ggml_type        dst_type = GGML_TYPE_COUNT;
+        double           damp = -1.0;
+        std::string      col_div_tensor;
+        ai4_v3_hess_plan plan;
+        size_t           bytes = 0;
+    };
+    std::vector<CachedHessPlanEntry> hess_plan_cache;
+    size_t   hess_plan_cache_bytes  = 0;
+    uint64_t hess_plan_cache_hits   = 0;
+    uint64_t hess_plan_cache_misses = 0;
+    auto estimate_hess_plan_bytes = [](const ai4_v3_hess_plan & p) -> size_t {
+        return (p.U_rot.size() + p.S_ch.size() + p.S_lam_max.size() + p.intra_gain_db.size() +
+                p.G_sub8.size() + p.G_sub16.size() + p.G_sub32.size() +
+                p.U_tile8.size() + p.D_tile8.size() + p.U_tile8_blk8.size() + p.D_tile8_blk8.size() +
+                p.U_tile8_sub8.size() + p.D_tile8_sub8.size() +
+                p.G_pair2.size() + p.D_pair2.size() + p.G_scalar1.size() + p.D_scalar1.size()) * sizeof(float) +
+               p.S_512.size() * sizeof(double);
+    };
+
     auto prepare_and_encode_slice = [&](
             const amp::AmpAllocTensorInfo & sinfo,
             const ggml_tensor * st,
@@ -7032,6 +7268,34 @@ auto_promote_retry:
         bool rung_used_eff_rw  = false;
         size_t used_rung = 0;
         ai4_v3_verify_stats vstat;
+        // Compute automated dead-neuron mask (AMPENC-AUTO-ERRSINK) before plan build so both
+        // ai4_v3_build_hess_plan_diag_fp64 (live_only_ridge) and encoder (sink_cap) share it.
+        amp::AmpDeadNeuronResult dead_res;
+        uint64_t slice_obs_u_for_dead = 0;
+        if (auto_errsink && !h_diag.empty()) {
+            const bool have_slice_cnt = has_group_h && (E_total > 1 || cur_expert_map) &&
+                                        he >= 0 && (size_t) he < cached_hess.expert_counts.size();
+            slice_obs_u_for_dead = have_slice_cnt
+                ? cached_hess.expert_counts[(size_t) he]
+                : (has_group_h ? (uint64_t) std::max<double>(0.0, cached_hess.shared_ntok) : 0u);
+            const bool is_zero_hit = have_slice_cnt && (slice_obs_u_for_dead == 0u);
+            if (is_zero_hit) {
+                static std::atomic<uint64_t> zh_warn_cnt{ 0 };
+                const uint64_t wn = zh_warn_cnt.fetch_add(1, std::memory_order_relaxed);
+                if (wn < 16) {
+                    fprintf(stderr, "[llama-amp-quantize] INFO: zero-hit expert slice '%s' e=%lld uses prior floor (%.4f) and skips dead-neuron sinking\n",
+                            sinfo.name.c_str(), (long long) he, zero_hit_prior_floor);
+                }
+            }
+            amp::AmpDeadNeuronConfig dcfg;
+            dcfg.enabled       = auto_errsink;
+            dcfg.min_obs       = auto_errsink_min_obs;
+            dcfg.rel_eps       = 0.0; // conservative: exact-zero diagonal only to protect rare-fact neurons
+            dcfg.max_dead_frac = 0.25;
+            dcfg.sink_cap      = sink_cap;
+            dead_res = amp::amp_detect_dead_cols(h_diag.data(), K_dim, (int64_t) slice_obs_u_for_dead, is_zero_hit, dcfg);
+        }
+
         for (size_t di = 0; di < damp_ladder.size(); ++di) {
             const double cur_damp     = damp_ladder[di].col_damp;
             const double cur_row_damp = damp_ladder[di].row_damp;
@@ -7042,22 +7306,85 @@ auto_promote_retry:
                 const auto tp0 = std::chrono::steady_clock::now();
                 bool plan_ok = false;
                 if (!H_full.empty()) {
+                    // Cache shared full-Hessian plans (e.g., MoE ffn_gate_exps/ffn_up_exps where all E experts share
+                    // the identical KxK Hessian) keyed by (gid, K, rb, dst_type, cur_damp, shared col_div tensor).
+                    bool can_cache_plan = (has_group_h && !used_hd_overlay && !yaqa_b_used && !g_diag_h_only &&
+                                           cached_gid != UINT32_MAX && cached_hess.kind == amp::AMP_HESS_FULL_TRIU);
+                    std::string col_div_key;
+                    if (can_cache_plan && has_col_div_f) {
+                        auto cit = fold_plan.col_div_by_tensor.find(sinfo.name);
+                        if (cit != fold_plan.col_div_by_tensor.end() && cit->second.size() == (size_t) K_dim) {
+                            col_div_key = sinfo.name;
+                        } else {
+                            can_cache_plan = false; // Per-expert col_div changes H_full per expert
+                        }
+                    }
+                    if (can_cache_plan) {
+                        for (size_t ci = 0; ci < hess_plan_cache.size(); ++ci) {
+                            const auto & e_c = hess_plan_cache[ci];
+                            if (e_c.gid == cached_gid && e_c.K == K_dim && e_c.rb == rb &&
+                                e_c.dst_type == slice_dst_type && std::abs(e_c.damp - cur_damp) < 1e-12 &&
+                                e_c.col_div_tensor == col_div_key) {
+                                plan_ptr = &e_c.plan;
+                                plan_ok = true;
+                                ++hess_plan_cache_hits;
+                                break;
+                            }
+                        }
+                        if (!plan_ok) {
+                            CachedHessPlanEntry ne;
+                            ne.gid = cached_gid;
+                            ne.K = K_dim;
+                            ne.rb = rb;
+                            ne.dst_type = slice_dst_type;
+                            ne.damp = cur_damp;
+                            ne.col_div_tensor = std::move(col_div_key);
 #ifdef GGML_USE_CUDA
-                    if (!cpu_only) {
-                        plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
-                    } else
+                            if (!cpu_only) {
+                                plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, ne.plan);
+                            } else
 #endif
-                    {
-                        plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                            {
+                                plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, ne.plan);
+                            }
+                            if (plan_ok) {
+                                ++hess_plan_cache_misses;
+                                ne.bytes = estimate_hess_plan_bytes(ne.plan);
+                                constexpr size_t kMaxCacheBytes   = 1024ULL << 20; // 1 GiB cap
+                                constexpr size_t kMaxCacheEntries = 4;
+                                while (!hess_plan_cache.empty() &&
+                                       (hess_plan_cache.size() >= kMaxCacheEntries ||
+                                        hess_plan_cache_bytes + ne.bytes > kMaxCacheBytes)) {
+                                    hess_plan_cache_bytes -= hess_plan_cache.front().bytes;
+                                    hess_plan_cache.erase(hess_plan_cache.begin());
+                                }
+                                hess_plan_cache_bytes += ne.bytes;
+                                hess_plan_cache.push_back(std::move(ne));
+                                plan_ptr = &hess_plan_cache.back().plan;
+                            }
+                        }
+                    } else {
+#ifdef GGML_USE_CUDA
+                        if (!cpu_only) {
+                            plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                        } else
+#endif
+                        {
+                            plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                        }
+                        if (plan_ok) plan_ptr = &plan;
                     }
                 } else if (!h_diag.empty()) {
-                    plan_ok = ai4_v3_build_hess_plan_diag_fp64(h_diag.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                    plan_ok = ai4_v3_build_hess_plan_diag_fp64(
+                        h_diag.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan,
+                        dead_res.active ? dead_res.mask.data() : nullptr,
+                        dead_res.active);
+                    if (plan_ok) plan_ptr = &plan;
                 }
                 const double p_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
                 timer_totals.plan_sec += p_s;
                 if (tensor_timers_out) tensor_timers_out->plan_sec += p_s;
                 if (!plan_ok) continue;
-                plan_ptr = &plan;
             }
 
             const ai4_v3_row_hess_plan * cur_row_ptr = nullptr;
@@ -7075,13 +7402,16 @@ auto_promote_retry:
                         A_src = &A_rung;
                     }
                     bool rp_ok = false;
+                    const int64_t retry_row_blk = (yaqa_row_ptr && yaqa_row_ptr->br > 0)
+                        ? yaqa_row_ptr->br
+                        : (int64_t) amp_effective_yaqa_row_blk(slice_dst_type, M_dim, yaqa_row_blk, yaqa_row_blk_set);
 #ifdef GGML_USE_CUDA
                     if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, yaqa_row_plan);
                     } else
 #endif
                     {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, yaqa_row_blk, cur_row_damp, yaqa_row_plan);
+                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, yaqa_row_plan);
                     }
                     const double rp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - trp0).count();
                     timer_totals.plan_sec += rp_s;
@@ -7130,6 +7460,24 @@ auto_promote_retry:
             // fold-only weights are not YAQA. Two-sided row plans count through cur_row_ptr.
             const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_supports_row_w(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
+
+            // Wire verified dead-neuron mask (computed above) into encoder options.
+            uint64_t slice_sink_cnt = 0;
+            if (dead_res.active) {
+                o.dead_col_mask   = dead_res.mask.data();
+                o.live_only_ridge = true;
+                o.sink_cap        = sink_cap;
+                o.sink_n_obs      = (int64_t) slice_obs_u_for_dead;
+                o.sink_min_obs    = auto_errsink_min_obs;
+                o.sink_count_out  = &slice_sink_cnt;
+                static std::atomic<uint64_t> dc_log_cnt{ 0 };
+                const uint64_t ln = dc_log_cnt.fetch_add(1, std::memory_order_relaxed);
+                if (ln < 16) {
+                    printf("[llama-amp-quantize] AUTO-ERRSINK: '%s' e=%lld masked %lld/%lld exact-zero col(s) (n_obs=%llu, live_only_ridge=1, sink_cap=%.3g)\n",
+                           sinfo.name.c_str(), (long long) he, (long long) dead_res.n_dead, (long long) K_dim,
+                           (unsigned long long) slice_obs_u_for_dead, (double) sink_cap);
+                }
+            }
 
             const auto te0 = std::chrono::steady_clock::now();
             bool enc_ok = false;
@@ -7317,7 +7665,8 @@ auto_promote_retry:
                 const double inv_m = 1.0 / (double) M;
                 const double pr_shr = 1.0 / (inv_m + op.rho * op.rho * (1.0 / pr_raw - inv_m));
                 printf("[yaqa-shrink] %s M=%lld PR=%.1f->%.1f rho=%.3f br=%lld\n",
-                       label.c_str(), (long long) M, pr_raw, std::min(pr_shr, (double) M), op.rho, (long long) yaqa_row_blk);
+                       label.c_str(), (long long) M, pr_raw, std::min(pr_shr, (double) M), op.rho,
+                       (long long) (op.row_blk > 0 ? op.row_blk : amp_effective_yaqa_row_blk(type, M, yaqa_row_blk, yaqa_row_blk_set)));
             } else {
                 op.A_raw_norm.clear();
             }
@@ -7352,10 +7701,9 @@ auto_promote_retry:
                     label.c_str(), (long long) M, pr, 100.0 * pr / (double) M, op.pr_damp);
         }
         const double eff_row_damp = !op.A_raw_norm.empty() ? row_damp : ((op.pr_damp > 0.0) ? op.pr_damp : row_damp);
-        const int64_t eff_row_blk = op.row_blk > 0 ? op.row_blk : (!yaqa_row_blk_set && (ai4_v3_is_aitk_type(type) ||
-                                     type == GGML_TYPE_AIT5V_U2_512 || type == GGML_TYPE_AIT4V_U2_512))
-            ? std::min<int64_t>(M, std::max<int64_t>(yaqa_row_blk, 512))
-            : yaqa_row_blk;
+        const int64_t eff_row_blk = op.row_blk > 0
+            ? op.row_blk
+            : (int64_t) amp_effective_yaqa_row_blk(type, M, yaqa_row_blk, yaqa_row_blk_set);
         bool rp_ok = false;
 #ifdef GGML_USE_CUDA
         if (!cpu_only) {
@@ -7419,15 +7767,28 @@ auto_promote_retry:
     }
 
     if (shard_worker_m > 0) {
+        auto type_cost_weight = [&](ggml_type tt, const std::string & tname) -> uint64_t {
+            uint64_t w = 1ULL;
+            if (ggml_is_aitvl(tt)) w = 10ULL;
+            else if (ai4_v3_is_v3_type(tt) || bucket_meta_by_tensor.count(tname)) w = 4ULL;
+            if (have_yaqa && ai4_v3_is_v3_type(tt)) w += 2ULL;
+            return w;
+        };
         std::vector<uint64_t> costs((size_t) n_in, 0u);
         for (int64_t j = 0; j < n_in; ++j) {
             const auto & jinfo = alloc_inputs[(size_t) j];
-            if (hilo_plans.count(jinfo.name)) continue;
-            const ggml_type jdt = alloc.target_types.at(jinfo.name);
             const uint64_t elems = (uint64_t) std::max<int64_t>(1, jinfo.ne[0]) *
                                    (uint64_t) std::max<int64_t>(1, jinfo.ne[1]) *
                                    (uint64_t) std::max<int64_t>(1, jinfo.ne[2]);
-            const uint64_t weight = (ai4_v3_is_v3_type(jdt) || bucket_meta_by_tensor.count(jinfo.name)) ? 4ULL : 1ULL;
+            uint64_t weight = 1ULL;
+            if (const auto hpit = hilo_plans.find(jinfo.name); hpit != hilo_plans.end()) {
+                // HiLo splits are fully atomic/resumable via .hshard files, so distribute them across all GPU workers.
+                weight = std::max(type_cost_weight(hpit->second.type_hi, jinfo.name),
+                                  type_cost_weight(hpit->second.type_lo, jinfo.name));
+            } else {
+                const ggml_type jdt = alloc.target_types.at(jinfo.name);
+                weight = type_cost_weight(jdt, jinfo.name);
+            }
             costs[(size_t) j] = elems * weight;
         }
         lpt_worker_of_tid = amp::assign_shards_lpt(costs, shard_worker_m);
@@ -7481,10 +7842,13 @@ auto_promote_retry:
             const std::vector<float> * row_mul_hl = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
             const std::array<uint8_t, 32> zero_sha_hl{};
             const fs::path hilo_shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".hshard");
+            const int32_t hilo_eff_row_blk = std::max(
+                amp_effective_yaqa_row_blk(hp.type_hi, hp.m_hi, yaqa_row_blk, yaqa_row_blk_set),
+                amp_effective_yaqa_row_blk(hp.type_lo, m_lo, yaqa_row_blk, yaqa_row_blk_set));
             const std::array<uint8_t, 32> hilo_cfg_sha = compute_hilo_shard_config_sha256(
                 model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha_hl,
                 use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha_hl,
-                yaqa_damp_out, yaqa_row_blk, yaqa_row_blk_set, yaqa_keep_cal_b, hilo_moe_rare,
+                yaqa_damp_out, hilo_eff_row_blk, yaqa_row_blk_set, yaqa_keep_cal_b, hilo_moe_rare,
                 enable_fold, col_div_hl, row_mul_hl, rs,
                 quality_str + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
                 enc_opts, allow_unwt,
@@ -7691,11 +8055,13 @@ auto_promote_retry:
                         tr.yop.A_full.clear();
                         continue;
                     }
-                    // The trellis formats see A only through the feedback between row blocks, and a tier that fits one default 512-row
-                    // block has none: use four blocks there.
-                    const bool trellis = tr.type == GGML_TYPE_AIT5V_U2_512 || tr.type == GGML_TYPE_AIT4V_U2_512;
-                    if (trellis && !yaqa_row_blk_set && tr.m <= std::max<int64_t>(yaqa_row_blk, 512)) {
-                        tr.yop.row_blk = std::max<int64_t>(16, tr.m / 64 * 16);
+                    // Cross-block feedback formats (AITk, AIT4V, AIT5V) see A only through feedback between row blocks,
+                    // and a tier fitting one default 512-row block has none: use four blocks there.
+                    const bool cross_blk = ai4_v3_is_aitk_type(tr.type) ||
+                                           tr.type == GGML_TYPE_AIT5V_U2_512 ||
+                                           tr.type == GGML_TYPE_AIT4V_U2_512;
+                    if (cross_blk && !yaqa_row_blk_set && tr.m <= std::max<int64_t>(yaqa_row_blk, 512)) {
+                        tr.yop.row_blk = std::max<int64_t>(16, (tr.m / 64) * 16);
                     }
                     std::string yerr;
                     if (!build_yaqa_output_plan(label, tr.m, tr.type, tr.row_mul.empty() ? nullptr : &tr.row_mul, tr.yop, a_dropped, yerr)) return fail_write(yerr);
@@ -7863,10 +8229,13 @@ auto_promote_retry:
             const std::vector<float> * col_div_b2 = has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
             const std::vector<float> * row_mul_b2 = has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
             const std::array<uint8_t, 32> zero_sha_b2{};
+            const int32_t b2_eff_row_blk = std::max(
+                amp_effective_yaqa_row_blk(bm.t_hot, M, yaqa_row_blk, yaqa_row_blk_set),
+                amp_effective_yaqa_row_blk(bm.t_cold, M, yaqa_row_blk, yaqa_row_blk_set));
             const std::array<uint8_t, 32> b2_cfg_sha = compute_bucket_shard_config_sha256(
                 model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha_b2,
                 b2_use_yaqa, b2_use_yaqa ? yaqa_reader.toc_sha256() : zero_sha_b2,
-                yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, b2_moe_rare,
+                yaqa_damp_out, b2_eff_row_blk, yaqa_keep_cal_b, b2_moe_rare,
                 enable_fold, col_div_b2, row_mul_b2,
                 (bm.m5 ? (quality_str + "|m5|" + m5_plan.tier_hot + "|" + m5_plan.tier_cold + "|" + m5_shift_str + "|" + m5_inexact_str) : quality_str) + hd_tag_for(info.name) + damp_floor_shard_tag + ((b2_use_yaqa || diag_h_only) ? rw_pr_shard_tag : std::string()),
                 enc_opts, allow_unwt,
@@ -8151,19 +8520,26 @@ auto_promote_retry:
             if (!load_group_hess(info.name, K, E, is_v3, info.observed || weighted_required_names.count(info.name) != 0, g_ok, g_err)) return fail_write(g_err);
         }
         const bool moe_rare_damp_active = (amp::amp_moe_damp_applies(E, cur_expert_map != nullptr) && is_v3 && moe_rare_damp);
+        const int32_t std_eff_row_blk = amp_effective_yaqa_row_blk(dst_type, M, yaqa_row_blk, yaqa_row_blk_set);
         const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
             model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
             use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
-            yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
+            yaqa_damp_out, std_eff_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
             enable_fold, col_div_ptr, row_mul_ptr, quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()), enc_opts, allow_unwt, dst_type);
+        // Single disk read: read source tensor payload once into raw_in and hash in memory
+        // (eliminates reading every tensor off disk twice for SHA-256 + encode).
         std::array<uint8_t, 32> src_t_sha{};
         {
             const auto loc_it = shard_map.tensor_loc.find(info.name);
-            if (loc_it == shard_map.tensor_loc.end() ||
-                !amp::amp_source_tensor_sha256(fs::path(shard_map.shard_paths[(size_t) loc_it->second.shard_idx]),
-                                               loc_it->second.file_off, (uint64_t) raw_bytes, src_t_sha)) {
+            if (loc_it == shard_map.tensor_loc.end()) {
                 return fail_write("cannot digest source tensor " + info.name);
             }
+            if (!read_in_tensor_bytes(info.name, raw_in, raw_bytes)) {
+                return fail_write("short read on " + info.name);
+            }
+            amp::Sha256 sha_in;
+            sha_in.update(raw_in.data(), raw_bytes);
+            src_t_sha = sha_in.finish();
         }
         const std::array<uint8_t, 32> shard_cfg_bound = amp::amp_bind_shard_identity(shard_cfg_sha, info.name, src_t_sha);
 
@@ -8193,8 +8569,7 @@ auto_promote_retry:
             }
         }
 
-        // Read source tensor payload
-        if (!read_in_tensor_bytes(info.name, raw_in, raw_bytes)) return fail_write("short read on " + info.name);
+        // Source tensor payload is already in raw_in (single-read SHA above).
 
         // Load Hessian group from .ampcal (with 1-group cache for shared-input siblings!)
         bool has_group_h = false;
@@ -8297,10 +8672,11 @@ auto_promote_retry:
                 if (!promo_ok) {
                     return fail_write(serr + " | AUTO-PROMOTE to " + ggml_type_name(promo_type) + " also failed: " + perr);
                 }
+                const int32_t promo_eff_row_blk = amp_effective_yaqa_row_blk(promo_type, M, yaqa_row_blk, yaqa_row_blk_set);
                 const std::array<uint8_t, 32> promo_cfg_sha = compute_shard_config_sha256(
                     model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
                     use_yaqa_tensor, use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
-                    yaqa_damp_out, yaqa_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
+                    yaqa_damp_out, promo_eff_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
                     enable_fold, col_div_ptr, row_mul_ptr,
                     quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
                     enc_opts, allow_unwt, promo_type);
@@ -8333,26 +8709,8 @@ auto_promote_retry:
         std_timers.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_std_0).count();
         timer_totals.wall_sec += std_timers.wall_sec;
 
-        // Write .yadrop marker and .hdapplied ledger BEFORE saving the shard so a crash between them can never lose audit state.
-        if (tensor_yaqa_a_dropped && !yadrop_marker_touch(shard_p)) {
-            return fail_write("could not write .yadrop marker for '" + info.name + "'");
-        }
-        if (std_need_hd && !hd_applied_write(shard_p, std_hd_applied_ids)) {
-            return fail_write("could not write .hdapplied ledger for '" + info.name + "'");
-        }
-        // Persist config-bound integrity-checked checkpoint shard for Ctrl-C resumability!
-        if (!save_shard_atomic(shard_p, eff_dst_type, K, M, E, eff_cfg_bound, encoded_all)) {
-            ++fb_cnt.shard_save_failures;
-            if (shard_worker_m > 0 || eff_do_resume) {
-                return fail_write("could not save resume shard for '" + info.name + "' (disk full or I/O error)");
-            }
-            fprintf(stderr, "WARNING: failed saving resume shard for '%s'\n", info.name.c_str());
-        }
-
-        if (yaqa_slices_applied > y0_std) {
-            ++yaqa_tensors_used;
-            yaqa_marker_touch(shard_p);
-        }
+        const bool tensor_yaqa_used = (yaqa_slices_applied > y0_std);
+        if (tensor_yaqa_used) ++yaqa_tensors_used;
 
         if (shard_worker_m == 0 && !new_promotions_this_pass) {
             const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
@@ -8364,7 +8722,29 @@ auto_promote_retry:
             if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on " + info.name);
             out_cursor += encoded_all.size() + pad;
         }
+        const size_t encoded_out_bytes = encoded_all.size();
         (void) eff_out_bytes;
+
+        // Overlap .yadrop/.hdapplied marker writes + SHA-256 + atomic .shard write with the next tensor's GPU encode.
+        {
+            AsyncShardWriter::Task stask;
+            stask.shard_p      = shard_p;
+            stask.dst_type     = eff_dst_type;
+            stask.K            = K;
+            stask.M            = M;
+            stask.E            = E;
+            stask.cfg_bound    = eff_cfg_bound;
+            stask.write_yadrop = tensor_yaqa_a_dropped;
+            stask.write_hd     = std_need_hd;
+            if (std_need_hd) stask.hd_ids = std::move(std_hd_applied_ids);
+            stask.touch_yaqa   = tensor_yaqa_used;
+            stask.require_save = (shard_worker_m > 0 || eff_do_resume);
+            stask.tname        = info.name;
+            std::string bg_err;
+            if (!bg_shard_writer.submit(std::move(stask), encoded_all, fb_cnt.shard_save_failures, bg_err)) {
+                return fail_write(bg_err);
+            }
+        }
         ++n_encoded;
 
         if (progress_cb) {
@@ -8378,7 +8758,7 @@ auto_promote_retry:
                        ggml_type_name(t->type), ggml_type_name(eff_dst_type),
                        verify ? min_cos_all : 0.0,
                        (double) raw_bytes / (1024.0 * 1024.0),
-                       (double) encoded_all.size() / (1024.0 * 1024.0),
+                       (double) encoded_out_bytes / (1024.0 * 1024.0),
                        (unsigned long long) tensor_escalated, (long long) E, tensor_max_rung,
                        (unsigned long long) tensor_rare_adapted);
             } else {
@@ -8388,7 +8768,7 @@ auto_promote_retry:
                        ggml_type_name(t->type), ggml_type_name(eff_dst_type),
                        verify ? min_cos_all : 0.0,
                        (double) raw_bytes / (1024.0 * 1024.0),
-                       (double) encoded_all.size() / (1024.0 * 1024.0),
+                       (double) encoded_out_bytes / (1024.0 * 1024.0),
                        (tensor_escalated > 0 ? " [damp_esc]" : ""));
             }
             if (log_tensor_timers) {
@@ -8398,6 +8778,22 @@ auto_promote_retry:
             printf("\n");
             fflush(stdout);
         }
+    }
+
+    // Flush the final 1-deep background .shard write before auto-promote retry, worker exit, or header finalization.
+    {
+        std::string bg_err;
+        if (!bg_shard_writer.flush(fb_cnt.shard_save_failures, bg_err)) {
+            return fail_write(bg_err);
+        }
+    }
+    if (hess_plan_cache_hits > 0 || hess_plan_cache_misses > 0) {
+        const uint64_t total_q = hess_plan_cache_hits + hess_plan_cache_misses;
+        printf("[llama-amp-quantize] MoE/shared hess_plan cache: hits=%llu/%llu (%.1f%%), misses=%llu\n",
+               (unsigned long long) hess_plan_cache_hits, (unsigned long long) total_q,
+               total_q ? (100.0 * (double) hess_plan_cache_hits / (double) total_q) : 0.0,
+               (unsigned long long) hess_plan_cache_misses);
+        fflush(stdout);
     }
 
     if (damp_tel.dense_slices > 0 || damp_tel.moe_slices > 0) {
@@ -8486,6 +8882,7 @@ auto_promote_retry:
 #ifdef GGML_USE_CUDA
     if (!cpu_only) {
         ai4_v3_cuda_release_thread_cache();
+        ait5v_cuda_release_caches();
     }
 #endif
 
@@ -8529,9 +8926,13 @@ auto_promote_retry:
         kopts.val_every          = kl_val_every;
         kopts.seq_len            = kl_seq_len;
         kopts.deep_frac          = kl_deep_frac;
-        kopts.deep_ctx           = kl_deep_ctx;
+        kopts.deep_ctx           = (kl_recipe == "nov" && !has_kl_deep_ctx) ? 12288 : kl_deep_ctx;
+        kopts.loss_start         = (kl_recipe == "nov" && !has_kl_loss_start) ? 8192 : kl_loss_start;
+        kopts.recipe             = kl_recipe;
+        kopts.freeze_output      = kl_freeze_out_w;
         if (depth_polish) kopts.depth_sched = depth_sched;
-        kopts.train_tokens       = kl_tokens;
+        kopts.train_tokens       = (kl_recipe == "nov" && !has_kl_tokens) ? 262144 : kl_tokens;
+        if (kl_recipe == "nov" && !has_kl_steps) kopts.n_steps = 128;
         kopts.val_tokens         = kl_val_tokens;
         kopts.lr_norms           = kl_lr * 1.2;
         kopts.lr_scales          = kl_lr;
@@ -8568,6 +8969,11 @@ auto_promote_retry:
         kopts.cpu_only           = cpu_only;
         kopts.verbose            = verbose;
         kopts.progress_cb        = progress_cb;
+        kopts.lr_scales_moe      = kl_lr_moe;
+        kopts.ckpt_path          = !kl_ckpt_path.empty() ? kl_ckpt_path : (out_path + ".polish.ckpt");
+        kopts.ckpt_student_key   = out_path;
+        kopts.ckpt_resume        = kl_ckpt_resume;
+        kopts.safe_full_copy     = kl_safe_copy;
         const amp::AmpKlPolishSummary ksum = amp::amp_run_kl_polish(kopts);
         amp::AmpEncodeProvenance & prov = final_prov;
         prov.polish  = !ksum.ok ? amp::AMP_POLISH_STATE_FAILED : (ksum.applied ? amp::AMP_POLISH_STATE_APPLIED : amp::AMP_POLISH_STATE_REVERTED);
