@@ -29,6 +29,8 @@ namespace amp {
 
 namespace {
 
+// Note: "ait15v" is a planned cold-tier hook (no ggml_type/codec yet), so it stays strictly
+// opt-in via opts.allow_custom_formats=true instead of being accepted unconditionally here.
 bool is_known_custom_symbolic(const std::string & norm) {
     return norm == "s4g64";
 }
@@ -124,8 +126,19 @@ std::vector<std::string> split_ws_or_tab(const std::string & line, bool has_tab)
 std::string fmt_to_m5_tier(const std::string & norm_fmt) {
     if (norm_fmt == "mxfp4" || norm_fmt == "mx4") return "mx4";
     if (norm_fmt == "nvfp4" || norm_fmt == "nv4") return "nv4";
+    if (norm_fmt == "ait5v_u2_512" || norm_fmt == "ait5v") return "ait5v";
+    if (norm_fmt == "ait4v_u2_512" || norm_fmt == "ait4v") return "ait4v";
     if (norm_fmt == "aif35_v3" || norm_fmt == "aif35") return "aif35";
+    if (norm_fmt == "ait35v2") return "ait35v2";
+    if (norm_fmt == "ait35v") return "ait35v";
+    if (norm_fmt == "ait3v2") return "ait3v2";
+    if (norm_fmt == "ait3v") return "ait3v";
     if (norm_fmt == "aif25_v3" || norm_fmt == "aif25") return "aif25";
+    if (norm_fmt == "ait25v2") return "ait25v2";
+    if (norm_fmt == "ait25v") return "ait25v";
+    if (norm_fmt == "ait2v") return "ait2v";
+    if (norm_fmt == "ait175v") return "ait175v";
+    if (norm_fmt == "ait15v") return "ait15v";
     if (norm_fmt == "ait4_u2_512" || norm_fmt == "ait4m") return "ait4m";
     if (norm_fmt == "ait3_u2_512" || norm_fmt == "ait3m") return "ait3m";
     if (norm_fmt == "ait2_u2_512" || norm_fmt == "ait2m") return "ait2m";
@@ -142,12 +155,22 @@ std::string format_plan_file_type(const std::string & norm_fmt) {
         case GGML_TYPE_AI8H:         return "ai8h";
         case GGML_TYPE_AI65NL:       return "ai65nl";
         case GGML_TYPE_AIT5_U:       return "ait5_u";
+        case GGML_TYPE_AIT5V_U2_512: return "ait5v_u2_512";
+        case GGML_TYPE_AIT4V_U2_512: return "ait4v_u2_512";
         case GGML_TYPE_AIT4_U2_512:  return "ait4_u2_512";
         case GGML_TYPE_AIT4_U:       return "ait4_u";
         case GGML_TYPE_AIT3_U2_512:  return "ait3_u2_512";
         case GGML_TYPE_AIT3_U:       return "ait3_u";
         case GGML_TYPE_AIT2_U2_512:  return "ait2_u2_512";
         case GGML_TYPE_AIT2_U:       return "ait2_u";
+        case GGML_TYPE_AIT35V2:      return "ait35v2";
+        case GGML_TYPE_AIT35V:       return "ait35v";
+        case GGML_TYPE_AIT3V2:       return "ait3v2";
+        case GGML_TYPE_AIT3V:        return "ait3v";
+        case GGML_TYPE_AIT25V2:      return "ait25v2";
+        case GGML_TYPE_AIT25V:       return "ait25v";
+        case GGML_TYPE_AIT2V:        return "ait2v";
+        case GGML_TYPE_AIT175V:      return "ait175v";
         case GGML_TYPE_AIF35_V3:     return "aif35_v3";
         case GGML_TYPE_AIF35_V3_128: return "aif35_v3_128";
         case GGML_TYPE_AIF25_V3:     return "aif25_v3";
@@ -411,6 +434,14 @@ std::string amp_dkl_norm_format(const std::string & raw) {
     if (s == "ait4u")                return "ait4_u";
     if (s == "ait3u")                return "ait3_u";
     if (s == "ait2u")                return "ait2_u";
+    if (s == "ait5v")                return "ait5v_u2_512";
+    if (s == "ait4v")                return "ait4v_u2_512";
+    if (s == "ait3.5v2")             return "ait35v2";
+    if (s == "ait3.5v")              return "ait35v";
+    if (s == "ait2.5v2")             return "ait25v2";
+    if (s == "ait2.5v")              return "ait25v";
+    if (s == "ait1.75v")             return "ait175v";
+    if (s == "ait1.5v")              return "ait15v";
     return s;
 }
 
@@ -428,12 +459,22 @@ bool amp_dkl_lookup_ggml_type(const std::string & fmt_name, ggml_type & out) {
     if (s == "ai8h")    { out = GGML_TYPE_AI8H;    return true; }
     if (s == "ai65nl")  { out = GGML_TYPE_AI65NL;  return true; }
     if (s == "ait5_u")  { out = GGML_TYPE_AIT5_U;  return true; }
+    if (s == "ait5v_u2_512") { out = GGML_TYPE_AIT5V_U2_512; return true; }
+    if (s == "ait4v_u2_512") { out = GGML_TYPE_AIT4V_U2_512; return true; }
     if (s == "ait4_u2_512")  { out = GGML_TYPE_AIT4_U2_512;  return true; }
     if (s == "ait3_u2_512")  { out = GGML_TYPE_AIT3_U2_512;  return true; }
     if (s == "ait2_u2_512")  { out = GGML_TYPE_AIT2_U2_512;  return true; }
     if (s == "ait4_u")       { out = GGML_TYPE_AIT4_U;       return true; }
     if (s == "ait3_u")       { out = GGML_TYPE_AIT3_U;       return true; }
     if (s == "ait2_u")       { out = GGML_TYPE_AIT2_U;       return true; }
+    if (s == "ait35v2")      { out = GGML_TYPE_AIT35V2;      return true; }
+    if (s == "ait35v")       { out = GGML_TYPE_AIT35V;       return true; }
+    if (s == "ait3v2")       { out = GGML_TYPE_AIT3V2;       return true; }
+    if (s == "ait3v")        { out = GGML_TYPE_AIT3V;        return true; }
+    if (s == "ait25v2")      { out = GGML_TYPE_AIT25V2;      return true; }
+    if (s == "ait25v")       { out = GGML_TYPE_AIT25V;       return true; }
+    if (s == "ait2v")        { out = GGML_TYPE_AIT2V;        return true; }
+    if (s == "ait175v")      { out = GGML_TYPE_AIT175V;      return true; }
     if (s == "aif35_v3")     { out = GGML_TYPE_AIF35_V3;     return true; }
     if (s == "aif35_v3_128") { out = GGML_TYPE_AIF35_V3_128; return true; }
     if (s == "aif25_v3")     { out = GGML_TYPE_AIF25_V3;     return true; }

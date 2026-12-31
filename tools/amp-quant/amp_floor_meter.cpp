@@ -25,14 +25,23 @@ AmpFloorFmt amp_floor_fmt(ggml_type type) {
     auto set = [&](double db, bool trellis) { f.sqnr_db = db; f.measured = true; f.trellis = trellis; };
     switch (type) {
         case GGML_TYPE_AIF175_U2:    set(10.05, true); break; // Gaussian 32x1024 cos~0.9493 -> ~10.05 dB (1.78125 bpw)
+        // Vernier formats measured unweighted on 256x6656 i.i.d. N(0,1) rows (RTX 3090, exact row sizes at K=6656).
+        case GGML_TYPE_AIT175V:      f.bpw = 1.75721; set(10.05, true); break; // 10.048 dB, rel MSE 0.0988912 (88.5% floor)
+        case GGML_TYPE_AIT2V:        f.bpw = 2.00721; set(11.53, true); break; // 11.533 dB, rel MSE 0.0702563 (88.1% floor)
         case GGML_TYPE_AIT2_U2_512:  set(11.62, true); break;
         case GGML_TYPE_AIT2_U2:      set(11.62, true); break; // same trellis, 640-K header
         case GGML_TYPE_AIT2_U:       set(11.95, true); f.measured = false; break;
+        case GGML_TYPE_AIT25V:       f.bpw = 2.50962; set(14.52, true); break; // 14.523 dB, rel MSE 0.0352951 (87.4% floor)
+        case GGML_TYPE_AIT25V2:      f.bpw = 2.50481; set(14.68, true); break; // 14.683 dB, rel MSE 0.0340183 (91.3% floor)
         case GGML_TYPE_AIF25_V3:
         case GGML_TYPE_AIF25_V3_128: set(14.58, true); break;
+        case GGML_TYPE_AIT3V:        f.bpw = 3.00240; set(17.33, true); break; // 17.329 dB, rel MSE 0.0184971 (84.2% floor)
+        case GGML_TYPE_AIT3V2:       f.bpw = 3.00240; set(17.68, true); break; // 17.681 dB, rel MSE 0.0170580 (91.3% floor)
         case GGML_TYPE_AIT3_U2_512:  set(17.55, true); break;
         case GGML_TYPE_AIT3_U2:      set(17.55, true); break;
         case GGML_TYPE_AIT3_U:       set(17.90, true); f.measured = false; break;
+        case GGML_TYPE_AIT35V:       f.bpw = 3.50481; set(20.38, true); break; // 20.384 dB, rel MSE 0.0091532 (84.8% floor)
+        case GGML_TYPE_AIT35V2:      f.bpw = 3.50481; set(20.67, true); break; // 20.667 dB, rel MSE 0.0085770 (90.5% floor)
         case GGML_TYPE_AIF35_V3:
         case GGML_TYPE_AIF35_V3_128: set(20.42, true); break;
         case GGML_TYPE_AIT4_U2_512:  set(23.41, true); break;
@@ -40,6 +49,7 @@ AmpFloorFmt amp_floor_fmt(ggml_type type) {
         case GGML_TYPE_AIT4_U:       set(23.80, true); f.measured = false; break;
         case GGML_TYPE_AIT5V_U2_512: set(29.59, true); break; // rel MSE 0.0011013 (CPU) / 0.0010976 (CUDA), starts=1 keep=1024
         case GGML_TYPE_AIT4V_U2_512: set(23.62, true); break; // rel MSE 0.0043442, starts=1 keep=1024
+        case GGML_TYPE_S4G64:        f.bpw = 4.25000; set(20.49, false); break; // D*H64 G64 signed INT4, 256x6656 N(0,1), rel MSE 0.008939 (30.9% floor)
         case GGML_TYPE_AIT5_U:       set(29.53, true); break;
         case GGML_TYPE_AI65NL:       set(36.32, false); break;
         case GGML_TYPE_AI8H:         set(45.62, false); break;
@@ -166,12 +176,16 @@ double amp_floor_prior(const std::string & name, const std::string & group,
 ggml_type amp_scalar_sketch_twin(ggml_type type, int64_t K) {
     ggml_type t = GGML_TYPE_COUNT;
     switch (type) {
+        case GGML_TYPE_AIT175V: case GGML_TYPE_AIT2V:
         case GGML_TYPE_AIT2_U2: case GGML_TYPE_AIT2_U2_512: case GGML_TYPE_AIT2_U: t = GGML_TYPE_Q2_K; break;
+        case GGML_TYPE_AIT25V: case GGML_TYPE_AIT25V2:
         case GGML_TYPE_AIF25_V3: case GGML_TYPE_AIF25_V3_128:
+        case GGML_TYPE_AIT3V: case GGML_TYPE_AIT3V2:
         case GGML_TYPE_AIT3_U2: case GGML_TYPE_AIT3_U2_512: case GGML_TYPE_AIT3_U: t = GGML_TYPE_Q3_K; break;
+        case GGML_TYPE_AIT35V: case GGML_TYPE_AIT35V2:
         case GGML_TYPE_AIF35_V3: case GGML_TYPE_AIF35_V3_128:
         case GGML_TYPE_AIT4_U2: case GGML_TYPE_AIT4_U2_512: case GGML_TYPE_AIT4_U:
-        case GGML_TYPE_AIT4V_U2_512: t = GGML_TYPE_Q4_K; break;
+        case GGML_TYPE_AIT4V_U2_512: case GGML_TYPE_S4G64: t = GGML_TYPE_Q4_K; break;
         case GGML_TYPE_AIT5_U:
         case GGML_TYPE_AIT5V_U2_512: t = GGML_TYPE_Q5_K; break;
         default: return GGML_TYPE_COUNT;

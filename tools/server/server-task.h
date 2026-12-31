@@ -821,6 +821,57 @@ struct server_prompt_cache_state {
     }
 };
 
+// [CKPLAN] Adaptive divergence-point checkpoint hint helpers (GH #143).
+// Snap a divergence hint down to the ubatch boundary <= hint relative to plan_base.
+// Returns -1 when hint is invalid, <= plan_base, snaps <= plan_base, snaps >= n_task,
+// or on a cold read (plan_base == 0) snaps below n_ubatch.
+inline int64_t server_ckpt_plan_div_target(int64_t plan_base, int64_t n_task, int32_t n_ubatch, int64_t hint) {
+    if (hint <= 0 || n_ubatch <= 0 || n_task <= 0) {
+        return -1;
+    }
+    const int64_t base = std::max<int64_t>(0, plan_base);
+    if (hint <= base) {
+        return -1;
+    }
+    const int64_t snapped = base + ((hint - base) / n_ubatch) * n_ubatch;
+    if (snapped <= base || snapped >= n_task) {
+        return -1;
+    }
+    if (base == 0 && snapped < n_ubatch) {
+        return -1;
+    }
+    return snapped;
+}
+
+// Returns true when an incoming prompt shares a substantial prefix (>= max(2048, n_ubatch))
+// with the slot's previous prompt yet had to restart below the snapped ubatch boundary <= common_prefix.
+inline bool server_ckpt_div_should_hint(int64_t common_prefix, int64_t resumed_at, int64_t n_task, int32_t n_ubatch) {
+    const int64_t min_prefix = std::max<int64_t>(2048, (int64_t) std::max<int32_t>(0, n_ubatch));
+    if (common_prefix < min_prefix || resumed_at >= common_prefix) {
+        return false;
+    }
+    return server_ckpt_plan_div_target(std::max<int64_t>(0, resumed_at), n_task, n_ubatch, common_prefix) > 0;
+}
+
+// Insert one pinned divergence-point target (pos, div_kind) into `targets` unless a target
+// already exists at that position or server_ckpt_plan_div_target returns -1.
+// Returns the inserted position, or -1 if skipped.
+inline int64_t server_ckpt_plan_insert_div_target(
+        std::vector<std::pair<int64_t, int>> & targets,
+        int64_t plan_base, int64_t n_task, int32_t n_ubatch, int64_t hint, int div_kind = 5) {
+    const int64_t pos = server_ckpt_plan_div_target(plan_base, n_task, n_ubatch, hint);
+    if (pos < 0) {
+        return -1;
+    }
+    for (const auto & t : targets) {
+        if (t.first == pos) {
+            return -1;
+        }
+    }
+    targets.emplace_back(pos, div_kind);
+    return pos;
+}
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
@@ -875,8 +926,8 @@ struct server_prompt_cache {
     // disk tier: RAM evictions are spilled here and consulted on a RAM miss (see server-prompt-cache-disk.h)
     server_prompt_disk_tier disk;
 
-    // LLAMA_CACHE_DISK_ASYNC (default off): background spill writer over `disk`. Declared after `disk` so it is
-    // destroyed (thread joined, queued writes finished) first.
+    // --cache-disk-async / --no-cache-disk-async (default on when disk tier is enabled; LLAMA_CACHE_DISK_ASYNC=0/1 overrides):
+    // background spill writer over `disk`. Declared after `disk` so it is destroyed (thread joined, queued writes finished) first.
     std::unique_ptr<server_prompt_disk_async> disk_async;
 
     // --cache-ram-checkpoints: context checkpoints a RAM entry keeps, the newest ram_ckpt_keep plus one each time
@@ -916,7 +967,7 @@ struct server_prompt_cache {
     bool                      staging_pending = false;
 
     // open the disk tier; on failure the cache stays RAM-only and `err` says why
-    bool disk_open(const std::string & dir, const std::string & key, size_t limit_bytes, std::string & err);
+    bool disk_open(const std::string & dir, const std::string & key, size_t limit_bytes, std::string & err, bool async_enabled = true);
 
     bool disk_enabled() const { return disk.enabled(); }
 

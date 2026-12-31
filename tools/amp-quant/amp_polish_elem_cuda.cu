@@ -2389,6 +2389,33 @@ bool amp_polish_gpu_direct_mm_supported(int ggml_type_id) {
            ggml_type_id == GGML_TYPE_Q6_K;
 }
 
+static bool check_direct_w_ptr(const void * w_ptr, bool & w_on_dev) {
+    if (!w_ptr) return false;
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) return false;
+    cudaPointerAttributes attr{};
+    const cudaError_t pe = cudaPointerGetAttributes(&attr, w_ptr);
+    if (pe != cudaSuccess) {
+        (void) cudaGetLastError();
+        w_on_dev = false;
+        return true;
+    }
+    if (attr.type == cudaMemoryTypeDevice) {
+        if (attr.device != cur_dev) return false; // peer GPU without P2P: fall back cleanly
+        w_on_dev = true;
+        return true;
+    }
+    if (attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeUnregistered) {
+        w_on_dev = false;
+        return true;
+    }
+    if (attr.type == cudaMemoryTypeManaged) {
+        w_on_dev = true;
+        return true;
+    }
+    return false;
+}
+
 bool amp_polish_gpu_direct_mul_mat_bwd(
         int ggml_type_id, const void * w_ptr, bool w_on_dev,
         const float * d_go, int64_t T, int64_t M, int64_t K,
@@ -2397,6 +2424,7 @@ bool amp_polish_gpu_direct_mul_mat_bwd(
         T > INT32_MAX || M > INT32_MAX || K > INT32_MAX) return false;
     if (!amp_polish_gpu_direct_mm_supported(ggml_type_id)) return false;
     if (direct_mm_row_bytes(ggml_type_id, K, M) == 0) return false;
+    if (!check_direct_w_ptr(w_ptr, w_on_dev)) return false;
 
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -2497,6 +2525,7 @@ bool amp_polish_gpu_direct_mul_mat_id_bwd(
     if (min_slice_b == 0) return false;
     const size_t slice_b = (expert_byte_stride > 0) ? expert_byte_stride : min_slice_b;
     if (slice_b < min_slice_b) return false;
+    if (!check_direct_w_ptr(w_ptr, w_on_dev)) return false;
 
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lk(s.mu);

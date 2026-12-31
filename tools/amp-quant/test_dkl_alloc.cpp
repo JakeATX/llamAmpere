@@ -1,6 +1,7 @@
 // CPU unit tests for amp_dkl_alloc (Degrade-One Delta-KL bit-allocator).
 
 #include "amp_dkl_alloc.h"
+#include "amp_floor_meter.h"
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
 
@@ -635,6 +636,84 @@ static void test_mode_a_surrogate_calibration() {
     printf("[PASS] test_mode_a_surrogate_calibration\n");
 }
 
+static void test_vernier_tiers_and_floor_meter() {
+    // 9a. In-tree M5 tier naming for all Vernier codecs + planned AIT1.5V fail-closed hook.
+    const amp::AmpM5ExpertShape nano = { 768, 4096, 512 };
+    amp::AmpM5Tier tier;
+    std::string err;
+    for (const char * nm : { "ait175v", "ait2v", "ait25v", "ait25v2", "ait3v", "ait3v2", "ait35v", "ait35v2" }) {
+        CHECK(amp::amp_m5_find_tier(nm, tier, &err), "missing Vernier M5 tier '%s': %s", nm, err.c_str());
+        CHECK(amp::amp_m5_validate_tier(tier, nano, &err), "Vernier tier '%s' should fit Nano 768/4096: %s", nm, err.c_str());
+        CHECK(amp::amp_m5_tier_expert_bytes(tier, nano) > 0, "Vernier tier '%s' byte size must be > 0", nm);
+    }
+    const amp::AmpM5ExpertShape aligned512 = { 1024, 4096, 64 };
+    for (const char * nm : { "ait4v", "ait5v" }) {
+        CHECK(amp::amp_m5_find_tier(nm, tier, &err), "missing M5 tier '%s': %s", nm, err.c_str());
+        CHECK(amp::amp_m5_validate_tier(tier, aligned512, &err), "tier '%s' should fit 1024/4096: %s", nm, err.c_str());
+        CHECK(!amp::amp_m5_validate_tier(tier, nano, &err), "tier '%s' must reject K=768 (not mod 512)", nm);
+    }
+    CHECK(amp::amp_m5_tier_is_planned_only("ait15v") && amp::amp_m5_tier_is_planned_only("ait1.5v"),
+          "ait15v / ait1.5v must be recognized as planned-only cold tier hook");
+    CHECK(near(amp::amp_m5_planned_tier_nominal_bpw("ait15v"), 1.502), "ait15v nominal bpw mismatch");
+    CHECK(!amp::amp_m5_find_tier("ait15v", tier, &err) && err.find("planned") != std::string::npos,
+          "ait15v must fail closed with planned-only message");
+
+    // 9b. DKL allocator normalization & lookup for Vernier types + symbolic ait15v hook.
+    CHECK(amp::amp_dkl_norm_format("AIT1.75V") == "ait175v", "norm AIT1.75V");
+    CHECK(amp::amp_dkl_norm_format("AIT1.5V") == "ait15v", "norm AIT1.5V");
+    CHECK(amp::amp_dkl_norm_format("AIT2.5V2") == "ait25v2", "norm AIT2.5V2");
+    CHECK(amp::amp_dkl_norm_format("AIT3.5V2") == "ait35v2", "norm AIT3.5V2");
+    ggml_type gt = GGML_TYPE_COUNT;
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait175v", gt) && gt == GGML_TYPE_AIT175V, "lookup ait175v");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait2v",   gt) && gt == GGML_TYPE_AIT2V,   "lookup ait2v");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait25v",  gt) && gt == GGML_TYPE_AIT25V,  "lookup ait25v");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait25v2", gt) && gt == GGML_TYPE_AIT25V2, "lookup ait25v2");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait3v",   gt) && gt == GGML_TYPE_AIT3V,   "lookup ait3v");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait3v2",  gt) && gt == GGML_TYPE_AIT3V2,  "lookup ait3v2");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait35v",  gt) && gt == GGML_TYPE_AIT35V,  "lookup ait35v");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait35v2", gt) && gt == GGML_TYPE_AIT35V2, "lookup ait35v2");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait4v",   gt) && gt == GGML_TYPE_AIT4V_U2_512, "lookup ait4v");
+    CHECK(amp::amp_dkl_lookup_ggml_type("ait5v",   gt) && gt == GGML_TYPE_AIT5V_U2_512, "lookup ait5v");
+    amp::AmpDklOptions ao;
+    ao.target_bytes = 150;
+    ao.allow_custom_formats = true;
+    const auto r15 = amp::amp_dkl_allocate({ mk_edge("exp:0", "ait175v", "ait15v", 200, 140, 0.25) }, ao);
+    CHECK(r15.ok && r15.units[0].format == "ait15v", "custom ait15v symbolic ladder should allocate cleanly: %s", r15.error_msg.c_str());
+    amp::AmpDklOptions ao_strict;
+    ao_strict.target_bytes = 150;
+    ao_strict.allow_custom_formats = false;
+    ao_strict.check_fmt_policy = true;
+    CHECK(!amp::amp_dkl_allocate({ mk_edge("exp:0", "ait175v", "ait15v", 200, 140, 0.25) }, ao_strict).ok,
+          "symbolic ait15v must be rejected when allow_custom_formats=false");
+
+    // 9c. Floor meter measured entries for all Vernier codecs + S4G64 + sketch twins.
+    for (ggml_type t : { GGML_TYPE_AIT175V, GGML_TYPE_AIT2V, GGML_TYPE_AIT25V, GGML_TYPE_AIT25V2,
+                         GGML_TYPE_AIT3V, GGML_TYPE_AIT3V2, GGML_TYPE_AIT35V, GGML_TYPE_AIT35V2,
+                         GGML_TYPE_AIT4V_U2_512, GGML_TYPE_AIT5V_U2_512, GGML_TYPE_S4G64 }) {
+        const amp::AmpFloorFmt f = amp::amp_floor_fmt(t);
+        CHECK(f.measured, "floor meter missing measured entry for %s", ggml_type_name(t));
+        CHECK(f.sqnr_db > 8.0 && f.sqnr_db < 35.0, "floor meter SQNR out of range for %s: %.2f", ggml_type_name(t), f.sqnr_db);
+        const double pct = amp::amp_floor_pct(t);
+        CHECK(pct > 25.0 && pct < 100.0, "floor meter %%floor out of range for %s: %.1f%%", ggml_type_name(t), pct);
+    }
+    const amp::AmpFloorFmt s4 = amp::amp_floor_fmt(GGML_TYPE_S4G64);
+    CHECK(!s4.trellis && near(s4.bpw, 4.25, 1e-4) && near(s4.sqnr_db, 20.49, 1e-2),
+          "S4G64 floor meter entry mismatch: bpw=%.4f db=%.2f", s4.bpw, s4.sqnr_db);
+    CHECK(amp::amp_floor_fmt(GGML_TYPE_AIT2V).sqnr_db > amp::amp_floor_fmt(GGML_TYPE_AIT175V).sqnr_db, "AIT2V > AIT175V");
+    CHECK(amp::amp_floor_fmt(GGML_TYPE_AIT25V2).sqnr_db > amp::amp_floor_fmt(GGML_TYPE_AIT2V).sqnr_db, "AIT25V2 > AIT2V");
+    CHECK(amp::amp_floor_fmt(GGML_TYPE_AIT3V2).sqnr_db > amp::amp_floor_fmt(GGML_TYPE_AIT25V2).sqnr_db, "AIT3V2 > AIT25V2");
+    CHECK(amp::amp_floor_fmt(GGML_TYPE_AIT35V2).sqnr_db > amp::amp_floor_fmt(GGML_TYPE_AIT3V2).sqnr_db, "AIT35V2 > AIT3V2");
+    CHECK(amp::amp_floor_fmt(GGML_TYPE_AIT4V_U2_512).sqnr_db > amp::amp_floor_fmt(GGML_TYPE_AIT35V2).sqnr_db, "AIT4V > AIT35V2");
+    CHECK(amp::amp_floor_fmt(GGML_TYPE_AIT5V_U2_512).sqnr_db > amp::amp_floor_fmt(GGML_TYPE_AIT4V_U2_512).sqnr_db, "AIT5V > AIT4V");
+    CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT175V, 4096) == GGML_TYPE_Q2_K, "AIT175V twin");
+    CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT2V,   4096) == GGML_TYPE_Q2_K, "AIT2V twin");
+    CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT25V2, 4096) == GGML_TYPE_Q3_K, "AIT25V2 twin");
+    CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT3V2,  4096) == GGML_TYPE_Q3_K, "AIT3V2 twin");
+    CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_AIT35V2, 4096) == GGML_TYPE_Q4_K, "AIT35V2 twin");
+    CHECK(amp::amp_scalar_sketch_twin(GGML_TYPE_S4G64,   4096) == GGML_TYPE_Q4_K, "S4G64 twin");
+    printf("[PASS] test_vernier_tiers_and_floor_meter\n");
+}
+
 int main() {
     test_toy_bruteforce_optimal();
     test_ratio_ordering_vs_raw_dkl();
@@ -644,6 +723,7 @@ int main() {
     test_domain_weights_and_nan_guard();
     test_ladders_policy_io_and_m5plan();
     test_mode_a_surrogate_calibration();
+    test_vernier_tiers_and_floor_meter();
     if (g_failures > 0) {
         fprintf(stderr, "TOTAL FAILURES: %d\n", g_failures);
         return 1;

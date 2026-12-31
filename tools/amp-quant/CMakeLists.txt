@@ -250,6 +250,14 @@ if (BUILD_TESTING)
     add_test(NAME test-cal-ckpt COMMAND test-cal-ckpt)
 endif()
 
+# v0.9.6.5 Cal/Polish/Diagnostics unit & GPU FP64 accumulator parity tests
+add_executable(test-v0965-cal-polish test_v0965_cal_polish.cpp)
+target_link_libraries(test-v0965-cal-polish PRIVATE amp-quant-core)
+target_compile_features(test-v0965-cal-polish PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-v0965-cal-polish COMMAND test-v0965-cal-polish)
+endif()
+
 # [HESSDOWN] full per-expert Hessians for the top cold ffn_down_exps experts: ranking tool + CPU tests
 add_executable(llama-hessdown-rank llama_hessdown_rank_main.cpp)
 target_link_libraries(llama-hessdown-rank PRIVATE amp-quant-core)

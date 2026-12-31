@@ -42,6 +42,10 @@ static void print_usage(const char * prog) {
            "  --l2-anchor <f>       L2 pull toward the pre-polish parameters (default: 5e-4)\n"
            "  --polish-biases       Also polish 1D F32/F16/BF16 bias tensors\n"
            "  --polish-bias-pattern <p>  Comma-separated substring filter for --polish-biases\n"
+           "  --polish-input-scales Opt-in: optimize input-side log-scales (suh); folds into float weights, exports sidecar for quantized\n"
+           "  --lr-input-scales <f> LR for input-side log-scales (default: 1.5e-3)\n"
+           "  --max-input-scale-delta <f> Max abs input log-scale delta (default: 0.25)\n"
+           "  --input-scales-out <path>   Optional JSON sidecar exporting learned input-side scales (suh)\n"
            "  --skip-ssm            Freeze recurrent SSM parameters\n"
            "  --guard-val-kl-tol <f>  Require validation KL256+tail <= baseline * (1 + f)\n"
            "  --vram-cap-gib <f>    Peak VRAM cap for streamed weights (default: 20.0)\n"
@@ -238,6 +242,20 @@ int main(int argc, char ** argv) {
         else if (a == "--tmask") opts.tmask = true;
         else if (a == "--polish-biases") opts.polish_biases = true;
         else if (a == "--polish-bias-pattern" && i + 1 < argc) { opts.polish_bias_pattern = argv[++i]; opts.polish_biases = true; }
+        else if (a == "--polish-input-scales") opts.polish_input_scales = true;
+        else if (a == "--lr-input-scales" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.lr_input_scales) || !(opts.lr_input_scales > 0.0)) {
+                fprintf(stderr, "ERROR: invalid --lr-input-scales\n");
+                return 2;
+            }
+        }
+        else if (a == "--max-input-scale-delta" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.max_input_scale_delta) || !(opts.max_input_scale_delta > 0.0)) {
+                fprintf(stderr, "ERROR: invalid --max-input-scale-delta\n");
+                return 2;
+            }
+        }
+        else if (a == "--input-scales-out" && i + 1 < argc) { opts.input_scales_out_path = argv[++i]; opts.polish_input_scales = true; }
         else if (a == "--skip-ssm") opts.skip_ssm_layers = true;
         else if (a == "--no-gdn-grad") opts.enable_gdn_grad = false;
         else if (a == "--no-strict-tape") opts.strict_tape = false;
@@ -269,7 +287,7 @@ int main(int argc, char ** argv) {
 
     const auto sum = amp::amp_run_kl_polish(opts);
     printf("[llama-kl-polish] ok=%d applied=%d val_loss=%.6f->%.6f val_kl=%.6f->%.6f trim1=%.6f->%.6f "
-           "flip90=%.3f%%->%.3f%% red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) elapsed=%.1fs\n",
+           "flip90=%.3f%%->%.3f%% red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) in_scales=%u/%u/%u elapsed=%.1fs\n",
            sum.ok ? 1 : 0, sum.applied ? 1 : 0,
            sum.val_loss_before, sum.val_loss_after,
            sum.val_kl_before, sum.val_kl_after,
@@ -278,6 +296,7 @@ int main(int argc, char ** argv) {
            sum.kl_reduction_pct,
            sum.n_norms_patched, sum.n_norms_captured, sum.n_norms_requested,
            sum.n_tensors_scaled, sum.n_scales_captured, sum.n_scales_requested, sum.n_scales_updated,
+           sum.n_input_scales_captured, sum.n_input_scales_folded, sum.n_input_scales_exported,
            sum.elapsed_sec);
     if (!sum.ok) {
         fprintf(stderr, "ERROR: %s\n", sum.error_msg.c_str());

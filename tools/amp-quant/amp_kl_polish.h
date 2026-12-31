@@ -75,6 +75,10 @@ struct AmpKlPolishOptions {
     AmpPolishNormMode norm_mode      = AMP_POLISH_NORM_MULT; // Sign-preserving log coordinates by default
     bool          polish_norms       = true;  // Polish 1D RMSNorm / LayerNorm weights
     bool          polish_row_scales  = true;  // Polish per-row FP16 slab scales inside AITk/AIF25/AI65NL tensors
+    bool          polish_input_scales = false; // Opt-in: optimize input-side log-scales (suh); folds into float weights, exports sidecar for quantized
+    double        lr_input_scales    = 1.5e-3; // Learning rate for opt-in input-side log-scales (suh)
+    double        max_input_scale_delta = 0.25; // Max abs log-scale delta for input-side scales (suh)
+    std::string   input_scales_out_path;      // Optional JSON sidecar path exporting learned input-side scales (suh)
     bool          polish_biases      = false; // Opt-in: polish 1D F32/F16/BF16 bias tensors (flag-OFF, 0 extra bytes)
     std::string   polish_bias_pattern;        // Optional comma-separated substring filter for --polish-biases
     bool          skip_ssm_layers    = false; // Opt-in: freeze recurrent SSM params (ssm_*, attn_qkv, attn_gate, SSM attn_norm)
@@ -135,6 +139,9 @@ struct AmpKlPolishSummary {
     uint32_t    n_scales_captured     = 0;
     uint32_t    n_tensors_scaled      = 0;
     uint32_t    n_scales_updated      = 0;
+    uint32_t    n_input_scales_captured = 0;
+    uint32_t    n_input_scales_folded   = 0;
+    uint32_t    n_input_scales_exported = 0;
     uint32_t    fd_groups              = 0;
     uint32_t    fd_sign_agree          = 0;
     uint32_t    fd_random_agree        = 0;
@@ -192,6 +199,68 @@ void amp_polish_round_tied_row_scales_fp16(
         float alpha,
         float max_delta_clamp,
         std::vector<uint16_t> & d_out_u16);
+
+struct AmpPolishTokenStats;
+
+// Input-side log-scale (suh) state and pure math helpers for linear y = (x * exp(delta_in)) @ W^T.
+struct AmpInputScaleState {
+    std::string        name;
+    int64_t            K         = 0;
+    int64_t            M         = 0;
+    bool               foldable  = false; // true for F32/F16/BF16 weights where column fold is exact (0 extra bytes)
+    std::vector<float> delta;             // [K] log-space multiplier delta_in (s_in = exp(clamp(delta, -max, +max)))
+    std::vector<float> best_delta;        // [K] best validated delta_in
+    std::vector<float> grad;              // [K] accumulated dL/d(delta_in) = sum_t x_scaled[t,c] * g_x[t,c]
+    std::vector<float> m;                 // [K] Adam first moment
+    std::vector<float> v;                 // [K] Adam second moment
+};
+
+// Apply input-side scaling: x_out[t, c] = x[t, c] * exp(clamp(delta_in[c], -max_delta, +max_delta)).
+void amp_polish_apply_input_scale_fwd(
+        const float * x,
+        const float * delta_in,
+        int64_t T,
+        int64_t K,
+        float max_delta,
+        float * x_out);
+
+// Accumulate exact analytical input-scale gradient: grad_delta[c] += sum_t x_scaled[t, c] * g_x[t, c].
+// When cap_mult > 0, applies per-token outlier capping matching row-scale gradient accumulation.
+AmpPolishTokenStats amp_polish_input_scale_grad(
+        const float * x_scaled,
+        const float * g_x,
+        int64_t T,
+        int64_t K,
+        float * grad_delta_out,
+        double cap_mult = 0.0,
+        int n_threads = 1);
+
+// One AdamW step in log-space for input-side scales (suh), clamped to [-max_delta, +max_delta].
+void amp_polish_input_scale_adam_step(
+        AmpInputScaleState & st,
+        double lr,
+        double l2_anchor,
+        float max_delta,
+        int32_t step,
+        double beta1 = 0.9,
+        double beta2 = 0.999,
+        double eps   = 1e-8);
+
+// Exact zero-byte column fold into an FP32 weight matrix W [M, K] row-major:
+// W[r, c] *= exp(clamp(delta_in[c], -max_delta, +max_delta)).
+void amp_polish_fold_input_scales_f32(
+        float * W,
+        int64_t M,
+        int64_t K,
+        const float * delta_in,
+        float max_delta);
+
+// Export learned input-side scales (exp(clamp(best_delta, -max_delta, +max_delta))) as JSON.
+bool amp_polish_save_input_scales_json(
+        const std::string & path,
+        const std::vector<AmpInputScaleState> & states,
+        float max_delta,
+        std::string * err_out = nullptr);
 
 // True full-vocabulary general-domain rollback guard with alpha-blend sweep {1.0, 0.75, 0.5}.
 // `eval_alpha_fn(alpha)` MUST apply FP16-rounded candidate scales/norms and return mean true full-vocab KL (amp_kl_full_vocab).

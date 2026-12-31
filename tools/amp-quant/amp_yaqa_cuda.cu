@@ -4046,7 +4046,10 @@ bool amp_yaqa_cuda_acc_weighted_outer_f64(
     const size_t d2_bytes = (size_t) D * (size_t) D * sizeof(double);
     if (!ent.d_acc || ent.D != D) {
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < d2_bytes + (512ULL << 20)) return false;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < d2_bytes + (512ULL << 20)) {
+            if (!ent.d_acc) s.acc_map.erase(key);
+            return false;
+        }
         if (ent.d_acc) { cudaFree(ent.d_acc); ent.d_acc = nullptr; }
         if (cudaMalloc(&ent.d_acc, d2_bytes) != cudaSuccess ||
             cudaMemset(ent.d_acc, 0, d2_bytes) != cudaSuccess) {
@@ -4135,6 +4138,14 @@ bool amp_yaqa_cuda_acc_weighted_outer_f64(
         }
     }
     return true;
+}
+
+bool amp_yaqa_cuda_acc_has(const void * key) {
+    if (!key) return false;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    auto it = s.acc_map.find(key);
+    return it != s.acc_map.end() && it->second.d_acc != nullptr && it->second.D > 0;
 }
 
 bool amp_yaqa_cuda_acc_finalize_f64(const void * key, double * acc_full_f64, int64_t D, bool add_to_host) {

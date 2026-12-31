@@ -1028,10 +1028,12 @@ static void test(void) {
         assert(tiny.speculative.draft.n_max == 3 && tiny.speculative.draft.n_ubatch == 8);
         assert(tiny.speculative.n_rs_seq_override == 3);
         // 8dense keeps the RAM + disk prompt cache defaults and turns warm-prefill on; the kill switches still win
-        assert(tiny.warm_prefill && tiny.cache_disk && tiny.cache_ram_mib == COMMON_CACHE_RAM_AUTO && !tiny.cache_ram_explicit);
+        assert(tiny.warm_prefill && tiny.cache_disk && tiny.cache_disk_async && tiny.cache_ram_mib == COMMON_CACHE_RAM_AUTO && !tiny.cache_ram_explicit);
         common_params tiny_off;
-        assert(parse_card({"--preset", "8dense", "--no-warm-prefill", "--cache-ram", "0", "--no-cache-disk"}, tiny_off));
-        assert(!tiny_off.warm_prefill && !tiny_off.cache_disk && tiny_off.cache_ram_mib == 0);
+        assert(parse_card({"--preset", "8dense", "--no-warm-prefill", "--cache-ram", "0", "--no-cache-disk", "--no-cache-disk-async"}, tiny_off));
+        assert(!tiny_off.warm_prefill && !tiny_off.cache_disk && !tiny_off.cache_disk_async && tiny_off.cache_ram_mib == 0);
+        common_params tiny_async_on;
+        assert(parse_card({"--preset", "8dense", "--no-cache-disk-async", "--cache-disk-async"}, tiny_async_on) && tiny_async_on.cache_disk_async);
         common_params tiny_off_first;
         assert(parse_card({"--no-warm-prefill", "8dense"}, tiny_off_first) && !tiny_off_first.warm_prefill);
 #ifndef _WIN32

@@ -6230,7 +6230,57 @@ ggml_tensor * llm_graph_context::build_inp_attn_scale() const {
     return cur;
 }
 
+static bool llama_graph_cal_all_out_enabled() {
+    const char * env = std::getenv("LLAMA_CAL_ALL_OUT");
+    if (!env || !env[0]) {
+        return false;
+    }
+    return std::strcmp(env, "1") == 0 ||
+           std::strcmp(env, "true") == 0 ||
+           std::strcmp(env, "TRUE") == 0 ||
+           std::strcmp(env, "on") == 0 ||
+           std::strcmp(env, "ON") == 0 ||
+           std::strcmp(env, "yes") == 0 ||
+           std::strcmp(env, "YES") == 0;
+}
+
+// Verified null-safe Muse / Qwen / Gemma architectures for skipping identity out_ids gather
+// when n_outputs == n_tokens and pipeline parallelism is inactive.
+// Excludes LLM_ARCH_GEMMA3N (unconditional get_rows) and LLM_ARCH_QWEN35MOE MTP graph (qwen35moe.cpp:718).
+static bool llama_graph_cal_all_out_arch_safe(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_MUSE_GLIMMER:
+        case LLM_ARCH_MUSE_SPARK:
+        case LLM_ARCH_QWEN:
+        case LLM_ARCH_QWEN2:
+        case LLM_ARCH_QWEN2MOE:
+        case LLM_ARCH_QWEN2VL:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN3VL:
+        case LLM_ARCH_QWEN3VLMOE:
+        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN4EXP:
+        case LLM_ARCH_GEMMA:
+        case LLM_ARCH_GEMMA2:
+        case LLM_ARCH_GEMMA3:
+        case LLM_ARCH_GEMMA4:
+        case LLM_ARCH_GEMMA4_ASSISTANT:
+            return true;
+        default:
+            return false;
+    }
+}
+
 ggml_tensor * llm_graph_context::build_inp_out_ids() const {
+    // Opt-in cal_all_out graph hook for Muse / Qwen / Gemma: skip the identity out_ids gather
+    // when every token is an output and pipeline parallelism is off.
+    if (n_outputs == n_tokens && !cparams.pipeline_parallel &&
+        llama_graph_cal_all_out_enabled() && llama_graph_cal_all_out_arch_safe(model.arch)) {
+        return nullptr;
+    }
+
     // note: when all tokens are output, we could skip this optimization to spare the ggml_get_rows() calls,
     //       but this would make the graph topology depend on the number of output tokens, which can interfere with
     //       features that require constant topology such as pipeline parallelism
