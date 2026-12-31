@@ -1579,6 +1579,10 @@ struct common_gguf_info {
     bool                 is_enc_dec          = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                               // general.architecture, empty if unknown
     std::string          family;                                             // architecture whose defaults this file takes (common_arch_family_of_header); == arch for every architecture with a table row
+    // from the tensor shapes of this file (first part of a split one), for common_fit_ctx_floor
+    bool                 has_expert_tensors  = false;                        // *_exps.* weights, which can stay in host memory
+    uint64_t             card_bytes          = 0;                            // all other weights but the input embeddings
+    uint64_t             kv_values           = 0;                            // K + V values per token, over the layers that keep every token
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
@@ -1593,8 +1597,9 @@ size_t common_fit_work_bytes(uint32_t n_ubatch, uint32_t n_users);
 // LLAMA_FIT_KEEP_CTX (0 to 3, see common_init_result): unset = 3, with LLAMA_DEFAULTS=legacy 0
 int common_fit_keep_ctx_mode(const char * env, bool defaults_legacy);
 // [FIT-ORDER] the context below which the fit moves the cache or layers instead (all users together, a multiple of 256 a user): 32,768 tokens
-// or what the model was trained for; the small-card floor for the models that have one. gpu_total_mib: the smallest GPU in use, 0 = unknown
-uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots);
+// or what the model was trained for; the small-card floor where the experts can give way: the model has experts, and what stays on the card
+// (the other weights and that many tokens of KV cache, 4/4 or F16) leaves 2 GiB of the smallest GPU in use free. gpu_total_mib: 0 = unknown
+uint32_t common_fit_ctx_floor(const common_gguf_info & info, bool kv_4bit, size_t gpu_total_mib, uint32_t n_slots);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {
@@ -1669,6 +1674,10 @@ struct common_fit_outcome {
 bool common_fit_outcome_clean(const common_fit_outcome & o, uint32_t n_ctx_asked, int32_t ngl_asked, size_t n_tbo_asked);
 // true: `a` keeps more on the card than `b` under the same rules (or b failed and a did not)
 bool common_fit_outcome_better(const common_fit_outcome & a, const common_fit_outcome & b, uint32_t n_ctx_asked);
+
+// the prompt rows a start without -ub may go up to on a card below the 24 GB class: LLAMA_UB_SMALL_CARD_CEILING (unset or 0 =
+// off, -ub stays as it is), never above the model's own ceiling. 0 = nothing to raise
+int32_t common_ub_small_card_ceiling(size_t gpu_total_mib, int32_t arch_ceiling);
 
 // [FIT-SLOTS] the largest context (a multiple of align from n_min on, in at most five fits) whose KV cache stays on the card. n_had: the
 // context of a fit that lacks over_had > 0 bytes; over(n): bytes the card lacks at n, <= 0: left over, INT64_MAX: no fit. 0 = none

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <string>
 #include <vector>
 
 static int n_fail = 0;
@@ -23,6 +24,54 @@ static void set_env(const char * k, const char * v) {
 #else
     if (v) { setenv(k, v, 1); } else { unsetenv(k); }
 #endif
+}
+
+// one user without -c, experts in host memory without a cache: the context of the card's class, the experts behind the cache
+static void test_cache_ctx() {
+    constexpr size_t G = size_t(1) << 30;
+    struct start { size_t total_mib; uint32_t ctx; size_t host; bool cache_on; uint32_t given; bool fails; bool loses = false; bool most_host = false; };
+    int calls = 0;
+    const auto decide = [&](const start & s, bool on) {
+        common_fit_users_opt opt;
+        opt.ctx_auto  = s.given == 0;
+        opt.cache_ctx = on;
+        std::string note;
+        calls = 0;
+        return common_fit_users_decide(opt, [&](uint32_t c, bool rule) {
+            calls++;
+            common_fit_users_meas m;
+            m.ngl               = rule && s.loses ? 20 : 25;
+            m.resident_majority = s.most_host;
+            m.gpu_total_mib   = s.total_mib;
+            m.n_ctx           = c ? c : s.given ? s.given : s.ctx;
+            m.n_ctx_train     = s.ctx;
+            m.experts_in_host = s.host > 0;
+            m.host_experts    = s.host;
+            m.cache_path      = s.host > 0 && (s.cache_on || rule);
+            m.cache_allowed   = true;
+            m.all_behind      = rule && s.host > 0;
+            m.compute         = G/2;
+            m.margin          = G;
+            m.left            = m.all_behind && !s.fails ? 12*G : G + G/8;
+            return m;
+        }, note);
+    };
+    const start big = { 15950, 1048576, 10*G, false, 0, false };
+    auto got = decide(big, true); // 16 GB
+    CHECK(got.n_ctx == 262144 && got.all_behind && got.cache_path);
+    CHECK(decide(big, false).n_ctx == 1048576);                                                 // switched off
+    CHECK(decide({ 12288, 1048576, 10*G, false, 0,      false }, true).n_ctx == 250112);
+    CHECK(decide({ 15950, 131072,  10*G, false, 0,      false }, true).n_ctx == 131072);        // trained for less
+    CHECK(decide({ 24576, 1048576, 10*G, false, 0,      false }, true).n_ctx == 1048576);       // 24 GB
+    CHECK(decide({ 15950, 1048576, 0,    false, 0,      false }, true).n_ctx == 1048576);       // dense, or all experts on the card
+    CHECK(decide({ 15950, 1048576, 10*G, true,  0,      false }, true).n_ctx == 1048576);       // has its cache already
+    CHECK(decide({ 15950, 1048576, 10*G, false, 524288, false }, true).n_ctx == 524288);        // -c
+    got = decide({ 15950, 1048576, 10*G, false, 0, true }, true);                               // no cache results: the first fit
+    CHECK(got.n_ctx == 1048576 && !got.all_behind);
+    got = decide({ 15950, 1048576, 10*G, false, 0, false, true }, true);                        // a layer would leave the card
+    CHECK(got.n_ctx == 1048576 && got.ngl == 25 && !got.all_behind);
+    got = decide({ 15950, 131072,  10*G, false, 0, false, false, true }, true);                 // short already: one fit
+    CHECK(got.n_ctx == 131072 && !got.all_behind && calls == 1);
 }
 
 int main() {
@@ -631,6 +680,7 @@ int main() {
         CHECK(common_fit_cells_ctx(628992, 204800, 262144, 256, [](uint32_t) { return INT64_MAX; }) == 204800); // no fit at all
         CHECK(asked < 100);
     }
+    test_cache_ctx();
     if (n_fail == 0) {
         printf("test-smallfit: OK\n");
     }

@@ -273,6 +273,8 @@ struct common_fit_moe_placement {
     int64_t kv_grow = 0; // one GPU: bytes a tiered KV cache still grows by after the start
     int64_t left    = 0; // one GPU: bytes free after the start for the cells of that cache (common_fit_cells_lack)
 
+    bool users_resident_majority = false; // several users: most expert layers would be in host memory without a cache
+    bool users_all_host          = false; // and they were all put behind the cache instead
     void log() const;
 };
 struct llama_moe_tensor_info;
@@ -346,6 +348,54 @@ common_fit_moe_pick common_fit_moe_pick_prefix(const std::vector<common_fit_moe_
         const std::function<common_fit_moe_probe_result(const common_fit_moe_try &, size_t)> & probe,
         const std::function<bool(const common_fit_moe_try &, size_t)> & accept);
 common_fit_moe_partial_choice common_fit_moe_partial_cache(uint32_t n_host, uint32_t n_layers, bool explicit_auto);
+
+// several users, experts in host memory: the smallest expert cache for which the resident expert layers are given away (and the
+// context lowered). It is the fit's own aim for that cache; a smaller one (777 MiB beside 2M tokens) does not make up for them.
+// Less only where all experts in host memory are smaller than this
+constexpr size_t COMMON_FIT_USERS_CACHE_MIN = size_t(1) << 30;
+
+// what one fit of a start gives (common_fit_users_decide)
+struct common_fit_users_meas {
+    uint32_t n_ctx             = 0;     // in all
+    uint32_t n_users           = 1;
+    int32_t  ngl               = 0;     // layers on the card
+    bool     cpu_unsupported   = false; // layers on the CPU hold weights it cannot run
+    bool     experts_in_host   = false; // one card
+    bool     cache_path        = false; // the automatic expert cache will be sized for this placement
+    bool     cache_allowed     = false; // the user did not switch that cache off or size it
+    bool     resident_majority = false; // common_fit_users_cache_over_resident: most expert layers in host memory, no cache
+    bool     all_behind        = false; // that placement replaced: all experts in host memory behind the cache
+    bool     kv_on_card        = true;
+    bool     floor_holds       = false; // common_fit_ctx_floor gives this file the small-card floor
+    size_t   gpu_total_mib     = 0;
+    uint32_t n_ubatch          = 512;
+    uint32_t floor             = 0;     // common_fit_users_ctx_floor
+    int64_t  left              = 0;     // free memory less weights on the card, KV, context and compute buffer
+    size_t   margin            = 0;
+    size_t   compute           = 0;
+    size_t   drafter           = 0;
+    size_t   host_experts      = 0;
+    uint32_t n_ctx_train       = 0;
+};
+struct common_fit_users_opt {
+    bool     ctx_auto    = true;  // no -c (or a preset's ceiling)
+    bool     reducible   = true;  // no preset ceiling, --fit-ctx not UINT32_MAX
+    bool     cache_first = false; // LLAMA_FIT_USERS_CACHE_FIRST=1
+    uint32_t n_ctx_min   = 4096;
+    bool     cache_ctx   = false; // card below 23,552 MiB: the context gives way (one user), or the resident layers (several), for the expert cache
+};
+// the expert cache that results from a placement with all experts behind it
+size_t common_fit_users_cache_bytes(const common_fit_users_meas & m);
+// runs fit(ctx_try (0 = as asked), rule = put all experts behind the cache) until the start is decided; the last call is the
+// one that stands. Throws to refuse, only if no fit stayed within the card. refusal_note: the advice while a retry runs
+common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
+        const std::function<common_fit_users_meas(uint32_t ctx_try, bool rule)> & fit, std::string & refusal_note);
+// the message with which a start is not loaded after its fits, or nullptr. Never for one user
+const char * common_fit_load_refusal(bool fit_ok, uint32_t n_users, const std::vector<std::string> & errors);
+
+// no context given: true if a partial placement with more than half of the expert layers in host memory (which runs without
+// the expert cache) may give way to all of them in host memory behind the cache
+bool common_fit_users_cache_over_resident(bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers);
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
 //   - returns true if the parameters could be successfully modified to fit device memory
 //   - this function is NOT thread safe because it modifies the global llama logger state

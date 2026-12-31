@@ -42,6 +42,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1447,6 +1448,20 @@ bool common_sjkvarn_kv_on_cpu(int32_t n_gpu_layers, uint32_t n_layer) {
     return n_gpu_layers >= 0 && n_layer > 0 && (uint32_t) n_gpu_layers <= n_layer;
 }
 
+int32_t common_ub_small_card_ceiling(size_t gpu_total_mib, int32_t arch_ceiling) {
+    const char * e = getenv("LLAMA_UB_SMALL_CARD_CEILING");
+    if (!e || !e[0] || gpu_total_mib == 0 || gpu_total_mib >= 23552) {
+        return 0;
+    }
+    char * end = nullptr;
+    errno = 0;
+    const long rows = strtol(e, &end, 10);
+    if (errno != 0 || *end != '\0' || rows < 64 || rows > 65536) {
+        return 0;
+    }
+    return std::min((int32_t) rows, arch_ceiling);
+}
+
 // memory of the smallest GPU in use in bytes, 0 = no GPU
 static size_t common_min_gpu_total(const common_params & params, int * n_gpus = nullptr) {
     size_t min_total = 0;
@@ -1494,15 +1509,67 @@ int common_fit_keep_ctx_mode(const char * env, bool defaults_legacy) {
     return defaults_legacy ? 0 : 3;
 }
 
-uint32_t common_fit_ctx_floor(const std::string & arch, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_slots) {
-    uint32_t n = 32768;
-    if (arch == "inkling2" || arch == "inkling2_loop" || arch == "qwen4exp") {
-        // their experts leave the card, never the context: 200K on the 8 GB class, 250K on 10 and 12 GB (classes as in --preset auto)
-        n = gpu_total_mib == 0 || gpu_total_mib >= 15616 ? n : gpu_total_mib < 9472 ? 204800 : 250112;
-    }
+uint32_t common_fit_ctx_floor(const common_gguf_info & info, bool kv_4bit, size_t gpu_total_mib, uint32_t n_slots) {
     const uint32_t step = 256 * std::max<uint32_t>(1, n_slots);
-    n = (n + step - 1) / step * step;
-    return n_ctx_train > 0 && n > n_ctx_train ? std::max<uint32_t>(1, n_ctx_train / step) * step : n;
+    const auto whole = [&](uint32_t n) {
+        n = (n + step - 1) / step * step;
+        return info.n_ctx_train > 0 && n > info.n_ctx_train ? std::max<uint32_t>(1, info.n_ctx_train / step) * step : n;
+    };
+    // 200K on the 8 GB class, 250K on 10 and 12 GB (classes as in --preset auto), only where experts leave the card, never the context.
+    // A dense model would have to move layers to the CPU for it.
+    if (gpu_total_mib > 0 && gpu_total_mib < 15616 && info.n_expert > 0 && info.has_expert_tensors && info.kv_values > 0) {
+        const uint32_t n = whole(gpu_total_mib < 9472 ? 204800 : 250112);
+        // 4/4: 4 bits and about half a bit of scales a value. 2 GiB: the margin and the smallest useful expert cache
+        const uint64_t kv = info.kv_values * n * (kv_4bit ? 9 : 32) / 16;
+        if (info.card_bytes + kv + (uint64_t(2) << 30) <= (uint64_t(gpu_total_mib) << 20)) {
+            return n;
+        }
+    }
+    return whole(32768);
+}
+
+// the shapes common_fit_ctx_floor needs
+static void common_gguf_floor_shape(const gguf_context * ctx, const std::string & arch, common_gguf_info & info) {
+    // layers with a sliding window keep a fixed number of tokens
+    const int64_t   pat_id = gguf_find_key(ctx, (arch + ".attention.sliding_window_pattern").c_str());
+    const int8_t  * window = nullptr;
+    size_t          n_pat  = 0;
+    if (info.n_swa > 0 && pat_id >= 0 && gguf_get_kv_type(ctx, pat_id) == GGUF_TYPE_ARRAY && gguf_get_arr_type(ctx, pat_id) == GGUF_TYPE_BOOL) {
+        window = static_cast<const int8_t *>(gguf_get_arr_data(ctx, pat_id));
+        n_pat  = gguf_get_arr_n(ctx, pat_id);
+    }
+    std::map<int, uint64_t> fused; // attn_qkv by layer
+    std::set<int>           recurrent;
+    for (int64_t i = 0; i < gguf_get_n_tensors(ctx); ++i) {
+        const std::string name = gguf_get_tensor_name(ctx, i);
+        if (name.find("_exps.") != std::string::npos) {
+            info.has_expert_tensors = true;
+            continue;
+        }
+        if (name.rfind("token_embd", 0) == 0 || name.rfind("per_layer_token_embd", 0) == 0) {
+            continue;
+        }
+        info.card_bytes += gguf_get_tensor_size(ctx, i);
+        int layer = -1;
+        char part[32] = {};
+        if (sscanf(name.c_str(), "blk.%d.%31s", &layer, part) != 2 || layer < 0 || ((size_t) layer < n_pat && window[layer])) {
+            continue;
+        }
+        // the width of the K and V projections is what a token takes in the cache. A recurrent layer keeps none: its projections are
+        // not attention ones, even where one of them is named attn_qkv
+        if (strncmp(part, "ssm_", 4) == 0) {
+            recurrent.insert(layer);
+        }
+        const uint64_t width = gguf_get_tensor_ne(ctx, i)[1];
+        if (strcmp(part, "attn_k.weight") == 0 || strcmp(part, "attn_v.weight") == 0) {
+            info.kv_values += width;
+        } else if (strcmp(part, "attn_qkv.weight") == 0) {
+            fused[layer] += width * 2 / 3; // at most
+        }
+    }
+    for (const auto & f : fused) {
+        info.kv_values += recurrent.count(f.first) ? 0 : f.second;
+    }
 }
 
 common_gguf_info common_get_gguf_info(const std::string & fname) {
@@ -1622,6 +1689,7 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
+    common_gguf_floor_shape(gguf_ctx.get(), arch, info);
 
     return info;
 }
@@ -1841,6 +1909,22 @@ static std::vector<size_t> common_fit_detect_targets(const common_params & param
         const size_t n_gpu = std::max<size_t>(1, common_fit_active_gpu_count(params));
         for (size_t & target : targets) {
             target += ec ? 0 : (size_t) (size + n_gpu - 1)/n_gpu;
+        }
+    }
+    // LLAMA_FIT_USERS_MARGIN=1 (off until tested): several users on cards up to 16 GB plan with 700 MiB free in place of 1,024, so that
+    // about 500 stay free under load; with a display the difference to the headless floor comes on top
+    const char * um = std::getenv("LLAMA_FIT_USERS_MARGIN");
+    if (um && std::strcmp(um, "1") == 0 && n_seq_max > 1 && params.fit_params && !params.fit_params_target_explicit &&
+            !params.card_preset_fit_target) {
+        const size_t total = common_min_gpu_total(params);
+        const size_t half  = common_fit_vram_margin_auto(0); // 500 MiB
+        const size_t plan  = (size_t(700) << 20) + (common_fit_vram_margin_auto(vram_floor) - half);
+        if (total > 0 && total <= (size_t(16) << 30) && plan < (size_t(1024) << 20)) {
+            for (size_t i = 0; i < targets.size(); i++) {
+                if (targets[i] == (size_t(1024) << 20)) { // a reserve added on top stays
+                    targets[i] = plan;
+                }
+            }
         }
     }
     return targets;
@@ -4171,10 +4255,17 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 qwen4_stream_post_fit_check = true;
                 qwen4_stream_ceiling        = ceiling;
                 qwen4_stream_batch_24g      = batch_24g;
+            } else if (const int32_t small = common_ub_small_card_ceiling(min_total >> 20, ceiling); small > params.n_ubatch) {
+                // the ladder and the fit's own step down (LLAMA_FIT_UB_STEPDOWN) give the rows back where they do not fit
+                apply_auto_ub_ceiling(small, 0);
             }
         }
+        // say why the rows stay low: nothing else in the log tells it
+        const char * ub_kept = params.n_ubatch > 512 || qwen4_stream_post_fit_check || !ladder_on || params.n_gpu_layers == 0 ? "" :
+            (min_total >> 20) < 23552 ? "; the rows stay low because the card is below 24 GB (LLAMA_UB_SMALL_CARD_CEILING=2048 raises them)" :
+            ub_needs_ctx && !ub_ctx_waived ? "; the rows stay low because this model needs -c for more (or LLAMA_UB_KV_BOUND=1)" : "";
         LOG_INF("%s: dynamic ub ceiling %d (-b %d) for the smallest GPU total %zu MiB (auto: no -ub/-b given; "
-                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20);
+                "24 GB-class >= 23552 MiB -> per-arch table (common/arch-defaults.cpp), LLAMA_UB_CEILING, LLAMA_UBDEFAULT=0 off)%s\n", __func__, params.n_ubatch, params.n_batch, min_total >> 20, ub_kept);
     }
     // an explicit -ub/-b keeps that value: note the automatic ceiling it turned off, where there was one to lose
     params.ub_ceiling_lost = 0;
@@ -4400,17 +4491,21 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     bool force_moe_arena_off = false;
     std::optional<common_fit_probe_scope> probe_scope(std::in_place); // one for all fits of this start, ends before the load
     std::string fub_first_err; // the first fit failed at the auto ub: the [FIT-UB] rungs below retry, else this error stands
+    bool fit_ok = false; // did any fit of this start succeed
+    std::string first_fit_err;
     try {
         common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                 (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                 params.speculative.auto_qwen4_dflash2 ? &dflash2_fit_ok : nullptr,
                 &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr, &no_host_room_ctx);
+        fit_ok = true;
     } catch (const std::exception & e) {
         const bool is_hard_asset_err =
                 std::strstr(e.what(), "missing Qwen4 N-gram table") != nullptr;
         if (fd_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
             // the drafter may be what does not fit: the ladder below retries without it
             LOG_WRN("%s: %s\n", __func__, e.what());
+            first_fit_err = e.what();
         } else if (fub_on && !params.speculative.auto_qwen4_dflash2 && !is_hard_asset_err) {
             // e.g. -ngl 99 locks the layers and the auto ub does not fit: the [FIT-UB] rungs below retry at smaller ub
             LOG_WRN("%s: %s (trying a smaller auto ubatch)\n", __func__, e.what());
@@ -4450,6 +4545,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                     nullptr, &force_moe_arena_off, save_pre_fit ? &fd_first : nullptr, &no_host_room_ctx);
+            fit_ok = true;
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return;
@@ -4484,6 +4580,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                     nullptr, &force_moe_arena_off, &o, &no_host_room_ctx);
+            fit_ok = true;
         } catch (const std::exception & e) {
             LOG_WRN("%s: [FIT-UB] rung -ub %d failed: %s\n", __func__, cand_ub, e.what());
             o = {};
@@ -4716,6 +4813,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                         (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr,
                         nullptr, &force_moe_arena_off, &o, &no_host_room_ctx);
+                fit_ok = true;
             } catch (const std::exception & e) {
                 LOG_WRN("%s: %s\n", __func__, e.what());
                 o = {};
@@ -4804,6 +4902,7 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         try {
             common_fit_apply(params, mparams, cparams, &verify_compact_fit_safe,
                     (rs_copy_want > 0 || ink_ub_check) ? &fit_headroom : nullptr, nullptr, &force_moe_arena_off, o);
+            fit_ok = true;
         } catch (const std::exception & e) {
             LOG_ERR("%s: %s\n", __func__, e.what());
             return false;
@@ -4861,7 +4960,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     bool sj_on_gpu = common_get_env("LLAMA_SJKV_ON_GPU") == "1" && common_gpu_count(params) == 1;
     if (keep_all == 3 && params.sj_kvarn_default && common_gpu_count(params) == 1) {
         const auto     info  = common_get_gguf_info(params.model.path);
-        const uint32_t floor = ctx_asked ? 0 : common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, std::max<uint32_t>(1, cparams.n_seq_max));
+        const uint32_t floor = ctx_asked ? 0 : common_fit_ctx_floor(info,
+                params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4, common_min_gpu_total(params) >> 20, cparams.n_seq_max);
         if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && (ctx_asked || cparams.n_ctx < floor)) {
             const common_params settled = params;
             const uint32_t      ctx_was = cparams.n_ctx;
@@ -4912,7 +5012,9 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     if (keep_mode > 0 && !sj_on_gpu) {
         const auto     info    = common_get_gguf_info(params.model.path);
         const uint32_t n_slots = std::max<uint32_t>(1, cparams.n_seq_max);
-        const uint32_t floor   = common_fit_ctx_floor(info.arch, common_min_gpu_total(params) >> 20, info.n_ctx_train, n_slots);
+        // this step fits with f16_cache: a cache that is SJ-KVaRN by default only becomes F16
+        const bool     kv_4bit = !params.sj_kvarn_default && params.sj_kvarn_bits_k == 4 && params.sj_kvarn_bits_v == 4;
+        const uint32_t floor   = common_fit_ctx_floor(info, kv_4bit, common_min_gpu_total(params) >> 20, n_slots);
         if (common_sjkvarn_kv_on_cpu(mparams.n_gpu_layers, info.n_layer) && cparams.n_ctx < floor) {
             const common_params settled = params;
             const uint32_t      ctx_was = cparams.n_ctx;
@@ -5011,6 +5113,16 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             COM_INF("MoE cache: mode=%s budget=%zu MiB/device%s; use -lv 4 for resolved backend state, actual pools, and statistics\n", mode, params.moe_cache.budget_mib, placement);
         } else {
             COM_INF("MoE cache: mode=%s budget=free-minus-reserve%s; use -lv 4 for resolved backend state, actual pools, and statistics\n", mode, placement);
+        }
+    }
+
+    // several users: no fit succeeded and one found no place for weights the CPU cannot run, or no room for the users: loading
+    // would only run out of memory (some ATX weight types have a GPU kernel only, so their layers cannot leave the card)
+    if (params.fit_params) {
+        const std::vector<std::string> errors = { first_fit_err, fub_first_err, std::string(common_fit_last_error()) };
+        if (const char * why = common_fit_load_refusal(fit_ok, cparams.n_seq_max, errors)) {
+            LOG_ERR("%s: %s\n", __func__, why);
+            return;
         }
     }
 

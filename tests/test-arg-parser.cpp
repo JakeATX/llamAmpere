@@ -115,6 +115,238 @@ static void test_glim_presets() {
 }
 
 // the SJ-KVaRN default: which GGUF shapes it takes (common_sjkvarn_unfit_reason)
+// several users with experts in host memory: the decision the fit really runs, over made-up mixture models
+struct test_users_model {
+    size_t   dense_mib;  // weights on the card
+    size_t   layer_mib;  // routed experts of one layer
+    uint32_t n_layers;   // layers with experts
+    size_t   cell_bytes; // KV of one token
+    size_t   comp_mib;   // compute buffer: fixed part
+    size_t   comp_bytes; // and per token
+    uint32_t n_train;
+};
+
+struct test_users_start {
+    test_users_model mdl;
+    size_t   total_mib;
+    uint32_t users;
+    uint32_t given;       // -c, 0 = none
+    int      fail_at;     // this call (1 = first) throws, 0 = none
+    int      calls;
+    bool     rule_asked;
+    bool     switched_off = false; // LLAMA_FIT_CACHE_CTX=0
+};
+
+static common_fit_users_meas test_users_fit(test_users_start & s, uint32_t ctx_try, bool rule) {
+    constexpr size_t MiB = 1024 * 1024;
+    s.calls++;
+    s.rule_asked |= rule;
+    if (s.calls == s.fail_at) {
+        throw std::runtime_error("no fit");
+    }
+    const auto &   d    = s.mdl;
+    const uint32_t step = 256 * s.users;
+    const int64_t  room = int64_t(s.total_mib - 500 - 1024 - d.dense_mib - d.comp_mib) * int64_t(MiB); // other programs, margin
+    uint32_t ctx = ctx_try ? ctx_try : s.given;
+    if (ctx == 0) {
+        ctx = uint32_t(std::min<int64_t>(d.n_train, std::max<int64_t>(0, room) / int64_t(d.cell_bytes + d.comp_bytes))) / step * step;
+    }
+    common_fit_users_meas m;
+    m.n_ctx         = ctx;
+    m.n_users       = s.users;
+    m.gpu_total_mib = s.total_mib;
+    m.floor         = common_fit_users_ctx_floor(s.total_mib, d.n_train, 4096, s.users, true);
+    m.margin        = 1024 * MiB;
+    m.compute       = d.comp_mib * MiB + size_t(ctx) * d.comp_bytes;
+    const int64_t spare = room - int64_t(ctx) * int64_t(d.cell_bytes + d.comp_bytes);
+    uint32_t on_card = uint32_t(std::min<int64_t>(d.n_layers, std::max<int64_t>(0, spare) / int64_t(d.layer_mib * MiB)));
+    const bool majority = (s.users > 1) && common_fit_users_cache_over_resident(s.given == 0, false, d.n_layers - on_card, d.n_layers);
+    m.resident_majority = majority;
+    if (majority && rule) {
+        on_card      = 0;
+        m.all_behind = true;
+    }
+    m.experts_in_host = on_card < d.n_layers;
+    m.cache_path      = on_card == 0;
+    m.cache_allowed   = true;
+    m.host_experts    = size_t(d.n_layers - on_card) * d.layer_mib * MiB;
+    // layers that find no room for their share leave the card
+    m.ngl  = spare >= 0 ? int32_t(d.n_layers) + 1 :
+            std::max<int32_t>(0, int32_t(d.n_layers) + 1 - int32_t(-spare / int64_t(d.layer_mib * MiB / 4)) - 1);
+    m.left = 1024 * int64_t(MiB) + std::max<int64_t>(0, spare - int64_t(on_card) * int64_t(d.layer_mib * MiB));
+    return m;
+}
+
+static common_fit_users_meas test_users_decide(test_users_start & s) {
+    common_fit_users_opt opt;
+    opt.ctx_auto  = s.given == 0;
+    opt.cache_ctx = !s.switched_off && s.users > 1; // one user: test-smallfit
+    s.calls       = 0;
+    std::string note;
+    return common_fit_users_decide(opt, [&](uint32_t c, bool r) { return test_users_fit(s, c, r); }, note);
+}
+
+static void test_fit_users_decision() {
+    constexpr size_t MiB = 1024 * 1024;
+    // two shapes: many thin expert layers; few wide ones with a small KV cache cell
+    const test_users_model a = { 2600, 420, 24, 3000, 200, 3000, 2097152 };
+    const test_users_model b = { 3800, 1100, 12, 1500, 300, 1200, 1048576 };
+    for (const auto & mdl : { a, b }) {
+        for (const size_t gib : { 10, 12, 16, 24 }) {
+            for (const uint32_t users : { 1, 2, 4 }) {
+                test_users_start s = { mdl, gib * 1024, users, 0, 0, 0, false };
+                const auto base = test_users_fit(s, 0, false);
+                const auto got  = test_users_decide(s);
+                // never below today's start, or the floor where today's start is above it
+                assert(got.n_ctx >= std::min(base.n_ctx, base.floor));
+                // all experts given up for the cache only with a cache of the minimum
+                assert(!got.all_behind || common_fit_users_cache_bytes(got) >= std::min<size_t>(COMMON_FIT_USERS_CACHE_MIN, got.host_experts));
+                if (users == 1) { // one user: today's one fit, unchanged
+                    assert(s.calls == 1 && got.n_ctx == base.n_ctx && got.ngl == base.ngl && !got.all_behind);
+                }
+            }
+        }
+    }
+    // D1: 2,097,152 tokens leave less than the minimum: the context gives way to the cache
+    {
+        const test_users_model big = { 2600, 420, 24, 2000, 200, 800, 2097152 };
+        test_users_start s = { big, 12288, 2, 0, 0, 0, false };
+        const auto base = test_users_fit(s, 0, false);
+        assert(base.n_ctx > base.floor && base.resident_majority);
+        const auto got = test_users_decide(s);
+        assert(got.all_behind && got.n_ctx < base.n_ctx && got.n_ctx >= got.floor);
+        assert(common_fit_users_cache_bytes(got) >= COMMON_FIT_USERS_CACHE_MIN);
+    }
+    // D1: no cache of the minimum even at the floor: today's placement and context
+    {
+        const test_users_model tight = { 7000, 900, 24, 1000, 200, 500, 250112 };
+        test_users_start s = { tight, 10240, 2, 0, 0, 0, false };
+        const auto base = test_users_fit(s, 0, false);
+        const auto got  = test_users_decide(s);
+        assert(!got.all_behind && got.n_ctx == base.n_ctx && got.ngl == base.ngl);
+    }
+    // D3: the second attempt fails: the first result, not a refusal
+    for (const size_t gib : { 8, 10, 12, 24 }) {
+        test_users_start s = { a, gib * 1024, 4, 0, 2, 0, false };
+        const auto base = test_users_fit(s, 0, false);
+        s.fail_at = 2;
+        const auto got = test_users_decide(s);
+        assert(got.n_ctx == base.n_ctx && got.ngl == base.ngl && !got.all_behind);
+    }
+    // the rule "all experts behind the cache": not on 24 GiB class cards, not with LLAMA_FIT_CACHE_CTX=0 (legacy)
+    for (const bool off : { false, true }) {
+        const test_users_model big = { 2600, 420, 24, 2000, 200, 800, 2097152 };
+        test_users_start s = { big, off ? size_t(12288) : size_t(24576), 2, 0, 0, 0, false };
+        s.switched_off = off;
+        const auto got = test_users_decide(s);
+        assert(!s.rule_asked && !got.all_behind);
+    }
+    // D2: a small card keeps the floor where the file's shapes give the small-card floor, also when layers leave; else, and on a
+    // 24 GiB card, it goes back
+    for (const auto & [total, holds] : { std::make_pair(10240, true), std::make_pair(10240, false), std::make_pair(24576, true) }) {
+        std::string note;
+        common_fit_users_opt opt;
+        const auto got = common_fit_users_decide(opt, [&](uint32_t c, bool) {
+            common_fit_users_meas m;
+            m.n_users = 4;
+            m.n_ctx = c ? c : 16384;
+            m.floor = 250880;
+            m.gpu_total_mib = total;
+            m.floor_holds = holds;
+            m.experts_in_host = m.cache_path = m.cache_allowed = true;
+            m.ngl = c ? 20 : 25;
+            m.left = 4096 * int64_t(MiB);
+            m.margin = 1024 * MiB;
+            m.host_experts = 8192 * MiB;
+            return m;
+        }, note);
+        assert(got.n_ctx == (total < 15616 && holds ? 250880u : 16384u));
+    }
+    // D4: -c given: one fit, never the rule, for one user as for several
+    for (const uint32_t users : { 1, 4 }) {
+        test_users_start s = { a, 12288, users, 8192, 0, 0, false };
+        const auto base = test_users_fit(s, 0, false);
+        s.rule_asked = false;
+        const auto got = test_users_decide(s);
+        assert(s.calls == 1 && !s.rule_asked && got.n_ctx == base.n_ctx && got.ngl == base.ngl);
+    }
+    // D4: the load after the fits: one user is never refused, as before
+    const std::vector<std::string> errors = { "x holds weights the CPU cannot run", "", "4 users do not fit at 250880 tokens in all" };
+    assert(common_fit_load_refusal(false, 1, errors) == nullptr);
+    assert(common_fit_load_refusal(true, 4, errors) == nullptr);
+    assert(common_fit_load_refusal(false, 4, errors) != nullptr);
+}
+
+// The fixed small-card contexts go by the shape of a file (experts, K and V widths, window pattern), never by its architecture name
+static common_gguf_info test_floor_shape(const std::string & arch, uint32_t n_expert, uint32_t n_layer, uint32_t kv_width, int64_t other_mib) {
+    const std::string path = (std::filesystem::temp_directory_path() / ("floor-" + std::to_string(std::random_device{}()) + ".gguf")).string();
+    ggml_init_params ip = { 1024*1024, nullptr, /*no_alloc=*/ true };
+    ggml_context * meta = ggml_init(ip);
+    gguf_context * ctx  = gguf_init_empty();
+    gguf_set_val_str(ctx, "general.architecture", arch.c_str());
+    gguf_set_val_u32(ctx, (arch + ".context_length").c_str(), 1048576);
+    gguf_set_val_u32(ctx, (arch + ".block_count").c_str(), n_layer);
+    gguf_set_val_u32(ctx, (arch + ".attention.sliding_window").c_str(), 1024);
+    const bool window[6] = { true, true, true, true, true, false };
+    std::vector<int8_t> pattern;
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        pattern.push_back(window[i % 6]);
+    }
+    gguf_set_arr_data(ctx, (arch + ".attention.sliding_window_pattern").c_str(), GGUF_TYPE_BOOL, pattern.data(), pattern.size());
+    if (n_expert > 0) {
+        gguf_set_val_u32(ctx, (arch + ".expert_count").c_str(), n_expert);
+    }
+    const auto add = [&](const std::string & name, int64_t ne0, int64_t ne1) {
+        ggml_tensor * t = ggml_new_tensor_2d(meta, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(ctx, t);
+    };
+    for (uint32_t i = 0; i < n_layer; ++i) {
+        const std::string blk = "blk." + std::to_string(i) + ".";
+        add(blk + "attn_k.weight", 2048, kv_width);
+        add(blk + "attn_v.weight", 2048, kv_width);
+        add(blk + (n_expert > 0 ? "ffn_up_exps.weight" : "ffn_up.weight"), 2048, 4096);
+    }
+    // a recurrent layer: fused projections that keep nothing per token
+    add("blk." + std::to_string(n_layer) + ".attn_qkv.weight", 2048, 8192);
+    add("blk." + std::to_string(n_layer) + ".ssm_conv1d.weight", 4, 4);
+    add("output.weight", 2048, other_mib * 128); // 2048 floats x 128 rows = 1 MiB
+    assert(gguf_write_to_file(ctx, path.c_str(), true));
+    gguf_free(ctx);
+    ggml_free(meta);
+    const common_gguf_info info = common_get_gguf_info(path);
+    std::filesystem::remove(path);
+    return info;
+}
+
+static void test_fit_ctx_floor() {
+    const common_gguf_info listed = test_floor_shape("inkling2",   128, 24, 1024, 512);
+    const common_gguf_info unseen = test_floor_shape("newmoe2027", 128, 24, 1024, 512);
+    assert(unseen.has_expert_tensors && unseen.kv_values == 4 * 2048 && unseen.card_bytes == listed.card_bytes);
+    for (const common_gguf_info & m : { listed, unseen }) {
+        assert(common_fit_ctx_floor(m, true, 8192,  1) == 204800);
+        assert(common_fit_ctx_floor(m, true, 10240, 4) >= 250000);
+        assert(common_fit_ctx_floor(m, true, 12288, 1) >= 250000);
+        assert(common_fit_ctx_floor(m, true, 16384, 1) == 32768);
+        assert(common_fit_ctx_floor(m, true, 24576, 1) == 32768);
+        assert(common_fit_ctx_floor(m, true, 0,     1) == 32768);  // no GPU found
+    }
+    // dense: layers would have to leave the card
+    assert(common_fit_ctx_floor(test_floor_shape("newdense", 0, 24, 1024, 512), true, 8192, 1) == 32768);
+    // experts, but the other weights or the cache do not fit beside the long context
+    assert(common_fit_ctx_floor(test_floor_shape("newmoe2027", 128, 24, 1024, 6144), true, 8192, 1) == 32768);
+    const common_gguf_info wide = test_floor_shape("newmoe2027", 128, 48, 8192, 512);
+    assert(common_fit_ctx_floor(wide, true, 12288, 1) == 32768);
+    // an F16 cache is over three times the size
+    assert(common_fit_ctx_floor(test_floor_shape("newmoe2027", 128, 48, 1024, 2048), false, 8192, 1) == 32768);
+    common_gguf_info small = unseen;
+    small.n_ctx_train = 8192;
+    assert(common_fit_ctx_floor(small, true, 8192, 1) == 8192);    // trained for less
+    small.n_ctx_train = 131072;
+    assert(common_fit_ctx_floor(small, true, 8192, 1) == 131072);
+    assert(common_fit_ctx_floor(common_gguf_info{}, true, 8192, 3) == 33024); // a multiple of 256 a user, never below
+}
+
 static void test_sjkvarn_unfit() {
     const std::string path = (std::filesystem::temp_directory_path() / ("sjfit-" + std::to_string(std::random_device{}()) + ".gguf")).string();
     const auto reason = [&](const std::string & arch, uint32_t k, uint32_t n_kv, const std::vector<std::pair<std::string, uint32_t>> & extra) {
@@ -164,6 +396,20 @@ static void test_sjkvarn_unfit() {
     assert(common_fit_users_ctx_floor(10240, 1048576, 4096, 4, false) >= 250000);
     assert(common_fit_users_ctx_floor(10240, 131072,  4096, 2, true)  == 131072);
     assert(common_fit_users_ctx_floor(10240, 1048576, 32768, 2, false) == 65536);
+    for (size_t gib : { 10, 12 }) {
+        // several users on a small card: a total that holds a real prompt for each of them
+        assert(common_fit_users_ctx_floor(gib*1024, 1048576, 4096, 2, false) / 2 >= 100000);
+        assert(common_fit_users_ctx_floor(gib*1024, 1048576, 4096, 4, false) / 4 >= 50000);
+    }
+    // experts mostly in host memory and several users: the expert cache over all of them, not a few layers without it
+    for (uint32_t users : { 2, 4 }) {
+        assert( common_fit_users_cache_over_resident(true,  false, 23, 24)); // 12 GiB, 2 users: one layer was resident
+        assert(!common_fit_users_cache_over_resident(true,  false, 24, 24)); // already all behind the cache
+        assert(!common_fit_users_cache_over_resident(true,  false,  3, 40)); // most layers on the card: as before
+        assert(!common_fit_users_cache_over_resident(true,  false, 12, 24));
+        assert(!common_fit_users_cache_over_resident(false, false, 23, 24)); // context given by hand
+        assert(!common_fit_users_cache_over_resident(true,  true,  23, 24)); // --n-cpu-moe auto
+    }
     // a fit that only answers a question puts the expert cache's limit back
     llama_moe_cache_set_auto_keep_free(123);
     {
@@ -172,14 +418,7 @@ static void test_sjkvarn_unfit() {
     }
     assert(llama_moe_cache_get_auto_keep_free() == 123);
     llama_moe_cache_set_auto_keep_free(0);
-    assert(common_fit_ctx_floor("qwen2",    8192,  131072,  1) == 32768);
-    assert(common_fit_ctx_floor("qwen2",    8192,  8192,    1) == 8192);   // trained for less
-    assert(common_fit_ctx_floor("qwen2",    8192,  131072,  3) == 33024);  // a multiple of 256 a user, never below
-    assert(common_fit_ctx_floor("inkling2", 8192,  1048576, 1) == 204800); // the small-card floors
-    assert(common_fit_ctx_floor("qwen4exp", 10240, 1048576, 4) >= 250000);
-    assert(common_fit_ctx_floor("qwen4exp", 12288, 1048576, 1) >= 250000);
-    assert(common_fit_ctx_floor("qwen4exp", 24576, 1048576, 1) == 32768);
-    assert(common_fit_ctx_floor("qwen4exp", 0,     1048576, 1) == 32768);  // no GPU found
+    test_fit_ctx_floor();
 }
 
 #ifdef __linux__
@@ -585,6 +824,22 @@ static void test_small_dense_preset(void) {
     assert(pick(write_tensors("embd.gguf", true), 9871) == "10dense");
     assert(pick(write_tensors("tied.gguf", false), 9871).empty());
     std::filesystem::remove_all(dir);
+}
+
+static void test_small_card_ub(void) {
+    printf("test-arg-parser: LLAMA_UB_SMALL_CARD_CEILING\n\n");
+    unsetenv("LLAMA_UB_SMALL_CARD_CEILING");
+    assert(common_ub_small_card_ceiling(16384, 4096) == 0); // off by default
+    for (const char * bad : {"", "0", "32", "-5", "2048x", "99999999"}) {
+        setenv("LLAMA_UB_SMALL_CARD_CEILING", bad, true);
+        assert(common_ub_small_card_ceiling(16384, 4096) == 0);
+    }
+    setenv("LLAMA_UB_SMALL_CARD_CEILING", "2048", true);
+    assert(common_ub_small_card_ceiling(16384, 4096) == 2048);
+    assert(common_ub_small_card_ceiling(8192, 1024) == 1024); // the model's own ceiling holds
+    assert(common_ub_small_card_ceiling(24126, 4096) == 0);   // the 24 GB class has its table
+    assert(common_ub_small_card_ceiling(0, 4096) == 0);       // no card
+    unsetenv("LLAMA_UB_SMALL_CARD_CEILING");
 }
 
 static void test_small_moe_preset(void) {
@@ -4456,6 +4711,7 @@ static void test(void) {
     test_preset_auto_config();
     test_qwen36_drafter_default();
     test_small_dense_preset();
+    test_small_card_ub();
     test_small_moe_preset();
 #endif
 
@@ -4467,6 +4723,7 @@ static void test(void) {
 int main(void) {
     try {
         test_sjkvarn_unfit();
+    test_fit_users_decision();
         test_sjkvarn_lost_by();
         test_glim_presets();
         test();
