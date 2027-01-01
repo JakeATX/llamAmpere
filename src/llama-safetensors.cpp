@@ -396,7 +396,15 @@ static std::vector<int64_t> standard_projection_shape(
         const llama_safetensors_json & root, const std::string & module) {
     const auto & config = root.contains("text_config") ? root.at("text_config") : root;
     const uint64_t hidden = config.value("hidden_size", uint64_t(0));
-    const uint64_t intermediate = config.value("intermediate_size", uint64_t(0));
+    uint64_t intermediate = config.value("intermediate_size", uint64_t(0));
+    if (const auto sizes = config.find("layer_intermediate_sizes"); sizes != config.end() && sizes->is_array()) {
+        // narrowed models: one feed-forward size per layer
+        const size_t at = module.find("layers.");
+        const size_t il = at == std::string::npos ? sizes->size() : std::strtoul(module.c_str() + at + 7, nullptr, 10);
+        if (il < sizes->size()) {
+            intermediate = sizes->at(il).get<uint64_t>();
+        }
+    }
     const uint64_t heads = config.value("num_attention_heads", uint64_t(0));
     const uint64_t kv_heads = config.value("num_key_value_heads", uint64_t(0));
     const uint64_t head_dim = config.value("head_dim", heads == 0 ? uint64_t(0) : hidden / heads);

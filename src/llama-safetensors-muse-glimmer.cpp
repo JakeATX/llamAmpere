@@ -104,7 +104,16 @@ gguf_context * llama_safetensors_muse_glimmer_importer::build_metadata() const {
     u32("block_count",             "num_hidden_layers");
     u32("context_length",          "max_position_embeddings");
     u32("embedding_length",        "hidden_size");
-    u32("feed_forward_length",     "intermediate_size");
+    if (text_.contains("layer_intermediate_sizes") && !text_.at("layer_intermediate_sizes").is_null()) {
+        // narrowed models: one feed-forward size per layer
+        const auto sizes = text_.at("layer_intermediate_sizes").get<std::vector<uint32_t>>();
+        if (sizes.size() != text_.at("num_hidden_layers").get<size_t>()) {
+            throw std::runtime_error("layer_intermediate_sizes needs one entry for each layer");
+        }
+        sink.set_u32_array(p + "feed_forward_length", sizes.data(), sizes.size());
+    } else {
+        u32("feed_forward_length", "intermediate_size");
+    }
     u32("attention.head_count",    "num_attention_heads");
     u32("attention.head_count_kv", "num_key_value_heads");
     u32("attention.key_length",    "head_dim");
