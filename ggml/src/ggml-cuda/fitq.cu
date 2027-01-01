@@ -28,7 +28,7 @@ bool ggml_cuda_fitq_supported(const ggml_tensor * op, const int cc) {
         const ggml_tensor * ids = op->src[2];
         // src[3], src[4]: optional scale tables of other formats
         return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 &&
-            !op->src[3] && !op->src[4] && a->ne[2] <= FITQ_MAX_EXPERTS && ids->ne[0] <= FITQ_MAX_PAIRS;
+            (b->ne[1] == 1 || b->ne[1] == ids->ne[0]) && !op->src[3] && !op->src[4] && a->ne[2] <= FITQ_MAX_EXPERTS && ids->ne[0] <= FITQ_MAX_PAIRS;
     }
     return false;
 }
@@ -59,13 +59,13 @@ static fitq_info fitq_get_info(const ggml_tensor * t, cudaStream_t graph) {
         if (it != fitq_infos.end()) {
             return it->second;
         }
-    } else {
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        CUDA_CHECK(cudaStreamIsCapturing(graph, &status));
-        if (status != cudaStreamCaptureStatusNone) {
-            GGML_ABORT("%s: %s is not in a weight buffer, which a CUDA graph cannot use", __func__, t->name);
-        }
-        CUDA_CHECK(cudaStreamSynchronize(graph));
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(graph, &status));
+    if (status == cudaStreamCaptureStatusNone) {
+        CUDA_CHECK(cudaStreamSynchronize(graph)); // an asynchronous write of the blob may still be on its way
+    } else if (!keep) {
+        GGML_ABORT("%s: %s is not in a weight buffer, which a CUDA graph cannot use", __func__, t->name);
     }
     cudaStream_t st;
     CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -143,6 +143,7 @@ void ggml_cuda_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         n2 = n3 = 1;
     } else if (ggml_is_contiguous(b)) {
         o.n_tok = int(b->ne[1]*n2*n3);
+        o.x_tok = o.K; // nb[1] says nothing if ne[1] is 1, as in a permuted tensor
         n2 = n3 = 1;
     }
     if (o.n_tok == 0) {
