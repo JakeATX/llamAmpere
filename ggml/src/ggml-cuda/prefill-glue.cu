@@ -9,6 +9,7 @@
 #include "ai-prefill-fuse.cuh"
 #include "ai-prefill-fuse-graph.h"
 #include "ai-act-outlier.cuh"
+#include "ai-highprec-act.cuh"
 #include "ggml-backend-impl.h"
 #include "ai4-mm.cuh"
 #include "unary.cuh"
@@ -669,9 +670,9 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             return r;
         }
     }
-    // AI65NL dense prefill (opt-in GGML_CUDA_AI_PREFILL_FUSE=1, disabled when outlier split is active)
+    // AI65NL dense prefill (opt-in GGML_CUDA_AI_PREFILL_FUSE=1, disabled when outlier split or high-prec act is active)
     if (!is_id && src0->type == GGML_TYPE_AI65NL && ggml_cuda_ai_prefill_fuse_on() &&
-            !ggml_cuda_ai_act_outlier_split_on() && M > 0 && M % 16 == 0 && src0->ne[2] == 1 &&
+            !ggml_cuda_ai_act_outlier_split_on() && !ggml_cuda_highprec_act_handles(src0) && M > 0 && M % 16 == 0 && src0->ne[2] == 1 &&
             ggml_is_contiguous(src0) && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
             pf_env_on("GGML_CUDA_AI65NL") && pf_env_on("GGML_CUDA_AI65NL_PREFILL")) {
         const int64_t n_rows = src1->ne[1] * src1->ne[2] * src1->ne[3];

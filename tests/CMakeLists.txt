@@ -1743,6 +1743,12 @@ if (GGML_CUDA)
     target_link_libraries(test-ai-act-opt-gpu PRIVATE ggml)
     target_include_directories(test-ai-act-opt-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
     target_compile_features(test-ai-act-opt-gpu PRIVATE cxx_std_17)
+
+    # GPU parity, quality (KLD/flip_p90), and latency harness for residual-corrected high-precision activations
+    add_executable(test-highprec-act-gpu test-highprec-act-gpu.cpp)
+    target_link_libraries(test-highprec-act-gpu PRIVATE ggml)
+    target_include_directories(test-highprec-act-gpu PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_features(test-highprec-act-gpu PRIVATE cxx_std_17)
 endif()
 
 # [ROUTER_EPILOGUE_FUSE] Pure-CPU structural matcher + float32 parity harness (zero CUDA calls)
