@@ -5172,6 +5172,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     if (!is_mul_mat && !is_mul_mat_id) {
         return false;
     }
+    // FITQ products run alone: no kernel below the fusions reads the format
+    if (ggml_type_is_fitq(ffn_up->src[0]->type) || ggml_type_is_fitq(ffn_gate->src[0]->type)) {
+        return false;
+    }
 
     const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
     const ggml_tensor * ffn_up_bias_src   = has_scale ? ffn_up_scale   : ffn_up;
@@ -5302,6 +5306,10 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    if (ggml_type_is_fitq(src0->type) || (gate_mm != nullptr && ggml_type_is_fitq(gate_mm->src[0]->type))) {
+        return false; // see ggml_cuda_should_fuse_mul_mat
+    }
 
     // Reject incompatible views of planar Q8_0 tensors (and any planar src1/dst/bias) before direct fused MMVQ
     // dispatch so they fall through to ggml_cuda_mul_mat / ggml_cuda_mul_mat_id's incompatible-view abort.
@@ -22909,7 +22917,7 @@ static ggml_cuda_amp_pf ggml_cuda_amp_next_read(const ggml_backend_cuda_context 
     }
     const auto weight = [&](const ggml_tensor * w) {
         return w->buffer != nullptr && ggml_backend_buffer_is_cuda(w->buffer) && ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-            ggml_is_quantized(w->type) && ggml_is_contiguous(w) && w->ne[2] == 1;
+            ggml_is_quantized(w->type) && !ggml_type_is_fitq(w->type) && ggml_is_contiguous(w) && w->ne[2] == 1;
     };
     for (const int end = std::min(lg->n_nodes, j + 24); j < end; ++j) {
         const ggml_tensor * node = lg->nodes[j];
