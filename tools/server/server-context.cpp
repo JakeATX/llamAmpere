@@ -14865,7 +14865,7 @@ private:
 
         // next, batch any pending prompts without exceeding n_batch (short prompts first, LLAMA_SERVER_SHORT_FIRST)
         if ((params_base.cont_batching || batch.size() == 0) && !reply_only_round) {
-            bool add_ok = true;
+            bool add_ok = true; // false means the batch is full, skip remaining slots
             // [REPLYSHARE] did this round read prompt: rows in the batch, or an image evaluated while filling it
             const int32_t reply_rows0 = batch.size();
             auto reply_prompt_pos = [&]() {
@@ -14875,7 +14875,7 @@ private:
                 }
                 return n;
             };
-            const int64_t reply_pos0 = reply_share.on() ? reply_prompt_pos() : 0; // false means the batch is full, skip remaining slots
+            const int64_t reply_pos0 = reply_share.on() ? reply_prompt_pos() : 0;
 
             iterate_prompts(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch || mix_capped() || nano_mu_b1_solo_slot >= 0) {
