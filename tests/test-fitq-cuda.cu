@@ -303,9 +303,9 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     std::vector<float> y(size_t(P)*N);
     CK(cudaMemcpy(y.data(), dy, y.size()*sizeof(float), cudaMemcpyDeviceToHost));
 
-    if (tune.ring < 0 && tune.ahead < 0) { // the kernels before the faster ones: same bits
+    if (tune.ring < 0 && tune.many < 0) { // the kernels before the faster ones: same bits
         fitq_tune old = tune;
-        old.ring = 0;
+        old.ring = old.many = 0;
         std::vector<float> y2(y.size());
         CK(cudaMemset(dy, 0xFF, y.size()*sizeof(float)));
         fitq_mul(o, scratch, n_sm, 0, old);
@@ -599,8 +599,8 @@ static void time_all(const int N, const int K, const char * names) {
             cudaFree(scratch);
         }
         for (const int M : {1, 4, 8, 16, 32, 64, 512}) {
-            std::vector<fitq_tune> tunes(2);
-            tunes[1].ring = 0;
+            std::vector<fitq_tune> tunes(2); // the first line has both levers, the second none: "product" shows the ring, the rest of "all" the sums
+            tunes[1].ring = tunes[1].many = 0;
             if (M <= 8) {
                 for (const int ks : {4, 8, 32}) { fitq_tune t; t.ks = ks; tunes.push_back(t); }
                 fitq_tune t; t.ahead = 0; tunes.push_back(t);

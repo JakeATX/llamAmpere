@@ -126,12 +126,14 @@ static fitq_info fitq_get_info(const ggml_tensor * t, cudaStream_t graph) {
     return r;
 }
 
-// GGML_CUDA_FITQ_RING=0: the product as before, one tile in flight per warp. Changes no value.
+// Ways back, neither changes a value. GGML_CUDA_FITQ_RING=0: one tile in flight per warp in the product. GGML_CUDA_FITQ_MANY=0: the
+// partial sums of the splits are read one after the other.
 static const fitq_tune & fitq_env_tune() {
     static const fitq_tune tune = [] {
         const auto flag = [](const char * name) { const char * v = getenv(name); return v && *v ? atoi(v) : -1; };
         fitq_tune t;
         t.ring = flag("GGML_CUDA_FITQ_RING");
+        t.many = flag("GGML_CUDA_FITQ_MANY");
         return t;
     }();
     return tune;

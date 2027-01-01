@@ -696,6 +696,16 @@ static __global__ void __launch_bounds__(256) fitq_mm_ring_kernel(const fitq_run
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// keeps -use_fast_math from joining or reordering sums; no instruction
+static __device__ __forceinline__ float fitq_opaque(float v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("" : "+f"(v));
+#endif
+    return v;
+}
+
+// MANY: the partial sums of 4 splits and 4 rows are on their way at once, else one after the other. Added in the same order.
+template <bool MANY>
 static __global__ void __launch_bounds__(256) fitq_out_kernel(const fitq_run a) {
     extern __shared__ float sm[];
     const int slot = blockIdx.y, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -723,13 +733,34 @@ static __global__ void __launch_bounds__(256) fitq_out_kernel(const fitq_run a) 
     const bool flip = sign && a.rot_out <= a.ch_out; // else fitq_far_kernel applies the signs
 
     for (int i0 = 128*warp; i0 < len; i0 += 1024) {
-        float v[4];
+        float v[4], sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        if (MANY) {
+            const size_t zstep = size_t(a.n_slots)*a.N;
+            for (int z = 0; z < a.ks; z += 4) {
+                float p[4][4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int i = i0 + lane + 32*j;
+                        p[k][j] = z + k < a.ks && i < len ? part[size_t(z + k)*zstep + i] : 0.0f; // a sum that began at +0 is never -0: + 0 keeps its bits
+                    }
+                }
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        sum[j] = fitq_opaque(sum[j] + p[k][j]);
+                    }
+                }
+            }
+        }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int i = i0 + lane + 32*j;
-            float t = 0.0f;
+            float t = sum[j];
             if (i < len) {
-                for (int z = 0; z < a.ks; ++z) {
+                for (int z = 0; !MANY && z < a.ks; ++z) {
                     t += part[size_t(z)*a.n_slots*a.N + i];
                 }
                 t = (t - centre)*(norm*(f16 ? __half2float(srowh[c0 + i]) : srow[c0 + i]));
@@ -807,6 +838,7 @@ struct fitq_tune { // 0 = automatic
     int nb = 0;    // groups per job
     int ahead = -1; // 0, 1: fitq_mm_kernel without or with look-ahead
     int ring  = -1; // 0: never fitq_mm_ring_kernel
+    int many  = -1; // 0: fitq_out_kernel reads the splits one after the other
 };
 
 static constexpr int FITQ_CHUNK_MAX = 4096; // values of a rotation in shared memory
@@ -995,7 +1027,13 @@ static void fitq_mul(const fitq_op & o, uint8_t * scratch, const int n_sm, cudaS
             fitq_launch_mm<FITQ_BYTES>(a, tune, st);
         }
         if (hook.fn) hook.fn(hook.user, 1);
-        fitq_out_kernel<<<dim3(a.nch_out, a.n_slots), 256, a.rot_out > 128 ? size_t(a.ch_out)*sizeof(float) : 0, st>>>(a);
+        const dim3   out(a.nch_out, a.n_slots);
+        const size_t smem = a.rot_out > 128 ? size_t(a.ch_out)*sizeof(float) : 0;
+        if (tune.many != 0) {
+            fitq_out_kernel<true><<<out, 256, smem, st>>>(a);
+        } else {
+            fitq_out_kernel<false><<<out, 256, smem, st>>>(a);
+        }
         if (a.rot_out > a.ch_out) {
             fitq_launch_far<true>(a, a.rot_out/a.ch_out, st);
         }
