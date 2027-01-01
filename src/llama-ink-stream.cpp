@@ -9,6 +9,7 @@
 #include "ggml-ait5v.h"
 #include "ggml-defaults.h"
 #include "ggml-aitvl.h"
+#include "ggml-cpp.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-nvme.h"
@@ -65,23 +66,44 @@ bool llama_ink_stream::by_structure(const llama_model & model) {
             ink_stream_env("LLAMA_INK_STREAM", 1) == 0 || ink_stream_named_family(model) || model.hparams.n_expert == 0) {
         return false;
     }
+    // the same questions the constructor asks, so that a refusal there is left to allocation failures
+    if (model.devices.size() != 1 || ggml_backend_dev_type(model.devices[0].dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return false;
+    }
+    const ggml_backend_dev_t dev = model.devices[0].dev;
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.events || !props.caps.async) {
+        return false;
+    }
     const int n_trunk = std::min((int) model.layers.size(), (int) model.hparams.n_layer());
     std::vector<llama_ink_admit_layer> layers;
     for (int il = 0; il < n_trunk; ++il) {
         const auto & l = model.layers[il];
         layers.push_back({ l.ffn_gate_up_exps, l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps });
     }
-    const auto is_host = [](const ggml_tensor * t) {
-        if (t->buffer == nullptr || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-                !ggml_backend_buffer_is_host(t->buffer) || ggml_type_is_fitq(t->type)) {
+    const bool no_alloc = model.no_alloc(); // the fit's dry run has no weight data to look at
+    const auto is_host = [no_alloc](const ggml_tensor * t) {
+        if (ggml_type_is_fitq(t->type)) {
             return false;
         }
-        const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
-        return !strstr(bname, "REPACK") && !strstr(bname, "AMX") && !strstr(bname, "KLEIDI");
+        return no_alloc ? t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                ggml_backend_buffer_is_host(t->buffer) : ink_stream_host_weight(t);
     };
-    const int n_gpu = model.devices.size() == 1 &&
-            ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? 1 : (int) model.devices.size() * 2;
-    return llama_ink_admit_refusal(layers, is_host, n_gpu, model.has_moe_bucket_splits) == nullptr;
+    // one MUL_MAT_ID per tensor, shaped as the graph asks for it (the expert cache asks the same per layer)
+    const auto supported = [&](size_t il, size_t role, const ggml_tensor * t) {
+        const ggml_init_params params = { 4*ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return false;
+        }
+        const int64_t n_used = std::max<int64_t>(1, model.hparams.n_expert_used((uint32_t) il));
+        ggml_tensor * w   = ggml_new_tensor_3d(ctx.get(), t->type, t->ne[0], t->ne[1], n_used);
+        ggml_tensor * b   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, t->ne[0], role == 3 ? n_used : 1, 1); // 3: down
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_used, 1);
+        return ggml_backend_dev_supports_op(dev, ggml_mul_mat_id(ctx.get(), w, b, ids));
+    };
+    return llama_ink_admit_refusal(layers, is_host, supported, 1, model.has_moe_bucket_splits) == nullptr;
 }
 
 bool llama_model_moe_stream_by_structure(const llama_model * model) {

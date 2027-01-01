@@ -62,6 +62,7 @@ struct llama_context::b1_warm_job {
 #include "llama-moe-cache-policy.h"
 #include "llama-moe-dual-prefill.h"
 #include "llama-moe-og-exact.h"
+#include "llama-ink-admit.h"
 #include "llama-ink-stream.h"
 #include "llama-ub-step.h"
 #include "llama-smallfit.h"
@@ -3107,7 +3108,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         nano_b1_cap = llama_b1::nano_prefill_eligible(model, cparams) &&
                 (nano_reserve_v2 ? cparams.n_ubatch >= 512 : cparams.n_ubatch > 512);
         // fork (MOESTREAM): a model admitted by tensor structure streams like Qwen4: a GPU cache to lend, or today's start
-        const bool ink_by_struct = llama_ink_stream::by_structure(model);
+        const bool ink_by_struct = llama_ink_admit_owns_prompt(llama_ink_stream::by_structure(model),
+                llama_b1::nano_prefill_eligible(model, cparams));
         ink_rows_cap = (((model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
                         ink_by_struct ||
                         (model.graph_family() == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
@@ -12460,6 +12462,14 @@ bool llama_context::og_checked_eval(ggml_tensor * t, bool ask, void * ud) {
 
 bool llama_context::og_active() const {
     return moe_cache && moe_cache->og_enabled();
+}
+
+bool llama_context::moe_stream_on() const {
+    return ink_stream != nullptr;
+}
+
+bool llama_context_moe_stream_on(const struct llama_context * ctx) {
+    return ctx != nullptr && ctx->moe_stream_on();
 }
 
 bool llama_context_og_active(const struct llama_context * ctx) {

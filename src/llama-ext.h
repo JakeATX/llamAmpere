@@ -683,6 +683,7 @@ LLAMA_API size_t llama_model_host_expert_bytes(const struct llama_model * model)
 
 // fork (MOESTREAM): LLAMA_MOE_STREAM_ANY=1 and the expert tensors let the prompt expert streamer serve this model
 LLAMA_API bool llama_model_moe_stream_by_structure(const struct llama_model * model);
+LLAMA_API bool llama_context_moe_stream_on(const struct llama_context * ctx); // the prompt expert streamer exists
 
 // true (once) if a no-alloc measurement since the last call put a weight on the CPU that no buffer can run
 LLAMA_API bool llama_model_take_cpu_unsupported_measured();

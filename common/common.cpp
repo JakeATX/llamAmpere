@@ -12,6 +12,7 @@
 
 #include "../src/llama-context.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-ink-admit.h"
 
 #include "fit.h"
 #include "log.h"
@@ -6218,17 +6219,39 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     }
 
     // fork (MOESTREAM, LLAMA_MOE_STREAM_ANY=1): a model admitted by tensor structure: the fit above sized the context at
-    // the usual rows; wider prompt rows arm the streamer, which takes only what is free (no room = the usual path)
-    const uint32_t moe_any_ubatch = cparams.n_ubatch;
-    const uint32_t moe_any_batch  = cparams.n_batch;
-    if (params.n_ubatch_auto && cparams.n_ubatch <= 512 && params.n_gpu_layers != 0 && mparams.n_gpu_layers != 0 &&
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && !params.embedding &&
-            llama_model_moe_stream_by_structure(model)) {
-        apply_auto_ub_ceiling(2048, 0);
-        cparams.n_ubatch = std::max<uint32_t>(cparams.n_ubatch, params.n_ubatch);
-        cparams.n_batch  = std::max<uint32_t>(cparams.n_batch, params.n_batch);
-        LOG_INF("%s: experts in host memory: prompt rows up to %d (-b %d) through the streamer "
-                "(LLAMA_MOE_STREAM_ANY=0 = off)\n", __func__, cparams.n_ubatch, cparams.n_batch);
+    // the usual rows; wider prompt rows arm the streamer. No streamer after all = the usual rows again (below).
+    const uint32_t moe_any_ubatch    = cparams.n_ubatch;
+    const uint32_t moe_any_batch     = cparams.n_batch;
+    const auto     moe_any_p_ubatch  = params.n_ubatch;
+    const auto     moe_any_p_batch   = params.n_batch;
+    const auto     moe_any_draft_cap = params.speculative.draft.n_ubatch_auto_cap;
+    const auto     moe_any_flags     = params.card_preset_flags;
+    bool           moe_any_raised    = false;
+    if (llama_model_moe_stream_by_structure(model)) {
+        llama_ink_admit_rows_in in;
+        in.auto_rows     = nano_ub_policy_ok;
+        in.plain_context = params.n_gpu_layers != 0 && mparams.n_gpu_layers != 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                cparams.attention_type != LLAMA_ATTENTION_TYPE_NON_CAUSAL &&
+                (cparams.pooling_type == LLAMA_POOLING_TYPE_NONE || cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) &&
+                !cparams.embeddings && !params.embedding && params.kv_stream_arena_mib == 0;
+        in.cache_on      = cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF && cparams.moe_cache_size != SIZE_MAX &&
+                (cparams.moe_cache_size != 0 || !moe_cache_auto_env || strcmp(moe_cache_auto_env, "0") != 0);
+        in.nano_b1       = llama_model_nano_b1_eligible(model, &cparams);
+        in.rows          = cparams.n_ubatch;
+        in.ceiling_env   = (uint32_t) nano_ub_env();
+        in.ceiling_bad   = nano_ub_env_invalid;
+        in.typed_batch   = params.batch_size_explicit ? (uint32_t) params.n_batch : 0;
+        if (const uint32_t rows = llama_ink_admit_rows(in); rows > 0) {
+            apply_auto_ub_ceiling((int32_t) rows, 0);
+            if (params.batch_size_explicit) {
+                params.n_batch = moe_any_p_batch;
+            }
+            cparams.n_ubatch = std::max<uint32_t>(cparams.n_ubatch, params.n_ubatch);
+            cparams.n_batch  = std::max<uint32_t>(cparams.n_batch, params.n_batch);
+            moe_any_raised   = true;
+            LOG_INF("%s: experts in host memory: prompt rows up to %d (-b %d) through the streamer "
+                    "(LLAMA_MOE_STREAM_ANY=0 = off)\n", __func__, cparams.n_ubatch, cparams.n_batch);
+        }
     }
 
     if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
@@ -6466,11 +6489,21 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         }
     }
 
+    // the context takes this one-shot value; a second try has to see it again
+    const size_t moe_any_keep_free = moe_any_raised ? llama_moe_cache_get_auto_keep_free() : 0;
     llama_context * lctx = llama_init_from_model(model, cparams);
-    if (lctx == NULL && cparams.n_ubatch > moe_any_ubatch && llama_model_moe_stream_by_structure(model)) {
-        COM_WRN("no context at %u prompt rows, trying %u\n", cparams.n_ubatch, moe_any_ubatch);
-        cparams.n_ubatch = params.n_ubatch = moe_any_ubatch;
-        cparams.n_batch  = params.n_batch  = moe_any_batch;
+    if (moe_any_raised && !llama_context_moe_stream_on(lctx)) {
+        COM_WRN("no prompt expert streamer at %u prompt rows, starting at %u\n", cparams.n_ubatch, moe_any_ubatch);
+        if (lctx != NULL) {
+            llama_free(lctx);
+        }
+        cparams.n_ubatch = moe_any_ubatch;
+        cparams.n_batch  = moe_any_batch;
+        params.n_ubatch  = moe_any_p_ubatch;
+        params.n_batch   = moe_any_p_batch;
+        params.speculative.draft.n_ubatch_auto_cap = moe_any_draft_cap;
+        params.card_preset_flags = moe_any_flags;
+        llama_moe_cache_set_auto_keep_free(moe_any_keep_free);
         lctx = llama_init_from_model(model, cparams);
     }
     if (lctx == NULL) {
