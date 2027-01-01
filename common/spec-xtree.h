@@ -42,7 +42,8 @@ void common_spec_xtree_force(bool on);
 bool common_spec_xtree_mu_on();
 int32_t common_spec_xtree_mu_max_users();
 // Uniform per-user verify row budget for multi-user XTREE rounds:
-// default fits the N <= 16 single-pass verify budget (2u -> 8, 3u -> 5, 4u -> 4);
+// 2..4 users fit the N <= 16 budget (2u -> 8, 3u -> 5, 4u -> 4);
+// 5+ users use the M=40 cap when common_spec_mu_fair_on() (5u -> 8, 6u -> 6, 7u -> 5, 8u -> 5);
 // override via LLAMA_SPEC_XTREE_MU_ROWS (4..32, e.g. 8 for 8 rows/user at any user count)
 int32_t common_spec_xtree_mu_rows(int32_t n_users = 2);
 
@@ -314,3 +315,74 @@ void common_spec_xtree_observe_chain(common_spec_xtree_calib & cal, const common
 // was taken or not; the estimate is its reach over its parent's reach.
 void common_spec_xtree_observe_walk(common_spec_xtree_calib & cal, const common_spec_xtree & xt,
         const common_spec_xtree_walk_result & w);
+
+// Multi-user N>=5 fairness & cross-stream best-first speculative tree growth.
+// Default ON; kill switch: LLAMA_SPEC_MU_FAIR=0 (or LLAMA_DEFAULTS=legacy).
+static constexpr float COMMON_SPEC_MU_GROW_TAIL_LAMBDA = 0.04f;
+
+bool    common_spec_mu_fair_on();
+int32_t common_spec_mu_batch_max_m(int32_t n_spec);
+float   common_spec_mu_grow_tail_lambda(int32_t n_spec);
+int32_t common_spec_mu_suffix_cap(int32_t n_spec, int32_t max_verify_m);
+int32_t common_spec_mu_canonical_pad_m(int32_t used, int32_t max_m = 128);
+int32_t common_spec_mu_choose_k_draft(int32_t n_spec, int32_t df_max_m, int32_t max_verify_m);
+
+// Incremental prefix growth cursor over a topologically ordered common_spec_xtree
+// (chain columns 1..L first, then DFS pre-order branches; parent < col always holds).
+//
+// EXACTNESS REQUIREMENT (rejection sampling):
+//   Every worth value passed to grow_together MUST be strictly pre-draw (must NOT
+//   depend on the token drawn at that node or any later node). from_xtree() NEVER
+//   reads xt.reach (which depends on the drawn token's acceptance probability) and
+//   excludes XTREE_PAD rows so padding never steals budget.
+//
+//   For multi-user XTREE rounds, prefer common_spec_mu_allocate_budgets() to compute
+//   exact integer max_rows_override budgets BEFORE calling common_spec_xtree_build().
+struct common_spec_xtree_growth_cursor {
+    common_spec_xtree  xt;
+    std::vector<float> worths;
+    int32_t            used      = 1;
+    int32_t            max_nodes = 1;
+
+    static common_spec_xtree_growth_cursor from_xtree(
+            common_spec_xtree xt,
+            std::vector<float> pre_draw_worths,
+            int32_t max_nodes);
+
+    static common_spec_xtree_growth_cursor from_suffix_linear(
+            llama_token anchor,
+            const std::vector<llama_token> & draft,
+            int32_t max_nodes);
+
+    int32_t used_count() const { return used; }
+    int32_t cap() const { return max_nodes; }
+    bool    peek_marginal(float & out_worth) const;
+    bool    take_next();
+    common_spec_xtree finish();
+};
+
+// Pre-draw budget allocator (recommended exact path):
+// Given each stream's cap (apply common_spec_mu_suffix_cap for suffix streams) and
+// pre-draw per-node marginal worth vectors (index 0 = anchor), allocates exact integer
+// max_rows_override budgets BEFORE drawing any token.
+// NOTE: common_spec_xtree_build currently clamps non-zero max_rows_override to >= 4.
+// For n_spec >= 5 (when common_spec_mu_fair_on()):
+//   Phase 1 fills every stream to min(fair_share, cap) so no cold stream is starved.
+//   Phase 2 distributes surplus greedily by marginal worth, stopping at tail_lambda
+//   once total_used >= n_spec * 4.
+std::vector<int32_t> common_spec_mu_allocate_budgets(
+        const std::vector<std::vector<float>> & pre_draw_worths,
+        const std::vector<int32_t> & caps,
+        int32_t spec_budget,
+        float tail_lambda);
+
+int32_t common_spec_mu_grow_together(
+        std::vector<common_spec_xtree_growth_cursor> & cursors,
+        int32_t spec_budget,
+        float tail_lambda);
+
+int32_t common_spec_mu_fill_bucket_free_slots(
+        std::vector<common_spec_xtree_growth_cursor> & cursors,
+        int32_t spec_budget,
+        int32_t n_plain,
+        int32_t total_used);

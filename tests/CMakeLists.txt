@@ -325,6 +325,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-spec-occdraft.cpp)
     llama_build_and_test(test-spec-tree1seq.cpp)
     llama_build_and_test(test-spec-xtree.cpp)    # XTREE: exact tree speculation law test (pure, no model)
+    llama_build_and_test(test-dflash-mu.cpp)     # DFlash-2 1-wave fill policy + multi-user fairness + 200K truncation exactness
     llama_build_and_test(test-moe-og-exact-policy.cpp LINK llama)
     target_include_directories(test-moe-og-exact-policy PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-moe-og-cpu-avx512.cpp LINK llama)
