@@ -11,6 +11,7 @@
 //
 // Kill switches (respect LLAMA_DEFAULTS=legacy when unset):
 //   GGML_CUDA_HIGHPREC_HEAD_ACT=0|1   (default 1, or 0 under LLAMA_DEFAULTS=legacy)
+//   GGML_CUDA_HIGHPREC_HEAD_MAX_N=N   (default 16; 0 = uncapped; caps head high-prec to decode/verify widths)
 //   GGML_CUDA_HIGHPREC_DENSE_ACT=0|1  (default 0)
 
 #include "common.cuh"
@@ -19,11 +20,13 @@
 
 bool ggml_cuda_highprec_act_head_on();
 bool ggml_cuda_highprec_act_dense_on();
+int64_t ggml_cuda_highprec_act_head_max_n();
 
 // True if `src0` is a dense (ne[2]==1, ne[3]==1) AI8H or AI65NL matrix targeted by
-// the current GGML_CUDA_HIGHPREC_{HEAD,DENSE}_ACT policy. Never matches routed MoE
+// the current GGML_CUDA_HIGHPREC_{HEAD,DENSE}_ACT policy and batch width `n_tok`
+// (n_tok <= 0 ignores the head batch-width cap). Never matches routed MoE
 // (MUL_MAT_ID / ne[2]>1) or <= 5-bit formats.
-bool ggml_cuda_highprec_act_handles(const ggml_tensor * src0);
+bool ggml_cuda_highprec_act_handles(const ggml_tensor * src0, int64_t n_tok = 0);
 
 // Attempts to run dense MUL_MAT (AI8H or AI65NL) via the residual-corrected INT8
 // IMMA path. Returns false if disabled by policy, unsupported CC/shape, or (for AI8H

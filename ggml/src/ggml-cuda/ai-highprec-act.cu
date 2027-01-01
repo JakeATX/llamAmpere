@@ -963,7 +963,23 @@ bool ggml_cuda_highprec_act_dense_on() {
     return on;
 }
 
-bool ggml_cuda_highprec_act_handles(const ggml_tensor * src0) {
+int64_t ggml_cuda_highprec_act_head_max_n() {
+    static const int64_t cap = []() -> int64_t {
+        const char * v = std::getenv("GGML_CUDA_HIGHPREC_HEAD_MAX_N");
+        if (v == nullptr || v[0] == '\0') {
+            return 16;
+        }
+        char * end = nullptr;
+        const long long parsed = std::strtoll(v, &end, 10);
+        if (end == v || parsed < 0) {
+            return 16;
+        }
+        return static_cast<int64_t>(parsed);
+    }();
+    return cap;
+}
+
+bool ggml_cuda_highprec_act_handles(const ggml_tensor * src0, int64_t n_tok) {
     if (src0 == nullptr) {
         return false;
     }
@@ -973,7 +989,17 @@ bool ggml_cuda_highprec_act_handles(const ggml_tensor * src0) {
     if (src0->ne[2] != 1 || src0->ne[3] != 1) {
         return false;
     }
-    return hp_is_head_tensor(src0) ? ggml_cuda_highprec_act_head_on() : ggml_cuda_highprec_act_dense_on();
+    if (hp_is_head_tensor(src0)) {
+        if (!ggml_cuda_highprec_act_head_on()) {
+            return false;
+        }
+        const int64_t cap = ggml_cuda_highprec_act_head_max_n();
+        if (n_tok > 0 && cap > 0 && n_tok > cap) {
+            return false;
+        }
+        return true;
+    }
+    return ggml_cuda_highprec_act_dense_on();
 }
 
 bool ggml_cuda_highprec_act_mul_mat_try(
@@ -982,12 +1008,13 @@ bool ggml_cuda_highprec_act_mul_mat_try(
         const ggml_tensor * src1,
         ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (!ggml_cuda_highprec_act_handles(src0)) {
-        return false;
-    }
     if (src1 == nullptr || dst == nullptr ||
             src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
             !ggml_is_contiguous(src0) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t N64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (!ggml_cuda_highprec_act_handles(src0, N64)) {
         return false;
     }
     if (src1->nb[0] != sizeof(float) ||
@@ -1006,7 +1033,6 @@ bool ggml_cuda_highprec_act_mul_mat_try(
 
     const int64_t K64 = src0->ne[0];
     const int64_t M64 = src0->ne[1];
-    const int64_t N64 = src1->ne[1] * src1->ne[2] * src1->ne[3];
     if (K64 <= 0 || (K64 % 128) != 0 || M64 <= 0 || (M64 % 16) != 0 || N64 <= 0 ||
             K64 > INT32_MAX || M64 > INT32_MAX || N64 > (INT32_MAX / 2)) {
         return false;
@@ -1069,7 +1095,11 @@ bool ggml_cuda_highprec_act_group_try(
     }
     const ggml_tensor * src0_0 = dsts[0]->src[0];
     const ggml_tensor * src1   = dsts[0]->src[1];
-    if (!ggml_cuda_highprec_act_handles(src0_0) || src1 == nullptr || src1->type != GGML_TYPE_F32) {
+    if (src1 == nullptr || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t N64  = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (!ggml_cuda_highprec_act_handles(src0_0, N64)) {
         return false;
     }
     if (src1->nb[0] != sizeof(float) ||
@@ -1084,7 +1114,6 @@ bool ggml_cuda_highprec_act_group_try(
     }
     const bool is_ai8h = (src0_0->type == GGML_TYPE_AI8H);
     const int64_t K64  = src0_0->ne[0];
-    const int64_t N64  = src1->ne[1] * src1->ne[2] * src1->ne[3];
     if (K64 <= 0 || (K64 % 128) != 0 || K64 > INT32_MAX || N64 <= 0 || N64 > (INT32_MAX / 2) ||
             (is_ai8h && N64 == 1)) {
         return false;
@@ -1092,7 +1121,7 @@ bool ggml_cuda_highprec_act_group_try(
     for (int j = 0; j < n; ++j) {
         const ggml_tensor * d = dsts[j];
         const ggml_tensor * w = d ? d->src[0] : nullptr;
-        if (!w || !ggml_cuda_highprec_act_handles(w) || w->type != src0_0->type ||
+        if (!w || !ggml_cuda_highprec_act_handles(w, N64) || w->type != src0_0->type ||
                 d->src[1] != src1 || d->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(w) || !ggml_is_contiguous(d) ||
                 (reinterpret_cast<uintptr_t>(w->data) & 15u) != 0u ||

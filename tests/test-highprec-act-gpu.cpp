@@ -187,6 +187,19 @@ static bool env_head_expected_on() {
     return std::atoi(v) != 0;
 }
 
+static int64_t env_head_max_n() {
+    const char * v = std::getenv("GGML_CUDA_HIGHPREC_HEAD_MAX_N");
+    if (v == nullptr || v[0] == '\0') {
+        return 16;
+    }
+    char * end = nullptr;
+    const long long parsed = std::strtoll(v, &end, 10);
+    if (end == v || parsed < 0) {
+        return 16;
+    }
+    return static_cast<int64_t>(parsed);
+}
+
 static bool env_dense_expected_on() {
     const char * v = std::getenv("GGML_CUDA_HIGHPREC_DENSE_ACT");
     return (v != nullptr && v[0] != '\0') ? (std::atoi(v) != 0) : false;
@@ -279,7 +292,9 @@ static void run_parity_suite(ggml_backend_t cuda) {
         const auto Y_gpu = run_single_mm(cuda, c.type, c.name, W, X, c.M, c.K, c.N, c.non_contig);
         const auto st    = compute_err(Y_gpu, Y_ref);
 
-        const double tol = hp_head ? 1.5e-4 : 2.0e-2;
+        const int64_t head_cap = env_head_max_n();
+        const bool expect_hp = hp_head && (head_cap <= 0 || c.N <= head_cap);
+        const double tol = expect_hp ? 1.5e-4 : 2.0e-2;
         std::printf("  %-6s M=%-3d K=%-4d N=%-3d nc=%d sp=%d | rel_L2=%.7f max_abs=%.7f nonfin=%d\n",
                     c.type == GGML_TYPE_AI8H ? "AI8H" : "AI65NL",
                     c.M, c.K, c.N, c.non_contig ? 1 : 0, c.special, st.rel_l2, st.max_abs, st.non_fin);
@@ -401,6 +416,35 @@ static void run_policy_check(ggml_backend_t cuda) {
         }
     }
 
+    // Head batch-width cap check: N=16 must take highprec when HEAD_ACT=1, N=32 must fall back
+    // to plain INT8 when default cap (16) is active so bulk all-logits never regress.
+    const int64_t head_cap = env_head_max_n();
+    if (want_head && head_cap == 16) {
+        for (ggml_type wtype : { GGML_TYPE_AI8H, GGML_TYPE_AI65NL }) {
+            const char * tname = (wtype == GGML_TYPE_AI8H) ? "AI8H" : "AI65NL";
+            std::vector<uint8_t> W;
+            std::vector<float> W_deq;
+            quantize_matrix(wtype, wf, M, K, W, &W_deq);
+            for (int test_n : { 16, 32 }) {
+                std::vector<float> Xn(static_cast<size_t>(test_n) * K);
+                for (float & v : Xn) v = nd(rng) * 0.5f;
+                const auto Yn_ref = cpu_ref_fp64(W_deq, Xn, M, K, test_n);
+                const auto Yn_gpu = run_single_mm(cuda, wtype, "output.weight", W, Xn, M, K, test_n);
+                const auto en     = compute_err(Yn_gpu, Yn_ref);
+                std::printf("POLICY %-6s head_cap_N=%-2d (cap=%lld) | rel_L2=%.7f\n",
+                            tname, test_n, (long long) head_cap, en.rel_l2);
+                CHECK(en.non_fin == 0, "head_cap %s N=%d non-finite", tname, test_n);
+                if (test_n <= head_cap) {
+                    CHECK(en.rel_l2 <= 1.5e-4, "head_cap %s N=%d expected highprec (<=1.5e-4), got %.7f",
+                          tname, test_n, en.rel_l2);
+                } else {
+                    CHECK(en.rel_l2 >= 1.0e-3, "head_cap %s N=%d expected plain INT8 fallback (>=1.0e-3), got %.7f",
+                          tname, test_n, en.rel_l2);
+                }
+            }
+        }
+    }
+
     // Verify view_src head propagation: a ggml_view_2d of output.weight must inherit head policy
     for (ggml_type wtype : { GGML_TYPE_AI8H, GGML_TYPE_AI65NL }) {
         const char * tname = (wtype == GGML_TYPE_AI8H) ? "AI8H" : "AI65NL";
@@ -515,7 +559,17 @@ static void run_quality_suite(ggml_backend_t cuda) {
         std::vector<float> W_deq;
         quantize_matrix(wtype, wf, V, K, W, &W_deq);
 
-        const auto Y_gpu = run_single_mm(cuda, wtype, "output.weight", W, X, V, K, N);
+        // Run in decode/speculative-verify chunks <= head_max_n (default 16) when capped
+        const int64_t cap = env_head_max_n();
+        const int chunk = (cap > 0 && cap < N) ? static_cast<int>(cap) : N;
+        std::vector<float> Y_gpu(static_cast<size_t>(N) * V);
+        for (int t0 = 0; t0 < N; t0 += chunk) {
+            const int nt = std::min(chunk, N - t0);
+            std::vector<float> Xc(X.begin() + static_cast<size_t>(t0) * K,
+                                  X.begin() + static_cast<size_t>(t0 + nt) * K);
+            const auto Yc = run_single_mm(cuda, wtype, "output.weight", W, Xc, V, K, nt);
+            std::copy(Yc.begin(), Yc.end(), Y_gpu.begin() + static_cast<size_t>(t0) * V);
+        }
         const auto Y_ref = cpu_ref_fp64(W_deq, X, V, K, N);
         const auto err   = compute_err(Y_gpu, Y_ref);
 

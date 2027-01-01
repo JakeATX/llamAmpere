@@ -2626,8 +2626,26 @@ static bool bm_pack_only_init(
         return false;
     }
     int cc_major = 0;
-    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || cc_major < 8) {
+    int cc_minor = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
         return false;
+    }
+    const int cc = cc_major * 100 + cc_minor * 10;
+    if (cc < 800) {
+        return false;
+    }
+    // Blackwell (sm_100+/sm_120+) lacks native 1-bit BMMA hardware and software-emulates
+    // mma.sync.m16n8k256.b1.xor.popc via 8x IMMA.16832.U8.U8; skip Stage-1 BMMA unless forced.
+    if (cc >= 1000) {
+        const char * force_arch = std::getenv("LLAMA_DFLASH_BMMA_FORCE_ARCH");
+        if (force_arch == nullptr || force_arch[0] == '\0' || bm_env_is_false(force_arch)) {
+            static std::atomic<bool> logged_arch_skip{false};
+            if (!logged_arch_skip.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "dflash2-bmma-screen: skipping 1-bit BMMA Stage-1 on sm_%d (emulated); set LLAMA_DFLASH_BMMA_FORCE_ARCH=1 to override\n", cc / 10);
+            }
+            return false;
+        }
     }
 
     const int n_vtiles = (n_vocab + 15) / 16;

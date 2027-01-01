@@ -15833,9 +15833,11 @@ static int ggml_cuda_try_ai_mmv_group(ggml_backend_cuda_context & ctx, ggml_cgra
         return ggml_cuda_ait5v_group_try(ctx, dsts, n) ? n - 1 : 0;
     }
     if (is_ai65nl) {
+        const ggml_tensor * grp_src1 = dsts[0]->src[1];
+        const int64_t grp_ntok = grp_src1 ? (grp_src1->ne[1] * grp_src1->ne[2] * grp_src1->ne[3]) : 0;
         int hp_cnt = 0;
         for (int j = 0; j < n; ++j) {
-            if (ggml_cuda_highprec_act_handles(dsts[j]->src[0])) {
+            if (ggml_cuda_highprec_act_handles(dsts[j]->src[0], grp_ntok)) {
                 ++hp_cnt;
             }
         }
@@ -16355,9 +16357,11 @@ static int ggml_cuda_try_ai8h_group(ggml_backend_cuda_context & ctx, ggml_cgraph
         }
     }
     if (vgroup) {
+        const ggml_tensor * grp_src1 = dsts[0]->src[1];
+        const int64_t grp_ntok = grp_src1 ? (grp_src1->ne[1] * grp_src1->ne[2] * grp_src1->ne[3]) : 0;
         int hp_cnt = 0;
         for (int k = 0; k < n; ++k) {
-            if (ggml_cuda_highprec_act_handles(dsts[k]->src[0])) {
+            if (ggml_cuda_highprec_act_handles(dsts[k]->src[0], grp_ntok)) {
                 ++hp_cnt;
             }
         }

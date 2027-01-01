@@ -779,33 +779,43 @@ static __device__ __forceinline__ uint32_t dfw_cvta_shared_u32(const void * ptr)
 
 static __device__ __forceinline__ void dfw_cp_async_16(void * smem_ptr, const void * gmem_ptr) {
     const uint32_t saddr = dfw_cvta_shared_u32(smem_ptr);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_ptr) : "memory");
 }
 
 static __device__ __forceinline__ void dfw_mbar_init(uint64_t * mbar, uint32_t count) {
     const uint32_t addr = dfw_cvta_shared_u32(mbar);
-    asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(addr), "r"(count));
+    asm volatile("mbarrier.init.shared.b64 [%0], %1;\n" :: "r"(addr), "r"(count) : "memory");
 }
 
 static __device__ __forceinline__ void dfw_mbar_inval(uint64_t * mbar) {
     const uint32_t addr = dfw_cvta_shared_u32(mbar);
-    asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr));
+    asm volatile("mbarrier.inval.shared.b64 [%0];\n" :: "r"(addr) : "memory");
 }
 
 static __device__ __forceinline__ void dfw_mbar_arrive_cp_async(uint64_t * mbar) {
     const uint32_t addr = dfw_cvta_shared_u32(mbar);
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(addr));
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];\n" :: "r"(addr) : "memory");
 }
 
 static __device__ __forceinline__ void dfw_mbar_wait(uint64_t * mbar, uint32_t phase) {
     const uint32_t addr = dfw_cvta_shared_u32(mbar);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile(
+        "{\n"
+        ".reg .pred p;\n"
+        "DFW_WAIT_LOOP_%=:\n"
+        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 p, [%0], %1;\n"
+        "@!p bra DFW_WAIT_LOOP_%=;\n"
+        "}\n" :: "r"(addr), "r"(phase) : "memory");
+#else
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
         "DFW_WAIT_LOOP_%=:\n"
         "mbarrier.test_wait.parity.shared.b64 p, [%0], %1;\n"
         "@!p bra DFW_WAIT_LOOP_%=;\n"
-        "}\n" :: "r"(addr), "r"(phase));
+        "}\n" :: "r"(addr), "r"(phase) : "memory");
+#endif
 }
 #endif
 
