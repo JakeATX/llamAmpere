@@ -1348,6 +1348,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a W
 endif()
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
+llama_build_and_test(test-moe-stream-admit.cpp)   # [INKSTREAM] admit-by-structure decision (pure)
+target_include_directories(test-moe-stream-admit PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-moe-bucket.cpp)
 llama_build_and_test(test-q4fast-v10-moe.cpp)
 llama_build_and_test(test-moe-ai-rows.cpp)   # fork AIPFIX D2: host AI+ slab kernel vs reference

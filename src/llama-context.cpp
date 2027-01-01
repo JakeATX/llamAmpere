@@ -3106,7 +3106,10 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const bool nano_reserve_v2 = llama_moe_reserve::nano_reserve_v2_enabled();
         nano_b1_cap = llama_b1::nano_prefill_eligible(model, cparams) &&
                 (nano_reserve_v2 ? cparams.n_ubatch >= 512 : cparams.n_ubatch > 512);
+        // fork (MOESTREAM): a model admitted by tensor structure streams like Qwen4: a GPU cache to lend, or today's start
+        const bool ink_by_struct = llama_ink_stream::by_structure(model);
         ink_rows_cap = (((model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP) && !cparams.op_offload) ||
+                        ink_by_struct ||
                         (model.graph_family() == LLM_ARCH_QWEN4EXP && llama_moe_cache_host_expert_bytes(model) > 0 && llama_ink_stream::wanted(model))) &&
                 dynamic_ubatch && cparams.n_ubatch > 512 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                 cparams.causal_attn && !cparams.embeddings && !cparams.training;
@@ -3122,7 +3125,8 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
         const bool is_frozen_moe_ship =
                 model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP ||
                 model.graph_family() == LLM_ARCH_QWEN35MOE || model.graph_family() == LLM_ARCH_QWEN4EXP;
-        const bool moe_boot_cap_cand = !ink_rows_cap && !is_frozen_moe_ship && moe_cap_on &&
+        // (MOESTREAM: by structure keeps the generic cap's answer for the case the streamer cannot be made)
+        const bool moe_boot_cap_cand = (!ink_rows_cap || ink_by_struct) && !is_frozen_moe_ship && moe_cap_on &&
                 !(is_nano_arch && nano_floor_off) && !cparams.op_offload &&
                 ubdefault && dynamic_ubatch && cparams.n_ubatch > 512 &&
                 cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.causal_attn &&
@@ -3803,8 +3807,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
             LLAMA_LOG_INFO("%s: [NANO-B1] boot reserve %u rows (prompt ub ceiling %u; full decode MoE cache preserved)\n",
                     __func__, sched_reserve_tokens, cparams.n_ubatch);
         }
+        const uint32_t reserve_before_ink = sched_reserve_tokens;
         ink_rows_cap = ink_rows_cap && !kv_stream_phase_arena.configured &&
-                !(model.graph_family() == LLM_ARCH_QWEN4EXP && moe_cache == nullptr);
+                !((model.graph_family() == LLM_ARCH_QWEN4EXP || ink_by_struct) && moe_cache == nullptr);
         if (ink_rows_cap) {
             if (sched_reserve_tokens == 0) {
                 sched_reserve_tokens = 512;
@@ -3841,6 +3846,11 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 LLAMA_LOG_WARN("%s: [INKSTREAM] prompt expert streamer %s (boot scratch %u rows, prompt ceiling %u)\n", __func__,
                         ink_stream ? "on" : "unavailable", sched_reserve_tokens, cparams.n_ubatch);
             }
+        }
+        // fork (MOESTREAM): no streamer for a model admitted by structure = the start without the flag
+        if (ink_by_struct && !ink_stream && !model.no_alloc()) {
+            ink_rows_cap = false;
+            sched_reserve_tokens = reserve_before_ink;
         }
         ubloan_init(); // fork (UBLOAN): no-op unless LLAMA_UBLOAN=1 created the KV for it
         // fork (SURGE-cache, elastic KV): the KV cache maps its record pages per call; it asks here for VRAM it lacks.
@@ -6699,7 +6709,7 @@ void llama_context::sched_reserve_boot() {
             ink_loan_boot = moe_cache ? moe_cache->size() : 0;
         }
         // no cache stays: end where the constructor ends without one (Qwen4: no prompt streamer, no 512-row cap)
-        if (!moe_cache && model.graph_family() == LLM_ARCH_QWEN4EXP) {
+        if (!moe_cache && (model.graph_family() == LLM_ARCH_QWEN4EXP || llama_ink_stream::by_structure(model))) {
             ink_stream.reset();
             ink_rows_cap = false;
         }

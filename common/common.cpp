@@ -6217,6 +6217,20 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
                 "(LLAMA_SMALL_CARD_MU_STREAM=0 = off)\n", __func__, params.n_parallel, cparams.n_ubatch, cparams.n_batch);
     }
 
+    // fork (MOESTREAM, LLAMA_MOE_STREAM_ANY=1): a model admitted by tensor structure: the fit above sized the context at
+    // the usual rows; wider prompt rows arm the streamer, which takes only what is free (no room = the usual path)
+    const uint32_t moe_any_ubatch = cparams.n_ubatch;
+    const uint32_t moe_any_batch  = cparams.n_batch;
+    if (params.n_ubatch_auto && cparams.n_ubatch <= 512 && params.n_gpu_layers != 0 && mparams.n_gpu_layers != 0 &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings && !params.embedding &&
+            llama_model_moe_stream_by_structure(model)) {
+        apply_auto_ub_ceiling(2048, 0);
+        cparams.n_ubatch = std::max<uint32_t>(cparams.n_ubatch, params.n_ubatch);
+        cparams.n_batch  = std::max<uint32_t>(cparams.n_batch, params.n_batch);
+        LOG_INF("%s: experts in host memory: prompt rows up to %d (-b %d) through the streamer "
+                "(LLAMA_MOE_STREAM_ANY=0 = off)\n", __func__, cparams.n_ubatch, cparams.n_batch);
+    }
+
     if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
             llama_model_host_expert_bytes(model) > 0) {
         // Lifting the dynamic ub ceiling above 1024 only avoids permanent decode MoE cache loss when either
@@ -6453,6 +6467,12 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
     }
 
     llama_context * lctx = llama_init_from_model(model, cparams);
+    if (lctx == NULL && cparams.n_ubatch > moe_any_ubatch && llama_model_moe_stream_by_structure(model)) {
+        COM_WRN("no context at %u prompt rows, trying %u\n", cparams.n_ubatch, moe_any_ubatch);
+        cparams.n_ubatch = params.n_ubatch = moe_any_ubatch;
+        cparams.n_batch  = params.n_batch  = moe_any_batch;
+        lctx = llama_init_from_model(model, cparams);
+    }
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;

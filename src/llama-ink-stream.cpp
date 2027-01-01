@@ -1,10 +1,13 @@
 #include "llama-ink-stream.h"
+#include "llama-ext.h"
+#include "llama-ink-admit.h"
 #include "llama-ink-host.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-aif25v3.h"
 #include "ggml-aif35v3.h"
 #include "ggml-ait5v.h"
+#include "ggml-defaults.h"
 #include "ggml-aitvl.h"
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -44,11 +47,45 @@ static int ink_stream_env(const char * name, int def) {
     return v && *v ? atoi(v) : def;
 }
 
+static bool ink_stream_named_family(const llama_model & model) {
+    return model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP || model.graph_family() == LLM_ARCH_QWEN4EXP;
+}
+
 bool llama_ink_stream::wanted(const llama_model & model) {
     if (ink_stream_env("LLAMA_INK_STREAM", 1) == 0 || model.has_moe_bucket_splits) {
         return false;
     }
-    return model.graph_family() == LLM_ARCH_INKLING2 || model.graph_family() == LLM_ARCH_INKLING2_LOOP || model.graph_family() == LLM_ARCH_QWEN4EXP;
+    return ink_stream_named_family(model) || by_structure(model);
+}
+
+// fork (MOESTREAM, LLAMA_MOE_STREAM_ANY=1): any other MoE model whose experts sit in host memory. The weights must
+// exist (before that the answer is no); the constructor still checks every tensor and a refusal there keeps today's start.
+bool llama_ink_stream::by_structure(const llama_model & model) {
+    if (!llama_ink_admit_enabled(getenv("LLAMA_MOE_STREAM_ANY"), ggml_defaults_legacy()) ||
+            ink_stream_env("LLAMA_INK_STREAM", 1) == 0 || ink_stream_named_family(model) || model.hparams.n_expert == 0) {
+        return false;
+    }
+    const int n_trunk = std::min((int) model.layers.size(), (int) model.hparams.n_layer());
+    std::vector<llama_ink_admit_layer> layers;
+    for (int il = 0; il < n_trunk; ++il) {
+        const auto & l = model.layers[il];
+        layers.push_back({ l.ffn_gate_up_exps, l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps });
+    }
+    const auto is_host = [](const ggml_tensor * t) {
+        if (t->buffer == nullptr || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                !ggml_backend_buffer_is_host(t->buffer) || ggml_type_is_fitq(t->type)) {
+            return false;
+        }
+        const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer));
+        return !strstr(bname, "REPACK") && !strstr(bname, "AMX") && !strstr(bname, "KLEIDI");
+    };
+    const int n_gpu = model.devices.size() == 1 &&
+            ggml_backend_dev_type(model.devices[0].dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? 1 : (int) model.devices.size() * 2;
+    return llama_ink_admit_refusal(layers, is_host, n_gpu, model.has_moe_bucket_splits) == nullptr;
+}
+
+bool llama_model_moe_stream_by_structure(const llama_model * model) {
+    return llama_ink_stream::by_structure(*model);
 }
 
 llama_ink_stream::llama_ink_stream(const llama_model & model, ggml_backend_t backend_gpu) : backend_gpu(backend_gpu) {

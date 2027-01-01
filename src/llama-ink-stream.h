@@ -45,6 +45,8 @@ public:
     bool ok() const { return init_ok; }
     // whether the arch and the weights allow the streamer, without building it (used before the weights exist)
     static bool wanted(const llama_model & model);
+    // fork (MOESTREAM): wanted by tensor structure only (LLAMA_MOE_STREAM_ANY=1), not one of the known families
+    static bool by_structure(const llama_model & model);
 
     bool armed() const { return is_armed; }
     // copy stream, events, staging and workers (made once); false: the streamer cannot run (it stays off)
