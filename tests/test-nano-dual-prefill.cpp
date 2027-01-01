@@ -206,6 +206,15 @@ static void test_config_and_crossover() {
 
     set_env_var("LLAMA_NANO_DUAL_PREFILL_MAX_TOKENS", nullptr);
     set_env_var("LLAMA_NANO_DUAL_PREFILL", nullptr);
+
+    CHECK(llama_moe_dual_prefill::eligible_for_tier(false, false),
+          "dual-prefill must remain eligible when neither RAM tier nor NVMe tier is active");
+    CHECK(!llama_moe_dual_prefill::eligible_for_tier(true, false),
+          "dual-prefill must decline when MOE-RAM-TIER is active");
+    CHECK(!llama_moe_dual_prefill::eligible_for_tier(false, true),
+          "dual-prefill must decline when NVMe tier is enabled");
+    CHECK(!llama_moe_dual_prefill::eligible_for_tier(true, true),
+          "dual-prefill must decline when both RAM tier and NVMe tier are active");
 }
 
 static void test_calibration_and_minimax_solver() {

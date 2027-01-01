@@ -6,7 +6,9 @@
 #include "llama-model.h"
 #include "llama-moe-bucket.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-nvme.h"
 #include "llama-moe-og-cpu-kernels.h"
+#include "llama-moe-ram-tier.h"
 
 #include "ggml-aif25v3.h"
 #include "ggml-alloc.h"
@@ -2937,6 +2939,9 @@ struct llama_moe_dual_prefill::impl {
 
 bool llama_moe_dual_prefill::eligible(const llama_model & model, const llama_cparams & cparams) {
     if (!enabled()) {
+        return false;
+    }
+    if (!eligible_for_tier(llama_moe_ram_tier_global() != nullptr, llama_moe_nvme_enabled())) {
         return false;
     }
     if (!llama_arch_is_nano(model.arch, model.hparams.indexer_n_head)) {

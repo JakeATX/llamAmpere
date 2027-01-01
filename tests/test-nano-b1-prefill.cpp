@@ -70,6 +70,12 @@ int main() {
           "training context must NOT be eligible");
     CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 2),
           "multi-slot (-np > 1) must NOT be eligible");
+    CHECK(!llama_b1::nano_prefill_eligible_raw(
+              true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1, false, true),
+          "tiered host experts (MOE-RAM-TIER / NVMe tier) must NOT be eligible for Nano B1 raw-mmap streaming");
+    CHECK(llama_b1::nano_prefill_eligible_raw(
+              true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1, false, false),
+          "non-tiered host experts must remain eligible for Nano B1");
     set_env_var("LLAMA_DEFAULTS", "legacy");
     CHECK(!elig(true, true, true, true, LLAMA_CONTEXT_TYPE_DEFAULT, true, false, false, 1),
           "LLAMA_DEFAULTS=legacy must make Nano B1 ineligible");
