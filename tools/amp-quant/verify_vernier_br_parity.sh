@@ -43,7 +43,11 @@ run_arm() {
   local t0 t1
   t0=$(date +%s.%N)
   # shellcheck disable=SC2086
-  AMP_AITVL_DEBUG=1 "$QBIN" "${COMMON_ARGS[@]}" $EXTRA_ARGS --vernier-br "$br" --work-dir "$wd" -o "$out_gguf" > "$log" 2>&1
+  local extra_br=()
+  if [ "$br" -gt 16 ]; then
+    extra_br+=( --allow-coarse-vernier-br )
+  fi
+  AMP_AITVL_DEBUG=1 "$QBIN" "${COMMON_ARGS[@]}" "${extra_br[@]}" $EXTRA_ARGS --vernier-br "$br" --work-dir "$wd" -o "$out_gguf" > "$log" 2>&1
   t1=$(date +%s.%N)
   local wall
   wall=$(python3 -c "print(f'{float($t1) - float($t0):.2f}')")

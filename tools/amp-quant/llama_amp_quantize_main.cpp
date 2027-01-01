@@ -1,5 +1,6 @@
 #include "ai4_v3_encode.h"
 #include "ait5v_encode.h"
+#include "aitvl_encode.h"
 #include "amp_cal_engine.h"
 #include "amp_cal_preset.h"
 #include "amp_log_filter.h"
@@ -9,6 +10,7 @@
 #include "amp_fold.h"
 #include "amp_kl_polish.h"
 #include "amp_encode_provenance.h"
+#include "amp_reuse_gguf.h"
 #include "amp_m5_alloc.h"
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
@@ -21,7 +23,12 @@
 #include "../../src/llama-hilo.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
+#include "amp_dkl_alloc.h"
 #include "amp_dead_neuron.h"
+#include "enc_lanes.h"
+#ifdef GGML_USE_CUDA
+#include <cuda_runtime.h>
+#endif
 
 #include "common.h"
 #include "ggml.h"
@@ -42,11 +49,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <list>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <sstream>
 #ifdef _OPENMP
 #include <omp.h>
@@ -60,6 +72,34 @@
 #include <vector>
 
 extern char const * LLAMA_COMMIT;
+
+// Integration hooks for parallel packages P1 (tools/ai4-v3-encode) and P2 (ggml/include/ggml.h):
+//   - P1 exports (global C++ linkage):
+//       const char * aitvl_encoder_revision(void);
+//       bool         ai4_v3_format_supports_sink(enum ggml_type type);
+//   - P2 adds (via ggml.h + ggml-aitvl.h):
+//       GGML_TYPE_AIT1V_T2B = 145 and #define AIT1V_T2B_L_BITS 18
+#if defined(AIT1V_T2B_L_BITS) || defined(GGML_HAVE_AIT1V_T2B)
+#  define AMP_CASE_AIT1V_T2B case GGML_TYPE_AIT1V_T2B:
+#  define AMP_PUSH_W_SWITCH
+#  define AMP_POP_W_SWITCH
+#else
+#  define AMP_CASE_AIT1V_T2B case (enum ggml_type) 145: /* GGML_TYPE_AIT1V_T2B (auto-activates when P2 defines AIT1V_T2B_L_BITS) */
+#  if defined(__GNUC__) || defined(__clang__)
+#    define AMP_PUSH_W_SWITCH _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wswitch\"")
+#    define AMP_POP_W_SWITCH  _Pragma("GCC diagnostic pop")
+#  else
+#    define AMP_PUSH_W_SWITCH
+#    define AMP_POP_W_SWITCH
+#  endif
+#endif
+
+#if !defined(AITVL_ENCODER_REVISION_DECLARED) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+extern const char * aitvl_encoder_revision(void) __attribute__((weak));
+#endif
+#if !defined(AI4_V3_FORMAT_SUPPORTS_SINK_DECLARED) && (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+extern bool ai4_v3_format_supports_sink(enum ggml_type type) __attribute__((weak));
+#endif
 
 namespace fs = std::filesystem;
 
@@ -138,6 +178,13 @@ static void print_usage(const char * prog) {
            "  --keep-routers-f32         Keep MoE router gates in source F32/BF16 precision (never quantize to Q8_0)\n"
            "  --keep-indexers-bf16       Keep sparse/Lightning indexer weights in source BF16/F16/F32 precision\n"
            "  --keep-hc-shexp-q8         Keep Qwen-4 hc_* and _shexp weights in Q8_0 fast path under --always-on-ai8h\n"
+           "  --pin-bottlenecks          Enable tiered always-active bottleneck pins: shared_expert->BF16 (>=10G), hc_*->BF16 & lm_head->AI8H (>=12G / >=3.5bpw), attn/GDN AI65NL (10-12G) -> AI8H (16-24G) -> BF16 (>=5.5bpw / 32G+)\n"
+           "  --no-pin-bottlenecks       Disable tiered always-active bottleneck pins\n"
+           "  --pin-shexp-bf16 / --no-pin-shexp-bf16   Force or opt out of shared_expert BF16 pin\n"
+           "  --pin-hc-bf16 / --no-pin-hc-bf16         Force or opt out of hyper-connection (hc_*) BF16 pin\n"
+           "  --pin-head-ai8h / --no-pin-head-ai8h     Force or opt out of output.weight (lm_head) AI8H pin\n"
+           "  --pin-attn-tier / --no-pin-attn-tier     Force or opt out of tiered attention/GDN pins\n"
+           "  --tensor-type <name>=<dt>  Explicit per-tensor target format override (repeatable; overrides auto pins and floors)\n"
            "  --protect-early-moe        Apply the early-layer floor to blk.0..7 3D routed MoE experts: >=4-bit at an effective target >= 3.2 bpw; below 3.2 bpw only blk.0 is held (3-bit) (default: OFF)\n"
            "  --no-protect-early-moe     Exempt blk.0..7 3D routed MoE experts from early >=4-bit floor at <=3.7 bpw (default)\n"
            "  --ple <path>               Optional external PLE/shard GGUF loaded across cal, YAQA, KL polish, and smoke check\n"
@@ -237,6 +284,16 @@ static void print_usage(const char * prog) {
            "  --yaqa-iters <N>           YAQA ALS power-iteration passes (default: 2)\n"
            "  --yaqa-tokens <N>          Calibration tokens per YAQA pass (default: 262144 dense; 1048576 with --cal-tier moe4m|flagship or routed MoE auto-default)\n"
            "  --yaqa-draws <1..4>        Stochastic softmax label draws per token in YAQA Fisher (default: 2)\n"
+           "  --flip-aware-cal / --no-flip-aware-cal  Split draws into Draw 0 = KL + Draw 1 = gated top-K rival margin draw (default: OFF; env AMP_CAL_FLIP_AWARE=1)\n"
+           "  --flip-cal-sigma <float>   Margin noise scale sigma0 in nats for --flip-aware-cal (default: 0.65; env AMP_CAL_FLIP_SIGMA)\n"
+           "  --flip-cal-nu <float>      Student-t tail df nu for --flip-aware-cal (default: 3.5; >=1e5 Gaussian; env AMP_CAL_FLIP_NU)\n"
+           "  --flip-cal-p-lo <float>    Smoothstep lower confidence ramp p_lo (default: 0.80)\n"
+           "  --flip-cal-p-hi <float>    Smoothstep upper confidence ramp p_hi (default: 0.90)\n"
+           "  --flip-cal-topk <1..16>    Number of top rivals in margin draw (default: 8)\n"
+           "  --flip-cal-mcut <float>    Optional hard margin cutoff m > mcut*sigma0 (default: 0 = off)\n"
+           "  --flip-lambda <float>      Linear weight lambda_90 on flip-risk sensitivity in allocator (default: 0.0; env AMP_CAL_FLIP_LAMBDA)\n"
+           "  --flip-qflip-probes <path> Mode-A Q_flip sidecar (.qflip.tsv), journal (.probes), or TSV for Spearman >= 0.6 guard\n"
+           "  --allow-unverified-flip-lambda  Allow --flip-lambda > 0 without Mode-A Q_flip Spearman verification (loud ablation opt-in)\n"
            "  --yaqa-spike-cap <float>   Microbatch gradient-energy spike cap multiple of median (default: 25.0; 0 disables)\n"
            "  --yaqa-sens-out <tsv>      Export fused single-pass sensitivity TSV alongside .ampyaqa\n"
            "  --yaqa-moe-diag / --no-yaqa-moe-diag  Collect [E,M] per-expert diag(H_out) for 3D MoE experts (default: ON)\n"
@@ -264,7 +321,8 @@ static void print_usage(const char * prog) {
            "  --kl-polish-min-layer <N>  First trainable layer (default: 0)\n"
            "  --kl-polish-steps <N>      AdamW steps for post-encode polishing (default: 96)\n"
            "  --kl-polish-tokens <N>     Training tokens for post-encode polishing (default: 196608)\n"
-           "  --polish-val-tokens <N>    Validation tokens for post-encode polishing (default: 8192 = 16 seqs @ 512)\n"
+           "  --polish-val-tokens <N>    Validation tokens for post-encode polishing (default: 32768 = 64 seqs @ 512)\n"
+           "  --polish-val-reject-se <f> Reject polish validation only when paired loss increase > +f * SE (default: 1.0)\n"
            "  --polish-seqs-per-step <N> Sequences per AdamW step for polishing (default: 4)\n"
            "  --polish-seq-len <N>       Sequence length per polish backward pass (32..512, default: 512)\n"
            "  --polish-deep-frac <float> Fraction [0..0.75] of polish windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
@@ -305,12 +363,17 @@ static void print_usage(const char * prog) {
            "  --ai4-mm-iters <N>         MM-Viterbi proximal iterations for AITk/AIF25 (0..4; default from --quality: fast 0, else 2)\n"
            "  --ai4-cta-cap <N>          AITk GPU Viterbi CTAs in flight, all k (0 = auto: 256 for k=2, 164 for k=3, 1 per SM for k=4/5;\n"
            "                             env AI4_V3_AITK_CTA_CAP). Output is identical for every value; only speed changes\n"
-           "  --vernier-br <N>           Opt-in Vernier two-sided row batch ceiling (0 = default 16; 16..256, multiple of 16;\n"
-           "                             env AMP_AITVL_MAX_BR). 256 gives ~5.5x faster encode; keep 16 until E21 parity gate passes\n"
+           "  --vernier-br <N>           Vernier two-sided row batch ceiling (0 = default 16; 16..256, multiple of 16;\n"
+           "                             env AMP_AITVL_MAX_BR). Values > 16 require --allow-coarse-vernier-br\n"
+           "  --print-encoder-id         Print AMP_QUANT_ENCODER_VERSION, aitvl revision, and identity SHA-256, then exit\n"
            "  --no-fold                  Disable on-the-fly algebraic norm/SwiGLU folding\n"
            "  --embd-fmt <q8_0|q6_k|bf16|keep> Token embedding format (bf16 requires a BF16 token_embd.weight)\n"
            "  --host-embd                Budget token_embd.weight on the host (automatic for bf16 at >=12 GiB VRAM). Per-layer token tables always use host memory.\n"
            "  --work-dir <dir>           Resumable checkpoint directory (default: <out>.work)\n"
+           "  --reuse-gguf <donor.gguf>  Reuse raw tensor bytes verbatim from donor GGUF (repeatable; first matching name+shape+format wins)\n"
+           "  --splice-only              Zero-GPU fast GGUF assembly strictly from --reuse-gguf donor(s); fails closed listing any missing tensors\n"
+           "  --allow-reuse-polished     Allow --reuse-gguf from an already KL-polished donor GGUF (loud warning; unsafe by default)\n"
+           "  --allow-unverified-donor   Allow --reuse-gguf donors lacking amp.encode.* / source_model_sha256 metadata (marks output non-release)\n"
            "  --no-resume                Ignore existing checkpoint shards in work-dir\n"
            "  --keep-work                Keep checkpoint shard directory after successful completion\n"
            "  --clean-cal                Also remove cached auto.ampcal on completion (default: preserve)\n"
@@ -329,6 +392,7 @@ static void print_usage(const char * prog) {
            "  --allow-yaqa-a-drop        Allow dropping a YAQA A-factor row plan if Cholesky/unpack fails (default: fail; marks output non-release)\n"
            "  --no-auto-promote          Disable automatic promotion of single extreme outlier tensors failing <4-bit cosine verification to ait4v_u2_512/ait4_u\n"
            "  --allow-yaqa-noop          Allow proceeding when >5%% of YAQA-eligible slices would be silent no-ops (default: fail exit 2; marks output non-release)\n"
+           "  --allow-coarse-vernier-br  Allow --vernier-br / AMP_AITVL_MAX_BR > 16 (degrades two-sided row-block LDLQ coupling; non-release debug only)\n"
            "  --allow-flat-sens          Allow role-prior/flat sensitivity when --cal lacks probe records (default: fail closed)\n"
            "  --allow-unweighted         Permit encoding without a calibration file (--no-cal)\n"
            "  --allow-unpolished         Publish output even if requested KL polish fails\n"
@@ -390,6 +454,7 @@ static int64_t read_gguf_kv_i64(struct gguf_context * gf, const char * key, int6
 
 static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
     if (has_hess) {
+        AMP_PUSH_W_SWITCH
         switch (t) {
             case GGML_TYPE_Q8_0:         return 0.9980;
             case GGML_TYPE_AI8H:         return 0.9985;
@@ -419,10 +484,13 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
             case GGML_TYPE_AIT2_U2:
             case GGML_TYPE_AIT2_U2_512:  return 0.8700;
             case GGML_TYPE_AIT175V:      return 0.8400;
-            case GGML_TYPE_AIT1V:        return 0.7200;
+            case GGML_TYPE_AIT1V:
+            AMP_CASE_AIT1V_T2B           return 0.7200;
             default:                     return 0.9000;
         }
+        AMP_POP_W_SWITCH
     }
+    AMP_PUSH_W_SWITCH
     switch (t) {
         case GGML_TYPE_Q8_0:         return 0.9990;
         case GGML_TYPE_AI8H:         return 0.9990;
@@ -448,9 +516,11 @@ static double min_cos_floor_for_type(ggml_type t, bool has_hess) {
         case GGML_TYPE_AIF25_V3_128: return 0.9500;
         case GGML_TYPE_AIT2V:        return 0.9200;
         case GGML_TYPE_AIT175V:      return 0.8900;
-        case GGML_TYPE_AIT1V:        return 0.8200;
+        case GGML_TYPE_AIT1V:
+        AMP_CASE_AIT1V_T2B           return 0.8200;
         default:                     return 0.9200;
     }
+    AMP_POP_W_SWITCH
 }
 
 // Worker threads for the per-slice dequant and standard encode below (set once from -t in main). Rows are independent in
@@ -547,6 +617,91 @@ static bool write_padding_zeros(std::ofstream & fout, size_t nbytes) {
     return true;
 }
 
+static inline const char * amp_aitvl_encoder_revision_safe() {
+#if defined(AITVL_ENCODER_REVISION_DECLARED)
+    const char * r = aitvl_encoder_revision();
+    return (r && r[0]) ? r : "null";
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    const char * (*volatile fn)(void) = &aitvl_encoder_revision;
+    if (fn) {
+        const char * r = fn();
+        return (r && r[0]) ? r : "null";
+    }
+    return "base-unversioned";
+#else
+#  if defined(_WIN32)
+#    pragma message("P3 NOTE: build does not define AITVL_ENCODER_REVISION_DECLARED; define it when merging P1 so Windows hashes aitvl_encoder_revision().")
+#  endif
+    return "base-unversioned";
+#endif
+}
+
+static inline bool amp_ai4_v3_format_supports_sink_safe(ggml_type type) {
+#if defined(AI4_V3_FORMAT_SUPPORTS_SINK_DECLARED)
+    return ai4_v3_format_supports_sink(type);
+#elif (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+    bool (*volatile fn)(enum ggml_type) = &ai4_v3_format_supports_sink;
+    if (fn) {
+        return fn(type);
+    }
+    // Base-commit fallback (ab94690ac7): only AIT4V_U2_512 / AIT5V_U2_512 implement sink_cap/dead_col_mask.
+    return (type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AIT5V_U2_512);
+#else
+#  if defined(_WIN32)
+#    pragma message("P3 NOTE: build does not define AI4_V3_FORMAT_SUPPORTS_SINK_DECLARED; define it when merging P1 on Windows.")
+#  endif
+    return (type == GGML_TYPE_AIT4V_U2_512 || type == GGML_TYPE_AIT5V_U2_512);
+#endif
+}
+
+// C++17 SFINAE hook for P4's AmpKlPolishOptions::val_reject_se (auto-activates when P4 merges).
+template <typename T, typename = void>
+struct amp_has_val_reject_se : std::false_type {};
+template <typename T>
+struct amp_has_val_reject_se<T, std::void_t<decltype(std::declval<T &>().val_reject_se)>> : std::true_type {};
+template <typename T>
+static inline void amp_set_val_reject_se_if_present(T & opts, double v, bool explicit_flag) {
+    if constexpr (amp_has_val_reject_se<T>::value) {
+        opts.val_reject_se = v;
+        (void) explicit_flag;
+    } else {
+        (void) opts;
+        if (explicit_flag) {
+            fprintf(stderr, "[llama-amp-quantize] NOTE: --polish-val-reject-se %.3g parsed, inactive until P4 merges\n", v);
+        }
+    }
+}
+
+static std::string amp_compute_fold_sha256_hex(const amp::AmpFoldPlan & fold_plan, bool enable_fold, bool have_cal) {
+    if (!enable_fold || !have_cal ||
+        (fold_plan.norm_overrides_f32.empty() && fold_plan.col_div_by_tensor.empty() && fold_plan.row_mul_by_tensor.empty())) {
+        return "none";
+    }
+    amp::Sha256 fs;
+    fs.update_str("amp-fold-v1");
+    std::vector<std::string> keys;
+    keys.reserve(fold_plan.norm_overrides_f32.size() + fold_plan.col_div_by_tensor.size() + fold_plan.row_mul_by_tensor.size());
+    for (const auto & kv : fold_plan.norm_overrides_f32) keys.push_back("N:" + kv.first);
+    for (const auto & kv : fold_plan.col_div_by_tensor)    keys.push_back("C:" + kv.first);
+    for (const auto & kv : fold_plan.row_mul_by_tensor)    keys.push_back("R:" + kv.first);
+    std::sort(keys.begin(), keys.end());
+    for (const auto & k : keys) {
+        fs.update_str(k);
+        const auto & v = (k[0] == 'N') ? fold_plan.norm_overrides_f32.at(k.substr(2))
+                       : (k[0] == 'C') ? fold_plan.col_div_by_tensor.at(k.substr(2))
+                                       : fold_plan.row_mul_by_tensor.at(k.substr(2));
+        const uint64_t vn = (uint64_t) v.size();
+        fs.update_pod(vn);
+        if (!v.empty()) fs.update(v.data(), v.size() * sizeof(float));
+    }
+    return amp::Sha256::to_hex(fs.finish());
+}
+
+static inline void amp_update_encoder_identity(amp::Sha256 & s, const char * enc_ver, const char * aitvl_rev) {
+    s.update_str(enc_ver ? enc_ver : "");
+    s.update_str(aitvl_rev ? aitvl_rev : "");
+}
+
 // Resumable checkpoint shard header (96 bytes, bound to exact input + fold + YAQA + encoder config SHA-256).
 struct ShardHeader {
     char     magic[8]; // "AMPSHD03" (ordinary) or "AMPB2S03" (B2 hot+cold bucket pair)
@@ -561,8 +716,9 @@ struct ShardHeader {
 };
 
 static std::string g_expert_map_canon;   // canonical --expert-id-map text, mixed into shard config hashes
+static std::string g_sink_cfg_canon;     // canonical effective CLI/env sink config (P1-7), mixed into shard_env_tag()
 
-static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.3-v0964";
+static constexpr const char * AMP_QUANT_ENCODER_VERSION = "enc-v1.5-v097";
 
 static bool g_diag_h_only = false; // --diag-h-only: encode against diag(H_in) only
 
@@ -579,9 +735,15 @@ static int32_t amp_effective_yaqa_row_blk(ggml_type type, int64_t M, int32_t yaq
 }
 
 // Encode-time switches that change shard bytes without changing the inputs hashed below.
+// Review-D B1 + F1: Effective v2 beam search tag (never hash unset env var as empty).
+// Default is exact search (AMP_AITVL_V2_BEAM=0); approximate beam requires explicit opt-in.
+static std::string g_aitvl_v2_search_tag = "fast-exact";
+
 static std::string shard_env_tag() {
     std::string t = "twosided-v2;" + amp::amp_output_shrink_tag();
     if (g_diag_h_only) t += ";diag-h-only";
+    if (!g_sink_cfg_canon.empty()) t += ";cli_sink=" + g_sink_cfg_canon;
+    t += ";v2_search=" + g_aitvl_v2_search_tag;
     for (const char * k : {
             "AMP_ROW_PLAN_W", "AMP_FOLD_ROW_W", "AMP_YAQA_FOLD", "AMP_YAQA_ROW_BLK",
             "AMP_AIT5V_KEEP", "AMP_AIT5V_STARTS", "AMP_AITVL_MAX_BR",
@@ -590,8 +752,10 @@ static std::string shard_env_tag() {
             "AI4_V3_AIF35_EDGES",
             "AMP_AITVL_PAR_ENC", "AMP_AIT25V2_SKIP_HREF", "AMP_AIT2V_COOP_G",
             "AMP_AITVL_V2_EXACT", "AMP_AITVL_V2_P1", "AMP_AITVL_V2_COOP_G",
-            "AMP_AITVL_LEGACY_FP16_U2", "AMP_AITVL_SHIFTED_BEAM",
+            "AMP_AITVL_V2_NCLOSE", "AMP_AITVL_V2_LEGACY_STEER",
+            "AMP_AITVL_LEGACY_FP16_U2", "AMP_AITVL_SHIFTED_BEAM", "AMP_AITVL_INTRA_LDLQ",
             "AMP_AIT5V_LEGACY_ENC", "AMP_AIT5V_LEGACY_BEAM", "AMP_CHOLESKY_HOST_FALLBACK",
+            "AMP_AIT5V_PREBEAM_SINK", "AMP_AIT5V_PREBEAM_ITERS",
             "AMP_AUTO_ERRSINK", "AMP_SINK_CAP", "AMP_ZERO_HIT_PRIOR_FLOOR", "AMP_YAQA_GPU_ACC" }) {
         const char * v = std::getenv(k);
         t += ";";
@@ -645,7 +809,7 @@ static std::array<uint8_t, 32> compute_shard_config_sha256(
         ggml_type dst_type) {
     amp::Sha256 s;
     s.update_str("amp-quant-shard-v7");
-    s.update_str(AMP_QUANT_ENCODER_VERSION);
+    amp_update_encoder_identity(s, AMP_QUANT_ENCODER_VERSION, amp_aitvl_encoder_revision_safe());
     s.update_str(g_expert_map_canon);
     s.update(model_sha.data(), 32);
     const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) |
@@ -700,7 +864,7 @@ static std::array<uint8_t, 32> compute_bucket_shard_config_sha256(
         const std::vector<uint16_t> & perm) {
     amp::Sha256 s;
     s.update_str("amp-quant-b2shard-v7");
-    s.update_str(AMP_QUANT_ENCODER_VERSION);
+    amp_update_encoder_identity(s, AMP_QUANT_ENCODER_VERSION, amp_aitvl_encoder_revision_safe());
     s.update_str(g_expert_map_canon);
     s.update(model_sha.data(), 32);
     const uint8_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) |
@@ -1002,7 +1166,7 @@ static std::array<uint8_t, 32> compute_hilo_shard_config_sha256(
         bool per_expert) {
     amp::Sha256 s;
     s.update_str("amp-quant-hshard-v1");
-    s.update_str(AMP_QUANT_ENCODER_VERSION);
+    amp_update_encoder_identity(s, AMP_QUANT_ENCODER_VERSION, amp_aitvl_encoder_revision_safe());
     s.update_str(g_expert_map_canon);
     s.update(model_sha.data(), 32);
     const uint16_t flags = (have_cal ? 1u : 0u) | (enable_fold ? 2u : 0u) | (allow_unwt ? 4u : 0u) |
@@ -1779,6 +1943,16 @@ int main(int argc, char ** argv) {
 #else
     setvbuf(stdout, nullptr, _IOLBF, 0);
 #endif
+#ifdef GGML_USE_CUDA
+    // Must execute before any CUDA driver/runtime initialization (default 8 falsely serializes >8 streams).
+    {
+        const auto conn_st = amp::enc_lanes::ensure_cuda_max_connections(
+            amp::enc_lanes::kRecommendedCudaMaxConnections, /*force=*/false);
+        if (!conn_st.warning.empty()) {
+            fprintf(stderr, "[llama-amp-quantize] NOTE: %s\n", conn_st.warning.c_str());
+        }
+    }
+#endif
     const auto t_start = std::chrono::steady_clock::now();
     const auto utc_now_iso = []() -> std::string {
         const std::time_t now_tt = std::time(nullptr);
@@ -1798,6 +1972,7 @@ int main(int argc, char ** argv) {
 
     std::vector<std::string> cal_paths;
     std::string model_path, out_path, cal_path, calib_file, probe_file, work_dir, yaqa_path, polish_calib_file, polish_only_in;
+    std::vector<std::string> reuse_gguf_paths;
     std::string quality_str   = "standard";
     std::string embd_fmt      = "q8_0";
     double      target_bpw    = 4.0;
@@ -1828,6 +2003,9 @@ int main(int argc, char ** argv) {
     bool        allow_flat_sens   = false; // --allow-flat-sens (missing probes fail closed by default)
     bool        quant_unobserved = true; // Default ON: never waste GiBs leaving unobserved MTP weights in BF16 (disable via --no-quant-unobserved)
     bool        allow_unpolished = false;    // --allow-unpolished
+    bool        allow_reuse_polished = false; // --allow-reuse-polished
+    bool        allow_unverified_donor = false; // --allow-unverified-donor (Review-D B3)
+    bool        splice_only      = false;     // --splice-only
     bool        allow_unverified = false;    // --allow-unverified
     bool        m5_allow_shifted = (std::getenv("AMP_M5_ALLOW_SHIFTED_NVFP4") != nullptr &&
                                     std::strcmp(std::getenv("AMP_M5_ALLOW_SHIFTED_NVFP4"), "0") != 0);
@@ -1847,6 +2025,12 @@ int main(int argc, char ** argv) {
     std::ofstream m5_report;
     bool        keep_indexers_bf16 = false; // --keep-indexers-bf16
     bool        keep_hc_shexp_q8 = false; // --keep-hc-shexp-q8
+    bool        pin_bottlenecks  = false; // --pin-bottlenecks / --no-pin-bottlenecks
+    amp::AmpPinToggle pin_shexp_bf16 = amp::AMP_PIN_AUTO;
+    amp::AmpPinToggle pin_hc_bf16    = amp::AMP_PIN_AUTO;
+    amp::AmpPinToggle pin_head_ai8h  = amp::AMP_PIN_AUTO;
+    amp::AmpPinToggle pin_attn_tier  = amp::AMP_PIN_AUTO;
+    std::unordered_map<std::string, ggml_type> cli_tensor_types; // --tensor-type <name>=<type>
     bool        protect_early_moe = false; // --protect-early-moe
     bool        tmask            = false; // --tmask (EXTREV-MTOKLOSS): probe / YAQA / polish losses on model-written tokens only
     double      cal_struct_w     = 1.0;   // --structural-weight / --agentic-weight
@@ -1868,7 +2052,13 @@ int main(int argc, char ** argv) {
     bool        cal_all_outputs = false;
     bool        auto_errsink    = [] { const char * v = std::getenv("AMP_AUTO_ERRSINK"); return !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N')); }(); // --auto-errsink / --no-auto-errsink
     int64_t     auto_errsink_min_obs = 1000000; // --auto-errsink-min-obs <N>
-    float       sink_cap        = [] { const char * v = std::getenv("AMP_SINK_CAP"); return (v && v[0]) ? std::max(0.0f, (float) std::atof(v)) : 0.0f; }(); // --sink-cap <f>
+    float       sink_cap        = [] {
+        const char * v = std::getenv("AMP_SINK_CAP");
+        if (!v || !v[0]) return 0.0f;
+        char * endp = nullptr;
+        const float f = std::strtof(v, &endp);
+        return (endp && *endp == '\0' && std::isfinite(f) && f >= 0.0f) ? f : 0.0f;
+    }(); // --sink-cap <f>
     double      zero_hit_prior_floor = [] { const char * v = std::getenv("AMP_ZERO_HIT_PRIOR_FLOOR"); return (v && v[0]) ? std::max(0.0, std::atof(v)) : 0.05; }(); // --zero-hit-prior-floor <f>
     int64_t     cal_tokens    = 1048576;
     bool        has_cal_tokens = false;
@@ -1924,6 +2114,30 @@ int main(int argc, char ** argv) {
     int64_t     yaqa_tokens   = 262144;
     bool        has_yaqa_tokens = false;
     int32_t     yaqa_draws    = 2;
+    bool        flip_aware_cal       = false;
+    bool        flip_aware_force_off = false;
+    bool        flip_sigma_cli_set   = false;
+    bool        flip_nu_cli_set      = false;
+    bool        has_flip_cal_param   = false;
+    amp::AmpMarginGate flip_margin_gate;
+    double      flip_lambda_90       = 0.0;
+    std::string flip_qflip_probes_path;
+    bool        allow_unverified_flip_lambda = false;
+    if (const char * ev = std::getenv("AMP_CAL_FLIP_LAMBDA")) {
+        char * endp = nullptr;
+        const double v = std::strtod(ev, &endp);
+        if (endp != ev && std::isfinite(v) && v >= 0.0) flip_lambda_90 = v;
+    }
+    if (const char * ev = std::getenv("AMP_CAL_FLIP_SIGMA")) {
+        char * endp = nullptr;
+        const double v = std::strtod(ev, &endp);
+        if (endp != ev && std::isfinite(v) && v > 1e-6) flip_margin_gate.sigma0 = v;
+    }
+    if (const char * ev = std::getenv("AMP_CAL_FLIP_NU")) {
+        char * endp = nullptr;
+        const double v = std::strtod(ev, &endp);
+        if (endp != ev && std::isfinite(v) && v > 0.5) flip_margin_gate.nu = v;
+    }
     double      yaqa_damp_out = 0.05;
     int32_t     yaqa_row_blk  = 16;
     bool        yaqa_row_blk_set = false;
@@ -1932,7 +2146,9 @@ int main(int argc, char ** argv) {
     amp::AmpPolishLoss polish_loss = amp::AMP_POLISH_KL;
     int32_t     kl_steps      = 96;
     int64_t     kl_tokens     = 196608;
-    int64_t     kl_val_tokens = 8192;
+    int64_t     kl_val_tokens = 32768;
+    double      kl_val_reject_se = 1.0;
+    bool        has_kl_val_reject_se = false;
     int32_t     kl_sps        = 4;
     int32_t     kl_seq_len    = 512;
     bool        has_kl_seq_len = false;
@@ -1996,6 +2212,8 @@ int main(int argc, char ** argv) {
     int         ai4_mm_iters      = -1; // -1 = from --quality
     int         ai4_cta_cap       = 0;
     int         vernier_br        = 0;
+    bool        allow_coarse_vernier_br = false;
+    bool        print_encoder_id  = false;
     double      moe_bucket_split = 0.0; // [B2] >0 in (0,1): static 2-bucket hot/cold split fraction
     bool        moe_bucket_auto  = false; // [B2] Joint per-layer 2-bucket search inside MCKP optimizer
     bool        probe_raw_mean   = false; // [Probe] Use untrimmed raw weighted mean in auto-cal Pass-2 probe
@@ -2091,10 +2309,15 @@ int main(int argc, char ** argv) {
         else if (a == "--allow-yaqa-a-drop")                        allow_yaqa_a_drop   = true;
         else if (a == "--no-auto-promote")                          auto_promote_outliers = false;
         else if (a == "--allow-yaqa-noop")                          allow_yaqa_noop     = true;
+        else if (a == "--allow-coarse-vernier-br")                  allow_coarse_vernier_br = true;
+        else if (a == "--print-encoder-id")                         print_encoder_id    = true;
         else if (a == "--allow-flat-sens")                          allow_flat_sens   = true;
         else if (a == "--quant-unobserved")                         { quant_unobserved = true;  has_quant_unobserved = true; }
         else if (a == "--no-quant-unobserved")                      { quant_unobserved = false; has_quant_unobserved = true; }
         else if (a == "--allow-unpolished")                         allow_unpolished = true;
+        else if (a == "--allow-reuse-polished")                     allow_reuse_polished = true;
+        else if (a == "--allow-unverified-donor")                   allow_unverified_donor = true;
+        else if (a == "--splice-only")                              { splice_only = true; cpu_only = true; }
         else if (a == "--allow-unverified")                         allow_unverified = true;
         else if (a == "--mtp-experts-native")                       mtp_experts_native = true;
         else if (a == "--embd-q6k")                                 { embd_fmt         = "q6_k"; has_embd_fmt        = true; }
@@ -2115,6 +2338,46 @@ int main(int argc, char ** argv) {
         else if (a == "--m5-report" && i + 1 < argc)                m5_report_path = argv[++i];
         else if (a == "--keep-indexers-bf16")                       keep_indexers_bf16 = true;
         else if (a == "--keep-hc-shexp-q8")                         keep_hc_shexp_q8 = true;
+        else if (a == "--pin-bottlenecks")                          pin_bottlenecks  = true;
+        else if (a == "--no-pin-bottlenecks")                       pin_bottlenecks  = false;
+        else if (a == "--pin-shexp-bf16")                           pin_shexp_bf16   = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-shexp-bf16")                        pin_shexp_bf16   = amp::AMP_PIN_OFF;
+        else if (a == "--pin-hc-bf16")                              pin_hc_bf16      = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-hc-bf16")                           pin_hc_bf16      = amp::AMP_PIN_OFF;
+        else if (a == "--pin-head-ai8h")                            pin_head_ai8h    = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-head-ai8h")                         pin_head_ai8h    = amp::AMP_PIN_OFF;
+        else if (a == "--pin-attn-tier")                            pin_attn_tier    = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-attn-tier")                         pin_attn_tier    = amp::AMP_PIN_OFF;
+        else if (a == "--tensor-type" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                fprintf(stderr, "ERROR: --tensor-type expects <tensor_name>=<ggml_type> (got '%s')\n", spec.c_str());
+                return 2;
+            }
+            const std::string tname = spec.substr(0, eq);
+            const std::string tstr  = spec.substr(eq + 1);
+            ggml_type dt = GGML_TYPE_COUNT;
+            for (int ti = 0; ti < (int) GGML_TYPE_COUNT; ++ti) {
+                const char * tn = ggml_type_name((ggml_type) ti);
+                if (!tn) continue;
+                const char * a1 = tstr.c_str();
+                const char * b1 = tn;
+                while (*a1 && *b1 && std::tolower((unsigned char) *a1) == std::tolower((unsigned char) *b1)) { ++a1; ++b1; }
+                if (*a1 == '\0' && *b1 == '\0') { dt = (ggml_type) ti; break; }
+            }
+            if (dt == GGML_TYPE_COUNT) {
+                fprintf(stderr, "ERROR: unknown ggml type '%s' in --tensor-type '%s'\n", tstr.c_str(), spec.c_str());
+                return 2;
+            }
+            auto it = cli_tensor_types.find(tname);
+            if (it != cli_tensor_types.end() && it->second != dt) {
+                fprintf(stderr, "ERROR: conflicting duplicate --tensor-type for '%s' (%s vs %s)\n",
+                        tname.c_str(), ggml_type_name(it->second), ggml_type_name(dt));
+                return 2;
+            }
+            cli_tensor_types[tname] = dt;
+        }
         else if (a == "--protect-early-moe")                        protect_early_moe = true;
         else if (a == "--no-protect-early-moe")                     protect_early_moe = false;
         else if (a == "--ple" && i + 1 < argc)                      ple_path         = argv[++i];
@@ -2157,7 +2420,17 @@ int main(int argc, char ** argv) {
         else if (a == "--auto-errsink")                             auto_errsink = true;
         else if (a == "--no-auto-errsink")                          auto_errsink = false;
         else if (a == "--auto-errsink-min-obs" && i + 1 < argc)     auto_errsink_min_obs = std::max<int64_t>(256, std::atoll(argv[++i]));
-        else if (a == "--sink-cap" && i + 1 < argc)                 sink_cap = std::max(0.0f, (float) std::atof(argv[++i]));
+        else if (a == "--sink-cap" && i + 1 < argc) {
+            const char * sc_s = argv[++i];
+            char * endp = nullptr;
+            errno = 0;
+            const double sc_v = std::strtod(sc_s, &endp);
+            if (!sc_s[0] || !endp || *endp != '\0' || errno == ERANGE || !std::isfinite(sc_v) || sc_v < 0.0) {
+                fprintf(stderr, "ERROR: --sink-cap must be a finite number >= 0, got '%s'\n", sc_s);
+                return 2;
+            }
+            sink_cap = (float) sc_v;
+        }
         else if (a == "--zero-hit-prior-floor" && i + 1 < argc)     zero_hit_prior_floor = std::max(0.0, std::atof(argv[++i]));
         else if (a == "--cal" && i + 1 < argc) {
             const std::string v = argv[++i];
@@ -2287,7 +2560,7 @@ int main(int argc, char ** argv) {
         }
         else if (a == "--allow-partial-hessdown")                   allow_partial_hessdown = true;
         else if (a == "--hess-down-allow-hot")                      hess_down_allow_hot = true;
-        else if (a == "--diag-h-only")                              diag_h_only = true;
+        else if (a == "--diag-h-only")                              { diag_h_only = true; g_diag_h_only = true; }
         else if (a == "--allow-unranked-experts")                   allow_unranked_experts = true;
         else if (a == "--allow-positional-split")                   allow_unranked_experts = true; // same switch: expert-ID order is allowed, loudly
         else if (a == "--moe-pick" && i + 1 < argc)                 moe_pick_path = argv[++i];
@@ -2318,13 +2591,63 @@ int main(int argc, char ** argv) {
             }
             yaqa_draws = (int32_t) v;
         }
+        else if (a == "--flip-aware-cal" || a == "--flip-aware-cal=1")   { flip_aware_cal = true; flip_aware_force_off = false; }
+        else if (a == "--no-flip-aware-cal" || a == "--flip-aware-cal=0"){ flip_aware_cal = false; flip_aware_force_off = true; }
+        else if (a == "--flip-cal-sigma" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || !(v > 1e-6)) { fprintf(stderr, "ERROR: --flip-cal-sigma must be > 0\n"); return 2; }
+            flip_margin_gate.sigma0 = v;
+            flip_sigma_cli_set = true;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-nu" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || !(v > 0.5)) { fprintf(stderr, "ERROR: --flip-cal-nu must be > 0.5\n"); return 2; }
+            flip_margin_gate.nu = v;
+            flip_nu_cli_set = true;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-p-lo" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --flip-cal-p-lo must be in [0, 1]\n"); return 2; }
+            flip_margin_gate.p_lo = v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-p-hi" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --flip-cal-p-hi must be in [0, 1]\n"); return 2; }
+            flip_margin_gate.p_hi = v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-topk" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v < 1 || v > amp::AMP_MARGIN_GATE_MAX_K) { fprintf(stderr, "ERROR: --flip-cal-topk must be in [1, %d]\n", amp::AMP_MARGIN_GATE_MAX_K); return 2; }
+            flip_margin_gate.top_k = (int32_t) v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-mcut" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0) { fprintf(stderr, "ERROR: --flip-cal-mcut must be >= 0\n"); return 2; }
+            flip_margin_gate.m_cut_mult = v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-lambda" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0) { fprintf(stderr, "ERROR: --flip-lambda must be finite and >= 0\n"); return 2; }
+            flip_lambda_90 = v;
+        }
+        else if (a == "--flip-qflip-probes" && i + 1 < argc) {
+            flip_qflip_probes_path = argv[++i];
+        }
+        else if (a == "--allow-unverified-flip-lambda") {
+            allow_unverified_flip_lambda = true;
+        }
         else if (a == "--yaqa-spike-cap" && i + 1 < argc)            { yaqa_spike_cap = std::atof(argv[++i]); yaqa_spike_cap_set = true; }
         else if (a == "--yaqa-sens-out" && i + 1 < argc)             yaqa_sens_out  = argv[++i];
         else if (a == "--yaqa-moe-diag")                            yaqa_moe_diag = true;
         else if (a == "--no-yaqa-moe-diag")                         yaqa_moe_diag = false;
         else if (a == "--yaqa-damp-out" && i + 1 < argc)            yaqa_damp_out = std::atof(argv[++i]);
         else if (a == "--yaqa-row-block" && i + 1 < argc)           { yaqa_row_blk = std::atoi(argv[++i]); yaqa_row_blk_set = true; }
-        else if (a == "--diag-h-only")                              g_diag_h_only = true;
         else if (a == "--yaqa-target" && i + 1 < argc) {
             const std::string yt = argv[++i];
             if (yt == "full") yaqa_target = amp::AMP_YAQA_TARGET_FULL;
@@ -2421,6 +2744,15 @@ int main(int argc, char ** argv) {
         else if (a == "--kl-polish-steps" && i + 1 < argc)          { kl_steps      = std::atoi(argv[++i]); has_kl_steps = true; }
         else if (a == "--kl-polish-tokens" && i + 1 < argc)         { kl_tokens     = std::atoll(argv[++i]); has_kl_tokens = true; }
         else if (a == "--polish-val-tokens" && i + 1 < argc)        kl_val_tokens = std::atoll(argv[++i]);
+        else if (a == "--polish-val-reject-se" && i + 1 < argc) {
+            const char * s = argv[++i]; char * endp = nullptr; errno = 0;
+            kl_val_reject_se = std::strtod(s, &endp);
+            if (!endp || endp == s || *endp != '\0' || errno == ERANGE || !std::isfinite(kl_val_reject_se) || kl_val_reject_se < 0.0) {
+                fprintf(stderr, "ERROR: --polish-val-reject-se must be a finite number >= 0 (got '%s')\n", s);
+                return 2;
+            }
+            has_kl_val_reject_se = true;
+        }
         else if (a == "--polish-seqs-per-step" && i + 1 < argc)     kl_sps        = std::atoi(argv[++i]);
         else if (a == "--polish-seq-len" && i + 1 < argc) {
             const char * s = argv[++i];
@@ -2523,11 +2855,20 @@ int main(int argc, char ** argv) {
         else if (a == "--ai4-refine-passes" && i + 1 < argc)        ai4_refine_passes = std::atoi(argv[++i]);
         else if (a == "--ai4-mm-iters" && i + 1 < argc)             ai4_mm_iters      = std::atoi(argv[++i]);
         else if (a == "--ai4-cta-cap" && i + 1 < argc)              ai4_cta_cap       = std::atoi(argv[++i]);
-        else if (a == "--vernier-br" && i + 1 < argc)               vernier_br        = std::atoi(argv[++i]);
+        else if (a == "--vernier-br" && i + 1 < argc) {
+            const char * s = argv[++i]; char * endp = nullptr; errno = 0;
+            const long v = std::strtol(s, &endp, 10);
+            if (!endp || endp == s || *endp != '\0' || errno == ERANGE || v < 0 || v > 256) {
+                fprintf(stderr, "ERROR: --vernier-br must be an integer in [0..256] (got '%s')\n", s);
+                return 2;
+            }
+            vernier_br = (int) v;
+        }
         else if (a == "--no-fold")                                  enable_fold   = false;
         else if (a == "--host-embd")                                host_embd = true;
         else if (a == "--embd-fmt" && i + 1 < argc)                 { embd_fmt      = argv[++i]; has_embd_fmt = true; }
         else if (a == "--work-dir" && i + 1 < argc)                 work_dir      = argv[++i];
+        else if (a == "--reuse-gguf" && i + 1 < argc)               reuse_gguf_paths.push_back(argv[++i]);
         else if (a == "--no-resume")                                do_resume     = false;
         else if (a == "--keep-work")                                keep_work     = true;
         else if (a == "--clean-cal")                                clean_cal     = true;
@@ -2602,6 +2943,74 @@ int main(int argc, char ** argv) {
             return 1;
         }
     }
+    // Review-D B1 + F1: Resolve effective v2 search mode and default AMP_AITVL_V2_BEAM=0 (fast-exact)
+    // so approximate beam search is explicit opt-in, logged, hashed into shards, and recorded in GGUF.
+    {
+        const char * ev_ex = std::getenv("AMP_AITVL_V2_EXACT");
+        const char * ev_bm = std::getenv("AMP_AITVL_V2_BEAM");
+        if (ev_ex && ev_ex[0] && std::atoi(ev_ex) != 0) {
+            g_aitvl_v2_search_tag = "exact";
+        } else if (ev_bm && ev_bm[0]) {
+            char * endp = nullptr; errno = 0;
+            const long bv = std::strtol(ev_bm, &endp, 10);
+            if (!endp || endp == ev_bm || *endp != '\0' || errno == ERANGE || bv < 0) {
+                fprintf(stderr, "ERROR: AMP_AITVL_V2_BEAM must be a non-negative integer (0 = exact; got '%s')\n", ev_bm);
+                return 2;
+            }
+            if (bv == 0) {
+                g_aitvl_v2_search_tag = "fast-exact";
+            } else {
+                g_aitvl_v2_search_tag = "beam-" + std::to_string(bv);
+                fprintf(stderr, "[llama-amp-quantize] NOTE: approximate v2 beam search enabled (AMP_AITVL_V2_BEAM=%ld; exact search is AMP_AITVL_V2_BEAM=0)\n", bv);
+            }
+        } else {
+            g_aitvl_v2_search_tag = "fast-exact";
+#ifdef _WIN32
+            _putenv_s("AMP_AITVL_V2_BEAM", "0");
+#else
+            setenv("AMP_AITVL_V2_BEAM", "0", 1);
+#endif
+        }
+    }
+    // Canonical effective CLI/env sink configuration mixed into ALL 3 shard keys (P1-7).
+    {
+        char sbuf[128];
+        std::snprintf(sbuf, sizeof(sbuf), "ae=%d,min=%lld,cap=%.9g",
+                      auto_errsink ? 1 : 0, (long long) auto_errsink_min_obs, (double) sink_cap);
+        g_sink_cfg_canon = sbuf;
+    }
+    if (print_encoder_id) {
+        const char * ev = AMP_QUANT_ENCODER_VERSION;
+        const char * rv = amp_aitvl_encoder_revision_safe();
+        amp::Sha256 is;
+        amp_update_encoder_identity(is, ev, rv);
+        is.update_str(shard_env_tag());
+        const std::string hex = amp::Sha256::to_hex(is.finish());
+        printf("encoder_version=%s\naitvl_revision=%s\nv2_search=%s\nsink_cfg=%s\nidentity_sha256=%s\n",
+               ev, rv, g_aitvl_v2_search_tag.c_str(), g_sink_cfg_canon.c_str(), hex.c_str());
+        return 0;
+    }
+    if (vernier_br != 0 && (vernier_br < 16 || vernier_br > 256 || (vernier_br % 16) != 0)) {
+        fprintf(stderr, "ERROR: --vernier-br must be 0 (default 16) or a multiple of 16 in [16..256] (got %d)\n", vernier_br);
+        return 2;
+    }
+    if (vernier_br == 0) {
+        if (const char * ev_br = std::getenv("AMP_AITVL_MAX_BR"); ev_br && ev_br[0]) {
+            char * endp = nullptr; errno = 0;
+            const long env_v = std::strtol(ev_br, &endp, 10);
+            if (!endp || endp == ev_br || *endp != '\0' || errno == ERANGE || env_v < 16 || env_v > 256 || (env_v % 16) != 0) {
+                fprintf(stderr, "ERROR: AMP_AITVL_MAX_BR must be a multiple of 16 in [16..256] (got '%s')\n", ev_br);
+                return 2;
+            }
+            if (env_v > 16 && !allow_coarse_vernier_br) {
+                fprintf(stderr, "ERROR: AMP_AITVL_MAX_BR=%ld (> 16) degrades two-sided row-block LDLQ coupling; keep 16 or pass --allow-coarse-vernier-br (non-release debug only)\n", env_v);
+                return 2;
+            }
+        }
+    } else if (vernier_br > 16 && !allow_coarse_vernier_br) {
+        fprintf(stderr, "ERROR: --vernier-br %d (> 16) degrades two-sided row-block LDLQ coupling; keep 16 or pass --allow-coarse-vernier-br (non-release debug only)\n", vernier_br);
+        return 2;
+    }
     if (!yaqa_row_blk_set) {
         if (const char * e = std::getenv("AMP_YAQA_ROW_BLK")) {
             if (e[0]) yaqa_row_blk = std::atoi(e);
@@ -2611,6 +3020,11 @@ int main(int argc, char ** argv) {
         const int32_t fixed = std::max<int32_t>(16, (yaqa_row_blk / 16) * 16);
         fprintf(stderr, "[llama-amp-quantize] WARNING: YAQA row block %d is not a positive multiple of 16; using %d\n", yaqa_row_blk, fixed);
         yaqa_row_blk = fixed;
+    }
+    // P1-2: --yaqa-row-block / AMP_YAQA_ROW_BLK > 16 sets row_plan->br, which becomes max_br in aitvl_encode.cu.
+    if (yaqa_row_blk > 16 && !allow_coarse_vernier_br) {
+        fprintf(stderr, "ERROR: --yaqa-row-block / AMP_YAQA_ROW_BLK=%d (> 16) degrades two-sided row-block LDLQ coupling; keep 16 or pass --allow-coarse-vernier-br (non-release debug only)\n", yaqa_row_blk);
+        return 2;
     }
 
     const bool multi_gpu = auto_multi_gpu || !gpus_spec.empty();
@@ -2726,6 +3140,29 @@ int main(int argc, char ** argv) {
                unpair_swiglu_hi ? "ON" : "OFF", embd_fmt.c_str(), cal_struct_w, cal_entropy_w,
                enable_yaqa ? "ON" : "OFF", enable_kl_pol ? "ON" : "OFF", kl_deep_frac,
                !kl_guard_text.empty() ? kl_guard_text.c_str() : (preset_full ? "built-in" : "off"));
+    }
+    if (flip_lambda_90 > 0.0) {
+        if (!enable_yaqa && yaqa_path.empty()) {
+            fprintf(stderr, "ERROR: --flip-lambda=%.4g requires --yaqa (with --flip-aware-cal) or --yaqa-file <v6.ampyaqa>\n",
+                    flip_lambda_90);
+            return 2;
+        }
+        if (yaqa_path.empty()) {
+            amp::AmpYaqaOptions tmp_yo;
+            tmp_yo.flip_aware_cal       = flip_aware_cal;
+            tmp_yo.flip_aware_force_off = flip_aware_force_off;
+            tmp_yo.flip_sigma_cli_set   = flip_sigma_cli_set;
+            tmp_yo.flip_nu_cli_set      = flip_nu_cli_set;
+            tmp_yo.margin_gate          = flip_margin_gate;
+            bool eff_fl = false;
+            amp::AmpMarginGate eff_fg{};
+            amp::amp_yaqa_effective_flip_cfg(tmp_yo, eff_fl, eff_fg);
+            if (!eff_fl) {
+                fprintf(stderr, "ERROR: --flip-lambda=%.4g requires --flip-aware-cal (or AMP_CAL_FLIP_AWARE=1) when collecting YAQA on the fly, or pass --yaqa-file <v6.ampyaqa>\n",
+                        flip_lambda_90);
+                return 2;
+            }
+        }
     }
 
     // Optional zero-dependency cross-platform interactive TUI wizard (--tui or 0-arg TTY launch)
@@ -2950,6 +3387,13 @@ int main(int argc, char ** argv) {
                     dump_plan_path.c_str());
             return 2;
         }
+        for (const auto & dp : reuse_gguf_paths) {
+            if (paths_alias(dump_plan_path, dp)) {
+                fprintf(stderr, "ERROR: --dump-plan '%s' cannot alias --reuse-gguf donor '%s'\n",
+                        dump_plan_path.c_str(), dp.c_str());
+                return 2;
+            }
+        }
     }
     // [M5] --m5-report is truncated on open: it must not alias ANY input or other output (symlinks and hard links included,
     // paths_alias uses weakly_canonical + fs::equivalent). Same rule for the plan file, which is only read.
@@ -3039,6 +3483,7 @@ int main(int argc, char ** argv) {
               { "--probe-file", probe_file }, { "--yaqa", yaqa_path }, { "--polish-calib-file", polish_calib_file }, { "--m5-plan", m5_plan_path },
               { "--polish-only", polish_only_in } };
         for (const auto & path : hess_down_full_paths) inputs.push_back({ "--hess-down-full", path });
+        for (const auto & path : reuse_gguf_paths)     inputs.push_back({ "--reuse-gguf", path }); // Review-D F3
         const std::string clash = amp::amp_find_path_alias(
             { { "--out", dry_run ? std::string() : out_path }, { "--dump-plan", dump_plan_path }, { "--m5-report", m5_report_path },
               { "--m5-budget-out", m5_budget_out }, { "--manifest-out", manifest_out_path },                      // replaced atomically
@@ -3050,6 +3495,30 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run / --yaqa-only) are required\n");
         print_usage(argv[0]);
         return 1;
+    }
+    if (flip_margin_gate.p_lo > flip_margin_gate.p_hi) {
+        fprintf(stderr, "ERROR: --flip-cal-p-lo (%.4f) must be <= --flip-cal-p-hi (%.4f)\n",
+                flip_margin_gate.p_lo, flip_margin_gate.p_hi);
+        return 2;
+    }
+    {
+        amp::AmpYaqaOptions chk_yo;
+        chk_yo.flip_aware_cal       = flip_aware_cal;
+        chk_yo.flip_aware_force_off = flip_aware_force_off;
+        chk_yo.flip_sigma_cli_set   = flip_sigma_cli_set;
+        chk_yo.flip_nu_cli_set      = flip_nu_cli_set;
+        chk_yo.margin_gate          = flip_margin_gate;
+        bool eff_fl = false;
+        amp::AmpMarginGate eff_fg{};
+        amp::amp_yaqa_effective_flip_cfg(chk_yo, eff_fl, eff_fg);
+        if (eff_fl && yaqa_level == amp::AMP_YAQA_SEQ) {
+            fprintf(stderr, "ERROR: --flip-aware-cal requires --yaqa-level token (seq-level trace normalization is incompatible with per-token margin draws)\n");
+            return 2;
+        }
+        if (has_flip_cal_param && (!eff_fl || !yaqa_path.empty())) {
+            fprintf(stderr, "[llama-amp-quantize] WARNING: --flip-cal-* parameters are ignored (%s)\n",
+                    !yaqa_path.empty() ? "reusing precomputed --yaqa-file" : "--flip-aware-cal is OFF");
+        }
     }
     if (n_threads <= 0 && !dry_run) n_threads = amp::amp_default_threads("llama-amp-quantize");   // physical cores in the affinity mask , not a fixed 4 / hw/2
     g_slice_threads = std::max(1, n_threads);
@@ -3225,6 +3694,7 @@ int main(int argc, char ** argv) {
         kopts.train_tokens       = (kl_recipe == "nov" && !has_kl_tokens) ? 262144 : kl_tokens;
         if (kl_recipe == "nov" && !has_kl_steps) kopts.n_steps = 128;
         kopts.val_tokens         = kl_val_tokens;
+        amp_set_val_reject_se_if_present(kopts, kl_val_reject_se, has_kl_val_reject_se);
         kopts.lr_norms           = kl_lr * 1.2;
         kopts.lr_scales          = kl_lr;
         kopts.warmup_steps       = kl_warmup;
@@ -3688,6 +4158,19 @@ int main(int argc, char ** argv) {
             copts.run_probe               = cal_probe;
             copts.probe_metric            = probe_metric;
             copts.probe_raw_mean          = probe_raw_mean;
+            {
+                amp::AmpYaqaOptions tmp_yo;
+                tmp_yo.flip_aware_cal       = flip_aware_cal;
+                tmp_yo.flip_aware_force_off = flip_aware_force_off;
+                tmp_yo.flip_sigma_cli_set   = flip_sigma_cli_set;
+                tmp_yo.flip_nu_cli_set      = flip_nu_cli_set;
+                tmp_yo.margin_gate          = flip_margin_gate;
+                bool eff_fl = false;
+                amp::AmpMarginGate eff_fg{};
+                amp::amp_yaqa_effective_flip_cfg(tmp_yo, eff_fl, eff_fg);
+                copts.compute_q_flip   = eff_fl;
+                copts.flip_margin_gate = eff_fg;
+            }
             copts.sampler_top_k           = sampler_top_k;
             copts.sampler_temp            = sampler_temp;
             copts.sampler_top_p           = sampler_top_p;
@@ -3718,7 +4201,8 @@ int main(int argc, char ** argv) {
                 const bool eq = (cal_reader.meta().ple_sha256 == ple_sha && cal_reader.meta().ple_file_size == ple_file_size);
                 return !ple_path.empty() ? eq : (cal_reader.version() < amp::AMPCAL_VERSION_V3 || eq);
             };
-            if (!want_cfg_hex.empty() && do_resume && cfg_matches && fs::exists(auto_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
+            const bool qflip_sidecar_ok = !(copts.compute_q_flip && copts.run_probe && copts.probe_tokens > 0) || fs::exists(eff_cal_path + ".qflip.tsv");
+            if (!want_cfg_hex.empty() && do_resume && cfg_matches && qflip_sidecar_ok && fs::exists(auto_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
                 cal_reader.meta().model_sha256 == model_sha && cal_reader.meta().model_file_size == model_file_size &&
                 cal_ple_ok()) {
                 printf("[llama-amp-quantize] Reusing existing calibration '%s' (%llu tokens, %zu probes)\n",
@@ -3885,9 +4369,14 @@ int main(int argc, char ** argv) {
             yopts.spike_cap_mult  = yaqa_spike_cap;
             if (yaqa_spike_cap_set) yopts.tok_cap_mult = yaqa_spike_cap;
             yopts.sens_out_path   = yaqa_sens_out;
-            yopts.auto_resume     = do_resume;
-            yopts.ckpt_every_min  = yaqa_ckpt_every_min;
-            yopts.verbose         = verbose;
+            yopts.auto_resume          = do_resume;
+            yopts.ckpt_every_min       = yaqa_ckpt_every_min;
+            yopts.flip_aware_cal       = flip_aware_cal;
+            yopts.flip_aware_force_off = flip_aware_force_off;
+            yopts.flip_sigma_cli_set   = flip_sigma_cli_set;
+            yopts.flip_nu_cli_set      = flip_nu_cli_set;
+            yopts.margin_gate          = flip_margin_gate;
+            yopts.verbose              = verbose;
             yopts.progress_cb     = progress_cb;
             const std::string want_ycfg = amp::amp_compute_yaqa_cache_hex(model_sha, cal_reader.meta_toc_sha256(), yopts);
 
@@ -3904,7 +4393,7 @@ int main(int argc, char ** argv) {
             std::string yerr;
             auto yple_ok = [&]() {
                 const bool eq = (yaqa_reader.ple_sha256() == ple_sha && yaqa_reader.ple_file_size() == ple_file_size);
-                return !ple_path.empty() ? eq : (yaqa_reader.version() < amp::AMPYAQ_VERSION || eq);
+                return !ple_path.empty() ? eq : (yaqa_reader.version() < amp::AMPYAQ_VERSION_V5 || eq);
             };
             if (!want_ycfg.empty() && do_resume && ycfg_ok && fs::exists(auto_yaqa_p) && yaqa_reader.open(auto_yaqa_p.string(), &yerr) &&
                 yaqa_reader.model_sha256() == model_sha && yaqa_reader.model_file_size() == model_file_size &&
@@ -4269,7 +4758,113 @@ int main(int argc, char ** argv) {
     aopts.keep_routers_f32     = keep_routers_f32;
     aopts.keep_indexers_bf16   = keep_indexers_bf16;
     aopts.keep_hc_shexp_q8     = keep_hc_shexp_q8;
+    aopts.pin_bottlenecks      = pin_bottlenecks;
+    aopts.pin_shexp_bf16       = pin_shexp_bf16;
+    aopts.pin_hc_bf16          = pin_hc_bf16;
+    aopts.pin_head_ai8h        = pin_head_ai8h;
+    aopts.pin_attn_tier        = pin_attn_tier;
+    aopts.tensor_type_overrides = cli_tensor_types;
     aopts.protect_early_moe    = protect_early_moe;
+    aopts.flip_lambda_90       = flip_lambda_90;
+    aopts.flip_require_mode_a_rho = !allow_unverified_flip_lambda;
+    {
+        if (flip_lambda_90 > 0.0) {
+            if (!have_yaqa || !yaqa_reader.has_flip_aware()) {
+                fprintf(stderr, "ERROR: --flip-lambda=%.4g requires an AMPYAQ v6 file collected with --flip-aware-cal (none loaded)\n",
+                        flip_lambda_90);
+                cleanup_in();
+                return 2;
+            }
+            // Populate per-layer Mode-A Q_flip vs Mode-B flip-trace Spearman guard when probe Q_flip data is available.
+            std::string qf_src = flip_qflip_probes_path;
+            if (qf_src.empty() && !final_cal_path.empty()) {
+                if (fs::exists(final_cal_path + ".qflip.tsv")) {
+                    qf_src = final_cal_path + ".qflip.tsv";
+                } else if (fs::exists(final_cal_path + ".probes")) {
+                    qf_src = final_cal_path + ".probes";
+                }
+            }
+            if (!qf_src.empty()) {
+                std::unordered_map<std::string, double> qf_map;
+                std::string qerr;
+                const auto * expect_qf_sha = have_cal ? &cal_reader.meta().model_sha256 : &model_sha;
+                if (!amp::amp_cal_read_probe_qflip_file(qf_src, qf_map, &qerr, expect_qf_sha, &yaqa_reader.margin_gate())) {
+                    if (!flip_qflip_probes_path.empty()) {
+                        fprintf(stderr, "ERROR: failed reading --flip-qflip-probes '%s': %s\n", qf_src.c_str(), qerr.c_str());
+                        cleanup_in();
+                        return 2;
+                    }
+                    fprintf(stderr, "[llama-amp-quantize] WARNING: ignoring Q_flip sidecar '%s': %s\n", qf_src.c_str(), qerr.c_str());
+                } else {
+                    std::vector<amp::AmpDklEdge> ma_edges, mb_edges, ma_pp_edges, mb_pp_edges;
+                    for (const auto & info : alloc_inputs) {
+                        auto qit = qf_map.find(info.name);
+                        const double rft = yaqa_reader.tensor_raw_flip_trace(info.name);
+                        const double mw2 = yaqa_reader.tensor_mean_w2(info.name);
+                        if (qit == qf_map.end() || !(rft > 0.0) || !std::isfinite(rft)) continue;
+                        if (!(mw2 > 0.0) || !std::isfinite(mw2)) continue; // skip unitless entries rather than mixing scales
+                        const double n_params = (double) info.ne[0] * (double) std::max<int64_t>(1, info.ne[1]) * (double) std::max<int64_t>(1, info.ne[2]);
+                        const double scale_nw2 = n_params * mw2;
+                        if (!(scale_nw2 > 0.0) || !std::isfinite(scale_nw2)) continue;
+                        amp::AmpDklEdge ea, eb;
+                        ea.unit_id = eb.unit_id = info.name;
+                        ea.format_cur = eb.format_cur = "ait4v_u2_512";
+                        ea.format_next = eb.format_next = "ait3v2";
+                        ea.bytes_cur = eb.bytes_cur = 2;
+                        ea.bytes_next = eb.bytes_next = 1;
+                        ea.layer_idx = eb.layer_idx = info.layer_idx;
+                        ea.delta_kl_by_domain[""] = qit->second;
+                        eb.delta_kl_by_domain[""] = rft * scale_nw2;
+                        ma_edges.push_back(ea);
+                        mb_edges.push_back(eb);
+                        // Also track size-normalized per-parameter diagnostic correlation (Q_flip / (N*mean_w2) vs raw_flip_trace).
+                        ea.delta_kl_by_domain[""] = qit->second / scale_nw2;
+                        eb.delta_kl_by_domain[""] = rft;
+                        ma_pp_edges.push_back(std::move(ea));
+                        mb_pp_edges.push_back(std::move(eb));
+                    }
+                    const auto fguard = amp::amp_dkl_gate_flip_lambda_by_mode_a(ma_edges, mb_edges, flip_lambda_90, 0.6, {}, 8u, 4);
+                    const auto pp_diag = amp::amp_dkl_gate_flip_lambda_by_mode_a(ma_pp_edges, mb_pp_edges, flip_lambda_90, 0.6, {}, 8u, 4);
+                    if (fguard.ok) {
+                        size_t n_pooled = 0, n_pp_pass = 0;
+                        for (const auto & kv : fguard.layer_spearman) {
+                            aopts.flip_layer_rho[kv.first] = kv.second;
+                            auto pit = fguard.layer_band_pooled.find(kv.first);
+                            if (pit != fguard.layer_band_pooled.end() && pit->second) ++n_pooled;
+                        }
+                        if (pp_diag.ok) {
+                            for (const auto & kv : pp_diag.layer_spearman) {
+                                if (std::isfinite(kv.second) && kv.second >= 0.6) ++n_pp_pass;
+                            }
+                        }
+                        printf("[llama-amp-quantize] Flip-aware Mode-A Q_flip Spearman guard (%s): %zu layer(s) checked (%zu band-pooled), %llu zeroed (< 0.6 or < 8 pairs) | size-normalized diag: %zu/%zu >= 0.6\n",
+                               qf_src.c_str(), fguard.layer_spearman.size(), n_pooled, (unsigned long long) fguard.n_layers_zeroed,
+                               n_pp_pass, pp_diag.layer_spearman.size());
+                        for (const auto & w : fguard.warnings) {
+                            fprintf(stderr, "[llama-amp-quantize] WARNING: %s\n", w.c_str());
+                        }
+                    }
+                }
+            }
+            size_t n_passing_layers = 0;
+            for (const auto & kv : aopts.flip_layer_rho) {
+                if (std::isfinite(kv.second) && kv.second >= 0.6) ++n_passing_layers;
+            }
+            if (aopts.flip_require_mode_a_rho && n_passing_layers == 0) {
+                fprintf(stderr, "ERROR: --flip-lambda=%.4g has 0 layers passing Mode-A Q_flip Spearman >= 0.6 verification "
+                                "(checked=%zu, source='%s'); refusing to silently run KL-only. "
+                                "Pass --flip-qflip-probes <cal.qflip.tsv> (produced by --compute-q-flip / --flip-aware-cal) "
+                                "or --allow-unverified-flip-lambda only for controlled ablations\n",
+                        flip_lambda_90, aopts.flip_layer_rho.size(), qf_src.empty() ? "<none>" : qf_src.c_str());
+                cleanup_in();
+                return 2;
+            }
+            if (allow_unverified_flip_lambda && n_passing_layers == 0) {
+                fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-unverified-flip-lambda active: applying flip_lambda=%.4g without passing Mode-A Q_flip Spearman guard (checked=%zu)\n",
+                        flip_lambda_90, aopts.flip_layer_rho.size());
+            }
+        }
+    }
     if (target_bytes > 0 && vram_mib > 0) {
         fprintf(stderr, "ERROR: --target-bytes and --target-vram are mutually exclusive\n");
         cleanup_in();
@@ -4383,6 +4978,39 @@ int main(int argc, char ** argv) {
                         if (std::isfinite(sc[(size_t) e]) && sc[(size_t) e] > 0.0) sum_sc += sc[(size_t) e];
                     }
                     if (sum_sc > 0.0) {
+                        // When AMPYAQ v6 flip traces and --flip-lambda > 0 are active, combine per-expert KL + flip risk
+                        // via amp_dkl_compute_expert_role_costs (honoring the exact fail-closed Mode-A Spearman guard).
+                        if (have_yaqa && yaqa_reader.has_flip_aware() && flip_lambda_90 > 0.0 &&
+                            yaqa_reader.has_tensor(info.name)) {
+                            auto rit = aopts.flip_layer_rho.find(info.layer_idx);
+                            const bool has_finite_rho = (rit != aopts.flip_layer_rho.end() && std::isfinite(rit->second));
+                            const bool allow_layer = has_finite_rho
+                                ? (rit->second >= 0.6)
+                                : !aopts.flip_require_mode_a_rho;
+                            amp::AmpYaqaFactor yfac;
+                            if (allow_layer && yaqa_reader.load_factor(info.name, yfac) &&
+                                (int64_t) yfac.expert_margin_trace_f32.size() == info.ne[2] &&
+                                yfac.raw_trace > 0.0 && yfac.raw_flip_trace > 0.0) {
+                                amp::AmpDklExpertRoleInput er_in;
+                                er_in.layer_idx      = info.layer_idx;
+                                er_in.role           = (info.name.find("ffn_down") != std::string::npos) ? "down" : "up";
+                                er_in.raw_trace      = yfac.raw_trace;
+                                er_in.raw_flip_trace = yfac.raw_flip_trace;
+                                er_in.lambda_90      = flip_lambda_90;
+                                er_in.has_mode_a_flip_spearman = has_finite_rho;
+                                er_in.mode_a_flip_spearman     = has_finite_rho ? rit->second : 1.0;
+                                er_in.hits           = sc;
+                                er_in.tr_h.assign((size_t) info.ne[2], 1.0);
+                                if ((int64_t) yfac.expert_trace_f32.size() == info.ne[2]) {
+                                    er_in.tr_a.assign(yfac.expert_trace_f32.begin(), yfac.expert_trace_f32.end());
+                                }
+                                er_in.tr_flip.assign(yfac.expert_margin_trace_f32.begin(), yfac.expert_margin_trace_f32.end());
+                                const auto er_cost = amp::amp_dkl_compute_expert_role_costs(er_in);
+                                if (er_cost.ok && er_cost.weights.size() == (size_t) info.ne[2]) {
+                                    sc = er_cost.weights;
+                                }
+                            }
+                        }
                         aopts.moe_layer_expert_scores[info.layer_idx] = std::move(sc);
                     }
                 }
@@ -4632,6 +5260,15 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: mixed-precision allocation failed: %s\n", alloc.error_msg.c_str());
         cleanup_in();
         return 2;
+    }
+    const bool any_pin_cli = pin_bottlenecks ||
+        pin_shexp_bf16 == amp::AMP_PIN_ON || pin_hc_bf16 == amp::AMP_PIN_ON ||
+        pin_head_ai8h == amp::AMP_PIN_ON  || pin_attn_tier == amp::AMP_PIN_ON;
+    if (any_pin_cli || !alloc.bottleneck_pinned_tensors.empty()) {
+        static const char * kTierNames[] = { "none", "10G", "12G", "16-24G", "32G+" };
+        const char * tname = ((size_t) alloc.bottleneck_tier < 5u) ? kTierNames[(size_t) alloc.bottleneck_tier] : "?";
+        printf("[llama-amp-quantize] Bottleneck pins (tier=%s): pinned %zu always-active tensor(s), auto-demotions=%zu\n",
+               tname, alloc.bottleneck_pinned_tensors.size(), alloc.bottleneck_demotions.size());
     }
     if (plan_file_path.empty() && m5_plan_path.empty() && !alloc.explicit_budget && alloc.alloc_param_count > 0.0 &&
         alloc.budget_bytes >= alloc.fixed_bytes &&
@@ -5148,8 +5785,14 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // tensors that must be Hessian-weighted: explicit --plan-file V3 overrides, M5-planned and B2-split experts
+    // tensors that must be Hessian-weighted: explicit --plan-file / --tensor-type V3 overrides (excluding verbatim passthrough), M5-planned and B2-split experts
     std::unordered_set<std::string> weighted_required_names;
+    for (const auto & info : alloc_inputs) {
+        auto tt_it = cli_tensor_types.find(info.name);
+        if (tt_it != cli_tensor_types.end() && tt_it->second != info.src_type && ai4_v3_is_v3_type(tt_it->second)) {
+            weighted_required_names.insert(info.name);
+        }
+    }
     if (!plan_file_path.empty()) {
         std::ifstream pifs(plan_file_path);
         if (!pifs) {
@@ -5319,9 +5962,26 @@ int main(int argc, char ** argv) {
                     cleanup_in();
                     return 2;
                 }
+                {
+                    auto tt_it = cli_tensor_types.find(info.name);
+                    if (tt_it != cli_tensor_types.end() && tt_it->second != req_dt) {
+                        fprintf(stderr, "ERROR: --plan-file '%s' (%s) conflicts with explicit --tensor-type (%s) on '%s'\n",
+                                plan_file_path.c_str(), ggml_type_name(req_dt), ggml_type_name(tt_it->second), info.name.c_str());
+                        cleanup_in();
+                        return 2;
+                    }
+                }
                 if (!force_plan && req_dt != dt) {
                     const bool is_embed = (info.role_flags & amp::AMP_ROLE_EMBED) != 0u;
-                    if (!is_embed && alloc.fixed_tensors.count(info.name) && !plan_pinned.count(info.name)) {
+                    const bool is_auto_bn_pin = alloc.bottleneck_pinned_tensors.count(info.name) != 0u;
+                    // P2-8: allow --plan-file to override auto-pinned bottlenecks without --force-plan,
+                    // while still protecting originally structural tensors (hc_*, <2M shexp) from dropping below Q8_0.
+                    const bool drops_structural_below_q8 = is_auto_bn_pin &&
+                        ((info.role_flags & amp::AMP_ROLE_STRUCTURAL) != 0u) &&
+                        req_dt != info.src_type &&
+                        amp::amp_format_eff_bpw(req_dt) + 1e-6 < 8.0;
+                    if ((!is_embed && !is_auto_bn_pin && alloc.fixed_tensors.count(info.name) && !plan_pinned.count(info.name)) ||
+                        drops_structural_below_q8) {
                         fprintf(stderr, "ERROR: --plan-file cannot override protected/fixed tensor '%s' (%s -> %s; pass --force-plan to override)\n",
                                 info.name.c_str(), ggml_type_name(dt), ggml_type_name(req_dt));
                         cleanup_in();
@@ -6241,6 +6901,12 @@ int main(int argc, char ** argv) {
         if (bit != bucket_meta_by_tensor.end()) {
             const auto & bm = bit->second;
             for (ggml_type ft : { bm.t_hot, bm.t_cold }) {
+                if (ft == (ggml_type) 145) {
+                    fprintf(stderr, "ERROR: final emission blocked on bucketed tensor '%s': %s (type 145) does not have a native Vernier encoder yet\n",
+                            info.name.c_str(), ggml_type_name(ft));
+                    cleanup_in();
+                    return 2;
+                }
                 std::string pol_err;
                 if (!amp::amp_fmt_is_allowed(ft, arch, info.ne[0], allow_exp_formats, &pol_err)) {
                     fprintf(stderr, "ERROR: final emission blocked on bucketed tensor '%s': %s\n",
@@ -6254,6 +6920,12 @@ int main(int argc, char ** argv) {
             for (const ggml_type dt : { alloc.target_types.at(info.name), hp != hilo_plans.end() ? hp->second.type_lo : GGML_TYPE_COUNT }) {
                 if (dt == GGML_TYPE_COUNT) {
                     continue;
+                }
+                if (dt == (ggml_type) 145) {
+                    fprintf(stderr, "ERROR: final emission blocked on tensor '%s': %s (type 145) does not have a native Vernier encoder yet\n",
+                            info.name.c_str(), ggml_type_name(dt));
+                    cleanup_in();
+                    return 2;
                 }
                 std::string pol_err;
                 if (!amp::amp_fmt_is_allowed(dt, arch, info.ne[0], allow_exp_formats, &pol_err)) {
@@ -6278,6 +6950,7 @@ int main(int argc, char ** argv) {
         struct AmpYaqaCoveragePlan {
             uint64_t eligible_tensors       = 0;
             uint64_t eligible_slices        = 0;
+            uint64_t dense_eligible_slices  = 0;
             uint64_t full_a_slices          = 0;
             uint64_t moe_shared_full_slices = 0;
             uint64_t diag_rw_eff_slices     = 0;
@@ -6305,13 +6978,21 @@ int main(int argc, char ** argv) {
             } else if (!has_cal_b_for_slice && !amp::amp_is_unaligned_moe_name(tname) && yaqa_reader.tensor_has_b(tname)) {
                 cov.b_fallback_slices += (uint64_t) n_sl;
             } else if (has_diag_a && is_row_w_invariant_fmt(stype)) {
-                cov.row_w_invariant_slices += (uint64_t) n_sl;
+                if (is_moe) {
+                    cov.row_w_invariant_slices += (uint64_t) n_sl;
+                } else {
+                    // Dense tensor downgraded to diag-only A (e.g., M > max_yaqa_m) on a row_w-invariant format:
+                    // treat as a silent YAQA skip so oversized dense tensors fail closed unless --allow-yaqa-noop.
+                    cov.noop_slices += (uint64_t) n_sl;
+                    cov.dense_diag_noop_slices += (uint64_t) n_sl;
+                }
             } else {
                 cov.noop_slices += (uint64_t) n_sl;
                 if (is_moe) cov.moe_diag_noop_slices += (uint64_t) n_sl;
                 else        cov.dense_diag_noop_slices += (uint64_t) n_sl;
             }
             cov.eligible_slices += (uint64_t) n_sl;
+            if (!is_moe) cov.dense_eligible_slices += (uint64_t) n_sl;
             return true;
         };
         for (const auto & info : alloc_inputs) {
@@ -6355,20 +7036,26 @@ int main(int argc, char ** argv) {
                    (unsigned long long) cov.noop_slices, noop_pct,
                    (unsigned long long) cov.moe_diag_noop_slices, (unsigned long long) cov.dense_diag_noop_slices);
             fflush(stdout);
-            if ((double) cov.noop_slices / (double) cov.eligible_slices > 0.05) {
+            const bool overall_noop_bad = ((double) cov.noop_slices / (double) cov.eligible_slices > 0.05);
+            // P2-2: Check dense-slice no-op ratio independently so tens of thousands of MoE slices cannot dilute dense skips.
+            const bool dense_noop_bad = (cov.dense_eligible_slices > 0 &&
+                                         (double) cov.dense_diag_noop_slices / (double) cov.dense_eligible_slices > 0.05);
+            if (overall_noop_bad || dense_noop_bad) {
                 if (!allow_yaqa_noop) {
                     fprintf(stderr,
-                            "ERROR: --yaqa-file would be a silent no-op on %llu/%llu eligible slices (%.1f%% > 5.0%% threshold; moe_diag=%llu, dense_diag=%llu).\n"
-                            "       Either provide a v5 .ampyaqa with shared full A for MoE, use row_w-capable shared-scale formats (AITk), or pass --allow-yaqa-noop to override (marks output non-release).\n",
+                            "ERROR: --yaqa-file would be a silent no-op on %llu/%llu eligible slices (%.1f%%; dense=%llu/%llu, moe_diag=%llu; > 5.0%% threshold).\n"
+                            "       Either provide a v5 .ampyaqa with shared full A for MoE / full A for dense tensors, use row_w-capable shared-scale formats (AITk), or pass --allow-yaqa-noop to override (marks output non-release).\n",
                             (unsigned long long) cov.noop_slices, (unsigned long long) cov.eligible_slices, noop_pct,
-                            (unsigned long long) cov.moe_diag_noop_slices, (unsigned long long) cov.dense_diag_noop_slices);
+                            (unsigned long long) cov.dense_diag_noop_slices, (unsigned long long) cov.dense_eligible_slices,
+                            (unsigned long long) cov.moe_diag_noop_slices);
                     cleanup_in();
                     return 2;
                 }
                 yaqa_noop_overridden = true;
                 fprintf(stderr,
-                        "[llama-amp-quantize] WARNING: --allow-yaqa-noop: proceeding with %llu/%llu silent no-op slices (%.1f%%; output marked non-release)\n",
-                        (unsigned long long) cov.noop_slices, (unsigned long long) cov.eligible_slices, noop_pct);
+                        "[llama-amp-quantize] WARNING: --allow-yaqa-noop: proceeding with %llu/%llu silent no-op slices (%.1f%%; dense=%llu/%llu; output marked non-release)\n",
+                        (unsigned long long) cov.noop_slices, (unsigned long long) cov.eligible_slices, noop_pct,
+                        (unsigned long long) cov.dense_diag_noop_slices, (unsigned long long) cov.dense_eligible_slices);
             }
         }
     }
@@ -6428,8 +7115,10 @@ int main(int argc, char ** argv) {
     const size_t auto_promote_limit = std::max<size_t>(4u, (size_t) (alloc_inputs.size() / 20u));
     bool promo_reassembly = false;
     auto is_lt4_promotable_type = [](ggml_type dt) -> bool {
+        AMP_PUSH_W_SWITCH
         switch (dt) {
             case GGML_TYPE_AIT1V:
+            AMP_CASE_AIT1V_T2B
             case GGML_TYPE_AIT175V:
             case GGML_TYPE_AIT2V:
             case GGML_TYPE_AIT25V:
@@ -6453,6 +7142,7 @@ int main(int argc, char ** argv) {
             default:
                 return false;
         }
+        AMP_POP_W_SWITCH
     };
     auto auto_promote_target_type = [&](ggml_type src_dt, int64_t K_d, int64_t M_d, int64_t E_d) -> ggml_type {
         if (!is_lt4_promotable_type(src_dt)) return src_dt;
@@ -6500,6 +7190,12 @@ auto_promote_retry:
         prov.unverified       = !verify;
         prov.allow_unweighted = allow_unwt;
         amp::amp_provenance_write(gf_out, prov);
+        // R2 P0-1 (B2): canonical fold hash written into EVERY output GGUF ("none" when unfolded).
+        const std::string fold_sha_hex = amp_compute_fold_sha256_hex(fold_plan, enable_fold, have_cal);
+        gguf_set_val_str(gf_out, "amp.encode.source_model_sha256", amp::Sha256::to_hex(model_sha).c_str());
+        gguf_set_val_str(gf_out, "amp.encode.fold_sha256", fold_sha_hex.c_str());
+        gguf_set_val_str(gf_out, "amp.encode.aitvl_v2_search", g_aitvl_v2_search_tag.c_str());
+        gguf_set_val_u32(gf_out, "amp.encode.reused_tensors", 0u);
     }
     gguf_remove_key(gf_out, "split.no");
     gguf_remove_key(gf_out, "split.count");
@@ -6659,7 +7355,9 @@ auto_promote_retry:
         cleanup_in();
         return 2;
     }
+    std::mutex io_mu;
     auto read_in_tensor_bytes = [&](const std::string & tname, std::vector<uint8_t> & dst, size_t nbytes) -> bool {
+        std::lock_guard<std::mutex> lk(io_mu);
         const auto it = shard_map.tensor_loc.find(tname);
         if (it == shard_map.tensor_loc.end()) return false;
         std::ifstream & sf = shard_fins[(size_t) it->second.shard_idx];
@@ -6806,10 +7504,6 @@ auto_promote_retry:
     enc_opts.mm_iters      = (ai4_mm_iters >= 0) ? ai4_mm_iters : ((quality_str == "fast") ? 0 : 2);
     enc_opts.refine_passes = (ai4_refine_passes >= 1) ? ai4_refine_passes : ((quality_str == "fast") ? 1 : 2);
     enc_opts.use_psp       = use_psp;
-    if (vernier_br != 0 && (vernier_br < 16 || vernier_br > 256 || (vernier_br % 16) != 0)) {
-        fprintf(stderr, "ERROR: --vernier-br must be 0 (default 16) or a multiple of 16 in [16..256] (got %d)\n", vernier_br);
-        return 2;
-    }
     if (vernier_br > 0) {
         char br_buf[16];
         std::snprintf(br_buf, sizeof(br_buf), "%d", vernier_br);
@@ -6818,8 +7512,8 @@ auto_promote_retry:
 #else
         setenv("AMP_AITVL_MAX_BR", br_buf, 1);
 #endif
-        printf("[llama-amp-quantize] Vernier tile-size override: --vernier-br=%d (AMP_AITVL_MAX_BR=%s; opt-in pending E21 parity)\n",
-               vernier_br, br_buf);
+        printf("[llama-amp-quantize] Vernier tile-size setting: --vernier-br=%d (AMP_AITVL_MAX_BR=%s%s)\n",
+               vernier_br, br_buf, allow_coarse_vernier_br && vernier_br > 16 ? "; --allow-coarse-vernier-br override" : "");
     }
     enc_opts.aitk_cta_cap  = ai4_cta_cap;
     enc_opts.hess_scale    = true;
@@ -6827,7 +7521,99 @@ auto_promote_retry:
     enc_opts.n_threads     = (n_threads > 0) ? n_threads : std::max(1, (int) std::thread::hardware_concurrency() / 2);
 
     size_t out_cursor = 0;
-    uint32_t n_encoded = 0, n_resumed = 0, n_copied = 0;
+    uint32_t n_encoded = 0, n_resumed = 0, n_copied = 0, n_reused_gguf = 0;
+    amp::AmpReuseGgufSet reuse_set;
+    if (splice_only && reuse_gguf_paths.empty()) {
+        return fail_write("--splice-only requires at least one --reuse-gguf <donor.gguf>");
+    }
+    const std::string target_model_sha_hex = amp::Sha256::to_hex(model_sha);
+    const std::string target_cal_sha_hex   = have_cal ? amp::Sha256::to_hex(cal_reader.meta_toc_sha256()) : std::string();
+    const std::string target_fold_sha_hex  = amp_compute_fold_sha256_hex(fold_plan, enable_fold, have_cal);
+    bool donor_any_draft = false;
+    bool donor_any_degraded_cal = false;
+    bool donor_any_unweighted = false;
+    bool donor_any_unverified = false;
+    bool donor_any_yaqa_off = false;
+    bool donor_any_source_unverified = false;
+    uint32_t donor_total_fallbacks = 0;
+    bool donor_any_beam = false;
+    for (const std::string & dp : reuse_gguf_paths) {
+        std::string rerr;
+        if (!reuse_set.add_donor(dp, allow_reuse_polished, &rerr, target_model_sha_hex, allow_unverified_donor,
+                                 target_cal_sha_hex, target_fold_sha_hex)) {
+            return fail_write(rerr);
+        }
+        const auto & dr = reuse_set.donor(reuse_set.n_donors() - 1);
+        donor_any_draft             |= dr.donor_is_draft();
+        donor_any_degraded_cal      |= dr.donor_degraded_cal();
+        donor_any_unweighted        |= dr.donor_allow_unweighted();
+        donor_any_unverified        |= dr.donor_unverified();
+        donor_any_yaqa_off          |= dr.donor_yaqa_off();
+        donor_any_source_unverified |= dr.donor_source_unverified();
+        donor_total_fallbacks       += dr.donor_fallback_count();
+        if (dr.donor_v2_search().rfind("beam-", 0) == 0) donor_any_beam = true;
+        printf("[llama-amp-quantize] --reuse-gguf[%zu]: opened donor '%s' (%zu tensors, fb=%u%s%s%s%s)\n",
+               reuse_set.n_donors() - 1, dp.c_str(), dr.n_tensors(), dr.donor_fallback_count(),
+               dr.donor_is_polished() ? ", POLISHED-OVERRIDE" : "",
+               dr.donor_is_draft() ? ", DRAFT-DONOR" : "",
+               dr.donor_source_unverified() ? ", UNVERIFIED-SOURCE" : "",
+               dr.donor_v2_search().rfind("beam-", 0) == 0 ? ", BEAM-DONOR" : "");
+    }
+    // Fail-closed preflight in --splice-only mode: verify EVERY non-verbatim tensor in the target plan
+    // is supplied by donor GGUF(s) before writing any output bytes or touching a GPU.
+    if (splice_only) {
+        std::vector<std::string> missing_list;
+        for (int64_t tid = 0; tid < n_in; ++tid) {
+            const auto & info = alloc_inputs[(size_t) tid];
+            const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
+            if (!t) continue;
+            const ggml_type dst_type = alloc.target_types.at(info.name);
+            const bool has_norm_ov = (fold_plan.norm_overrides_f32.count(info.name) > 0);
+            const bool has_col_div = (fold_plan.col_div_by_tensor.count(info.name) > 0);
+            const bool has_row_mul = (fold_plan.row_mul_by_tensor.count(info.name) > 0);
+            if (dst_type == t->type && !has_norm_ov && !has_col_div && !has_row_mul &&
+                bucket_meta_by_tensor.count(info.name) == 0 && hilo_plans.count(info.name) == 0) {
+                continue; // verbatim copy from source GGUF
+            }
+            if (has_norm_ov) continue; // folded 1D norm written directly on CPU
+            // Review-D N1: --splice-only only copies unsplit tensors; reject hilo / hot-cold split plans explicitly.
+            if (bucket_meta_by_tensor.count(info.name) > 0 || hilo_plans.count(info.name) > 0) {
+                return fail_write("--splice-only: split (hilo or hot/cold bucket) tensor '" + info.name +
+                                  "' is not supported for raw donor splicing");
+            }
+            // Review-D B2: Already verified full donor fold_sha256 == target_fold_sha_hex at open().
+            // If --allow-unverified-donor waived a missing fold hash, refuse active col_div/row_mul/norm folds.
+            if (donor_any_source_unverified && (has_col_div || has_row_mul || !fold_plan.norm_overrides_f32.empty())) {
+                return fail_write("--splice-only: tensor '" + info.name +
+                                  "' has an active algebraic fold and donor lacks a verified fold_sha256; re-encode donor and target cleanly");
+            }
+            size_t di = 0;
+            const amp::AmpDonorTensor * dt = nullptr;
+            std::string rerr;
+            const amp::AmpReuseLookupResult rl = reuse_set.lookup_and_check(
+                info.name, t->ne, ggml_n_dims(t), dst_type, &di, &dt, &rerr);
+            if (rl == amp::AMP_REUSE_SHAPE_MISMATCH) {
+                return fail_write(rerr);
+            }
+            if (rl != amp::AMP_REUSE_MATCH) {
+                char line[512];
+                std::snprintf(line, sizeof(line), "%s [%lld,%lld,%lld,%lld] -> %s (%s)",
+                              info.name.c_str(),
+                              (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                              ggml_type_name(dst_type),
+                              (rl == amp::AMP_REUSE_TYPE_MISMATCH) ? rerr.c_str() : "not found in any donor");
+                missing_list.emplace_back(line);
+            }
+        }
+        if (!missing_list.empty()) {
+            std::string msg = "--splice-only: " + std::to_string(missing_list.size()) +
+                              " required tensor(s) missing from donor GGUF(s):";
+            for (const auto & m : missing_list) msg += "\n  - " + m;
+            return fail_write(msg);
+        }
+        printf("[llama-amp-quantize] --splice-only: preflight PASS (all target tensors satisfied across %zu donor(s), zero GPU)\n",
+               reuse_set.n_donors());
+    }
     bool warned_a_only_yaqa_b = false;
     struct DampTelemetry {
         uint64_t dense_slices       = 0;
@@ -6847,6 +7633,7 @@ auto_promote_retry:
     // Cache last loaded Hessian group in memory (reused seamlessly by shared-input siblings e.g. q/k/v or gate/up!)
     uint32_t cached_gid = UINT32_MAX;
     amp::AmpHessGroupData cached_hess;
+    std::array<uint8_t, 32> cached_group_triu_sha{};
     uint64_t n_slices_full_h = 0, n_slices_diag_h = 0, n_slices_unwt = 0;
     // [HESSDOWN] overlay of full Hessians for selected ffn_down_exps experts (off unless --hess-down-full)
     amp::HdOverlay hd_overlay;
@@ -6918,6 +7705,15 @@ auto_promote_retry:
                     return false;
                 }
                 cached_gid = gid;
+                if (cached_hess.kind == amp::AMP_HESS_FULL_TRIU && !cached_hess.shared_triu_f32.empty()) {
+                    amp::Sha256 gs;
+                    gs.update_str("group-triu-v1");
+                    gs.update_pod((uint64_t) cached_hess.K);
+                    gs.update(cached_hess.shared_triu_f32.data(), cached_hess.shared_triu_f32.size() * sizeof(float));
+                    cached_group_triu_sha = gs.finish();
+                } else {
+                    cached_group_triu_sha.fill(0);
+                }
             }
             has_group_h_out = (cached_hess.K == K_dim);
             if (has_group_h_out && cached_hess.n_experts > 1) {   // any routed tensor, singleton subsets included
@@ -6965,29 +7761,235 @@ auto_promote_retry:
     }
     const amp::AmpRowWShrink rw_shrink_cfg = amp::amp_row_w_shrink_cfg();
     const std::string rw_pr_shard_tag = amp::amp_row_w_shrink_tag(rw_shrink_cfg) + amp::amp_pr_damp_tag() + (diag_h_only ? "|diagH" : "");
-    double cur_tensor_yaqa_pr_damp = -1.0;
     amp::AmpFallbackCounter fb_cnt;
     if (yaqa_noop_overridden) ++fb_cnt.other_fallbacks;
+    if (allow_coarse_vernier_br) {
+        const char * ev_br = std::getenv("AMP_AITVL_MAX_BR");
+        const bool env_coarse = (ev_br && ev_br[0] && std::strtol(ev_br, nullptr, 10) > 16);
+        if (vernier_br > 16 || yaqa_row_blk > 16 || env_coarse) {
+            ++fb_cnt.other_fallbacks;
+            fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-coarse-vernier-br active (vernier_br=%d, yaqa_row_blk=%d, AMP_AITVL_MAX_BR=%s; output marked non-release)\n",
+                    vernier_br, yaqa_row_blk, ev_br ? ev_br : "");
+        }
+    }
     auto yaqa_marker_touch = [](const fs::path & shard) { std::ofstream(shard.string() + ".yaqa", std::ios::trunc).put('1'); };
     auto yaqa_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yaqa", ec); };
     auto yaqa_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yaqa", ec); };
     auto yadrop_marker_touch = [](const fs::path & shard) -> bool { std::ofstream f(shard.string() + ".yadrop", std::ios::trunc); f.put('1'); f.flush(); return (bool) f; };
     auto yadrop_marker_clear = [](const fs::path & shard) { std::error_code ec; fs::remove(shard.string() + ".yadrop", ec); };
     auto yadrop_marker_has   = [](const fs::path & shard) { std::error_code ec; return fs::exists(shard.string() + ".yadrop", ec); };
-    struct CachedHessPlanEntry {
-        uint32_t         gid = UINT32_MAX;
-        int64_t          K = 0;
-        int              rb = 0;
-        ggml_type        dst_type = GGML_TYPE_COUNT;
-        double           damp = -1.0;
-        std::string      col_div_tensor;
-        ai4_v3_hess_plan plan;
-        size_t           bytes = 0;
+    std::mutex cal_mu;
+    std::mutex yaqa_mu;
+    std::mutex hd_mu;
+    // Shared lock during concurrent dense lane encodes; exclusive lock during full-H GPU plan builds,
+    // non-ctx GPU encodes (e.g., auto-promote), arena registry teardown, and trim-all passes.
+    // Never hold encode_rw_mu across a call into prepare_and_encode_slice() or hess_plan_cache wait.
+    std::shared_mutex encode_rw_mu;
+    struct LaneCtxEntry {
+#ifdef GGML_USE_CUDA
+        AitvlEncCtx * ctx = nullptr;
+#endif
+        uint64_t      last_arena_bytes = 0;
     };
-    std::vector<CachedHessPlanEntry> hess_plan_cache;
-    size_t   hess_plan_cache_bytes  = 0;
-    uint64_t hess_plan_cache_hits   = 0;
-    uint64_t hess_plan_cache_misses = 0;
+    struct LaneCtxRegistry {
+        std::mutex                  mu;
+        std::vector<LaneCtxEntry *> entries;
+        std::atomic<uint64_t>       arena_bytes_total{0};
+    } lane_ctx_reg;
+    auto update_lane_arena_bytes_locked = [&](LaneCtxEntry * st, uint64_t cur_b) {
+        if (!st) return;
+        if (cur_b >= st->last_arena_bytes) {
+            lane_ctx_reg.arena_bytes_total.fetch_add(cur_b - st->last_arena_bytes, std::memory_order_relaxed);
+        } else {
+            const uint64_t diff = st->last_arena_bytes - cur_b;
+            uint64_t prev = lane_ctx_reg.arena_bytes_total.load(std::memory_order_relaxed);
+            while (prev > 0) {
+                const uint64_t next = (prev > diff) ? (prev - diff) : 0ULL;
+                if (lane_ctx_reg.arena_bytes_total.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
+            }
+        }
+        st->last_arena_bytes = cur_b;
+    };
+    auto sync_lane_arena_bytes = [&](LaneCtxEntry * st) {
+        if (!st) return;
+        std::lock_guard<std::mutex> lk(lane_ctx_reg.mu);
+        uint64_t cur_b = 0;
+#ifdef GGML_USE_CUDA
+        if (st->ctx) {
+            AitvlEncCtxStats cst{};
+            aitvl_enc_ctx_get_stats(st->ctx, &cst);
+            cur_b = (uint64_t) cst.arena_bytes;
+        }
+#endif
+        update_lane_arena_bytes_locked(st, cur_b);
+    };
+    // MUST only be called while the calling thread holds std::unique_lock<std::shared_mutex>(encode_rw_mu).
+    auto trim_all_lane_arenas_exclusive = [&](uint64_t need_free_bytes, bool force_trim) {
+#ifdef GGML_USE_CUDA
+        if (cpu_only) return;
+        size_t f = 0, tot = 0;
+        if (!force_trim && need_free_bytes > 0 && cudaMemGetInfo(&f, &tot) == cudaSuccess) {
+            if ((uint64_t) f >= need_free_bytes) return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(lane_ctx_reg.mu);
+            for (LaneCtxEntry * st : lane_ctx_reg.entries) {
+                if (st && st->ctx) {
+                    aitvl_enc_ctx_trim(st->ctx);
+                    AitvlEncCtxStats cst{};
+                    aitvl_enc_ctx_get_stats(st->ctx, &cst);
+                    update_lane_arena_bytes_locked(st, (uint64_t) cst.arena_bytes);
+                }
+            }
+        }
+        aitvl_enc_plan_cache_clear();
+#else
+        (void) need_free_bytes;
+        (void) force_trim;
+#endif
+    };
+#ifndef GGML_USE_CUDA
+    (void) sync_lane_arena_bytes;
+    (void) trim_all_lane_arenas_exclusive;
+#endif
+
+    struct CachedCalGroup {
+        uint32_t                gid = UINT32_MAX;
+        amp::AmpHessGroupData   data;
+        std::array<uint8_t, 32> full_triu_sha256{};
+        size_t                  bytes = 0;
+    };
+    struct CalGroupCache {
+        std::mutex                                          mu;
+        size_t                                              max_bytes = 2ULL << 30;
+        size_t                                              max_entries = 4;
+        size_t                                              cur_bytes = 0;
+        std::list<std::shared_ptr<const CachedCalGroup>>    lru;
+        std::unordered_map<uint32_t, std::list<std::shared_ptr<const CachedCalGroup>>::iterator> map;
+
+        std::shared_ptr<const CachedCalGroup> get(uint32_t gid) {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = map.find(gid);
+            if (it == map.end()) return nullptr;
+            lru.splice(lru.begin(), lru, it->second);
+            return *it->second;
+        }
+        void put(std::shared_ptr<const CachedCalGroup> entry) {
+            if (!entry) return;
+            std::lock_guard<std::mutex> lk(mu);
+            if (entry->bytes > max_bytes) return;
+            auto it = map.find(entry->gid);
+            if (it != map.end()) {
+                cur_bytes -= (*it->second)->bytes;
+                lru.erase(it->second);
+                map.erase(it);
+            }
+            while (!lru.empty() && (lru.size() >= max_entries || cur_bytes + entry->bytes > max_bytes)) {
+                cur_bytes -= lru.back()->bytes;
+                map.erase(lru.back()->gid);
+                lru.pop_back();
+            }
+            cur_bytes += entry->bytes;
+            lru.push_front(entry);
+            map[entry->gid] = lru.begin();
+        }
+        void clear() {
+            std::lock_guard<std::mutex> lk(mu);
+            lru.clear();
+            map.clear();
+            cur_bytes = 0;
+        }
+    } cal_group_cache;
+
+    auto resolve_hess_plan_cache_budget_bytes = []() -> size_t {
+        if (const char * ev = std::getenv("AMP_HESS_PLAN_CACHE_MB"); ev && ev[0]) {
+            char * endp = nullptr;
+            errno = 0;
+            const long mb = std::strtol(ev, &endp, 10);
+            if (endp && endp != ev && *endp == '\0' && errno == 0 && mb > 0) {
+                return (size_t) mb << 20;
+            }
+        }
+        const uint64_t avail = amp::get_available_host_ram_bytes();
+        if (avail == 0) return 2ULL << 30;
+        const uint64_t quarter = avail / 4ULL;
+        const uint64_t lo = 512ULL << 20;
+        const uint64_t hi = 16ULL << 30;
+        return (size_t) std::max<uint64_t>(lo, std::min<uint64_t>(hi, quarter));
+    };
+
+    enum class HessPlanSide : uint8_t { Col = 0, Row = 1 };
+    struct HessPlanCacheKey {
+        HessPlanSide            side = HessPlanSide::Col;
+        std::array<uint8_t, 32> hess_sha256{};
+        int64_t                 dim = 0;
+        int64_t                 blk = 0;
+        ggml_type               dst_type = GGML_TYPE_COUNT;
+        uint64_t                damp_bits = 0;
+        uint64_t                rho_bits = 0;
+
+        bool operator==(const HessPlanCacheKey & o) const {
+            return side == o.side && dim == o.dim && blk == o.blk &&
+                   dst_type == o.dst_type && damp_bits == o.damp_bits &&
+                   rho_bits == o.rho_bits && hess_sha256 == o.hess_sha256;
+        }
+    };
+    struct HessPlanCacheKeyHash {
+        size_t operator()(const HessPlanCacheKey & k) const noexcept {
+            size_t h = 0;
+            auto mix = [&](uint64_t v) {
+                v ^= v >> 30; v *= 0xbf58476d1ce4e5b9ULL;
+                v ^= v >> 27; v *= 0x94d049bb133111ebULL;
+                v ^= v >> 31;
+                h ^= (size_t) v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            };
+            mix((uint64_t) k.side);
+            mix((uint64_t) k.dim);
+            mix((uint64_t) k.blk);
+            mix((uint64_t) k.dst_type);
+            mix(k.damp_bits);
+            mix(k.rho_bits);
+            uint64_t w = 0;
+            std::memcpy(&w, k.hess_sha256.data(), 8); mix(w);
+            std::memcpy(&w, k.hess_sha256.data() + 8, 8); mix(w);
+            std::memcpy(&w, k.hess_sha256.data() + 16, 8); mix(w);
+            std::memcpy(&w, k.hess_sha256.data() + 24, 8); mix(w);
+            return h;
+        }
+    };
+    auto canonical_double_bits = [](double d) -> uint64_t {
+        if (d == 0.0) return 0ULL;
+        uint64_t b = 0;
+        std::memcpy(&b, &d, sizeof(b));
+        return b;
+    };
+    auto hash_col_hess_key = [](const std::array<uint8_t, 32> * group_triu_sha,
+                                const std::vector<double> & H_full,
+                                const std::vector<float> * col_div) -> std::array<uint8_t, 32> {
+        amp::Sha256 s;
+        if (group_triu_sha) {
+            s.update_str("cal-col-v1");
+            s.update(group_triu_sha->data(), 32);
+            if (col_div && !col_div->empty()) {
+                s.update_pod((uint64_t) col_div->size());
+                s.update(col_div->data(), col_div->size() * sizeof(float));
+            } else {
+                s.update_pod((uint64_t) 0);
+            }
+        } else {
+            s.update_str("raw-col-v1");
+            s.update_pod((uint64_t) H_full.size());
+            if (!H_full.empty()) s.update(H_full.data(), H_full.size() * sizeof(double));
+        }
+        return s.finish();
+    };
+    auto hash_row_hess_key = [](const std::vector<double> & A_src) -> std::array<uint8_t, 32> {
+        amp::Sha256 s;
+        s.update_str("raw-row-v1");
+        s.update_pod((uint64_t) A_src.size());
+        if (!A_src.empty()) s.update(A_src.data(), A_src.size() * sizeof(double));
+        return s.finish();
+    };
     auto estimate_hess_plan_bytes = [](const ai4_v3_hess_plan & p) -> size_t {
         return (p.U_rot.size() + p.S_ch.size() + p.S_lam_max.size() + p.intra_gain_db.size() +
                 p.G_sub8.size() + p.G_sub16.size() + p.G_sub32.size() +
@@ -6995,6 +7997,207 @@ auto_promote_retry:
                 p.U_tile8_sub8.size() + p.D_tile8_sub8.size() +
                 p.G_pair2.size() + p.D_pair2.size() + p.G_scalar1.size() + p.D_scalar1.size()) * sizeof(float) +
                p.S_512.size() * sizeof(double);
+    };
+    auto estimate_row_plan_bytes = [](const ai4_v3_row_hess_plan & p) -> size_t {
+        return (p.U_O.size() + p.S_O_diag.size() + p.S_O.size()) * sizeof(float);
+    };
+
+    struct HessPlanCache {
+        struct Entry {
+            HessPlanCacheKey                                key;
+            std::shared_ptr<const ai4_v3_hess_plan>         col_plan;
+            std::shared_ptr<const ai4_v3_row_hess_plan>     row_plan;
+            size_t                                          bytes = 0;
+        };
+        std::mutex                                          mu;
+        std::condition_variable                             cv;
+        size_t                                              max_bytes = 0;
+        size_t                                              cur_bytes = 0;
+        size_t                                              peak_bytes = 0;
+        uint64_t                                            hits = 0;
+        uint64_t                                            misses = 0;
+        uint64_t                                            evictions = 0;
+        std::list<Entry>                                    lru;
+        std::unordered_map<HessPlanCacheKey, std::list<Entry>::iterator, HessPlanCacheKeyHash> map;
+        std::unordered_set<HessPlanCacheKey, HessPlanCacheKeyHash> in_flight;
+
+        struct InFlightGuard {
+            HessPlanCache & self;
+            const HessPlanCacheKey & key;
+            bool active = true;
+            ~InFlightGuard() {
+                if (active) {
+                    std::lock_guard<std::mutex> lk(self.mu);
+                    self.in_flight.erase(key);
+                    self.cv.notify_all();
+                }
+            }
+        };
+
+        void evict_for_locked(size_t need_bytes) {
+            while (!lru.empty() && cur_bytes + need_bytes > max_bytes) {
+                cur_bytes -= lru.back().bytes;
+                map.erase(lru.back().key);
+                lru.pop_back();
+                ++evictions;
+            }
+        }
+
+        std::shared_ptr<const ai4_v3_hess_plan> get_or_build_col(
+                const HessPlanCacheKey & key,
+                const std::function<std::shared_ptr<const ai4_v3_hess_plan>(size_t &)> & build_fn) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                for (;;) {
+                    auto it = map.find(key);
+                    if (it != map.end() && it->second->col_plan) {
+                        lru.splice(lru.begin(), lru, it->second);
+                        ++hits;
+                        return it->second->col_plan;
+                    }
+                    if (in_flight.count(key) == 0) {
+                        in_flight.insert(key);
+                        break;
+                    }
+                    cv.wait(lk);
+                }
+            }
+            InFlightGuard guard{ *this, key, true };
+            size_t est_b = 0;
+            std::shared_ptr<const ai4_v3_hess_plan> built = build_fn(est_b);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (built) {
+                    ++misses;
+                    if (est_b <= max_bytes) {
+                        auto old = map.find(key);
+                        if (old != map.end()) {
+                            cur_bytes -= old->second->bytes;
+                            lru.erase(old->second);
+                            map.erase(old);
+                        }
+                        evict_for_locked(est_b);
+                        Entry e;
+                        e.key = key;
+                        e.col_plan = built;
+                        e.bytes = est_b;
+                        lru.push_front(std::move(e));
+                        map[key] = lru.begin();
+                        cur_bytes += est_b;
+                        if (cur_bytes > peak_bytes) peak_bytes = cur_bytes;
+                    }
+                    // Oversized entries (> max_bytes) are returned to the caller without evicting or caching.
+                }
+                in_flight.erase(key);
+                guard.active = false;
+                cv.notify_all();
+            }
+            return built;
+        }
+
+        std::shared_ptr<const ai4_v3_row_hess_plan> get_or_build_row(
+                const HessPlanCacheKey & key,
+                const std::function<std::shared_ptr<const ai4_v3_row_hess_plan>(size_t &)> & build_fn) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                for (;;) {
+                    auto it = map.find(key);
+                    if (it != map.end() && it->second->row_plan) {
+                        lru.splice(lru.begin(), lru, it->second);
+                        ++hits;
+                        return it->second->row_plan;
+                    }
+                    if (in_flight.count(key) == 0) {
+                        in_flight.insert(key);
+                        break;
+                    }
+                    cv.wait(lk);
+                }
+            }
+            InFlightGuard guard{ *this, key, true };
+            size_t est_b = 0;
+            std::shared_ptr<const ai4_v3_row_hess_plan> built = build_fn(est_b);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (built) {
+                    ++misses;
+                    if (est_b <= max_bytes) {
+                        auto old = map.find(key);
+                        if (old != map.end()) {
+                            cur_bytes -= old->second->bytes;
+                            lru.erase(old->second);
+                            map.erase(old);
+                        }
+                        evict_for_locked(est_b);
+                        Entry e;
+                        e.key = key;
+                        e.row_plan = built;
+                        e.bytes = est_b;
+                        lru.push_front(std::move(e));
+                        map[key] = lru.begin();
+                        cur_bytes += est_b;
+                        if (cur_bytes > peak_bytes) peak_bytes = cur_bytes;
+                    }
+                    // Oversized entries (> max_bytes) are returned without evicting or caching.
+                }
+                in_flight.erase(key);
+                guard.active = false;
+                cv.notify_all();
+            }
+            return built;
+        }
+
+        void clear() {
+            std::lock_guard<std::mutex> lk(mu);
+            lru.clear();
+            map.clear();
+            cur_bytes = 0;
+        }
+    } hess_plan_cache;
+    hess_plan_cache.max_bytes = resolve_hess_plan_cache_budget_bytes();
+    cal_group_cache.max_bytes = std::min<size_t>(hess_plan_cache.max_bytes, 4ULL << 30);
+
+    struct DenseSliceStatsDelta {
+        uint64_t n_slices_full_h = 0;
+        uint64_t n_slices_diag_h = 0;
+        uint64_t n_slices_unwt   = 0;
+        uint64_t n_slice_prov[amp::AMP_PROV_COUNT] = { 0, 0, 0, 0 };
+        uint64_t n_slices_hessdown = 0;
+        uint64_t yaqa_row_plan_drops = 0;
+        uint64_t yaqa_slices_eligible = 0;
+        uint64_t yaqa_slices_diag_noop = 0;
+        uint64_t yaqa_slices_applied = 0;
+        uint64_t dense_slices = 0;
+        uint64_t dense_rung0 = 0;
+        uint64_t dense_escalated = 0;
+        size_t   dense_max_rung = 0;
+        double   sum_sqnr = 0.0;
+        double   min_cos = 1.0;
+        uint64_t verify_slices = 0;
+        double   sum_w_sqnr = 0.0;
+        double   min_w_cos = 1.0;
+        uint64_t weighted_verify_slices = 0;
+        TensorTimerTotals timers;
+    };
+    enum class SliceEncStatus {
+        Ok = 0,
+        Oom,
+        ExecError,
+        InputError,
+        VerifyFail,
+    };
+    struct DenseLaneCtx {
+        std::vector<float>                    W_slice;
+        std::shared_ptr<const CachedCalGroup> cal_group;
+        const std::vector<int64_t> *          cur_expert_map = nullptr;
+        DenseSliceStatsDelta                  stats;
+        int                                   last_cuda_rc = 0;
+        SliceEncStatus                        status = SliceEncStatus::Ok;
+        bool                                  oom_error = false;
+        bool                                  verify_failed_zero_nans = false;
+#ifdef GGML_USE_CUDA
+        AitvlEncCtx *                         enc_ctx = nullptr;
+#endif
     };
 
     auto prepare_and_encode_slice = [&](
@@ -7030,13 +8233,45 @@ auto_promote_retry:
             bool & tensor_yaqa_a_dropped_acc,
             std::vector<int32_t> * tensor_hd_applied_acc,
             std::string & err_out,
-            TensorTimerTotals * tensor_timers_out = nullptr) -> bool {
-        if (!convert_raw_slice_to_f32(st->type, raw_slice_ptr, M_dim, K_dim, W_slice)) {
+            double yaqa_pr_damp_in = -1.0,
+            TensorTimerTotals * tensor_timers_out = nullptr,
+            DenseLaneCtx * lane = nullptr,
+            std::shared_ptr<const ai4_v3_row_hess_plan> * row_plan_sp_holder = nullptr,
+            SliceEncStatus * status_out = nullptr,
+            bool * verify_zero_nans_out = nullptr) -> bool {
+        static const amp::AmpHessGroupData kEmptyHessGroup;
+        (void) yaqa_row_plan;
+        auto set_status = [&](SliceEncStatus st_val, bool v_zero_nans = false) {
+            if (status_out) *status_out = st_val;
+            if (verify_zero_nans_out) *verify_zero_nans_out = v_zero_nans;
+            if (lane) {
+                lane->status = st_val;
+                lane->oom_error = (st_val == SliceEncStatus::Oom);
+                lane->verify_failed_zero_nans = (st_val == SliceEncStatus::VerifyFail && v_zero_nans);
+            }
+        };
+        set_status(SliceEncStatus::Ok, false);
+        TensorTimerTotals * extra_timers = (tensor_timers_out && (!lane || tensor_timers_out != &lane->stats.timers))
+            ? tensor_timers_out : nullptr;
+        std::vector<float> & w_buf = lane ? lane->W_slice : W_slice;
+        const amp::AmpHessGroupData & active_hess = lane ? (lane->cal_group ? lane->cal_group->data : kEmptyHessGroup) : cached_hess;
+        const uint32_t active_gid = lane ? (lane->cal_group ? lane->cal_group->gid : UINT32_MAX) : cached_gid;
+        const std::vector<int64_t> * active_expert_map = lane ? lane->cur_expert_map : cur_expert_map;
+        const double active_yaqa_pr_damp = yaqa_pr_damp_in;
+        const std::array<uint8_t, 32> * active_group_triu_sha =
+            lane
+                ? ((lane->cal_group && lane->cal_group->data.kind == amp::AMP_HESS_FULL_TRIU)
+                       ? &lane->cal_group->full_triu_sha256
+                       : nullptr)
+                : ((cached_hess.kind == amp::AMP_HESS_FULL_TRIU && !cached_hess.shared_triu_f32.empty())
+                       ? &cached_group_triu_sha
+                       : nullptr);
+        if (!convert_raw_slice_to_f32(st->type, raw_slice_ptr, M_dim, K_dim, w_buf)) {
             err_out = "dequant to FP32 failed on " + sinfo.name;
             return false;
         }
         const bool slice_is_v3 = ai4_v3_is_v3_type(slice_dst_type);
-        const int64_t he = cur_expert_map ? (*cur_expert_map)[(size_t) e] : e; // original expert id for every calibration lookup
+        const int64_t he = active_expert_map ? (*active_expert_map)[(size_t) e] : e; // original expert id for every calibration lookup
         std::vector<double> H_full, h_diag;
         // --diag-h-only replaces a full input Hessian by its diagonal right after it is read (below).
         auto apply_diag_h_only = [&]() {
@@ -7047,21 +8282,21 @@ auto_promote_retry:
         };
         if (has_group_h) {
             const bool h_ok = amp::AmpCalReader::reconstruct_slice_hess(
-                cached_hess, ((E_total > 1 || cur_expert_map) ? he : -1), H_full, h_diag);
+                active_hess, ((E_total > 1 || active_expert_map) ? he : -1), H_full, h_diag);
             if (!h_ok) {
                 H_full.clear();
                 h_diag.clear();
                 // Strict finite positive-energy diagonal recovery ONLY when exact expert index is in bounds & observed.
-                const bool diag_e_valid = (E_total > 1 || cur_expert_map) ? (he >= 0 && he < cached_hess.n_experts) : (cached_hess.n_experts >= 1);
-                const int64_t diag_e = (E_total > 1 || cur_expert_map) ? he : 0;
-                const bool obs_ok = cached_hess.expert_counts.empty() ||
-                                    (diag_e_valid && (size_t) diag_e < cached_hess.expert_counts.size() && cached_hess.expert_counts[(size_t) diag_e] > 0);
-                if (diag_e_valid && obs_ok && (size_t) (diag_e + 1) * (size_t) K_dim <= cached_hess.diag_f64.size()) {
+                const bool diag_e_valid = (E_total > 1 || active_expert_map) ? (he >= 0 && he < active_hess.n_experts) : (active_hess.n_experts >= 1);
+                const int64_t diag_e = (E_total > 1 || active_expert_map) ? he : 0;
+                const bool obs_ok = active_hess.expert_counts.empty() ||
+                                    (diag_e_valid && (size_t) diag_e < active_hess.expert_counts.size() && active_hess.expert_counts[(size_t) diag_e] > 0);
+                if (diag_e_valid && obs_ok && (size_t) (diag_e + 1) * (size_t) K_dim <= active_hess.diag_f64.size()) {
                     bool all_fin = true;
                     double diag_sum = 0.0;
                     h_diag.resize((size_t) K_dim);
                     for (int64_t c = 0; c < K_dim; ++c) {
-                        const double v = cached_hess.diag_f64[(size_t) diag_e * (size_t) K_dim + (size_t) c];
+                        const double v = active_hess.diag_f64[(size_t) diag_e * (size_t) K_dim + (size_t) c];
                         if (!std::isfinite(v) || v < 0.0) { all_fin = false; break; }
                         h_diag[(size_t) c] = v;
                         diag_sum += v;
@@ -7082,21 +8317,28 @@ auto_promote_retry:
         // [HESSDOWN] a selected ffn_down_exps expert takes its full Hessian from the overlay (the diagonal path stays for every other one)
         bool used_hd_overlay = false;
         uint64_t hd_overlay_eff_cnt = 0;
-        if (!hd_overlay.empty() && allow_overlay && slice_is_v3 && (E_total > 1 || cur_expert_map) && amp::hd_is_down_weight(sinfo.name)) {
+        if (!hd_overlay.empty() && allow_overlay && slice_is_v3 && (E_total > 1 || active_expert_map) && amp::hd_is_down_weight(sinfo.name)) {
             std::vector<double> Hf, hdg;
             std::string herr;
             if (!has_group_h) {
                 err_out = "--hess-down-full needs the main calibration group for '" + sinfo.name + "' to resolve original ids and damping";
                 return false;
             }
-            const int hr = hd_overlay.lookup(sinfo.name, K_dim, cached_hess.n_experts, he, hess_down_shrink, Hf, hdg, &herr, &cached_hess.raw_expert_counts, &hd_overlay_eff_cnt);
+            int hr = 0;
+            {
+                std::lock_guard<std::mutex> lk(hd_mu);
+                hr = hd_overlay.lookup(sinfo.name, K_dim, active_hess.n_experts, he, hess_down_shrink, Hf, hdg, &herr, &active_hess.raw_expert_counts, &hd_overlay_eff_cnt);
+            }
             if (hr < 0) { err_out = herr; return false; }
             if (hr == 1) {
                 H_full = std::move(Hf);
                 h_diag = std::move(hdg);
                 used_hd_overlay = true;
-                ++n_slices_hessdown;
-                hd_applied.emplace(sinfo.name, (int32_t) he);
+                if (lane) ++lane->stats.n_slices_hessdown;
+                else {
+                    ++n_slices_hessdown;
+                    hd_applied.emplace(sinfo.name, (int32_t) he);
+                }
                 if (tensor_hd_applied_acc) tensor_hd_applied_acc->push_back((int32_t) he);
             }
         }
@@ -7115,10 +8357,21 @@ auto_promote_retry:
         }
 
         apply_diag_h_only();
-        if (!H_full.empty())      ++n_slices_full_h;
-        else if (!h_diag.empty()) ++n_slices_diag_h;
-        else                      ++n_slices_unwt;
-        if (has_group_h && (!H_full.empty() || !h_diag.empty())) ++n_slice_prov[amp::AmpCalReader::slice_provenance(cached_hess, (E_total > 1 || cur_expert_map) ? he : -1)];
+        if (lane) {
+            if (!H_full.empty())      ++lane->stats.n_slices_full_h;
+            else if (!h_diag.empty()) ++lane->stats.n_slices_diag_h;
+            else                      ++lane->stats.n_slices_unwt;
+            if (has_group_h && (!H_full.empty() || !h_diag.empty())) {
+                ++lane->stats.n_slice_prov[amp::AmpCalReader::slice_provenance(active_hess, (E_total > 1 || active_expert_map) ? he : -1)];
+            }
+        } else {
+            if (!H_full.empty())      ++n_slices_full_h;
+            else if (!h_diag.empty()) ++n_slices_diag_h;
+            else                      ++n_slices_unwt;
+            if (has_group_h && (!H_full.empty() || !h_diag.empty())) {
+                ++n_slice_prov[amp::AmpCalReader::slice_provenance(active_hess, (E_total > 1 || active_expert_map) ? he : -1)];
+            }
+        }
 
         // SwiGLU fold row multiplier slice for this expert (W_r <- p_r W_r), if any.
         const float * rm_slice = nullptr;
@@ -7161,11 +8414,11 @@ auto_promote_retry:
             }
         }
 
-        // Apply on-the-fly in-memory algebraic folds (updates W_slice AND H_full/h_diag consistently!)
+        // Apply on-the-fly in-memory algebraic folds (updates w_buf AND H_full/h_diag consistently!)
         if (has_col_div_f || has_row_mul_f) {
             amp::amp_apply_fold_to_slice(
                 fold_plan, sinfo.name, (E_total > 1 ? e : -1), M_dim, K_dim,
-                W_slice.data(),
+                w_buf.data(),
                 H_full.empty() ? nullptr : H_full.data(),
                 h_diag.empty() ? nullptr : h_diag.data());
         }
@@ -7177,7 +8430,7 @@ auto_promote_retry:
                 for (int64_t c = 0; c < K_dim; ++c) imat_f32[(size_t) c] = (float) std::max(0.0, h_diag[(size_t) c]);
             }
             std::vector<uint8_t> tmp_std;
-            if (!encode_f32_to_raw_type(W_slice.data(), M_dim, K_dim, slice_dst_type,
+            if (!encode_f32_to_raw_type(w_buf.data(), M_dim, K_dim, slice_dst_type,
                                         imat_f32.empty() ? nullptr : imat_f32.data(), tmp_std) ||
                 tmp_std.size() != slice_out_bytes) {
                 err_out = "standard encode failed on " + sinfo.name;
@@ -7214,10 +8467,10 @@ auto_promote_retry:
         } else {
             double init_d = amp::amp_initial_damp(h_diag);
             if (has_damp_floor && damp_floor > init_d) init_d = damp_floor;
-            const bool have_eff_cnt = used_hd_overlay || (has_group_h && (size_t) he < cached_hess.expert_counts.size());
+            const bool have_eff_cnt = used_hd_overlay || (has_group_h && (size_t) he < active_hess.expert_counts.size());
             const uint64_t damp_eff_cnt = used_hd_overlay ? hd_overlay_eff_cnt
-                                        : (have_eff_cnt ? cached_hess.expert_counts[(size_t) he] : 0u);
-            if (amp::amp_moe_damp_applies(E_total, cur_expert_map != nullptr) && have_eff_cnt) {
+                                        : (have_eff_cnt ? active_hess.expert_counts[(size_t) he] : 0u);
+            if (amp::amp_moe_damp_applies(E_total, active_expert_map != nullptr) && have_eff_cnt) {
                 const double adapted = amp::amp_moe_expert_init_damp(init_d, damp_eff_cnt, K_dim, moe_rare_damp);
                 if (adapted > init_d + 1e-12) {
                     init_d = adapted;
@@ -7225,7 +8478,7 @@ auto_promote_retry:
                     ++tensor_rare_acc;
                 }
             }
-            const double ydo = (cur_tensor_yaqa_pr_damp > 0.0) ? cur_tensor_yaqa_pr_damp : yaqa_damp_out;
+            const double ydo = (active_yaqa_pr_damp > 0.0) ? active_yaqa_pr_damp : yaqa_damp_out;
             if (yaqa_row_ptr && shrink_rows) {
                 // Output regularization falls monotonically (rho, rho/2, one-sided) at the same input damping; only a
                 // failed one-sided rung raises the input damping.
@@ -7262,6 +8515,7 @@ auto_promote_retry:
         }
 
         bool slice_ok = false;
+        bool any_verified = false;
         std::string rung_trace;
         bool rung_yaqa = false;
         bool rung_used_row_ptr = false;
@@ -7273,11 +8527,11 @@ auto_promote_retry:
         amp::AmpDeadNeuronResult dead_res;
         uint64_t slice_obs_u_for_dead = 0;
         if (auto_errsink && !h_diag.empty()) {
-            const bool have_slice_cnt = has_group_h && (E_total > 1 || cur_expert_map) &&
-                                        he >= 0 && (size_t) he < cached_hess.expert_counts.size();
+            const bool have_slice_cnt = has_group_h && (E_total > 1 || active_expert_map) &&
+                                        he >= 0 && (size_t) he < active_hess.expert_counts.size();
             slice_obs_u_for_dead = have_slice_cnt
-                ? cached_hess.expert_counts[(size_t) he]
-                : (has_group_h ? (uint64_t) std::max<double>(0.0, cached_hess.shared_ntok) : 0u);
+                ? active_hess.expert_counts[(size_t) he]
+                : (has_group_h ? (uint64_t) std::max<double>(0.0, active_hess.shared_ntok) : 0u);
             const bool is_zero_hit = have_slice_cnt && (slice_obs_u_for_dead == 0u);
             if (is_zero_hit) {
                 static std::atomic<uint64_t> zh_warn_cnt{ 0 };
@@ -7296,83 +8550,66 @@ auto_promote_retry:
             dead_res = amp::amp_detect_dead_cols(h_diag.data(), K_dim, (int64_t) slice_obs_u_for_dead, is_zero_hit, dcfg);
         }
 
+        std::shared_ptr<const ai4_v3_row_hess_plan> local_row_plan_sp;
         for (size_t di = 0; di < damp_ladder.size(); ++di) {
             const double cur_damp     = damp_ladder[di].col_damp;
             const double cur_row_damp = damp_ladder[di].row_damp;
             ai4_v3_hess_plan plan;
+            std::shared_ptr<const ai4_v3_hess_plan> cached_col_sp;
             const ai4_v3_hess_plan * plan_ptr = nullptr;
 
             if (cur_damp >= 0.0) {
                 const auto tp0 = std::chrono::steady_clock::now();
                 bool plan_ok = false;
                 if (!H_full.empty()) {
-                    // Cache shared full-Hessian plans (e.g., MoE ffn_gate_exps/ffn_up_exps where all E experts share
-                    // the identical KxK Hessian) keyed by (gid, K, rb, dst_type, cur_damp, shared col_div tensor).
-                    bool can_cache_plan = (has_group_h && !used_hd_overlay && !yaqa_b_used && !g_diag_h_only &&
-                                           cached_gid != UINT32_MAX && cached_hess.kind == amp::AMP_HESS_FULL_TRIU);
-                    std::string col_div_key;
-                    if (can_cache_plan && has_col_div_f) {
+                    // Cache full-Hessian plans in thread-safe free-RAM-sized HessPlanCache keyed by
+                    // (side=Col, Hessian content SHA-256 [+ col_div], K, rb, dst_type, damp) -- never raw pointers.
+                    const bool can_cache_plan = (has_group_h && !used_hd_overlay && !yaqa_b_used && !g_diag_h_only &&
+                                                 active_gid != UINT32_MAX && active_hess.kind == amp::AMP_HESS_FULL_TRIU);
+                    const std::vector<float> * col_div_for_hash = nullptr;
+                    bool use_group_hash = can_cache_plan;
+                    if (use_group_hash && has_col_div_f) {
                         auto cit = fold_plan.col_div_by_tensor.find(sinfo.name);
                         if (cit != fold_plan.col_div_by_tensor.end() && cit->second.size() == (size_t) K_dim) {
-                            col_div_key = sinfo.name;
+                            col_div_for_hash = &cit->second;
                         } else {
-                            can_cache_plan = false; // Per-expert col_div changes H_full per expert
+                            use_group_hash = false; // Per-expert col_div modifies H_full directly
                         }
                     }
-                    if (can_cache_plan) {
-                        for (size_t ci = 0; ci < hess_plan_cache.size(); ++ci) {
-                            const auto & e_c = hess_plan_cache[ci];
-                            if (e_c.gid == cached_gid && e_c.K == K_dim && e_c.rb == rb &&
-                                e_c.dst_type == slice_dst_type && std::abs(e_c.damp - cur_damp) < 1e-12 &&
-                                e_c.col_div_tensor == col_div_key) {
-                                plan_ptr = &e_c.plan;
-                                plan_ok = true;
-                                ++hess_plan_cache_hits;
-                                break;
-                            }
-                        }
-                        if (!plan_ok) {
-                            CachedHessPlanEntry ne;
-                            ne.gid = cached_gid;
-                            ne.K = K_dim;
-                            ne.rb = rb;
-                            ne.dst_type = slice_dst_type;
-                            ne.damp = cur_damp;
-                            ne.col_div_tensor = std::move(col_div_key);
-#ifdef GGML_USE_CUDA
-                            if (!cpu_only) {
-                                plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, ne.plan);
-                            } else
-#endif
-                            {
-                                plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, ne.plan);
-                            }
-                            if (plan_ok) {
-                                ++hess_plan_cache_misses;
-                                ne.bytes = estimate_hess_plan_bytes(ne.plan);
-                                constexpr size_t kMaxCacheBytes   = 1024ULL << 20; // 1 GiB cap
-                                constexpr size_t kMaxCacheEntries = 4;
-                                while (!hess_plan_cache.empty() &&
-                                       (hess_plan_cache.size() >= kMaxCacheEntries ||
-                                        hess_plan_cache_bytes + ne.bytes > kMaxCacheBytes)) {
-                                    hess_plan_cache_bytes -= hess_plan_cache.front().bytes;
-                                    hess_plan_cache.erase(hess_plan_cache.begin());
-                                }
-                                hess_plan_cache_bytes += ne.bytes;
-                                hess_plan_cache.push_back(std::move(ne));
-                                plan_ptr = &hess_plan_cache.back().plan;
-                            }
-                        }
-                    } else {
+                    HessPlanCacheKey ckey;
+                    ckey.side = HessPlanSide::Col;
+                    ckey.hess_sha256 = hash_col_hess_key(
+                        (use_group_hash ? active_group_triu_sha : nullptr), H_full, col_div_for_hash);
+                    ckey.dim = K_dim;
+                    ckey.blk = (int64_t) rb;
+                    ckey.dst_type = slice_dst_type;
+                    ckey.damp_bits = canonical_double_bits(cur_damp);
+                    ckey.rho_bits = 0ULL;
+
+                    cached_col_sp = hess_plan_cache.get_or_build_col(ckey, [&](size_t & est_bytes_out) -> std::shared_ptr<const ai4_v3_hess_plan> {
+                        auto np = std::make_shared<ai4_v3_hess_plan>();
+                        bool ok = false;
 #ifdef GGML_USE_CUDA
                         if (!cpu_only) {
-                            plan_ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                            // Exclusive lock + headroom check trims idle lane arenas if needed and releases
+                            // FP64 solver scratch (d_A) immediately after build so it never accumulates across lanes.
+                            std::unique_lock<std::shared_mutex> plan_lk(encode_rw_mu);
+                            const uint64_t need_plan_b = 2ULL * (uint64_t) K_dim * (uint64_t) K_dim * sizeof(double) + (512ULL << 20);
+                            trim_all_lane_arenas_exclusive(need_plan_b, /*force_trim=*/false);
+                            ok = ai4_v3_build_hess_plan_gpu_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, *np);
+                            ai4_v3_cuda_release_thread_cache();
                         } else
 #endif
                         {
-                            plan_ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, plan);
+                            ok = ai4_v3_build_hess_plan_fp64(H_full.data(), K_dim, rb, slice_dst_type, cur_damp, nullptr, *np);
                         }
-                        if (plan_ok) plan_ptr = &plan;
+                        if (!ok) return nullptr;
+                        est_bytes_out = estimate_hess_plan_bytes(*np);
+                        return np;
+                    });
+                    if (cached_col_sp) {
+                        plan_ptr = cached_col_sp.get();
+                        plan_ok = true;
                     }
                 } else if (!h_diag.empty()) {
                     plan_ok = ai4_v3_build_hess_plan_diag_fp64(
@@ -7382,8 +8619,9 @@ auto_promote_retry:
                     if (plan_ok) plan_ptr = &plan;
                 }
                 const double p_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
-                timer_totals.plan_sec += p_s;
-                if (tensor_timers_out) tensor_timers_out->plan_sec += p_s;
+                if (lane) lane->stats.timers.plan_sec += p_s;
+                else timer_totals.plan_sec += p_s;
+                if (extra_timers) extra_timers->plan_sec += p_s;
                 if (!plan_ok) continue;
             }
 
@@ -7401,30 +8639,52 @@ auto_promote_retry:
                         make_shrunk_folded_output_factor(yaqa_A_raw_norm, M_dim, cur_row_rho, row_mul_p, A_rung);
                         A_src = &A_rung;
                     }
-                    bool rp_ok = false;
                     const int64_t retry_row_blk = (yaqa_row_ptr && yaqa_row_ptr->br > 0)
                         ? yaqa_row_ptr->br
                         : (int64_t) amp_effective_yaqa_row_blk(slice_dst_type, M_dim, yaqa_row_blk, yaqa_row_blk_set);
+                    HessPlanCacheKey rkey;
+                    rkey.side = HessPlanSide::Row;
+                    rkey.hess_sha256 = hash_row_hess_key(*A_src);
+                    rkey.dim = M_dim;
+                    rkey.blk = retry_row_blk;
+                    rkey.dst_type = GGML_TYPE_COUNT;
+                    rkey.damp_bits = canonical_double_bits(cur_row_damp);
+                    rkey.rho_bits = canonical_double_bits(cur_row_rho);
+                    std::shared_ptr<const ai4_v3_row_hess_plan> built_row_sp =
+                        hess_plan_cache.get_or_build_row(rkey, [&](size_t & est_bytes_out) -> std::shared_ptr<const ai4_v3_row_hess_plan> {
+                            auto nrp = std::make_shared<ai4_v3_row_hess_plan>();
+                            bool rp_ok = false;
 #ifdef GGML_USE_CUDA
-                    if (!cpu_only) {
-                        rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, yaqa_row_plan);
-                    } else
+                            if (!cpu_only) {
+                                std::unique_lock<std::shared_mutex> plan_lk(encode_rw_mu);
+                                const uint64_t need_plan_b = 2ULL * (uint64_t) M_dim * (uint64_t) M_dim * sizeof(double) + (512ULL << 20);
+                                trim_all_lane_arenas_exclusive(need_plan_b, /*force_trim=*/false);
+                                rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, *nrp);
+                                ai4_v3_cuda_release_thread_cache();
+                            } else
 #endif
-                    {
-                        rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, yaqa_row_plan);
-                    }
+                            {
+                                rp_ok = ai4_v3_build_row_hess_plan_fp64(A_src->data(), M_dim, retry_row_blk, cur_row_damp, *nrp);
+                            }
+                            if (!rp_ok) return nullptr;
+                            est_bytes_out = estimate_row_plan_bytes(*nrp);
+                            return nrp;
+                        });
                     const double rp_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - trp0).count();
-                    timer_totals.plan_sec += rp_s;
-                    if (tensor_timers_out) tensor_timers_out->plan_sec += rp_s;
-                    if (!rp_ok) {
+                    if (lane) lane->stats.timers.plan_sec += rp_s;
+                    else timer_totals.plan_sec += rp_s;
+                    if (extra_timers) extra_timers->plan_sec += rp_s;
+                    if (!built_row_sp) {
                         fprintf(stderr, "[llama-amp-quantize] WARNING: YAQA A-factor row Hessian plan rebuild failed on '%s' (rung %zu, damp=%.4g)\n",
                                 sinfo.name.c_str(), di, cur_row_damp);
                         continue;
                     }
-                    yaqa_row_ptr   = &yaqa_row_plan;
-                    built_row_damp = cur_row_damp;
-                    built_row_rho  = cur_row_rho;
-                    cur_row_ptr    = yaqa_row_ptr;
+                    if (row_plan_sp_holder) *row_plan_sp_holder = built_row_sp;
+                    local_row_plan_sp = std::move(built_row_sp);
+                    yaqa_row_ptr      = local_row_plan_sp.get();
+                    built_row_damp    = cur_row_damp;
+                    built_row_rho     = cur_row_rho;
+                    cur_row_ptr       = yaqa_row_ptr;
                 }
             }
 
@@ -7461,47 +8721,114 @@ auto_promote_retry:
             const bool rw_effective = use_yaqa_rw && row_plan_w.empty() && ai4_v3_supports_row_w(slice_dst_type);
             rung_yaqa = (cur_row_ptr != nullptr) || rw_effective || yaqa_b_used;
 
-            // Wire verified dead-neuron mask (computed above) into encoder options.
+            // Wire verified dead-neuron mask (computed above): dead_col_mask with sink_cap==0 is valid
+            // for live_only_ridge / default --auto-errsink; sink_cap > 0 requires format support (P1 contract).
             uint64_t slice_sink_cnt = 0;
             if (dead_res.active) {
+                const bool want_sink = (sink_cap > 0.0f);
+                const bool allow_sink = want_sink && amp_ai4_v3_format_supports_sink_safe(slice_dst_type);
                 o.dead_col_mask   = dead_res.mask.data();
                 o.live_only_ridge = true;
-                o.sink_cap        = sink_cap;
+                o.sink_cap        = allow_sink ? sink_cap : 0.0f;
                 o.sink_n_obs      = (int64_t) slice_obs_u_for_dead;
                 o.sink_min_obs    = auto_errsink_min_obs;
                 o.sink_count_out  = &slice_sink_cnt;
-                static std::atomic<uint64_t> dc_log_cnt{ 0 };
-                const uint64_t ln = dc_log_cnt.fetch_add(1, std::memory_order_relaxed);
-                if (ln < 16) {
-                    printf("[llama-amp-quantize] AUTO-ERRSINK: '%s' e=%lld masked %lld/%lld exact-zero col(s) (n_obs=%llu, live_only_ridge=1, sink_cap=%.3g)\n",
-                           sinfo.name.c_str(), (long long) he, (long long) dead_res.n_dead, (long long) K_dim,
-                           (unsigned long long) slice_obs_u_for_dead, (double) sink_cap);
+                if (want_sink && !allow_sink) {
+                    static std::atomic<uint64_t> dc_skip_cnt{ 0 };
+                    if (dc_skip_cnt.fetch_add(1, std::memory_order_relaxed) < 8) {
+                        fprintf(stderr, "[llama-amp-quantize] INFO: skipping sink_cap=%.3g on '%s' (%s does not support sink_cap; keeping live_only_ridge)\n",
+                                (double) sink_cap, sinfo.name.c_str(), ggml_type_name(slice_dst_type));
+                    }
+                } else {
+                    static std::atomic<uint64_t> dc_log_cnt{ 0 };
+                    const uint64_t ln = dc_log_cnt.fetch_add(1, std::memory_order_relaxed);
+                    if (ln < 16) {
+                        printf("[llama-amp-quantize] AUTO-ERRSINK: '%s' e=%lld masked %lld/%lld exact-zero col(s) (n_obs=%llu, live_only_ridge=1, sink_cap=%.3g)\n",
+                               sinfo.name.c_str(), (long long) he, (long long) dead_res.n_dead, (long long) K_dim,
+                               (unsigned long long) slice_obs_u_for_dead, (double) o.sink_cap);
+                    }
                 }
             }
 
             const auto te0 = std::chrono::steady_clock::now();
             bool enc_ok = false;
+            bool enc_oom = false;
+            int erc = 0;
 #ifdef GGML_USE_CUDA
             if (!cpu_only) {
                 float gpu_ms = 0.0f;
-                if (cur_row_ptr) {
-                    enc_ok = (ai4_v3_cuda_encode_tensor_twosided(slice_dst_type, W_slice.data(), M_dim, K_dim, plan_ptr, cur_row_ptr, nullptr, o, dst_slice, slice_out_bytes, &gpu_ms) == 0);
+                if (lane && lane->enc_ctx && ggml_is_aitvl(slice_dst_type)) {
+                    std::shared_lock<std::shared_mutex> enc_lk(encode_rw_mu);
+                    if (cur_row_ptr) {
+                        erc = aitvl_cuda_encode_twosided_ctx(lane->enc_ctx, slice_dst_type, w_buf.data(), M_dim, K_dim, plan_ptr, cur_row_ptr, nullptr, o, dst_slice, slice_out_bytes, &gpu_ms);
+                    } else {
+                        erc = aitvl_cuda_encode_tensor_ex_ctx(lane->enc_ctx, slice_dst_type, w_buf.data(), M_dim, K_dim, plan_ptr, nullptr, o, dst_slice, slice_out_bytes, &gpu_ms);
+                    }
+                    lane->last_cuda_rc = erc;
+                    enc_oom = (erc == -10 || erc == -20 || erc == 10);
                 } else {
-                    enc_ok = (ai4_v3_cuda_encode_tensor_ex(slice_dst_type, W_slice.data(), M_dim, K_dim, plan_ptr, nullptr, o, dst_slice, slice_out_bytes, &gpu_ms) == 0);
+#ifdef GGML_USE_CUDA
+                    // Non-ctx path (serial or auto-promote): acquire exclusive lock so active lane arenas
+                    // cannot starve VRAM or double-lock on recursive plan builds (encode_rw_mu is never held by caller).
+                    std::unique_lock<std::shared_mutex> enc_lk(encode_rw_mu);
+                    const uint64_t need_enc_b = 4ULL * (uint64_t) M_dim * (uint64_t) K_dim * sizeof(float) +
+                                                (uint64_t) K_dim * (uint64_t) K_dim * sizeof(float) +
+                                                (cur_row_ptr ? ((uint64_t) M_dim * (uint64_t) M_dim * sizeof(float)) : 0ULL) +
+                                                (512ULL << 20);
+                    trim_all_lane_arenas_exclusive(need_enc_b, /*force_trim=*/false);
+                    if (cur_row_ptr) {
+                        erc = ai4_v3_cuda_encode_tensor_twosided(slice_dst_type, w_buf.data(), M_dim, K_dim, plan_ptr, cur_row_ptr, nullptr, o, dst_slice, slice_out_bytes, &gpu_ms);
+                    } else {
+                        erc = ai4_v3_cuda_encode_tensor_ex(slice_dst_type, w_buf.data(), M_dim, K_dim, plan_ptr, nullptr, o, dst_slice, slice_out_bytes, &gpu_ms);
+                    }
+                    if (slice_dst_type == GGML_TYPE_AIT4V_U2_512 || slice_dst_type == GGML_TYPE_AIT5V_U2_512) {
+                        // -3 = device alloc/OOM in ait5v_encode.cu; 10 = malloc OOM in aitv_cuda_encode_twosided.
+                        // -4 (transfer), -5 (kernel/cuBLAS), -6 (memcpy2D), -1/-2 (input), 11/12/13 are NOT OOM.
+                        enc_oom = (erc == -3 || erc == 10);
+                    } else if (ggml_is_aitvl(slice_dst_type)) {
+                        // -10/-20 = alloc/workspace OOM in aitvl_encode.cu; 10 = alloc OOM. -11 is non-OOM transfer/sync/kernel.
+                        enc_oom = (erc == -10 || erc == -20 || erc == 10);
+                    } else {
+                        // Generic V3 path: -10 (V3_CU_CHECK OOM) or 10 (TS_CU_GOTO OOM).
+                        // -1 (non-OOM CUDA), -2 (cuBLAS), 11 (cuBLAS), 13 (non-OOM CUDA/transfer) are NOT OOM.
+                        enc_oom = (erc == -10 || erc == 10);
+                    }
+#endif
                 }
+                enc_ok = (erc == 0);
             } else
 #endif
             {
                 if (cur_row_ptr) {
-                    enc_ok = ai4_v3_cpu_encode_tensor_twosided(slice_dst_type, W_slice.data(), M_dim, K_dim, plan_ptr, cur_row_ptr, nullptr, o, dst_slice, slice_out_bytes);
+                    enc_ok = ai4_v3_cpu_encode_tensor_twosided(slice_dst_type, w_buf.data(), M_dim, K_dim, plan_ptr, cur_row_ptr, nullptr, o, dst_slice, slice_out_bytes);
                 } else {
-                    enc_ok = ai4_v3_cpu_encode_tensor_ex(slice_dst_type, W_slice.data(), M_dim, K_dim, plan_ptr, nullptr, o, dst_slice, slice_out_bytes);
+                    enc_ok = ai4_v3_cpu_encode_tensor_ex(slice_dst_type, w_buf.data(), M_dim, K_dim, plan_ptr, nullptr, o, dst_slice, slice_out_bytes);
                 }
             }
             const double e_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - te0).count();
-            timer_totals.encode_sec += e_s;
-            if (tensor_timers_out) tensor_timers_out->encode_sec += e_s;
-            if (!enc_ok) continue;
+            if (lane) lane->stats.timers.encode_sec += e_s;
+            else timer_totals.encode_sec += e_s;
+            if (extra_timers) extra_timers->encode_sec += e_s;
+            if (enc_oom) {
+                // Never escalate damping rung or auto-promote on CUDA OOM / allocation failure.
+                set_status(SliceEncStatus::Oom, false);
+                err_out = "CUDA OOM/alloc failure (rc=" + std::to_string(erc) + ") on '" + sinfo.name +
+                          "' slice " + std::to_string(e) + " (rung " + std::to_string(di) + ")";
+                return false;
+            }
+            if (!enc_ok) {
+                // Never climb the damping ladder or emit "NaNs=0," on an encoder execution/input error.
+                const bool is_aitvl_or_ait5v = ggml_is_aitvl(slice_dst_type) ||
+                                               slice_dst_type == GGML_TYPE_AIT4V_U2_512 ||
+                                               slice_dst_type == GGML_TYPE_AIT5V_U2_512;
+                const bool is_input_err = !cpu_only && (erc == 1 || erc == 2 || erc == 3 ||
+                                                        (is_aitvl_or_ait5v && (erc == -1 || erc == -2)));
+                set_status(is_input_err ? SliceEncStatus::InputError : SliceEncStatus::ExecError, false);
+                err_out = std::string(cpu_only ? "CPU" : "CUDA") + " encoder " +
+                          (is_input_err ? "input/format" : "execution") + " failure (rc=" + std::to_string(erc) +
+                          ") on '" + sinfo.name + "' slice " + std::to_string(e) + " (rung " + std::to_string(di) + ")";
+                return false;
+            }
 
             if (!verify) {
                 used_rung = di;
@@ -7512,11 +8839,13 @@ auto_promote_retry:
             }
             const auto tv0 = std::chrono::steady_clock::now();
             const double * h_diag_ptr = (h_diag.size() == (size_t) K_dim) ? h_diag.data() : nullptr;
-            vstat = ai4_v3_verify_dequant_cpu(slice_dst_type, W_slice.data(), dst_slice, slice_out_bytes, M_dim, K_dim, floor_cos, /*check_all_slabs=*/true,
+            vstat = ai4_v3_verify_dequant_cpu(slice_dst_type, w_buf.data(), dst_slice, slice_out_bytes, M_dim, K_dim, floor_cos, /*check_all_slabs=*/true,
                                               h_diag_ptr, /*tiny_row_norm_eps=*/1e-7, /*unwt_cos_floor=*/0.90);
+            any_verified = true;
             const double v_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
-            timer_totals.verify_sec += v_s;
-            if (tensor_timers_out) tensor_timers_out->verify_sec += v_s;
+            if (lane) lane->stats.timers.verify_sec += v_s;
+            else timer_totals.verify_sec += v_s;
+            if (extra_timers) extra_timers->verify_sec += v_s;
             {
                 char rb[160];
                 snprintf(rb, sizeof(rb), "%zu:d=%.3g%s cos=%.4f wcos=%.4f", di, cur_damp,
@@ -7549,20 +8878,35 @@ auto_promote_retry:
                 return false;
             }
             if (!tensor_yaqa_a_dropped_acc) {
-                ++fb_cnt.yaqa_row_plan_drops;
+                if (lane) ++lane->stats.yaqa_row_plan_drops;
+                else ++fb_cnt.yaqa_row_plan_drops;
                 tensor_yaqa_a_dropped_acc = true;
                 fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-yaqa-a-drop: %s dropped on damping rung %zu for '%s' (output marked non-release)\n",
                         what_drop, used_rung, sinfo.name.c_str());
             }
         }
         if (have_yf && slice_is_v3) {
-            ++yaqa_slices_eligible;
+            if (lane) ++lane->stats.yaqa_slices_eligible;
+            else ++yaqa_slices_eligible;
             if (slice_ok && !rung_yaqa && have_rw && !ai4_v3_supports_row_w(slice_dst_type) && yaqa_row_ptr == nullptr && !yaqa_b_used) {
-                ++yaqa_slices_diag_noop;
+                if (lane) ++lane->stats.yaqa_slices_diag_noop;
+                else ++yaqa_slices_diag_noop;
             }
         }
-        if (slice_ok && rung_yaqa) ++yaqa_slices_applied;
+        if (slice_ok && rung_yaqa) {
+            if (lane) ++lane->stats.yaqa_slices_applied;
+            else ++yaqa_slices_applied;
+        }
         if (!slice_ok) {
+            if (!any_verified) {
+                set_status(SliceEncStatus::ExecError, false);
+                err_out = "Hessian plan build failed across all " + std::to_string(damp_ladder.size()) +
+                          " damping rung(s) on '" + sinfo.name + "' slice " + std::to_string(e) +
+                          " (verification never ran)";
+                return false;
+            }
+            const bool v_zero_nans = (vstat.nan_count == 0 && verify && !rung_trace.empty());
+            set_status(SliceEncStatus::VerifyFail, v_zero_nans);
             char diag[384];
             snprintf(diag, sizeof(diag),
                      " (min_cos=%.6f, NaNs=%lld, floor=%.4f, %zu damping rung(s) tried; last rung: %s; worst row %lld cos=%.4f norm=%.3gx median"
@@ -7585,6 +8929,11 @@ auto_promote_retry:
                 if (used_rung > 0) ++damp_tel.moe_rare_escalated;
             }
             damp_tel.moe_max_rung = std::max(damp_tel.moe_max_rung, used_rung);
+        } else if (lane) {
+            ++lane->stats.dense_slices;
+            if (used_rung == 0) ++lane->stats.dense_rung0;
+            else ++lane->stats.dense_escalated;
+            lane->stats.dense_max_rung = std::max(lane->stats.dense_max_rung, used_rung);
         } else {
             ++damp_tel.dense_slices;
             if (used_rung == 0) ++damp_tel.dense_rung0;
@@ -7592,15 +8941,26 @@ auto_promote_retry:
             damp_tel.dense_max_rung = std::max(damp_tel.dense_max_rung, used_rung);
         }
         if (verify) {
-            sum_sqnr_acc     += vstat.sqnr_db;
-            min_cos_acc       = std::min(min_cos_acc, vstat.min_cos);
-            run_sum_sqnr     += vstat.sqnr_db;
-            run_min_cos_all   = std::min(run_min_cos_all, vstat.min_cos);
-            ++verify_slices_total;
-            if (vstat.used_weighted_verify) {
-                run_sum_w_sqnr   += vstat.w_sqnr_db;
-                run_min_w_cos_all = std::min(run_min_w_cos_all, vstat.w_min_cos);
-                ++weighted_verify_slices;
+            sum_sqnr_acc += vstat.sqnr_db;
+            min_cos_acc   = std::min(min_cos_acc, vstat.min_cos);
+            if (lane) {
+                lane->stats.sum_sqnr += vstat.sqnr_db;
+                lane->stats.min_cos   = std::min(lane->stats.min_cos, vstat.min_cos);
+                ++lane->stats.verify_slices;
+                if (vstat.used_weighted_verify) {
+                    lane->stats.sum_w_sqnr += vstat.w_sqnr_db;
+                    lane->stats.min_w_cos   = std::min(lane->stats.min_w_cos, vstat.w_min_cos);
+                    ++lane->stats.weighted_verify_slices;
+                }
+            } else {
+                run_sum_sqnr     += vstat.sqnr_db;
+                run_min_cos_all   = std::min(run_min_cos_all, vstat.min_cos);
+                ++verify_slices_total;
+                if (vstat.used_weighted_verify) {
+                    run_sum_w_sqnr   += vstat.w_sqnr_db;
+                    run_min_w_cos_all = std::min(run_min_w_cos_all, vstat.w_min_cos);
+                    ++weighted_verify_slices;
+                }
             }
         }
         return true;
@@ -7608,26 +8968,30 @@ auto_promote_retry:
 
     // Output side of a YAQA factor for one encoded matrix (a whole tensor, or one tier of a HiLo split).
     struct YaqaOutputPlan {
-        std::vector<double>          A_full;                // in: unpacked, unfolded A [M, M]; out: shrunk and folded
-        std::vector<double>          A_raw_norm;            // unshrunk, pre-fold, mean diagonal 1 (convex shrink on)
-        int64_t                      row_blk        = 0;       // in: row block of the plan (0: the default for the type)
-        double                       rho            = -1.0;
-        double                       pr_damp        = -1.0;
-        ai4_v3_row_hess_plan         row_plan;
-        const ai4_v3_row_hess_plan * row_ptr        = nullptr; // &row_plan once built
-        double                       built_row_damp = -1.0;
-        double                       built_row_rho  = -1.0;
+        std::vector<double>                        A_full;                // in: unpacked, unfolded A [M, M]; out: shrunk and folded
+        std::vector<double>                        A_raw_norm;            // unshrunk, pre-fold, mean diagonal 1 (convex shrink on)
+        int64_t                                    row_blk        = 0;    // in: row block of the plan (0: the default for the type)
+        double                                     rho            = -1.0;
+        double                                     pr_damp        = -1.0;
+        ai4_v3_row_hess_plan                       row_plan;
+        std::shared_ptr<const ai4_v3_row_hess_plan> row_plan_sp;
+        const ai4_v3_row_hess_plan *               row_ptr        = nullptr; // &row_plan or row_plan_sp.get() once built
+        double                                     built_row_damp = -1.0;
+        double                                     built_row_rho  = -1.0;
     };
     auto yaqa_factor_has_full_a = [](const amp::AmpYaqaFactor & yf) {
         return !yf.a_is_diag && !yf.a_is_moe_diag && !yf.A_triu_f32.empty() &&
                (yf.E == 1 || yf.a_is_moe_shared_full);
     };
-    auto load_yaqa_factor = [&](const std::string & name, int64_t K, int64_t M, int64_t E, amp::AmpYaqaFactor & yf, std::string & err_out) -> bool {
+    auto load_yaqa_factor = [&](const std::string & name, int64_t K, int64_t M, int64_t E, amp::AmpYaqaFactor & yf, std::string & err_out,
+                                const std::vector<int64_t> * expert_map_override = nullptr, bool has_expert_map_override = false) -> bool {
         std::string yerr;
-        if (cur_expert_map) {
+        const std::vector<int64_t> * emap = has_expert_map_override ? expert_map_override : cur_expert_map;
+        if (emap) {
             err_out = "--expert-id-map cannot be combined with YAQA factors (they are indexed by local expert): '" + name + "'";
             return false;
         }
+        std::lock_guard<std::mutex> lk(yaqa_mu);
         if (!yaqa_reader.load_factor(name, yf, &yerr)) {
             err_out = "failed loading YAQA factor for '" + name + "': " + yerr;
             return false;
@@ -7647,7 +9011,8 @@ auto_promote_retry:
     // Shrinks and folds op.A_full (empty: the triangle did not unpack) and builds its row plan. row_mul is the fold already in, or
     // applied with, the encoded rows. A failure is an error unless --allow-yaqa-a-drop, which leaves op.row_ptr null.
     auto build_yaqa_output_plan = [&](const std::string & label, int64_t M, ggml_type type, const std::vector<float> * row_mul,
-                                      YaqaOutputPlan & op, bool & a_dropped, std::string & err_out) -> bool {
+                                      YaqaOutputPlan & op, bool & a_dropped, std::string & err_out,
+                                      uint64_t * yaqa_drops_out = nullptr) -> bool {
         const amp::AmpOutputShrinkCfg shrink_cfg = amp::amp_output_shrink_cfg_from_env();
         double row_damp = yaqa_damp_out;
         bool a_ok = !op.A_full.empty();
@@ -7688,7 +9053,8 @@ auto_promote_retry:
                           std::to_string((long long) M) + "); refusing silent A-factor drop (pass --allow-yaqa-a-drop to override)";
                 return false;
             }
-            ++fb_cnt.yaqa_row_plan_drops;
+            if (yaqa_drops_out) ++(*yaqa_drops_out);
+            else ++fb_cnt.yaqa_row_plan_drops;
             a_dropped = true;
             fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-yaqa-a-drop: YAQA A-factor triangle unpack failed on '%s' (M=%lld); dropping A factor (output marked non-release)\n",
                     label.c_str(), (long long) M);
@@ -7704,19 +9070,38 @@ auto_promote_retry:
         const int64_t eff_row_blk = op.row_blk > 0
             ? op.row_blk
             : (int64_t) amp_effective_yaqa_row_blk(type, M, yaqa_row_blk, yaqa_row_blk_set);
-        bool rp_ok = false;
+        const double built_rho_val = (!op.A_raw_norm.empty() && op.rho < 1.0) ? op.rho : -1.0;
+        HessPlanCacheKey rkey;
+        rkey.side = HessPlanSide::Row;
+        rkey.hess_sha256 = hash_row_hess_key(op.A_full);
+        rkey.dim = M;
+        rkey.blk = eff_row_blk;
+        rkey.dst_type = GGML_TYPE_COUNT;
+        rkey.damp_bits = canonical_double_bits(eff_row_damp);
+        rkey.rho_bits = canonical_double_bits(built_rho_val);
+        op.row_plan_sp = hess_plan_cache.get_or_build_row(rkey, [&](size_t & est_bytes_out) -> std::shared_ptr<const ai4_v3_row_hess_plan> {
+            auto nrp = std::make_shared<ai4_v3_row_hess_plan>();
+            bool rp_ok = false;
 #ifdef GGML_USE_CUDA
-        if (!cpu_only) {
-            rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(op.A_full.data(), M, eff_row_blk, eff_row_damp, op.row_plan);
-        } else
+            if (!cpu_only) {
+                std::unique_lock<std::shared_mutex> plan_lk(encode_rw_mu);
+                const uint64_t need_plan_b = 2ULL * (uint64_t) M * (uint64_t) M * sizeof(double) + (512ULL << 20);
+                trim_all_lane_arenas_exclusive(need_plan_b, /*force_trim=*/false);
+                rp_ok = ai4_v3_build_row_hess_plan_gpu_fp64(op.A_full.data(), M, eff_row_blk, eff_row_damp, *nrp);
+                ai4_v3_cuda_release_thread_cache();
+            } else
 #endif
-        {
-            rp_ok = ai4_v3_build_row_hess_plan_fp64(op.A_full.data(), M, eff_row_blk, eff_row_damp, op.row_plan);
-        }
-        if (rp_ok) {
-            op.row_ptr        = &op.row_plan;
+            {
+                rp_ok = ai4_v3_build_row_hess_plan_fp64(op.A_full.data(), M, eff_row_blk, eff_row_damp, *nrp);
+            }
+            if (!rp_ok) return nullptr;
+            est_bytes_out = estimate_row_plan_bytes(*nrp);
+            return nrp;
+        });
+        if (op.row_plan_sp) {
+            op.row_ptr        = op.row_plan_sp.get();
             op.built_row_damp = eff_row_damp;
-            op.built_row_rho  = (!op.A_raw_norm.empty() && op.rho < 1.0) ? op.rho : -1.0;
+            op.built_row_rho  = built_rho_val;
             return true;
         }
         if (!allow_yaqa_a_drop) {
@@ -7725,7 +9110,8 @@ auto_promote_retry:
                       "); refusing silent A-factor drop (pass --allow-yaqa-a-drop to override)";
             return false;
         }
-        ++fb_cnt.yaqa_row_plan_drops;
+        if (yaqa_drops_out) ++(*yaqa_drops_out);
+        else ++fb_cnt.yaqa_row_plan_drops;
         a_dropped = true;
         fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-yaqa-a-drop: YAQA A-factor row Hessian plan failed on '%s' (M=%lld, damp=%.4g); dropping A factor (output marked non-release)\n",
                 label.c_str(), (long long) M, row_damp);
@@ -7794,6 +9180,898 @@ auto_promote_retry:
         lpt_worker_of_tid = amp::assign_shards_lpt(costs, shard_worker_m);
     }
 
+    // S8: Route dense Vernier (E == 1, ggml_is_aitvl) runs through S4 LaneScheduler (with S6 AitvlEncCtx).
+    // Interleaved verbatim copies and 1D norm overrides stay in the same run so norms never fragment batches;
+    // all GGUF writes, shard submits, counter updates, and auto-promote global-budget checks stay strictly serial
+    // in original tensor order inside callbacks.commit. Kill switch: AMP_ENC_LANES=1.
+    struct DenseLaneAggregateStats {
+        size_t   runs               = 0;
+        size_t   total_jobs         = 0;
+        size_t   dense_jobs         = 0;
+        size_t   max_eff_lanes      = 0;
+        size_t   max_in_flight      = 0;
+        uint64_t peak_vram_reserved = 0;
+        size_t   oom_requeues       = 0;
+        size_t   oversized          = 0;
+    } dense_lane_agg;
+
+    auto load_group_hess_for_lane = [&](const std::string & tname, int64_t K_dim, int64_t E_tensor,
+                                        bool require_v3_hess, bool observed,
+                                        std::shared_ptr<const CachedCalGroup> & group_out,
+                                        const std::vector<int64_t> * & expert_map_out,
+                                        bool & has_group_h_out,
+                                        std::string & err_out) -> bool {
+        has_group_h_out = false;
+        expert_map_out = nullptr;
+        group_out.reset();
+        uint32_t gid = UINT32_MAX;
+        if (have_cal) {
+            std::lock_guard<std::mutex> lk(cal_mu);
+            gid = cal_reader.find_group_for_tensor(tname);
+        }
+        if (gid != UINT32_MAX) {
+            group_out = cal_group_cache.get(gid);
+            if (!group_out) {
+                std::lock_guard<std::mutex> lk(cal_mu);
+                group_out = cal_group_cache.get(gid);
+                if (!group_out) {
+                    auto ng = std::make_shared<CachedCalGroup>();
+                    ng->gid = gid;
+                    std::string herr;
+                    if (!cal_reader.load_hess_group(gid, ng->data, &herr)) {
+                        err_out = "failed loading Hessian group for " + tname + ": " + herr;
+                        return false;
+                    }
+                    if (ng->data.kind == amp::AMP_HESS_FULL_TRIU && !ng->data.shared_triu_f32.empty()) {
+                        amp::Sha256 gs;
+                        gs.update_str("group-triu-v1");
+                        gs.update_pod((uint64_t) ng->data.K);
+                        gs.update(ng->data.shared_triu_f32.data(), ng->data.shared_triu_f32.size() * sizeof(float));
+                        ng->full_triu_sha256 = gs.finish();
+                    }
+                    ng->bytes = (ng->data.shared_triu_f32.size() + ng->data.expert_triu_f32.size()) * sizeof(float) +
+                                ng->data.diag_f64.size() * sizeof(double);
+                    cal_group_cache.put(ng);
+                    group_out = std::move(ng);
+                }
+            }
+            has_group_h_out = (group_out->data.K == K_dim);
+            if (has_group_h_out && group_out->data.n_experts > 1) {
+                const int lay = amp::amp_parse_layer_idx(tname);
+                auto mit = expert_id_maps.find(lay);
+                if (mit == expert_id_maps.end()) mit = expert_id_maps.find(-1);
+                if (mit != expert_id_maps.end()) {
+                    const auto & ids = mit->second;
+                    if (!amp::amp_validate_expert_map(ids, E_tensor, group_out->data.n_experts, &err_out)) {
+                        err_out += " (tensor '" + tname + "')";
+                        return false;
+                    }
+                    expert_map_out = &ids;
+                } else if (amp::amp_expert_map_required(E_tensor, group_out->data.n_experts)) {
+                    err_out = "calibration group for '" + tname + "' has " + std::to_string(group_out->data.n_experts) +
+                              " experts but the tensor has " + std::to_string(E_tensor) +
+                              ": matching by name and shape would give local expert i the Hessian of ORIGINAL expert i. Pass --expert-id-map with the original expert id of each local expert";
+                    return false;
+                }
+            }
+        }
+        if (require_v3_hess && have_cal && !has_group_h_out && !allow_unwt && observed) {
+            err_out = "missing Hessian in .ampcal for '" + tname +
+                      "' (refusing silent unweighted fallback; pass --allow-unweighted to override)";
+            return false;
+        }
+        return true;
+    };
+
+    auto merge_dense_lane_stats = [&](const DenseSliceStatsDelta & ds) {
+        n_slices_full_h += ds.n_slices_full_h;
+        n_slices_diag_h += ds.n_slices_diag_h;
+        n_slices_unwt   += ds.n_slices_unwt;
+        for (int pi = 0; pi < (int) amp::AMP_PROV_COUNT; ++pi) n_slice_prov[pi] += ds.n_slice_prov[pi];
+        n_slices_hessdown        += ds.n_slices_hessdown;
+        fb_cnt.yaqa_row_plan_drops += (uint32_t) std::min<uint64_t>(ds.yaqa_row_plan_drops, UINT32_MAX);
+        yaqa_slices_eligible     += ds.yaqa_slices_eligible;
+        yaqa_slices_diag_noop    += ds.yaqa_slices_diag_noop;
+        yaqa_slices_applied      += ds.yaqa_slices_applied;
+        damp_tel.dense_slices    += ds.dense_slices;
+        damp_tel.dense_rung0     += ds.dense_rung0;
+        damp_tel.dense_escalated += ds.dense_escalated;
+        damp_tel.dense_max_rung   = std::max(damp_tel.dense_max_rung, ds.dense_max_rung);
+        if (ds.verify_slices > 0) {
+            run_sum_sqnr        += ds.sum_sqnr;
+            run_min_cos_all      = std::min(run_min_cos_all, ds.min_cos);
+            verify_slices_total += ds.verify_slices;
+        }
+        if (ds.weighted_verify_slices > 0) {
+            run_sum_w_sqnr         += ds.sum_w_sqnr;
+            run_min_w_cos_all       = std::min(run_min_w_cos_all, ds.min_w_cos);
+            weighted_verify_slices += ds.weighted_verify_slices;
+        }
+        timer_totals.plan_sec   += ds.timers.plan_sec;
+        timer_totals.encode_sec += ds.timers.encode_sec;
+        timer_totals.verify_sec += ds.timers.verify_sec;
+    };
+
+    auto is_dense_lane_verbatim = [&](const amp::AmpAllocTensorInfo & info, const ggml_tensor * t, ggml_type dst_type,
+                                      bool has_norm_ov, bool has_col_div, bool has_row_mul) -> bool {
+        return dst_type == t->type && !has_norm_ov && !has_col_div && !has_row_mul &&
+               bucket_meta_by_tensor.count(info.name) == 0 && hilo_plans.count(info.name) == 0;
+    };
+    auto is_dense_lane_norm_ov = [&](const amp::AmpAllocTensorInfo & info, bool has_norm_ov) -> bool {
+        return has_norm_ov && bucket_meta_by_tensor.count(info.name) == 0 && hilo_plans.count(info.name) == 0;
+    };
+    auto is_dense_lane_aitvl = [&](const amp::AmpAllocTensorInfo & info, const ggml_tensor * t, ggml_type dst_type,
+                                   bool has_norm_ov, bool has_col_div, bool has_row_mul) -> bool {
+        const int64_t E = std::max<int64_t>(1, t->ne[2]);
+        return E == 1 && ggml_is_aitvl(dst_type) &&
+               !is_dense_lane_verbatim(info, t, dst_type, has_norm_ov, has_col_div, has_row_mul) &&
+               !has_norm_ov && bucket_meta_by_tensor.count(info.name) == 0 && hilo_plans.count(info.name) == 0;
+    };
+
+    auto run_dense_lane_batch = [&](std::vector<int64_t> & batch_tids, std::string & fail_msg_out) -> bool {
+        if (batch_tids.empty()) return true;
+        enum class DenseKind : uint8_t { Verbatim = 0, NormOv = 1, Aitvl = 2 };
+        enum class DenseResultKind : uint8_t { Verbatim = 0, NormOv = 1, Resumed = 2, Reused = 3, Encoded = 4, NeedAutoPromote = 5 };
+        struct DenseItemMeta {
+            int64_t   tid = -1;
+            DenseKind kind = DenseKind::Verbatim;
+            ggml_type dst_type = GGML_TYPE_COUNT;
+            int64_t   K = 0, M = 0, E = 1;
+            size_t    raw_bytes = 0;
+            bool      has_col_div = false;
+            bool      has_row_mul = false;
+            bool      is_v3 = false;
+            bool      use_yaqa_tensor = false;
+            bool      std_need_hd = false;
+        };
+        struct DenseJobPayload {
+            DenseResultKind         rkind = DenseResultKind::Verbatim;
+            std::vector<uint8_t>    encoded_all;
+            std::vector<uint8_t>    raw_in_for_promo;
+            amp::AmpYaqaFactor      yf_for_promo;
+            bool                    has_group_h = false;
+            bool                    moe_rare_damp_active = false;
+            bool                    yaqa_marker = false;
+            bool                    yadrop_marker = false;
+            bool                    tensor_yaqa_used = false;
+            bool                    tensor_yaqa_a_dropped = false;
+            bool                    reuse_skip_unverified_fold = false;
+            bool                    reuse_skip_type_mismatch = false;
+            std::string             reuse_skip_reason;
+            size_t                  reuse_donor_idx = 0;
+            std::array<uint8_t, 32> src_t_sha{};
+            std::array<uint8_t, 32> eff_cfg_bound{};
+            std::vector<int32_t>    hd_ids;
+            std::set<std::pair<std::string, int32_t>> resumed_hd;
+            double                  sum_sqnr = 0.0;
+            double                  min_cos = 1.0;
+            uint64_t                tensor_esc = 0;
+            uint64_t                tensor_rare = 0;
+            size_t                  tensor_max_rung = 0;
+            std::string             orig_serr;
+            bool                    verify_failed_zero_nans = false;
+            DenseSliceStatsDelta    stats;
+        };
+
+        std::vector<DenseItemMeta> metas;
+        metas.reserve(batch_tids.size());
+        size_t n_dense_aitvl = 0;
+        for (int64_t btid : batch_tids) {
+            const auto & info = alloc_inputs[(size_t) btid];
+            const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
+            DenseItemMeta m;
+            m.tid         = btid;
+            m.dst_type    = alloc.target_types.at(info.name);
+            m.K           = t->ne[0];
+            m.M           = std::max<int64_t>(1, t->ne[1]);
+            m.E           = std::max<int64_t>(1, t->ne[2]);
+            m.raw_bytes   = ggml_nbytes(t);
+            m.has_col_div = (fold_plan.col_div_by_tensor.count(info.name) > 0);
+            m.has_row_mul = (fold_plan.row_mul_by_tensor.count(info.name) > 0);
+            m.is_v3       = ai4_v3_is_v3_type(m.dst_type);
+            const bool has_norm_ov = (fold_plan.norm_overrides_f32.count(info.name) > 0);
+            if (is_dense_lane_verbatim(info, t, m.dst_type, has_norm_ov, m.has_col_div, m.has_row_mul)) {
+                m.kind = DenseKind::Verbatim;
+            } else if (is_dense_lane_norm_ov(info, has_norm_ov)) {
+                m.kind = DenseKind::NormOv;
+            } else {
+                m.kind = DenseKind::Aitvl;
+                m.use_yaqa_tensor = (have_yaqa && m.is_v3 && yaqa_reader.has_tensor(info.name));
+                m.std_need_hd     = (!hd_overlay.empty() && amp::hd_is_down_weight(info.name));
+                ++n_dense_aitvl;
+            }
+            metas.push_back(m);
+        }
+
+        // S4 executes jobs on worker thread(s) and commits strictly in original index order on the caller thread.
+        amp::enc_lanes::LaneConfig lcfg;
+#ifdef GGML_USE_CUDA
+        lcfg.max_lanes = (!cpu_only && n_dense_aitvl > 1) ? 8u : 1u;
+        lcfg.ignore_env = cpu_only;
+#else
+        lcfg.max_lanes = 1u;
+        lcfg.ignore_env = true;
+#endif
+        lcfg.stop_on_failure = true;
+        lcfg.max_oom_retries = 1u;
+        lcfg.allow_oversized_alone = true;
+        std::atomic<bool> commit_failed{false};
+#ifdef GGML_USE_CUDA
+        if (!cpu_only && n_dense_aitvl > 1) {
+            lcfg.query_free_vram_bytes = [&lane_ctx_reg](uint64_t * out_free, uint64_t * out_total) -> bool {
+                size_t f = 0, tot = 0;
+                if (cudaMemGetInfo(&f, &tot) != cudaSuccess) return false;
+                // Add back reusable grow-only arena bytes so lanes do not deadlock against their own arenas.
+                const uint64_t arena = lane_ctx_reg.arena_bytes_total.load(std::memory_order_relaxed);
+                const uint64_t eff_free = std::min<uint64_t>((uint64_t) tot, (uint64_t) f + arena);
+                if (out_free) *out_free = eff_free;
+                if (out_total) *out_total = (uint64_t) tot;
+                return true;
+            };
+        }
+#endif
+
+        std::vector<amp::enc_lanes::LaneJob> ljobs;
+        ljobs.reserve(metas.size());
+        for (size_t i = 0; i < metas.size(); ++i) {
+            const DenseItemMeta & m = metas[i];
+            const auto & info = alloc_inputs[(size_t) m.tid];
+            amp::enc_lanes::LaneJob job;
+            job.index = i;
+            job.name  = info.name;
+            if (m.kind == DenseKind::Aitvl) {
+                uint32_t gid = UINT32_MAX;
+                if (have_cal) {
+                    std::lock_guard<std::mutex> lk(cal_mu);
+                    gid = cal_reader.find_group_for_tensor(info.name);
+                }
+                // Non-zero co-scheduling key groups tensors sharing an input Hessian (e.g. q/k/v, gate/up).
+                job.hessian_key = (gid != UINT32_MAX) ? (uint64_t(gid) + 1ULL) : 0ULL;
+                job.work_estimate = (uint64_t) m.K * (uint64_t) m.M;
+                const uint64_t mat_b = (uint64_t) m.M * (uint64_t) m.K * sizeof(float);
+                uint64_t ws_b = 256ULL << 20;
+                const bool is_v2_exact = (m.dst_type == GGML_TYPE_AIT25V2 || m.dst_type == GGML_TYPE_AIT3V2 || m.dst_type == GGML_TYPE_AIT35V2) &&
+                                         (g_aitvl_v2_search_tag == "fast-exact");
+                if (is_v2_exact) {
+                    const uint64_t ring_k = (uint64_t) std::max<int64_t>(256, ggml_aitvl_ring_k(m.K));
+                    const uint64_t steps  = ring_k / 2ULL;
+                    const uint64_t job_b  = steps * (1ULL << 15) + 2ULL * (1ULL << 15) * sizeof(uint16_t);
+                    const uint64_t blks   = std::max<uint64_t>(1ULL, (uint64_t) m.K / ring_k);
+                    const uint64_t rows_w = m.use_yaqa_tensor
+                        ? (uint64_t) std::min<int64_t>(m.M, amp_effective_yaqa_row_blk(m.dst_type, m.M, yaqa_row_blk, yaqa_row_blk_set))
+                        : (uint64_t) m.M;
+                    const uint64_t wave_jobs = std::min<uint64_t>(128ULL, std::max<uint64_t>(1ULL, rows_w * blks));
+                    ws_b = std::max<uint64_t>(ws_b, wave_jobs * job_b + (64ULL << 20));
+                }
+                uint64_t est_vram = 4ULL * mat_b + ws_b;
+                if (m.use_yaqa_tensor) est_vram += (uint64_t) m.M * (uint64_t) m.M * sizeof(float);
+                if (gid != UINT32_MAX) est_vram += std::min<uint64_t>(256ULL << 20, ((uint64_t) m.K * (uint64_t) m.K * sizeof(float)) / 4ULL);
+                job.vram_bytes = est_vram;
+            }
+            job.execute = [&, m](const amp::enc_lanes::LaneSlot & slot, bool ran_alone, uint32_t attempt) -> amp::enc_lanes::LaneJobResult {
+                amp::enc_lanes::LaneJobResult jr;
+                if (commit_failed.load(std::memory_order_relaxed)) {
+                    jr.status = amp::enc_lanes::LaneStatus::Failed;
+                    jr.error_message = "aborted after prior commit error";
+                    return jr;
+                }
+                auto * slot_st = static_cast<LaneCtxEntry *>(slot.user_ctx);
+#ifdef GGML_USE_CUDA
+                if (!cpu_only && ran_alone && attempt > 0) {
+                    // On OOM retry-alone, S4 has drained all other lanes to 0 in flight.
+                    // Exclusively trim every registered lane arena + encoder plan cache before retrying.
+                    std::unique_lock<std::shared_mutex> trim_lk(encode_rw_mu);
+                    trim_all_lane_arenas_exclusive(0, /*force_trim=*/true);
+                }
+#else
+                (void) slot_st;
+                (void) attempt;
+#endif
+                auto payload = std::make_shared<DenseJobPayload>();
+                if (m.kind == DenseKind::Verbatim) {
+                    payload->rkind = DenseResultKind::Verbatim;
+                    jr.payload = std::move(payload);
+                    return jr;
+                }
+                if (m.kind == DenseKind::NormOv) {
+                    payload->rkind = DenseResultKind::NormOv;
+                    jr.payload = std::move(payload);
+                    return jr;
+                }
+
+                const auto & sinfo = alloc_inputs[(size_t) m.tid];
+                const ggml_tensor * t = ggml_get_tensor(ggml_in, sinfo.name.c_str());
+                const size_t expected_out_bytes = amp::amp_exact_tensor_nbytes(m.dst_type, m.K, m.M, m.E);
+                const fs::path shard_p = shard_dir / (amp::sanitize_tensor_filename(sinfo.name) + ".shard");
+                const std::vector<float> * col_div_ptr = m.has_col_div ? &fold_plan.col_div_by_tensor.at(sinfo.name) : nullptr;
+                const std::vector<float> * row_mul_ptr = m.has_row_mul ? &fold_plan.row_mul_by_tensor.at(sinfo.name) : nullptr;
+                const std::array<uint8_t, 32> zero_sha{};
+
+                std::shared_ptr<const CachedCalGroup> grp;
+                const std::vector<int64_t> * local_expert_map = nullptr;
+                bool has_group_h = false;
+                std::string g_err;
+                if (!load_group_hess_for_lane(sinfo.name, m.K, m.E, m.is_v3,
+                                              sinfo.observed || weighted_required_names.count(sinfo.name) != 0,
+                                              grp, local_expert_map, has_group_h, g_err)) {
+                    jr.status = amp::enc_lanes::LaneStatus::Failed;
+                    jr.error_message = g_err;
+                    return jr;
+                }
+                payload->has_group_h = has_group_h;
+
+                const bool moe_rare_damp_active = (amp::amp_moe_damp_applies(m.E, local_expert_map != nullptr) && m.is_v3 && moe_rare_damp);
+                payload->moe_rare_damp_active = moe_rare_damp_active;
+                const int32_t std_eff_row_blk = amp_effective_yaqa_row_blk(m.dst_type, m.M, yaqa_row_blk, yaqa_row_blk_set);
+                const std::array<uint8_t, 32> shard_cfg_sha = compute_shard_config_sha256(
+                    model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
+                    m.use_yaqa_tensor, m.use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
+                    yaqa_damp_out, std_eff_row_blk, yaqa_keep_cal_b, moe_rare_damp_active,
+                    enable_fold, col_div_ptr, row_mul_ptr,
+                    quality_str + hd_tag_for(sinfo.name) + damp_floor_shard_tag + ((m.use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
+                    enc_opts, allow_unwt, m.dst_type);
+
+                std::vector<uint8_t> raw_in_local;
+                {
+                    const auto loc_it = shard_map.tensor_loc.find(sinfo.name);
+                    if (loc_it == shard_map.tensor_loc.end()) {
+                        jr.status = amp::enc_lanes::LaneStatus::Failed;
+                        jr.error_message = "cannot digest source tensor " + sinfo.name;
+                        return jr;
+                    }
+                    if (!read_in_tensor_bytes(sinfo.name, raw_in_local, m.raw_bytes)) {
+                        jr.status = amp::enc_lanes::LaneStatus::Failed;
+                        jr.error_message = "short read on " + sinfo.name;
+                        return jr;
+                    }
+                }
+                amp::Sha256 sha_in;
+                sha_in.update(raw_in_local.data(), m.raw_bytes);
+                payload->src_t_sha = sha_in.finish();
+                const std::array<uint8_t, 32> shard_cfg_bound = amp::amp_bind_shard_identity(shard_cfg_sha, sinfo.name, payload->src_t_sha);
+
+                if (eff_do_resume && try_load_shard(shard_p, m.dst_type, m.K, m.M, m.E, expected_out_bytes, shard_cfg_bound, payload->encoded_all)) {
+                    std::set<std::pair<std::string, int32_t>> std_resumed_hd;
+                    const bool std_resume_hd_ok = !m.std_need_hd || hd_applied_read(shard_p, sinfo.name, std_resumed_hd);
+                    if (std_resume_hd_ok) {
+                        payload->rkind = DenseResultKind::Resumed;
+                        payload->resumed_hd = std::move(std_resumed_hd);
+                        payload->yaqa_marker = m.use_yaqa_tensor && yaqa_marker_has(shard_p);
+                        payload->yadrop_marker = m.use_yaqa_tensor && yadrop_marker_has(shard_p);
+                        jr.payload = std::move(payload);
+                        return jr;
+                    }
+                }
+
+                if (!reuse_set.empty()) {
+                    size_t donor_idx = 0;
+                    const amp::AmpDonorTensor * donor_t = nullptr;
+                    std::string rerr;
+                    amp::AmpReuseLookupResult rl = amp::AMP_REUSE_NOT_FOUND;
+                    {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        rl = reuse_set.lookup_and_check(sinfo.name, t->ne, ggml_n_dims(t), m.dst_type, &donor_idx, &donor_t, &rerr);
+                    }
+                    if (rl == amp::AMP_REUSE_SHAPE_MISMATCH) {
+                        jr.status = amp::enc_lanes::LaneStatus::Failed;
+                        jr.error_message = rerr;
+                        return jr;
+                    }
+                    if (rl == amp::AMP_REUSE_TYPE_MISMATCH) {
+                        if (splice_only) {
+                            jr.status = amp::enc_lanes::LaneStatus::Failed;
+                            jr.error_message = "--splice-only: missing matching tensor '" + sinfo.name + "' (" + rerr + ")";
+                            return jr;
+                        }
+                        payload->reuse_skip_type_mismatch = true;
+                        payload->reuse_skip_reason = rerr;
+                    } else if (rl == amp::AMP_REUSE_NOT_FOUND && splice_only) {
+                        jr.status = amp::enc_lanes::LaneStatus::Failed;
+                        jr.error_message = "--splice-only: tensor '" + sinfo.name + "' not found in any donor GGUF";
+                        return jr;
+                    } else if (rl == amp::AMP_REUSE_MATCH && donor_t) {
+                        const bool target_has_fold = (m.has_col_div || m.has_row_mul || !fold_plan.norm_overrides_f32.empty());
+                        if (donor_any_source_unverified && target_has_fold) {
+                            if (splice_only) {
+                                jr.status = amp::enc_lanes::LaneStatus::Failed;
+                                jr.error_message = "--splice-only: refusing unverified donor on folded tensor '" + sinfo.name +
+                                                   "'; re-encode donor and target cleanly";
+                                return jr;
+                            }
+                            payload->reuse_skip_unverified_fold = true;
+                        } else {
+                            bool rok = false;
+                            {
+                                std::lock_guard<std::mutex> lk(io_mu);
+                                rok = reuse_set.read_tensor_bytes(donor_idx, *donor_t, payload->encoded_all, (uint64_t) expected_out_bytes, &rerr);
+                            }
+                            if (!rok) {
+                                jr.status = amp::enc_lanes::LaneStatus::Failed;
+                                jr.error_message = rerr;
+                                return jr;
+                            }
+                            payload->rkind = DenseResultKind::Reused;
+                            payload->reuse_donor_idx = donor_idx;
+                            jr.payload = std::move(payload);
+                            return jr;
+                        }
+                    }
+                }
+
+                // Fresh dense aitvl encode (all damping rung retries happen strictly inside this lane).
+                DenseLaneCtx lctx;
+                lctx.cal_group = grp;
+                lctx.cur_expert_map = local_expert_map;
+#ifdef GGML_USE_CUDA
+                lctx.enc_ctx = slot_st ? slot_st->ctx : nullptr;
+#endif
+                amp::AmpYaqaFactor yf;
+                YaqaOutputPlan yop;
+                if (m.use_yaqa_tensor) {
+                    std::string yerr;
+                    if (!load_yaqa_factor(sinfo.name, m.K, m.M, m.E, yf, yerr, local_expert_map, true)) {
+                        jr.status = amp::enc_lanes::LaneStatus::Failed;
+                        jr.error_message = yerr;
+                        return jr;
+                    }
+                    if (yaqa_factor_has_full_a(yf)) {
+                        if (!amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), m.M, yop.A_full)) yop.A_full.clear();
+                        if (!build_yaqa_output_plan(sinfo.name, m.M, m.dst_type, row_mul_ptr, yop,
+                                                    payload->tensor_yaqa_a_dropped, yerr,
+                                                    &lctx.stats.yaqa_row_plan_drops)) {
+                            jr.status = amp::enc_lanes::LaneStatus::Failed;
+                            jr.error_message = yerr;
+                            return jr;
+                        }
+                    }
+                }
+
+                payload->encoded_all.resize(expected_out_bytes);
+                payload->eff_cfg_bound = shard_cfg_bound;
+                const uint64_t y0_std = lctx.stats.yaqa_slices_applied;
+                const auto t_std_0 = std::chrono::steady_clock::now();
+                std::string serr;
+                const bool ok = prepare_and_encode_slice(
+                    sinfo, t, raw_in_local.data(), 0, m.E, m.M, m.K, m.dst_type,
+                    payload->encoded_all.data(), expected_out_bytes,
+                    has_group_h, true, m.has_col_div, m.has_row_mul, row_mul_ptr,
+                    m.use_yaqa_tensor, yf, yop.A_full, yop.A_raw_norm, yop.rho,
+                    yop.row_plan, yop.row_ptr, yop.built_row_damp, yop.built_row_rho,
+                    payload->sum_sqnr, payload->min_cos, payload->tensor_esc, payload->tensor_rare,
+                    payload->tensor_max_rung, payload->tensor_yaqa_a_dropped,
+                    m.std_need_hd ? &payload->hd_ids : nullptr, serr, yop.pr_damp, nullptr, &lctx,
+                    &yop.row_plan_sp);
+                lctx.stats.timers.wall_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_std_0).count();
+                payload->tensor_yaqa_used = (lctx.stats.yaqa_slices_applied > y0_std);
+                payload->stats = lctx.stats;
+#ifdef GGML_USE_CUDA
+                {
+                    std::shared_lock<std::shared_mutex> stat_lk(encode_rw_mu);
+                    sync_lane_arena_bytes(slot_st);
+                }
+#endif
+
+                if (!ok) {
+                    if (lctx.oom_error) {
+#ifdef GGML_USE_CUDA
+                        if (slot_st && slot_st->ctx) {
+                            std::shared_lock<std::shared_mutex> trim_lk(encode_rw_mu);
+                            aitvl_enc_ctx_trim(slot_st->ctx);
+                            sync_lane_arena_bytes(slot_st);
+                        }
+#endif
+                        if (!cpu_only && !ran_alone) {
+                            jr.status = amp::enc_lanes::LaneStatus::Oom;
+                        } else {
+                            jr.status = amp::enc_lanes::LaneStatus::Failed;
+                        }
+                        jr.error_message = serr;
+                        return jr;
+                    }
+                    const bool zero_nans = lctx.verify_failed_zero_nans;
+                    const ggml_type promo_type = (auto_promote_outliers && zero_nans && is_lt4_promotable_type(m.dst_type))
+                                                 ? auto_promote_target_type(m.dst_type, m.K, m.M, m.E)
+                                                 : m.dst_type;
+                    if (promo_type != m.dst_type) {
+                        // Defer the global-budget auto-promote check & re-encode strictly to serial commit order.
+                        payload->rkind = DenseResultKind::NeedAutoPromote;
+                        payload->orig_serr = std::move(serr);
+                        payload->verify_failed_zero_nans = zero_nans;
+                        payload->raw_in_for_promo = std::move(raw_in_local);
+                        if (m.use_yaqa_tensor) payload->yf_for_promo = std::move(yf);
+                        jr.payload = std::move(payload);
+                        return jr;
+                    }
+                    jr.status = amp::enc_lanes::LaneStatus::Failed;
+                    jr.error_message = serr;
+                    return jr;
+                }
+                payload->rkind = DenseResultKind::Encoded;
+                jr.payload = std::move(payload);
+                return jr;
+            };
+            ljobs.push_back(std::move(job));
+        }
+
+        amp::enc_lanes::LaneCallbacks lcb;
+#ifdef GGML_USE_CUDA
+        if (!cpu_only && n_dense_aitvl > 0) {
+            lcb.create_slot = [&lane_ctx_reg](size_t /*lane_id*/, void ** out_ctx, std::string * out_err) -> bool {
+                AitvlEncCtx * ctx = aitvl_enc_ctx_create();
+                if (!ctx) {
+                    if (out_err) *out_err = "aitvl_enc_ctx_create() failed";
+                    return false;
+                }
+                auto * st = new LaneCtxEntry();
+                st->ctx = ctx;
+                {
+                    std::lock_guard<std::mutex> lk(lane_ctx_reg.mu);
+                    lane_ctx_reg.entries.push_back(st);
+                }
+                *out_ctx = st;
+                return true;
+            };
+            lcb.destroy_slot = [&encode_rw_mu, &lane_ctx_reg, &update_lane_arena_bytes_locked](size_t /*lane_id*/, void * user_ctx) {
+                auto * st = static_cast<LaneCtxEntry *>(user_ctx);
+                if (st) {
+                    std::unique_lock<std::shared_mutex> excl_lk(encode_rw_mu);
+                    {
+                        std::lock_guard<std::mutex> lk(lane_ctx_reg.mu);
+                        auto & v = lane_ctx_reg.entries;
+                        v.erase(std::remove(v.begin(), v.end(), st), v.end());
+                        update_lane_arena_bytes_locked(st, 0);
+                    }
+                    if (st->ctx) aitvl_enc_ctx_destroy(st->ctx);
+                    delete st;
+                }
+                ai4_v3_cuda_release_thread_cache();
+            };
+        }
+#endif
+        auto commit_body = [&](const amp::enc_lanes::LaneCommit & c) {
+            if (!fail_msg_out.empty()) return;
+            const DenseItemMeta & m = metas[c.index];
+            const auto & info = alloc_inputs[(size_t) m.tid];
+            const ggml_tensor * t = ggml_get_tensor(ggml_in, info.name.c_str());
+
+            if (c.status != amp::enc_lanes::LaneStatus::Ok || !c.payload) {
+                fail_msg_out = c.error_message.empty()
+                    ? ("dense lane failed on '" + info.name + "'")
+                    : c.error_message;
+                commit_failed.store(true, std::memory_order_release);
+                return;
+            }
+            auto & p = *static_cast<DenseJobPayload *>(c.payload.get());
+            if (m.kind == DenseKind::Verbatim) {
+                std::string pol_err;
+                if (!amp::amp_fmt_is_allowed(m.dst_type, arch, info.ne[0], allow_exp_formats, &pol_err)) {
+                    fail_msg_out = "refused verbatim emission on " + info.name + ": " + pol_err;
+                    return;
+                }
+                if (shard_worker_m > 0 || new_promotions_this_pass) return;
+                if (!read_in_tensor_bytes(info.name, raw_in, m.raw_bytes)) {
+                    fail_msg_out = "short read on " + info.name;
+                    return;
+                }
+                const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+                if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                    fail_msg_out = "offset mismatch on verbatim tensor " + info.name;
+                    return;
+                }
+                const size_t pad = GGML_PAD(m.raw_bytes, align_out) - m.raw_bytes;
+                fout.write(reinterpret_cast<const char *>(raw_in.data()), (std::streamsize) m.raw_bytes);
+                if (!fout || !write_padding_zeros(fout, pad)) {
+                    fail_msg_out = "write failed on " + info.name;
+                    return;
+                }
+                out_cursor += m.raw_bytes + pad;
+                ++n_copied;
+                return;
+            }
+            if (m.kind == DenseKind::NormOv) {
+                if (shard_worker_m > 0 || new_promotions_this_pass) return;
+                const auto & nf = fold_plan.norm_overrides_f32.at(info.name);
+                std::vector<uint8_t> norm_bytes;
+                if (!encode_f32_to_raw_type(nf.data(), 1, m.K, m.dst_type, nullptr, norm_bytes)) {
+                    fail_msg_out = "failed encoding folded norm " + info.name;
+                    return;
+                }
+                const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+                if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                    fail_msg_out = "offset mismatch on folded norm " + info.name;
+                    return;
+                }
+                const size_t pad = GGML_PAD(norm_bytes.size(), align_out) - norm_bytes.size();
+                fout.write(reinterpret_cast<const char *>(norm_bytes.data()), (std::streamsize) norm_bytes.size());
+                if (!fout || !write_padding_zeros(fout, pad)) {
+                    fail_msg_out = "write failed on norm " + info.name;
+                    return;
+                }
+                out_cursor += norm_bytes.size() + pad;
+                ++n_encoded;
+                return;
+            }
+
+            // Dense aitvl commit (strictly serialized in original tid order).
+            if (m.use_yaqa_tensor) ++yaqa_tensors_eligible;
+            const fs::path shard_p = shard_dir / (amp::sanitize_tensor_filename(info.name) + ".shard");
+
+            if (p.rkind == DenseResultKind::Resumed) {
+                hd_applied.insert(p.resumed_hd.begin(), p.resumed_hd.end());
+                if (shard_worker_m == 0 && !new_promotions_this_pass) {
+                    const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+                    if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                        fail_msg_out = "offset mismatch on resumed tensor " + info.name;
+                        return;
+                    }
+                    const size_t pad = GGML_PAD(p.encoded_all.size(), align_out) - p.encoded_all.size();
+                    fout.write(reinterpret_cast<const char *>(p.encoded_all.data()), (std::streamsize) p.encoded_all.size());
+                    if (!fout || !write_padding_zeros(fout, pad)) {
+                        fail_msg_out = "write failed on resumed " + info.name;
+                        return;
+                    }
+                    out_cursor += p.encoded_all.size() + pad;
+                }
+                ++n_resumed;
+                if (p.yaqa_marker) { ++yaqa_tensors_used; ++yaqa_tensors_resumed_used; }
+                if (p.yadrop_marker) ++fb_cnt.yaqa_row_plan_drops;
+                if (verbose) {
+                    printf("  [RESUME] %-42s [%5lld x %5lld x %3lld] -> %s\n",
+                           info.name.c_str(), (long long) m.K, (long long) m.M, (long long) m.E, ggml_type_name(m.dst_type));
+                }
+                return;
+            }
+            if (p.rkind == DenseResultKind::Reused) {
+                if (shard_worker_m == 0 && !new_promotions_this_pass) {
+                    const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+                    if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                        fail_msg_out = "offset mismatch on reused tensor " + info.name;
+                        return;
+                    }
+                    const size_t pad = GGML_PAD(p.encoded_all.size(), align_out) - p.encoded_all.size();
+                    fout.write(reinterpret_cast<const char *>(p.encoded_all.data()), (std::streamsize) p.encoded_all.size());
+                    if (!fout || !write_padding_zeros(fout, pad)) {
+                        fail_msg_out = "write failed on reused " + info.name;
+                        return;
+                    }
+                    out_cursor += p.encoded_all.size() + pad;
+                }
+                ++n_reused_gguf;
+                if (verbose) {
+                    printf("  [SPLICE#%zu] %-40s [%5lld x %5lld x %3lld] -> %s (%.2f MiB)\n",
+                           p.reuse_donor_idx, info.name.c_str(), (long long) m.K, (long long) m.M, (long long) m.E,
+                           ggml_type_name(m.dst_type), (double) p.encoded_all.size() / (1024.0 * 1024.0));
+                }
+                return;
+            }
+
+            if (p.reuse_skip_type_mismatch && verbose) {
+                printf("  [REUSE-SKIP] %-38s (%s) -> encoding fresh\n", info.name.c_str(), p.reuse_skip_reason.c_str());
+            }
+            if (p.reuse_skip_unverified_fold) {
+                fprintf(stderr, "[llama-amp-quantize] WARNING: skipping unverified donor reuse on folded tensor '%s'; encoding fresh\n",
+                        info.name.c_str());
+            }
+
+            merge_dense_lane_stats(p.stats);
+            timer_totals.wall_sec += p.stats.timers.wall_sec;
+            yaqa_marker_clear(shard_p);
+            yadrop_marker_clear(shard_p);
+            hd_applied_clear(shard_p);
+
+            ggml_type eff_dst_type = m.dst_type;
+            std::array<uint8_t, 32> eff_cfg_bound = p.eff_cfg_bound;
+            std::vector<uint8_t> encoded_out = std::move(p.encoded_all);
+            double sum_sqnr = p.sum_sqnr;
+            double min_cos_all = p.min_cos;
+            uint64_t tensor_escalated = p.tensor_esc;
+            uint64_t tensor_rare_adapted = p.tensor_rare;
+            size_t tensor_max_rung = p.tensor_max_rung;
+            bool tensor_yaqa_a_dropped = p.tensor_yaqa_a_dropped;
+            bool tensor_yaqa_used = p.tensor_yaqa_used;
+            std::vector<int32_t> std_hd_applied_ids = std::move(p.hd_ids);
+            TensorTimerTotals std_timers = p.stats.timers;
+
+            if (p.rkind == DenseResultKind::NeedAutoPromote) {
+                // Global byte-budget decision executed strictly serially in original tensor order.
+                const bool zero_nans = p.verify_failed_zero_nans;
+                const ggml_type promo_type = (auto_promote_outliers && zero_nans &&
+                                              auto_promoted_types.count(info.name) == 0 &&
+                                              auto_promoted_types.size() < auto_promote_limit)
+                                             ? auto_promote_target_type(m.dst_type, m.K, m.M, m.E)
+                                             : m.dst_type;
+                if (promo_type == m.dst_type) {
+                    std::string serr = p.orig_serr;
+                    if (auto_promote_outliers && zero_nans && is_lt4_promotable_type(m.dst_type) &&
+                        auto_promoted_types.size() >= auto_promote_limit) {
+                        serr += " [auto-promote limit reached: " + std::to_string(auto_promoted_types.size()) + "/" + std::to_string(auto_promote_limit) + "]";
+                    }
+                    fail_msg_out = serr;
+                    return;
+                }
+                std::string g_err;
+                bool g_ok = false;
+                if (!load_group_hess(info.name, m.K, m.E, m.is_v3,
+                                     info.observed || weighted_required_names.count(info.name) != 0, g_ok, g_err)) {
+                    fail_msg_out = g_err;
+                    return;
+                }
+                const size_t expected_out_bytes = amp::amp_exact_tensor_nbytes(m.dst_type, m.K, m.M, m.E);
+                const size_t promo_total_bytes = amp::amp_exact_tensor_nbytes(promo_type, m.K, m.M, m.E);
+                const std::vector<float> * col_div_ptr = m.has_col_div ? &fold_plan.col_div_by_tensor.at(info.name) : nullptr;
+                const std::vector<float> * row_mul_ptr = m.has_row_mul ? &fold_plan.row_mul_by_tensor.at(info.name) : nullptr;
+                std::vector<uint8_t> promo_all(promo_total_bytes);
+                YaqaOutputPlan promo_yop;
+                bool promo_yaqa_dropped = false;
+                if (m.use_yaqa_tensor && yaqa_factor_has_full_a(p.yf_for_promo)) {
+                    std::string pyerr;
+                    if (!amp::AmpCalReader::unpack_triu_to_f64(p.yf_for_promo.A_triu_f32.data(), m.M, promo_yop.A_full)) promo_yop.A_full.clear();
+                    if (!build_yaqa_output_plan(info.name, m.M, promo_type, row_mul_ptr, promo_yop, promo_yaqa_dropped, pyerr)) {
+                        fail_msg_out = pyerr;
+                        return;
+                    }
+                }
+                const uint64_t y0_promo = yaqa_slices_applied;
+                double promo_sum_sqnr = 0.0, promo_min_cos = 1.0;
+                uint64_t promo_esc = 0, promo_rare = 0;
+                size_t promo_max_rung = 0;
+                std::vector<int32_t> promo_hd_ids;
+                std::string perr;
+                // Do NOT hold encode_rw_mu here: prepare_and_encode_slice acquires unique_lock internally
+                // around full-H GPU plan builds and the non-ctx GPU encode call (prevents double-lock).
+                const bool promo_ok = prepare_and_encode_slice(
+                    info, t, p.raw_in_for_promo.data(), 0, m.E, m.M, m.K,
+                    promo_type, promo_all.data(), promo_total_bytes,
+                    g_ok, true, m.has_col_div, m.has_row_mul, row_mul_ptr,
+                    m.use_yaqa_tensor, p.yf_for_promo, promo_yop.A_full, promo_yop.A_raw_norm, promo_yop.rho,
+                    promo_yop.row_plan, promo_yop.row_ptr, promo_yop.built_row_damp, promo_yop.built_row_rho,
+                    promo_sum_sqnr, promo_min_cos, promo_esc, promo_rare, promo_max_rung, promo_yaqa_dropped,
+                    m.std_need_hd ? &promo_hd_ids : nullptr, perr, promo_yop.pr_damp, &std_timers, nullptr, &promo_yop.row_plan_sp);
+                if (!promo_ok) {
+                    fail_msg_out = p.orig_serr + " | AUTO-PROMOTE to " + ggml_type_name(promo_type) + " also failed: " + perr;
+                    return;
+                }
+                const std::array<uint8_t, 32> zero_sha{};
+                const int32_t promo_eff_row_blk = amp_effective_yaqa_row_blk(promo_type, m.M, yaqa_row_blk, yaqa_row_blk_set);
+                const std::array<uint8_t, 32> promo_cfg_sha = compute_shard_config_sha256(
+                    model_sha, have_cal, have_cal ? cal_reader.meta_toc_sha256() : zero_sha,
+                    m.use_yaqa_tensor, m.use_yaqa_tensor ? yaqa_reader.toc_sha256() : zero_sha,
+                    yaqa_damp_out, promo_eff_row_blk, yaqa_keep_cal_b, p.moe_rare_damp_active,
+                    enable_fold, col_div_ptr, row_mul_ptr,
+                    quality_str + hd_tag_for(info.name) + damp_floor_shard_tag + ((m.use_yaqa_tensor || diag_h_only) ? rw_pr_shard_tag : std::string()),
+                    enc_opts, allow_unwt, promo_type);
+                eff_cfg_bound = amp::amp_bind_shard_identity(promo_cfg_sha, info.name, p.src_t_sha);
+                const uint64_t delta_b = (promo_total_bytes > expected_out_bytes) ? (uint64_t) (promo_total_bytes - expected_out_bytes) : 0u;
+                fprintf(stderr,
+                        "[llama-amp-quantize] AUTO-PROMOTE: '%s' [%lld x %lld x %lld] %s -> %s (outlier failed cosine verification with NaNs=0; +%.2f MiB; promoted cos=%.4f; pass --no-auto-promote to disable)\n",
+                        info.name.c_str(), (long long) m.K, (long long) m.M, (long long) m.E,
+                        ggml_type_name(m.dst_type), ggml_type_name(promo_type),
+                        (double) delta_b / (1024.0 * 1024.0), promo_min_cos);
+                fflush(stderr);
+                auto_promoted_types[info.name] = promo_type;
+                auto_promote_extra_bytes += delta_b;
+                new_promotions_this_pass = true;
+                encoded_out = std::move(promo_all);
+                eff_dst_type = promo_type;
+                sum_sqnr = promo_sum_sqnr;
+                min_cos_all = promo_min_cos;
+                tensor_escalated = promo_esc;
+                tensor_rare_adapted = promo_rare;
+                tensor_max_rung = promo_max_rung;
+                tensor_yaqa_a_dropped = promo_yaqa_dropped;
+                tensor_yaqa_used = (yaqa_slices_applied > y0_promo);
+                std_hd_applied_ids = std::move(promo_hd_ids);
+            }
+            (void) sum_sqnr;
+            (void) tensor_rare_adapted;
+            (void) tensor_max_rung;
+
+            if (tensor_yaqa_used) ++yaqa_tensors_used;
+            if (m.std_need_hd) {
+                for (int32_t hid : std_hd_applied_ids) hd_applied.emplace(info.name, hid);
+            }
+
+            if (shard_worker_m == 0 && !new_promotions_this_pass) {
+                const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+                if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                    fail_msg_out = "GGUF payload offset mismatch on " + info.name;
+                    return;
+                }
+                const size_t pad = GGML_PAD(encoded_out.size(), align_out) - encoded_out.size();
+                fout.write(reinterpret_cast<const char *>(encoded_out.data()), (std::streamsize) encoded_out.size());
+                if (!fout || !write_padding_zeros(fout, pad)) {
+                    fail_msg_out = "write failed on " + info.name;
+                    return;
+                }
+                out_cursor += encoded_out.size() + pad;
+            }
+            const size_t encoded_out_bytes = encoded_out.size();
+
+            {
+                AsyncShardWriter::Task stask;
+                stask.shard_p      = shard_p;
+                stask.dst_type     = eff_dst_type;
+                stask.K            = m.K;
+                stask.M            = m.M;
+                stask.E            = m.E;
+                stask.cfg_bound    = eff_cfg_bound;
+                stask.write_yadrop = tensor_yaqa_a_dropped;
+                stask.write_hd     = m.std_need_hd;
+                if (m.std_need_hd) stask.hd_ids = std::move(std_hd_applied_ids);
+                stask.touch_yaqa   = tensor_yaqa_used;
+                stask.require_save = (shard_worker_m > 0 || eff_do_resume);
+                stask.tname        = info.name;
+                std::string bg_err;
+                if (!bg_shard_writer.submit(std::move(stask), encoded_out, fb_cnt.shard_save_failures, bg_err)) {
+                    fail_msg_out = bg_err;
+                    return;
+                }
+            }
+            ++n_encoded;
+            if (progress_cb) {
+                progress_cb("encode", (double) (m.tid + 1) / (double) std::max<int64_t>(1, n_in), info.name);
+            }
+            if (verbose || m.is_v3) {
+                printf("  [%3lld/%3lld] %-40s [%5lld x %5lld x %3lld] %-5s -> %-11s | cos=%.4f | %.2f -> %.2f MiB%s",
+                       (long long) (m.tid + 1), (long long) n_in, info.name.c_str(),
+                       (long long) m.K, (long long) m.M, (long long) m.E,
+                       ggml_type_name(t->type), ggml_type_name(eff_dst_type),
+                       verify ? min_cos_all : 0.0,
+                       (double) m.raw_bytes / (1024.0 * 1024.0),
+                       (double) encoded_out_bytes / (1024.0 * 1024.0),
+                       (tensor_escalated > 0 ? " [damp_esc]" : ""));
+                if (log_tensor_timers) {
+                    printf(" | t=%.3fs (plan=%.3fs enc=%.3fs ver=%.3fs)",
+                           std_timers.wall_sec, std_timers.plan_sec, std_timers.encode_sec, std_timers.verify_sec);
+                }
+                printf("\n");
+                fflush(stdout);
+            }
+        };
+        lcb.commit = [&](const amp::enc_lanes::LaneCommit & c) {
+            commit_body(c);
+            if (!fail_msg_out.empty()) {
+                commit_failed.store(true, std::memory_order_release);
+            }
+        };
+
+        amp::enc_lanes::LaneScheduler sched;
+        amp::enc_lanes::RunSummary rsum;
+        try {
+            rsum = sched.run(std::move(ljobs), lcfg, lcb);
+        } catch (const std::exception & e) {
+            fail_msg_out = std::string("dense lane scheduler threw: ") + e.what();
+            batch_tids.clear();
+            return false;
+        } catch (...) {
+            fail_msg_out = "dense lane scheduler threw unknown exception";
+            batch_tids.clear();
+            return false;
+        }
+        if (!rsum.warning.empty()) {
+            fprintf(stderr, "[llama-amp-quantize] NOTE: dense lanes: %s\n", rsum.warning.c_str());
+        }
+        if (n_dense_aitvl > 0) {
+            ++dense_lane_agg.runs;
+            dense_lane_agg.total_jobs         += rsum.total_jobs;
+            dense_lane_agg.dense_jobs         += n_dense_aitvl;
+            dense_lane_agg.max_eff_lanes       = std::max(dense_lane_agg.max_eff_lanes, rsum.effective_lanes);
+            dense_lane_agg.max_in_flight       = std::max(dense_lane_agg.max_in_flight, rsum.max_in_flight_observed);
+            dense_lane_agg.peak_vram_reserved  = std::max(dense_lane_agg.peak_vram_reserved, rsum.peak_vram_reserved_bytes);
+            dense_lane_agg.oom_requeues       += rsum.oom_requeues;
+            dense_lane_agg.oversized          += rsum.oversized_dispatches;
+        }
+        batch_tids.clear();
+        if (!fail_msg_out.empty()) return false;
+        if (rsum.aborted) {
+            fail_msg_out = rsum.has_first_error ? rsum.first_error_message : "dense lane scheduler aborted";
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<int64_t> pending_dense_tids;
+
     for (int64_t tid = 0; tid < n_in; ++tid) {
         cur_expert_map = nullptr; // never leak the previous tensor's expert-id map across iterations (e.g. m5_src_only)
         const auto & info = alloc_inputs[(size_t) tid];
@@ -7812,6 +10090,22 @@ auto_promote_retry:
         // --shard-worker: workers only encode their LPT-assigned tensors into .shard files (assembly keeps tid order)
         if (shard_worker_m > 0 && lpt_worker_of_tid[(size_t) tid] != shard_worker_r) {
             continue;
+        }
+
+        // Batch contiguous runs of verbatim copies, 1D norm overrides, and dense (E == 1) Vernier (aitvl) tensors
+        // through S4 LaneScheduler so concurrent GPU lanes stay saturated without breaking GGUF order.
+        if (is_dense_lane_verbatim(info, t, dst_type, has_norm_ov, has_col_div, has_row_mul) ||
+            is_dense_lane_norm_ov(info, has_norm_ov) ||
+            is_dense_lane_aitvl(info, t, dst_type, has_norm_ov, has_col_div, has_row_mul)) {
+            pending_dense_tids.push_back(tid);
+            continue;
+        }
+
+        if (!pending_dense_tids.empty()) {
+            std::string lerr;
+            if (!run_dense_lane_batch(pending_dense_tids, lerr)) {
+                return fail_write(lerr);
+            }
         }
 
         if (const auto hp_it = hilo_plans.find(info.name); hp_it != hilo_plans.end()) {
@@ -8078,7 +10372,6 @@ auto_promote_retry:
                     HiloTier & tr = tiers[tier];
                     const bool tier_fold = tr.have_yf && !tr.row_mul.empty();
                     const uint64_t y0_tier = yaqa_slices_applied;
-                    cur_tensor_yaqa_pr_damp = tr.yop.pr_damp;
                     const bool is_hi = tier == 0;
                     const size_t sl_bytes = (is_hi ? hi_bytes : lo_bytes) / (size_t) E;
                     std::string serr;
@@ -8090,7 +10383,7 @@ auto_promote_retry:
                             tr.have_yf, tr.yf, tr.yop.A_full, tr.yop.A_raw_norm, tr.yop.rho, tr.yop.row_plan, tr.yop.row_ptr,
                             tr.yop.built_row_damp, tr.yop.built_row_rho,
                             sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, a_dropped,
-                            nullptr, serr, &hl_timers)) {
+                            nullptr, serr, tr.yop.pr_damp, &hl_timers, nullptr, &tr.yop.row_plan_sp)) {
                         if (has_row_mul) fold_plan.row_mul_by_tensor[info.name] = std::move(row_mul_saved);
                         return fail_write(serr);
                     }
@@ -8453,7 +10746,7 @@ auto_promote_retry:
                         has_group_h, (is_cld || hess_down_allow_hot), has_col_div, has_row_mul, row_mul_b2,
                         have_yf, yf, yop.A_full, yop.A_raw_norm, yop.rho, yop.row_plan, yop.row_ptr, yop.built_row_damp, yop.built_row_rho,
                         b2_sum_sqnr, b2_min_cos, b2_esc, b2_rare, b2_max_rung, b2_yaqa_a_dropped,
-                        b2_need_hd ? &b2_hd_applied_ids : nullptr, serr, &b2_timers)) {
+                        b2_need_hd ? &b2_hd_applied_ids : nullptr, serr, yop.pr_damp, &b2_timers, nullptr, &yop.row_plan_sp)) {
                     return fail_write("B2 " + serr);
                 }
                 progress.finish(true);
@@ -8569,6 +10862,64 @@ auto_promote_retry:
             }
         }
 
+        // Cross-build tensor reuse (--reuse-gguf, repeatable): copy raw bytes verbatim from the first donor
+        // with matching name+shape+type; fail-closed on shape mismatch; skip and encode fresh on type mismatch.
+        if (!reuse_set.empty()) {
+            size_t donor_idx = 0;
+            const amp::AmpDonorTensor * donor_t = nullptr;
+            std::string rerr;
+            const amp::AmpReuseLookupResult rl = reuse_set.lookup_and_check(
+                info.name, t->ne, ggml_n_dims(t), dst_type, &donor_idx, &donor_t, &rerr);
+            if (rl == amp::AMP_REUSE_SHAPE_MISMATCH) {
+                return fail_write(rerr);
+            }
+            if (rl == amp::AMP_REUSE_TYPE_MISMATCH) {
+                if (splice_only) {
+                    return fail_write("--splice-only: missing matching tensor '" + info.name + "' (" + rerr + ")");
+                }
+                if (verbose) {
+                    printf("  [REUSE-SKIP] %-38s (%s) -> encoding fresh\n", info.name.c_str(), rerr.c_str());
+                }
+            } else if (rl == amp::AMP_REUSE_NOT_FOUND && splice_only) {
+                return fail_write("--splice-only: tensor '" + info.name + "' not found in any donor GGUF");
+            } else if (rl == amp::AMP_REUSE_MATCH && donor_t) {
+                // Review-D B2: Fold hashes already matched at open(). If --allow-unverified-donor waived a missing
+                // donor fold hash and this target run is folded, encode fresh in non-splice mode (fail closed in --splice-only).
+                const bool target_has_fold = (has_col_div || has_row_mul || !fold_plan.norm_overrides_f32.empty());
+                if (donor_any_source_unverified && target_has_fold) {
+                    if (splice_only) {
+                        return fail_write("--splice-only: refusing unverified donor on folded tensor '" + info.name +
+                                          "'; re-encode donor and target cleanly");
+                    }
+                    fprintf(stderr, "[llama-amp-quantize] WARNING: skipping unverified donor reuse on folded tensor '%s'; encoding fresh\n",
+                            info.name.c_str());
+                } else {
+                if (!reuse_set.read_tensor_bytes(donor_idx, *donor_t, encoded_all, (uint64_t) expected_out_bytes, &rerr)) {
+                    return fail_write(rerr);
+                }
+                if (shard_worker_m == 0 && !new_promotions_this_pass) {
+                    const int64_t out_tid = gguf_find_tensor(gf_out, info.name.c_str());
+                    if (out_tid < 0 || gguf_get_tensor_offset(gf_out, out_tid) != out_cursor) {
+                        return fail_write("offset mismatch on reused tensor " + info.name);
+                    }
+                    const size_t pad = GGML_PAD(encoded_all.size(), align_out) - encoded_all.size();
+                    fout.write(reinterpret_cast<const char *>(encoded_all.data()), (std::streamsize) encoded_all.size());
+                    if (!fout || !write_padding_zeros(fout, pad)) return fail_write("write failed on reused " + info.name);
+                    out_cursor += encoded_all.size() + pad;
+                }
+                // Review-D F2: Do NOT write donor bytes into the shard cache under the fresh-encode shard key,
+                // so a later run without --reuse-gguf can never load donor bytes as [RESUME].
+                ++n_reused_gguf;
+                if (verbose) {
+                    printf("  [SPLICE#%zu] %-40s [%5lld x %5lld x %3lld] -> %s (%.2f MiB)\n",
+                           donor_idx, info.name.c_str(), (long long) K, (long long) M, (long long) E,
+                           ggml_type_name(dst_type), (double) encoded_all.size() / (1024.0 * 1024.0));
+                }
+                continue;
+                }
+            }
+        }
+
         // Source tensor payload is already in raw_in (single-read SHA above).
 
         // Load Hessian group from .ampcal (with 1-group cache for shared-input siblings!)
@@ -8600,14 +10951,12 @@ auto_promote_retry:
         // (hoisted across experts so MoE [E, K, M] slices share one load & B unpack).
         amp::AmpYaqaFactor yf;
         YaqaOutputPlan yop;
-        cur_tensor_yaqa_pr_damp = -1.0;
         if (use_yaqa_tensor) {
             std::string yerr;
             if (!load_yaqa_factor(info.name, K, M, E, yf, yerr)) return fail_write(yerr);
             if (yaqa_factor_has_full_a(yf)) {
                 if (!amp::AmpCalReader::unpack_triu_to_f64(yf.A_triu_f32.data(), M, yop.A_full)) yop.A_full.clear();
                 if (!build_yaqa_output_plan(info.name, M, dst_type, row_mul_ptr, yop, tensor_yaqa_a_dropped, yerr)) return fail_write(yerr);
-                cur_tensor_yaqa_pr_damp = yop.pr_damp;
             }
         }
         TensorTimerTotals std_timers;
@@ -8619,14 +10968,17 @@ auto_promote_retry:
         for (int64_t e = 0; e < E; ++e) {
             uint8_t * dst_slice = encoded_all.data() + (size_t) e * slice_out_bytes;
             std::string serr;
+            SliceEncStatus sl_status = SliceEncStatus::Ok;
+            bool sl_verify_zero_nans = false;
             if (!prepare_and_encode_slice(
                     info, t, raw_in.data() + (size_t) e * slice_in_bytes, e, E, M, K,
                     dst_type, dst_slice, slice_out_bytes,
                     has_group_h, true, has_col_div, has_row_mul, row_mul_ptr,
                     use_yaqa_tensor, yf, yop.A_full, yop.A_raw_norm, yop.rho, yop.row_plan, yop.row_ptr, yop.built_row_damp, yop.built_row_rho,
                     sum_sqnr, min_cos_all, tensor_escalated, tensor_rare_adapted, tensor_max_rung, tensor_yaqa_a_dropped,
-                    std_need_hd ? &std_hd_applied_ids : nullptr, serr, &std_timers)) {
-                const bool zero_nans = (serr.find("NaNs=0,") != std::string::npos);
+                    std_need_hd ? &std_hd_applied_ids : nullptr, serr, yop.pr_damp, &std_timers, nullptr, &yop.row_plan_sp,
+                    &sl_status, &sl_verify_zero_nans)) {
+                const bool zero_nans = (sl_status == SliceEncStatus::VerifyFail && sl_verify_zero_nans);
                 const ggml_type promo_type = (auto_promote_outliers && zero_nans &&
                                               auto_promoted_types.count(info.name) == 0 &&
                                               auto_promoted_types.size() < auto_promote_limit)
@@ -8643,7 +10995,6 @@ auto_promote_retry:
                 const size_t promo_slice_bytes = promo_total_bytes / (size_t) E;
                 std::vector<uint8_t> promo_all(promo_total_bytes);
                 YaqaOutputPlan promo_yop;
-                cur_tensor_yaqa_pr_damp = -1.0;
                 bool promo_yaqa_dropped = false;
                 if (use_yaqa_tensor && yaqa_factor_has_full_a(yf)) {
                     std::string pyerr;
@@ -8651,7 +11002,6 @@ auto_promote_retry:
                     if (!build_yaqa_output_plan(info.name, M, promo_type, row_mul_ptr, promo_yop, promo_yaqa_dropped, pyerr)) {
                         return fail_write(pyerr);
                     }
-                    cur_tensor_yaqa_pr_damp = promo_yop.pr_damp;
                 }
                 double promo_sum_sqnr = 0.0, promo_min_cos = 1.0;
                 uint64_t promo_esc = 0, promo_rare = 0;
@@ -8667,7 +11017,7 @@ auto_promote_retry:
                         use_yaqa_tensor, yf, promo_yop.A_full, promo_yop.A_raw_norm, promo_yop.rho,
                         promo_yop.row_plan, promo_yop.row_ptr, promo_yop.built_row_damp, promo_yop.built_row_rho,
                         promo_sum_sqnr, promo_min_cos, promo_esc, promo_rare, promo_max_rung, promo_yaqa_dropped,
-                        std_need_hd ? &promo_hd_ids : nullptr, perr, &std_timers);
+                        std_need_hd ? &promo_hd_ids : nullptr, perr, promo_yop.pr_damp, &std_timers, nullptr, &promo_yop.row_plan_sp);
                 }
                 if (!promo_ok) {
                     return fail_write(serr + " | AUTO-PROMOTE to " + ggml_type_name(promo_type) + " also failed: " + perr);
@@ -8780,6 +11130,13 @@ auto_promote_retry:
         }
     }
 
+    if (!pending_dense_tids.empty()) {
+        std::string lerr;
+        if (!run_dense_lane_batch(pending_dense_tids, lerr)) {
+            return fail_write(lerr);
+        }
+    }
+
     // Flush the final 1-deep background .shard write before auto-promote retry, worker exit, or header finalization.
     {
         std::string bg_err;
@@ -8787,12 +11144,23 @@ auto_promote_retry:
             return fail_write(bg_err);
         }
     }
-    if (hess_plan_cache_hits > 0 || hess_plan_cache_misses > 0) {
-        const uint64_t total_q = hess_plan_cache_hits + hess_plan_cache_misses;
-        printf("[llama-amp-quantize] MoE/shared hess_plan cache: hits=%llu/%llu (%.1f%%), misses=%llu\n",
-               (unsigned long long) hess_plan_cache_hits, (unsigned long long) total_q,
-               total_q ? (100.0 * (double) hess_plan_cache_hits / (double) total_q) : 0.0,
-               (unsigned long long) hess_plan_cache_misses);
+    if (dense_lane_agg.runs > 0) {
+        printf("[llama-amp-quantize] Dense lanes: runs=%zu dense_jobs=%zu/%zu effective=%zu max_in_flight=%zu peak_reserved=%.1f MiB oom_requeues=%zu oversized=%zu\n",
+               dense_lane_agg.runs, dense_lane_agg.dense_jobs, dense_lane_agg.total_jobs,
+               dense_lane_agg.max_eff_lanes, dense_lane_agg.max_in_flight,
+               (double) dense_lane_agg.peak_vram_reserved / (1024.0 * 1024.0),
+               dense_lane_agg.oom_requeues, dense_lane_agg.oversized);
+        fflush(stdout);
+    }
+    if (hess_plan_cache.hits > 0 || hess_plan_cache.misses > 0) {
+        const uint64_t total_q = hess_plan_cache.hits + hess_plan_cache.misses;
+        printf("[llama-amp-quantize] HessPlanCache (side+sha256+damp, budget=%.0f MiB): hits=%llu/%llu (%.1f%%), misses=%llu, evictions=%llu, peak=%.1f MiB\n",
+               (double) hess_plan_cache.max_bytes / (1024.0 * 1024.0),
+               (unsigned long long) hess_plan_cache.hits, (unsigned long long) total_q,
+               total_q ? (100.0 * (double) hess_plan_cache.hits / (double) total_q) : 0.0,
+               (unsigned long long) hess_plan_cache.misses,
+               (unsigned long long) hess_plan_cache.evictions,
+               (double) hess_plan_cache.peak_bytes / (1024.0 * 1024.0));
         fflush(stdout);
     }
 
@@ -8848,20 +11216,35 @@ auto_promote_retry:
     // (polish state is still patched in-place afterward by amp_provenance_finalize).
     fb_cnt.missing_hess_unwt = (uint32_t) std::min<uint64_t>(n_slices_unwt, UINT32_MAX);
     fb_cnt.damp_escalations  = (uint32_t) std::min<uint64_t>(damp_tel.moe_escalated + damp_tel.dense_escalated, UINT32_MAX);
+    // Review-D B4 + R2 P1-1: Propagate donor provenance flags AND fallback_count across multiple hops
+    // so draft / degraded / unweighted / unverified / fallback-tainted donors can NEVER become release_eligible=1.
+    if (n_reused_gguf > 0) {
+        fb_cnt.other_fallbacks += donor_total_fallbacks;
+        if (donor_any_source_unverified || allow_reuse_polished) {
+            ++fb_cnt.other_fallbacks;
+        }
+        if (donor_any_beam && g_aitvl_v2_search_tag.rfind("beam-", 0) != 0) {
+            fprintf(stderr, "[llama-amp-quantize] WARNING: donor GGUF contained approximate beam-search tensors; marking output fallback_count\n");
+            ++fb_cnt.other_fallbacks;
+        }
+    }
     amp::AmpEncodeProvenance final_prov;
     final_prov.quality        = quality_str;
-    final_prov.yaqa           = have_yaqa && yaqa_tensors_used > 0;
-    final_prov.draft          = draft_encode;
+    final_prov.yaqa           = (have_yaqa && yaqa_tensors_used > 0) && !(n_reused_gguf > 0 && donor_any_yaqa_off);
+    final_prov.draft          = draft_encode || (n_reused_gguf > 0 && donor_any_draft);
     final_prov.polish         = enable_kl_pol ? amp::AMP_POLISH_STATE_PENDING : amp::AMP_POLISH_STATE_OFF;
     final_prov.fallback_count   = fb_cnt.provenance_total();
-    final_prov.degraded_cal     = (have_cal && cal_reader.meta().degraded) || hd_overlay.any_degraded();
-    final_prov.unverified       = !verify;
-    final_prov.allow_unweighted = allow_unwt;
+    final_prov.degraded_cal     = (have_cal && cal_reader.meta().degraded) || hd_overlay.any_degraded() ||
+                                  (n_reused_gguf > 0 && donor_any_degraded_cal);
+    final_prov.unverified       = !verify || (n_reused_gguf > 0 && donor_any_unverified);
+    final_prov.allow_unweighted = allow_unwt || (n_reused_gguf > 0 && donor_any_unweighted);
     gguf_set_val_u32(gf_out, amp::AMP_PROV_YAQA, final_prov.yaqa ? 1u : 0u);
+    gguf_set_val_u32(gf_out, amp::AMP_PROV_DRAFT, final_prov.draft ? 1u : 0u);
     gguf_set_val_u32(gf_out, amp::AMP_PROV_FALLBACK_COUNT, final_prov.fallback_count);
     gguf_set_val_u32(gf_out, amp::AMP_PROV_DEGRADED_CAL, final_prov.degraded_cal ? 1u : 0u);
     gguf_set_val_u32(gf_out, amp::AMP_PROV_UNVERIFIED, final_prov.unverified ? 1u : 0u);
     gguf_set_val_u32(gf_out, amp::AMP_PROV_UNWEIGHTED, final_prov.allow_unweighted ? 1u : 0u);
+    gguf_set_val_u32(gf_out, "amp.encode.reused_tensors", n_reused_gguf);
     gguf_set_val_u32(gf_out, amp::AMP_PROV_RELEASE, amp::amp_provenance_release_ok(final_prov) ? 1u : 0u);
 
     std::vector<uint8_t> meta_buf(meta_size);
@@ -8879,10 +11262,13 @@ auto_promote_retry:
     gguf_free(gf_out);
     cleanup_in();
 
+    hess_plan_cache.clear();
+    cal_group_cache.clear();
 #ifdef GGML_USE_CUDA
     if (!cpu_only) {
         ai4_v3_cuda_release_thread_cache();
         ait5v_cuda_release_caches();
+        aitvl_cuda_release_caches();
     }
 #endif
 
@@ -8934,6 +11320,7 @@ auto_promote_retry:
         kopts.train_tokens       = (kl_recipe == "nov" && !has_kl_tokens) ? 262144 : kl_tokens;
         if (kl_recipe == "nov" && !has_kl_steps) kopts.n_steps = 128;
         kopts.val_tokens         = kl_val_tokens;
+        amp_set_val_reject_se_if_present(kopts, kl_val_reject_se, has_kl_val_reject_se);
         kopts.lr_norms           = kl_lr * 1.2;
         kopts.lr_scales          = kl_lr;
         kopts.warmup_steps       = kl_warmup;
@@ -9308,6 +11695,9 @@ auto_promote_retry:
            << "    \"encoded_tensors\": " << n_encoded << ",\n"
            << "    \"resumed_tensors\": " << n_resumed << ",\n"
            << "    \"copied_tensors\": " << n_copied << ",\n"
+           << "    \"reused_from_gguf\": " << n_reused_gguf << ",\n"
+           << "    \"spliced_from_gguf\": " << n_reused_gguf << ",\n"
+           << "    \"encoded_fresh\": " << n_encoded << ",\n"
            << "    \"bytes_by_type\": {";
         std::vector<std::pair<std::string, uint64_t>> sorted_bt;
         sorted_bt.reserve(bytes_by_type.size());
@@ -9373,8 +11763,8 @@ auto_promote_retry:
         }
         printf("[llama-amp-quantize] Manifest written -> %s\n", manifest_out_path.c_str());
     }
-    printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | slices(fullH=%llu diagH=%llu unwt=%llu) | %.2f GiB -> %s\n",
-           elapsed, n_encoded, n_resumed, n_copied,
+    printf("[llama-amp-quantize] DONE in %.1f s | encoded=%u resumed=%u copied=%u | spliced_from_gguf=%u encoded_fresh=%u | slices(fullH=%llu diagH=%llu unwt=%llu) | %.2f GiB -> %s\n",
+           elapsed, n_encoded, n_resumed, n_copied, n_reused_gguf, n_encoded,
            (unsigned long long) n_slices_full_h, (unsigned long long) n_slices_diag_h, (unsigned long long) n_slices_unwt,
            (double) (meta_size + out_cursor) / (1024.0 * 1024.0 * 1024.0),
            out_path.c_str());

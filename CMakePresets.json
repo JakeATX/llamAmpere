@@ -34,6 +34,10 @@
         "name": "cuda-ampere", "hidden": true,
         "cacheVariables": { "GGML_CUDA": "ON", "GGML_NATIVE": "OFF", "CMAKE_CUDA_ARCHITECTURES": "80-real;86-real" }
     },
+    {
+        "name": "cuda-release", "hidden": true,
+        "cacheVariables": { "GGML_CUDA": "ON", "GGML_NATIVE": "OFF", "CMAKE_CUDA_ARCHITECTURES": "86;90-real;120a-real" }
+    },
 
     {
         "name": "x64-windows-llvm", "hidden": true,
@@ -71,6 +75,7 @@
     { "name": "x64-linux-gcc-reldbg", "inherits": [ "base", "x64-linux-gcc", "reldbg" ] },
     { "name": "x64-linux-gcc+static-release", "inherits": [ "base", "x64-linux-gcc", "release", "static" ] },
     { "name": "x64-linux-gcc-cuda-ampere-release", "inherits": [ "base", "x64-linux-gcc", "release", "cuda-ampere" ] },
+    { "name": "x64-linux-gcc-cuda-release", "inherits": [ "base", "x64-linux-gcc", "release", "cuda-release" ] },
 
     { "name": "arm64-windows-llvm-debug", "inherits": [ "base", "arm64-windows-llvm", "debug" ] },
     { "name": "arm64-windows-llvm-release", "inherits": [ "base", "arm64-windows-llvm", "reldbg" ] },
@@ -88,6 +93,7 @@
     { "name": "x64-windows-msvc-debug", "inherits": [ "base", "debug" ] },
     { "name": "x64-windows-msvc-release", "inherits": [ "base", "reldbg" ] },
     { "name": "x64-windows-msvc+static-release", "inherits": [ "base", "reldbg", "static" ] },
+    { "name": "x64-windows-msvc-cuda-release", "inherits": [ "base", "release", "cuda-release" ] },
 
     { "name": "x64-windows-sycl-debug", "inherits": [ "sycl-base", "debug" ] },
     { "name": "x64-windows-sycl-debug-f16", "inherits": [ "sycl-base", "debug", "sycl_f16" ] },

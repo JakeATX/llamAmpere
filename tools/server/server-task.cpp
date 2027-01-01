@@ -2307,6 +2307,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     float f_keep_best = (!slot_loop_bad && prompt.tokens.size() > 0) ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty or mismatched-loop slot: any compatible cache entry wins
     float f_sim_best  = slot_loop_bad ? -1.0f : float(lcp_best) / tokens_new.size();
+    const int   initial_lcp  = lcp_best;
+    const float initial_keep = f_keep_best;
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -2354,7 +2356,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         const bool beats_best =
-            (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) ||
+            server_prompt_cache_is_better_match((size_t) lcp_cur, f_keep_cur, (size_t) lcp_best, f_keep_best, initial_keep, (size_t) initial_lcp) ||
             (pin_hit && lcp_cur > lcp_best && f_sim_best < f_sim_cur);
         if (beats_best) {
             if (!can_resume_ram(it->prompt, lcp_cur)) {
@@ -2386,7 +2388,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const float f_keep_cur = float(lcp_cur) / staging.prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
 
-        if (f_keep_cur >= 0.25f && !too_big(staging.prompt.tokens.size()) && f_keep_best < f_keep_cur && f_sim_best < f_sim_cur &&
+        if (!too_big(staging.prompt.tokens.size()) &&
+                server_prompt_cache_is_better_match((size_t) lcp_cur, f_keep_cur, (size_t) lcp_best, f_keep_best, initial_keep, (size_t) initial_lcp) &&
                 can_resume_ram(staging.prompt, lcp_cur) && admitted(staging, "staged")) {
             f_keep_best = f_keep_cur;
             f_sim_best  = f_sim_cur;
@@ -2417,7 +2420,8 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     }
     if (disk_async) {
         // a write still queued for the background writer that would be the best hit: wait for it (rare) and index it
-        disk_async->settle_for(tokens_new, f_keep_best, f_sim_best, n_ctx_max, loop_mismatch);
+        disk_async->settle_for(tokens_new, f_keep_best, f_sim_best, n_ctx_max, loop_mismatch,
+                lcp_best, initial_keep, initial_lcp);
     }
     if (disk_enabled()) {
         for (auto it = disk.entries.begin(); it != disk.entries.end(); ++it) {
@@ -2454,7 +2458,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
             }
 
             const bool beats_best =
-                (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) ||
+                server_prompt_cache_is_better_match(lcp_cur, f_keep_cur, (size_t) lcp_best, f_keep_best, initial_keep, (size_t) initial_lcp) ||
                 (disk_pin_hit && (int) lcp_cur > lcp_best && f_sim_best < f_sim_cur);
             if (beats_best) {
                 if (!can_resume_disk(*it, lcp_cur)) {
@@ -2998,15 +3002,16 @@ std::list<server_prompt_cache_state>::iterator server_prompt_cache::pick_evict(i
         auto it_pending = states.end();
         if (evict_pending && pending_tokens && pending_base && pending_tokens->size() > 0) {
             const int lcp_base = pending_base->get_common_prefix(*pending_tokens);
+            int   lcp_best    = lcp_base;
             float f_keep_best = pending_base->size() > 0 ? float(lcp_base) / pending_base->size() : -1.0f;
-            float f_sim_best  = float(lcp_base) / pending_tokens->size();
+            const int   initial_lcp  = lcp_base;
+            const float initial_keep = f_keep_best;
             for (auto cur = states.begin(); cur != states.end(); ++cur) {
                 const int   lcp    = cur->prompt.tokens.get_common_prefix(*pending_tokens);
                 const float f_keep = cur->prompt.tokens.size() > 0 ? float(lcp) / cur->prompt.tokens.size() : 0.0f;
-                const float f_sim  = float(lcp) / pending_tokens->size();
-                if (f_keep >= 0.25f && f_keep_best < f_keep && f_sim_best < f_sim) {
+                if (server_prompt_cache_is_better_match((size_t) lcp, f_keep, (size_t) lcp_best, f_keep_best, initial_keep, (size_t) initial_lcp)) {
                     f_keep_best = f_keep;
-                    f_sim_best  = f_sim;
+                    lcp_best    = lcp;
                     it_pending  = cur;
                 }
             }

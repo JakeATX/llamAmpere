@@ -47,7 +47,7 @@ if (CUDAToolkit_FOUND)
             list(APPEND CMAKE_CUDA_ARCHITECTURES 75-virtual 80-virtual 86-real)
 
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.8")
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 89-real 90-virtual)
+                list(APPEND CMAKE_CUDA_ARCHITECTURES 89-real 90)
             endif()
 
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
@@ -66,6 +66,47 @@ if (CUDAToolkit_FOUND)
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
                 list(APPEND CMAKE_CUDA_ARCHITECTURES 121a-real)
             endif()
+        endif()
+    endif()
+
+    # Gracefully drop requested CUDA architectures that exceed the installed CUDA Toolkit version
+    # (e.g., release scripts passing "86;90-real;120a-real" on a CUDA 12.4 host).
+    # Preserve the user's original requested list so upgrading CUDA in the same build dir restores omitted archs.
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "" AND
+        NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND
+        NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "all" AND
+        NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "all-major")
+        if (NOT DEFINED GGML_CUDA_LAST_FILTERED_ARCHS OR NOT CMAKE_CUDA_ARCHITECTURES STREQUAL GGML_CUDA_LAST_FILTERED_ARCHS)
+            set(GGML_CUDA_USER_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CACHE INTERNAL "Original requested CUDA architectures")
+        endif()
+        set(GGML_CUDA_FILTERED_ARCHS "")
+        set(GGML_CUDA_DROPPED_ARCHS "")
+        foreach(ARCH IN LISTS GGML_CUDA_USER_ARCHITECTURES)
+            if (ARCH MATCHES "^121(a|f)?(-real|-virtual)?$" AND CUDAToolkit_VERSION VERSION_LESS "12.9")
+                list(APPEND GGML_CUDA_DROPPED_ARCHS "${ARCH}")
+            elseif (ARCH MATCHES "^12[0-9](a|f)?(-real|-virtual)?$" AND CUDAToolkit_VERSION VERSION_LESS "12.8")
+                list(APPEND GGML_CUDA_DROPPED_ARCHS "${ARCH}")
+            elseif (ARCH MATCHES "^(89|90)(a|f)?(-real|-virtual)?$" AND CUDAToolkit_VERSION VERSION_LESS "11.8")
+                list(APPEND GGML_CUDA_DROPPED_ARCHS "${ARCH}")
+            else()
+                list(APPEND GGML_CUDA_FILTERED_ARCHS "${ARCH}")
+            endif()
+        endforeach()
+        if (GGML_CUDA_DROPPED_ARCHS)
+            if (NOT GGML_CUDA_FILTERED_ARCHS)
+                message(FATAL_ERROR
+                    "None of the requested CMAKE_CUDA_ARCHITECTURES (${GGML_CUDA_USER_ARCHITECTURES}) are supported by "
+                    "CUDA Toolkit ${CUDAToolkit_VERSION} (Blackwell 120a requires CUDA >= 12.8; 121a requires >= 12.9).")
+            endif()
+            message(WARNING
+                "CUDA Toolkit ${CUDAToolkit_VERSION} does not support architecture(s) '${GGML_CUDA_DROPPED_ARCHS}'; "
+                "omitting them from CMAKE_CUDA_ARCHITECTURES -> '${GGML_CUDA_FILTERED_ARCHS}'. "
+                "Use CUDA Toolkit >= 12.8 to ship native Blackwell (sm_120a) cubins and avoid Blackwell CUDA 12.8 PTX JIT crashes.")
+            set(GGML_CUDA_LAST_FILTERED_ARCHS "${GGML_CUDA_FILTERED_ARCHS}" CACHE INTERNAL "Last toolkit-filtered CUDA architectures")
+            set(CMAKE_CUDA_ARCHITECTURES "${GGML_CUDA_FILTERED_ARCHS}" CACHE STRING "CUDA architectures" FORCE)
+        elseif (DEFINED GGML_CUDA_LAST_FILTERED_ARCHS AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL GGML_CUDA_USER_ARCHITECTURES)
+            set(GGML_CUDA_LAST_FILTERED_ARCHS "" CACHE INTERNAL "Last toolkit-filtered CUDA architectures")
+            set(CMAKE_CUDA_ARCHITECTURES "${GGML_CUDA_USER_ARCHITECTURES}" CACHE STRING "CUDA architectures" FORCE)
         endif()
     endif()
 
@@ -115,7 +156,7 @@ if (CUDAToolkit_FOUND)
     list(APPEND GGML_HEADERS_CUDA "../../include/ggml-cuda.h")
 
     file(GLOB   GGML_SOURCES_CUDA "*.cu") # includes ai4-prefill-v2.cu, keep-warm.cu, bf16-det.cu, ait-pf-do.cu, ait-fuse.cu, hc-q4p.cu, hc-q8-exact.cu, hc-q8-dp4a.cu, hc-mega-q4f.cu, hc-prefill-fast.cu, ssm-conv-zerocopy.cu, q8p-glu-q4f.cu, q8p-wide.cu, gdn-gates-q4p.cu, gdn-gates-fast.cu, qknr-q4p.cu, ew-q4p.cu, qsa-topk-fattn.cu, qsa-prefill-tc.cu, qsa-prefill-q8-tc.cu, moe-prefill-var.cu, q4p-mu.cu, q4p-mu-lid.cu, qsa-clock-fast.cu, q4p-round.cu, ssm-conv-tree-dilated.cu, fattn-sjkvarn-qsa-fused.cu, ai4-qwen4-fast.cu, ai4-qwen4-moeglu.cu, gdn-q4p.cu, moeg-q4p.cu, q8p.cu, kqtc-fast.cu, small-gemv.cu, vgemv-exp.cu, q4-qsa-topk-split.cu, q4-gdn-gates-bf16.cu, q4-gdn-fast-commit.cu, q4-attn-out-prep.cu, q4-fa-fixup-fast.cu, q4-qsa-gate-fuse.cu, hotcold-head.cu, mtp-draft-fast.cu, router-union.cu, dflash2-conv.cu, dflash2-sel.cu, sampler-tool-gpu.cu, pf-wave1-cache.cu, allreduce-wire-q8.cu, allreduce-p2p.cu, allreduce-mapped.cu, allreduce-l2pf.cu, allreduce-fuse-norm.cu, allreduce-tag3.cu, hc-p35.cu, p35-ai65.cu, whole-graph.cu, kv-tier-buf.cu, exl3-buun.cu, gdp-net.cu, gdp-prefill-wy.cu, sparse-mqa.cu, smqa-prefill-tc.cu, m5-res.cu, m5-moe.cu, ai4-u2-512-moe.cu, aif35v3.cu, nano-mmid2.cu, mmid-mxfp4-down.cu, mmvq-q8dense.cu, nano-hc-tail.cu, moe-og-exact.cu, moe-reduce-par.cu, hc-fuse.cu, gpu-mask.cu, topk-hist-direct.cu, fattn-union-sfa.cu, mtp-draft-ahead.cu, gdp-tapefold.cu, sjkvarn-seal-keep.cu, moe-router-epilogue.cu, outcold-ai8h.cu (re-glob trigger), mxfp4-k128.cu, nano-fpmv.cu, nano-bucket-remap.cu, nano-hc-ext.cu, nano-relu-prep.cu, nano-qsa-imma.cu, nano-smqa-fast.cu, nano-smqa-coop.cu, nano-topk-sort.cu, g15-fuse.cu, pos-mask.cu, topk-bisect.cu, mmq-act-share.cu, q4fast-v10-moe.cu, g15-q4u-s4.cu, fattn-sjkvarn-gqa16h.cu, nano-aif25-fast.cu, nano-mxfp4-fast.cu, ai4-igemm-glue.cu, ai65-igemm.cu, ai8h-igemm-glue.cu, fattn-q8-verify.cu, g15-u4v.cu, g15-attn-maskfree.cu, topk-bitmap-compact.cu, moe-sparse-down.cu, moe-sparse-down-bank.cu, gdp-prefill-wy-bf16.cu, moe-fused-relu2-q8.cu, moe-coalesced-mmvq.cu, ait5v.cu, ait5v-igemm.cu, ait5v-glu.cu, ait4v.cu, ait4v-glu.cu, aitv-igemm.cu, ampint-hilo.cu, batched-logit-filter.cu, linattn-inproj-fused.cu
-    # re-glob trigger: ai65-qwen4-moeglu.cu, ai8-verify-fuse.cu, s4g64-ops.cu, gumbel-sample.cu, s4g64-verify-ldg.cu, ai65-verify-ldg.cu, nano-graph-sync.cu, compact-nucleus.cu, fast-topk-sample.cu, fattn-q8-verify.cu, aif-v3-igemm.cu, g15-q4u-igemm.cu, g15-u4v.cu, g15-attn-maskfree.cu, set-rows-sjkvarn-v1.cu, gdp-prefill-wy-bf16.cu, ait5v.cu, ait5v-igemm.cu, ait5v-glu.cu, ait4v.cu, ait4v-glu.cu, aitv-igemm.cu, ampint-hilo.cu, batched-logit-filter.cu, linattn-inproj-fused.cu, aitvl-ait175v.cu, aitvl-ait2v.cu, aitvl-ait25v.cu, aitvl-ait3v.cu, aitvl-ait35v.cu, aitvl-ait3v2.cu, aitvl-ait35v2.cu, aitvl-ait1v.cu, aitvl-dispatch.cu, aitvl-igemm.cu, aitvl-mmid-igemm.cu, ait45-n16-2tile.cu, aitvl-verify-3stage.cu, nvfp4-w8a8-pf.cu
+    # re-glob trigger: ai65-qwen4-moeglu.cu, ai8-verify-fuse.cu, s4g64-ops.cu, gumbel-sample.cu, s4g64-verify-ldg.cu, ai65-verify-ldg.cu, nano-graph-sync.cu, compact-nucleus.cu, fast-topk-sample.cu, fattn-q8-verify.cu, aif-v3-igemm.cu, g15-q4u-igemm.cu, g15-u4v.cu, g15-attn-maskfree.cu, set-rows-sjkvarn-v1.cu, gdp-prefill-wy-bf16.cu, ait5v.cu, ait5v-igemm.cu, ait5v-glu.cu, ait4v.cu, ait4v-glu.cu, aitv-igemm.cu, ampint-hilo.cu, batched-logit-filter.cu, linattn-inproj-fused.cu, aitvl-ait175v.cu, aitvl-ait2v.cu, aitvl-ait25v.cu, aitvl-ait3v.cu, aitvl-ait35v.cu, aitvl-ait3v2.cu, aitvl-ait35v2.cu, aitvl-ait1v.cu, aitvl-dispatch.cu, aitvl-igemm.cu, aitvl-mmid-igemm.cu, ait45-n16-2tile.cu, aitvl-verify-3stage.cu, nvfp4-w8a8-pf.cu, dflash2-bmma-screen.cu, dflash2-bidir-wave.cu, q4k-xor8-tc.cu, ai-highprec-act.cu
     list(APPEND GGML_SOURCES_CUDA "moe-table-model.cpp")
     list(APPEND GGML_SOURCES_CUDA "win-vram.cpp")        # Windows WDDM device-wide NVML free-VRAM clamp
     list(APPEND GGML_SOURCES_CUDA "moe-cpu-split.cpp")   # fork MOEGAP: host expert pool (uses ggml-cpu kernels)
@@ -307,7 +348,7 @@ else()
 endif()
 
 # fork MOEGAP: moe-cpu-split.cpp calls the ggml-cpu dot kernels (the CPU backend is linked in when not loaded dynamically)
-# re-glob: inksjd128-i8qk.cu, fattn-sjkvarn-gqa16h-imma.cu, fattn-sjkvarn-gqa16h-f16v.cu, fattn-f16-gqa16.cu
+# re-glob: inksjd128-i8qk.cu, fattn-sjkvarn-gqa16h-imma.cu, fattn-sjkvarn-gqa16h-f16v.cu, fattn-f16-gqa16.cu, fattn-sjkvarn-fast-split.cu
 if (TARGET ggml-cuda AND TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
     target_link_libraries(ggml-cuda PRIVATE ggml-cpu)
 endif()

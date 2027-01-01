@@ -7,6 +7,7 @@
 #include "allreduce-wire-q8.cuh"
 #include "allreduce-p2p.cuh"
 #include "allreduce-mapped.cuh"
+#include "cuda-device-guard.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -872,6 +873,7 @@ static size_t ggml_cuda_ar_effective_copy_bytes(const ggml_cuda_ar_pipeline * p)
 // ---------------------------------------------------------------------------
 
 ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
+    const ggml_cuda_device_guard dev_guard;
 
     const int64_t req_ar_p2p    = ggml_cuda_ar_env_i64("GGML_CUDA_AR_P2P", 0);
     const int64_t req_ar_mapped = ggml_cuda_ar_env_i64("GGML_CUDA_AR_MAPPED", 0);
@@ -1533,6 +1535,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     if (!p) {
         return;
     }
+    const ggml_cuda_device_guard dev_guard(/*best_effort=*/ true);
     if (p->n_p2p_graphs > 0) {
         g_ggml_cuda_ar_p2p_graphs.fetch_sub(p->n_p2p_graphs);
         p->n_p2p_graphs = 0;

@@ -635,7 +635,8 @@ static bool ggml_tiled_supported(const struct ggml_tensor * src0,
         return false;
     }
 
-    if (src1->type == GGML_TYPE_Q8_K && !ggml_is_contiguous(src1)) {
+    if (src1->type == GGML_TYPE_Q8_K && (src1->nb[0] != ggml_type_size(src1->type) || !ggml_is_contiguous_1(src1))) {
+        // Gaps are only fine between rows (a K slice of a converted src1)
         // We can handle noncontiguous floats because we're repacking to q8_k anyways
         return false;
     }

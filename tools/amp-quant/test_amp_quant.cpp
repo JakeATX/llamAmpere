@@ -15,6 +15,7 @@
 #include "amp_default_calib.h"
 #include "amp_cal_preset.h"
 #include "amp_encode_provenance.h"
+#include "amp_reuse_gguf.h"
 #include "amp_floor_meter.h"
 #include "amp_global_alloc.h"
 #include "amp_hilo.h"
@@ -5427,8 +5428,25 @@ static void test_yaqa_noop_startup_guard_cli(const std::string & self_exe) {
     AMP_CHECK(out4.find("diag_row_w=1") != std::string::npos && out4.find("silent_noop=0 (0.0%)") != std::string::npos,
               "guard Case 4 reports diag_row_w=1 and silent_noop=0 (0.0%)");
 
+    // Case 5 (P3): oversized dense tensor downgraded to diag_a on row_w-invariant format (AI65NL)
+    // must FAIL exit 2 as silent no-op instead of silently passing as row_w_invariant.
+    const fs::path plan_ai65 = tmp_dir / "plan_ai65.tsv";
+    { std::ofstream pf(plan_ai65); pf << "blk.0.attn_k.weight\tai65nl\n"; }
+    std::string out5;
+    const std::string cmd5 = "\"" + qexe.string() + "\" -m \"" + gguf_2d.string() + "\" -o \"" + (tmp_dir / "o5.gguf").string() +
+                             "\" --plan-file \"" + plan_ai65.string() + "\" --force-plan --yaqa-file \"" + y2d.string() +
+                             "\" --dry-run --cpu-only --no-cal --allow-unweighted";
+    const int rc5 = run_cmd_capture_output(cmd5, out5);
+    AMP_CHECK(rc5 == 2, ("guard Case 5 exits 2 on dense diag_a AI65NL silent no-op (got " + std::to_string(rc5) + ")").c_str());
+    AMP_CHECK(out5.find("silent no-op") != std::string::npos && out5.find("dense_diag=1") != std::string::npos,
+              "guard Case 5 reports dense_diag=1 silent no-op");
+    std::string out5_ov;
+    const int rc5_ov = run_cmd_capture_output(cmd5 + " --allow-yaqa-noop", out5_ov);
+    AMP_CHECK(rc5_ov == 0 && out5_ov.find("non-release") != std::string::npos,
+              "guard Case 5 exits 0 with --allow-yaqa-noop and warns non-release");
+
     fs::remove_all(tmp_dir, ec);
-    printf("  [PASS] test_yaqa_noop_startup_guard_cli (abort exit 2, --allow-yaqa-noop override, v5 shared full A, AITk diag_row_w)\n");
+    printf("  [PASS] test_yaqa_noop_startup_guard_cli (abort exit 2, --allow-yaqa-noop override, v5 shared full A, AITk diag_row_w, dense AI65NL noop)\n");
 }
 
 static void test_yaqa_header_fallback_count_backpatch(const std::string & self_exe) {
@@ -6470,10 +6488,17 @@ static void test_v10_sprint1_alloc_corpus_and_kld_cli(const std::string & self_e
 
     // 2. Document splitter + --probe-file cache invalidation + n_p90==0 diag
     {
+        // When explicit control delimiters are present, split ONLY on them so Python "\n\n\n" stays intact.
         const std::string mixed_docs = "doc1 alpha\n\n\ndoc2 beta<|endoftext|>doc3 gamma";
         const auto s_docs = amp::amp_split_calib_text_docs(mixed_docs);
-        AMP_CHECK(s_docs.size() == 3u && s_docs[1] == "doc2 beta",
-                  "amp_split_calib_text_docs splits <|endoftext|> and \\n\\n\\n cleanly");
+        AMP_CHECK(s_docs.size() == 2u &&
+                  s_docs[0].find("\n\n\n") != std::string::npos &&
+                  s_docs[1] == "doc3 gamma",
+                  "amp_split_calib_text_docs preserves \\n\\n\\n inside explicit <|endoftext|>-delimited docs");
+        const std::string unmarked_docs = "doc1 alpha\n\n\ndoc2 beta\n\n\ndoc3 gamma";
+        const auto u_docs = amp::amp_split_calib_text_docs(unmarked_docs);
+        AMP_CHECK(u_docs.size() == 3u && u_docs[1] == "doc2 beta",
+                  "amp_split_calib_text_docs splits unmarked text on \\n\\n\\n cleanly");
 
         std::string para_blob;
         for (int p = 0; p < 16; ++p) para_blob += std::string(1200u, (char) ('a' + (p % 10))) + "\n\n";
@@ -16741,6 +16766,272 @@ static void test_polish_elem_arena_and_ref(bool cpu_only) {
 #endif
 }
 
+static void test_reuse_gguf_cli(const std::string & self_exe, bool cpu_only) {
+    printf("[test_reuse_gguf_cli]\n");
+    const fs::path tmp_dir = fs::temp_directory_path() / "test_amp_reuse_gguf";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    auto make_tiny_src = [&](const fs::path & dst, int64_t ffn_m) {
+        struct ggml_init_params mp = { 64u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        std::mt19937 rng(2027u);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        auto make_t = [&](const char * name, int64_t K, int64_t M) {
+            ggml_tensor * t = (M == 1) ? ggml_new_tensor_1d(mctx, GGML_TYPE_F32, K)
+                                       : ggml_new_tensor_2d(mctx, GGML_TYPE_F32, K, M);
+            ggml_set_name(t, name);
+            float * p = reinterpret_cast<float *>(t->data);
+            const int64_t n = ggml_nelements(t);
+            for (int64_t i = 0; i < n; ++i) p[i] = (M == 1) ? 1.0f : nd(rng);
+            return t;
+        };
+        struct gguf_context * gf = gguf_init_empty();
+        gguf_set_val_str(gf, "general.architecture", "llama");
+        gguf_set_val_u32(gf, "llama.block_count", 2u);
+        gguf_set_val_u32(gf, "llama.attention.head_count_kv", 4u);
+        gguf_set_val_u32(gf, "llama.attention.key_length", 128u);
+        gguf_add_tensor(gf, make_t("token_embd.weight", 512, 256));
+        gguf_add_tensor(gf, make_t("output_norm.weight", 512, 1));
+        gguf_add_tensor(gf, make_t("output.weight", 512, 256));
+        for (int L = 0; L < 2; ++L) {
+            const std::string p = "blk." + std::to_string(L) + ".";
+            gguf_add_tensor(gf, make_t((p + "attn_norm.weight").c_str(), 512, 1));
+            gguf_add_tensor(gf, make_t((p + "hc_attn_up.weight").c_str(), 512, 128));
+            gguf_add_tensor(gf, make_t((p + "ffn_gate.weight").c_str(), 512, ffn_m));
+            gguf_add_tensor(gf, make_t((p + "ffn_up.weight").c_str(), 512, ffn_m));
+            gguf_add_tensor(gf, make_t((p + "ffn_down.weight").c_str(), ffn_m, 512));
+        }
+        const bool ok = gguf_write_to_file(gf, dst.string().c_str(), false);
+        gguf_free(gf);
+        ggml_free(mctx);
+        AMP_CHECK(ok, "reuse test wrote synthetic GGUF");
+    };
+
+    // 1. Direct AmpReuseGgufReader unit checks (polished refusal, override, shape mismatch, type mismatch, byte-exact read).
+    const fs::path donor_raw_p = tmp_dir / "unit_donor_raw.gguf";
+    const fs::path donor_pol_p = tmp_dir / "unit_donor_pol.gguf";
+    std::vector<uint8_t> ref_bytes;
+    {
+        struct ggml_init_params mp = { 8u * 1024u * 1024u, nullptr, false };
+        struct ggml_context * mctx = ggml_init(mp);
+        ggml_tensor * t = ggml_new_tensor_2d(mctx, GGML_TYPE_F32, 64, 16);
+        ggml_set_name(t, "blk.0.w.weight");
+        float * p = reinterpret_cast<float *>(t->data);
+        for (int i = 0; i < 64 * 16; ++i) p[i] = (float) i * 0.01f;
+        ref_bytes.assign(reinterpret_cast<const uint8_t *>(t->data),
+                         reinterpret_cast<const uint8_t *>(t->data) + ggml_nbytes(t));
+
+        struct gguf_context * g0 = gguf_init_empty();
+        gguf_set_val_str(g0, amp::AMP_PROV_QUALITY, "standard");
+        gguf_set_val_u32(g0, amp::AMP_PROV_DRAFT, 0u);
+        gguf_set_val_u32(g0, amp::AMP_PROV_POLISH, amp::AMP_POLISH_STATE_OFF);
+        gguf_add_tensor(g0, t);
+        AMP_CHECK(gguf_write_to_file(g0, donor_raw_p.string().c_str(), false), "write unit_donor_raw");
+        gguf_free(g0);
+
+        struct gguf_context * g1 = gguf_init_empty();
+        gguf_set_val_str(g1, amp::AMP_PROV_QUALITY, "standard");
+        gguf_set_val_u32(g1, amp::AMP_PROV_DRAFT, 0u);
+        gguf_set_val_u32(g1, amp::AMP_PROV_POLISH, amp::AMP_POLISH_STATE_APPLIED);
+        gguf_add_tensor(g1, t);
+        AMP_CHECK(gguf_write_to_file(g1, donor_pol_p.string().c_str(), false), "write unit_donor_pol");
+        gguf_free(g1);
+        ggml_free(mctx);
+    }
+    {
+        amp::AmpReuseGgufReader r;
+        std::string err;
+        AMP_CHECK(r.open(donor_raw_p.string(), false, &err), "open unpolished donor");
+        const int64_t ne_ok[4]  = { 64, 16, 1, 1 };
+        const int64_t ne_bad[4] = { 64, 32, 1, 1 };
+        const amp::AmpDonorTensor * dt = nullptr;
+        AMP_CHECK(r.lookup_and_check("missing.weight", ne_ok, 2, GGML_TYPE_F32, &dt, &err) == amp::AMP_REUSE_NOT_FOUND,
+                  "missing tensor returns NOT_FOUND");
+        AMP_CHECK(r.lookup_and_check("blk.0.w.weight", ne_ok, 2, GGML_TYPE_Q8_0, &dt, &err) == amp::AMP_REUSE_TYPE_MISMATCH,
+                  "type mismatch returns TYPE_MISMATCH");
+        AMP_CHECK(r.lookup_and_check("blk.0.w.weight", ne_bad, 2, GGML_TYPE_F32, &dt, &err) == amp::AMP_REUSE_SHAPE_MISMATCH,
+                  "shape mismatch returns SHAPE_MISMATCH");
+        AMP_CHECK(r.lookup_and_check("blk.0.w.weight", ne_ok, 2, GGML_TYPE_F32, &dt, &err) == amp::AMP_REUSE_MATCH && dt != nullptr,
+                  "matching tensor returns MATCH");
+        std::vector<uint8_t> got;
+        AMP_CHECK(dt && r.read_tensor_bytes(*dt, got, ref_bytes.size(), &err) && got == ref_bytes,
+                  "reused tensor bytes are byte-identical");
+
+        amp::AmpReuseGgufReader rp;
+        AMP_CHECK(!rp.open(donor_pol_p.string(), false, &err) && err.find("--allow-reuse-polished") != std::string::npos,
+                  "polished donor refused without --allow-reuse-polished");
+        AMP_CHECK(rp.open(donor_pol_p.string(), true, &err) && rp.donor_is_polished(),
+                  "polished donor allowed with --allow-reuse-polished");
+    }
+
+    // 2. End-to-end CLI checks via llama-amp-quantize.
+    const fs::path bin_dir = fs::path(self_exe).parent_path();
+    fs::path q_exe = bin_dir / "llama-amp-quantize";
+#if defined(_WIN32)
+    q_exe = bin_dir / "llama-amp-quantize.exe";
+#endif
+    if (!fs::exists(q_exe)) {
+        printf("  [SKIP] test_reuse_gguf_cli CLI phase (%s not found alongside test binary)\n", q_exe.string().c_str());
+        fs::remove_all(tmp_dir, ec);
+        return;
+    }
+
+    const fs::path src_a = tmp_dir / "src_a.gguf";
+    const fs::path src_bad_shape = tmp_dir / "src_bad_shape.gguf";
+    const fs::path donor_gguf = tmp_dir / "donor.gguf";
+    const fs::path reused_gguf = tmp_dir / "reused.gguf";
+    const fs::path changed_gguf = tmp_dir / "changed.gguf";
+    const fs::path pol_donor = tmp_dir / "pol_donor.gguf";
+    make_tiny_src(src_a, 256);
+    make_tiny_src(src_bad_shape, 128);
+
+    auto read_all = [](const fs::path & p) -> std::string {
+        std::ifstream f(p);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    const std::string common = " --no-cal --allow-unweighted --quality fast --draft-encode --smoke-tokens 0" +
+                               std::string(cpu_only ? " --cpu-only -t 8" : "");
+
+    // Build donor at bpw 4.0
+    const int rc_d = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + donor_gguf.string() +
+                              "\" --work-dir \"" + (tmp_dir / "wd_d").string() + "\" --bpw 4.0" + common +
+                              " > \"" + (tmp_dir / "d.log").string() + "\" 2>&1").c_str());
+    AMP_CHECK(rc_d == 0, "reuse CLI donor build exits 0");
+
+    // Reuse from donor with matching target formats (no work-dir shards so reuse must supply them).
+    const fs::path man_p = tmp_dir / "reused_man.json";
+    const int rc_r = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + reused_gguf.string() +
+                              "\" --work-dir \"" + (tmp_dir / "wd_r").string() + "\" --no-resume --reuse-gguf \"" + donor_gguf.string() +
+                              "\" --manifest-out \"" + man_p.string() + "\" --bpw 4.0" + common +
+                              " > \"" + (tmp_dir / "r.log").string() + "\" 2>&1").c_str());
+    const std::string rlog = read_all(tmp_dir / "r.log");
+    const std::string man_txt = read_all(man_p);
+    AMP_CHECK(rc_r == 0 && rlog.find("spliced_from_gguf=10") != std::string::npos &&
+              rlog.find("encoded_fresh=0") != std::string::npos,
+              "reuse CLI reuses all 10 matching quantized tensors (spliced_from_gguf=10, encoded_fresh=0)");
+    AMP_CHECK(man_txt.find("\"spliced_from_gguf\": 10") != std::string::npos &&
+              man_txt.find("\"encoded_fresh\": 0") != std::string::npos,
+              "reuse CLI manifest records spliced_from_gguf and encoded_fresh counts");
+
+    // Verify raw tensor bytes in reused.gguf match donor.gguf verbatim for every tensor.
+    {
+        amp::AmpReuseGgufReader r_don, r_out;
+        std::string err;
+        AMP_CHECK(r_don.open(donor_gguf.string(), false, &err) && r_out.open(reused_gguf.string(), false, &err),
+                  "open donor and reused GGUFs");
+        const char * check_names[] = {
+            "token_embd.weight", "output.weight",
+            "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight",
+        };
+        struct ggml_context * ctx_d = nullptr;
+        struct gguf_init_params gp = { true, &ctx_d };
+        struct gguf_context * gf_d = gguf_init_from_file(donor_gguf.string().c_str(), gp);
+        for (const char * nm : check_names) {
+            const ggml_tensor * td = ctx_d ? ggml_get_tensor(ctx_d, nm) : nullptr;
+            const amp::AmpDonorTensor * a = nullptr, * b = nullptr;
+            if (td) {
+                AMP_CHECK(r_don.lookup_and_check(nm, td->ne, ggml_n_dims(td), td->type, &a, &err) == amp::AMP_REUSE_MATCH &&
+                          r_out.lookup_and_check(nm, td->ne, ggml_n_dims(td), td->type, &b, &err) == amp::AMP_REUSE_MATCH,
+                          std::string("reuse CLI tensor match on ") + nm);
+                std::vector<uint8_t> ba, bb;
+                AMP_CHECK(a && b && r_don.read_tensor_bytes(*a, ba, a->nbytes, &err) &&
+                          r_out.read_tensor_bytes(*b, bb, b->nbytes, &err) && ba == bb,
+                          std::string("reuse CLI byte-identical tensor ") + nm);
+            }
+        }
+        if (gf_d) gguf_free(gf_d);
+        if (ctx_d) ggml_free(ctx_d);
+    }
+
+    // Build two partial donor GGUFs (disjoint subsets) for multi-donor priority splicing & --splice-only tests.
+    const fs::path donor_part_a = tmp_dir / "donor_part_a.gguf";
+    const fs::path donor_part_b = tmp_dir / "donor_part_b.gguf";
+    {
+        struct ggml_context * ctx_d = nullptr;
+        struct gguf_init_params gp = { /*no_alloc=*/false, &ctx_d };
+        struct gguf_context * gf_d = gguf_init_from_file(donor_gguf.string().c_str(), gp);
+        AMP_CHECK(gf_d && ctx_d, "load donor tensors for split donor creation");
+        struct gguf_context * ga = gguf_init_empty();
+        struct gguf_context * gb = gguf_init_empty();
+        const int64_t nt = gf_d ? gguf_get_n_tensors(gf_d) : 0;
+        for (int64_t i = 0; i < nt; ++i) {
+            const char * nm = gguf_get_tensor_name(gf_d, i);
+            ggml_tensor * t = ggml_get_tensor(ctx_d, nm);
+            if (!t) continue;
+            // First half into donor_part_a, second half into donor_part_b.
+            if (i < nt / 2) gguf_add_tensor(ga, t);
+            else            gguf_add_tensor(gb, t);
+        }
+        gguf_set_kv(ga, gf_d);
+        gguf_set_kv(gb, gf_d);
+        AMP_CHECK(gguf_write_to_file(ga, donor_part_a.string().c_str(), false), "write donor_part_a");
+        AMP_CHECK(gguf_write_to_file(gb, donor_part_b.string().c_str(), false), "write donor_part_b");
+        gguf_free(ga);
+        gguf_free(gb);
+        if (gf_d) gguf_free(gf_d);
+        if (ctx_d) ggml_free(ctx_d);
+    }
+
+    // Multi-donor --splice-only (complete coverage across donor_part_a + donor_part_b) must succeed with zero GPU.
+    const fs::path spliced_gguf = tmp_dir / "spliced.gguf";
+    const int rc_sp = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + spliced_gguf.string() +
+                               "\" --work-dir \"" + (tmp_dir / "wd_sp").string() + "\" --no-resume --splice-only" +
+                               " --reuse-gguf \"" + donor_part_a.string() + "\" --reuse-gguf \"" + donor_part_b.string() +
+                               "\" --bpw 4.0" + common +
+                               " > \"" + (tmp_dir / "sp.log").string() + "\" 2>&1").c_str());
+    const std::string splog = read_all(tmp_dir / "sp.log");
+    AMP_CHECK(rc_sp == 0 && splog.find("spliced_from_gguf=10") != std::string::npos &&
+              splog.find("encoded_fresh=0") != std::string::npos,
+              "multi-donor --splice-only succeeds with spliced_from_gguf=10 encoded_fresh=0");
+
+    // Incomplete --splice-only (only donor_part_a) must fail closed listing missing tensors.
+    const int rc_sp_bad = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + (tmp_dir / "sp_bad.gguf").string() +
+                                   "\" --work-dir \"" + (tmp_dir / "wd_sp_bad").string() + "\" --no-resume --splice-only" +
+                                   " --reuse-gguf \"" + donor_part_a.string() + "\" --bpw 4.0" + common +
+                                   " > \"" + (tmp_dir / "sp_bad.log").string() + "\" 2>&1").c_str());
+    const std::string sp_bad_log = read_all(tmp_dir / "sp_bad.log");
+    AMP_CHECK(rc_sp_bad != 0 && sp_bad_log.find("required tensor(s) missing") != std::string::npos,
+              "incomplete --splice-only fails closed listing missing tensors");
+
+    // Type-change plan (bpw 5.0 vs donor bpw 4.0) with --reuse-gguf: must skip mismatched types and encode fresh.
+    const int rc_c = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + changed_gguf.string() +
+                              "\" --work-dir \"" + (tmp_dir / "wd_c").string() + "\" --no-resume --reuse-gguf \"" + donor_gguf.string() +
+                              "\" --bpw 5.0 -v" + common +
+                              " > \"" + (tmp_dir / "c.log").string() + "\" 2>&1").c_str());
+    AMP_CHECK(rc_c == 0, "reuse CLI with changed target format plan exits 0");
+
+    // Shape-mismatch source must fail-closed (B3 source-model fingerprint check fires even before shape check).
+    const int rc_s = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_bad_shape.string() + "\" -o \"" + (tmp_dir / "bad_out.gguf").string() +
+                              "\" --work-dir \"" + (tmp_dir / "wd_s").string() + "\" --no-resume --reuse-gguf \"" + donor_gguf.string() +
+                              "\" --bpw 4.0" + common +
+                              " > \"" + (tmp_dir / "s.log").string() + "\" 2>&1").c_str());
+    const std::string slog = read_all(tmp_dir / "s.log");
+    AMP_CHECK(rc_s != 0 && (slog.find("shape mismatch") != std::string::npos || slog.find("source model fingerprint mismatch") != std::string::npos),
+              "reuse CLI fails closed on mismatched source/shape");
+
+    // Polished donor copy must fail-closed without --allow-reuse-polished, succeed with it.
+    fs::copy_file(donor_gguf, pol_donor, fs::copy_options::overwrite_existing, ec);
+    AMP_CHECK(amp::amp_patch_gguf_u32(pol_donor.string(), amp::AMP_PROV_POLISH, amp::AMP_POLISH_STATE_APPLIED),
+              "patch donor copy to polish state 2");
+    const int rc_p0 = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + (tmp_dir / "p0.gguf").string() +
+                               "\" --work-dir \"" + (tmp_dir / "wd_p0").string() + "\" --no-resume --reuse-gguf \"" + pol_donor.string() +
+                               "\" --bpw 4.0" + common +
+                               " > \"" + (tmp_dir / "p0.log").string() + "\" 2>&1").c_str());
+    AMP_CHECK(rc_p0 != 0 && read_all(tmp_dir / "p0.log").find("--allow-reuse-polished") != std::string::npos,
+              "reuse CLI refuses polished donor without --allow-reuse-polished");
+    const int rc_p1 = run_cmd(("\"" + q_exe.string() + "\" -m \"" + src_a.string() + "\" -o \"" + (tmp_dir / "p1.gguf").string() +
+                               "\" --work-dir \"" + (tmp_dir / "wd_p1").string() + "\" --no-resume --reuse-gguf \"" + pol_donor.string() +
+                               "\" --allow-reuse-polished --bpw 4.0" + common +
+                               " > \"" + (tmp_dir / "p1.log").string() + "\" 2>&1").c_str());
+    AMP_CHECK(rc_p1 == 0 && read_all(tmp_dir / "p1.log").find("WARNING: --allow-reuse-polished") != std::string::npos,
+              "reuse CLI allows polished donor with --allow-reuse-polished and warns loudly");
+
+    fs::remove_all(tmp_dir, ec);
+    printf("  [PASS] test_reuse_gguf_cli\n");
+}
+
 int main(int argc, char ** argv) {
     // Cap OpenMP threads for test-amp-quant and all child llama-amp-quantize/cal subprocesses to <= 8 cores
     // so CPU unit tests never saturate a shared build host.
@@ -16925,6 +17216,7 @@ int main(int argc, char ** argv) {
         }
         if (std::string(argv[i]) == "--only-polish-elem") {
             test_polish_elem_arena_and_ref(cpu_only);
+    test_reuse_gguf_cli(argv[0], cpu_only);
             if (g_failures == 0) printf("=== POLISH-ELEM TESTS PASSED ===\n");
             else                 printf("=== POLISH-ELEM TESTS FAILED (%d) ===\n", g_failures);
             return g_failures == 0 ? 0 : 1;
@@ -17018,6 +17310,7 @@ int main(int argc, char ** argv) {
     test_top_rungs_ai8h_and_src16();
     test_stream_layers_parity_and_resume();
     test_polish_elem_arena_and_ref(cpu_only);
+    test_reuse_gguf_cli(argv[0], cpu_only);
 #ifdef GGML_USE_CUDA
     test_s4g64_and_nvfp4_gptq(cpu_only);
 #endif

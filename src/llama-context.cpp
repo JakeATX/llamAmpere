@@ -911,6 +911,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
+    cparams.embeddings_layer_inp_hc_mean = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -1236,12 +1237,19 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     layer.indexer_attn_q_b, layer.indexer_attn_k, layer.indexer_proj,
                     layer.ffn_norm, layer.ffn_pre_exp_norm, layer.ffn_exp_probs_b,
                     layer.ffn_latent_down, layer.ffn_latent_up, layer.ffn_routed_norm,
-                    layer.ffn_exps_perm,
-                    layer.ffn_up_exps_hot, layer.ffn_down_exps_hot,
-                    layer.ffn_up_exps_cold, layer.ffn_down_exps_cold,
-                    layer.ffn_exps_bucket_hot_map, layer.ffn_exps_bucket_cold_map,
+                    layer.ffn_exps_perm, layer.ffn_exps_perm_up, layer.ffn_exps_perm_down,
                     layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
                 };
+                if (layer.has_moe_bucket_split()) {
+                    for (int b = 0; b < layer.bucket_count(); ++b) {
+                        mtp_tensors.push_back(layer.bucket_gate(b));
+                        mtp_tensors.push_back(layer.bucket_up(b));
+                        mtp_tensors.push_back(layer.bucket_down(b));
+                        mtp_tensors.push_back(layer.bucket_gate_up(b));
+                        mtp_tensors.push_back(layer.bucket_map(b));
+                        mtp_tensors.push_back(layer.bucket_map_up(b));
+                    }
+                }
                 const llama_model * borrow_model = cparams.ctx_other != nullptr ? llama_get_model(cparams.ctx_other) : nullptr;
                 if (layer.nextn.embed_tokens == nullptr) {
                     mtp_tensors.push_back(model.tok_embd != nullptr ? model.tok_embd : (borrow_model ? borrow_model->tok_embd : nullptr));
@@ -2168,7 +2176,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     if (t == model.tok_embd || t->buffer == nullptr) {
                         continue;
                     }
-                    if (name.size() >= 21 && name.compare(name.size() - 21, 21, ".ffn_exps_perm.weight") == 0) {
+                    if ((name.size() >= 21 && name.compare(name.size() - 21, 21, ".ffn_exps_perm.weight") == 0) ||
+                        (name.size() >= 24 && name.compare(name.size() - 24, 24, ".ffn_exps_perm_up.weight") == 0) ||
+                        (name.size() >= 26 && name.compare(name.size() - 26, 26, ".ffn_exps_perm_down.weight") == 0)) {
                         continue; // load-time MoE bucket permutation table, never a compute weight
                     }
                     if (ggml_backend_buffer_is_host(t->buffer)) {
@@ -4097,11 +4107,14 @@ llama_context::~llama_context() {
         vram_ledger_detach_peer();
         compute_peer->synchronize();
         if (compute_peer->sched) { ggml_backend_sched_set_donor(compute_peer->sched.get(), nullptr); }
+        if (sched) { clear_sched_last_used(sched.get()); }
+        if (compute_peer->sched) { clear_sched_last_used(compute_peer->sched.get()); }
         if (compute_peer->compute_peer == this) {
             compute_peer->compute_peer = nullptr;
         }
         compute_peer = nullptr;
     }
+    clear_sched_last_used();
     vram_ledger.reset();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     sched_sync_pending = true;
@@ -5764,6 +5777,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     }
 
     // Releasing the scheduler returns the only borrowed compute lease.
+    if (sched) { clear_sched_last_used(sched.get()); }
     sched.reset();
     for (auto & res : gf_res_prev) {
         if (res) {
@@ -5823,6 +5837,7 @@ bool llama_context::kv_stream_switch_phase(bool decode, uint32_t active_tokens) 
     arena.current_compute_bytes  = target.compute_bytes;
     arena.current_ring_slots     = target.ring_slots;
 
+    if (sched) { clear_sched_last_used(sched.get()); }
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), arena.max_nodes,
                                        cparams.pipeline_parallel, cparams.op_offload));
     if (!sched) {
@@ -5939,6 +5954,7 @@ void llama_context::sched_new(const sched_params & params) {
         last_ram_stream_backend = nullptr;
     }
 
+    if (sched) { clear_sched_last_used(sched.get()); }
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -6096,6 +6112,7 @@ void llama_context::sched_reserve_boot() {
         // compute buffers), then the cache, then rebuild. Nothing else holds the cache here (no streamer, no loan, no
         // peer context yet); sched_reserve() builds a fresh scheduler when `sched` is null.
         synchronize();
+        if (sched) { clear_sched_last_used(sched.get()); }
         sched.reset();
         for (auto & res : gf_res_prev) { res.reset(); }
         gf_res_prev_active = nullptr;
@@ -6253,6 +6270,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         if (!kv_stream_phase_arena.graph_reset_fn(backend_ptrs[kv_stream_phase_arena.backend_index])) {
             throw std::runtime_error("failed to reset CUDA graphs before measuring phase arena");
         }
+        if (sched) { clear_sched_last_used(sched.get()); }
         sched.reset();
     }
 
@@ -6394,6 +6412,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         LLAMA_LOG_INFO("%s: retained expert cache session across graph reserve (rows=%u, node_capacity=%zu, compute_bytes_before=%zu)\n",
                        __func__, n_tokens, sched_node_capacity, compute_bytes_before);
     } else {
+        if (sched) { clear_sched_last_used(sched.get()); }
         sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                                           node_capacity, cparams.pipeline_parallel, cparams.op_offload));
         sched_node_capacity = node_capacity;
@@ -6556,6 +6575,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
         kv_stream_phase_arena.max_nodes        = max_nodes;
         kv_stream_phase_arena.configured       = true;
 
+        if (sched) { clear_sched_last_used(sched.get()); }
         sched.reset();
         backend_buft[backend_index] = kv_stream_phase_arena.buffer_type;
         if (!kv_stream_switch_phase(false, 0)) {
@@ -6673,6 +6693,7 @@ void llama_context::sched_reserve(bool suspend_prompt_cache) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n",
                                __func__);
                 cparams.pipeline_parallel = false;
+                if (sched) { clear_sched_last_used(sched.get()); }
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                                                    node_capacity, false, cparams.op_offload));
                 b1_mc_suspended = false;
@@ -6916,6 +6937,7 @@ void llama_context::synchronize_impl(bool drain_d1) {
             !split_ovl.win_pending && n_queued_tokens == 0 &&
             (!sched_sync_pending || (!drain_d1 && (llama_q4p_round_enabled() || llama_q4s_win_enabled()) && ev_peer_h_nextn_only)))) {
         ggml_backend_sched_synchronize(sched.get());
+        clear_sched_last_used(sched.get());
         sched_sync_pending = false;
         ev_peer_compute_recorded = false;
         ev_peer_h_nextn_only = false;
@@ -8508,6 +8530,20 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
+void llama_context::set_embeddings_layer_inp_hc_mean(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.embeddings_layer_inp_hc_mean != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_hc_mean = value;
+}
+
+bool llama_context::get_embeddings_layer_inp_hc_mean() const {
+    return cparams.embeddings_layer_inp_hc_mean;
+}
+
 ggml_tensor * llama_context::get_layer_inp_dev_for_dev(ggml_backend_dev_t dev) const {
     if (layer_inp_dev == nullptr) {
         return nullptr;
@@ -8553,7 +8589,13 @@ bool llama_context::supports_embd_row() const {
         return false;
     }
 
-    // backends also includes devices added only for ctx_other. Using one of those can copy the entire target buffer before GET_ROWS.
+    if (src->buffer == nullptr) {
+        return false;
+    }
+
+    // Check devices owning model weights and CPU first; for a non-META device added for ctx_other,
+    // allow it because build_inp_target_features() pins the GET_ROWS gather onto that device so only
+    // the selected rows are copied across devices.
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     for (const auto & dev : model.devices) {
         if (ggml_backend_dev_supports_buft(dev.dev, buft)) {
@@ -8561,7 +8603,21 @@ bool llama_context::supports_embd_row() const {
         }
     }
 
-    return backend_cpu && ggml_backend_supports_buft(backend_cpu, buft);
+    if (backend_cpu && ggml_backend_supports_buft(backend_cpu, buft)) {
+        return true;
+    }
+
+    ggml_backend_dev_t src_dev = ggml_backend_buft_get_device(buft);
+    if (src_dev == nullptr || ggml_backend_dev_type(src_dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        return false;
+    }
+    for (const auto & backend : backends) {
+        if (ggml_backend_supports_buft(backend.get(), buft)) {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
@@ -11060,6 +11116,7 @@ bool llama_context::mtp_ahead_try_consume(llama_seq_id seq_id, int32_t actual_ac
     // whole draft scheduler (other backends / copy streams) first. The stream is already idle, so this is cheap.
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
+        clear_sched_last_used(sched.get());
     }
     sched_sync_pending = false;
 
@@ -11161,6 +11218,7 @@ void llama_context::mtp_ahead_discard(int32_t miss_reason) {
     mtp_feedback.valid = false;
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
+        clear_sched_last_used(sched.get());
     }
     sched_sync_pending = false;
     ah.n_misses++;
@@ -11715,6 +11773,19 @@ void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, 
     cparams.cb_eval           = cb_eval;
     cparams.cb_eval_user_data = user_data;
     sched_need_reserve        = true;
+}
+
+void llama_context::set_pre_alloc_callback(llama_pre_alloc_callback cb, void * user_data) {
+    if (cb_pre_alloc == cb && cb_pre_alloc_user_data == user_data) {
+        return;
+    }
+    cb_pre_alloc           = cb;
+    cb_pre_alloc_user_data = user_data;
+    if (sched) {
+        ggml_backend_sched_set_preserve_output_copies(sched.get(), cb_pre_alloc != nullptr);
+    }
+    gf_res_prev_active     = nullptr;
+    sched_need_reserve     = true;
 }
 
 // LLAMA_PP_LAYERS=3: host time of the process_ubatch phases outside set_inputs/graph_compute (memory seal, scheduler
@@ -12376,6 +12447,11 @@ build_graph:
             compute_peer->ev_peer_h_nextn_only = false;
         }
 
+        ggml_backend_sched_set_preserve_output_copies(sched.get(), cb_pre_alloc != nullptr);
+        if (cb_pre_alloc) {
+            cb_pre_alloc(gf, cb_pre_alloc_user_data);
+        }
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             if (pipe_pp_active) {
                 pp_pipe_oom_failed = true;
@@ -12497,6 +12573,7 @@ build_graph:
         if (!peer_ordered) {
             // the peer's last graph may still be running on its own stream over the shared buffers
             ggml_backend_sched_synchronize(compute_peer->sched.get());
+            clear_sched_last_used(compute_peer->sched.get());
             compute_peer->sched_sync_pending = false;
             compute_peer->ev_peer_compute_recorded = false;
             compute_peer->ev_peer_h_nextn_only = false;
@@ -12520,6 +12597,7 @@ build_graph:
             sched_sync_pending && !ev_peer_h_nextn_only &&
             !mtp_pipe.pending && !(mtp_pipe.active && mtp_feedback.use_previous)) {
         ggml_backend_sched_synchronize(sched.get());
+        clear_sched_last_used(sched.get());
         sched_sync_pending = false;
         ev_peer_compute_recorded = false;
         ev_peer_h_nextn_only = false;
@@ -12549,6 +12627,7 @@ build_graph:
                 ggml_backend_sched_synchronize_cur_copy(sched.get());
             } else {
                 ggml_backend_sched_synchronize(sched.get());
+                clear_sched_last_used(sched.get());
                 sched_sync_pending = false;
                 ev_peer_compute_recorded = false;
                 ev_peer_h_nextn_only = false;
@@ -12557,6 +12636,7 @@ build_graph:
         if (compute_is_shared() && compute_peer->sched && compute_peer->sched_sync_pending) {
             // Full host sync before ggml_backend_tensor_set writes device compute buffers via cudaStreamPerThread.
             ggml_backend_sched_synchronize(compute_peer->sched.get());
+            clear_sched_last_used(compute_peer->sched.get());
             compute_peer->sched_sync_pending = false;
             compute_peer->ev_peer_compute_recorded = false;
             compute_peer->ev_peer_h_nextn_only = false;
@@ -12569,6 +12649,12 @@ build_graph:
         compute_peer_synced = true;
     } else if (pp_tr) {
         pp_tr_t_build = ggml_time_us();
+    }
+    // Drain any outgoing scheduler that last touched the shared compute pool before writing inputs.
+    if (sched_last_used != nullptr && sched_last_used != sched.get() && !compute_peer_synced &&
+            !(mtp_ahead.active && compute_is_shared() && mtp_ahead.tgt == compute_peer)) {
+        ggml_backend_sched_synchronize(sched_last_used);
+        clear_sched_last_used(sched_last_used);
     }
     if (pp_tr) { pp_tr_t_synccc = ggml_time_us(); }
     // set the input data for the input tensors
@@ -20921,6 +21007,10 @@ ggml_status llama_context::graph_compute(ggml_cgraph * gf, bool batched, bool cp
     };
     const auto bookkeep_before = bookkeep_perf ? bookkeep_snapshot() : std::array<uint64_t, 10>{};
     sched_sync_pending = true;
+    sched_last_used = sched.get();
+    if (compute_is_shared() && compute_peer != nullptr) {
+        compute_peer->sched_last_used = sched.get();
+    }
     ev_peer_compute_recorded = false;
     ev_peer_h_nextn_only = false;
     const bool use_dev_async_upload = llama_spec_dev_accept_enabled() && !b1_cur.active && !mtp_pipe.active && !mtp_pipe.pending;
@@ -21337,10 +21427,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ggml_backend_tensor_set_async(backend, dst, data, offset, size);
         }
     };
+    const char * nb_pos = strstr(src->name, "_exps_b");
+    const bool is_nb_exps = nb_pos != nullptr &&
+            nb_pos[7] >= '0' && nb_pos[7] <= '7' &&
+            strcmp(nb_pos + 8, ".weight") == 0;
     const bool is_exps_weight =
             strstr(src->name, "_exps.weight") != nullptr ||
             strstr(src->name, "_exps_hot.weight") != nullptr ||
-            strstr(src->name, "_exps_cold.weight") != nullptr;
+            strstr(src->name, "_exps_cold.weight") != nullptr ||
+            is_nb_exps;
     // Layer split: experts that are resident on this card are copied on the card, not uploaded again.
     if (lctx->b1_cache_device_active && lctx->model.n_devices() > 1 && src->ne[3] == 1 && src->data &&
             is_exps_weight && ggml_graph_n_nodes(graph) > 0) {
@@ -23740,6 +23835,8 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     GGML_ASSERT(model->hparams.n_ctx_train % n_batch == 0);
     GGML_ASSERT(n_batch % n_ubatch == 0);
 
+    model->release_numa_tp_shards(); // training updates the weights in place
+
     if (cparams.flash_attn) {
         LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
         cparams.flash_attn = false;
@@ -25108,6 +25205,15 @@ bool llama_synchronize_is_held(const llama_context * ctx) {
     return ctx != nullptr && ctx->sync_held.load(std::memory_order_acquire);
 }
 
+void llama_context::clear_sched_last_used(ggml_backend_sched_t old_sched) {
+    if (old_sched == nullptr || sched_last_used == old_sched) {
+        sched_last_used = nullptr;
+    }
+    if (compute_peer != nullptr && (old_sched == nullptr || compute_peer->sched_last_used == old_sched)) {
+        compute_peer->sched_last_used = nullptr;
+    }
+}
+
 void llama_context::sched_release() {
     if (!sched || kv_stream_phase_arena.configured) {
         return;
@@ -25153,6 +25259,7 @@ void llama_context::sched_release() {
     }
     gf_res_prev_active = nullptr;
     sched_need_reserve = true;
+    clear_sched_last_used(sched.get());
 
     if (!ggml_backend_sched_reset_compute(sched.get())) {
         LLAMA_LOG_WARN("%s: could not release the compute buffers\n", __func__);
@@ -25305,6 +25412,7 @@ bool llama_context::sched_release_stream(ggml_backend_dev_t dev) {
     }
     gf_res_prev_active = nullptr;
     sched_need_reserve = true;
+    clear_sched_last_used(sched.get());
 
     if (!ggml_backend_sched_reset_compute(sched.get())) {
         LLAMA_LOG_WARN("%s: [VISDYN] could not release compute buffers\n", __func__);
@@ -25990,6 +26098,16 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
 }
 
+void llama_set_embeddings_layer_inp_hc_mean(llama_context * ctx, bool value) {
+    if (ctx != nullptr) {
+        ctx->set_embeddings_layer_inp_hc_mean(value);
+    }
+}
+
+bool llama_get_embeddings_layer_inp_hc_mean(const llama_context * ctx) {
+    return ctx != nullptr ? ctx->get_embeddings_layer_inp_hc_mean() : false;
+}
+
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
 }
@@ -26624,6 +26742,14 @@ void llama_set_eval_callback(llama_context * ctx,
                              void * user_data) {
     if (ctx) {
         ctx->set_eval_callback(cb_eval, user_data);
+    }
+}
+
+void llama_set_pre_alloc_callback(llama_context * ctx,
+                                  llama_pre_alloc_callback cb_pre_alloc,
+                                  void * user_data) {
+    if (ctx) {
+        ctx->set_pre_alloc_callback(cb_pre_alloc, user_data);
     }
 }
 

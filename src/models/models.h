@@ -1599,6 +1599,11 @@ struct llama_model_dflash : public llama_model_base {
     // through input_layernorm, causal noise-block attention)
     bool decoder_laguna = false;
 
+    // optional target feature tap mode from GGUF metadata ("dflash.tap_mode"),
+    // e.g. "" / "default", "block_readout", or "hc_mean" (opt-in HyperConn residual mean)
+    std::string tap_mode;
+    bool tap_hc_mean() const { return tap_mode == "hc_mean"; }
+
     // per-aux-feature RMSNorm weights stacked to [n_embd, n_aux], applied
     // before concat + fc (Laguna drafters)
     ggml_tensor * aux_norm = nullptr;
@@ -3138,6 +3143,8 @@ struct llama_model_qwen4exp : public llama_model_base {
         graph(const llm_graph_params & params);
 
         LLAMA_API static ggml_tensor * build_qsa_gather_bytes(ggml_context * ctx, ggml_tensor * cache, ggml_tensor * ids);
+        LLAMA_API static ggml_tensor * build_hc_mean(ggml_context * ctx, ggml_tensor * x);
+        LLAMA_API static bool resolve_tap_hc_mean(bool cparams_hc_mean, const char * env_tap_mode);
 
     protected:
         // the helpers alone, graph_mtp builds its own body
@@ -3175,6 +3182,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * block_out,
                     ggml_tensor * inject,
                             int   il);
+
+        ggml_tensor * build_hc_mean(ggml_tensor * x) const;
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,

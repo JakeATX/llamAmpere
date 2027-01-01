@@ -1888,5 +1888,6 @@ bool ggml_cuda_mul_mat_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * fir
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 
 bool ggml_cuda_mmq_has_config(enum ggml_type type, int64_t nrows_x, int cc, size_t smpbo);
+enum ggml_prec ggml_cuda_mmq_get_prec_src1(enum ggml_type type, enum ggml_prec prec_requested, int cc);
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);

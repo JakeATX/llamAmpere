@@ -2,6 +2,7 @@
 // Kill switch: GGML_CPU_AIF25_V3_AVX2=0 forces exact FP32 rotated-basis scalar reference (default 1 when AVX2 enabled).
 
 #include "aif25v3-avx2.h"
+#include "numa-tp.h"
 #include "ggml-aif25v3.h"
 
 #include <algorithm>
@@ -471,30 +472,35 @@ void ggml_cpu_aif25v3_mul_mat(const struct ggml_compute_params * params, struct 
         float  * xs_all = nullptr;
         aif25v3_prep_all_q8(params, dst, &xq_all, &xd_all, &xs_all);
 
+        ggml_numa_tp_slab_part parts[GGML_NUMA_MAX_NODES];
+        const int n_parts = ggml_numa_tp_slab_parts(params, src0, ng, parts);
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
             const int64_t i03 = i13 / r3;
             for (int64_t i02 = 0; i02 < ne02; ++i02) {
-                const uint8_t * w_slice = (const uint8_t *) src0->data + i02 * nb02 + i03 * nb03;
                 const int64_t n_slice   = r2 * ne11;
-                for (int64_t g = params->ith; g < ng; g += params->nth) {
-                    const uint8_t * slab = w_slice + (size_t) g * sb;
-                    for (int64_t j0 = 0; j0 < n_slice; j0 += 8) {
-                        const int nt = (int) ((n_slice - j0 < 8) ? (n_slice - j0) : 8);
-                        const int8_t * xqs[8];
-                        const float  * xds[8];
-                        const float  * xss[8];
-                        float        * os[8];
-                        for (int t = 0; t < nt; ++t) {
-                            const int64_t j   = j0 + t;
-                            const int64_t i11 = j % ne11;
-                            const int64_t i12 = i02 * r2 + (j / ne11);
-                            const int64_t xi  = i11 + (i12 + i13 * ne12) * ne11;
-                            xqs[t] = xq_all + (size_t) xi * (size_t) K;
-                            xds[t] = xd_all + (size_t) xi * (size_t) nch;
-                            xss[t] = xs_all + (size_t) xi * (size_t) nch;
-                            os[t]  = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3) + g * AIF25_V3_SLAB_ROWS;
+                for (int ip = 0; ip < n_parts; ++ip) {
+                    const ggml_numa_tp_slab_part & p = parts[ip];
+                    const uint8_t * w_slice = (const uint8_t *) p.data + i02 * p.nb2 + i03 * p.nb3;
+                    for (int64_t g = p.begin; g < p.end; g += p.step) {
+                        const uint8_t * slab = w_slice + (size_t) (g - p.origin) * sb;
+                        for (int64_t j0 = 0; j0 < n_slice; j0 += 8) {
+                            const int nt = (int) ((n_slice - j0 < 8) ? (n_slice - j0) : 8);
+                            const int8_t * xqs[8];
+                            const float  * xds[8];
+                            const float  * xss[8];
+                            float        * os[8];
+                            for (int t = 0; t < nt; ++t) {
+                                const int64_t j   = j0 + t;
+                                const int64_t i11 = j % ne11;
+                                const int64_t i12 = i02 * r2 + (j / ne11);
+                                const int64_t xi  = i11 + (i12 + i13 * ne12) * ne11;
+                                xqs[t] = xq_all + (size_t) xi * (size_t) K;
+                                xds[t] = xd_all + (size_t) xi * (size_t) nch;
+                                xss[t] = xs_all + (size_t) xi * (size_t) nch;
+                                os[t]  = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3) + g * AIF25_V3_SLAB_ROWS;
+                            }
+                            avx2_slab_dot_q8_batch(src0->type, slab, K, nt, xqs, xds, xss, os);
                         }
-                        avx2_slab_dot_q8_batch(src0->type, slab, K, nt, xqs, xds, xss, os);
                     }
                 }
             }
@@ -508,21 +514,36 @@ void ggml_cpu_aif25v3_mul_mat(const struct ggml_compute_params * params, struct 
     (void) sb;
     const float * rot = aif25v3_prep_all_f32(params, dst);
     const int64_t total_jobs = ng * ne11 * ne12 * ne13;
-    for (int64_t job = params->ith; job < total_jobs; job += params->nth) {
-        int64_t tmp = job;
-        const int64_t g   = tmp % ng;   tmp /= ng;
+    auto compute = [&](const ggml_numa_tp_slab_part & p, int64_t g, int64_t col) {
+        int64_t tmp = col;
         const int64_t i11 = tmp % ne11; tmp /= ne11;
         const int64_t i12 = tmp % ne12; tmp /= ne12;
         const int64_t i13 = tmp;
 
         const int64_t i02 = i12 / r2;
         const int64_t i03 = i13 / r3;
-        const void * w_slice = (const char *) src0->data + i02 * nb02 + i03 * nb03;
+        const void * w_slice = p.data + i02 * p.nb2 + i03 * p.nb3;
         const int64_t x_idx  = i11 + (i12 + i13 * ne12) * ne11;
         float * y_out = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3) + g * AIF25_V3_SLAB_ROWS;
         const bool ok = ggml_aif25_v3_vec_dot_slab_f32_scalar(
-            src0->type, w_slice, K, g, rot + (size_t) x_idx * (size_t) K, y_out);
+            src0->type, w_slice, K, g - p.origin, rot + (size_t) x_idx * (size_t) K, y_out);
         GGML_ASSERT(ok);
+    };
+    if (params->use_ref || !ggml_numa_tp_lookup(src0)) {
+        const ggml_numa_tp_slab_part all = { (const char *) src0->data, src0->nb[2], src0->nb[3], 0, 0, ng, 1 };
+        for (int64_t job = params->ith; job < total_jobs; job += params->nth) {
+            compute(all, job % ng, job / ng);
+        }
+        return;
+    }
+    ggml_numa_tp_slab_part parts[GGML_NUMA_MAX_NODES];
+    const int n_parts = ggml_numa_tp_slab_parts(params, src0, ng, parts);
+    for (int ip = 0; ip < n_parts; ++ip) {
+        for (int64_t g = parts[ip].begin; g < parts[ip].end; g += parts[ip].step) {
+            for (int64_t col = 0; col < total_jobs / ng; ++col) {
+                compute(parts[ip], g, col);
+            }
+        }
     }
 }
 
@@ -572,6 +593,8 @@ void ggml_cpu_aif25v3_mul_mat_id(const struct ggml_compute_params * params, stru
         float  * xs_all = nullptr;
         aif25v3_prep_all_q8(params, dst, &xq_all, &xd_all, &xs_all);
 
+        ggml_numa_tp_slab_part parts[GGML_NUMA_MAX_NODES];
+        const int n_parts = ggml_numa_tp_slab_parts(params, src0, ng, parts);
         for (int64_t e = 0; e < n_exp; ++e) {
             bool used = false;
             for (int64_t t = 0; t < n_tok && !used; ++t) {
@@ -582,32 +605,35 @@ void ggml_cpu_aif25v3_mul_mat_id(const struct ggml_compute_params * params, stru
             if (!used) {
                 continue;
             }
-            const uint8_t * we = (const uint8_t *) src0->data + (size_t) e * src0->nb[2];
-            for (int64_t g = params->ith; g < ng; g += params->nth) {
-                const uint8_t * slab = we + (size_t) g * sb;
-                const int8_t * xqs[8];
-                const float  * xds[8];
-                const float  * xss[8];
-                float        * os[8];
-                int nt = 0;
-                for (int64_t t = 0; t < n_tok; ++t) {
-                    for (int64_t s = 0; s < n_ids; ++s) {
-                        if (id_of(s, t) != e) {
-                            continue;
-                        }
-                        const int64_t xidx = (s % ne11) + t * ne11;
-                        xqs[nt] = xq_all + (size_t) xidx * (size_t) K;
-                        xds[nt] = xd_all + (size_t) xidx * (size_t) nch;
-                        xss[nt] = xs_all + (size_t) xidx * (size_t) nch;
-                        os[nt]  = (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + g * AIF25_V3_SLAB_ROWS;
-                        if (++nt == 8) {
-                            avx2_slab_dot_q8_batch(src0->type, slab, K, nt, xqs, xds, xss, os);
-                            nt = 0;
+            for (int ip = 0; ip < n_parts; ++ip) {
+                const ggml_numa_tp_slab_part & p = parts[ip];
+                const uint8_t * we = (const uint8_t *) p.data + (size_t) e * p.nb2;
+                for (int64_t g = p.begin; g < p.end; g += p.step) {
+                    const uint8_t * slab = we + (size_t) (g - p.origin) * sb;
+                    const int8_t * xqs[8];
+                    const float  * xds[8];
+                    const float  * xss[8];
+                    float        * os[8];
+                    int nt = 0;
+                    for (int64_t t = 0; t < n_tok; ++t) {
+                        for (int64_t s = 0; s < n_ids; ++s) {
+                            if (id_of(s, t) != e) {
+                                continue;
+                            }
+                            const int64_t xidx = (s % ne11) + t * ne11;
+                            xqs[nt] = xq_all + (size_t) xidx * (size_t) K;
+                            xds[nt] = xd_all + (size_t) xidx * (size_t) nch;
+                            xss[nt] = xs_all + (size_t) xidx * (size_t) nch;
+                            os[nt]  = (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + g * AIF25_V3_SLAB_ROWS;
+                            if (++nt == 8) {
+                                avx2_slab_dot_q8_batch(src0->type, slab, K, nt, xqs, xds, xss, os);
+                                nt = 0;
+                            }
                         }
                     }
-                }
-                if (nt > 0) {
-                    avx2_slab_dot_q8_batch(src0->type, slab, K, nt, xqs, xds, xss, os);
+                    if (nt > 0) {
+                        avx2_slab_dot_q8_batch(src0->type, slab, K, nt, xqs, xds, xss, os);
+                    }
                 }
             }
         }
@@ -620,9 +646,8 @@ void ggml_cpu_aif25v3_mul_mat_id(const struct ggml_compute_params * params, stru
     (void) sb;
     const float * rot = aif25v3_prep_all_f32(params, dst);
     const int64_t total_jobs = ng * n_ids * n_tok;
-    for (int64_t job = params->ith; job < total_jobs; job += params->nth) {
-        int64_t tmp = job;
-        const int64_t g = tmp % ng;    tmp /= ng;
+    auto compute = [&](const ggml_numa_tp_slab_part & p, int64_t g, int64_t col) {
+        int64_t tmp = col;
         const int64_t s = tmp % n_ids; tmp /= n_ids;
         const int64_t t = tmp;
 
@@ -630,13 +655,29 @@ void ggml_cpu_aif25v3_mul_mat_id(const struct ggml_compute_params * params, stru
         float * y_out = (float *) ((char *) dst->data + s * dst->nb[1] + t * dst->nb[2]) + g * AIF25_V3_SLAB_ROWS;
         if (e < 0 || e >= n_exp) {
             std::memset(y_out, 0, AIF25_V3_SLAB_ROWS * sizeof(float));
-            continue;
+            return;
         }
-        const void * we    = (const char *) src0->data + (size_t) e * src0->nb[2];
+        const void * we    = p.data + (size_t) e * p.nb2;
         const int64_t xidx = (s % ne11) + t * ne11;
         const bool ok = ggml_aif25_v3_vec_dot_slab_f32_scalar(
-            src0->type, we, K, g, rot + (size_t) xidx * (size_t) K, y_out);
+            src0->type, we, K, g - p.origin, rot + (size_t) xidx * (size_t) K, y_out);
         GGML_ASSERT(ok);
+    };
+    if (params->use_ref || !ggml_numa_tp_lookup(src0)) {
+        const ggml_numa_tp_slab_part all = { (const char *) src0->data, src0->nb[2], src0->nb[3], 0, 0, ng, 1 };
+        for (int64_t job = params->ith; job < total_jobs; job += params->nth) {
+            compute(all, job % ng, job / ng);
+        }
+        return;
+    }
+    ggml_numa_tp_slab_part parts[GGML_NUMA_MAX_NODES];
+    const int n_parts = ggml_numa_tp_slab_parts(params, src0, ng, parts);
+    for (int ip = 0; ip < n_parts; ++ip) {
+        for (int64_t g = parts[ip].begin; g < parts[ip].end; g += parts[ip].step) {
+            for (int64_t col = 0; col < total_jobs / ng; ++col) {
+                compute(parts[ip], g, col);
+            }
+        }
     }
 }
 

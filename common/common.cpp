@@ -1087,6 +1087,94 @@ bool common_host_memory(uint64_t & total, uint64_t & available) {
     return total > 0;
 }
 
+int32_t common_default_min_free_vram_mib() {
+#ifdef _WIN32
+    return 512;
+#else
+    return 256;
+#endif
+}
+
+int32_t common_resolve_min_free_vram_mib(int32_t cli_mib, const char * env_val, bool * out_explicit) {
+    if (out_explicit != nullptr) {
+        *out_explicit = false;
+    }
+    constexpr uint64_t k_mib = 1024ull * 1024ull;
+    const uint64_t max_mib = std::min<uint64_t>(
+            (uint64_t) INT32_MAX,
+            (uint64_t) (SIZE_MAX / k_mib));
+    if (cli_mib == 0) {
+        if (out_explicit != nullptr) {
+            *out_explicit = true;
+        }
+        return 0;
+    }
+    if (cli_mib > 0) {
+        if ((uint64_t) cli_mib > max_mib) {
+            throw std::invalid_argument("min_free_vram_mib exceeds the supported size");
+        }
+        if (out_explicit != nullptr) {
+            *out_explicit = true;
+        }
+        return cli_mib;
+    }
+    if (env_val == nullptr || *env_val == '\0') {
+        return common_default_min_free_vram_mib();
+    }
+    std::string s(env_val);
+    const size_t first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) {
+        return common_default_min_free_vram_mib();
+    }
+    const size_t last = s.find_last_not_of(" \t\r\n");
+    s = s.substr(first, last - first + 1);
+    if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos) {
+        throw std::invalid_argument(
+                string_format("invalid min-free-vram-mib '%s': expected a non-negative integer number of MiB (0 disables)", s.c_str()));
+    }
+    unsigned long long parsed = 0;
+    try {
+        size_t pos = 0;
+        parsed = std::stoull(s, &pos, 10);
+        if (pos != s.size()) {
+            throw std::invalid_argument("trailing characters");
+        }
+    } catch (const std::exception &) {
+        throw std::invalid_argument(
+                string_format("invalid min-free-vram-mib '%s': value out of range", s.c_str()));
+    }
+    if (parsed > max_mib) {
+        throw std::invalid_argument(
+                string_format("min-free-vram-mib %llu exceeds the supported maximum (%llu MiB)",
+                        parsed, (unsigned long long) max_mib));
+    }
+    if (out_explicit != nullptr) {
+        *out_explicit = true;
+    }
+    return (int32_t) parsed;
+}
+
+common_vram_headroom_result common_eval_vram_headroom(
+        uint64_t free_bytes,
+        uint64_t total_bytes,
+        int32_t  floor_mib,
+        bool     defaults_legacy,
+        bool     strict_refuse) {
+    common_vram_headroom_result r;
+    r.floor_mib   = floor_mib;
+    r.free_bytes  = free_bytes;
+    r.total_bytes = total_bytes;
+    if (floor_mib <= 0 || total_bytes == 0) {
+        return r;
+    }
+    const uint64_t floor_bytes = (uint64_t) floor_mib * 1024ull * 1024ull;
+    if (free_bytes < floor_bytes) {
+        r.below_floor = true;
+        r.refuse      = strict_refuse && !defaults_legacy;
+    }
+    return r;
+}
+
 int32_t common_prompt_cache_ram_auto_mib(uint64_t total, uint64_t available, std::string & why) {
     static const struct { uint32_t gb; int32_t mib; } tiers[] = {
         { 128, 20480 }, { 96, 16384 }, { 64, 12288 }, { 32, 8192 }, { 16, 4096 },
@@ -1693,7 +1781,7 @@ bool common_ub_auto_vram_qualifies(
 
 // collect active GPUs respecting params.devices and LLAMA_SPLIT_MODE_NONE;
 // sets *has_rpc_out = true when any active device comes from the RPC backend.
-static std::vector<ggml_backend_dev_t> common_active_gpu_devs(const common_params & params, bool * has_rpc_out = nullptr) {
+std::vector<ggml_backend_dev_t> common_active_gpu_devs(const common_params & params, bool * has_rpc_out) {
     std::vector<ggml_backend_dev_t> gpus;
     bool has_rpc = false;
     auto push = [&](ggml_backend_dev_t dev) {

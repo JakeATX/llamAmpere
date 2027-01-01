@@ -80,6 +80,22 @@ bool llama_moe_ram_tier_is_expert_name(const char * name) {
             return true;
         }
     }
+    // [N-BUCKET] .ffn_{gate,up,down,gate_up}_exps_b[0-7].weight
+    static const char * nb_prefixes[] = {
+        ".ffn_gate_exps_b",
+        ".ffn_up_exps_b",
+        ".ffn_down_exps_b",
+        ".ffn_gate_up_exps_b",
+    };
+    for (const char * pfx : nb_prefixes) {
+        const size_t plen = strlen(pfx);
+        if (length >= plen + 8 &&
+                strncmp(name + length - (plen + 8), pfx, plen) == 0 &&
+                name[length - 8] >= '0' && name[length - 8] <= '7' &&
+                strcmp(name + length - 7, ".weight") == 0) {
+            return true;
+        }
+    }
     return false;
 }
 

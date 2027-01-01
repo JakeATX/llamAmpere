@@ -46,6 +46,9 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `TURBO_LAYER_ADAPTIVE`      | `0`     | Layer-adaptive KV precision; `7` = Boundary V (edge layers q8_0, middle turbo) |
 | `TURBO_AUTO_ASYMMETRIC`     | `1`     | Auto-select asymmetric K/V types for large-GQA models |
 | `GGML_TQ_NATIVE`            | unset    | `1` opts out of load-time TQ->q8_0 conversion, uses fused native TQ kernels (saves ~1.7x VRAM on decode-heavy workloads) |
+| `GGML_NUMA_TP`              | unset    | `0` disables `--numa tp` (NUMA tensor parallelism of CPU weights) even when the flag is passed; nothing turns it on by default |
+| `GGML_NUMA_TP_MIN_BYTES`    | `1048576` | smallest CPU weight that `--numa tp` splits into node-local shards |
+| `GGML_NUMA_TP_TEST_NODES`   | unset    | testing: `--numa tp` splits the usable CPUs over this many simulated nodes (max 8) |
 | `GGML_CUDA_FUSE_CHAIN`      | unset    | `0` disables the elementwise chain fusion (SILU/GELU/ADD/MUL/SCALE/CLAMP runs into one kernel, `ggml_cuda_fuse_elem_chain`) |
 | `GGML_CUDA_TOPK_BITMAP_COMPACT` | `1`  | `0` disables the single-kernel bitmap builder for Top-K sparse attention index lists (used under `GGML_CUDA_TOPK_HIST_DIRECT=1`, n_kv <= 131072) and falls back to the sort/merge kernels |
 | `GGML_CUDA_Q8CACHE`         | unset    | `0` disables the per-graph shared-quantize cache in mmvq (gate and up projections reuse one q8_1 copy of the activation) |
@@ -69,6 +72,9 @@ Any combination of `f16`/`q8_0`/`turbo2`/`turbo3`/`turbo4` for K and V is suppor
 | `GGML_CUDA_AI8H_SK_MINU`    | `3` (muse-glimmer row: `2`) | smallest number of 128-K units per split under SK_WIDE |
 | `GGML_CUDA_AI8H_ACT_SHARE`  | `1`     | AI8H readers of one activation (attn_k + attn_v) share one rot-quant output; bit-exact; `0` disables |
 | `GGML_CUDA_AI8H_KV_FUSE`    | `0` (muse-glimmer row: see arch-defaults) | `1`/`2` run consecutive AI8H matmuls that share one activation at N=2..8 (attn_k + attn_v, 32x16 tiles) as one segmented launch with each member's own split-K slices; `1` adds one reduce launch for all members, `2` reduces in the kernel (last CTA per tile); same sum order, bit-exact; `0` disables |
+| `GGML_CUDA_HIGHPREC_HEAD_ACT` | `1` (legacy: `0`) | residual-corrected 2-pass INT8 activations (~16-bit effective precision) on dense AI8H/AI65NL output heads (`output.weight`, `output.weight.*`, `shared_head_head`, `draft_vocab_prefix_head`, including `view_src` views; tied/tiered/HILO heads keep their own paths); `0` or `LLAMA_DEFAULTS=legacy` restores plain INT8 |
+| `GGML_CUDA_HIGHPREC_HEAD_MAX_N` | `16` | maximum output-head batch width `N` eligible for default-on `GGML_CUDA_HIGHPREC_HEAD_ACT=1` (wider bulk all-logits batches `N > 16` fall back to plain INT8 to avoid prefill/bulk overhead; `0` = uncapped) |
+| `GGML_CUDA_HIGHPREC_DENSE_ACT` | `0` | opt-in residual-corrected 2-pass INT8 activations on non-head dense AI8H/AI65NL projections (routed MoE `MUL_MAT_ID` and <=5-bit formats stay untouched on plain INT8); `1` enables |
 | `GGML_CUDA_AIT5V_IGEMM`     | auto    | AIT5V_U2_512 prefill (N >= `_IGEMM_MIN_N`) decodes weights strip by strip into IMMA fragments, then runs a pure u8 x s8 IMMA GEMM; auto = on with >= 20 GiB VRAM, `1` forces on, `0` (or `LLAMA_DEFAULTS=legacy`) keeps the single-pass prefill kernel; bit-exact |
 | `GGML_CUDA_AIT5V_IGEMM_MIN_N` | `512` | smallest N that takes the AIT5V IGEMM path (minimum 17) |
 | `GGML_CUDA_AIT5V_IGEMM_STRIP_MB` | `48` | scratch cap in MiB for one decoded AIT5V weight strip |

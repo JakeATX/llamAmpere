@@ -39,6 +39,14 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_key(LLM_KV_DFLASH_TAP_MODE,         tap_mode,                        false);
+    if (!tap_mode.empty()) {
+        if (tap_mode != "default" && tap_mode != "block_readout" && tap_mode != "hc_mean") {
+            LLAMA_LOG_WARN("%s: unrecognized DFlash tap_mode '%s' (keeping default target taps)\n", __func__, tap_mode.c_str());
+        } else {
+            LLAMA_LOG_INFO("%s: DFlash tap_mode = %s\n", __func__, tap_mode.c_str());
+        }
+    }
     const bool has_lilicorr = ml.get_key(LLM_KV_LILICORR_HIDDEN_SIZE, hparams.lilicorr_hidden_size, false);
     ml.get_key(LLM_KV_LILICORR_CANDIDATE_TOPK, hparams.lilicorr_candidate_topk, has_lilicorr);
     ml.get_key(LLM_KV_LILICORR_NUM_HEADS,      hparams.lilicorr_num_heads,      has_lilicorr);
@@ -657,7 +665,23 @@ static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_
         inp.embd_rows = ggml_new_tensor_1d(g.ctx0, GGML_TYPE_I32, g.n_tokens);
         ggml_set_input(inp.embd_rows);
 
-        return ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+        ggml_tensor * rows = ggml_get_rows(g.ctx0, g.layer_inp_src, inp.embd_rows);
+
+        // Gather on the device owning the target buffer so only the selected rows cross devices.
+        if (g.layer_inp_src->buffer != nullptr) {
+            ggml_backend_dev_t dev_src = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(g.layer_inp_src->buffer));
+            if (dev_src != nullptr) {
+                for (int i = 0; i < ggml_backend_sched_get_n_backends(g.sched); ++i) {
+                    ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, i);
+                    if (ggml_backend_get_device(backend) == dev_src) {
+                        ggml_backend_sched_set_tensor_backend(g.sched, rows, backend);
+                        break;
+                    }
+                }
+            }
+        }
+
+        return rows;
     }
 
     inp.embd = ggml_new_tensor_2d(g.ctx0, GGML_TYPE_F32, n_embd_inp, g.n_tokens);

@@ -1,5 +1,10 @@
+#include "amp_cal_engine.h"
+#include "amp_cal_format.h"
 #include "amp_dead_neuron.h"
+#include "amp_encode_provenance.h"
 #include "amp_kl_polish.h"
+#include "amp_portability.h"
+#include "amp_reuse_gguf.h"
 #include "amp_yaqa.h"
 
 #include <chrono>
@@ -201,6 +206,104 @@ static void test_input_scale_suh() {
            max_rel, loss0, loss_cur, max_diff);
 }
 
+static void test_p3_degraded_cal_and_shard_identity() {
+    printf("--- Test P3: Degraded cal blocks release + encoder revision changes shard key ---\n");
+    // 1. Degraded calibration refuses without --allow-degraded-cal and blocks release even with it.
+    amp::AmpCalMetadata meta;
+    meta.degraded = true;
+    std::string derr;
+    CHECK(!amp::amp_check_degraded_cal(meta, "fake_34p5pct.ampcal", "calibration", /*allow_degraded=*/false, &derr),
+          "degraded cal must be rejected when allow_degraded=false");
+    CHECK(derr.find("DEGRADED") != std::string::npos, "degraded cal rejection message must explain DEGRADED flag");
+    CHECK(amp::amp_check_degraded_cal(meta, "fake_34p5pct.ampcal", "calibration", /*allow_degraded=*/true, &derr),
+          "degraded cal must be allowed only with explicit waiver flag");
+
+    amp::AmpEncodeProvenance prov;
+    prov.quality = "standard";
+    prov.yaqa = true;
+    prov.polish = amp::AMP_POLISH_STATE_APPLIED;
+    prov.draft = false;
+    prov.fallback_count = 0u;
+    prov.degraded_cal = false;
+    prov.unverified = false;
+    prov.allow_unweighted = false;
+    CHECK(amp::amp_provenance_release_ok(prov), "clean provenance should be release-eligible");
+    prov.degraded_cal = true;
+    std::string why;
+    CHECK(!amp::amp_provenance_release_ok(prov, &why), "degraded_cal=true must block release provenance");
+    CHECK(why.find("degraded") != std::string::npos, "release block reason must mention degraded");
+
+    // 2. Encoder version + aitvl revision change shard identity hash.
+    auto hash_id = [](const char * enc_ver, const char * aitvl_rev) -> std::string {
+        amp::Sha256 s;
+        s.update_str("amp-quant-shard-v7");
+        s.update_str(enc_ver);
+        s.update_str(aitvl_rev);
+        return amp::Sha256::to_hex(s.finish());
+    };
+    const std::string h_old = hash_id("enc-v1.3-v0964", "base-unversioned");
+    const std::string h_new = hash_id("enc-v1.5-v097", "base-unversioned");
+    const std::string h_rev = hash_id("enc-v1.5-v097", "aitvl-enc-rev-3-v097");
+    CHECK(h_old != h_new, "bumping AMP_QUANT_ENCODER_VERSION must change shard key");
+    CHECK(h_new != h_rev, "bumping aitvl_encoder_revision() must change shard key");
+
+    // 3. Explicit control delimiters preserve Python "\n\n\n" inside whole documents.
+    const std::string py_docs =
+        "def a():\n    return 1\n\n\ndef b():\n    return 2\n<|end_of_text|>\n"
+        "def c():\n    return 3\n\n\ndef d():\n    return 4\n<|end_of_text|>\n";
+    const auto sp = amp::amp_split_calib_text_docs_with_delims(py_docs, true);
+    CHECK(sp.size() == 2u && sp[0].text.find("\n\n\n") != std::string::npos && sp[0].trailing_control == "<|end_of_text|>",
+          "explicit <|end_of_text|> must preserve Python blank lines inside whole docs");
+
+    // 4. Autocal cache key bumped from v11 to v12 (differs from legacy v11 hash).
+    {
+        std::array<uint8_t, 32> msha{};
+        amp::AmpCalOptions co;
+        const std::string k_new = amp::amp_compute_cal_cache_hex(msha, co);
+        CHECK(!k_new.empty(), "amp_compute_cal_cache_hex must return non-empty hex");
+        // Verify legacy v11 string alone does not match (sanity check of bump)
+        amp::Sha256 ls; ls.update_str("amp-autocal-v11"); ls.update(msha.data(), 32);
+        CHECK(k_new != amp::Sha256::to_hex(ls.finish()), "autocal cache key must differ from legacy v11");
+    }
+
+    // 5. Bidirectional fold_sha256, cal_sha256, fallback_count, and KV-type safety in AmpReuseGgufReader.
+    {
+        const std::filesystem::path td = std::filesystem::temp_directory_path() / "test_v0965_p3_reuse";
+        std::error_code ec;
+        std::filesystem::remove_all(td, ec);
+        std::filesystem::create_directories(td, ec);
+        auto mk_donor = [&](const std::filesystem::path & p, const char * ssha, const char * fsha, const char * csha, uint32_t fb, bool bad_fb) {
+            gguf_context * g = gguf_init_empty();
+            gguf_set_val_str(g, amp::AMP_PROV_QUALITY, "standard");
+            gguf_set_val_u32(g, amp::AMP_PROV_YAQA, 1u);
+            gguf_set_val_u32(g, amp::AMP_PROV_POLISH, 0u);
+            gguf_set_val_u32(g, amp::AMP_PROV_DRAFT, 0u);
+            if (bad_fb) gguf_set_val_str(g, amp::AMP_PROV_FALLBACK_COUNT, "bad");
+            else        gguf_set_val_u32(g, amp::AMP_PROV_FALLBACK_COUNT, fb);
+            if (ssha) gguf_set_val_str(g, "amp.encode.source_model_sha256", ssha);
+            if (fsha) gguf_set_val_str(g, "amp.encode.fold_sha256", fsha);
+            if (csha) gguf_set_val_str(g, amp::AMP_PROV_CAL_SHA, csha);
+            CHECK(gguf_write_to_file(g, p.string().c_str(), false), "write test donor");
+            gguf_free(g);
+        };
+        amp::AmpReuseGgufReader rd;
+        std::string rerr;
+        mk_donor(td / "folded.gguf", "s1", "fold_A", "c1", 0u, false);
+        CHECK(!rd.open((td / "folded.gguf").string(), false, &rerr, "s1", false, "c1", "none"), "folded donor refused under --no-fold");
+        mk_donor(td / "unfolded.gguf", "s1", "none", "c1", 0u, false);
+        CHECK(!rd.open((td / "unfolded.gguf").string(), false, &rerr, "s1", false, "c1", "fold_B"), "unfolded donor refused under active fold");
+        mk_donor(td / "badcal.gguf", "s1", "fold_A", "c_other", 0u, false);
+        CHECK(!rd.open((td / "badcal.gguf").string(), false, &rerr, "s1", false, "c1", "fold_A"), "cal mismatch refused");
+        mk_donor(td / "fb1.gguf", "s1", "fold_A", "c1", 1u, false);
+        CHECK(rd.open((td / "fb1.gguf").string(), false, &rerr, "s1", false, "c1", "fold_A") && rd.donor_fallback_count() == 1u, "hop1 fb=1 carried over");
+        mk_donor(td / "badkv.gguf", "s1", "fold_A", "c1", 0u, true);
+        CHECK(!rd.open((td / "badkv.gguf").string(), false, &rerr, "s1", false, "c1", "fold_A"), "non-u32 fallback_count refused");
+        std::filesystem::remove_all(td, ec);
+    }
+
+    printf("  [PASS] degraded cal blocks release + shard/autocal identity + splitter + bidirectional reuse checks\n");
+}
+
 #ifdef GGML_USE_CUDA
 static void cpu_ref_weighted_outer(
         const float * X, const float * w, int64_t T, int64_t D, double * acc) {
@@ -326,6 +429,7 @@ int main(int argc, char ** argv) {
     }
     test_dead_neuron_and_zero_hit();
     test_input_scale_suh();
+    test_p3_degraded_cal_and_shard_identity();
 #ifdef GGML_USE_CUDA
     if (!cpu_only) {
         test_gpu_fp64_acc_and_bench();

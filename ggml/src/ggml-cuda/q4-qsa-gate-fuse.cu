@@ -3,6 +3,7 @@
 // optional AI65 S128 activation prep directly into the FlashAttention combine/fixup epilogue.
 
 #include "q4-qsa-gate-fuse.cuh"
+#include "ai-highprec-act.cuh"
 #include "ai65-verify-fast.cuh"
 #include "ggml-inksj.h"
 #include "q4-s128-prep.cuh"
@@ -129,7 +130,7 @@ bool ggml_cuda_q4_aop_has_ai65nl_consumer(const ggml_cgraph * cgraph, int start_
             continue;
         }
         if (n->op == GGML_OP_MUL_MAT && n->src[0] != nullptr && n->src[1] != nullptr &&
-                n->src[0]->type == GGML_TYPE_AI65NL) {
+                n->src[0]->type == GGML_TYPE_AI65NL && !ggml_cuda_highprec_act_handles(n->src[0])) {
             const ggml_tensor * s1 = n->src[1];
             if (s1 == gate) {
                 return true;

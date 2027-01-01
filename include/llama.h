@@ -1042,6 +1042,15 @@ extern "C" {
             ggml_backend_sched_eval_callback cb_eval,
             void * user_data);
 
+    // Optional hook invoked immediately before ggml_backend_sched_alloc_graph(sched, gf).
+    // When unset (nullptr), inference and graph allocation are completely unaffected.
+    typedef void (*llama_pre_alloc_callback)(struct ggml_cgraph * gf, void * user_data);
+
+    LLAMA_API void llama_set_pre_alloc_callback(
+            struct llama_context * ctx,
+            llama_pre_alloc_callback cb_pre_alloc,
+            void * user_data);
+
     //
     // Memory
     //
@@ -1748,6 +1757,12 @@ extern "C" {
     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+
+    // Opt-in tap mode for HyperConn target architectures (e.g. qwen4exp): when enabled,
+    // layer_inp[il] taps the mean of the completed wide residual stream across HC streams
+    // before layer il's PLE instead of the pre-normed folded attention input. Default false.
+    LLAMA_API void llama_set_embeddings_layer_inp_hc_mean(struct llama_context * ctx, bool value);
+    LLAMA_API bool llama_get_embeddings_layer_inp_hc_mean(const struct llama_context * ctx);
 
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).

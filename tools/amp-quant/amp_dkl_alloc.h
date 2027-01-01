@@ -41,6 +41,7 @@ enum AmpDklLadderPreset : uint8_t {
     AMP_DKL_LADDER_FP16_STANDARD = 1, // AI8H -> AI65NL -> S4G64 (optional) -> AIF35_V3 -> AIF25_V3 (+ optional Q8_0/Q6_K/IQ3_*)
     AMP_DKL_LADDER_NANO_2WAY     = 2, // Experts: MXFP4 -> AIF25_V3; non-experts: BF16 -> Q8_0 -> AI8H -> AI65NL -> AIT4_U2_512
     AMP_DKL_LADDER_NANO_3WAY     = 3, // Experts: MXFP4 -> AIF35_V3 -> AIF25_V3; non-experts: BF16 -> Q8_0 -> AI8H -> AI65NL -> AIT4_U2_512
+    AMP_DKL_LADDER_QWEN4_VERNIER = 4, // Experts: AI65NL -> AIT5V -> AIT4V -> AIT35V2 -> AIT3V2 -> AIT25V2 -> AIT2V; non-experts: BF16 -> AI8H -> AI65NL -> AIT5V -> AIT4V
 };
 
 // One directed downgrade transition along a unit's descending format ladder.
@@ -88,6 +89,15 @@ struct AmpDklOptions {
     std::unordered_map<std::string, bool>        pinned_units; // force specific unit_ids pinned at their starting format
     std::unordered_map<std::string, std::string> start_state;  // optional resume state (unit_id -> current format) for iterative refresh
     std::unordered_map<std::string, std::string> baseline_fmt; // optional baseline (e.g. S4a/U2) for swap-diff summary
+    // Per-expert joint (up/gate, down) mixed-precision allocation & anti-starvation floor:
+    //   - Locks gate_proj == up_proj per expert while allowing down_proj independently +min..+max bpw higher.
+    //   - Hard minimum expert bit-rate floor per VRAM tier (or explicit format/bpw override) prevents starving rare/OOD experts.
+    bool        joint_expert_up_down     = false;
+    double      min_down_delta_bpw       = 0.0;   // min bpw(down) - bpw(gate_up) (default 0.0 => down >= gate_up)
+    double      max_down_delta_bpw       = 1.0;   // max bpw(down) - bpw(gate_up) (<=0: unlimited)
+    uint32_t    vram_tier_gib            = 0;     // >0: default hard min expert floor (10->ait2v, 12->ait25v2, 16->ait3v2, 24->ait35v2)
+    std::string min_expert_format;                // explicit min expert format (overrides vram_tier_gib default when set)
+    double      min_expert_bpw           = 0.0;   // explicit min nominal bpw floor (combined with format/tier floor via max)
     // Optional metadata recorded in M5PLAN 2 output when --emit-m5plan is requested
     std::string         ev_model;
     std::string         ev_cal;
@@ -164,6 +174,13 @@ bool amp_dkl_parse_ladder(const std::string & name, AmpDklLadderPreset & out);
 // Canonical lowercase format normalization + ggml_type lookup (handles short aliases like mx4, aif35, ai65).
 std::string amp_dkl_norm_format(const std::string & raw);
 bool amp_dkl_lookup_ggml_type(const std::string & fmt_name, ggml_type & out);
+
+// Nominal bit-rate lookup for consistent cross-format delta & anti-starvation floor checks
+// (e.g. ait2v=2.0, ait25v2=2.5, ait3v2=3.0, ait35v2=3.5, ait4v_u2_512=4.0, ait5v_u2_512=5.0, ai65nl=6.5, ai8h=8.0).
+bool amp_dkl_format_nominal_bpw(const std::string & fmt_name, double & out_bpw);
+
+// Default hard minimum expert format for a target VRAM tier in GiB (0 => unset, <=10 => ait2v, <=12 => ait25v2, <=16 => ait3v2, >16 => ait35v2).
+std::string amp_dkl_default_min_expert_format_for_vram_gib(uint32_t vram_gib);
 
 // Return canonical descending format ladders for supported AI+ presets.
 //   is_expert: true for routed MoE expert units, false for 2D non-expert units.
@@ -253,9 +270,12 @@ AmpDklSurrogateCal amp_dkl_calibrate_surrogate_from_mode_a(
 // Core greedy Degrade-One dKL/dBytes allocator.
 AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDklOptions & opts);
 
+struct AmpDklLayerBucketPlan;
+
 // Writers (atomic temp-file + rename via amp_portability.h).
 // When surr_cal is non-null, writes the additive "surrogate_calibration" diagnostics block to JSON.
-bool amp_dkl_write_json(const std::string & path, const AmpDklResult & res, const AmpDklOptions & opts, std::string * err = nullptr, const AmpDklSurrogateCal * surr_cal = nullptr);
+// When moe_buckets is non-null, writes the additive "moe_buckets" per-layer bucket + perm block to JSON.
+bool amp_dkl_write_json(const std::string & path, const AmpDklResult & res, const AmpDklOptions & opts, std::string * err = nullptr, const AmpDklSurrogateCal * surr_cal = nullptr, const std::vector<AmpDklLayerBucketPlan> * moe_buckets = nullptr);
 bool amp_dkl_write_tsv(const std::string & path, const AmpDklResult & res, std::string * err = nullptr);
 
 // Emit a llama-amp-quantize --plan-file compatible "<tensor_name> <ggml_type>" table for 2D non-expert units
@@ -266,5 +286,142 @@ bool amp_dkl_write_plan_file(const std::string & path, const AmpDklResult & res,
 // Emit an M5PLAN file when trunk expert pair units ("exp:<layer>:<expert>") use at most 2 distinct tiers
 // recognized by amp_m5_find_tier(). Fails loudly on 3-tier plans or per-matrix ("up"/"down") splits.
 bool amp_dkl_write_m5plan(const std::string & path, const AmpDklResult & res, const AmpDklOptions & opts, std::string * err = nullptr);
+
+// Per-layer N-bucket packing for static fixed-stride mixed-precision MoE dispatch (llama-moe-bucket.h, up to 8 buckets).
+// Each bucket shares an identical (format_gate_up, format_down) pair with gate_proj == up_proj and down_proj >= gate_proj.
+struct AmpDklBucketGroup {
+    std::string          format_gate_up;
+    std::string          format_down;
+    ggml_type            type_gate_up = GGML_TYPE_COUNT;
+    ggml_type            type_down    = GGML_TYPE_COUNT;
+    std::vector<int32_t> expert_ids;
+};
+
+struct AmpDklLayerBucketPlan {
+    int32_t                        layer_idx        = -1;
+    int64_t                        n_expert         = 0;
+    int                            n_buckets        = 0; // 1 = uniform (no split needed), 2..8 = N-bucket split
+    uint64_t                       bytes_before     = 0; // exact layer expert bytes before packing/merging
+    uint64_t                       bytes_after      = 0; // exact layer expert bytes after packing/merging
+    int64_t                        delta_bytes      = 0; // signed bytes_after - bytes_before
+    uint64_t                       n_merged_groups  = 0;
+    uint64_t                       n_merged_experts = 0;
+    std::vector<AmpDklBucketGroup> buckets;              // sorted descending by (bpw_gu + bpw_dn, bpw_dn)
+    std::vector<uint16_t>          perm;                 // size n_expert when n_buckets >= 2 (3-bit bucket + 13-bit slot)
+};
+
+struct AmpDklPackOptions {
+    bool     enforce_budget   = true;  // if true and target_bytes > 0, never exceed target_bytes_cap
+    uint64_t target_bytes_cap = 0;     // 0 => default to res.target_bytes when enforce_budget is true
+    bool     allow_custom     = false; // allow symbolic formats without ggml_type
+};
+
+// Group per-expert allocation results into at most max_buckets (2..8) buckets per MoE layer.
+// Validates gate == up on every expert, preserves pinned experts, enforces budget cap when requested,
+// reports exact bytes_before/bytes_after/delta_bytes, and emits a verified bijective N-bucket permutation table.
+bool amp_dkl_pack_moe_buckets(
+        const AmpDklResult & res,
+        int max_buckets,
+        std::vector<AmpDklLayerBucketPlan> & out_layers,
+        std::string * err = nullptr,
+        const AmpDklPackOptions * pack_opts = nullptr);
+
+// Apply packed N-bucket formats back onto an AmpDklResult (updating unit formats/bytes,
+// total_bytes, slack_bytes, met_target, per_format_counts, and per_format_bytes) so JSON/TSV
+// outputs match the exact packed <=8-bucket runtime plan.
+bool amp_dkl_apply_moe_buckets(
+        AmpDklResult & res,
+        const std::vector<AmpDklLayerBucketPlan> & layers,
+        std::string * err = nullptr);
+
+// ---- Corrected per-expert cost formula & non-circular layer-band guard ----
+//
+// For expert e in (layer l, role r) and format f:
+//   cost(l, r, e, f) = 0.5 * raw_trace[l, r] * s[e] * ||W_e||_F^2 * d[f]
+//   s[e] = (hits_eff[e] * Tr(A_e) * Tr(H_e)) / mean_over_experts_in_(l, r)(hits_eff * Tr(A) * Tr(H))
+//
+// Both Tr(A_e) and Tr(H_e) are per-hit averages; NO cross-layer Tr(H) factor, NO per-role median
+// normalization, and NO unmeasured down_boost multiplier.
+struct AmpDklExpertRoleInput {
+    int32_t             layer_idx      = -1;
+    std::string         role;                 // "up" or "down"
+    double              raw_trace      = 0.0; // <= 0 => missing (for "up", falls back to 1.0 up/down ratio with warning)
+    double              fallback_rt    = 0.0; // paired role's raw_trace (e.g. down raw_trace for missing up)
+    std::vector<double> hits;                 // routing hit counts per expert (size E)
+    std::vector<double> tr_a;                 // per-hit average output-gradient trace Tr(A_e) (size E; empty => all 1.0)
+    std::vector<double> tr_h;                 // per-hit average input Hessian trace Tr(H_e) (size E)
+    std::vector<double> frob_norm_sq;         // ||W_e||_F^2 per expert (size E; empty => flat 1.0)
+    // Optional Draw-1 flip-aware risk term: adds lambda_90 * raw_flip_trace * s_flip[e] linearly to raw_trace * s[e].
+    // Default lambda_90 == 0.0 leaves weights bit-identical to KL-only allocation.
+    double              raw_flip_trace           = 0.0;
+    double              lambda_90                = 0.0;
+    std::vector<double> tr_flip;                 // EB ratio-shrunk per-expert margin trace [E] (includes ||x||^2; empty => all 1.0)
+    bool                has_mode_a_flip_spearman = false;
+    double              mode_a_flip_spearman     = 1.0; // If measured and < 0.6, auto-zeros lambda_90 on this layer
+};
+
+struct AmpDklExpertRoleCost {
+    bool                ok                  = false;
+    bool                used_up_rt_fallback = false;
+    uint64_t            n_zero_hit_floored  = 0;
+    uint64_t            n_tr_a_imputed      = 0;
+    uint64_t            n_tr_h_imputed      = 0;
+    uint64_t            n_tr_flip_imputed   = 0;
+    double              effective_raw_trace = 0.0;
+    double              effective_lambda_90 = 0.0;
+    bool                flip_zeroed_by_rho  = false;
+    std::vector<double> s;                  // normalized within-(l, r) KL shares (mean == 1.0)
+    std::vector<double> s_flip;             // normalized within-(l, r) flip shares (mean == 1.0 when active)
+    std::vector<double> weights;            // w[e] = 0.5 * (eff_rt * s[e] + eff_lam * raw_flip_trace * s_flip[e]) * ||W_e||_F^2
+    std::string         warning;
+    std::string         error_msg;
+};
+
+AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInput & in);
+
+// Per-layer Mode-A Q_flip vs Mode-B flip-score Spearman rank correlation safety gate:
+// sets effective lambda_90 = 0.0 on any layer where Spearman rho < rho_threshold (default 0.6) or rank is degenerate.
+// When a single layer has fewer than min_pairs matched tensors (e.g. 6-7 trunk matrices/layer), automatically pools
+// matched pairs across its local `band_size`-layer depth band (default 4 layers) so dense & MoE trunk layers verify cleanly.
+struct AmpDklFlipGuardResult {
+    bool                      ok              = false;
+    double                    rho_threshold   = 0.6;
+    std::map<int32_t, double> layer_spearman;    // layer_idx -> Spearman rho (NaN if undefined)
+    std::map<int32_t, double> layer_lambda_eff;  // layer_idx -> base_lambda_90 if rho >= threshold, else 0.0
+    std::map<int32_t, bool>   layer_band_pooled; // layer_idx -> true when pooled across a local depth band
+    uint64_t                  n_layers_zeroed = 0;
+    std::vector<std::string>  warnings;
+    std::string               error_msg;
+};
+
+AmpDklFlipGuardResult amp_dkl_gate_flip_lambda_by_mode_a(
+        const std::vector<AmpDklEdge> & mode_a_qflip_edges,
+        const std::vector<AmpDklEdge> & mode_b_flip_edges,
+        double base_lambda_90,
+        double rho_threshold = 0.6,
+        const std::map<std::string, double> & domain_weights = {},
+        size_t min_pairs = 8,
+        int32_t band_size = 4);
+
+struct AmpDklLayerBandGuard {
+    bool        ok              = false;
+    bool        inverted        = false;
+    bool        passed          = false;
+    double      band_a_mean_bpw = 0.0; // default L12..L20
+    double      band_b_mean_bpw = 0.0; // default L32..L37
+    double      diff_bpw        = 0.0; // band_a - band_b
+    std::string message;
+};
+
+// Non-circular layer-inversion guard: fails if mean bpw in [band_a_lo, band_a_hi] < [band_b_lo, band_b_hi]
+// unless a non-empty override_reason is provided.
+AmpDklLayerBandGuard amp_dkl_check_layer_band_guard(
+        const AmpDklResult & res,
+        const std::unordered_map<std::string, double> & bpw_by_format,
+        int32_t band_a_lo = 12,
+        int32_t band_a_hi = 20,
+        int32_t band_b_lo = 32,
+        int32_t band_b_hi = 37,
+        const std::string & override_reason = "");
 
 } // namespace amp

@@ -4226,12 +4226,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "- distribute: spread execution evenly over all nodes\n"
         "- isolate: only spawn threads on CPUs on the node that execution started on\n"
         "- numactl: use the CPU map provided by numactl\n"
+        "- tp: tensor parallelism, split large CPU weights into node-local shards that are computed by the threads of their node (uses extra RAM, disables weight repacking)\n"
         "if run without this previously, it is recommended to drop the system page cache before using this\n"
         "see https://github.com/ggml-org/llama.cpp/issues/1437",
         [](common_params & params, const std::string & value) {
             /**/ if (value == "distribute" || value == "") { params.numa = GGML_NUMA_STRATEGY_DISTRIBUTE; }
             else if (value == "isolate") { params.numa = GGML_NUMA_STRATEGY_ISOLATE; }
             else if (value == "numactl") { params.numa = GGML_NUMA_STRATEGY_NUMACTL; }
+            else if (value == "tp") { params.numa = GGML_NUMA_STRATEGY_TP; }
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_NUMA"));
@@ -4917,6 +4919,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fit_params_min_ctx = value;
         }
     ).set_env("LLAMA_ARG_FIT_CTX"));
+    add_opt(common_arg(
+        { "--min-free-vram-mib" }, "MiB",
+        string_format("minimum free dedicated VRAM headroom in MiB after model, KV, and drafter load to prevent shared-memory spillover "
+            "(default: %d MiB warning on this platform; explicit value or LLAMA_MIN_FREE_VRAM_MIB enforces refusal unless LLAMA_DEFAULTS=legacy; 0 disables)",
+            common_default_min_free_vram_mib()),
+        [](common_params & params, const std::string & value) {
+            bool is_explicit = false;
+            const int32_t mib = common_resolve_min_free_vram_mib(-1, value.c_str(), &is_explicit);
+            if (!is_explicit) {
+                throw std::invalid_argument("invalid --min-free-vram-mib value: expected a non-negative integer number of MiB (0 disables)");
+            }
+            params.min_free_vram_mib = mib;
+        }
+    ));
     add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),

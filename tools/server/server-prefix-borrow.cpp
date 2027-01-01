@@ -45,6 +45,16 @@ size_t server_prefix_borrow_part_len(size_t donor_tokens, size_t lcp, size_t pro
     return n > have && n - have >= min_gain ? n : 0;
 }
 
+bool server_prefix_borrow_has_swa_cells(int32_t pos_min, int32_t pos_next, int32_t n_swa) {
+    if (n_swa <= 0) {
+        return true;
+    }
+    if (pos_min < 0 || pos_next <= 0) {
+        return false;
+    }
+    return pos_min == 0 || (int64_t) pos_min < (int64_t) pos_next - (int64_t) n_swa + 2;
+}
+
 bool server_prefix_borrow_route_away(size_t slot_tokens, size_t lcp, size_t min_gain) {
     if (min_gain < 1) {
         min_gain = 1;

@@ -5,6 +5,7 @@
 #include "llama-moe-arena.h"
 #include "llama-moe-host-pin-plan.h"
 #include "llama-moe-ram-tier.h"
+#include "llama-numa-tp.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -63,10 +64,11 @@ bool ink_host_is_cuda_host(const ggml_tensor * t) {
 std::vector<ggml_tensor *> ink_host_layer_experts_impl(const llama_layer & layer) {
     std::vector<ggml_tensor *> res;
     if (layer.has_moe_bucket_split()) {
-        for (ggml_tensor * t : { layer.ffn_gate_up_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_up_exps_hot, layer.ffn_down_exps_hot,
-                                 layer.ffn_gate_up_exps_cold, layer.ffn_gate_exps_cold, layer.ffn_up_exps_cold, layer.ffn_down_exps_cold }) {
-            if (t != nullptr) {
-                res.push_back(t);
+        for (int b = 0; b < layer.bucket_count(); ++b) {
+            for (ggml_tensor * t : { layer.bucket_gate_up(b), layer.bucket_gate(b), layer.bucket_up(b), layer.bucket_down(b) }) {
+                if (t != nullptr) {
+                    res.push_back(t);
+                }
             }
         }
         return res;
@@ -564,6 +566,9 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
         const double need  = (file_backed ? (double) bytes : 0.0) + headroom;
         if (!why && pinhost == llama_pinhost_mode::automatic && avail < need) {
             why = "not enough free RAM";
+        }
+        if (!why && llama_numa_tp() != nullptr) {
+            why = "--numa tp keeps its own expert copies";
         }
         LLAMA_LOG_WARN("%s: [PINHOST] %s%s%s: %.2f GiB of host experts (%s), free RAM %.1f GiB, need %.1f GiB "
                 "(%.1f GiB headroom); LLAMA_PINHOST=0 turns it off\n", __func__, why ? "off (" : "on", why ? why : "",

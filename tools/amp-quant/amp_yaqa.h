@@ -133,17 +133,42 @@ struct AmpBackwardHooks {
     std::function<bool(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * d_x, const float * d_grad_out, int64_t tokens, int64_t heads, int64_t K)> on_norm_rows_gpu;
 
-    // Optional hook receiving pre-accumulated exact row-scale gradient for lm_head (output.weight):
+    // Optional hook receiving pre-accumulated exact row-scale gradient for dense layers (e.g. lm_head or S3 GPU rowdot):
     // g_scale[r] = sum_t g_y[t, r] * y_raw[t, r]. Zero extra weight copies, zero extra GEMMs.
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * g_scale, int64_t M, int64_t K)> on_row_scale_grad;
+
+    // Optional hook receiving pre-accumulated exact row-scale gradient for an active MoE expert (S3 GPU rowdot):
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       int32_t expert_idx, const float * g_scale, int64_t M, int64_t K)> on_moe_row_scale_grad;
+
+    // Optional hook receiving pre-accumulated input-side log-scale gradient [K] (S3 GPU rowdot):
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * g_in_scale, int64_t K)> on_input_scale_grad_vec;
+
+    // Optional predicate returning true if a layer uses per-segment scales (keeps segmented layers on legacy path).
+    std::function<bool(const std::string & wname, const ggml_tensor * w_tensor)> is_segmented_scale_fn;
+
+    // When true and on_row_scale_grad (or on_moe_row_scale_grad) is set, prefer the GPU FP64 rowdot hook
+    // directly over materializing [T, M] on host for on_linear / on_moe_linear.
+    bool prefer_row_scale_grad = false;
 
     // Optional hook for input-side log-scale (suh) gradient on dense linear MUL_MAT layers:
     // dL/d(delta_in[c]) = sum_t x[t, c] * g_x[t, c], where g_x = g_out @ W is already computed by backward.
     // Strictly null-guarded so disabled runs have zero overhead.
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * X, const float * G_in, int64_t T, int64_t M, int64_t K)> on_input_scale_grad;
+
+    // Optional hook fired at the start of each draw in run_sequence_backward_draws (strictly null-guarded).
+    std::function<void(int32_t draw_idx)> on_draw_begin;
+
+    // Optional hook fired immediately before on_moe_linear with the exact sequence token index [0..T-1]
+    // for each of the `ns` active routed slices (strictly null-guarded; zero overhead when unset).
+    std::function<void(const int32_t * tok_ids, int64_t ns)> on_moe_slot_tokens;
 };
+
+// Maximum elementwise post-processing ops supported in the fused GPU lm_head backward kernel.
+static constexpr int AMP_MAX_LOGIT_POST_OPS = 8;
 
 // Elementwise op between the lm_head MUL_MAT and the returned logits (logit scale, tanh softcap).
 struct AmpLogitPostOp {
@@ -152,8 +177,17 @@ struct AmpLogitPostOp {
     float bias    = 0.0f;
 };
 
-// g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order), using only the final logits.
-void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n);
+// Recognizes canonical logit scale + tanh softcap chains:
+//   [scale(s), scale(1/c), tanh, scale(c)] -> true (s_out=s, c_out=c)  (Muse Glimmer/Spark, Grok, DFlash)
+//   [scale(1/c), tanh, scale(c)]           -> true (s_out=1, c_out=c)  (Gemma3, Mistral Large 4)
+// Forward: y = c * tanh(s * u / c). Backward: dL/du = s * (1 - (y / c)^2) * dL/dy.
+bool amp_match_logit_softcap_chain(const std::vector<AmpLogitPostOp> & ops, double & s_out, double & c_out);
+
+// g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order).
+// When `raw_u` is non-null, computes the exact forward derivative from raw pre-post-chain logits `u`
+// (avoiding catastrophic precision loss from atanh(y/c) near tanh saturation).
+void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n,
+                                   const float * raw_u = nullptr);
 
 // Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
 // `amp_tape_attach_context`), seeding final logit gradients via `logit_grad_fn(t, logits, n_vocab, g_z_out)`.
@@ -240,6 +274,13 @@ public:
     static bool unfused_callback(struct ggml_tensor * t, bool ask, void * user_data);
     // Enable fixed graph boundaries, LayerNorm and left padding in the polishing context.
     void set_polish_mode(bool enable);
+    // S12: pre-allocation hook flagging S5-live nodes as outputs so ggml_gallocr preserves their memory (copy-free tape).
+    static void pre_alloc_callback(struct ggml_cgraph * gf, void * user_data);
+    // S12: AMP_POLISH_COPY_FREE_TAPE=0 disables copy-free tape (default ON when GPU tape is active).
+    static bool copy_free_tape_env_enabled();
+    void set_copy_free_tape(bool enable);
+    void detach_copy_free(llama_context * lctx);
+    bool last_seq_used_copy_free() const;
 
     // Run forward pass + exact backward sweep calling `hooks`.
     // Optional `prefix_toks` (length `n_prefix`) are prefilled without recording to populate long-context KV/SSM state
@@ -252,6 +293,21 @@ public:
             const AmpBackwardHooks & hooks,
             std::string * err_out = nullptr,
             const llama_token * prefix_toks = nullptr,
+            int32_t n_prefix = 0);
+
+    // S12: run ONE batched forward + exact backward pass over `n_seqs` equal-(n_tok, n_prefix) sequences.
+    // Token indices passed to `logit_grad_fn(t_flat, logits, n_vocab, gz)` are in [0, n_seqs * n_tok),
+    // ordered sequence-major (`seq_idx = t_flat / n_tok`, `tok_in_seq = t_flat % n_tok`).
+    // Returns mean loss per token across all `n_seqs * n_tok` tokens (or < 0 on error).
+    double run_batch_backward(
+            llama_context * lctx,
+            const llama_token * const * toks_ptrs,
+            int32_t n_tok,
+            int32_t n_seqs,
+            const AmpLogitGradFn & logit_grad_fn,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out = nullptr,
+            const llama_token * const * prefix_ptrs = nullptr,
             int32_t n_prefix = 0);
 
     // Run ONE forward capture followed by `n_draws` independent single-draw backward passes sharing the tape.
@@ -283,6 +339,17 @@ public:
 private:
     struct Impl;
     Impl * impl_ = nullptr;
+    double run_batch_backward_impl(
+            llama_context * lctx,
+            const llama_token * const * toks_ptrs,
+            int32_t n_tok_per_seq,
+            int32_t n_seqs,
+            int32_t n_draws,
+            const AmpMultiLogitGradFn & logit_grad_fn,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out,
+            const llama_token * const * prefix_ptrs,
+            int32_t n_prefix);
 };
 
 // =================================================================================================
@@ -297,11 +364,14 @@ struct AmpYaqaFactor {
     bool               a_is_diag            = false; // True when diagonal A (2D M > max_yaqa_m OR 3D MoE [E, M])
     bool               a_is_moe_diag        = false; // True when A_triu_f32 stores [E, M] per-expert diag(H_out)
     bool               a_is_moe_shared_full = false; // True when A_triu_f32 stores shared full triu(A_shared [M,M]) (v5 mode 3)
-    double             raw_trace     = 0.0;   // Unnormalized expected per-parameter Fisher trace tr(F_W)/(E*M*K) (0 if legacy v1/v2)
-    std::vector<float> A_triu_f32;          // M*(M+1)/2 upper-tri, M diag, or E*M MoE diag (unit mean)
-    std::vector<float> B_triu_f32;          // K*(K+1)/2 upper-tri (empty if using .ampcal B)
-    std::vector<float> expert_trace_f32;    // [E] empirical-Bayes conditional per-hit Fisher trace (mean=1.0 across hits; v3 MoE)
-    std::vector<float> expert_freq_f32;     // [E] normalized routing hit frequency pi_e (v3 MoE)
+    double             raw_trace        = 0.0; // Unnormalized expected per-parameter KL Fisher trace tr(F_W)/(E*M*K) (0 if legacy v1/v2)
+    double             raw_flip_trace   = 0.0; // Unnormalized expected per-parameter flip-margin trace tr(M_flip,W)/(E*M*K) (0 if v1..v5)
+    double             mean_w2          = 0.0; // Mean squared weight entry mean(W^2) for Mode-B whole-tensor Q_flip scaling (0 if v1..v5)
+    std::vector<float> A_triu_f32;             // M*(M+1)/2 upper-tri, M diag, or E*M MoE diag (unit mean)
+    std::vector<float> B_triu_f32;             // K*(K+1)/2 upper-tri (empty if using .ampcal B)
+    std::vector<float> expert_trace_f32;       // [E] empirical-Bayes conditional per-hit KL Fisher trace (mean=1.0 across hits; v3 MoE)
+    std::vector<float> expert_freq_f32;        // [E] normalized routing hit frequency pi_e (v3 MoE)
+    std::vector<float> expert_margin_trace_f32;// [E] empirical-Bayes ratio-shrunk per-expert margin trace (hit-weighted mean=1.0; v6 MoE)
     double             rel_change_a = 0.0;
     double             rel_change_b = 0.0;
 };
@@ -387,13 +457,21 @@ struct AmpYaqaOptions {
     bool          auto_resume     = true;  // Resume from <out_path>.yaqackpt + <out_path>.part when config hash matches
     std::string   ckpt_path;               // Optional explicit checkpoint path (default: <out_path>.yaqackpt)
     int32_t       ckpt_every_min  = 0;     // 0 = checkpoint after every completed slice (recommended, <1 ms overhead)
+    // Flip-aware calibration (default OFF): splits backward draws into draw 0..D-2 = KL and draw D-1 = gated top-K rival margin draw.
+    bool          flip_aware_cal       = false;
+    bool          flip_aware_force_off = false; // True when CLI explicitly passed --no-flip-aware-cal (overrides AMP_CAL_FLIP_AWARE)
+    bool          flip_sigma_cli_set   = false; // True when CLI explicitly passed --flip-cal-sigma (overrides AMP_CAL_FLIP_SIGMA)
+    bool          flip_nu_cli_set      = false; // True when CLI explicitly passed --flip-cal-nu (overrides AMP_CAL_FLIP_NU)
+    AmpMarginGate margin_gate;                  // Stage-0 fitted defaults (sigma0=0.65, nu=3.5, p_lo=0.80, p_hi=0.90, top_k=8)
 };
 
 struct AmpYaqaCkptTocEntry {
     std::string             name;
     int64_t                 M = 0, K = 0, E = 1;
-    uint8_t                 a_is_diag = 0;
-    double                  raw_trace = 0.0;
+    uint8_t                 a_is_diag      = 0;
+    double                  raw_trace      = 0.0;
+    double                  raw_flip_trace = 0.0;
+    double                  mean_w2        = 0.0;
     uint64_t                off = 0, size = 0;
     std::array<uint8_t, 32> sha{};
 };
@@ -479,9 +557,84 @@ struct AmpYaqaSummary {
     double      max_top1_share  = 0.0; // largest single-token share of a tensor's weighted Fisher trace
     double      max_rel_change  = 0.0;
     double      elapsed_sec     = 0.0;
+    // Flip-aware margin stream diagnostics (populated only when flip_aware_cal is active):
+    uint64_t    n_flip_capped         = 0;
+    double      flip_removed_frac     = 0.0; // Max per-tensor fraction of raw flip trace removed by leverage winsorizer
+    double      flip_min_n_eff        = 0.0; // Min per-tensor Kish effective token count of margin stream
+    double      flip_max_top1_share   = 0.0; // Largest single-token share of margin trace
+    double      flip_gate_mass_lt90   = 0.0; // Share of logit-space gate mass at p1 < 0.90
+    double      flip_gate_mass_90_99  = 0.0; // Share of logit-space gate mass in [0.90, 0.99)
+    double      flip_gate_mass_99_999 = 0.0; // Share of logit-space gate mass in [0.99, 0.999)
+    double      flip_gate_mass_gt999  = 0.0; // Share of logit-space gate mass at p1 >= 0.999
     std::string error_msg;
     std::vector<AmpFisherTraceEntry> trace_entries; // populated in trace_only mode (and whenever raw_trace is measured)
 };
+
+// Dedicated leverage winsorizer for the flip-aware margin stream (never use the 16x median energy cap on sparse-gated margin draws!).
+// Caps per-token Jacobian leverage rho_t = ||g_t||^2 / (2 * sum_v a_v) at cap_mult * gate-weighted median(rho)
+// computed strictly over tokens with a nonzero margin gate (2 * sum_v a_v > 0).
+struct AmpMarginLeverageCap {
+    double   cap_mult      = 16.0;
+    size_t   tok_window    = 2048;
+    size_t   tok_min_hist  = 64;
+    std::vector<std::pair<double, double>> rho_ring; // (capped rho, gate_w = 2*sum(a)) for nonzero-gate tokens ONLY
+    size_t   ring_pos      = 0;
+    uint64_t n_capped      = 0;
+    double   max_ratio     = 1.0;
+    double   raw_trace_sum = 0.0;
+    double   cap_trace_sum = 0.0;
+    double   h_sum         = 0.0;
+    double   h_sq_sum      = 0.0;
+    double   h_max         = 0.0;
+
+    double n_eff() const { return h_sq_sum > 0.0 ? (h_sum * h_sum) / h_sq_sum : 0.0; }
+    double top1_share() const { return h_sum > 0.0 ? h_max / h_sum : 0.0; }
+    double removed_frac() const { return raw_trace_sum > 0.0 ? std::max(0.0, 1.0 - cap_trace_sum / raw_trace_sum) : 0.0; }
+};
+
+// Computes multiplicative energy scales scale_out[t] in (0, 1] for G [N, M] using leverage rho_t = ||g_t||^2 / two_a[t]
+// on tokens with two_a[t] > 0, and optional causal fallback two_a (e.g. max future 2*sum(a)) on upstream tokens with two_a[t] == 0.
+uint64_t amp_yaqa_winsorize_margin_leverage(
+        AmpMarginLeverageCap & cap,
+        const float * G,
+        int64_t N,
+        int64_t M,
+        const double * two_a,
+        const double * fallback_two_a,
+        float * scale_out,
+        uint64_t * n_capped_out = nullptr,
+        double * max_ratio_out = nullptr);
+
+// Confidence-gated top-K rival margin Rademacher gradient draw:
+//   s_flip[v] = -sqrt(a_v * scale) * r'_v  (for top-K rivals v)
+//   s_flip[1] = +sum_v sqrt(a_v * scale) * r'_v
+// with union cap sum_v a_v <= 2 * a_2, so E[s_flip] = 0 and E[s_flip s_flip^T] = sum_v (a_v * scale) (e_1 - e_v)(e_1 - e_v)^T.
+// Returns effective gate sum (sum_v a_v * scale >= 0), or < 0 on invalid/non-finite input.
+double amp_yaqa_sample_margin_grad(
+        const float * logits,
+        int32_t n_vocab,
+        const AmpMarginGate & gate,
+        uint64_t rng_seed,
+        float * gz_out,
+        double * out_gate_sum = nullptr,
+        float * out_p1 = nullptr);
+
+// Empirical-Bayes ratio shrinkage for per-expert margin traces:
+//   shrunk_flip[e] = (n_e * flip_e + k * ratio_layer * kl_e) / (n_e + k)
+// where flip_e and kl_e are per-hit (||g||^2 * ||x||^2) traces and ratio_layer is the layer-wide flip/KL trace ratio.
+// Outputs dimensionless expert_margin_trace_out[E] normalized to hit-weighted mean 1.0.
+void amp_yaqa_finalize_moe_flip_traces(
+        int64_t E,
+        const std::vector<double> & expert_flip_gx_acc,
+        const std::vector<double> & expert_kl_gx_acc,
+        const std::vector<uint64_t> & expert_flip_hits,
+        const std::vector<uint64_t> & expert_kl_hits,
+        double prior_weight,
+        int32_t n_kl_draws,
+        std::vector<float> & expert_margin_trace_out);
+
+// Resolve effective flip-aware calibration flag and gate parameters (combining opts with AMP_CAL_FLIP_* env overrides).
+void amp_yaqa_effective_flip_cfg(const AmpYaqaOptions & opts, bool & flip_on_out, AmpMarginGate & gate_out);
 
 // Per-tensor microbatch gradient-energy spike cap (default 25x running median after 4 warmup samples).
 // Computes e_tok = ||G||_F^2 / T; if e_tok > cap_mult * median, rescales G by sqrt(cap_mult * median / e_tok).
@@ -649,7 +802,21 @@ static constexpr uint32_t AMPYAQ_VERSION_V1 = 1u;
 static constexpr uint32_t AMPYAQ_VERSION_V2 = 2u; // v2 adds int64_t E + a_is_diag mode 2 ([E, M] MoE diag H_out)
 static constexpr uint32_t AMPYAQ_VERSION_V3 = 3u; // v3 adds TOC raw_trace + MoE [E] expert_trace & [E] expert_freq
 static constexpr uint32_t AMPYAQ_VERSION_V4 = 4u; // v4 appends combined external PLE SHA-256 + byte size to TOC
-static constexpr uint32_t AMPYAQ_VERSION    = 5u; // v5 adds a_is_diag mode 3 (MoE shared full triu(A_shared [M,M]) + [E] trace/freq)
+static constexpr uint32_t AMPYAQ_VERSION_V5 = 5u; // v5 adds a_is_diag mode 3 (MoE shared full triu(A_shared [M,M]) + [E] trace/freq)
+static constexpr uint32_t AMPYAQ_VERSION_V6 = 6u; // v6 adds TOC raw_flip_trace, MoE [E] expert_margin_trace_f32, and MarginGate trailer
+static constexpr uint32_t AMPYAQ_VERSION    = AMPYAQ_VERSION_V6;
+
+// Atomic standalone writer for .ampyaqa v5/v6 files (write_v6=false emits exact v5 layout; write_v6=true emits v6).
+bool amp_yaqa_write_factors_file(
+        const std::string & out_path,
+        uint64_t model_file_size,
+        const std::array<uint8_t, 32> & model_sha256,
+        uint64_t ple_file_size,
+        const std::array<uint8_t, 32> & ple_sha256,
+        const std::vector<AmpYaqaFactor> & factors,
+        bool write_v6,
+        const AmpMarginGate * gate_opt = nullptr,
+        std::string * err = nullptr);
 
 class AmpYaqaReader {
 public:
@@ -665,6 +832,8 @@ public:
     uint64_t model_file_size() const { return model_file_size_; }
     uint64_t ple_file_size() const { return ple_file_size_; }
     uint32_t version() const { return version_; }
+    bool has_flip_aware() const { return has_flip_aware_; }
+    const AmpMarginGate & margin_gate() const { return margin_gate_; }
     bool has_tensor(const std::string & name) const;
     bool tensor_has_full_a(const std::string & name) const;
     bool tensor_has_diag_a(const std::string & name) const;
@@ -673,23 +842,29 @@ public:
     bool tensor_has_b(const std::string & name) const;
     int64_t tensor_n_experts(const std::string & name) const;
     double tensor_raw_trace(const std::string & name) const;
+    double tensor_raw_flip_trace(const std::string & name) const;
+    double tensor_mean_w2(const std::string & name) const;
     std::vector<std::string> tensor_names() const;
     bool load_factor(const std::string & name, AmpYaqaFactor & out, std::string * err = nullptr) const;
 
 private:
     struct TocEntry {
         std::string             name;
-        int64_t                 M         = 0;
-        int64_t                 K         = 0;
-        int64_t                 E         = 1;
-        uint8_t                 a_is_diag = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M], 3=3D MoE shared full [M,M]+meta
-        bool                    has_b     = false;
-        double                  raw_trace = 0.0;
-        uint64_t                file_off  = 0;
-        uint64_t                byte_size = 0;
+        int64_t                 M              = 0;
+        int64_t                 K              = 0;
+        int64_t                 E              = 1;
+        uint8_t                 a_is_diag      = 0; // 0=full [M,M], 1=2D diag [M], 2=3D MoE diag [E,M], 3=3D MoE shared full [M,M]+meta
+        bool                    has_b          = false;
+        double                  raw_trace      = 0.0;
+        double                  raw_flip_trace = 0.0;
+        double                  mean_w2        = 0.0;
+        uint64_t                file_off       = 0;
+        uint64_t                byte_size      = 0;
         std::array<uint8_t, 32> sha256{};
     };
     uint32_t                                 version_         = 0;
+    bool                                     has_flip_aware_  = false;
+    AmpMarginGate                            margin_gate_;
     std::string                              path_;
     uint64_t                                 file_size_       = 0;
     uint64_t                                 model_file_size_ = 0;
@@ -787,6 +962,16 @@ bool amp_yaqa_cuda_direct_mul_mat_bwd(
         int64_t T, int64_t M, int64_t K,
         float * g_in_host);           // [T, K] row-major
 
+// Device-pointer version: d_g_out [T, M] and d_g_in [T, K] stay 100% resident on GPU (zero H2D/D2H bounce).
+// `stream_ptr` is an optional cudaStream_t (nullptr = default stream).
+bool amp_yaqa_cuda_direct_mul_mat_bwd_dev(
+        int ggml_type_id,
+        const void * dev_w_ptr,
+        const float * d_g_out,
+        int64_t T, int64_t M, int64_t K,
+        float * d_g_in,
+        void * stream_ptr = nullptr);
+
 // Direct on-GPU dequant (Q8_0/F16/BF16/F32 and all AmpInt+ v3 formats) + cublasSgemm backward for active
 // 3D MoE experts packed contiguously by expert (supports both VRAM-resident and host-resident expert stacks).
 bool amp_yaqa_cuda_direct_mul_mat_id_bwd(
@@ -800,7 +985,22 @@ bool amp_yaqa_cuda_direct_mul_mat_id_bwd(
         const float * g_ex_all_host,  // [exp_offsets[n_active], M]
         float * gin_ex_all_host);     // [exp_offsets[n_active], K]
 
-// Fused on-GPU tail-lumped KL / smooth EAR logit gradient + lm_head backward (standard & v3 types, VRAM or host).
+// Device-pointer version for MoE experts: d_g_ex_all [total_ns, M] and d_gin_ex_all [total_ns, K] stay on GPU.
+bool amp_yaqa_cuda_direct_mul_mat_id_bwd_dev(
+        int ggml_type_id,
+        const void * dev_w_ptr,
+        int64_t M, int64_t K, int64_t E,
+        size_t expert_byte_stride,
+        const int32_t * active_exps,
+        const int64_t * exp_offsets,
+        int64_t n_active,
+        const float * d_g_ex_all,
+        float * d_gin_ex_all,
+        void * stream_ptr = nullptr);
+
+// Fused on-GPU tail-lumped KL / smooth EAR logit gradient + optional post_chain (logit scale + tanh softcap) + lm_head backward.
+// Optional raw_u_dev_ptr / raw_u_host_ptr supply exact pre-post-chain logits u [T, u_stride] so post_chain backward
+// never loses precision via atanh(y/c) near saturation.
 bool amp_yaqa_cuda_logit_grad_and_lm_head(
         const float * const * logit_ptrs_host,
         const AmpReverseTape::CudaLogitTargets & targets,
@@ -809,7 +1009,24 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         int64_t K_embd,
         float * G_embd_host,          // [T, K_embd] row-major
         double * loss_sum_out,
-        float * g_scale_out_host = nullptr); // Optional [V]: accumulates sum_t tw[t] * g_logit[t,r] * logit[t,r]
+        float * g_scale_out_host = nullptr, // Optional [V]: accumulates sum_t tw[t] * g_u[t,r] * u[t,r]
+        const std::vector<AmpLogitPostOp> * post_chain = nullptr,
+        bool * scale_grad_valid_out = nullptr,
+        const float * raw_u_dev_ptr = nullptr,
+        const float * raw_u_host_ptr = nullptr,
+        int64_t raw_u_stride = 0);
+
+// Standalone GPU logit post-chain backward (for direct GPU vs CPU parity testing).
+bool amp_yaqa_cuda_logit_post_chain_backward(
+        const std::vector<AmpLogitPostOp> & ops,
+        const float * logits_host,
+        float * g_host,
+        int64_t n_tok,
+        int64_t n_vocab,
+        float * g_scale_out_host = nullptr,
+        bool * scale_grad_valid_out = nullptr,
+        const float * raw_u_host = nullptr,
+        int64_t raw_u_stride = 0);
 
 // A supplied mask defines visibility in physical KV order. Without one, use causal visibility through pos_off + qi.
 // Keys and values before pos_off are constant. For wrapped caches pass 0 and gather writable slots via SET_ROWS.

@@ -282,32 +282,35 @@ static replay_result run_replay(const replay_cfg & rc, const sched_ev * sched, s
     std::vector<slot_t> slots(W->n_slots);
 
     // the load() pick: the slot's own prompt is the base; a RAM or disk entry wins when it keeps more of its own prompt and more
-    // of the new one (f_keep >= 0.25), strictly better on both; the disk entry is then read (and touched when the tier is LRU)
+    // of the new one (f_keep >= 0.25) under server_prompt_cache_is_better_match; the disk entry is then read (and touched when the tier is LRU)
     auto lookup = [&](int user, int turn, llama_tokens & slot_tokens, bool & from_disk, bool & from_ram) {
         const llama_tokens & tokens_new = ss[user].prompt[turn];
         const size_t lcp_slot = lcp(slot_tokens, tokens_new);
         float f_keep_best = slot_tokens.empty() ? -1.0f : float(lcp_slot) / slot_tokens.size();
         float f_sim_best  = float(lcp_slot) / tokens_new.size();
+        const size_t init_lcp  = lcp_slot;
+        const float  init_keep = f_keep_best;
+        size_t best_lcp = lcp_slot;
         from_disk = from_ram = false;
         auto ram_best = cache.states.end();
         for (auto it = cache.states.begin(); it != cache.states.end(); ++it) {
             const llama_tokens toks = it->prompt.tokens.get_text_tokens();
             const size_t l = lcp(toks, tokens_new);
-            const float fk = float(l) / toks.size(), fs = float(l) / tokens_new.size();
-            if (fk >= 0.25f && f_keep_best < fk && f_sim_best < fs) {
-                f_keep_best = fk; f_sim_best = fs; ram_best = it;
+            const float fk = float(l) / toks.size();
+            if (server_prompt_cache_is_better_match(l, fk, best_lcp, f_keep_best, init_keep, init_lcp)) {
+                f_keep_best = fk; best_lcp = l; f_sim_best = float(l) / tokens_new.size(); ram_best = it;
             }
         }
         if (cache.disk_async) {
-            cache.disk_async->settle_for(tokens_new, f_keep_best, f_sim_best, 0, nullptr);
+            cache.disk_async->settle_for(tokens_new, f_keep_best, f_sim_best, 0, nullptr, (int64_t) best_lcp, init_keep, (int64_t) init_lcp);
         }
         auto disk_best = cache.disk.entries.end();
         for (auto it = cache.disk.entries.begin(); it != cache.disk.entries.end(); ++it) {
             if (!it->match) { continue; }
             const size_t l = lcp(it->tokens, tokens_new);
-            const float fk = float(l) / it->tokens.size(), fs = float(l) / tokens_new.size();
-            if (fk >= 0.25f && f_keep_best < fk && f_sim_best < fs) {
-                f_keep_best = fk; f_sim_best = fs; disk_best = it; ram_best = cache.states.end();
+            const float fk = float(l) / it->tokens.size();
+            if (server_prompt_cache_is_better_match(l, fk, best_lcp, f_keep_best, init_keep, init_lcp)) {
+                f_keep_best = fk; best_lcp = l; f_sim_best = float(l) / tokens_new.size(); disk_best = it; ram_best = cache.states.end();
             }
         }
         size_t cached = lcp_slot;

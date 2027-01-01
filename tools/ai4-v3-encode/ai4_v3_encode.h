@@ -176,6 +176,9 @@ bool      ai4_v3_is_aitk_type(ggml_type type);
 // are mathematically scale-invariant to positive row_w[r] > 0; they benefit from full two-sided U_O row plans
 // (including v5 MoE shared full A) and use row_w only for dead-row masking.
 bool      ai4_v3_supports_row_w(ggml_type type);
+// Single source of truth: true when the format's encoder implements bounded dead-column nullspace error sinking.
+// Vernier entry points fail closed when opts.sink_cap > 0 on an unsupported type (dead_col_mask alone is valid for live_only_ridge).
+bool      ai4_v3_format_supports_sink(enum ggml_type type);
 inline bool ai4_v3_row_w_is_scale_coupled(ggml_type type) {
     return ai4_v3_supports_row_w(type);
 }

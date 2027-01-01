@@ -90,7 +90,8 @@ void ggml_cuda_aitvl_mul_mat_f32_ex(
         case GGML_TYPE_AIT3V2:  ggml_cuda_ait3v2_mul_mat_f32_ex (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, cache_key, stream); break;
         case GGML_TYPE_AIT35V2: ggml_cuda_ait35v2_mul_mat_f32_ex(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, cache_key, stream); break;
         case GGML_TYPE_AIT25V2: ggml_cuda_ait25v2_mul_mat_f32_ex(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, cache_key, stream); break;
-        case GGML_TYPE_AIT1V:   ggml_cuda_ait1v_mul_mat_f32_ex  (W, X, Y, M, N, K, ldy, scratch, scratch_bytes, cache_key, stream); break;
+        case GGML_TYPE_AIT1V_T2B: ggml_cuda_ait1v_t2b_mul_mat_f32_ex(W, X, Y, M, N, K, ldy, scratch, scratch_bytes, cache_key, stream); break;
+        case GGML_TYPE_AIT1V:     GGML_ABORT("legacy AIT1V (type 144) layout is incompatible with v0.9.6.5+ TRI-2B; re-encode this file as AIT1V_T2B (type 145)");
         default: GGML_ABORT("unsupported AITVL type");
     }
 }
@@ -141,9 +142,11 @@ void ggml_cuda_aitvl_mul_mat_id_f32_ex(
         case GGML_TYPE_AIT25V2:
             ggml_cuda_ait25v2_mul_mat_id_f32_ex(W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, cache_key, stream);
             break;
-        case GGML_TYPE_AIT1V:
-            ggml_cuda_ait1v_mul_mat_id_f32_ex  (W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, cache_key, stream);
+        case GGML_TYPE_AIT1V_T2B:
+            ggml_cuda_ait1v_t2b_mul_mat_id_f32_ex(W, X, ids_raw, Y, M, K, n_expert, exp_bytes, ne11, n_tok, n_used, ids_nb0, ids_nb1, y_nb1_f, y_nb2_f, scratch, scratch_bytes, cache_key, stream);
             break;
+        case GGML_TYPE_AIT1V:
+            GGML_ABORT("legacy AIT1V (type 144) layout is incompatible with v0.9.6.5+ TRI-2B; re-encode this file as AIT1V_T2B (type 145)");
         default: GGML_ABORT("unsupported AITVL type");
     }
 }

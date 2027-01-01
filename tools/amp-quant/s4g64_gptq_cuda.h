@@ -12,7 +12,7 @@ struct s4g64_quant_opts {
     bool   intra_gptq           = true;   // intra-64 column Cholesky error compensation
     bool   use_nvfp4            = false;  // false: S4G64 (4.25 bpw), true: NVFP4 + scalar .scale
     bool   cpu_only             = false;
-    double damp                 = 0.01;   // relative trace damping (Opus §3.4: 0.01 * mean(diag))
+    double damp                 = 0.01;   // relative trace damping (0.01 * mean(diag))
     float  tensor_scale_override = 0.0f;  // >0 forces scalar tensor multiplier
 };
 

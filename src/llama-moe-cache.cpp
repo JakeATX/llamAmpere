@@ -9223,13 +9223,25 @@ bool llama_moe_cache::og_prefetch_shares_tail(int32_t il_a, int32_t il_b) const 
 }
 
 bool llama_moe_cache::needs_bucket_order(int32_t il) const {
-    if (il < 0 || (size_t) il >= pimpl->n_model_layers) {
+    if (il < 0 || pimpl->n_model_layers == 0 || (size_t) il >= pimpl->n_model_layers) {
         return false;
     }
-    const size_t cold = il + pimpl->n_model_layers;
-    const int32_t ig = pimpl->layers[il].ig;
-    return ig >= 0 && cold < pimpl->layers.size() && pimpl->layers[cold].ig == ig &&
-            (pimpl->groups[ig].lru.prior_keep > 0 || og_prefetch_active());
+    const size_t n_b = pimpl->layers.size() / pimpl->n_model_layers;
+    if (n_b < 2) {
+        return false;
+    }
+    for (size_t b0 = 0; b0 < n_b; ++b0) {
+        const int32_t ig = pimpl->layers[(size_t) il + b0 * pimpl->n_model_layers].ig;
+        if (ig < 0 || !(pimpl->groups[ig].lru.prior_keep > 0 || og_prefetch_active())) {
+            continue;
+        }
+        for (size_t b1 = b0 + 1; b1 < n_b; ++b1) {
+            if (pimpl->layers[(size_t) il + b1 * pimpl->n_model_layers].ig == ig) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool llama_moe_cache::og_prefetch_active() const {

@@ -816,6 +816,7 @@ struct common_params {
     bool    n_cpu_moe_set      = false; // numeric --n-cpu-moe, including 0 (which adds no overrides)
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
+    int32_t min_free_vram_mib  = -1;    // minimum free dedicated VRAM after load in MiB (-1 = platform default: 512 Windows / 256 Linux, 0 = disabled)
 
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
@@ -1614,6 +1615,27 @@ enum common_fit_drafter_choice {
 common_fit_drafter_choice common_fit_drafter_ladder(const common_fit_outcome & first, uint32_t n_ctx_asked,
         int32_t ngl_asked, size_t n_tbo_asked, const std::vector<common_fit_drafter_rung> & rungs,
         const std::function<common_fit_outcome(common_fit_drafter_rung)> & fit);
+
+struct common_vram_headroom_result {
+    bool     below_floor = false;
+    bool     refuse      = false;
+    int32_t  floor_mib   = 0;
+    uint64_t free_bytes  = 0;
+    uint64_t total_bytes = 0;
+};
+
+int32_t common_default_min_free_vram_mib();
+// Resolve --min-free-vram-mib / LLAMA_MIN_FREE_VRAM_MIB (-1 = unset, 0 = disabled).
+// CLI value (>= 0) strictly overrides env (even if env is invalid). Sets *out_explicit = true
+// only when a non-empty CLI or env value was supplied. Throws std::invalid_argument on invalid/overflow.
+int32_t common_resolve_min_free_vram_mib(int32_t cli_mib, const char * env_val, bool * out_explicit = nullptr);
+common_vram_headroom_result common_eval_vram_headroom(
+        uint64_t free_bytes,
+        uint64_t total_bytes,
+        int32_t  floor_mib,
+        bool     defaults_legacy,
+        bool     strict_refuse);
+std::vector<ggml_backend_dev_t> common_active_gpu_devs(const common_params & params, bool * has_rpc_out = nullptr);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams,

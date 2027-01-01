@@ -171,16 +171,37 @@ static int  innerq_target_tokens = 0;
 static float innerq_strength     = 0.5f;
 static bool  innerq_initialized  = false;
 
-// Host: read TURBO_INNERQ env, start calibration if enabled
-static void turbo_innerq_init(void) {
+static inline bool turbo_stream_is_capturing(cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && (CUDART_VERSION >= 10000)
+    if (stream != nullptr) {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        const cudaError_t err = cudaStreamIsCapturing(stream, &st);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            return true;
+        }
+        return st != cudaStreamCaptureStatusNone;
+    }
+#else
+    GGML_UNUSED(stream);
+#endif
+    return false;
+}
+
+// Host: read TURBO_INNERQ env, start calibration if enabled (deferred while capturing a CUDA graph)
+static void turbo_innerq_init(cudaStream_t stream = nullptr) {
     if (innerq_initialized) return;
-    innerq_initialized = true;
 
     const char * env = getenv("TURBO_INNERQ");
     if (!env || atoi(env) <= 0) {
+        innerq_initialized = true;
         innerq_enabled = 0;
         return;
     }
+    if (turbo_stream_is_capturing(stream)) {
+        return;
+    }
+    innerq_initialized = true;
     innerq_target_tokens = atoi(env);
     innerq_enabled = 1;  // calibrating
 
@@ -268,11 +289,16 @@ static void turbo_innerq_finalize(int group_size) {
 }
 
 // Host: called before each set_rows kernel launch
-static void turbo_innerq_check_finalize(int group_size, int64_t ne00) {
+static void turbo_innerq_check_finalize(int group_size, int64_t ne00, cudaStream_t stream = nullptr) {
     if (!innerq_initialized) {
-        turbo_innerq_init();
+        turbo_innerq_init(stream);
     }
     if (innerq_enabled == 0) return;
+
+    // Avoid synchronous symbol copies and cudaDeviceSynchronize() while CUDA graph capture is active.
+    if (turbo_stream_is_capturing(stream)) {
+        return;
+    }
 
     // InnerQ only works when each WHT group = one head (group_size == head_dim).
     // For standard models: ne00 = n_heads * head_dim, group_size = head_dim → ne00 % group_size == 0, fine.
