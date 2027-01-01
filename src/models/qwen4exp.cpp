@@ -8,6 +8,7 @@
 #include "llama-kv-tier.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-bucket.h"
 #include "llama-moe-cache.h"
 #include "llama-ink-stream.h"
 #include "llama-mtp-chain-sample.h"
@@ -488,7 +489,96 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP, "weight", il), { n_embd, n_expert }, flags);
-        if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", il).str().c_str())) {
+        static const llm_tensor k_gt_b[LLAMA_MOE_MAX_BUCKETS] = {
+            LLM_TENSOR_FFN_GATE_EXPS_B0, LLM_TENSOR_FFN_GATE_EXPS_B1, LLM_TENSOR_FFN_GATE_EXPS_B2, LLM_TENSOR_FFN_GATE_EXPS_B3,
+            LLM_TENSOR_FFN_GATE_EXPS_B4, LLM_TENSOR_FFN_GATE_EXPS_B5, LLM_TENSOR_FFN_GATE_EXPS_B6, LLM_TENSOR_FFN_GATE_EXPS_B7,
+        };
+        static const llm_tensor k_up_b[LLAMA_MOE_MAX_BUCKETS] = {
+            LLM_TENSOR_FFN_UP_EXPS_B0, LLM_TENSOR_FFN_UP_EXPS_B1, LLM_TENSOR_FFN_UP_EXPS_B2, LLM_TENSOR_FFN_UP_EXPS_B3,
+            LLM_TENSOR_FFN_UP_EXPS_B4, LLM_TENSOR_FFN_UP_EXPS_B5, LLM_TENSOR_FFN_UP_EXPS_B6, LLM_TENSOR_FFN_UP_EXPS_B7,
+        };
+        static const llm_tensor k_gu_b[LLAMA_MOE_MAX_BUCKETS] = {
+            LLM_TENSOR_FFN_GATE_UP_EXPS_B0, LLM_TENSOR_FFN_GATE_UP_EXPS_B1, LLM_TENSOR_FFN_GATE_UP_EXPS_B2, LLM_TENSOR_FFN_GATE_UP_EXPS_B3,
+            LLM_TENSOR_FFN_GATE_UP_EXPS_B4, LLM_TENSOR_FFN_GATE_UP_EXPS_B5, LLM_TENSOR_FFN_GATE_UP_EXPS_B6, LLM_TENSOR_FFN_GATE_UP_EXPS_B7,
+        };
+        static const llm_tensor k_dn_b[LLAMA_MOE_MAX_BUCKETS] = {
+            LLM_TENSOR_FFN_DOWN_EXPS_B0, LLM_TENSOR_FFN_DOWN_EXPS_B1, LLM_TENSOR_FFN_DOWN_EXPS_B2, LLM_TENSOR_FFN_DOWN_EXPS_B3,
+            LLM_TENSOR_FFN_DOWN_EXPS_B4, LLM_TENSOR_FFN_DOWN_EXPS_B5, LLM_TENSOR_FFN_DOWN_EXPS_B6, LLM_TENSOR_FFN_DOWN_EXPS_B7,
+        };
+        if (ml.get_tensor_meta(tn(k_dn_b[0], "weight", il).str().c_str())) {
+            // [N-BUCKET] Static per-expert mixed-precision buckets (_b0.._b7, up to LLAMA_MOE_MAX_BUCKETS=8 tiers):
+            // each bucket shares gate/up bit-width while down_proj may hold an independent higher bit-width.
+            int n_b = 0;
+            for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+                if (ml.get_tensor_meta(tn(k_dn_b[b], "weight", il).str().c_str())) {
+                    n_b = b + 1;
+                } else {
+                    break;
+                }
+            }
+            for (int b = n_b; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+                if (ml.get_tensor_meta(tn(k_dn_b[b], "weight", il).str().c_str()) ||
+                    ml.get_tensor_meta(tn(k_gt_b[b], "weight", il).str().c_str()) ||
+                    ml.get_tensor_meta(tn(k_up_b[b], "weight", il).str().c_str()) ||
+                    ml.get_tensor_meta(tn(k_gu_b[b], "weight", il).str().c_str())) {
+                    throw std::runtime_error(format("qwen4exp: layer %d: non-contiguous N-bucket tensor at bucket %d (expected 0..%d)", il, b, n_b - 1));
+                }
+            }
+            if (n_b < 2) {
+                throw std::runtime_error(format("qwen4exp: layer %d: N-bucket mode requires at least b0 and b1", il));
+            }
+            const bool has_split_perm = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM_DOWN, "weight", il).str().c_str()) != nullptr;
+            if (has_split_perm) {
+                layer.ffn_exps_perm_down = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM_DOWN, "weight", il), { n_expert }, flags);
+                layer.ffn_exps_perm_up   = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM_UP,   "weight", il), { n_expert }, flags);
+            } else {
+                layer.ffn_exps_perm      = create_tensor(tn(LLM_TENSOR_FFN_EXPS_PERM,      "weight", il), { n_expert }, flags);
+            }
+            layer.ffn_exps_n_buckets = n_b;
+            layer.ffn_exps_legacy_b2 = false;
+            int64_t sum_dn = 0;
+            int64_t sum_up = 0;
+            for (int b = 0; b < n_b; ++b) {
+                const ggml_tensor * dn_meta = ml.get_tensor_meta(tn(k_dn_b[b], "weight", il).str().c_str());
+                const ggml_tensor * gu_meta = ml.get_tensor_meta(tn(k_gu_b[b], "weight", il).str().c_str());
+                const ggml_tensor * gt_meta = ml.get_tensor_meta(tn(k_gt_b[b], "weight", il).str().c_str());
+                const ggml_tensor * up_meta = ml.get_tensor_meta(tn(k_up_b[b], "weight", il).str().c_str());
+                if (!dn_meta || dn_meta->ne[2] <= 0) {
+                    throw std::runtime_error(format("qwen4exp: layer %d: missing/empty down experts for bucket %d", il, b));
+                }
+                const int64_t nb_dn = dn_meta->ne[2];
+                int64_t nb_up = 0;
+                if (gu_meta) {
+                    nb_up = gu_meta->ne[2];
+                    if (nb_up <= 0) {
+                        throw std::runtime_error(format("qwen4exp: layer %d: empty merged gate_up experts for bucket %d", il, b));
+                    }
+                    layer.ffn_gate_up_exps_bk[b] = create_tensor(tn(k_gu_b[b], "weight", il), { n_embd, 2 * n_ff_exp, nb_up }, flags);
+                } else {
+                    if (!gt_meta || !up_meta) {
+                        throw std::runtime_error(format("qwen4exp: layer %d: missing gate/up experts for bucket %d", il, b));
+                    }
+                    if (gt_meta->ne[2] <= 0 || gt_meta->ne[2] != up_meta->ne[2]) {
+                        throw std::runtime_error(format("qwen4exp: layer %d: bucket %d gate (%lld) / up (%lld) expert count mismatch",
+                                il, b, (long long) gt_meta->ne[2], (long long) up_meta->ne[2]));
+                    }
+                    nb_up = up_meta->ne[2];
+                    layer.ffn_gate_exps_bk[b] = create_tensor(tn(k_gt_b[b], "weight", il), { n_embd, n_ff_exp, nb_up }, flags);
+                    layer.ffn_up_exps_bk[b]   = create_tensor(tn(k_up_b[b], "weight", il), { n_embd, n_ff_exp, nb_up }, flags);
+                }
+                if (!has_split_perm && nb_up != nb_dn) {
+                    throw std::runtime_error(format("qwen4exp: layer %d: bucket %d up (%lld) != down (%lld) expert count",
+                            il, b, (long long) nb_up, (long long) nb_dn));
+                }
+                layer.ffn_down_exps_bk[b] = create_tensor(tn(k_dn_b[b], "weight", il), { n_ff_exp, n_embd, nb_dn }, flags);
+                sum_dn += nb_dn;
+                sum_up += nb_up;
+            }
+            if (sum_dn != n_expert || sum_up != n_expert) {
+                throw std::runtime_error(format("qwen4exp: layer %d: N-bucket expert counts (dn=%lld, up=%lld) != n_expert (%lld)",
+                        il, (long long) sum_dn, (long long) sum_up, (long long) n_expert));
+            }
+        } else if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_EXPS_PERM, "weight", il).str().c_str())) {
             // [B2] Static 2-bucket fixed-stride hot/cold expert split (disjoint E_hot + E_cold == n_expert)
             const ggml_tensor * hot_dn_meta  = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_HOT,  "weight", il).str().c_str());
             const ggml_tensor * cold_dn_meta = ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD, "weight", il).str().c_str());
@@ -1705,22 +1795,43 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         auto cache_serves_layer = [&](int layer_idx) {
             const auto & ly = model.layers[layer_idx];
-            const bool by_cache = moe_cache && moe_cache->get_slot_map(layer_idx, n_tokens, n_expert_used, false);
-            const bool by_stream = moe_stream && moe_stream->get_map(layer_idx) != nullptr &&
+            const bool is_bucket = ly.has_moe_bucket_split();
+            const bool by_cache = moe_cache != nullptr && (is_bucket || moe_cache->get_slot_map(layer_idx, n_tokens, n_expert_used, false));
+            const bool by_stream = !is_bucket && moe_stream && moe_stream->get_map(layer_idx) != nullptr &&
                     (!loras || loras->empty()) && moe_onechain_bank == nullptr && moe_route_skip == nullptr;
             if (!by_cache && !by_stream) {
                 return false;
             }
             if (by_cache) {
-                bool all_cached = true;
-                for (const ggml_tensor * w : { ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps }) {
-                    if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
-                        all_cached = false;
-                        break;
+                if (is_bucket) {
+                    bool all_cached = true;
+                    for (int b = 0; b < ly.bucket_count() && all_cached; ++b) {
+                        for (const ggml_tensor * w : { ly.bucket_up(b), ly.bucket_gate(b), ly.bucket_down(b), ly.bucket_gate_up(b) }) {
+                            if (w == nullptr) {
+                                continue;
+                            }
+                            const int32_t cil = moe_cache->layer_for_experts(w, layer_idx);
+                            if (!moe_cache->get_slot_map(cil, n_tokens, n_expert_used, false) ||
+                                    moe_cache->get_experts(w) == nullptr) {
+                                all_cached = false;
+                                break;
+                            }
+                        }
                     }
-                }
-                if (all_cached) {
-                    return true;
+                    if (all_cached) {
+                        return true;
+                    }
+                } else {
+                    bool all_cached = true;
+                    for (const ggml_tensor * w : { ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_down_exps, ly.ffn_gate_up_exps }) {
+                        if (w != nullptr && moe_cache->get_experts(w) == nullptr) {
+                            all_cached = false;
+                            break;
+                        }
+                    }
+                    if (all_cached) {
+                        return true;
+                    }
                 }
             }
             if (by_stream) {
@@ -2422,6 +2533,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         rm(l.ffn_up_exps);      rm(l.ffn_up_exps_s);
         rm(l.ffn_down_exps);    rm(l.ffn_down_exps_s);
         rm(l.ffn_gate_up_exps);
+        rm(l.ffn_exps_perm);
+        rm(l.ffn_exps_perm_up); rm(l.ffn_exps_perm_down);
+        rm(l.ffn_gate_exps_hot);    rm(l.ffn_up_exps_hot);    rm(l.ffn_down_exps_hot);    rm(l.ffn_gate_up_exps_hot);
+        rm(l.ffn_gate_exps_cold);   rm(l.ffn_up_exps_cold);   rm(l.ffn_down_exps_cold);   rm(l.ffn_gate_up_exps_cold);
+        rm(l.ffn_exps_bucket_hot_map); rm(l.ffn_exps_bucket_cold_map);
+        for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+            rm(l.ffn_gate_exps_bk[b]); rm(l.ffn_up_exps_bk[b]); rm(l.ffn_down_exps_bk[b]); rm(l.ffn_gate_up_exps_bk[b]);
+            rm(l.ffn_exps_bucket_map_bk[b]); rm(l.ffn_exps_bucket_map_up_bk[b]);
+        }
         rm(l.ffn_gate_inp_shexp);
         rm(l.ffn_gate_shexp); rm(l.ffn_gate_shexp_s);
         rm(l.ffn_up_shexp);   rm(l.ffn_up_shexp_s);
@@ -4730,16 +4850,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     }
 
     if (fl.has_moe_bucket_split()) {
-        moe_bucket.gate[0]    = fl.ffn_gate_exps_hot;
-        moe_bucket.up[0]      = fl.ffn_up_exps_hot;
-        moe_bucket.gate_up[0] = fl.ffn_gate_up_exps_hot;
-        moe_bucket.down[0]    = fl.ffn_down_exps_hot;
-        moe_bucket.gate[1]    = fl.ffn_gate_exps_cold;
-        moe_bucket.up[1]      = fl.ffn_up_exps_cold;
-        moe_bucket.gate_up[1] = fl.ffn_gate_up_exps_cold;
-        moe_bucket.down[1]    = fl.ffn_down_exps_cold;
-        moe_bucket.map[0]     = fl.ffn_exps_bucket_hot_map;
-        moe_bucket.map[1]     = fl.ffn_exps_bucket_cold_map;
+        const int n_b = fl.bucket_count();
+        moe_bucket.n_buckets = n_b;
+        for (int b = 0; b < n_b; ++b) {
+            moe_bucket.gate[b]    = fl.bucket_gate(b);
+            moe_bucket.up[b]      = fl.bucket_up(b);
+            moe_bucket.gate_up[b] = fl.bucket_gate_up(b);
+            moe_bucket.down[b]    = fl.bucket_down(b);
+            moe_bucket.map[b]     = fl.bucket_map(b);
+            moe_bucket.map_up[b]  = fl.bucket_map_up(b);
+        }
     } else if (fl.ffn_exps_hot_map != nullptr) {
         moe_hot.up       = fl.ffn_up_exps_hot;
         moe_hot.gate     = fl.ffn_gate_exps_hot;
@@ -4770,13 +4890,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     const auto & qmf = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * exps[4] = { fl.ffn_up_exps, fl.ffn_gate_exps, fl.ffn_down_exps,
                               fl.ffn_gate_up_exps };
-    ggml_tensor ** all_exp_slots[12] = {
-        &exps[0], &exps[1], &exps[2], &exps[3],
-        &moe_bucket.up[0],      &moe_bucket.up[1],
-        &moe_bucket.gate[0],    &moe_bucket.gate[1],
-        &moe_bucket.down[0],    &moe_bucket.down[1],
-        &moe_bucket.gate_up[0], &moe_bucket.gate_up[1],
-    };
+    ggml_tensor ** all_exp_slots[4 + 4 * LLAMA_MOE_MAX_BUCKETS];
+    all_exp_slots[0] = &exps[0];
+    all_exp_slots[1] = &exps[1];
+    all_exp_slots[2] = &exps[2];
+    all_exp_slots[3] = &exps[3];
+    for (int b = 0; b < LLAMA_MOE_MAX_BUCKETS; ++b) {
+        all_exp_slots[4 + 4 * b + 0] = &moe_bucket.up[b];
+        all_exp_slots[4 + 4 * b + 1] = &moe_bucket.gate[b];
+        all_exp_slots[4 + 4 * b + 2] = &moe_bucket.down[b];
+        all_exp_slots[4 + 4 * b + 3] = &moe_bucket.gate_up[b];
+    }
     // same questions as build_moe_cache_slots except its two supports_op checks (always true on CUDA); if those ever
     // fail, the shared leaves come back and so does the held copy
     bool cache_serves = moe_cache != nullptr;

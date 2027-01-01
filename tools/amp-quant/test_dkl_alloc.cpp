@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -835,6 +836,330 @@ static void test_dkl_cost_invariance_and_guards() {
     printf("[PASS] test_dkl_cost_invariance_and_guards\n");
 }
 
+// Test 11: Qwen4 per-expert joint (up/gate, down) mixed-precision allocation, anti-starvation floor, and <=8 bucket packing.
+static void test_qwen4_joint_per_expert_and_floors() {
+    // 1) Ladder preset & VRAM-tier defaults
+    amp::AmpDklLadderPreset lp = amp::AMP_DKL_LADDER_CUSTOM;
+    CHECK(amp::amp_dkl_parse_ladder("qwen4_vernier", lp) && lp == amp::AMP_DKL_LADDER_QWEN4_VERNIER, "parse qwen4_vernier");
+    const auto ql_exp = amp::amp_dkl_preset_ladder(lp, /*is_expert=*/true);
+    CHECK(ql_exp.size() == 7 && ql_exp.front().name == "ai65nl" && ql_exp.back().name == "ait2v", "qwen4_vernier expert ladder");
+    CHECK(amp::amp_dkl_default_min_expert_format_for_vram_gib(0).empty(), "vram=0 has no default floor");
+    CHECK(amp::amp_dkl_default_min_expert_format_for_vram_gib(10) == "ait2v", "10GB default floor ait2v");
+    CHECK(amp::amp_dkl_default_min_expert_format_for_vram_gib(12) == "ait25v2", "12GB default floor ait25v2");
+    CHECK(amp::amp_dkl_default_min_expert_format_for_vram_gib(16) == "ait3v2", "16GB default floor ait3v2");
+    CHECK(amp::amp_dkl_default_min_expert_format_for_vram_gib(24) == "ait35v2", "24GB default floor ait35v2");
+
+    // 2) Build realistic 2-layer x 16-expert Qwen4-like per-expert sensitivity table with strong
+    //    within-layer expert variance (100x span across experts) and higher down_proj sensitivity (2.5x).
+    const std::vector<std::pair<std::string, uint64_t>> rung = {
+        { "ait5v_u2_512", 503 },
+        { "ait4v_u2_512", 403 },
+        { "ait35v2",      350 },
+        { "ait3v2",       300 },
+        { "ait25v2",      250 },
+        { "ait2v",        200 },
+    };
+    const std::vector<double> dist_step = { 0.004, 0.008, 0.014, 0.028, 0.060 };
+
+    auto build_q4_edges = [&](bool split_gate_up) {
+        std::vector<amp::AmpDklEdge> edges;
+        for (int32_t l = 0; l < 2; ++l) {
+            const double layer_mult = (l == 0) ? 0.85 : 1.15;
+            for (int32_t e = 0; e < 16; ++e) {
+                // Strong within-layer sensitivity spread: expert 0..2 are super-experts (~50x-100x), 12..15 are cold (~1x).
+                const double exp_sens = (e < 2) ? 80.0 : (e < 5) ? 20.0 : (e < 10) ? 5.0 : 1.0;
+                const double base = layer_mult * exp_sens * 1e-4;
+                for (size_t k = 0; k + 1 < rung.size(); ++k) {
+                    const double d_gu = base * dist_step[k];
+                    const double d_dn = base * 2.8 * dist_step[k]; // down_proj injects into residual -> higher sensitivity
+                    if (split_gate_up) {
+                        edges.push_back(mk_edge("exp:" + std::to_string(l) + ":" + std::to_string(e) + ":gate",
+                                rung[k].first, rung[k + 1].first, rung[k].second, rung[k + 1].second, d_gu * 0.55, false, l, "expert"));
+                        edges.push_back(mk_edge("exp:" + std::to_string(l) + ":" + std::to_string(e) + ":up",
+                                rung[k].first, rung[k + 1].first, rung[k].second, rung[k + 1].second, d_gu * 0.45, false, l, "expert"));
+                    } else {
+                        edges.push_back(mk_edge("exp:" + std::to_string(l) + ":" + std::to_string(e) + ":gate_up",
+                                rung[k].first, rung[k + 1].first, 2 * rung[k].second, 2 * rung[k + 1].second, d_gu, false, l, "expert"));
+                    }
+                    edges.push_back(mk_edge("exp:" + std::to_string(l) + ":" + std::to_string(e) + ":down",
+                            rung[k].first, rung[k + 1].first, rung[k].second, rung[k + 1].second, d_dn, false, l, "expert"));
+                }
+            }
+        }
+        return edges;
+    };
+
+    // 2a) Separate gate/up/down edges on 16GB tier (floor >= AIT3V2): verify gate==up, down>=gate, down>gate for some experts,
+    //     within-layer variance > 0, strict >= AIT3V2 floor, and valid <=8 bucket packing!
+    {
+        const auto edges = build_q4_edges(/*split_gate_up=*/true);
+        amp::AmpDklOptions opts;
+        opts.joint_expert_up_down = true;
+        opts.min_down_delta_bpw   = 0.0;
+        opts.max_down_delta_bpw   = 1.0;
+        opts.vram_tier_gib        = 16; // hard floor >= ait3v2 (3.0 bpw)
+        opts.ladder_name          = "qwen4_vernier";
+        // Mid-tier budget (~3.55 bpw average across 32 experts * 3 matrices * ~355 B = ~34000 B)
+        opts.target_bytes         = 34500;
+        const auto res = amp::amp_dkl_allocate(edges, opts);
+        CHECK(res.ok, "16GB joint gate/up/down alloc failed: %s", res.error_msg.c_str());
+        CHECK(res.total_bytes <= opts.target_bytes, "16GB exceeded budget");
+        CHECK(res.units.size() == 2 * 16 * 3, "expected 96 unpacked units, got %zu", res.units.size());
+
+        std::map<std::pair<int32_t, int32_t>, std::map<std::string, std::string>> by_exp;
+        uint64_t sum_bytes = 0;
+        for (const auto & u : res.units) {
+            sum_bytes += u.bytes;
+            by_exp[{ u.layer_idx, u.expert_idx }][u.matrix_kind] = u.format;
+            double bpw = 0.0;
+            CHECK(amp::amp_dkl_format_nominal_bpw(u.format, bpw) && bpw + 1e-6 >= 3.0,
+                  "16GB floor violation: %s got %s (%.2f bpw < 3.0)", u.unit_id.c_str(), u.format.c_str(), bpw);
+        }
+        CHECK(sum_bytes == res.total_bytes, "unpacked bytes sum mismatch");
+
+        int n_down_higher = 0;
+        std::set<std::pair<std::string, std::string>> layer0_pairs;
+        for (const auto & kv : by_exp) {
+            const auto & fm = kv.second;
+            CHECK(fm.at("gate") == fm.at("up"), "gate != up on exp:%d:%d (%s vs %s)",
+                  kv.first.first, kv.first.second, fm.at("gate").c_str(), fm.at("up").c_str());
+            double b_gu = 0.0, b_dn = 0.0;
+            amp::amp_dkl_format_nominal_bpw(fm.at("gate"), b_gu);
+            amp::amp_dkl_format_nominal_bpw(fm.at("down"), b_dn);
+            CHECK(b_dn + 1e-6 >= b_gu, "down < gate on exp:%d:%d", kv.first.first, kv.first.second);
+            CHECK(b_dn - b_gu <= 1.0 + 1e-6, "down - gate > 1.0 on exp:%d:%d", kv.first.first, kv.first.second);
+            if (b_dn > b_gu + 0.25) ++n_down_higher;
+            if (kv.first.first == 0) layer0_pairs.insert({ fm.at("gate"), fm.at("down") });
+        }
+        CHECK(n_down_higher > 0, "expected down_proj to allocate +0.5..+1.0 bpw higher on sensitive experts");
+        CHECK(layer0_pairs.size() >= 2, "expected non-zero within-layer per-expert bit-rate variance in layer 0");
+
+        // Pack into <= 8 buckets and also test merging down to <= 3 buckets cleanly!
+        std::vector<amp::AmpDklLayerBucketPlan> bplans;
+        std::string berr;
+        CHECK(amp::amp_dkl_pack_moe_buckets(res, 8, bplans, &berr), "pack_moe_buckets(8) failed: %s", berr.c_str());
+        CHECK(bplans.size() == 2, "expected 2 layer bucket plans");
+        for (const auto & lp : bplans) {
+            CHECK(lp.n_expert == 16 && lp.n_buckets >= 2 && lp.n_buckets <= 8, "bad bucket count %d", lp.n_buckets);
+            CHECK(lp.perm.size() == 16, "perm size must be 16");
+        }
+        std::vector<amp::AmpDklLayerBucketPlan> bplans3;
+        amp::AmpDklPackOptions popts3;
+        popts3.enforce_budget   = true;
+        popts3.target_bytes_cap = opts.target_bytes;
+        CHECK(amp::amp_dkl_pack_moe_buckets(res, 3, bplans3, &berr, &popts3), "pack_moe_buckets(3) failed: %s", berr.c_str());
+        uint64_t packed_total_bytes = 0;
+        for (const auto & lp : bplans3) {
+            CHECK(lp.n_buckets <= 3, "pack_moe_buckets(3) exceeded 3 buckets: %d", lp.n_buckets);
+            CHECK(lp.bytes_after == (uint64_t) ((int64_t) lp.bytes_before + lp.delta_bytes), "pack byte accounting mismatch");
+            packed_total_bytes += lp.bytes_after;
+            for (const auto & bg : lp.buckets) {
+                double b_gu = 0.0, b_dn = 0.0;
+                amp::amp_dkl_format_nominal_bpw(bg.format_gate_up, b_gu);
+                amp::amp_dkl_format_nominal_bpw(bg.format_down, b_dn);
+                CHECK(b_gu >= 3.0 - 1e-6 && b_dn >= b_gu - 1e-6, "merged bucket violated floor or down>=gate");
+            }
+        }
+        CHECK(packed_total_bytes <= opts.target_bytes,
+              "pack_moe_buckets(3) exceeded target_bytes (%llu > %llu)",
+              (unsigned long long) packed_total_bytes, (unsigned long long) opts.target_bytes);
+    }
+
+    // 2b) Tied gate_up + down edges on 24GB tier (floor >= AIT35V2) & 10GB tier (floor >= AIT2V / explicit AIT25V2 override)
+    {
+        const auto edges = build_q4_edges(/*split_gate_up=*/false);
+        amp::AmpDklOptions o24;
+        o24.joint_expert_up_down = true;
+        o24.vram_tier_gib        = 24; // floor >= ait35v2 (3.5 bpw)
+        o24.target_bytes         = 38000;
+        const auto r24 = amp::amp_dkl_allocate(edges, o24);
+        CHECK(r24.ok, "24GB joint alloc failed: %s", r24.error_msg.c_str());
+        for (const auto & u : r24.units) {
+            double bpw = 0.0;
+            CHECK(amp::amp_dkl_format_nominal_bpw(u.format, bpw) && bpw + 1e-6 >= 3.5,
+                  "24GB floor violation: %s got %s", u.unit_id.c_str(), u.format.c_str());
+        }
+
+        // Infeasible target below 24GB floor must fail closed (32 * 3 * 350 = 33600 B minimum)!
+        amp::AmpDklOptions o24_bad = o24;
+        o24_bad.target_bytes = 30000;
+        CHECK(!amp::amp_dkl_allocate(edges, o24_bad).ok, "infeasible target below 24GB floor must fail closed");
+
+        // 10GB tier with explicit --min-expert-format ait25v2 override (tighter than default ait2v):
+        amp::AmpDklOptions o10;
+        o10.joint_expert_up_down = true;
+        o10.vram_tier_gib        = 10;
+        o10.min_expert_format    = "ait25v2";
+        o10.target_bytes         = 26500; // floor = 32 * 3 * 250 = 24000 B
+        const auto r10 = amp::amp_dkl_allocate(edges, o10);
+        CHECK(r10.ok, "10GB ait25v2 override alloc failed: %s", r10.error_msg.c_str());
+        for (const auto & u : r10.units) {
+            double bpw = 0.0;
+            CHECK(amp::amp_dkl_format_nominal_bpw(u.format, bpw) && bpw + 1e-6 >= 2.5,
+                  "10GB ait25v2 override floor violation: %s got %s", u.unit_id.c_str(), u.format.c_str());
+        }
+    }
+
+    // 2c) Fail-closed checks: pinned self-edge below VRAM floor, pinned packing overflow,
+    //     illegal joint start_state, missing down unit, unknown min_expert_format
+    {
+        // Pinned self-edge expert at ait2v MUST fail closed under 24GB floor (ait35v2)!
+        std::vector<amp::AmpDklEdge> pin_low = {
+            mk_edge("exp:0:0:gate_up", "ait2v", "ait2v", 400, 400, 0.0, /*pinned=*/true, 0, "expert"),
+            mk_edge("exp:0:0:down",    "ait2v", "ait2v", 200, 200, 0.0, /*pinned=*/true, 0, "expert"),
+        };
+        amp::AmpDklOptions o_pin24;
+        o_pin24.joint_expert_up_down = true;
+        o_pin24.vram_tier_gib        = 24;
+        o_pin24.target_bytes         = 1000;
+        CHECK(!amp::amp_dkl_allocate(pin_low, o_pin24).ok, "pinned self-edge below VRAM floor must fail closed");
+
+        // Packing > max_buckets distinct pinned groups must fail closed (never move pinned experts!)
+        std::vector<amp::AmpDklEdge> pin3 = {
+            mk_edge("exp:0:0:gate_up", "ait5v_u2_512", "ait5v_u2_512", 1006, 1006, 0.0, true, 0, "expert"),
+            mk_edge("exp:0:0:down",    "ait5v_u2_512", "ait5v_u2_512",  503,  503, 0.0, true, 0, "expert"),
+            mk_edge("exp:0:1:gate_up", "ait4v_u2_512", "ait4v_u2_512",  806,  806, 0.0, true, 0, "expert"),
+            mk_edge("exp:0:1:down",    "ait4v_u2_512", "ait4v_u2_512",  403,  403, 0.0, true, 0, "expert"),
+            mk_edge("exp:0:2:gate_up", "ait35v2",      "ait35v2",       700,  700, 0.0, true, 0, "expert"),
+            mk_edge("exp:0:2:down",    "ait35v2",      "ait35v2",       350,  350, 0.0, true, 0, "expert"),
+        };
+        amp::AmpDklOptions o_pin3;
+        o_pin3.joint_expert_up_down = true;
+        o_pin3.target_bytes         = 5000;
+        const auto r_pin3 = amp::amp_dkl_allocate(pin3, o_pin3);
+        CHECK(r_pin3.ok, "3 pinned experts should allocate cleanly");
+        std::vector<amp::AmpDklLayerBucketPlan> bp_fail;
+        std::string perr;
+        CHECK(!amp::amp_dkl_pack_moe_buckets(r_pin3, 2, bp_fail, &perr), "packing 3 pinned tiers into 2 buckets must fail closed");
+
+        // 2d) Force >8 distinct (gate_up, down) pairs in a single layer -> pack to <=8, apply back to result,
+        //     write JSON + TSV, and read back both files to verify <=8 pairs, moe_buckets/perm, and exact totals!
+        {
+            const std::vector<std::pair<std::string, std::string>> pairs10 = {
+                { "ait5v_u2_512", "ait5v_u2_512" },
+                { "ait4v_u2_512", "ait5v_u2_512" },
+                { "ait4v_u2_512", "ait4v_u2_512" },
+                { "ait35v2",      "ait4v_u2_512" },
+                { "ait35v2",      "ait35v2"      },
+                { "ait3v2",       "ait4v_u2_512" },
+                { "ait3v2",       "ait35v2"      },
+                { "ait3v2",       "ait3v2"       },
+                { "ait25v2",      "ait3v2"       },
+                { "ait2v",        "ait25v2"      },
+            };
+            const std::map<std::string, uint64_t> bmap = {
+                { "ait5v_u2_512", 503 }, { "ait4v_u2_512", 403 }, { "ait35v2", 350 },
+                { "ait3v2", 300 },       { "ait25v2", 250 },      { "ait2v", 200 },
+            };
+            amp::AmpDklResult raw10;
+            raw10.ok = true;
+            raw10.ladder_name = "qwen4_vernier";
+            raw10.stop_reason = "target_met";
+            uint64_t sum10 = 0;
+            for (int e = 0; e < 10; ++e) {
+                const auto & pr = pairs10[(size_t) e];
+                amp::AmpDklUnitPlan ugu, udn;
+                ugu.unit_id = "exp:0:" + std::to_string(e) + ":gate_up";
+                ugu.format = ugu.start_format = pr.first;
+                ugu.bytes = ugu.start_bytes = 2 * bmap.at(pr.first);
+                ugu.layer_idx = 0; ugu.expert_idx = e; ugu.matrix_kind = "gate_up"; ugu.role = "expert";
+                udn.unit_id = "exp:0:" + std::to_string(e) + ":down";
+                udn.format = udn.start_format = pr.second;
+                udn.bytes = udn.start_bytes = bmap.at(pr.second);
+                udn.layer_idx = 0; udn.expert_idx = e; udn.matrix_kind = "down"; udn.role = "expert";
+                sum10 += ugu.bytes + udn.bytes;
+                raw10.units.push_back(ugu);
+                raw10.units.push_back(udn);
+            }
+            raw10.total_bytes = sum10;
+            raw10.target_bytes = sum10; // zero slack: packing MUST NOT exceed sum10!
+            raw10.met_target = true;
+
+            std::vector<amp::AmpDklLayerBucketPlan> bp8;
+            amp::AmpDklPackOptions po8;
+            po8.enforce_budget   = true;
+            po8.target_bytes_cap = sum10;
+            std::string serr;
+            CHECK(amp::amp_dkl_pack_moe_buckets(raw10, 8, bp8, &serr, &po8), "pack 10->8 failed: %s", serr.c_str());
+            CHECK(bp8.size() == 1 && bp8[0].n_buckets == 8 && bp8[0].n_merged_groups == 2 && bp8[0].bytes_after <= sum10,
+                  "expected 10->8 merge within budget (got buckets=%d merged=%llu bytes_after=%llu cap=%llu)",
+                  bp8[0].n_buckets, (unsigned long long) bp8[0].n_merged_groups, (unsigned long long) bp8[0].bytes_after, (unsigned long long) sum10);
+            CHECK(amp::amp_dkl_apply_moe_buckets(raw10, bp8, &serr), "apply_moe_buckets failed: %s", serr.c_str());
+            CHECK(raw10.total_bytes == bp8[0].bytes_after && raw10.total_bytes <= sum10, "applied total_bytes mismatch");
+
+            const fs::path tmp_dir = fs::temp_directory_path();
+            const std::string jpath = (tmp_dir / "test_dkl_packed10.json").string();
+            const std::string tpath = (tmp_dir / "test_dkl_packed10.tsv").string();
+            amp::AmpDklOptions wopts;
+            wopts.target_bytes = sum10;
+            CHECK(amp::amp_dkl_write_json(jpath, raw10, wopts, &serr, nullptr, &bp8), "write packed json failed: %s", serr.c_str());
+            CHECK(amp::amp_dkl_write_tsv(tpath, raw10, &serr), "write packed tsv failed: %s", serr.c_str());
+
+            std::ifstream jf(jpath), tf(tpath);
+            std::stringstream jss, tss;
+            jss << jf.rdbuf(); tss << tf.rdbuf();
+            const std::string jtxt = jss.str();
+            const std::string ttxt = tss.str();
+            CHECK(jtxt.find("\"moe_buckets\":") != std::string::npos &&
+                  jtxt.find("\"n_buckets\":8") != std::string::npos &&
+                  jtxt.find("\"perm\":[") != std::string::npos &&
+                  jtxt.find("\"total_bytes\": " + std::to_string(raw10.total_bytes)) != std::string::npos,
+                  "packed JSON missing moe_buckets / n_buckets=8 / perm / updated total_bytes");
+            CHECK(ttxt.find("total_bytes " + std::to_string(raw10.total_bytes)) != std::string::npos,
+                  "packed TSV missing updated total_bytes");
+            // Verify TSV units have <= 8 distinct (gate_up, down) pairs
+            std::map<int, std::pair<std::string, std::string>> tsv_exp;
+            std::istringstream tl(ttxt);
+            std::string line;
+            while (std::getline(tl, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                std::istringstream ls(line);
+                std::string uid, lyr, role, fmt;
+                ls >> uid >> lyr >> role >> fmt;
+                const size_t p1 = uid.find(':'), p2 = uid.find(':', p1 + 1), p3 = uid.find(':', p2 + 1);
+                const int e = std::stoi(uid.substr(p2 + 1, p3 - p2 - 1));
+                const std::string mk = uid.substr(p3 + 1);
+                if (mk == "gate_up") tsv_exp[e].first = fmt;
+                else if (mk == "down") tsv_exp[e].second = fmt;
+            }
+            std::set<std::pair<std::string, std::string>> tsv_pairs;
+            for (const auto & kv : tsv_exp) tsv_pairs.insert(kv.second);
+            CHECK(tsv_exp.size() == 10 && tsv_pairs.size() == 8,
+                  "packed TSV must hold 10 experts across exactly 8 distinct pairs (got %zu experts, %zu pairs)",
+                  tsv_exp.size(), tsv_pairs.size());
+            std::error_code ec;
+            fs::remove(jpath, ec);
+            fs::remove(tpath, ec);
+        }
+
+        // Illegal joint start_state (down < gate_up) must fail closed rather than silently moving!
+        std::vector<amp::AmpDklEdge> st_edges = {
+            mk_edge("exp:0:0:gate_up", "ait4v_u2_512", "ait3v2", 806, 600, 0.01, false, 0, "expert"),
+            mk_edge("exp:0:0:down",    "ait4v_u2_512", "ait3v2", 403, 300, 0.02, false, 0, "expert"),
+        };
+        amp::AmpDklOptions o_bad_st;
+        o_bad_st.joint_expert_up_down = true;
+        o_bad_st.target_bytes = 2000;
+        o_bad_st.start_state["exp:0:0:gate_up"] = "ait4v_u2_512";
+        o_bad_st.start_state["exp:0:0:down"]    = "ait3v2";
+        CHECK(!amp::amp_dkl_allocate(st_edges, o_bad_st).ok, "illegal joint start_state (down < gate_up) must fail closed");
+
+        std::vector<amp::AmpDklEdge> bad_no_dn = {
+            mk_edge("exp:0:0:gate_up", "ait4v_u2_512", "ait3v2", 806, 600, 0.01, false, 0, "expert"),
+        };
+        amp::AmpDklOptions o;
+        o.joint_expert_up_down = true;
+        o.target_bytes = 1000;
+        CHECK(!amp::amp_dkl_allocate(bad_no_dn, o).ok, "missing down unit must fail closed");
+
+        amp::AmpDklOptions o_badfmt = o;
+        o_badfmt.min_expert_format = "not_a_real_format";
+        CHECK(!amp::amp_dkl_allocate(bad_no_dn, o_badfmt).ok, "unknown min_expert_format must fail closed");
+    }
+
+    printf("[PASS] test_qwen4_joint_per_expert_and_floors\n");
+}
+
 int main() {
     test_toy_bruteforce_optimal();
     test_ratio_ordering_vs_raw_dkl();
@@ -846,6 +1171,7 @@ int main() {
     test_mode_a_surrogate_calibration();
     test_vernier_tiers_and_floor_meter();
     test_dkl_cost_invariance_and_guards();
+    test_qwen4_joint_per_expert_and_floors();
     if (g_failures > 0) {
         fprintf(stderr, "TOTAL FAILURES: %d\n", g_failures);
         return 1;

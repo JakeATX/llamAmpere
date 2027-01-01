@@ -303,13 +303,13 @@ LLAMA_API void llama_moe_cache_host_expert_bytes_by_dev(
 // Pure cache-layer resolver used by llama_moe_cache::layer_for_experts() (unit-tested directly):
 //   - binding_il < 0 (tensor not cached) -> -1 (no cross-bucket aliasing)
 //   - binding_il >= 0 -> preserves model_il (including looped revisits where model_il != canon[model_il])
-//     and adds +n_model_layers iff binding_il belongs to a B2 cold bucket (>= n_model_layers).
+//     and adds bucket * n_model_layers for N-bucket static splits (bucket = binding_il / n_model_layers).
 static inline int32_t llama_moe_cache_resolve_layer(int32_t binding_il, int32_t model_il, size_t n_model_layers) {
-    if (binding_il < 0 || model_il < 0 || (size_t) model_il >= n_model_layers) {
+    if (binding_il < 0 || model_il < 0 || n_model_layers == 0 || (size_t) model_il >= n_model_layers) {
         return -1;
     }
-    const bool is_cold = (size_t) binding_il >= n_model_layers;
-    return is_cold ? (model_il + (int32_t) n_model_layers) : model_il;
+    const int32_t bucket = (int32_t) ((size_t) binding_il / n_model_layers);
+    return model_il + bucket * (int32_t) n_model_layers;
 }
 
 // Pure canonical-layer membership used by the Cache-Prior refresh (unit-tested directly): members[c] lists every cache

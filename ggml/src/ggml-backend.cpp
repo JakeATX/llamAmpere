@@ -3348,11 +3348,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
                     !(j == 0 && ggml_backend_sched_moe_device_supports(sched, node, cur_backend_id)) &&
                     !(j == 0 && ggml_backend_sched_pinned_host_get_rows_ok(sched, node, cur_backend_id, allow_pinned_input_get_rows))) {
-                    // Match monolithic _exps.weight AND [B2] static 2-bucket _exps_hot.weight / _exps_cold.weight
+                    // Match monolithic _exps.weight, [B2] _exps_hot/_exps_cold.weight, and [N-BUCKET] _exps_b[0-7].weight
+                    const char * nb_pos = strstr(src->name, "_exps_b");
+                    const bool is_nb_exps = nb_pos != NULL &&
+                            nb_pos[7] >= '0' && nb_pos[7] <= '7' &&
+                            strcmp(nb_pos + 8, ".weight") == 0;
                     const bool is_exps_weight =
                             strstr(src->name, "_exps.weight") != NULL ||
                             strstr(src->name, "_exps_hot.weight") != NULL ||
-                            strstr(src->name, "_exps_cold.weight") != NULL;
+                            strstr(src->name, "_exps_cold.weight") != NULL ||
+                            is_nb_exps;
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];

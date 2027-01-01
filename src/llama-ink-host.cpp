@@ -64,10 +64,11 @@ bool ink_host_is_cuda_host(const ggml_tensor * t) {
 std::vector<ggml_tensor *> ink_host_layer_experts_impl(const llama_layer & layer) {
     std::vector<ggml_tensor *> res;
     if (layer.has_moe_bucket_split()) {
-        for (ggml_tensor * t : { layer.ffn_gate_up_exps_hot, layer.ffn_gate_exps_hot, layer.ffn_up_exps_hot, layer.ffn_down_exps_hot,
-                                 layer.ffn_gate_up_exps_cold, layer.ffn_gate_exps_cold, layer.ffn_up_exps_cold, layer.ffn_down_exps_cold }) {
-            if (t != nullptr) {
-                res.push_back(t);
+        for (int b = 0; b < layer.bucket_count(); ++b) {
+            for (ggml_tensor * t : { layer.bucket_gate_up(b), layer.bucket_gate(b), layer.bucket_up(b), layer.bucket_down(b) }) {
+                if (t != nullptr) {
+                    res.push_back(t);
+                }
             }
         }
         return res;

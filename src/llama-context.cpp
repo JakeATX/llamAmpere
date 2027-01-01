@@ -1237,12 +1237,19 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     layer.indexer_attn_q_b, layer.indexer_attn_k, layer.indexer_proj,
                     layer.ffn_norm, layer.ffn_pre_exp_norm, layer.ffn_exp_probs_b,
                     layer.ffn_latent_down, layer.ffn_latent_up, layer.ffn_routed_norm,
-                    layer.ffn_exps_perm,
-                    layer.ffn_up_exps_hot, layer.ffn_down_exps_hot,
-                    layer.ffn_up_exps_cold, layer.ffn_down_exps_cold,
-                    layer.ffn_exps_bucket_hot_map, layer.ffn_exps_bucket_cold_map,
+                    layer.ffn_exps_perm, layer.ffn_exps_perm_up, layer.ffn_exps_perm_down,
                     layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
                 };
+                if (layer.has_moe_bucket_split()) {
+                    for (int b = 0; b < layer.bucket_count(); ++b) {
+                        mtp_tensors.push_back(layer.bucket_gate(b));
+                        mtp_tensors.push_back(layer.bucket_up(b));
+                        mtp_tensors.push_back(layer.bucket_down(b));
+                        mtp_tensors.push_back(layer.bucket_gate_up(b));
+                        mtp_tensors.push_back(layer.bucket_map(b));
+                        mtp_tensors.push_back(layer.bucket_map_up(b));
+                    }
+                }
                 const llama_model * borrow_model = cparams.ctx_other != nullptr ? llama_get_model(cparams.ctx_other) : nullptr;
                 if (layer.nextn.embed_tokens == nullptr) {
                     mtp_tensors.push_back(model.tok_embd != nullptr ? model.tok_embd : (borrow_model ? borrow_model->tok_embd : nullptr));
@@ -2169,7 +2176,9 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                     if (t == model.tok_embd || t->buffer == nullptr) {
                         continue;
                     }
-                    if (name.size() >= 21 && name.compare(name.size() - 21, 21, ".ffn_exps_perm.weight") == 0) {
+                    if ((name.size() >= 21 && name.compare(name.size() - 21, 21, ".ffn_exps_perm.weight") == 0) ||
+                        (name.size() >= 24 && name.compare(name.size() - 24, 24, ".ffn_exps_perm_up.weight") == 0) ||
+                        (name.size() >= 26 && name.compare(name.size() - 26, 26, ".ffn_exps_perm_down.weight") == 0)) {
                         continue; // load-time MoE bucket permutation table, never a compute weight
                     }
                     if (ggml_backend_buffer_is_host(t->buffer)) {
@@ -21418,10 +21427,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             ggml_backend_tensor_set_async(backend, dst, data, offset, size);
         }
     };
+    const char * nb_pos = strstr(src->name, "_exps_b");
+    const bool is_nb_exps = nb_pos != nullptr &&
+            nb_pos[7] >= '0' && nb_pos[7] <= '7' &&
+            strcmp(nb_pos + 8, ".weight") == 0;
     const bool is_exps_weight =
             strstr(src->name, "_exps.weight") != nullptr ||
             strstr(src->name, "_exps_hot.weight") != nullptr ||
-            strstr(src->name, "_exps_cold.weight") != nullptr;
+            strstr(src->name, "_exps_cold.weight") != nullptr ||
+            is_nb_exps;
     // Layer split: experts that are resident on this card are copied on the card, not uploaded again.
     if (lctx->b1_cache_device_active && lctx->model.n_devices() > 1 && src->ne[3] == 1 && src->data &&
             is_exps_weight && ggml_graph_n_nodes(graph) > 0) {

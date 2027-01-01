@@ -124,7 +124,7 @@ void usage() {
         "  --probes <path>             TSV of downgrade edges (unit_id format_cur format_next bytes_cur bytes_next delta_kl [domain layer expert matrix role pinned])\n"
         "  --mode dkl|surrogate        dkl = measured end-to-end Forward-KL (default); surrogate = local Hessian distortion (loudly tagged)\n"
         "  --cal-mode-a <probes.tsv>   Calibrate --mode surrogate per layer against matched Mode-A delta_kl probes TSV (alpha_L + Spearman rho_L)\n"
-        "  --ladder <name>             custom | fp16_standard | nano_2way | nano_3way (metadata + policy label)\n"
+        "  --ladder <name>             custom | fp16_standard | nano_2way | nano_3way | qwen4_vernier (metadata + policy label)\n"
         "  --target-bytes <N|G|M>      Exact byte ceiling (e.g. 44340565248 or 41.295G or 36000M)\n"
         "  --stop-at-bytes <N|G|M>     Iterative refresh pause threshold (> target-bytes)\n"
         "  --max-steps <N>             Iterative refresh step limit (0 = unlimited)\n"
@@ -147,6 +147,12 @@ void usage() {
         "  --arch <name>               Architecture for format policy (e.g. nemochonk)\n"
         "  --allow-exp-formats         Allow experimental/retired formats under --check-fmt-policy\n"
         "  --allow-custom-formats      Allow symbolic format labels (e.g. s4g64)\n"
+        "  --joint-expert-up-down      Pair expert gate==up with independent down_proj (>= gate/up)\n"
+        "  --min-down-delta-bpw <x>    Min bpw(down) - bpw(gate/up) in joint mode (default 0.0)\n"
+        "  --max-down-delta-bpw <x>    Max bpw(down) - bpw(gate/up) in joint mode (default 1.0; <=0 unlimited)\n"
+        "  --vram-tier <GiB>           VRAM tier hard min expert floor (10->ait2v, 12->ait25v2, 16->ait3v2, 24->ait35v2)\n"
+        "  --min-expert-format <fmt>   Explicit hard min expert format (overrides --vram-tier default)\n"
+        "  --min-expert-bpw <x>        Explicit hard min expert nominal bpw floor\n"
         "\n"
         "Outputs:\n"
         "  --out-json <path>           Canonical JSON allocation plan\n"
@@ -185,6 +191,7 @@ int main(int argc, char ** argv) {
         if (k == "--check-fmt-policy")          { opts.check_fmt_policy = true; continue; }
         if (k == "--allow-exp-formats")         { opts.allow_exp_formats = true; continue; }
         if (k == "--allow-custom-formats")      { opts.allow_custom_formats = true; continue; }
+        if (k == "--joint-expert-up-down")      { opts.joint_expert_up_down = true; continue; }
         const char * v = nx();
         if (!v) { fprintf(stderr, "ERROR: missing value for %s\n", k.c_str()); return 2; }
         if      (k == "--probes")               probes_path = v;
@@ -212,6 +219,11 @@ int main(int argc, char ** argv) {
         else if (k == "--pin")                  opts.pinned_units[v] = true;
         else if (k == "--pin-file")             pin_file_path = v;
         else if (k == "--arch")                 opts.arch = v;
+        else if (k == "--min-down-delta-bpw")   { if (!parse_double(v, opts.min_down_delta_bpw))    { fprintf(stderr, "ERROR: bad --min-down-delta-bpw '%s'\n", v); return 2; } }
+        else if (k == "--max-down-delta-bpw")   { if (!parse_double(v, opts.max_down_delta_bpw))    { fprintf(stderr, "ERROR: bad --max-down-delta-bpw '%s'\n", v); return 2; } }
+        else if (k == "--vram-tier")            { uint64_t vt = 0; if (!parse_u64(v, vt) || vt > 1024) { fprintf(stderr, "ERROR: bad --vram-tier '%s'\n", v); return 2; } opts.vram_tier_gib = (uint32_t) vt; }
+        else if (k == "--min-expert-format")    opts.min_expert_format = v;
+        else if (k == "--min-expert-bpw")       { if (!parse_double(v, opts.min_expert_bpw))        { fprintf(stderr, "ERROR: bad --min-expert-bpw '%s'\n", v); return 2; } }
         else if (k == "--out-json")             out_json = v;
         else if (k == "--out-tsv")              out_tsv = v;
         else if (k == "--emit-plan-file")       emit_plan_file = v;
@@ -310,10 +322,36 @@ int main(int argc, char ** argv) {
         }
     }
 
-    const amp::AmpDklResult res = amp::amp_dkl_allocate(*alloc_edges, opts);
+    amp::AmpDklResult res = amp::amp_dkl_allocate(*alloc_edges, opts);
     if (!res.ok) {
         fprintf(stderr, "ERROR: %s\n", res.error_msg.c_str());
         return 2;
+    }
+
+    std::vector<amp::AmpDklLayerBucketPlan> bplans;
+    const std::vector<amp::AmpDklLayerBucketPlan> * bplans_ptr = nullptr;
+    if (opts.joint_expert_up_down) {
+        amp::AmpDklPackOptions popts;
+        popts.enforce_budget   = true;
+        popts.target_bytes_cap = opts.target_bytes;
+        popts.allow_custom     = opts.allow_custom_formats;
+        if (!amp::amp_dkl_pack_moe_buckets(res, 8, bplans, &err, &popts)) {
+            fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2;
+        }
+        if (!amp::amp_dkl_apply_moe_buckets(res, bplans, &err)) {
+            fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2;
+        }
+        bplans_ptr = &bplans;
+        int max_b = 0;
+        int64_t sum_db = 0;
+        uint64_t sum_merged = 0;
+        for (const auto & lp : bplans) {
+            if (lp.n_buckets > max_b) max_b = lp.n_buckets;
+            sum_db += lp.delta_bytes;
+            sum_merged += lp.n_merged_experts;
+        }
+        printf("[llama-amp-dkl] packed %zu MoE layers (max_buckets=%d, merged_experts=%llu, pack_delta_bytes=%+lld)\n",
+               bplans.size(), max_b, (unsigned long long) sum_merged, (long long) sum_db);
     }
 
     printf("[llama-amp-dkl] mode=%s ladder=%s stop=%s units=%zu pinned=%llu steps=%llu slack_upgrades=%llu\n",
@@ -346,7 +384,7 @@ int main(int argc, char ** argv) {
                (long long) res.baseline_diff.delta_bytes_vs_base);
     }
 
-    if (!out_json.empty() && !amp::amp_dkl_write_json(out_json, res, opts, &err, surr_cal_ptr)) {
+    if (!out_json.empty() && !amp::amp_dkl_write_json(out_json, res, opts, &err, surr_cal_ptr, bplans_ptr)) {
         fprintf(stderr, "ERROR: %s\n", err.c_str()); return 2;
     }
     if (!out_tsv.empty() && !amp::amp_dkl_write_tsv(out_tsv, res, &err)) {

@@ -5,6 +5,7 @@
 #include "amp_m5_tiers.h"
 #include "amp_mckp_alloc.h"
 #include "amp_portability.h"
+#include "../../src/llama-moe-bucket.h"
 
 #include <algorithm>
 #include <cctype>
@@ -202,9 +203,9 @@ struct UnitChain {
     std::vector<int>         hull_next;     // [m+1] next reachable step index (normally k+1; >k+1 if convexified)
 };
 
-// Parse "exp:<layer>:<expert>" or "exp:<layer>:<expert>:<up|down|pair>" when explicit metadata is absent.
+// Parse "exp:<layer>:<expert>" or "exp:<layer>:<expert>:<gate|up|gate_up|down|pair>" when explicit metadata is absent.
 void infer_unit_ids(UnitChain & u) {
-    if (u.layer_idx >= 0 && !u.matrix_kind.empty()) return;
+    if (u.layer_idx >= 0 && u.expert_idx >= 0 && !u.matrix_kind.empty() && !u.role.empty()) return;
     if (u.unit_id.rfind("exp:", 0) == 0) {
         std::vector<std::string> parts;
         std::stringstream ss(u.unit_id);
@@ -399,6 +400,7 @@ const char * amp_dkl_ladder_name(AmpDklLadderPreset preset) {
         case AMP_DKL_LADDER_FP16_STANDARD: return "fp16_standard";
         case AMP_DKL_LADDER_NANO_2WAY:     return "nano_2way";
         case AMP_DKL_LADDER_NANO_3WAY:     return "nano_3way";
+        case AMP_DKL_LADDER_QWEN4_VERNIER: return "qwen4_vernier";
         case AMP_DKL_LADDER_CUSTOM:
         default:                           return "custom";
     }
@@ -411,6 +413,7 @@ bool amp_dkl_parse_ladder(const std::string & name, AmpDklLadderPreset & out) {
     if (lo == "fp16_standard" || lo == "fp16" || lo == "aiplus") { out = AMP_DKL_LADDER_FP16_STANDARD; return true; }
     if (lo == "nano_2way" || lo == "nano2")                     { out = AMP_DKL_LADDER_NANO_2WAY; return true; }
     if (lo == "nano_3way" || lo == "nano3")                     { out = AMP_DKL_LADDER_NANO_3WAY; return true; }
+    if (lo == "qwen4_vernier" || lo == "qwen4")                 { out = AMP_DKL_LADDER_QWEN4_VERNIER; return true; }
     return false;
 }
 
@@ -482,6 +485,38 @@ bool amp_dkl_lookup_ggml_type(const std::string & fmt_name, ggml_type & out) {
     return false;
 }
 
+bool amp_dkl_format_nominal_bpw(const std::string & fmt_name, double & out_bpw) {
+    const std::string s = amp_dkl_norm_format(fmt_name);
+    if (s == "ait15v")                                                                 { out_bpw = 1.5;  return true; }
+    if (s == "ait175v" || s == "aif175_u2")                                            { out_bpw = 1.75; return true; }
+    if (s == "ait2v" || s == "ait2_u2_512" || s == "ait2_u2" || s == "ait2_u")         { out_bpw = 2.0;  return true; }
+    if (s == "ait25v2" || s == "ait25v" || s == "aif25_v3" || s == "aif25_v3_128")     { out_bpw = 2.5;  return true; }
+    if (s == "ait3v2" || s == "ait3v" || s == "ait3_u2_512" || s == "ait3_u2" ||
+        s == "ait3_u" || s == "iq3_s" || s == "iq3_xxs")                               { out_bpw = 3.0;  return true; }
+    if (s == "ait35v2" || s == "ait35v" || s == "aif35_v3" || s == "aif35_v3_128")     { out_bpw = 3.5;  return true; }
+    if (s == "ait4v_u2_512" || s == "ait4_u2_512" || s == "ait4_u2" || s == "ait4_u" ||
+        s == "mxfp4" || s == "nvfp4" || s == "s4g64" || s == "q4_k" || s == "iq4_nl")  { out_bpw = 4.0;  return true; }
+    if (s == "ait5v_u2_512" || s == "ait5_u" || s == "q5_k")                           { out_bpw = 5.0;  return true; }
+    if (s == "ai65nl" || s == "q6_k")                                                  { out_bpw = 6.5;  return true; }
+    if (s == "ai8h" || s == "q8_0")                                                    { out_bpw = 8.0;  return true; }
+    if (s == "bf16" || s == "f16")                                                     { out_bpw = 16.0; return true; }
+    if (s == "f32")                                                                    { out_bpw = 32.0; return true; }
+    ggml_type gt = GGML_TYPE_COUNT;
+    if (amp_dkl_lookup_ggml_type(s, gt)) {
+        out_bpw = amp_format_eff_bpw(gt);
+        return true;
+    }
+    return false;
+}
+
+std::string amp_dkl_default_min_expert_format_for_vram_gib(uint32_t vram_gib) {
+    if (vram_gib == 0)  return std::string();
+    if (vram_gib <= 10) return "ait2v";
+    if (vram_gib <= 12) return "ait25v2";
+    if (vram_gib <= 16) return "ait3v2";
+    return "ait35v2";
+}
+
 std::vector<AmpDklFormatSpec> amp_dkl_preset_ladder(
         AmpDklLadderPreset preset,
         bool is_expert,
@@ -531,6 +566,23 @@ std::vector<AmpDklFormatSpec> amp_dkl_preset_ladder(
                 if (allow_exp_formats) v.push_back(mk("ait5_u", GGML_TYPE_AIT5_U));
                 v.push_back(mk("ait4_u2_512", GGML_TYPE_AIT4_U2_512));
                 v.push_back(mk("aif35_v3", GGML_TYPE_AIF35_V3));
+            }
+            break;
+        case AMP_DKL_LADDER_QWEN4_VERNIER:
+            if (is_expert) {
+                v.push_back(mk("ai65nl", GGML_TYPE_AI65NL));
+                v.push_back(mk("ait5v_u2_512", GGML_TYPE_AIT5V_U2_512));
+                v.push_back(mk("ait4v_u2_512", GGML_TYPE_AIT4V_U2_512));
+                v.push_back(mk("ait35v2", GGML_TYPE_AIT35V2));
+                v.push_back(mk("ait3v2", GGML_TYPE_AIT3V2));
+                v.push_back(mk("ait25v2", GGML_TYPE_AIT25V2));
+                v.push_back(mk("ait2v", GGML_TYPE_AIT2V));
+            } else {
+                v.push_back(mk("bf16", GGML_TYPE_BF16));
+                v.push_back(mk("ai8h", GGML_TYPE_AI8H));
+                v.push_back(mk("ai65nl", GGML_TYPE_AI65NL));
+                v.push_back(mk("ait5v_u2_512", GGML_TYPE_AIT5V_U2_512));
+                v.push_back(mk("ait4v_u2_512", GGML_TYPE_AIT4V_U2_512));
             }
             break;
         case AMP_DKL_LADDER_CUSTOM:
@@ -984,6 +1036,33 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
     if (!std::isfinite(opts.neg_noise_floor) || opts.neg_noise_floor < 0.0) {
         return fail("neg_noise_floor must be finite and >= 0");
     }
+    if (!std::isfinite(opts.min_expert_bpw) || opts.min_expert_bpw < 0.0) {
+        return fail("min_expert_bpw must be finite and >= 0");
+    }
+    if (!std::isfinite(opts.min_down_delta_bpw) || opts.min_down_delta_bpw < 0.0) {
+        return fail("min_down_delta_bpw must be finite and >= 0");
+    }
+    if (!std::isfinite(opts.max_down_delta_bpw)) {
+        return fail("max_down_delta_bpw must be finite");
+    }
+    if (opts.max_down_delta_bpw > 0.0 && opts.max_down_delta_bpw + 1e-9 < opts.min_down_delta_bpw) {
+        return fail("max_down_delta_bpw must be >= min_down_delta_bpw");
+    }
+
+    // Resolve hard minimum expert bit-rate floor (explicit format/bpw or VRAM-tier default).
+    double eff_min_expert_bpw = opts.min_expert_bpw;
+    {
+        const std::string floor_fmt = !opts.min_expert_format.empty()
+                ? amp_dkl_norm_format(opts.min_expert_format)
+                : amp_dkl_default_min_expert_format_for_vram_gib(opts.vram_tier_gib);
+        if (!floor_fmt.empty()) {
+            double fmt_bpw = 0.0;
+            if (!amp_dkl_format_nominal_bpw(floor_fmt, fmt_bpw)) {
+                return fail("unknown min_expert_format '" + opts.min_expert_format + "'");
+            }
+            eff_min_expert_bpw = std::max(eff_min_expert_bpw, fmt_bpw);
+        }
+    }
 
     // Validate domain weights up front
     double w_sum = 0.0;
@@ -1106,9 +1185,20 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
         u.formats.push_back(amp_dkl_norm_format(first->format_cur));
         u.bytes.push_back(first->bytes_cur);
 
+        const bool is_expert_unit = (u.role == "expert") || (u.unit_id.rfind("exp:", 0) == 0);
         if (sorted.size() == 1 && first->pinned &&
             amp_dkl_norm_format(first->format_cur) == amp_dkl_norm_format(first->format_next)) {
-            // Single self-edge representing a pinned tensor with no downgrade step
+            // Single self-edge representing a pinned tensor with no downgrade step; still enforce hard expert floor!
+            if (is_expert_unit && eff_min_expert_bpw > 0.0) {
+                double f_bpw = 0.0;
+                if (!amp_dkl_format_nominal_bpw(u.formats[0], f_bpw)) {
+                    return fail("expert unit '" + u.unit_id + "' format '" + u.formats[0] + "' has unknown bpw under min_expert floor");
+                }
+                if (f_bpw + 1e-6 < eff_min_expert_bpw) {
+                    return fail("pinned expert unit '" + u.unit_id + "' format '" + u.formats[0] +
+                                "' violates hard min_expert_bpw floor (" + std::to_string(eff_min_expert_bpw) + ")");
+                }
+            }
             u.hull_next.push_back(-1);
             chains.push_back(std::move(u));
             continue;
@@ -1165,6 +1255,32 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
             u.step_dkl_raw.push_back(raw_dkl);
         }
 
+        // Enforce hard minimum expert bit-rate floor (anti-starvation guard for rare/OOD experts).
+        if (is_expert_unit && eff_min_expert_bpw > 0.0) {
+            size_t keep_len = 0;
+            for (size_t k = 0; k < u.formats.size(); ++k) {
+                double f_bpw = 0.0;
+                if (!amp_dkl_format_nominal_bpw(u.formats[k], f_bpw)) {
+                    return fail("expert unit '" + u.unit_id + "' format '" + u.formats[k] + "' has unknown bpw under min_expert floor");
+                }
+                if (f_bpw + 1e-6 >= eff_min_expert_bpw) {
+                    keep_len = k + 1;
+                } else {
+                    break;
+                }
+            }
+            if (keep_len == 0) {
+                return fail("expert unit '" + u.unit_id + "' starting format '" + u.formats[0] +
+                            "' violates hard min_expert_bpw floor (" + std::to_string(eff_min_expert_bpw) + ")");
+            }
+            if (keep_len < u.formats.size()) {
+                u.formats.resize(keep_len);
+                u.bytes.resize(keep_len);
+                u.step_dkl.resize(keep_len - 1);
+                u.step_dkl_raw.resize(keep_len - 1);
+            }
+        }
+
         // Compute hull_next pointers (default linear k -> k+1; optional lower convex hull skips non-convex intermediates)
         const int n_fmt = (int) u.formats.size();
         u.hull_next.assign((size_t) n_fmt, -1);
@@ -1201,6 +1317,266 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
         chains.push_back(std::move(u));
     }
 
+    // Optional joint (up/gate, down) per-expert pairing:
+    // Locks gate_proj == up_proj per expert while allowing down_proj independently +min..+max bpw higher,
+    // optimizing exact 2D legal states over their lower convex hull and unpacking exact per-projection plans at exit.
+    struct JointComp {
+        UnitChain orig;
+        bool      is_down = false;
+    };
+    struct JointState {
+        int      iu    = 0;
+        int      id    = 0;
+        uint64_t bytes = 0;
+        double   dkl   = 0.0;
+        double   raw   = 0.0;
+        double   bu    = 0.0;
+        double   bd    = 0.0;
+    };
+    struct JointExpertGroup {
+        std::vector<JointComp>  comps;
+        std::vector<JointState> states;
+    };
+    std::vector<JointExpertGroup> joint_groups;
+    std::vector<int> chain_joint_idx; // -1 for ordinary units, else index into joint_groups
+
+    if (opts.joint_expert_up_down) {
+        std::vector<UnitChain> kept_chains;
+        std::map<std::pair<int32_t, int32_t>, std::vector<size_t>> exp_groups;
+        std::vector<uint8_t> consumed(chains.size(), 0u);
+        for (size_t i = 0; i < chains.size(); ++i) {
+            const auto & u = chains[i];
+            const bool is_exp_proj = (u.role == "expert" || u.unit_id.rfind("exp:", 0) == 0) &&
+                    (u.matrix_kind == "gate" || u.matrix_kind == "up" || u.matrix_kind == "gate_up" || u.matrix_kind == "down");
+            if (is_exp_proj) {
+                if (u.layer_idx < 0 || u.expert_idx < 0) {
+                    return fail("joint_expert_up_down requires valid (layer, expert) on unit '" + u.unit_id + "'");
+                }
+                exp_groups[{ u.layer_idx, u.expert_idx }].push_back(i);
+                consumed[i] = 1u;
+            }
+        }
+        for (size_t i = 0; i < chains.size(); ++i) {
+            if (!consumed[i]) {
+                kept_chains.push_back(std::move(chains[i]));
+                chain_joint_idx.push_back(-1);
+            }
+        }
+        auto cum_vec = [](const std::vector<double> & steps) {
+            std::vector<double> c(steps.size() + 1, 0.0);
+            for (size_t k = 0; k < steps.size(); ++k) c[k + 1] = c[k] + steps[k];
+            return c;
+        };
+        auto find_start_idx = [&](const UnitChain & u, int & idx_out) -> bool {
+            idx_out = 0;
+            auto it = opts.start_state.find(u.unit_id);
+            if (it == opts.start_state.end()) return true;
+            const std::string want = amp_dkl_norm_format(it->second);
+            for (size_t k = 0; k < u.formats.size(); ++k) {
+                if (u.formats[k] == want) { idx_out = (int) k; return true; }
+            }
+            return false;
+        };
+
+        for (const auto & gkv : exp_groups) {
+            const int32_t l_idx = gkv.first.first;
+            const int32_t e_idx = gkv.first.second;
+            int idx_gate = -1, idx_up = -1, idx_gu = -1, idx_dn = -1;
+            for (size_t ci : gkv.second) {
+                const std::string & mk = chains[ci].matrix_kind;
+                if      (mk == "gate")    { if (idx_gate >= 0) return fail("duplicate gate unit for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx)); idx_gate = (int) ci; }
+                else if (mk == "up")      { if (idx_up   >= 0) return fail("duplicate up unit for exp:"   + std::to_string(l_idx) + ":" + std::to_string(e_idx)); idx_up   = (int) ci; }
+                else if (mk == "gate_up") { if (idx_gu   >= 0) return fail("duplicate gate_up unit for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx)); idx_gu = (int) ci; }
+                else if (mk == "down")    { if (idx_dn   >= 0) return fail("duplicate down unit for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx)); idx_dn   = (int) ci; }
+            }
+            if (idx_dn < 0) {
+                return fail("joint_expert_up_down: missing down unit for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+            }
+            if (idx_gu >= 0 && (idx_gate >= 0 || idx_up >= 0)) {
+                return fail("joint_expert_up_down: cannot mix gate_up with separate gate/up on exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+            }
+            if (idx_gu < 0 && idx_up < 0) {
+                return fail("joint_expert_up_down: missing up/gate_up unit for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+            }
+            if (idx_gate >= 0 && idx_up < 0) {
+                return fail("joint_expert_up_down: gate unit without matching up unit for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+            }
+
+            const UnitChain & dn = chains[(size_t) idx_dn];
+            std::vector<std::string> gu_fmts;
+            std::vector<uint64_t>    gu_bytes;
+            std::vector<double>      gu_cum, gu_raw;
+            bool                     gu_pinned = false;
+            int                      gu_start  = 0;
+            JointExpertGroup jg;
+
+            if (idx_gate >= 0 && idx_up >= 0) {
+                const UnitChain & gt = chains[(size_t) idx_gate];
+                const UnitChain & up = chains[(size_t) idx_up];
+                if (gt.formats != up.formats) {
+                    return fail("joint_expert_up_down: gate and up ladders must match on exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+                }
+                int gs = 0, us = 0;
+                if (!find_start_idx(gt, gs) || !find_start_idx(up, us)) {
+                    return fail("start_state format not in ladder for exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+                }
+                if (opts.start_state.count(gt.unit_id) && opts.start_state.count(up.unit_id) && gs != us) {
+                    return fail("joint_expert_up_down: start_state disagrees between gate and up on exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx));
+                }
+                gu_start = std::max(gs, us);
+                gu_fmts  = gt.formats;
+                gu_bytes.resize(gu_fmts.size());
+                const auto gc = cum_vec(gt.step_dkl), uc = cum_vec(up.step_dkl);
+                const auto gr = cum_vec(gt.step_dkl_raw), ur = cum_vec(up.step_dkl_raw);
+                gu_cum.resize(gu_fmts.size());
+                gu_raw.resize(gu_fmts.size());
+                for (size_t k = 0; k < gu_fmts.size(); ++k) {
+                    gu_bytes[k] = gt.bytes[k] + up.bytes[k];
+                    gu_cum[k]   = gc[k] + uc[k];
+                    gu_raw[k]   = gr[k] + ur[k];
+                }
+                gu_pinned = gt.pinned || up.pinned;
+                jg.comps.push_back(JointComp{ gt, false });
+                jg.comps.push_back(JointComp{ up, false });
+            } else {
+                const UnitChain & gu = chains[(size_t) (idx_gu >= 0 ? idx_gu : idx_up)];
+                if (!find_start_idx(gu, gu_start)) {
+                    return fail("start_state format not in ladder for unit '" + gu.unit_id + "'");
+                }
+                gu_fmts   = gu.formats;
+                gu_bytes  = gu.bytes;
+                gu_cum    = cum_vec(gu.step_dkl);
+                gu_raw    = cum_vec(gu.step_dkl_raw);
+                gu_pinned = gu.pinned;
+                jg.comps.push_back(JointComp{ gu, false });
+            }
+
+            int dn_start = 0;
+            if (!find_start_idx(dn, dn_start)) {
+                return fail("start_state format not in ladder for unit '" + dn.unit_id + "'");
+            }
+            const bool has_explicit_start =
+                    opts.start_state.count(dn.unit_id) > 0 ||
+                    (idx_gate >= 0 && opts.start_state.count(chains[(size_t) idx_gate].unit_id) > 0) ||
+                    (idx_up   >= 0 && opts.start_state.count(chains[(size_t) idx_up].unit_id) > 0) ||
+                    (idx_gu   >= 0 && opts.start_state.count(chains[(size_t) idx_gu].unit_id) > 0);
+            if (has_explicit_start) {
+                double bu_s = 0.0, bd_s = 0.0;
+                if (!amp_dkl_format_nominal_bpw(gu_fmts[(size_t) gu_start], bu_s) ||
+                    !amp_dkl_format_nominal_bpw(dn.formats[(size_t) dn_start], bd_s)) {
+                    return fail("joint_expert_up_down: unknown nominal bpw in start_state for exp:" +
+                                std::to_string(l_idx) + ":" + std::to_string(e_idx));
+                }
+                const double ds = bd_s - bu_s;
+                if (ds + 1e-6 < opts.min_down_delta_bpw ||
+                    (opts.max_down_delta_bpw > 0.0 && ds - 1e-6 > opts.max_down_delta_bpw)) {
+                    return fail("joint_expert_up_down: start_state pair (" + gu_fmts[(size_t) gu_start] + ", " +
+                                dn.formats[(size_t) dn_start] + ") violates down-delta bounds on exp:" +
+                                std::to_string(l_idx) + ":" + std::to_string(e_idx));
+                }
+            }
+            const auto dn_cum = cum_vec(dn.step_dkl);
+            const auto dn_raw = cum_vec(dn.step_dkl_raw);
+            jg.comps.push_back(JointComp{ dn, true });
+
+            std::vector<JointState> raw_states;
+            const int iu_end = gu_pinned ? (gu_start + 1) : (int) gu_fmts.size();
+            const int id_end = dn.pinned ? (dn_start + 1) : (int) dn.formats.size();
+            for (int iu = gu_start; iu < iu_end; ++iu) {
+                double bu = 0.0;
+                if (!amp_dkl_format_nominal_bpw(gu_fmts[(size_t) iu], bu)) {
+                    return fail("joint_expert_up_down: unknown nominal bpw for format '" + gu_fmts[(size_t) iu] + "'");
+                }
+                for (int id = dn_start; id < id_end; ++id) {
+                    double bd = 0.0;
+                    if (!amp_dkl_format_nominal_bpw(dn.formats[(size_t) id], bd)) {
+                        return fail("joint_expert_up_down: unknown nominal bpw for format '" + dn.formats[(size_t) id] + "'");
+                    }
+                    const double delta = bd - bu;
+                    if (delta + 1e-6 < opts.min_down_delta_bpw) continue;
+                    if (opts.max_down_delta_bpw > 0.0 && delta - 1e-6 > opts.max_down_delta_bpw) continue;
+                    raw_states.push_back(JointState{
+                        iu, id,
+                        gu_bytes[(size_t) iu] + dn.bytes[(size_t) id],
+                        gu_cum[(size_t) iu]   + dn_cum[(size_t) id],
+                        gu_raw[(size_t) iu]   + dn_raw[(size_t) id],
+                        bu, bd
+                    });
+                }
+            }
+            if (raw_states.empty()) {
+                return fail("joint_expert_up_down: no legal (gate/up, down) states satisfy down-delta bounds for exp:" +
+                            std::to_string(l_idx) + ":" + std::to_string(e_idx));
+            }
+            // Sort descending by total bytes; for identical bytes keep lowest dKL (tie-break higher down bpw, then higher up bpw).
+            std::sort(raw_states.begin(), raw_states.end(), [](const JointState & a, const JointState & b) {
+                if (a.bytes != b.bytes) return a.bytes > b.bytes;
+                if (a.dkl   != b.dkl)   return a.dkl   < b.dkl;
+                if (a.bd    != b.bd)    return a.bd    > b.bd;
+                return a.bu > b.bu;
+            });
+            for (const auto & st : raw_states) {
+                if (jg.states.empty() || st.bytes < jg.states.back().bytes) {
+                    jg.states.push_back(st);
+                }
+            }
+
+            UnitChain jc;
+            jc.unit_id     = "exp:" + std::to_string(l_idx) + ":" + std::to_string(e_idx) + ":joint";
+            jc.layer_idx   = l_idx;
+            jc.expert_idx  = e_idx;
+            jc.matrix_kind = "joint";
+            jc.role        = "expert";
+            jc.pinned      = (gu_pinned && dn.pinned);
+            const double base_dkl = jg.states[0].dkl;
+            const double base_raw = jg.states[0].raw;
+            for (size_t s = 0; s < jg.states.size(); ++s) {
+                const auto & st = jg.states[s];
+                jc.formats.push_back(gu_fmts[(size_t) st.iu] + "+" + dn.formats[(size_t) st.id]);
+                jc.bytes.push_back(st.bytes);
+                if (s > 0) {
+                    jc.step_dkl.push_back((st.dkl - base_dkl) - (jg.states[s - 1].dkl - base_dkl));
+                    jc.step_dkl_raw.push_back((st.raw - base_raw) - (jg.states[s - 1].raw - base_raw));
+                }
+            }
+            // Lower convex hull over 2D (bytes_saved, dKL) guarantees exact Lagrangian optimality across interleaved (up/gate, down) moves.
+            const int n_st = (int) jc.formats.size();
+            jc.hull_next.assign((size_t) n_st, -1);
+            if (n_st >= 2) {
+                std::vector<double> x((size_t) n_st, 0.0), y((size_t) n_st, 0.0);
+                for (int k = 1; k < n_st; ++k) {
+                    x[(size_t) k] = (double) (jc.bytes[0] - jc.bytes[(size_t) k]);
+                    y[(size_t) k] = jg.states[(size_t) k].dkl - base_dkl;
+                }
+                std::vector<int> hull;
+                hull.push_back(0);
+                for (int k = 1; k < n_st; ++k) {
+                    while (hull.size() >= 2) {
+                        const int a = hull[hull.size() - 2];
+                        const int b = hull[hull.size() - 1];
+                        const double s_ab = (y[(size_t) b] - y[(size_t) a]) / (x[(size_t) b] - x[(size_t) a]);
+                        const double s_bk = (y[(size_t) k] - y[(size_t) b]) / (x[(size_t) k] - x[(size_t) b]);
+                        if (s_bk + 1e-15 < s_ab) {
+                            hull.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    hull.push_back(k);
+                }
+                for (size_t hi = 0; hi + 1 < hull.size(); ++hi) {
+                    jc.hull_next[(size_t) hull[hi]] = hull[hi + 1];
+                }
+            }
+            chain_joint_idx.push_back((int) joint_groups.size());
+            joint_groups.push_back(std::move(jg));
+            kept_chains.push_back(std::move(jc));
+        }
+        chains = std::move(kept_chains);
+    } else {
+        chain_joint_idx.assign(chains.size(), -1);
+    }
+
     // Initialize state (start at step 0, or resume from opts.start_state for iterative refresh)
     const size_t n_units = chains.size();
     std::vector<int> cur_step(n_units, 0);
@@ -1217,7 +1593,7 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
         if (all_max > std::numeric_limits<uint64_t>::max() - u.bytes[0]) return fail("all_max_bytes overflow");
         all_max += u.bytes[0];
         const uint64_t u_min = u.pinned ? u.bytes[0] : u.bytes.back();
-        if (opts.start_state.count(u.unit_id)) {
+        if (chain_joint_idx[i] < 0 && opts.start_state.count(u.unit_id)) {
             const std::string want = amp_dkl_norm_format(opts.start_state.at(u.unit_id));
             int found = -1;
             for (size_t k = 0; k < u.formats.size(); ++k) {
@@ -1239,7 +1615,13 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
         } else {
             all_min += u_min;
         }
-        if (u.pinned) ++res.n_pinned;
+        if (chain_joint_idx[i] >= 0) {
+            for (const auto & comp : joint_groups[(size_t) chain_joint_idx[i]].comps) {
+                if (comp.orig.pinned) ++res.n_pinned;
+            }
+        } else if (u.pinned) {
+            ++res.n_pinned;
+        }
         const uint64_t ub = u.bytes[(size_t) cur_step[i]];
         if (total_bytes > std::numeric_limits<uint64_t>::max() - ub) return fail("total_bytes overflow");
         total_bytes += ub;
@@ -1384,7 +1766,74 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
     // Populate unit records, per-format summaries, and baseline diff
     res.units.reserve(n_units);
     if (!opts.baseline_fmt.empty()) res.baseline_diff.has_baseline = true;
+    auto record_unit = [&](AmpDklUnitPlan up, const UnitChain & u_ref) {
+        res.per_format_counts[up.format] += 1;
+        res.per_format_bytes[up.format]  += up.bytes;
+
+        if (!opts.baseline_fmt.empty()) {
+            auto bit = opts.baseline_fmt.find(u_ref.unit_id);
+            if (bit == opts.baseline_fmt.end()) {
+                ++res.baseline_diff.n_missing_in_base;
+            } else {
+                const std::string bf = amp_dkl_norm_format(bit->second);
+                up.base_format = bf;
+                ++res.baseline_diff.n_matched;
+                for (size_t k = 0; k < u_ref.formats.size(); ++k) {
+                    if (u_ref.formats[k] == bf) { up.base_bytes = u_ref.bytes[k]; break; }
+                }
+                if (up.base_bytes > 0) {
+                    res.baseline_diff.delta_bytes_vs_base += (int64_t) up.bytes - (int64_t) up.base_bytes;
+                }
+                if (up.format == bf) ++res.baseline_diff.n_unchanged;
+                else if (up.base_bytes > 0 && up.bytes > up.base_bytes) ++res.baseline_diff.n_upgraded;
+                else if (up.base_bytes > 0 && up.bytes < up.base_bytes) ++res.baseline_diff.n_downgraded;
+                else ++res.baseline_diff.n_upgraded;
+            }
+        }
+        res.units.push_back(std::move(up));
+    };
+
     for (size_t i = 0; i < n_units; ++i) {
+        if (chain_joint_idx[i] >= 0) {
+            const auto & jg = joint_groups[(size_t) chain_joint_idx[i]];
+            const auto & st_start = jg.states[(size_t) start_step[i]];
+            const auto & st_cur   = jg.states[(size_t) cur_step[i]];
+            for (const auto & comp : jg.comps) {
+                const auto & c = comp.orig;
+                const int s0 = comp.is_down ? st_start.id : st_start.iu;
+                const int s1 = comp.is_down ? st_cur.id   : st_cur.iu;
+                double cdkl = 0.0, craw = 0.0;
+                if (s1 >= s0) {
+                    for (int k = s0; k < s1; ++k) {
+                        cdkl += c.step_dkl[(size_t) k];
+                        craw += c.step_dkl_raw[(size_t) k];
+                    }
+                } else {
+                    for (int k = s1; k < s0; ++k) {
+                        cdkl -= c.step_dkl[(size_t) k];
+                        craw -= c.step_dkl_raw[(size_t) k];
+                    }
+                }
+                AmpDklUnitPlan up;
+                up.unit_id      = c.unit_id;
+                up.format       = c.formats[(size_t) s1];
+                up.start_format = c.formats[(size_t) s0];
+                up.bytes        = c.bytes[(size_t) s1];
+                up.start_bytes  = c.bytes[(size_t) s0];
+                up.step_idx     = s1;
+                up.n_formats    = (int32_t) c.formats.size();
+                up.layer_idx    = c.layer_idx;
+                up.expert_idx   = c.expert_idx;
+                up.matrix_kind  = c.matrix_kind;
+                up.role         = c.role;
+                up.pinned       = c.pinned;
+                up.cum_dkl      = cdkl;
+                up.cum_dkl_raw  = craw;
+                up.last_ratio   = unit_last_ratio[i];
+                record_unit(std::move(up), c);
+            }
+            continue;
+        }
         const auto & u = chains[i];
         AmpDklUnitPlan up;
         up.unit_id      = u.unit_id;
@@ -1402,31 +1851,12 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
         up.cum_dkl      = unit_cum_dkl[i];
         up.cum_dkl_raw  = unit_cum_raw[i];
         up.last_ratio   = unit_last_ratio[i];
-
-        res.per_format_counts[up.format] += 1;
-        res.per_format_bytes[up.format]  += up.bytes;
-
-        if (!opts.baseline_fmt.empty()) {
-            auto bit = opts.baseline_fmt.find(u.unit_id);
-            if (bit == opts.baseline_fmt.end()) {
-                ++res.baseline_diff.n_missing_in_base;
-            } else {
-                const std::string bf = amp_dkl_norm_format(bit->second);
-                up.base_format = bf;
-                ++res.baseline_diff.n_matched;
-                for (size_t k = 0; k < u.formats.size(); ++k) {
-                    if (u.formats[k] == bf) { up.base_bytes = u.bytes[k]; break; }
-                }
-                if (up.base_bytes > 0) {
-                    res.baseline_diff.delta_bytes_vs_base += (int64_t) up.bytes - (int64_t) up.base_bytes;
-                }
-                if (up.format == bf) ++res.baseline_diff.n_unchanged;
-                else if (up.base_bytes > 0 && up.bytes > up.base_bytes) ++res.baseline_diff.n_upgraded;
-                else if (up.base_bytes > 0 && up.bytes < up.base_bytes) ++res.baseline_diff.n_downgraded;
-                else ++res.baseline_diff.n_upgraded;
-            }
-        }
-        res.units.push_back(std::move(up));
+        record_unit(std::move(up), u);
+    }
+    if (opts.joint_expert_up_down) {
+        std::sort(res.units.begin(), res.units.end(), [](const AmpDklUnitPlan & a, const AmpDklUnitPlan & b) {
+            return a.unit_id < b.unit_id;
+        });
     }
 
     if (!res.met_target && !res.stopped_early) {
@@ -1437,7 +1867,7 @@ AmpDklResult amp_dkl_allocate(const std::vector<AmpDklEdge> & edges, const AmpDk
     return res;
 }
 
-bool amp_dkl_write_json(const std::string & path, const AmpDklResult & res, const AmpDklOptions & opts, std::string * err, const AmpDklSurrogateCal * surr_cal) {
+bool amp_dkl_write_json(const std::string & path, const AmpDklResult & res, const AmpDklOptions & opts, std::string * err, const AmpDklSurrogateCal * surr_cal, const std::vector<AmpDklLayerBucketPlan> * moe_buckets) {
     const fs::path tmp = make_unique_tmp_path(fs::path(path));
     {
         std::ofstream o(tmp, std::ios::trunc);
@@ -1526,6 +1956,42 @@ bool amp_dkl_write_json(const std::string & path, const AmpDklResult & res, cons
             }
             o << "    ]\n";
             o << "  },\n";
+        }
+        if (moe_buckets != nullptr) {
+            o << "  \"moe_buckets\": [\n";
+            for (size_t li = 0; li < moe_buckets->size(); ++li) {
+                const auto & lp = (*moe_buckets)[li];
+                o << "    {\"layer\":" << lp.layer_idx
+                  << ",\"n_expert\":" << lp.n_expert
+                  << ",\"n_buckets\":" << lp.n_buckets
+                  << ",\"bytes_before\":" << lp.bytes_before
+                  << ",\"bytes_after\":" << lp.bytes_after
+                  << ",\"delta_bytes\":" << lp.delta_bytes
+                  << ",\"n_merged_groups\":" << lp.n_merged_groups
+                  << ",\"n_merged_experts\":" << lp.n_merged_experts
+                  << ",\"buckets\":[";
+                for (size_t bi = 0; bi < lp.buckets.size(); ++bi) {
+                    const auto & bg = lp.buckets[bi];
+                    if (bi > 0) o << ",";
+                    o << "{\"bucket\":" << bi
+                      << ",\"format_gate_up\":\"" << json_escape(bg.format_gate_up) << "\""
+                      << ",\"format_down\":\"" << json_escape(bg.format_down) << "\""
+                      << ",\"count\":" << bg.expert_ids.size()
+                      << ",\"expert_ids\":[";
+                    for (size_t ei = 0; ei < bg.expert_ids.size(); ++ei) {
+                        if (ei > 0) o << ",";
+                        o << bg.expert_ids[ei];
+                    }
+                    o << "]}";
+                }
+                o << "],\"perm\":[";
+                for (size_t pi = 0; pi < lp.perm.size(); ++pi) {
+                    if (pi > 0) o << ",";
+                    o << lp.perm[pi];
+                }
+                o << "]}" << (li + 1 < moe_buckets->size() ? "," : "") << "\n";
+            }
+            o << "  ],\n";
         }
         o << "  \"units\": [\n";
         for (size_t i = 0; i < res.units.size(); ++i) {
@@ -1723,6 +2189,295 @@ bool amp_dkl_write_m5plan(const std::string & path, const AmpDklResult & res, co
     plan.loss   = res.total_delta_kl;
     if (!amp_m5_plan_verify_bytes(plan, b_hot, b_cold, err)) return false;
     return amp_m5_write_plan(path, plan, opts.m5_latent, opts.m5_ff, err);
+}
+
+bool amp_dkl_pack_moe_buckets(
+        const AmpDklResult & res,
+        int max_buckets,
+        std::vector<AmpDklLayerBucketPlan> & out_layers,
+        std::string * err,
+        const AmpDklPackOptions * pack_opts) {
+    out_layers.clear();
+    auto fail = [&](const std::string & msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (max_buckets < 2 || max_buckets > LLAMA_MOE_MAX_BUCKETS) {
+        return fail("max_buckets must be in [2, " + std::to_string(LLAMA_MOE_MAX_BUCKETS) + "]");
+    }
+    const bool     enforce_budget = pack_opts ? pack_opts->enforce_budget : true;
+    const bool     allow_custom   = pack_opts ? pack_opts->allow_custom   : false;
+    const uint64_t budget_cap     = (pack_opts && pack_opts->target_bytes_cap > 0)
+                                        ? pack_opts->target_bytes_cap
+                                        : res.target_bytes;
+    uint64_t running_total_bytes  = res.total_bytes;
+
+    struct ExpFmt {
+        std::string fmt_gate;
+        std::string fmt_up;
+        std::string fmt_down;
+        uint64_t    bytes    = 0;
+        bool        has_gate = false;
+        bool        has_up   = false;
+        bool        has_down = false;
+        bool        pinned   = false;
+    };
+    std::map<int32_t, std::map<int32_t, ExpFmt>> by_layer;
+    for (const auto & u : res.units) {
+        if (u.unit_id.rfind("exp:", 0) != 0 && u.role != "expert") continue;
+        if (u.layer_idx < 0 || u.expert_idx < 0) {
+            return fail("pack_moe_buckets: invalid (layer, expert) on unit '" + u.unit_id + "'");
+        }
+        auto & ef = by_layer[u.layer_idx][u.expert_idx];
+        const std::string nf = amp_dkl_norm_format(u.format);
+        ef.bytes += u.bytes;
+        if (u.pinned) ef.pinned = true;
+        if (u.matrix_kind == "gate") {
+            ef.fmt_gate = nf; ef.has_gate = true;
+        } else if (u.matrix_kind == "up") {
+            ef.fmt_up = nf; ef.has_up = true;
+        } else if (u.matrix_kind == "gate_up") {
+            ef.fmt_gate = nf; ef.fmt_up = nf; ef.has_gate = true; ef.has_up = true;
+        } else if (u.matrix_kind == "down") {
+            ef.fmt_down = nf; ef.has_down = true;
+        } else {
+            ef.fmt_gate = nf; ef.fmt_up = nf; ef.fmt_down = nf;
+            ef.has_gate = ef.has_up = ef.has_down = true;
+        }
+    }
+    if (by_layer.empty()) {
+        return fail("pack_moe_buckets: no expert units found in allocation result");
+    }
+
+    for (const auto & lkv : by_layer) {
+        const int32_t l_idx = lkv.first;
+        const auto & emap   = lkv.second;
+        const int64_t n_exp = (int64_t) emap.size();
+        if (n_exp <= 0 || n_exp > (int64_t) LLAMA_MOE_BUCKET_N_SLOT_MASK) {
+            return fail("pack_moe_buckets: layer " + std::to_string(l_idx) + " expert count out of 13-bit slot range");
+        }
+        struct GroupAccum {
+            std::vector<int32_t> ids;
+            uint64_t             bytes_per_exp = 0;
+            bool                 has_pinned    = false;
+        };
+        std::map<std::pair<std::string, std::string>, GroupAccum> groups_map;
+        uint64_t layer_bytes_before = 0;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            auto it = emap.find((int32_t) e);
+            if (it == emap.end()) {
+                return fail("pack_moe_buckets: layer " + std::to_string(l_idx) + " missing expert " + std::to_string((long long) e));
+            }
+            const auto & ef = it->second;
+            if (!ef.has_down || (!ef.has_up && !ef.has_gate)) {
+                return fail("pack_moe_buckets: layer " + std::to_string(l_idx) + " expert " + std::to_string((long long) e) + " missing up/gate or down format");
+            }
+            const std::string f_gu = ef.has_up ? ef.fmt_up : ef.fmt_gate;
+            if (ef.has_gate && ef.has_up && ef.fmt_gate != ef.fmt_up) {
+                return fail("pack_moe_buckets: layer " + std::to_string(l_idx) + " expert " + std::to_string((long long) e) +
+                            " violates gate==up (" + ef.fmt_gate + " != " + ef.fmt_up + ")");
+            }
+            auto & ga = groups_map[{ f_gu, ef.fmt_down }];
+            if (ga.ids.empty()) {
+                ga.bytes_per_exp = ef.bytes;
+            } else if (ga.bytes_per_exp != ef.bytes) {
+                return fail("pack_moe_buckets: layer " + std::to_string(l_idx) + " inconsistent expert byte size within (" +
+                            f_gu + ", " + ef.fmt_down + ")");
+            }
+            if (ef.pinned) ga.has_pinned = true;
+            ga.ids.push_back((int32_t) e);
+            layer_bytes_before += ef.bytes;
+        }
+
+        struct WorkingGroup {
+            std::string          f_gu;
+            std::string          f_dn;
+            ggml_type            t_gu          = GGML_TYPE_COUNT;
+            ggml_type            t_dn          = GGML_TYPE_COUNT;
+            double               b_gu          = 0.0;
+            double               b_dn          = 0.0;
+            uint64_t             bytes_per_exp = 0;
+            bool                 has_pinned    = false;
+            std::vector<int32_t> ids;
+        };
+        std::vector<WorkingGroup> wg;
+        wg.reserve(groups_map.size());
+        for (auto & gkv : groups_map) {
+            double bgu = 0.0, bdn = 0.0;
+            if (!amp_dkl_format_nominal_bpw(gkv.first.first, bgu) ||
+                !amp_dkl_format_nominal_bpw(gkv.first.second, bdn)) {
+                return fail("pack_moe_buckets: unknown nominal bpw for (" + gkv.first.first + ", " + gkv.first.second + ")");
+            }
+            ggml_type tgu = GGML_TYPE_COUNT, tdn = GGML_TYPE_COUNT;
+            if ((!amp_dkl_lookup_ggml_type(gkv.first.first, tgu) ||
+                 !amp_dkl_lookup_ggml_type(gkv.first.second, tdn)) && !allow_custom) {
+                return fail("pack_moe_buckets: unknown ggml_type for (" + gkv.first.first + ", " + gkv.first.second + ")");
+            }
+            wg.push_back(WorkingGroup{
+                gkv.first.first, gkv.first.second, tgu, tdn, bgu, bdn,
+                gkv.second.bytes_per_exp, gkv.second.has_pinned, std::move(gkv.second.ids)
+            });
+        }
+
+        AmpDklLayerBucketPlan lp;
+        lp.layer_idx    = l_idx;
+        lp.n_expert     = n_exp;
+        lp.bytes_before = layer_bytes_before;
+
+        // If distinct (gate_up, down) pairs exceed max_buckets, greedily merge an unpinned group into an existing
+        // neighbor that fits the budget cap (preferring non-downgrading upgrades when slack allows, else minimizing
+        // affected experts * bpw distance; never moves pinned experts or violates existing layer floor/down>=gate).
+        while ((int) wg.size() > max_buckets) {
+            bool   found     = false;
+            size_t best_src  = 0;
+            size_t best_dst  = 0;
+            bool   best_up   = false;
+            double best_cost = std::numeric_limits<double>::infinity();
+            int64_t best_db  = 0;
+
+            for (size_t i = 0; i < wg.size(); ++i) {
+                if (wg[i].has_pinned) continue;
+                for (size_t j = 0; j < wg.size(); ++j) {
+                    if (i == j) continue;
+                    const int64_t db = ((int64_t) wg[j].bytes_per_exp - (int64_t) wg[i].bytes_per_exp) * (int64_t) wg[i].ids.size();
+                    if (enforce_budget && budget_cap > 0 && db > 0 &&
+                        (running_total_bytes > budget_cap || (uint64_t) db > budget_cap - running_total_bytes)) {
+                        continue;
+                    }
+                    const bool non_down = (wg[j].b_gu + 1e-6 >= wg[i].b_gu) && (wg[j].b_dn + 1e-6 >= wg[i].b_dn);
+                    const double dist   = std::fabs(wg[j].b_gu - wg[i].b_gu) + std::fabs(wg[j].b_dn - wg[i].b_dn);
+                    const double cost   = (double) wg[i].ids.size() * (dist + 1e-6);
+                    if (!found || (non_down && !best_up) || (non_down == best_up && cost < best_cost)) {
+                        found     = true;
+                        best_src  = i;
+                        best_dst  = j;
+                        best_up   = non_down;
+                        best_cost = cost;
+                        best_db   = db;
+                    }
+                }
+            }
+            if (!found) {
+                return fail("pack_moe_buckets: layer " + std::to_string(l_idx) +
+                            " cannot merge to <= " + std::to_string(max_buckets) +
+                            " buckets without exceeding budget cap or moving pinned experts");
+            }
+            running_total_bytes = (uint64_t) ((int64_t) running_total_bytes + best_db);
+            lp.delta_bytes      += best_db;
+            lp.n_merged_groups  += 1;
+            lp.n_merged_experts += (uint64_t) wg[best_src].ids.size();
+            wg[best_dst].ids.insert(wg[best_dst].ids.end(), wg[best_src].ids.begin(), wg[best_src].ids.end());
+            wg.erase(wg.begin() + (ptrdiff_t) best_src);
+        }
+
+        std::sort(wg.begin(), wg.end(), [](const WorkingGroup & a, const WorkingGroup & b) {
+            const double sa = a.b_gu + a.b_dn, sb = b.b_gu + b.b_dn;
+            if (std::fabs(sa - sb) > 1e-9) return sa > sb;
+            if (std::fabs(a.b_dn - b.b_dn) > 1e-9) return a.b_dn > b.b_dn;
+            if (a.f_gu != b.f_gu) return a.f_gu > b.f_gu;
+            return a.f_dn > b.f_dn;
+        });
+
+        lp.n_buckets   = (int) wg.size();
+        lp.bytes_after = (uint64_t) ((int64_t) lp.bytes_before + lp.delta_bytes);
+        std::vector<int64_t> counts((size_t) lp.n_buckets, 0);
+        if (lp.n_buckets >= 2) {
+            lp.perm.assign((size_t) n_exp, 0u);
+        }
+        for (int b = 0; b < lp.n_buckets; ++b) {
+            std::sort(wg[(size_t) b].ids.begin(), wg[(size_t) b].ids.end());
+            AmpDklBucketGroup bg;
+            bg.format_gate_up = wg[(size_t) b].f_gu;
+            bg.format_down    = wg[(size_t) b].f_dn;
+            bg.type_gate_up   = wg[(size_t) b].t_gu;
+            bg.type_down      = wg[(size_t) b].t_dn;
+            bg.expert_ids = std::move(wg[(size_t) b].ids);
+            counts[(size_t) b] = (int64_t) bg.expert_ids.size();
+            if (lp.n_buckets >= 2) {
+                for (size_t slot = 0; slot < bg.expert_ids.size(); ++slot) {
+                    lp.perm[(size_t) bg.expert_ids[slot]] = llama_moe_bucket_encode_perm_n(b, (uint16_t) slot);
+                }
+            }
+            lp.buckets.push_back(std::move(bg));
+        }
+        if (lp.n_buckets >= 2) {
+            std::string perr;
+            if (!llama_moe_bucket_validate_perm_n(lp.perm.data(), n_exp, counts.data(), lp.n_buckets, /*legacy_b2=*/false, &perr)) {
+                return fail("pack_moe_buckets: layer " + std::to_string(l_idx) + " perm validation failed: " + perr);
+            }
+        }
+        out_layers.push_back(std::move(lp));
+    }
+    return true;
+}
+
+bool amp_dkl_apply_moe_buckets(
+        AmpDklResult & res,
+        const std::vector<AmpDklLayerBucketPlan> & layers,
+        std::string * err) {
+    auto fail = [&](const std::string & msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    std::map<std::tuple<int32_t, std::string, std::string>, uint64_t> bytes_by_lfm;
+    for (const auto & u : res.units) {
+        if (u.unit_id.rfind("exp:", 0) != 0 && u.role != "expert") continue;
+        if (u.layer_idx < 0) continue;
+        bytes_by_lfm[{ u.layer_idx, amp_dkl_norm_format(u.format), u.matrix_kind }] = u.bytes;
+    }
+
+    std::map<std::pair<int32_t, int32_t>, std::pair<std::string, std::string>> target_fmts;
+    for (const auto & lp : layers) {
+        for (const auto & bg : lp.buckets) {
+            for (int32_t e : bg.expert_ids) {
+                target_fmts[{ lp.layer_idx, e }] = { bg.format_gate_up, bg.format_down };
+            }
+        }
+    }
+
+    for (auto & u : res.units) {
+        if (u.unit_id.rfind("exp:", 0) != 0 && u.role != "expert") continue;
+        auto it = target_fmts.find({ u.layer_idx, u.expert_idx });
+        if (it == target_fmts.end()) continue;
+        const std::string & new_fmt = (u.matrix_kind == "down") ? it->second.second : it->second.first;
+        if (new_fmt == amp_dkl_norm_format(u.format)) continue;
+        auto bit = bytes_by_lfm.find({ u.layer_idx, new_fmt, u.matrix_kind });
+        if (bit == bytes_by_lfm.end()) {
+            return fail("apply_moe_buckets: missing byte size for layer " + std::to_string(u.layer_idx) +
+                        " format '" + new_fmt + "' matrix '" + u.matrix_kind + "'");
+        }
+        u.format = new_fmt;
+        u.bytes  = bit->second;
+    }
+
+    // Recompute exact totals and per-format histograms from updated units.
+    uint64_t new_total = 0;
+    res.per_format_counts.clear();
+    res.per_format_bytes.clear();
+    if (res.baseline_diff.has_baseline) {
+        res.baseline_diff.n_upgraded = 0;
+        res.baseline_diff.n_downgraded = 0;
+        res.baseline_diff.n_unchanged = 0;
+        res.baseline_diff.delta_bytes_vs_base = 0;
+    }
+    for (const auto & u : res.units) {
+        new_total += u.bytes;
+        res.per_format_counts[u.format] += 1;
+        res.per_format_bytes[u.format]  += u.bytes;
+        if (res.baseline_diff.has_baseline && !u.base_format.empty()) {
+            if (u.base_bytes > 0) {
+                res.baseline_diff.delta_bytes_vs_base += (int64_t) u.bytes - (int64_t) u.base_bytes;
+            }
+            if (u.format == u.base_format) ++res.baseline_diff.n_unchanged;
+            else if (u.base_bytes > 0 && u.bytes > u.base_bytes) ++res.baseline_diff.n_upgraded;
+            else if (u.base_bytes > 0 && u.bytes < u.base_bytes) ++res.baseline_diff.n_downgraded;
+            else ++res.baseline_diff.n_upgraded;
+        }
+    }
+    res.total_bytes = new_total;
+    res.met_target  = (res.target_bytes == 0) || (res.total_bytes <= res.target_bytes);
+    res.slack_bytes = (res.target_bytes > res.total_bytes) ? (res.target_bytes - res.total_bytes) : 0;
+    return true;
 }
 
 static double p5_positive_mean(const std::vector<double> & vals, double fallback) {

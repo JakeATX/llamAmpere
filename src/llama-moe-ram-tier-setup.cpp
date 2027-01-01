@@ -212,14 +212,12 @@ void llama_moe_ram_tier_setup(const llama_model & model, llama_model_loader & ml
             layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps
         };
         if (layer.has_moe_bucket_split()) {
-            layer_exps.push_back(layer.ffn_gate_up_exps_hot);
-            layer_exps.push_back(layer.ffn_gate_exps_hot);
-            layer_exps.push_back(layer.ffn_up_exps_hot);
-            layer_exps.push_back(layer.ffn_down_exps_hot);
-            layer_exps.push_back(layer.ffn_gate_up_exps_cold);
-            layer_exps.push_back(layer.ffn_gate_exps_cold);
-            layer_exps.push_back(layer.ffn_up_exps_cold);
-            layer_exps.push_back(layer.ffn_down_exps_cold);
+            for (int b = 0; b < layer.bucket_count(); ++b) {
+                layer_exps.push_back(layer.bucket_gate_up(b));
+                layer_exps.push_back(layer.bucket_gate(b));
+                layer_exps.push_back(layer.bucket_up(b));
+                layer_exps.push_back(layer.bucket_down(b));
+            }
         }
         for (const ggml_tensor * t : layer_exps) {
             if (t == nullptr || t->buffer == nullptr || t->data == nullptr || t->view_src != nullptr || t->extra != nullptr ||

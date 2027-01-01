@@ -1200,6 +1200,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a W
     llama_build_and_test(test-fit-extra.cpp)
     llama_build_and_test(test-moe-tiers-load.cpp LINK llama) # a made-up model with its experts split into tiers loads and gives the answers of the unsplit one
     target_include_directories(test-moe-tiers-load PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-qwen4-moe-buckets.cpp LINK llama) # Qwen4 per-expert mixed-precision N-bucket (<=8) load/eval + legacy compat
+    target_include_directories(test-qwen4-moe-buckets PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 llama_build_and_test(test-nv-p0.cpp)
 llama_build_and_test(test-moe-bank.cpp)
