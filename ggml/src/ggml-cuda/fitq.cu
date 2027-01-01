@@ -1,5 +1,6 @@
 #include "fitq.cuh"
 
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -50,9 +51,11 @@ void ggml_cuda_fitq_forget(const void * base, const size_t size) {
 }
 
 // The record headers, read back once. Not on the stream of the graph, which may be captured at this moment.
-// Only weights keep their place: any other buffer is read again every time, after the work that may still write it.
+// A table in host memory is read in place. Of the others only weights keep their place: any other buffer is read again every
+// time, after the work that may still write it.
 static fitq_info fitq_get_info(const ggml_tensor * t, cudaStream_t graph) {
-    const bool keep = t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    const bool host = t->buffer && ggml_backend_buffer_is_host(t->buffer);
+    const bool keep = !host && t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
     std::lock_guard<std::mutex> lock(fitq_mutex);
     if (keep) {
         const auto it = fitq_infos.find(t->data);
@@ -60,21 +63,32 @@ static fitq_info fitq_get_info(const ggml_tensor * t, cudaStream_t graph) {
             return it->second;
         }
     }
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(graph, &status));
-    if (status == cudaStreamCaptureStatusNone) {
-        CUDA_CHECK(cudaStreamSynchronize(graph)); // an asynchronous write of the blob may still be on its way
-    } else if (!keep) {
-        GGML_ABORT("%s: %s is not in a weight buffer, which a CUDA graph cannot use", __func__, t->name);
+    cudaStream_t st = nullptr;
+    if (!host) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(graph, &status));
+        if (status == cudaStreamCaptureStatusNone) {
+            CUDA_CHECK(cudaStreamSynchronize(graph)); // an asynchronous write of the blob may still be on its way
+        } else if (!keep) {
+            GGML_ABORT("%s: %s is not in a weight buffer, which a CUDA graph cannot use", __func__, t->name);
+        }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     }
-    cudaStream_t st;
-    CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    const auto read = [&](void * to, const uint8_t * from, const size_t size) {
+        if (host) {
+            memcpy(to, from, size);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(to, from, size, cudaMemcpyDeviceToHost, st));
+        }
+    };
     const uint32_t n = uint32_t(t->ne[2]);
     const uint8_t * data = (const uint8_t *) t->data;
     std::vector<uint8_t> table(ggml_fitq_table_bytes(n));
     GGML_ASSERT(table.size() <= ggml_nbytes(t));
-    CUDA_CHECK(cudaMemcpyAsync(table.data(), data, table.size(), cudaMemcpyDeviceToHost, st));
-    CUDA_CHECK(cudaStreamSynchronize(st));
+    read(table.data(), data, table.size());
+    if (st) {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+    }
     if (ggml_fitq_n_records(table.data()) != n) {
         GGML_ABORT("%s: %s is not a FITQ blob with %u records", __func__, t->name, n);
     }
@@ -82,10 +96,12 @@ static fitq_info fitq_get_info(const ggml_tensor * t, cudaStream_t graph) {
     std::vector<ggml_fitq_hdr> h(n);
     for (uint32_t i = 0; i < n; ++i) {
         GGML_ASSERT(off[i] % GGML_FITQ_ALIGN == 0 && off[i] + sizeof(ggml_fitq_hdr) <= ggml_nbytes(t));
-        CUDA_CHECK(cudaMemcpyAsync(&h[i], data + off[i], sizeof(ggml_fitq_hdr), cudaMemcpyDeviceToHost, st));
+        read(&h[i], data + off[i], sizeof(ggml_fitq_hdr));
     }
-    CUDA_CHECK(cudaStreamSynchronize(st));
-    CUDA_CHECK(cudaStreamDestroy(st));
+    if (st) {
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaStreamDestroy(st));
+    }
 
     fitq_info r = {};
     r.kind = h[0].kind; r.code = h[0].code; r.rot_in = h[0].rot_in; r.rot_out = h[0].rot_out; r.a8_block = h[0].a8_block;
@@ -169,8 +185,12 @@ void ggml_cuda_fitq_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     if (i.kind != GGML_FITQ_PACKEDROW && i.kind != GGML_FITQ_INT8ROW) {
         GGML_ABORT("%s: %s is a matrix, not a row table", __func__, a->name);
     }
+    void * data = a->data;
+    if (a->buffer && ggml_backend_buffer_is_host(a->buffer)) { // page-locked, see ggml_cuda_pinned_host_get_rows_ok
+        CUDA_CHECK(cudaHostGetDevicePointer(&data, a->data, 0));
+    }
     if (ggml_nelements(b) > 0) {
-        GGML_ASSERT(fitq_get_rows((const uint8_t *) a->data, i.code, (const int32_t *) b->data, int(ggml_nelements(b)),
+        GGML_ASSERT(fitq_get_rows((const uint8_t *) data, i.code, (const int32_t *) b->data, int(ggml_nelements(b)),
                     (float *) dst->data, ctx.stream()));
     }
     CUDA_CHECK(cudaGetLastError());

@@ -27251,7 +27251,7 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
     const bool is_tok_embd = strcmp(src0->name, "token_embd.weight") == 0;
     const bool via_q4p     = q4p_on && nrows <= 16;
     const bool via_embd    = embd_on && is_tok_embd &&
-            src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src0->ne[2] == 1 && (src0->ne[3] == 1 || src0->type == GGML_TYPE_FITQ_ROWS) && // there ne[3] is the size
             src0->nb[0] == ggml_type_size(src0->type) &&
             nrows <= ggml_cuda_embd_host_max_rows();
     if (!via_q4p && !via_embd) {
@@ -27267,7 +27267,7 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
     if (!ggml_cuda_host_pin_contains(src0->data, ggml_nbytes(src0))) {
         return false;
     }
-    if (backend != nullptr && via_embd) {
+    if (backend != nullptr && (via_embd || src0->type == GGML_TYPE_FITQ_ROWS)) {
         // Verify a mapped zero-copy device alias actually exists on this device (pin_ro may fall back to unmapped).
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
         int prev_dev = -1;
