@@ -1009,7 +1009,16 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .from_float_ref           = NULL,
     },
     [GGML_TYPE_AIT1V] = {
+        // Legacy/retired type 144 (may hold IH4_ROT_0C [0..60] or pre-split TRI-2B): kept in traits for header inspection; refused on load.
         .type_name                = "ait1v",
+        .blck_size                = 256,
+        .type_size                = 32,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_AIT1V_T2B] = {
+        .type_name                = "ait1v_t2b",
         .blck_size                = 256,
         .type_size                = 32,   // payload/256; exact row_size = K/8 + 2 B via ggml_aitvl_row_size
         .is_quantized             = true,
@@ -11714,7 +11723,8 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_AIT3V2:       result = quantize_ait3v2 (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT35V2:      result = quantize_ait35v2(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AIT25V2:      result = quantize_ait25v2(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
-        case GGML_TYPE_AIT1V:        result = quantize_ait1v  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_AIT1V:        GGML_ABORT("legacy AIT1V (type 144) layout is incompatible with v0.9.6.5+ TRI-2B; re-encode this file as AIT1V_T2B (type 145)");
+        case GGML_TYPE_AIT1V_T2B:    result = quantize_ait1v_t2b(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_AI65NL:
             {
                 GGML_ASSERT(nrows % AI65NL_SLAB_ROWS == 0 && n_per_row % AI65NL_SPAN == 0);

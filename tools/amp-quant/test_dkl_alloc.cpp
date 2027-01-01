@@ -714,6 +714,127 @@ static void test_vernier_tiers_and_floor_meter() {
     printf("[PASS] test_vernier_tiers_and_floor_meter\n");
 }
 
+static void test_dkl_cost_invariance_and_guards() {
+    // 1) x * 10, g * 0.1 scale invariance on BOTH weights and resulting amp_dkl_allocate plan.
+    amp::AmpDklExpertRoleInput in_a;
+    in_a.layer_idx    = 14;
+    in_a.role         = "down";
+    in_a.raw_trace    = 1.5e-8;
+    in_a.hits         = { 100.0, 200.0, 300.0, 400.0 };
+    in_a.tr_a         = { 0.5, 1.0, 1.5, 2.0 };
+    in_a.tr_h         = { 5.0, 10.0, 15.0, 20.0 };
+    in_a.frob_norm_sq = { 1200.0, 1200.0, 1200.0, 1200.0 };
+
+    amp::AmpDklExpertRoleInput in_b = in_a;
+    for (double & v : in_b.tr_h) v *= 100.0;  // x * 10 => Tr(H) * 100
+    for (double & v : in_b.tr_a) v *= 0.01;   // g * 0.1 => Tr(A) * 0.01
+    // raw_trace = mean(||g||^2 ||x||^2) is invariant: 0.01 * 100 == 1.0.
+
+    const auto ca = amp::amp_dkl_compute_expert_role_costs(in_a);
+    const auto cb = amp::amp_dkl_compute_expert_role_costs(in_b);
+    CHECK(ca.ok && cb.ok, "P5 cost helper failed: %s / %s", ca.error_msg.c_str(), cb.error_msg.c_str());
+    for (size_t e = 0; e < 4; ++e) {
+        CHECK(near(ca.weights[e], cb.weights[e], 1e-18), "P5 scale invariance failed at e=%zu", e);
+        CHECK(near(ca.s[e], cb.s[e], 1e-12), "P5 s[e] scale invariance failed at e=%zu", e);
+    }
+
+    auto build_edges = [](const amp::AmpDklExpertRoleCost & c14, const amp::AmpDklExpertRoleCost & c36) {
+        std::vector<amp::AmpDklEdge> es;
+        const double d_mid = 0.0184971, d_lo = 0.0702563;
+        for (size_t e = 0; e < c14.weights.size(); ++e) {
+            amp::AmpDklEdge e1 = mk_edge("exp:14:" + std::to_string(e) + ":down", "mxfp4", "ait3v", 1600, 1200, c14.weights[e] * d_mid);
+            e1.layer_idx = 14;
+            amp::AmpDklEdge e2 = mk_edge("exp:14:" + std::to_string(e) + ":down", "ait3v", "ait2v", 1200, 800, c14.weights[e] * (d_lo - d_mid));
+            e2.layer_idx = 14;
+            es.push_back(e1);
+            es.push_back(e2);
+        }
+        for (size_t e = 0; e < c36.weights.size(); ++e) {
+            amp::AmpDklEdge e1 = mk_edge("exp:36:" + std::to_string(e) + ":down", "mxfp4", "ait3v", 1600, 1200, c36.weights[e] * d_mid);
+            e1.layer_idx = 36;
+            amp::AmpDklEdge e2 = mk_edge("exp:36:" + std::to_string(e) + ":down", "ait3v", "ait2v", 1200, 800, c36.weights[e] * (d_lo - d_mid));
+            e2.layer_idx = 36;
+            es.push_back(e1);
+            es.push_back(e2);
+        }
+        return es;
+    };
+
+    amp::AmpDklExpertRoleInput in36 = in_a;
+    in36.layer_idx = 36;
+    in36.raw_trace = 1.2e-8;
+    const auto c36 = amp::amp_dkl_compute_expert_role_costs(in36);
+    CHECK(c36.ok, "P5 c36 failed");
+
+    amp::AmpDklOptions opts;
+    opts.mode = amp::AMP_DKL_MODE_HESS_SURROGATE;
+    opts.allow_custom_formats = true;
+    opts.target_bytes = 9600;
+    const auto ra = amp::amp_dkl_allocate(build_edges(ca, c36), opts);
+    const auto rb = amp::amp_dkl_allocate(build_edges(cb, c36), opts);
+    CHECK(ra.ok && rb.ok && ra.units.size() == rb.units.size(), "P5 alloc failed");
+    for (size_t i = 0; i < ra.units.size(); ++i) {
+        CHECK(ra.units[i].unit_id == rb.units[i].unit_id && ra.units[i].format == rb.units[i].format,
+              "P5 plan changed under x*10, g*0.1 at %s", ra.units[i].unit_id.c_str());
+    }
+
+    // 2) ||W_e||_F^2 linearity: doubling ||W_e||_F^2 doubles cost strictly.
+    amp::AmpDklExpertRoleInput in_w2 = in_a;
+    in_w2.frob_norm_sq[2] *= 2.0;
+    const auto cw2 = amp::amp_dkl_compute_expert_role_costs(in_w2);
+    CHECK(cw2.ok && near(cw2.weights[2], 2.0 * ca.weights[2], 1e-18), "P5 ||W_e||_F^2 linearity failed");
+    CHECK(near(cw2.weights[0], ca.weights[0], 1e-18), "P5 ||W_e||_F^2 must not affect other experts");
+
+    // 3) Zero-hit 1% floor + missing Tr(H)/Tr(A) imputation.
+    amp::AmpDklExpertRoleInput in_zh;
+    in_zh.layer_idx = 12;
+    in_zh.role      = "down";
+    in_zh.raw_trace = 1.0e-8;
+    in_zh.hits      = { 0.0, 100.0, 100.0, 200.0 }; // mean=100 => 1% floor = 1.0
+    in_zh.tr_h      = { 0.0, 10.0, 10.0, 10.0 };
+    in_zh.tr_a      = { 0.0, 1.0, 1.0, 1.0 };
+    const auto czh = amp::amp_dkl_compute_expert_role_costs(in_zh);
+    CHECK(czh.ok && czh.n_zero_hit_floored == 1 && czh.n_tr_h_imputed == 1 && czh.n_tr_a_imputed == 1,
+          "P5 zero-hit floor / imputation counters mismatch");
+    CHECK(czh.weights[0] > 0.0 && near(czh.weights[1] / czh.weights[0], 100.0, 1e-9),
+          "P5 zero-hit floor ratio must be 100x (1%% of mean hits)");
+
+    // 4) Missing `up` raw_trace falls back to 1.0 up/down ratio with warning.
+    amp::AmpDklExpertRoleInput in_up_miss = in_a;
+    in_up_miss.role        = "up";
+    in_up_miss.raw_trace   = 0.0;
+    in_up_miss.fallback_rt = 1.5e-8;
+    const auto cup = amp::amp_dkl_compute_expert_role_costs(in_up_miss);
+    CHECK(cup.ok && cup.used_up_rt_fallback && near(cup.effective_raw_trace, 1.5e-8, 1e-20) &&
+          cup.warning.find("1.0 up/down ratio") != std::string::npos,
+          "P5 missing up raw_trace fallback failed");
+
+    // 4b) Missing BOTH raw_trace and fallback_rt must fail closed (never silently fall back to 1.0).
+    amp::AmpDklExpertRoleInput in_both_miss = in_a;
+    in_both_miss.role        = "up";
+    in_both_miss.raw_trace   = 0.0;
+    in_both_miss.fallback_rt = 0.0;
+    CHECK(!amp::amp_dkl_compute_expert_role_costs(in_both_miss).ok,
+          "P5 missing both raw_trace and fallback_rt must fail closed");
+
+    // 5) Non-circular layer-band guard catches inverted L12-20 < L32-37 plan, passes non-inverted, respects override.
+    const std::unordered_map<std::string, double> bpw_map = { { "mxfp4", 4.25 }, { "ait3v", 3.00 }, { "ait2v", 2.00 } };
+    CHECK(amp::amp_dkl_check_layer_band_guard(ra, bpw_map).passed, "P5 non-inverted plan (L14>L36) must pass guard");
+    amp::AmpDklResult inv_res = ra;
+    for (auto & u : inv_res.units) {
+        u.format = (u.layer_idx == 14) ? "ait2v" : "mxfp4";
+    }
+    const auto g_inv = amp::amp_dkl_check_layer_band_guard(inv_res, bpw_map);
+    CHECK(g_inv.ok && g_inv.inverted && !g_inv.passed, "P5 inverted plan (L14=2.0 < L36=4.25) must fail guard");
+    const auto g_ov = amp::amp_dkl_check_layer_band_guard(inv_res, bpw_map, 12, 20, 32, 37, "measured override");
+    CHECK(g_ov.ok && g_ov.inverted && g_ov.passed, "P5 override_reason must bypass guard while flagging inverted=true");
+
+    // 6) Teacher-relative distortion helper: MXFP4 vs native MXFP4 teacher is exact 0.0.
+    CHECK(amp::amp_floor_rel_mse_vs_parent(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4) == 0.0, "MXFP4 vs MXFP4 must be 0.0");
+    CHECK(amp::amp_floor_rel_mse_vs_parent(GGML_TYPE_AIT3V, GGML_TYPE_MXFP4) > 0.01, "AIT3V vs MXFP4 must be > 0");
+    printf("[PASS] test_dkl_cost_invariance_and_guards\n");
+}
+
 int main() {
     test_toy_bruteforce_optimal();
     test_ratio_ordering_vs_raw_dkl();
@@ -724,6 +845,7 @@ int main() {
     test_ladders_policy_io_and_m5plan();
     test_mode_a_surrogate_calibration();
     test_vernier_tiers_and_floor_meter();
+    test_dkl_cost_invariance_and_guards();
     if (g_failures > 0) {
         fprintf(stderr, "TOTAL FAILURES: %d\n", g_failures);
         return 1;

@@ -2558,8 +2558,16 @@ std::vector<AmpCalibDocSplit> amp_split_calib_text_docs_with_delims(const std::s
         return out;
     };
 
-    std::vector<AmpCalibDocSplit> docs = split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n\n" });
-    if (split_paragraphs && docs.size() < 8u && text.size() >= 8192u) {
+    const bool has_explicit_ctrl_delim =
+        text.find("<|amp_doc|>") != std::string::npos ||
+        text.find("<|end_of_text|>") != std::string::npos ||
+        text.find("<|endoftext|>") != std::string::npos;
+    // When explicit document/EOS control delimiters are present, split ONLY on them so
+    // whole documents (e.g. Python files with blank-line "\n\n\n" spacing) stay intact.
+    std::vector<AmpCalibDocSplit> docs = has_explicit_ctrl_delim
+        ? split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>" })
+        : split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n\n" });
+    if (!has_explicit_ctrl_delim && split_paragraphs && docs.size() < 8u && text.size() >= 8192u) {
         std::vector<AmpCalibDocSplit> dash_docs = split_on_delims(text, { "<|amp_doc|>", "<|end_of_text|>", "<|endoftext|>", "\n\n---\n\n", "\n\n\n" });
         if (dash_docs.size() > docs.size()) {
             docs = std::move(dash_docs);
@@ -2893,7 +2901,7 @@ std::string amp_compute_cal_cache_hex(
         const std::array<uint8_t, 32> & model_sha,
         const AmpCalOptions & opts) {
     Sha256 s;
-    s.update_str("amp-autocal-v11");
+    s.update_str("amp-autocal-v12"); // bumped for whole-doc delimiter splitting & achievable deep-ctx floor
     s.update(model_sha.data(), 32);
     if (!opts.ple_path.empty()) {
         s.update_str("ple:");
@@ -2996,6 +3004,9 @@ std::string amp_compute_cal_cache_hex(
     }
     if (opts.tmask) {
         s.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
+    }
+    if (std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr) {
+        s.update_str("probe-no-tilt-v1:");
     }
     return Sha256::to_hex(s.finish());
 }
@@ -3259,12 +3270,20 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
         // Every option that changes the accumulated numbers. Probe/threads/ngl options are deliberately absent: they do not touch Pass 1 state.
         char b[640];
         std::snprintf(b, sizeof(b), "n_tokens=%lld;chunk=%d;legacy_mix=%d;deep_frac=%.17g;deep_ctx=%d;layers=%d:%d;compact=%d;max_full_k=%lld;moe_small_k=%lld;"
-                      "struct_w=%.17g;all_outputs=%d;self_gen=%d:%lld;calib_file=%d;calalg=3",
+                      "struct_w=%.17g;all_outputs=%d;self_gen=%d:%lld;calib_file=%d;calalg=4",
                       (long long) opts.n_tokens, (int) opts.chunk_size, (int) opts.legacy_mix, opts.deep_frac, (int) opts.deep_ctx_len,
                       (int) opts.cal_layer_min, (int) opts.cal_layer_max, (int) opts.compact_cal, (long long) opts.max_full_k,
                       (long long) opts.moe_small_k_cap, std::clamp(opts.structural_token_weight, 1.0, 16.0), (int) opts.cal_all_outputs,
                       (int) opts.self_gen, (long long) (opts.self_gen ? opts.self_gen_tokens : 0), (int) !opts.calib_text_path.empty());
         std::string c(b);
+        if (opts.depth_sched.enabled) {
+            char db[160];
+            std::snprintf(db, sizeof(db), ";depth_sched=1:%d:%d:%d",
+                          (int) opts.depth_sched.min_pos, (int) opts.depth_sched.max_pos, (int) opts.depth_win);
+            c += db;
+        }
+        if (opts.moe_pool_aligned) c += ";moe_pool_aligned=1";
+        if (std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr) c += ";probe_no_tilt=1";
         if (hessdown) c += ";hessdown=" + hd_selection_digest(hd_sel) + ";hd_buf=" + std::to_string(opts.hessdown_buf_rows);   // buf size changes fp32 rounding
         return c;
     };
@@ -5686,6 +5705,18 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
             deg += "  - " + std::to_string((unsigned long long) sum.repeated_tokens) + " of " + std::to_string((unsigned long long) total_toks) + " calibration tokens are repeats: the corpus holds only " + std::to_string((unsigned long long) sum.unique_source_tokens) + " unique tokens\n";
         if (sum.deep_shortfall_tokens > 0)
             deg += "  - the deep-context slice got " + std::to_string((unsigned long long) deep_toks) + " of " + std::to_string((long long) deep_wanted) + " requested tokens (replaced by ordinary short/medium samples)\n";
+        // Floor is half of the *achievable* deep context (capped by n_ctx_train and deep_wanted),
+        // not half of an unreachable requested --deep-ctx (e.g., 100K on a 40K model or small token run).
+        const int32_t raw_ctx_train = llama_model_n_ctx_train(model);
+        const int32_t eff_ctx_train = (raw_ctx_train > 0) ? raw_ctx_train : opts.deep_ctx_len;
+        const int32_t max_achievable_deep = std::max<int32_t>(1, (int32_t) std::min<int64_t>({
+            (int64_t) opts.deep_ctx_len,
+            (int64_t) eff_ctx_train,
+            deep_wanted > 0 ? deep_wanted : (int64_t) opts.deep_ctx_len,
+            131072LL }));
+        const int32_t deep_depth_floor = std::max<int32_t>(1, max_achievable_deep / 2);
+        if (want_deep && deep_wanted > 0 && !depth_on && sum.deep_ctx_achieved < deep_depth_floor)
+            deg += "  - achieved deep-context depth " + std::to_string(sum.deep_ctx_achieved) + " is below required floor " + std::to_string(deep_depth_floor) + " (half of achievable " + std::to_string(max_achievable_deep) + ")\n";
         std::string hard;   // never authorised by --allow-degraded-cal: repeated evidence and missing deep evidence are different things
         if (opts.require_deep && deep_wanted > 0 && ((int64_t) deep_toks < deep_wanted || sum.deep_ctx_achieved < std::max<int32_t>(1, opts.deep_ctx_len / 2)))
             hard += "  - --require-deep: deep slice " + std::to_string((unsigned long long) deep_toks) + "/" + std::to_string((long long) deep_wanted) + " tokens at achieved depth " + std::to_string(sum.deep_ctx_achieved) + " (needs >= " + std::to_string(std::max<int32_t>(1, opts.deep_ctx_len / 2)) + ")\n";
@@ -6538,6 +6569,7 @@ AmpCalSummary amp_run_calibration(const AmpCalOptions & opts) {
                         }
                     }
                     if (reuse_hess) jk.update(reuse_reader.meta_toc_sha256().data(), 32);   // the source calibration
+                    if (std::getenv("AMP_CAL_PROBE_NO_TILT") != nullptr) jk.update_str("probe-no-tilt-v1");
                     for (size_t ci = 0; ci < cand_indices.size(); ++ci) {
                         if (cand_is_selected(ci)) jk.update_str(meta.topology.tensors[cand_indices[ci]].name + "\n");
                     }

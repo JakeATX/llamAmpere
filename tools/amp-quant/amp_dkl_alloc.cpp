@@ -1725,4 +1725,175 @@ bool amp_dkl_write_m5plan(const std::string & path, const AmpDklResult & res, co
     return amp_m5_write_plan(path, plan, opts.m5_latent, opts.m5_ff, err);
 }
 
+static double p5_positive_mean(const std::vector<double> & vals, double fallback) {
+    double sum = 0.0;
+    uint64_t n = 0;
+    for (double v : vals) {
+        if (std::isfinite(v) && v > 0.0) {
+            sum += v;
+            ++n;
+        }
+    }
+    return (n > 0) ? (sum / (double) n) : fallback;
+}
+
+AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInput & in) {
+    AmpDklExpertRoleCost out;
+    const size_t E = in.hits.size();
+    if (E == 0) {
+        out.error_msg = "hits must be non-empty";
+        return out;
+    }
+    if (!in.tr_a.empty() && in.tr_a.size() != E) {
+        out.error_msg = "tr_a size must match hits size (or be empty)";
+        return out;
+    }
+    if (in.tr_h.size() != E) {
+        out.error_msg = "tr_h size must match hits size";
+        return out;
+    }
+    if (!in.frob_norm_sq.empty() && in.frob_norm_sq.size() != E) {
+        out.error_msg = "frob_norm_sq size must match hits size (or be empty)";
+        return out;
+    }
+
+    double eff_rt = in.raw_trace;
+    if (!std::isfinite(eff_rt) || !(eff_rt > 0.0)) {
+        if (!std::isfinite(in.fallback_rt) || !(in.fallback_rt > 0.0)) {
+            out.error_msg = "layer " + std::to_string(in.layer_idx) + " " + in.role +
+                            " lacks positive raw_trace and fallback_rt (refusing silent 1.0 fallback)";
+            return out;
+        }
+        eff_rt = in.fallback_rt;
+        if (in.role == "up") {
+            out.used_up_rt_fallback = true;
+            out.warning = "WARNING: layer " + std::to_string(in.layer_idx) +
+                          " up lacks positive raw_trace; defaulting to 1.0 up/down ratio";
+        } else {
+            out.warning = "WARNING: layer " + std::to_string(in.layer_idx) +
+                          " " + in.role + " lacks positive raw_trace; defaulting to paired role raw_trace";
+        }
+    }
+    out.effective_raw_trace = eff_rt;
+
+    double h_sum = 0.0;
+    for (size_t e = 0; e < E; ++e) {
+        if (!std::isfinite(in.hits[e]) || in.hits[e] < 0.0) {
+            out.error_msg = "invalid hit count at expert " + std::to_string(e);
+            return out;
+        }
+        h_sum += in.hits[e];
+    }
+    const double mean_h = h_sum / (double) E;
+    std::vector<double> h_eff(E, 1.0);
+    if (mean_h > 0.0) {
+        const double h_floor = 0.01 * mean_h; // 1% of layer mean hits (never 0)
+        for (size_t e = 0; e < E; ++e) {
+            if (in.hits[e] < h_floor) {
+                h_eff[e] = h_floor;
+                ++out.n_zero_hit_floored;
+            } else {
+                h_eff[e] = in.hits[e];
+            }
+        }
+    } else {
+        out.n_zero_hit_floored = (uint64_t) E;
+    }
+
+    const double mean_tr_h = p5_positive_mean(in.tr_h, 1.0);
+    const double mean_tr_a = in.tr_a.empty() ? 1.0 : p5_positive_mean(in.tr_a, 1.0);
+
+    std::vector<double> raw_s(E, 0.0);
+    double raw_s_sum = 0.0;
+    for (size_t e = 0; e < E; ++e) {
+        double th = in.tr_h[e];
+        if (!std::isfinite(th) || !(th > 0.0)) {
+            th = mean_tr_h;
+            ++out.n_tr_h_imputed;
+        }
+        double ta = 1.0;
+        if (!in.tr_a.empty()) {
+            ta = in.tr_a[e];
+            if (!std::isfinite(ta) || !(ta > 0.0)) {
+                ta = mean_tr_a;
+                ++out.n_tr_a_imputed;
+            }
+        }
+        raw_s[e] = h_eff[e] * ta * th;
+        raw_s_sum += raw_s[e];
+    }
+    const double mean_s = raw_s_sum / (double) E;
+    if (!std::isfinite(mean_s) || !(mean_s > 0.0)) {
+        out.error_msg = "degenerate mean_s in expert role cost computation";
+        return out;
+    }
+
+    out.s.resize(E);
+    out.weights.resize(E);
+    for (size_t e = 0; e < E; ++e) {
+        double wn2 = 1.0;
+        if (!in.frob_norm_sq.empty()) {
+            wn2 = in.frob_norm_sq[e];
+            if (!std::isfinite(wn2) || wn2 < 0.0) {
+                out.error_msg = "invalid frob_norm_sq at expert " + std::to_string(e);
+                return out;
+            }
+        }
+        out.s[e] = raw_s[e] / mean_s;
+        out.weights[e] = 0.5 * eff_rt * out.s[e] * wn2;
+    }
+    out.ok = true;
+    return out;
+}
+
+AmpDklLayerBandGuard amp_dkl_check_layer_band_guard(
+        const AmpDklResult & res,
+        const std::unordered_map<std::string, double> & bpw_by_format,
+        int32_t band_a_lo,
+        int32_t band_a_hi,
+        int32_t band_b_lo,
+        int32_t band_b_hi,
+        const std::string & override_reason) {
+    AmpDklLayerBandGuard g;
+    double sum_a = 0.0, sum_b = 0.0;
+    uint64_t n_a = 0, n_b = 0;
+    for (const auto & u : res.units) {
+        auto it = bpw_by_format.find(u.format);
+        if (it == bpw_by_format.end()) {
+            g.message = "missing bpw_by_format entry for format '" + u.format + "'";
+            return g;
+        }
+        if (u.layer_idx >= band_a_lo && u.layer_idx <= band_a_hi) {
+            sum_a += it->second;
+            ++n_a;
+        }
+        if (u.layer_idx >= band_b_lo && u.layer_idx <= band_b_hi) {
+            sum_b += it->second;
+            ++n_b;
+        }
+    }
+    if (n_a == 0 || n_b == 0) {
+        g.message = "layer band guard has empty band (n_a=" + std::to_string(n_a) +
+                    ", n_b=" + std::to_string(n_b) + ")";
+        return g;
+    }
+    g.ok              = true;
+    g.band_a_mean_bpw = sum_a / (double) n_a;
+    g.band_b_mean_bpw = sum_b / (double) n_b;
+    g.diff_bpw        = g.band_a_mean_bpw - g.band_b_mean_bpw;
+    g.inverted        = (g.band_a_mean_bpw < g.band_b_mean_bpw);
+    g.passed          = (!g.inverted) || !override_reason.empty();
+    if (!g.passed) {
+        g.message = "layer inversion detected: band [" + std::to_string(band_a_lo) + "," +
+                    std::to_string(band_a_hi) + "] mean bpw=" + std::to_string(g.band_a_mean_bpw) +
+                    " < band [" + std::to_string(band_b_lo) + "," + std::to_string(band_b_hi) +
+                    "] mean bpw=" + std::to_string(g.band_b_mean_bpw);
+    } else if (g.inverted) {
+        g.message = "OVERRIDDEN: " + override_reason;
+    } else {
+        g.message = "PASS";
+    }
+    return g;
+}
+
 } // namespace amp

@@ -497,6 +497,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_AIT1V] = {
         .from_float               = NULL,
+        .vec_dot                  = NULL, // legacy/retired type 144; refused on load
+        .vec_dot_type             = GGML_TYPE_F32,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_AIT1V_T2B] = {
+        .from_float               = NULL,
         .vec_dot                  = NULL, // reference decode in ggml-aitvl.h; CUDA kernels in aitvl-ait1v.cu
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,

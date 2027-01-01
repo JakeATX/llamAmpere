@@ -267,4 +267,59 @@ bool amp_dkl_write_plan_file(const std::string & path, const AmpDklResult & res,
 // recognized by amp_m5_find_tier(). Fails loudly on 3-tier plans or per-matrix ("up"/"down") splits.
 bool amp_dkl_write_m5plan(const std::string & path, const AmpDklResult & res, const AmpDklOptions & opts, std::string * err = nullptr);
 
+// ---- Corrected per-expert cost formula & non-circular layer-band guard ----
+//
+// For expert e in (layer l, role r) and format f:
+//   cost(l, r, e, f) = 0.5 * raw_trace[l, r] * s[e] * ||W_e||_F^2 * d[f]
+//   s[e] = (hits_eff[e] * Tr(A_e) * Tr(H_e)) / mean_over_experts_in_(l, r)(hits_eff * Tr(A) * Tr(H))
+//
+// Both Tr(A_e) and Tr(H_e) are per-hit averages; NO cross-layer Tr(H) factor, NO per-role median
+// normalization, and NO unmeasured down_boost multiplier.
+struct AmpDklExpertRoleInput {
+    int32_t             layer_idx      = -1;
+    std::string         role;                 // "up" or "down"
+    double              raw_trace      = 0.0; // <= 0 => missing (for "up", falls back to 1.0 up/down ratio with warning)
+    double              fallback_rt    = 0.0; // paired role's raw_trace (e.g. down raw_trace for missing up)
+    std::vector<double> hits;                 // routing hit counts per expert (size E)
+    std::vector<double> tr_a;                 // per-hit average output-gradient trace Tr(A_e) (size E; empty => all 1.0)
+    std::vector<double> tr_h;                 // per-hit average input Hessian trace Tr(H_e) (size E)
+    std::vector<double> frob_norm_sq;         // ||W_e||_F^2 per expert (size E; empty => flat 1.0)
+};
+
+struct AmpDklExpertRoleCost {
+    bool                ok                  = false;
+    bool                used_up_rt_fallback = false;
+    uint64_t            n_zero_hit_floored  = 0;
+    uint64_t            n_tr_a_imputed      = 0;
+    uint64_t            n_tr_h_imputed      = 0;
+    double              effective_raw_trace = 0.0;
+    std::vector<double> s;                  // normalized within-(l, r) shares (mean == 1.0)
+    std::vector<double> weights;            // w[e] = 0.5 * effective_raw_trace * s[e] * ||W_e||_F^2 (multiply by d[f])
+    std::string         warning;
+    std::string         error_msg;
+};
+
+AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInput & in);
+
+struct AmpDklLayerBandGuard {
+    bool        ok              = false;
+    bool        inverted        = false;
+    bool        passed          = false;
+    double      band_a_mean_bpw = 0.0; // default L12..L20
+    double      band_b_mean_bpw = 0.0; // default L32..L37
+    double      diff_bpw        = 0.0; // band_a - band_b
+    std::string message;
+};
+
+// Non-circular layer-inversion guard: fails if mean bpw in [band_a_lo, band_a_hi] < [band_b_lo, band_b_hi]
+// unless a non-empty override_reason is provided.
+AmpDklLayerBandGuard amp_dkl_check_layer_band_guard(
+        const AmpDklResult & res,
+        const std::unordered_map<std::string, double> & bpw_by_format,
+        int32_t band_a_lo = 12,
+        int32_t band_a_hi = 20,
+        int32_t band_b_lo = 32,
+        int32_t band_b_hi = 37,
+        const std::string & override_reason = "");
+
 } // namespace amp

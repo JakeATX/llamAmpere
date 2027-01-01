@@ -13,6 +13,12 @@ target_include_directories(${TARGET_CPU} PRIVATE
 target_compile_features(${TARGET_CPU} PRIVATE cxx_std_17)
 
 if (GGML_CUDA AND NOT GGML_BACKEND_DL)
+    if (NOT CMAKE_CUDA_ARCHITECTURES AND TARGET ggml-cuda)
+        get_target_property(AIF25V3_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
+        if (AIF25V3_CUDA_ARCHS)
+            set(CMAKE_CUDA_ARCHITECTURES "${AIF25V3_CUDA_ARCHS}")
+        endif()
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
 
@@ -31,6 +37,12 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL)
         ${CMAKE_SOURCE_DIR}/ggml/src/ggml-cuda
     )
     target_compile_features(${TARGET} PRIVATE cxx_std_17)
+    if (TARGET ggml-cuda)
+        get_target_property(AIF25V3_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
+        if (AIF25V3_CUDA_ARCHS)
+            set_target_properties(${TARGET} PROPERTIES CUDA_ARCHITECTURES "${AIF25V3_CUDA_ARCHS}")
+        endif()
+    endif()
     set_target_properties(${TARGET} PROPERTIES
         CUDA_STANDARD 17
         CUDA_STANDARD_REQUIRED ON

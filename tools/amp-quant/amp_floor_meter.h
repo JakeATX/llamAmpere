@@ -42,6 +42,8 @@ struct AmpFloorFmt {
 AmpFloorFmt amp_floor_fmt(ggml_type type);
 // Normalized MSE (error energy / signal energy) of the format on Gaussian data.
 double amp_floor_rel_mse(ggml_type type);
+// Normalized MSE relative to parent/teacher format: exact 0.0 when type == parent_type (e.g. MXFP4 vs native MXFP4).
+double amp_floor_rel_mse_vs_parent(ggml_type type, ggml_type parent_type);
 // Percent of the Gaussian rate-distortion floor reached at the format's own bit rate (100 = at the floor).
 double amp_floor_pct(ggml_type type);
 

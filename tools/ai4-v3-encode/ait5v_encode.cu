@@ -45,6 +45,58 @@ static bool use_legacy_beam() {
     return e && (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0 || std::strcmp(e, "TRUE") == 0);
 }
 
+static bool use_prebeam_sink() {
+    const char * e = std::getenv("AMP_AIT5V_PREBEAM_SINK");
+    return !(e && (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "FALSE") == 0));
+}
+
+static int prebeam_sink_iters() {
+    const char * e = std::getenv("AMP_AIT5V_PREBEAM_ITERS");
+    if (!e || e[0] == '\0') return 2;
+    const int v = std::atoi(e);
+    return (v < 1) ? 1 : ((v > 4) ? 4 : v);
+}
+
+static void ait5v_unpack_q_cur(const uint32_t * cw, const uint32_t * fw, uint16_t dh, int f_bits, float * q_out) {
+    const float sc = ai4_fp16_to_fp32(dh);
+    const int centre_i = (f_bits == 2) ? (int) AIT4V_CENTRE : (int) AIT5V_CENTRE;
+    const int step_delta = (f_bits == 2) ? AIT4V_DELTA : AIT5V_DELTA;
+    const int grp_words = (f_bits == 2) ? 2 : 3;
+    for (int s = 0; s < AIT5V_STEPS_PER_BLOCK; ++s) {
+        const uint32_t cword = ait5v_coarse_u32(ait5v_get_state(cw, s), s & 3);
+        const int g = s >> 3;
+        const int m = s & 7;
+        const int f_hi = (m >> 2) & 1;
+        const int sh = 2 * (m & 3);
+        const uint32_t f_p01 = fw[g * grp_words + f_hi] >> sh;
+        const uint32_t f_p2  = (f_bits == 3) ? (fw[g * grp_words + 2] >> m) : 0u;
+        for (int e = 0; e < 4; ++e) {
+            const int idx = 4 * s + e;
+            const int base = AIT5V_SC * (int) ((cword >> (8 * e)) & 255) - centre_i;
+            const int fj = (int) ((f_p01 >> (8 * e)) & 3u) | ((f_bits == 3) ? (((int) ((f_p2 >> (8 * e)) & 1u)) << 2) : 0);
+            q_out[idx] = (float) (base + fj * step_delta) * sc;
+        }
+    }
+}
+
+static double ait5v_weighted_err_f64(const float * q, const float * y_orig, const double * metric) {
+    double r[AIT5V_BLOCK_K];
+    for (int i = 0; i < AIT5V_BLOCK_K; ++i) r[i] = (double) q[i] - (double) y_orig[i];
+    if (!metric) {
+        double s = 0.0;
+        for (int i = 0; i < AIT5V_BLOCK_K; ++i) s += r[i] * r[i];
+        return s;
+    }
+    double tot = 0.0;
+    for (int i = 0; i < AIT5V_BLOCK_K; ++i) {
+        const double * row = metric + (size_t) i * AIT5V_BLOCK_K;
+        double acc = 0.0;
+        for (int j = 0; j < AIT5V_BLOCK_K; ++j) acc += row[j] * r[j];
+        tot += r[i] * acc;
+    }
+    return tot;
+}
+
 // F_BITS = 3 -> AIT5V_U2_512, F_BITS = 2 -> AIT4V_U2_512 (same coarse ring, sc = 3)
 template <int F_BITS>
 static constexpr __host__ __device__ int enc_n_fine() {
@@ -3591,7 +3643,180 @@ static int aitv_cuda_encode_tensor_impl(
                     } else {
                         src_y_h = cache.h_W_blk.data() + (size_t) r0 * AIT5V_BLOCK_K;
                     }
-                    const int frc = host_finish_rows(bc, r0, bi, src_y_h, cache.h_W_blk.data(), cache.h_E_all.data(), gpu_ldlq_resident, 0, 0);
+                    const int frc = (do_sink && use_prebeam_sink())
+                        ? [&]() -> int {
+                            const uint8_t * dc_blk = opts.dead_col_mask + (size_t) bi * AIT5V_BLOCK_K;
+                            bool any_dead = false;
+                            for (int c = 0; c < AIT5V_BLOCK_K; ++c) {
+                                if (dc_blk[c]) { any_dead = true; break; }
+                            }
+                            if (!any_dead) {
+                                return host_finish_rows(bc, r0, bi, src_y_h, cache.h_W_blk.data(), cache.h_E_all.data(), gpu_ldlq_resident, 0, 0);
+                            }
+                            const bool need_err_host = (do_ldlq && bi + 1 < n_blk);
+                            const float * row_w_gpu = (opts.row_w && opts.row_w_len >= M) ? opts.row_w : nullptr;
+                            const double * metric = use_col_w ? plan->S_512.data() + bi * AIT5V_BLOCK_K * AIT5V_BLOCK_K : nullptr;
+                            const int n_iters = prebeam_sink_iters();
+
+                            // Pass 1 baseline already on GPU (d_bsyms, d_sc) for y_orig.
+                            cache.h_coarse.resize((size_t) bc * AIT5V_COARSE_ROW_WORDS);
+                            cache.h_scales.resize((size_t) bc);
+                            if (cudaMemcpy(cache.h_coarse.data(), cache.d_bsyms, (size_t) bc * AIT5V_STEPS_PER_BLOCK, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                cudaMemcpy(cache.h_scales.data(), cache.d_sc, (size_t) bc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                return -5;
+                            }
+
+                            std::vector<uint32_t> best_cw((size_t) bc * AIT5V_COARSE_ROW_WORDS, 0u);
+                            std::vector<uint32_t> best_fw((size_t) bc * FW_WORDS, 0u);
+                            std::vector<uint16_t> best_dh((size_t) bc, 0u);
+                            std::vector<double>   best_err((size_t) bc, INFINITY);
+                            std::vector<float>    q_cur_all((size_t) bc * AIT5V_BLOCK_K, 0.0f);
+                            std::vector<float>    y_sink_all((size_t) bc * AIT5V_BLOCK_K, 0.0f);
+                            std::vector<float>    abs_caps((size_t) bc, 0.0f);
+                            std::vector<uint8_t>  active_row((size_t) bc, 0u);
+                            std::vector<float>    err_tmp;
+                            if (gpu_ldlq_resident && need_err_host) err_tmp.resize((size_t) bc * AIT5V_BLOCK_K);
+
+                            int failed = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:failed)
+#endif
+                            for (int i = 0; i < bc; ++i) {
+                                const int64_t r = r0 + i;
+                                const float * y0 = src_y_h + (size_t) i * AIT5V_BLOCK_K;
+                                const float * raw_r = cache.h_W_blk.data() + (size_t) r * AIT5V_BLOCK_K;
+                                uint32_t * cw = best_cw.data() + (size_t) i * AIT5V_COARSE_ROW_WORDS;
+                                uint32_t * fw = best_fw.data() + (size_t) i * FW_WORDS;
+                                std::memcpy(cw, cache.h_coarse.data() + (size_t) i * AIT5V_COARSE_ROW_WORDS, AIT5V_STEPS_PER_BLOCK);
+                                if (!ait5v_finish_row(y0, metric, cache.h_scales[i], cw, fw, best_dh[i], raw_r, nullptr, F_BITS)) {
+                                    failed = 1;
+                                    continue;
+                                }
+                                float * qc = q_cur_all.data() + (size_t) i * AIT5V_BLOCK_K;
+                                ait5v_unpack_q_cur(cw, fw, best_dh[i], F_BITS, qc);
+                                best_err[i] = ait5v_weighted_err_f64(qc, y0, metric);
+                                std::memcpy(y_sink_all.data() + (size_t) i * AIT5V_BLOCK_K, y0, AIT5V_BLOCK_K * sizeof(float));
+                                const bool dead_row = (row_w_gpu != nullptr && row_w_gpu[(size_t) r] >= 0.0f && row_w_gpu[(size_t) r] <= opts.dead_row_eps);
+                                if (!dead_row && cache.h_scales[i] > 0.0f) {
+                                    double e2 = 0.0;
+                                    for (int c = 0; c < AIT5V_BLOCK_K; ++c) e2 += (double) y0[c] * (double) y0[c];
+                                    const float ac = opts.sink_cap * (float) std::sqrt(e2 / (double) AIT5V_BLOCK_K);
+                                    if (ac > 0.0f && std::isfinite(ac)) {
+                                        abs_caps[i] = ac;
+                                        active_row[i] = 1u;
+                                    }
+                                }
+                            }
+                            if (failed) return -1;
+
+                            // Pre-beam nullspace sink iterations: route error into dead cols BEFORE running coarse beam!
+                            for (int sit = 0; sit < n_iters; ++sit) {
+                                bool any_active = false;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:any_active)
+#endif
+                                for (int i = 0; i < bc; ++i) {
+                                    if (!active_row[i]) continue;
+                                    any_active = true;
+                                    const float * y0 = src_y_h + (size_t) i * AIT5V_BLOCK_K;
+                                    const float * qc = q_cur_all.data() + (size_t) i * AIT5V_BLOCK_K;
+                                    float * ys = y_sink_all.data() + (size_t) i * AIT5V_BLOCK_K;
+                                    for (int sub = 0; sub < 2; ++sub) {
+                                        ai4_v3_nullspace_sink_step_cpu(
+                                            y0 + sub * 256, qc + sub * 256, 256,
+                                            dc_blk + sub * 256, abs_caps[i], ys + sub * 256, nullptr);
+                                    }
+                                }
+                                if (!any_active) break;
+
+                                if (cudaMemcpyAsync(cache.d_Y, y_sink_all.data(), (size_t) bc * AIT5V_BLOCK_K * sizeof(float), cudaMemcpyHostToDevice, 0) != cudaSuccess) {
+                                    return -4;
+                                }
+                                k_ait5v_initial_scale<<<sg, 256>>>(cache.d_Y, d_col_w_bi, bc, 0, 0, enc_def_unit<F_BITS>(), cache.d_sc, cache.d_err);
+                                for (int st = 0; st < starts; ++st) {
+                                    const int roll0 = ((st * ENC_NSTEPS) / starts) & ~3;
+                                    const int roll1 = (roll0 + ENC_NSTEPS / 2) & 127;
+                                    launch_beam_pair(cache.d_Y, d_col_w_bi, bc, 0, 0, r0, roll0, roll1, st > 0);
+                                    if (starts == 1) {
+                                        std::swap(cache.d_syms, cache.d_bsyms);
+                                    } else {
+                                        const int mg = (bc + 255) / 256;
+                                        k_ait5v_merge_starts<<<mg, 256>>>(cache.d_syms, cache.d_cost, bc, st == 0, cache.d_bsyms, cache.d_bcost);
+                                    }
+                                }
+                                if (cudaGetLastError() != cudaSuccess ||
+                                    cudaMemcpy(cache.h_coarse.data(), cache.d_bsyms, (size_t) bc * AIT5V_STEPS_PER_BLOCK, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(cache.h_scales.data(), cache.d_sc, (size_t) bc * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                                    return -5;
+                                }
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) reduction(|:failed)
+#endif
+                                for (int i = 0; i < bc; ++i) {
+                                    if (!active_row[i]) continue;
+                                    const int64_t r = r0 + i;
+                                    const float * y0 = src_y_h + (size_t) i * AIT5V_BLOCK_K;
+                                    const float * ys = y_sink_all.data() + (size_t) i * AIT5V_BLOCK_K;
+                                    const float * raw_r = cache.h_W_blk.data() + (size_t) r * AIT5V_BLOCK_K;
+                                    uint32_t cand_cw[AIT5V_COARSE_ROW_WORDS];
+                                    uint32_t cand_fw[FW_WORDS];
+                                    uint16_t cand_dh = 0u;
+                                    std::memcpy(cand_cw, cache.h_coarse.data() + (size_t) i * AIT5V_COARSE_ROW_WORDS, AIT5V_STEPS_PER_BLOCK);
+                                    if (!ait5v_finish_row(ys, metric, cache.h_scales[i], cand_cw, cand_fw, cand_dh, raw_r, nullptr, F_BITS)) {
+                                        failed = 1;
+                                        continue;
+                                    }
+                                    float q_cand[AIT5V_BLOCK_K];
+                                    ait5v_unpack_q_cur(cand_cw, cand_fw, cand_dh, F_BITS, q_cand);
+                                    const double e_cand = ait5v_weighted_err_f64(q_cand, y0, metric);
+                                    // Always feed candidate q into next nullspace projection; commit strictly monotonically vs y_orig!
+                                    std::memcpy(q_cur_all.data() + (size_t) i * AIT5V_BLOCK_K, q_cand, sizeof(q_cand));
+                                    if (e_cand < best_err[i]) {
+                                        best_err[i] = e_cand;
+                                        best_dh[i]  = cand_dh;
+                                        std::memcpy(best_cw.data() + (size_t) i * AIT5V_COARSE_ROW_WORDS, cand_cw, AIT5V_STEPS_PER_BLOCK);
+                                        std::memcpy(best_fw.data() + (size_t) i * FW_WORDS, cand_fw, (size_t) FW_WORDS * sizeof(uint32_t));
+                                    }
+                                }
+                                if (failed) return -1;
+                            }
+
+                            // Commit winning (best_cw, best_fw, best_dh) and emit LDLQ residual from committed quant.
+                            uint64_t local_sink_cols = 0u;
+                            int n_dead_blk = 0;
+                            for (int c = 0; c < AIT5V_BLOCK_K; ++c) if (dc_blk[c]) ++n_dead_blk;
+                            for (int i = 0; i < bc; ++i) {
+                                const int64_t r = r0 + i;
+                                const int sr = (int) (r % AIT5V_SLAB_ROWS);
+                                uint8_t * blk = dst_host + (size_t) (r / AIT5V_SLAB_ROWS) * slab_b + (size_t) bi * BLK_B;
+                                uint16_t * dh = reinterpret_cast<uint16_t *>(blk);
+                                uint32_t * cw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES) + (size_t) sr * AIT5V_COARSE_ROW_WORDS;
+                                uint32_t * fw = reinterpret_cast<uint32_t *>(blk + AIT5V_SCALE_BYTES + AIT5V_COARSE_BYTES) + (size_t) sr * FW_WORDS;
+                                std::memcpy(cw, best_cw.data() + (size_t) i * AIT5V_COARSE_ROW_WORDS, AIT5V_STEPS_PER_BLOCK);
+                                std::memcpy(fw, best_fw.data() + (size_t) i * FW_WORDS, (size_t) FW_WORDS * sizeof(uint32_t));
+                                dh[sr] = best_dh[i];
+                                if (active_row[i]) local_sink_cols += (uint64_t) n_dead_blk;
+                                if (need_err_host) {
+                                    float * err = gpu_ldlq_resident ? (err_tmp.data() + (size_t) i * AIT5V_BLOCK_K)
+                                                                    : (cache.h_E_all.data() + (size_t) r * K + (size_t) bi * AIT5V_BLOCK_K);
+                                    const float * raw_r = cache.h_W_blk.data() + (size_t) r * AIT5V_BLOCK_K;
+                                    float q_fin[AIT5V_BLOCK_K];
+                                    ait5v_unpack_q_cur(cw, fw, best_dh[i], F_BITS, q_fin);
+                                    for (int c = 0; c < AIT5V_BLOCK_K; ++c) err[c] = raw_r[c] - q_fin[c];
+                                }
+                            }
+                            if (opts.sink_count_out) *opts.sink_count_out += local_sink_cols;
+                            if (gpu_ldlq_resident && need_err_host) {
+                                if (cudaMemcpy2D(cache.d_E + (size_t) r0 * K + (size_t) bi * AIT5V_BLOCK_K, (size_t) K * sizeof(float),
+                                                 err_tmp.data(), AIT5V_BLOCK_K * sizeof(float), AIT5V_BLOCK_K * sizeof(float), bc,
+                                                 cudaMemcpyHostToDevice) != cudaSuccess) {
+                                    return -6;
+                                }
+                            }
+                            return 0;
+                        }()
+                        : host_finish_rows(bc, r0, bi, src_y_h, cache.h_W_blk.data(), cache.h_E_all.data(), gpu_ldlq_resident, 0, 0);
                     if (frc != 0) return frc;
                 }
             }

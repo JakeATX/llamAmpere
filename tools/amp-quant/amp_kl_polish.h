@@ -61,7 +61,9 @@ struct AmpKlPolishOptions {
     int32_t       loss_start         = 0;      // Deep-tail scoring start position (0 = score all positions; >0 = score abs_pos >= loss_start)
     std::string   recipe;                      // Optional recipe preset (e.g. "nov": 262144 tok, deep_ctx=12288, loss_start=8192, VRAM-capped)
     int64_t       train_tokens       = 196608; // Training token pool for polishing (96 * 4 * 512)
-    int64_t       val_tokens         = 8192;   // Disjoint held-out validation tokens for strict early-stop/revert guard (16 seqs @ 512)
+    int64_t       val_tokens         = 32768;  // Disjoint held-out validation tokens (64 seqs @ 512)
+    double        val_reject_se      = 1.0;    // Reject validation only when paired mean loss increase > +val_reject_se * SE
+    bool          skip_zero_flip_trials = true; // Skip line-search forward evals that flip 0 stored parameters
     double        lr_norms           = 1.8e-3; // Learning rate for 1D norm weights
     double        lr_scales          = 1.5e-3; // Learning rate for per-row FP16 slab log-scales
     double        lr_scales_moe      = 0.0;    // Optional LR for 3D MoE row scales (0.0 = inherit lr_scales)
@@ -190,6 +192,22 @@ bool amp_polish_val_kl_ok(
         bool guard_val_kl,
         double guard_val_kl_tol);
 
+// Exact FP16-rounded multiplicative scale helper (exposed for unit tests).
+uint16_t amp_polish_scale_fp16_u16(uint16_t h_raw, float mul);
+
+// Relative 1-ulp step size ulp(|v|)/|v| for a finite non-zero FP16 value (0.0 for zero/non-finite).
+double amp_fp16_rel_ulp(uint16_t h_raw);
+
+// Smallest positive |delta| such that amp_polish_scale_fp16_u16(h_raw, exp(sign * |delta|)) != h_raw (0.0 if impossible).
+double amp_fp16_min_flip_delta(uint16_t h_raw, int sign);
+
+// Returns a multiplier >= 1.0 so the median active FP16 row moves by >= 1 FP16 ulp (capped at max_mult).
+// MUST be called at trust=1.0 (before layer-budget scaling) so halving trust still halves the applied step.
+double amp_polish_ulp_step_multiplier(
+        const std::vector<double> & row_abs_steps,
+        const std::vector<double> & row_rel_ulps,
+        double max_mult = 64.0);
+
 // Exact FP16-rounded tied-row scale export helper: computes d'_rg = fp16(d0_rg * exp(alpha * delta_r)).
 void amp_polish_round_tied_row_scales_fp16(
         const std::vector<uint16_t> & d0_u16,
@@ -311,14 +329,34 @@ void amp_polish_layer_fractions(std::vector<double> & predicted, double loss);
 // Appends step_loss to history and returns min(step_loss, median(history)), so an outlier batch cannot enlarge the step.
 double amp_polish_budget_loss(std::vector<double> & history, double step_loss);
 
-// Step-size trust region of the polish line search. Each validation reject halves the ceiling for the rest of the run,
-// so accepted training steps can never grow the step back to a size that already overshot validation.
+// Paired validation comparison using per-sequence losses (reject only above +se_mult * paired SE).
+// When cand_seq_counts / best_seq_counts are supplied (e.g. --tmask), pairs with 0 scored tokens in both are
+// skipped (never treated as NaN) and mean/SE are token-weighted so mean matches pooled vm.loss - best_vm.loss.
+struct AmpPairedValDecision {
+    bool    accept    = false; // strictly better mean loss (mean_diff < 0)
+    bool    reject    = false; // worse by > +se_mult * paired SE (or > 0 when n_pairs < 2)
+    bool    neutral   = false; // within [0, +se_mult * paired SE] noise band
+    double  mean_diff = 0.0;
+    double  paired_se = 0.0;
+    int32_t n_pairs   = 0;
+};
+AmpPairedValDecision amp_polish_paired_val_compare(
+        const std::vector<double> & cand_seq_loss,
+        const std::vector<double> & best_seq_loss,
+        double se_mult = 1.0,
+        const std::vector<size_t> & cand_seq_counts = {},
+        const std::vector<size_t> & best_seq_counts = {});
+
+// Step-size trust region of the polish line search. Validation rejects halve trust_cap; two consecutive accepted
+// validations recover trust_cap by 1.25x (clamped to [TRUST_FLOOR, 1.0]).
 struct AmpPolishTrustState {
     static constexpr double TRUST_FLOOR = 1.0 / 64.0;
-    double trust     = 1.0; // first alpha tried by the next line search
-    double trust_cap = 1.0; // ceiling of trust, never increases
+    double  trust              = 1.0; // first alpha tried by the next line search
+    double  trust_cap          = 1.0; // ceiling of trust
+    int32_t consec_val_accepts = 0;   // consecutive accepted validations since last reject/growth
 
     void on_train_step(double accepted_alpha); // accepted alpha of the line search, 0 when every trial was rejected
+    void on_validation_accept();
     void on_validation_reject();
 };
 
@@ -390,6 +428,7 @@ struct AmpPolishCkptState {
     uint64_t                        token_rows_clipped = 0;
     double                          trust              = 1.0;
     double                          trust_cap          = 1.0;
+    int32_t                         consec_val_accepts = 0;
     double                          best_loss          = 0.0;
     double                          best_kl            = 0.0;
     double                          best_kl_mass       = 0.0;

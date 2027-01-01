@@ -1388,6 +1388,15 @@ struct AmpReverseTape::Impl {
     double ms_mulmat_gemm = 0.0;
     double ms_hooks       = 0.0;
     double ms_flash       = 0.0;
+    double ms_bwd_mm_ctrl = 0.0;
+    double ms_bwd_norm    = 0.0;
+    double ms_bwd_ewise   = 0.0;
+    double ms_bwd_shape   = 0.0;
+    double ms_bwd_rope    = 0.0;
+    double ms_bwd_ssm     = 0.0;
+    double ms_bwd_sync    = 0.0;
+    double ms_bwd_other   = 0.0;
+    bool   prof_this_seq  = false;
     int gpu_wcache_hits   = 0;
     int gpu_direct_hits   = 0;
     int gpu_flash_hits    = 0;
@@ -1845,8 +1854,47 @@ bool AmpReverseTape::eval_callback(struct ggml_tensor * t, bool ask, void * user
     return true;
 }
 
+bool amp_match_logit_softcap_chain(const std::vector<AmpLogitPostOp> & ops, double & s_out, double & c_out) {
+    auto is_pure_scale = [](const AmpLogitPostOp & op) {
+        return !op.is_tanh && op.bias == 0.0f && std::isfinite(op.scale);
+    };
+    // Pattern A (Muse Glimmer/Spark, Grok, DFlash): [scale(s), scale(1/c), tanh, scale(c)]
+    if (ops.size() == 4 && is_pure_scale(ops[0]) && is_pure_scale(ops[1]) &&
+        ops[2].is_tanh && is_pure_scale(ops[3])) {
+        const double s = (double) ops[0].scale;
+        const double inv_c = (double) ops[1].scale;
+        const double c = (double) ops[3].scale;
+        if (c > 0.0 && std::fabs(inv_c * c - 1.0) <= 1e-5) {
+            s_out = s;
+            c_out = c;
+            return true;
+        }
+    }
+    // Pattern B (Gemma3, Mistral Large 4): [scale(1/c), tanh, scale(c)]
+    if (ops.size() == 3 && is_pure_scale(ops[0]) && ops[1].is_tanh && is_pure_scale(ops[2])) {
+        const double inv_c = (double) ops[0].scale;
+        const double c = (double) ops[2].scale;
+        if (c > 0.0 && std::fabs(inv_c * c - 1.0) <= 1e-5) {
+            s_out = 1.0;
+            c_out = c;
+            return true;
+        }
+    }
+    return false;
+}
+
 void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n) {
     if (ops.empty()) return;
+    double soft_s = 1.0, soft_c = 0.0;
+    if (amp_match_logit_softcap_chain(ops, soft_s, soft_c)) {
+        const double inv_c = 1.0 / soft_c;
+        for (int64_t i = 0; i < n; ++i) {
+            const double yc = std::clamp((double) logits[i] * inv_c, -1.0, 1.0);
+            const double m  = soft_s * (1.0 - yc * yc);
+            g[i] = (float) ((double) g[i] * m);
+        }
+        return;
+    }
     for (int64_t i = 0; i < n; ++i) {
         // walk the chain backwards from the output value, recovering each op's input
         double v = logits[i];
@@ -1918,6 +1966,14 @@ double AmpReverseTape::run_sequence_backward_draws(
     imp.ms_mulmat_gemm = 0.0;
     imp.ms_hooks = 0.0;
     imp.ms_flash = 0.0;
+    imp.ms_bwd_mm_ctrl = 0.0;
+    imp.ms_bwd_norm = 0.0;
+    imp.ms_bwd_ewise = 0.0;
+    imp.ms_bwd_shape = 0.0;
+    imp.ms_bwd_rope = 0.0;
+    imp.ms_bwd_ssm = 0.0;
+    imp.ms_bwd_sync = 0.0;
+    imp.ms_bwd_other = 0.0;
     imp.gpu_wcache_hits = 0;
     imp.gpu_direct_hits = 0;
     imp.gpu_flash_hits = 0;
@@ -1938,7 +1994,8 @@ double AmpReverseTape::run_sequence_backward_draws(
     auto cpit = imp.cap_profiles.find(cap_key);
     imp.active_cap_prof = (cpit != imp.cap_profiles.end()) ? &cpit->second : nullptr;
     ++imp.seq_call_count;
-    double ms_fwd = 0.0, ms_logit_lm = 0.0, ms_elem = 0.0;
+    imp.prof_this_seq = imp.profile_first_seq && (imp.seq_call_count <= 4 || imp.seq_call_count == 9);
+    double ms_fwd = 0.0, ms_logit_lm = 0.0, ms_resid = 0.0;
     int gpu_logit_used = 0;
 
     const llama_model * model = llama_get_model(lctx);
@@ -2120,18 +2177,26 @@ double AmpReverseTape::run_sequence_backward_draws(
 
         bool fused_gpu_lm_done = false;
 #ifdef GGML_USE_CUDA
-        if (eff_draws == 1 && lm_head_w->ne[1] == n_vocab && post_chain.empty() && imp.use_cuda && imp.cuda_targets_fn && !lm_head_lo && lm_head_w->data && lm_buf) {
+        if (eff_draws == 1 && lm_head_w->ne[1] == n_vocab && post_chain.size() <= AMP_MAX_LOGIT_POST_OPS && imp.use_cuda && imp.cuda_targets_fn && !lm_head_lo && lm_head_w->data && lm_buf) {
             AmpReverseTape::CudaLogitTargets ctargets;
             if (imp.cuda_targets_fn(n_tok, n_vocab, ctargets)) {
                 if (want_lm_scale_grad) h_lm_scale_grad.assign((size_t) n_vocab, 0.0f);
+                bool lm_sg_valid = true;
                 fused_gpu_lm_done = amp_yaqa_cuda_logit_grad_and_lm_head(
                     logit_ptrs.data(), ctargets, (int) lm_head_w->type, lm_head_w->data,
                     K_embd, G_embd.data(), &loss_sum,
-                    want_lm_scale_grad ? h_lm_scale_grad.data() : nullptr);
+                    want_lm_scale_grad ? h_lm_scale_grad.data() : nullptr,
+                    post_chain.empty() ? nullptr : &post_chain,
+                    &lm_sg_valid);
                 if (fused_gpu_lm_done) {
                     gpu_logit_used = 1;
                     if (want_lm_scale_grad) {
-                        hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), n_vocab, K_embd);
+                        if (lm_sg_valid) {
+                            hooks.on_row_scale_grad(lm_wn, lm_head_w, h_lm_scale_grad.data(), n_vocab, K_embd);
+                        } else if (imp.warned_dropped_ops.insert(-2).second) {
+                            fprintf(stderr, "[amp-tape] NOTE: skipping %s row-scale gradient (post-chain saturated tanh softcap or not cleanly invertible)\n",
+                                    lm_wn.c_str());
+                        }
                     }
                 }
             }
@@ -2320,15 +2385,20 @@ double AmpReverseTape::run_sequence_backward_draws(
     }
 
     const double ms_total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seq_t0).count();
-    ms_elem = std::max(0.0, ms_total - ms_fwd - ms_logit_lm - imp.ms_mulmat_deq - imp.ms_mulmat_gemm - imp.ms_hooks - imp.ms_flash);
-    if (imp.profile_first_seq && (imp.seq_call_count <= 4 || imp.seq_call_count == 9)) {
+    const double ms_named_bwd = imp.ms_mulmat_deq + imp.ms_mulmat_gemm + imp.ms_hooks + imp.ms_flash +
+                                imp.ms_bwd_mm_ctrl + imp.ms_bwd_norm + imp.ms_bwd_ewise + imp.ms_bwd_shape +
+                                imp.ms_bwd_rope + imp.ms_bwd_ssm + imp.ms_bwd_sync + imp.ms_bwd_other;
+    ms_resid = std::max(0.0, ms_total - ms_fwd - ms_logit_lm - ms_named_bwd);
+    if (imp.prof_this_seq) {
         const double act_mb = imp.gpu_act_pool ? (double) amp_gpu_act_pool_used_bytes(imp.gpu_act_pool) / 1048576.0 : 0.0;
         printf("[amp-tape-profile] seq=%d (T=%d, pre=%d, draws=%d, cap=%d/%zu, bridged=%d): total=%.0fms | fwd=%.0fms (cb_d2h=%.0fms) | logit+lm=%.0fms (gpu=%d) | "
-               "mm_deq=%.0fms mm_gemm=%.0fms (wcache=%d direct=%d) | hooks=%.0fms | flash=%.0fms (gpu=%d) | elem=%.0fms | "
+               "mm_deq=%.0fms mm_gemm=%.0fms mm_ctrl=%.0fms (wcache=%d direct=%d) | hooks=%.0fms | flash=%.0fms (gpu=%d) | "
+               "bwd[norm=%.0fms ewise=%.0fms shape=%.0fms rope=%.0fms ssm=%.0fms sync=%.0fms other=%.0fms resid=%.0fms] | "
                "gpu_tape=%d act=%d/%d (%.0fMiB) bwd=%d/%d d2h=%d h2d=%d\n",
                imp.seq_call_count, n_tok, n_prefix, eff_draws, imp.cap_nodes_taken, imp.nodes.size(), imp.sched_copies_bridged, ms_total, ms_fwd, imp.cb_d2h_ms,
-               ms_logit_lm, gpu_logit_used, imp.ms_mulmat_deq, imp.ms_mulmat_gemm,
-               imp.gpu_wcache_hits, imp.gpu_direct_hits, imp.ms_hooks, imp.ms_flash, imp.gpu_flash_hits, ms_elem,
+               ms_logit_lm, gpu_logit_used, imp.ms_mulmat_deq, imp.ms_mulmat_gemm, imp.ms_bwd_mm_ctrl,
+               imp.gpu_wcache_hits, imp.gpu_direct_hits, imp.ms_hooks, imp.ms_flash, imp.gpu_flash_hits,
+               imp.ms_bwd_norm, imp.ms_bwd_ewise, imp.ms_bwd_shape, imp.ms_bwd_rope, imp.ms_bwd_ssm, imp.ms_bwd_sync, imp.ms_bwd_other, ms_resid,
                imp.gpu_tape_active() ? 1 : 0, imp.act_gpu_hits, imp.act_host_hits, act_mb,
                imp.gpu_bwd_ops, imp.cpu_bwd_ops, imp.gpu_d2h_syncs, imp.gpu_h2d_syncs);
         fflush(stdout);
@@ -2442,6 +2512,7 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         if (!p || gpu_grads.empty()) return;
         auto it = gpu_grads.find(p);
         if (it == gpu_grads.end()) return;
+        const auto sync_t0 = imp.prof_this_seq ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         float * d_ptr = it->second.first;
         const int64_t gnel = it->second.second;
         gpu_grads.erase(it);
@@ -2457,6 +2528,9 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 }
             }
             amp_gpu_grad_pool_release(imp.gpu_grad_pool, d_ptr, (size_t) gnel);
+        }
+        if (imp.prof_this_seq) {
+            imp.ms_bwd_sync += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sync_t0).count();
         }
     };
 
@@ -2584,11 +2658,88 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
         return amp_polish_gpu_add_broadcast_acc(d_dst, dst_ne, d_src, src_ne, scale, /*overwrite=*/!already);
     };
 
+    auto bwd_timer_bucket = [&](ggml_op op) -> double * {
+        switch (op) {
+            case GGML_OP_MUL_MAT:
+            case GGML_OP_MUL_MAT_ID:
+            case GGML_OP_MUL_MAT_HILO:
+            case GGML_OP_MUL_MAT_HILO_ID:
+            case GGML_OP_FLASH_ATTN_EXT:
+                return &imp.ms_bwd_mm_ctrl;
+            case GGML_OP_RMS_NORM:
+            case GGML_OP_NORM:
+            case GGML_OP_L2_NORM:
+                return &imp.ms_bwd_norm;
+            case GGML_OP_ADD:
+            case GGML_OP_SUB:
+            case GGML_OP_SCALE:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV:
+            case GGML_OP_UNARY:
+            case GGML_OP_CLAMP:
+            case GGML_OP_SQR:
+            case GGML_OP_SQRT:
+            case GGML_OP_SUM_ROWS:
+            case GGML_OP_MEAN:
+            case GGML_OP_GLU:
+            case GGML_OP_SOFT_MAX:
+            case GGML_OP_TOP_K_MASK:
+            case GGML_OP_FILL:
+                return &imp.ms_bwd_ewise;
+            case GGML_OP_RESHAPE:
+            case GGML_OP_CONT:
+            case GGML_OP_DUP:
+            case GGML_OP_REPEAT:
+            case GGML_OP_VIEW:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONCAT:
+            case GGML_OP_PAD:
+            case GGML_OP_CPY:
+            case GGML_OP_SET_ROWS:
+            case GGML_OP_GET_ROWS:
+            case GGML_OP_ADD_ID:
+                return &imp.ms_bwd_shape;
+            case GGML_OP_ROPE:
+                return &imp.ms_bwd_rope;
+            case GGML_OP_SSM_CONV:
+            case GGML_OP_DEPTH_MIX:
+            case GGML_OP_QWEN4_ATTN_GATE_MUL:
+            case GGML_OP_DSV4_HC_PRE:
+            case GGML_OP_DSV4_HC_POST:
+            case GGML_OP_DSV4_HC_COMB:
+            case GGML_OP_DSV4_HC_DOWN:
+            case GGML_OP_DSV4_HC_UP:
+                return &imp.ms_bwd_ssm;
+            default:
+                return &imp.ms_bwd_other;
+        }
+    };
+    struct NodeTimerGuard {
+        bool enabled;
+        double * bucket;
+        const Impl * imp_ptr;
+        std::chrono::steady_clock::time_point t0;
+        double sub_start;
+        NodeTimerGuard(bool en, double * b, const Impl * ip)
+            : enabled(en), bucket(b), imp_ptr(ip),
+              t0(en ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}),
+              sub_start(en ? (ip->ms_mulmat_deq + ip->ms_mulmat_gemm + ip->ms_hooks + ip->ms_flash + ip->ms_bwd_sync) : 0.0) {}
+        ~NodeTimerGuard() {
+            if (!enabled || !bucket) return;
+            const double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double sub = (imp_ptr->ms_mulmat_deq + imp_ptr->ms_mulmat_gemm + imp_ptr->ms_hooks + imp_ptr->ms_flash + imp_ptr->ms_bwd_sync) - sub_start;
+            const double self_ms = tot - sub;
+            if (self_ms > 0.0) *bucket += self_ms;
+        }
+    };
+
     AmpPolishFloatArena elem_arena;
     std::vector<float> W_tmp, G_in_tmp, h_hook_a, h_hook_b;
     for (int idx = start_idx; idx >= min_stop_idx; --idx) {
         drop_recorded = false;
         const auto & nd = imp.nodes[(size_t) idx];
+        NodeTimerGuard _node_timer(imp.prof_this_seq, bwd_timer_bucket(nd.op), &imp);
 
         // Side-effect KV-cache write ops: gradients accumulate on destination buffer (src[2] for SET_ROWS,
         // src[1] or src[1]->view_src for CPY), NOT on nd.ptr! Handle before skipping empty grads[nd.ptr].
@@ -3392,10 +3543,9 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                         if (nd.src[0]) {
                             const int64_t * sne = nd.src[0]->ne;
                             const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
-                            const bool use_left_pad = imp.m5_ops || imp.polish_mode;
-                            const int64_t lp[4] = { use_left_pad ? nd.op_params[0] : 0, use_left_pad ? nd.op_params[2] : 0,
-                                                    use_left_pad ? nd.op_params[4] : 0, use_left_pad ? nd.op_params[6] : 0 };
-                            const bool lp_ok = (!use_left_pad || nd.op_params[8] == 0) &&
+                            const int64_t lp[4] = { nd.op_params[0], nd.op_params[2],
+                                                    nd.op_params[4], nd.op_params[6] };
+                            const bool lp_ok = (nd.op_params[8] == 0) &&
                                                lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
                                                lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
                                                lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
@@ -5291,12 +5441,12 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                 if (nd.src[0]) {
                     const int64_t * sne = nd.src[0]->ne;
                     const int64_t snel = sne[0] * sne[1] * sne[2] * sne[3];
-                    // left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
-                    // along the update axis). Circular padding is not a plain slice: leave it unhandled so strict mode says so.
-                    const bool use_left_pad = imp.m5_ops || imp.polish_mode;
-                    const int64_t lp[4] = { use_left_pad ? nd.op_params[0] : 0, use_left_pad ? nd.op_params[2] : 0,
-                                            use_left_pad ? nd.op_params[4] : 0, use_left_pad ? nd.op_params[6] : 0 };
-                    const bool lp_ok = (!use_left_pad || nd.op_params[8] == 0) &&
+                    // Always honor left padding (ggml_pad_ext lp0..lp3 in op_params[0,2,4,6]; NemoChonk pads the query on the left
+                    // along the update axis; standard right-only ggml_pad sets lp0..lp3 == 0 and circular == 0).
+                    // Circular padding (op_params[8] != 0) is not a plain slice: leave it unhandled so strict mode says so.
+                    const int64_t lp[4] = { nd.op_params[0], nd.op_params[2],
+                                            nd.op_params[4], nd.op_params[6] };
+                    const bool lp_ok = (nd.op_params[8] == 0) &&
                                        lp[0] >= 0 && lp[1] >= 0 && lp[2] >= 0 && lp[3] >= 0 &&
                                        lp[0] + sne[0] <= nd.ne[0] && lp[1] + sne[1] <= nd.ne[1] &&
                                        lp[2] + sne[2] <= nd.ne[2] && lp[3] + sne[3] <= nd.ne[3];
@@ -7445,7 +7595,7 @@ std::string amp_compute_yaqa_cache_hex(
         const std::array<uint8_t, 32> & cal_toc_sha,
         const AmpYaqaOptions & opts) {
     Sha256 ysha;
-    ysha.update_str("amp-autoyaqa-v9");
+    ysha.update_str("amp-autoyaqa-v10");
     ysha.update(model_sha.data(), 32);
     ysha.update(cal_toc_sha.data(), 32);
     if (!opts.ple_path.empty()) {

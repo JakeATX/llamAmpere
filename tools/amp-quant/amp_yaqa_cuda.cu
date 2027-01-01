@@ -2852,6 +2852,171 @@ static bool valid_kl_targets(
     return true;
 }
 
+struct AmpGpuLogitPostOp {
+    int32_t is_tanh;
+    float   scale;
+    float   bias;
+};
+
+struct AmpGpuLogitPostChain {
+    int32_t n_ops;
+    int32_t is_softcap; // 1 => closed-form y = c * tanh(s * u / c)
+    double  soft_s;
+    double  soft_c;
+    AmpGpuLogitPostOp ops[AMP_MAX_LOGIT_POST_OPS];
+};
+
+static bool build_gpu_logit_post_chain(
+        const std::vector<AmpLogitPostOp> * post_chain,
+        AmpGpuLogitPostChain & out,
+        bool & invertible_out) {
+    out = {};
+    invertible_out = true;
+    if (!post_chain || post_chain->empty()) return false;
+    if ((int) post_chain->size() > AMP_MAX_LOGIT_POST_OPS) return false;
+    out.n_ops = (int32_t) post_chain->size();
+    double s = 1.0, c = 0.0;
+    if (amp_match_logit_softcap_chain(*post_chain, s, c)) {
+        out.is_softcap = 1;
+        out.soft_s     = s;
+        out.soft_c     = c;
+        invertible_out = (std::fabs(s) > 1e-12 && c > 0.0);
+        return true;
+    }
+    for (size_t i = 0; i < post_chain->size(); ++i) {
+        const auto & op = (*post_chain)[i];
+        out.ops[i].is_tanh = op.is_tanh ? 1 : 0;
+        out.ops[i].scale   = op.scale;
+        out.ops[i].bias    = op.bias;
+        if (!op.is_tanh && !(std::fabs(op.scale) > 1e-12f)) {
+            invertible_out = false;
+        }
+    }
+    return true;
+}
+
+// Applies exact post-chain backward (incl. closed-form Muse/Gemma softcap dL/du = s*(1 - (y/c)^2)*dL/dy)
+// to d_gz [T, V] in-place using untouched final logits d_z_orig [T, V].
+// Optionally accumulates output.weight row-scale grad: sum_t dL/du[t, v] * u[t, v].
+__global__ void amp_logit_post_chain_bwd_kernel(
+        const float * __restrict__ d_z_orig,
+        float * __restrict__ d_gz,
+        int32_t V,
+        AmpGpuLogitPostChain chain,
+        int32_t want_scale_grad,
+        int32_t invertible,
+        float * __restrict__ d_scale_grad,
+        int32_t * __restrict__ d_saturated) {
+    const int32_t t = (int32_t) blockIdx.x;
+    const size_t row_off = (size_t) t * (size_t) V;
+    const float * y_row = d_z_orig + row_off;
+    float * g_row = d_gz + row_off;
+    const bool do_sg = (want_scale_grad != 0 && invertible != 0 && d_scale_grad != nullptr);
+    for (int32_t v = (int32_t) threadIdx.x; v < V; v += (int32_t) blockDim.x) {
+        const double y0 = (double) y_row[v];
+        double m = 1.0;
+        double u = y0;
+        bool sat = false;
+        if (chain.is_softcap) {
+            const double s = chain.soft_s;
+            const double c = chain.soft_c;
+            const double yc_raw = y0 / c;
+            const double yc = fmin(1.0, fmax(-1.0, yc_raw));
+            m = s * (1.0 - yc * yc);
+            if (do_sg) {
+                if (!(fabs(yc_raw) < 0.9999)) {
+                    sat = true;
+                } else {
+                    u = (c / s) * atanh(yc_raw);
+                }
+            }
+        } else {
+            for (int32_t k = chain.n_ops - 1; k >= 0; --k) {
+                const AmpGpuLogitPostOp & op = chain.ops[k];
+                if (op.is_tanh) {
+                    const double y_cl = fmin(1.0, fmax(-1.0, u));
+                    m *= 1.0 - y_cl * y_cl;
+                    if (do_sg) {
+                        if (!(fabs(u) < 0.9999)) {
+                            sat = true;
+                        } else {
+                            u = atanh(u);
+                        }
+                    } else {
+                        u = atanh(fmin(1.0 - 1e-15, fmax(-1.0 + 1e-15, y_cl)));
+                    }
+                } else {
+                    m *= (double) op.scale;
+                    u = (op.scale != 0.0f) ? (u - (double) op.bias) / (double) op.scale : 0.0;
+                }
+            }
+        }
+        const float g_new = (float) ((double) g_row[v] * m);
+        g_row[v] = g_new;
+        if (do_sg) {
+            if (sat) {
+                if (d_saturated) atomicExch(d_saturated, 1);
+            } else {
+                atomicAdd(&d_scale_grad[v], (float) ((double) g_new * u));
+            }
+        }
+    }
+}
+
+bool amp_yaqa_cuda_logit_post_chain_backward(
+        const std::vector<AmpLogitPostOp> & ops,
+        const float * logits_host,
+        float * g_host,
+        int64_t n_tok,
+        int64_t n_vocab,
+        float * g_scale_out_host,
+        bool * scale_grad_valid_out) {
+    if (scale_grad_valid_out) *scale_grad_valid_out = true;
+    if (ops.empty() || !logits_host || !g_host || n_tok <= 0 || n_vocab <= 0 ||
+        n_tok > INT32_MAX || n_vocab > INT32_MAX) {
+        return false;
+    }
+    if ((int) ops.size() > AMP_MAX_LOGIT_POST_OPS) return false;
+    AmpGpuLogitPostChain chain{};
+    bool invertible = true;
+    if (!build_gpu_logit_post_chain(&ops, chain, invertible)) return false;
+
+    const size_t n_tot = (size_t) n_tok * (size_t) n_vocab;
+    auto & s = get_scratch();
+    std::lock_guard<std::mutex> lock(s.mu);
+    if (!s.ensure_init()) return false;
+    if (!s.reserve(s.d_z_orig, s.cap_z_orig, n_tot) ||
+        !s.reserve(s.d_a, s.cap_a, n_tot) ||
+        !s.reserve(s.d_aux3, s.cap_aux3, 2u) ||
+        (g_scale_out_host && !s.reserve(s.d_lm_sg, s.cap_lm_sg, (size_t) n_vocab))) {
+        return false;
+    }
+    int32_t * d_sat = reinterpret_cast<int32_t *>(s.d_aux3);
+    if (cudaMemcpy(s.d_z_orig, logits_host, n_tot * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(s.d_a, g_host, n_tot * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemset(d_sat, 0, sizeof(int32_t)) != cudaSuccess ||
+        (g_scale_out_host && cudaMemset(s.d_lm_sg, 0, (size_t) n_vocab * sizeof(float)) != cudaSuccess)) {
+        return false;
+    }
+    const bool want_sg = (g_scale_out_host != nullptr);
+    amp_logit_post_chain_bwd_kernel<<<(int32_t) n_tok, 256>>>(
+        s.d_z_orig, s.d_a, (int32_t) n_vocab, chain,
+        want_sg ? 1 : 0, invertible ? 1 : 0,
+        want_sg ? s.d_lm_sg : nullptr, d_sat);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (cudaMemcpy(g_host, s.d_a, n_tot * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    int32_t h_sat = 0;
+    if (cudaMemcpy(&h_sat, d_sat, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    const bool sg_valid = invertible && (h_sat == 0);
+    if (scale_grad_valid_out) *scale_grad_valid_out = sg_valid;
+    if (want_sg && sg_valid) {
+        if (cudaMemcpy(g_scale_out_host, s.d_lm_sg, (size_t) n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool amp_yaqa_cuda_logit_grad_and_lm_head(
         const float * const * logit_ptrs_host,
         const AmpReverseTape::CudaLogitTargets & targets,
@@ -2860,11 +3025,19 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         int64_t K_embd,
         float * G_embd_host,
         double * loss_sum_out,
-        float * g_scale_out_host) {
+        float * g_scale_out_host,
+        const std::vector<AmpLogitPostOp> * post_chain,
+        bool * scale_grad_valid_out) {
+    if (scale_grad_valid_out) *scale_grad_valid_out = true;
     if (!logit_ptrs_host || !G_embd_host || !loss_sum_out || targets.n_tok <= 0 || targets.n_vocab <= 0 || K_embd <= 0) {
         return false;
     }
     if (K_embd > INT32_MAX || !is_supported_direct_bwd_type(lm_head_type_id)) return false;
+    if (post_chain && !post_chain->empty() && (int) post_chain->size() > AMP_MAX_LOGIT_POST_OPS) return false;
+    AmpGpuLogitPostChain gpu_post_chain{};
+    bool post_chain_invertible = true;
+    const bool has_post_chain = build_gpu_logit_post_chain(post_chain, gpu_post_chain, post_chain_invertible);
+    if (post_chain && !post_chain->empty() && !has_post_chain) return false;
     const ggml_type lm_wt = (ggml_type) lm_head_type_id;
     if (amp_exact_tensor_nbytes(lm_wt, K_embd, targets.n_vocab, 1) == 0) return false;
     if (!valid_kl_targets(targets.n_tok, targets.n_vocab, targets.offsets, targets.ids, targets.probs, targets.p_tail) ||
@@ -2893,7 +3066,7 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
             }
         }
     }
-    const bool need_z_orig = is_soft || (max_nt > 1024);
+    const bool need_z_orig = is_soft || (max_nt > 1024) || has_post_chain;
 
     auto & s = get_scratch();
     std::lock_guard<std::mutex> lock(s.mu);
@@ -2989,16 +3162,17 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         return false;
     }
 
+    float * d_sg_logit = (has_post_chain ? nullptr : d_sg);
     if (is_soft) {
         amp_soft_ear20_logit_grad_kernel<<<T, 256>>>(
             s.d_z_orig, s.d_a, V, targets.soft_k, targets.inv_temp, targets.soft_beta,
             targets.smooth_eps, targets.cutoff_margin_w, targets.anti_collapse_kl,
-            d_off, d_ids, d_prb, d_sls, d_sth, d_aoff, d_aids, d_aprb, d_aptl, d_tw, d_sg, d_los);
+            d_off, d_ids, d_prb, d_sls, d_sth, d_aoff, d_aids, d_aprb, d_aptl, d_tw, d_sg_logit, d_los);
     } else {
         amp_lumped_logit_grad_kernel<<<T, 256>>>(
             s.d_a, need_z_orig ? s.d_z_orig : nullptr, V, targets.mode, targets.inv_temp, targets.smooth_eps,
             targets.hybrid_ear_w, targets.hybrid_ear_n, targets.rev_kl_w,
-            d_off, d_klc, d_ids, d_prb, d_ptl, d_tw, d_sg, d_los);
+            d_off, d_klc, d_ids, d_prb, d_ptl, d_tw, d_sg_logit, d_los);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
 
@@ -3014,7 +3188,23 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         if (cudaGetLastError() != cudaSuccess) return false;
     }
 
-    if (d_sg && cudaMemcpy(g_scale_out_host, d_sg, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    bool sg_valid = true;
+    if (has_post_chain) {
+        // s.d_aux3 (size >= 2 floats) is unused after h_loss copy; reuse first 4 bytes as saturated flag.
+        int32_t * d_sat = reinterpret_cast<int32_t *>(s.d_aux3);
+        if (cudaMemset(d_sat, 0, sizeof(int32_t)) != cudaSuccess) return false;
+        amp_logit_post_chain_bwd_kernel<<<T, 256>>>(
+            s.d_z_orig, s.d_a, V, gpu_post_chain,
+            d_sg ? 1 : 0, post_chain_invertible ? 1 : 0,
+            d_sg, d_sat);
+        if (cudaGetLastError() != cudaSuccess) return false;
+        int32_t h_sat = 0;
+        if (cudaMemcpy(&h_sat, d_sat, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        sg_valid = post_chain_invertible && (h_sat == 0);
+        if (scale_grad_valid_out) *scale_grad_valid_out = sg_valid;
+    }
+
+    if (d_sg && sg_valid && cudaMemcpy(g_scale_out_host, d_sg, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
         return false;
     }
 

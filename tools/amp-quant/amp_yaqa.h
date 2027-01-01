@@ -145,12 +145,21 @@ struct AmpBackwardHooks {
                        const float * X, const float * G_in, int64_t T, int64_t M, int64_t K)> on_input_scale_grad;
 };
 
+// Maximum elementwise post-processing ops supported in the fused GPU lm_head backward kernel.
+static constexpr int AMP_MAX_LOGIT_POST_OPS = 8;
+
 // Elementwise op between the lm_head MUL_MAT and the returned logits (logit scale, tanh softcap).
 struct AmpLogitPostOp {
     bool  is_tanh = false; // true: y = tanh(x); false: y = scale * x + bias
     float scale   = 1.0f;
     float bias    = 0.0f;
 };
+
+// Recognizes canonical logit scale + tanh softcap chains:
+//   [scale(s), scale(1/c), tanh, scale(c)] -> true (s_out=s, c_out=c)  (Muse Glimmer/Spark, Grok, DFlash)
+//   [scale(1/c), tanh, scale(c)]           -> true (s_out=1, c_out=c)  (Gemma3, Mistral Large 4)
+// Forward: y = c * tanh(s * u / c). Backward: dL/du = s * (1 - (y / c)^2) * dL/dy.
+bool amp_match_logit_softcap_chain(const std::vector<AmpLogitPostOp> & ops, double & s_out, double & c_out);
 
 // g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order), using only the final logits.
 void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n);
@@ -800,7 +809,7 @@ bool amp_yaqa_cuda_direct_mul_mat_id_bwd(
         const float * g_ex_all_host,  // [exp_offsets[n_active], M]
         float * gin_ex_all_host);     // [exp_offsets[n_active], K]
 
-// Fused on-GPU tail-lumped KL / smooth EAR logit gradient + lm_head backward (standard & v3 types, VRAM or host).
+// Fused on-GPU tail-lumped KL / smooth EAR logit gradient + optional post_chain (logit scale + tanh softcap) + lm_head backward.
 bool amp_yaqa_cuda_logit_grad_and_lm_head(
         const float * const * logit_ptrs_host,
         const AmpReverseTape::CudaLogitTargets & targets,
@@ -809,7 +818,19 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         int64_t K_embd,
         float * G_embd_host,          // [T, K_embd] row-major
         double * loss_sum_out,
-        float * g_scale_out_host = nullptr); // Optional [V]: accumulates sum_t tw[t] * g_logit[t,r] * logit[t,r]
+        float * g_scale_out_host = nullptr, // Optional [V]: accumulates sum_t tw[t] * g_u[t,r] * u[t,r]
+        const std::vector<AmpLogitPostOp> * post_chain = nullptr,
+        bool * scale_grad_valid_out = nullptr);
+
+// Standalone GPU logit post-chain backward (for direct GPU vs CPU parity testing).
+bool amp_yaqa_cuda_logit_post_chain_backward(
+        const std::vector<AmpLogitPostOp> & ops,
+        const float * logits_host,
+        float * g_host,
+        int64_t n_tok,
+        int64_t n_vocab,
+        float * g_scale_out_host = nullptr,
+        bool * scale_grad_valid_out = nullptr);
 
 // A supplied mask defines visibility in physical KV order. Without one, use causal visibility through pos_off + qi.
 // Keys and values before pos_off are constant. For wrapped caches pass 0 and gather writable slots via SET_ROWS.

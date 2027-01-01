@@ -1,10 +1,13 @@
 // =================================================================================================
-// Ampere CUDA Encoders for Next-Gen Vernier Low-Bit Formats:
-//   - AIT2V  (134): backward-stepping linear beam Viterbi (M=256/512, T=4/8, 0-pad K%256==0)
-//   - AIT25V (135): 2-pass exact midpoint-locked Viterbi (L=16, FP16 SMEM cost, R=512 & R=256)
-//   - AIT3V  (136): 2-pass midpoint-rolled beam Viterbi (R=512 & R=256)
-//   - AIT35V (137): 2-pass exact midpoint-locked Viterbi (IH4_4b, L=18, FP16 SMEM cost, R=512 & R=256)
-// All 4 consume col_w (from col_plan->S_ch), opts.row_w, pis, and row_plan->U_O two-sided feedback!
+// Ampere CUDA Encoders for Vernier Low-Bit Formats:
+//   - AIT175V      : backward-stepping linear beam / exact Viterbi (K%256==0)
+//   - AIT2V   (134): backward-stepping linear beam + intra-block reverse-Cholesky LDLQ (K%256==0)
+//   - AIT25V  (135): 2-pass exact midpoint-locked Viterbi (L=16, FP16 SMEM cost, R=512 & R=256)
+//   - AIT3V   (136): 2-pass midpoint-rolled beam Viterbi (R=512 & R=256)
+//   - AIT35V  (137): 2-pass exact midpoint-locked Viterbi (IH4_4b, L=18, scale-invariant cost, R=512 & R=256)
+//   - AIT25V2/AIT3V2/AIT35V2: v2 ring encoders (exact S=32768 & pruned beam + exact tail closure)
+// All formats consume col_w/H_b (from col_plan), pis, and row_plan->U_O two-sided feedback.
+// Independent per-row scales cancel positive opts.row_w[r]; cross-row weighting enters strictly via row_plan->U_O.
 // Zero competitor names.
 // =================================================================================================
 
@@ -14,12 +17,18 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -59,6 +68,64 @@ static bool aitvl_shifted_beam_enabled() {
     return !(e && e[0] != '\0' && std::atoi(e) == 0);
 }
 
+static bool aitvl_intra_ldlq_enabled() {
+    const char * e = std::getenv("AMP_AITVL_INTRA_LDLQ");
+    return !(e && e[0] != '\0' && std::atoi(e) == 0);
+}
+
+// Factor each symmetric PSD B x B block H_blk = L * L^T (lower-triangular L) in double precision.
+// Backward stepping (ls = 63 -> 0) evaluates exact:
+//   e^T H_blk e = sum_i D_i * (e_i + sum_{j>i} U_{ij} e_j)^2
+// where D_i = L_{ii}^2 and U_{ij} = L_{ji} / L_{ii} (j > i).
+static void aitvl_build_blk_ldlq(
+        const std::vector<float> & h_blocks,
+        int n_blk,
+        int B,
+        std::vector<float> & u_out,
+        std::vector<float> & d_out) {
+    const size_t bb = (size_t) B * (size_t) B;
+    u_out.assign((size_t) n_blk * bb, 0.0f);
+    d_out.assign((size_t) n_blk * (size_t) B, 0.0f);
+    std::vector<double> L(bb, 0.0);
+    for (int blk = 0; blk < n_blk; ++blk) {
+        const float * H = h_blocks.data() + (size_t) blk * bb;
+        float * U = u_out.data() + (size_t) blk * bb;
+        float * D = d_out.data() + (size_t) blk * (size_t) B;
+        double d_max = 0.0;
+        for (int i = 0; i < B; ++i) d_max = std::max(d_max, (double) H[(size_t) i * B + i]);
+        const double eps = 1e-12 * std::max(1.0, d_max);
+        std::fill(L.begin(), L.end(), 0.0);
+        for (int j = 0; j < B; ++j) {
+            double s = (double) H[(size_t) j * B + j];
+            const double * Lj = L.data() + (size_t) j * B;
+            for (int k = 0; k < j; ++k) s -= Lj[k] * Lj[k];
+            if (s > eps) {
+                const double ljj = std::sqrt(s);
+                L[(size_t) j * B + j] = ljj;
+                D[j] = (float) s;
+                const double inv = 1.0 / ljj;
+                for (int i = j + 1; i < B; ++i) {
+                    const double * Li = L.data() + (size_t) i * B;
+                    double t = 0.5 * ((double) H[(size_t) i * B + j] + (double) H[(size_t) j * B + i]);
+                    for (int k = 0; k < j; ++k) t -= Li[k] * Lj[k];
+                    L[(size_t) i * B + j] = t * inv;
+                }
+            } else {
+                D[j] = 0.0f;
+            }
+        }
+        for (int i = 0; i < B; ++i) {
+            const double lii = L[(size_t) i * B + i];
+            if (lii <= 0.0) continue;
+            const double inv = 1.0 / lii;
+            U[(size_t) i * B + i] = 1.0f;
+            for (int j = i + 1; j < B; ++j) {
+                U[(size_t) i * B + j] = (float) (L[(size_t) j * B + i] * inv);
+            }
+        }
+    }
+}
+
 static bool aitvl_par_enc_enabled() {
     const char * e = std::getenv("AMP_AITVL_PAR_ENC");
     return !(e && e[0] != '\0' && std::atoi(e) == 0);
@@ -67,6 +134,24 @@ static bool aitvl_par_enc_enabled() {
 static bool aitvl_v2_exact_enabled() {
     const char * e = std::getenv("AMP_AITVL_V2_EXACT");
     return (e && e[0] != '\0' && std::atoi(e) != 0);
+}
+
+static bool aitvl_v2_legacy_steer_enabled() {
+    const char * e = std::getenv("AMP_AITVL_V2_LEGACY_STEER");
+    return (e && e[0] != '\0' && std::atoi(e) != 0);
+}
+
+static int aitvl_v2_beam_width() {
+    // Default 0 = exact S=32768 (k_aitv2_enc_tb_fast); {256, 512, 1024} opts into pruned beam search.
+    const char * e = std::getenv("AMP_AITVL_V2_BEAM");
+    if (e && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v <= 0)    return 0;
+        if (v <= 256)  return 256;
+        if (v <= 512)  return 512;
+        return 1024;
+    }
+    return 0;
 }
 
 static int aitvl_v2_p1_half(int ring_k) {
@@ -88,6 +173,35 @@ static int aitvl_v2_coop_g_req() {
     const int v = std::atoi(e);
     if (v == 1 || v == 4 || v == 8 || v == 16) return v;
     return 0;
+}
+
+static bool aitvl_enc_ctx_enabled() {
+    const char * e = std::getenv("AMP_ENC_CTX");
+    return !(e && e[0] != '\0' && std::atoi(e) == 0);
+}
+
+static bool aitvl_gpu_rot_enabled() {
+    const char * e = std::getenv("AMP_ENC_GPU_ROT");
+    return (e && e[0] != '\0' && std::atoi(e) != 0);
+}
+
+static bool aitvl_refine_exit_enabled() {
+    const char * e = std::getenv("AMP_ENC_REFINE_EXIT");
+    return !(e && e[0] != '\0' && std::atoi(e) == 0);
+}
+
+static size_t aitvl_plan_cache_budget_bytes(int dev) {
+    const char * e = std::getenv("AMP_ENC_PLAN_CACHE_MB");
+    if (e && e[0] != '\0') {
+        const long long mb = std::atoll(e);
+        if (mb <= 0) return 0u;
+        return (size_t) mb * 1024u * 1024u;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (dev >= 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        return std::min<size_t>(4096ULL << 20, total_b / 4u);
+    }
+    return 1024ULL << 20;
 }
 
 static int aitvl_get_sm_count() {
@@ -2480,6 +2594,611 @@ __global__ void __launch_bounds__(BLOCK_SZ) k_aitv2_enc_tb_fast(
 #endif
 }
 
+static int aitvl_v2_nclose(int ring_k, int steps) {
+    const int v_per_step = ring_k / steps;
+    const int min_nc = std::max(8, (16 + v_per_step - 1) / v_per_step);
+    const int def_nc = std::min(std::max(min_nc, 24), steps - 1);
+    const char * e = std::getenv("AMP_AITVL_V2_NCLOSE");
+    if (e && e[0] != '\0') {
+        const int v = std::atoi(e);
+        if (v >= min_nc && v < steps) return v;
+        fprintf(stderr, "[aitvl-cuda] WARNING: AMP_AITVL_V2_NCLOSE=%d out of range [%d, %d); using %d\n",
+                v, min_nc, steps, def_nc);
+    }
+    // Default 24 (bounded below by max(8, ceil(16/V))) reduces opt-in beam total MSE delta from +3.54..+3.96%
+    // (legacy 3-step steer) to +2.49..+2.65% on real 256x3072 R=512 rows, and brings c<16 within +-2% of interior.
+    return def_nc;
+}
+
+template <int L_BITS, int K_BITS, uint32_t K_MULT, int STEPS, int BLOCK_SZ>
+static __device__ __noinline__ const float * dev_aitv2_exact_tail_close(
+        const float * __restrict__ xb,
+        const float * __restrict__ cw,
+        uint8_t     * __restrict__ j_bp_tail,
+        float       * __restrict__ j_v0,
+        float       * __restrict__ j_v1,
+        float       * s_err0,
+        float       * s_err1,
+        float       * s_vn,
+        float inv_u, float centre, float ec_scale, int anchor, int n_close) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int O = L_BITS - K_BITS;
+    constexpr int S = 1 << O;
+    constexpr int N_HI = 1 << K_BITS;
+    constexpr int N_BASE = S >> K_BITS;
+    constexpr int M_PER_LANE = N_HI >> 5;
+    constexpr uint32_t K_SHIFT_BASE = (uint32_t) (O - K_BITS);
+    constexpr int N_WARPS = BLOCK_SZ / 32;
+    const int t_split = STEPS - n_close;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float * v_nxt = j_v0;
+    float * v_cur = j_v1;
+    for (int s = tid; s < S; s += BLOCK_SZ) v_nxt[s] = CUDART_INF_F;
+    __syncthreads();
+    if (tid == 0) v_nxt[anchor] = 0.0f;
+    __syncthreads();
+
+    float * warp_vn = s_vn + warp * N_HI;
+    for (int step = STEPS - 1; step >= t_split; --step) {
+        const int ci = step - t_split;
+        const int p  = (STEPS - 1) - step;
+        const float tx0 = xb[2 * p + 0] * inv_u + centre;
+        const float tx1 = xb[2 * p + 1] * inv_u + centre;
+        const float w0  = cw ? cw[2 * p + 0] : 1.0f;
+        const float w1  = cw ? cw[2 * p + 1] : 1.0f;
+        if (tid < 64) {
+            const float d0 = tx0 - (float) tid;
+            const float d1 = tx1 - (float) tid;
+            s_err0[tid] = w0 * d0 * d0 * ec_scale;
+            s_err1[tid] = w1 * d1 * d1 * ec_scale;
+        }
+        __syncthreads();
+
+        uint8_t * bt_c = j_bp_tail + (size_t) ci * (size_t) S;
+        for (int base = warp; base < N_BASE; base += N_WARPS) {
+            const float * vn_src = v_nxt + ((size_t) base << K_BITS);
+            bool lane_fin = false;
+            #pragma unroll
+            for (int m = 0; m < M_PER_LANE; ++m) {
+                const int b = lane + m * 32;
+                const float val = vn_src[b];
+                warp_vn[b] = val;
+                lane_fin = lane_fin || (val < CUDART_INF_F);
+            }
+            __syncwarp();
+            const bool base_active = __any_sync(0xFFFFFFFFu, lane_fin);
+            #pragma unroll
+            for (int hm = 0; hm < M_PER_LANE; ++hm) {
+                const uint32_t hi = (uint32_t) (lane + hm * 32);
+                const uint32_t st = (hi << K_SHIFT_BASE) | (uint32_t) base;
+                if (!base_active) {
+                    v_cur[st] = CUDART_INF_F;
+                    bt_c[st]  = 0u;
+                } else {
+                    const uint32_t st_sh = st << K_BITS;
+                    float best_c = CUDART_INF_F;
+                    uint32_t best_b = 0u;
+                    for (uint32_t b = 0; b < (uint32_t) N_HI; ++b) {
+                        const float vn = warp_vn[b];
+                        if (vn < CUDART_INF_F) {
+                            const uint32_t prod = (st_sh | b) * K_MULT;
+                            const uint32_t s = (prod & 0x0F0F0F0Fu) + ((prod >> 4) & 0x0F0F0F0Fu);
+                            const uint32_t q = s + (s >> 16);
+                            const float c = vn + s_err0[q & 0x3Fu] + s_err1[(q >> 8) & 0x3Fu];
+                            if (c < best_c) { best_c = c; best_b = b; }
+                        }
+                    }
+                    v_cur[st] = best_c;
+                    bt_c[st]  = (uint8_t) best_b;
+                }
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+        float * tmp = v_cur; v_cur = v_nxt; v_nxt = tmp;
+    }
+    return v_nxt;
+#else
+    (void) xb; (void) cw; (void) j_bp_tail; (void) j_v0; (void) j_v1;
+    (void) s_err0; (void) s_err1; (void) s_vn; (void) inv_u; (void) centre; (void) ec_scale; (void) anchor;
+    (void) n_close;
+    return nullptr;
+#endif
+}
+
+// Fast pruned beam-search tail-biting Viterbi for v2 formats (AIT25V2 / AIT3V2 / AIT35V2):
+//   - Keeps top-M_BEAM UNIQUE O-bit states per step via active-base grouping (zero duplicate states,
+//     zero collisions, zero 128 KiB state array in SMEM/HBM).
+//   - 100% deterministic ordering by state index (ascending base + ascending sym via warp ballot prefix
+//     sum; parent ties broken by smallest parent state) -> byte-identical across repeated runs.
+//   - Exact 2-pass adaptive 256-bin histogram threshold selection in shared memory (zero global
+//     candidate buffer, zero sorting, FP32 DP costs — zero FP16 saturation/precision loss).
+//   - Zero-IMAD exact IH4_ALT decoding using 512 B s_err0/s_err1 tables (no 16 KiB LUT build).
+//   - Exact backward tail closure over all S states for the last n_close >= max(8, ceil(16 / V)) steps
+//     (FP32 value-to-go V_t(s) with V_T(anchor) = 0, else +inf; unsteered forward beam stops at
+//     t_split = STEPS - n_close; picks argmin_i [J_{t_split}(s_i) + V_{t_split}(s_i)] and follows stored
+//     best branches to anchor). Legacy 3-step suffix steering kept only under AMP_AITVL_V2_LEGACY_STEER=1.
+//   - Single-loop Pass 1 / Pass 2 + __noinline__ tail closure keeps 0 B spills on sm_80/86/89.
+//   - Overrides: AMP_AITVL_V2_BEAM={0,256,512,1024} (0 = fast exact S=32768);
+//                AMP_AITVL_V2_NCLOSE=<int> (>= max(8, ceil(16/V)), default 24);
+//                AMP_AITVL_V2_EXACT=1 restores legacy exact k_aitv2_enc_tb_warp.
+template <int RING_K, int L_BITS, int K_BITS, uint32_t K_MULT, int SCALE_META_BYTES, int P1_HALF, int M_BEAM, int BLOCK_SZ = 256>
+__global__ void __launch_bounds__(BLOCK_SZ, 4) k_aitv2_enc_tb_beam(
+        const float * __restrict__ x_rot,
+        const float * __restrict__ col_w,
+        const float * __restrict__ d_row,
+        uint8_t     * __restrict__ w_out,
+        uint16_t    * __restrict__ bp_par,
+        uint8_t     * __restrict__ bp_sym,
+        uint8_t     * __restrict__ bp_tail,
+        float       * __restrict__ g_vbuf,
+        int M, int K, int row_off, int blk_start, int blk_count, float centre, int legacy_u2 = 0, int n_close_arg = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int O = L_BITS - K_BITS;
+    constexpr int S = 1 << O;
+    constexpr int N_HI = 1 << K_BITS;
+    constexpr int N_BASE = S >> K_BITS;
+    constexpr int M_PER_LANE = N_HI >> 5;
+    constexpr int STEPS = RING_K / 2;
+    constexpr int V_PER_STEP = RING_K / STEPS;
+    constexpr int MIN_CLOSE_RAW = (16 + V_PER_STEP - 1) / V_PER_STEP;
+    constexpr int MIN_CLOSE = (MIN_CLOSE_RAW > 8) ? MIN_CLOSE_RAW : 8;
+    constexpr int ROW_WORDS = (STEPS * K_BITS + 31) / 32;
+    constexpr int BLK_B = 16 * ROW_WORDS * 4;
+    constexpr uint32_t SYM_MASK = (uint32_t) (N_HI - 1);
+    constexpr uint32_t BASE_MASK = (uint32_t) (N_BASE - 1);
+    constexpr uint32_t K_SHIFT_BASE = (uint32_t) (O - K_BITS);
+    constexpr int N_WARPS = BLOCK_SZ / 32;
+    constexpr int P1_EFF = (P1_HALF * 2 > STEPS) ? (STEPS / 2) : P1_HALF;
+    constexpr int P1_TOT = P1_EFF * 2;
+    static_assert(M_BEAM == 256 || M_BEAM == 512 || M_BEAM == 1024, "M_BEAM must be 256, 512, or 1024");
+    static_assert(P1_EFF >= 3 && P1_TOT <= STEPS, "P1_EFF out of range");
+    static_assert(MIN_CLOSE >= 8 && MIN_CLOSE < STEPS, "MIN_CLOSE out of range");
+    static_assert(3 * K_BITS >= O, "exact tail closure requires full reachability within MIN_CLOSE");
+
+    const int n_blk = K / RING_K;
+    const int job = blockIdx.x;
+    const int row_loc = job / blk_count;
+    const int blk = blk_start + (job - row_loc * blk_count);
+    const int row = row_off + row_loc;
+    if (row >= M || blk >= n_blk) return;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float unit = d_row[row];
+    const int slab = row >> 4, r_loc = row & 15;
+    const size_t pay_b = (size_t) n_blk * (size_t) BLK_B;
+    uint32_t * bw_soa = reinterpret_cast<uint32_t *>(w_out + (size_t) slab * (pay_b + (size_t) SCALE_META_BYTES) + (size_t) blk * BLK_B);
+    if (unit <= 1e-12f) {
+        if (tid < ROW_WORDS) bw_soa[tid * 16 + r_loc] = 0u;
+        return;
+    }
+
+    const bool use_exact_tail = (n_close_arg > 0 && bp_tail != nullptr && g_vbuf != nullptr);
+    const int n_close = use_exact_tail ? ((n_close_arg < MIN_CLOSE) ? MIN_CLOSE : ((n_close_arg >= STEPS) ? (STEPS - 1) : n_close_arg)) : 0;
+    const int t_split = STEPS - n_close;
+
+    uint16_t * j_bp_par = bp_par + (size_t) job * (size_t) STEPS * (size_t) M_BEAM;
+    uint8_t  * j_bp_sym = bp_sym + (size_t) job * (size_t) STEPS * (size_t) M_BEAM;
+    uint8_t  * j_bp_tail = use_exact_tail ? (bp_tail + (size_t) job * (size_t) n_close * (size_t) S) : nullptr;
+    float    * j_v0      = use_exact_tail ? (g_vbuf  + (size_t) job * (size_t) 2 * (size_t) S) : nullptr;
+    float    * j_v1      = use_exact_tail ? (j_v0 + S) : nullptr;
+    const float * xb = x_rot + (size_t) row * (size_t) K + (size_t) blk * RING_K;
+    const float * cw = col_w ? (col_w + (size_t) blk * RING_K) : nullptr;
+    const float inv_u = 1.0f / unit;
+    const float ec_scale = legacy_u2 ? (unit * unit) : (col_w ? 0.0625f : 0.25f);
+
+    __shared__ float    s_err0[64];
+    __shared__ float    s_err1[64];
+    __shared__ union {
+        struct {
+            uint16_t st_cur[M_BEAM];
+            uint16_t st_nxt[M_BEAM];
+            float    co_cur[M_BEAM];
+            float    co_nxt[M_BEAM];
+            int16_t  par_next[M_BEAM];
+            uint16_t act_base[M_BEAM];
+        } fwd;
+        float vn[N_WARPS][N_HI];
+    } s_u;
+    __shared__ int      s_base_head[N_BASE];
+    __shared__ uint32_t s_hist[256];
+    __shared__ float    s_wmin[N_WARPS];
+    __shared__ float    s_wmax[N_WARPS];
+    __shared__ uint8_t  s_syms[STEPS];
+    __shared__ int      s_n_act;
+    __shared__ int      s_out;
+    __shared__ int      s_bcut;
+    __shared__ float    s_cmin;
+    __shared__ float    s_cmax;
+    __shared__ float    s_lo;
+    __shared__ float    s_hi;
+    __shared__ float    s_cut_lo;
+    __shared__ float    s_cut_hi;
+    __shared__ uint32_t s_next_min_u;
+    __shared__ int      s_anchor;
+    __shared__ int      s_cur_len;
+    __shared__ float    s_prev_span;
+
+    uint16_t * s_st_cur   = s_u.fwd.st_cur;
+    uint16_t * s_st_nxt   = s_u.fwd.st_nxt;
+    float    * s_co_cur   = s_u.fwd.co_cur;
+    float    * s_co_nxt   = s_u.fwd.co_nxt;
+    int16_t  * s_par_next = s_u.fwd.par_next;
+    uint16_t * s_act_base = s_u.fwd.act_base;
+
+    auto ih4_ec = [&](uint32_t prod) -> float {
+        const uint32_t s = (prod & 0x0F0F0F0Fu) + ((prod >> 4) & 0x0F0F0F0Fu);
+        const uint32_t q = s + (s >> 16);
+        return s_err0[q & 0x3Fu] + s_err1[(q >> 8) & 0x3Fu];
+    };
+
+    auto eval_base_lane = [&](uint32_t base, uint32_t sym, float & best_c, int & best_p) {
+        best_c = 1e30f;
+        best_p = 0;
+        uint32_t best_st = 0xFFFFFFFFu;
+        const uint32_t base_sh = base << K_BITS;
+        int pi = s_base_head[base];
+        while (pi != -1) {
+            const uint32_t st_p = (uint32_t) s_st_cur[pi];
+            const uint32_t hi = st_p >> K_SHIFT_BASE;
+            const float pc = s_co_cur[pi];
+            const uint32_t full = (hi << O) | base_sh | sym;
+            const float c = pc + ih4_ec(full * K_MULT);
+            if (c < best_c || (c == best_c && st_p < best_st)) {
+                best_c = c;
+                best_p = pi;
+                best_st = st_p;
+            }
+            pi = (int) s_par_next[pi];
+        }
+    };
+
+    const float * v_final = nullptr;
+    constexpr int p1_roll = (STEPS - P1_EFF) & (STEPS - 1);
+
+    // Single loop emits ONE copy of the forward beam (saves registers & prevents R=256 spills).
+    for (int pass = 0; pass < 2; ++pass) {
+        const int roll         = (pass == 0) ? p1_roll : 0;
+        const int n_steps      = (pass == 0) ? P1_TOT  : (use_exact_tail ? t_split : STEPS);
+        const int bt_from_step = (pass == 0) ? (P1_EFF - 3) : 0;
+        const bool steer_tail  = (pass == 1) && !use_exact_tail;
+        const int pre_state    = (pass == 0) ? -1 : s_anchor;
+
+        if (pre_state < 0) {
+            constexpr int INIT_STEP = (S / M_BEAM) + 1;
+            for (int i = tid; i < M_BEAM; i += BLOCK_SZ) {
+                s_st_cur[i] = (uint16_t) ((i * INIT_STEP) & (S - 1));
+                s_co_cur[i] = 0.0f;
+            }
+            if (tid == 0) {
+                s_cur_len = M_BEAM;
+                s_prev_span = 1.0f;
+            }
+        } else {
+            if (tid == 0) {
+                s_st_cur[0] = (uint16_t) pre_state;
+                s_co_cur[0] = 0.0f;
+                s_cur_len = 1;
+                s_prev_span = 1.0f;
+            }
+        }
+        __syncthreads();
+
+        for (int step = 0; step < n_steps; ++step) {
+            const int ri = (step + roll) & (STEPS - 1);
+            const int p  = (STEPS - 1) - ri;
+            const float tx0 = xb[2 * p + 0] * inv_u + centre;
+            const float tx1 = xb[2 * p + 1] * inv_u + centre;
+            const float w0  = cw ? cw[2 * p + 0] : 1.0f;
+            const float w1  = cw ? cw[2 * p + 1] : 1.0f;
+            if (tid < 64) {
+                const float d0 = tx0 - (float) tid;
+                const float d1 = tx1 - (float) tid;
+                s_err0[tid] = w0 * d0 * d0 * ec_scale;
+                s_err1[tid] = w1 * d1 * d1 * ec_scale;
+            }
+            for (int i = tid; i < N_BASE; i += BLOCK_SZ) s_base_head[i] = -1;
+            if (tid == 0) s_n_act = 0;
+            __syncthreads();
+
+            const int cur_len = s_cur_len;
+            for (int pi = tid; pi < cur_len; pi += BLOCK_SZ) {
+                const uint32_t base = (uint32_t) s_st_cur[pi] & BASE_MASK;
+                s_par_next[pi] = (int16_t) atomicExch(&s_base_head[base], pi);
+            }
+            __syncthreads();
+
+            // Deterministic ascending-base compaction (zero atomicAdd arrival order).
+            for (int b0 = 0; b0 < N_BASE; b0 += BLOCK_SZ) {
+                const int base = b0 + tid;
+                const bool act = (base < N_BASE) && (s_base_head[base] != -1);
+                const uint32_t mask = __ballot_sync(0xFFFFFFFFu, act);
+                const int base_off = s_n_act;
+                if (lane == 0) s_hist[warp] = (uint32_t) __popc(mask);
+                __syncthreads();
+                int woff = base_off;
+                #pragma unroll
+                for (int w = 0; w < N_WARPS; ++w) if (w < warp) woff += (int) s_hist[w];
+                if (act) s_act_base[woff + __popc(mask & ((1u << lane) - 1u))] = (uint16_t) base;
+                if (tid == 0) {
+                    int tot = 0;
+                    #pragma unroll
+                    for (int w = 0; w < N_WARPS; ++w) tot += (int) s_hist[w];
+                    s_n_act = base_off + tot;
+                }
+                __syncthreads();
+            }
+
+            const int rem = n_steps - step;
+            uint32_t sym_req_mask = 0u, sym_req_val = 0u;
+            int syms_per_base = N_HI;
+            if (steer_tail && rem <= 3) {
+                if (rem == 1) {
+                    sym_req_mask = SYM_MASK;
+                    sym_req_val  = (uint32_t) pre_state & SYM_MASK;
+                    syms_per_base = 1;
+                } else if (rem == 2) {
+                    sym_req_mask = SYM_MASK;
+                    sym_req_val  = ((uint32_t) pre_state >> K_BITS) & SYM_MASK;
+                    syms_per_base = 1;
+                } else {
+                    constexpr int REM3_BITS = O - 2 * K_BITS;
+                    sym_req_mask = (1u << REM3_BITS) - 1u;
+                    sym_req_val  = (uint32_t) pre_state >> (2 * K_BITS);
+                    syms_per_base = N_HI >> REM3_BITS;
+                }
+            }
+
+            const int n_act = s_n_act;
+            const bool write_bt = (step >= bt_from_step);
+            uint16_t * bpp = j_bp_par + (size_t) ri * (size_t) M_BEAM;
+            uint8_t  * bps = j_bp_sym + (size_t) ri * (size_t) M_BEAM;
+            const int n_cand_upper = n_act * syms_per_base;
+
+            auto emit_det = [&](int em_mode, float cut_lo_v, float cut_hi_v) {
+                for (int ab0 = 0; ab0 < n_act && s_out < M_BEAM; ab0 += N_WARPS) {
+                    const int ab = ab0 + warp;
+                    const bool has_base = (ab < n_act);
+                    const uint32_t base = has_base ? (uint32_t) s_act_base[ab] : 0u;
+                    const uint32_t nxt_hi = base << K_BITS;
+                    #pragma unroll
+                    for (int m = 0; m < M_PER_LANE; ++m) {
+                        const uint32_t sym = (uint32_t) (lane + m * 32);
+                        bool pred = false;
+                        float bc = 0.0f;
+                        int bp = 0;
+                        if (has_base && ((sym & sym_req_mask) == sym_req_val)) {
+                            eval_base_lane(base, sym, bc, bp);
+                            if (em_mode == 0)      pred = true;
+                            else if (em_mode == 1) pred = (bc < cut_lo_v);
+                            else                   pred = (bc >= cut_lo_v && bc <= cut_hi_v);
+                        }
+                        const uint32_t mask = __ballot_sync(0xFFFFFFFFu, pred);
+                        const int cur_out = s_out;
+                        if (lane == 0) s_hist[warp] = (uint32_t) __popc(mask);
+                        __syncthreads();
+                        int woff = cur_out;
+                        #pragma unroll
+                        for (int w = 0; w < N_WARPS; ++w) if (w < warp) woff += (int) s_hist[w];
+                        if (pred) {
+                            const int pos = woff + __popc(mask & ((1u << lane) - 1u));
+                            if (pos < M_BEAM) {
+                                s_st_nxt[pos] = (uint16_t) (nxt_hi | sym);
+                                s_co_nxt[pos] = bc;
+                                if (write_bt) {
+                                    bpp[pos] = (uint16_t) bp;
+                                    bps[pos] = (uint8_t) sym;
+                                }
+                                atomicMin(&s_next_min_u, __float_as_uint(bc));
+                            }
+                        }
+                        if (tid == 0) {
+                            int tot = 0;
+                            #pragma unroll
+                            for (int w = 0; w < N_WARPS; ++w) tot += (int) s_hist[w];
+                            s_out = min(cur_out + tot, M_BEAM);
+                        }
+                        __syncthreads();
+                        if (s_out >= M_BEAM) break;
+                    }
+                }
+            };
+
+            if (n_cand_upper <= M_BEAM) {
+                if (tid == 0) {
+                    s_out = 0;
+                    s_next_min_u = 0x7F7FFFFFu;
+                }
+                __syncthreads();
+                emit_det(0, 0.0f, 0.0f);
+            } else {
+                if (tid == 0) {
+                    s_lo = 0.0f;
+                    s_hi = fmaxf(s_prev_span * 1.5f, 1e-4f);
+                    s_bcut = 255;
+                }
+                __syncthreads();
+
+                for (int retry = 0; retry < 4; ++retry) {
+                    s_hist[tid] = 0u;
+                    __syncthreads();
+                    const float lo = s_lo;
+                    const float hi = s_hi;
+                    const float inv_w = 254.0f / fmaxf(hi - lo, 1e-12f);
+                    float lmin = 1e30f, lmax = 0.0f;
+
+                    for (int ab = warp; ab < n_act; ab += N_WARPS) {
+                        const uint32_t base = (uint32_t) s_act_base[ab];
+                        #pragma unroll
+                        for (int m = 0; m < M_PER_LANE; ++m) {
+                            const uint32_t sym = (uint32_t) (lane + m * 32);
+                            if ((sym & sym_req_mask) == sym_req_val) {
+                                float bc; int bp;
+                                eval_base_lane(base, sym, bc, bp);
+                                lmin = fminf(lmin, bc);
+                                lmax = fmaxf(lmax, bc);
+                                int bin = (int) ((bc - lo) * inv_w);
+                                if (bin < 0) bin = 0;
+                                else if (bin > 255) bin = 255;
+                                atomicAdd(&s_hist[bin], 1u);
+                            }
+                        }
+                    }
+                    #pragma unroll
+                    for (int d = 16; d > 0; d >>= 1) {
+                        lmin = fminf(lmin, __shfl_xor_sync(0xFFFFFFFFu, lmin, d));
+                        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, d));
+                    }
+                    if (lane == 0) { s_wmin[warp] = lmin; s_wmax[warp] = lmax; }
+                    __syncthreads();
+                    if (tid == 0) {
+                        float mn = s_wmin[0], mx = s_wmax[0];
+                        #pragma unroll
+                        for (int w = 1; w < N_WARPS; ++w) {
+                            mn = fminf(mn, s_wmin[w]);
+                            mx = fmaxf(mx, s_wmax[w]);
+                        }
+                        s_cmin = mn;
+                        s_cmax = mx;
+                        uint32_t acc = 0u;
+                        int bcut = 255;
+                        for (int b = 0; b < 256; ++b) {
+                            acc += s_hist[b];
+                            if (acc >= (uint32_t) M_BEAM) { bcut = b; break; }
+                        }
+                        s_bcut = bcut;
+                        const float bw = fmaxf(hi - lo, 1e-12f) / 254.0f;
+                        const float cut_lo = lo + (float) bcut * bw;
+                        const float cut_hi = (bcut == 255) ? mx : (lo + (float) (bcut + 1) * bw);
+                        s_cut_lo = cut_lo;
+                        s_cut_hi = cut_hi;
+                        if (bcut < 255 && (bcut >= 4 || retry == 3)) {
+                            s_prev_span = fmaxf((cut_hi - mn) * 1.35f, 1e-4f);
+                        } else if (bcut == 255) {
+                            s_lo = mn;
+                            s_hi = fmaxf(mx, mn + 1e-4f);
+                        } else {
+                            s_lo = mn;
+                            s_hi = fmaxf(cut_hi, mn + 1e-6f);
+                        }
+                    }
+                    __syncthreads();
+                    if (s_bcut < 255 && s_bcut >= 4) break;
+                }
+
+                if (tid == 0) {
+                    s_out = 0;
+                    s_next_min_u = __float_as_uint(s_cmin);
+                }
+                __syncthreads();
+                const float cut_lo = s_cut_lo;
+                const float cut_hi = s_cut_hi;
+                emit_det(1, cut_lo, cut_hi);
+                if (s_out < M_BEAM) emit_det(2, cut_lo, cut_hi);
+            }
+
+            const int nxt_len = min(s_out, M_BEAM);
+            const float nmin = __uint_as_float(s_next_min_u);
+            for (int i = tid; i < nxt_len; i += BLOCK_SZ) {
+                s_st_cur[i] = s_st_nxt[i];
+                s_co_cur[i] = fmaxf(s_co_nxt[i] - nmin, 0.0f);
+            }
+            if (tid == 0) s_cur_len = nxt_len;
+            __syncthreads();
+        }
+
+        if (pass == 0) {
+            if (tid == 0) {
+                int best = 0;
+                float bc = s_co_cur[0];
+                uint32_t best_st = (uint32_t) s_st_cur[0];
+                for (int i = 1; i < s_cur_len; ++i) {
+                    const float c = s_co_cur[i];
+                    const uint32_t st_i = (uint32_t) s_st_cur[i];
+                    if (c < bc || (c == bc && st_i < best_st)) { bc = c; best = i; best_st = st_i; }
+                }
+                int slot = best;
+                for (int step = P1_TOT - 1; step >= P1_EFF; --step) {
+                    const int ri = (step + p1_roll) & (STEPS - 1);
+                    slot = (int) j_bp_par[(size_t) ri * (size_t) M_BEAM + (size_t) slot];
+                }
+                const uint32_t s_m1 = (uint32_t) j_bp_sym[(size_t) (STEPS - 1) * (size_t) M_BEAM + (size_t) slot];
+                slot = (int) j_bp_par[(size_t) (STEPS - 1) * (size_t) M_BEAM + (size_t) slot];
+                const uint32_t s_m2 = (uint32_t) j_bp_sym[(size_t) (STEPS - 2) * (size_t) M_BEAM + (size_t) slot];
+                slot = (int) j_bp_par[(size_t) (STEPS - 2) * (size_t) M_BEAM + (size_t) slot];
+                const uint32_t s_m3 = (uint32_t) j_bp_sym[(size_t) (STEPS - 3) * (size_t) M_BEAM + (size_t) slot];
+                s_anchor = (int) (((s_m3 << (2 * K_BITS)) | (s_m2 << K_BITS) | s_m1) & (uint32_t) (S - 1));
+            }
+            __syncthreads();
+            if (use_exact_tail) {
+                v_final = dev_aitv2_exact_tail_close<L_BITS, K_BITS, K_MULT, STEPS, BLOCK_SZ>(
+                        xb, cw, j_bp_tail, j_v0, j_v1, s_err0, s_err1, &s_u.vn[0][0],
+                        inv_u, centre, ec_scale, s_anchor, n_close);
+            }
+        }
+    }
+
+    if (tid == 0) {
+        if (use_exact_tail) {
+            int slot = 0;
+            uint32_t best_st = (uint32_t) s_st_cur[0];
+            float best_tot = s_co_cur[0] + v_final[best_st];
+            for (int i = 1; i < s_cur_len; ++i) {
+                const uint32_t st_i = (uint32_t) s_st_cur[i];
+                const float tot = s_co_cur[i] + v_final[st_i];
+                if (tot < best_tot || (tot == best_tot && st_i < best_st)) {
+                    best_tot = tot; slot = i; best_st = st_i;
+                }
+            }
+            uint32_t cur_s = best_st;
+            for (int step = t_split; step < STEPS; ++step) {
+                const uint8_t b = j_bp_tail[(size_t) (step - t_split) * (size_t) S + (size_t) cur_s];
+                s_syms[(STEPS - 1) - step] = b;
+                cur_s = ((cur_s & BASE_MASK) << K_BITS) | (uint32_t) b;
+            }
+            for (int step = t_split - 1; step >= 0; --step) {
+                s_syms[(STEPS - 1) - step] = j_bp_sym[(size_t) step * (size_t) M_BEAM + (size_t) slot];
+                slot = (int) j_bp_par[(size_t) step * (size_t) M_BEAM + (size_t) slot];
+            }
+        } else {
+            int slot = 0;
+            uint32_t best_st = (uint32_t) s_st_cur[0];
+            float bc = s_co_cur[0];
+            for (int i = 1; i < s_cur_len; ++i) {
+                const uint32_t st_i = (uint32_t) s_st_cur[i];
+                const float c = s_co_cur[i];
+                if (c < bc || (c == bc && st_i < best_st)) { bc = c; slot = i; best_st = st_i; }
+            }
+            for (int step = STEPS - 1; step >= 0; --step) {
+                s_syms[(STEPS - 1) - step] = j_bp_sym[(size_t) step * (size_t) M_BEAM + (size_t) slot];
+                slot = (int) j_bp_par[(size_t) step * (size_t) M_BEAM + (size_t) slot];
+            }
+        }
+        static_assert(STEPS * K_BITS == ROW_WORDS * 32, "ring payload must fill exact ROW_WORDS");
+        for (int wi = 0; wi < ROW_WORDS; ++wi) {
+            const int bit_lo = wi * 32;
+            const int p0 = bit_lo / K_BITS;
+            const int p1 = (bit_lo + 31) / K_BITS;
+            uint32_t word = 0u;
+            #pragma unroll 1
+            for (int p = p0; p <= p1; ++p) {
+                const uint32_t sym = (uint32_t) s_syms[p];
+                const int rel = p * K_BITS - bit_lo;
+                if (rel >= 0) word |= sym << rel;
+                else          word |= sym >> (-rel);
+            }
+            bw_soa[wi * 16 + r_loc] = word;
+        }
+    }
+#else
+    (void) x_rot; (void) col_w; (void) d_row; (void) w_out; (void) bp_par; (void) bp_sym;
+    (void) bp_tail; (void) g_vbuf;
+    (void) M; (void) K; (void) row_off; (void) blk_start; (void) blk_count; (void) centre; (void) legacy_u2;
+    (void) n_close_arg;
+#endif
+}
+
 template <int NR_FIXED>
 static __global__ void __launch_bounds__(256) k_aitvl_row_feedback_t(
         float * __restrict__ X,
@@ -2982,6 +3701,353 @@ static __global__ void __launch_bounds__(256) k_ait2v_enc_blk_shifted(
     }
 }
 
+// Block-256 shifted-target beam re-encoder for AIT2V with EXACT intra-block reverse-Cholesky LDLQ feedback.
+// Minimizes sum_i D_i * ((u_i - y_i/d) + sum_{j>i} U_{ij} (u_j - y_j/d))^2 = (1/d^2) (d*u - y)^T H_blk (d*u - y).
+// Supports blk == 0 (no forced left overlap bytes), interior blocks (bytes [0..2] locked), and last block (free tail).
+// Monotonic guard commits only when exact quadratic error (d*u - Y_blk)^T H_blk (d*u - Y_blk) strictly drops.
+template <int M_BEAM, int T_PER_P, int ITERS_THR>
+static __global__ void __launch_bounds__(256) k_ait2v_enc_blk_shifted_ldlq(
+        const float * __restrict__ Y_blk,   // [M, 256]
+        const float * __restrict__ H_blk,   // [256, 256]
+        const float * __restrict__ U_blk,   // [256, 256] unit upper-triangular (from H_blk = L L^T)
+        const float * __restrict__ D_blk,   // [256] D_i = L_{ii}^2
+        const float * __restrict__ col_w,   // [K] (unused unless D sum == 0)
+        const float * __restrict__ d_row,   // [M]
+        uint8_t     * __restrict__ w_out,
+        uint16_t    * __restrict__ bp_par,  // [nr, 64, M_BEAM]
+        uint8_t     * __restrict__ bp_b,    // [nr, 64, M_BEAM]
+        uint32_t    * __restrict__ bp_q,    // [nr, 64, M_BEAM] exact quantized u4 bytes per step
+        int M, int K, int blk, int row_off) {
+    constexpr int BLOCK = 256;
+    constexpr int NC = M_BEAM * T_PER_P;
+    static_assert(T_PER_P == 4, "specialized for T_PER_P == 4");
+    static_assert(M_BEAM == BLOCK, "1:1 thread-to-parent ancestor walk");
+
+    const int lr  = blockIdx.x;
+    const int row = row_off + lr;
+    if (row >= M) return;
+    const float d = d_row[row];
+    if (d <= 0.0f) return;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int n_blk = K / 256, n_steps = K / 4, s0 = blk * 64;
+    const bool is_first_blk = (blk == 0);
+    const bool is_last_blk  = (blk + 1 == n_blk);
+    const size_t pay_b  = (size_t) 16 * (size_t) n_steps;
+    const size_t slab_b = pay_b + 96u;
+    const int slab = row >> 4, r_loc = row & 15;
+    uint8_t  * slab_ptr = w_out + (size_t) slab * slab_b;
+    uint8_t  * wr_all   = slab_ptr + (size_t) r_loc * (size_t) n_steps;
+    uint32_t * tails    = reinterpret_cast<uint32_t *>(slab_ptr + pay_b);
+    const uint32_t old_tail = tails[r_loc];
+
+    extern __shared__ uint8_t dyn_smem[];
+    uint32_t * st_cur  = reinterpret_cast<uint32_t *>(dyn_smem);
+    uint32_t * st_nxt  = st_cur + M_BEAM;
+    float    * co_cur  = reinterpret_cast<float *>(st_nxt + M_BEAM);
+    float    * co_nxt  = co_cur + M_BEAM;
+    float    * cand_c  = co_nxt + M_BEAM;
+    uint32_t * cand_st = reinterpret_cast<uint32_t *>(cand_c + NC);
+    uint32_t * cand_q  = cand_st + NC;
+    uint16_t * cand_p  = reinterpret_cast<uint16_t *>(cand_q + NC);
+    uint8_t  * cand_b  = reinterpret_cast<uint8_t *>(cand_p + NC);
+
+    __shared__ uint8_t  s_sym_old[68], s_sym_new[68];
+    __shared__ float    s_u[256], s_y[256], s_r[256], s_t[256], s_w[256], s_Urow[4][256];
+    __shared__ float    s_mn[8], s_mx[8], thr_lo, thr_hi, s_base_c, s_J_old, s_J_new;
+    __shared__ int      s_cnt, s_out, s_n_cur;
+    __shared__ uint32_t s_new_tail;
+
+    if (tid < 64) s_sym_old[tid] = wr_all[s0 + tid];
+    if (tid < 3) {
+        const int gs = s0 + 64 + tid;
+        s_sym_old[64 + tid] = (gs < n_steps) ? wr_all[gs] : (uint8_t) ((old_tail >> (tid * 8)) & 0xFFu);
+    }
+    const float inv_s = 1.0f / d;
+    const float yv = Y_blk[(size_t) row * 256u + (size_t) tid];
+    s_y[tid] = yv;
+    s_t[tid] = yv * inv_s;
+
+    const float d_val = fmaxf(0.0f, D_blk[tid]);
+    float dsum = d_val;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) dsum += __shfl_xor_sync(0xFFFFFFFFu, dsum, off);
+    if (lane == 0) s_mn[warp] = dsum;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) tot += s_mn[w];
+        s_base_c = (tot > 0.0f) ? (256.0f / tot) : 0.0f;
+    }
+    __syncthreads();
+    const bool use_ldlq = (s_base_c > 0.0f);
+    s_w[tid] = use_ldlq ? (d_val * s_base_c) : (col_w ? col_w[(size_t) blk * 256u + (size_t) tid] : 1.0f);
+
+    if (tid < 64) {
+        const uint32_t st = (uint32_t) s_sym_old[tid]
+                          | ((uint32_t) s_sym_old[tid + 1] << 8)
+                          | ((uint32_t) s_sym_old[tid + 2] << 16)
+                          | ((uint32_t) s_sym_old[tid + 3] << 24);
+        const uint32_t q = dev_ait2v_q4(st);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) s_u[tid * 4 + j] = (float) ((q >> (8 * j)) & 0xFFu) - AIT2V_CENTRE;
+    }
+    __syncthreads();
+    const float j_old = aitvl_blk256_quad_err(H_blk, s_u, s_y, d, s_r, s_mn, tid);
+    if (tid == 0) s_J_old = j_old;
+
+    uint16_t * bp_p  = bp_par + (size_t) lr * 64u * M_BEAM;
+    uint8_t  * bp_by = bp_b   + (size_t) lr * 64u * M_BEAM;
+    uint32_t * bp_q4 = bp_q   + (size_t) lr * 64u * M_BEAM;
+
+    if (is_last_blk) {
+        st_cur[tid] = (uint32_t) tid * 0x01010101u;
+        co_cur[tid] = (tid == 0) ? 0.0f : 1e-4f * (float) tid;
+        if (tid == 0) { s_n_cur = M_BEAM; s_base_c = 0.0f; }
+    } else {
+        if (tid == 0) {
+            st_cur[0] = (uint32_t) s_sym_old[64]
+                      | ((uint32_t) s_sym_old[65] << 8)
+                      | ((uint32_t) s_sym_old[66] << 16);
+            co_cur[0] = 0.0f;
+            s_n_cur   = 1;
+            s_base_c  = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    for (int t = 0; t < 64; ++t) {
+        const int ls = 63 - t;
+        const int i0 = ls * 4;
+        const bool is_forced = (!is_first_blk && ls < 3);
+        const int n_cur = s_n_cur;
+        const int n_cand = is_forced ? n_cur : (n_cur * T_PER_P);
+
+        // Collaboratively load the 4 upper-triangular rows U[i0 + 0..3, 0..255] into SMEM.
+        if (use_ldlq) {
+            #pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                s_Urow[m][tid] = U_blk[(size_t) (i0 + m) * 256u + (size_t) tid];
+            }
+        }
+        __syncthreads();
+
+        const float t0 = s_t[i0 + 0], t1 = s_t[i0 + 1];
+        const float t2 = s_t[i0 + 2], t3 = s_t[i0 + 3];
+        const float w0 = s_w[i0 + 0], w1 = s_w[i0 + 1];
+        const float w2 = s_w[i0 + 2], w3 = s_w[i0 + 3];
+        const float u01 = use_ldlq ? s_Urow[0][i0 + 1] : 0.0f;
+        const float u02 = use_ldlq ? s_Urow[0][i0 + 2] : 0.0f;
+        const float u03 = use_ldlq ? s_Urow[0][i0 + 3] : 0.0f;
+        const float u12 = use_ldlq ? s_Urow[1][i0 + 2] : 0.0f;
+        const float u13 = use_ldlq ? s_Urow[1][i0 + 3] : 0.0f;
+        const float u23 = use_ldlq ? s_Urow[2][i0 + 3] : 0.0f;
+        const float base_c = s_base_c;
+        const uint32_t forced_b = is_forced ? (uint32_t) s_sym_old[ls] : 0u;
+
+        if (tid < n_cur) {
+            const int p = tid;
+            // Exact reverse-Cholesky shift from already-decided columns j >= 4*(ls + 1).
+            float pm0 = 0.0f, pm1 = 0.0f, pm2 = 0.0f, pm3 = 0.0f;
+            if (use_ldlq) {
+                int cur = p;
+                for (int k = t - 1; k >= 0; --k) {
+                    const int j0 = (63 - k) * 4;
+                    const uint32_t q4 = bp_q4[(size_t) k * M_BEAM + (size_t) cur];
+                    const float r0 = ((float) ( q4        & 0xFFu) - AIT2V_CENTRE) - s_t[j0 + 0];
+                    const float r1 = ((float) ((q4 >>  8) & 0xFFu) - AIT2V_CENTRE) - s_t[j0 + 1];
+                    const float r2 = ((float) ((q4 >> 16) & 0xFFu) - AIT2V_CENTRE) - s_t[j0 + 2];
+                    const float r3 = ((float) ((q4 >> 24) & 0xFFu) - AIT2V_CENTRE) - s_t[j0 + 3];
+                    pm0 = fmaf(s_Urow[0][j0 + 0], r0, fmaf(s_Urow[0][j0 + 1], r1, fmaf(s_Urow[0][j0 + 2], r2, fmaf(s_Urow[0][j0 + 3], r3, pm0))));
+                    pm1 = fmaf(s_Urow[1][j0 + 0], r0, fmaf(s_Urow[1][j0 + 1], r1, fmaf(s_Urow[1][j0 + 2], r2, fmaf(s_Urow[1][j0 + 3], r3, pm1))));
+                    pm2 = fmaf(s_Urow[2][j0 + 0], r0, fmaf(s_Urow[2][j0 + 1], r1, fmaf(s_Urow[2][j0 + 2], r2, fmaf(s_Urow[2][j0 + 3], r3, pm2))));
+                    pm3 = fmaf(s_Urow[3][j0 + 0], r0, fmaf(s_Urow[3][j0 + 1], r1, fmaf(s_Urow[3][j0 + 2], r2, fmaf(s_Urow[3][j0 + 3], r3, pm3))));
+                    cur = (int) bp_p[(size_t) k * M_BEAM + (size_t) cur];
+                }
+            }
+            const float o0 = pm0 - t0;
+            const float o1 = pm1 - t1;
+            const float o2 = pm2 - t2;
+            const float o3 = pm3 - t3;
+
+            const uint32_t ps_sh = st_cur[p] << 8;
+            const float pc = co_cur[p] - base_c;
+            if (is_forced) {
+                const uint32_t nst = ps_sh | forced_b;
+                const uint32_t q   = dev_ait2v_q4(nst);
+                const float u0 = (float) ( q        & 0xFFu) - AIT2V_CENTRE;
+                const float u1 = (float) ((q >>  8) & 0xFFu) - AIT2V_CENTRE;
+                const float u2 = (float) ((q >> 16) & 0xFFu) - AIT2V_CENTRE;
+                const float u3 = (float) ((q >> 24) & 0xFFu) - AIT2V_CENTRE;
+                const float r1 = u1 - t1, r2 = u2 - t2, r3 = u3 - t3;
+                const float z3 = u3 + o3;
+                const float z2 = fmaf(u23, r3, u2 + o2);
+                const float z1 = fmaf(u13, r3, fmaf(u12, r2, u1 + o1));
+                const float z0 = fmaf(u03, r3, fmaf(u02, r2, fmaf(u01, r1, u0 + o0)));
+                const float c  = fmaf(w3 * z3, z3, fmaf(w2 * z2, z2, fmaf(w1 * z1, z1, fmaf(w0 * z0, z0, pc))));
+                cand_c[p]  = c;
+                cand_st[p] = nst;
+                cand_q[p]  = q;
+                cand_p[p]  = (uint16_t) p;
+                cand_b[p]  = (uint8_t) forced_b;
+            } else {
+                float bc0 = 1e30f, bc1 = 1e30f, bc2 = 1e30f, bc3 = 1e30f;
+                uint32_t bs0 = 0u, bs1 = 0u, bs2 = 0u, bs3 = 0u;
+                uint8_t  bb0 = 0u, bb1 = 0u, bb2 = 0u, bb3 = 0u;
+                for (uint32_t b = 0; b < 256u; ++b) {
+                    const uint32_t nst = ps_sh | b;
+                    const uint32_t q   = dev_ait2v_q4(nst);
+                    const float u0 = (float) ( q        & 0xFFu) - AIT2V_CENTRE;
+                    const float u1 = (float) ((q >>  8) & 0xFFu) - AIT2V_CENTRE;
+                    const float u2 = (float) ((q >> 16) & 0xFFu) - AIT2V_CENTRE;
+                    const float u3 = (float) ((q >> 24) & 0xFFu) - AIT2V_CENTRE;
+                    const float r1 = u1 - t1, r2 = u2 - t2, r3 = u3 - t3;
+                    const float z3 = u3 + o3;
+                    const float z2 = fmaf(u23, r3, u2 + o2);
+                    const float z1 = fmaf(u13, r3, fmaf(u12, r2, u1 + o1));
+                    const float z0 = fmaf(u03, r3, fmaf(u02, r2, fmaf(u01, r1, u0 + o0)));
+                    const float c  = fmaf(w3 * z3, z3, fmaf(w2 * z2, z2, fmaf(w1 * z1, z1, fmaf(w0 * z0, z0, pc))));
+                    ait2v_ins4(c, nst, (uint8_t) b,
+                               bc0, bc1, bc2, bc3, bs0, bs1, bs2, bs3, bb0, bb1, bb2, bb3);
+                }
+                const int idx0 = p * 4;
+                cand_c[idx0 + 0] = bc0; cand_st[idx0 + 0] = bs0; cand_q[idx0 + 0] = dev_ait2v_q4(bs0); cand_p[idx0 + 0] = (uint16_t) p; cand_b[idx0 + 0] = bb0;
+                cand_c[idx0 + 1] = bc1; cand_st[idx0 + 1] = bs1; cand_q[idx0 + 1] = dev_ait2v_q4(bs1); cand_p[idx0 + 1] = (uint16_t) p; cand_b[idx0 + 1] = bb1;
+                cand_c[idx0 + 2] = bc2; cand_st[idx0 + 2] = bs2; cand_q[idx0 + 2] = dev_ait2v_q4(bs2); cand_p[idx0 + 2] = (uint16_t) p; cand_b[idx0 + 2] = bb2;
+                cand_c[idx0 + 3] = bc3; cand_st[idx0 + 3] = bs3; cand_q[idx0 + 3] = dev_ait2v_q4(bs3); cand_p[idx0 + 3] = (uint16_t) p; cand_b[idx0 + 3] = bb3;
+            }
+        }
+        __syncthreads();
+
+        float lmn = 1e30f, lmx = -1e30f;
+        for (int i = tid; i < n_cand; i += BLOCK) { const float v = cand_c[i]; lmn = fminf(lmn, v); lmx = fmaxf(lmx, v); }
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            lmn = fminf(lmn, __shfl_xor_sync(0xFFFFFFFFu, lmn, sh));
+            lmx = fmaxf(lmx, __shfl_xor_sync(0xFFFFFFFFu, lmx, sh));
+        }
+        if (lane == 0) { s_mn[warp] = lmn; s_mx[warp] = lmx; }
+        __syncthreads();
+        if (tid == 0) {
+            float mn = s_mn[0], mx = s_mx[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) { mn = fminf(mn, s_mn[w]); mx = fmaxf(mx, s_mx[w]); }
+            thr_lo = mn; thr_hi = mx; s_base_c = mn;
+        }
+        __syncthreads();
+        const float mn_all = s_base_c;
+
+        if (n_cand <= M_BEAM) {
+            for (int i = tid; i < n_cand; i += BLOCK) {
+                st_cur[i] = cand_st[i];
+                co_cur[i] = cand_c[i] - mn_all;
+                bp_p[(size_t) t * M_BEAM + i]  = cand_p[i];
+                bp_by[(size_t) t * M_BEAM + i] = cand_b[i];
+                bp_q4[(size_t) t * M_BEAM + i] = cand_q[i];
+            }
+            if (tid == 0) { s_n_cur = n_cand; s_base_c = 0.0f; }
+            __syncthreads();
+        } else {
+            for (int it = 0; it < ITERS_THR; ++it) {
+                if (tid == 0) s_cnt = 0;
+                __syncthreads();
+                const float mid = 0.5f * (thr_lo + thr_hi);
+                int lc = 0;
+                for (int i = tid; i < n_cand; i += BLOCK) lc += (cand_c[i] <= mid);
+                #pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) lc += __shfl_xor_sync(0xFFFFFFFFu, lc, sh);
+                if (lane == 0 && lc) atomicAdd(&s_cnt, lc);
+                __syncthreads();
+                if (tid == 0) { if (s_cnt >= M_BEAM) thr_hi = mid; else thr_lo = mid; }
+                __syncthreads();
+            }
+            if (tid == 0) s_out = 0;
+            __syncthreads();
+            const float cut = thr_hi;
+            for (int i = tid; i < n_cand; i += BLOCK) {
+                if (cand_c[i] < cut) {
+                    const int pos = atomicAdd(&s_out, 1);
+                    if (pos < M_BEAM) {
+                        st_nxt[pos] = cand_st[i]; co_nxt[pos] = cand_c[i];
+                        bp_p[(size_t) t * M_BEAM + pos]  = cand_p[i];
+                        bp_by[(size_t) t * M_BEAM + pos] = cand_b[i];
+                        bp_q4[(size_t) t * M_BEAM + pos] = cand_q[i];
+                    }
+                }
+            }
+            __syncthreads();
+            const int cur_out = s_out;
+            __syncthreads();
+            if (cur_out < M_BEAM) {
+                for (int i = tid; i < n_cand; i += BLOCK) {
+                    if (cand_c[i] == cut) {
+                        const int pos = atomicAdd(&s_out, 1);
+                        if (pos < M_BEAM) {
+                            st_nxt[pos] = cand_st[i]; co_nxt[pos] = cand_c[i];
+                            bp_p[(size_t) t * M_BEAM + pos]  = cand_p[i];
+                            bp_by[(size_t) t * M_BEAM + pos] = cand_b[i];
+                            bp_q4[(size_t) t * M_BEAM + pos] = cand_q[i];
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+            const int n_next = min(s_out, M_BEAM);
+            for (int i = tid; i < n_next; i += BLOCK) {
+                st_cur[i] = st_nxt[i];
+                co_cur[i] = co_nxt[i] - mn_all;
+            }
+            if (tid == 0) { s_n_cur = n_next; s_base_c = 0.0f; }
+            __syncthreads();
+        }
+    }
+
+    if (tid == 0) {
+        const int n_fin = s_n_cur;
+        int best = 0; float bc = co_cur[0];
+        for (int i = 1; i < n_fin; ++i) if (co_cur[i] < bc) { bc = co_cur[i]; best = i; }
+        int cur = best;
+        for (int t = 63; t >= 0; --t) {
+            s_sym_new[63 - t] = bp_by[(size_t) t * M_BEAM + cur];
+            cur = bp_p[(size_t) t * M_BEAM + cur];
+        }
+        if (is_last_blk) {
+            const uint32_t nt = ((uint32_t) cur * 0x01010101u) & 0x00FFFFFFu;
+            s_new_tail = nt;
+            s_sym_new[64] = (uint8_t) (nt & 0xFFu);
+            s_sym_new[65] = (uint8_t) ((nt >> 8) & 0xFFu);
+            s_sym_new[66] = (uint8_t) ((nt >> 16) & 0xFFu);
+        } else {
+            s_new_tail = old_tail;
+            s_sym_new[64] = s_sym_old[64];
+            s_sym_new[65] = s_sym_old[65];
+            s_sym_new[66] = s_sym_old[66];
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        const uint32_t st = (uint32_t) s_sym_new[tid]
+                          | ((uint32_t) s_sym_new[tid + 1] << 8)
+                          | ((uint32_t) s_sym_new[tid + 2] << 16)
+                          | ((uint32_t) s_sym_new[tid + 3] << 24);
+        const uint32_t q = dev_ait2v_q4(st);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) s_u[tid * 4 + j] = (float) ((q >> (8 * j)) & 0xFFu) - AIT2V_CENTRE;
+    }
+    __syncthreads();
+    const float j_new = aitvl_blk256_quad_err(H_blk, s_u, s_y, d, s_r, s_mn, tid);
+    if (tid == 0) s_J_new = j_new;
+    __syncthreads();
+
+    if (s_J_new < s_J_old - 1e-11f * fmaxf(1.0f, fabsf(s_J_old))) {
+        const int wr_lo = is_first_blk ? 0 : 3;
+        if (tid >= wr_lo && tid < 64) wr_all[s0 + tid] = s_sym_new[tid];
+        if (tid == 0 && is_last_blk) tails[r_loc] = s_new_tail;
+    }
+}
+
 // Block-256 shifted-target beam re-encoder for AIT1.75V (blk >= 1).
 // Runs backward-stepping 3-bit coarse beam directly on LDLQ-shifted Y_blk with left boundary
 // symbols [0..5] locked to block (blk - 1) and right overlap locked to block (blk + 1) (or free tail).
@@ -3337,7 +4403,7 @@ __global__ void __launch_bounds__(256) k_ait2v_h_refine_blk(
         const float * __restrict__ H_blk,   // [256, 256] or [n_blk, 256, 256] when y_stride > 0
         const float * __restrict__ d_row,   // [M]
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     const int n_blk = K / 256, n_steps = K / 4;
     const int row = (y_stride > 0) ? (blockIdx.x / n_blk) : blockIdx.x;
     const int blk = (y_stride > 0) ? (blockIdx.x % n_blk) : blk_in;
@@ -3442,7 +4508,7 @@ __global__ void __launch_bounds__(256) k_ait2v_h_refine_blk(
                 __syncthreads();
             }
         }
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
     if (tid >= ls_min && tid < 64) wr_all[s0 + tid] = s_sym[tid];
 }
@@ -3454,7 +4520,7 @@ __global__ void __launch_bounds__(256) k_ait25v_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_seg,   // [M * n_seg]
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_seg, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_seg, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     constexpr int STEPS  = RING_K / 2;
     constexpr int WORDS  = (RING_K == 512) ? 40 : 20;
     constexpr int NBITS  = STEPS * 5;
@@ -3575,7 +4641,7 @@ __global__ void __launch_bounds__(256) k_ait25v_h_refine_blk(
                 __syncthreads();
             }
         }
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
     if (tid == 0) {
         uint32_t w40[40];
@@ -3597,7 +4663,7 @@ __global__ void __launch_bounds__(256) k_ait3v_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_row,
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     constexpr int N_STEPS  = RING_K / 4;
     constexpr int MASK_S   = N_STEPS - 1;
     constexpr int CW_WORDS = RING_K / 16;
@@ -3724,7 +4790,7 @@ __global__ void __launch_bounds__(256) k_ait3v_h_refine_blk(
         // Final fine-bit polish at end of sweep.
         h_refine_fine_bits<RING_K>(H_blk, s_y, d, (float) AIT3V_DELTA, s_u, s_fb, s_g,
                                    s_wv, s_wi, RING_K, RING_K / 2, tid, &s_cc, &s_cdq);
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
 
     if (tid < N_STEPS) sb[tid] = s_sym[tid];
@@ -3746,7 +4812,7 @@ __global__ void __launch_bounds__(256) k_ait35v_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_row,
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     constexpr int N_PAIRS   = RING_K / 2;
     constexpr int ROW_WORDS = (RING_K == 512) ? 56 : 28;
     constexpr int ROW_BYTES = ROW_WORDS * 4;
@@ -3852,7 +4918,7 @@ __global__ void __launch_bounds__(256) k_ait35v_h_refine_blk(
                 __syncthreads();
             }
         }
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
     if (tid == 0) {
         for (int i = 0; i < ROW_WORDS; ++i) rw[i] = 0u;
@@ -3872,7 +4938,7 @@ __global__ void __launch_bounds__(256) k_ait25v2_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_row,
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     constexpr int N_PAIRS   = RING_K / 2;
     constexpr int ROW_WORDS = (RING_K == 512) ? 40 : 20;
     constexpr int BLK_B     = 16 * ROW_WORDS * 4;
@@ -3994,7 +5060,7 @@ __global__ void __launch_bounds__(256) k_ait25v2_h_refine_blk(
                 __syncthreads();
             }
         }
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
     if (tid == 0) {
         uint32_t tmp_w[ROW_WORDS];
@@ -4016,7 +5082,7 @@ __global__ void __launch_bounds__(256) k_ait3v2_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_row,
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     constexpr int N_PAIRS   = RING_K / 2;
     constexpr int ROW_WORDS = (RING_K == 512) ? 48 : 24;
     constexpr int BLK_B     = 16 * ROW_WORDS * 4;
@@ -4123,7 +5189,7 @@ __global__ void __launch_bounds__(256) k_ait3v2_h_refine_blk(
                 __syncthreads();
             }
         }
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
     if (tid == 0) {
         uint32_t tmp_w[ROW_WORDS];
@@ -4145,7 +5211,7 @@ __global__ void __launch_bounds__(256) k_ait35v2_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_row,
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     constexpr int N_PAIRS   = RING_K / 2;
     constexpr int ROW_WORDS = (RING_K == 512) ? 56 : 28;
     constexpr int BLK_B     = 16 * ROW_WORDS * 4;
@@ -4252,7 +5318,7 @@ __global__ void __launch_bounds__(256) k_ait35v2_h_refine_blk(
                 __syncthreads();
             }
         }
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
     if (tid == 0) {
         uint32_t tmp_w[ROW_WORDS];
@@ -4274,7 +5340,7 @@ __global__ void __launch_bounds__(256, 2) k_ait175v_h_refine_blk(
         const float * __restrict__ H_blk_arg,
         const float * __restrict__ d_row,
         uint8_t     * __restrict__ w_out,
-        int M, int K, int blk_in, int n_sweeps, int y_stride = 0) {
+        int M, int K, int blk_in, int n_sweeps, int y_stride = 0, int early_exit = 1) {
     const int n_blk = K / 256;
     int row = blockIdx.x;
     int blk = blk_in;
@@ -4410,7 +5476,7 @@ __global__ void __launch_bounds__(256, 2) k_ait175v_h_refine_blk(
         }
         h_refine_fine_bits<256>(H_blk, s_y, d, (float) AIT175V_DELTA, s_u, s_fb, s_g,
                                 s_wv, s_wi, 256, 128, tid, &s_cc, &s_cdq);
-        if (changed == 0) break;
+        if (early_exit && changed == 0) break;
     }
 
     if (tid == 0) {
@@ -4767,14 +5833,20 @@ static __global__ void __launch_bounds__(256) k_aitvl_inv_scale_cols(
 static __global__ void __launch_bounds__(256) k_aitvl_rot256(
         const float * __restrict__ src,
         float * __restrict__ dst,
-        int M, int K) {
+        int M, int K,
+        const float * __restrict__ pis = nullptr) {
     const int b256 = blockIdx.x;
     const int tid = threadIdx.x;
     const float s = dev_ai4_sign_neg(tid) ? -0.0625f : 0.0625f;
+    float inv_p = 1.0f;
+    if (pis) {
+        const float p = pis[(size_t) b256 * 256u + (size_t) tid];
+        inv_p = (p != 0.0f) ? __fdiv_rn(1.0f, p) : 1.0f;
+    }
     __shared__ float s_y[256];
     for (int row = blockIdx.y; row < M; row += gridDim.y) {
         const size_t off = (size_t) row * (size_t) K + (size_t) b256 * 256u + (size_t) tid;
-        s_y[tid] = src[off] * s;
+        s_y[tid] = (src[off] * inv_p) * s;
         __syncthreads();
         dev_fwht256_smem(s_y, tid);
         dst[off] = s_y[tid];
@@ -5026,33 +6098,33 @@ static __global__ void __launch_bounds__(256) k_aitvl_dequant_slabs(
 }
 
 static bool aitvl_launch_dequant_slabs(
-        int fmt_id, const uint8_t * d_w, float * d_Q, int nr, int K, int n_seg) {
+        int fmt_id, const uint8_t * d_w, float * d_Q, int nr, int K, int n_seg, cudaStream_t stream = 0) {
     const int n_b256 = K / 256;
     if (nr <= 0 || n_b256 <= 0) return false;
     const int R = ggml_aitvl_ring_k(K);
     const dim3 grid((unsigned) n_b256, (unsigned) std::min(nr, 65535));
     if (fmt_id == 0) {
-        k_aitvl_dequant_slabs<0, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        k_aitvl_dequant_slabs<0, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 1) {
-        k_aitvl_dequant_slabs<1, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        k_aitvl_dequant_slabs<1, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 2) {
-        if (R == 512) k_aitvl_dequant_slabs<2, 512><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
-        else          k_aitvl_dequant_slabs<2, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        if (R == 512) k_aitvl_dequant_slabs<2, 512><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
+        else          k_aitvl_dequant_slabs<2, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 3) {
-        if (R == 512) k_aitvl_dequant_slabs<3, 512><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
-        else          k_aitvl_dequant_slabs<3, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        if (R == 512) k_aitvl_dequant_slabs<3, 512><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
+        else          k_aitvl_dequant_slabs<3, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 4) {
-        if (R == 512) k_aitvl_dequant_slabs<4, 512><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
-        else          k_aitvl_dequant_slabs<4, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        if (R == 512) k_aitvl_dequant_slabs<4, 512><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
+        else          k_aitvl_dequant_slabs<4, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 5) {
-        if (R == 512) k_aitvl_dequant_slabs<5, 512><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
-        else          k_aitvl_dequant_slabs<5, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        if (R == 512) k_aitvl_dequant_slabs<5, 512><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
+        else          k_aitvl_dequant_slabs<5, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 6) {
-        if (R == 512) k_aitvl_dequant_slabs<6, 512><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
-        else          k_aitvl_dequant_slabs<6, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        if (R == 512) k_aitvl_dequant_slabs<6, 512><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
+        else          k_aitvl_dequant_slabs<6, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else if (fmt_id == 7) {
-        if (R == 512) k_aitvl_dequant_slabs<7, 512><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
-        else          k_aitvl_dequant_slabs<7, 256><<<grid, 256>>>(d_w, d_Q, nr, K, n_seg);
+        if (R == 512) k_aitvl_dequant_slabs<7, 512><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
+        else          k_aitvl_dequant_slabs<7, 256><<<grid, 256, 0, stream>>>(d_w, d_Q, nr, K, n_seg);
     } else {
         return false;
     }
@@ -5095,7 +6167,7 @@ static __device__ __forceinline__ uint32_t ait175v_dev_coarse(uint32_t st) {
 
 // Safe per-launch VRAM budget derived from live cudaMemGetInfo headroom.
 // Reserves max(512 MiB, total/8) and uses at most 75% of the remaining free VRAM, capped at cap_bytes.
-static size_t aitvl_safe_vram_budget_bytes(size_t cap_bytes) {
+[[maybe_unused]] static size_t aitvl_safe_vram_budget_bytes(size_t cap_bytes) {
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) {
         return std::min<size_t>(cap_bytes, 256ULL << 20);
@@ -6342,95 +7414,1026 @@ static __global__ void __launch_bounds__(256) k_ait175v_enc_lin(
     }
 }
 
-struct AitvlEncCache {
-    bool initialized = false;
-    bool has_cw = false;
-    bool allow_href = true;
-    bool has_h_ldlq = false;
-    bool has_full_U = false;
-    int64_t cap_M = 0;
+struct AitvlArenaSlot {
+    void * ptr = nullptr;
+    size_t cap = 0;
+};
+
+static inline void aitvl_safe_cuda_free(void * p) {
+    if (!p) return;
+    cudaError_t e = cudaFree(p);
+    if (e != cudaSuccess && e != cudaErrorCudartUnloading) {
+        (void) cudaGetLastError();
+    }
+}
+
+static inline size_t aitvl_align256(size_t v) {
+    return (v + 255u) & ~size_t(255u);
+}
+
+static inline bool aitvl_sync_stream(cudaStream_t stream, bool legacy_sync, AitvlEncCtxStats * stats) {
+    cudaError_t e = legacy_sync ? cudaDeviceSynchronize() : cudaStreamSynchronize(stream);
+    if (stats) stats->sync_count++;
+    return e == cudaSuccess;
+}
+
+// -------------------------------------------------------------------------------------------------
+// Deterministic 256-bit content hash (zero sampling, zero pointer addresses)
+// -------------------------------------------------------------------------------------------------
+struct AitvlHash256 {
+    uint64_t h[4] = { 0, 0, 0, 0 };
+    bool operator==(const AitvlHash256 & o) const {
+        return h[0] == o.h[0] && h[1] == o.h[1] && h[2] == o.h[2] && h[3] == o.h[3];
+    }
+};
+
+static inline uint64_t aitvl_mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t aitvl_mulmix64(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __uint128_t r = (__uint128_t) a * (__uint128_t) b;
+    return (uint64_t) r ^ (uint64_t) (r >> 64);
+#else
+    const uint64_t a0 = (uint32_t) a, a1 = a >> 32;
+    const uint64_t b0 = (uint32_t) b, b1 = b >> 32;
+    const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (uint32_t) p01 + (uint32_t) p10;
+    const uint64_t lo = (p00 & 0xFFFFFFFFULL) | (mid << 32);
+    const uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return lo ^ hi;
+#endif
+}
+
+struct AitvlHasher256 {
+    uint64_t s[4] = {
+        0x243f6a8885a308d3ULL,
+        0x13198a2e03707344ULL,
+        0xa4093822299f31d0ULL,
+        0x082efa98ec4e6c89ULL
+    };
+    uint64_t total = 0;
+
+    void add_u64(uint64_t v) {
+        s[0] = aitvl_mulmix64(s[0] ^ v, 0x9e3779b97f4a7c15ULL);
+        s[1] = aitvl_mulmix64(s[1] ^ aitvl_mix64(v + 1u), 0xbf58476d1ce4e5b9ULL);
+        s[2] = aitvl_mulmix64(s[2] ^ (v + 0x517cc1b727220a95ULL), 0x94d049bb133111ebULL);
+        s[3] = aitvl_mulmix64(s[3] ^ ((v << 17) | (v >> 47)), 0xd6e8feb86659fd93ULL);
+        total += 8u;
+    }
+
+    void add_bytes(const void * data, size_t nbytes) {
+        add_u64((uint64_t) nbytes);
+        if (!data || nbytes == 0) return;
+        const uint8_t * p = reinterpret_cast<const uint8_t *>(data);
+        size_t i = 0;
+        while (i + 32u <= nbytes) {
+            uint64_t w0, w1, w2, w3;
+            std::memcpy(&w0, p + i +  0u, 8);
+            std::memcpy(&w1, p + i +  8u, 8);
+            std::memcpy(&w2, p + i + 16u, 8);
+            std::memcpy(&w3, p + i + 24u, 8);
+            s[0] = aitvl_mulmix64(s[0] ^ w0, 0xa0761d6478bd642fULL);
+            s[1] = aitvl_mulmix64(s[1] ^ w1, 0xe7037ed1a0b428dbULL);
+            s[2] = aitvl_mulmix64(s[2] ^ w2, 0x8ebc6af09c88c6e3ULL);
+            s[3] = aitvl_mulmix64(s[3] ^ w3, 0x589965cc75374cc3ULL);
+            i += 32u;
+        }
+        uint64_t tail[4] = { 0, 0, 0, 0 };
+        if (i < nbytes) {
+            std::memcpy(tail, p + i, nbytes - i);
+            s[0] = aitvl_mulmix64(s[0] ^ tail[0], 0xa0761d6478bd642fULL);
+            s[1] = aitvl_mulmix64(s[1] ^ tail[1], 0xe7037ed1a0b428dbULL);
+            s[2] = aitvl_mulmix64(s[2] ^ tail[2], 0x8ebc6af09c88c6e3ULL);
+            s[3] = aitvl_mulmix64(s[3] ^ tail[3], 0x589965cc75374cc3ULL);
+        }
+        total += (uint64_t) nbytes;
+    }
+
+    AitvlHash256 finish() const {
+        AitvlHash256 out;
+        const uint64_t t = aitvl_mix64(total);
+        out.h[0] = aitvl_mix64(s[0] ^ s[1] ^ t);
+        out.h[1] = aitvl_mix64(s[1] ^ s[2] ^ (t * 0x9e3779b97f4a7c15ULL));
+        out.h[2] = aitvl_mix64(s[2] ^ s[3] ^ (t + 0xbf58476d1ce4e5b9ULL));
+        out.h[3] = aitvl_mix64(s[3] ^ s[0] ^ (t ^ 0x94d049bb133111ebULL));
+        return out;
+    }
+};
+
+struct AitvlColPlanKey {
+    int dev = 0;
     int64_t K = 0;
     int B_blk = 0;
     int n_blk_h = 0;
-    int n_seg = 1;
-    size_t sb = 0;
-    size_t h_blk_floats = 0;
+    int64_t rb = 0;
+    uint8_t flags = 0; // bit0: has_plan, bit1: is_diag_only, bit2: allow_href, bit3: use_ldlq, bit4: want_ait2v_intra_ldlq
+    AitvlHash256 digest;
+
+    bool operator==(const AitvlColPlanKey & o) const {
+        return dev == o.dev && K == o.K && B_blk == o.B_blk && n_blk_h == o.n_blk_h &&
+               rb == o.rb && flags == o.flags && digest == o.digest;
+    }
+};
+
+struct AitvlRowPlanKey {
+    int dev = 0;
+    int64_t M = 0;
+    size_t uo_elems = 0;
+    AitvlHash256 digest;
+
+    bool operator==(const AitvlRowPlanKey & o) const {
+        return dev == o.dev && M == o.M && uo_elems == o.uo_elems && digest == o.digest;
+    }
+};
+
+struct AitvlColPlanKeyHash {
+    size_t operator()(const AitvlColPlanKey & k) const noexcept {
+        return (size_t) (k.digest.h[0] ^ aitvl_mix64(k.digest.h[1] ^ (uint64_t) k.dev ^ ((uint64_t) k.flags << 16)));
+    }
+};
+
+struct AitvlRowPlanKeyHash {
+    size_t operator()(const AitvlRowPlanKey & k) const noexcept {
+        return (size_t) (k.digest.h[0] ^ aitvl_mix64(k.digest.h[1] ^ (uint64_t) k.dev ^ (uint64_t) k.M));
+    }
+};
+
+struct CachedColPlan {
+    int dev = 0;
+    bool has_cw = false;
+    bool has_h_ldlq = false;
+    bool has_full_U = false;
     std::vector<float> col_w;
     std::vector<float> h_blocks;
+    std::vector<float> u_blocks;
+    std::vector<float> d_blocks;
+    float * d_cw = nullptr;
+    float * d_H_all = nullptr;
+    float * d_U_blk = nullptr;
+    float * d_D_blk = nullptr;
+    float * d_U = nullptr;
+    size_t dev_bytes = 0;
 
-    float * d_x = nullptr, * d_cw = nullptr, * d_sc = nullptr;
-    float * d_H = nullptr, * d_H_all = nullptr, * d_U = nullptr, * d_E = nullptr;
-    float * d_Yfull = nullptr, * d_blk_buf = nullptr, * d_sc_fb = nullptr, * d_yblk = nullptr;
-    double * d_num = nullptr, * d_den = nullptr;
-    uint8_t * d_w = nullptr;
+    ~CachedColPlan() {
+        int prev_dev = -1;
+        if (dev_bytes > 0) {
+            if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev) {
+                (void) cudaSetDevice(dev);
+            }
+            aitvl_safe_cuda_free(d_cw);
+            aitvl_safe_cuda_free(d_H_all);
+            aitvl_safe_cuda_free(d_U_blk);
+            aitvl_safe_cuda_free(d_D_blk);
+            aitvl_safe_cuda_free(d_U);
+            if (prev_dev >= 0 && prev_dev != dev) {
+                (void) cudaSetDevice(prev_dev);
+            }
+        }
+    }
+};
 
-    uint16_t * d_bp_p = nullptr; size_t bp_p_bytes = 0;
-    uint8_t  * d_bp_b = nullptr; size_t bp_b_bytes = 0;
-    uint8_t  * d_bp   = nullptr; size_t bp_bytes   = 0;
-    float    * d_dp   = nullptr; size_t dp_bytes   = 0;
-    half     * d_cost = nullptr; size_t cost_bytes = 0;
-    uint8_t  * d_coop = nullptr; size_t coop_bytes = 0;
+struct CachedRowPlan {
+    int dev = 0;
+    float * d_Uo = nullptr;
+    size_t dev_bytes = 0;
+
+    ~CachedRowPlan() {
+        int prev_dev = -1;
+        if (dev_bytes > 0) {
+            if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev) {
+                (void) cudaSetDevice(dev);
+            }
+            aitvl_safe_cuda_free(d_Uo);
+            if (prev_dev >= 0 && prev_dev != dev) {
+                (void) cudaSetDevice(prev_dev);
+            }
+        }
+    }
+};
+
+// Combined thread-safe plan cache state (single lock eliminates lock-order hazards).
+static std::mutex g_plan_mu;
+static size_t g_plan_combined_bytes = 0;
+
+template <typename Key, typename Entry, typename KeyHash>
+struct AitvlLruPlanCache {
+    struct Node {
+        Key key;
+        std::shared_ptr<Entry> entry;
+        size_t bytes = 0;
+    };
+    struct InFlight {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::shared_ptr<Entry> entry;
+        int rc = 0;
+    };
+
+    std::list<Node> lru;
+    std::unordered_map<Key, typename std::list<Node>::iterator, KeyHash> map;
+    std::unordered_map<Key, std::shared_ptr<InFlight>, KeyHash> inflight;
+
+    void clear_locked() {
+        for (auto & n : lru) {
+            g_plan_combined_bytes = (g_plan_combined_bytes >= n.bytes) ? (g_plan_combined_bytes - n.bytes) : 0u;
+        }
+        lru.clear();
+        map.clear();
+    }
+
+    size_t evict_unused_locked(size_t target_free_bytes) {
+        size_t freed = 0;
+        for (auto it = lru.end(); it != lru.begin() && freed < target_free_bytes; ) {
+            --it;
+            if (it->entry.use_count() == 1) {
+                const size_t b = it->bytes;
+                map.erase(it->key);
+                it = lru.erase(it);
+                g_plan_combined_bytes = (g_plan_combined_bytes >= b) ? (g_plan_combined_bytes - b) : 0u;
+                freed += b;
+            }
+        }
+        return freed;
+    }
+
+    size_t evict_to_budget_locked(size_t budget, size_t need) {
+        size_t freed = 0;
+        for (auto it = lru.end(); it != lru.begin() && (need > budget || g_plan_combined_bytes > budget - need); ) {
+            --it;
+            if (it->entry.use_count() == 1) {
+                const size_t b = it->bytes;
+                map.erase(it->key);
+                it = lru.erase(it);
+                g_plan_combined_bytes = (g_plan_combined_bytes >= b) ? (g_plan_combined_bytes - b) : 0u;
+                freed += b;
+            }
+        }
+        return freed;
+    }
+};
+
+static AitvlLruPlanCache<AitvlColPlanKey, CachedColPlan, AitvlColPlanKeyHash> g_col_plan_cache;
+static AitvlLruPlanCache<AitvlRowPlanKey, CachedRowPlan, AitvlRowPlanKeyHash> g_row_plan_cache;
+
+// Evict unused cached plans from both col and row caches (LRU order, never evicting active refs).
+static size_t aitvl_evict_unused_plans(size_t target_bytes) {
+    std::lock_guard<std::mutex> lk(g_plan_mu);
+    const size_t f1 = g_col_plan_cache.evict_unused_locked(target_bytes);
+    const size_t rem = (target_bytes > f1) ? (target_bytes - f1) : 0u;
+    const size_t f2 = (rem > 0) ? g_row_plan_cache.evict_unused_locked(rem) : 0u;
+    return f1 + f2;
+}
+
+static void aitvl_evict_plans_for_budget_locked(size_t budget, size_t est_bytes) {
+    g_col_plan_cache.evict_to_budget_locked(budget, est_bytes);
+    if (est_bytes > budget || g_plan_combined_bytes > budget - est_bytes) {
+        g_row_plan_cache.evict_to_budget_locked(budget, est_bytes);
+    }
+}
+
+template <typename CacheT, typename Key, typename Entry, typename Builder>
+static int aitvl_plan_get_or_build(
+        CacheT & cache, int dev, const Key & key, size_t est_bytes,
+        bool & is_hit, std::shared_ptr<Entry> & out, Builder && build_fn) {
+    is_hit = false;
+    out.reset();
+    const size_t budget = aitvl_plan_cache_budget_bytes(dev);
+    using InFlightT = typename CacheT::InFlight;
+    std::shared_ptr<InFlightT> wait_job;
+    std::shared_ptr<InFlightT> my_job;
+    {
+        std::lock_guard<std::mutex> lk(g_plan_mu);
+        if (budget > 0) {
+            auto mit = cache.map.find(key);
+            if (mit != cache.map.end()) {
+                cache.lru.splice(cache.lru.begin(), cache.lru, mit->second);
+                out = mit->second->entry;
+                is_hit = true;
+                return 0;
+            }
+            // Evict unused entries across BOTH caches BEFORE allocating the new plan.
+            aitvl_evict_plans_for_budget_locked(budget, est_bytes);
+        }
+        auto iit = cache.inflight.find(key);
+        if (iit != cache.inflight.end()) {
+            wait_job = iit->second;
+        } else {
+            my_job = std::make_shared<InFlightT>();
+            cache.inflight.emplace(key, my_job);
+        }
+    }
+    if (wait_job) {
+        std::unique_lock<std::mutex> wlk(wait_job->mu);
+        wait_job->cv.wait(wlk, [&]() { return wait_job->done; });
+        if (wait_job->rc == 0 && wait_job->entry) {
+            out = wait_job->entry;
+            is_hit = true;
+            return 0;
+        }
+        return wait_job->rc ? wait_job->rc : -10;
+    }
+
+    // Exception-safe RAII notifier so waiters can never hang if build_fn throws.
+    struct InFlightGuard {
+        CacheT & cache;
+        const Key & key;
+        std::shared_ptr<InFlightT> job;
+        std::shared_ptr<Entry> built;
+        int rc = -10;
+        bool committed = false;
+        ~InFlightGuard() {
+            if (!committed) {
+                {
+                    std::lock_guard<std::mutex> lk(g_plan_mu);
+                    cache.inflight.erase(key);
+                }
+                {
+                    std::lock_guard<std::mutex> wlk(job->mu);
+                    job->entry.reset();
+                    job->rc = rc;
+                    job->done = true;
+                }
+                job->cv.notify_all();
+            }
+        }
+    } guard{cache, key, my_job, nullptr, -10, false};
+
+    guard.rc = build_fn(guard.built);
+    {
+        std::lock_guard<std::mutex> lk(g_plan_mu);
+        if (guard.rc == 0 && guard.built && budget > 0 && guard.built->dev_bytes <= budget) {
+            auto mit = cache.map.find(key);
+            if (mit != cache.map.end()) {
+                cache.lru.splice(cache.lru.begin(), cache.lru, mit->second);
+                guard.built = mit->second->entry;
+            } else {
+                aitvl_evict_plans_for_budget_locked(budget, guard.built->dev_bytes);
+                if (g_plan_combined_bytes <= budget - guard.built->dev_bytes) {
+                    cache.lru.push_front(typename CacheT::Node{key, guard.built, guard.built->dev_bytes});
+                    cache.map.emplace(key, cache.lru.begin());
+                    g_plan_combined_bytes += guard.built->dev_bytes;
+                }
+            }
+        }
+        cache.inflight.erase(key);
+    }
+    {
+        std::lock_guard<std::mutex> wlk(my_job->mu);
+        my_job->entry = guard.built;
+        my_job->rc = guard.rc;
+        my_job->done = true;
+    }
+    guard.committed = true;
+    my_job->cv.notify_all();
+    if (guard.rc == 0) out = guard.built;
+    return guard.rc;
+}
+
+// Per-device allocation lock + active-lane tracking (prevents concurrent lanes from over-claiming free VRAM).
+// Strict lock order: g_coop_launch_mu -> g_plan_mu OR g_vram_alloc_mu (NEVER hold g_vram_alloc_mu and g_plan_mu together!).
+static std::mutex g_vram_alloc_mu;
+static std::unordered_map<int, int> g_active_enc_calls;
+
+struct AitvlActiveLaneGuard {
+    int dev = 0;
+    bool active = false;
+    explicit AitvlActiveLaneGuard(int d, bool count_lane = true) : dev(d), active(count_lane) {
+        if (!active) return;
+        std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+        g_active_enc_calls[dev]++;
+    }
+    ~AitvlActiveLaneGuard() {
+        if (!active) return;
+        std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+        auto it = g_active_enc_calls.find(dev);
+        if (it != g_active_enc_calls.end()) {
+            it->second = std::max(0, it->second - 1);
+        }
+    }
+};
+
+// Allocate device memory with one evict-unused-plans-and-retry pass on OOM.
+static cudaError_t aitvl_malloc_with_evict(void ** p, size_t bytes) {
+    cudaError_t e;
+    {
+        std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+        e = cudaMalloc(p, bytes);
+        if (e == cudaSuccess) return cudaSuccess;
+        (void) cudaGetLastError();
+    }
+    // Release g_vram_alloc_mu before acquiring g_plan_mu to preserve strict lock independence.
+    if (aitvl_evict_unused_plans(bytes) > 0) {
+        std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+        e = cudaMalloc(p, bytes);
+        if (e == cudaSuccess) return cudaSuccess;
+        (void) cudaGetLastError();
+    }
+    return e;
+}
+
+// Process-wide mutex serializing cooperative launches across concurrent lanes (prevents deadlock).
+static std::mutex g_coop_launch_mu;
+
+// One-time per-device properties, occupancy queries, and max-dynamic-SMEM attribute cache.
+struct AitvlDeviceProps {
+    int sms = 1;
+    int coop_ok = 0;
+};
+
+struct AitvlOccKey {
+    int dev = 0;
+    const void * fn = nullptr;
+    int block_size = 0;
+    size_t dyn_smem = 0;
+    bool operator==(const AitvlOccKey & o) const {
+        return dev == o.dev && fn == o.fn && block_size == o.block_size && dyn_smem == o.dyn_smem;
+    }
+};
+
+struct AitvlOccKeyHash {
+    size_t operator()(const AitvlOccKey & k) const noexcept {
+        const uint64_t p = (uint64_t) (uintptr_t) k.fn;
+        return (size_t) aitvl_mix64(p ^ ((uint64_t) k.dev << 32) ^ (uint64_t) k.block_size ^ (uint64_t) k.dyn_smem);
+    }
+};
+
+struct AitvlFuncAttrKey {
+    int dev = 0;
+    const void * fn = nullptr;
+    bool operator==(const AitvlFuncAttrKey & o) const { return dev == o.dev && fn == o.fn; }
+};
+
+struct AitvlFuncAttrKeyHash {
+    size_t operator()(const AitvlFuncAttrKey & k) const noexcept {
+        return (size_t) aitvl_mix64(((uint64_t) (uintptr_t) k.fn) ^ ((uint64_t) k.dev << 32));
+    }
+};
+
+static std::mutex g_dev_query_mu;
+static std::unordered_map<int, AitvlDeviceProps> g_dev_props_cache;
+static std::unordered_map<AitvlOccKey, int, AitvlOccKeyHash> g_occ_cache;
+static std::unordered_map<AitvlFuncAttrKey, int, AitvlFuncAttrKeyHash> g_func_smem_cache;
+
+static AitvlDeviceProps aitvl_get_dev_props_cached(int dev) {
+    {
+        std::lock_guard<std::mutex> lk(g_dev_query_mu);
+        auto it = g_dev_props_cache.find(dev);
+        if (it != g_dev_props_cache.end()) return it->second;
+    }
+    AitvlDeviceProps p;
+    int sms = 0, coop_ok = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+        p.sms = sms;
+    } else {
+        p.sms = aitvl_get_sm_count();
+    }
+    if (cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev) == cudaSuccess) {
+        p.coop_ok = coop_ok;
+    }
+    std::lock_guard<std::mutex> lk(g_dev_query_mu);
+    g_dev_props_cache[dev] = p;
+    return p;
+}
+
+template <typename FnPtr>
+static int aitvl_get_occ_cached(int dev, FnPtr fn, int block_size, size_t dyn_smem) {
+    const AitvlOccKey key{dev, reinterpret_cast<const void *>(fn), block_size, dyn_smem};
+    {
+        std::lock_guard<std::mutex> lk(g_dev_query_mu);
+        auto it = g_occ_cache.find(key);
+        if (it != g_occ_cache.end()) return it->second;
+    }
+    int max_bps = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bps, fn, block_size, dyn_smem) != cudaSuccess) {
+        (void) cudaGetLastError();
+        max_bps = 0;
+    }
+    std::lock_guard<std::mutex> lk(g_dev_query_mu);
+    g_occ_cache[key] = max_bps;
+    return max_bps;
+}
+
+template <typename FnPtr>
+static void aitvl_ensure_func_max_smem_cached(int dev, FnPtr fn, int smem_bytes) {
+    const AitvlFuncAttrKey key{dev, reinterpret_cast<const void *>(fn)};
+    std::lock_guard<std::mutex> lk(g_dev_query_mu);
+    auto it = g_func_smem_cache.find(key);
+    if (it != g_func_smem_cache.end() && it->second >= smem_bytes) return;
+    if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes) == cudaSuccess) {
+        g_func_smem_cache[key] = smem_bytes;
+    } else {
+        (void) cudaGetLastError();
+    }
+}
+
+static AitvlColPlanKey aitvl_make_col_plan_key(
+        int dev, int64_t K, int B_blk, int n_blk_h,
+        const ai4_v3_hess_plan * plan,
+        bool allow_href, bool use_ldlq, bool want_ait2v_intra_ldlq) {
+    AitvlColPlanKey k;
+    k.dev = dev;
+    k.K = K;
+    k.B_blk = B_blk;
+    k.n_blk_h = n_blk_h;
+    k.rb = plan ? plan->rb : 0;
+    k.flags = (plan ? 1u : 0u)
+            | ((plan && plan->is_diag_only) ? 2u : 0u)
+            | (allow_href ? 4u : 0u)
+            | (use_ldlq ? 8u : 0u)
+            | (want_ait2v_intra_ldlq ? 16u : 0u);
+    AitvlHasher256 hasher;
+    hasher.add_u64((uint64_t) k.K);
+    hasher.add_u64((uint64_t) k.B_blk);
+    hasher.add_u64((uint64_t) k.n_blk_h);
+    hasher.add_u64((uint64_t) k.rb);
+    hasher.add_u64((uint64_t) k.flags);
+    if (plan) {
+        hasher.add_bytes(plan->S_ch.data(), plan->S_ch.size() * sizeof(float));
+        const bool has_full_U = (!plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K);
+        if (has_full_U) {
+            hasher.add_bytes(plan->U_rot.data(), plan->U_rot.size() * sizeof(float));
+        } else {
+            hasher.add_u64(0u);
+        }
+        const bool has_g01 = (plan->is_diag_only && plan->rb == 256 &&
+                              K >= 256 && (int64_t) plan->G01_diag.size() >= (K / 256) * 128 * 128);
+        if (has_g01) {
+            hasher.add_bytes(plan->G01_diag.data(), plan->G01_diag.size() * sizeof(float));
+        } else {
+            hasher.add_u64(0u);
+        }
+    }
+    k.digest = hasher.finish();
+    return k;
+}
+
+static AitvlRowPlanKey aitvl_make_row_plan_key(int dev, int64_t M, const ai4_v3_row_hess_plan * row_plan) {
+    AitvlRowPlanKey k;
+    k.dev = dev;
+    k.M = M;
+    k.uo_elems = row_plan ? row_plan->U_O.size() : 0u;
+    AitvlHasher256 hasher;
+    hasher.add_u64((uint64_t) M);
+    hasher.add_u64((uint64_t) k.uo_elems);
+    if (row_plan && !row_plan->U_O.empty()) {
+        hasher.add_bytes(row_plan->U_O.data(), row_plan->U_O.size() * sizeof(float));
+    }
+    k.digest = hasher.finish();
+    return k;
+}
+
+static int aitvl_build_cached_col_plan(
+        int dev, cudaStream_t stream, bool legacy_sync,
+        ggml_type type, int64_t K, int B_blk, int n_blk_h,
+        const ai4_v3_hess_plan * plan,
+        bool allow_href, bool use_ldlq, bool want_ait2v_intra_ldlq,
+        std::shared_ptr<CachedColPlan> & out) {
+    auto entry = std::make_shared<CachedColPlan>();
+    entry->dev = dev;
+    entry->has_cw = aitvl_extract_col_weights(plan, K, entry->col_w);
+    entry->has_h_ldlq = allow_href && use_ldlq && plan != nullptr && aitvl_build_h_blocks(plan, K, B_blk, entry->h_blocks);
+    entry->has_full_U = entry->has_h_ldlq && !plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K && n_blk_h > 1;
+    if (entry->has_h_ldlq && want_ait2v_intra_ldlq && type == GGML_TYPE_AIT2V) {
+        aitvl_build_blk_ldlq(entry->h_blocks, n_blk_h, B_blk, entry->u_blocks, entry->d_blocks);
+    }
+
+    bool need_sync = false;
+    auto fail_cleanup = [&](int err_code) -> int {
+        if (need_sync) (void) aitvl_sync_stream(stream, legacy_sync, nullptr);
+        return err_code;
+    };
+    auto check_alloc = [&](cudaError_t e) -> int {
+        if (e == cudaSuccess) return 0;
+        return (e == cudaErrorMemoryAllocation) ? -10 : -11;
+    };
+    auto check_xfer = [&](cudaError_t e) -> int {
+        if (e == cudaSuccess) return 0;
+        return (e == cudaErrorMemoryAllocation) ? -10 : -11;
+    };
+    if (entry->has_cw) {
+        const size_t bytes = (size_t) K * sizeof(float);
+        int ec = check_alloc(aitvl_malloc_with_evict(reinterpret_cast<void **>(&entry->d_cw), bytes));
+        if (ec != 0) return fail_cleanup(ec);
+        entry->dev_bytes += bytes;
+        ec = check_xfer(cudaMemcpyAsync(entry->d_cw, entry->col_w.data(), bytes, cudaMemcpyHostToDevice, stream));
+        if (ec != 0) return fail_cleanup(ec);
+        need_sync = true;
+    }
+    if (entry->has_h_ldlq && !entry->h_blocks.empty()) {
+        const size_t bytes = entry->h_blocks.size() * sizeof(float);
+        int ec = check_alloc(aitvl_malloc_with_evict(reinterpret_cast<void **>(&entry->d_H_all), bytes));
+        if (ec != 0) return fail_cleanup(ec);
+        entry->dev_bytes += bytes;
+        ec = check_xfer(cudaMemcpyAsync(entry->d_H_all, entry->h_blocks.data(), bytes, cudaMemcpyHostToDevice, stream));
+        if (ec != 0) return fail_cleanup(ec);
+        need_sync = true;
+    }
+    if (entry->has_h_ldlq && type == GGML_TYPE_AIT2V && !entry->u_blocks.empty()) {
+        const size_t ub = entry->u_blocks.size() * sizeof(float);
+        const size_t db = entry->d_blocks.size() * sizeof(float);
+        int ec = check_alloc(aitvl_malloc_with_evict(reinterpret_cast<void **>(&entry->d_U_blk), ub));
+        if (ec != 0) return fail_cleanup(ec);
+        entry->dev_bytes += ub;
+        ec = check_xfer(cudaMemcpyAsync(entry->d_U_blk, entry->u_blocks.data(), ub, cudaMemcpyHostToDevice, stream));
+        if (ec != 0) return fail_cleanup(ec);
+        ec = check_alloc(aitvl_malloc_with_evict(reinterpret_cast<void **>(&entry->d_D_blk), db));
+        if (ec != 0) return fail_cleanup(ec);
+        entry->dev_bytes += db;
+        ec = check_xfer(cudaMemcpyAsync(entry->d_D_blk, entry->d_blocks.data(), db, cudaMemcpyHostToDevice, stream));
+        if (ec != 0) return fail_cleanup(ec);
+        need_sync = true;
+    }
+    if (entry->has_full_U) {
+        const size_t bytes = (size_t) K * (size_t) K * sizeof(float);
+        int ec = check_alloc(aitvl_malloc_with_evict(reinterpret_cast<void **>(&entry->d_U), bytes));
+        if (ec != 0) return fail_cleanup(ec);
+        entry->dev_bytes += bytes;
+        ec = check_xfer(cudaMemcpyAsync(entry->d_U, plan->U_rot.data(), bytes, cudaMemcpyHostToDevice, stream));
+        if (ec != 0) return fail_cleanup(ec);
+        need_sync = true;
+    }
+    // Wait until H2D uploads complete before exposing read-only pointers to other streams.
+    if (need_sync && !aitvl_sync_stream(stream, legacy_sync, nullptr)) return -11;
+    out = std::move(entry);
+    return 0;
+}
+
+static int aitvl_build_cached_row_plan(
+        int dev, cudaStream_t stream, bool legacy_sync,
+        int64_t M, const ai4_v3_row_hess_plan * row_plan,
+        std::shared_ptr<CachedRowPlan> & out) {
+    auto entry = std::make_shared<CachedRowPlan>();
+    entry->dev = dev;
+    const size_t uo_bytes = (size_t) M * (size_t) M * sizeof(float);
+    const cudaError_t ae = aitvl_malloc_with_evict(reinterpret_cast<void **>(&entry->d_Uo), uo_bytes);
+    if (ae != cudaSuccess) return (ae == cudaErrorMemoryAllocation) ? -10 : -11;
+    entry->dev_bytes = uo_bytes;
+    if (cudaMemcpyAsync(entry->d_Uo, row_plan->U_O.data(), uo_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        (void) aitvl_sync_stream(stream, legacy_sync, nullptr);
+        return -11;
+    }
+    if (!aitvl_sync_stream(stream, legacy_sync, nullptr)) return -11;
+    out = std::move(entry);
+    return 0;
+}
+
+struct AitvlEncCache {
+    int dev = 0;
+    cudaStream_t stream = 0;
+    bool owns_stream = false;
+    bool legacy_mode = false;
+
+    // Grow-only persistent device arena slots (never freed until trim/destroy or strict growth).
+    AitvlArenaSlot s_x, s_sc, s_w;
+    AitvlArenaSlot s_Yfull, s_blk_buf, s_sc_fb, s_num, s_den, s_yblk, s_E;
+    AitvlArenaSlot s_scratch; // shared mutually-exclusive scratch for bp/bp_p/bp_b/bp_q/tail_b/vbuf/dp/cost
+    AitvlArenaSlot s_coop;
+    AitvlArenaSlot s_W_in_tmp, s_pis_tmp;
+    AitvlArenaSlot s_ts_W_s, s_ts_X, s_ts_Q, s_ts_E, s_ts_dst, s_ts_pis;
+
+    // Current-call carved pointers inside s_scratch
+    uint16_t * d_bp_p   = nullptr;
+    uint8_t  * d_bp_b   = nullptr;
+    uint32_t * d_bp_q   = nullptr;
+    uint8_t  * d_tail_b = nullptr;
+    float    * d_vbuf   = nullptr;
+    uint8_t  * d_bp     = nullptr;
+    float    * d_dp     = nullptr;
+    half     * d_cost   = nullptr;
 
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     cublasHandle_t cublas = nullptr;
+    AitvlEncCtxStats stats{};
+
+    void free_slot(AitvlArenaSlot & s) {
+        if (s.ptr) {
+            aitvl_safe_cuda_free(s.ptr);
+            stats.arena_free_count++;
+            if (stats.arena_bytes >= s.cap) stats.arena_bytes -= s.cap;
+            else stats.arena_bytes = 0u;
+            s.ptr = nullptr;
+            s.cap = 0u;
+        }
+    }
+
+    void free_all_slots() {
+        free_slot(s_x); free_slot(s_sc); free_slot(s_w);
+        free_slot(s_Yfull); free_slot(s_blk_buf); free_slot(s_sc_fb);
+        free_slot(s_num); free_slot(s_den); free_slot(s_yblk); free_slot(s_E);
+        free_slot(s_scratch); free_slot(s_coop);
+        free_slot(s_W_in_tmp); free_slot(s_pis_tmp);
+        free_slot(s_ts_W_s); free_slot(s_ts_X); free_slot(s_ts_Q);
+        free_slot(s_ts_E); free_slot(s_ts_dst); free_slot(s_ts_pis);
+        d_bp_p = nullptr; d_bp_b = nullptr; d_bp_q = nullptr;
+        d_tail_b = nullptr; d_vbuf = nullptr; d_bp = nullptr;
+        d_dp = nullptr; d_cost = nullptr;
+    }
+
+    void destroy_handles() {
+        if (cublas) {
+            (void) cublasDestroy(cublas);
+            cublas = nullptr;
+        }
+        if (ev0) {
+            cudaError_t e = cudaEventDestroy(ev0);
+            if (e != cudaSuccess && e != cudaErrorCudartUnloading) (void) cudaGetLastError();
+            ev0 = nullptr;
+        }
+        if (ev1) {
+            cudaError_t e = cudaEventDestroy(ev1);
+            if (e != cudaSuccess && e != cudaErrorCudartUnloading) (void) cudaGetLastError();
+            ev1 = nullptr;
+        }
+        if (owns_stream && stream) {
+            cudaError_t e = cudaStreamDestroy(stream);
+            if (e != cudaSuccess && e != cudaErrorCudartUnloading) (void) cudaGetLastError();
+            stream = 0;
+            owns_stream = false;
+        }
+    }
 
     ~AitvlEncCache() {
-        if (cublas) cublasDestroy(cublas);
-        if (ev0) cudaEventDestroy(ev0);
-        if (ev1) cudaEventDestroy(ev1);
-        cudaFree(d_x); cudaFree(d_cw); cudaFree(d_sc); cudaFree(d_w);
-        cudaFree(d_H); cudaFree(d_H_all); cudaFree(d_U); cudaFree(d_E);
-        cudaFree(d_Yfull); cudaFree(d_blk_buf); cudaFree(d_sc_fb); cudaFree(d_yblk);
-        cudaFree(d_num); cudaFree(d_den);
-        cudaFree(d_bp_p); cudaFree(d_bp_b); cudaFree(d_bp); cudaFree(d_dp); cudaFree(d_cost);
-        cudaFree(d_coop);
+        int prev_dev = -1;
+        const bool need_dev_restore = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev);
+        if (need_dev_restore) (void) cudaSetDevice(dev);
+        if (!legacy_mode && owns_stream && stream) {
+            cudaError_t e = cudaStreamSynchronize(stream);
+            if (e != cudaSuccess && e != cudaErrorCudartUnloading) (void) cudaGetLastError();
+        }
+        free_all_slots();
+        destroy_handles();
+        if (need_dev_restore && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+    }
+
+    void free_transient_slots() {
+        free_slot(s_scratch);
+        free_slot(s_coop);
+        d_bp_p = nullptr; d_bp_b = nullptr; d_bp_q = nullptr;
+        d_tail_b = nullptr; d_vbuf = nullptr; d_bp = nullptr;
+        d_dp = nullptr; d_cost = nullptr;
+    }
+
+    void free_ts_gpu_only_slots() {
+        free_slot(s_ts_W_s);
+        free_slot(s_ts_Q);
+        free_slot(s_ts_dst);
+        free_slot(s_ts_pis);
+    }
+
+    bool ensure_slot(AitvlArenaSlot & s, size_t need_bytes, bool sync_before_free = true, bool allow_trim_transient = false) {
+        if (need_bytes == 0u) return true;
+        if (need_bytes <= s.cap && s.ptr != nullptr) return true;
+        if (s.ptr != nullptr) {
+            if (sync_before_free) {
+                (void) aitvl_sync_stream(stream, legacy_mode, &stats);
+            }
+            std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+            free_slot(s);
+        }
+        void * p = nullptr;
+        if (aitvl_malloc_with_evict(&p, need_bytes) != cudaSuccess) {
+            if (allow_trim_transient && (&s != &s_scratch) && (&s != &s_coop) && (s_scratch.ptr || s_coop.ptr)) {
+                (void) aitvl_sync_stream(stream, legacy_mode, &stats);
+                {
+                    std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+                    free_transient_slots();
+                }
+                if (aitvl_malloc_with_evict(&p, need_bytes) != cudaSuccess) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        s.ptr = p;
+        s.cap = need_bytes;
+        stats.arena_alloc_count++;
+        stats.arena_bytes += need_bytes;
+        if (stats.arena_bytes > stats.arena_hwm_bytes) stats.arena_hwm_bytes = stats.arena_bytes;
+        return true;
     }
 
     bool ensure_cublas() {
-        if (cublas) return true;
-        if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) { cublas = nullptr; return false; }
-        cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH);
+        if (!cublas) {
+            if (cublasCreate(&cublas) != CUBLAS_STATUS_SUCCESS) { cublas = nullptr; return false; }
+            cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH);
+        }
+        if (cublasSetStream(cublas, stream) != CUBLAS_STATUS_SUCCESS) return false;
         return true;
     }
 
     bool ensure_coop(size_t bytes) {
-        if (bytes <= coop_bytes) return true;
-        cudaFree(d_coop); d_coop = nullptr; coop_bytes = 0;
-        if (cudaMalloc(&d_coop, bytes) != cudaSuccess) return false;
-        coop_bytes = bytes; return true;
+        return ensure_slot(s_coop, bytes, /*sync_before_free=*/true);
     }
 
-    bool ensure_bp_p(size_t bytes) {
-        if (bytes <= bp_p_bytes) return true;
-        cudaFree(d_bp_p); d_bp_p = nullptr; bp_p_bytes = 0;
-        if (cudaMalloc(&d_bp_p, bytes) != cudaSuccess) return false;
-        bp_p_bytes = bytes; return true;
+    bool ensure_scratch_2(size_t b0, void ** p0, size_t b1, void ** p1) {
+        const size_t o0 = 0u;
+        const size_t o1 = aitvl_align256(o0 + b0);
+        const size_t tot = aitvl_align256(o1 + b1);
+        if (!ensure_slot(s_scratch, tot, /*sync_before_free=*/true)) return false;
+        uint8_t * base = reinterpret_cast<uint8_t *>(s_scratch.ptr);
+        if (p0) *p0 = b0 ? (base + o0) : nullptr;
+        if (p1) *p1 = b1 ? (base + o1) : nullptr;
+        return true;
     }
-    bool ensure_bp_b(size_t bytes) {
-        if (bytes <= bp_b_bytes) return true;
-        cudaFree(d_bp_b); d_bp_b = nullptr; bp_b_bytes = 0;
-        if (cudaMalloc(&d_bp_b, bytes) != cudaSuccess) return false;
-        bp_b_bytes = bytes; return true;
+
+    bool ensure_scratch_4(size_t b0, void ** p0, size_t b1, void ** p1, size_t b2, void ** p2, size_t b3, void ** p3) {
+        const size_t o0 = 0u;
+        const size_t o1 = aitvl_align256(o0 + b0);
+        const size_t o2 = aitvl_align256(o1 + b1);
+        const size_t o3 = aitvl_align256(o2 + b2);
+        const size_t tot = aitvl_align256(o3 + b3);
+        if (!ensure_slot(s_scratch, tot, /*sync_before_free=*/true)) return false;
+        uint8_t * base = reinterpret_cast<uint8_t *>(s_scratch.ptr);
+        if (p0) *p0 = b0 ? (base + o0) : nullptr;
+        if (p1) *p1 = b1 ? (base + o1) : nullptr;
+        if (p2) *p2 = b2 ? (base + o2) : nullptr;
+        if (p3) *p3 = b3 ? (base + o3) : nullptr;
+        return true;
     }
-    bool ensure_bp(size_t bytes) {
-        if (bytes <= bp_bytes) return true;
-        cudaFree(d_bp); d_bp = nullptr; bp_bytes = 0;
-        if (cudaMalloc(&d_bp, bytes) != cudaSuccess) return false;
-        bp_bytes = bytes; return true;
+
+    bool ensure_scratch_1(size_t b0, void ** p0) {
+        return ensure_scratch_2(b0, p0, 0u, nullptr);
     }
-    bool ensure_dp(size_t bytes) {
-        if (bytes <= dp_bytes) return true;
-        cudaFree(d_dp); d_dp = nullptr; dp_bytes = 0;
-        if (cudaMalloc(&d_dp, bytes) != cudaSuccess) return false;
-        dp_bytes = bytes; return true;
+
+    bool ensure_scratch_3(size_t b0, void ** p0, size_t b1, void ** p1, size_t b2, void ** p2) {
+        return ensure_scratch_4(b0, p0, b1, p1, b2, p2, 0u, nullptr);
     }
-    bool ensure_cost(size_t bytes) {
-        if (bytes <= cost_bytes) return true;
-        cudaFree(d_cost); d_cost = nullptr; cost_bytes = 0;
-        if (cudaMalloc(&d_cost, bytes) != cudaSuccess) return false;
-        cost_bytes = bytes; return true;
+
+    size_t vram_budget_with_reusable(size_t cap_bytes, size_t reusable_bytes) const {
+        int active_lanes = 1;
+        size_t free_b = 0, total_b = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || total_b == 0) {
+                return std::min<size_t>(cap_bytes, 256ULL << 20);
+            }
+            auto it = g_active_enc_calls.find(dev);
+            if (it != g_active_enc_calls.end() && it->second > 1) {
+                active_lanes = it->second;
+            }
+        }
+        if (const char * ml = std::getenv("AMP_ENC_MAX_LANES")) {
+            const int v = std::atoi(ml);
+            if (v > active_lanes) active_lanes = v;
+        }
+        const size_t reserve = std::max<size_t>(512ULL << 20, total_b / 8u);
+        const size_t eff_free = free_b + reusable_bytes;
+        if (eff_free <= reserve) return 0u;
+        const size_t usable_all = ((eff_free - reserve) / 4u) * 3u;
+        // When multiple lanes are active simultaneously, share the unclaimed free headroom fairly
+        // so the first lane cannot claim 75% of the card and starve sibling lanes.
+        size_t share = usable_all;
+        if (active_lanes > 1) {
+            const size_t net_free = (free_b > reserve) ? (((free_b - reserve) / 4u) * 3u) : 0u;
+            share = reusable_bytes + (net_free / (size_t) active_lanes);
+            share = std::min(share, usable_all);
+        }
+        return std::min(cap_bytes, std::max(share, std::min(cap_bytes, reusable_bytes)));
     }
 };
+
+struct AitvlEncCtx {
+    AitvlEncCache cache;
+};
+
+static thread_local struct TlsAitvlEncCtx {
+    AitvlEncCtx * ctx = nullptr;
+    ~TlsAitvlEncCtx() {
+        if (ctx) {
+            aitvl_enc_ctx_destroy(ctx);
+            ctx = nullptr;
+        }
+    }
+} g_tls_aitvl_ctx;
+
+AitvlEncCtx * aitvl_enc_ctx_create(void) {
+    auto * ctx = new AitvlEncCtx();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        delete ctx;
+        return nullptr;
+    }
+    ctx->cache.dev = dev;
+    ctx->cache.legacy_mode = false;
+    if (cudaStreamCreateWithFlags(&ctx->cache.stream, cudaStreamNonBlocking) != cudaSuccess) {
+        delete ctx;
+        return nullptr;
+    }
+    ctx->cache.owns_stream = true;
+    return ctx;
+}
+
+void aitvl_enc_ctx_destroy(AitvlEncCtx * ctx) {
+    delete ctx;
+}
+
+void aitvl_enc_ctx_trim(AitvlEncCtx * ctx) {
+    AitvlEncCtx * target = ctx ? ctx : g_tls_aitvl_ctx.ctx;
+    if (!target) return;
+    if (target->cache.owns_stream && target->cache.stream) {
+        (void) aitvl_sync_stream(target->cache.stream, target->cache.legacy_mode, &target->cache.stats);
+    }
+    target->cache.free_all_slots();
+}
+
+void aitvl_enc_ctx_get_stats(const AitvlEncCtx * ctx, AitvlEncCtxStats * out) {
+    if (!out) return;
+    if (!ctx) { *out = AitvlEncCtxStats{}; return; }
+    *out = ctx->cache.stats;
+}
+
+void aitvl_enc_ctx_reset_stats(AitvlEncCtx * ctx) {
+    if (!ctx) return;
+    const size_t cur_b = ctx->cache.stats.arena_bytes;
+    const size_t hwm_b = ctx->cache.stats.arena_hwm_bytes;
+    ctx->cache.stats = AitvlEncCtxStats{};
+    ctx->cache.stats.arena_bytes = cur_b;
+    ctx->cache.stats.arena_hwm_bytes = hwm_b;
+}
+
+void aitvl_enc_plan_cache_clear(void) {
+    std::lock_guard<std::mutex> lk(g_plan_mu);
+    g_col_plan_cache.clear_locked();
+    g_row_plan_cache.clear_locked();
+}
+
+void aitvl_cuda_release_caches(void) {
+    if (g_tls_aitvl_ctx.ctx) {
+        aitvl_enc_ctx_destroy(g_tls_aitvl_ctx.ctx);
+        g_tls_aitvl_ctx.ctx = nullptr;
+    }
+    aitvl_enc_plan_cache_clear();
+}
+
+static AitvlEncCtx * aitvl_get_tls_ctx(void) {
+    if (!g_tls_aitvl_ctx.ctx) {
+        g_tls_aitvl_ctx.ctx = aitvl_enc_ctx_create();
+    } else {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != g_tls_aitvl_ctx.ctx->cache.dev) {
+            aitvl_enc_ctx_destroy(g_tls_aitvl_ctx.ctx);
+            g_tls_aitvl_ctx.ctx = aitvl_enc_ctx_create();
+        }
+    }
+    return g_tls_aitvl_ctx.ctx;
+}
+
+int aitvl_cuda_test_rot_and_init_scales(
+        AitvlEncCtx * ctx,
+        const float * W_host, int64_t M, int64_t K,
+        const float * pis_host, const float * col_w_host,
+        bool is_ait25v, float def_unit,
+        float * x_rot_gpu_out, float * d_init_gpu_out) {
+    if (!W_host || !x_rot_gpu_out || !d_init_gpu_out || M <= 0 || K <= 0 || (K % 256) != 0) return 1;
+    AitvlEncCtx local_ctx;
+    AitvlEncCtx * use = ctx ? ctx : aitvl_get_tls_ctx();
+    if (!use) use = &local_ctx;
+    AitvlEncCache & c = use->cache;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || (!c.legacy_mode && dev != c.dev)) return -30;
+    const cudaStream_t stream = c.stream;
+    const int n_seg = is_ait25v ? ggml_ait25v_n_seg(K) : 1;
+    const size_t x_bytes = (size_t) M * (size_t) K * sizeof(float);
+    const size_t sc_bytes = (size_t) M * (size_t) n_seg * sizeof(float);
+    const size_t k_bytes = (size_t) K * sizeof(float);
+    if (!c.ensure_slot(c.s_W_in_tmp, x_bytes) ||
+        !c.ensure_slot(c.s_x, x_bytes) ||
+        !c.ensure_slot(c.s_sc, sc_bytes) ||
+        (pis_host && !c.ensure_slot(c.s_pis_tmp, k_bytes)) ||
+        (col_w_host && !c.ensure_slot(c.s_ts_pis, k_bytes))) {
+        return -10;
+    }
+    float * d_W = reinterpret_cast<float *>(c.s_W_in_tmp.ptr);
+    float * d_x = reinterpret_cast<float *>(c.s_x.ptr);
+    float * d_sc = reinterpret_cast<float *>(c.s_sc.ptr);
+    float * d_pis = pis_host ? reinterpret_cast<float *>(c.s_pis_tmp.ptr) : nullptr;
+    float * d_cw = col_w_host ? reinterpret_cast<float *>(c.s_ts_pis.ptr) : nullptr;
+
+    if (cudaMemcpyAsync(d_W, W_host, x_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) return -11;
+    if (d_pis && cudaMemcpyAsync(d_pis, pis_host, k_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) return -11;
+    if (d_cw && cudaMemcpyAsync(d_cw, col_w_host, k_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) return -11;
+
+    const dim3 rot_g((unsigned) (K / 256), (unsigned) std::min<int64_t>(M, 65535));
+    k_aitvl_rot256<<<rot_g, 256, 0, stream>>>(d_W, d_x, (int) M, (int) K, d_pis);
+    if (cudaGetLastError() != cudaSuccess) return -11;
+    const dim3 sc_g((unsigned) n_seg, (unsigned) std::min<int64_t>(M, 65535));
+    k_aitvl_init_scales<<<sc_g, 256, 0, stream>>>(d_x, d_cw, d_sc, (int) M, (int) K, n_seg, is_ait25v, def_unit);
+    if (cudaGetLastError() != cudaSuccess) return -11;
+    if (cudaMemcpyAsync(x_rot_gpu_out, d_x, x_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(d_init_gpu_out, d_sc, sc_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
+        (void) aitvl_sync_stream(stream, c.legacy_mode, &c.stats);
+        return -11;
+    }
+    if (!aitvl_sync_stream(stream, c.legacy_mode, &c.stats)) return -11;
+    return 0;
+}
 
 static int aitvl_cuda_encode_tensor_ex_impl(
         ggml_type type,
@@ -6440,11 +8443,17 @@ static int aitvl_cuda_encode_tensor_ex_impl(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms,
-        AitvlEncCache * cache,
+        AitvlEncCache & c,
+        std::shared_ptr<const CachedColPlan> col_plan_override = nullptr,
         const float * d_W_in = nullptr,
         uint8_t * d_dst_out = nullptr) {
     const size_t sb = ggml_aitvl_slab_nbytes(type, K);
     if ((!W_host && !d_W_in) || (!dst_host && !d_dst_out) || sb == 0 || M <= 0 || (M % AITVL_SLAB_ROWS) != 0) return 1;
+    if (opts.sink_cap > 0.0f && !ai4_v3_format_supports_sink(type)) {
+        fprintf(stderr, "[aitvl-cuda] ERROR: dead-column error sink requested (sink_cap=%g) on unsupported format %s\n",
+                (double) opts.sink_cap, ggml_type_name(type));
+        return -2;
+    }
     if (d_W_in && pis_host) return 3;
     if (dst_nbytes != (size_t) (M / AITVL_SLAB_ROWS) * sb) return 2;
 
@@ -6458,28 +8467,64 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                      : (type == GGML_TYPE_AIT25V2) ? 7 : -1;
     if (fmt_id < 0) return -1;
 
+    int cur_dev = 0;
+    {
+        const cudaError_t de = cudaGetDevice(&cur_dev);
+        if (de != cudaSuccess) return (de == cudaErrorMemoryAllocation) ? -10 : -11;
+    }
+    if (!c.legacy_mode && cur_dev != c.dev) return -30;
+    const cudaStream_t stream = c.stream;
+    const bool legacy_sync = c.legacy_mode;
+    const bool use_gpu_rot = (!d_W_in && aitvl_gpu_rot_enabled());
+    const int early_exit = aitvl_refine_exit_enabled() ? 1 : 0;
+
     const int n_seg = (type == GGML_TYPE_AIT25V) ? ggml_ait25v_n_seg(K) : 1;
     const int B_blk = (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) ? 256 : ggml_aitvl_ring_k(K);
     const int n_blk_h = (int) (K / B_blk);
+    const bool allow_href = (std::getenv("AMP_AITVL_NO_HREFINE") == nullptr || std::atoi(std::getenv("AMP_AITVL_NO_HREFINE")) == 0);
+    const bool want_ait2v_intra_ldlq = (type == GGML_TYPE_AIT2V && aitvl_shifted_beam_enabled() && aitvl_intra_ldlq_enabled());
 
-    AitvlEncCache local_cache;
-    AitvlEncCache & c = cache ? *cache : local_cache;
-    if (!c.initialized) {
-        c.K = K;
-        c.B_blk = B_blk;
-        c.n_blk_h = n_blk_h;
-        c.n_seg = n_seg;
-        c.sb = sb;
-        c.h_blk_floats = (size_t) B_blk * (size_t) B_blk;
-        c.has_cw = aitvl_extract_col_weights(plan, K, c.col_w);
-        c.allow_href = (std::getenv("AMP_AITVL_NO_HREFINE") == nullptr || std::atoi(std::getenv("AMP_AITVL_NO_HREFINE")) == 0);
-        c.has_h_ldlq = c.allow_href && opts.use_ldlq && plan != nullptr && aitvl_build_h_blocks(plan, K, B_blk, c.h_blocks);
-        c.has_full_U = c.has_h_ldlq && !plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K && n_blk_h > 1;
-        c.initialized = true;
+    int rc = 0;
+    bool need_final_sync = false;
+    const bool want_timing = (elapsed_ms != nullptr);
+    auto cu_ok = [&](cudaError_t e) {
+        if (e != cudaSuccess) {
+            rc = (e == cudaErrorMemoryAllocation) ? -10 : -11;
+            return false;
+        }
+        return true;
+    };
+
+    AitvlActiveLaneGuard lane_guard(cur_dev, col_plan_override == nullptr);
+    const size_t est_col_plan_b = (plan ? (size_t) K * sizeof(float) : 0u)
+        + ((allow_href && opts.use_ldlq && plan) ? (size_t) n_blk_h * (size_t) B_blk * (size_t) B_blk * sizeof(float) : 0u)
+        + ((allow_href && opts.use_ldlq && plan && !plan->is_diag_only && (int64_t) plan->U_rot.size() == K * K && n_blk_h > 1)
+           ? (size_t) K * (size_t) K * sizeof(float) : 0u);
+
+    std::shared_ptr<const CachedColPlan> col_entry = col_plan_override;
+    if (!col_entry) {
+        if (!c.legacy_mode) {
+            const AitvlColPlanKey ckey = aitvl_make_col_plan_key(cur_dev, K, B_blk, n_blk_h, plan, allow_href, opts.use_ldlq, want_ait2v_intra_ldlq);
+            bool hit = false;
+            std::shared_ptr<CachedColPlan> tmp;
+            rc = aitvl_plan_get_or_build(g_col_plan_cache, cur_dev, ckey, est_col_plan_b, hit, tmp, [&](std::shared_ptr<CachedColPlan> & built) {
+                return aitvl_build_cached_col_plan(cur_dev, stream, legacy_sync, type, K, B_blk, n_blk_h, plan, allow_href, opts.use_ldlq, want_ait2v_intra_ldlq, built);
+            });
+            if (rc != 0) return rc;
+            if (hit) c.stats.plan_cache_hits++;
+            else     c.stats.plan_cache_misses++;
+            col_entry = std::move(tmp);
+        } else {
+            std::shared_ptr<CachedColPlan> tmp;
+            rc = aitvl_build_cached_col_plan(cur_dev, stream, legacy_sync, type, K, B_blk, n_blk_h, plan, allow_href, opts.use_ldlq, want_ait2v_intra_ldlq, tmp);
+            if (rc != 0) return rc;
+            col_entry = std::move(tmp);
+        }
     }
-    const float * cw_h = c.has_cw ? c.col_w.data() : nullptr;
-    const bool has_h_ldlq = c.has_h_ldlq && c.allow_href && opts.use_ldlq;
-    const bool has_full_U = has_h_ldlq && c.has_full_U;
+
+    const float * cw_h = col_entry->has_cw ? col_entry->col_w.data() : nullptr;
+    const bool has_h_ldlq = col_entry->has_h_ldlq && allow_href && opts.use_ldlq;
+    const bool has_full_U = has_h_ldlq && col_entry->has_full_U;
     const bool is_ring_fmt = (type == GGML_TYPE_AIT25V || type == GGML_TYPE_AIT3V || type == GGML_TYPE_AIT35V ||
                               type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2);
     const float def_unit = (type == GGML_TYPE_AIT2V)   ? AIT2V_DEFAULT_UNIT
@@ -6494,8 +8539,8 @@ static int aitvl_cuda_encode_tensor_ex_impl(
     const size_t n_sc_elems = (size_t) M * (size_t) n_seg;
     std::vector<float> x_rot;
     std::vector<float> d_init;
-    if (!d_W_in) {
-        // Rotate input matrix on host (fast OpenMP-friendly FWHT256).
+    if (!d_W_in && !use_gpu_rot) {
+        // Rotate input matrix on host.
         x_rot.resize(n_x_elems);
         for (int64_t r = 0; r < M; ++r) {
             const float * wr = W_host + (size_t) r * (size_t) K;
@@ -6527,130 +8572,127 @@ static int aitvl_cuda_encode_tensor_ex_impl(
         }
     }
 
-    int rc = 0;
-    const size_t h_blk_floats = c.h_blk_floats;
+    const size_t h_blk_floats = (size_t) B_blk * (size_t) B_blk;
     const int64_t mb = M * (int64_t) B_blk;
-    const bool sync_per_chunk = (d_dst_out == nullptr);
-    const bool want_timing = (elapsed_ms != nullptr);
-    auto cu_ok = [&](cudaError_t e) { if (e != cudaSuccess) { rc = -10; return false; } return true; };
+    const bool sync_per_chunk = legacy_sync && (d_dst_out == nullptr);
 
-    float * d_x = nullptr, * d_cw = nullptr, * d_sc = nullptr;
-    float * d_U = nullptr, * d_E = nullptr, * d_Yfull = nullptr, * d_blk_buf = nullptr, * d_sc_fb = nullptr;
+    float * d_x = nullptr, * d_sc = nullptr;
+    const float * d_cw = col_entry->d_cw;
+    const float * d_H_all = col_entry->d_H_all;
+    const float * d_U_blk = col_entry->d_U_blk;
+    const float * d_D_blk = col_entry->d_D_blk;
+    const float * d_U = col_entry->d_U;
+    float * d_E = nullptr, * d_Yfull = nullptr, * d_blk_buf = nullptr, * d_sc_fb = nullptr;
     double * d_num = nullptr, * d_den = nullptr;
     uint8_t * d_w = nullptr;
     float * d_yblk = nullptr;
 
     if (want_timing) {
         if (!c.ev0) { if (!cu_ok(cudaEventCreate(&c.ev0)) || !cu_ok(cudaEventCreate(&c.ev1))) goto done; }
-        cudaEventRecord(c.ev0);
+        cudaEventRecord(c.ev0, stream);
     }
 
-    if (c.cap_M < M) {
-        const size_t cap_x = n_x_elems;
-        const size_t cap_sc = n_sc_elems;
-        const size_t cap_w = (size_t) (M / AITVL_SLAB_ROWS) * sb;
-        cudaFree(c.d_x); c.d_x = nullptr;
-        cudaFree(c.d_sc); c.d_sc = nullptr;
-        if (!d_dst_out) {
-            cudaFree(c.d_w); c.d_w = nullptr;
-        }
-        if (!cu_ok(cudaMalloc(&c.d_x, cap_x * sizeof(float))) ||
-            !cu_ok(cudaMalloc(&c.d_sc, cap_sc * sizeof(float))) ||
-            (!d_dst_out && !cu_ok(cudaMalloc(&c.d_w, cap_w)))) {
-            goto done;
+    {
+        const size_t x_bytes = n_x_elems * sizeof(float);
+        const size_t sc_bytes = n_sc_elems * sizeof(float);
+        const size_t w_bytes = dst_nbytes;
+        const size_t blk_bytes = (size_t) M * (size_t) B_blk * sizeof(float);
+        const size_t dbl_sc_bytes = n_sc_elems * sizeof(double);
+
+        if (!c.ensure_slot(c.s_x, x_bytes, true, true) ||
+            !c.ensure_slot(c.s_sc, sc_bytes, true, true) ||
+            (!d_dst_out && !c.ensure_slot(c.s_w, w_bytes, true, true))) {
+            rc = -10; goto done;
         }
         if (has_h_ldlq) {
-            cudaFree(c.d_Yfull); c.d_Yfull = nullptr;
-            cudaFree(c.d_blk_buf); c.d_blk_buf = nullptr;
-            cudaFree(c.d_sc_fb); c.d_sc_fb = nullptr;
-            cudaFree(c.d_num); c.d_num = nullptr;
-            cudaFree(c.d_den); c.d_den = nullptr;
-            cudaFree(c.d_yblk); c.d_yblk = nullptr;
-            if (!cu_ok(cudaMalloc(&c.d_Yfull, cap_x * sizeof(float))) ||
-                !cu_ok(cudaMalloc(&c.d_blk_buf, (size_t) M * (size_t) B_blk * sizeof(float))) ||
-                !cu_ok(cudaMalloc(&c.d_sc_fb, cap_sc * sizeof(float))) ||
-                !cu_ok(cudaMalloc(&c.d_num, cap_sc * sizeof(double))) ||
-                !cu_ok(cudaMalloc(&c.d_den, cap_sc * sizeof(double))) ||
-                !cu_ok(cudaMalloc(&c.d_yblk, (size_t) M * (size_t) B_blk * sizeof(float)))) {
-                goto done;
-            }
-            if (has_full_U) {
-                cudaFree(c.d_E); c.d_E = nullptr;
-                if (!cu_ok(cudaMalloc(&c.d_E, cap_x * sizeof(float)))) {
-                    goto done;
-                }
+            if (!c.ensure_slot(c.s_Yfull, x_bytes, true, true) ||
+                !c.ensure_slot(c.s_blk_buf, blk_bytes, true, true) ||
+                !c.ensure_slot(c.s_sc_fb, sc_bytes, true, true) ||
+                !c.ensure_slot(c.s_num, dbl_sc_bytes, true, true) ||
+                !c.ensure_slot(c.s_den, dbl_sc_bytes, true, true) ||
+                !c.ensure_slot(c.s_yblk, blk_bytes, true, true) ||
+                (has_full_U && !c.ensure_slot(c.s_E, x_bytes, true, true))) {
+                rc = -10; goto done;
             }
         }
-        c.cap_M = M;
-    } else if (!d_dst_out && !c.d_w) {
-        const size_t cap_w = (size_t) (c.cap_M / AITVL_SLAB_ROWS) * sb;
-        if (!cu_ok(cudaMalloc(&c.d_w, cap_w))) {
-            goto done;
-        }
-    }
-    if (cw_h && !c.d_cw) {
-        if (!cu_ok(cudaMalloc(&c.d_cw, (size_t) K * sizeof(float))) ||
-            !cu_ok(cudaMemcpy(c.d_cw, cw_h, (size_t) K * sizeof(float), cudaMemcpyHostToDevice))) {
-            goto done;
-        }
-    }
-    if (has_h_ldlq && !c.d_H_all) {
-        if (!cu_ok(cudaMalloc(&c.d_H_all, c.h_blocks.size() * sizeof(float))) ||
-            !cu_ok(cudaMemcpy(c.d_H_all, c.h_blocks.data(), c.h_blocks.size() * sizeof(float), cudaMemcpyHostToDevice))) {
-            goto done;
-        }
-    }
-    if (has_full_U && !c.d_U) {
-        if (!cu_ok(cudaMalloc(&c.d_U, (size_t) K * (size_t) K * sizeof(float))) ||
-            !cu_ok(cudaMemcpy(c.d_U, plan->U_rot.data(), (size_t) K * (size_t) K * sizeof(float), cudaMemcpyHostToDevice))) {
-            goto done;
+        if (use_gpu_rot) {
+            if (!c.ensure_slot(c.s_W_in_tmp, x_bytes, true, true) ||
+                (pis_host && !c.ensure_slot(c.s_pis_tmp, (size_t) K * sizeof(float), true, true))) {
+                rc = -10; goto done;
+            }
         }
     }
 
-    d_w = d_dst_out ? d_dst_out : c.d_w;
-    if (!cu_ok(cudaMemsetAsync(d_w, 0, dst_nbytes))) {
-        goto done;
+    d_x = reinterpret_cast<float *>(c.s_x.ptr);
+    d_sc = reinterpret_cast<float *>(c.s_sc.ptr);
+    d_w = d_dst_out ? d_dst_out : reinterpret_cast<uint8_t *>(c.s_w.ptr);
+    if (has_h_ldlq) {
+        d_Yfull = reinterpret_cast<float *>(c.s_Yfull.ptr);
+        d_blk_buf = reinterpret_cast<float *>(c.s_blk_buf.ptr);
+        d_sc_fb = reinterpret_cast<float *>(c.s_sc_fb.ptr);
+        d_num = reinterpret_cast<double *>(c.s_num.ptr);
+        d_den = reinterpret_cast<double *>(c.s_den.ptr);
+        d_yblk = reinterpret_cast<float *>(c.s_yblk.ptr);
+        if (has_full_U) d_E = reinterpret_cast<float *>(c.s_E.ptr);
     }
+
+    if (!cu_ok(cudaMemsetAsync(d_w, 0, dst_nbytes, stream))) goto done;
+
     if (d_W_in) {
         const dim3 rot_g((unsigned) (K / 256), (unsigned) std::min<int64_t>(M, 65535));
-        k_aitvl_rot256<<<rot_g, 256>>>(d_W_in, c.d_x, (int) M, (int) K);
+        k_aitvl_rot256<<<rot_g, 256, 0, stream>>>(d_W_in, d_x, (int) M, (int) K, nullptr);
         if (!cu_ok(cudaGetLastError())) goto done;
         const dim3 sc_g((unsigned) n_seg, (unsigned) std::min<int64_t>(M, 65535));
-        k_aitvl_init_scales<<<sc_g, 256>>>(c.d_x, c.d_cw, c.d_sc, (int) M, (int) K, n_seg, type == GGML_TYPE_AIT25V, def_unit);
+        k_aitvl_init_scales<<<sc_g, 256, 0, stream>>>(d_x, d_cw, d_sc, (int) M, (int) K, n_seg, type == GGML_TYPE_AIT25V, def_unit);
+        if (!cu_ok(cudaGetLastError())) goto done;
+    } else if (use_gpu_rot) {
+        float * d_W_tmp = reinterpret_cast<float *>(c.s_W_in_tmp.ptr);
+        float * d_pis_tmp = pis_host ? reinterpret_cast<float *>(c.s_pis_tmp.ptr) : nullptr;
+        need_final_sync = true;
+        if (!cu_ok(cudaMemcpyAsync(d_W_tmp, W_host, n_x_elems * sizeof(float), cudaMemcpyHostToDevice, stream))) goto done;
+        if (d_pis_tmp && !cu_ok(cudaMemcpyAsync(d_pis_tmp, pis_host, (size_t) K * sizeof(float), cudaMemcpyHostToDevice, stream))) goto done;
+        const dim3 rot_g((unsigned) (K / 256), (unsigned) std::min<int64_t>(M, 65535));
+        k_aitvl_rot256<<<rot_g, 256, 0, stream>>>(d_W_tmp, d_x, (int) M, (int) K, d_pis_tmp);
+        if (!cu_ok(cudaGetLastError())) goto done;
+        const dim3 sc_g((unsigned) n_seg, (unsigned) std::min<int64_t>(M, 65535));
+        k_aitvl_init_scales<<<sc_g, 256, 0, stream>>>(d_x, d_cw, d_sc, (int) M, (int) K, n_seg, type == GGML_TYPE_AIT25V, def_unit);
         if (!cu_ok(cudaGetLastError())) goto done;
     } else {
-        if (!cu_ok(cudaMemcpy(c.d_x, x_rot.data(), n_x_elems * sizeof(float), cudaMemcpyHostToDevice)) ||
-            !cu_ok(cudaMemcpy(c.d_sc, d_init.data(), n_sc_elems * sizeof(float), cudaMemcpyHostToDevice))) {
+        need_final_sync = true;
+        if (!cu_ok(cudaMemcpyAsync(d_x, x_rot.data(), n_x_elems * sizeof(float), cudaMemcpyHostToDevice, stream)) ||
+            !cu_ok(cudaMemcpyAsync(d_sc, d_init.data(), n_sc_elems * sizeof(float), cudaMemcpyHostToDevice, stream))) {
             goto done;
         }
     }
     if (has_h_ldlq) {
-        if (!cu_ok(cudaMemcpyAsync(c.d_Yfull, c.d_x, n_x_elems * sizeof(float), cudaMemcpyDeviceToDevice)) ||
-            !cu_ok(cudaMemcpyAsync(c.d_sc_fb, c.d_sc, n_sc_elems * sizeof(float), cudaMemcpyDeviceToDevice))) {
+        if (!cu_ok(cudaMemcpyAsync(d_Yfull, d_x, n_x_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream)) ||
+            !cu_ok(cudaMemcpyAsync(d_sc_fb, d_sc, n_sc_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream))) {
             goto done;
         }
-        if (has_full_U && !cu_ok(cudaMemsetAsync(c.d_E, 0, n_x_elems * sizeof(float)))) {
+        if (has_full_U && !cu_ok(cudaMemsetAsync(d_E, 0, n_x_elems * sizeof(float), stream))) {
             goto done;
         }
     }
 
-    d_x = c.d_x; d_cw = c.d_cw; d_sc = c.d_sc;
-    d_U = c.d_U; d_E = c.d_E; d_Yfull = c.d_Yfull; d_blk_buf = c.d_blk_buf; d_sc_fb = c.d_sc_fb;
-    d_num = c.d_num; d_den = c.d_den;
-    d_yblk = c.d_yblk;
-
-    // Helper lambdas for H-refinement, decoding a block, and exact H-weighted scale refit.
     {
-        auto h_blk_ptr = [&](int blk) -> const float * { return c.d_H_all + (size_t) blk * h_blk_floats; };
+        auto h_blk_ptr = [&](int blk) -> const float * { return d_H_all + (size_t) blk * h_blk_floats; };
         const bool par_enc = aitvl_par_enc_enabled();
+        const AitvlDeviceProps dprops = aitvl_get_dev_props_cached(cur_dev);
+        const int sms = dprops.sms;
+        const int coop_ok = dprops.coop_ok;
+
+        auto scratch_budget = [&](size_t cap_bytes) -> size_t {
+            return c.vram_budget_with_reusable(cap_bytes, c.s_scratch.cap);
+        };
+
         auto launch_h_refine_all = [&](const float * d_Ymat, int n_sweeps) -> bool {
             if (fmt_id == 0) {
                 const int n_even = (n_blk_h + 1) / 2;
                 const int n_odd  = n_blk_h / 2;
-                k_ait175v_h_refine_blk<<<(int) M * n_even, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -2, n_sweeps, (int) K);
+                k_ait175v_h_refine_blk<<<(int) M * n_even, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -2, n_sweeps, (int) K, early_exit);
                 if (!cu_ok(cudaGetLastError())) return false;
                 if (n_odd > 0) {
-                    k_ait175v_h_refine_blk<<<(int) M * n_odd, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -3, n_sweeps, (int) K);
+                    k_ait175v_h_refine_blk<<<(int) M * n_odd, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -3, n_sweeps, (int) K, early_exit);
                     if (!cu_ok(cudaGetLastError())) return false;
                 }
                 return true;
@@ -6658,79 +8700,79 @@ static int aitvl_cuda_encode_tensor_ex_impl(
             if (fmt_id == 7 && ait25v2_skip_href()) return true;
             const int grid = (int) M * n_blk_h;
             if (fmt_id == 1) {
-                k_ait2v_h_refine_blk<<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
+                k_ait2v_h_refine_blk<<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
             } else if (fmt_id == 2) {
-                if (B_blk == 512) k_ait25v_h_refine_blk<512><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_seg, n_sweeps, (int) K);
-                else              k_ait25v_h_refine_blk<256><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_seg, n_sweeps, (int) K);
+                if (B_blk == 512) k_ait25v_h_refine_blk<512><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_seg, n_sweeps, (int) K, early_exit);
+                else              k_ait25v_h_refine_blk<256><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_seg, n_sweeps, (int) K, early_exit);
             } else if (fmt_id == 3) {
-                if (B_blk == 512) k_ait3v_h_refine_blk<512><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
-                else              k_ait3v_h_refine_blk<256><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
+                if (B_blk == 512) k_ait3v_h_refine_blk<512><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
+                else              k_ait3v_h_refine_blk<256><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
             } else if (fmt_id == 5) {
-                if (B_blk == 512) k_ait3v2_h_refine_blk<512><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
-                else              k_ait3v2_h_refine_blk<256><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
+                if (B_blk == 512) k_ait3v2_h_refine_blk<512><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
+                else              k_ait3v2_h_refine_blk<256><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
             } else if (fmt_id == 6) {
-                if (B_blk == 512) k_ait35v2_h_refine_blk<512><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
-                else              k_ait35v2_h_refine_blk<256><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
+                if (B_blk == 512) k_ait35v2_h_refine_blk<512><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
+                else              k_ait35v2_h_refine_blk<256><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
             } else if (fmt_id == 7) {
-                if (B_blk == 512) k_ait25v2_h_refine_blk<512><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
-                else              k_ait25v2_h_refine_blk<256><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
+                if (B_blk == 512) k_ait25v2_h_refine_blk<512><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
+                else              k_ait25v2_h_refine_blk<256><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
             } else {
-                if (B_blk == 512) k_ait35v_h_refine_blk<512><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
-                else              k_ait35v_h_refine_blk<256><<<grid, 256>>>(d_Ymat, c.d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K);
+                if (B_blk == 512) k_ait35v_h_refine_blk<512><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
+                else              k_ait35v_h_refine_blk<256><<<grid, 256, 0, stream>>>(d_Ymat, d_H_all, d_sc, d_w, (int) M, (int) K, -1, n_sweeps, (int) K, early_exit);
             }
             return cu_ok(cudaGetLastError());
         };
         auto launch_h_refine = [&](int blk, const float * d_Yb, int n_sweeps) -> bool {
             const float * d_H = h_blk_ptr(blk);
             if (fmt_id == 0) {
-                k_ait175v_h_refine_blk<<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                k_ait175v_h_refine_blk<<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             } else if (fmt_id == 1) {
-                k_ait2v_h_refine_blk<<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                k_ait2v_h_refine_blk<<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             } else if (fmt_id == 2) {
-                if (B_blk == 512) k_ait25v_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_seg, n_sweeps);
-                else              k_ait25v_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_seg, n_sweeps);
+                if (B_blk == 512) k_ait25v_h_refine_blk<512><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_seg, n_sweeps, 0, early_exit);
+                else              k_ait25v_h_refine_blk<256><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_seg, n_sweeps, 0, early_exit);
             } else if (fmt_id == 3) {
-                if (B_blk == 512) k_ait3v_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
-                else              k_ait3v_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                if (B_blk == 512) k_ait3v_h_refine_blk<512><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
+                else              k_ait3v_h_refine_blk<256><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             } else if (fmt_id == 5) {
-                if (B_blk == 512) k_ait3v2_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
-                else              k_ait3v2_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                if (B_blk == 512) k_ait3v2_h_refine_blk<512><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
+                else              k_ait3v2_h_refine_blk<256><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             } else if (fmt_id == 6) {
-                if (B_blk == 512) k_ait35v2_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
-                else              k_ait35v2_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                if (B_blk == 512) k_ait35v2_h_refine_blk<512><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
+                else              k_ait35v2_h_refine_blk<256><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             } else if (fmt_id == 7) {
                 if (ait25v2_skip_href()) return true;
-                if (B_blk == 512) k_ait25v2_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
-                else              k_ait25v2_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                if (B_blk == 512) k_ait25v2_h_refine_blk<512><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
+                else              k_ait25v2_h_refine_blk<256><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             } else {
-                if (B_blk == 512) k_ait35v_h_refine_blk<512><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
-                else              k_ait35v_h_refine_blk<256><<<(int) M, 256>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps);
+                if (B_blk == 512) k_ait35v_h_refine_blk<512><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
+                else              k_ait35v_h_refine_blk<256><<<(int) M, 256, 0, stream>>>(d_Yb, d_H, d_sc, d_w, (int) M, (int) K, blk, n_sweeps, 0, early_exit);
             }
             return cu_ok(cudaGetLastError());
         };
         auto launch_dec_blk = [&](int blk, bool scaled) -> bool {
             if (fmt_id == 0) {
-                k_aitvl_decode_blk<0, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                k_aitvl_decode_blk<0, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else if (fmt_id == 1) {
-                k_aitvl_decode_blk<1, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                k_aitvl_decode_blk<1, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else if (fmt_id == 2) {
-                if (B_blk == 512) k_aitvl_decode_blk<2, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
-                else              k_aitvl_decode_blk<2, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                if (B_blk == 512) k_aitvl_decode_blk<2, 512><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<2, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else if (fmt_id == 3) {
-                if (B_blk == 512) k_aitvl_decode_blk<3, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
-                else              k_aitvl_decode_blk<3, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                if (B_blk == 512) k_aitvl_decode_blk<3, 512><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<3, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else if (fmt_id == 5) {
-                if (B_blk == 512) k_aitvl_decode_blk<5, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
-                else              k_aitvl_decode_blk<5, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                if (B_blk == 512) k_aitvl_decode_blk<5, 512><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<5, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else if (fmt_id == 6) {
-                if (B_blk == 512) k_aitvl_decode_blk<6, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
-                else              k_aitvl_decode_blk<6, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                if (B_blk == 512) k_aitvl_decode_blk<6, 512><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<6, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else if (fmt_id == 7) {
-                if (B_blk == 512) k_aitvl_decode_blk<7, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
-                else              k_aitvl_decode_blk<7, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                if (B_blk == 512) k_aitvl_decode_blk<7, 512><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<7, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             } else {
-                if (B_blk == 512) k_aitvl_decode_blk<4, 512><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
-                else              k_aitvl_decode_blk<4, 256><<<(int) M, 256>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                if (B_blk == 512) k_aitvl_decode_blk<4, 512><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
+                else              k_aitvl_decode_blk<4, 256><<<(int) M, 256, 0, stream>>>(d_w, d_sc, d_blk_buf, (int) M, (int) K, blk, n_seg, scaled);
             }
             return cu_ok(cudaGetLastError());
         };
@@ -6741,21 +8783,26 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
                 const int n_steps = (int) (K / 4);
                 const size_t bp_per_row = (size_t) n_steps * M_BEAM * 3u;
-                const size_t vram_budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                const size_t vram_budget = scratch_budget(SIZE_MAX);
                 const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
-                if (c.ensure_bp_p((size_t) chunk * n_steps * M_BEAM * sizeof(uint16_t)) &&
-                    c.ensure_bp_b((size_t) chunk * n_steps * M_BEAM * sizeof(uint8_t))) {
+                int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                bool scr_ok = false;
+                while (chunk >= 16) {
+                    if (c.ensure_scratch_2((size_t) chunk * n_steps * M_BEAM * sizeof(uint16_t), reinterpret_cast<void **>(&c.d_bp_p),
+                                           (size_t) chunk * n_steps * M_BEAM * sizeof(uint8_t),  reinterpret_cast<void **>(&c.d_bp_b))) {
+                        scr_ok = true;
+                        break;
+                    }
+                    if (chunk == 16) break;
+                    chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                }
+                if (scr_ok) {
                     if (par_enc) {
-                        int dev = 0, coop_ok = 0;
-                        cudaGetDevice(&dev);
-                        cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev);
-                        const int sms = aitvl_get_sm_count();
                         int max_bps_16 = 0, max_bps_8 = 0, max_bps_4 = 0;
                         if (coop_ok) {
-                            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bps_16, k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 16>, 256, 0);
-                            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bps_8,  k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 8>,  256, 0);
-                            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bps_4,  k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 4>,  256, 0);
+                            max_bps_16 = aitvl_get_occ_cached(cur_dev, k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 16>, 256, 0);
+                            max_bps_8  = aitvl_get_occ_cached(cur_dev, k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 8>,  256, 0);
+                            max_bps_4  = aitvl_get_occ_cached(cur_dev, k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 4>,  256, 0);
                         }
                         const int cap16 = max_bps_16 * sms;
                         const int cap8  = max_bps_8  * sms;
@@ -6772,7 +8819,6 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                                 else if (g_req == 4 && cap4 >= 4) G = 4;
                                 else if (g_req == 1) G = 1;
                                 else if (nr_tot < sms) {
-                                    // G=8 matches G=16 throughput on Ampere with half the barrier traffic.
                                     if (cap8 >= nr_tot * 8) G = 8;
                                     else if (cap4 >= nr_tot * 4) G = 4;
                                     else if (cap8 >= 8) G = 8;
@@ -6791,16 +8837,16 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                             const size_t o_bc  = align16(o_co  + (size_t) wave_rows * M_BEAM * sizeof(float));
                             const size_t o_bg  = align16(o_bc  + (size_t) wave_rows * sizeof(uint32_t));
                             const size_t ws_b  = align16(o_bg  + (size_t) wave_rows * sizeof(uint32_t));
-                            if (!c.ensure_coop(ws_b)) { rc = -10; break; }
-                            uint8_t * ws = c.d_coop;
-                            float    * d_cc  = reinterpret_cast<float    *>(ws + o_cc);
-                            uint32_t * d_cst = reinterpret_cast<uint32_t *>(ws + o_cst);
-                            uint16_t * d_cp  = reinterpret_cast<uint16_t *>(ws + o_cp);
-                            uint8_t  * d_cb  = reinterpret_cast<uint8_t  *>(ws + o_cb);
-                            uint32_t * d_stc = reinterpret_cast<uint32_t *>(ws + o_st);
-                            float    * d_coc = reinterpret_cast<float    *>(ws + o_co);
-                            uint32_t * d_bc  = reinterpret_cast<uint32_t *>(ws + o_bc);
-                            uint32_t * d_bg  = reinterpret_cast<uint32_t *>(ws + o_bg);
+                            if (G > 1 && !c.ensure_coop(ws_b)) { rc = -10; break; }
+                            uint8_t * ws = reinterpret_cast<uint8_t *>(c.s_coop.ptr);
+                            float    * d_cc  = ws ? reinterpret_cast<float    *>(ws + o_cc)  : nullptr;
+                            uint32_t * d_cst = ws ? reinterpret_cast<uint32_t *>(ws + o_cst) : nullptr;
+                            uint16_t * d_cp  = ws ? reinterpret_cast<uint16_t *>(ws + o_cp)  : nullptr;
+                            uint8_t  * d_cb  = ws ? reinterpret_cast<uint8_t  *>(ws + o_cb)  : nullptr;
+                            uint32_t * d_stc = ws ? reinterpret_cast<uint32_t *>(ws + o_st)  : nullptr;
+                            float    * d_coc = ws ? reinterpret_cast<float    *>(ws + o_co)  : nullptr;
+                            uint32_t * d_bc  = ws ? reinterpret_cast<uint32_t *>(ws + o_bc)  : nullptr;
+                            uint32_t * d_bg  = ws ? reinterpret_cast<uint32_t *>(ws + o_bg)  : nullptr;
                             for (int w0 = 0; w0 < nr_tot && rc == 0; w0 += wave_rows) {
                                 int nw = std::min(wave_rows, nr_tot - w0);
                                 int row_off_w = (int) ((r0 + w0) & 15);
@@ -6809,8 +8855,9 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                                 const float * xw = d_x + (size_t) (r0 + w0) * K;
                                 const float * scw = d_sc + (r0 + w0);
                                 if (G > 1) {
-                                    if (!cu_ok(cudaMemsetAsync(d_bc, 0, (size_t) nw * sizeof(uint32_t))) ||
-                                        !cu_ok(cudaMemsetAsync(d_bg, 0, (size_t) nw * sizeof(uint32_t)))) break;
+                                    std::lock_guard<std::mutex> coop_lk(g_coop_launch_mu);
+                                    if (!cu_ok(cudaMemsetAsync(d_bc, 0, (size_t) nw * sizeof(uint32_t), stream)) ||
+                                        !cu_ok(cudaMemsetAsync(d_bg, 0, (size_t) nw * sizeof(uint32_t), stream))) break;
                                     void * kfn = (G == 16)
                                         ? (void *) k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 16>
                                         : (G == 8)
@@ -6823,29 +8870,32 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                                         (void *) &d_stc, (void *) &d_coc, (void *) &d_bc, (void *) &d_bg,
                                         (void *) &row_off_w
                                     };
-                                    cudaError_t ce = cudaLaunchCooperativeKernel(kfn, dim3(nw * G), dim3(256), kargs, 0, 0);
+                                    cudaError_t ce = cudaLaunchCooperativeKernel(kfn, dim3(nw * G), dim3(256), kargs, 0, stream);
                                     if (ce != cudaSuccess) {
                                         (void) cudaGetLastError();
                                         if (row_off_w == 0) {
-                                            k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nw, 256, smem>>>(xw, d_cw, scw, d_ws, nw, K_arg, c.d_bp_p, c.d_bp_b);
+                                            k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nw, 256, smem, stream>>>(xw, d_cw, scw, d_ws, nw, K_arg, c.d_bp_p, c.d_bp_b);
                                         } else {
-                                            k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 1><<<nw, 256>>>(xw, d_cw, scw, d_ws, nw, K_arg, c.d_bp_p, c.d_bp_b, d_cc, d_cst, d_cp, d_cb, d_stc, d_coc, d_bc, d_bg, row_off_w);
+                                            k_ait2v_enc_beam_coop<M_BEAM, T_PER_P, ITERS_THR, 1><<<nw, 256, 0, stream>>>(xw, d_cw, scw, d_ws, nw, K_arg, c.d_bp_p, c.d_bp_b, d_cc, d_cst, d_cp, d_cb, d_stc, d_coc, d_bc, d_bg, row_off_w);
                                         }
                                     }
+                                    if (!cu_ok(cudaGetLastError())) break;
+                                    if (!aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                                 } else {
-                                    k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nw, 256, smem>>>(xw, d_cw, scw, d_ws, nw, K_arg, c.d_bp_p, c.d_bp_b);
+                                    k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nw, 256, smem, stream>>>(xw, d_cw, scw, d_ws, nw, K_arg, c.d_bp_p, c.d_bp_b);
+                                    if (!cu_ok(cudaGetLastError())) break;
                                 }
-                                if (!cu_ok(cudaGetLastError())) break;
                             }
-                            if (rc == 0 && sync_per_chunk && !cu_ok(cudaDeviceSynchronize())) break;
+                            if (rc == 0 && sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                         }
                     } else {
                         for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                             const int nr = (int) std::min<int64_t>(chunk, M - r0);
                             uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
-                            k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nr, 256, smem>>>(
+                            k_ait2v_enc_beam<M_BEAM, T_PER_P, ITERS_THR><<<nr, 256, smem, stream>>>(
                                 d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, nr, (int) K, c.d_bp_p, c.d_bp_b);
-                            if (!cu_ok(cudaGetLastError()) || (sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                            if (!cu_ok(cudaGetLastError())) break;
+                            if (sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                         }
                     }
                 } else { rc = -10; }
@@ -6853,22 +8903,32 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const int active_blks = (only_blk >= 0) ? 1 : n_blk;
                 const size_t bp_per_row = (size_t) active_blks * (size_t) steps * 2048u;
-                const size_t vram_budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                const size_t vram_budget = scratch_budget(SIZE_MAX);
                 const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
-                if (c.ensure_bp((size_t) chunk * bp_per_row)) {
+                int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                bool scr_ok = false;
+                while (chunk >= 16) {
+                    if (c.ensure_scratch_1((size_t) chunk * bp_per_row, reinterpret_cast<void **>(&c.d_bp))) {
+                        scr_ok = true;
+                        break;
+                    }
+                    if (chunk == 16) break;
+                    chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                }
+                if (scr_ok) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         if (R == 512) {
-                            k_ait25v_enc_tb<512><<<nr * active_blks, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, c.d_bp, nr, (int) K, n_seg, only_blk);
+                            k_ait25v_enc_tb<512><<<nr * active_blks, 256, 0, stream>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, c.d_bp, nr, (int) K, n_seg, only_blk);
                         } else {
-                            k_ait25v_enc_tb<256><<<nr * active_blks, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, c.d_bp, nr, (int) K, n_seg, only_blk);
+                            k_ait25v_enc_tb<256><<<nr * active_blks, 256, 0, stream>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + (size_t) r0 * n_seg, d_ws, c.d_bp, nr, (int) K, n_seg, only_blk);
                         }
-                        if (!cu_ok(cudaGetLastError()) || (!par_enc && sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                        if (!cu_ok(cudaGetLastError())) break;
+                        if (!par_enc && sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                     }
                     if (rc == 0 && !has_h_ldlq) {
-                        k_ait25v_refit_scales<<<(int) ((M * n_seg + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K, n_seg);
+                        k_ait25v_refit_scales<<<(int) ((M * n_seg + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K, n_seg);
                         cu_ok(cudaGetLastError());
                     }
                 } else { rc = -10; }
@@ -6878,25 +8938,35 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 const int R = B_blk, n_blk = (int) (K / R), n_steps = R / 4;
                 const int active_blks = (only_blk >= 0) ? 1 : n_blk;
                 const size_t bp_per_row = (size_t) active_blks * (size_t) n_steps * M_BEAM * 3u;
-                const size_t vram_budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                const size_t vram_budget = scratch_budget(SIZE_MAX);
                 const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
-                if (c.ensure_bp_p((size_t) chunk * active_blks * n_steps * M_BEAM * sizeof(uint16_t)) &&
-                    c.ensure_bp_b((size_t) chunk * active_blks * n_steps * M_BEAM * sizeof(uint8_t))) {
+                int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                bool scr_ok = false;
+                while (chunk >= 16) {
+                    if (c.ensure_scratch_2((size_t) chunk * active_blks * n_steps * M_BEAM * sizeof(uint16_t), reinterpret_cast<void **>(&c.d_bp_p),
+                                           (size_t) chunk * active_blks * n_steps * M_BEAM * sizeof(uint8_t),  reinterpret_cast<void **>(&c.d_bp_b))) {
+                        scr_ok = true;
+                        break;
+                    }
+                    if (chunk == 16) break;
+                    chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                }
+                if (scr_ok) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         if (R == 512) {
-                            k_ait3v_enc_tb<512, M_BEAM, T_PER_P><<<nr * active_blks, 256, smem>>>(
+                            k_ait3v_enc_tb<512, M_BEAM, T_PER_P><<<nr * active_blks, 256, smem, stream>>>(
                                 d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K, only_blk);
                         } else {
-                            k_ait3v_enc_tb<256, M_BEAM, T_PER_P><<<nr * active_blks, 256, smem>>>(
+                            k_ait3v_enc_tb<256, M_BEAM, T_PER_P><<<nr * active_blks, 256, smem, stream>>>(
                                 d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K, only_blk);
                         }
-                        if (!cu_ok(cudaGetLastError()) || (!par_enc && sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                        if (!cu_ok(cudaGetLastError())) break;
+                        if (!par_enc && sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                     }
                     if (rc == 0 && !has_h_ldlq) {
-                        k_ait3v_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                        k_ait3v_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
                         cu_ok(cudaGetLastError());
                     }
                 } else { rc = -10; }
@@ -6904,197 +8974,291 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
                 const int active_blks = (only_blk >= 0) ? 1 : n_blk;
                 const size_t bp_per_row = (size_t) active_blks * (size_t) steps * 2048u;
-                const size_t vram_budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                const size_t vram_budget = scratch_budget(SIZE_MAX);
                 const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
-                const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                 const int legacy_u2 = aitvl_legacy_fp16_u2() ? 1 : 0;
-                if (c.ensure_bp((size_t) chunk * bp_per_row)) {
+                bool scr_ok = false;
+                while (chunk >= 16) {
+                    if (c.ensure_scratch_1((size_t) chunk * bp_per_row, reinterpret_cast<void **>(&c.d_bp))) {
+                        scr_ok = true;
+                        break;
+                    }
+                    if (chunk == 16) break;
+                    chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                }
+                if (scr_ok) {
                     for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                         const int nr = (int) std::min<int64_t>(chunk, M - r0);
                         uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                         if (R == 512) {
-                            k_ait35v_enc_tb<512><<<nr * active_blks, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp, nr, (int) K, only_blk, legacy_u2);
+                            k_ait35v_enc_tb<512><<<nr * active_blks, 256, 0, stream>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp, nr, (int) K, only_blk, legacy_u2);
                         } else {
-                            k_ait35v_enc_tb<256><<<nr * active_blks, 256>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp, nr, (int) K, only_blk, legacy_u2);
+                            k_ait35v_enc_tb<256><<<nr * active_blks, 256, 0, stream>>>(d_Yfull ? d_Yfull + (size_t) r0 * K : d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp, nr, (int) K, only_blk, legacy_u2);
                         }
-                        if (!cu_ok(cudaGetLastError()) || (!par_enc && sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                        if (!cu_ok(cudaGetLastError())) break;
+                        if (!par_enc && sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                     }
                     if (rc == 0 && !has_h_ldlq) {
-                        k_ait35v_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                        k_ait35v_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
                         cu_ok(cudaGetLastError());
                     }
                 } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2) {
                 const int R = B_blk, n_blk = (int) (K / R), steps = R / 2;
-                constexpr size_t S = 1u << 15; // 32768 for all 3 v2 formats
-                const size_t bp_per_job = (size_t) steps * S;
-                const size_t cost_per_job = 2u * S * sizeof(half);
-                const size_t job_bytes = bp_per_job + cost_per_job;
-                const int max_jobs = std::max(1, (int) (aitvl_safe_vram_budget_bytes(SIZE_MAX) / job_bytes));
+                const int legacy_u2  = aitvl_legacy_fp16_u2() ? 1 : 0;
+                const int p1_half = aitvl_v2_p1_half(R);
+                const int beam_w = aitvl_v2_beam_width();
+                const bool use_v2_beam = par_enc && !aitvl_v2_exact_enabled() && (beam_w > 0);
+                const bool use_v2_fast = par_enc && !aitvl_v2_exact_enabled() && (beam_w == 0);
                 const int blk_start0 = (only_blk >= 0) ? only_blk : 0;
                 const int blk_end0   = (only_blk >= 0) ? (only_blk + 1) : n_blk;
                 const int blk_total  = blk_end0 - blk_start0;
-                const int blk_chunk  = std::max(1, std::min(blk_total, max_jobs));
-                const int row_chunk  = std::max(1, std::min<int>((int) M, max_jobs / blk_chunk));
-                const int alloc_jobs = row_chunk * blk_chunk;
-                const int legacy_u2  = aitvl_legacy_fp16_u2() ? 1 : 0;
-                const bool use_v2_fast = par_enc && !aitvl_v2_exact_enabled();
-                const int p1_half = aitvl_v2_p1_half(R);
-                const int g_req = aitvl_v2_coop_g_req();
-                int dev = 0, coop_ok = 0;
-                const int sms = aitvl_get_sm_count();
-                if (use_v2_fast) {
-                    cudaGetDevice(&dev);
-                    cudaDeviceGetAttribute(&coop_ok, cudaDevAttrCooperativeLaunch, dev);
+
+                if (use_v2_beam) {
+                    const int use_exact_tail = aitvl_v2_legacy_steer_enabled() ? 0 : 1;
+                    const int n_close_arg = use_exact_tail ? aitvl_v2_nclose(R, steps) : 0;
+                    const int o_bits = (type == GGML_TYPE_AIT3V2) ? (AIT3V2_L_BITS - 6)
+                                     : (type == GGML_TYPE_AIT35V2) ? (AIT35V2_L_BITS - 7)
+                                     : (AIT25V2_L_BITS - 5);
+                    const size_t s_cnt = (size_t) 1u << o_bits;
+                    const size_t bp_p_per_job = (size_t) steps * (size_t) beam_w * sizeof(uint16_t);
+                    const size_t bp_s_per_job = (size_t) steps * (size_t) beam_w * sizeof(uint8_t);
+                    const size_t tail_per_job = use_exact_tail ? ((size_t) n_close_arg * s_cnt * sizeof(uint8_t)) : 0u;
+                    const size_t vbuf_per_job = use_exact_tail ? (2u * s_cnt * sizeof(float)) : 0u;
+                    const size_t job_bytes = bp_p_per_job + bp_s_per_job + tail_per_job + vbuf_per_job;
+                    int max_jobs = std::max(1, (int) (scratch_budget(SIZE_MAX) / job_bytes));
+                    int blk_chunk = std::max(1, std::min(blk_total, max_jobs));
+                    int row_chunk = std::max(1, std::min<int>((int) M, max_jobs / blk_chunk));
+                    const float ctr_v = (type == GGML_TYPE_AIT3V2) ? AIT3V2_CENTRE : (type == GGML_TYPE_AIT35V2) ? AIT35V2_CENTRE : AIT25V2_CENTRE;
+                    uint8_t * d_tb = nullptr;
+                    float   * d_vb = nullptr;
+
+                    #define LAUNCH_V2_BEAM_W(RING_K_V, L_V, K_V, KM_V, META_V, P1_V) \
+                        do { \
+                            if (beam_w <= 256)      k_aitv2_enc_tb_beam<RING_K_V, L_V, K_V, KM_V, META_V, P1_V,  256, 256><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, d_tb, d_vb, (int) M, (int) K, (int) r0, bs, bc, ctr_v, legacy_u2, n_close_arg); \
+                            else if (beam_w <= 512) k_aitv2_enc_tb_beam<RING_K_V, L_V, K_V, KM_V, META_V, P1_V,  512, 256><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, d_tb, d_vb, (int) M, (int) K, (int) r0, bs, bc, ctr_v, legacy_u2, n_close_arg); \
+                            else                    k_aitv2_enc_tb_beam<RING_K_V, L_V, K_V, KM_V, META_V, P1_V, 1024, 256><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, d_tb, d_vb, (int) M, (int) K, (int) r0, bs, bc, ctr_v, legacy_u2, n_close_arg); \
+                        } while (0)
+
+                    #define LAUNCH_V2_BEAM_P1(RING_K_V, L_V, K_V, KM_V, META_V) \
+                        do { \
+                            if (p1_half >= 128)     LAUNCH_V2_BEAM_W(RING_K_V, L_V, K_V, KM_V, META_V, 128); \
+                            else if (p1_half >= 64) LAUNCH_V2_BEAM_W(RING_K_V, L_V, K_V, KM_V, META_V, 64); \
+                            else                    LAUNCH_V2_BEAM_W(RING_K_V, L_V, K_V, KM_V, META_V, 32); \
+                        } while (0)
+
+                    bool scr_ok = false;
+                    for (;;) {
+                        const int alloc_jobs = row_chunk * blk_chunk;
+                        if (c.ensure_scratch_4((size_t) alloc_jobs * bp_p_per_job, reinterpret_cast<void **>(&c.d_bp_p),
+                                               (size_t) alloc_jobs * bp_s_per_job, reinterpret_cast<void **>(&c.d_bp_b),
+                                               (size_t) alloc_jobs * tail_per_job, reinterpret_cast<void **>(&c.d_tail_b),
+                                               (size_t) alloc_jobs * vbuf_per_job, reinterpret_cast<void **>(&c.d_vbuf))) {
+                            scr_ok = true;
+                            break;
+                        }
+                        if (row_chunk > 1)      row_chunk = std::max(1, row_chunk / 2);
+                        else if (blk_chunk > 1) blk_chunk = std::max(1, blk_chunk / 2);
+                        else break;
+                    }
+                    if (scr_ok) {
+                        d_tb = use_exact_tail ? c.d_tail_b : nullptr;
+                        d_vb = use_exact_tail ? c.d_vbuf   : nullptr;
+                        const float * src_x = d_Yfull ? d_Yfull : d_x;
+                        for (int64_t r0 = 0; r0 < M && rc == 0; r0 += row_chunk) {
+                            const int nr = (int) std::min<int64_t>(row_chunk, M - r0);
+                            for (int bs = blk_start0; bs < blk_end0 && rc == 0; bs += blk_chunk) {
+                                const int bc = std::min(blk_chunk, blk_end0 - bs);
+                                const int jobs = nr * bc;
+                                if (type == GGML_TYPE_AIT3V2) {
+                                    if (R == 512) LAUNCH_V2_BEAM_P1(512, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32);
+                                    else          LAUNCH_V2_BEAM_P1(256, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32);
+                                } else if (type == GGML_TYPE_AIT35V2) {
+                                    if (R == 512) LAUNCH_V2_BEAM_P1(512, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64);
+                                    else          LAUNCH_V2_BEAM_P1(256, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64);
+                                } else {
+                                    if (R == 512) LAUNCH_V2_BEAM_P1(512, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64);
+                                    else          LAUNCH_V2_BEAM_P1(256, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64);
+                                }
+                                if (!cu_ok(cudaGetLastError())) break;
+                            }
+                        }
+                        if (rc == 0 && !has_h_ldlq) {
+                            if (type == GGML_TYPE_AIT3V2)       k_ait3v2_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                            else if (type == GGML_TYPE_AIT35V2) k_ait35v2_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                            else                                k_ait25v2_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                            cu_ok(cudaGetLastError());
+                        }
+                    } else { rc = -10; }
+                    #undef LAUNCH_V2_BEAM_P1
+                    #undef LAUNCH_V2_BEAM_W
+                } else {
+                    constexpr size_t S = 1u << 15; // 32768 for all 3 v2 formats
+                    const size_t bp_per_job = (size_t) steps * S;
+                    const size_t cost_per_job = 2u * S * sizeof(half);
+                    const size_t job_bytes = bp_per_job + cost_per_job;
+                    int max_jobs = std::max(1, (int) (scratch_budget(SIZE_MAX) / job_bytes));
+                    int blk_chunk  = std::max(1, std::min(blk_total, max_jobs));
+                    int row_chunk  = std::max(1, std::min<int>((int) M, max_jobs / blk_chunk));
+                    const int g_req = aitvl_v2_coop_g_req();
+                    const auto align16 = [](size_t v) { return (v + 15u) & ~size_t(15u); };
+
+                    auto launch_v2_fast_fn = [&](auto fn_ptr, int jobs, int G, int M_a, int K_a, int r0_a, int bs_a, int bc_a, const float * src_x, float centre_a) -> bool {
+                        if (G == 1) {
+                            uint32_t * z_u = nullptr; int * z_i = nullptr;
+                            fn_ptr<<<jobs, 512, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, z_u, z_u, z_u, z_i, M_a, K_a, r0_a, bs_a, bc_a, centre_a, legacy_u2);
+                            return cu_ok(cudaGetLastError());
+                        }
+                        if (!coop_ok) return false;
+                        const int max_bps = aitvl_get_occ_cached(cur_dev, fn_ptr, 512, 0);
+                        if (max_bps * sms < G) return false;
+                        const int max_wave_jobs = std::max(1, (max_bps * sms) / G);
+                        const int wave_jobs = std::min(jobs, max_wave_jobs);
+                        const size_t o_bc = 0u;
+                        const size_t o_bg = align16(o_bc + (size_t) wave_jobs * sizeof(uint32_t));
+                        const size_t o_sm = align16(o_bg + (size_t) wave_jobs * sizeof(uint32_t));
+                        const size_t o_an = align16(o_sm + (size_t) wave_jobs * (size_t) G * sizeof(uint32_t));
+                        const size_t ws_b = align16(o_an + (size_t) wave_jobs * sizeof(int));
+                        if (!c.ensure_coop(ws_b)) return false;
+                        uint8_t * ws = reinterpret_cast<uint8_t *>(c.s_coop.ptr);
+                        uint32_t * d_bc = reinterpret_cast<uint32_t *>(ws + o_bc);
+                        uint32_t * d_bg = reinterpret_cast<uint32_t *>(ws + o_bg);
+                        uint32_t * d_sm = reinterpret_cast<uint32_t *>(ws + o_sm);
+                        int      * d_an = reinterpret_cast<int      *>(ws + o_an);
+                        const int nr_a = jobs / bc_a;
+                        const int w_rows = std::max(1, wave_jobs / bc_a);
+                        const int w_blks = (wave_jobs >= bc_a) ? bc_a : wave_jobs;
+                        for (int wr = 0; wr < nr_a; wr += w_rows) {
+                            const int nr_w = std::min(w_rows, nr_a - wr);
+                            for (int wb = 0; wb < bc_a; wb += w_blks) {
+                                const int bc_w = std::min(w_blks, bc_a - wb);
+                                const int nw_jobs = nr_w * bc_w;
+                                if (bc_w != bc_a && nr_w > 1) return false;
+                                std::lock_guard<std::mutex> coop_lk(g_coop_launch_mu);
+                                if (!cu_ok(cudaMemsetAsync(d_bc, 0, (size_t) nw_jobs * sizeof(uint32_t), stream)) ||
+                                    !cu_ok(cudaMemsetAsync(d_bg, 0, (size_t) nw_jobs * sizeof(uint32_t), stream))) {
+                                    return false;
+                                }
+                                int r0_w = r0_a + wr;
+                                int bs_w = bs_a + wb;
+                                int bc_w_arg = bc_w;
+                                uint8_t * bt_w = c.d_bp + (size_t) (wr * bc_a + wb) * bp_per_job;
+                                half    * co_w = c.d_cost + (size_t) (wr * bc_a + wb) * (2u * S);
+                                void * kargs[] = {
+                                    (void *) &src_x, (void *) &d_cw, (void *) &d_sc, (void *) &d_w,
+                                    (void *) &bt_w, (void *) &co_w, (void *) &d_bc, (void *) &d_bg,
+                                    (void *) &d_sm, (void *) &d_an,
+                                    (void *) &M_a, (void *) &K_a, (void *) &r0_w, (void *) &bs_w,
+                                    (void *) &bc_w_arg, (void *) &centre_a, (void *) &legacy_u2
+                                };
+                                cudaError_t ce = cudaLaunchCooperativeKernel((void *) fn_ptr, dim3(nw_jobs * G), dim3(512), kargs, 0, stream);
+                                if (ce != cudaSuccess) {
+                                    (void) cudaGetLastError();
+                                    return false;
+                                }
+                                if (!cu_ok(cudaGetLastError())) return false;
+                                if (!aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; return false; }
+                            }
+                        }
+                        return true;
+                    };
+
+                    auto dispatch_v2_fast = [&](int jobs, int M_a, int K_a, int r0_a, int bs_a, int bc_a, const float * src_x) -> bool {
+                        int G = 1;
+                        if (coop_ok) {
+                            if (g_req == 16 || g_req == 8 || g_req == 4 || g_req == 1) G = g_req;
+                            else if (jobs * 2 <= sms) G = 8;
+                            else if (jobs < sms)      G = 4;
+                        }
+                        if (G > 1 && bc_a > 1 && jobs > (sms * 2) / G) G = 1;
+
+                        #define TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, P1_V) \
+                            do { \
+                                const float ctr_v = (type == GGML_TYPE_AIT3V2) ? AIT3V2_CENTRE : (type == GGML_TYPE_AIT35V2) ? AIT35V2_CENTRE : AIT25V2_CENTRE; \
+                                if (G == 16 && launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V, 16, 512>, jobs, 16, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v)) return true; \
+                                if (G >= 8  && launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V,  8, 512>, jobs,  8, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v)) return true; \
+                                if (G >= 4  && launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V,  4, 512>, jobs,  4, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v)) return true; \
+                                return launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V, 1, 512>, jobs, 1, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v); \
+                            } while (0)
+
+                        #define TRY_V2_P1(RING_K_V, L_V, K_V, KM_V, META_V) \
+                            do { \
+                                if (p1_half >= 128) TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, 128); \
+                                else if (p1_half >= 64) TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, 64); \
+                                else TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, 32); \
+                            } while (0)
+
+                        if (type == GGML_TYPE_AIT3V2) {
+                            if (R == 512) TRY_V2_P1(512, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32);
+                            else          TRY_V2_P1(256, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32);
+                        } else if (type == GGML_TYPE_AIT35V2) {
+                            if (R == 512) TRY_V2_P1(512, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64);
+                            else          TRY_V2_P1(256, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64);
+                        } else {
+                            if (R == 512) TRY_V2_P1(512, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64);
+                            else          TRY_V2_P1(256, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64);
+                        }
+                        #undef TRY_V2_P1
+                        #undef TRY_V2_FAST
+                    };
+
+                    bool scr_ok = false;
+                    for (;;) {
+                        const int alloc_jobs = row_chunk * blk_chunk;
+                        if (c.ensure_scratch_2((size_t) alloc_jobs * bp_per_job,   reinterpret_cast<void **>(&c.d_bp),
+                                               (size_t) alloc_jobs * cost_per_job, reinterpret_cast<void **>(&c.d_cost))) {
+                            scr_ok = true;
+                            break;
+                        }
+                        if (row_chunk > 1)      row_chunk = std::max(1, row_chunk / 2);
+                        else if (blk_chunk > 1) blk_chunk = std::max(1, blk_chunk / 2);
+                        else break;
+                    }
+                    if (scr_ok) {
+                        const float * src_x = d_Yfull ? d_Yfull : d_x;
+                        for (int64_t r0 = 0; r0 < M && rc == 0; r0 += row_chunk) {
+                            const int nr = (int) std::min<int64_t>(row_chunk, M - r0);
+                            for (int bs = blk_start0; bs < blk_end0 && rc == 0; bs += blk_chunk) {
+                                const int bc = std::min(blk_chunk, blk_end0 - bs);
+                                const int jobs = nr * bc;
+                                if (use_v2_fast) {
+                                    if (!dispatch_v2_fast(jobs, (int) M, (int) K, (int) r0, bs, bc, src_x)) break;
+                                } else if (par_enc) {
+                                    if (type == GGML_TYPE_AIT3V2) {
+                                        if (R == 512) k_aitv2_enc_tb_warp<512, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT3V2_CENTRE, legacy_u2);
+                                        else          k_aitv2_enc_tb_warp<256, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT3V2_CENTRE, legacy_u2);
+                                    } else if (type == GGML_TYPE_AIT35V2) {
+                                        if (R == 512) k_aitv2_enc_tb_warp<512, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT35V2_CENTRE, legacy_u2);
+                                        else          k_aitv2_enc_tb_warp<256, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT35V2_CENTRE, legacy_u2);
+                                    } else {
+                                        if (R == 512) k_aitv2_enc_tb_warp<512, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT25V2_CENTRE, legacy_u2);
+                                        else          k_aitv2_enc_tb_warp<256, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT25V2_CENTRE, legacy_u2);
+                                    }
+                                } else {
+                                    if (type == GGML_TYPE_AIT3V2) {
+                                        if (R == 512) k_ait3v2_enc_tb<512><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
+                                        else          k_ait3v2_enc_tb<256><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
+                                    } else if (type == GGML_TYPE_AIT35V2) {
+                                        if (R == 512) k_ait35v2_enc_tb<512><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
+                                        else          k_ait35v2_enc_tb<256><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
+                                    } else {
+                                        if (R == 512) k_ait25v2_enc_tb<512><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
+                                        else          k_ait25v2_enc_tb<256><<<jobs, 256, 0, stream>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
+                                    }
+                                }
+                                if (!cu_ok(cudaGetLastError())) break;
+                                if (!par_enc && sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
+                            }
+                        }
+                        if (rc == 0 && !has_h_ldlq) {
+                            if (type == GGML_TYPE_AIT3V2)       k_ait3v2_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                            else if (type == GGML_TYPE_AIT35V2) k_ait35v2_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                            else                                k_ait25v2_refit_scales<<<(int) ((M + 127) / 128), 128, 0, stream>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
+                            cu_ok(cudaGetLastError());
+                        }
+                    } else { rc = -10; }
                 }
-                const auto align16 = [](size_t v) { return (v + 15u) & ~size_t(15u); };
-
-                auto launch_v2_fast_fn = [&](auto fn_ptr, int jobs, int G, int M_a, int K_a, int r0_a, int bs_a, int bc_a, const float * src_x, float centre_a) -> bool {
-                    if (G == 1) {
-                        uint32_t * z_u = nullptr; int * z_i = nullptr;
-                        fn_ptr<<<jobs, 512>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, z_u, z_u, z_u, z_i, M_a, K_a, r0_a, bs_a, bc_a, centre_a, legacy_u2);
-                        return cu_ok(cudaGetLastError());
-                    }
-                    int max_bps = 0;
-                    if (!coop_ok || cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_bps, fn_ptr, 512, 0) != cudaSuccess || max_bps * sms < G) {
-                        return false;
-                    }
-                    const int max_wave_jobs = std::max(1, (max_bps * sms) / G);
-                    const int wave_jobs = std::min(jobs, max_wave_jobs);
-                    const size_t o_bc = 0u;
-                    const size_t o_bg = align16(o_bc + (size_t) wave_jobs * sizeof(uint32_t));
-                    const size_t o_sm = align16(o_bg + (size_t) wave_jobs * sizeof(uint32_t));
-                    const size_t o_an = align16(o_sm + (size_t) wave_jobs * (size_t) G * sizeof(uint32_t));
-                    const size_t ws_b = align16(o_an + (size_t) wave_jobs * sizeof(int));
-                    if (!c.ensure_coop(ws_b)) return false;
-                    uint32_t * d_bc = reinterpret_cast<uint32_t *>(c.d_coop + o_bc);
-                    uint32_t * d_bg = reinterpret_cast<uint32_t *>(c.d_coop + o_bg);
-                    uint32_t * d_sm = reinterpret_cast<uint32_t *>(c.d_coop + o_sm);
-                    int      * d_an = reinterpret_cast<int      *>(c.d_coop + o_an);
-                    // Launch in waves along row/blk so every cooperative grid is 100% resident.
-                    const int nr_a = jobs / bc_a;
-                    const int w_rows = std::max(1, wave_jobs / bc_a);
-                    const int w_blks = (wave_jobs >= bc_a) ? bc_a : wave_jobs;
-                    for (int wr = 0; wr < nr_a; wr += w_rows) {
-                        const int nr_w = std::min(w_rows, nr_a - wr);
-                        for (int wb = 0; wb < bc_a; wb += w_blks) {
-                            const int bc_w = std::min(w_blks, bc_a - wb);
-                            const int nw_jobs = nr_w * bc_w;
-                            if (!cu_ok(cudaMemsetAsync(d_bc, 0, (size_t) nw_jobs * sizeof(uint32_t))) ||
-                                !cu_ok(cudaMemsetAsync(d_bg, 0, (size_t) nw_jobs * sizeof(uint32_t)))) {
-                                return false;
-                            }
-                            int r0_w = r0_a + wr;
-                            int bs_w = bs_a + wb;
-                            int bc_w_arg = bc_w;
-                            uint8_t * bt_w = c.d_bp + (size_t) (wr * bc_a + wb) * bp_per_job;
-                            half    * co_w = c.d_cost + (size_t) (wr * bc_a + wb) * (2u * S);
-                            // When wr/wb splits a multi-block chunk, pass exact contiguous bt/cost slice.
-                            if (bc_w != bc_a && nr_w > 1) {
-                                // Only reachable if jobs > max_wave_jobs; force single row per wave below.
-                                return false;
-                            }
-                            void * kargs[] = {
-                                (void *) &src_x, (void *) &d_cw, (void *) &d_sc, (void *) &d_w,
-                                (void *) &bt_w, (void *) &co_w, (void *) &d_bc, (void *) &d_bg,
-                                (void *) &d_sm, (void *) &d_an,
-                                (void *) &M_a, (void *) &K_a, (void *) &r0_w, (void *) &bs_w,
-                                (void *) &bc_w_arg, (void *) &centre_a, (void *) &legacy_u2
-                            };
-                            cudaError_t ce = cudaLaunchCooperativeKernel((void *) fn_ptr, dim3(nw_jobs * G), dim3(512), kargs, 0, 0);
-                            if (ce != cudaSuccess) {
-                                (void) cudaGetLastError();
-                                return false;
-                            }
-                            if (!cu_ok(cudaGetLastError())) return false;
-                        }
-                    }
-                    return true;
-                };
-
-                auto dispatch_v2_fast = [&](int jobs, int M_a, int K_a, int r0_a, int bs_a, int bc_a, const float * src_x) -> bool {
-                    int G = 1;
-                    if (coop_ok) {
-                        if (g_req == 16 || g_req == 8 || g_req == 4 || g_req == 1) G = g_req;
-                        else if (jobs * 2 <= sms) G = 8;
-                        else if (jobs < sms)      G = 4;
-                    }
-                    // Multi-block wave slicing safely supports G>1 when bc_a == 1 or wave_jobs >= bc_a.
-                    if (G > 1 && bc_a > 1 && jobs > (sms * 2) / G) G = 1;
-
-                    #define TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, P1_V) \
-                        do { \
-                            const float ctr_v = (type == GGML_TYPE_AIT3V2) ? AIT3V2_CENTRE : (type == GGML_TYPE_AIT35V2) ? AIT35V2_CENTRE : AIT25V2_CENTRE; \
-                            if (G == 16 && launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V, 16, 512>, jobs, 16, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v)) return true; \
-                            if (G >= 8  && launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V,  8, 512>, jobs,  8, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v)) return true; \
-                            if (G >= 4  && launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V,  4, 512>, jobs,  4, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v)) return true; \
-                            return launch_v2_fast_fn(k_aitv2_enc_tb_fast<RING_K_V, L_V, K_V, KM_V, META_V, P1_V, 1, 512>, jobs, 1, M_a, K_a, r0_a, bs_a, bc_a, src_x, ctr_v); \
-                        } while (0)
-
-                    #define TRY_V2_P1(RING_K_V, L_V, K_V, KM_V, META_V) \
-                        do { \
-                            if (p1_half >= 128) TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, 128); \
-                            else if (p1_half >= 64) TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, 64); \
-                            else TRY_V2_FAST(RING_K_V, L_V, K_V, KM_V, META_V, 32); \
-                        } while (0)
-
-                    if (type == GGML_TYPE_AIT3V2) {
-                        if (R == 512) TRY_V2_P1(512, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32);
-                        else          TRY_V2_P1(256, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32);
-                    } else if (type == GGML_TYPE_AIT35V2) {
-                        if (R == 512) TRY_V2_P1(512, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64);
-                        else          TRY_V2_P1(256, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64);
-                    } else {
-                        if (R == 512) TRY_V2_P1(512, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64);
-                        else          TRY_V2_P1(256, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64);
-                    }
-                    #undef TRY_V2_P1
-                    #undef TRY_V2_FAST
-                };
-
-                if (c.ensure_bp((size_t) alloc_jobs * bp_per_job) &&
-                    c.ensure_cost((size_t) alloc_jobs * cost_per_job)) {
-                    const float * src_x = d_Yfull ? d_Yfull : d_x;
-                    for (int64_t r0 = 0; r0 < M && rc == 0; r0 += row_chunk) {
-                        const int nr = (int) std::min<int64_t>(row_chunk, M - r0);
-                        for (int bs = blk_start0; bs < blk_end0 && rc == 0; bs += blk_chunk) {
-                            const int bc = std::min(blk_chunk, blk_end0 - bs);
-                            const int jobs = nr * bc;
-                            if (use_v2_fast) {
-                                if (!dispatch_v2_fast(jobs, (int) M, (int) K, (int) r0, bs, bc, src_x)) break;
-                            } else if (par_enc) {
-                                if (type == GGML_TYPE_AIT3V2) {
-                                    if (R == 512) k_aitv2_enc_tb_warp<512, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT3V2_CENTRE, legacy_u2);
-                                    else          k_aitv2_enc_tb_warp<256, AIT3V2_L_BITS, 6, AIT3V2_K_MULT, 32><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT3V2_CENTRE, legacy_u2);
-                                } else if (type == GGML_TYPE_AIT35V2) {
-                                    if (R == 512) k_aitv2_enc_tb_warp<512, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT35V2_CENTRE, legacy_u2);
-                                    else          k_aitv2_enc_tb_warp<256, AIT35V2_L_BITS, 7, AIT35V2_K_MULT, 64><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT35V2_CENTRE, legacy_u2);
-                                } else {
-                                    if (R == 512) k_aitv2_enc_tb_warp<512, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT25V2_CENTRE, legacy_u2);
-                                    else          k_aitv2_enc_tb_warp<256, AIT25V2_L_BITS, 5, AIT25V2_K_MULT, 64><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, AIT25V2_CENTRE, legacy_u2);
-                                }
-                            } else {
-                                if (type == GGML_TYPE_AIT3V2) {
-                                    if (R == 512) k_ait3v2_enc_tb<512><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
-                                    else          k_ait3v2_enc_tb<256><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
-                                } else if (type == GGML_TYPE_AIT35V2) {
-                                    if (R == 512) k_ait35v2_enc_tb<512><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
-                                    else          k_ait35v2_enc_tb<256><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
-                                } else {
-                                    if (R == 512) k_ait25v2_enc_tb<512><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
-                                    else          k_ait25v2_enc_tb<256><<<jobs, 256>>>(src_x, d_cw, d_sc, d_w, c.d_bp, c.d_cost, (int) M, (int) K, (int) r0, bs, bc, legacy_u2);
-                                }
-                            }
-                            if (!cu_ok(cudaGetLastError()) || (!par_enc && sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
-                        }
-                    }
-                    if (rc == 0 && !has_h_ldlq) {
-                        if (type == GGML_TYPE_AIT3V2)       k_ait3v2_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
-                        else if (type == GGML_TYPE_AIT35V2) k_ait35v2_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
-                        else                                k_ait25v2_refit_scales<<<(int) ((M + 127) / 128), 128>>>(d_x, d_cw, d_sc, d_w, (int) M, (int) K);
-                        cu_ok(cudaGetLastError());
-                    }
-                } else { rc = -10; }
             } else if (type == GGML_TYPE_AIT175V) {
                 const size_t n_steps = (size_t) (K / 4);
                 if (ait175v_use_exact_viterbi()) {
@@ -7102,18 +9266,28 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                     const size_t bp_per_row = n_steps * S;
                     const size_t dp_per_row = 2u * S * sizeof(float);
                     const size_t row_scratch = bp_per_row + dp_per_row;
-                    const size_t budget = aitvl_safe_vram_budget_bytes(2048ULL << 20);
+                    const size_t budget = scratch_budget(2048ULL << 20);
                     if (row_scratch > budget && budget > 0) {
                         rc = -20;
                     } else {
                         const int64_t max_r = (budget > 0 && row_scratch > 0) ? (int64_t) (budget / row_scratch) : 1;
-                        const int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(M, max_r));
-                        if (c.ensure_bp((size_t) chunk * bp_per_row) &&
-                            c.ensure_dp((size_t) chunk * dp_per_row)) {
+                        int64_t chunk = std::max<int64_t>(1, std::min<int64_t>(M, max_r));
+                        bool scr_ok = false;
+                        while (chunk >= 1) {
+                            if (c.ensure_scratch_2((size_t) chunk * bp_per_row, reinterpret_cast<void **>(&c.d_bp),
+                                                   (size_t) chunk * dp_per_row, reinterpret_cast<void **>(&c.d_dp))) {
+                                scr_ok = true;
+                                break;
+                            }
+                            if (chunk == 1) break;
+                            chunk = std::max<int64_t>(1, chunk / 2);
+                        }
+                        if (scr_ok) {
                             for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                                 const int nr = (int) std::min<int64_t>(chunk, M - r0);
-                                k_ait175v_enc_lin<<<nr, 256>>>(d_x, d_cw, d_sc, d_w, c.d_bp, c.d_dp, (int) M, (int) K, (int) r0);
-                                if (!cu_ok(cudaGetLastError()) || (sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                                k_ait175v_enc_lin<<<nr, 256, 0, stream>>>(d_x, d_cw, d_sc, d_w, c.d_bp, c.d_dp, (int) M, (int) K, (int) r0);
+                                if (!cu_ok(cudaGetLastError())) break;
+                                if (sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                             }
                         } else { rc = -10; }
                     }
@@ -7123,69 +9297,97 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                         const size_t bp_per_row = n_steps * (size_t) m_beam * sizeof(uint16_t);
                         const size_t sc_per_row = ait175v_wide_scratch_bytes(m_beam);
                         const size_t row_total  = bp_per_row + sc_per_row;
-                        const size_t budget = aitvl_safe_vram_budget_bytes(3072ULL << 20);
+                        const size_t budget = scratch_budget(3072ULL << 20);
                         const int64_t max_rows = (row_total > 0) ? (int64_t) (budget / row_total) : 16;
-                        const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
-                        if (c.ensure_bp_p((size_t) chunk * bp_per_row) &&
-                            c.ensure_bp((size_t) chunk * sc_per_row)) {
+                        int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                        bool scr_ok = false;
+                        while (chunk >= 16) {
+                            if (c.ensure_scratch_2((size_t) chunk * bp_per_row, reinterpret_cast<void **>(&c.d_bp_p),
+                                                   (size_t) chunk * sc_per_row, reinterpret_cast<void **>(&c.d_bp))) {
+                                scr_ok = true;
+                                break;
+                            }
+                            if (chunk == 16) break;
+                            chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                        }
+                        if (scr_ok) {
                             for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                                 const int nr = (int) std::min<int64_t>(chunk, M - r0);
                                 if (m_beam == 4096) {
-                                    k_ait175v_enc_beam_wide<4096, 14><<<nr, 256>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp, (int) M, (int) K, (int) r0);
+                                    k_ait175v_enc_beam_wide<4096, 14><<<nr, 256, 0, stream>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp, (int) M, (int) K, (int) r0);
                                 } else {
-                                    k_ait175v_enc_beam_wide<8192, 14><<<nr, 256>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp, (int) M, (int) K, (int) r0);
+                                    k_ait175v_enc_beam_wide<8192, 14><<<nr, 256, 0, stream>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp, (int) M, (int) K, (int) r0);
                                 }
-                                if (!cu_ok(cudaGetLastError()) || (sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                                if (!cu_ok(cudaGetLastError())) break;
+                                if (sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                             }
                         } else { rc = -10; }
                     } else {
                         const size_t smem = ait175v_beam_smem_bytes(m_beam);
                         const size_t bp_per_row = n_steps * (size_t) m_beam * 3u;
-                        const size_t budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                        const size_t budget = scratch_budget(SIZE_MAX);
                         const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (budget / bp_per_row) : 16;
-                        const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                        int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                         if (par_enc) {
                             if (m_beam == 1024) {
-                                cudaFuncSetAttribute(k_ait175v_enc_beam_fast<1024, 4, 12>,
-                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                                aitvl_ensure_func_max_smem_cached(cur_dev, k_ait175v_enc_beam_fast<1024, 4, 12>, (int) smem);
                             }
-                            if (c.ensure_bp_p((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint16_t)) &&
-                                c.ensure_bp_b((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint8_t))) {
+                            bool scr_ok = false;
+                            while (chunk >= 16) {
+                                if (c.ensure_scratch_2((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint16_t), reinterpret_cast<void **>(&c.d_bp_p),
+                                                       (size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint8_t),  reinterpret_cast<void **>(&c.d_bp_b))) {
+                                    scr_ok = true;
+                                    break;
+                                }
+                                if (chunk == 16) break;
+                                chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                            }
+                            if (scr_ok) {
                                 const int n_blk_175 = (int) (K / 256);
                                 for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                                     const int nr = (int) std::min<int64_t>(chunk, M - r0);
                                     uint8_t * d_ws = d_w + (size_t) (r0 / 16) * sb;
                                     if (m_beam == 256) {
-                                        k_ait175v_enc_beam_fast<256, 4, 12><<<nr, 256, smem>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K);
+                                        k_ait175v_enc_beam_fast<256, 4, 12><<<nr, 256, smem, stream>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K);
                                     } else if (m_beam == 1024) {
-                                        k_ait175v_enc_beam_fast<1024, 4, 12><<<nr, 256, smem>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K);
+                                        k_ait175v_enc_beam_fast<1024, 4, 12><<<nr, 256, smem, stream>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K);
                                     } else {
-                                        k_ait175v_enc_beam_fast<512, 4, 12><<<nr, 256, smem>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K);
+                                        k_ait175v_enc_beam_fast<512, 4, 12><<<nr, 256, smem, stream>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, c.d_bp_p, c.d_bp_b, nr, (int) K);
                                     }
                                     if (!cu_ok(cudaGetLastError())) break;
-                                    k_ait175v_fill_fw<<<nr * n_blk_175, 64>>>(d_x + (size_t) r0 * K, d_sc + r0, d_ws, nr, (int) K);
+                                    k_ait175v_fill_fw<<<nr * n_blk_175, 64, 0, stream>>>(d_x + (size_t) r0 * K, d_sc + r0, d_ws, nr, (int) K);
                                     if (!cu_ok(cudaGetLastError())) break;
-                                    k_ait175v_refit_scales<<<nr, 256>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, nr, (int) K);
-                                    if (!cu_ok(cudaGetLastError()) || (sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                                    k_ait175v_refit_scales<<<nr, 256, 0, stream>>>(d_x + (size_t) r0 * K, d_cw, d_sc + r0, d_ws, nr, (int) K);
+                                    if (!cu_ok(cudaGetLastError())) break;
+                                    if (sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                                 }
                             } else { rc = -10; }
                         } else {
                             if (m_beam == 1024) {
-                                cudaFuncSetAttribute(k_ait175v_enc_beam<1024, 4, 12>,
-                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                                aitvl_ensure_func_max_smem_cached(cur_dev, k_ait175v_enc_beam<1024, 4, 12>, (int) smem);
                             }
-                            if (c.ensure_bp_p((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint16_t)) &&
-                                c.ensure_bp_b((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint8_t))) {
+                            bool scr_ok = false;
+                            while (chunk >= 16) {
+                                if (c.ensure_scratch_2((size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint16_t), reinterpret_cast<void **>(&c.d_bp_p),
+                                                       (size_t) chunk * n_steps * (size_t) m_beam * sizeof(uint8_t),  reinterpret_cast<void **>(&c.d_bp_b))) {
+                                    scr_ok = true;
+                                    break;
+                                }
+                                if (chunk == 16) break;
+                                chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                            }
+                            if (scr_ok) {
                                 for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                                     const int nr = (int) std::min<int64_t>(chunk, M - r0);
                                     if (m_beam == 256) {
-                                        k_ait175v_enc_beam<256, 4, 12><<<nr, 256, smem>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
+                                        k_ait175v_enc_beam<256, 4, 12><<<nr, 256, smem, stream>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
                                     } else if (m_beam == 1024) {
-                                        k_ait175v_enc_beam<1024, 4, 12><<<nr, 256, smem>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
+                                        k_ait175v_enc_beam<1024, 4, 12><<<nr, 256, smem, stream>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
                                     } else {
-                                        k_ait175v_enc_beam<512, 4, 12><<<nr, 256, smem>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
+                                        k_ait175v_enc_beam<512, 4, 12><<<nr, 256, smem, stream>>>(d_x, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, (int) r0);
                                     }
-                                    if (!cu_ok(cudaGetLastError()) || (sync_per_chunk && !cu_ok(cudaDeviceSynchronize()))) break;
+                                    if (!cu_ok(cudaGetLastError())) break;
+                                    if (sync_per_chunk && !aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
                                 }
                             } else { rc = -10; }
                         }
@@ -7198,18 +9400,64 @@ static int aitvl_cuda_encode_tensor_ex_impl(
         if (!has_h_ldlq) {
             launch_init_encode(-1);
         } else {
-            // For linear streams or diag-only rings, run full initial Viterbi first.
             if (!is_ring_fmt || !has_full_U) {
                 if (!launch_init_encode(-1)) { goto done; }
-                // Sync refitted FP16 scales produced by linear-stream encoders back into d_sc.
                 if (!is_ring_fmt) {
-                    k_aitvl_read_slab_scales<<<(int) ((M * n_seg + 127) / 128), 128>>>(d_w, d_sc, fmt_id, (int) M, (int) K, n_seg);
+                    k_aitvl_read_slab_scales<<<(int) ((M * n_seg + 127) / 128), 128, 0, stream>>>(d_w, d_sc, fmt_id, (int) M, (int) K, n_seg);
                     cu_ok(cudaGetLastError());
                 }
             }
 
-            // Outer block-LDLQ loop (exact inter-block U_rot feedback + intra-block H_b trellis refinement).
-            if (par_enc && !has_full_U && n_blk_h > 1) {
+            const bool use_ait2v_intra_ldlq = (type == GGML_TYPE_AIT2V && has_h_ldlq && aitvl_shifted_beam_enabled() &&
+                                               aitvl_intra_ldlq_enabled() && d_U_blk != nullptr && d_D_blk != nullptr);
+            auto launch_ait2v_shifted_blk = [&](int blk) -> bool {
+                const float * d_H = h_blk_ptr(blk);
+                constexpr int M_BEAM = 256, T_PER_P = 4, ITERS_THR = 12;
+                constexpr int NC = M_BEAM * T_PER_P;
+                const size_t bp_per_row = 64u * M_BEAM * (use_ait2v_intra_ldlq ? 7u : 3u);
+                const size_t vram_budget = scratch_budget(SIZE_MAX);
+                const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
+                int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                bool scr_ok = false;
+                while (chunk >= 16) {
+                    if (c.ensure_scratch_3((size_t) chunk * 64u * M_BEAM * sizeof(uint16_t), reinterpret_cast<void **>(&c.d_bp_p),
+                                           (size_t) chunk * 64u * M_BEAM * sizeof(uint8_t),  reinterpret_cast<void **>(&c.d_bp_b),
+                                           use_ait2v_intra_ldlq ? ((size_t) chunk * 64u * M_BEAM * sizeof(uint32_t)) : 0u,
+                                           reinterpret_cast<void **>(&c.d_bp_q))) {
+                        scr_ok = true;
+                        break;
+                    }
+                    if (chunk == 16) break;
+                    chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                }
+                if (!scr_ok) {
+                    rc = -10;
+                    return false;
+                }
+                if (use_ait2v_intra_ldlq) {
+                    const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 4 + 2 + 1);
+                    const float * d_Ub = d_U_blk + (size_t) blk * h_blk_floats;
+                    const float * d_Db = d_D_blk + (size_t) blk * (size_t) B_blk;
+                    for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
+                        const int nr = (int) std::min<int64_t>(chunk, M - r0);
+                        k_ait2v_enc_blk_shifted_ldlq<M_BEAM, T_PER_P, ITERS_THR><<<nr, 256, smem, stream>>>(
+                            d_yblk, d_H, d_Ub, d_Db, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, c.d_bp_q,
+                            (int) M, (int) K, blk, (int) r0);
+                        if (!cu_ok(cudaGetLastError())) return false;
+                    }
+                } else {
+                    const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
+                    for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
+                        const int nr = (int) std::min<int64_t>(chunk, M - r0);
+                        k_ait2v_enc_blk_shifted<M_BEAM, T_PER_P, ITERS_THR><<<nr, 256, smem, stream>>>(
+                            d_yblk, d_H, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, blk, (int) r0);
+                        if (!cu_ok(cudaGetLastError())) return false;
+                    }
+                }
+                return rc == 0;
+            };
+
+            if (par_enc && !has_full_U && !use_ait2v_intra_ldlq && n_blk_h > 1) {
                 launch_h_refine_all(d_x, /*n_sweeps=*/6);
             } else {
                 for (int blk = 0; blk < n_blk_h && rc == 0; ++blk) {
@@ -7217,7 +9465,7 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                     if (has_full_U && blk > 0) {
                         bool gemm_ok = false;
                         if (par_enc && c.ensure_cublas()) {
-                            k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_x, d_yblk, (int) M, (int) K, k0, B_blk);
+                            k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_x, d_yblk, (int) M, (int) K, k0, B_blk);
                             const float alpha = 1.0f, beta = 1.0f;
                             cublasStatus_t st = cublasSgemm(
                                 c.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -7229,64 +9477,54 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                         if (!gemm_ok) {
                             const dim3 fb_g((unsigned) ((B_blk + 15) / 16), (unsigned) ((M + 15) / 16));
                             const dim3 fb_b(16, 16);
-                            k_aitvl_col_feedback<<<fb_g, fb_b>>>(d_x, d_E, d_U, d_yblk, (int) M, (int) K, k0, B_blk);
+                            k_aitvl_col_feedback<<<fb_g, fb_b, 0, stream>>>(d_x, d_E, d_U, d_yblk, (int) M, (int) K, k0, B_blk);
                             if (!cu_ok(cudaGetLastError())) break;
                         }
-                        k_aitvl_copy_blk_to_mat<<<(unsigned) ((mb + 255) / 256), 256>>>(d_yblk, d_Yfull, (int) M, (int) K, k0, B_blk);
+                        k_aitvl_copy_blk_to_mat<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_yblk, d_Yfull, (int) M, (int) K, k0, B_blk);
                         if (!cu_ok(cudaGetLastError())) break;
                     } else {
-                        k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_x, d_yblk, (int) M, (int) K, k0, B_blk);
+                        k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_x, d_yblk, (int) M, (int) K, k0, B_blk);
                         if (!cu_ok(cudaGetLastError())) break;
                     }
 
-                    // For rings with full U_rot, encode ring blk directly on LDLQ-shifted Y_b!
-                    // For linear streams (AIT2V / AIT1.75V) with full U_rot and blk > 0, re-encode block
-                    // on LDLQ-shifted Y_b with locked left boundary and monotonic H_b acceptance check.
                     if (is_ring_fmt && has_full_U) {
                         if (!launch_init_encode(blk)) break;
-                    } else if (!is_ring_fmt && has_full_U && blk > 0 && aitvl_shifted_beam_enabled()) {
-                        const float * d_H = h_blk_ptr(blk);
+                    } else if (!is_ring_fmt && (use_ait2v_intra_ldlq || (has_full_U && blk > 0 && aitvl_shifted_beam_enabled()))) {
                         if (type == GGML_TYPE_AIT2V) {
-                            constexpr int M_BEAM = 256, T_PER_P = 4, ITERS_THR = 12;
-                            constexpr int NC = M_BEAM * T_PER_P;
-                            const size_t smem = (size_t) M_BEAM * (2 * 4 + 2 * 4) + (size_t) NC * (4 + 4 + 2 + 1);
-                            const size_t bp_per_row = 64u * M_BEAM * 3u;
-                            const size_t vram_budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
-                            const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
-                            const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
-                            if (c.ensure_bp_p((size_t) chunk * 64u * M_BEAM * sizeof(uint16_t)) &&
-                                c.ensure_bp_b((size_t) chunk * 64u * M_BEAM * sizeof(uint8_t))) {
-                                for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
-                                    const int nr = (int) std::min<int64_t>(chunk, M - r0);
-                                    k_ait2v_enc_blk_shifted<M_BEAM, T_PER_P, ITERS_THR><<<nr, 256, smem>>>(
-                                        d_yblk, d_H, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, blk, (int) r0);
-                                    if (!cu_ok(cudaGetLastError())) break;
-                                }
-                            } else { rc = -10; }
+                            if (!launch_ait2v_shifted_blk(blk)) break;
                         } else if (type == GGML_TYPE_AIT175V && !ait175v_use_exact_viterbi()) {
+                            const float * d_H = h_blk_ptr(blk);
                             const int m_req = ait175v_resolve_beam_width();
                             const int m_beam = (m_req >= 1024) ? 1024 : (m_req <= 256 ? 256 : 512);
                             const size_t smem = ait175v_beam_smem_bytes(m_beam);
                             const size_t bp_per_row = 64u * (size_t) m_beam * 3u;
-                            const size_t vram_budget = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                            const size_t vram_budget = scratch_budget(SIZE_MAX);
                             const int64_t max_rows = (bp_per_row > 0) ? (int64_t) (vram_budget / bp_per_row) : 16;
-                            const int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
+                            int64_t chunk = std::max<int64_t>(16, std::min<int64_t>(M, max_rows & ~15LL));
                             if (m_beam == 1024) {
-                                cudaFuncSetAttribute(k_ait175v_enc_blk_shifted<1024, 4, 12>,
-                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                                aitvl_ensure_func_max_smem_cached(cur_dev, k_ait175v_enc_blk_shifted<1024, 4, 12>, (int) smem);
                             }
-                            if (c.ensure_bp_p((size_t) chunk * 64u * (size_t) m_beam * sizeof(uint16_t)) &&
-                                c.ensure_bp_b((size_t) chunk * 64u * (size_t) m_beam * sizeof(uint8_t))) {
+                            bool scr_ok = false;
+                            while (chunk >= 16) {
+                                if (c.ensure_scratch_2((size_t) chunk * 64u * (size_t) m_beam * sizeof(uint16_t), reinterpret_cast<void **>(&c.d_bp_p),
+                                                       (size_t) chunk * 64u * (size_t) m_beam * sizeof(uint8_t),  reinterpret_cast<void **>(&c.d_bp_b))) {
+                                    scr_ok = true;
+                                    break;
+                                }
+                                if (chunk == 16) break;
+                                chunk = std::max<int64_t>(16, (chunk / 2) & ~15LL);
+                            }
+                            if (scr_ok) {
                                 for (int64_t r0 = 0; r0 < M && rc == 0; r0 += chunk) {
                                     const int nr = (int) std::min<int64_t>(chunk, M - r0);
                                     if (m_beam == 256) {
-                                        k_ait175v_enc_blk_shifted<256, 4, 12><<<nr, 256, smem>>>(
+                                        k_ait175v_enc_blk_shifted<256, 4, 12><<<nr, 256, smem, stream>>>(
                                             d_yblk, d_H, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, blk, (int) r0);
                                     } else if (m_beam == 1024) {
-                                        k_ait175v_enc_blk_shifted<1024, 4, 12><<<nr, 256, smem>>>(
+                                        k_ait175v_enc_blk_shifted<1024, 4, 12><<<nr, 256, smem, stream>>>(
                                             d_yblk, d_H, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, blk, (int) r0);
                                     } else {
-                                        k_ait175v_enc_blk_shifted<512, 4, 12><<<nr, 256, smem>>>(
+                                        k_ait175v_enc_blk_shifted<512, 4, 12><<<nr, 256, smem, stream>>>(
                                             d_yblk, d_H, d_cw, d_sc, d_w, c.d_bp_p, c.d_bp_b, (int) M, (int) K, blk, (int) r0);
                                     }
                                     if (!cu_ok(cudaGetLastError())) break;
@@ -7300,30 +9538,29 @@ static int aitvl_cuda_encode_tensor_ex_impl(
 
                     if (has_full_U && blk + 1 < n_blk_h) {
                         if (!launch_dec_blk(blk, /*scaled=*/true)) break;
-                        k_aitvl_store_err_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_x, d_blk_buf, d_E, (int) M, (int) K, k0, B_blk);
+                        k_aitvl_store_err_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_x, d_blk_buf, d_E, (int) M, (int) K, k0, B_blk);
                         if (!cu_ok(cudaGetLastError())) break;
                     }
                 }
             }
 
-            // Two rounds of exact H_b-weighted scale refit + consistent sequential polish sweep.
             for (int pr = 0; pr < 2 && rc == 0; ++pr) {
-                if (!cu_ok(cudaMemsetAsync(d_num, 0, n_sc_elems * sizeof(double))) ||
-                    !cu_ok(cudaMemsetAsync(d_den, 0, n_sc_elems * sizeof(double)))) break;
+                if (!cu_ok(cudaMemsetAsync(d_num, 0, n_sc_elems * sizeof(double), stream)) ||
+                    !cu_ok(cudaMemsetAsync(d_den, 0, n_sc_elems * sizeof(double), stream))) break;
                 for (int blk = 0; blk < n_blk_h && rc == 0; ++blk) {
                     const int k0 = blk * B_blk;
                     const int seg = (type == GGML_TYPE_AIT25V) ? (k0 / AIT25V_K_SEG) : 0;
                     if (!launch_dec_blk(blk, /*scaled=*/false)) break;
-                    k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_Yfull, d_yblk, (int) M, (int) K, k0, B_blk);
+                    k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_Yfull, d_yblk, (int) M, (int) K, k0, B_blk);
                     if (!cu_ok(cudaGetLastError())) break;
-                    k_aitvl_h_scale_acc<<<(int) M, 256>>>(d_blk_buf, d_yblk, h_blk_ptr(blk), d_num, d_den, (int) M, B_blk, seg, n_seg);
+                    k_aitvl_h_scale_acc<<<(int) M, 256, 0, stream>>>(d_blk_buf, d_yblk, h_blk_ptr(blk), d_num, d_den, (int) M, B_blk, seg, n_seg);
                     if (!cu_ok(cudaGetLastError())) break;
                 }
                 if (rc != 0) break;
-                k_aitvl_write_h_scales<<<(int) ((M * n_seg + 127) / 128), 128>>>(d_num, d_den, d_sc_fb, d_sc, d_w, fmt_id, (int) M, (int) K, n_seg);
+                k_aitvl_write_h_scales<<<(int) ((M * n_seg + 127) / 128), 128, 0, stream>>>(d_num, d_den, d_sc_fb, d_sc, d_w, fmt_id, (int) M, (int) K, n_seg);
                 if (!cu_ok(cudaGetLastError())) break;
                 if (pr == 0) {
-                    if (par_enc && !has_full_U && n_blk_h > 1) {
+                    if (par_enc && !has_full_U && !use_ait2v_intra_ldlq && n_blk_h > 1) {
                         launch_h_refine_all(d_Yfull, /*n_sweeps=*/4);
                     } else {
                         for (int blk = 0; blk < n_blk_h && rc == 0; ++blk) {
@@ -7331,7 +9568,7 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                             if (has_full_U && blk > 0) {
                                 bool gemm_ok = false;
                                 if (par_enc && c.ensure_cublas()) {
-                                    k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_x, d_yblk, (int) M, (int) K, k0, B_blk);
+                                    k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_x, d_yblk, (int) M, (int) K, k0, B_blk);
                                     const float alpha = 1.0f, beta = 1.0f;
                                     cublasStatus_t st = cublasSgemm(
                                         c.cublas, CUBLAS_OP_N, CUBLAS_OP_N,
@@ -7343,19 +9580,22 @@ static int aitvl_cuda_encode_tensor_ex_impl(
                                 if (!gemm_ok) {
                                     const dim3 fb_g((unsigned) ((B_blk + 15) / 16), (unsigned) ((M + 15) / 16));
                                     const dim3 fb_b(16, 16);
-                                    k_aitvl_col_feedback<<<fb_g, fb_b>>>(d_x, d_E, d_U, d_yblk, (int) M, (int) K, k0, B_blk);
+                                    k_aitvl_col_feedback<<<fb_g, fb_b, 0, stream>>>(d_x, d_E, d_U, d_yblk, (int) M, (int) K, k0, B_blk);
                                     if (!cu_ok(cudaGetLastError())) break;
                                 }
-                                k_aitvl_copy_blk_to_mat<<<(unsigned) ((mb + 255) / 256), 256>>>(d_yblk, d_Yfull, (int) M, (int) K, k0, B_blk);
+                                k_aitvl_copy_blk_to_mat<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_yblk, d_Yfull, (int) M, (int) K, k0, B_blk);
                                 if (!cu_ok(cudaGetLastError())) break;
                             } else {
-                                k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_Yfull, d_yblk, (int) M, (int) K, k0, B_blk);
+                                k_aitvl_copy_mat_to_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_Yfull, d_yblk, (int) M, (int) K, k0, B_blk);
                                 if (!cu_ok(cudaGetLastError())) break;
+                            }
+                            if (use_ait2v_intra_ldlq) {
+                                if (!launch_ait2v_shifted_blk(blk)) break;
                             }
                             if (!launch_h_refine(blk, d_yblk, /*n_sweeps=*/4)) break;
                             if (has_full_U && blk + 1 < n_blk_h) {
                                 if (!launch_dec_blk(blk, /*scaled=*/true)) break;
-                                k_aitvl_store_err_blk<<<(unsigned) ((mb + 255) / 256), 256>>>(d_x, d_blk_buf, d_E, (int) M, (int) K, k0, B_blk);
+                                k_aitvl_store_err_blk<<<(unsigned) ((mb + 255) / 256), 256, 0, stream>>>(d_x, d_blk_buf, d_E, (int) M, (int) K, k0, B_blk);
                                 if (!cu_ok(cudaGetLastError())) break;
                             }
                         }
@@ -7366,16 +9606,50 @@ static int aitvl_cuda_encode_tensor_ex_impl(
     }
 
     if (rc == 0 && !d_dst_out) {
-        cu_ok(cudaMemcpy(dst_host, d_w, dst_nbytes, cudaMemcpyDeviceToHost));
+        need_final_sync = true;
+        cu_ok(cudaMemcpyAsync(dst_host, d_w, dst_nbytes, cudaMemcpyDeviceToHost, stream));
     }
 
 done:
     if (want_timing && c.ev0 && c.ev1) {
-        cudaEventRecord(c.ev1);
-        cudaEventSynchronize(c.ev1);
-        cudaEventElapsedTime(elapsed_ms, c.ev0, c.ev1);
+        cudaError_t er = cudaEventRecord(c.ev1, stream);
+        cudaError_t es = (er == cudaSuccess) ? cudaEventSynchronize(c.ev1) : er;
+        c.stats.sync_count++;
+        if (es != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (rc == 0) rc = (es == cudaErrorMemoryAllocation) ? -10 : -11;
+        } else {
+            cudaEventElapsedTime(elapsed_ms, c.ev0, c.ev1);
+        }
+    } else if (need_final_sync) {
+        if (!aitvl_sync_stream(stream, legacy_sync, &c.stats) && rc == 0) rc = -11;
     }
     return rc;
+}
+
+int aitvl_cuda_encode_tensor_ex_ctx(
+        AitvlEncCtx * ctx,
+        ggml_type type,
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms) {
+    if (!aitvl_enc_ctx_enabled()) {
+        AitvlEncCache legacy_cache;
+        legacy_cache.legacy_mode = true;
+        cudaGetDevice(&legacy_cache.dev);
+        return aitvl_cuda_encode_tensor_ex_impl(type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, legacy_cache);
+    }
+    AitvlEncCtx * use = ctx ? ctx : aitvl_get_tls_ctx();
+    if (!use) {
+        AitvlEncCache legacy_cache;
+        legacy_cache.legacy_mode = true;
+        cudaGetDevice(&legacy_cache.dev);
+        return aitvl_cuda_encode_tensor_ex_impl(type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, legacy_cache);
+    }
+    return aitvl_cuda_encode_tensor_ex_impl(type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, use->cache);
 }
 
 int aitvl_cuda_encode_tensor_ex(
@@ -7386,10 +9660,11 @@ int aitvl_cuda_encode_tensor_ex(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
-    return aitvl_cuda_encode_tensor_ex_impl(type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, nullptr);
+    return aitvl_cuda_encode_tensor_ex_ctx(nullptr, type, W_host, M, K, plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
 }
 
-int aitvl_cuda_encode_twosided(
+static int aitvl_cuda_encode_twosided_impl(
+        AitvlEncCache & c,
         ggml_type type,
         const float * W_host, int64_t M, int64_t K,
         const ai4_v3_hess_plan * col_plan,
@@ -7398,8 +9673,19 @@ int aitvl_cuda_encode_twosided(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms) {
-    if (!row_plan || row_plan->U_O.empty() || row_plan->M != M) {
-        return aitvl_cuda_encode_tensor_ex(type, W_host, M, K, col_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    if (opts.sink_cap > 0.0f && !ai4_v3_format_supports_sink(type)) {
+        fprintf(stderr, "[aitvl-cuda] ERROR: dead-column error sink requested (sink_cap=%g) on unsupported format %s\n",
+                (double) opts.sink_cap, ggml_type_name(type));
+        return -2;
+    }
+    if (!row_plan) {
+        return aitvl_cuda_encode_tensor_ex_impl(type, W_host, M, K, col_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms, c);
+    }
+    if (M <= 0 || row_plan->M != M || row_plan->U_O.size() < (size_t) M * (size_t) M) {
+        fprintf(stderr, "[aitvl-cuda] ERROR: malformed non-null row_plan (plan->M=%lld expected=%lld U_O.size()=%zu need=%zu)\n",
+                (long long) row_plan->M, (long long) M, row_plan->U_O.size(),
+                (M > 0) ? (size_t) M * (size_t) M : (size_t) 0);
+        return 3;
     }
     const size_t sb = ggml_aitvl_slab_nbytes(type, K);
     if (!W_host || !dst_host || sb == 0 || M <= 0 || (M % AITVL_SLAB_ROWS) != 0) return 1;
@@ -7416,6 +9702,15 @@ int aitvl_cuda_encode_twosided(
                      : (type == GGML_TYPE_AIT25V2) ? 7 : -1;
     if (fmt_id < 0) return -1;
 
+    int cur_dev = 0;
+    {
+        const cudaError_t de = cudaGetDevice(&cur_dev);
+        if (de != cudaSuccess) return (de == cudaErrorMemoryAllocation) ? -10 : -11;
+    }
+    if (!c.legacy_mode && cur_dev != c.dev) return -30;
+    const cudaStream_t stream = c.stream;
+    const bool legacy_sync = c.legacy_mode;
+
     const int64_t plan_br = std::max<int64_t>(AITVL_SLAB_ROWS, (row_plan->br / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS);
     int64_t max_br = plan_br;
     if (const char * eb = std::getenv("AMP_AITVL_MAX_BR")) {
@@ -7428,10 +9723,54 @@ int aitvl_cuda_encode_twosided(
     const bool allow_href = (std::getenv("AMP_AITVL_NO_HREFINE") == nullptr || std::atoi(std::getenv("AMP_AITVL_NO_HREFINE")) == 0);
     const bool has_h = allow_href && opts.use_ldlq && col_plan != nullptr && !col_plan->S_ch.empty();
     const int B_blk = (type == GGML_TYPE_AIT175V || type == GGML_TYPE_AIT2V) ? 256 : ggml_aitvl_ring_k(K);
+    const int n_blk_h = (int) (K / B_blk);
     const int n_seg = (type == GGML_TYPE_AIT25V) ? ggml_ait25v_n_seg(K) : 1;
-    const size_t fixed_cache_b = (col_plan ? (size_t) K * sizeof(float) : 0u)
-                               + (has_h ? (size_t) (K / B_blk) * (size_t) B_blk * (size_t) B_blk * sizeof(float) : 0u)
-                               + ((has_h && !col_plan->is_diag_only && (int64_t) col_plan->U_rot.size() == K * K) ? (size_t) K * (size_t) K * sizeof(float) : 0u);
+    const bool want_ait2v_intra_ldlq = (type == GGML_TYPE_AIT2V && aitvl_shifted_beam_enabled() && aitvl_intra_ldlq_enabled());
+
+    // Resolve content-hashed read-only col_plan and row_plan once for the entire twosided call.
+    AitvlActiveLaneGuard ts_lane_guard(cur_dev);
+    const size_t est_col_plan_b = (col_plan ? (size_t) K * sizeof(float) : 0u)
+        + (has_h ? (size_t) n_blk_h * (size_t) B_blk * (size_t) B_blk * sizeof(float) : 0u)
+        + ((has_h && !col_plan->is_diag_only && (int64_t) col_plan->U_rot.size() == K * K && n_blk_h > 1)
+           ? (size_t) K * (size_t) K * sizeof(float) : 0u);
+    const size_t est_row_plan_b = (size_t) M * (size_t) M * sizeof(float);
+
+    std::shared_ptr<const CachedColPlan> col_entry;
+    std::shared_ptr<const CachedRowPlan> row_entry;
+    if (!c.legacy_mode) {
+        const AitvlColPlanKey ckey = aitvl_make_col_plan_key(cur_dev, K, B_blk, n_blk_h, col_plan, allow_href, opts.use_ldlq, want_ait2v_intra_ldlq);
+        bool c_hit = false;
+        std::shared_ptr<CachedColPlan> ctmp;
+        int crc = aitvl_plan_get_or_build(g_col_plan_cache, cur_dev, ckey, est_col_plan_b, c_hit, ctmp, [&](std::shared_ptr<CachedColPlan> & built) {
+            return aitvl_build_cached_col_plan(cur_dev, stream, legacy_sync, type, K, B_blk, n_blk_h, col_plan, allow_href, opts.use_ldlq, want_ait2v_intra_ldlq, built);
+        });
+        if (crc != 0) return crc;
+        if (c_hit) c.stats.plan_cache_hits++;
+        else       c.stats.plan_cache_misses++;
+        col_entry = std::move(ctmp);
+
+        const AitvlRowPlanKey rkey = aitvl_make_row_plan_key(cur_dev, M, row_plan);
+        bool r_hit = false;
+        std::shared_ptr<CachedRowPlan> rtmp;
+        int rrc = aitvl_plan_get_or_build(g_row_plan_cache, cur_dev, rkey, est_row_plan_b, r_hit, rtmp, [&](std::shared_ptr<CachedRowPlan> & built) {
+            return aitvl_build_cached_row_plan(cur_dev, stream, legacy_sync, M, row_plan, built);
+        });
+        if (rrc != 0) return rrc;
+        if (r_hit) c.stats.uo_cache_hits++;
+        else       c.stats.uo_cache_misses++;
+        row_entry = std::move(rtmp);
+    } else {
+        std::shared_ptr<CachedColPlan> ctmp;
+        int crc = aitvl_build_cached_col_plan(cur_dev, stream, legacy_sync, type, K, B_blk, n_blk_h, col_plan, allow_href, opts.use_ldlq, want_ait2v_intra_ldlq, ctmp);
+        if (crc != 0) return crc;
+        col_entry = std::move(ctmp);
+        std::shared_ptr<CachedRowPlan> rtmp;
+        int rrc = aitvl_build_cached_row_plan(cur_dev, stream, legacy_sync, M, row_plan, rtmp);
+        if (rrc != 0) return rrc;
+        row_entry = std::move(rtmp);
+    }
+
+    const size_t fixed_cache_b = col_entry->dev_bytes + row_entry->dev_bytes;
     const bool is_v2_fmt = (type == GGML_TYPE_AIT3V2 || type == GGML_TYPE_AIT35V2 || type == GGML_TYPE_AIT25V2);
     const size_t v2_min_scratch_b = is_v2_fmt
         ? ((size_t) (B_blk / 2) * 32768u + 2u * 32768u * sizeof(half))
@@ -7442,22 +9781,18 @@ int aitvl_cuda_encode_twosided(
                                  + (size_t) K * sizeof(float)
                                  + aitvl_bp_bytes_per_row(type, K);
     const size_t mat_bytes = (size_t) M * (size_t) K * sizeof(float);
-    const size_t uo_bytes = (size_t) M * (size_t) M * sizeof(float);
     const size_t pis_bytes = pis_host ? (size_t) K * sizeof(float) : 0u;
     const size_t min_qe_bytes = 2u * (size_t) AITVL_SLAB_ROWS * (size_t) K * sizeof(float);
-    const size_t min_enc_bytes = fixed_cache_b + v2_min_scratch_b + (size_t) AITVL_SLAB_ROWS * per_row_cache_b;
+    const size_t min_enc_bytes = v2_min_scratch_b + (size_t) AITVL_SLAB_ROWS * per_row_cache_b;
+    const size_t owned_ts_b = c.s_ts_W_s.cap + c.s_ts_X.cap + c.s_ts_Q.cap + c.s_ts_E.cap + c.s_ts_dst.cap + c.s_ts_pis.cap + c.s_scratch.cap;
 
     const bool force_host_fallback = (std::getenv("AMP_AITVL_TWOSIDED_HOST_FALLBACK") != nullptr &&
                                       std::atoi(std::getenv("AMP_AITVL_TWOSIDED_HOST_FALLBACK")) != 0);
 
-    // ---------------------------------------------------------------------------------------------
-    // GPU-resident br-loop (default ON when VRAM allows; AMP_AITVL_TWOSIDED_HOST_FALLBACK=1 disables)
-    // Keeps d_W_s, d_X, d_Uo, d_dst, d_Q, and d_E on GPU with zero per-step H2D/D2H round-trips.
-    // ---------------------------------------------------------------------------------------------
     if (!force_host_fallback) {
-        const size_t avail_pre = aitvl_safe_vram_budget_bytes(SIZE_MAX);
-        const size_t min_gpu_need = 2u * mat_bytes + uo_bytes + dst_nbytes + pis_bytes + min_qe_bytes + min_enc_bytes;
-        bool try_gpu = (avail_pre >= min_gpu_need);
+        const size_t avail_pre = c.vram_budget_with_reusable(SIZE_MAX, owned_ts_b);
+        const size_t min_gpu_need = 2u * mat_bytes + dst_nbytes + pis_bytes + min_qe_bytes + min_enc_bytes;
+        const bool try_gpu = (avail_pre >= min_gpu_need);
         if (!try_gpu && std::getenv("AMP_AITVL_DEBUG")) {
             fprintf(stderr, "[aitvl] twosided %s %lldx%lld: GPU-resident VRAM fallback (avail=%.1f MiB < need=%.1f MiB)\n",
                     ggml_type_name(type), (long long) M, (long long) K,
@@ -7465,86 +9800,90 @@ int aitvl_cuda_encode_twosided(
         }
 
         if (try_gpu) {
-            float * d_W_s = nullptr, * d_X = nullptr, * d_Uo = nullptr, * d_Q = nullptr, * d_E = nullptr, * d_pis = nullptr;
-            uint8_t * d_dst = nullptr;
-            bool alloc_ok = (cudaMalloc(&d_W_s, mat_bytes) == cudaSuccess &&
-                             cudaMalloc(&d_X, mat_bytes) == cudaSuccess &&
-                             cudaMalloc(&d_Uo, uo_bytes) == cudaSuccess &&
-                             cudaMalloc(&d_dst, dst_nbytes) == cudaSuccess &&
-                             (!pis_host || cudaMalloc(&d_pis, pis_bytes) == cudaSuccess));
+            bool alloc_ok = c.ensure_slot(c.s_ts_W_s, mat_bytes, true, true) &&
+                            c.ensure_slot(c.s_ts_X, mat_bytes, true, true) &&
+                            c.ensure_slot(c.s_ts_dst, dst_nbytes, true, true) &&
+                            (!pis_host || c.ensure_slot(c.s_ts_pis, pis_bytes, true, true));
             int64_t br = AITVL_SLAB_ROWS;
             if (alloc_ok) {
-                const size_t avail_b = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+                const size_t avail_b = c.vram_budget_with_reusable(SIZE_MAX, c.s_ts_Q.cap + c.s_ts_E.cap + c.s_scratch.cap);
                 const size_t per_row_tot_b = per_row_cache_b + 2u * (size_t) K * sizeof(float);
-                const size_t reserve_fixed = fixed_cache_b + (is_v2_fmt ? (avail_b / 3u) : 0u);
+                const size_t reserve_fixed = is_v2_fmt ? (avail_b / 3u) : 0u;
                 if (avail_b > reserve_fixed && per_row_tot_b > 0) {
                     const int64_t fit_rows = (int64_t) ((avail_b - reserve_fixed) / per_row_tot_b);
                     br = std::max<int64_t>(AITVL_SLAB_ROWS, std::min<int64_t>(max_br, (fit_rows / AITVL_SLAB_ROWS) * AITVL_SLAB_ROWS));
                 }
                 const size_t qe_bytes = (size_t) br * (size_t) K * sizeof(float);
-                if (cudaMalloc(&d_Q, qe_bytes) != cudaSuccess || cudaMalloc(&d_E, qe_bytes) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    cudaFree(d_Q); d_Q = nullptr;
-                    cudaFree(d_E); d_E = nullptr;
+                if (!c.ensure_slot(c.s_ts_Q, qe_bytes, true, true) || !c.ensure_slot(c.s_ts_E, qe_bytes, true, true)) {
                     br = AITVL_SLAB_ROWS;
-                    if (cudaMalloc(&d_Q, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess ||
-                        cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess) {
-                        (void) cudaGetLastError();
+                    const size_t min_qe = (size_t) br * (size_t) K * sizeof(float);
+                    if (!c.ensure_slot(c.s_ts_Q, min_qe, true, true) || !c.ensure_slot(c.s_ts_E, min_qe, true, true)) {
                         alloc_ok = false;
                     }
                 }
             }
             if (!alloc_ok) {
-                (void) cudaGetLastError();
-                cudaFree(d_W_s); cudaFree(d_X); cudaFree(d_Uo); cudaFree(d_dst); cudaFree(d_Q); cudaFree(d_E); cudaFree(d_pis);
+                (void) aitvl_sync_stream(stream, legacy_sync, &c.stats);
+                {
+                    std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+                    c.free_ts_gpu_only_slots();
+                }
                 if (std::getenv("AMP_AITVL_DEBUG")) {
-                    fprintf(stderr, "[aitvl] twosided %s %lldx%lld: GPU-resident cudaMalloc failed, falling back to host loop\n",
+                    fprintf(stderr, "[aitvl] twosided %s %lldx%lld: GPU-resident alloc failed, falling back to host loop\n",
                             ggml_type_name(type), (long long) M, (long long) K);
                 }
             } else {
+                float * d_W_s = reinterpret_cast<float *>(c.s_ts_W_s.ptr);
+                float * d_X   = reinterpret_cast<float *>(c.s_ts_X.ptr);
+                float * d_Q   = reinterpret_cast<float *>(c.s_ts_Q.ptr);
+                float * d_E   = reinterpret_cast<float *>(c.s_ts_E.ptr);
+                float * d_pis = pis_host ? reinterpret_cast<float *>(c.s_ts_pis.ptr) : nullptr;
+                uint8_t * d_dst = reinterpret_cast<uint8_t *>(c.s_ts_dst.ptr);
+                const float * d_Uo = row_entry->d_Uo;
+
                 if (std::getenv("AMP_AITVL_DEBUG")) {
                     fprintf(stderr, "[aitvl] twosided %s %lldx%lld: GPU-resident path max_br=%lld -> br=%lld\n",
                             ggml_type_name(type), (long long) M, (long long) K, (long long) max_br, (long long) br);
                 }
                 int rc = 0;
-                cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+                auto ts_cu_ok = [&](cudaError_t e) {
+                    if (e != cudaSuccess) {
+                        rc = (e == cudaErrorMemoryAllocation) ? 10 : -11;
+                        return false;
+                    }
+                    return true;
+                };
                 const bool want_timing = (elapsed_ms != nullptr);
                 if (want_timing) {
-                    if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
-                        rc = 10;
-                    } else {
-                        cudaEventRecord(ev0);
+                    if (!c.ev0) {
+                        if (!ts_cu_ok(cudaEventCreate(&c.ev0)) || !ts_cu_ok(cudaEventCreate(&c.ev1))) {
+                            if (c.ev0) { cudaEventDestroy(c.ev0); c.ev0 = nullptr; }
+                            if (c.ev1) { cudaEventDestroy(c.ev1); c.ev1 = nullptr; }
+                        }
                     }
+                    if (rc == 0) (void) ts_cu_ok(cudaEventRecord(c.ev0, stream));
                 }
                 if (rc == 0) {
-                    if (cudaMemcpy(d_W_s, W_host, mat_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-                        cudaMemcpy(d_Uo, row_plan->U_O.data(), uo_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
-                        cudaMemsetAsync(d_dst, 0, dst_nbytes) != cudaSuccess) {
-                        rc = 10;
+                    if (ts_cu_ok(cudaMemcpyAsync(d_W_s, W_host, mat_bytes, cudaMemcpyHostToDevice, stream))) {
+                        (void) ts_cu_ok(cudaMemsetAsync(d_dst, 0, dst_nbytes, stream));
                     }
                 }
                 if (rc == 0 && pis_host) {
-                    if (cudaMemcpy(d_pis, pis_host, pis_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                        rc = 10;
-                    } else {
+                    if (ts_cu_ok(cudaMemcpyAsync(d_pis, pis_host, pis_bytes, cudaMemcpyHostToDevice, stream))) {
                         const dim3 pg((unsigned) ((K + 255) / 256), (unsigned) std::min<int64_t>(M, 1024));
-                        k_aitvl_inv_scale_cols<<<pg, 256>>>(d_W_s, d_pis, M, K);
-                        if (cudaGetLastError() != cudaSuccess) rc = 10;
+                        k_aitvl_inv_scale_cols<<<pg, 256, 0, stream>>>(d_W_s, d_pis, M, K);
+                        (void) ts_cu_ok(cudaGetLastError());
                     }
-                    cudaFree(d_pis); d_pis = nullptr;
                 }
                 if (rc == 0) {
-                    if (cudaMemcpyAsync(d_X, d_W_s, mat_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
-                        rc = 10;
-                    }
+                    (void) ts_cu_ok(cudaMemcpyAsync(d_X, d_W_s, mat_bytes, cudaMemcpyDeviceToDevice, stream));
                 }
 
-                AitvlEncCache enc_cache;
-                const int64_t plan_br = (row_plan && row_plan->br > 0) ? row_plan->br : 0;
+                const int64_t row_plan_br = (row_plan && row_plan->br > 0) ? row_plan->br : 0;
                 for (int64_t r0 = 0; r0 < M && rc == 0; ) {
                     int64_t nr = std::min<int64_t>(br, M - r0);
-                    if (plan_br >= AITVL_SLAB_ROWS) {
-                        const int64_t to_blk_end = plan_br - (r0 % plan_br);
+                    if (row_plan_br >= AITVL_SLAB_ROWS) {
+                        const int64_t to_blk_end = row_plan_br - (r0 % row_plan_br);
                         nr = std::min<int64_t>(nr, std::max<int64_t>(AITVL_SLAB_ROWS, to_blk_end));
                     }
                     const int64_t r_next = r0 + nr;
@@ -7559,54 +9898,61 @@ int aitvl_cuda_encode_twosided(
                     }
                     rc = aitvl_cuda_encode_tensor_ex_impl(
                             type, nullptr, nr, K, col_plan, nullptr, sub_opts,
-                            nullptr, (size_t) (nr / AITVL_SLAB_ROWS) * sb, nullptr, &enc_cache,
+                            nullptr, (size_t) (nr / AITVL_SLAB_ROWS) * sb, nullptr, c, col_entry,
                             d_X + (size_t) r0 * (size_t) K, d_dst_blk);
                     if (rc != 0 || r_next >= M) break;
 
-                    if (!aitvl_launch_dequant_slabs(fmt_id, d_dst_blk, d_Q, (int) nr, (int) K, n_seg)) {
+                    if (!aitvl_launch_dequant_slabs(fmt_id, d_dst_blk, d_Q, (int) nr, (int) K, n_seg, stream)) {
                         rc = 12; break;
                     }
                     const size_t blk_elems = (size_t) nr * (size_t) K;
-                    k_aitvl_sub_err<<<(unsigned) ((blk_elems + 255u) / 256u), 256>>>(
+                    k_aitvl_sub_err<<<(unsigned) ((blk_elems + 255u) / 256u), 256, 0, stream>>>(
                             d_W_s + (size_t) r0 * (size_t) K, d_Q, d_E, blk_elems);
-                    if (cudaGetLastError() != cudaSuccess) { rc = 10; break; }
+                    if (!ts_cu_ok(cudaGetLastError())) break;
 
                     const int64_t rem = M - r_next;
                     const dim3 grid((unsigned) ((K + 255) / 256), (unsigned) std::min<int64_t>(rem, 1024));
                     if (nr == AITVL_SLAB_ROWS) {
-                        k_aitvl_row_feedback_t<AITVL_SLAB_ROWS><<<grid, 256>>>(
+                        k_aitvl_row_feedback_t<AITVL_SLAB_ROWS><<<grid, 256, 0, stream>>>(
                                 d_X + (size_t) r_next * (size_t) K,
                                 d_Uo + (size_t) r0 * (size_t) M + (size_t) r_next,
                                 d_E, M, K, nr, rem);
                     } else {
-                        k_aitvl_row_feedback_t<0><<<grid, 256>>>(
+                        k_aitvl_row_feedback_t<0><<<grid, 256, 0, stream>>>(
                                 d_X + (size_t) r_next * (size_t) K,
                                 d_Uo + (size_t) r0 * (size_t) M + (size_t) r_next,
                                 d_E, M, K, nr, rem);
                     }
-                    if (cudaGetLastError() != cudaSuccess) { rc = 10; break; }
+                    if (!ts_cu_ok(cudaGetLastError())) break;
                     r0 += nr;
                 }
 
                 if (rc == 0) {
-                    if (cudaMemcpy(dst_host, d_dst, dst_nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-                        rc = 10;
+                    (void) ts_cu_ok(cudaMemcpyAsync(dst_host, d_dst, dst_nbytes, cudaMemcpyDeviceToHost, stream));
+                }
+                if (want_timing && c.ev0 && c.ev1) {
+                    cudaError_t er = cudaEventRecord(c.ev1, stream);
+                    cudaError_t es = (er == cudaSuccess) ? cudaEventSynchronize(c.ev1) : er;
+                    c.stats.sync_count++;
+                    if (es != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        if (rc == 0) rc = -11;
+                    } else {
+                        cudaEventElapsedTime(elapsed_ms, c.ev0, c.ev1);
                     }
+                } else {
+                    if (!aitvl_sync_stream(stream, legacy_sync, &c.stats) && rc == 0) rc = -11;
                 }
-                if (want_timing && ev0 && ev1) {
-                    cudaEventRecord(ev1);
-                    cudaEventSynchronize(ev1);
-                    cudaEventElapsedTime(elapsed_ms, ev0, ev1);
-                }
-                if (ev0) cudaEventDestroy(ev0);
-                if (ev1) cudaEventDestroy(ev1);
-                cudaFree(d_W_s); cudaFree(d_X); cudaFree(d_Uo); cudaFree(d_dst); cudaFree(d_Q); cudaFree(d_E); cudaFree(d_pis);
                 if (rc == -10 || rc == -20) {
                     (void) cudaGetLastError();
                     if (std::getenv("AMP_AITVL_DEBUG")) {
                         fprintf(stderr, "[aitvl] twosided %s %lldx%lld: GPU-resident enc OOM (rc=%d), falling back to host loop\n",
                                 ggml_type_name(type), (long long) M, (long long) K, rc);
                     }
+                    // Free GPU-path-only buffers before entering host-loop fallback.
+                    (void) aitvl_sync_stream(stream, legacy_sync, &c.stats);
+                    std::lock_guard<std::mutex> lk(g_vram_alloc_mu);
+                    c.free_ts_gpu_only_slots();
                 } else {
                     return rc;
                 }
@@ -7614,29 +9960,24 @@ int aitvl_cuda_encode_twosided(
         }
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Host-loop fallback path (AMP_AITVL_TWOSIDED_HOST_FALLBACK=1 or insufficient VRAM)
-    // ---------------------------------------------------------------------------------------------
+    // Host-loop fallback path
     std::vector<float> W_s((size_t) M * (size_t) K);
     for (int64_t r = 0; r < M; ++r) {
         const float * wr = W_host + (size_t) r * (size_t) K;
         float * xr = W_s.data() + (size_t) r * (size_t) K;
-        for (int64_t c = 0; c < K; ++c) {
-            xr[c] = pis_host ? wr[c] * ((pis_host[c] != 0.0f) ? (1.0f / pis_host[c]) : 1.0f) : wr[c];
+        for (int64_t col = 0; col < K; ++col) {
+            xr[col] = pis_host ? wr[col] * ((pis_host[col] != 0.0f) ? (1.0f / pis_host[col]) : 1.0f) : wr[col];
         }
     }
 
-    float * d_X = nullptr, * d_Uo = nullptr, * d_E = nullptr;
     int rc = 0;
     float total_ms = 0.0f;
     std::vector<float> X_blk, Q;
-    AitvlEncCache enc_cache;
     int64_t br = AITVL_SLAB_ROWS;
-    if (cudaMalloc(&d_X, (size_t) M * (size_t) K * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&d_Uo, (size_t) M * (size_t) M * sizeof(float)) != cudaSuccess) {
+    if (!c.ensure_slot(c.s_ts_X, mat_bytes, true, true)) {
         rc = 10;
     } else {
-        const size_t avail_b = aitvl_safe_vram_budget_bytes(SIZE_MAX);
+        const size_t avail_b = c.vram_budget_with_reusable(SIZE_MAX, c.s_ts_E.cap + c.s_scratch.cap);
         const size_t per_row_host_b = per_row_cache_b + sb / AITVL_SLAB_ROWS;
         if (avail_b > fixed_cache_b && per_row_host_b > 0) {
             const int64_t fit_rows = (int64_t) ((avail_b - fixed_cache_b) / per_row_host_b);
@@ -7644,17 +9985,15 @@ int aitvl_cuda_encode_twosided(
         } else {
             br = AITVL_SLAB_ROWS;
         }
-        if (std::getenv("AMP_AITVL_DEBUG")) {
-            fprintf(stderr, "[aitvl] twosided %s %lldx%lld: host fallback max_br=%lld -> br=%lld (avail_budget=%.1f MiB, per_row=%.2f MiB)\n",
-                    ggml_type_name(type), (long long) M, (long long) K, (long long) max_br, (long long) br,
-                    (double) avail_b / (1024.0 * 1024.0), (double) per_row_host_b / (1024.0 * 1024.0));
-        }
-        if (cudaMalloc(&d_E, (size_t) br * (size_t) K * sizeof(float)) != cudaSuccess ||
-            cudaMemcpy(d_X, W_s.data(), (size_t) M * (size_t) K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(d_Uo, row_plan->U_O.data(), (size_t) M * (size_t) M * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (!c.ensure_slot(c.s_ts_E, (size_t) br * (size_t) K * sizeof(float), true, true)) {
             rc = 10;
+        } else if (cudaMemcpyAsync(c.s_ts_X.ptr, W_s.data(), mat_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            rc = -11;
         }
     }
+    float * d_X = reinterpret_cast<float *>(c.s_ts_X.ptr);
+    float * d_E = reinterpret_cast<float *>(c.s_ts_E.ptr);
+    const float * d_Uo = row_entry->d_Uo;
     const int64_t plan_br_host = (row_plan && row_plan->br > 0) ? row_plan->br : 0;
     for (int64_t r0 = 0; r0 < M && rc == 0; ) {
         int64_t nr = std::min<int64_t>(br, M - r0);
@@ -7665,8 +10004,9 @@ int aitvl_cuda_encode_twosided(
         const int64_t r_next = r0 + nr;
         uint8_t * dst_blk = dst_host + (size_t) (r0 / AITVL_SLAB_ROWS) * sb;
         X_blk.resize((size_t) nr * (size_t) K);
-        if (cudaMemcpy(X_blk.data(), d_X + (size_t) r0 * (size_t) K, X_blk.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            rc = 10; break;
+        if (cudaMemcpyAsync(X_blk.data(), d_X + (size_t) r0 * (size_t) K, X_blk.size() * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            !aitvl_sync_stream(stream, legacy_sync, &c.stats)) {
+            rc = -11; break;
         }
         ai4_v3_encode_opts sub_opts = opts;
         if (opts.row_w && opts.row_w_len >= r0 + nr) {
@@ -7678,7 +10018,7 @@ int aitvl_cuda_encode_twosided(
         }
         float blk_ms = 0.0f;
         rc = aitvl_cuda_encode_tensor_ex_impl(type, X_blk.data(), nr, K, col_plan, nullptr, sub_opts,
-                                              dst_blk, (size_t) (nr / AITVL_SLAB_ROWS) * sb, &blk_ms, &enc_cache);
+                                              dst_blk, (size_t) (nr / AITVL_SLAB_ROWS) * sb, &blk_ms, c, col_entry);
         total_ms += blk_ms;
         if (rc != 0 || r_next >= M) break;
         Q.resize((size_t) nr * (size_t) K);
@@ -7690,16 +10030,55 @@ int aitvl_cuda_encode_twosided(
         if (rc != 0) break;
         const float * ws_blk = W_s.data() + (size_t) r0 * (size_t) K;
         for (size_t i = 0; i < Q.size(); ++i) Q[i] = ws_blk[i] - Q[i];
-        if (cudaMemcpy(d_E, Q.data(), Q.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-            rc = 10; break;
+        if (cudaMemcpyAsync(d_E, Q.data(), Q.size() * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            rc = -11; break;
         }
         const int64_t rem = M - r_next;
         const dim3 grid((unsigned) ((K + 255) / 256), (unsigned) std::min<int64_t>(rem, 1024));
-        k_aitvl_row_feedback<<<grid, 256>>>(d_X + (size_t) r_next * K, d_Uo + (size_t) r0 * M + r_next, d_E, M, K, nr, rem);
-        if (cudaGetLastError() != cudaSuccess) { rc = 10; break; }
+        k_aitvl_row_feedback<<<grid, 256, 0, stream>>>(d_X + (size_t) r_next * K, d_Uo + (size_t) r0 * M + r_next, d_E, M, K, nr, rem);
+        if (cudaGetLastError() != cudaSuccess) { rc = -11; break; }
+        if (!aitvl_sync_stream(stream, legacy_sync, &c.stats)) { rc = -11; break; }
         r0 += nr;
     }
-    cudaFree(d_X); cudaFree(d_Uo); cudaFree(d_E);
+    (void) aitvl_sync_stream(stream, legacy_sync, &c.stats);
     if (elapsed_ms) *elapsed_ms = total_ms;
     return rc;
+}
+
+int aitvl_cuda_encode_twosided_ctx(
+        AitvlEncCtx * ctx,
+        ggml_type type,
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * col_plan,
+        const ai4_v3_row_hess_plan * row_plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms) {
+    if (!aitvl_enc_ctx_enabled()) {
+        AitvlEncCache legacy_cache;
+        legacy_cache.legacy_mode = true;
+        cudaGetDevice(&legacy_cache.dev);
+        return aitvl_cuda_encode_twosided_impl(legacy_cache, type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    }
+    AitvlEncCtx * use = ctx ? ctx : aitvl_get_tls_ctx();
+    if (!use) {
+        AitvlEncCache legacy_cache;
+        legacy_cache.legacy_mode = true;
+        cudaGetDevice(&legacy_cache.dev);
+        return aitvl_cuda_encode_twosided_impl(legacy_cache, type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+    }
+    return aitvl_cuda_encode_twosided_impl(use->cache, type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
+}
+
+int aitvl_cuda_encode_twosided(
+        ggml_type type,
+        const float * W_host, int64_t M, int64_t K,
+        const ai4_v3_hess_plan * col_plan,
+        const ai4_v3_row_hess_plan * row_plan,
+        const float * pis_host,
+        const ai4_v3_encode_opts & opts,
+        uint8_t * dst_host, size_t dst_nbytes,
+        float * elapsed_ms) {
+    return aitvl_cuda_encode_twosided_ctx(nullptr, type, W_host, M, K, col_plan, row_plan, pis_host, opts, dst_host, dst_nbytes, elapsed_ms);
 }

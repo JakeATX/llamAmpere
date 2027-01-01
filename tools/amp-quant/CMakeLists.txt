@@ -33,6 +33,12 @@ set(AMP_QUANT_CORE_SRCS
 )
 
 if (GGML_CUDA)
+    if (NOT CMAKE_CUDA_ARCHITECTURES AND TARGET ggml-cuda)
+        get_target_property(AMP_QUANT_CUDA_ARCHS ggml-cuda CUDA_ARCHITECTURES)
+        if (AMP_QUANT_CUDA_ARCHS)
+            set(CMAKE_CUDA_ARCHITECTURES "${AMP_QUANT_CUDA_ARCHS}")
+        endif()
+    endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
     list(APPEND AMP_QUANT_CORE_SRCS
@@ -46,7 +52,7 @@ if (GGML_CUDA)
         ${PROJECT_SOURCE_DIR}/tools/ai4-v3-encode/aitvl_encode.cu
     )
     if (GGML_OPENMP)
-        find_package(OpenMP)
+        find_package(OpenMP COMPONENTS CXX)
         if (OpenMP_CXX_FOUND)
             set_source_files_properties(s4g64_gptq_cuda.cu PROPERTIES
                 COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${OpenMP_CXX_FLAGS}>"
@@ -67,7 +73,7 @@ target_include_directories(amp-quant-core PUBLIC
 )
 target_link_libraries(amp-quant-core PUBLIC llama-common llama ggml ggml-base Threads::Threads)
 target_compile_features(amp-quant-core PUBLIC cxx_std_17)
-find_package(OpenMP)
+find_package(OpenMP COMPONENTS CXX)
 if (OpenMP_CXX_FOUND)
     target_link_libraries(amp-quant-core PUBLIC OpenMP::OpenMP_CXX)
     if (GGML_CUDA AND OpenMP_CXX_FLAGS)
@@ -108,7 +114,11 @@ if (LLAMA_TOOLS_INSTALL)
 endif()
 
 add_executable(llama-amp-quantize llama_amp_quantize_main.cpp)
-target_link_libraries(llama-amp-quantize PRIVATE amp-quant-core)
+target_link_libraries(llama-amp-quantize PRIVATE amp-quant-core enc-lanes)
+target_compile_definitions(llama-amp-quantize PRIVATE
+    AITVL_ENCODER_REVISION_DECLARED
+    AI4_V3_FORMAT_SUPPORTS_SINK_DECLARED
+)
 target_compile_features(llama-amp-quantize PRIVATE cxx_std_17)
 if (LLAMA_TOOLS_INSTALL)
     install(TARGETS llama-amp-quantize RUNTIME)
@@ -256,6 +266,17 @@ target_link_libraries(test-v0965-cal-polish PRIVATE amp-quant-core)
 target_compile_features(test-v0965-cal-polish PRIVATE cxx_std_17)
 if (BUILD_TESTING)
     add_test(NAME test-v0965-cal-polish COMMAND test-v0965-cal-polish)
+endif()
+
+# Integration hook for P4: register test_polish_ulp.cpp automatically once P4 merges
+# (guarded with NOT TARGET so merging a branch that already registered it won't conflict).
+if (NOT TARGET test-polish-ulp AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_polish_ulp.cpp")
+    add_executable(test-polish-ulp test_polish_ulp.cpp)
+    target_link_libraries(test-polish-ulp PRIVATE amp-quant-core)
+    target_compile_features(test-polish-ulp PRIVATE cxx_std_17)
+    if (BUILD_TESTING)
+        add_test(NAME test-polish-ulp COMMAND test-polish-ulp)
+    endif()
 endif()
 
 # [HESSDOWN] full per-expert Hessians for the top cold ffn_down_exps experts: ranking tool + CPU tests

@@ -41,7 +41,7 @@ const TierRow k_tiers[] = {
     { "ait2m",    GGML_TYPE_AIT2_U,         GGML_TYPE_AIT2_U2_512,     false, false, 2.07813 },
     { "ait2v",    GGML_TYPE_AIT2V,          GGML_TYPE_AIT2V,           false, false, 2.00240 },
     { "ait175v",  GGML_TYPE_AIT175V,        GGML_TYPE_AIT175V,         false, false, 1.75241 },
-    { "ait1v",    GGML_TYPE_AIT1V,          GGML_TYPE_AIT1V,           false, false, 1.00391 },
+    { "ait1v_t2b", GGML_TYPE_AIT1V_T2B,     GGML_TYPE_AIT1V_T2B,       false, false, 1.00391 },
 };
 
 } // namespace
@@ -64,6 +64,13 @@ std::string amp_m5_tier_names() {
 }
 
 bool amp_m5_find_tier(const std::string & name, AmpM5Tier & out, std::string * err) {
+    if (name == "ait1v") {
+        if (err) {
+            *err = "tier 'ait1v' (legacy type 144) is retired because its layout is incompatible with v0.9.6.5+ TRI-2B; "
+                   "use 'ait1v_t2b' (type 145)";
+        }
+        return false;
+    }
     if (amp_m5_tier_is_planned_only(name)) {
         if (err) {
             *err = "tier '" + name + "' is a planned ~1.5 bpw cold-tier hook (no ggml_type/codec yet); "
@@ -93,6 +100,13 @@ bool amp_m5_validate_tier(const AmpM5Tier & tier, const AmpM5ExpertShape & shape
         { "ffn_down_exps", tier.t_down, shape.ff,     shape.latent },
     };
     for (const Mat & m : mats) {
+        if (m.t == GGML_TYPE_AIT1V_T2B) {
+            if (err) {
+                *err = std::string("tier '") + tier.name + "' (" + m.what + "): " + ggml_type_name(m.t) +
+                       " (type 145) does not have a native Vernier encoder yet; pick a supported tier (e.g. ait175v..ait35v2)";
+            }
+            return false;
+        }
         std::string why;
         if (!amp_is_type_compatible_for_shape(m.t, m.K, m.M, shape.n_expert, &why)) {
             if (err) {
@@ -127,6 +141,13 @@ bool amp_m5_check_tier_policy(const AmpM5Tier & tier, const AmpM5ExpertShape & s
         { "ffn_down_exps", tier.t_down, shape.ff     },
     };
     for (const Mat & m : mats) {
+        if (m.t == GGML_TYPE_AIT1V_T2B) {
+            if (err) {
+                *err = std::string("tier '") + tier.name + "' (" + m.what + "): " + ggml_type_name(m.t) +
+                       " (type 145) does not have a native Vernier encoder yet; pick a supported tier (e.g. ait175v..ait35v2)";
+            }
+            return false;
+        }
         std::string why;
         if (!amp_fmt_is_allowed(m.t, arch, m.K, allow_exp_formats, &why)) {
             if (err) *err = std::string("tier '") + tier.name + "' (" + m.what + "): " + why;

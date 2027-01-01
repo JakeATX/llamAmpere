@@ -1536,6 +1536,17 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
     llama_test(test-allreduce-fuse LABEL "cuda")
     set_tests_properties(test-allreduce-fuse PROPERTIES SKIP_RETURN_CODE 77)
 
+    add_executable(test-ait1v-verify test-ait1v-verify.cu)
+    target_link_libraries(test-ait1v-verify PRIVATE ggml ggml-base ggml-cuda CUDA::cudart)
+    target_include_directories(test-ait1v-verify PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set_target_properties(test-ait1v-verify PROPERTIES CUDA_STANDARD 17)
+    else()
+        set_target_properties(test-ait1v-verify PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES 86)
+    endif()
+    llama_test(test-ait1v-verify LABEL "cuda")
+    set_tests_properties(test-ait1v-verify PROPERTIES SKIP_RETURN_CODE 77)
+
     if (GGML_CUDA_GRAPHS)
         add_executable(test-whole-graph test-whole-graph.cpp)
         target_link_libraries(test-whole-graph PRIVATE ggml ggml-base ggml-cuda)

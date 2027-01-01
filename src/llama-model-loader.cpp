@@ -179,6 +179,11 @@ void llama_model_loader_check_type_ids(const std::vector<std::pair<std::string, 
     bool has_q8_cr = false;
 
     for (const auto & [name, type] : tensors) {
+        if (type == GGML_TYPE_AIT1V) {
+            throw std::runtime_error(format(
+                "tensor '%s': legacy AIT1V (type 144) layout is incompatible with v0.9.6.5+ TRI-2B; re-encode this file as AIT1V_T2B (type 145)",
+                name.c_str()));
+        }
         if (type == GGML_TYPE_TURBO2_0) {
             throw std::runtime_error(format(
                 "tensor '%s' has GGML type %d, which in this build is TURBO2_0 (a KV-cache-only type, never stored in model files)%s. "
@@ -1685,7 +1690,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_AIT3V2:
             case GGML_TYPE_AIT35V2:
             case GGML_TYPE_AIT25V2:
-            case GGML_TYPE_AIT1V:
+            case GGML_TYPE_AIT1V_T2B:
             case GGML_TYPE_AIF25_U2:
             case GGML_TYPE_AIF25_U2_512:
             case GGML_TYPE_AIF175_U2:

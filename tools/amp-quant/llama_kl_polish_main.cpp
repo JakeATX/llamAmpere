@@ -55,7 +55,8 @@ static void print_usage(const char * prog) {
            "  --val-every <N>       Validation cadence in steps (default: 8)\n"
            "  --seq-len <N>         Window length (default: 512)\n"
            "  --train-tokens <N>    Train token pool (default: 196608)\n"
-           "  --val-tokens <N>      Held-out validation tokens (default: 8192 = 16 seqs @ 512)\n"
+           "  --val-tokens <N>      Held-out validation tokens (default: 32768 = 64 seqs @ 512)\n"
+           "  --val-reject-se <f>   Reject val step only above +f paired SE (default: 1.0)\n"
            "  --lr-norms <float>    LR for 1D norms (default: 1.8e-3)\n"
            "  --lr-scales <float>   LR for FP16 row scales (default: 1.5e-3)\n"
            "  --lr-scales-moe <f>   Optional LR for 3D MoE row scales (default: 0 = inherit --lr-scales)\n"
@@ -115,7 +116,7 @@ int main(int argc, char ** argv) {
     amp::AmpKlPolishOptions opts;
     opts.n_steps = 96;
     opts.train_tokens = 196608;
-    opts.val_tokens = 8192;
+    opts.val_tokens = 32768;
     bool has_steps = false, has_train_tokens = false, has_deep_ctx = false, has_loss_start = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -147,6 +148,12 @@ int main(int argc, char ** argv) {
         else if (a == "--seq-len" && i + 1 < argc) opts.seq_len = std::atoi(argv[++i]);
         else if (a == "--train-tokens" && i + 1 < argc) { opts.train_tokens = std::atoll(argv[++i]); has_train_tokens = true; }
         else if (a == "--val-tokens" && i + 1 < argc) opts.val_tokens = std::atoll(argv[++i]);
+        else if (a == "--val-reject-se" && i + 1 < argc) {
+            if (!parse_f64(argv[++i], opts.val_reject_se) || opts.val_reject_se < 0.0) {
+                fprintf(stderr, "ERROR: --val-reject-se expects a non-negative finite number\n");
+                return 2;
+            }
+        }
         else if (a == "--lr-norms" && i + 1 < argc) opts.lr_norms = std::atof(argv[++i]);
         else if (a == "--lr-scales" && i + 1 < argc) opts.lr_scales = std::atof(argv[++i]);
         else if (a == "--lr-scales-moe" && i + 1 < argc) opts.lr_scales_moe = std::atof(argv[++i]);
