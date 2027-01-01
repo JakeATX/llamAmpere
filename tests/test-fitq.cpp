@@ -710,7 +710,7 @@ static void check_v1_header(const std::string & tmp) {
     const std::string pre = "{\"tensor_sha256\":{\"data\":\"" + da + "\",\"e\":\"" + db + "\"},\"tensors\":" +
         R"({"data":{"dtype":"F32","kind":"exact","parts":{"data":[0,12]},"shape":[3],"unit":0.12019883841276169},"e":{"dtype":"F32","kind":"exact","parts":{"data":[12,12]},"shape":[3],"unit":[1e-05,28.5,100.0,1e+16,0.0001,-2.5e-07,1234567.0]}})" + "}";
     v.meta = { { "tensor_sha256", { { "data", da }, { "e", db } } }, { "weights_sha256", sha(pre.data(), pre.size()) } };
-    check(error(v, "data").find("has no blob form") != std::string::npos, "v1 weights_sha256: canonical form");
+    check(error(v, "data").find("not a matrix") != std::string::npos, "v1 weights_sha256: canonical form");
     made_v1 edited = v;
     edited.tensors["e"]["unit"][1] = 28.0;
     check(error(edited, "data").find("weights_sha256") != std::string::npos, "v1 weights_sha256: an edited record");
@@ -718,7 +718,7 @@ static void check_v1_header(const std::string & tmp) {
     made_v1 eyes = v;
     eyes.add("v", { { "kind", "exact" }, { "shape", { 3 } }, { "dtype", "F32" }, { "role", "vision" } }, { { "data", bytes(a) } });
     eyes.meta["tensor_sha256"]["v"] = da;
-    check(error(eyes, "data").find("has no blob form") != std::string::npos, "v1 weights_sha256: added vision records");
+    check(error(eyes, "data").find("not a matrix") != std::string::npos, "v1 weights_sha256: added vision records");
 
     // the file the user names loads, whatever else is in its folder
     made_v1 other = m;
