@@ -1,5 +1,6 @@
 #include "fitq.cuh"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -125,6 +126,17 @@ static fitq_info fitq_get_info(const ggml_tensor * t, cudaStream_t graph) {
     return r;
 }
 
+// GGML_CUDA_FITQ_RING=0: the product as before, one tile in flight per warp. Changes no value.
+static const fitq_tune & fitq_env_tune() {
+    static const fitq_tune tune = [] {
+        const auto flag = [](const char * name) { const char * v = getenv(name); return v && *v ? atoi(v) : -1; };
+        fitq_tune t;
+        t.ring = flag("GGML_CUDA_FITQ_RING");
+        return t;
+    }();
+    return tune;
+}
+
 void ggml_cuda_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0], * b = dst->src[1], * ids = dst->op == GGML_OP_MUL_MAT_ID ? dst->src[2] : nullptr;
     GGML_ASSERT(ggml_cuda_fitq_supported(dst, ggml_cuda_info().devices[ctx.device].cc));
@@ -166,13 +178,13 @@ void ggml_cuda_fitq_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         return;
     }
     const int n_sm = ggml_cuda_info().devices[ctx.device].nsm;
-    ggml_cuda_pool_alloc<uint8_t> buf(ctx.pool(), fitq_scratch(o, n_sm) + 256);
+    ggml_cuda_pool_alloc<uint8_t> buf(ctx.pool(), fitq_scratch(o, n_sm, fitq_env_tune()) + 256);
     uint8_t * scratch = (uint8_t *) ((uintptr_t(buf.get()) + 255) & ~uintptr_t(255));
     for (int64_t i3 = 0; i3 < n3; ++i3) {
         for (int64_t i2 = 0; i2 < n2; ++i2) {
             o.x = (const float *) ((const char *) b->data + i2*b->nb[2] + i3*b->nb[3]);
             o.y = (float *) ((char *) dst->data + i2*dst->nb[2] + i3*dst->nb[3]);
-            fitq_mul(o, scratch, n_sm, ctx.stream());
+            fitq_mul(o, scratch, n_sm, ctx.stream(), fitq_env_tune());
         }
     }
     CUDA_CHECK(cudaGetLastError());

@@ -427,6 +427,28 @@ static __global__ void __launch_bounds__(256) fitq_amax_kernel(const fitq_run a)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// the sums of a split: rows row and row + 8, columns 2*tg and 2*tg + 1 of every group
+template <int NB>
+static __device__ __forceinline__ void fitq_mm_store(const fitq_run & a, const float (&f)[NB][4], const int g0, const int ng, const int row, const int tg) {
+#pragma unroll
+    for (int g = 0; g < NB; ++g) {
+        if (g < ng) {
+            float * p = a.part + (size_t(blockIdx.z)*a.n_slots + size_t(g0 + g)*a.cw)*a.N + row;
+            if (a.cw == 4) { // columns 2*tg and 2*tg + 1 are the two bytes of one activation
+                p += size_t(tg)*a.N;
+                p[0] = f[g][0] + f[g][1];
+                p[8] = f[g][2] + f[g][3];
+            } else {
+                p += size_t(2*tg)*a.N;
+                p[0]       = f[g][0];
+                p[a.N]     = f[g][1];
+                p[8]       = f[g][2];
+                p[a.N + 8] = f[g][3];
+            }
+        }
+    }
+}
+
 // A warp has one row of tiles and NB groups of 8 columns. AHEAD: the words of the next tile are requested before the
 // current one is decoded (few tokens: the product waits for memory, not for the tensor cores).
 template <int CODE, int NB, bool AHEAD>
@@ -541,24 +563,136 @@ static __global__ void __launch_bounds__(256) fitq_mm_kernel(const fitq_run a) {
             }
         }
     }
-    const int row = rt*16 + (lane >> 2);
+    fitq_mm_store<NB>(a, f, g0, ng, rt*16 + (lane >> 2), tg);
+}
+
+// The same product with FITQ_RING tiles in flight per warp. fitq_mm_kernel waits for the memory once per tile; here a tile on its way
+// takes one or two registers (every word is read once, by one lane, and handed on with shuffles), so that several fit. The activations
+// of the next tile are on their way, too. Same products and same order of the sums, so the same bits.
+// For activation blocks of 64 and 128 values: the tiles of a block are a multiple of FITQ_RING.
+static constexpr int FITQ_RING = 4;
+
+template <int CODE, int NB>
+static __global__ void __launch_bounds__(256) fitq_mm_ring_kernel(const fitq_run a) {
+    using D = fitq_tile_lane<CODE>;
+    using T = fitq_tile_warp<CODE>;
+    const int lane = threadIdx.x & 31, tg = lane & 3;
+    const int rt = blockIdx.x*8 + (threadIdx.x >> 5), NT = a.N/16, KT = a.K/16;
+    if (rt >= NT) {
+        return;
+    }
+    int expert = 0, g0 = blockIdx.y*NB, ng = min(NB, a.n_groups - g0);
+    if (a.jobs) {
+        const int4 j = a.jobs[blockIdx.y];
+        expert = j.x;
+        g0     = j.y;
+        ng     = j.z;
+    }
+    if (ng <= 0) {
+        return;
+    }
+    const ggml_fitq_hdr * h = fitq_rec(a.data, expert);
+    if (h->code != CODE) {
+        return;
+    }
+    const int b0 = int(int64_t(a.nblk)*blockIdx.z/a.ks), b1 = int(int64_t(a.nblk)*(blockIdx.z + 1)/a.ks), bt = a.bs/16;
+
+    D dec;
+    const uint32_t * w = (const uint32_t *) ((const uint8_t *) h + h->off_streams);
+    size_t step, second; // from tile to tile, from the first register to the second
+    if constexpr (T::BYTES) { // u8 [N][K]
+        w     += (size_t(rt*16 + (lane >> 2))*a.K + b0*a.bs)/4 + tg;
+        second = size_t(8)*a.K/4;
+        step   = 4;
+    } else {                  // u32 [K/16][N/16][W]
+        dec.init(lane);
+        step   = size_t(NT)*fitq_ct<CODE>::W;
+        w     += size_t(b0*bt)*step + size_t(rt)*fitq_ct<CODE>::W + T::word(lane);
+        second = T::OFF;
+    }
+    const uint32_t * xq = a.xq + (size_t(g0)*KT + b0*bt)*32 + lane;
+    const float2   * sc = (const float2 *) (a.sc + (size_t(g0)*a.nblk + b0)*8) + tg;
+    const size_t xstep = size_t(KT)*32, sstep = size_t(a.nblk)*4;
+
+    float f[NB][4];
 #pragma unroll
     for (int g = 0; g < NB; ++g) {
-        if (g < ng) {
-            float * p = a.part + (size_t(blockIdx.z)*a.n_slots + size_t(g0 + g)*a.cw)*a.N + row;
-            if (a.cw == 4) { // columns 2*tg and 2*tg + 1 are the two bytes of one activation
-                p += size_t(tg)*a.N;
-                p[0] = f[g][0] + f[g][1];
-                p[8] = f[g][2] + f[g][3];
-            } else {
-                p += size_t(2*tg)*a.N;
-                p[0]       = f[g][0];
-                p[a.N]     = f[g][1];
-                p[8]       = f[g][2];
-                p[a.N + 8] = f[g][3];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            f[g][i] = 0.0f;
+        }
+    }
+    uint32_t q[FITQ_RING][T::NL], x[NB];
+    const auto load = [&](const int u) {
+        q[u][0] = w[0];
+        if constexpr (T::NL == 2) {
+            q[u][1] = w[second];
+        }
+        w += step;
+    };
+    int left = (b1 - b0)*bt/FITQ_RING; // rounds
+    if (left > 0) {
+#pragma unroll
+        for (int u = 0; u < FITQ_RING; ++u) {
+            load(u);
+        }
+#pragma unroll
+        for (int g = 0; g < NB; ++g) {
+            if (NB == 1 || g < ng) {
+                x[g] = xq[g*xstep];
             }
         }
     }
+    for (int b = b0; b < b1; ++b, sc += 4) {
+        int d[NB][4];
+#pragma unroll
+        for (int g = 0; g < NB; ++g) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                d[g][i] = 0;
+            }
+        }
+        for (int t = 0; t < bt; t += FITQ_RING) {
+            const bool more = --left > 0;
+#pragma unroll
+            for (int u = 0; u < FITQ_RING; ++u) {
+                uint32_t a0, a1;
+                if constexpr (T::BYTES) {
+                    a0 = q[u][0];
+                    a1 = q[u][1];
+                } else {
+                    uint32_t r[D::NW];
+                    T::gather(dec, r, [&](const int p, const int l) { return __shfl_sync(0xffffffffu, q[u][p], l); });
+                    dec.decode(a0, a1, r);
+                }
+                if (more) { // the tile of the next round takes the place of this one
+                    load(u);
+                }
+                xq += 32;
+                const bool next = more || u + 1 < FITQ_RING;
+#pragma unroll
+                for (int g = 0; g < NB; ++g) {
+                    if (NB == 1 || g < ng) {
+                        fitq_mma(d[g], a0, a1, x[g]);
+                        if (next) {
+                            x[g] = xq[g*xstep];
+                        }
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < NB; ++g) {
+            if (NB == 1 || g < ng) {
+                const float2 s = sc[g*sstep];
+                f[g][0] += s.x*float(d[g][0]);
+                f[g][1] += s.y*float(d[g][1]);
+                f[g][2] += s.x*float(d[g][2]);
+                f[g][3] += s.y*float(d[g][3]);
+            }
+        }
+    }
+    fitq_mm_store<NB>(a, f, g0, ng, rt*16 + (lane >> 2), tg);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -671,7 +805,8 @@ static __global__ void __launch_bounds__(256) fitq_rows_kernel(const uint8_t * d
 struct fitq_tune { // 0 = automatic
     int ks = 0;    // splits over K
     int nb = 0;    // groups per job
-    int ahead = -1;
+    int ahead = -1; // 0, 1: fitq_mm_kernel without or with look-ahead
+    int ring  = -1; // 0: never fitq_mm_ring_kernel
 };
 
 static constexpr int FITQ_CHUNK_MAX = 4096; // values of a rotation in shared memory
@@ -766,10 +901,23 @@ static size_t fitq_scratch(const fitq_op & o, const int n_sm, const fitq_tune & 
     return most;
 }
 
+static bool fitq_use_ring(const fitq_run & a, const fitq_tune & tune) {
+    return tune.ring != 0 && tune.ahead < 0 && a.bs/16 % FITQ_RING == 0;
+}
+
 template <int CODE>
-static void fitq_launch_mm(const fitq_run & a, const bool ahead, cudaStream_t st) {
+static void fitq_launch_mm(const fitq_run & a, const fitq_tune & tune, cudaStream_t st) {
     const dim3 grid((a.N + 127)/128, a.n_jobs, a.ks);
-    if (ahead) {
+    if (fitq_use_ring(a, tune)) {
+        switch (a.nb) {
+            case 1:  fitq_mm_ring_kernel<CODE, 1><<<grid, 256, 0, st>>>(a); break;
+            case 2:  fitq_mm_ring_kernel<CODE, 2><<<grid, 256, 0, st>>>(a); break;
+            case 4:  fitq_mm_ring_kernel<CODE, 4><<<grid, 256, 0, st>>>(a); break;
+            default: fitq_mm_ring_kernel<CODE, 8><<<grid, 256, 0, st>>>(a); break;
+        }
+        return;
+    }
+    if (tune.ahead < 0 ? a.nb <= 2 : tune.ahead != 0) {
         switch (a.nb) {
             case 1:  fitq_mm_kernel<CODE, 1, true><<<grid, 256, 0, st>>>(a); return;
             case 2:  fitq_mm_kernel<CODE, 2, true><<<grid, 256, 0, st>>>(a); return;
@@ -840,12 +988,11 @@ static void fitq_mul(const fitq_op & o, uint8_t * scratch, const int n_sm, cudaS
             fitq_launch_prep<false>(a, st);
         }
         if (hook.fn) hook.fn(hook.user, 0);
-        const bool ahead = tune.ahead < 0 ? a.nb <= 2 : tune.ahead != 0;
-#define FITQ_CASE(C) if (o.codes & (1u << C)) { fitq_launch_mm<C>(a, ahead, st); }
+#define FITQ_CASE(C) if (o.codes & (1u << C)) { fitq_launch_mm<C>(a, tune, st); }
         FITQ_FOR_CODES(FITQ_CASE)
 #undef FITQ_CASE
         if (o.codes & FITQ_BIT_BYTES) {
-            fitq_launch_mm<FITQ_BYTES>(a, ahead, st);
+            fitq_launch_mm<FITQ_BYTES>(a, tune, st);
         }
         if (hook.fn) hook.fn(hook.user, 1);
         fitq_out_kernel<<<dim3(a.nch_out, a.n_slots), 256, a.rot_out > 128 ? size_t(a.ch_out)*sizeof(float) : 0, st>>>(a);

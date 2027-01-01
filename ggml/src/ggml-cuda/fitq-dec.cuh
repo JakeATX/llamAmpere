@@ -192,6 +192,36 @@ template <int CODE> struct fitq_tile_lane {
     }
 };
 
+// The same two registers when a warp reads each word of a tile once: lane l holds word l of the coarse part and, where a tile has more
+// than 32 words, word l + OFF of its end, which has all fine words. What a lane needs comes from the lane that holds it.
+template <int CODE> struct fitq_tile_warp {
+    using C = fitq_ct<CODE>;
+    using D = fitq_tile_lane<CODE>;
+    static constexpr bool BYTES = C::fam == FITQ_FAM_BYTES;
+    static constexpr int  NL  = BYTES ? 2 : (C::W + 31)/32; // registers of a tile in flight
+    static constexpr int  OFF = !BYTES && NL == 2 ? C::W - 32 : 0;
+    static_assert(BYTES || (C::WC <= 32 && C::W <= 64 && OFF <= C::WC), "the words of a tile do not fit this way of reading");
+
+    static __device__ __forceinline__ int word(const int lane) { return lane < C::W ? lane : 0; } // no lane reads behind the tile
+
+    // from(p, l): register p of lane l
+    template <typename F>
+    static __device__ __forceinline__ void gather(const D & d, uint32_t (&r)[D::NW], const F & from) {
+        r[0] = from(0, d.i0);
+        r[1] = from(0, d.i1);
+        r[2] = from(0, d.j0);
+        r[3] = from(0, d.j1);
+        if constexpr (C::fb > 0) {
+            r[4] = from(NL - 1, d.f0 - OFF);
+            r[5] = from(NL - 1, d.f0 + D::HF - OFF);
+        }
+        if constexpr (C::fb == 3) {
+            r[6] = from(NL - 1, d.f1 - OFF);
+            r[7] = from(NL - 1, d.f1 + D::HF - OFF);
+        }
+    }
+};
+
 // general form for any ring (rows of a table end in a shorter ring): values 4*iq .. 4*iq + 3 of a ring of nv values
 template <int CODE>
 static __device__ __forceinline__ uint32_t fitq_ring_quad(const uint32_t * __restrict__ w, const int nv, const int iq) {
