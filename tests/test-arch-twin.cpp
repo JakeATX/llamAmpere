@@ -336,7 +336,17 @@ int main() {
                     common_params x = q;
                     x.model.path = write_header("day0-mtp-dense", shape{ "", {{"nextn_predict_layers", 1}}, {"attn_q"} });
                     CHECK(has(set_of(x), depth, true), "dense drafter part: set");
-                    CHECK(!set_of(x).count("LLAMA_MTP_PIPELINE") && !set_of(x).count("GGML_CUDA_Q4F_MTP_HC"), "dense: not the rest of the Qwen4 part");
+                    // without experts exactly the depth switches of this part, with or without a sparse index
+                    const std::string indexed = write_header("day0-mtp-dense-indexed",
+                            shape{ "", {{"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} });
+                    for (const std::string & path : { x.model.path, indexed }) {
+                        common_params y = x;
+                        y.model.path = path;
+                        const auto got = set_of(y);
+                        CHECK(has(got, depth, true), "no experts: depth part");
+                        for (const auto & e : draft) { CHECK(depth.count(e) || !got.count(e), "no experts: " + e); }
+                    }
+                    std::filesystem::remove(indexed);
                     std::map<std::string, std::string> val;
                     for (const auto & d : common_arch_base_decide(x, true, true)) {
                         if (d.blocked.empty()) { val[d.env] = d.value; }
@@ -371,7 +381,6 @@ int main() {
                 const std::vector<std::pair<const char *, shape>> lacking = {
                     { "no next-token layer",  { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}}, {"attn_q"} } },
                     { "two next-token layers", { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}, {"nextn_predict_layers", 2}}, {"attn_q"} } },
-                    { "no experts",           { "", {{"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} } },
                     { "no sparse index",      { "", {{"expert_count", 64}, {"nextn_predict_layers", 1}}, {"attn_q"} } },
                 };
                 for (const auto & [what, sh] : lacking) {
