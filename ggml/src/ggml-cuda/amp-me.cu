@@ -46,6 +46,7 @@ bool ggml_cuda_amp_me_can(const ggml_backend_cuda_context & ctx, const ggml_tens
         w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0 || w->type == GGML_TYPE_Q5_1 || w->type == GGML_TYPE_IQ4_XS || w->type == GGML_TYPE_IQ4_NL ? 8 : 16;
     return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) &&
         ids->nb[1] % sizeof(int32_t) == 0 && ids->ne[0] >= 1 && ids->ne[1] >= 1 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        ids->ne[0]*ids->ne[1] <= 65535 && // one grid column per selected expert and token: a draft word list selects 65,536 rows
         (x->ne[1] == 1 || x->ne[1] == ids->ne[0]) && x->ne[2] == ids->ne[1] && x->ne[3] == 1 && x->ne[0] == w->ne[0] &&
         w->ne[0] % (w->type == GGML_TYPE_Q8_0 && !n32 ? 256 : ggml_cuda_amp_mv_unit(w->type)) == 0 && w->ne[0] <= (1 << 20) && w->ne[1] >= 1 && w->ne[1] < 65536 && w->ne[2] >= 1 && w->ne[3] == 1 &&
         w->nb[0] == ggml_type_size(w->type) && w->nb[1] % align == 0 && w->nb[2] % align == 0 && (uintptr_t) w->data % (align < 4 ? 4 : align) == 0 &&
