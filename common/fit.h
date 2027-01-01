@@ -393,6 +393,38 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
 // the message with which a start is not loaded after its fits, or nullptr. Never for one user
 const char * common_fit_load_refusal(bool fit_ok, uint32_t n_users, const std::vector<std::string> & errors);
 
+// several users without -c: what the total context follows (LLAMA_FIT_USERS_CTX=0 = off)
+enum common_fit_users_ctx_kind {
+    COMMON_FIT_USERS_CTX_AS_BEFORE, // one user, -c given, --fit off, one context shared by the slots, switched off
+    COMMON_FIT_USERS_CTX_CARD,      // every round reads every cell: what the card holds with its whole cache
+    COMMON_FIT_USERS_CTX_SPARSE,    // sparse attention: COMMON_FIT_USERS_CTX_SPARSE_SLOT a user, the tiered cache takes the rest
+};
+constexpr uint32_t COMMON_FIT_USERS_CTX_SPARSE_SLOT = 262144;
+
+struct common_fit_users_ctx_opt {
+    uint32_t n_users     = 1;
+    bool     ctx_given   = false; // -c, -c 0 or a preset's context
+    bool     fit_on      = true;
+    bool     kv_unified  = false;
+    bool     enabled     = true;  // the switch
+    bool     lsa_on      = false; // common_fit_lsa_on
+    bool     sparse_arch = false; // common_fit_sparse_arch
+    bool     tier_chosen = false; // --kv-tier or LLAMA_KV_TIER
+};
+common_fit_users_ctx_kind common_fit_users_ctx_rule(const common_fit_users_ctx_opt & opt);
+
+// LSA selects cells: a mode that needs no map, or one that does and has a readable map
+bool common_fit_lsa_on(const std::string & mode, bool map_readable);
+// the model has sparse attention of its own: an indexer, or layers with a 4-cell clock pool
+bool common_fit_sparse_arch(uint32_t indexer_top_k, uint32_t indexer_n_head, bool has_qsa_clock_pool);
+
+// Runs after the start's fit, which gave `now` tokens in all. fit(n_ctx (0 = as the fit decides), whole_cache) fits again with
+// the drafter and ubatch of that start and returns the context, or 0 if the placement does not allow it (layers, and without
+// sparse attention experts too, would leave the card).
+// true: the last call of fit stands. false: the first fit stands, and the caller restores it after any call
+bool common_fit_users_ctx_pick(common_fit_users_ctx_kind kind, uint32_t n_users, uint32_t n_ctx_train, uint32_t floor, uint32_t now,
+        const std::function<uint32_t(uint32_t n_ctx, bool whole_cache)> & fit);
+
 // no context given: true if a partial placement with more than half of the expert layers in host memory (which runs without
 // the expert cache) may give way to all of them in host memory behind the cache
 bool common_fit_users_cache_over_resident(bool ctx_left_to_fit, bool explicit_auto, uint32_t n_host, uint32_t n_layers);
