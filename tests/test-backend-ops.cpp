@@ -43913,6 +43913,181 @@ struct test_dsv4_hc_q8_exact : public test_case {
     }
 };
 
+// [HC-Q8-PREC] Precision of the fused Q8_0 hc_down + hc_up against a double-precision mix computed here from the same
+// Q8_0 weights, per token column, with outliers in x and in the low-rank activations. Every token has its own scale and
+// data, so a wrong scale, row, stream or column fails. The fused kernels round activations to 15 bits per 32 values
+// (T = 9..32: hc-q8-dp4a.cu wide kernels), so the limit is far below the error of 8-bit activations. The unfused
+// products round activations to 8 bits at T > 8; their error is printed beside it and is not a pass condition.
+struct test_dsv4_hc_q8_precision : public test_dsv4_hc_q8_exact {
+    unsigned n_init = 0;
+
+    test_dsv4_hc_q8_precision(int64_t n_embd, int64_t R, int64_t n_tokens)
+        : test_dsv4_hc_q8_exact(n_embd, R, n_tokens, /*inject =*/ true, /*fold_post =*/ false, /*merged_di =*/ true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_Q8_PRECISION"; }
+    std::string vars() override { return VARS_TO_STR3(n_embd, R, n_tokens); }
+    bool dump_hash() override { return false; }
+    const char * required_fusion() override { return nullptr; }
+    // The CPU backend rounds activations to 8 bits: that comparison only catches garbage, verify_backend_result decides.
+    double max_nmse_err() override { return 0.05; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(20270101u + 7919u * n_init++);
+        std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            if (name == "x") {
+                std::vector<float> v((size_t) ggml_nelements(t));
+                for (int64_t tk = 0; tk < n_tokens; ++tk) {
+                    for (int64_t s = 0; s < 4; ++s) {
+                        float * d = v.data() + (tk * 4 + s) * n_embd;
+                        const float scale = (1.0f + 0.25f * (float) tk) * (1.0f + 0.5f * (float) s);
+                        for (int64_t i = 0; i < n_embd; ++i) {
+                            d[i] = scale * uni(rng);
+                        }
+                        for (int k = 0; k < 8; ++k) {
+                            d[rng() % (uint64_t) n_embd] = scale * (k % 2 ? -40.0f : 40.0f);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (t->type == GGML_TYPE_Q8_0) {
+                const bool up = name == "hc_w_up";
+                std::vector<float> v((size_t) ggml_nelements(t));
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    // a few large down rows give the up product outlier activations
+                    const float scale = up ? 0.5f : (r % 37 == 5 ? 0.4f : 0.02f);
+                    for (int64_t i = 0; i < t->ne[0]; ++i) {
+                        v[(size_t) (r * t->ne[0] + i)] = scale * uni(rng);
+                    }
+                }
+                std::vector<uint8_t> q(ggml_nbytes(t));
+                ggml_quantize_chunk(GGML_TYPE_Q8_0, v.data(), q.data(), 0, t->ne[1], t->ne[0], nullptr);
+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
+            } else if (name == "w_norm") {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    bool verify_backend_result(ggml_backend_t backend) override {
+        if (ref_mixed == nullptr) {
+            return true;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!reg || !ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fusion_count")) {
+            return true;
+        }
+        const int64_t hc     = 4;
+        const int64_t hc_dim = hc * n_embd;
+        const auto read_f32 = [](const ggml_tensor * t) {
+            std::vector<float> v((size_t) ggml_nelements(t));
+            ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
+            return v;
+        };
+        const auto read_q8 = [](const ggml_tensor * t) {
+            std::vector<uint8_t> q(ggml_nbytes(t));
+            std::vector<float>   v((size_t) ggml_nelements(t));
+            ggml_backend_tensor_get(t, q.data(), 0, q.size());
+            ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q.data(), v.data(), ggml_nelements(t));
+            return v;
+        };
+        const std::vector<float> x  = read_f32(fused_dn->src[0]);
+        const std::vector<float> wn = read_f32(fused_dn->src[1]);
+        const std::vector<float> wd = read_q8(fused_dn->src[2]);
+        const std::vector<float> wi = read_q8(fused_dn->src[3]);
+        const std::vector<float> wu = read_q8(fused_mixed->src[3]);
+
+        std::vector<double> lo((size_t) (R * n_tokens)), inj((size_t) (hc * n_tokens)), mixed((size_t) (n_embd * n_tokens));
+        std::vector<double> xn((size_t) hc_dim);
+        for (int64_t tk = 0; tk < n_tokens; ++tk) {
+            for (int64_t s = 0; s < hc; ++s) {
+                const float * xs = x.data() + tk * hc_dim + s * n_embd;
+                double sq = 0.0;
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    sq += (double) xs[i] * xs[i];
+                }
+                const double r = 1.0 / std::sqrt(sq / (double) n_embd + 1e-6);
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    xn[(size_t) (s * n_embd + i)] = xs[i] * r * wn[(size_t) (s * n_embd + i)];
+                }
+            }
+            const auto dot = [&](const float * w) {
+                double a = 0.0;
+                for (int64_t i = 0; i < hc_dim; ++i) {
+                    a += w[i] * xn[(size_t) i];
+                }
+                return a / (double) hc;
+            };
+            double * lo_t = lo.data() + tk * R;
+            for (int64_t k = 0; k < R; ++k) {
+                const double a = dot(wd.data() + k * hc_dim);
+                lo_t[k] = a / (1.0 + std::exp(-a));
+            }
+            for (int64_t k = 0; k < hc; ++k) {
+                inj[(size_t) (tk * hc + k)] = 2.0 / (1.0 + std::exp(-dot(wi.data() + k * hc_dim)));
+            }
+            for (int64_t i = 0; i < n_embd; ++i) {
+                double sum = 0.0;
+                for (int64_t s = 0; s < hc; ++s) {
+                    const float * w = wu.data() + (s * n_embd + i) * R;
+                    double a = 0.0;
+                    for (int64_t k = 0; k < R; ++k) {
+                        a += w[k] * lo_t[k];
+                    }
+                    sum += xn[(size_t) (s * n_embd + i)] / (1.0 + std::exp(-a));
+                }
+                mixed[(size_t) (tk * n_embd + i)] = sum / (double) hc;
+            }
+        }
+
+        // worst token column: squared error over the squared reference
+        const auto worst = [&](const std::vector<float> & v, size_t off, const std::vector<double> & ref, int64_t n, int64_t & at) {
+            double w = -1.0;
+            at = 0;
+            for (int64_t tk = 0; tk < n_tokens; ++tk) {
+                double e = 0.0, d = 0.0;
+                for (int64_t i = 0; i < n; ++i) {
+                    const double b = ref[(size_t) (tk * n + i)];
+                    const double a = v[off + (size_t) (tk * n + i)];
+                    e += (a - b) * (a - b);
+                    d += b * b;
+                }
+                const double q = d > 0.0 ? e / d : e;
+                if (!(q <= w)) { // a NaN column is the worst one
+                    w  = q;
+                    at = tk;
+                    if (std::isnan(q)) {
+                        break;
+                    }
+                }
+            }
+            return w;
+        };
+        const std::vector<float> f_dn = read_f32(fused_dn);
+        const double limit = 1e-6;
+        bool ok = true;
+        const auto check = [&](const char * tag, const std::vector<float> & fused, size_t off, const ggml_tensor * plain,
+                               const std::vector<double> & ref, int64_t n) {
+            int64_t at_f = 0, at_p = 0;
+            const double ef = worst(fused, off, ref, n, at_f);
+            const double ep = worst(read_f32(plain), 0, ref, n, at_p);
+            printf("[HC_Q8_PRECISION:%s] T=%d worst-column NMSE vs double: fused %.12f (token %d), unfused %.12f (token %d)\n",
+                   tag, (int) n_tokens, ef, (int) at_f, ep, (int) at_p);
+            ok = ef <= limit && ok; // false for NaN
+        };
+        check("lo",    f_dn,                  0,                       ref_lo,    lo,    R);
+        check("inj",   f_dn,                  (size_t) (R * n_tokens), ref_inj,   inj,   hc);
+        check("mixed", read_f32(fused_mixed), 0,                       ref_mixed, mixed, n_embd);
+        return ok;
+    }
+};
+
 // TOP_K signed-zero normalization (-0.0f == +0.0f), NaN ranking below -Inf, tie breaking, ascending CUDA order, and n == k identity
 struct test_top_k_negzero_ties : public test_top_k {
     ggml_tensor * out_t = nullptr;
@@ -58240,6 +58415,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_q8_exact(512,  64,  3, true, true,  false));
     test_cases.emplace_back(new test_dsv4_hc_q8_exact(2560, 320, 4, true, true,  true));
     test_cases.emplace_back(new test_dsv4_hc_q8_exact(2048, 512, 2, true, false, false));
+    // [HC-Q8-PREC] fused Q8_0 mix against double precision, across the narrow (T <= 8) and wide (T = 9..32) kernels
+    for (int64_t nt : { 1, 4, 8, 9, 12, 16, 17, 24, 31, 32 }) {
+        test_cases.emplace_back(new test_dsv4_hc_q8_precision(2048, 256, nt));
+    }
 
     // [QWEN4-DAY0] Deterministic TOP_K -0.0f/+0.0f normalization, NaN ordering, wide split, tie breaking, ascending order, and n==k fast path
     test_cases.emplace_back(new test_top_k_negzero_ties({ 64,    3, 1, 1 }, 16));

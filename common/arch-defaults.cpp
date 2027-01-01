@@ -58,8 +58,8 @@ R"ARCHJSON(
     {"env": "GGML_CUDA_Q4P_EW", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
     {"env": "GGML_CUDA_Q4P_GDNR", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
     {"env": "GGML_CUDA_GDN_REC_SIDE", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
-    {"env": "GGML_CUDA_Q4P_HC", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
-    {"env": "GGML_CUDA_Q4P_HC_EXACT", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_HC", "value": "1", "why": "not bit-identical: Q8_0 mixes round activations to 15 bits per 32 values, the unfused products to 8 bits above 8 rows; GGML_CUDA_Q4_HC_WIDE=0 keeps 9..32 rows unfused; matches by type and shape"},
+    {"env": "GGML_CUDA_Q4P_HC_EXACT", "value": "1", "why": "0-ULP for Q6_K up weights at 2..8 rows, no effect on Q8_0 up weights; matches by type and shape"},
     {"env": "GGML_CUDA_Q4F_Q8P_MMGV24", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
     {"env": "GGML_CUDA_Q4F_DGROUP_M4", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
     {"env": "GGML_CUDA_Q4F_AI5_K2048", "value": "1", "why": "0-ULP by the kernel's own gate; matches by type and shape"},
@@ -420,8 +420,8 @@ R"ARCHJSON(
 R"ARCHJSON(
       "apply_env": [
         {"env": "GGML_CUDA_Q4P_MU_LID_FAST", "value": "1", "why": "MTPLIM L1 multi-user lightning indexer, rounding-level differences only (mode=2 check 0 mismatches at 1e-4 rel); flag-only gate Taichi 3090 300 W: 4u100K +14.35%, 4u32K +9.24%, 1u +0.32%; L12 (with HC_PREFILL_MIN_T=128) 2u..8u +3.5..+13.0% (=0 kill switch)"},
-        {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (exact with HC_EXACT=1)"},
-        {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation"},
+        {"env": "GGML_CUDA_Q4P_HC",                   "value": "1",    "why": "fused HC projection kernels (HC_EXACT=1: exact for Q6_K up at 2..8 rows; Q8_0: 15-bit activations, not bit-identical, GGML_CUDA_Q4_HC_WIDE=0 = 9..32 rows unfused)"},
+        {"env": "GGML_CUDA_Q4P_HC_EXACT",             "value": "1",    "why": "bit-exact HC accumulation for Q6_K up weights at 2..8 rows"},
         {"env": "GGML_CUDA_P35_HC_DOWN",              "value": "3",    "why": "decode hc down: 4-warp staging + 128-thread finish, 2 rows per warp, bit-identical (=0 kill switch, =1 4 rows per warp; PROF35 G01 +3.2% with AI65PF+RBAN, G02 mode 3 +1.0% more, drafter-on flat)"},
         {"env": "GGML_CUDA_P35_AI65PF",               "value": "1",    "why": "T=1 dense dp4a matvec weight prefetch before LUT/WHT, bit-identical (=0 kill switch)"},
         {"env": "LLAMA_P35_RBAN",                     "value": "1",    "why": "direct-index think-start ban after the answer reserve, same tokens banned (=0 kill switch)"},

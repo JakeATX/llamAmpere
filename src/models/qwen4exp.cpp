@@ -761,6 +761,21 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    // LLAMA_QWEN4_HC_REF=1 (default off, slow, for accuracy references only): expand Q8_0 HC weights to F32 in the graph, so
+    // the unfused products below read float activations at every width. The Q8_0 products round activations to 8 bits
+    // above 8 rows and the fused ones to 15 bits; a reference with either rounding favours the path that shares it.
+    // Not for files with folded (rotated) HC weights: the fold is looked up by weight and the copy would miss it.
+    static const bool hc_ref = [] { const char * e = getenv("LLAMA_QWEN4_HC_REF"); return e && atoi(e) != 0; }();
+    if (hc_ref) {
+        static const bool logged = [] { LLAMA_LOG_INFO("LLAMA_QWEN4_HC_REF: Q8_0 hyper-connection weights run as F32\n"); return true; }();
+        GGML_UNUSED(logged);
+        for (ggml_tensor ** w : { &w_down, &w_up, &w_inject, &w_down_inject }) {
+            if (*w && (*w)->type == GGML_TYPE_Q8_0) {
+                *w = ggml_cast(ctx0, *w, GGML_TYPE_F32);
+            }
+        }
+    }
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * w_norm_f32 = w_norm->type == GGML_TYPE_F32 ? w_norm : ggml_cast(ctx0, w_norm, GGML_TYPE_F32);
