@@ -1,20 +1,26 @@
 name: llamAmpere Docker image
 
 # Manual only. Builds .devops/llamampere-cuda.Dockerfile for the chosen ref, in both CPU
-# baseline variants (avx2 default and ivybridge).
+# baseline variants (avx2 default and ivybridge) across parallel per-arch legs so each
+# GitHub-hosted runner stays well inside the 300-minute timeout.
 # Nothing is published unless the "push" input is set to true.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref (tag or branch) to build, e.g. v0.7.5'
+        description: 'Git ref (tag or branch) to build, e.g. v0.9.7'
         required: true
         default: 'main'
       cuda_arch:
-        description: 'CMAKE_CUDA_ARCHITECTURES (86 = RTX 30-series, "80;86" adds A100)'
+        description: 'CMAKE_CUDA_ARCHITECTURES (default "86;90-real;120a-real"; split into parallel per-arch jobs)'
         required: true
-        default: '86'
+        default: '86;90-real;120a-real'
+      combine_archs:
+        description: 'Build all cuda_arch entries in a single image instead of parallel per-arch images'
+        type: boolean
+        required: false
+        default: false
       push:
         description: 'Publish the image to ghcr.io'
         type: boolean
@@ -25,15 +31,63 @@ permissions:
   packages: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - name: Plan architecture matrix
+        id: plan
+        env:
+          CUDA_ARCH_INPUT: ${{ inputs.cuda_arch || '86;90-real;120a-real' }}
+          COMBINE_ARCHS: ${{ inputs.combine_archs }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          raw = os.environ.get("CUDA_ARCH_INPUT", "86;90-real;120a-real")
+          combine = os.environ.get("COMBINE_ARCHS", "false").lower() == "true"
+          archs = [a.strip() for a in raw.split(";") if a.strip()]
+          if not archs:
+              raise SystemExit("Empty cuda_arch input")
+
+          def slug_for(a):
+              base = re.sub(r"(-real|-virtual)$", "", a)
+              return "sm" + re.sub(r"[^a-zA-Z0-9]", "", base)
+
+          if combine or len(archs) == 1:
+              a = ";".join(archs)
+              s = slug_for(archs[0]) if len(archs) == 1 else "multi"
+              suffix = "" if (len(archs) == 1 and archs[0] in ("86", "86-real")) or combine else f"-{s}"
+              entries = [{"arch": a, "slug": s, "suffix": suffix}]
+          else:
+              entries = []
+              seen = set()
+              for a in archs:
+                  s = slug_for(a)
+                  if s in seen:
+                      continue
+                  seen.add(s)
+                  suffix = "" if a in ("86", "86-real") else f"-{s}"
+                  entries.append({"arch": a, "slug": s, "suffix": suffix})
+
+          out = json.dumps(entries, separators=(",", ":"))
+          print("targets=" + out)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"targets={out}\n")
+          PY
+
   server-cuda12:
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
         cpu_baseline: [avx2, ivybridge]
+        target: ${{ fromJSON(needs.prepare.outputs.targets) }}
     concurrency:
-      group: docker-llamampere-${{ inputs.ref }}-${{ matrix.cpu_baseline }}
+      group: docker-llamampere-${{ inputs.ref }}-${{ matrix.cpu_baseline }}-${{ matrix.target.slug }}
       cancel-in-progress: false
     steps:
       - name: Free disk space
@@ -54,8 +108,8 @@ jobs:
           owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           ref_tag=$(echo "${{ inputs.ref }}" | tr '/' '-' | tr -c 'A-Za-z0-9._\n-' '-')
           image=ghcr.io/${owner}/llamampere
-          tag_suffix=""
-          if [ "${{ matrix.cpu_baseline }}" != "avx2" ]; then tag_suffix="-${{ matrix.cpu_baseline }}"; fi
+          tag_suffix="${{ matrix.target.suffix }}"
+          if [ "${{ matrix.cpu_baseline }}" != "avx2" ]; then tag_suffix="${tag_suffix}-${{ matrix.cpu_baseline }}"; fi
           echo "image=${image}" >> "$GITHUB_OUTPUT"
           echo "tags=${image}:server-cuda12-${ref_tag}${tag_suffix}" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -79,7 +133,7 @@ jobs:
           platforms: linux/amd64
           target: server
           build-args: |
-            CUDA_ARCH=${{ inputs.cuda_arch }}
+            CUDA_ARCH=${{ matrix.target.arch }}
             CPU_BASELINE=${{ matrix.cpu_baseline }}
             BUILD_JOBS=4
             APP_VERSION=${{ inputs.ref }}

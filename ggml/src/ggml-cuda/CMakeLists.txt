@@ -47,7 +47,7 @@ if (CUDAToolkit_FOUND)
             list(APPEND CMAKE_CUDA_ARCHITECTURES 75-virtual 80-virtual 86-real)
 
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "11.8")
-                list(APPEND CMAKE_CUDA_ARCHITECTURES 89-real 90-virtual)
+                list(APPEND CMAKE_CUDA_ARCHITECTURES 89-real 90)
             endif()
 
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
@@ -66,6 +66,47 @@ if (CUDAToolkit_FOUND)
             if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
                 list(APPEND CMAKE_CUDA_ARCHITECTURES 121a-real)
             endif()
+        endif()
+    endif()
+
+    # Gracefully drop requested CUDA architectures that exceed the installed CUDA Toolkit version
+    # (e.g., release scripts passing "86;90-real;120a-real" on a CUDA 12.4 host).
+    # Preserve the user's original requested list so upgrading CUDA in the same build dir restores omitted archs.
+    if (DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "" AND
+        NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND
+        NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "all" AND
+        NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "all-major")
+        if (NOT DEFINED GGML_CUDA_LAST_FILTERED_ARCHS OR NOT CMAKE_CUDA_ARCHITECTURES STREQUAL GGML_CUDA_LAST_FILTERED_ARCHS)
+            set(GGML_CUDA_USER_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CACHE INTERNAL "Original requested CUDA architectures")
+        endif()
+        set(GGML_CUDA_FILTERED_ARCHS "")
+        set(GGML_CUDA_DROPPED_ARCHS "")
+        foreach(ARCH IN LISTS GGML_CUDA_USER_ARCHITECTURES)
+            if (ARCH MATCHES "^121(a|f)?(-real|-virtual)?$" AND CUDAToolkit_VERSION VERSION_LESS "12.9")
+                list(APPEND GGML_CUDA_DROPPED_ARCHS "${ARCH}")
+            elseif (ARCH MATCHES "^12[0-9](a|f)?(-real|-virtual)?$" AND CUDAToolkit_VERSION VERSION_LESS "12.8")
+                list(APPEND GGML_CUDA_DROPPED_ARCHS "${ARCH}")
+            elseif (ARCH MATCHES "^(89|90)(a|f)?(-real|-virtual)?$" AND CUDAToolkit_VERSION VERSION_LESS "11.8")
+                list(APPEND GGML_CUDA_DROPPED_ARCHS "${ARCH}")
+            else()
+                list(APPEND GGML_CUDA_FILTERED_ARCHS "${ARCH}")
+            endif()
+        endforeach()
+        if (GGML_CUDA_DROPPED_ARCHS)
+            if (NOT GGML_CUDA_FILTERED_ARCHS)
+                message(FATAL_ERROR
+                    "None of the requested CMAKE_CUDA_ARCHITECTURES (${GGML_CUDA_USER_ARCHITECTURES}) are supported by "
+                    "CUDA Toolkit ${CUDAToolkit_VERSION} (Blackwell 120a requires CUDA >= 12.8; 121a requires >= 12.9).")
+            endif()
+            message(WARNING
+                "CUDA Toolkit ${CUDAToolkit_VERSION} does not support architecture(s) '${GGML_CUDA_DROPPED_ARCHS}'; "
+                "omitting them from CMAKE_CUDA_ARCHITECTURES -> '${GGML_CUDA_FILTERED_ARCHS}'. "
+                "Use CUDA Toolkit >= 12.8 to ship native Blackwell (sm_120a) cubins and avoid Blackwell CUDA 12.8 PTX JIT crashes.")
+            set(GGML_CUDA_LAST_FILTERED_ARCHS "${GGML_CUDA_FILTERED_ARCHS}" CACHE INTERNAL "Last toolkit-filtered CUDA architectures")
+            set(CMAKE_CUDA_ARCHITECTURES "${GGML_CUDA_FILTERED_ARCHS}" CACHE STRING "CUDA architectures" FORCE)
+        elseif (DEFINED GGML_CUDA_LAST_FILTERED_ARCHS AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL GGML_CUDA_USER_ARCHITECTURES)
+            set(GGML_CUDA_LAST_FILTERED_ARCHS "" CACHE INTERNAL "Last toolkit-filtered CUDA architectures")
+            set(CMAKE_CUDA_ARCHITECTURES "${GGML_CUDA_USER_ARCHITECTURES}" CACHE STRING "CUDA architectures" FORCE)
         endif()
     endif()
 

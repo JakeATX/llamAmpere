@@ -704,10 +704,11 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
         }
         return r;
     }
-    // dense MMQ (quantized weights above the MMVQ width); MUL_MAT_ID reorders rows by expert, so it is never a target
-#if !defined(BLACKWELL_MMA_AVAILABLE)
+    // dense MMQ (quantized weights above the MMVQ width); MUL_MAT_ID reorders rows by expert, so it is never a target.
+    // Skip when MMQ consumes native Blackwell FP4 / BF16 / K128 activations instead of Q8_1 (matching mmq.cu).
     if (!is_id && ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_TQ4_1S && src0->type != GGML_TYPE_TQ3_1S &&
-            src1->ne[2] == 1 && src1->ne[3] == 1) {
+            src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(mm, 1), cc) == GGML_PREC_Q8) {
         const int64_t ncols = src1->ne[1];
         if (ncols > 8 && !ggml_cuda_should_use_mmvq(src0->type, cc, ncols) && ggml_cuda_should_use_mmq(src0->type, cc, ncols, 0) &&
                 !ggml_cuda_q8tc_wide_takes(src0, src1, mm, cc) &&
@@ -725,7 +726,6 @@ static pf_consumer_route pf_inspect_consumer(const ggml_backend_cuda_context & c
             r.valid = true;
         }
     }
-#endif
     return r;
 }
 

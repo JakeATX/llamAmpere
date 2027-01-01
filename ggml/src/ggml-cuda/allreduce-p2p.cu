@@ -1,4 +1,5 @@
 #include "allreduce-p2p.cuh"
+#include "cuda-device-guard.cuh"
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -35,6 +36,7 @@ static __global__ void ggml_cuda_ar_p2p_full_store_kernel(uint32_t * peer_ptr, s
 }
 
 static bool ggml_cuda_ar_p2p_verify_full(const int devices[2], char * diag_buf, size_t diag_cap) {
+    const ggml_cuda_device_guard dev_guard;
     constexpr size_t n_words = 16384; // 64 KiB per direction
     const size_t bytes = n_words * sizeof(uint32_t);
     const uint32_t seeds[2] = { 0x0A11C0DEu, 0x51DEB00Fu }; // [writer]
@@ -218,6 +220,7 @@ bool ggml_cuda_p2p_killed() {
 }
 
 static bool ggml_cuda_ar_p2p_enable_pair(int src, int dst, bool * newly_enabled, char * diag_buf, size_t diag_cap) {
+    const ggml_cuda_device_guard dev_guard;
     *newly_enabled = false;
     ggml_cuda_set_device(src);
     cudaError_t err = cudaDeviceEnablePeerAccess(dst, 0);
@@ -236,6 +239,7 @@ static bool ggml_cuda_ar_p2p_enable_pair(int src, int dst, bool * newly_enabled,
 }
 
 static bool ggml_cuda_ar_p2p_verify_canary(const int devices[2], char * diag_buf, size_t diag_cap) {
+    const ggml_cuda_device_guard dev_guard;
     constexpr size_t copy_n = 1024; // 4 KiB copy-engine canary
     const size_t alloc_bytes = copy_n * sizeof(uint32_t);
     uint64_t * d_canary[2] = { nullptr, nullptr };
@@ -373,6 +377,7 @@ bool ggml_cuda_ar_p2p_init(
         int                      mode,
         char                   * diag_buf,
         size_t                   diag_cap) {
+    const ggml_cuda_device_guard dev_guard;
     // Platform gates require BAR1 >= VRAM (full ReBAR), so the default P2P send buffer
     // matches GGML_CUDA_AR_P2P_MAX_COPY_BYTES (32 MiB) unless overridden via env.
     size_t p2p_copy_cap = GGML_CUDA_AR_P2P_MAX_COPY_BYTES;
@@ -539,6 +544,7 @@ void ggml_cuda_ar_p2p_free(ggml_cuda_ar_p2p_state * state) {
     if (!state) {
         return;
     }
+    const ggml_cuda_device_guard dev_guard(/*best_effort=*/ true);
     for (int i = 0; i < 2; ++i) {
         if (state->dev_stage[i] || state->dev_arrival[i] || state->dev_counter[i] || state->dev_send[i]) {
             ggml_cuda_set_device(state->devices[i]);
