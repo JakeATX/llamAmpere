@@ -280,6 +280,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS) # calls libllama/ggml internals that a W
     llama_build_and_test(test-ub-rows.cpp LABEL "behavior")
     llama_build_and_test(test-kv-tier.cpp LABEL "turbo")
     target_include_directories(test-kv-tier PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    add_test(NAME test-kv-tier-slots COMMAND $<TARGET_FILE:test-kv-tier>)
+    set_tests_properties(test-kv-tier-slots PROPERTIES LABELS "turbo" ENVIRONMENT "GGML_CUDA_AMP_SJ_TIER=0")
 endif()
 # FLASH_ATTN_EXT src[9]: upstream kv_rows vs the LSA LSE output (accessors)
 llama_build_and_test(test-lsa-src9.cpp LABEL "turbo")

@@ -10,6 +10,7 @@
 //                 importance-weighted eviction, 2-hit admission + generalized shared staging,
 //                 sink & multi-user protect, set/get parity, and Stage 3 -> Stage 1 clear() reset.
 
+#include "ggml-defaults.h"
 #include "../src/llama-kv-tier.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-cache.h"
@@ -1831,7 +1832,12 @@ static void test_cuda_probation(const cuda_tier_procs & p) {
     std::vector<uint8_t> ref(n_records * stride);
     fill_deterministic(ref, 4242);
 
-    for (uint32_t slots : { 0u, 8u }) {
+    // while the attention kernels read records in host memory themselves (GGML_CUDA_AMP_SJ_TIER, the default) the tier keeps no such slots;
+    // the same steps then have to read every unit from the host. Run with GGML_CUDA_AMP_SJ_TIER=0 for the slots.
+    const char * tier  = getenv("GGML_CUDA_AMP_SJ_TIER");
+    const bool   reads = !ggml_defaults_legacy() && (tier == nullptr || *tier == '\0' || atoi(tier) != 0);
+    for (uint32_t asked : { 0u, 8u }) {
+        const uint32_t slots = reads ? 0 : asked;
         ggml_context * ctx = ggml_init({ ggml_tensor_overhead() * 4, nullptr, true });
         ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, int64_t(n_records * stride));
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
@@ -1847,7 +1853,7 @@ static void test_cuda_probation(const cuda_tier_procs & p) {
         cp.n_sealed_records = n_records;
         cp.admit_2hit       = true;
         cp.imp_lookahead    = 4;
-        cp.probation_slots  = slots;
+        cp.probation_slots  = asked;
         CHECK(p.begin(buf, &cp));
         CHECK(p.step(buf, 64 * size_t(MiB), n_records, true, nullptr));
 
