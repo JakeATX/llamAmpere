@@ -17,7 +17,7 @@ set -euo pipefail
 
 BIN_DIR="${1:-${BIN_DIR:-}}"
 if [ -z "$BIN_DIR" ]; then
-    for cand in "./build/bin" "./build-tools-cuda/bin" "/home/jakek/build-v0964-int/bin"; do
+    for cand in "./build/bin" "./build-tools-cuda/bin"; do
         if [ -x "${cand}/llama-amp-quantize" ]; then
             BIN_DIR="$cand"
             break
