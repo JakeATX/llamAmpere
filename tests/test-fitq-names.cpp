@@ -1,6 +1,7 @@
 // Offline name and shape check of the safetensors importers: no weights needed.
 // usage: test-fitq-names MODEL_DIR WANTED   (run through tests/fitq-names.py)
 // WANTED lines: target type ne0 ne1 ne2 (type: fitq, rows, plain or absent)
+//   or: KEY kv layer value 0, the value of the metadata key *.KEY for that layer (one number, or one per layer)
 // Output: one "used NAME" line for every checkpoint name the importer looked up, "bad ..." lines
 // for every difference.
 #include "../src/llama-safetensors-muse-glimmer.h"
@@ -28,13 +29,35 @@ int main(int argc, char ** argv) {
         } else {
             importer = std::make_unique<llama_safetensors_qwen4exp_importer>(argv[1], config);
         }
-        gguf_free(importer->build_metadata());
+        const std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(importer->build_metadata(), gguf_free);
 
         std::ifstream wanted(argv[2]);
         std::string target, kind;
         int64_t e0, e1, e2;
         int n = 0, bad = 0;
         while (wanted >> target >> kind >> e0 >> e1 >> e2) {
+            if (kind == "kv") {
+                const std::string suffix = "." + target;
+                int64_t got = -1;
+                for (int64_t k = 0; k < gguf_get_n_kv(meta.get()); ++k) {
+                    const std::string key = gguf_get_key(meta.get(), k);
+                    if (key.size() < suffix.size() || key.compare(key.size() - suffix.size(), suffix.size(), suffix) != 0) {
+                        continue;
+                    }
+                    if (gguf_get_kv_type(meta.get(), k) == GGUF_TYPE_UINT32) {
+                        got = gguf_get_val_u32(meta.get(), k);
+                    } else if (gguf_get_kv_type(meta.get(), k) == GGUF_TYPE_ARRAY && gguf_get_arr_type(meta.get(), k) == GGUF_TYPE_UINT32 &&
+                            size_t(e0) < gguf_get_arr_n(meta.get(), k)) {
+                        got = ((const uint32_t *) gguf_get_arr_data(meta.get(), k))[e0];
+                    }
+                }
+                n++;
+                if (got != e1) {
+                    bad++;
+                    printf("bad %s of layer %lld: wanted %lld, got %lld\n", target.c_str(), (long long) e0, (long long) e1, (long long) got);
+                }
+                continue;
+            }
             ggml_type type = GGML_TYPE_COUNT;
             std::array<int64_t, GGML_MAX_DIMS> ne = { 0, 0, 0, 0 };
             const bool found = importer->describe(target, type, ne);

@@ -5,6 +5,7 @@ usage: fitq-names.py TEST_BINARY DIR
 DIR holds, per model, X.config.json, X.fitq_manifest.json and X.model.safetensors.index.json.
 A sparse stand-in folder is made for each (real names and shapes, no data), every
 tensor the model asks for is described, and every weight record must be used (vision excepted).
+Glimmer models are checked a second time with layer_intermediate_sizes, a different size in every layer.
 """
 import collections
 import glob
@@ -36,9 +37,26 @@ def resign(meta, manifest):
                         '"signature":"' + hashlib.sha256(text.encode()).hexdigest() + '"')
 
 
-def stand_in(base, out):
+def narrow_layers(config, manifest):
+    """a different feed-forward size in every layer, in the config and in the shapes of its records"""
+    tc = config.get('text_config', config)
+    full, n = tc['intermediate_size'], tc['num_hidden_layers']
+    sizes = [full - 64 * (i + 1) for i in range(n)]
+    tc['layer_intermediate_sizes'] = sizes
+    for name, r in manifest['tensors'].items():
+        i = r.get('layer', -1)
+        if name.startswith(('model.visual.', 'model.vision', 'VISION.')) or not 0 <= i < n or 'mlp' not in name:
+            continue
+        r['shape'] = [sizes[i] if d == full else d for d in r['shape']]
+        if r.get('n') == full:
+            r['n'] = sizes[i]
+
+
+def stand_in(base, out, narrow=False):
     config = json.load(open(base + '.config.json'))
     manifest = json.load(open(base + '.fitq_manifest.json'))
+    if narrow:
+        narrow_layers(config, manifest)
     index = json.load(open(base + '.model.safetensors.index.json'))
     meta = manifest['meta']
     json.dump(config, open(out + '/config.json', 'w'))
@@ -99,19 +117,21 @@ def flip_norm(model, manifest):
 
 
 def wanted_glimmer(tc):
-    d, ff, v, n = tc['hidden_size'], tc['intermediate_size'], tc['vocab_size'], tc['num_hidden_layers']
+    d, v, n = tc['hidden_size'], tc['vocab_size'], tc['num_hidden_layers']
+    sizes = tc.get('layer_intermediate_sizes') or [tc['intermediate_size']] * n
     h = tc['head_dim']
     q, kv = h * tc['num_attention_heads'], h * tc['num_key_value_heads']
     w = [('token_embd', 'rows', d, v), ('output', 'fitq', d, v), ('output_norm', 'plain', d, 1)]
     for i in range(n):
-        b = 'blk.%d.' % i
+        b, ff = 'blk.%d.' % i, sizes[i]
         for name in ('attn_norm', 'post_attention_norm', 'ffn_norm', 'post_ffw_norm'):
             w.append((b + name, 'plain', d, 1))
         w += [(b + 'attn_q', 'fitq', d, q), (b + 'attn_k', 'fitq', d, kv), (b + 'attn_v', 'fitq', d, kv),
               (b + 'attn_output', 'fitq', q, d), (b + 'attn_gate', 'fitq', d, q),
               (b + 'attn_q_norm', 'plain', h, 1), (b + 'attn_k_norm', 'plain', h, 1),
               (b + 'ffn_gate', 'fitq', d, ff), (b + 'ffn_up', 'fitq', d, ff), (b + 'ffn_down', 'fitq', ff, d)]
-    return [(x[0] + '.weight', x[1], x[2], x[3], 1) for x in w]
+    return [(x[0] + '.weight', x[1], x[2], x[3], 1) for x in w] + \
+        [('feed_forward_length', 'kv', i, ff, 0) for i, ff in enumerate(sizes)]
 
 
 def wanted_qwen4(tc, tensors, prefix):
@@ -206,11 +226,13 @@ def main():
     binary, src = sys.argv[1], sys.argv[2]
     failed = 0
     found = sorted(glob.glob(src + '/*.fitq_manifest.json'))
-    for path in found:
-        base = path[:-len('.fitq_manifest.json')]
+    bases = [p[:-len('.fitq_manifest.json')] for p in found]
+    runs = [(b, False) for b in bases] + \
+        [(b, True) for b in bases if json.load(open(b + '.config.json'))['model_type'].startswith('muse_glimmer')]
+    for base, narrow in runs:
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(tmp + '/model')
-            config, manifest = stand_in(base, tmp + '/model')
+            config, manifest = stand_in(base, tmp + '/model', narrow)
             tensors, tc = manifest['tensors'], config.get('text_config', config)
             if config['model_type'].startswith('muse_glimmer'):
                 wanted = wanted_glimmer(tc)
@@ -229,7 +251,7 @@ def main():
                 if r['kind'] != 'signs' and n not in used
                 and not n.startswith(('model.visual.', 'model.vision'))]
         nbytes = sum(int(x.split()[2]) for x in lines if x.startswith('bytes '))
-        print(os.path.basename(base))
+        print(os.path.basename(base) + (' (one feed-forward size per layer)' if narrow else ''))
         print('  records %d, unused %d (vision not counted), FITQ tensor bytes %d' % (len(tensors), len(left), nbytes))
         for x in [x for x in lines if x.startswith(('bad ', 'checked '))][-12:] + ['unused ' + n for n in left[:12]]:
             print('  ' + x)
@@ -237,7 +259,7 @@ def main():
         if run.returncode or left or not caught:
             print('  FAILED ' + run.stderr.strip()[-600:])
             failed += 1
-    print('%d models, %d failed' % (len(found), failed))
+    print('%d runs of %d models, %d failed' % (len(runs), len(found), failed))
     return 1 if failed or not found else 0
 
 
