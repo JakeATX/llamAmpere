@@ -1789,6 +1789,7 @@ std::vector<std::pair<std::string, std::string>> common_arch_base_drafter_save()
 }
 
 void common_arch_base_drafter_restore(const std::vector<std::pair<std::string, std::string>> & saved) {
+    common_arch_base_drafter_revert(); // a switch set after the snapshot, also after an empty one, goes
     if (saved.empty()) {
         return;
     }
