@@ -6209,7 +6209,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts_in) {
     if (opts.polish_row_scales) {
         // Keep row scales on the clipped on_linear/on_moe_linear path by default (rowdot.cu is currently unclipped);
         // opt in via AMP_POLISH_GPU_ROWDOT=1 once per-sequence 8x-median clipping is implemented on GPU.
-        hooks.prefer_row_scale_grad = gpu_rowdot_opt_in && !(opts.moe_hit_norm_alpha > 0.0);
+        hooks.prefer_row_scale_grad = gpu_rowdot_opt_in && !opts.moe_lr_hit_norm;
         hooks.is_segmented_scale_fn = [&](const std::string & wn, const ggml_tensor * wt) -> bool {
             if (!wt || !is_row_scale_eligible(wn, wt, wt->ne[1], wt->ne[0])) return true;
             const auto lay = compute_v3_scale_layout(wt->type, wt->ne[1], wt->ne[0], std::max<int64_t>(1, wt->ne[2]));
@@ -6268,7 +6268,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts_in) {
     if (opts.polish_input_scales) {
         // Do not force unclipped GPU rowdot for row scales when input scales are also enabled.
         if (!opts.polish_row_scales || gpu_rowdot_opt_in) {
-            hooks.prefer_row_scale_grad = gpu_rowdot_opt_in && !(opts.moe_hit_norm_alpha > 0.0);
+            hooks.prefer_row_scale_grad = gpu_rowdot_opt_in && !opts.moe_lr_hit_norm;
         }
         auto get_or_init_input_scale_param = [&](const std::string & wn, const ggml_tensor * wt,
                                                  int64_t M, int64_t K) -> AmpInputScaleState * {
