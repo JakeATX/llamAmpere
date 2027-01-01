@@ -284,7 +284,7 @@ std::string common_small_moe_env_blocker(const std::vector<std::string> & env, c
     for (const auto & entry : env) {
         const std::string name = entry.substr(0, entry.find('='));
         if ((name.compare(0, 6, "LLAMA_") != 0 && name.compare(0, 5, "GGML_") != 0) ||
-                name == "LLAMA_SMALL_CARD_MOE_PRESET" || name == "LLAMA_CACHE" /* where -hf files are */ || name == "GGML_CUDA_VRAM_CAP_MIB" /* the card's size */ ||
+                name == "LLAMA_SMALL_CARD_MOE_PRESET" || name == "LLAMA_SMALL_CARD_MU_STREAM" || name == "LLAMA_CACHE" /* where -hf files are */ || name == "GGML_CUDA_VRAM_CAP_MIB" /* the card's size */ ||
                 name.compare(0, 9, "LLAMA_LOG") == 0 ||
                 std::find(option_envs.begin(), option_envs.end(), name) != option_envs.end()) {
             continue; // an option's own variable is judged as that option
@@ -302,6 +302,9 @@ void common_small_moe_load(common_params & params, const std::function<bool(cons
     common_fit_env_snapshot fit_env; // what a fit and a load that then fails leave behind
     fit_env.save();
     common_card_preset_apply_env(params);
+    for (const auto & kv : params.users_stream_env) {
+        common_set_env(kv.first.c_str(), kv.second.c_str());
+    }
     std::string why = "it does not fit with its memory margin";
     try {
         if (fits(params)) {
@@ -313,7 +316,8 @@ void common_small_moe_load(common_params & params, const std::function<bool(cons
     } catch (const std::exception & e) {
         why = e.what();
     }
-    LOG_WRN("the %s preset is not used (%s): starting without it\n", name.c_str(), why.c_str());
+    const std::string what = params.users_stream_ubatch > 0 ? "several-users prompt streaming" : "the " + name + " preset";
+    LOG_WRN("%s is not used (%s): starting without it\n", what.c_str(), why.c_str());
     fit_env.restore();
     common_fit_set_elastic_keep_mib(common_get_env("LLAMA_ELASTIC_KV_KEEP_MIB"));
     for (const auto & var : preset_env) {

@@ -836,6 +836,11 @@ struct common_params {
     bool card_preset_plain_start = false; // the preset came from LLAMA_SMALL_CARD_MOE_PRESET, not from --preset
     std::shared_ptr<struct common_params> card_preset_today; // what to load if the chosen preset does not fit or load
     std::vector<std::string> card_preset_env_added; // the preset's variables that were not in the launch environment
+    // fork: a several-users start on a small card with experts in host memory (LLAMA_SMALL_CARD_MU_STREAM): the prompt
+    // rows and -b taken from the card size's preset after the fit (0 = not taken), and its upload variables
+    int32_t users_stream_ubatch = 0;
+    int32_t users_stream_batch  = 0;
+    std::vector<std::pair<std::string, std::string>> users_stream_env;
     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)

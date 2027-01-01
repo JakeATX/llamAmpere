@@ -884,6 +884,76 @@ static void test_small_moe_preset(void) {
     assert(test_parse_server({"-m", model, "--host", "0.0.0.0", "--port", "1234", "--temp", "0.5", "--jinja", "-v"}, harmless));
     assert(harmless.card_preset == "10ink");
 
+    // several users: the context, users and placement stay today's; only the preset's prompt rows and upload variables
+    {
+        const auto users = [&](const std::vector<std::string> & args, int32_t ub, int32_t b, size_t n_env) {
+            std::vector<std::string> argv = {"-m", model};
+            argv.insert(argv.end(), args.begin(), args.end());
+            common_params p;
+            assert(test_parse_server(argv, p));
+            printf("users-stream | %zu args, -np %d | rows %d, -b %d, %zu variables\n",
+                    args.size(), p.n_parallel, p.users_stream_ubatch, p.users_stream_batch, p.users_stream_env.size());
+            assert(p.users_stream_ubatch == ub && p.users_stream_batch == b && p.users_stream_env.size() == n_env);
+            if (ub > 0) {
+                assert(p.card_preset.empty() && !p.card_preset_plain_start && p.n_ubatch_auto && p.n_ubatch == 512);
+                assert(p.card_preset_today->users_stream_ubatch == 0 && p.card_preset_today->n_parallel == p.n_parallel);
+                assert(p.n_ctx == p.card_preset_today->n_ctx && p.cache_type_s == p.card_preset_today->cache_type_s);
+                assert(getenv("LLAMA_PINHOST") == nullptr); // set by the load, not by parsing
+            }
+        };
+        users({"-np", "2"}, 1024, 4096, 2);
+        users({"-np", "4"}, 1024, 4096, 2);
+        users({"-np", "2", "-c", "65536"}, 1024, 4096, 2);
+        common_card_preset_test_gpus({11909});
+        users({"-np", "2"}, 2048, 16384, 3);
+        users({"-np", "4"}, 2048, 16384, 3);
+        common_card_preset_test_gpus({7859});
+        users({"-np", "2"}, 1024, 4096, 2);
+        for (const size_t mib : {15950, 24126}) {
+            common_card_preset_test_gpus({mib});
+            users({"-np", "2"}, 0, 0, 0);
+        }
+        common_card_preset_test_gpus({10240, 10240});
+        users({"-np", "2"}, 0, 0, 0);
+        common_card_preset_test_gpus({10240});
+        users({"-np", "1"}, 0, 0, 0);
+        users({}, 0, 0, 0); // the one-user rule
+        users({"-np", "2", "-ub", "1024"}, 0, 0, 0);
+        users({"-np", "2", "-b", "4096"}, 0, 0, 0);
+        users({"-np", "2", "-ngl", "99"}, 0, 0, 0);
+        users({"-np", "2", "--cpu-moe"}, 0, 0, 0);
+        common_params refused;
+        assert(!test_parse_server({"-m", model, "-np", "2", "--preset", "10ink"}, refused)); // the preset still refuses users
+        for (const auto & off : {std::pair<const char *, const char *>{"LLAMA_SMALL_CARD_MU_STREAM", "0"},
+                {"LLAMA_SMALL_CARD_MOE_PRESET", "0"}, {"LLAMA_DEFAULTS", "legacy"}, {"LLAMA_PINHOST", "0"}}) {
+            const char * was = getenv(off.first);
+            const std::string keep = was ? was : "";
+            setenv(off.first, off.second, 1);
+            users({"-np", "2"}, 0, 0, 0);
+            if (was) {
+                setenv(off.first, keep.c_str(), 1);
+            } else {
+                unsetenv(off.first);
+            }
+        }
+
+        // a load that fails with the streamer's rows is loaded again as today
+        common_params p;
+        assert(test_parse_server({"-m", model, "-np", "2"}, p) && p.users_stream_ubatch == 1024);
+        int loads = 0;
+        common_small_moe_load(p, [](const common_params &) { return true; }, [&](common_params & q) {
+            if (++loads == 1) {
+                assert(q.users_stream_ubatch == 1024 && std::string(getenv("LLAMA_PINHOST")) == "auto");
+                return false;
+            }
+            assert(q.users_stream_ubatch == 0 && q.n_parallel == 2 && std::string(getenv("LLAMA_PINHOST") ? getenv("LLAMA_PINHOST") : "").empty());
+            return true;
+        });
+        assert(loads == 2);
+        unsetenv("LLAMA_PINHOST");
+        unsetenv("LLAMA_INK_STREAM_DIRECT");
+    }
+
     // a context size alone, at or below the preset's, is kept exactly and the rest is the preset's: from each source
     for (const std::string & ctx : {std::string("32768"), std::string("262144")}) {
         auto check = [&](const common_params & p) {

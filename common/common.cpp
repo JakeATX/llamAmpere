@@ -6205,6 +6205,17 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         LOG_INF("%s: fitted host experts with Qwen4 streamer -> dynamic ub ceiling %d (-b %d)\n",
                 __func__, cparams.n_ubatch, cparams.n_batch);
     }
+    // fork: several users on a small card (arg.cpp): the fit above sized the context at the usual rows; with experts left
+    // in host memory the wider prompt rows arm the streamer
+    if (params.users_stream_ubatch > params.n_ubatch && params.n_ubatch_auto && params.n_gpu_layers != 0 &&
+            mparams.n_gpu_layers != 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.embeddings &&
+            !params.embedding && llama_model_host_expert_bytes(model) > 0) {
+        apply_auto_ub_ceiling(params.users_stream_ubatch, params.users_stream_batch);
+        cparams.n_ubatch = std::max<uint32_t>(cparams.n_ubatch, params.n_ubatch);
+        cparams.n_batch  = std::max<uint32_t>(cparams.n_batch, params.n_batch);
+        LOG_INF("%s: %d users, experts in host memory on a small card: prompt rows up to %d (-b %d) through the streamer "
+                "(LLAMA_SMALL_CARD_MU_STREAM=0 = off)\n", __func__, params.n_parallel, cparams.n_ubatch, cparams.n_batch);
+    }
 
     if (nano_ub_policy_ok && !nano_ub_env_invalid && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.n_gpu_layers != 0 && llama_model_is_nano(model) &&
             llama_model_host_expert_bytes(model) > 0) {
@@ -8317,7 +8328,8 @@ static common_init_result_ptr common_init_from_params_nano(common_params & param
 
 // the fit's own dry run with the preset's values, on copies: true when it keeps the context with the margin
 static bool common_small_moe_fits(const common_params & params) {
-    if (!params.fit_params) {
+    // the several-users rows leave the fit as it is: nothing to try ahead of the load
+    if (!params.fit_params || params.users_stream_ubatch > 0) {
         return true;
     }
     common_params p = params;

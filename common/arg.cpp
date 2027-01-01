@@ -1433,6 +1433,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             (!params.model.path.empty() || !params.model.hf_repo.empty())) {
         std::string set_by_user; // the first option the user set that touches placement or memory, from any source
         const common_arg * user_ctx = nullptr; // a context size alone goes with the preset, see below
+        bool users_set = false; // -np, judged below: several users keep today's start but for the prompt streamer's rows
         for (const auto & opt : ctx_arg.options) {
             bool set = explicit_options.count(&opt) || opt.has_value_from_env();
             bool harmless = false;
@@ -1444,6 +1445,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             if (set && !harmless && std::strcmp(opt.args.back(), "--ctx-size") == 0) {
                 user_ctx = &opt;
+            } else if (set && !harmless && std::strcmp(opt.args.back(), "--parallel") == 0) {
+                users_set = true;
             } else if (set && !harmless && set_by_user.empty()) {
                 set_by_user = opt.args.back();
             }
@@ -1459,6 +1462,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 }
             }
             set_by_user = common_small_moe_env_blocker(launch_env, option_envs);
+        }
+        // fork: several users (LLAMA_SMALL_CARD_MU_STREAM=0 = off) take only what arms the prompt expert streamer
+        const char * mu_env = std::getenv("LLAMA_SMALL_CARD_MU_STREAM");
+        const std::string mu_word = mu_env ? mu_env : "";
+        const bool users_stream = users_set && params.n_parallel > 1 && ctx_arg.ex == LLAMA_EXAMPLE_SERVER &&
+                mu_word != "0" && mu_word != "off" && mu_word != "false";
+        if (users_set && !users_stream && set_by_user.empty()) {
+            set_by_user = "--parallel";
         }
         // the cards are counted only for a start with nothing of the user's on placement or memory
         std::string why;
@@ -1494,7 +1505,33 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 explicit_options.insert(user_ctx);
             }
         }
-        if (!name.empty() && set_by_user.empty()) {
+        if (!name.empty() && set_by_user.empty() && users_stream) {
+            // the preset's prompt rows and upload settings, only where it keeps experts in host memory; context, users
+            // and placement stay as today's fit decides them (common_init raises the rows after the fit)
+            const auto & card = common_card_preset_get(name);
+            bool host_experts = false;
+            int32_t ubatch = 0, batch = 0;
+            for (const auto & kv : card.options) {
+                host_experts = host_experts || kv.first == "--cpu-moe" || kv.first == "--n-cpu-moe";
+                if (kv.first == "--ubatch-size") {
+                    ubatch = std::atoi(kv.second.c_str());
+                } else if (kv.first == "--batch-size") {
+                    batch = std::atoi(kv.second.c_str());
+                }
+            }
+            if (host_experts && ubatch > 0) {
+                today = std::make_shared<common_params>(params);
+                params.users_stream_ubatch = ubatch;
+                params.users_stream_batch  = batch;
+                for (const auto & kv : card.env) {
+                    // the other variables of the preset change the fit or are already the default with several users
+                    if (kv.first == "LLAMA_PINHOST" || kv.first == "LLAMA_INK_STREAM_DIRECT" || kv.first == "LLAMA_INK_B1") {
+                        params.users_stream_env.push_back(kv);
+                        params.card_preset_env_added.push_back(kv.first); // none was set: the env check above
+                    }
+                }
+            }
+        } else if (!name.empty() && set_by_user.empty()) {
             today = std::make_shared<common_params>(params);
             card_name = name;
             apply_card();
