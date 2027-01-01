@@ -4550,10 +4550,41 @@ common_fit_users_ctx_kind common_fit_users_ctx_rule(const common_fit_users_ctx_o
         return COMMON_FIT_USERS_CTX_AS_BEFORE;
     }
     if (opt.lsa_on || opt.sparse_arch) {
-        return COMMON_FIT_USERS_CTX_SPARSE;
+        // without the tier nothing takes what the card cannot hold
+        return opt.tier_off ? COMMON_FIT_USERS_CTX_CARD : COMMON_FIT_USERS_CTX_SPARSE;
     }
     // a tier the user chose stays as chosen
     return opt.tier_chosen ? COMMON_FIT_USERS_CTX_AS_BEFORE : COMMON_FIT_USERS_CTX_CARD;
+}
+
+bool common_fit_kv_tier_off(int32_t mode, const std::string & env) {
+    if (mode >= 0) {
+        return mode == 2;
+    }
+    std::string e = env;
+    for (char & c : e) {
+        c = (char) std::tolower((unsigned char) c);
+    }
+    return e == "off" || e == "false" || e == "0";
+}
+
+uint32_t common_fit_users_ctx_least(common_fit_users_ctx_kind kind, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_ctx_min, uint32_t n_users) {
+    const bool asked = n_ctx_min != 4096; // --fit-ctx was given
+    if (kind == COMMON_FIT_USERS_CTX_SPARSE && !asked) {
+        return 0;
+    }
+    if (asked || (gpu_total_mib > 0 && gpu_total_mib < 15616)) {
+        return common_fit_users_ctx_floor(gpu_total_mib, n_ctx_train, n_ctx_min, n_users, false);
+    }
+    const uint32_t step = 256u * std::max<uint32_t>(1, n_users);
+    const uint32_t n    = (32768 + step - 1) / step * step;
+    return n_ctx_train > 0 && n > n_ctx_train ? std::max<uint32_t>(1, n_ctx_train / step) * step : n;
+}
+
+uint32_t common_fit_users_ctx_sparse_want(uint32_t n_users, uint32_t n_ctx_train, uint32_t floor) {
+    const uint32_t step = 256u * std::max<uint32_t>(1, n_users);
+    const uint32_t slot = n_ctx_train > 0 ? std::min(n_ctx_train, COMMON_FIT_USERS_CTX_SPARSE_SLOT) : COMMON_FIT_USERS_CTX_SPARSE_SLOT;
+    return std::max(floor, std::max<uint32_t>(1, slot / 256) * step);
 }
 
 bool common_fit_lsa_on(const std::string & mode, bool map_readable) {
@@ -4569,12 +4600,19 @@ bool common_fit_sparse_arch(uint32_t indexer_top_k, uint32_t indexer_n_head, boo
 }
 
 bool common_fit_users_ctx_pick(common_fit_users_ctx_kind kind, uint32_t n_users, uint32_t n_ctx_train, uint32_t floor, uint32_t now,
-        const std::function<uint32_t(uint32_t n_ctx, bool whole_cache)> & fit) {
+        const std::function<uint32_t(uint32_t n_ctx, bool whole_cache)> & fit, bool experts_stay) {
     const uint32_t step = 256u * std::max<uint32_t>(1, n_users);
     if (kind == COMMON_FIT_USERS_CTX_SPARSE) {
-        const uint32_t slot = n_ctx_train > 0 ? std::min(n_ctx_train, COMMON_FIT_USERS_CTX_SPARSE_SLOT) : COMMON_FIT_USERS_CTX_SPARSE_SLOT;
-        const uint32_t want = std::max<uint32_t>(1, slot / 256) * step;
-        return want != now && fit(want, false) != 0;
+        const uint32_t want = common_fit_users_ctx_sparse_want(n_users, n_ctx_train, floor);
+        if (want == now) {
+            return false;
+        }
+        if (fit(want, false) != 0) {
+            return true;
+        }
+        const uint32_t less = COMMON_FIT_USERS_CTX_SPARSE_SLOT / 2 / 256 * step;
+        // never under --fit-ctx, and no raise that ends under the first fit
+        return experts_stay && less < want && less >= floor && (want < now || less > now) && fit(less, false) != 0;
     }
     if (kind != COMMON_FIT_USERS_CTX_CARD || now <= floor) {
         return false;

@@ -597,6 +597,50 @@ static int test_users_ctx() {
         t.lsa_on = true;
         check(common_fit_users_ctx_rule(t) == COMMON_FIT_USERS_CTX_SPARSE, "LSA with a chosen tier: 262,144 a user");
     }
+    for (const bool sparse : { false, true }) {
+        common_fit_users_ctx_opt t = o;
+        t.sparse_arch = sparse;
+        t.lsa_on      = sparse;
+        t.tier_chosen = t.tier_off = true;
+        check(common_fit_users_ctx_rule(t) == (sparse ? COMMON_FIT_USERS_CTX_CARD : COMMON_FIT_USERS_CTX_AS_BEFORE), "tier off: no sparse rule");
+    }
+    check(common_fit_kv_tier_off(2, "") && common_fit_kv_tier_off(-1, "0") && common_fit_kv_tier_off(-1, "Off") &&
+            !common_fit_kv_tier_off(1, "0") && !common_fit_kv_tier_off(-1, "") && !common_fit_kv_tier_off(-1, "on"), "tier off by flag or env");
+    const auto least = [](int mib, uint32_t train, uint32_t fit_ctx, uint32_t users) {
+        return common_fit_users_ctx_least(COMMON_FIT_USERS_CTX_CARD, size_t(mib), train, fit_ctx, users);
+    };
+    check(least(24576, 1048576, 4096, 4) == 32768 && least(16384, 1048576, 4096, 2) == 32768 &&
+            least(12288, 1048576, 4096, 4) == 250880 && least(8192, 1048576, 4096, 4) == 204800 &&
+            least(24576, 1048576, 65536, 4) == 262144 && least(24576, 8192, 4096, 4) == 8192,
+            "the least context: 32,768 on a large card, the floor of a small one, --fit-ctx, the training context");
+    {
+        // 24 GB that holds 226,304 tokens: they all stay on the card
+        uint32_t got = 0;
+        bool whole = false;
+        const bool stands = common_fit_users_ctx_pick(COMMON_FIT_USERS_CTX_CARD, 4, 1048576, least(24576, 1048576, 4096, 4), 1048576,
+                [&](uint32_t n, bool w) -> uint32_t {
+            whole = w;
+            got   = n == 0 ? 226304 : w && n > 226304 ? 0 : n;
+            return got;
+        });
+        check(stands && whole && got == 226304, string_format("24 GB holding 226304: got %u%s", got, whole ? "" : " with the tier"));
+    }
+    // sparse, experts that a default drafter needs on the card: 262,144 a user refused, then 131,072
+    for (const uint32_t most : { 524288u, 0u }) {
+        std::vector<uint32_t> asked;
+        const bool stands = common_fit_users_ctx_pick(COMMON_FIT_USERS_CTX_SPARSE, 4, 1048576, 0, 335872,
+                [&](uint32_t n, bool) -> uint32_t {
+            asked.push_back(n);
+            return n <= most ? n : 0;
+        }, true);
+        check(stands == (most > 0) && asked == std::vector<uint32_t>({ 1048576, 524288 }), string_format("sparse refusal, %zu contexts asked", asked.size()));
+    }
+    {
+        uint32_t asked = 0;
+        const uint32_t floor = common_fit_users_ctx_least(COMMON_FIT_USERS_CTX_SPARSE, 24576, 1048576, 524288, 2);
+        common_fit_users_ctx_pick(COMMON_FIT_USERS_CTX_SPARSE, 2, 1048576, floor, 2097152, [&](uint32_t n, bool) -> uint32_t { return asked = n; });
+        check(asked == 1048576, string_format("--fit-ctx 524288 a user wins, %u asked", asked));
+    }
     check(common_fit_lsa_on("key", true) && common_fit_lsa_on("quest", false), "LSA on");
     check(!common_fit_lsa_on("key", false) && !common_fit_lsa_on("", true) && !common_fit_lsa_on("off", true), "LSA off");
     check(common_fit_sparse_arch(2048, 4, true) && common_fit_sparse_arch(0, 0, true) && !common_fit_sparse_arch(0, 0, false), "sparse by shape");
@@ -606,25 +650,25 @@ static int test_users_ctx() {
         for (const uint32_t users : { 2u, 3u, 4u }) {
             for (const uint32_t train : { 131072u, 1048576u }) {
                 for (const bool sparse : { false, true }) {
-                    for (const bool moves : { false, true }) {
-                        const std::string what = string_format("%d GB, %u users, training %u, %s%s", gb, users, train,
+                    for (const int per_gb : { 30000, 9000 }) for (const bool moves : { false, true }) {
+                        const std::string what = string_format("%d GB (%d a GB), %u users, training %u, %s%s", gb, per_gb, users, train,
                                 sparse ? "sparse" : "dense", moves ? ", fit moves weights" : "");
                         const uint32_t step  = 256u*users;
-                        const uint32_t floor = common_fit_users_ctx_floor(size_t(gb)*1024, train, 4096, users, false);
+                        const auto kind = sparse ? COMMON_FIT_USERS_CTX_SPARSE : COMMON_FIT_USERS_CTX_CARD;
+                        const uint32_t floor = common_fit_users_ctx_least(kind, size_t(gb)*1024, train, 4096, users);
                         const uint32_t now   = users*std::min(train, 1048576u)/step*step; // the first fit: tier on
-                        const uint32_t holds = uint32_t(gb)*30000/step*step;              // all cells on the card up to here
+                        const uint32_t holds = uint32_t(gb)*per_gb/step*step;              // all cells on the card up to here
                         uint32_t last = 0;
                         bool last_whole = false;
                         const auto fit = [&](uint32_t n, bool whole) -> uint32_t {
                             last_whole = whole;
                             if (n == 0) {
-                                last = moves ? 0 : std::max(floor, std::min(now, holds));
+                                last = moves ? 0 : std::min(now, holds);
                             } else {
                                 last = whole && n > holds ? 0 : n;
                             }
                             return last;
                         };
-                        const auto kind = sparse ? COMMON_FIT_USERS_CTX_SPARSE : COMMON_FIT_USERS_CTX_CARD;
                         const bool stands = common_fit_users_ctx_pick(kind, users, train, floor, now, fit);
                         const uint32_t got = stands ? last : now;
                         if (sparse) {

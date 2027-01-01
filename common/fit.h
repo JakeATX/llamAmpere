@@ -410,9 +410,17 @@ struct common_fit_users_ctx_opt {
     bool     lsa_on      = false; // common_fit_lsa_on
     bool     sparse_arch = false; // common_fit_sparse_arch
     bool     tier_chosen = false; // --kv-tier or LLAMA_KV_TIER
+    bool     tier_off    = false; // common_fit_kv_tier_off
 };
 common_fit_users_ctx_kind common_fit_users_ctx_rule(const common_fit_users_ctx_opt & opt);
 
+// --kv-tier off, or LLAMA_KV_TIER says off and no --kv-tier was given (mode: common_params::kv_tier_mode)
+bool common_fit_kv_tier_off(int32_t mode, const std::string & env);
+// the least total context: COMMON_FIT_USERS_CTX_CARD does not hold 262,144 tokens on a card of 15,616 MiB or more (--fit-ctx, else 32,768 in
+// all), the smaller cards keep common_fit_users_ctx_floor. COMMON_FIT_USERS_CTX_SPARSE: only --fit-ctx, 0 without it
+uint32_t common_fit_users_ctx_least(common_fit_users_ctx_kind kind, size_t gpu_total_mib, uint32_t n_ctx_train, uint32_t n_ctx_min, uint32_t n_users);
+// the total that COMMON_FIT_USERS_CTX_SPARSE asks for first
+uint32_t common_fit_users_ctx_sparse_want(uint32_t n_users, uint32_t n_ctx_train, uint32_t floor);
 // LSA selects cells: a mode that needs no map, or one that does and has a readable map
 bool common_fit_lsa_on(const std::string & mode, bool map_readable);
 // the model has sparse attention of its own: an indexer, or layers with a 4-cell clock pool
@@ -421,9 +429,10 @@ bool common_fit_sparse_arch(uint32_t indexer_top_k, uint32_t indexer_n_head, boo
 // Runs after the start's fit, which gave `now` tokens in all. fit(n_ctx (0 = as the fit decides), whole_cache) fits again with
 // the drafter and ubatch of that start and returns the context, or 0 if the placement does not allow it (layers, and without
 // sparse attention experts too, would leave the card).
+// experts_stay (a default drafter is on): with sparse attention a refused 262,144 a user is followed by 131,072 a user.
 // true: the last call of fit stands. false: the first fit stands, and the caller restores it after any call
 bool common_fit_users_ctx_pick(common_fit_users_ctx_kind kind, uint32_t n_users, uint32_t n_ctx_train, uint32_t floor, uint32_t now,
-        const std::function<uint32_t(uint32_t n_ctx, bool whole_cache)> & fit);
+        const std::function<uint32_t(uint32_t n_ctx, bool whole_cache)> & fit, bool experts_stay = false);
 
 // no context given: true if a partial placement with more than half of the expert layers in host memory (which runs without
 // the expert cache) may give way to all of them in host memory behind the cache
