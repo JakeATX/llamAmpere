@@ -1505,13 +1505,11 @@ bool llama_kv_tier_runtime::evaluate(
         // now, and release Stage 1 pages first if the move's own allocations do not fit in what is free.
         bool release_first = false;
         bool emergency     = false;
-        if (!dec.budget_infeasible) {
-            e.emergency_streak = 0;
-        } else if (est_fn && emergency_allowed_ && dec.action == LLAMA_KV_TIER_ACT_NONE &&
+        if (dec.budget_infeasible && est_fn && emergency_allowed_ && dec.action == LLAMA_KV_TIER_ACT_NONE &&
                 llama_kv_tier_emergency_retry_ok(e.emergency_fail_us, e.emergency_fail_free, ggml_time_us(), int64_t(dfree)) &&
                 llama_kv_tier_emergency_should_cutover(
-                    cfg.emergency_cutover, late_cutover_on(e), e.stage, int64_t(dfree), dec.eff_reserve_bytes,
-                    clamped_need > e.mapped_groups && next_growth_bytes > headroom, e.emergency_streak)) {
+                    cfg.emergency_cutover, late_cutover_on(e), e.stage,
+                    clamped_need > e.mapped_groups && next_growth_bytes > headroom)) {
             std::lock_guard<std::mutex> lock(g_host_admit_mutex);
             in.host_avail_bytes            = (host_avail_override_ == INT64_MIN)
                     ? llama_kv_tier_host_mem_available()
@@ -1561,7 +1559,6 @@ bool llama_kv_tier_runtime::evaluate(
                     probation_slots              = 0;
                     g_host_pinned_inflight      += dec.planned_pinned_bytes;
                     reserved_host_bytes          = dec.planned_pinned_bytes;
-                    e.emergency_streak           = 0;
                 }
             }
         }
@@ -1724,7 +1721,6 @@ bool llama_kv_tier_runtime::evaluate(
                 } else {
                     if (int64_t(dfree) >= dec.eff_reserve_bytes) {
                         e.stage3_pressure_streak = 0;
-                        e.emergency_streak = 0;
                     }
                     if (dec.budget_infeasible) {
                         const uint32_t s = e.stage3_pressure_streak++;
@@ -2001,7 +1997,6 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             e.last_sealed_recs       = 0;
             e.s2_growth_rate         = 0;
             e.stage3_pressure_streak = 0;
-            e.emergency_streak = 0;
             e.emergency_fail_us      = 0;
             e.host_veto_warned       = false;
             e.soft_ceiling_relaxed   = false;
@@ -2031,7 +2026,6 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         e.last_sealed_recs       = 0;
         e.s2_growth_rate         = 0;
         e.stage3_pressure_streak = 0;
-        e.emergency_streak = 0;
         e.emergency_fail_us      = 0;
         e.stage                  = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         e.host_veto_warned       = false;

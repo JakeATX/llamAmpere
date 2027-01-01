@@ -5027,29 +5027,17 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
     printf("    PASS: test_cuda_boot_baseline_reconcile\n");
 }
 
-// LLAMA_KV_TIER_LATE_CUTOVER (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
-// with the late policy. Each check states the decision the late policy takes.
 // The emergency cutover: the decision, the hot size and the admission (llama-kv-tier.h).
 static void test_emergency_cutover_decision() {
     const int64_t MiB = 1ll << 20;
-    const int64_t res = 1024 * MiB;
     const uint32_t s1 = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
-    uint32_t streak = 0;
-    // guards "if (growth_fails)": a failed growth moves at once, even above the reserve
-    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, res + 64 * MiB, res, true, streak));
-    // guards the call of llama_kv_tier_stage3_should_shrink: one mild dip does not move, the second sample does
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
-    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
-    // same call: a recovered sample in between starts the count again; a severe shortage moves at once
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res + 80 * MiB, res, false, streak));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
-    streak = 0;
-    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, 99 * MiB, res, false, streak));
-    // guards "!enabled || !late_cutover || stage != 1": the switch, LATE_CUTOVER=0 and later stages never move
-    CHECK(!llama_kv_tier_emergency_should_cutover(false, true, s1, 0, res, true, streak));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, false, s1, 0, res, true, streak));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, LLAMA_KV_TIER_STAGE3_HYBRID, 0, res, true, streak));
+    // a failed growth moves; a shortage alone does not (the cache on the card still serves every cell)
+    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, true));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, false));
+    // the switch, LATE_CUTOVER=0 and later stages never move
+    CHECK(!llama_kv_tier_emergency_should_cutover(false, true, s1, true));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, false, s1, true));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, LLAMA_KV_TIER_STAGE3_HYBRID, true));
 
     // guards the host test of llama_kv_tier_emergency_admit: refused or unreadable host memory keeps today's error
     CHECK(llama_kv_tier_emergency_admit(200 * MiB, 99 * MiB, 4096 * MiB, 1500 * MiB, 0, 1000 * MiB, 1024 * MiB) ==
@@ -5081,6 +5069,8 @@ static void test_emergency_cutover_decision() {
     CHECK(llama_kv_tier_emergency_retry_ok(100, 100ll << 20, 100 + 30000000, 0));
 }
 
+// LLAMA_KV_TIER_LATE_CUTOVER (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
+// with the late policy. Each check states the decision the late policy takes.
 static void test_late_cutover_policy() {
     printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step and the move fit above the reserve\n");
     {   // the hot part of a late move gives back at least 128 MiB in whole 2 MiB pages of each layer, never below the minimum

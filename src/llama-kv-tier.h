@@ -1865,23 +1865,11 @@ static inline void llama_kv_tier_finalize_peak_admission(
     }
 }
 
-static inline bool llama_kv_tier_stage3_should_shrink(int64_t free_vram_bytes, int64_t eff_reserve_bytes, uint32_t & pressure_streak);
-
 // LLAMA_KV_TIER_EMERGENCY_CUTOVER (default 1): with the late cutover, another program may take the memory the move was
-// planned with. When the planned move no longer fits, Stage 1 still leaves: on a failed growth at once, otherwise by the
-// rule of the Stage 3 shrink (severe shortage at once, else two samples in a row).
-static inline bool llama_kv_tier_emergency_should_cutover(
-        bool enabled, bool late_cutover, uint32_t stage, int64_t free_vram_bytes, int64_t eff_reserve_bytes,
-        bool growth_fails, uint32_t & pressure_streak) {
-    if (!enabled || !late_cutover || stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
-        pressure_streak = 0;
-        return false;
-    }
-    if (growth_fails) {
-        pressure_streak = 0;
-        return true;
-    }
-    return llama_kv_tier_stage3_should_shrink(free_vram_bytes, eff_reserve_bytes, pressure_streak);
+// planned with. Stage 1 then still leaves, but only when a growth it needs does not fit: a shortage alone costs this cache
+// nothing, and after a move every reply is slower.
+static inline bool llama_kv_tier_emergency_should_cutover(bool enabled, bool late_cutover, uint32_t stage, bool growth_fails) {
+    return enabled && late_cutover && stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && growth_fails;
 }
 
 // After a failed emergency move (which may have copied the whole cache out and back), the next one waits until free
@@ -2326,7 +2314,6 @@ public:
         uint32_t              last_sealed_recs       = 0;  // R7-H1: tracks logical seal consumption rate across preallocated VMM intervals
         int64_t               s2_growth_rate         = 0;  // R7-H1: smoothed logical growth rate (bytes/step) in Stage 2
         uint32_t              stage3_pressure_streak = 0;  // WDDM jitter debounce counter for Stage 3 adaptive shrink
-        uint32_t              emergency_streak     = 0;       // low-memory samples in a row while a Stage 1 move does not fit
         int64_t               emergency_fail_us    = 0;       // time of the last failed emergency move (0 = none)
         int64_t               emergency_fail_free  = 0;       // free memory it was planned with
         bool                  host_veto_warned       = false;
@@ -2409,7 +2396,7 @@ public:
     // B2: Allocation-time / seal-time backstop: verifies every Stage 1 buffer has at least `groups_needed` mapped
     // (or is in Stage 2/3 with host_dev backing). Returns false if mapping fails!
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
-    // false: evaluate() starts no emergency move and takes no low-memory sample. For a caller that cannot refuse the batch.
+    // false: evaluate() starts no emergency move. For a caller that cannot refuse the batch.
     void set_emergency_allowed(bool allowed) { emergency_allowed_ = allowed; }
 
     // R4-H5 + R5-B1 + R5-H3: Plan restore residency BEFORE reading checkpoint body records:
