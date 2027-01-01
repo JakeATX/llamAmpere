@@ -324,6 +324,7 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
         // step and the memory of the move no longer fit above the reserve. 2: also for caches with LSA or QSA layers or a
         // hot ceiling.
         c.late_cutover   = uint8_t(env_i64("LLAMA_KV_TIER_LATE_CUTOVER", ggml_defaults_legacy() ? 0 : 1, 0, 2));
+        c.emergency_cutover = env_i64("LLAMA_KV_TIER_EMERGENCY_CUTOVER", 1, 0, 1) != 0;
         c.probation_slots = uint32_t(env_i64("LLAMA_KV_TIER_PROBATION_SLOTS", c.probation_slots, 0, 4096));
         c.admit_win       = llama_kv_tier_parse_admit_win(std::getenv("LLAMA_KV_TIER_ADMIT_WIN"));
         return c;
@@ -1496,6 +1497,66 @@ bool llama_kv_tier_runtime::evaluate(
             return evaluate(kv_size_cells, n_kv_cells, n_sealed_records, groups_needed, n_active_streams,
                     keep_cur_cells, sinks_cells, tail_window_cells, fallback_be, lsa_window_cells);
         }
+        // The planned move does not fit any more (another program took the memory). Move now, sized from the memory free
+        // now, and release Stage 1 pages first if the move's own allocations do not fit in what is free.
+        bool release_first = false;
+        if (!dec.budget_infeasible) {
+            e.emergency_streak = 0;
+        } else if (est_fn && dec.action == LLAMA_KV_TIER_ACT_NONE && llama_kv_tier_emergency_should_cutover(
+                    cfg.emergency_cutover, late_cutover_on(e), e.stage, int64_t(dfree), dec.eff_reserve_bytes,
+                    clamped_need > e.mapped_groups && next_growth_bytes > headroom, e.emergency_streak)) {
+            std::lock_guard<std::mutex> lock(g_host_admit_mutex);
+            in.host_avail_bytes            = (host_avail_override_ == INT64_MIN)
+                    ? llama_kv_tier_host_mem_available()
+                    : host_avail_override_;
+            in.host_pinned_committed_bytes = g_host_pinned_inflight;
+            llama_kv_tier_step_in em_in = in;
+            em_in.cutover_peak_extra_bytes = 0;
+            em_in.late_peak_bytes          = 0;
+            llama_kv_tier_step_out em = llama_kv_tier_step(em_in);
+            const bool     planned  = em.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+            const size_t   layer_u  = size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes);
+            const uint32_t units    = llama_kv_tier_emergency_units(
+                    planned ? em.target_hot_units : 0u, floor_u, int64_t(st.vmm_mapped), layer_u, e.n_layers);
+            if (units > 0 && em.action != LLAMA_KV_TIER_ACT_HOST_RAM_VETO) {
+                const uint32_t hot = llama_kv_tier_late_trim(units, floor_u, layer_u, e.n_layers);
+                uint32_t stage_u   = planned ? em.stage_units : 0u;
+                llama_kv_tier_budget_est em_est{};
+                llama_kv_tier_emergency_mode mode = LLAMA_KV_TIER_EMERGENCY_REFUSED;
+                for (int it = 0; it < 2 && mode == LLAMA_KV_TIER_EMERGENCY_REFUSED; ++it) {
+                    if (it == 1) {
+                        stage_u = 0;
+                    }
+                    if (est_fn(e.buf, hot, stage_u, clamped_need, &em_est)) {
+                        mode = llama_kv_tier_emergency_admit(
+                                int64_t(em_est.cutover_peak_extra_bytes), int64_t(dfree),
+                                llama_kv_tier_emergency_releasable(int64_t(st.vmm_mapped), hot, layer_u, e.n_layers),
+                                in.host_avail_bytes, g_host_pinned_inflight,
+                                int64_t(em_est.pinned_host_total_bytes), in.host_floor_bytes);
+                    }
+                }
+                if (mode != LLAMA_KV_TIER_EMERGENCY_REFUSED) {
+                    release_first                = mode == LLAMA_KV_TIER_EMERGENCY_RELEASE_FIRST;
+                    dec.action                   = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+                    dec.next_stage               = LLAMA_KV_TIER_STAGE2_CUTOVER;
+                    dec.budget_infeasible        = false;
+                    dec.target_hot_units         = hot;
+                    dec.target_hot_cells         = int64_t(hot) * int64_t(e.spec.unit_cells);
+                    dec.stage_units              = stage_u;
+                    dec.enable_admit_2hit        = planned && stage_u > 0 && em.enable_admit_2hit;
+                    dec.urgent_evac              = true;
+                    dec.evac_quantum_bytes       = int64_t(st.vmm_mapped);
+                    dec.planned_pinned_bytes     = int64_t(em_est.pinned_host_total_bytes);
+                    dec.why = "emergency cutover (free " + std::to_string(dfree >> 20) + " MiB): target " +
+                            std::to_string(hot) + " hot units, stage " + std::to_string(stage_u) +
+                            (release_first ? ", Stage 1 pages released first" : "");
+                    probation_slots              = 0;
+                    g_host_pinned_inflight      += dec.planned_pinned_bytes;
+                    reserved_host_bytes          = dec.planned_pinned_bytes;
+                    e.emergency_streak           = 0;
+                }
+            }
+        }
         // Stage 1 cannot take its next step and a cutover was refused, so the prompt would fail. First let the cutover's own
         // memory borrow from the reserve; if the card holds fewer cells than the default floor, plan again with a smaller one:
         // without LSA the floor only keeps replies fast. A floor from the environment is kept; caches with a hot ceiling and
@@ -1655,6 +1716,7 @@ bool llama_kv_tier_runtime::evaluate(
                 } else {
                     if (int64_t(dfree) >= dec.eff_reserve_bytes) {
                         e.stage3_pressure_streak = 0;
+                        e.emergency_streak = 0;
                     }
                     if (dec.budget_infeasible) {
                         const uint32_t s = e.stage3_pressure_streak++;
@@ -1710,6 +1772,7 @@ bool llama_kv_tier_runtime::evaluate(
                 p.meta_records     = clamped_need; // covered by begin_cutover itself, or it rolls back and stays in Stage 1
                 p.probation_slots  = probation_slots;
                 p.admit_win        = cfg.admit_win;
+                p.release_first    = release_first;
                 cutover_started = begin_fn(e.buf, &p);
             }
             if (reserved_host_bytes > 0) {
@@ -1738,7 +1801,8 @@ bool llama_kv_tier_runtime::evaluate(
                     // R3-H1 + R4-H5: If n_sealed_records == 0 (e.g. fresh restore cutover), commit directly to Stage 3
                     // with 0 D2H traffic instead of extending Stage 2 VMM!
                     bool need_urgent = dec.urgent_evac || (n_sealed_records == 0);
-                    if (!inplace && n_sealed_records > 0 && clamped_need > e.mapped_groups) {
+                    // released pages stay released: nothing is mapped again before the Stage 3 commit
+                    if (!release_first && !inplace && n_sealed_records > 0 && clamped_need > e.mapped_groups) {
                         size_t dfree2 = 0, dtotal2 = 0;
                         llama_kv_tier_dev_memory(e.dev, &dfree2, &dtotal2, e.margin_off);
                         const int64_t post_headroom = std::max<int64_t>(0, int64_t(dfree2) - dec.eff_reserve_bytes);
@@ -1762,11 +1826,18 @@ bool llama_kv_tier_runtime::evaluate(
                     if (done) {
                         e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                         kv_tier_log_cutover_complete(e.dev, eff_res_now, late_cutover_on(e));
-                    } else if (!inplace && clamped_need > e.mapped_groups) {
+                    } else if ((!inplace && clamped_need > e.mapped_groups) || (stats_fn(e.buf, &st2) && st2.parked)) {
                         set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
                         all_ok = false;
                     }
                 }
+            } else if (llama_kv_tier_stats st3{}; release_first && stats_fn(e.buf, &st3) && st3.parked) {
+                // the cells are in host memory and the pages are gone: no compute until the card allocations succeed
+                e.stage = st3.stage;
+                LLAMA_LOG_ERROR("%s: [KV-TIER] the released memory was taken before the move could use it; the cache is kept in "
+                        "host memory and the move is finished when the card has room\n", __func__);
+                set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
+                all_ok = false;
             } else {
                 // R2-H1 + GH #233: Cutover failed — allow Stage 1 fallback growth within hard VRAM cap headroom!
                 LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 cutover begin failed; checking capped Stage 1 fallback\n", __func__);
@@ -1783,7 +1854,7 @@ bool llama_kv_tier_runtime::evaluate(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_step_cutover"));
             if (step_fn) {
                 bool need_urgent = dec.urgent_evac;
-                if (!inplace && clamped_need > e.mapped_groups) {
+                if (!st.parked && !inplace && clamped_need > e.mapped_groups) {
                     auto ext_fn = reinterpret_cast<kv_tier_extend_s2_vmm_fn>(
                             kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_extend_stage2_vmm"));
                     const uint32_t rec_cells = std::max<uint32_t>(1u, e.spec.record_cells);
@@ -1799,9 +1870,12 @@ bool llama_kv_tier_runtime::evaluate(
                 if (done) {
                     e.stage = LLAMA_KV_TIER_STAGE3_HYBRID;
                     kv_tier_log_cutover_complete(e.dev, eff_res_now, late_cutover_on(e));
-                } else if (!inplace && clamped_need > e.mapped_groups) {
-                    set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
-                    all_ok = false;
+                } else {
+                    llama_kv_tier_stats st4{};
+                    if ((!inplace && clamped_need > e.mapped_groups) || (stats_fn(e.buf, &st4) && st4.parked)) {
+                        set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
+                        all_ok = false;
+                    }
                 }
             }
             continue;
@@ -1911,6 +1985,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             e.last_sealed_recs       = 0;
             e.s2_growth_rate         = 0;
             e.stage3_pressure_streak = 0;
+            e.emergency_streak = 0;
             e.host_veto_warned       = false;
             e.soft_ceiling_relaxed   = false;
             e.last_probe_us          = 0;
@@ -1939,6 +2014,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         e.last_sealed_recs       = 0;
         e.s2_growth_rate         = 0;
         e.stage3_pressure_streak = 0;
+        e.emergency_streak = 0;
         e.stage                  = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         e.host_veto_warned       = false;
         e.soft_ceiling_relaxed   = false;

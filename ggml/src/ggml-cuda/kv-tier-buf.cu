@@ -171,6 +171,9 @@ struct kv_tier_buffer {
     uint32_t               target_hot_units     = 0;
     bool                   use_device_map       = false;
     bool                   in_place_codec       = false;
+    bool                   parked               = false; // Stage 1 pages released, card allocations of the cutover still due
+    ggml_kv_tier_cutover_params parked_params{};
+    std::vector<uint32_t>  released_recs;                // records per layer copied to host by a release_first cutover
     bool                   repacked_s2_counted  = false; // R4-M7: counted in g_kv_tier_repacked_s2_dev[device]
 
     // Lazy Stage 2/3 pinned host master (0 bytes in Stage 1)
@@ -3067,7 +3070,7 @@ static void kv_tier_log_transfer_summary(kv_tier_buffer * b) {
     }
 }
 
-static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_head_pages = false) {
+static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_head_pages = false, bool keep_host = false) {
     ggml_cuda_set_device(b->device);
     kv_tier_log_transfer_summary(b);
     b->h2d_dma_bytes.store(0, std::memory_order_relaxed);
@@ -3219,7 +3222,10 @@ static void kv_tier_free_stage23_resources(kv_tier_buffer * b, bool preserve_hea
         b->want_flags = nullptr;
     }
     b->want_ctx = nullptr;
-    kv_tier_free_host_master(b);
+    if (!keep_host) {
+        kv_tier_free_host_master(b);
+        b->parked = false;
+    }
     for (auto & e : b->tensors) {
         if (e->meta_rec != nullptr) {
             CUDA_CHECK(cudaFree(e->meta_rec));
@@ -5381,6 +5387,7 @@ bool ggml_backend_cuda_kv_tier_get_stats(ggml_backend_buffer_t buf, ggml_kv_tier
     const auto * b = static_cast<const kv_tier_buffer *>(buf->context);
     *out = {};
     out->stage             = b->stage;
+    out->parked            = b->parked;
     out->active_slots      = b->target_hot_units;
     out->stage_units       = b->stage_units;
     out->n_layers          = uint32_t(b->tensors.size());
@@ -5695,19 +5702,67 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         return false;
     }
     auto * b = static_cast<kv_tier_buffer *>(buf->context);
-    if (b->stage != GGML_KV_TIER_STAGE1_FULL_VRAM || b->tensors.empty()) {
+    const bool resume = b->parked; // a release_first cutover whose card allocations failed earlier
+    if ((b->stage != GGML_KV_TIER_STAGE1_FULL_VRAM && !resume) || b->tensors.empty()) {
         return false;
     }
 
     const auto & spec = b->type->spec;
     ggml_cuda_set_device(b->device);
+    bool released = resume;
 
     // H1: Snapshot Stage 1 head_pages up front so EVERY failure exit rolls back transactionally!
     std::vector<uint32_t> saved_head_pages(b->tensors.size(), 0u);
     for (size_t li = 0; li < b->tensors.size(); ++li) {
         saved_head_pages[li] = b->tensors[li]->head_pages;
     }
+    const uint32_t max_units = b->tensors[0]->total_units;
+    const uint32_t target_slots = std::max<uint32_t>(1u, std::min<uint32_t>(
+            params->target_hot_units > 0 ? params->target_hot_units : max_units, max_units));
+    const uint32_t stage_units = spec.allow_stage ? params->stage_units : 0u;
+
+    // Host pointers and state of the records a release_first cutover has copied out.
+    auto set_released_host = [&]() {
+        for (size_t li = 0; li < b->tensors.size(); ++li) {
+            auto & e = b->tensors[li];
+            e->host_cpu    = b->host_cpu + e->host_off;
+            e->host_dev    = b->host_dev + e->host_off;
+            e->evac_target = b->released_recs[li];
+            e->host_valid.assign(e->records, 0);
+            std::fill_n(e->host_valid.begin(), b->released_recs[li], 1);
+        }
+    };
     auto rollback = [&]() -> bool {
+        if (released) {
+            // Map the released pages again and copy the records back. If another program holds the memory by now,
+            // keep everything in host memory ("parked") and make the card allocations at a later call.
+            kv_tier_free_stage23_resources(b, /*preserve_head_pages=*/true, /*keep_host=*/true);
+            b->stage = GGML_KV_TIER_STAGE1_FULL_VRAM;
+            bool back = !resume;
+            if (back) {
+                for (size_t li = 0; li < b->tensors.size(); ++li) {
+                    b->tensors[li]->head_pages = saved_head_pages[li];
+                }
+                back = kv_tier_update_vmm_ranges(b, params->owning_be);
+            }
+            if (!back) {
+                for (auto & e : b->tensors) {
+                    const size_t slot_bytes = size_t(std::max<uint32_t>(1u, std::min(target_slots, e->total_units))) *
+                            spec.heads_local * spec.unit_head_bytes;
+                    e->head_pages = uint32_t(align_up(slot_bytes, b->vmm_page) / b->vmm_page);
+                }
+                set_released_host();
+                b->stage         = GGML_KV_TIER_STAGE2_CUTOVER;
+                b->parked        = true;
+                b->parked_params = *params;
+                return false;
+            }
+            for (size_t li = 0; li < b->tensors.size(); ++li) {
+                auto & e = b->tensors[li];
+                kv_tier_memcpy_host_chunked_sync(b, e->vmm_ptr, b->host_cpu + e->host_off,
+                        size_t(b->released_recs[li]) * spec.record_stride, cudaMemcpyHostToDevice);
+            }
+        }
         kv_tier_free_stage23_resources(b, /*preserve_head_pages=*/true);
         b->stage = GGML_KV_TIER_STAGE1_FULL_VRAM;
         for (size_t li = 0; li < b->tensors.size(); ++li) {
@@ -5716,6 +5771,9 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         return false;
     };
 
+    b->target_hot_units = target_slots;
+    b->stage_units      = stage_units;
+    if (!resume) {
     // 1. Pack pinned host offsets (exact tensor bytes, no 2 MiB VMM padding waste).
     size_t host_total = 0;
     for (auto & e : b->tensors) {
@@ -5730,13 +5788,31 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         e->host_dev = b->host_dev + e->host_off;
     }
 
-    // 2. Determine per-layer slot count & shared staging size.
-    const uint32_t max_units = b->tensors[0]->total_units;
-    const uint32_t target_slots = std::max<uint32_t>(1u, std::min<uint32_t>(
-            params->target_hot_units > 0 ? params->target_hot_units : max_units, max_units));
-    const uint32_t stage_units = spec.allow_stage ? params->stage_units : 0u;
-    b->target_hot_units = target_slots;
-    b->stage_units      = stage_units;
+    // 2. release_first: copy every mapped record to the host master (needs no card memory), then unmap all but the
+    // pages of the hot slots, so the allocations below fit on a full card.
+    if (params->release_first) {
+        kv_tier_sync_owner(b, params->owning_be);
+        b->released_recs.assign(b->tensors.size(), 0u);
+        for (size_t li = 0; li < b->tensors.size(); ++li) {
+            auto & e = b->tensors[li];
+            const uint32_t cap = uint32_t(std::min<size_t>(e->records,
+                    (size_t(saved_head_pages[li]) * b->vmm_page) / spec.record_stride));
+            b->released_recs[li] = cap;
+            kv_tier_memcpy_host_chunked_sync(b, b->host_cpu + e->host_off, e->vmm_ptr,
+                    size_t(cap) * spec.record_stride, cudaMemcpyDeviceToHost);
+            const size_t slot_bytes = size_t(std::max<uint32_t>(1u, std::min(target_slots, e->total_units))) *
+                    spec.heads_local * spec.unit_head_bytes;
+            e->head_pages = std::min(saved_head_pages[li], uint32_t(align_up(slot_bytes, b->vmm_page) / b->vmm_page));
+        }
+        released = true;
+        if (!kv_tier_update_vmm_ranges(b, params->owning_be)) {
+            return rollback();
+        }
+    }
+    }
+    if (released) {
+        set_released_host();
+    }
 
     // 3. Single coalesced GPU metadata pool across all layers (includes persistent evac_rec_scratch & evac_dirty).
     size_t meta_total = 0;
@@ -5916,7 +5992,21 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         std::vector<uint32_t> h_evac(e->records, 1u);
         uint32_t filled = 0u;
 
-        if (inplace) {
+        if (released) {
+            // everything mapped is on the host already: nothing to evacuate
+            e->evac_target = b->released_recs[li];
+            e->host_valid.assign(e->records, 0);
+            std::fill_n(e->host_valid.begin(), b->released_recs[li], 1);
+            if (inplace) {
+                for (uint32_t r = 0; r < std::min(b->released_recs[li], layer_slots); ++r) {
+                    h_table[r] = int32_t(r);
+                    h_tags[r]  = int32_t(r);
+                    h_stamp[r] = 1u;
+                    h_ref[r]   = 1;
+                    filled++;
+                }
+            }
+        } else if (inplace) {
             e->host_valid.assign(e->records, 1);
             // Prioritize tail records (r >= layer_slots, highest first) for D2H so tail VMM pages unmap ASAP.
             for (uint32_t r = n_sealed; r > layer_slots; --r) {
@@ -5970,9 +6060,11 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
 
     b->stage = GGML_KV_TIER_STAGE2_CUTOVER;
     // R5-M6: Use stream-scoped owning_be sync instead of nullptr (avoids cudaDeviceSynchronize() on cutover!).
-    if (!kv_tier_update_vmm_ranges(b, params->owning_be)) {
+    // released: the ranges are already the hot pages, and a repacked Stage 2 update would map the records again
+    if (!released && !kv_tier_update_vmm_ranges(b, params->owning_be)) {
         return rollback();
     }
+    b->parked = false;
     if (inplace) {
         b->use_device_map = true;
         b->type->active_tiered_buffers.fetch_add(1u, std::memory_order_acq_rel);
@@ -6040,6 +6132,13 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
     }
     if (b->stage != GGML_KV_TIER_STAGE2_CUTOVER) {
         return false;
+    }
+    if (b->parked) {
+        ggml_kv_tier_cutover_params p = b->parked_params;
+        p.owning_be = owning_be;
+        if (!ggml_backend_cuda_kv_tier_begin_cutover(buf, &p)) {
+            return false;
+        }
     }
 
     const auto & spec   = b->type->spec;

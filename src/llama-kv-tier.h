@@ -68,6 +68,7 @@ struct llama_kv_tier_cutover_params {
     uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
     uint32_t       probation_slots  = 0;       // probation ring slots per layer (0 = off)
     uint32_t       admit_win        = 0;       // 2-hit admission window in resolves (0 = max(2, protect + 1))
+    bool           release_first    = false;   // emergency cutover: copy to host and unmap before the card allocations
 };
 
 // ABI-compatible with ggml_kv_tier_stats in ggml/src/ggml-cuda/kv-tier-buf.cuh.
@@ -106,6 +107,7 @@ struct llama_kv_tier_stats {
     uint64_t xlayer_pf_waste  = 0; // and not read; issued - hits - waste units are still in flight
     uint64_t net_pcie_bytes   = 0; // host PCIe reads of the resolves and of every prefetch
     int64_t  net_pcie_delta   = 0; // the same minus the estimate without prefetch and probation (negative = saved)
+    bool     parked           = false; // Stage 2: the cells are in host memory and the card allocations still have to be made
 };
 
 // ABI-compatible with ggml_kv_tier_budget_est in ggml/src/ggml-cuda/kv-tier-buf.cuh.
@@ -1863,6 +1865,68 @@ static inline void llama_kv_tier_finalize_peak_admission(
     }
 }
 
+static inline bool llama_kv_tier_stage3_should_shrink(int64_t free_vram_bytes, int64_t eff_reserve_bytes, uint32_t & pressure_streak);
+
+// LLAMA_KV_TIER_EMERGENCY_CUTOVER (default 1): with the late cutover, another program may take the memory the move was
+// planned with. When the planned move no longer fits, Stage 1 still leaves: on a failed growth at once, otherwise by the
+// rule of the Stage 3 shrink (severe shortage at once, else two samples in a row).
+static inline bool llama_kv_tier_emergency_should_cutover(
+        bool enabled, bool late_cutover, uint32_t stage, int64_t free_vram_bytes, int64_t eff_reserve_bytes,
+        bool growth_fails, uint32_t & pressure_streak) {
+    if (!enabled || !late_cutover || stage != LLAMA_KV_TIER_STAGE1_FULL_VRAM) {
+        pressure_streak = 0;
+        return false;
+    }
+    if (growth_fails) {
+        pressure_streak = 0;
+        return true;
+    }
+    return llama_kv_tier_stage3_should_shrink(free_vram_bytes, eff_reserve_bytes, pressure_streak);
+}
+
+// Hot units per layer of an emergency move: the plan for the free memory of now (0 = it holds less than the floor, take
+// the floor), never more than the pages Stage 1 holds, so the move maps nothing new. 0 = not even the floor is mapped.
+static inline uint32_t llama_kv_tier_emergency_units(
+        uint32_t planned_units, uint32_t floor_units, int64_t mapped_bytes, size_t layer_unit_bytes, uint32_t n_layers) {
+    if (floor_units == 0 || layer_unit_bytes == 0 || n_layers == 0 || mapped_bytes <= 0) {
+        return 0;
+    }
+    const uint64_t fit = uint64_t(mapped_bytes) / n_layers / layer_unit_bytes;
+    if (fit < floor_units) {
+        return 0;
+    }
+    return uint32_t(std::min<uint64_t>(std::max(planned_units, floor_units), fit));
+}
+
+// Bytes of Stage 1 pages a move with this many hot units gives back.
+static inline int64_t llama_kv_tier_emergency_releasable(
+        int64_t mapped_bytes, uint32_t hot_units, size_t layer_unit_bytes, uint32_t n_layers) {
+    constexpr size_t page = size_t(2) << 20;
+    const size_t hot = (size_t(hot_units) * layer_unit_bytes + page - 1) / page * page;
+    return std::max<int64_t>(0, mapped_bytes - int64_t(hot) * int64_t(n_layers));
+}
+
+enum llama_kv_tier_emergency_mode : uint32_t {
+    LLAMA_KV_TIER_EMERGENCY_REFUSED       = 0, // neither the card nor, or not, the host has room: the request fails as before
+    LLAMA_KV_TIER_EMERGENCY_FROM_FREE     = 1, // the move's own memory fits in what is free (all of the reserve may be used)
+    LLAMA_KV_TIER_EMERGENCY_RELEASE_FIRST = 2, // copy to host and unmap Stage 1 pages before allocating
+};
+
+static inline llama_kv_tier_emergency_mode llama_kv_tier_emergency_admit(
+        int64_t peak_bytes, int64_t free_vram_bytes, int64_t releasable_bytes,
+        int64_t host_avail_bytes, int64_t host_inflight_bytes, int64_t pinned_bytes, int64_t host_floor_bytes) {
+    constexpr int64_t slack = 16ll << 20; // streams, events and allocation rounding
+    if (host_avail_bytes < 0 || host_avail_bytes - host_inflight_bytes - pinned_bytes < host_floor_bytes) {
+        return LLAMA_KV_TIER_EMERGENCY_REFUSED;
+    }
+    const int64_t free_b = std::max<int64_t>(0, free_vram_bytes);
+    if (peak_bytes + slack <= free_b) {
+        return LLAMA_KV_TIER_EMERGENCY_FROM_FREE;
+    }
+    return peak_bytes + slack <= free_b + releasable_bytes
+            ? LLAMA_KV_TIER_EMERGENCY_RELEASE_FIRST : LLAMA_KV_TIER_EMERGENCY_REFUSED;
+}
+
 // ============================================================================
 // Runtime Configuration & Controller Class (implemented in src/llama-kv-tier.cpp)
 // ============================================================================
@@ -1879,6 +1943,7 @@ struct llama_kv_tier_config {
     bool     host_floor_env   = false; // true when LLAMA_KV_TIER_HOST_FLOOR_MIB was set (log source)
     int64_t  reserve_mib      = 1024;  // LLAMA_KV_TIER_RESERVE_MIB (default 1,024 MiB)
     uint8_t  late_cutover     = 0;     // LLAMA_KV_TIER_LATE_CUTOVER (default 1): leave Stage 1 late, see late_cutover_on
+    bool     emergency_cutover = true; // LLAMA_KV_TIER_EMERGENCY_CUTOVER (default 1): see llama_kv_tier_emergency_should_cutover
     bool     headless         = false; // LLAMA_KV_TIER_HEADLESS=1
     uint32_t probation_slots  = 0;     // LLAMA_KV_TIER_PROBATION_SLOTS (per layer, at most; 0 = off)
     uint32_t admit_win        = 0;     // LLAMA_KV_TIER_ADMIT_WIN (0 = unset: max(2, protect + 1))
@@ -2252,6 +2317,7 @@ public:
         uint32_t              last_sealed_recs       = 0;  // R7-H1: tracks logical seal consumption rate across preallocated VMM intervals
         int64_t               s2_growth_rate         = 0;  // R7-H1: smoothed logical growth rate (bytes/step) in Stage 2
         uint32_t              stage3_pressure_streak = 0;  // WDDM jitter debounce counter for Stage 3 adaptive shrink
+        uint32_t              emergency_streak     = 0;       // low-memory samples in a row while a Stage 1 move does not fit
         bool                  host_veto_warned       = false;
         bool                  vmm_available          = false; // cached once in attach() to avoid per-step CUDA driver queries
         int64_t               last_probe_us          = 0;     // steady-state Stage 1 VRAM/host probe throttle timestamp

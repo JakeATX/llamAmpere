@@ -82,6 +82,7 @@ struct ggml_kv_tier_cutover_params {
     uint32_t       meta_records     = 0;       // records the per-record metadata must cover at once (the batch's need)
     uint32_t       probation_slots  = 0;       // probation ring slots per layer (0 = off)
     uint32_t       admit_win        = 0;       // 2-hit admission window in resolves (0 = max(2, protect + 1))
+    bool           release_first    = false;   // emergency cutover: copy to host and unmap before the card allocations
 };
 
 struct ggml_kv_tier_stats {
@@ -119,6 +120,7 @@ struct ggml_kv_tier_stats {
     uint64_t xlayer_pf_waste  = 0; // and not read; issued - hits - waste units are still in flight
     uint64_t net_pcie_bytes   = 0; // host PCIe reads of the resolves and of every prefetch
     int64_t  net_pcie_delta   = 0; // the same minus the estimate without prefetch and probation (negative = saved)
+    bool     parked           = false; // Stage 2: the cells are in host memory and the card allocations still have to be made
 };
 
 struct ggml_kv_tier_budget_est {

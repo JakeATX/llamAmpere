@@ -4950,6 +4950,53 @@ static void test_cuda_boot_baseline_reconcile(const cuda_tier_procs & p) {
 
 // LLAMA_KV_TIER_LATE_CUTOVER (llama_kv_tier_step_in::late_cutover): the same scenarios as the early-trigger tests above,
 // with the late policy. Each check states the decision the late policy takes.
+// The emergency cutover: the decision, the hot size and the admission (llama-kv-tier.h).
+static void test_emergency_cutover_decision() {
+    const int64_t MiB = 1ll << 20;
+    const int64_t res = 1024 * MiB;
+    const uint32_t s1 = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
+    uint32_t streak = 0;
+    // guards "if (growth_fails)": a failed growth moves at once, even above the reserve
+    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, res + 64 * MiB, res, true, streak));
+    // guards the call of llama_kv_tier_stage3_should_shrink: one mild dip does not move, the second sample does
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
+    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
+    // same call: a recovered sample in between starts the count again; a severe shortage moves at once
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res + 80 * MiB, res, false, streak));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, res - 80 * MiB, res, false, streak));
+    streak = 0;
+    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, 99 * MiB, res, false, streak));
+    // guards "!enabled || !late_cutover || stage != 1": the switch, LATE_CUTOVER=0 and later stages never move
+    CHECK(!llama_kv_tier_emergency_should_cutover(false, true, s1, 0, res, true, streak));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, false, s1, 0, res, true, streak));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, LLAMA_KV_TIER_STAGE3_HYBRID, 0, res, true, streak));
+
+    // guards the host test of llama_kv_tier_emergency_admit: refused or unreadable host memory keeps today's error
+    CHECK(llama_kv_tier_emergency_admit(200 * MiB, 99 * MiB, 4096 * MiB, 1500 * MiB, 0, 1000 * MiB, 1024 * MiB) ==
+            LLAMA_KV_TIER_EMERGENCY_REFUSED);
+    CHECK(llama_kv_tier_emergency_admit(200 * MiB, 99 * MiB, 4096 * MiB, -1, 0, 1000 * MiB, 1024 * MiB) ==
+            LLAMA_KV_TIER_EMERGENCY_REFUSED);
+    // guards the two card tests: from free memory, else release first, else refused
+    CHECK(llama_kv_tier_emergency_admit(50 * MiB, 99 * MiB, 0, 8192 * MiB, 0, 1000 * MiB, 1024 * MiB) ==
+            LLAMA_KV_TIER_EMERGENCY_FROM_FREE);
+    CHECK(llama_kv_tier_emergency_admit(200 * MiB, 0, 4096 * MiB, 8192 * MiB, 0, 1000 * MiB, 1024 * MiB) ==
+            LLAMA_KV_TIER_EMERGENCY_RELEASE_FIRST);
+    CHECK(llama_kv_tier_emergency_admit(200 * MiB, 99 * MiB, 64 * MiB, 8192 * MiB, 0, 1000 * MiB, 1024 * MiB) ==
+            LLAMA_KV_TIER_EMERGENCY_REFUSED);
+
+    // guards llama_kv_tier_emergency_units: plan, floor as for the shrink, never more than the mapped pages
+    const size_t   lu = 64 * 1024;       // bytes of one unit in one layer
+    const uint32_t nl = 44;
+    const int64_t  mapped = 44 * 400 * MiB; // 6400 units per layer
+    CHECK(llama_kv_tier_emergency_units(5000, 3000, mapped, lu, nl) == 5000);
+    CHECK(llama_kv_tier_emergency_units(0, 3000, mapped, lu, nl) == 3000);
+    CHECK(llama_kv_tier_emergency_units(9000, 3000, mapped, lu, nl) == 6400);
+    CHECK(llama_kv_tier_emergency_units(0, 7000, mapped, lu, nl) == 0);
+    // guards llama_kv_tier_emergency_releasable: whole pages of each layer stay
+    CHECK(llama_kv_tier_emergency_releasable(mapped, 3001, lu, nl) == mapped - 44 * 188 * MiB);
+}
+
 static void test_late_cutover_policy() {
     printf("[LATE] LLAMA_KV_TIER_LATE_CUTOVER: Stage 1 stays while its next step and the move fit above the reserve\n");
     {   // the hot part of a late move gives back at least 128 MiB in whole 2 MiB pages of each layer, never below the minimum
@@ -5940,6 +5987,7 @@ int main(int argc, char ** argv) {
     test_gh237_eager_floor();
     test_gh237_auto_eager_qsa_and_reject_preservation();
     test_bugbash_auto_engage_windows_and_debounce();
+    test_emergency_cutover_decision();
     test_gh252_win_nvml_vram_clamp();
     test_gh252_swa_seq_n_cells();
     test_gh264_moe_layer_split_routing();
