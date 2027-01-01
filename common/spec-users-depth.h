@@ -1,8 +1,9 @@
 #pragma once
 
-// Users who draft together with the model's own MTP layers (nextn layers in the target file, no drafter file) draft at
-// most DEPTH tokens each: every extra draft is a row for every one of them. A user who drafts alone is not touched.
-// Off: --spec-draft-n-max given, LLAMA_DEFAULTS=legacy or LLAMA_SPEC_USERS_DEPTH=0. Another value of that is the cap.
+// LLAMA_SPEC_USERS_DEPTH=N (off without it): users who draft together with the model's own MTP layers (nextn layers in the
+// target file, no drafter file) draft at most N tokens each. A user who drafts alone is not touched. Not the default: on a
+// 27B with four users and new chats, N = 3 made replies slower (3K: 20 %, 25K: 13 % faster without), although a start with
+// --spec-draft-n-max 3 had been faster. Also off: --spec-draft-n-max given, LLAMA_DEFAULTS=legacy.
 // A separate drafter file keeps its depth. LLAMA_SPEC_ROW_COST=1 decides the depth itself, so the cap is not applied.
 
 #include <algorithm>
@@ -12,7 +13,7 @@
 
 namespace common_spec_users_depth {
 
-constexpr int DEPTH = 3;
+constexpr int DEPTH = 0;
 
 // the cap of this drafter, 0 = none. env: LLAMA_SPEC_USERS_DEPTH; n_min_adaptive: 0 for a fixed-depth drafter
 inline int configure(bool own_mtp_layers, bool user_n_max, bool legacy, const char * env, int n_min_adaptive) {

@@ -25,14 +25,14 @@ using dparams = std::vector<params>;
 
 int main() {
     // configure(own_mtp_layers, user_n_max, legacy, env, n_min_adaptive)
-    check(configure(true,  false, false, nullptr, 2) == 3, "default cap 3");
-    check(configure(true,  false, false, "",      2) == 3, "empty value = default");
+    check(configure(true,  false, false, nullptr, 2) == 0, "off by default");
+    check(configure(true,  false, false, "",      2) == 0, "empty value = default");
     check(configure(true,  false, false, "5",     2) == 5, "the value is the cap");
-    check(configure(true,  false, false, nullptr, 4) == 4, "a higher --spec-draft-n-min-adaptive raises the cap");
+    check(configure(true,  false, false, "3", 4) == 4, "a higher --spec-draft-n-min-adaptive raises the cap");
     check(configure(true,  false, false, "0",     4) == 0, "0 = off, also with a high n-min-adaptive");
-    check(configure(false, false, false, nullptr, 2) == 0, "a separate drafter keeps its depth");
+    check(configure(false, false, false, "3", 2) == 0, "a separate drafter keeps its depth");
     check(configure(true,  true,  false, "3",     2) == 0, "--spec-draft-n-max given: off");
-    check(configure(true,  false, true,  nullptr, 2) == 0, "LLAMA_DEFAULTS=legacy: off");
+    check(configure(true,  false, true,  "3", 2) == 0, "LLAMA_DEFAULTS=legacy: off");
 
     round r;
     const auto same = [](const dparams & a, const dparams & b) {
