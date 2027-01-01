@@ -19609,7 +19609,10 @@ private:
     }
 
     void spec_cohort_apply(std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting) {
-        const bool even = spec_cohort::cfg::get().even; // takes the place of the scored width
+        // takes the place of the scored width; not set: on for a model without experts, where it was measured faster
+        const int  ev   = spec_cohort::cfg::get().even;
+        const bool even = ev >= 0 ? ev != 0 : !ggml_defaults_legacy() && !spec_cohort::cfg::get().enabled &&
+                model_tgt != nullptr && llama_model_n_expert(model_tgt) == 0;
         if (!(even || spec_cohort::cfg::get().enabled) || !spec || generating.size() < 2 || drafting.empty()) {
             return;
         }

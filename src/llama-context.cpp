@@ -112,7 +112,7 @@ struct llama_context::b1_warm_job {
 #endif
 
 static int vgraph_default_maxw(); // [VGRAPH2C] default kept-width cap (LLAMA_SPEC_VGRAPH_MAXW)
-static int vgraph_users_keep();   // [VGRAPH-USERS] check-pass graphs kept with several slots (LLAMA_SPEC_VGRAPH_USERS)
+static int vgraph_users_keep(const llama_model & model); // [VGRAPH-USERS] check-pass graphs kept with several slots (LLAMA_SPEC_VGRAPH_USERS)
 static bool llama_context_vgraph_users(const llama_model & model, const llama_cparams & cparams);
 static bool llama_context_vgraph_env_enabled(const llama_model & model, const llama_cparams & cparams, int * maxw_out = nullptr, bool log_vgraph2c = false);
 static bool llama_context_vgraph_wide_enabled(const llama_model & model, const llama_cparams & cparams);
@@ -19748,23 +19748,27 @@ static int vgraph_default_maxw() {
     return w;
 }
 
-// [VGRAPH-USERS] LLAMA_SPEC_VGRAPH_USERS=<n> (0 = off, the default; 1 = 8; at most 31): with several slots the check
+// [VGRAPH-USERS] LLAMA_SPEC_VGRAPH_USERS=<n> (0 = off; 1 = 8; at most 31; not set = 8 for a model without experts, else
+// off: with experts it was slower and took 410 MiB): with several slots the check
 // passes of drafted rounds and the plain reply steps keep their graphs too, the <n> shapes used last. One slot has one
 // shape per draft width; with several users a shape is the row count, the number of users and which users they are, so a
 // table by width would not do. Without it every change of the row count (a user that starts, ends or drafts deeper)
 // builds the graph again.
-static int vgraph_users_keep() {
-    static const int n = [] {
+static int vgraph_users_keep(const llama_model & model) {
+    static const int env = [] {
         const char * v = getenv("LLAMA_SPEC_VGRAPH_USERS");
-        const int x = (v != nullptr && *v != '\0') ? atoi(v) : 0;
+        if (v == nullptr || *v == '\0') {
+            return -1;
+        }
+        const int x = atoi(v);
         return x <= 0 ? 0 : x == 1 ? 8 : std::min(x, 31);
     }();
-    return n;
+    return env >= 0 ? env : ggml_defaults_legacy() || model.hparams.n_expert != 0 ? 0 : 8;
 }
 
 // one card or layer split only: several slots under a tensor split are not measured
 static bool llama_context_vgraph_users(const llama_model & model, const llama_cparams & cparams) {
-    return cparams.n_seq_max > 1 && vgraph_users_keep() > 0 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+    return cparams.n_seq_max > 1 && vgraph_users_keep(model) > 0 && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
 }
 
 // the plan slot (1..n) of this check pass: the one its shape had last time, else a free one, else the one unused longest.
@@ -19780,7 +19784,7 @@ int llama_context::vgraph_users_slot(const llama_ubatch & ubatch) {
             shape = shape*1000003 + rows; // unequal rows per user: they are part of the graph
         }
     }
-    const int n = vgraph_users_keep();
+    const int n = vgraph_users_keep(model);
     int slot = 1;
     for (int i = 1; i <= n; ++i) {
         if (vg_shape[i] == shape) {
@@ -26199,7 +26203,7 @@ static bool llama_context_vgraph_env_enabled(
                 if (!logged_users.exchange(true)) {
                     LLAMA_LOG_INFO("llama_context: [VGRAPH-USERS] %u slots: graphs of the last %d check-pass shapes kept "
                             "(LLAMA_SPEC_VGRAPH_USERS=0 turns it off)\n",
-                            cparams.n_seq_max, vgraph_users_keep());
+                            cparams.n_seq_max, vgraph_users_keep(model));
                 }
             } else if (log_vgraph2c) {
                 static std::atomic<bool> logged{false};

@@ -32,7 +32,7 @@ namespace spec_cohort {
 
 struct cfg {
     bool   enabled   = false;
-    bool   even      = false; // LLAMA_SPEC_USERS_EVEN: one width for all fresh drafts, see choose_even()
+    int    even      = -1;    // LLAMA_SPEC_USERS_EVEN: one width for all fresh drafts, see choose_even(); -1 = not set: on for a model without experts
     double row_cost  = 0.03;  // cost of one verify row, in weight passes
     double hyst      = 0.02;  // relative score gain needed to cut
     double p_default = 0.80;  // acceptance at a position with no history
@@ -56,7 +56,7 @@ struct cfg {
             const char * e = std::getenv("LLAMA_SPEC_COHORT");
             r.enabled  = e != nullptr && e[0] != '\0' && e[0] != '0';
             const char * ev = std::getenv("LLAMA_SPEC_USERS_EVEN");
-            r.even     = ev != nullptr && std::atoi(ev) != 0;
+            r.even     = ev == nullptr || *ev == '\0' ? -1 : std::atoi(ev) != 0;
             r.row_cost = env_f("LLAMA_SPEC_COHORT_ROW_COST", r.row_cost, 0.0, 10.0);
             r.hyst     = env_f("LLAMA_SPEC_COHORT_HYST",     r.hyst,     0.0, 1.0);
             return r;
