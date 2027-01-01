@@ -42,6 +42,10 @@ bool common_arch_base_enabled(const std::string & arch);
 // they have to hold before the draft depth is picked and before a memory estimate builds a context. They stay table values.
 void common_arch_base_drafter_apply(const common_params & params, common_speculative_type type);
 void common_arch_base_drafter_revert(); // no default drafter after all
+void common_arch_base_drafter_stop_off(); // the deeper draft does not fit: no confidence stop for this start
+// what _apply() set, so a trial that drops the drafter (common_fit_env_snapshot) can put it back
+std::vector<std::pair<std::string, std::string>> common_arch_base_drafter_save();
+void common_arch_base_drafter_restore(const std::vector<std::pair<std::string, std::string>> & saved);
 void common_arch_test_set_ampere(int cards); // test hook: that many Ampere CUDA cards (0 = the real devices)
 // true: the variable is set and the table (row or base) set it
 bool common_arch_env_by_table(const char * name);

@@ -124,7 +124,7 @@ R"ARCHJSON(
     {"env": "LLAMA_Q4S_DQ", "value": "1", "with": "LLAMA_Q4S_WIN", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "LLAMA_MTP_DEVICE_FEEDBACK", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "LLAMA_MTP_PIPELINE", "value": "0", "with": "LLAMA_MTP_DEVICE_FEEDBACK", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_RTB_GDNSNAP", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "LLAMA_RTB_GDNSNAP", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index", "recurrent"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "GGML_CUDA_MTP_DRAFT_FAST", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "GGML_CUDA_Q4F_MTP_HC", "value": "1", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "LLAMA_UB_SMALL_CARD_CAP", "value": "0", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true, "max_ctx": 163840, "plain_start": true}
@@ -1768,6 +1768,35 @@ void common_arch_base_drafter_revert() {
         env_by_table().erase(name);
     }
     env_drafter_early().clear();
+    common_q4s_pipestop::refresh();
+}
+
+void common_arch_base_drafter_stop_off() {
+    // "0" stays recorded as a table value: the apply at load finds it set, and it is not taken for the user's choice
+    common_set_env("LLAMA_Q4S_PIPESTOP", "0");
+    env_by_table().insert("LLAMA_Q4S_PIPESTOP");
+    env_drafter_early().insert("LLAMA_Q4S_PIPESTOP");
+    common_q4s_pipestop::refresh();
+}
+
+std::vector<std::pair<std::string, std::string>> common_arch_base_drafter_save() {
+    std::vector<std::pair<std::string, std::string>> saved;
+    for (const auto & name : env_drafter_early()) {
+        const char * v = getenv(name.c_str());
+        saved.emplace_back(name, v ? v : "");
+    }
+    return saved;
+}
+
+void common_arch_base_drafter_restore(const std::vector<std::pair<std::string, std::string>> & saved) {
+    if (saved.empty()) {
+        return;
+    }
+    for (const auto & [name, value] : saved) {
+        common_set_env(name.c_str(), value);
+        env_by_table().insert(name);
+        env_drafter_early().insert(name);
+    }
     common_q4s_pipestop::refresh();
 }
 

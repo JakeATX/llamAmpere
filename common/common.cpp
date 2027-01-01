@@ -1746,6 +1746,7 @@ void common_fit_env_snapshot::save() {
     }
     moe_cache_auto_reserve_g = g_moe_cache_auto_reserve_mib;
     slot_reserve_applied     = g_slot_reserve_applied;
+    drafter_env              = common_arch_base_drafter_save();
 }
 
 void common_fit_env_snapshot::restore() const {
@@ -1755,6 +1756,7 @@ void common_fit_env_snapshot::restore() const {
     }
     g_moe_cache_auto_reserve_mib = moe_cache_auto_reserve_g;
     g_slot_reserve_applied       = slot_reserve_applied;
+    common_arch_base_drafter_restore(drafter_env);
 }
 
 static size_t common_fit_active_gpu_count(const common_params & params);
@@ -5175,11 +5177,19 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             env.restore();
             return o;
         };
-        const common_fit_outcome with    = try_fit(true);
+        common_fit_outcome       with    = try_fit(true);
         const common_fit_outcome without = try_fit(false);
         const auto layers = [](const common_fit_outcome & o) { return o.n_gpu_layers < 0 ? INT32_MAX : o.n_gpu_layers; };
-        const bool experts = with.n_tbo > without.n_tbo || with.n_cpu_moe > without.n_cpu_moe; // more tensors in host memory
-        if (!with.success || with.n_ctx < without.n_ctx || (without.success && (layers(with) < layers(without) || experts))) {
+        const auto loses = [&]() {
+            const bool experts = with.n_tbo > without.n_tbo || with.n_cpu_moe > without.n_cpu_moe; // more tensors in host memory
+            return !with.success || with.n_ctx < without.n_ctx || (without.success && (layers(with) < layers(without) || experts));
+        };
+        // the deeper draft of the confidence stop keeps more rollback states: try the row's depth before giving the drafter up
+        if (loses() && common_speculative_shallow_default(params.speculative)) {
+            env.save();
+            with = try_fit(true);
+        }
+        if (loses()) {
             LOG_WRN("speculative: default drafter off: context %u with it, %u without it (layers %d and %d, -1 = all; tensors kept off the "
                     "card %zu and %zu, expert layers %u and %u); --spec-type draft-mtp-adaptive forces it\n", with.n_ctx, without.n_ctx,
                     with.n_gpu_layers, without.n_gpu_layers, with.n_tbo, without.n_tbo, with.n_cpu_moe, without.n_cpu_moe);

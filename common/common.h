@@ -1465,6 +1465,8 @@ struct common_fit_env_snapshot {
     std::vector<entry> entries;
     std::string        moe_cache_auto_reserve_g;
     bool               slot_reserve_applied = false;
+    // the structural base's early drafter switches: a trial without the drafter unsets them
+    std::vector<std::pair<std::string, std::string>> drafter_env;
 
     void save();
     void restore() const;

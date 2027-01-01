@@ -831,6 +831,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.graph_family()) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
+    llama_q4s_win_reread(); // this context takes the switch as it is set now, not as an earlier estimate saw it
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);

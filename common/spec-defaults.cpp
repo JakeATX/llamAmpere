@@ -1466,6 +1466,21 @@ void common_speculative_drop_default(common_params_speculative & spec) {
     common_arch_base_drafter_revert();
 }
 
+bool common_speculative_shallow_default(common_params_speculative & spec) {
+    const int32_t n_max = common_speculative_base_default.n_max;
+    if (!spec.auto_base_default || (spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX) || spec.draft.n_max <= n_max ||
+            !common_arch_env_by_table("LLAMA_Q4S_PIPESTOP")) {
+        return false;
+    }
+    common_arch_base_drafter_stop_off();
+    spec.draft.n_max          = n_max;
+    spec.draft.n_max_solo     = 0;
+    spec.draft.n_min_adaptive = std::min(spec.draft.n_min_adaptive, n_max);
+    LOG_WRN("speculative: draft depth %d does not fit; default drafter at n-max %d without the confidence stop\n",
+            common_q4s_pipestop::cfg().n_max_default, n_max);
+    return true;
+}
+
 static size_t g_test_base_mib = 0;
 static bool (*g_test_base_fits)(const common_params &) = nullptr;
 
@@ -1539,7 +1554,22 @@ bool common_speculative_apply_model_default(common_params & params, const common
         common_arch_base_drafter_apply(params, found->type);
     }
     if (is_base && !base_unfit) {
-        base_unfit = !(g_test_base_fits ? g_test_base_fits(params) : spec_base_drafter_fits(params));
+        const auto fits = [](const common_params & p) { return g_test_base_fits ? g_test_base_fits(p) : spec_base_drafter_fits(p); };
+        // The confidence stop drafts deeper, with one rollback state per token: ask for the estimate with those states on top
+        // of the 1,024 MiB reserve. Too big: the stop goes off and the estimate is the one without it.
+        bool deep_fits = false;
+        if (early && !(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX) && common_q4s_pipestop::cfg().on &&
+                common_arch_env_by_table("LLAMA_Q4S_PIPESTOP") && common_q4s_pipestop::cfg().n_max_default > found->n_max) {
+            common_params deep = params;
+            deep.speculative.types      = { found->type };
+            deep.speculative.draft.n_max = common_q4s_pipestop::cfg().n_max_default;
+            deep_fits = fits(deep);
+            if (!deep_fits) {
+                common_arch_base_drafter_stop_off();
+                LOG_INF("speculative: no room for draft depth %d; no confidence stop\n", deep.speculative.draft.n_max);
+            }
+        }
+        base_unfit = !deep_fits && !fits(params);
     }
     const common_speculative_family_default * row = not_plain || base_unfit ? nullptr : common_speculative_apply_family_default(spec, arch, n_nextn);
     if (row == nullptr) {

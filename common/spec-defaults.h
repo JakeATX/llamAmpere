@@ -87,6 +87,8 @@ struct common_spec_card_need {
 bool common_speculative_cards_hold(const std::vector<common_spec_card_need> & cards);
 // takes a defaulted drafter out of the settings
 void common_speculative_drop_default(common_params_speculative & spec);
+// a defaulted drafter that the structural base's stop made deeper goes back to its own depth, without the stop. False: not deeper
+bool common_speculative_shallow_default(common_params_speculative & spec);
 // false: no default drafter. why (optional): the first condition that is not met
 bool common_speculative_qwen36_plain(const common_params & params, const common_spec_card & card, size_t file_mib, const char ** why = nullptr);
 // card: null = ask the devices

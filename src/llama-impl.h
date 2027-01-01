@@ -185,14 +185,27 @@ static inline bool llama_selfcommit_enabled() {
 
 // [Q4S-WIN] LLAMA_Q4S_WIN / GGML_CUDA_Q4S_WIN (0/unset = off, 1 = on, check = on + bit-exact verify)
 // Whole-window single-graph capture & zero-sync verify/decode path for qwen4exp.
+// Read once per context, not once per process: a memory estimate (a no-allocation context) can run with the switch set and
+// the start then go on without it. llama_context's constructor asks for a new read.
+inline std::atomic<int> & llama_q4s_win_cache() {
+    static std::atomic<int> cache{-1}; // -1 = read at the next use
+    return cache;
+}
+
+static inline void llama_q4s_win_reread() {
+    llama_q4s_win_cache().store(-1, std::memory_order_relaxed);
+}
+
 static inline int llama_q4s_win_mode() {
-    static const int mode = [] {
+    int mode = llama_q4s_win_cache().load(std::memory_order_relaxed);
+    if (mode < 0) {
         const char * e = std::getenv("LLAMA_Q4S_WIN");
         if (e == nullptr || e[0] == '\0') {
             e = std::getenv("GGML_CUDA_Q4S_WIN");
         }
-        return llama_parse_mode_flag(e);
-    }();
+        mode = llama_parse_mode_flag(e);
+        llama_q4s_win_cache().store(mode, std::memory_order_relaxed);
+    }
     return mode;
 }
 

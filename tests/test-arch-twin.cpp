@@ -1,5 +1,6 @@
 // fork V1-GENERIC: an architecture without a defaults row resolves to the same defaults as the known model with its structure.
 // CPU only: writes small GGUF headers (metadata and tensor names, no model) and compares what the tables resolve.
+#include "../src/llama-impl.h"
 #include "arch-defaults.h"
 #include "spec-pipestop.h"
 #include "ggml-defaults.h"
@@ -318,7 +319,7 @@ int main() {
             {
                 const std::set<std::string> draft = { "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_PIPESTOP_SURV",
                         "LLAMA_Q4S_PIPESTOP_NMIN", "LLAMA_Q4S_PIPESTOP_NMAX", "LLAMA_Q4S_WIN", "LLAMA_TOPK_PLAIN",
-                        "LLAMA_Q4S_DQ", "LLAMA_MTP_DEVICE_FEEDBACK", "LLAMA_MTP_PIPELINE", "LLAMA_RTB_GDNSNAP",
+                        "LLAMA_Q4S_DQ", "LLAMA_MTP_DEVICE_FEEDBACK", "LLAMA_MTP_PIPELINE",
                         "GGML_CUDA_MTP_DRAFT_FAST", "GGML_CUDA_Q4F_MTP_HC", "LLAMA_UB_SMALL_CARD_CAP" };
                 const shape full = { "", {{"expert_count", 64}, {"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} };
                 const std::string drafted = write_header("day0-mtp", full);
@@ -334,6 +335,17 @@ int main() {
                     if (d.env == "LLAMA_Q4S_PIPESTOP_NMIN") { CHECK(d.value == "1", d.value); }
                     if (d.env == "LLAMA_Q4S_PIPESTOP_NMAX") { CHECK(d.value == "7", d.value); }
                     if (d.env == "LLAMA_UB_SMALL_CARD_CAP") { CHECK(d.value == "0", d.value); }
+                }
+                // the one pre-span snapshot is of a recurrent state: a model without one does not get it
+                {
+                    CHECK(!set_of(q).count("LLAMA_RTB_GDNSNAP"), "no recurrent state: no snapshot form");
+                    shape rec = full;
+                    rec.kv.push_back({"ssm.state_size", 16});
+                    rec.tensors.push_back("ssm_x_proj");
+                    common_params x = q;
+                    x.model.path = write_header("day0-mtp-recurrent", rec);
+                    CHECK(set_of(x).count("LLAMA_RTB_GDNSNAP") && set_of(x).count("LLAMA_Q4S_WIN"), "recurrent: snapshot form");
+                    std::filesystem::remove(x.model.path);
                 }
                 // one negative case per condition
                 auto none = [&](const common_params & x, const char * what) { CHECK(has(set_of(x), draft, false), what); };
@@ -391,10 +403,11 @@ int main() {
                 const std::string served = write_header("step35", { "", full.kv, {"attn_q", "blk.3.nextn.eh_proj"} });
                 static std::string at_estimate;
                 static bool estimate_fits = true;
-                const auto estimate = +[](const common_params &) {
+                static uint32_t estimate_rs_max = 64; // the most rollback states the fake card holds
+                const auto estimate = +[](const common_params & p) {
                     auto v = [](const char * n) { const char * e = getenv(n); return std::string(e ? e : "-"); };
                     at_estimate = v("LLAMA_UB_SMALL_CARD_CAP") + " " + v("LLAMA_Q4S_WIN");
-                    return estimate_fits;
+                    return estimate_fits && p.speculative.need_n_rs_seq() <= estimate_rs_max;
                 };
                 common_speculative_test_set_base_card(24576, estimate);
                 common_arch_test_set_ampere(1);
@@ -426,6 +439,45 @@ int main() {
                     estimate_fits = true;
                     CHECK(!getenv("LLAMA_Q4S_PIPESTOP") && !getenv("LLAMA_Q4S_WIN") && !getenv("LLAMA_UB_SMALL_CARD_CAP"),
                             "no drafter: nothing left set");
+                }
+                // room for the row's 3 rollback states, not for the 7 of the confidence stop: depth 3 without the stop
+                {
+                    common_params x;
+                    x.n_ctx = 114688;
+                    estimate_rs_max = 3;
+                    start(x);
+                    estimate_rs_max = 64;
+                    CHECK(x.speculative.auto_base_default && x.speculative.draft.n_max == 3, "tight: " + std::to_string(x.speculative.draft.n_max));
+                    CHECK(!common_q4s_pipestop::cfg().on, "tight: no stop");
+                    CHECK(getenv("LLAMA_Q4S_WIN") && !common_arch_defaults_env_is_user("LLAMA_Q4S_PIPESTOP"), "tight: the rest stays");
+                }
+                // the fit's trial without the drafter must leave the switches as they were
+                {
+                    common_params x;
+                    x.n_ctx = 114688;
+                    start(x);
+                    common_fit_env_snapshot snap;
+                    snap.save();
+                    common_params without = x;
+                    common_speculative_drop_default(without.speculative);
+                    CHECK(!getenv("LLAMA_Q4S_WIN"), "trial without the drafter");
+                    snap.restore();
+                    CHECK(getenv("LLAMA_Q4S_WIN") && common_q4s_pipestop::cfg().on &&
+                          !common_arch_defaults_env_is_user("LLAMA_Q4S_PIPESTOP"), "back after the trial");
+                    CHECK(common_speculative_shallow_default(x.speculative) && x.speculative.draft.n_max == 3 &&
+                          !common_q4s_pipestop::cfg().on, "shallow retry");
+                    CHECK(!common_speculative_shallow_default(x.speculative), "nothing shallower");
+                    common_speculative_drop_default(x.speculative);
+                    CHECK(!getenv("LLAMA_Q4S_PIPESTOP") && !getenv("LLAMA_Q4S_WIN"), "dropped: nothing left");
+                }
+                // the window switch is read again for each context: an estimate's read does not stay for the process
+                {
+                    setenv("LLAMA_Q4S_WIN", "1", 1);
+                    llama_q4s_win_reread();
+                    CHECK(llama_q4s_win_enabled(), "window read");
+                    unsetenv("LLAMA_Q4S_WIN");
+                    llama_q4s_win_reread();
+                    CHECK(!llama_q4s_win_enabled(), "window read again");
                 }
                 for (const bool typed_depth : { false, true }) {
                     common_params x;
