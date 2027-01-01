@@ -5089,6 +5089,30 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         LOG_INF("speculative: --gdn-replay for %d users (one recurrent state a user instead of %u); LLAMA_FIT_REPLAY=0 = off\n",
                 params.n_parallel, params.speculative.need_n_rs_seq() + 1);
     }
+    // Several users without -c (LLAMA_FIT_USERS_CTX, 1; 0 or LLAMA_DEFAULTS=legacy = off): the context is what the card holds with its
+    // cache, so that no old cells go to host memory as the slots fill. With sparse attention (LSA, or the model's own) it is 262,144 a user
+    // and the tiered cache takes the rest. Applied after the steps below, see common_fit_users_ctx_pick
+    common_fit_users_ctx_opt uc;
+    {
+        const char * e = getenv("LLAMA_FIT_USERS_CTX");
+        uc.enabled     = e && *e ? std::strcmp(e, "0") != 0 : !ggml_defaults_legacy();
+    }
+    uc.n_users     = uint32_t(std::max(1, params.n_parallel));
+    uc.ctx_given   = params.n_ctx != 0 || (uint32_t) params.fit_params_min_ctx == UINT32_MAX || !params.card_preset.empty();
+    uc.fit_on      = params.fit_params && common_params_should_fit_device_memory(params) && common_min_gpu_total(params) > 0;
+    uc.kv_unified  = params.kv_unified;
+    uc.tier_chosen = params.kv_tier_mode >= 0 || !common_get_env("LLAMA_KV_TIER").empty();
+    uc.lsa_on      = common_fit_lsa_on(cm_lsa, !common_get_env("LLAMA_LSA_MAP").empty() && common_card_preset_lsa_map_missing().empty());
+    common_fit_users_ctx_kind uc_kind = common_fit_users_ctx_rule(uc);
+    common_gguf_info uc_info;
+    if (uc_kind != COMMON_FIT_USERS_CTX_AS_BEFORE) {
+        uc_info        = common_get_gguf_info(params.model.path);
+        uc.sparse_arch = common_fit_sparse_arch(uc_info.indexer_top_k, uc_info.indexer_n_head, uc_info.has_qsa_clock_pool);
+        uc_kind        = common_fit_users_ctx_rule(uc);
+    }
+    if (whole_cache) {
+        uc_kind = COMMON_FIT_USERS_CTX_AS_BEFORE; // LLAMA_FIT_COUNT_GROWTH=2 has done it
+    }
     const bool save_pre_fit = fd_on || fub_on || cm_on;
     common_params params_pre_fd        = save_pre_fit ? params : common_params{};
     const std::string pre_fd_arena     = save_pre_fit ? common_get_env("LLAMA_MOE_ARENA") : std::string{};
@@ -5108,7 +5132,8 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
         params.n_gpu_layers == -1 && params.card_preset.empty() && !params.no_kv_offload && !params.n_cpu_moe_auto &&
         common_params_should_fit_device_memory(params) ? common_fit_keep_ctx_mode(getenv("LLAMA_FIT_KEEP_CTX"), ggml_defaults_legacy()) : 0;
     const int    keep_mode = ctx_asked ? 0 : keep_all;
-    const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0;
+    const bool snap = params.speculative.auto_qwen4_dflash2 || params.sj_kvarn_default || keep_mode > 0 ||
+        uc_kind != COMMON_FIT_USERS_CTX_AS_BEFORE;
     // V1-GENERIC: the drafter of an unlisted architecture must never cost context. The memory fit of this start runs once with
     // it and once without; a smaller context, fewer layers or more experts in host memory with it, and the start goes on as one without a drafter.
     // (also with -ngl at or above all layers, where the ladder below does not run)
@@ -5762,6 +5787,62 @@ common_init_result::common_init_result(common_params & params, bool model_only, 
             } else if (!refit_settled(settled, f16_cache, nullptr)) { // no room for that context either: as without the switch
                 return;
             }
+        }
+    }
+    if (uc_kind != COMMON_FIT_USERS_CTX_AS_BEFORE && snap && fit_ok && cparams.n_ctx > 0 && !params.no_kv_offload) {
+        const common_params settled = params;
+        const uint32_t      ctx_was = cparams.n_ctx;
+        const int32_t       ngl_was = mparams.n_gpu_layers;
+        const size_t        tbo_was = common_fit_tbo_count(params.tensor_buft_overrides);
+        const uint32_t      floor   = common_fit_users_ctx_floor(common_min_gpu_total(params) >> 20, uc_info.n_ctx_train,
+                (uint32_t) std::max(0, settled.fit_params_min_ctx), uc.n_users, false);
+        // the cache type that the steps above settled, on another context
+        const auto same_cache = [&](common_params & p) {
+            p.sj_kvarn_default = settled.sj_kvarn_default;
+            p.sj_kvarn_bits_k  = settled.sj_kvarn_bits_k;
+            p.sj_kvarn_bits_v  = settled.sj_kvarn_bits_v;
+        };
+        // the first fit again, as it was
+        const auto as_before = [&](common_params & p) {
+            same_cache(p);
+            p.n_ctx        = settled.n_ctx;
+            p.kv_tier_mode = settled.kv_tier_mode;
+        };
+        bool tried = false;
+        common_fit_outcome had; // the placement of the first fit, as a fit reports it
+        const bool stands = common_fit_users_ctx_pick(uc_kind, uc.n_users, uc_info.n_ctx_train, floor, ctx_was,
+                [&](uint32_t n_ctx, bool all_on_card) -> uint32_t {
+            if (!tried) {
+                tried = true;
+                if (!refit_settled(settled, as_before, &had)) {
+                    had = {};
+                }
+            }
+            common_fit_outcome o;
+            const bool ran = refit_settled(settled, [&](common_params & p) {
+                same_cache(p);
+                p.n_ctx = n_ctx;
+                if (all_on_card) {
+                    p.kv_tier_mode = 2; // off: the fit counts the whole cache
+                }
+            }, &o);
+            // with sparse attention the context is set as by -c: experts may move for it, layers may not
+            const bool experts_kept = uc_kind == COMMON_FIT_USERS_CTX_SPARSE ||
+                    (o.n_cpu_moe <= had.n_cpu_moe && common_fit_tbo_count(params.tensor_buft_overrides) <= tbo_was);
+            return ran && o.success && had.success && mparams.n_gpu_layers == ngl_was && experts_kept ? cparams.n_ctx : 0;
+        });
+        if (!stands && tried && !refit_settled(settled, as_before, nullptr)) {
+            return;
+        }
+        if (uc_kind == COMMON_FIT_USERS_CTX_SPARSE) {
+            LOG_INF("fit: %u users, sparse attention: context %u in all, %u a user (%u before); what the card cannot hold goes to host "
+                    "memory as the slots fill; -c sets it, LLAMA_FIT_USERS_CTX=0 = off\n",
+                    uc.n_users, cparams.n_ctx, cparams.n_ctx/uc.n_users, ctx_was);
+        } else {
+            LOG_INF("fit: %u users: context %u in all, %u a user (%u before): %s; -c sets it, LLAMA_FIT_USERS_CTX=0 = off\n",
+                    uc.n_users, cparams.n_ctx, cparams.n_ctx/uc.n_users, ctx_was,
+                    params.kv_tier_mode == 2 ? "what the card holds with the whole KV cache" :
+                    "the context of the first fit stays; what the card cannot hold of the KV cache goes to host memory");
         }
     }
     if (ch_on) {

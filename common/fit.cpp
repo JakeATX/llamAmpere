@@ -4545,6 +4545,61 @@ common_fit_users_meas common_fit_users_decide(const common_fit_users_opt & opt,
     return fit(kept_try, false);
 }
 
+common_fit_users_ctx_kind common_fit_users_ctx_rule(const common_fit_users_ctx_opt & opt) {
+    if (!opt.enabled || opt.n_users <= 1 || opt.ctx_given || !opt.fit_on || opt.kv_unified) {
+        return COMMON_FIT_USERS_CTX_AS_BEFORE;
+    }
+    if (opt.lsa_on || opt.sparse_arch) {
+        return COMMON_FIT_USERS_CTX_SPARSE;
+    }
+    // a tier the user chose stays as chosen
+    return opt.tier_chosen ? COMMON_FIT_USERS_CTX_AS_BEFORE : COMMON_FIT_USERS_CTX_CARD;
+}
+
+bool common_fit_lsa_on(const std::string & mode, bool map_readable) {
+    if (mode == "quest" || mode == "lsa-quest") {
+        return true;
+    }
+    return map_readable && (mode == "key" || mode == "lsa" || mode == "1" || mode == "pos" || mode == "lsa-pos" ||
+        mode == "oracle" || mode == "lsa-oracle" || mode == "mass" || mode == "lsa-mass");
+}
+
+bool common_fit_sparse_arch(uint32_t indexer_top_k, uint32_t indexer_n_head, bool has_qsa_clock_pool) {
+    return indexer_top_k > 0 || indexer_n_head > 0 || has_qsa_clock_pool;
+}
+
+bool common_fit_users_ctx_pick(common_fit_users_ctx_kind kind, uint32_t n_users, uint32_t n_ctx_train, uint32_t floor, uint32_t now,
+        const std::function<uint32_t(uint32_t n_ctx, bool whole_cache)> & fit) {
+    const uint32_t step = 256u * std::max<uint32_t>(1, n_users);
+    if (kind == COMMON_FIT_USERS_CTX_SPARSE) {
+        const uint32_t slot = n_ctx_train > 0 ? std::min(n_ctx_train, COMMON_FIT_USERS_CTX_SPARSE_SLOT) : COMMON_FIT_USERS_CTX_SPARSE_SLOT;
+        const uint32_t want = std::max<uint32_t>(1, slot / 256) * step;
+        return want != now && fit(want, false) != 0;
+    }
+    if (kind != COMMON_FIT_USERS_CTX_CARD || now <= floor) {
+        return false;
+    }
+    const auto holds = [&](uint32_t got) { return got >= floor && got <= now; };
+    if (holds(fit(0, true))) {
+        return true;
+    }
+    // the fit moved weights off the card rather than give up context: search for the context, with the placement kept
+    if (!holds(fit(floor, true))) {
+        return holds(fit(floor, false)); // not even the floor: the tiered cache takes the rest
+    }
+    uint32_t lo = floor, hi = now;
+    bool last_ok = true;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t mid = (lo + (hi - lo) / 2) / step * step;
+        if (mid <= lo) {
+            break;
+        }
+        last_ok = holds(fit(mid, true));
+        (last_ok ? lo : hi) = mid;
+    }
+    return last_ok || holds(fit(lo, true));
+}
+
 const char * common_fit_load_refusal(bool fit_ok, uint32_t n_users, const std::vector<std::string> & errors) {
     // one user loads as before, whatever the fits said
     if (fit_ok || n_users <= 1) {

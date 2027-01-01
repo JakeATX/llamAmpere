@@ -25,6 +25,7 @@ int main() { return 0; } // calls internals that the DLLs do not export
 #include "../src/llama-model.h"
 #include "arg.h"
 #include "common.h"
+#include "fit.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 #include "log.h"
@@ -564,11 +565,96 @@ static void check(test_case & c) {
     }
 }
 
+// several users without -c (common_fit_users_ctx_rule and _pick), on cards that are only arithmetic
+static int test_users_ctx() {
+    int failed = 0;
+    const auto check = [&](bool ok, const std::string & what) {
+        if (!ok) {
+            fprintf(stderr, "users context: %s\n", what.c_str());
+            failed++;
+        }
+    };
+    common_fit_users_ctx_opt o;
+    o.n_users = 4;
+    check(common_fit_users_ctx_rule(o) == COMMON_FIT_USERS_CTX_CARD, "dense, 4 users: what the card holds");
+    const auto as_before = [&](const std::function<void(common_fit_users_ctx_opt &)> & edit, const char * what) {
+        for (const bool sparse : { false, true }) {
+            common_fit_users_ctx_opt t = o;
+            t.sparse_arch = sparse;
+            edit(t);
+            check(common_fit_users_ctx_rule(t) == COMMON_FIT_USERS_CTX_AS_BEFORE, std::string(what) + ": unchanged");
+        }
+    };
+    as_before([](common_fit_users_ctx_opt & t) { t.n_users = 1; }, "one user");
+    as_before([](common_fit_users_ctx_opt & t) { t.ctx_given = true; }, "-c given");
+    as_before([](common_fit_users_ctx_opt & t) { t.enabled = false; }, "switch off");
+    as_before([](common_fit_users_ctx_opt & t) { t.fit_on = false; }, "--fit off");
+    as_before([](common_fit_users_ctx_opt & t) { t.kv_unified = true; }, "shared context");
+    {
+        common_fit_users_ctx_opt t = o;
+        t.tier_chosen = true;
+        check(common_fit_users_ctx_rule(t) == COMMON_FIT_USERS_CTX_AS_BEFORE, "dense with a chosen tier: unchanged");
+        t.lsa_on = true;
+        check(common_fit_users_ctx_rule(t) == COMMON_FIT_USERS_CTX_SPARSE, "LSA with a chosen tier: 262,144 a user");
+    }
+    check(common_fit_lsa_on("key", true) && common_fit_lsa_on("quest", false), "LSA on");
+    check(!common_fit_lsa_on("key", false) && !common_fit_lsa_on("", true) && !common_fit_lsa_on("off", true), "LSA off");
+    check(common_fit_sparse_arch(2048, 4, true) && common_fit_sparse_arch(0, 0, true) && !common_fit_sparse_arch(0, 0, false), "sparse by shape");
+
+    // a card: the whole cache takes `cell` MiB a 1,024 tokens of `room` MiB; `moves` = its own fit moves weights before context
+    for (const int gb : { 8, 12, 24 }) {
+        for (const uint32_t users : { 2u, 3u, 4u }) {
+            for (const uint32_t train : { 131072u, 1048576u }) {
+                for (const bool sparse : { false, true }) {
+                    for (const bool moves : { false, true }) {
+                        const std::string what = string_format("%d GB, %u users, training %u, %s%s", gb, users, train,
+                                sparse ? "sparse" : "dense", moves ? ", fit moves weights" : "");
+                        const uint32_t step  = 256u*users;
+                        const uint32_t floor = common_fit_users_ctx_floor(size_t(gb)*1024, train, 4096, users, false);
+                        const uint32_t now   = users*std::min(train, 1048576u)/step*step; // the first fit: tier on
+                        const uint32_t holds = uint32_t(gb)*30000/step*step;              // all cells on the card up to here
+                        uint32_t last = 0;
+                        bool last_whole = false;
+                        const auto fit = [&](uint32_t n, bool whole) -> uint32_t {
+                            last_whole = whole;
+                            if (n == 0) {
+                                last = moves ? 0 : std::max(floor, std::min(now, holds));
+                            } else {
+                                last = whole && n > holds ? 0 : n;
+                            }
+                            return last;
+                        };
+                        const auto kind = sparse ? COMMON_FIT_USERS_CTX_SPARSE : COMMON_FIT_USERS_CTX_CARD;
+                        const bool stands = common_fit_users_ctx_pick(kind, users, train, floor, now, fit);
+                        const uint32_t got = stands ? last : now;
+                        if (sparse) {
+                            const uint32_t slot = std::min(train, 262144u)/256*256;
+                            check(got == slot*users && !(stands && last_whole), what + string_format(": %u in all, %u a user expected", got, slot));
+                        } else if (now <= floor) {
+                            check(!stands, what + ": at the floor nothing changes");
+                        } else if (floor > holds) {
+                            check(stands && got == floor && !last_whole, what + string_format(": the floor %u with the tier, got %u", floor, got));
+                        } else {
+                            const uint32_t most = std::min(now, holds);
+                            check(stands && last_whole && got <= most && got >= floor && got + (now - floor)/8 + step >= most,
+                                    what + string_format(": got %u, the card holds %u (floor %u)", got, most, floor));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return failed;
+}
+
 int main(int argc, char ** argv) {
     // The CUDA library of a build with it must not find a card, this test brings its own
     setenv("CUDA_VISIBLE_DEVICES", "", 1);
     if (argc > 3 && !strcmp(argv[1], "--start")) {
         return run_start(argc - 2, argv + 2);
+    }
+    if (test_users_ctx() != 0) {
+        return 1;
     }
     const bool all = argc > 1 && !strcmp(argv[1], "--all");
     const bool only_write = argc > 2 && !strcmp(argv[1], "--write");
