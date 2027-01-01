@@ -6625,6 +6625,90 @@ private:
         }
         server_setup_report(params_base, ctx_tgt, ctx_dft);
 
+        // Guard dedicated VRAM headroom after target, KV, drafter, and slot allocations to catch
+        // silent WDDM shared-memory spillover. The platform default (512 MiB Windows / 256 MiB Linux)
+        // warns loudly so shipped presets are never broken by occupied desktop VRAM or tight headless margins;
+        // an explicit --min-free-vram-mib or non-empty LLAMA_MIN_FREE_VRAM_MIB refuses unless
+        // LLAMA_DEFAULTS=legacy or waking from sleep (is_resume, where returning false triggers abort).
+        {
+            const char * env_vram = getenv("LLAMA_MIN_FREE_VRAM_MIB");
+            int32_t floor_mib = 0;
+            bool    is_explicit = false;
+            try {
+                floor_mib = common_resolve_min_free_vram_mib(params_base.min_free_vram_mib, env_vram, &is_explicit);
+            } catch (const std::exception & e) {
+                SRV_ERR("invalid VRAM headroom setting: %s\n", e.what());
+                if (is_resume) {
+                    floor_mib = 0;
+                } else {
+                    return false;
+                }
+            }
+            if (floor_mib > 0 && (params_base.n_gpu_layers != 0 || ctx_dft != nullptr)) {
+                const bool strict_refuse = is_explicit && !is_resume;
+                const bool legacy_mode   = ggml_defaults_legacy();
+                std::vector<ggml_backend_dev_t> vram_devs;
+                auto add_model_devs = [&](const llama_model * m) {
+                    if (m == nullptr) {
+                        return;
+                    }
+                    const int32_t nl = llama_model_n_layer(m);
+                    for (int32_t il = 0; il < nl; ++il) {
+                        ggml_backend_dev_t d = llama_model_dev_layer(m, il);
+                        if (d == nullptr) {
+                            continue;
+                        }
+                        if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_META) {
+                            const size_t n_sub = ggml_backend_meta_device_n_devs(d);
+                            for (size_t j = 0; j < n_sub; ++j) {
+                                ggml_backend_dev_t sub = ggml_backend_meta_device_simple_dev(d, j);
+                                if (sub != nullptr) {
+                                    vram_devs.push_back(sub);
+                                }
+                            }
+                        } else {
+                            vram_devs.push_back(d);
+                        }
+                    }
+                };
+                add_model_devs(model_tgt);
+                if (ctx_dft != nullptr) {
+                    add_model_devs(llama_get_model(ctx_dft));
+                }
+                if (vram_devs.empty() && params_base.n_gpu_layers != 0) {
+                    vram_devs = common_active_gpu_devs(params_base);
+                }
+                std::set<ggml_backend_dev_t> seen;
+                for (ggml_backend_dev_t dev : vram_devs) {
+                    if (dev == nullptr || !seen.insert(dev).second) {
+                        continue;
+                    }
+                    const auto dt = ggml_backend_dev_type(dev);
+                    if (dt != GGML_BACKEND_DEVICE_TYPE_GPU && dt != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                        continue;
+                    }
+                    size_t free_b = 0, total_b = 0;
+                    ggml_backend_dev_memory(dev, &free_b, &total_b);
+                    const auto res = common_eval_vram_headroom(free_b, total_b, floor_mib, legacy_mode, strict_refuse);
+                    if (res.below_floor) {
+                        const char * dname = ggml_backend_dev_name(dev);
+                        const double free_mib  = (double) free_b  / (1024.0 * 1024.0);
+                        const double total_mib = (double) total_b / (1024.0 * 1024.0);
+                        if (res.refuse) {
+                            SRV_ERR("insufficient free dedicated VRAM on %s: %.0f / %.0f MiB free (< --min-free-vram-mib %d MiB floor; may spill into slow shared system RAM). "
+                                    "Reduce -c/--parallel, pass --min-free-vram-mib 0 to disable, or set LLAMA_DEFAULTS=legacy to downgrade to a warning.\n",
+                                    dname ? dname : "GPU", free_mib, total_mib, floor_mib);
+                            return false;
+                        }
+                        SRV_WRN("low free dedicated VRAM on %s: %.0f / %.0f MiB free (< --min-free-vram-mib %d MiB floor%s); risk of shared system-RAM spillover or OOM during dynamic compute growth.\n",
+                                dname ? dname : "GPU", free_mib, total_mib, floor_mib,
+                                (is_explicit && is_resume) ? ", refusal bypassed on wake from sleep"
+                                : (is_explicit && legacy_mode) ? ", refusal bypassed by LLAMA_DEFAULTS=legacy" : "");
+                    }
+                }
+            }
+        }
+
         keep_warm_init();
 
         // propagate new defaults back to the initial caller
@@ -7207,6 +7291,32 @@ private:
         }
     }
 
+    // SWA (target or draft) drops old cells as a slot advances: verify the live donor still holds
+    // the cells required to continue after its first n_tokens tokens before copying its live KV.
+    bool has_swa_prefix_cells(const server_slot & donor, int32_t n_tokens) const {
+        if (n_tokens <= 0) {
+            return false;
+        }
+        const llama_pos pos_next = donor.prompt.tokens.pos_next(n_tokens);
+        if (n_swa > 0) {
+            const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), donor.id);
+            if (!server_prefix_borrow_has_swa_cells(pos_min, pos_next, n_swa)) {
+                return false;
+            }
+        }
+        if (donor.ctx_dft != nullptr) {
+            const llama_model * dft_model = llama_get_model(donor.ctx_dft);
+            const int32_t n_swa_dft = dft_model ? llama_model_n_swa(dft_model) : 0;
+            if (n_swa_dft > 0) {
+                const llama_pos pos_min_dft = llama_memory_seq_pos_min(llama_get_memory(donor.ctx_dft), donor.id);
+                if (!server_prefix_borrow_has_swa_cells(pos_min_dft, pos_next, n_swa_dft)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     // [S2-BORROW] why no request can borrow on this server (nullptr = it can). Fixed after load.
     // [S2-BORROW] LLAMA_CACHE_BORROW_ROUTE=1: route away from `donor` only when (a) the LCP pick would cut >= min_gain of
     // its tokens, (b) the cut reaches into the prompt of its last task (a cut that only drops its last reply is the same
@@ -7233,7 +7343,11 @@ private:
                 return false; // the PART borrow refuses a drafter with per-sequence state
             }
             const size_t n = server_prefix_borrow_part_len(n_slot, lcp, task.tokens.size(), 0, min_gain);
-            return n > 0 && (size_t) sj_kvarn_rm_floor(donor.id, (llama_pos) n) >= min_gain;
+            if (n == 0 || n > (size_t) INT32_MAX) {
+                return false;
+            }
+            const llama_pos cut = sj_kvarn_rm_floor(donor.id, (llama_pos) n);
+            return cut > 0 && (size_t) cut >= min_gain && has_swa_prefix_cells(donor, cut);
         }
         // Ensure any in-flight async checkpoints (LLAMA_CKPT_ASYNC=1) have landed in c.data_tgt before inspecting them.
         llama_state_seq_flush(ctx_tgt);
@@ -7458,7 +7572,7 @@ private:
             const size_t lcp = other.prompt.tokens.get_common_prefix(task.tokens);
             const size_t n   = server_prefix_borrow_part_len((size_t) other.prompt.n_tokens(), lcp, task.tokens.size(),
                     std::max(have, best), best == 0 ? min_gain : 1);
-            if (n > 0) {
+            if (n > 0 && n <= (size_t) INT32_MAX && has_swa_prefix_cells(other, (int32_t) n)) {
                 best  = n;
                 donor = &other;
             }
@@ -7474,7 +7588,7 @@ private:
         // copy has the donor's layout, so the floor is taken on the donor first: a floor below the gain leaves the
         // receiver's own prefix alone.
         const llama_pos cut = sj_kvarn_rm_floor(donor->id, (llama_pos) best);
-        if (cut <= 0 || (size_t) cut <= have || (size_t) cut < min_gain) {
+        if (cut <= 0 || (size_t) cut <= have || (size_t) cut < min_gain || !has_swa_prefix_cells(*donor, cut)) {
             return;
         }
         auto & counts = server_prefix_borrow_stats();

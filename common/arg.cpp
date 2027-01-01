@@ -4918,6 +4918,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FIT_CTX"));
     add_opt(common_arg(
+        { "--min-free-vram-mib" }, "MiB",
+        string_format("minimum free dedicated VRAM headroom in MiB after model, KV, and drafter load to prevent shared-memory spillover "
+            "(default: %d MiB warning on this platform; explicit value or LLAMA_MIN_FREE_VRAM_MIB enforces refusal unless LLAMA_DEFAULTS=legacy; 0 disables)",
+            common_default_min_free_vram_mib()),
+        [](common_params & params, const std::string & value) {
+            bool is_explicit = false;
+            const int32_t mib = common_resolve_min_free_vram_mib(-1, value.c_str(), &is_explicit);
+            if (!is_explicit) {
+                throw std::invalid_argument("invalid --min-free-vram-mib value: expected a non-negative integer number of MiB (0 disables)");
+            }
+            params.min_free_vram_mib = mib;
+        }
+    ));
+    add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
         [](common_params & params) {

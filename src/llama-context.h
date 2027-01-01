@@ -894,6 +894,8 @@ private:
     bool                   ev_peer_compute_recorded = false;
     bool                   ev_peer_h_nextn_only = false;
     bool                   sched_sync_pending = true;
+    ggml_backend_sched_t   sched_last_used    = nullptr; // last scheduler (this or compute_peer) to use the shared compute pool
+    void                   clear_sched_last_used(ggml_backend_sched_t old_sched = nullptr);
     // [DEVACCEPT] LLAMA_SPEC_DEV_ACCEPT=1: pinned-host async upload ring for next-round metadata
     llama_spec_async_upload_ring spec_async_upload;
     std::vector<ggml_backend_t>  spec_upload_backends;

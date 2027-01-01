@@ -104,6 +104,37 @@ size_t server_prompt_disk_lcp(const server_prompt_disk_entry & e, const server_t
 size_t server_prompt_disk_plan_lcp(const llama_tokens & plan_idx, const server_tokens * plan_media, const llama_tokens & tokens);
 size_t server_prompt_disk_plan_lcp(const llama_tokens & plan_idx, const server_tokens * plan_media, const server_tokens & tokens);
 
+// Compare a prompt-cache candidate against both the current best pick and the original slot state.
+// Evaluating eligibility against initial_lcp/initial_keep avoids compounding the restore margin across
+// candidates, and the 128-token margin prevents trading retention away for negligible extra tokens.
+// Candidates separated by > 128 tokens are order-independent; within <= 128 tokens, the first-seen
+// candidate still breaks retention-vs-length tradeoffs.
+// A negative initial_keep means no live slot state is being displaced (e.g. empty slot / direct load).
+static constexpr bool server_prompt_cache_is_better_match(
+        size_t lcp,
+        float  f_keep,
+        size_t best_lcp,
+        float  best_keep,
+        float  initial_keep,
+        size_t initial_lcp) {
+    constexpr size_t margin = 128;
+    if (f_keep < 0.25f || lcp <= best_lcp || lcp <= initial_lcp) {
+        return false;
+    }
+    if (best_keep >= 0.0f && f_keep < best_keep && lcp - best_lcp <= margin) {
+        return false;
+    }
+    return initial_keep < 0.0f || lcp - initial_lcp > margin ||
+           (initial_lcp < margin && f_keep > initial_keep);
+}
+
+static_assert(!server_prompt_cache_is_better_match(262145, 262145.f / 1048576.f, 262144, 1.f, 1.f, 262144), "marginal restore");
+static_assert(server_prompt_cache_is_better_match(300000, 0.75f, 100000, 1.f, 1.f, 100000), "longer prefix");
+static_assert(!server_prompt_cache_is_better_match(300001, 0.50f, 300000, 1.f, 1.f, 100000), "candidate retention margin");
+static_assert(server_prompt_cache_is_better_match(300129, 0.50f, 300000, 1.f, 1.f, 100000), "longer lower retention wins");
+static_assert(server_prompt_cache_is_better_match(300001, 0.50f, 300000, 0.50f, 1.f, 100000), "equal retention wins");
+static_assert(!server_prompt_cache_is_better_match(300001, 0.24f, 0, -1.f, -1.f, 0), "retention floor");
+
 // the checkpoints of an entry with n_tokens tokens that a keep-newest-plus-doubling-distance policy keeps: the
 // ckpt_keep newest, then one each time the distance from the end has doubled; in list order. 0 = all. Used by
 // the RAM tier (--cache-ram-checkpoints).
@@ -333,7 +364,8 @@ struct server_prompt_disk_async {
     // disk scan that follows finds it. loop_mismatch(entry passes) = true: the entry is not usable for this request.
     template <class Tokens>
     void settle_for(const Tokens & tokens_new, float f_keep_best, float f_sim_best, int32_t n_ctx_max,
-                    const std::function<bool(int32_t)> & loop_mismatch);
+                    const std::function<bool(int32_t)> & loop_mismatch,
+                    int64_t lcp_best = -1, float initial_keep = -2.0f, int64_t initial_lcp = -1);
 
     // wait for every pending write and index it (before a flush or a re-open)
     void drain();
@@ -379,13 +411,19 @@ private:
 
 template <class Tokens>
 void server_prompt_disk_async::settle_for(const Tokens & tokens_new, float f_keep_best, float f_sim_best, int32_t n_ctx_max,
-                                          const std::function<bool(int32_t)> & loop_mismatch) {
+                                          const std::function<bool(int32_t)> & loop_mismatch,
+                                          int64_t lcp_best, float initial_keep, int64_t initial_lcp) {
     if (!writer || tokens_new.size() == 0) {
         return;
     }
     poll();
     uint64_t wait_id = 0;
-    float    best_keep = f_keep_best, best_sim = f_sim_best;
+    float    best_keep = f_keep_best;
+    size_t   best_lcp  = lcp_best >= 0
+        ? (size_t) lcp_best
+        : (f_sim_best >= 0.0f ? (size_t) (f_sim_best * float(tokens_new.size()) + 0.5f) : 0);
+    const float  init_keep = initial_keep > -1.5f ? initial_keep : f_keep_best;
+    const size_t init_lcp  = initial_lcp >= 0 ? (size_t) initial_lcp : best_lcp;
     writer->for_each_pending([&](uint64_t id, const server_prompt_disk_tier::write_plan & plan, uint64_t) {
         const llama_tokens & toks = plan.idx;
         if (toks.empty() || (n_ctx_max > 0 && toks.size() > (size_t) n_ctx_max) || (loop_mismatch && loop_mismatch(plan.loop_passes))) {
@@ -393,10 +431,9 @@ void server_prompt_disk_async::settle_for(const Tokens & tokens_new, float f_kee
         }
         const size_t lcp = server_prompt_disk_plan_lcp(toks, plan.media.get(), tokens_new);
         const float f_keep = float(lcp) / toks.size();
-        const float f_sim  = float(lcp) / tokens_new.size();
-        if (f_keep >= 0.25f && best_keep < f_keep && best_sim < f_sim) {
+        if (server_prompt_cache_is_better_match(lcp, f_keep, best_lcp, best_keep, init_keep, init_lcp)) {
             best_keep = f_keep;
-            best_sim  = f_sim;
+            best_lcp  = lcp;
             wait_id   = id;
         }
     });
