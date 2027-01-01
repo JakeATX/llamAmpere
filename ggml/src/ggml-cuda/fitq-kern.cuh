@@ -66,7 +66,7 @@ struct fitq_run { // everything the kernels need, passed by value
     float    * xs;    // [slot][chunk]: sum of scale*activation
     float    * part;  // [split][slot][N]
     float    * tmp;   // [slot][K], only if the rotation or activation block does not fit a chunk
-    float    * amax;  // [slot][K/bx]
+    uint32_t * amax;  // [slot][K/bx], float bits
 };
 
 static __device__ __forceinline__ const ggml_fitq_hdr * fitq_rec(const uint8_t * data, const int e) {
@@ -100,6 +100,10 @@ static __device__ __forceinline__ void fitq_mma(int (&d)[4], const uint32_t a0, 
     __trap();
 #endif
 }
+
+// Magnitudes are compared as the bits of non-negative floats: the same order as the floats, and unlike in fmaxf a NaN is the
+// largest of all, so that it reaches the scale and the output as it does on the CPU.
+static __device__ __forceinline__ uint32_t fitq_mag(const float v) { return __float_as_uint(v) & 0x7FFFFFFFu; }
 
 // Hadamard stages below 128 on the four values lane + 32*j of a warp
 static __device__ __forceinline__ void fitq_had_warp(float (&v)[4], const int lane, const int rot) {
@@ -273,9 +277,9 @@ static __global__ void __launch_bounds__(256) fitq_prep_kernel(const fitq_run a)
             continue;
         }
         // largest magnitude of every activation block; a warp has whole blocks
-        float m[4];
+        uint32_t m[4];
         if (a.bx) {
-            const float t = a.amax[size_t(slot)*(a.K/a.bx) + (c0 + i0)/a.bx];
+            const uint32_t t = a.amax[size_t(slot)*(a.K/a.bx) + (c0 + i0)/a.bx];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 m[j] = t;
@@ -283,20 +287,20 @@ static __global__ void __launch_bounds__(256) fitq_prep_kernel(const fitq_run a)
         } else {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                m[j] = fabsf(v[j]);
+                m[j] = fitq_mag(v[j]);
 #pragma unroll
                 for (int k = 1; k < 32; k <<= 1) {
                     if (k < a.bs) {
-                        m[j] = fmaxf(m[j], __shfl_xor_sync(0xffffffffu, m[j], k));
+                        m[j] = max(m[j], __shfl_xor_sync(0xffffffffu, m[j], k));
                     }
                 }
             }
             if (a.bs >= 64) {
-                m[0] = m[1] = fmaxf(m[0], m[1]);
-                m[2] = m[3] = fmaxf(m[2], m[3]);
+                m[0] = m[1] = max(m[0], m[1]);
+                m[2] = m[3] = max(m[2], m[3]);
             }
             if (a.bs >= 128) {
-                m[0] = m[1] = m[2] = m[3] = fmaxf(m[0], m[2]);
+                m[0] = m[1] = m[2] = m[3] = max(m[0], m[2]);
             }
         }
 #pragma unroll
@@ -306,7 +310,7 @@ static __global__ void __launch_bounds__(256) fitq_prep_kernel(const fitq_run a)
                 continue;
             }
             constexpr float qmax = A16 ? 32512.0f : 127.0f; // 256*127: the high byte stays in -127 .. 127
-            const float amax  = fmaxf(m[j], 1e-8f);
+            const float amax  = __uint_as_float(max(m[j], __float_as_uint(1e-8f)));
             const float scale = __fdiv_rn(amax, qmax);
             const int   q     = int(fminf(fmaxf(rintf(v[j]*__fdiv_rn(qmax, amax)), -qmax), qmax));
             int8_t * o = (int8_t *) (a.xq + (size_t(group)*KT + (c >> 4))*32) + (c & 15);
@@ -395,20 +399,20 @@ static __global__ void __launch_bounds__(256) fitq_far_kernel(const fitq_run a) 
 
 // activation blocks larger than 128 or whole tokens
 static __global__ void __launch_bounds__(256) fitq_amax_kernel(const fitq_run a) {
-    __shared__ float wmax[8];
+    __shared__ uint32_t wmax[8];
     const int slot = blockIdx.y, tid = threadIdx.x;
     int pair, expert;
     if (!fitq_slot(a, slot, pair, expert)) {
         return;
     }
     const float * v = a.tmp + size_t(slot)*a.K + size_t(blockIdx.x)*a.bx;
-    float m = 0.0f;
+    uint32_t m = 0;
     for (int i = tid; i < a.bx; i += 256) {
-        m = fmaxf(m, fabsf(v[i]));
+        m = max(m, fitq_mag(v[i]));
     }
 #pragma unroll
     for (int k = 16; k > 0; k >>= 1) {
-        m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, k));
+        m = max(m, __shfl_down_sync(0xffffffffu, m, k));
     }
     if ((tid & 31) == 0) {
         wmax[tid >> 5] = m;
@@ -416,7 +420,7 @@ static __global__ void __launch_bounds__(256) fitq_amax_kernel(const fitq_run a)
     __syncthreads();
     if (tid == 0) {
         for (int w = 1; w < 8; ++w) {
-            m = fmaxf(m, wmax[w]);
+            m = max(m, wmax[w]);
         }
         a.amax[size_t(slot)*(a.K/a.bx) + blockIdx.x] = m;
     }
@@ -741,13 +745,14 @@ static size_t fitq_plan(const fitq_op & o, const int n_tok, const int n_sm, cons
         a.tmp = (float *) take(slots*o.K*sizeof(float));
     }
     if (a.bx) {
-        a.amax = (float *) take(slots*(o.K/a.bx)*sizeof(float));
+        a.amax = (uint32_t *) take(slots*(o.K/a.bx)*sizeof(uint32_t));
     }
     return used;
 }
 
 static int fitq_pass_tokens(const fitq_op & o) { // tokens per pass
-    const int most = o.ids ? std::max(1, FITQ_MAX_PAIRS/o.n_used) : 1024;
+    // dense: at most 64 MiB of partial sums, in whole jobs of 8 groups; N up to 16384 keeps 1024 tokens
+    const int most = o.ids ? std::max(1, FITQ_MAX_PAIRS/o.n_used) : std::min(1024, std::max(64, (1 << 24)/o.N/64*64));
     return std::min(o.n_tok, most);
 }
 

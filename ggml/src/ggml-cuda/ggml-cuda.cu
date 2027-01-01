@@ -2333,8 +2333,16 @@ static void ggml_cuda_weight_copy_tail_sync(const ggml_tensor * t, const int dev
     }
 }
 
+static void ggml_cuda_fitq_on_write(const ggml_tensor * tensor) {
+    const ggml_tensor * whole = tensor->view_src ? tensor->view_src : tensor;
+    if (ggml_type_is_fitq(whole->type) || ggml_type_is_fitq(tensor->type)) {
+        ggml_cuda_fitq_forget(whole->data, ggml_nbytes(whole));
+    }
+}
+
 static void ggml_backend_cuda_prepare_write(ggml_backend_cuda_buffer_context * ctx, const ggml_tensor * tensor,
         size_t offset, size_t size, size_t count = 1, size_t stride = 0) {
+    ggml_cuda_fitq_on_write(tensor);
     if (size > 0) {
         const size_t span = count > 1 ? (count - 1) * stride + size : size;
         ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(tensor, offset, span);
@@ -2381,9 +2389,6 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_q8p_ensure_blocks(tensor);
     ggml_cuda_nvfp4_planar_ensure_blocks(tensor);
-    if (ggml_type_is_fitq(tensor->type)) {
-        ggml_cuda_fitq_forget(tensor->data, 1);
-    }
     ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
     if (ggml_cuda_moe_sparse_down_write(tensor, data, offset, size, cudaStreamPerThread)) {
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2680,6 +2685,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     g15_q4u_s4_on_buffer_clear(buffer);
     ggml_cuda_nvfp4_planar_on_buffer_clear(buffer);
     ggml_cuda_sj_kvarn_seal_keep_on_buffer_clear(buffer);
+    ggml_cuda_fitq_forget(ctx->dev_ptr, buffer->size);
     if (ctx->elastic != nullptr) {
         ggml_cuda_elastic_clear(ctx->elastic, value); // unmapped pages take the value when they are mapped
         return;
@@ -8029,6 +8035,7 @@ static bool ggml_backend_cuda_cpy_tensor_peer_src_async(
         return false;
     }
     const size_t nbytes = ggml_nbytes(dst);
+    ggml_cuda_fitq_on_write(dst);
     ggml_cuda_sj_kvarn_seal_keep_on_tensor_write(dst, 0, nbytes);
     ggml_cuda_set_device(cuda_ctx_src->device);
     const int src_physical = ggml_cuda_get_physical_device(cuda_ctx_src->device);
@@ -27244,7 +27251,7 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
     const bool is_tok_embd = strcmp(src0->name, "token_embd.weight") == 0;
     const bool via_q4p     = q4p_on && nrows <= 16;
     const bool via_embd    = embd_on && is_tok_embd &&
-            src0->ne[2] == 1 && src0->ne[3] == 1 &&
+            src0->ne[2] == 1 && (src0->ne[3] == 1 || src0->type == GGML_TYPE_FITQ_ROWS) && // there ne[3] is the size
             src0->nb[0] == ggml_type_size(src0->type) &&
             nrows <= ggml_cuda_embd_host_max_rows();
     if (!via_q4p && !via_embd) {
@@ -27260,7 +27267,7 @@ static bool ggml_cuda_pinned_host_get_rows_ok(ggml_backend_t backend, const ggml
     if (!ggml_cuda_host_pin_contains(src0->data, ggml_nbytes(src0))) {
         return false;
     }
-    if (backend != nullptr && via_embd) {
+    if (backend != nullptr && (via_embd || src0->type == GGML_TYPE_FITQ_ROWS)) {
         // Verify a mapped zero-copy device alias actually exists on this device (pin_ro may fall back to unmapped).
         auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
         int prev_dev = -1;

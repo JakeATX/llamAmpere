@@ -5009,7 +5009,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         } else if (is_cuda_host) {
             LLAMA_LOG_INFO("%s: [EMBD_HOST] %s is in CUDA_Host buffer (already pinned); skipping duplicate host registration\n",
                     __func__, tok_embd->name);
-        } else if (tok_embd->data != nullptr && tok_embd->ne[2] == 1 && tok_embd->ne[3] == 1 &&
+        } else if (tok_embd->data != nullptr && tok_embd->ne[2] == 1 &&
+                (tok_embd->ne[3] == 1 || tok_embd->type == GGML_TYPE_FITQ_ROWS) && // there ne[3] is the size of the data
                 tok_embd->nb[0] == ggml_type_size(tok_embd->type) &&
                 std::strcmp(tok_embd->name, "token_embd.weight") == 0 && !devices.empty() &&
                 std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devices.front().dev)), "CUDA") == 0) {
