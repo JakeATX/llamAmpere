@@ -257,6 +257,13 @@ static double worst_err = 0;
 static int64_t all_ties = 0, all_flips = 0;
 static int n_same = 0;
 
+// the faster kernels also where they are off by default
+static fitq_tune forced_on(fitq_tune t) {
+    if (t.ring < 0) t.ring = 1;
+    if (t.many < 0) t.many = 1;
+    return t;
+}
+
 // ids empty: dense
 static void check_mul(const std::vector<int> & codes, const int N, const int K, const int rot_in, const int rot_out, const int a8,
                       const int n_tok, const int n_used, const bool shared_x, const fitq_tune tune, const bool exact) {
@@ -295,7 +302,8 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     std::vector<uint8_t> guard(256, 0xA5), g2(256);
     CK(cudaMemset(scratch, 0x7F, ns));
     CK(cudaMemcpy(scratch + ns, guard.data(), 256, cudaMemcpyHostToDevice));
-    fitq_mul(o, scratch, n_sm, 0, tune);
+    const fitq_tune on = forced_on(tune);
+    fitq_mul(o, scratch, n_sm, 0, on);
     CK(cudaDeviceSynchronize());
     CK(cudaGetLastError());
     CK(cudaMemcpy(g2.data(), scratch + ns, 256, cudaMemcpyDeviceToHost));
@@ -316,7 +324,7 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
         for (size_t i = 0; i < y.size(); ++i) diff += memcmp(&y[i], &y2[i], sizeof(float)) != 0;
         verdict(diff == 0, std::string(what) + ": " + std::to_string(diff) + " outputs are not those of the old kernels");
         n_same += diff == 0;
-        fitq_mul(o, scratch, n_sm, 0, tune); // the scratch is read below
+        fitq_mul(o, scratch, n_sm, 0, on); // the scratch is read below
         CK(cudaDeviceSynchronize());
     }
 
@@ -331,6 +339,9 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     fitq_run a;
     fitq_plan(o, n_tok, n_sm, tune, scratch, a);
     std::vector<float> part, gsc;
+    const bool wide = a.cw == 4; // 16-bit activations: two bytes and two scales per column, one partial
+    std::vector<int> hi(K);
+    std::vector<double> dhi(exact ? size_t(N)*a.nblk : 0);
     if (exact) { // ks = blocks: every partial is one integer sum times its scale
         part.resize(size_t(a.ks)*a.n_slots*N);
         gsc.resize(size_t(a.n_groups)*a.nblk*8);
@@ -343,7 +354,14 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     for (int p = 0; p < P; ++p) {
         const ref_mat & m = b.ref[moe ? ids[p] : 0];
         for (int k = 0; exact && k < K; ++k) {
-            ca[k] = ((const int8_t *) xq.data())[(size_t(p/8)*(K/16) + k/16)*128 + (p%8)*16 + k%16];
+            const int8_t * at = (const int8_t *) xq.data() + (size_t(p/a.cw)*(K/16) + k/16)*128 + k%16;
+            hi[k] = wide ? at[(p%4)*32] : 0;
+            ca[k] = wide ? 256*hi[k] + at[(p%4)*32 + 16] : at[(p%8)*16];
+        }
+        for (int r = 0; exact && wide && r < N; ++r) for (int z = 0; z < a.nblk; ++z) { // the share of the high bytes
+            int64_t d = 0;
+            for (int i = z*a.bs; i < (z + 1)*a.bs; ++i) d += int64_t(m.q[size_t(r)*K + i])*hi[i];
+            dhi[size_t(r)*a.nblk + z] = 256.0*double(d);
         }
         ref_mul(m, x.data() + size_t(moe && !shared_x ? p : p/nu)*K, a8, o.a16, ry, exact ? &acc : nullptr, exact ? ca.data() : nullptr,
                 exact ? nullptr : &ties);
@@ -391,9 +409,15 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
         }
         err = e == e ? std::max(err, e) : 1e30;
         if (exact) for (int r = 0; r < N; ++r) for (int z = 0; z < a.nblk; ++z) {
-            const float s = gsc[(size_t(p/8)*a.nblk + z)*8 + p%8];
+            const float s = gsc[(size_t(p/a.cw)*a.nblk + z)*8 + (wide ? 2*(p%4) + 1 : p%8)];
+            const double got = double(part[(size_t(z)*a.n_slots + p)*N + r])/double(s), sum = double(acc[size_t(r)*a.nblk + z]);
             ++n_int;
-            bad += int64_t(std::llround(double(part[(size_t(z)*a.n_slots + p)*N + r])/double(s))) != acc[size_t(r)*a.nblk + z];
+            if (wide) { // single precision cannot hold these sums: equal within the rounding of the two shares and their sum
+                const double h = dhi[size_t(r)*a.nblk + z];
+                bad += !(std::fabs(got - sum) <= 0.5 + 2.5e-7*(std::fabs(h) + std::fabs(sum - h)));
+            } else {
+                bad += std::llround(got) != acc[size_t(r)*a.nblk + z];
+            }
         }
     }
     snprintf(what + strlen(what), sizeof(what) - strlen(what), ": error %.3g, %" PRId64 " of %" PRId64 " integer sums differ, %" PRId64 " of %" PRId64 " ties the other way",
@@ -408,11 +432,12 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
 }
 
 // A NaN or Inf input has to make its token NaN, as on the CPU, and leave the others as they are, to the bit. Zeros give zeros.
-static void check_special(const int code, const int rot_in, const int a8) {
+static void check_special(const int code, const int rot_in, const int a8, const int ks) {
     const int N = 144, K = 512, M = 12, n_nan = 3, n_inf = 5, n_zero = 7;
     blob b = make_blob({code}, N, K, rot_in, 16, a8, false);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x(size_t(M)*K), y[2];
+    size_t other = 0; // outputs whose bits are not those of the old kernels
     for (float & v : x) v = nd(rng);
     for (const int bad : {0, 1}) {
         if (bad) {
@@ -427,10 +452,20 @@ static void check_special(const int code, const int rot_in, const int a8) {
         o.a16 = rot_in == 1 || code == FITQ_BYTES;
         o.codes = b.codes; o.x = dx; o.x_tok = K; o.y = dy; o.n_tok = M; o.n_used = 1;
         uint8_t * scratch;
-        CK(cudaMalloc(&scratch, fitq_scratch(o, n_sm)));
-        fitq_mul(o, scratch, n_sm, 0);
+        fitq_tune tune;
+        tune.ks = ks;
+        fitq_tune old = tune;
+        old.ring = old.many = 0;
+        CK(cudaMalloc(&scratch, fitq_scratch(o, n_sm, tune)));
+        std::vector<float> y_old(y[bad].size());
+        fitq_mul(o, scratch, n_sm, 0, old);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(y_old.data(), dy, y_old.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemset(dy, 0x55, y_old.size()*sizeof(float)));
+        fitq_mul(o, scratch, n_sm, 0, forced_on(tune));
         CK(cudaDeviceSynchronize());
         CK(cudaMemcpy(y[bad].data(), dy, y[bad].size()*sizeof(float), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < y_old.size(); ++i) other += memcmp(&y_old[i], &y[bad][i], sizeof(float)) != 0;
         cudaFree(dx); cudaFree(dy); cudaFree(scratch);
     }
     int64_t wrong[4] = {};
@@ -439,12 +474,12 @@ static void check_special(const int code, const int rot_in, const int a8) {
         if      (m == n_nan)  wrong[0] += !std::isnan(v);
         else if (m == n_inf)  wrong[1] += !std::isnan(v);
         else if (m == n_zero) wrong[2] += v != 0.0f;
-        else                  wrong[3] += !(v == was);
+        else                  wrong[3] += memcmp(&v, &was, sizeof(float)) != 0;
     }
     char what[256];
-    snprintf(what, sizeof(what), "special values, %s rot %d a8 %d: %d of %d outputs not NaN after a NaN, %d after an Inf, %d not 0 after zeros, %d of other tokens changed",
-             code == FITQ_BYTES ? "bytes" : REF[code].name, rot_in, a8, int(wrong[0]), N, int(wrong[1]), int(wrong[2]), int(wrong[3]));
-    verdict(!wrong[0] && !wrong[1] && !wrong[2] && !wrong[3], what);
+    snprintf(what, sizeof(what), "special values, %s rot %d a8 %d ks %d: %zu outputs not those of the old kernels, %d of %d outputs not NaN after a NaN, %d after an Inf, %d not 0 after zeros, %d of other tokens changed",
+             code == FITQ_BYTES ? "bytes" : REF[code].name, rot_in, a8, ks, other, int(wrong[0]), N, int(wrong[1]), int(wrong[2]), int(wrong[3]));
+    verdict(!other && !wrong[0] && !wrong[1] && !wrong[2] && !wrong[3], what);
     cudaFree(b.dev);
 }
 
@@ -527,6 +562,7 @@ static void check_vectors(const char * path) {
         o.codes = 1u << c[0]; o.x = dx; o.x_tok = K; o.y = dy; o.n_tok = M; o.n_used = 1;
         fitq_tune tune;
         tune.ks = K/128;
+        tune = forced_on(tune);
         uint8_t * scratch;
         CK(cudaMalloc(&scratch, fitq_scratch(o, n_sm, tune)));
         fitq_mul(o, scratch, n_sm, 0, tune);
@@ -599,8 +635,10 @@ static void time_all(const int N, const int K, const char * names) {
             cudaFree(scratch);
         }
         for (const int M : {1, 4, 8, 16, 32, 64, 512}) {
-            std::vector<fitq_tune> tunes(2); // the first line has both levers, the second none: "product" shows the ring, the rest of "all" the sums
+            // the default, neither switch, both: "product" shows the ring, the rest of "all" the sums
+            std::vector<fitq_tune> tunes(3);
             tunes[1].ring = tunes[1].many = 0;
+            tunes[2].ring = tunes[2].many = 1;
             if (M <= 8) {
                 for (const int ks : {4, 8, 32}) { fitq_tune t; t.ks = ks; tunes.push_back(t); }
                 fitq_tune t; t.ahead = 0; tunes.push_back(t);
@@ -633,8 +671,8 @@ static void time_all(const int N, const int K, const char * names) {
                 const double ta = all[j][all[j].size()/2]*1e-3, tm = mm[j][mm[j].size()/2]*1e-3, ops = 2.0*N*K*M*1e-12;
                 fitq_run a;
                 fitq_plan(o, M, n_sm, t, nullptr, a);
-                printf("%-6s tokens %3d nb %d ks %2d ahead %2d %s | product %8.1f us %5.1f %% %6.1f T | all %8.1f us %5.1f %% %6.1f T\n",
-                       c == FITQ_BYTES ? "bytes" : REF[c].name, M, a.nb, a.ks, t.ahead, fitq_use_ring(a, t) ? "new" : "old", tm*1e6, wb/tm/936e9*100, ops/tm, ta*1e6, wb/ta/936e9*100, ops/ta);
+                printf("%-6s tokens %3d nb %d ks %2d ahead %2d ring %d%s many %d%s | product %8.1f us %5.1f %% %6.1f T | all %8.1f us %5.1f %% %6.1f T\n",
+                       c == FITQ_BYTES ? "bytes" : REF[c].name, M, a.nb, a.ks, t.ahead, fitq_use_ring(a, t, c), t.ring < 0 ? " auto  " : " forced", fitq_use_many(a, t), t.many < 0 ? " auto  " : " forced", tm*1e6, wb/tm/936e9*100, ops/tm, ta*1e6, wb/ta/936e9*100, ops/ta);
             }
             fflush(stdout);
             cudaFree(scratch);
@@ -667,7 +705,7 @@ int main(int argc, char ** argv) {
 
     std::vector<int> all;
     for (int c = 0; c < FITQ_N_PACKED; ++c) all.push_back(c);
-    std::vector<int> bytes = {FITQ_BYTES};
+    all.push_back(FITQ_BYTES);
     // integer sums of every code
     for (const int c : all) {
         fitq_tune t;
@@ -675,7 +713,6 @@ int main(int argc, char ** argv) {
         check_mul({c}, 272, 768, 128, 16, 128, 11, 0, true, t, true);
     }
     // every kernel of every code: group sizes 1 to 8, with and without look-ahead, 8 and 16 bit activations
-    all.push_back(FITQ_BYTES);
     for (const int c : all) {
         for (const int M : {1, 9, 25, 70}) {
             check_mul({c}, 272, 768, 128, 16, 128, M, 0, true, {}, false);
@@ -686,6 +723,27 @@ int main(int argc, char ** argv) {
         t.nb = 2;
         check_mul({c}, 272, 768, 1, 1, 128, 19, 0, true, t, false);
         check_mul({c}, 144, 512, 1, 16, 128, 5, 0, true, {}, false);
+    }
+    // 3 activation blocks per split, 1 to 8 groups per job, a full job and a partial one, 8 and 16 bit activations
+    for (const int c : all) {
+        for (const int rot_in : {128, 1}) { // bytes always take 16 bits
+            for (const int nb : {1, 2, 4, 8}) {
+                fitq_tune t;
+                t.ks = 2;
+                t.nb = nb;
+                const int cw = rot_in == 1 || c == FITQ_BYTES ? 4 : 8;
+                check_mul({c}, 144, 768, rot_in, 16, 128, nb*cw + 1, 0, true, t, false);
+            }
+        }
+    }
+    // a rotation in shared memory, more than 1024 rows of it per warp, and 7 or 15 splits
+    for (const int c : {int(FITQ_FQ3), int(FITQ_BYTES)}) {
+        for (const int ks : {7, 15}) {
+            fitq_tune t;
+            t.ks = ks;
+            check_mul({c}, 2048, 128*ks, 128, 2048, 128, 3, 0, true, t, false);
+            check_mul({c}, 512, 128*ks, 128, 256, 128, 3, 0, true, t, false);
+        }
     }
     // shapes, rotations and activation blocks
     for (const int c : {int(FITQ_FQ3), int(FITQ_FQ0P5), int(FITQ_FQ5), int(FITQ_BYTES)}) {
@@ -708,9 +766,11 @@ int main(int argc, char ** argv) {
         check_mul({FITQ_FQ3}, 32768, 64, 64, 128, 128, 520, 0, true, {}, false); // passes of 512 tokens
         check_scratch();
         for (const int c : {int(FITQ_FQ3), int(FITQ_FQ0P5), int(FITQ_BYTES)}) {
-            for (const int a8 : {0, 16, 64, 128, 256}) check_special(c, 128, a8);
-            check_special(c, 1, 128);
-            check_special(c, 256, 128);
+            for (const int ks : {0, 3}) {
+                for (const int a8 : {0, 16, 64, 128, 256}) check_special(c, 128, a8, ks);
+                check_special(c, 1, 128, ks);
+                check_special(c, 256, 128, ks);
+            }
         }
         check_rows();
     }
