@@ -232,6 +232,42 @@ int main() {
     }
     CHECK(spec_cohort::planned_width(0, 5, 7) == 0 && spec_cohort::planned_width(2, 5, 7) == 5 && spec_cohort::planned_width(2, 9, 7) == 7);
 
+    // LLAMA_SPEC_USERS_EVEN: the shortest fresh draft is the width of all (rows per user = 1 + width)
+    {
+        const auto even = [](std::vector<int32_t> w) {
+            std::vector<member> ms;
+            for (const int32_t x : w) {
+                ms.push_back(mk(x, x > 0, 0.6));
+            }
+            return spec_cohort::choose_even(ms, UB);
+        };
+        CHECK(!even({4, 4, 4, 4}).changed);                            // even already
+        CHECK(even({4, 4, 4, 3}).changed && even({4, 4, 4, 3}).width == 3 && even({4, 4, 4, 3}).passes == 1);
+        CHECK(even({4, 4, 4, 1}).width == 1 && even({4, 4, 4, 1}).passes == 1); // limit 1 / near the end
+        CHECK(!even({4, 4, 4, 0}).changed);                            // limit 0: cannot be padded, nothing to save
+        CHECK(even({4, 4, 3, 0}).width == 3 && even({4, 4, 3, 0}).passes == 2);
+        CHECK(!even({0, 0, 0, 0}).changed && !even({4}).changed);
+        CHECK(!even({4, 4, 4}).changed);                               // one user finished: three even ones
+        CHECK(even({4, 4, 2}).width == 2);
+        // a draft that cannot be cut (replay) keeps its width and does not set the width of the others
+        std::vector<member> ms{mk(4, true, 0.6), mk(3, true, 0.6), mk(1, false, 0.6)};
+        CHECK(spec_cohort::choose_even(ms, UB).width == 3);
+        CHECK(spec_cohort::eff_width(ms[2], 3) == 1 && spec_cohort::eff_width(mk(0, true, 0.6), 3) == 0);
+        // the law of the second token stays 0.5 with drafted lengths: the cut is the shorter of two stops
+        for (const int32_t other : { 1, 2, 7 }) {
+            double p_a = 0.0, p_all = 0.0;
+            for (const bool a2 : { true, false }) {
+                const int32_t len = !a2 ? 2 : 7;
+                std::vector<member> m2{mk(len, true, 0.95), mk(other, true, 0.95)};
+                const auto    pl = spec_cohort::choose_even(m2, UB);
+                const int32_t w  = pl.changed ? spec_cohort::eff_width(m2[0], pl.width) : len;
+                p_a   += 0.5 * (w >= 2 ? (a2 ? 1.0 : 0.0) : 0.5);
+                p_all += 0.5;
+            }
+            CHECK(std::fabs(p_a / p_all - 0.5) < 1e-12);
+        }
+    }
+
     if (g_fail) {
         std::fprintf(stderr, "test-spec-cohort: %d FAILED\n", g_fail);
         return 1;

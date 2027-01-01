@@ -32,6 +32,7 @@ namespace spec_cohort {
 
 struct cfg {
     bool   enabled   = false;
+    bool   even      = false; // LLAMA_SPEC_USERS_EVEN: one width for all fresh drafts, see choose_even()
     double row_cost  = 0.03;  // cost of one verify row, in weight passes
     double hyst      = 0.02;  // relative score gain needed to cut
     double p_default = 0.80;  // acceptance at a position with no history
@@ -54,6 +55,8 @@ struct cfg {
             cfg r;
             const char * e = std::getenv("LLAMA_SPEC_COHORT");
             r.enabled  = e != nullptr && e[0] != '\0' && e[0] != '0';
+            const char * ev = std::getenv("LLAMA_SPEC_USERS_EVEN");
+            r.even     = ev != nullptr && std::atoi(ev) != 0;
             r.row_cost = env_f("LLAMA_SPEC_COHORT_ROW_COST", r.row_cost, 0.0, 10.0);
             r.hyst     = env_f("LLAMA_SPEC_COHORT_HYST",     r.hyst,     0.0, 1.0);
             return r;
@@ -186,6 +189,43 @@ static inline plan choose(const std::vector<member> & ms, int32_t n_ubatch, cons
     r.width  = best_w;
     r.score  = best_s;
     r.passes = best_p;
+    return r;
+}
+
+// LLAMA_SPEC_USERS_EVEN: every fresh draft is cut to the shortest fresh draft of the round, so no user adds a pass by
+// being short (reply or context limit, end token). No score and no acceptance history. A slot without a draft (limit 0)
+// cannot be lengthened and does not set the width. width of a member = rows it drafted, not planned_width(): a prefix
+// that stops where another user's draft stops, or where its own end token is, depends on no token it drops.
+// A round is left alone when the cut would not save a pass.
+static inline plan choose_even(const std::vector<member> & ms, int32_t n_ubatch) {
+    plan r;
+    if (ms.size() < 2) {
+        return r;
+    }
+    int32_t w = INT32_MAX;
+    std::vector<int32_t> rows0;
+    for (const member & m : ms) {
+        rows0.push_back(1 + m.width);
+        if (m.cut && m.width > 0) {
+            w = std::min(w, m.width);
+        }
+    }
+    r.passes0 = count_passes(rows0, n_ubatch);
+    r.passes  = r.passes0;
+    if (w == INT32_MAX) {
+        return r;
+    }
+    std::vector<int32_t> rows;
+    for (const member & m : ms) {
+        rows.push_back(1 + eff_width(m, w));
+    }
+    const int32_t passes = count_passes(rows, n_ubatch);
+    if (passes >= r.passes0) {
+        return r;
+    }
+    r.width   = w;
+    r.passes  = passes;
+    r.changed = true;
     return r;
 }
 

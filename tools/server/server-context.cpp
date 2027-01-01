@@ -19609,7 +19609,8 @@ private:
     }
 
     void spec_cohort_apply(std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting) {
-        if (!spec_cohort::cfg::get().enabled || !spec || generating.size() < 2 || drafting.empty()) {
+        const bool even = spec_cohort::cfg::get().even; // takes the place of the scored width
+        if (!(even || spec_cohort::cfg::get().enabled) || !spec || generating.size() < 2 || drafting.empty()) {
             return;
         }
         // tree / leaf verify adds rows of its own; copy spans have their own rollback plan
@@ -19643,7 +19644,7 @@ private:
             const bool fresh = std::find(drafting.begin(), drafting.end(), s) != drafting.end() && !s->spec_is_replay;
             spec_cohort::member m;
             m.width = (int32_t) s->spec_draft.size();
-            if (fresh) {
+            if (fresh && !even) {
                 m.width = spec_cohort::planned_width(m.width, s->spec_n_draft_req, n_spec_max);
             }
             m.cut   = fresh && m.width > 0;
@@ -19658,7 +19659,8 @@ private:
             ms.push_back(std::move(m));
         }
 
-        const spec_cohort::plan pl = spec_cohort::choose(ms, llama_n_ubatch(ctx_tgt));
+        const spec_cohort::plan pl = even ? spec_cohort::choose_even(ms, llama_n_ubatch(ctx_tgt))
+                                          : spec_cohort::choose(ms, llama_n_ubatch(ctx_tgt));
         if (!pl.changed) {
             return;
         }
@@ -19678,9 +19680,9 @@ private:
             }
         }
         if (spec_cohort_st.cut == 1 || (spec_cohort_st.cut % 2000) == 0) {
-            SRV_INF("[SPEC-COHORT] width %d over %zu slots: %d -> %d ubatches (score %.3f -> %.3f); "
+            SRV_INF("[%s] width %d over %zu slots: %d -> %d ubatches (score %.3f -> %.3f); "
                     "rounds %" PRIu64 ", cut %" PRIu64 ", skipped %" PRIu64 ", rows cut %" PRIu64 ", ubatches %" PRIu64 " -> %" PRIu64 "\n",
-                    pl.width, generating.size(), pl.passes0, pl.passes, pl.score0, pl.score,
+                    even ? "USERS-EVEN" : "SPEC-COHORT", pl.width, generating.size(), pl.passes0, pl.passes, pl.score0, pl.score,
                     spec_cohort_st.rounds, spec_cohort_st.cut, spec_cohort_st.skipped, spec_cohort_st.rows_cut,
                     spec_cohort_st.passes0, spec_cohort_st.passes);
         }
