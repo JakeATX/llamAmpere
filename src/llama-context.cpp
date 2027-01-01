@@ -14099,6 +14099,7 @@ bool llama_context::prompt_oom_cut(const char * where, uint32_t rows, int try_n,
 
 bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_ext * batch,
         enum llama_decode_phase phase) {
+    sched_reserve_short = false;
     struct stream_restore_scope_guard {
         bool & flag;
         bool   prev;
@@ -15575,7 +15576,7 @@ bool llama_context::prompt_buffers_resize(uint32_t n_tokens, const llama_batch_e
             if (rows <= floor && prompt_oom_evict && prompt_oom_tries < 4 && prompt_oom_cut("reserve", rows, ++prompt_oom_tries, true)) {
                 continue;
             }
-            if (rows <= floor) { sched_need_reserve = true; ink_cache_refill(keep_stream_scoped); return false; }
+            if (rows <= floor) { sched_need_reserve = true; sched_reserve_short = true; ink_cache_refill(keep_stream_scoped); return false; }
             rows = llama_ub_step_next(rows, floor, fine || llama_ub_step_mid_on());
             if (!ubdefault || sched_cache_mode != 0) { dynamic_ubatch_rows = rows; }
             if (exact_fit && rows > fit_floor) {
@@ -17556,7 +17557,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
         // the compute buffer cannot grow while the cache may hold the card: one emergency move, then try once more
         llama_kv_cache * kv = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? llama_sj_kvarn_cache(memory.get()) : nullptr;
-        if (!kv || !kv->kv_tier_emergency_move() || !prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
+        if (!kv || !sched_reserve_short || !kv->kv_tier_emergency_move() || !prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
             return -2;
         }
     }

@@ -1170,6 +1170,8 @@ private:
     bool sched_reserve_ubfit = false;
     // true while prompt_buffers_resize can retry a failed reserve with fewer rows
     bool sched_reserve_retry = false;
+    // the last prompt_buffers_resize() failed because the buffers do not fit
+    bool sched_reserve_short = false;
     // fork (MOEOOM, LLAMA_MOE_CACHE_BOOT_RETRY=0 = off): the single-GPU automatic cache size, kept for the boot retry
     struct {
         bool                auto_sized = false;   // cparams.moe_cache_size came from the automatic sizing

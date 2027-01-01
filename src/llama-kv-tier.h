@@ -2399,9 +2399,14 @@ public:
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
     // false: evaluate() starts no emergency move. For a caller that cannot refuse the batch.
     void set_emergency_allowed(bool allowed) { emergency_allowed_ = allowed; }
-    // true: a compute buffer cannot grow. evaluate() moves every Stage 1 cache that can give pages back, down to its
-    // floor (the size needed is not known), with no growth of its own pending.
+    // true: a compute buffer cannot grow. evaluate() moves every Stage 1 cache that can give back more than the move
+    // takes, down to its floor (the size needed is not known), with no growth of its own pending, and finishes a move
+    // in progress. No effect with LLAMA_KV_TIER_EMERGENCY_CUTOVER=0.
     void set_emergency_move(bool on) { emergency_move_ = on; }
+    size_t stage3_count() const {
+        return size_t(std::count_if(entries.begin(), entries.end(),
+                [](const entry & e) { return e.stage == LLAMA_KV_TIER_STAGE3_HYBRID; }));
+    }
     size_t stage1_count() const {
         return size_t(std::count_if(entries.begin(), entries.end(),
                 [](const entry & e) { return e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM; }));

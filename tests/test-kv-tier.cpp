@@ -1459,6 +1459,43 @@ static void test_cuda_release_first_cutover(const cuda_tier_procs & p) {
     }
 }
 
+// The bytes of one unit as the card holds it, cut from the host records (layouts as kv_tier_extract_unit_host).
+static std::vector<uint8_t> emerg_unit_bytes(const llama_kv_tier_spec & s, const std::vector<uint8_t> & ref, int unit) {
+    const int    upr  = int(s.record_cells / s.unit_cells);
+    const int    sub  = unit % upr;
+    const size_t head = s.record_stride / s.heads_local;
+    std::vector<uint8_t> out(size_t(s.heads_local) * s.unit_head_bytes);
+    for (uint32_t h = 0; h < s.heads_local; ++h) {
+        const uint8_t * src = ref.data() + size_t(unit / upr) * s.record_stride + size_t(h) * head;
+        uint8_t * d = out.data() + size_t(h) * s.unit_head_bytes;
+        if (s.unit_cells == 4) { // QSA page
+            for (int i = 0; i < 1024; ++i) {
+                const bool is_v  = i >= 512;
+                const int  j     = i % 512;
+                const int  token = sub * 4 + j / 128;
+                const int  dim   = 2 * (j % 128);
+                const uint32_t b0 = ggml_sj_kvarn::code_bit(token, dim,     is_v, 256, 128, 4);
+                const uint32_t b1 = ggml_sj_kvarn::code_bit(token, dim + 1, is_v, 256, 128, 4);
+                const auto * payload = reinterpret_cast<const uint32_t *>(src + (is_v ? 16384 : 0));
+                d[i] = uint8_t(((payload[b0 / 32] >> (b0 % 32)) & 15) | (((payload[b1 / 32] >> (b1 % 32)) & 15) << 4));
+            }
+            for (int i = 0; i < 12; ++i) {
+                const int off = i < 4 ? 33792 : i < 8 ? 34560 : 34816;
+                std::memcpy(d + 1024 + 2 * i, src + off + 2 * (sub * 4 + i % 4), 2);
+            }
+        } else if (s.unit_cells == 16) { // LSA strip
+            std::memcpy(d,               src + sub * 2048,         2048);
+            std::memcpy(d + 2048,        src + 16384 + sub * 2048, 2048);
+            std::memcpy(d + 4096,        src + 33792 + sub * 32,   32);
+            std::memcpy(d + 4096 + 32,   src + 34560 + sub * 32,   32);
+            std::memcpy(d + 4096 + 64,   src + 34816 + sub * 32,   32);
+        } else { // page: the unit is the record
+            std::memcpy(d, src, head);
+        }
+    }
+    return out;
+}
+
 // The emergency move through evaluate(), for the caches that keep the early cutover and for a compute buffer that cannot
 // grow. "src" below is src/llama-kv-tier.cpp; each case names what it fails without.
 static void test_cuda_emergency_move(const cuda_tier_procs & p) {
@@ -1473,7 +1510,12 @@ static void test_cuda_emergency_move(const cuda_tier_procs & p) {
         llama_kv_tier_spec_lsa_page(heads, stride),
         llama_kv_tier_spec_qsa(heads, stride),
     };
-    enum { LSA, CEILING, LATE_OFF, COMPUTE, COMPUTE_UNFIT, N_CASES };
+    enum { LSA, CEILING, LATE_OFF, COMPUTE, COMPUTE_UNFIT, COMPUTE_TIGHT, COMPUTE_STAGE2, CEILING_INSIDE, N_CASES };
+    size_t dev_free = 0, dev_total = 0;
+    ggml_backend_dev_memory(p.dev, &dev_free, &dev_total);
+    const auto &  cfg     = llama_kv_tier_cfg();
+    const int64_t reserve = std::max<int64_t>(cfg.reserve_mib << 20,
+            llama_kv_tier_hard_reserve(int64_t(dev_total), cfg.headless));
 
     for (int ci = 0; ci < 3; ++ci) {
         for (int k = 0; k < N_CASES; ++k) {
@@ -1487,23 +1529,40 @@ static void test_cuda_emergency_move(const cuda_tier_procs & p) {
                         0, false, 4096, /*lsa_active=*/k == LSA));
                 const int64_t rc = specs[ci].record_cells;
                 // free 0: no planned move fits and no growth either. COMPUTE: the controller sees plenty of memory.
-                const bool    compute = k == COMPUTE || k == COMPUTE_UNFIT;
-                const int64_t ceiling = k == CEILING ? 700 * rc : k == COMPUTE_UNFIT ? 1024 : 0;
-                rt.set_test_overrides(ceiling, 4096, /*host_avail=*/int64_t(48) << 30, /*ceiling_explicit=*/true,
-                        /*free_vram=*/compute ? int64_t(16) << 30 : 0);
-                rt.set_test_late_cutover(k == LATE_OFF ? 0 : 1);
+                // COMPUTE_TIGHT, COMPUTE_STAGE2: free between the reserve and the reserve + hysteresis, where step() plans
+                // a move of its own. CEILING_INSIDE: a floor above the mapped pages, so no move can be planned, and
+                // little headroom; the growth stays inside the ceiling and fits.
+                const bool    tight   = k == COMPUTE_TIGHT || k == COMPUTE_STAGE2;
+                const bool    inside  = k == CEILING_INSIDE;
+                const bool    compute = k == COMPUTE || k == COMPUTE_UNFIT || tight;
+                const int64_t ceiling = k == CEILING ? 700 * rc : inside ? 1000 * rc : k == COMPUTE_UNFIT ? 1024 : 0;
+                rt.set_test_overrides(ceiling, inside ? 960 * rc : 4096, /*host_avail=*/int64_t(48) << 30,
+                        /*ceiling_explicit=*/true,
+                        /*free_vram=*/tight  ? reserve + (int64_t(200) << 20)
+                                    : inside ? reserve + (int64_t(18) << 20)
+                                    : compute ? int64_t(16) << 30 : 0);
+                rt.set_test_late_cutover(k == LATE_OFF || tight || inside ? 0 : 1);
                 const auto eval = [&](uint32_t g) {
                     return rt.evaluate(int64_t(n_records) * rc, int64_t(g) * rc, used, g, 1, 4096, 0, 0, nullptr);
                 };
                 llama_kv_tier_stats st{};
                 // a shortage alone moves nothing (src: `dec.budget_infeasible && growth_fails`)
-                if (k != COMPUTE_UNFIT) {
+                if (k == COMPUTE_STAGE2) {
+                    // the planned move starts and is left in Stage 2
+                    CHECK(eval(used));
+                    CHECK(p.get_stats(m.buf, &st));
+                    CHECK(st.stage == LLAMA_KV_TIER_STAGE2_CUTOVER);
+                } else if (k != COMPUTE_UNFIT && k != COMPUTE_TIGHT) {
                     CHECK(eval(used));
                     CHECK(p.get_stats(m.buf, &st));
                     CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
                 }
-                if (compute) {
-                    // src: `emergency_move_ ||`; COMPUTE_UNFIT: `!ceiling_unfit`
+                if (inside) {
+                    // src: `!kv_tier_exceeds_explicit_ceiling` -> try_stage1_grow_capped (before: error)
+                    CHECK(eval(need));
+                } else if (compute) {
+                    // src: `forced ||`; COMPUTE_UNFIT: `!ceiling_unfit`; COMPUTE_TIGHT: the planned move is dropped;
+                    // COMPUTE_STAGE2: `dec.urgent_evac || forced`
                     rt.set_emergency_move(true);
                     (void) eval(used);
                     rt.set_emergency_move(false);
@@ -1512,8 +1571,29 @@ static void test_cuda_emergency_move(const cuda_tier_procs & p) {
                     CHECK(eval(need));
                 }
                 CHECK(p.get_stats(m.buf, &st));
-                CHECK((st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) == (k == COMPUTE_UNFIT));
-                CHECK(rt.stage1_count() == (k == COMPUTE_UNFIT ? 1u : 0u));
+                const bool stays = k == COMPUTE_UNFIT || inside;
+                CHECK(st.stage == (stays ? LLAMA_KV_TIER_STAGE1_FULL_VRAM : LLAMA_KV_TIER_STAGE3_HYBRID) ||
+                        (!compute && st.stage == LLAMA_KV_TIER_STAGE2_CUTOVER));
+                CHECK(rt.stage1_count() == (stays ? 1u : 0u));
+                if (inside) {
+                    CHECK(st.mapped_groups >= need);
+                }
+                if (k == COMPUTE || k == COMPUTE_TIGHT) {
+                    // the floor path: most pages come back (a planned move with this much free keeps them)
+                    CHECK(st.vmm_mapped < size_t(used) * stride / 2);
+                }
+                if (st.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
+                    // what the card reads through the device table
+                    const int upr = int(specs[ci].record_cells / specs[ci].unit_cells);
+                    for (const int32_t u : { 0, 100 * upr + 1 % upr, 300 * upr, int(used) * upr - 1 }) {
+                        const std::vector<uint8_t> want = emerg_unit_bytes(specs[ci], m.ref, u);
+                        std::vector<uint8_t> got(want.size());
+                        int32_t tbl = -1;
+                        CHECK(p.test_resolve(m.buf, m.t0, &u, nullptr, 1, &tbl, got.data(), got.size()));
+                        CHECK(tbl != -1); // -1 = served from the host copy
+                        CHECK(got == want);
+                    }
+                }
                 std::vector<uint8_t> chk(m.ref.size());
                 ggml_backend_tensor_get(m.t0, chk.data(), 0, chk.size());
                 CHECK(std::memcmp(chk.data(), m.ref.data(), m.ref.size()) == 0);

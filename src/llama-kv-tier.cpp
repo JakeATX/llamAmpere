@@ -324,6 +324,7 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
         // step and the memory of the move no longer fit above the reserve. 2: also for caches with LSA or QSA layers or a
         // hot ceiling.
         c.late_cutover   = uint8_t(env_i64("LLAMA_KV_TIER_LATE_CUTOVER", ggml_defaults_legacy() ? 0 : 1, 0, 2));
+        // legacy turns the emergency move off also when LLAMA_KV_TIER_LATE_CUTOVER=1 is set by hand
         c.emergency_cutover = env_i64("LLAMA_KV_TIER_EMERGENCY_CUTOVER", ggml_defaults_legacy() ? 0 : 1, 0, 1) != 0;
         c.probation_slots = uint32_t(env_i64("LLAMA_KV_TIER_PROBATION_SLOTS", c.probation_slots, 0, 4096));
         c.admit_win       = llama_kv_tier_parse_admit_win(std::getenv("LLAMA_KV_TIER_ADMIT_WIN"));
@@ -1154,8 +1155,23 @@ bool llama_kv_tier_runtime::evaluate(
     const auto & cfg = llama_kv_tier_cfg();
     const bool fast_path = llama_kv_tier_fast_path_enabled();
     bool all_ok = true;
+    // A move asked for by a compute buffer (set_emergency_move). Several cards: the caller does not say which one is
+    // short, so a card with more than 1 GiB free above its reserve is left alone when another card has less.
+    const bool forced_call = emergency_move_ && cfg.emergency_cutover;
+    const auto plenty = [&](const entry & e) {
+        size_t f = 0, t = 0;
+        llama_kv_tier_dev_memory(e.dev, &f, &t, e.margin_off);
+        if (free_vram_override_ != INT64_MIN) {
+            f = size_t(std::max<int64_t>(0, free_vram_override_ - kv_tier_late_bytes(e.margin_off)));
+        }
+        return int64_t(f) > std::max<int64_t>(cfg.reserve_mib << 20,
+                llama_kv_tier_hard_reserve(int64_t(t), cfg.headless)) + (1ll << 30);
+    };
+    const bool some_short = forced_call && std::any_of(entries.begin(), entries.end(),
+            [&](const entry & e) { return !plenty(e); });
 
     for (auto & e : entries) {
+        const bool forced = forced_call && !(some_short && plenty(e));
         ggml_backend * be = e.owning_be ? e.owning_be : fallback_be;
         auto stats_fn = e.stats_fn_cached
                 ? reinterpret_cast<kv_tier_get_stats_fn>(e.stats_fn_cached)
@@ -1474,6 +1490,10 @@ bool llama_kv_tier_runtime::evaluate(
                     }
                 }
             }
+            if (forced && dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER) {
+                // the planned move keeps everything above the reserve on the card: take the floor path below instead
+                dec.action = LLAMA_KV_TIER_ACT_NONE;
+            }
             if (dec.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER && dec.planned_pinned_bytes > 0) {
                 g_host_pinned_inflight += dec.planned_pinned_bytes;
                 reserved_host_bytes = dec.planned_pinned_bytes;
@@ -1508,12 +1528,14 @@ bool llama_kv_tier_runtime::evaluate(
         // A ceiling that cannot hold the floor never moves. An explicit ceiling also ends a growth that would fit the card.
         const bool ceiling_unfit = e.has_hot_ceiling && (e.hot_ceiling_cells <= 0 || !llama_kv_tier_ceiling_fits_floor(
                 probe_min_cells, e.hot_ceiling_cells, e.spec.unit_cells, int64_t(e.total_records) * int64_t(u_per_rec)));
-        const bool growth_fails  = (clamped_need > e.mapped_groups && next_growth_bytes > headroom) || ceiling_ends_prompt;
+        // a growth inside an explicit ceiling that fits the card does not fail
+        const bool growth_fails  = (clamped_need > e.mapped_groups && next_growth_bytes > headroom) ||
+                (e.has_hot_ceiling && e.hot_ceiling_explicit && kv_tier_exceeds_explicit_ceiling(e, clamped_need));
         if (est_fn && emergency_allowed_ && !ceiling_unfit && dec.action == LLAMA_KV_TIER_ACT_NONE &&
                 llama_kv_tier_emergency_retry_ok(e.emergency_fail_us, e.emergency_fail_free, ggml_time_us(), int64_t(dfree)) &&
                 llama_kv_tier_emergency_should_cutover(
                     cfg.emergency_cutover, e.stage,
-                    emergency_move_ || (dec.budget_infeasible && growth_fails))) {
+                    forced || (dec.budget_infeasible && growth_fails))) {
             std::lock_guard<std::mutex> lock(g_host_admit_mutex);
             in.host_avail_bytes            = (host_avail_override_ == INT64_MIN)
                     ? llama_kv_tier_host_mem_available()
@@ -1524,7 +1546,7 @@ bool llama_kv_tier_runtime::evaluate(
             em_in.late_peak_bytes          = 0;
             llama_kv_tier_step_out em = llama_kv_tier_step(em_in);
             // a compute buffer needs the room: keep the floor only
-            const bool     planned  = !emergency_move_ && em.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+            const bool     planned  = !forced && em.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
             const size_t   layer_u  = size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes);
             const uint32_t units    = llama_kv_tier_emergency_units(
                     planned ? em.target_hot_units : 0u, floor_u, int64_t(st.vmm_mapped), layer_u, e.n_layers);
@@ -1537,8 +1559,10 @@ bool llama_kv_tier_runtime::evaluate(
                     if (it == 1) {
                         stage_u = 0;
                     }
-                    if (est_fn(e.buf, hot, stage_u, clamped_need, &em_est) && (!emergency_move_ ||
-                            llama_kv_tier_emergency_releasable(int64_t(st.vmm_mapped), hot, layer_u, e.n_layers) > 0)) {
+                    // a forced move must give back more than it allocates
+                    if (est_fn(e.buf, hot, stage_u, clamped_need, &em_est) && (!forced ||
+                            llama_kv_tier_emergency_releasable(int64_t(st.vmm_mapped), hot, layer_u, e.n_layers) >
+                                    int64_t(em_est.cutover_peak_extra_bytes) + (16ll << 20))) {
                         mode = llama_kv_tier_emergency_admit(
                                 int64_t(em_est.cutover_peak_extra_bytes), int64_t(dfree),
                                 llama_kv_tier_emergency_releasable(int64_t(st.vmm_mapped), hot, layer_u, e.n_layers),
@@ -1672,6 +1696,11 @@ bool llama_kv_tier_runtime::evaluate(
                         } else {
                             LLAMA_LOG_WARN("%s: [KV-TIER] %s (auto soft hot_ceiling_cells=%lld); keeping existing Stage 1 mapping (%u groups)\n",
                                     __func__, dec.why.c_str(), (long long) e.hot_ceiling_cells, e.mapped_groups);
+                        }
+                    } else if (cfg.emergency_cutover && clamped_need > e.mapped_groups &&
+                            !kv_tier_exceeds_explicit_ceiling(e, clamped_need)) {
+                        if (!try_stage1_grow_capped("infeasible cutover")) {
+                            all_ok = false;
                         }
                     } else if (clamped_need > e.mapped_groups || kv_tier_exceeds_explicit_ceiling(e, clamped_need)) {
                         LLAMA_LOG_ERROR("%s: [KV-TIER] %s (hot_ceiling_cells=%lld)\n",
@@ -1871,7 +1900,7 @@ bool llama_kv_tier_runtime::evaluate(
             auto step_fn = reinterpret_cast<kv_tier_step_cutover_fn>(
                     kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_step_cutover"));
             if (step_fn) {
-                bool need_urgent = dec.urgent_evac;
+                bool need_urgent = dec.urgent_evac || forced;
                 if (!st.parked && !inplace && clamped_need > e.mapped_groups) {
                     auto ext_fn = reinterpret_cast<kv_tier_extend_s2_vmm_fn>(
                             kv_tier_proc(e.dev, "ggml_backend_cuda_kv_tier_extend_stage2_vmm"));

@@ -7083,14 +7083,18 @@ bool llama_kv_cache::kv_tier_prepare_restore(uint32_t n_rec) {
 }
 
 bool llama_kv_cache::kv_tier_emergency_move() {
-    if (!kv_tier.active()) {
+    if (!kv_tier.active() || !llama_kv_tier_cfg().emergency_cutover) {
         return false;
     }
-    const size_t before = kv_tier.stage1_count();
-    kv_tier.set_emergency_move(true);
-    (void) kv_tier_evaluate_live(); // a refused or parked move: the next prepare() reports it
-    kv_tier.set_emergency_move(false);
-    return kv_tier.stage1_count() < before;
+    const size_t before = kv_tier.stage3_count();
+    struct move_guard {
+        llama_kv_tier_runtime & tier;
+        explicit move_guard(llama_kv_tier_runtime & t) : tier(t) { tier.set_emergency_move(true); }
+        ~move_guard() { tier.set_emergency_move(false); }
+    } guard(kv_tier);
+    // true only when a cache got to Stage 3 now: after a parked move the buffer must not take the room it needs
+    const bool ok = kv_tier_evaluate_live(); // a refused or parked move: the next prepare() reports it
+    return ok && kv_tier.stage3_count() > before;
 }
 
 bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed, bool exact_demand, uint32_t extra_alloc_count) {
