@@ -3,9 +3,10 @@
 //   test-fitq-cuda                 all checks (exit code 1 on a failure, 77 without a CUDA device)
 //   test-fitq-cuda --plant         flips one stream bit on the card only: must report failures
 //   test-fitq-cuda --vec FILE      published 256x512 end-to-end vectors, written by tests/fitq-vectors.py
-//   test-fitq-cuda --time [N K]    speed of every code and number of tokens
+//   test-fitq-cuda --time [N K [names]]  speed of every code, or of those in a list like fq3,fq3p5, and number of tokens
 #include "fitq-kern.cuh"
 
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -539,10 +540,13 @@ static void check_vectors(const char * path) {
 
 // ---- speed
 struct stamps { cudaEvent_t e[2]; };
-static void time_all(const int N, const int K) {
+static void time_all(const int N, const int K, const char * names) {
     std::vector<int> codes;
-    for (int c = 0; c < FITQ_N_PACKED; ++c) codes.push_back(c);
-    codes.push_back(FITQ_BYTES);
+    const std::string list = names ? "," + std::string(names) + "," : "";
+    const auto wanted = [&](const char * n) { return !names || list.find("," + std::string(n) + ",") != std::string::npos; };
+    for (int c = 0; c < FITQ_N_PACKED; ++c) if (wanted(REF[c].name)) codes.push_back(c);
+    if (wanted("bytes")) codes.push_back(FITQ_BYTES);
+    if (codes.empty()) { fprintf(stderr, "no code is called %s\n", names); exit(2); }
     constexpr int NW = 4; // different matrices in turn, so that nothing stays in the cache
     stamps s;
     cudaEvent_t e0, e1;
@@ -556,43 +560,65 @@ static void time_all(const int N, const int K) {
         for (float & v : x) v = float(int(rng() % 2001) - 1000)*0.001f;
         float * dx = to_dev(x), * dy;
         CK(cudaMalloc(&dy, size_t(512)*N*4));
+        const auto op = [&](const int M) {
+            fitq_op o = {};
+            o.data = b[0].dev;
+            o.N = N; o.K = K; o.n_exp = 1; o.rot_in = o.rot_out = 128; o.a8_block = 128; o.a16 = c == FITQ_BYTES;
+            o.codes = b[0].codes; o.x = dx; o.x_tok = K; o.y = dy; o.n_tok = M; o.n_used = 1;
+            return o;
+        };
+        { // clocks up: 3 s of products before the first line, and again a little after every pause in which the CPU made matrices
+            fitq_op o = op(64);
+            uint8_t * scratch;
+            CK(cudaMalloc(&scratch, fitq_scratch(o, n_sm)));
+            const auto t0 = std::chrono::steady_clock::now();
+            const double want = c == codes[0] ? 3.0 : 0.5;
+            for (int i = 0; std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < want; ++i) {
+                o.data = b[i % NW].dev;
+                for (int k = 0; k < 8; ++k) fitq_mul(o, scratch, n_sm, 0);
+                CK(cudaDeviceSynchronize());
+            }
+            cudaFree(scratch);
+        }
         for (const int M : {1, 4, 8, 16, 32, 64, 512}) {
             std::vector<fitq_tune> tunes(1);
             if (M <= 8) {
                 for (const int ks : {4, 8, 32}) { fitq_tune t; t.ks = ks; tunes.push_back(t); }
                 fitq_tune t; t.ahead = 0; tunes.push_back(t);
             }
-            for (const fitq_tune & t : tunes) {
-                fitq_op o = {};
-                o.N = N; o.K = K; o.n_exp = 1; o.rot_in = o.rot_out = 128; o.a8_block = 128; o.a16 = c == FITQ_BYTES;
-                o.codes = b[0].codes; o.x = dx; o.x_tok = K; o.y = dy; o.n_tok = M; o.n_used = 1;
-                uint8_t * scratch;
-                CK(cudaMalloc(&scratch, fitq_scratch(o, n_sm, t)));
-                fitq_timing_hook hk;
-                hk.user = &s;
-                hk.fn = [](void * u, int k) { cudaEventRecord(((stamps *) u)->e[k]); };
-                std::vector<float> all, mm;
-                for (int i = 0; i < 49; ++i) {
-                    o.data = b[i % NW].dev;
-                    CK(cudaEventRecord(e0));
-                    fitq_mul(o, scratch, n_sm, 0, t, hk);
-                    CK(cudaEventRecord(e1));
-                    CK(cudaEventSynchronize(e1));
-                    float ta, tm;
-                    CK(cudaEventElapsedTime(&ta, e0, e1));
-                    CK(cudaEventElapsedTime(&tm, s.e[0], s.e[1]));
-                    if (i >= 8) { all.push_back(ta); mm.push_back(tm); }
-                }
-                std::sort(all.begin(), all.end());
-                std::sort(mm.begin(), mm.end());
-                const double ta = all[all.size()/2]*1e-3, tm = mm[mm.size()/2]*1e-3, ops = 2.0*N*K*M*1e-12;
+            fitq_op o = op(M);
+            size_t ns = 0;
+            for (const fitq_tune & t : tunes) ns = std::max(ns, fitq_scratch(o, n_sm, t));
+            uint8_t * scratch;
+            CK(cudaMalloc(&scratch, ns));
+            fitq_timing_hook hk;
+            hk.user = &s;
+            hk.fn = [](void * u, int k) { cudaEventRecord(((stamps *) u)->e[k]); };
+            std::vector<std::vector<float>> all(tunes.size()), mm(tunes.size());
+            int n = 0;
+            for (int i = 0; i < 49; ++i) for (size_t j = 0; j < tunes.size(); ++j) { // in turn, so that a drifting clock meets all of them
+                o.data = b[n++ % NW].dev;
+                CK(cudaEventRecord(e0));
+                fitq_mul(o, scratch, n_sm, 0, tunes[j], hk);
+                CK(cudaEventRecord(e1));
+                CK(cudaEventSynchronize(e1));
+                float ta, tm;
+                CK(cudaEventElapsedTime(&ta, e0, e1));
+                CK(cudaEventElapsedTime(&tm, s.e[0], s.e[1]));
+                if (i >= 8) { all[j].push_back(ta); mm[j].push_back(tm); }
+            }
+            for (size_t j = 0; j < tunes.size(); ++j) {
+                const fitq_tune & t = tunes[j];
+                std::sort(all[j].begin(), all[j].end());
+                std::sort(mm[j].begin(), mm[j].end());
+                const double ta = all[j][all[j].size()/2]*1e-3, tm = mm[j][mm[j].size()/2]*1e-3, ops = 2.0*N*K*M*1e-12;
                 fitq_run a;
                 fitq_plan(o, M, n_sm, t, nullptr, a);
                 printf("%-6s tokens %3d nb %d ks %2d ahead %2d | product %8.1f us %5.1f %% %6.1f T | all %8.1f us %5.1f %% %6.1f T\n",
                        c == FITQ_BYTES ? "bytes" : REF[c].name, M, a.nb, a.ks, t.ahead, tm*1e6, wb/tm/936e9*100, ops/tm, ta*1e6, wb/ta/936e9*100, ops/ta);
-                fflush(stdout);
-                cudaFree(scratch);
             }
+            fflush(stdout);
+            cudaFree(scratch);
         }
         cudaFree(dx); cudaFree(dy);
         for (blob & v : b) cudaFree(v.dev);
@@ -610,7 +636,7 @@ int main(int argc, char ** argv) {
     n_sm = prop.multiProcessorCount;
     printf("%s, %d SM\n", prop.name, n_sm);
     if (argc > 1 && !strcmp(argv[1], "--time")) {
-        time_all(argc > 3 ? atoi(argv[2]) : 4096, argc > 3 ? atoi(argv[3]) : 14336);
+        time_all(argc > 3 ? atoi(argv[2]) : 4096, argc > 3 ? atoi(argv[3]) : 14336, argc > 4 ? argv[4] : nullptr);
         return 0;
     }
     if (argc > 2 && !strcmp(argv[1], "--vec")) {
