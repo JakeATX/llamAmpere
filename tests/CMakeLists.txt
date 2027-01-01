@@ -1593,7 +1593,7 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
         target_include_directories(test-nvfp4-w8a8-pf PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda ${PROJECT_SOURCE_DIR}/ggml/src)
         set_target_properties(test-nvfp4-w8a8-pf PROPERTIES CUDA_STANDARD 17)
         llama_test(test-nvfp4-w8a8-pf LABEL "cuda")
-        set_tests_properties(test-nvfp4-w8a8-pf PROPERTIES ENVIRONMENT "GGML_CUDA_NVFP4_W8A8_PF=1" SKIP_RETURN_CODE 77)
+        set_tests_properties(test-nvfp4-w8a8-pf PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME test-nvfp4-w8a8-pf-legacy COMMAND $<TARGET_FILE:test-nvfp4-w8a8-pf> --expect-disabled)
         set_tests_properties(test-nvfp4-w8a8-pf-legacy PROPERTIES
             ENVIRONMENT "LLAMA_DEFAULTS=legacy" SKIP_RETURN_CODE 77 LABELS cuda)
@@ -1605,7 +1605,7 @@ if (GGML_CUDA AND NOT GGML_BACKEND_DL) # test-magic2-v2 links ggml-cuda directly
             ENVIRONMENT "LLAMA_DEFAULTS=legacy;GGML_CUDA_NVFP4_W8A8_PF=1" SKIP_RETURN_CODE 77 LABELS cuda)
         add_test(NAME test-nvfp4-w8a8-pf-strips COMMAND $<TARGET_FILE:test-nvfp4-w8a8-pf> --test-strips)
         set_tests_properties(test-nvfp4-w8a8-pf-strips PROPERTIES
-            ENVIRONMENT "GGML_CUDA_NVFP4_W8A8_PF=1;GGML_CUDA_NVFP4_W8A8_PF_STRIP_MB=16" SKIP_RETURN_CODE 77 LABELS cuda)
+            ENVIRONMENT "GGML_CUDA_NVFP4_W8A8_PF_STRIP_MB=16" SKIP_RETURN_CODE 77 LABELS cuda)
     endif()
 
     add_executable(bench-prefill-glue bench-prefill-glue.cu)

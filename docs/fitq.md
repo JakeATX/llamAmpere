@@ -3,6 +3,9 @@
 FITQ is a weight format for large language models. llama.cpp reads FITQ 2.0 folders: the
 `*.safetensors` shards together with `fitq_manifest.json`, `config.json` and the tokenizer files.
 
+The format is the work of Morrowmake (https://github.com/Morrowmake/fitq). The specification and its test
+vectors are licensed CC BY 4.0, the reference code Apache-2.0: see `licenses/LICENSE-fitq`.
+
 ## How to load
 
 Pass the folder as the model:

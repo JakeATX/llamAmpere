@@ -2042,10 +2042,7 @@ static void w8a8_log_stats() {
 static int w8a8_env_on() {
     static const int on = []() {
         const char * e = std::getenv("GGML_CUDA_NVFP4_W8A8_PF");
-        const int v = (e && std::strcmp(e, "1") == 0) ? 1 : 0; // 1.0: opt-in
-        if (e && *e && std::strcmp(e, "0") != 0 && std::strcmp(e, "1") != 0) {
-            GGML_LOG_WARN("GGML_CUDA_NVFP4_W8A8_PF='%s' ignored (expected 0 or 1); using 0\n", e);
-        }
+        const int v = (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : (ggml_defaults_legacy() ? 0 : 1);
         const char * dbg = std::getenv("GGML_CUDA_NVFP4_W8A8_PF_DEBUG");
         if (v && dbg && *dbg && std::atoi(dbg) != 0) {
             std::atexit(w8a8_log_stats);

@@ -23,7 +23,7 @@
 //     concurrent contexts capturing on other threads are never disrupted).
 //
 // Environment controls:
-//   GGML_CUDA_NVFP4_W8A8_PF=0|1        opt-in (default OFF, falls back to legacy MMQ; =1 turns it on)
+//   GGML_CUDA_NVFP4_W8A8_PF=0|1        kill switch (default ON unless LLAMA_DEFAULTS=legacy; =0 falls back to legacy MMQ)
 //   GGML_CUDA_NVFP4_W8A8_PF_GRP        group size: 64 (default), 128 (opt-in perf), or 0 (opt-in per-row); invalid ignored w/ warn
 //   GGML_CUDA_NVFP4_W8A8_PF_GRP_DOWN   optional ffn_down group override: 64 | 128 | 0 (unset follows PF_GRP)
 //   GGML_CUDA_NVFP4_W8A8_PF_WCEIL      weight quantization ceiling: 120 (default, exact dominant/half sub-block) or 127

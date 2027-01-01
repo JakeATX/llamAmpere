@@ -109,7 +109,7 @@ Use only one tensor unlock at a time.
 
 - **Draft-model cache:** a separate draft model steps down to a `q8_0` KV cache before the main model spills to system RAM (default).
 - **Scalar-quantization notice:** `llama-server` says at boot when a model's quantized trunk uses low-bit scalar types.
-- **Opt-in: Ampere INT8 prefill for dense `NVFP4`** (`GGML_CUDA_NVFP4_W8A8_PF=1`). Faster prompt reading, but not the same output quality as the default path, so it is off.
+- **Ampere INT8 prefill for dense `NVFP4` (default):** prompts read about `1.3-1.4×` faster on Muse Glimmer 1.5 NVFP4 (RTX 3090), with a small loss of accuracy against the older path. `GGML_CUDA_NVFP4_W8A8_PF=0` goes back.
 - **Opt-in: Elastic KV for plain/dense caches** (`LLAMA_ELASTIC_KV=1`).
 - **Opt-in: Elastic KV on 2+ cards** (`LLAMA_ELASTIC_KV_MGPU=1`, plus `LLAMA_ELASTIC_KV=1` for anything but the MoE indexer cache). `LLAMA_ELASTIC_KV=0` turns every Elastic KV path off.
 - **Opt-in: balanced `-sm layer` split for dense models** (`LLAMA_MGPU_BALANCE_SPLIT=1`).
