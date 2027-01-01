@@ -329,7 +329,26 @@ int main() {
                 q.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
                 CHECK(has(set_of(q), draft, true), "drafter part: set for the shape");
                 CHECK(!set_of(q).count("LLAMA_DRAFT_HEAD_Q4") && !set_of(q).count("LLAMA_DRAFT_HOT_AI"), "no shortlist: no head entries");
+                // the same depth for one draft layer without experts, with the values of the dense 27B row
+                {
+                    const std::set<std::string> depth = { "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_PIPESTOP_SURV", "LLAMA_Q4S_PIPESTOP_NMIN",
+                            "LLAMA_Q4S_PIPESTOP_NMAX", "LLAMA_Q4S_WIN", "LLAMA_TOPK_PLAIN", "LLAMA_Q4S_DQ" };
+                    common_params x = q;
+                    x.model.path = write_header("day0-mtp-dense", shape{ "", {{"nextn_predict_layers", 1}}, {"attn_q"} });
+                    CHECK(has(set_of(x), depth, true), "dense drafter part: set");
+                    CHECK(!set_of(x).count("LLAMA_MTP_PIPELINE") && !set_of(x).count("GGML_CUDA_Q4F_MTP_HC"), "dense: not the rest of the Qwen4 part");
+                    std::map<std::string, std::string> val;
+                    for (const auto & d : common_arch_base_decide(x, true, true)) {
+                        if (d.blocked.empty()) { val[d.env] = d.value; }
+                    }
+                    CHECK(val["LLAMA_Q4S_PIPESTOP"] == "0.25" && val["LLAMA_Q4S_PIPESTOP_SURV"] == "0.15" &&
+                          val["LLAMA_Q4S_PIPESTOP_NMIN"] == "4" && val["LLAMA_Q4S_PIPESTOP_NMAX"] == "7", "dense values");
+                    x.n_parallel = 4;
+                    CHECK(has(set_of(x), depth, false), "dense, several users: none");
+                    std::filesystem::remove(x.model.path);
+                }
                 for (const auto & d : common_arch_base_decide(q, true, true)) {
+                    if (!d.blocked.empty()) { continue; }
                     if (d.env == "LLAMA_Q4S_PIPESTOP")      { CHECK(d.value == "0.88", d.value); }
                     if (d.env == "LLAMA_Q4S_PIPESTOP_SURV") { CHECK(d.value == "0.70", d.value); }
                     if (d.env == "LLAMA_Q4S_PIPESTOP_NMIN") { CHECK(d.value == "1", d.value); }
