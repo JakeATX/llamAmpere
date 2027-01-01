@@ -837,8 +837,8 @@ struct fitq_tune { // 0 = automatic
     int ks = 0;    // splits over K
     int nb = 0;    // groups per job
     int ahead = -1; // 0, 1: fitq_mm_kernel without or with look-ahead
-    int ring  = -1; // 0: never fitq_mm_ring_kernel
-    int many  = -1; // 0: fitq_out_kernel reads the splits one after the other
+    int ring  = -1; // 0, 1: never, or wherever fitq_mm_ring_kernel is valid, not fitq_mm_kernel
+    int many  = -1; // 0, 1: fitq_out_kernel reads the splits one after the other, or 16 sums at a time
 };
 
 static constexpr int FITQ_CHUNK_MAX = 4096; // values of a rotation in shared memory
@@ -933,14 +933,25 @@ static size_t fitq_scratch(const fitq_op & o, const int n_sm, const fitq_tune & 
     return most;
 }
 
-static bool fitq_use_ring(const fitq_run & a, const fitq_tune & tune) {
-    return tune.ring != 0 && tune.ahead < 0 && a.bs/16 % FITQ_RING == 0;
+// Measured on a 3090, N 4096 K 14336, product time ring/old: 1-2 groups 0.53-0.94 on every code; 4 groups faster only fq0p5..fq2p5, fq5, t2; 8 only fq4.
+static constexpr bool fitq_ring_pays(const int code, const int nb) {
+    return nb <= 2 || (nb == 4 ? code <= FITQ_FQ2P5 || code == FITQ_FQ5 || code == FITQ_T2 : code == FITQ_FQ4);
+}
+
+static bool fitq_use_ring(const fitq_run & a, const fitq_tune & tune, const int code) {
+    const bool valid = tune.ahead < 0 && a.bs/16 % FITQ_RING == 0;
+    return valid && (tune.ring < 0 ? fitq_ring_pays(code, a.nb) : tune.ring != 0);
+}
+
+// automatic: only from 3 splits on
+static bool fitq_use_many(const fitq_run & a, const fitq_tune & tune) {
+    return tune.many < 0 ? a.ks >= 3 : tune.many != 0;
 }
 
 template <int CODE>
 static void fitq_launch_mm(const fitq_run & a, const fitq_tune & tune, cudaStream_t st) {
     const dim3 grid((a.N + 127)/128, a.n_jobs, a.ks);
-    if (fitq_use_ring(a, tune)) {
+    if (fitq_use_ring(a, tune, CODE)) {
         switch (a.nb) {
             case 1:  fitq_mm_ring_kernel<CODE, 1><<<grid, 256, 0, st>>>(a); break;
             case 2:  fitq_mm_ring_kernel<CODE, 2><<<grid, 256, 0, st>>>(a); break;
@@ -1029,7 +1040,7 @@ static void fitq_mul(const fitq_op & o, uint8_t * scratch, const int n_sm, cudaS
         if (hook.fn) hook.fn(hook.user, 1);
         const dim3   out(a.nch_out, a.n_slots);
         const size_t smem = a.rot_out > 128 ? size_t(a.ch_out)*sizeof(float) : 0;
-        if (tune.many != 0) {
+        if (fitq_use_many(a, tune)) {
             fitq_out_kernel<true><<<out, 256, smem, st>>>(a);
         } else {
             fitq_out_kernel<false><<<out, 256, smem, st>>>(a);
