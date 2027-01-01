@@ -20,6 +20,7 @@
 #include "spec-tree-light.h"
 #include "spec-pipestop.h"
 #include "spec-row-cost.h"
+#include "spec-users-depth.h"
 #include "speculative-adaptive.h"
 #include "speculative-gumbel.h"
 #include "speculative-xbyte.h"
@@ -4610,6 +4611,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         std::vector<uint8_t> drafting; // [n_seq] scratch
     } rc;
 
+    // [USERS_DEPTH] the depth cap of users who draft together (common/spec-users-depth.h)
+    int                            users_cap = 0; // 0 = none
+    common_spec_users_depth::round users_round;
+    std::vector<uint8_t>           users_held;    // [n_seq] this round leaves the adaptive depth as it is
+    uint64_t                       n_users_capped = 0;
+
     // n_max of a round whose depth the switch does not choose
     int solo_n_max() const {
         return rc.on && rc.solo_n_max > 0 ? std::min(params.n_max, rc.solo_n_max) : params.n_max;
@@ -4647,6 +4654,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void print_extra_stats() const override {
+        if (n_users_capped > 0) {
+            LOG_INF("[USERS_DEPTH] %llu rounds of 2 or more users capped at %d drafts\n",
+                    (unsigned long long) n_users_capped, users_cap);
+        }
         if (rc.on) {
             LOG_INF("[ROW_COST] %s\n", rc.g.t.summary().c_str());
         }
@@ -5215,6 +5226,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             } else if (common_spec_row_cost::enabled()) {
                 LOG_WRN("[ROW_COST] LLAMA_SPEC_ROW_COST has no effect on this drafter, its depth stays as it is\n");
             }
+            users_cap = common_spec_users_depth::configure(
+                    !params.has_dft() && llama_model_n_layer_nextn(llama_get_model(ctx_tgt)) > 0,
+                    (params.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MAX) != 0, ggml_defaults_legacy(),
+                    std::getenv("LLAMA_SPEC_USERS_DEPTH"), adaptive ? this->params.n_min_adaptive : 0);
+            users_held.assign(n_seq, 0);
+            if (users_cap > 0 && n_seq > 1 && !rc.on) {
+                LOG_INF("[USERS_DEPTH] engaged: 2 or more users drafting in a round draft at most %d tokens each "
+                        "(LLAMA_SPEC_USERS_DEPTH=0 turns it off)\n", users_cap);
+            }
             pipestop_on = pc.on && !chain_heads && !same_position_draft && !is_mem_shared;
             if (pipestop_on) {
                 const int eff_nmin = std::min(pc.n_min, std::max(1, this->params.n_max));
@@ -5701,6 +5721,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // verify widths (and with them the temp-0 output) depend only on this request, not on whatever
         // the previous request on the slot left behind. LLAMA_SPEC_ADAPTIVE_CARRY=1 keeps the old
         // carry-over across requests (A/B arm for the speed gate).
+        if (seq_id >= 0 && seq_id < (llama_seq_id) users_held.size()) {
+            users_held[seq_id] = 0;
+        }
         if (adaptive && seq_id >= 0 && seq_id < (llama_seq_id) adaptive_ctrl.size()) {
             static const bool carry = [] { const char * e = getenv("LLAMA_SPEC_ADAPTIVE_CARRY"); return e && atoi(e) != 0; }();
             if (!carry) {
@@ -6625,7 +6648,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         rows_riding.clear();
         if (!xbyte || !xb[0].pend || !dparams[0].drafting) {
+            // [USERS_DEPTH] the one place that knows how many users draft in this round
+            users_round.begin(dparams, users_cap, rc.on, adaptive ? 0 : params.n_min);
+            for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+                if (dparams[s].drafting) {
+                    users_held[s] = adaptive && users_round.holds(adaptive_ctrl[s].n_cur);
+                }
+            }
+            n_users_capped += users_round.cap > 0;
             draft_mtp(dparams);
+            users_round.end(dparams);
             if (rc.on) {
                 row_cost_drafted(dparams);
             }
@@ -8379,7 +8411,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // update the adaptive controller only when this implementation produced the
         // accepted draft; on is_other the stats belong to a different speculator
-        if (adaptive && !is_other) {
+        if (adaptive && !is_other && !users_held[seq_id]) {
             const int depth_before = adaptive_ctrl[seq_id].n_cur;
             // [PARW] judge the controller at the seq's own depth: tokens drafted past it (equal-depth lift) are a
             // bonus the controller did not ask for, and verification is sequential, so the accepted prefix within
