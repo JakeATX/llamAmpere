@@ -1783,6 +1783,9 @@ llama_safetensors_registry llama_safetensors_registry::load(
         }
     }
 
+    // zero-filled alignment records of a FITQ folder: every shard may hold them under the same names
+    const bool fitq = std::filesystem::is_regular_file(base_dir / "fitq_manifest.json");
+
     size_t recovered_tensors = 0;
     std::string first_recovered;
     for (const std::string & shard_name : shard_names) {
@@ -1800,6 +1803,9 @@ llama_safetensors_registry llama_safetensors_registry::load(
         }
 
         for (auto & tensor : parsed.tensors) {
+            if (fitq && (tensor.name == "__fitq_shard_pad" || tensor.name.rfind("__fitq_pad_", 0) == 0)) {
+                continue;
+            }
             if (!expected_shards.empty()) {
                 const auto expected = expected_shards.find(tensor.name);
                 // Explicit assignments remain authoritative, including when
@@ -1837,7 +1843,7 @@ llama_safetensors_registry llama_safetensors_registry::load(
     }
 
     result.open_files(io_mode);
-    if (std::filesystem::is_regular_file(base_dir / "fitq_manifest.json")) {
+    if (fitq) {
         result.index_fitq(base_dir);
     }
     return result;

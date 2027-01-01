@@ -180,6 +180,23 @@ static void check_folder(const std::string & dir, const json & want) {
     }
 }
 
+// the folder as the model loader opens it: index, all shards, every tensor readable
+static void check_registry(const std::string & dir) {
+    const auto reg = llama_safetensors_registry::load(std::filesystem::path(dir));
+    llama_fitq_reader r;
+    r.open(dir);
+    for (const auto & item : r.tensors().items()) {
+        const std::string & name = item.key();
+        const std::string kind = item.value().at("kind").get<std::string>();
+        if (kind == "signs") {
+            continue;
+        }
+        const auto * t = reg.find(name);
+        check(t != nullptr && !reg.read(*t).empty(), dir + " " + name + " through the registry");
+    }
+    check(reg.find("__fitq_shard_pad") == nullptr, dir + " padding stays out of the registry");
+}
+
 static void check_e2e(const std::string & dir) {
     llama_fitq_reader r;
     r.open(dir);
@@ -821,6 +838,7 @@ int main(int argc, char ** argv) {
         const json exp = load(root + "/EXPECTED.json");
         for (const auto & item : exp.at("files").items()) {
             check_folder(root + "/" + item.key(), item.value());
+            check_registry(root + "/" + item.key());
         }
         check_e2e(root + "/e2e_256x512");
         check_control(root + "/single", root + "/control_tmp");
