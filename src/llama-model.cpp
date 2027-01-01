@@ -21,6 +21,7 @@
 #include "llama-moe-host-pin-plan.h"
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
+#include "llama-numa-tp.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2845,6 +2846,9 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // last: unregistered before the weights they were copied from are freed
+    llama_numa_tp_shards numa_tp_shards;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -4048,7 +4052,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    // fork: --numa tp shards the plain row layout, which a repacked weight does not have
+    const bool numa_tp = llama_numa_tp() != nullptr;
+    if (numa_tp && params.use_extra_bufts) {
+        LLAMA_LOG_INFO("%s: --numa tp: weight repacking is off\n", __func__);
+    }
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && !numa_tp, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -5169,7 +5178,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         llama_q8p_prepare(q8p_ctxs);
     }
 
+    // after every step that may still change the host weights
+    const char * ink_arena_env = getenv("LLAMA_INK_HOST_ARENA"); // llama_ink_host_prepare will move the experts
+    const bool ink_arena_forced = ink_arena_env != nullptr && atoi(ink_arena_env) != 0;
+    const bool experts_managed = ink_arena_forced || pimpl->moe_arena != nullptr || llama_moe_nvme_enabled() || llama_moe_ram_tier_global() != nullptr;
+    // a GPU may still upload weights from the mapping (op offload, expert cache, prompt streaming)
+    const bool drop_source = ml.use_mmap && !use_mlock && devices.empty();
+    pimpl->numa_tp_shards.create(tensors_by_name, experts_managed, drop_source);
+
     return true;
+}
+
+void llama_model::release_numa_tp_shards() {
+    llama_numa_tp_shards::invalidate(tensors_by_name);
 }
 
 // [HEAD2] LLAMA_HEAD2=1|2 (default off): relayout a Q8_0 output head into bit planes for the exact two-stage head of

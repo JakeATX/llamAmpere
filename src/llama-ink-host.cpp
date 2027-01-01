@@ -5,6 +5,7 @@
 #include "llama-moe-arena.h"
 #include "llama-moe-host-pin-plan.h"
 #include "llama-moe-ram-tier.h"
+#include "llama-numa-tp.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -564,6 +565,9 @@ void llama_ink_host_prepare(const llama_model & model, ggml_backend_buffer_type_
         const double need  = (file_backed ? (double) bytes : 0.0) + headroom;
         if (!why && pinhost == llama_pinhost_mode::automatic && avail < need) {
             why = "not enough free RAM";
+        }
+        if (!why && llama_numa_tp() != nullptr) {
+            why = "--numa tp keeps its own expert copies";
         }
         LLAMA_LOG_WARN("%s: [PINHOST] %s%s%s: %.2f GiB of host experts (%s), free RAM %.1f GiB, need %.1f GiB "
                 "(%.1f GiB headroom); LLAMA_PINHOST=0 turns it off\n", __func__, why ? "off (" : "on", why ? why : "",

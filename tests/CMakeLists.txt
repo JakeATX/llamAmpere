@@ -1061,6 +1061,10 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_test(test-exl3-cpu)
     target_include_directories(test-exl3-cpu PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
     set_tests_properties(test-exl3-cpu PROPERTIES SKIP_RETURN_CODE 77)
+
+    llama_build_and_test(test-numa-tp.cpp LINK ggml ggml-cpu) # --numa tp: node-local weight shards against the unsharded ops
+    target_include_directories(test-numa-tp PRIVATE ../ggml/src ../ggml/src/ggml-cpu)
+    set_tests_properties(test-numa-tp PROPERTIES ENVIRONMENT "OMP_WAIT_POLICY=passive") # threads that spin on shared CPUs make it 10x slower
 endif()
 
 # Native safetensors + EXL3/EXL3-KFC unit tests (ported from spiritbuun/buun-llama-cpp, MIT License)

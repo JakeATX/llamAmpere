@@ -5,6 +5,7 @@
 // AVX2 row-window / AVX-512 decode), AIT2P_U (C == 0) through the AVX2 pair-table kernel (ggml-ai4-avx2.h), which the
 // host kernels run scalar. Same math, different float summation order.
 #include "ai4-avx2.h"
+#include "numa-tp.h"
 #include "ggml-cpu-impl.h"
 
 #include "../ggml-cuda/moe-ai-rows.h"
@@ -118,18 +119,23 @@ bool ggml_cpu_ai4_avx2_mul_mat(const ggml_compute_params * params, ggml_tensor *
     const ggml_tensor * x = dst->src[1];
     const int64_t K = w->ne[0], ng = w->ne[1]/AI4_TR, n = ggml_nrows(x);
     const float * rot = ai4_avx2_rotate_all(params, dst);
-    for (int64_t g = params->ith; g < ng; g += params->nth) {
-        for (int64_t i0 = 0; i0 < n; i0 += 8) {
-            const int nt = (int) (n - i0 < 8 ? n - i0 : 8);
-            const float * xs[8];
-            float * os[8];
-            for (int t = 0; t < nt; ++t) {
-                const int64_t i = i0 + t;
-                const int64_t i1 = i % x->ne[1], i2 = (i / x->ne[1]) % x->ne[2], i3 = i / (x->ne[1]*x->ne[2]);
-                xs[t] = rot + i*K;
-                os[t] = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]) + g*AI4_TR;
+    ggml_numa_tp_slab_part parts[GGML_NUMA_MAX_NODES];
+    const int n_parts = ggml_numa_tp_slab_parts(params, w, ng, parts);
+    for (int ip = 0; ip < n_parts; ++ip) {
+        const ggml_numa_tp_slab_part & p = parts[ip];
+        for (int64_t g = p.begin; g < p.end; g += p.step) {
+            for (int64_t i0 = 0; i0 < n; i0 += 8) {
+                const int nt = (int) (n - i0 < 8 ? n - i0 : 8);
+                const float * xs[8];
+                float * os[8];
+                for (int t = 0; t < nt; ++t) {
+                    const int64_t i = i0 + t;
+                    const int64_t i1 = i % x->ne[1], i2 = (i / x->ne[1]) % x->ne[2], i3 = i / (x->ne[1]*x->ne[2]);
+                    xs[t] = rot + i*K;
+                    os[t] = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3]) + g*AI4_TR;
+                }
+                ai4_avx2_slab(w, p.data, g - p.origin, nt, xs, os);
             }
-            ai4_avx2_slab(w, (const char *) w->data, g, nt, xs, os);
         }
     }
     return true;
@@ -165,6 +171,8 @@ bool ggml_cpu_ai4_avx2_mul_mat_id(const ggml_compute_params * params, ggml_tenso
         }
     }
     const float * rot = ai4_avx2_rotate_all(params, dst);
+    ggml_numa_tp_slab_part parts[GGML_NUMA_MAX_NODES];
+    const int n_parts = ggml_numa_tp_slab_parts(params, w, ng, parts);
     for (int64_t e = 0; e < n_exp; ++e) {
         bool used = false;
         for (int64_t t = 0; t < n_tok && !used; ++t) {
@@ -175,26 +183,29 @@ bool ggml_cpu_ai4_avx2_mul_mat_id(const ggml_compute_params * params, ggml_tenso
         if (!used) {
             continue;
         }
-        const char * we = (const char *) w->data + e*w->nb[2];
-        for (int64_t g = params->ith; g < ng; g += params->nth) {
-            const float * xs[8];
-            float * os[8];
-            int nt = 0;
-            for (int64_t t = 0; t < n_tok; ++t) {
-                for (int64_t s = 0; s < n_ids; ++s) {
-                    if (id_of(s, t) != e) {
-                        continue;
-                    }
-                    xs[nt] = rot + ((s % x->ne[1]) + t*x->ne[1])*K;
-                    os[nt] = (float *) ((char *) dst->data + s*dst->nb[1] + t*dst->nb[2]) + g*AI4_TR;
-                    if (++nt == 8) {
-                        ai4_avx2_slab(w, we, g, nt, xs, os);
-                        nt = 0;
+        for (int ip = 0; ip < n_parts; ++ip) {
+            const ggml_numa_tp_slab_part & p = parts[ip];
+            const char * we = p.data + e*p.nb2;
+            for (int64_t g = p.begin; g < p.end; g += p.step) {
+                const float * xs[8];
+                float * os[8];
+                int nt = 0;
+                for (int64_t t = 0; t < n_tok; ++t) {
+                    for (int64_t s = 0; s < n_ids; ++s) {
+                        if (id_of(s, t) != e) {
+                            continue;
+                        }
+                        xs[nt] = rot + ((s % x->ne[1]) + t*x->ne[1])*K;
+                        os[nt] = (float *) ((char *) dst->data + s*dst->nb[1] + t*dst->nb[2]) + g*AI4_TR;
+                        if (++nt == 8) {
+                            ai4_avx2_slab(w, we, g - p.origin, nt, xs, os);
+                            nt = 0;
+                        }
                     }
                 }
-            }
-            if (nt > 0) {
-                ai4_avx2_slab(w, we, g, nt, xs, os);
+                if (nt > 0) {
+                    ai4_avx2_slab(w, we, g - p.origin, nt, xs, os);
+                }
             }
         }
     }

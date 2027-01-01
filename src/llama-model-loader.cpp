@@ -11,6 +11,7 @@
 #include "llama-moe-nvme.h"
 #include "llama-moe-ram-tier.h"
 #include "llama-load-parallel.h"
+#include "llama-numa-tp.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -3308,7 +3309,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 auto * reg = ggml_backend_dev_backend_reg(dev);
                 auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
                 if (is_numa_fn) {
-                    is_numa = is_numa_fn();
+                    // fork: with --numa tp the mapping is only the source of the shard copies, so prefetch it as usual
+                    is_numa = is_numa_fn() && llama_numa_tp() == nullptr;
                 }
             }
 

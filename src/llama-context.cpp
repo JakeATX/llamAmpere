@@ -23803,6 +23803,8 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     GGML_ASSERT(model->hparams.n_ctx_train % n_batch == 0);
     GGML_ASSERT(n_batch % n_ubatch == 0);
 
+    model->release_numa_tp_shards(); // training updates the weights in place
+
     if (cparams.flash_attn) {
         LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
         cparams.flash_attn = false;
