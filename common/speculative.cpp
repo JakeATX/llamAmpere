@@ -6652,7 +6652,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             users_round.begin(dparams, users_cap, rc.on, adaptive ? 0 : params.n_min);
             for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
                 if (dparams[s].drafting) {
-                    users_held[s] = adaptive && users_round.holds(adaptive_ctrl[s].n_cur);
+                    // where the controller may go below the cap it keeps learning, or a user with poor drafts would stay at the cap
+                    users_held[s] = adaptive && this->params.n_min_adaptive >= users_cap && users_round.holds(adaptive_ctrl[s].n_cur);
                 }
             }
             n_users_capped += users_round.cap > 0;
