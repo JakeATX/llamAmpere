@@ -1927,6 +1927,18 @@ static std::vector<size_t> common_fit_detect_targets(const common_params & param
             }
         }
     }
+    // LLAMA_FIT_USERS_ROOM_MIB (128, 0 = off): several users without -c on a card above 16 GB. The graphs kept for their check passes grow
+    // by about 400 MiB under load, more than with one user; the context gives way, so that 500 MiB stay free with every chat full.
+    const std::string room_env = common_get_env("LLAMA_FIT_USERS_ROOM_MIB");
+    const int room = room_env.empty() ? (ggml_defaults_legacy() ? 0 : 128) : std::atoi(room_env.c_str());
+    if (room > 0 && n_seq_max > 1 && params.n_ctx == 0 && params.fit_params && !params.fit_params_target_explicit &&
+            common_min_gpu_total(params) > (size_t(16) << 30)) {
+        for (size_t & target : targets) {
+            if (target == (size_t(1024) << 20)) { // a larger reserve already covers it
+                target += size_t(room) << 20;
+            }
+        }
+    }
     return targets;
 }
 
