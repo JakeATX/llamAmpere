@@ -5,12 +5,13 @@
 // and LDG issue count by 4*R*x while keeping exact FP32 activation arithmetic and extending fused
 // Q8_0 GDN gates from T <= 8 up to T <= 32 (covering 4-user speculative verify batches).
 //
-// Switch: GGML_CUDA_GDNG_FAST=0|1|2|3|4|5 (default 0 = off, the legacy gate kernel; 1 = auto-tuned; 2..5 force a variant).
+// Switch: GGML_CUDA_GDNG_FAST=0|1|2|3|4|5 (default 1 = auto-tuned; 0 = the legacy gate kernel, also with LLAMA_DEFAULTS=legacy; 2..5 force a variant).
 // The kernel reads plain Q8_0 gate weights, so it needs the Q8P repack to leave the GDN gates alone: GGML_CUDA_GDNG_FAST on
 // therefore also turns that exclusion on (see ggml_cuda_q8p_gdng_keep_plain in q8p.cu).
 
 #include "gdn-gates-fast.cuh"
 #include "q8a16.cuh"
+#include "ggml-defaults.h"
 
 #include <atomic>
 #include <climits>
@@ -27,7 +28,7 @@ static std::atomic<int64_t> g_gdng_fast_launches{0};
 static int gdng_fast_parse_env() {
     const char * e = std::getenv("GGML_CUDA_GDNG_FAST");
     if (e == nullptr || e[0] == '\0') {
-        return 0; // opt-in: unset keeps the legacy gate kernel exactly
+        return ggml_defaults_legacy() ? 0 : 1; // FP32 activations at every batch size, same speed as the legacy path
     }
     if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 ||
             std::strcmp(e, "false") == 0 || std::strcmp(e, "no") == 0) {
