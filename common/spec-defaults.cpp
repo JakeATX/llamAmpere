@@ -175,7 +175,8 @@ const common_speculative_family_default * common_speculative_apply_family_defaul
         spec.draft.p_min = row->p_min;
     }
     if (!(spec.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_VOCAB_MAP)) {
-        spec.draft.vocab_map = row->vocab_map;
+        // the structural base: the base drafter looks for a draft word list ("auto"); without a list the full head stays
+        spec.draft.vocab_map = row == &common_speculative_base_default && common_arch_base_enabled(arch) ? "auto" : row->vocab_map;
     }
 
     return row;

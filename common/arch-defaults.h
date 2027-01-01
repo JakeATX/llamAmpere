@@ -62,6 +62,8 @@ struct common_arch_base_entry {
 std::vector<common_arch_base_entry> common_arch_base_decide(const common_params & params, bool all_ampere, bool all_sm86);
 // sets what common_arch_base_decide() leaves unblocked and the environment does not hold yet (tests: the GPU class is given)
 void common_arch_base_apply(const common_params & params, bool all_ampere, bool all_sm86);
+// test hook: replaces llama_draft_list_known() for the entries that need a draft word list (nullptr = the library's)
+void common_arch_test_set_draft_list(bool (*known)(const struct gguf_context *, const char *, bool));
 
 // the row's presets below the 16 GB class are taken without --preset (row field "small_card_auto": measured preset data)
 bool common_arch_small_card_auto(const std::string & arch);

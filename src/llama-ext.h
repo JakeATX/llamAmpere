@@ -259,6 +259,12 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
 // FNV-1a 64 over every token string and BPE merge, see src/llama-mtp-vocab-builtin.h.
 LLAMA_API uint64_t llama_model_tokenizer_fingerprint(const struct llama_model * model);
 
+// true when an MTP draft context given `vocab_map` would find a draft-only word list, judged from the model file's
+// metadata alone (before any load): a map file, or an "auto" form with a built-in list for this tokenizer.
+// by_tokenizer: count the list a model without one of its own takes from its tokenizer (LLAMA_DRAFT_LIST_TOKENIZER=1)
+struct gguf_context;
+LLAMA_API bool llama_draft_list_known(const struct gguf_context * meta, const char * vocab_map, bool by_tokenizer);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 
