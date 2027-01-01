@@ -14,18 +14,22 @@ struct sim_result {
 };
 
 // one server loop: n_prompt prompt steps to read, writers reply_len steps long each (a mixed step advances them too)
-static sim_result sim(common_reply_share r, int n_prompt, int64_t prompt_us, int64_t reply_us, int writers, int reply_len) {
+// switch_us: what the first reply-only step after a prompt step costs on top
+static sim_result sim(common_reply_share r, int n_prompt, int64_t prompt_us, int64_t reply_us, int writers, int reply_len, int64_t switch_us = 0) {
     sim_result res;
     int left = writers > 0 ? reply_len : 0;
+    bool after_prompt = false;
     while (res.prompt_steps < n_prompt) {
         const bool hold = r.hold() && left > 0; // no writer left: the prompt goes on
         if (hold) {
-            r.reply_step(reply_us);
+            r.reply_step(reply_us + (after_prompt ? switch_us : 0));
+            after_prompt = false;
             res.reply_only++;
             res.reply_only_us += reply_us;
             res.total_us      += reply_us;
         } else {
             r.prompt_step(prompt_us);
+            after_prompt = true;
             res.prompt_steps++;
             res.total_us += prompt_us;
         }
@@ -50,8 +54,13 @@ int main() {
     {
         const auto res = sim(common_reply_share::make("25", nullptr), 10, 4000000, 100000, 1, 1000000);
         assert(res.prompt_steps == 10);
-        assert(res.reply_only == 9*14); // none after the last one: the simulation ends there
+        assert(res.reply_only == 9*15); // the first of each 15 does not count; none after the last one: the simulation ends there
         assert(res.reply_only_us >= 9*4000000/3);
+    }
+    // the first reply-only step is slow because the expert cache is filled again: the replies get the same steps
+    {
+        const auto res = sim(common_reply_share::make("25", nullptr), 10, 4000000, 100000, 1, 1000000, 1500000);
+        assert(res.reply_only == 9*15);
     }
     // several generating slots: one step serves all of them, the same rounds
     {
@@ -81,9 +90,9 @@ int main() {
         int n = 0;
         while (r.hold()) {
             r.reply_step(0);
-            assert(++n <= 100);
+            assert(++n <= 101);
         }
-        assert(n == 100);
+        assert(n == 101);
     }
 
     printf("test-reply-share: OK\n");

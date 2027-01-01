@@ -15,7 +15,8 @@ struct common_reply_share {
     int     pct       = 0;
     int64_t min_us    = 1000000;
     int64_t prompt_us = 0; // the last prompt step; 0 = nothing is owed
-    int64_t reply_us  = 0; // reply-only steps since then
+    int64_t reply_us  = 0; // reply-only steps since then, without the first one
+    bool    switched  = false; // that first one is done
 
     static common_reply_share make(const char * pct_str, const char * min_ms_str) {
         common_reply_share r;
@@ -31,7 +32,7 @@ struct common_reply_share {
     // is the next step reply-only?
     bool hold() const { return prompt_us > 0 && reply_us * (100 - pct) < prompt_us * pct; }
 
-    void reset() { prompt_us = 0; reply_us = 0; }
+    void reset() { prompt_us = 0; reply_us = 0; switched = false; }
 
     // a step that read prompt (with or without reply rows) took us
     void prompt_step(int64_t us) {
@@ -41,6 +42,13 @@ struct common_reply_share {
         }
     }
 
-    // a reply-only step took us; at least 1 so that the hold always ends
-    void reply_step(int64_t us) { reply_us += std::max<int64_t>(1, us); }
+    // a reply-only step took us; at least 1 so that the hold always ends. The first one after a prompt step also pays for
+    // the switch (an expert cache that was lent to the prompt is filled again), so it does not count.
+    void reply_step(int64_t us) {
+        if (!switched) {
+            switched = true;
+            return;
+        }
+        reply_us += std::max<int64_t>(1, us);
+    }
 };

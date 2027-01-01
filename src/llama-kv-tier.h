@@ -1867,7 +1867,8 @@ static inline void llama_kv_tier_finalize_peak_admission(
 
 // LLAMA_KV_TIER_EMERGENCY_CUTOVER (default 1): with the late cutover, another program may take the memory the move was
 // planned with. Stage 1 then still leaves, but only when a growth it needs does not fit: a shortage alone costs this cache
-// nothing, and after a move every reply is slower.
+// nothing, and after a move every reply is slower. Not covered: a compute buffer that cannot grow while the cache needs
+// no new pages.
 static inline bool llama_kv_tier_emergency_should_cutover(bool enabled, bool late_cutover, uint32_t stage, bool growth_fails) {
     return enabled && late_cutover && stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && growth_fails;
 }

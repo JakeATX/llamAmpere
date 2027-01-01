@@ -13867,6 +13867,9 @@ private:
         }
 
         if (reply_timed) {
+            if (reply_round_read && chunkstall_round_ok) {
+                llama_synchronize(ctx_tgt); // a prompt batch without an output row may still run on the card
+            }
             const int64_t us = ggml_time_us() - reply_t0 - chunkstall_round_wait_us; // a heat gate wait is no work
             if (!chunkstall_round_ok) {
                 reply_share.reset();
