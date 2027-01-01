@@ -1536,16 +1536,27 @@ static void test_cuda_emergency_move(const cuda_tier_procs & p) {
                 const bool    inside  = k == CEILING_INSIDE;
                 const bool    compute = k == COMPUTE || k == COMPUTE_UNFIT || tight;
                 const int64_t ceiling = k == CEILING ? 700 * rc : inside ? 1000 * rc : k == COMPUTE_UNFIT ? 1024 : 0;
-                rt.set_test_overrides(ceiling, inside ? 960 * rc : 4096, /*host_avail=*/int64_t(48) << 30,
-                        /*ceiling_explicit=*/true,
-                        /*free_vram=*/tight  ? reserve + (int64_t(200) << 20)
-                                    : inside ? reserve + (int64_t(18) << 20)
-                                    : compute ? int64_t(16) << 30 : 0);
+                const auto set_free = [&](int64_t free_vram) {
+                    rt.set_test_overrides(ceiling, inside ? 960 * rc : 4096, /*host_avail=*/int64_t(48) << 30,
+                            /*ceiling_explicit=*/true, free_vram);
+                };
                 rt.set_test_late_cutover(k == LATE_OFF || tight || inside ? 0 : 1);
                 const auto eval = [&](uint32_t g) {
                     return rt.evaluate(int64_t(n_records) * rc, int64_t(g) * rc, used, g, 1, 4096, 0, 0, nullptr);
                 };
                 llama_kv_tier_stats st{};
+                if (tight || inside) {
+                    // The trigger is scaled to the lowest free memory seen before the cache first grows (what is loaded after
+                    // it: kv_tier_reconcile_post_load_baseline). Grow once with plenty free, so that the low value below is
+                    // a loss of memory and not this card's normal state.
+                    set_free(int64_t(16) << 30);
+                    CHECK(eval(used + 1));
+                    CHECK(p.get_stats(m.buf, &st));
+                    CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+                }
+                set_free(tight  ? reserve + (int64_t(200) << 20)
+                       : inside ? reserve + (int64_t(18) << 20)
+                       : compute ? int64_t(16) << 30 : 0);
                 // a shortage alone moves nothing (src: `dec.budget_infeasible && growth_fails`)
                 if (k == COMPUTE_STAGE2) {
                     // the planned move starts and is left in Stage 2
