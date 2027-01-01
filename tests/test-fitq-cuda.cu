@@ -1,6 +1,6 @@
 // FITQ products of the CUDA backend against a separate CPU implementation of the format, all codes.
-// Standalone: nvcc -O3 -use_fast_math -std=c++17 -arch=sm_86 -I ggml/src/ggml-cuda tests/test-fitq-cuda.cu ggml-fitq.o -o test-fitq-cuda
-//   test-fitq-cuda                 all checks (exit code 1 on a failure)
+// Built with the CUDA tests (target test-fitq-cuda), or alone: nvcc -O3 -use_fast_math -std=c++17 -arch=sm_86 -I ggml/src/ggml-cuda tests/test-fitq-cuda.cu ggml-fitq.o -o test-fitq-cuda
+//   test-fitq-cuda                 all checks (exit code 1 on a failure, 77 without a CUDA device)
 //   test-fitq-cuda --plant         flips one stream bit on the card only: must report failures
 //   test-fitq-cuda --vec FILE      published 256x512 end-to-end vectors, written by tests/fitq-vectors.py
 //   test-fitq-cuda --time [N K]    speed of every code and number of tokens
@@ -388,6 +388,58 @@ static void check_mul(const std::vector<int> & codes, const int N, const int K, 
     if (di) cudaFree(di);
 }
 
+// A NaN or Inf input has to make its token NaN, as on the CPU, and leave the others as they are, to the bit. Zeros give zeros.
+static void check_special(const int code, const int rot_in, const int a8) {
+    const int N = 144, K = 512, M = 12, n_nan = 3, n_inf = 5, n_zero = 7;
+    blob b = make_blob({code}, N, K, rot_in, 16, a8, false);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x(size_t(M)*K), y[2];
+    for (float & v : x) v = nd(rng);
+    for (const int bad : {0, 1}) {
+        if (bad) {
+            x[size_t(n_nan)*K + 77]  = NAN;
+            x[size_t(n_inf)*K + 300] = -INFINITY;
+            std::fill_n(x.begin() + size_t(n_zero)*K, K, 0.0f);
+        }
+        y[bad].assign(size_t(M)*N, -1.0f);
+        float * dx = to_dev(x), * dy = to_dev(y[bad]);
+        fitq_op o = {};
+        o.data = b.dev; o.N = N; o.K = K; o.n_exp = 1; o.rot_in = rot_in; o.rot_out = 16; o.a8_block = a8;
+        o.a16 = rot_in == 1 || code == FITQ_BYTES;
+        o.codes = b.codes; o.x = dx; o.x_tok = K; o.y = dy; o.n_tok = M; o.n_used = 1;
+        uint8_t * scratch;
+        CK(cudaMalloc(&scratch, fitq_scratch(o, n_sm)));
+        fitq_mul(o, scratch, n_sm, 0);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(y[bad].data(), dy, y[bad].size()*sizeof(float), cudaMemcpyDeviceToHost));
+        cudaFree(dx); cudaFree(dy); cudaFree(scratch);
+    }
+    int64_t wrong[4] = {};
+    for (int m = 0; m < M; ++m) for (int r = 0; r < N; ++r) {
+        const float v = y[1][size_t(m)*N + r], was = y[0][size_t(m)*N + r];
+        if      (m == n_nan)  wrong[0] += !std::isnan(v);
+        else if (m == n_inf)  wrong[1] += !std::isnan(v);
+        else if (m == n_zero) wrong[2] += v != 0.0f;
+        else                  wrong[3] += !(v == was);
+    }
+    char what[256];
+    snprintf(what, sizeof(what), "special values, %s rot %d a8 %d: %d of %d outputs not NaN after a NaN, %d after an Inf, %d not 0 after zeros, %d of other tokens changed",
+             code == FITQ_BYTES ? "bytes" : REF[code].name, rot_in, a8, int(wrong[0]), N, int(wrong[1]), int(wrong[2]), int(wrong[3]));
+    verdict(!wrong[0] && !wrong[1] && !wrong[2] && !wrong[3], what);
+    cudaFree(b.dev);
+}
+
+// scratch of a product with many rows and tokens: an output head must not take hundreds of MiB
+static void check_scratch() {
+    fitq_op o = {};
+    o.K = 2048; o.n_exp = 1; o.rot_in = o.rot_out = o.a8_block = 128; o.n_used = 1; o.n_tok = 1024; o.x_tok = o.K;
+    o.N = 151936;
+    const size_t head = fitq_scratch(o, n_sm);
+    verdict(head < size_t(80) << 20, "scratch of 151936 rows, 1024 tokens: " + std::to_string(head >> 20) + " MiB");
+    o.N = 16384;
+    verdict(fitq_pass_tokens(o) == 1024, "16384 rows no longer take 1024 tokens in one pass");
+}
+
 static void check_rows() {
     for (int code = 0; code <= FITQ_FQ6 + 1; ++code) {
         const bool by = code > FITQ_FQ6;
@@ -548,6 +600,11 @@ static void time_all(const int N, const int K) {
 }
 
 int main(int argc, char ** argv) {
+    int n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+        printf("no CUDA device: skipped\n");
+        return 77;
+    }
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
     n_sm = prop.multiProcessorCount;
@@ -602,7 +659,16 @@ int main(int argc, char ** argv) {
             check_mul({8, 9}, 144, 512, 1, 1, 128, M, 1, shared, {}, false);
         }
     }
-    if (!plant) check_rows();
+    if (!plant) {
+        check_mul({FITQ_FQ3}, 32768, 64, 64, 128, 128, 520, 0, true, {}, false); // passes of 512 tokens
+        check_scratch();
+        for (const int c : {int(FITQ_FQ3), int(FITQ_FQ0P5), int(FITQ_BYTES)}) {
+            for (const int a8 : {0, 16, 64, 128, 256}) check_special(c, 128, a8);
+            check_special(c, 1, 128);
+            check_special(c, 256, 128);
+        }
+        check_rows();
+    }
     printf("%" PRId64 " inputs on a tie, %" PRId64 " rounded the other way\n", all_ties, all_flips);
     printf("%d ok, %d failed, largest relative error of a passing or failing product %.3g\n", n_ok, n_fail, worst_err);
     return n_fail != 0;
