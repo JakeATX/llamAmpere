@@ -335,7 +335,7 @@ static void test_parity(const char * filter) {
         { GGML_TYPE_AIT3_U2,      false, false }, { GGML_TYPE_AIT4_U2,     false, false }, { GGML_TYPE_AIT4_U2_512,  false, false },
         { GGML_TYPE_AIT5V_U2_512, false, false }, { GGML_TYPE_AIT4V_U2_512, false, false }, { GGML_TYPE_AIT2V,       false, false },
         { GGML_TYPE_AIT25V2,      false, false }, { GGML_TYPE_AIT3V2,      false, false }, { GGML_TYPE_AIT35V2,      false, false },
-        { GGML_TYPE_AIT1V,        false, false }, { GGML_TYPE_AIT175V,     false, false }, { GGML_TYPE_AIT25V,       false, false },
+        { GGML_TYPE_AIT1V_T2B,    false, false }, { GGML_TYPE_AIT175V,     false, false }, { GGML_TYPE_AIT25V,       false, false },
         { GGML_TYPE_AIT3V,        false, false }, { GGML_TYPE_AIT35V,      false, false },
         { GGML_TYPE_AIT2_U2_512,  false, false }, { GGML_TYPE_AIT3_U2_512, false, false },
     };
