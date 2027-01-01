@@ -59,9 +59,53 @@ static bool is_indexer_name(const std::string & name) {
            name.find("indexer.") != std::string::npos;
 }
 
+static bool is_hyper_connection_name(const std::string & name) {
+    return name.rfind("hc_", 0) == 0 ||
+           name.find(".hc_") != std::string::npos ||
+           name.find("_hc_") != std::string::npos;
+}
+
+static bool is_non_weight_shape_tensor(const AmpAllocTensorInfo & ti) {
+    const bool is_1d = (ti.ne[1] <= 1 && ti.ne[2] <= 1 && ti.ne[3] <= 1);
+    const int64_t D3 = std::max<int64_t>(1, ti.ne[3]);
+    return is_1d || D3 > 1 || has_suffix(ti.name, ".bias") || has_suffix(ti.name, ".scale") ||
+           ti.name.find("conv1d") != std::string::npos || ti.name.find("_norm") != std::string::npos ||
+           ti.name.find(".norm") != std::string::npos || ti.name.find("hnorm") != std::string::npos ||
+           ti.name.find("enorm") != std::string::npos || ti.name.find("_res_query") != std::string::npos;
+}
+
+struct AutoPinStepState {
+    bool      initialized = false;
+    bool      shexp_bf16  = false;
+    bool      hc_bf16     = false;
+    bool      head_ai8h   = false;
+    ggml_type attn_req    = GGML_TYPE_COUNT;
+    bool      dense_kv_only = false;
+    // Which pins came from AUTO policy (eligible for graceful backoff) vs explicit AMP_PIN_ON (never demoted).
+    bool      shexp_auto  = false;
+    bool      hc_auto     = false;
+    bool      head_auto   = false;
+    bool      attn_auto   = false;
+    // Classes that actually pinned at least one tensor in the most recent pass (P2-d: skip empty demotions).
+    bool      had_shexp   = false;
+    bool      had_hc      = false;
+    bool      had_head    = false;
+    bool      had_attn    = false;
+    AmpBottleneckTier tier = AMP_BOTTLENECK_TIER_NONE;
+
+    bool has_auto_demotable(bool always_on_ai8h) const {
+        return (attn_auto && had_attn && attn_req == GGML_TYPE_BF16) ||
+               (attn_auto && had_attn && attn_req == GGML_TYPE_AI8H && !always_on_ai8h) ||
+               (hc_auto && had_hc && hc_bf16) ||
+               (head_auto && had_head && head_ai8h) ||
+               (shexp_auto && had_shexp && shexp_bf16) ||
+               (attn_auto && had_attn && attn_req != GGML_TYPE_COUNT);
+    }
+};
+
 static bool is_hc_or_shexp_tensor(const AmpAllocTensorInfo & ti) {
     return (ti.role_flags & AMP_ROLE_SHARED_EXP) != 0u ||
-           ti.name.find("hc_") != std::string::npos;
+           is_hyper_connection_name(ti.name);
 }
 
 static bool is_u2_640_type(ggml_type t) {
@@ -392,6 +436,22 @@ double amp_format_eff_bpw(ggml_type type) {
     }
 }
 
+AmpBottleneckTier amp_resolve_bottleneck_tier(uint64_t vram_target_mib, double est_bpw) {
+    if (vram_target_mib > 0) {
+        if (vram_target_mib >= 30000u) return AMP_BOTTLENECK_TIER_32G;
+        if (vram_target_mib >= 16000u) return AMP_BOTTLENECK_TIER_16_24G;
+        if (vram_target_mib >= 12000u) return AMP_BOTTLENECK_TIER_12G;
+        if (vram_target_mib >= 10000u) return AMP_BOTTLENECK_TIER_10G;
+        return AMP_BOTTLENECK_TIER_NONE;
+    }
+    if (!std::isfinite(est_bpw)) return AMP_BOTTLENECK_TIER_NONE;
+    if (est_bpw >= 5.5 - 1e-9) return AMP_BOTTLENECK_TIER_32G;
+    if (est_bpw >= 4.2 - 1e-9) return AMP_BOTTLENECK_TIER_16_24G;
+    if (est_bpw >= 3.5 - 1e-9) return AMP_BOTTLENECK_TIER_12G;
+    if (est_bpw >= 2.5 - 1e-9) return AMP_BOTTLENECK_TIER_10G;
+    return AMP_BOTTLENECK_TIER_NONE;
+}
+
 bool amp_unobserved_encodable_name(const std::string & name) {
     // Never encode lookup tables, norms (incl. nextn.hnorm/enorm), residual queries, convs, biases, or scales.
     if (name.find("embed") != std::string::npos || name.find("embd") != std::string::npos ||
@@ -606,12 +666,15 @@ uint64_t amp_compute_vram_weight_budget(
     return usable_bytes - kv_bytes - compute_margin;
 }
 
-AmpAllocResult amp_allocate_mixed_precision(
+static AmpAllocResult amp_allocate_mixed_precision_once(
         const std::vector<AmpAllocTensorInfo> & tensors_in,
         const AmpTopology * topology_opt,
         const std::vector<AmpProbeRecord> * probes_opt,
         const AmpAllocOptions & opts,
-        const AmpYaqaReader * yaqa_opt) {
+        const AmpYaqaReader * yaqa_opt,
+        AutoPinStepState * pin_state_io,
+        bool * budget_infeasible_out) {
+    if (budget_infeasible_out) *budget_infeasible_out = false;
     AmpAllocResult res;
     if (tensors_in.empty()) {
         res.error_msg = "empty tensor list";
@@ -744,10 +807,221 @@ AmpAllocResult amp_allocate_mixed_precision(
     // Protect full blk.0 .. min(7, n_layers_trunk - 1) (not n_layers/8).
     const int32_t early_layer_cap = (n_layers_trunk > 0) ? (int32_t) std::min<uint32_t>(8u, n_layers_trunk) : 0;
 
+    // Validate explicit per-tensor overrides (--tensor-type <name>=<type>) upfront so unknown names fail closed.
+    for (const auto & ov : opts.tensor_type_overrides) {
+        if (!name_to_idx.count(ov.first)) {
+            res.error_msg = "--tensor-type specifies unknown tensor '" + ov.first + "'";
+            return res;
+        }
+    }
+    // Reject contradictory explicit flag combinations (P2-11).
+    if (opts.keep_hc_shexp_q8 &&
+        (opts.pin_shexp_bf16 == AMP_PIN_ON || opts.pin_hc_bf16 == AMP_PIN_ON)) {
+        res.error_msg = "contradictory flags: --keep-hc-shexp-q8 cannot be combined with explicit --pin-shexp-bf16 or --pin-hc-bf16";
+        return res;
+    }
+
+    // Pre-scan full-model architecture traits (INCLUDING externally planned experts & overridden trunk tensors!)
+    // so tier inference, head_share, and attn_share always use the true full-trunk denominator (P1-1)
+    // and account for unobserved MTP bytes (P2-6).
+    bool pre_has_moe_trunk = false;
+    double pre_total_trunk_params = 0.0;
+    double pre_attn_params = 0.0;
+    double pre_head_params = 0.0;
+    uint64_t pre_non_trunk_fixed_bytes = 0;
+    const bool pre_keep_indexers = opts.keep_indexers_bf16 || opts.protect_agentic;
+    const bool pre_keep_hc_q8    = opts.keep_hc_shexp_q8   || opts.protect_agentic;
+    for (const auto & ti : tensors) {
+        const int64_t K  = ti.ne[0];
+        const int64_t M  = std::max<int64_t>(1, ti.ne[1]);
+        const int64_t E  = std::max<int64_t>(1, ti.ne[2]);
+        const int64_t D3 = std::max<int64_t>(1, ti.ne[3]);
+        if (K <= 0 || M <= 0 || E <= 0 || D3 <= 0 || E > INT64_MAX / D3) continue;
+        const bool is_routed = ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && E > 1);
+        if (is_routed) pre_has_moe_trunk = true;
+
+        const bool is_non_w = is_non_weight_shape_tensor(ti);
+        const bool is_embed = ((ti.role_flags & AMP_ROLE_EMBED) != 0u) || amp_is_host_table(ti.name, true);
+        if (is_non_w || is_embed || !ti.is_linear) {
+            ggml_type pt = ti.src_type;
+            auto pre_ov = opts.tensor_type_overrides.find(ti.name);
+            if (pre_ov != opts.tensor_type_overrides.end()) {
+                pt = pre_ov->second;
+            } else if (is_embed && !(opts.embd_bf16 && ti.name == "token_embd.weight")) {
+                if (opts.embd_q6k && (K % 256) == 0 && amp_format_eff_bpw(ti.src_type) > 6.5625) pt = GGML_TYPE_Q6_K;
+                else if (opts.embd_q8 && (K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) pt = GGML_TYPE_Q8_0;
+            }
+            const bool host = amp_is_host_table(ti.name, opts.host_embd);
+            if (!host || opts.target_total_bytes > 0u) {
+                const uint64_t nb = (D3 > 1 && pt == ti.src_type && ti.src_nbytes > 0u)
+                    ? ti.src_nbytes : (uint64_t) amp_exact_tensor_nbytes(pt, K, M, E * D3);
+                uint64_t al = 0, next = 0;
+                if (nb > 0u && checked_align32_u64(nb, al) && checked_add_u64(pre_non_trunk_fixed_bytes, al, next)) {
+                    pre_non_trunk_fixed_bytes = next;
+                }
+            }
+            continue;
+        }
+        // Unobserved / MTP tensors: count planned bytes in pre_non_trunk_fixed_bytes, not trunk params (P2-6).
+        if (!ti.observed || (ti.role_flags & AMP_ROLE_MTP) != 0u) {
+            ggml_type ut = ti.src_type;
+            if ((opts.always_on_ai8h || opts.quant_unobserved) && !ti.observed && !(ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
+                const bool is_unobs_ffn = (E > 1 && ti.name.find("_exps") != std::string::npos) || is_bulk_dense_ffn_name(ti.name);
+                if (pre_keep_indexers && is_indexer_name(ti.name)) {
+                    ut = ti.src_type;
+                } else if (is_unobs_ffn && amp_format_eff_bpw(ti.src_type) > 6.625 && (K % 128) == 0 && (M % 16) == 0) {
+                    ut = GGML_TYPE_AI65NL;
+                } else if (pre_keep_hc_q8 && is_hc_or_shexp_tensor(ti) && (K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) {
+                    ut = GGML_TYPE_Q8_0;
+                } else if (opts.always_on_ai8h && amp_format_eff_bpw(ti.src_type) > 8.25 && (K % 128) == 0 && (M % 16) == 0) {
+                    ut = GGML_TYPE_AI8H;
+                } else if ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) {
+                    ut = GGML_TYPE_Q8_0;
+                }
+            }
+            const uint64_t unb = (uint64_t) amp_exact_tensor_nbytes(ut, K, M, E);
+            uint64_t al = 0, next = 0;
+            if (unb > 0u && checked_align32_u64(unb, al) && checked_add_u64(pre_non_trunk_fixed_bytes, al, next)) {
+                pre_non_trunk_fixed_bytes = next;
+            }
+            continue;
+        }
+        // Observed non-MTP linear trunk weight (including externally planned experts & overridden trunk tensors).
+        const double pcnt = (double) K * (double) M * (double) E;
+        pre_total_trunk_params += pcnt;
+        if ((ti.role_flags & AMP_ROLE_OUTPUT) != 0u) {
+            pre_head_params += pcnt;
+        } else if (!is_routed && !(ti.role_flags & AMP_ROLE_STRUCTURAL) &&
+                   (ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SSM_GDN)) != 0u) {
+            pre_attn_params += pcnt;
+        }
+    }
+
+    const uint64_t hdr_pre = std::max<uint64_t>(16ULL * 1024ULL * 1024ULL, opts.header_reserve_bytes);
+    double pre_est_bpw = opts.target_bpw;
+    if (opts.vram_target_mib == 0u && opts.target_total_bytes > 0u && pre_total_trunk_params > 0.0) {
+        uint64_t req_pre = 0;
+        if (checked_add_u64(pre_non_trunk_fixed_bytes, hdr_pre, req_pre) && opts.target_total_bytes > req_pre) {
+            pre_est_bpw = 8.0 * (double) (opts.target_total_bytes - req_pre) / pre_total_trunk_params;
+        } else {
+            pre_est_bpw = 0.0;
+        }
+    }
+
+    const bool any_pin_active = opts.pin_bottlenecks ||
+        opts.pin_shexp_bf16 == AMP_PIN_ON || opts.pin_hc_bf16 == AMP_PIN_ON ||
+        opts.pin_head_ai8h == AMP_PIN_ON  || opts.pin_attn_tier == AMP_PIN_ON;
+
+    AutoPinStepState local_pin;
+    AutoPinStepState & pin = pin_state_io ? *pin_state_io : local_pin;
+    if (!pin.initialized) {
+        pin.tier = any_pin_active
+            ? amp_resolve_bottleneck_tier(opts.vram_target_mib, pre_est_bpw)
+            : AMP_BOTTLENECK_TIER_NONE;
+        pin.shexp_auto = opts.pin_bottlenecks && opts.pin_shexp_bf16 == AMP_PIN_AUTO &&
+                         pin.tier >= AMP_BOTTLENECK_TIER_10G && !opts.keep_hc_shexp_q8;
+        pin.shexp_bf16 = (opts.pin_shexp_bf16 == AMP_PIN_ON) || pin.shexp_auto;
+
+        pin.hc_auto    = opts.pin_bottlenecks && opts.pin_hc_bf16 == AMP_PIN_AUTO &&
+                         pin.tier >= AMP_BOTTLENECK_TIER_12G && !opts.keep_hc_shexp_q8;
+        pin.hc_bf16    = (opts.pin_hc_bf16 == AMP_PIN_ON) || pin.hc_auto;
+
+        pin.head_auto  = opts.pin_bottlenecks && opts.pin_head_ai8h == AMP_PIN_AUTO &&
+                         pin.tier >= AMP_BOTTLENECK_TIER_12G;
+        pin.head_ai8h  = (opts.pin_head_ai8h == AMP_PIN_ON) || pin.head_auto;
+
+        pin.attn_auto  = opts.pin_bottlenecks && opts.pin_attn_tier == AMP_PIN_AUTO &&
+                         pin.tier >= AMP_BOTTLENECK_TIER_10G;
+        const bool do_attn = (opts.pin_attn_tier == AMP_PIN_ON) || pin.attn_auto;
+        if (do_attn) {
+            if (pin.tier >= AMP_BOTTLENECK_TIER_32G)         pin.attn_req = GGML_TYPE_BF16;
+            else if (pin.tier == AMP_BOTTLENECK_TIER_16_24G) pin.attn_req = GGML_TYPE_AI8H;
+            else                                             pin.attn_req = GGML_TYPE_AI65NL;
+            // P1-4: never downgrade attention below AI8H when --always-on-ai8h is also active.
+            if (opts.always_on_ai8h && pin.attn_req == GGML_TYPE_AI65NL) {
+                pin.attn_req = GGML_TYPE_AI8H;
+            }
+        }
+        // P1-2 / P1-A: All-tier dense large-attention FFN-protection ladder (AUTO only).
+        // Prevents attention pins from starving FFN on large-attention dense models across 10G, 12G, 16-24G, and 32G.
+        if (do_attn && opts.pin_attn_tier != AMP_PIN_ON && !pre_has_moe_trunk &&
+            pre_total_trunk_params > 0.0 && (pre_attn_params / pre_total_trunk_params) > 0.10) {
+            const double ffn_params = std::max(0.0, pre_total_trunk_params - pre_attn_params - pre_head_params);
+            double avail_trunk_b = 0.0;
+            if (opts.vram_target_mib > 0u) {
+                const uint64_t vb = amp_compute_vram_weight_budget(opts);
+                uint64_t req_pre = 0;
+                if (checked_add_u64(pre_non_trunk_fixed_bytes, hdr_pre, req_pre) && vb > req_pre) {
+                    avail_trunk_b = (double) (vb - req_pre);
+                }
+            } else if (opts.target_total_bytes > 0u) {
+                uint64_t req_pre = 0;
+                if (checked_add_u64(pre_non_trunk_fixed_bytes, hdr_pre, req_pre) && opts.target_total_bytes > req_pre) {
+                    avail_trunk_b = (double) (opts.target_total_bytes - req_pre);
+                }
+            } else {
+                avail_trunk_b = pre_total_trunk_params * std::max(0.0, opts.target_bpw) / 8.0;
+            }
+            auto ffn_left = [&](ggml_type attn_t) -> double {
+                if (ffn_params <= 0.0) return 0.0;
+                const double attn_bpw = amp_format_eff_bpw(attn_t);
+                const double head_bpw = pin.head_ai8h ? 8.25 : 6.625;
+                const double pinned_b = pre_attn_params * (attn_bpw / 8.0) + pre_head_params * (head_bpw / 8.0);
+                return 8.0 * (avail_trunk_b - pinned_b) / ffn_params;
+            };
+            if (pin.attn_req == GGML_TYPE_BF16 && ffn_left(GGML_TYPE_BF16) < 5.5) {
+                pin.attn_req = GGML_TYPE_AI8H;
+            }
+            // Note: --always-on-ai8h places observed attention on {AI65NL, AI8H}, so stepping AI8H -> AI65NL
+            // preserves the --always-on-ai8h contract while preventing dense FFN starvation at ~4.2 bpw.
+            if (pin.attn_req == GGML_TYPE_AI8H && ffn_left(GGML_TYPE_AI8H) < 3.4) {
+                pin.attn_req = GGML_TYPE_AI65NL;
+            }
+            if (ffn_left(pin.attn_req) < 3.0) {
+                pin.dense_kv_only = true;
+            }
+        }
+        pin.initialized = true;
+    }
+    pin.had_shexp = pin.had_hc = pin.had_head = pin.had_attn = false;
+    res.bottleneck_tier = pin.tier;
+
+    auto resolve_pin_high_prec = [&](ggml_type target_req, int64_t K, int64_t M, int64_t E, ggml_type src_type) -> ggml_type {
+        if (target_req == GGML_TYPE_BF16) {
+            return src_type; // Keep lossless source precision (BF16/F16/F32); never upsample narrower sources.
+        }
+        const double src_bpw = amp_format_eff_bpw(src_type);
+        if (target_req == GGML_TYPE_AI8H) {
+            if (src_type == GGML_TYPE_AI8H) return GGML_TYPE_AI8H;
+            // P2-3: never double-quantize an already-Q8_0 source to AI8H for a ~3% byte delta.
+            if (src_type == GGML_TYPE_Q8_0) return GGML_TYPE_Q8_0;
+            if (src_bpw > 8.25 + 1e-6 &&
+                amp_fmt_is_allowed(GGML_TYPE_AI8H, opts.arch, K, opts.allow_exp_formats) &&
+                amp_is_type_compatible_for_shape(GGML_TYPE_AI8H, K, M, E)) {
+                return GGML_TYPE_AI8H;
+            }
+            if (src_bpw > 8.5 + 1e-6 && (K % 32) == 0 && amp_exact_tensor_nbytes(GGML_TYPE_Q8_0, K, M, E) > 0) {
+                return GGML_TYPE_Q8_0;
+            }
+            return src_type;
+        }
+        if (target_req == GGML_TYPE_AI65NL) {
+            if (src_type == GGML_TYPE_AI65NL) return GGML_TYPE_AI65NL;
+            if (src_bpw <= 6.625 + 1e-6) return src_type; // Never upsample narrower sources.
+            ggml_type rt = amp_resolve_compatible_type(GGML_TYPE_AI65NL, K, M, E, src_type, opts.allow_exp_formats, opts.arch);
+            if (rt == GGML_TYPE_COUNT || amp_format_eff_bpw(rt) > src_bpw + 1e-6) return src_type;
+            return rt;
+        }
+        return src_type;
+    };
+
     // Partition tensors into FIXED (guardrail-locked) vs ALLOCATABLE (MCKP items).
     std::vector<bool> is_fixed(tensors.size(), false);
     uint64_t fixed_bytes = 0;
     uint64_t ext_fixed_bytes = 0; // [M5] part of fixed_bytes owned by the caller's expert plan
+    uint64_t pin_fixed_bytes_total = 0;
+    uint64_t pin_unpinned_fixed_bytes_total = 0;
+    double   pin_absorbed_alloc_params = 0.0;
     double   alloc_param_count = 0.0;
 
     auto add_fixed_aligned = [&](uint64_t raw_nb, const std::string & nm) -> bool {
@@ -769,7 +1043,6 @@ AmpAllocResult amp_allocate_mixed_precision(
         const int64_t M  = std::max<int64_t>(1, ti.ne[1]);
         const int64_t E  = std::max<int64_t>(1, ti.ne[2]);
         const int64_t D3 = std::max<int64_t>(1, ti.ne[3]);
-        const bool is_1d = (ti.ne[1] <= 1 && ti.ne[2] <= 1 && ti.ne[3] <= 1);
         if (K <= 0 || M <= 0 || E <= 0 || D3 <= 0 || E > INT64_MAX / D3) {
             res.error_msg = "tensor dimension overflow on '" + ti.name + "'";
             return res;
@@ -785,6 +1058,10 @@ AmpAllocResult amp_allocate_mixed_precision(
 
         // [M5] Caller-owned layout (per-expert hot/cold plan): fixed at the caller's exact byte count, never on the ladder.
         if (ti.external_fixed_bytes > 0u) {
+            if (opts.tensor_type_overrides.count(ti.name) != 0u) {
+                res.error_msg = "--tensor-type cannot override externally planned tensor '" + ti.name + "'";
+                return res;
+            }
             res.target_types[ti.name] = ti.src_type;
             is_fixed[i] = true;
             uint64_t nf = 0, ne_b = 0;
@@ -799,10 +1076,67 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
 
         // Guardrail 1a: truly non-linear structural shapes (1D norms, 2D norms, residual queries, biases, scales, convs, 4D) -> ALWAYS KEEP
-        const bool is_non_weight_shape = is_1d || D3 > 1 || has_suffix(ti.name, ".bias") || has_suffix(ti.name, ".scale") ||
-            ti.name.find("conv1d") != std::string::npos || ti.name.find("_norm") != std::string::npos ||
-            ti.name.find(".norm") != std::string::npos || ti.name.find("hnorm") != std::string::npos ||
-            ti.name.find("enorm") != std::string::npos || ti.name.find("_res_query") != std::string::npos;
+        const bool is_non_weight_shape = is_non_weight_shape_tensor(ti);
+
+        // Explicit per-tensor override (--tensor-type <name>=<type>): highest precedence over all auto pins & floors.
+        auto ov_it = opts.tensor_type_overrides.find(ti.name);
+        if (ov_it != opts.tensor_type_overrides.end()) {
+            const ggml_type req_dt = ov_it->second;
+            if (is_non_weight_shape && req_dt != ti.src_type) {
+                res.error_msg = "--tensor-type cannot requantize non-weight tensor '" + ti.name + "' from " +
+                                ggml_type_name(ti.src_type) + " to " + ggml_type_name(req_dt);
+                return res;
+            }
+            const bool is_embd_ov = ((ti.role_flags & AMP_ROLE_EMBED) != 0u) || amp_is_host_table(ti.name, true);
+            if (is_embd_ov) {
+                if (opts.embd_bf16 && ti.name == "token_embd.weight" && req_dt != GGML_TYPE_BF16) {
+                    res.error_msg = "--tensor-type on token_embd.weight conflicts with --embd-fmt bf16";
+                    return res;
+                }
+                if (req_dt != GGML_TYPE_Q8_0 && req_dt != GGML_TYPE_Q6_K && req_dt != ti.src_type) {
+                    res.error_msg = "--tensor-type embedding '" + ti.name + "' only supports q8_0, q6_k, or source " +
+                                    ggml_type_name(ti.src_type) + " (got " + ggml_type_name(req_dt) + ")";
+                    return res;
+                }
+            } else if (req_dt != ti.src_type) {
+                const bool supported_dt = ai4_v3_is_v3_type(req_dt) ||
+                                          (req_dt == GGML_TYPE_Q8_0) ||
+                                          (req_dt == GGML_TYPE_Q6_K) ||
+                                          (req_dt == GGML_TYPE_AIF175_U2);
+                if (!supported_dt) {
+                    res.error_msg = "--tensor-type format '" + std::string(ggml_type_name(req_dt)) +
+                                    "' is not supported by the encoder for '" + ti.name +
+                                    "' (supported: v3 AI+, q8_0, q6_k, aif175_u2, or unchanged source " +
+                                    ggml_type_name(ti.src_type) + ")";
+                    return res;
+                }
+                std::string perr;
+                if (!amp_fmt_is_allowed(req_dt, opts.arch, K, opts.allow_exp_formats, &perr)) {
+                    res.error_msg = "--tensor-type '" + ti.name + "': " + perr;
+                    return res;
+                }
+                std::string cerr;
+                const int64_t eff_E = (ti.is_moe_3d && E < 2) ? 2 : E;
+                if (!amp_is_type_compatible_for_shape(req_dt, K, M, eff_E, &cerr)) {
+                    res.error_msg = "--tensor-type format '" + std::string(ggml_type_name(req_dt)) +
+                                    "' incompatible with '" + ti.name + "': " + cerr;
+                    return res;
+                }
+            }
+            const uint64_t ov_nb = (D3 > 1 && req_dt == ti.src_type && ti.src_nbytes > 0u)
+                ? ti.src_nbytes
+                : (uint64_t) amp_exact_tensor_nbytes(req_dt, K, M, e_d3);
+            if (ov_nb == 0u) {
+                res.error_msg = "--tensor-type format '" + std::string(ggml_type_name(req_dt)) +
+                                "' produced invalid byte size for '" + ti.name + "'";
+                return res;
+            }
+            res.target_types[ti.name] = req_dt;
+            is_fixed[i] = true;
+            if (!add_fixed_aligned(ov_nb, ti.name)) return res;
+            continue;
+        }
+
         if (is_non_weight_shape) {
             res.target_types[ti.name] = ti.src_type;
             is_fixed[i] = true;
@@ -903,6 +1237,87 @@ AmpAllocResult amp_allocate_mixed_precision(
             continue;
         }
 
+        const bool eff_keep_routers_f32   = opts.keep_routers_f32   || opts.protect_agentic;
+        const bool eff_keep_indexers_bf16 = opts.keep_indexers_bf16 || opts.protect_agentic;
+        const bool eff_keep_hc_shexp_q8   = opts.keep_hc_shexp_q8   || opts.protect_agentic;
+
+        // Guardrail 2c: Tiered always-active non-expert bottleneck pins (shared_expert, hc_*, lm_head, attn/GDN).
+        // Applies strictly to observed non-MTP trunk weights; explicit --tensor-type overrides ran above, and
+        // routers + protected indexers (even from legacy .ampcal files missing AMP_ROLE_STRUCTURAL) bypass 2c
+        // so Guardrails 3 / 3a always preserve them verbatim.
+        const bool skip_2c_router_or_indexer =
+            ((ti.role_flags & AMP_ROLE_MOE_ROUTER) != 0u) ||
+            (eff_keep_indexers_bf16 && is_indexer_name(ti.name));
+        if (any_pin_active && ti.observed && !(ti.role_flags & AMP_ROLE_MTP) && !skip_2c_router_or_indexer) {
+            const bool is_routed_3d = ti.is_moe_3d || ((ti.role_flags & AMP_ROLE_MOE_EXPERT) != 0u && E > 1);
+            ggml_type pinned_dt = GGML_TYPE_COUNT;
+            if (!is_routed_3d && E == 1 && (ti.role_flags & AMP_ROLE_SHARED_EXP) != 0u && pin.shexp_bf16) {
+                pinned_dt = resolve_pin_high_prec(GGML_TYPE_BF16, K, M, E, ti.src_type);
+                if (pinned_dt != GGML_TYPE_COUNT) pin.had_shexp = true;
+            } else if (!is_routed_3d && E == 1 && is_hyper_connection_name(ti.name) && pin.hc_bf16) {
+                pinned_dt = resolve_pin_high_prec(GGML_TYPE_BF16, K, M, E, ti.src_type);
+                if (pinned_dt != GGML_TYPE_COUNT) pin.had_hc = true;
+            } else if ((ti.role_flags & AMP_ROLE_OUTPUT) != 0u && pin.head_ai8h) {
+                const double head_share = (pre_total_trunk_params > 0.0)
+                    ? ((double) K * (double) M * (double) E / pre_total_trunk_params) : 0.0;
+                if (opts.pin_head_ai8h == AMP_PIN_ON || head_share < 0.25) {
+                    pinned_dt = resolve_pin_high_prec(GGML_TYPE_AI8H, K, M, E, ti.src_type);
+                    if (pinned_dt != GGML_TYPE_COUNT) pin.had_head = true;
+                }
+            } else if (!is_routed_3d && E == 1 && !(ti.role_flags & AMP_ROLE_STRUCTURAL) &&
+                       (ti.role_flags & (AMP_ROLE_ATTN | AMP_ROLE_SSM_GDN)) != 0u &&
+                       pin.attn_req != GGML_TYPE_COUNT) {
+                const bool is_kv_proj = has_suffix(ti.name, ".attn_k.weight") || has_suffix(ti.name, ".attn_v.weight");
+                if (!pin.dense_kv_only || is_kv_proj) {
+                    pinned_dt = resolve_pin_high_prec(pin.attn_req, K, M, E, ti.src_type);
+                    if (pinned_dt != GGML_TYPE_COUNT) pin.had_attn = true;
+                }
+            }
+            if (pinned_dt != GGML_TYPE_COUNT) {
+                const uint64_t pnb = (uint64_t) amp_exact_tensor_nbytes(pinned_dt, K, M, E);
+                if (pnb == 0u) {
+                    res.error_msg = "byte size overflow for bottleneck-pinned tensor '" + ti.name + "'";
+                    return res;
+                }
+                uint64_t pnb_al = 0;
+                if (!checked_align32_u64(pnb, pnb_al) ||
+                    !checked_add_u64(pin_fixed_bytes_total, pnb_al, pin_fixed_bytes_total)) {
+                    res.error_msg = "byte budget overflow tracking bottleneck-pinned tensor '" + ti.name + "'";
+                    return res;
+                }
+                const bool wide_q8_loc = (ti.src_type == GGML_TYPE_Q8_0) ||
+                                         ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5);
+                // Matches Guardrail 3 + Guardrail 3-hc (hc_*/shexp fixed at Q8_0 under keep_hc_shexp_q8 && always_on_ai8h).
+                const bool unpinned_fixed_loc = ((ti.role_flags & AMP_ROLE_STRUCTURAL) != 0u) ||
+                    (eff_keep_hc_shexp_q8 && opts.always_on_ai8h && is_hc_or_shexp_tensor(ti) && wide_q8_loc);
+                if (unpinned_fixed_loc) {
+                    const bool ai8h_ok_loc = opts.always_on_ai8h && amp_format_eff_bpw(ti.src_type) > 8.25 &&
+                                             (K % 128) == 0 && (M % 16) == 0 &&
+                                             amp_exact_tensor_nbytes(GGML_TYPE_AI8H, K, M, E) > 0;
+                    ggml_type unpin_st = ((K % 32) == 0 && amp_format_eff_bpw(ti.src_type) > 8.5) ? GGML_TYPE_Q8_0 : ti.src_type;
+                    if (eff_keep_hc_shexp_q8 && is_hc_or_shexp_tensor(ti) && wide_q8_loc) {
+                        unpin_st = GGML_TYPE_Q8_0;
+                    } else if (ai8h_ok_loc) {
+                        unpin_st = GGML_TYPE_AI8H;
+                    }
+                    const uint64_t unpin_nb = (uint64_t) amp_exact_tensor_nbytes(unpin_st, K, M, E);
+                    uint64_t unpin_al = 0;
+                    if (unpin_nb == 0u || !checked_align32_u64(unpin_nb, unpin_al) ||
+                        !checked_add_u64(pin_unpinned_fixed_bytes_total, unpin_al, pin_unpinned_fixed_bytes_total)) {
+                        res.error_msg = "byte budget overflow tracking unpinned baseline for '" + ti.name + "'";
+                        return res;
+                    }
+                } else {
+                    pin_absorbed_alloc_params += (double) K * (double) M * (double) E;
+                }
+                res.target_types[ti.name] = pinned_dt;
+                res.bottleneck_pinned_tensors.insert(ti.name);
+                is_fixed[i] = true;
+                if (!add_fixed_aligned(pnb, ti.name)) return res;
+                continue;
+            }
+        }
+
         // Guardrail 2b (opt-in --always-on-ai8h). AI8H (8.25 bpw Hadamard 8-bit, smaller than Q8_0 at 8.5) needs K % 128 == 0
         // and M % 16 == 0 (the quantizer asserts on M % 16) and a source wider than 8.25 bpw.
         const bool ai8h_ok = opts.always_on_ai8h && amp_format_eff_bpw(ti.src_type) > 8.25 && (K % 128) == 0 && (M % 16) == 0 &&
@@ -911,9 +1326,6 @@ AmpAllocResult amp_allocate_mixed_precision(
         // Under --always-on-ai8h or --quant-unobserved: FFN (MoE _exps or dense .ffn_{gate,up,down}.) -> plain AI65NL (6.625 bpw, else Q8_0),
         // indexers -> source when keep_indexers_bf16, hc_*/_shexp -> Q8_0 when keep_hc_shexp_q8,
         // everything else -> AI8H (if --always-on-ai8h) else Q8_0 / KEEP. Never enters the MCKP ladder.
-        const bool eff_keep_routers_f32   = opts.keep_routers_f32   || opts.protect_agentic;
-        const bool eff_keep_indexers_bf16 = opts.keep_indexers_bf16 || opts.protect_agentic;
-        const bool eff_keep_hc_shexp_q8   = opts.keep_hc_shexp_q8   || opts.protect_agentic;
         if ((opts.always_on_ai8h || opts.quant_unobserved) && !ti.observed && !(ti.role_flags & AMP_ROLE_MOE_ROUTER)) {
             ggml_type ut = ti.src_type;
             const bool is_unobs_ffn = (E > 1 && ti.name.find("_exps") != std::string::npos) ||
@@ -1107,6 +1519,7 @@ AmpAllocResult amp_allocate_mixed_precision(
             return res;
         }
         if (total_budget < req_b) {
+            if (budget_infeasible_out) *budget_infeasible_out = true;
             res.error_msg = "infeasible budget: fixed tensors + header require " + fmt_mib(req_b) +
                             " > total weight budget " + fmt_mib(total_budget) +
                             " (shortfall " + fmt_mib(req_b - total_budget) + "; of the fixed bytes " + fmt_mib(ext_fixed_bytes) +
@@ -1116,6 +1529,36 @@ AmpAllocResult amp_allocate_mixed_precision(
             return res;
         }
         alloc_budget = total_budget - req_b;
+    } else if (!res.bottleneck_pinned_tensors.empty()) {
+        // P2-1: Anchor --bpw total budget to the unpinned baseline so bottleneck pins reallocate bits
+        // from bulk weights instead of silently growing the GGUF file.
+        uint64_t base_fixed_b = 0;
+        if (pin_fixed_bytes_total > fixed_bytes ||
+            !checked_add_u64(fixed_bytes - pin_fixed_bytes_total, pin_unpinned_fixed_bytes_total, base_fixed_b)) {
+            res.error_msg = "byte budget overflow computing unpinned fixed baseline";
+            return res;
+        }
+        const double unpinned_alloc_params = alloc_param_count + pin_absorbed_alloc_params;
+        const double raw_unpinned_alloc_b = unpinned_alloc_params * opts.target_bpw / 8.0;
+        if (!std::isfinite(raw_unpinned_alloc_b) || raw_unpinned_alloc_b < 0.0 || raw_unpinned_alloc_b > 9.0e18) {
+            res.error_msg = "target byte budget out of representable range";
+            return res;
+        }
+        const uint64_t unpinned_alloc_b = (uint64_t) std::llround(raw_unpinned_alloc_b);
+        if (!checked_add_u64(base_fixed_b, unpinned_alloc_b, total_budget)) {
+            res.error_msg = "byte budget overflow computing unpinned baseline + target alloc bytes";
+            return res;
+        }
+        if (fixed_bytes > total_budget) {
+            if (budget_infeasible_out) *budget_infeasible_out = true;
+            res.error_msg = "infeasible --bpw budget: bottleneck-pinned fixed tensors require " + fmt_mib(fixed_bytes) +
+                            " > total --bpw target budget " + fmt_mib(total_budget) +
+                            " (shortfall " + fmt_mib(fixed_bytes - total_budget) + ")";
+            res.fixed_bytes = fixed_bytes; res.external_fixed_bytes = ext_fixed_bytes;
+            res.alloc_param_count = alloc_param_count; res.budget_bytes = total_budget;
+            return res;
+        }
+        alloc_budget = total_budget - fixed_bytes;
     } else {
         const double raw_alloc_b = alloc_param_count * opts.target_bpw / 8.0;
         // 9.0e18 < INT64_MAX (9.223372e18): strictly inside std::llround representable range (never reaches 2^63).
@@ -1130,7 +1573,7 @@ AmpAllocResult amp_allocate_mixed_precision(
         }
     }
 
-    const double est_target_bpw = (explicit_byte_budget && alloc_param_count > 0.0)
+    const double est_target_bpw = ((explicit_byte_budget || !res.bottleneck_pinned_tensors.empty()) && alloc_param_count > 0.0)
         ? (8.0 * (double) alloc_budget / alloc_param_count)
         : opts.target_bpw;
 
@@ -1842,7 +2285,10 @@ AmpAllocResult amp_allocate_mixed_precision(
     }
 
     // If an explicit VRAM/byte budget is strictly below the minimum guarded size, abort with exact MiB shortfall!
-    if (explicit_byte_budget && alloc_budget < min_bytes) {
+    // P2-a: In --bpw mode with demotable AUTO pins, also trigger AUTO backoff before allowing floor overshoot.
+    if (alloc_budget < min_bytes &&
+        (explicit_byte_budget || (budget_infeasible_out && opts.pin_bottlenecks && pin.has_auto_demotable(opts.always_on_ai8h)))) {
+        if (budget_infeasible_out) *budget_infeasible_out = true;
         const uint64_t shortfall = min_bytes - alloc_budget;
         const uint64_t hdr_headroom = std::max<uint64_t>(16ULL * 1024ULL * 1024ULL, opts.header_reserve_bytes);
         uint64_t total_req = 0;
@@ -2029,6 +2475,62 @@ AmpAllocResult amp_allocate_mixed_precision(
     res.explicit_budget   = explicit_byte_budget;
     res.effective_bpw     = (alloc_param_count > 0.0) ? (8.0 * (double) alloc_used / alloc_param_count) : 0.0;
     res.est_total_kld     = est_kld;
+    return res;
+}
+
+AmpAllocResult amp_allocate_mixed_precision(
+        const std::vector<AmpAllocTensorInfo> & tensors_in,
+        const AmpTopology * topology_opt,
+        const std::vector<AmpProbeRecord> * probes_opt,
+        const AmpAllocOptions & opts,
+        const AmpYaqaReader * yaqa_opt) {
+    AutoPinStepState pin;
+    bool budget_infeasible = false;
+    std::vector<std::string> demotions;
+    AmpAllocResult res = amp_allocate_mixed_precision_once(
+        tensors_in, topology_opt, probes_opt, opts, yaqa_opt, &pin, &budget_infeasible);
+
+    // P1-3 / P2-d: Graceful deterministic AUTO-pin backoff when a tight budget cannot fit all AUTO pins.
+    // Explicit AMP_PIN_ON pins and --tensor-type overrides are NEVER demoted; empty classes are skipped.
+    while (!res.ok && budget_infeasible && opts.pin_bottlenecks) {
+        std::string step_msg;
+        if (pin.attn_auto && pin.had_attn && pin.attn_req == GGML_TYPE_BF16) {
+            pin.attn_req = GGML_TYPE_AI8H;
+            step_msg = "attn/GDN BF16 -> AI8H";
+        } else if (pin.attn_auto && pin.had_attn && pin.attn_req == GGML_TYPE_AI8H && !opts.always_on_ai8h) {
+            pin.attn_req = GGML_TYPE_AI65NL;
+            step_msg = "attn/GDN AI8H -> AI65NL";
+        } else if (pin.hc_auto && pin.had_hc && pin.hc_bf16) {
+            pin.hc_bf16 = false;
+            step_msg = "hc_* BF16 -> unpinned (Q8_0)";
+        } else if (pin.head_auto && pin.had_head && pin.head_ai8h) {
+            pin.head_ai8h = false;
+            step_msg = "lm_head AI8H -> unpinned";
+        } else if (pin.shexp_auto && pin.had_shexp && pin.shexp_bf16) {
+            pin.shexp_bf16 = false;
+            step_msg = "shared_expert BF16 -> unpinned";
+        } else if (pin.attn_auto && pin.had_attn && pin.attn_req != GGML_TYPE_COUNT) {
+            pin.attn_req = GGML_TYPE_COUNT;
+            step_msg = "attn/GDN -> unpinned";
+        } else {
+            break;
+        }
+        const char * tier_s =
+            pin.tier == AMP_BOTTLENECK_TIER_32G    ? "32G+"   :
+            pin.tier == AMP_BOTTLENECK_TIER_16_24G ? "16-24G" :
+            pin.tier == AMP_BOTTLENECK_TIER_12G    ? "12G"    :
+            pin.tier == AMP_BOTTLENECK_TIER_10G    ? "10G"    : "none";
+        std::printf("[amp-mckp] bottleneck-pin backoff (tier=%s, vram=%llu MiB, bpw=%.2f): demoting AUTO %s\n",
+                    tier_s,
+                    (unsigned long long) opts.vram_target_mib,
+                    opts.target_bpw,
+                    step_msg.c_str());
+        demotions.push_back(std::move(step_msg));
+        budget_infeasible = false;
+        res = amp_allocate_mixed_precision_once(
+            tensors_in, topology_opt, probes_opt, opts, yaqa_opt, &pin, &budget_infeasible);
+    }
+    res.bottleneck_demotions = std::move(demotions);
     return res;
 }
 

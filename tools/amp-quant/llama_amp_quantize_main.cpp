@@ -177,6 +177,13 @@ static void print_usage(const char * prog) {
            "  --keep-routers-f32         Keep MoE router gates in source F32/BF16 precision (never quantize to Q8_0)\n"
            "  --keep-indexers-bf16       Keep sparse/Lightning indexer weights in source BF16/F16/F32 precision\n"
            "  --keep-hc-shexp-q8         Keep Qwen-4 hc_* and _shexp weights in Q8_0 fast path under --always-on-ai8h\n"
+           "  --pin-bottlenecks          Enable tiered always-active bottleneck pins: shared_expert->BF16 (>=10G), hc_*->BF16 & lm_head->AI8H (>=12G / >=3.5bpw), attn/GDN AI65NL (10-12G) -> AI8H (16-24G) -> BF16 (>=5.5bpw / 32G+)\n"
+           "  --no-pin-bottlenecks       Disable tiered always-active bottleneck pins\n"
+           "  --pin-shexp-bf16 / --no-pin-shexp-bf16   Force or opt out of shared_expert BF16 pin\n"
+           "  --pin-hc-bf16 / --no-pin-hc-bf16         Force or opt out of hyper-connection (hc_*) BF16 pin\n"
+           "  --pin-head-ai8h / --no-pin-head-ai8h     Force or opt out of output.weight (lm_head) AI8H pin\n"
+           "  --pin-attn-tier / --no-pin-attn-tier     Force or opt out of tiered attention/GDN pins\n"
+           "  --tensor-type <name>=<dt>  Explicit per-tensor target format override (repeatable; overrides auto pins and floors)\n"
            "  --protect-early-moe        Apply the early-layer floor to blk.0..7 3D routed MoE experts: >=4-bit at an effective target >= 3.2 bpw; below 3.2 bpw only blk.0 is held (3-bit) (default: OFF)\n"
            "  --no-protect-early-moe     Exempt blk.0..7 3D routed MoE experts from early >=4-bit floor at <=3.7 bpw (default)\n"
            "  --ple <path>               Optional external PLE/shard GGUF loaded across cal, YAQA, KL polish, and smoke check\n"
@@ -2007,6 +2014,12 @@ int main(int argc, char ** argv) {
     std::ofstream m5_report;
     bool        keep_indexers_bf16 = false; // --keep-indexers-bf16
     bool        keep_hc_shexp_q8 = false; // --keep-hc-shexp-q8
+    bool        pin_bottlenecks  = false; // --pin-bottlenecks / --no-pin-bottlenecks
+    amp::AmpPinToggle pin_shexp_bf16 = amp::AMP_PIN_AUTO;
+    amp::AmpPinToggle pin_hc_bf16    = amp::AMP_PIN_AUTO;
+    amp::AmpPinToggle pin_head_ai8h  = amp::AMP_PIN_AUTO;
+    amp::AmpPinToggle pin_attn_tier  = amp::AMP_PIN_AUTO;
+    std::unordered_map<std::string, ggml_type> cli_tensor_types; // --tensor-type <name>=<type>
     bool        protect_early_moe = false; // --protect-early-moe
     bool        tmask            = false; // --tmask (EXTREV-MTOKLOSS): probe / YAQA / polish losses on model-written tokens only
     double      cal_struct_w     = 1.0;   // --structural-weight / --agentic-weight
@@ -2290,6 +2303,46 @@ int main(int argc, char ** argv) {
         else if (a == "--m5-report" && i + 1 < argc)                m5_report_path = argv[++i];
         else if (a == "--keep-indexers-bf16")                       keep_indexers_bf16 = true;
         else if (a == "--keep-hc-shexp-q8")                         keep_hc_shexp_q8 = true;
+        else if (a == "--pin-bottlenecks")                          pin_bottlenecks  = true;
+        else if (a == "--no-pin-bottlenecks")                       pin_bottlenecks  = false;
+        else if (a == "--pin-shexp-bf16")                           pin_shexp_bf16   = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-shexp-bf16")                        pin_shexp_bf16   = amp::AMP_PIN_OFF;
+        else if (a == "--pin-hc-bf16")                              pin_hc_bf16      = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-hc-bf16")                           pin_hc_bf16      = amp::AMP_PIN_OFF;
+        else if (a == "--pin-head-ai8h")                            pin_head_ai8h    = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-head-ai8h")                         pin_head_ai8h    = amp::AMP_PIN_OFF;
+        else if (a == "--pin-attn-tier")                            pin_attn_tier    = amp::AMP_PIN_ON;
+        else if (a == "--no-pin-attn-tier")                         pin_attn_tier    = amp::AMP_PIN_OFF;
+        else if (a == "--tensor-type" && i + 1 < argc) {
+            const std::string spec = argv[++i];
+            const size_t eq = spec.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
+                fprintf(stderr, "ERROR: --tensor-type expects <tensor_name>=<ggml_type> (got '%s')\n", spec.c_str());
+                return 2;
+            }
+            const std::string tname = spec.substr(0, eq);
+            const std::string tstr  = spec.substr(eq + 1);
+            ggml_type dt = GGML_TYPE_COUNT;
+            for (int ti = 0; ti < (int) GGML_TYPE_COUNT; ++ti) {
+                const char * tn = ggml_type_name((ggml_type) ti);
+                if (!tn) continue;
+                const char * a1 = tstr.c_str();
+                const char * b1 = tn;
+                while (*a1 && *b1 && std::tolower((unsigned char) *a1) == std::tolower((unsigned char) *b1)) { ++a1; ++b1; }
+                if (*a1 == '\0' && *b1 == '\0') { dt = (ggml_type) ti; break; }
+            }
+            if (dt == GGML_TYPE_COUNT) {
+                fprintf(stderr, "ERROR: unknown ggml type '%s' in --tensor-type '%s'\n", tstr.c_str(), spec.c_str());
+                return 2;
+            }
+            auto it = cli_tensor_types.find(tname);
+            if (it != cli_tensor_types.end() && it->second != dt) {
+                fprintf(stderr, "ERROR: conflicting duplicate --tensor-type for '%s' (%s vs %s)\n",
+                        tname.c_str(), ggml_type_name(it->second), ggml_type_name(dt));
+                return 2;
+            }
+            cli_tensor_types[tname] = dt;
+        }
         else if (a == "--protect-early-moe")                        protect_early_moe = true;
         else if (a == "--no-protect-early-moe")                     protect_early_moe = false;
         else if (a == "--ple" && i + 1 < argc)                      ple_path         = argv[++i];
@@ -4553,6 +4606,12 @@ int main(int argc, char ** argv) {
     aopts.keep_routers_f32     = keep_routers_f32;
     aopts.keep_indexers_bf16   = keep_indexers_bf16;
     aopts.keep_hc_shexp_q8     = keep_hc_shexp_q8;
+    aopts.pin_bottlenecks      = pin_bottlenecks;
+    aopts.pin_shexp_bf16       = pin_shexp_bf16;
+    aopts.pin_hc_bf16          = pin_hc_bf16;
+    aopts.pin_head_ai8h        = pin_head_ai8h;
+    aopts.pin_attn_tier        = pin_attn_tier;
+    aopts.tensor_type_overrides = cli_tensor_types;
     aopts.protect_early_moe    = protect_early_moe;
     if (target_bytes > 0 && vram_mib > 0) {
         fprintf(stderr, "ERROR: --target-bytes and --target-vram are mutually exclusive\n");
@@ -4916,6 +4975,15 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: mixed-precision allocation failed: %s\n", alloc.error_msg.c_str());
         cleanup_in();
         return 2;
+    }
+    const bool any_pin_cli = pin_bottlenecks ||
+        pin_shexp_bf16 == amp::AMP_PIN_ON || pin_hc_bf16 == amp::AMP_PIN_ON ||
+        pin_head_ai8h == amp::AMP_PIN_ON  || pin_attn_tier == amp::AMP_PIN_ON;
+    if (any_pin_cli || !alloc.bottleneck_pinned_tensors.empty()) {
+        static const char * kTierNames[] = { "none", "10G", "12G", "16-24G", "32G+" };
+        const char * tname = ((size_t) alloc.bottleneck_tier < 5u) ? kTierNames[(size_t) alloc.bottleneck_tier] : "?";
+        printf("[llama-amp-quantize] Bottleneck pins (tier=%s): pinned %zu always-active tensor(s), auto-demotions=%zu\n",
+               tname, alloc.bottleneck_pinned_tensors.size(), alloc.bottleneck_demotions.size());
     }
     if (plan_file_path.empty() && m5_plan_path.empty() && !alloc.explicit_budget && alloc.alloc_param_count > 0.0 &&
         alloc.budget_bytes >= alloc.fixed_bytes &&
@@ -5432,8 +5500,14 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // tensors that must be Hessian-weighted: explicit --plan-file V3 overrides, M5-planned and B2-split experts
+    // tensors that must be Hessian-weighted: explicit --plan-file / --tensor-type V3 overrides (excluding verbatim passthrough), M5-planned and B2-split experts
     std::unordered_set<std::string> weighted_required_names;
+    for (const auto & info : alloc_inputs) {
+        auto tt_it = cli_tensor_types.find(info.name);
+        if (tt_it != cli_tensor_types.end() && tt_it->second != info.src_type && ai4_v3_is_v3_type(tt_it->second)) {
+            weighted_required_names.insert(info.name);
+        }
+    }
     if (!plan_file_path.empty()) {
         std::ifstream pifs(plan_file_path);
         if (!pifs) {
@@ -5603,9 +5677,26 @@ int main(int argc, char ** argv) {
                     cleanup_in();
                     return 2;
                 }
+                {
+                    auto tt_it = cli_tensor_types.find(info.name);
+                    if (tt_it != cli_tensor_types.end() && tt_it->second != req_dt) {
+                        fprintf(stderr, "ERROR: --plan-file '%s' (%s) conflicts with explicit --tensor-type (%s) on '%s'\n",
+                                plan_file_path.c_str(), ggml_type_name(req_dt), ggml_type_name(tt_it->second), info.name.c_str());
+                        cleanup_in();
+                        return 2;
+                    }
+                }
                 if (!force_plan && req_dt != dt) {
                     const bool is_embed = (info.role_flags & amp::AMP_ROLE_EMBED) != 0u;
-                    if (!is_embed && alloc.fixed_tensors.count(info.name) && !plan_pinned.count(info.name)) {
+                    const bool is_auto_bn_pin = alloc.bottleneck_pinned_tensors.count(info.name) != 0u;
+                    // P2-8: allow --plan-file to override auto-pinned bottlenecks without --force-plan,
+                    // while still protecting originally structural tensors (hc_*, <2M shexp) from dropping below Q8_0.
+                    const bool drops_structural_below_q8 = is_auto_bn_pin &&
+                        ((info.role_flags & amp::AMP_ROLE_STRUCTURAL) != 0u) &&
+                        req_dt != info.src_type &&
+                        amp::amp_format_eff_bpw(req_dt) + 1e-6 < 8.0;
+                    if ((!is_embed && !is_auto_bn_pin && alloc.fixed_tensors.count(info.name) && !plan_pinned.count(info.name)) ||
+                        drops_structural_below_q8) {
                         fprintf(stderr, "ERROR: --plan-file cannot override protected/fixed tensor '%s' (%s -> %s; pass --force-plan to override)\n",
                                 info.name.c_str(), ggml_type_name(dt), ggml_type_name(req_dt));
                         cleanup_in();
