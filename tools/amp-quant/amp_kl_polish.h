@@ -1,6 +1,7 @@
 #pragma once
 
 #include "amp_cal_engine.h"
+#include "amp_polish_tail.h"
 #include "ggml.h"
 
 #include <array>
@@ -74,6 +75,29 @@ struct AmpKlPolishOptions {
     int32_t       kl_topk            = 100;   // Top-K cap for AMP_POLISH_KL_TOPK_MASS & val_kl_mass telemetry
     double        kl_mass            = 0.99;  // Cumulative mass target in (0, 1] for AMP_POLISH_KL_TOPK_MASS & val_kl_mass
     double        margin_w           = 0.0;   // Opt-in top-1 margin hinge-squared weight (default 0.0 = OFF)
+    double        tail_weight_beta   = 0.0;   // High-confidence token weight beta (0.0 = legacy bit-identical; e.g. 2.0..4.0)
+    double        tail_weight_tau    = 0.85;  // Sigmoid midpoint on teacher p_top1
+    double        tail_weight_temp   = 0.05;  // Sigmoid temperature (> 0)
+    double        tail_margin_w      = 0.0;   // Opt-in smooth-gated smooth-rival top-1 margin hinge weight (0.0 = off)
+    double        tail_margin_gate_lo = 0.80; // Lower end of smoothstep confidence gate c(p1)
+    double        tail_margin_p90_thresh = 0.90; // Upper end of smoothstep confidence gate c(p1)
+    double        tail_margin_sigma0 = 1.0;   // Margin noise scale sigma0 (> 0); scales quadratic hinge by 1/sigma0^2
+    double        tail_margin_max_gap = 3.0;  // Target margin cap in nats (default 3*sigma0 = 3.0; 0 = uncapped teacher gap)
+    int32_t       tail_margin_top_rivals = 8; // Top-K student rivals in smooth log-sum-exp max (1 = hard max)
+    double        tail_margin_rival_beta = 2.0; // Sharpness gamma > 0 for smooth top-K rival max
+    double        moe_lr_mult        = 1.0;   // MoE routed-expert LR multiplier (1.0 = legacy; e.g. 4.0..8.0)
+    bool          moe_lr_hit_norm    = false; // Sqrt-hit-normalized per-expert LR: moe_lr_mult * sqrt(max(1, T_step / hits_e))
+    double        moe_lr_max_mult    = 8.0;   // Safe upper clamp on effective MoE per-expert LR multiplier
+    bool          guard_val_flip_p90 = false; // Require validation flip_p90 <= baseline + guard_val_flip_p90_tol
+    double        guard_val_flip_p90_tol = 0.0; // Allowed absolute flip_p90 rate increase (e.g. 0.0005 = +0.05 pp)
+    std::string   guard_coding_text_path;     // Dedicated held-out coding/agentic guard corpus (dual-slice validation)
+    std::string   guard_coding_text;          // In-memory coding/agentic guard text (used when guard_coding_text_path is empty)
+    int64_t       guard_coding_tokens = 4096; // Tokens scored for per-step coding/agentic guard slice
+    bool          guard_coding_kl    = false; // Require coding guard KL <= baseline * (1 + guard_coding_kl_tol)
+    double        guard_coding_kl_tol = 0.0;  // Allowed relative coding KL tolerance
+    bool          guard_coding_flip_p90 = false; // Require coding guard flip_p90 <= baseline + guard_coding_flip_p90_tol
+    double        guard_coding_flip_p90_tol = 0.0; // Allowed absolute coding flip_p90 rate increase
+    int32_t       early_stop_patience = 0;    // Stop after N consecutive non-improving validations (0 = off)
     AmpPolishNormMode norm_mode      = AMP_POLISH_NORM_MULT; // Sign-preserving log coordinates by default
     bool          polish_norms       = true;  // Polish 1D RMSNorm / LayerNorm weights
     bool          polish_row_scales  = true;  // Polish per-row FP16 slab scales inside AITk/AIF25/AI65NL tensors
@@ -125,7 +149,17 @@ struct AmpKlPolishSummary {
     double      val_trim1_kl_after    = 0.0;
     double      val_flip_p90_before   = 0.0;
     double      val_flip_p90_after    = 0.0;
+    uint64_t    val_flips_p90_before  = 0;
+    uint64_t    val_flips_p90_after   = 0;
     uint64_t    n_val_p90             = 0;
+    bool        coding_guard_checked  = false;
+    double      val_coding_kl_before  = 0.0;
+    double      val_coding_kl_after   = 0.0;
+    double      val_coding_flip_p90_before = 0.0;
+    double      val_coding_flip_p90_after  = 0.0;
+    uint64_t    n_val_coding_p90      = 0;
+    bool        early_stopped         = false;
+    int32_t     steps_completed       = 0;
     double      val_ear50_before      = 0.0;
     double      val_ear50_after       = 0.0;
     double      val_sampler_ear_before = 0.0;
@@ -171,6 +205,16 @@ struct AmpTeacherPosCache {
 AmpTeacherPosCache amp_extract_teacher_pos(const float * logits, int32_t n_vocab, int32_t top_k_cap = 256);
 
 // Compute scalar polish objective and exact analytical dL/dz_v (if grad_z_out != nullptr) for any AmpPolishLoss.
+// `tail_weight_norm_scale` scales the per-token tail confidence weight (1.0 for unnormalized single-token eval;
+// corpus inv_mean when mean-1.0 normalized across a dataset).
+double amp_compute_polish_loss_and_grad_weighted(
+        const float * student_logits,
+        int32_t n_vocab,
+        const AmpTeacherPosCache & teacher,
+        const AmpKlPolishOptions & opts,
+        float * grad_z_out,
+        double tail_weight_norm_scale = 1.0);
+
 double amp_compute_polish_loss_and_grad(
         const float * student_logits,
         int32_t n_vocab,

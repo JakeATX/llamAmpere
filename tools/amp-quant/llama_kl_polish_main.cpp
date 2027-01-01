@@ -33,6 +33,29 @@ static void print_usage(const char * prog) {
            "  --kl-mass <p>         Cumulative mass target in (0, 1] for kl-mass (default: 0.99)\n"
            "  --hybrid-ear-w <f>    EAR@100 weight inside kl-ear100 (default: 1.0)\n"
            "  --margin-w <f>        Top-1 margin hinge weight (default: 0 = off)\n"
+           "  --tail-weight-beta <f> High-confidence KL weight beta (0 = legacy unweighted, e.g. 2.0..4.0)\n"
+           "  --tail-weight-tau <f> Sigmoid midpoint on teacher p_top1 (default: 0.85)\n"
+           "  --tail-weight-temp <f> Sigmoid temperature for tail weighting (default: 0.05)\n"
+           "  --tail-margin-w <f>   Smooth-gated top-K rival margin hinge weight (0.80->0.90 smoothstep; default: 0 = off)\n"
+           "  --tail-margin-sigma0 <f> Margin noise scale sigma0 (> 0; default: 1.0)\n"
+           "  --tail-margin-max-gap <f> Target margin cap in nats for --tail-margin-w (default: 3.0; 0 = uncapped)\n"
+           "  --tail-margin-top-rivals <K> Top-K student rivals in smooth log-sum-exp max (1..64, default: 8)\n"
+           "  --moe-lr-mult <f>     MoE routed-expert LR multiplier (default: 1.0 = legacy; e.g. 4.0..8.0)\n"
+           "  --moe-lr-hit-norm     Sqrt-hit-normalized per-expert MoE LR: mult * sqrt(max(1, T_step / hits_e))\n"
+           "  --no-moe-lr-hit-norm  Disable sqrt-hit-normalized per-expert MoE LR\n"
+           "  --moe-lr-max-mult <f> Upper clamp on effective MoE per-expert LR multiplier (default: 8.0)\n"
+           "  --guard-val-flip-p90  Reject validation steps that regress flip_p90\n"
+           "  --no-guard-val-flip-p90 Disable validation flip_p90 regression guard\n"
+           "  --guard-val-flip-p90-tol <f> Allowed absolute flip_p90 rate increase (implies --guard-val-flip-p90)\n"
+           "  --guard-coding-text <path> Dedicated held-out coding/agentic guard corpus (dual-slice val gate)\n"
+           "  --guard-coding-tokens <N>  Tokens scored for coding/agentic guard slice (default: 4096)\n"
+           "  --guard-coding-kl     Reject validation steps that regress coding guard KL (auto-on with --guard-coding-text)\n"
+           "  --no-guard-coding-kl  Disable coding guard KL gate\n"
+           "  --guard-coding-kl-tol <f>  Allowed relative coding KL tolerance (implies --guard-coding-kl)\n"
+           "  --guard-coding-flip-p90    Reject validation steps that regress coding guard flip_p90\n"
+           "  --no-guard-coding-flip-p90 Disable coding guard flip_p90 gate\n"
+           "  --guard-coding-flip-p90-tol <f> Allowed absolute coding flip_p90 increase (implies --guard-coding-flip-p90)\n"
+           "  --early-stop-patience <N>  Stop early after N consecutive non-improving validations (default: 0 = off)\n"
            "  --tmask               --calib is masked agent sessions; score model-written positions only\n"
            "  --deep-frac <f>       Fraction [0, 0.75] of windows prefilled at long context (default: 0.35; pass 0 to disable)\n"
            "  --deep-ctx <N>        Max prefix + window length for --deep-frac (default: 4608, max 16384; auto-capped by VRAM)\n"
@@ -121,6 +144,7 @@ int main(int argc, char ** argv) {
     opts.train_tokens = 196608;
     opts.val_tokens = 32768;
     bool has_steps = false, has_train_tokens = false, has_deep_ctx = false, has_loss_start = false;
+    bool explicit_no_guard_coding_kl = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -182,6 +206,90 @@ int main(int argc, char ** argv) {
         else if (a == "--freeze-output-norm") opts.freeze_output_norm = true;
         else if (a == "--guard-val-kl") opts.guard_val_kl = true;
         else if (a == "--no-guard-val-kl") opts.guard_val_kl = false;
+        else if (a == "--moe-lr-hit-norm") opts.moe_lr_hit_norm = true;
+        else if (a == "--no-moe-lr-hit-norm") opts.moe_lr_hit_norm = false;
+        else if (a == "--guard-val-flip-p90") opts.guard_val_flip_p90 = true;
+        else if (a == "--no-guard-val-flip-p90") opts.guard_val_flip_p90 = false;
+        else if (a == "--guard-coding-text" && i + 1 < argc) {
+            opts.guard_coding_text_path = argv[++i];
+            if (!explicit_no_guard_coding_kl) opts.guard_coding_kl = true;
+        }
+        else if (a == "--guard-coding-tokens" && i + 1 < argc) {
+            int64_t v = 0;
+            if (!parse_i64(argv[++i], v) || v <= 0) {
+                fprintf(stderr, "ERROR: --guard-coding-tokens expects a positive integer\n");
+                return 2;
+            }
+            opts.guard_coding_tokens = v;
+        }
+        else if (a == "--guard-coding-kl") { opts.guard_coding_kl = true; explicit_no_guard_coding_kl = false; }
+        else if (a == "--no-guard-coding-kl") { opts.guard_coding_kl = false; explicit_no_guard_coding_kl = true; }
+        else if (a == "--guard-coding-flip-p90") opts.guard_coding_flip_p90 = true;
+        else if (a == "--no-guard-coding-flip-p90") opts.guard_coding_flip_p90 = false;
+        else if (a == "--early-stop-patience" && i + 1 < argc) {
+            int64_t v = 0;
+            if (!parse_i64(argv[++i], v) || v < 0 || v > INT32_MAX) {
+                fprintf(stderr, "ERROR: --early-stop-patience expects a non-negative integer\n");
+                return 2;
+            }
+            opts.early_stop_patience = (int32_t) v;
+        }
+        else if (a == "--tail-margin-top-rivals" && i + 1 < argc) {
+            int64_t v = 0;
+            if (!parse_i64(argv[++i], v) || v < 1 || v > 64) {
+                fprintf(stderr, "ERROR: --tail-margin-top-rivals must be in [1, 64]\n");
+                return 2;
+            }
+            opts.tail_margin_top_rivals = (int32_t) v;
+        }
+        else if ((a == "--tail-weight-beta" || a == "--tail-weight-tau" || a == "--tail-weight-temp" ||
+                  a == "--tail-margin-w" || a == "--tail-margin-sigma0" || a == "--tail-margin-max-gap" ||
+                  a == "--moe-lr-mult" || a == "--moe-lr-max-mult" ||
+                  a == "--guard-val-flip-p90-tol" || a == "--guard-coding-kl-tol" ||
+                  a == "--guard-coding-flip-p90-tol") && i + 1 < argc) {
+            double v = 0.0;
+            if (!parse_f64(argv[++i], v)) {
+                fprintf(stderr, "ERROR: %s expects a finite number\n", a.c_str());
+                return 2;
+            }
+            if (a == "--tail-weight-beta") {
+                if (v < 0.0 || v > 100.0) { fprintf(stderr, "ERROR: --tail-weight-beta must be in [0, 100]\n"); return 2; }
+                opts.tail_weight_beta = v;
+            } else if (a == "--tail-weight-tau") {
+                if (v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --tail-weight-tau must be in [0, 1]\n"); return 2; }
+                opts.tail_weight_tau = v;
+            } else if (a == "--tail-weight-temp") {
+                if (!(v >= 1e-4 && v <= 10.0)) { fprintf(stderr, "ERROR: --tail-weight-temp must be in [1e-4, 10]\n"); return 2; }
+                opts.tail_weight_temp = v;
+            } else if (a == "--tail-margin-w") {
+                if (v < 0.0) { fprintf(stderr, "ERROR: --tail-margin-w must be >= 0\n"); return 2; }
+                opts.tail_margin_w = v;
+            } else if (a == "--tail-margin-sigma0") {
+                if (!(v > 0.0 && v <= 20.0)) { fprintf(stderr, "ERROR: --tail-margin-sigma0 must be in (0, 20]\n"); return 2; }
+                opts.tail_margin_sigma0 = v;
+            } else if (a == "--tail-margin-max-gap") {
+                if (v < 0.0) { fprintf(stderr, "ERROR: --tail-margin-max-gap must be >= 0\n"); return 2; }
+                opts.tail_margin_max_gap = v;
+            } else if (a == "--moe-lr-mult") {
+                if (!(v > 0.0 && v <= 64.0)) { fprintf(stderr, "ERROR: --moe-lr-mult must be in (0, 64]\n"); return 2; }
+                opts.moe_lr_mult = v;
+            } else if (a == "--moe-lr-max-mult") {
+                if (!(v >= 1.0 && v <= 64.0)) { fprintf(stderr, "ERROR: --moe-lr-max-mult must be in [1, 64]\n"); return 2; }
+                opts.moe_lr_max_mult = v;
+            } else if (a == "--guard-val-flip-p90-tol") {
+                if (v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --guard-val-flip-p90-tol must be in [0, 1]\n"); return 2; }
+                opts.guard_val_flip_p90 = true;
+                opts.guard_val_flip_p90_tol = v;
+            } else if (a == "--guard-coding-kl-tol") {
+                if (v < 0.0) { fprintf(stderr, "ERROR: --guard-coding-kl-tol must be >= 0\n"); return 2; }
+                opts.guard_coding_kl = true;
+                opts.guard_coding_kl_tol = v;
+            } else {
+                if (v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --guard-coding-flip-p90-tol must be in [0, 1]\n"); return 2; }
+                opts.guard_coding_flip_p90 = true;
+                opts.guard_coding_flip_p90_tol = v;
+            }
+        }
         else if (a == "--polish-safe-copy" || a == "--safe-copy") opts.safe_full_copy = true;
         else if ((a == "--rev-kl-w" || a == "--chat-mix-frac" || a == "--kl-mass" || a == "--hybrid-ear-w" || a == "--margin-w" || a == "--deep-frac" ||
                   a == "--l2-anchor" || a == "--guard-val-kl-tol" || a == "--vram-cap-gib") && i + 1 < argc) {
@@ -297,17 +405,28 @@ int main(int argc, char ** argv) {
 
     const auto sum = amp::amp_run_kl_polish(opts);
     printf("[llama-kl-polish] ok=%d applied=%d val_loss=%.6f->%.6f val_kl=%.6f->%.6f trim1=%.6f->%.6f "
-           "flip90=%.3f%%->%.3f%% red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) in_scales=%u/%u/%u elapsed=%.1fs\n",
+           "flip90=%.3f%%->%.3f%% (%llu->%llu/%llu) red=%.2f%% norms=%u/%u/%u scales=%u/%u/%u(%u) in_scales=%u/%u/%u elapsed=%.1fs",
            sum.ok ? 1 : 0, sum.applied ? 1 : 0,
            sum.val_loss_before, sum.val_loss_after,
            sum.val_kl_before, sum.val_kl_after,
            sum.val_trim1_kl_before, sum.val_trim1_kl_after,
            sum.val_flip_p90_before * 100.0, sum.val_flip_p90_after * 100.0,
+           (unsigned long long) sum.val_flips_p90_before, (unsigned long long) sum.val_flips_p90_after,
+           (unsigned long long) sum.n_val_p90,
            sum.kl_reduction_pct,
            sum.n_norms_patched, sum.n_norms_captured, sum.n_norms_requested,
            sum.n_tensors_scaled, sum.n_scales_captured, sum.n_scales_requested, sum.n_scales_updated,
            sum.n_input_scales_captured, sum.n_input_scales_folded, sum.n_input_scales_exported,
            sum.elapsed_sec);
+    if (sum.coding_guard_checked) {
+        printf(" coding_kl=%.6f->%.6f coding_flip90=%.3f%%->%.3f%%",
+               sum.val_coding_kl_before, sum.val_coding_kl_after,
+               sum.val_coding_flip_p90_before * 100.0, sum.val_coding_flip_p90_after * 100.0);
+    }
+    if (sum.early_stopped) {
+        printf(" early_stop=%d", sum.steps_completed);
+    }
+    printf("\n");
     if (!sum.ok) {
         fprintf(stderr, "ERROR: %s\n", sum.error_msg.c_str());
         return 2;

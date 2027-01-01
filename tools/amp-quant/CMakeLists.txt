@@ -298,6 +298,13 @@ if (NOT TARGET test-s12-batched AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_s12
     endif()
 endif()
 
+# High-confidence tail-flip (p >= 0.90) polish, hit-normalized MoE LR & dual-slice guard unit tests
+add_executable(test-polish-tail test_polish_tail.cpp)
+target_link_libraries(test-polish-tail PRIVATE amp-quant-core)
+target_compile_features(test-polish-tail PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-polish-tail COMMAND test-polish-tail)
+endif()
 # [HESSDOWN] full per-expert Hessians for the top cold ffn_down_exps experts: ranking tool + CPU tests
 add_executable(llama-hessdown-rank llama_hessdown_rank_main.cpp)
 target_link_libraries(llama-hessdown-rank PRIVATE amp-quant-core)

@@ -1544,6 +1544,7 @@ struct ValMetrics {
     double   top1_agree    = 0.0;
     double   trim1_kl      = 0.0;
     double   flip_p90_rate = 0.0;
+    uint64_t flips_p90     = 0;
     uint64_t n_p90         = 0;
     double   ear50         = 0.0;
     double   sampler_ear   = 0.0;
@@ -2206,6 +2207,47 @@ static std::array<uint8_t, 32> compute_polish_ckpt_cfg_sha(
     s.update_pod(opts.ear_smooth_eps);
     s.update_pod(opts.cutoff_margin_w);
     s.update_pod(opts.anti_collapse_kl);
+    if (opts.tail_weight_beta > 0.0) {
+        s.update_str("tail_weight");
+        s.update_pod(opts.tail_weight_beta);
+        s.update_pod(opts.tail_weight_tau);
+        s.update_pod(opts.tail_weight_temp);
+    }
+    if (opts.tail_margin_w > 0.0) {
+        s.update_str("tail_margin_v2");
+        s.update_pod(opts.tail_margin_w);
+        s.update_pod(opts.tail_margin_gate_lo);
+        s.update_pod(opts.tail_margin_p90_thresh);
+        s.update_pod(opts.tail_margin_sigma0);
+        s.update_pod(opts.tail_margin_max_gap);
+        s.update_pod(opts.tail_margin_top_rivals);
+        s.update_pod(opts.tail_margin_rival_beta);
+    }
+    if (opts.moe_lr_mult != 1.0 || opts.moe_lr_hit_norm) {
+        s.update_str("moe_lr");
+        s.update_pod(opts.moe_lr_mult);
+        const uint8_t hn = opts.moe_lr_hit_norm ? 1u : 0u;
+        s.update_pod(hn);
+        s.update_pod(opts.moe_lr_max_mult);
+    }
+    if (opts.guard_val_flip_p90) {
+        s.update_str("guard_flip_p90");
+        s.update_pod(opts.guard_val_flip_p90_tol);
+    }
+    if (!opts.guard_coding_text_path.empty() || !opts.guard_coding_text.empty()) {
+        s.update_str("guard_coding");
+        s.update_str(opts.guard_coding_text_path);
+        s.update_str(opts.guard_coding_text);
+        s.update_pod(opts.guard_coding_tokens);
+        const uint8_t gcf = (opts.guard_coding_kl ? 1u : 0u) | (opts.guard_coding_flip_p90 ? 2u : 0u);
+        s.update_pod(gcf);
+        s.update_pod(opts.guard_coding_kl_tol);
+        s.update_pod(opts.guard_coding_flip_p90_tol);
+    }
+    if (opts.early_stop_patience > 0) {
+        s.update_str("early_stop");
+        s.update_pod(opts.early_stop_patience);
+    }
     return s.finish();
 }
 
@@ -2512,13 +2554,26 @@ bool amp_polish_is_bias_tensor(
     return match_bias_pattern_csv(canonical_name, pattern);
 }
 
-double amp_compute_polish_loss_and_grad(
+double amp_compute_polish_loss_and_grad_weighted(
         const float * student_logits,
         int32_t n_vocab,
         const AmpTeacherPosCache & teacher,
         const AmpKlPolishOptions & opts,
-        float * grad_z_out) {
+        float * grad_z_out,
+        double tail_weight_norm_scale) {
     if (!student_logits || n_vocab <= 0 || teacher.ids.empty()) return -1.0;
+    if (!std::isfinite(tail_weight_norm_scale) || tail_weight_norm_scale < 0.0 ||
+        !std::isfinite(opts.tail_weight_beta) || opts.tail_weight_beta < 0.0 ||
+        !std::isfinite(opts.tail_weight_tau) ||
+        !std::isfinite(opts.tail_weight_temp) || !(opts.tail_weight_temp > 0.0) ||
+        !std::isfinite(opts.tail_margin_w) || opts.tail_margin_w < 0.0 ||
+        !std::isfinite(opts.tail_margin_gate_lo) || !std::isfinite(opts.tail_margin_p90_thresh) ||
+        !std::isfinite(opts.tail_margin_sigma0) || !(opts.tail_margin_sigma0 > 0.0) ||
+        !std::isfinite(opts.tail_margin_max_gap) || opts.tail_margin_max_gap < 0.0 ||
+        opts.tail_margin_top_rivals < 1 || opts.tail_margin_top_rivals > 64 ||
+        !std::isfinite(opts.tail_margin_rival_beta) || !(opts.tail_margin_rival_beta > 0.0)) {
+        return -1.0;
+    }
     if (grad_z_out) {
         std::memset(grad_z_out, 0, (size_t) n_vocab * sizeof(float));
     }
@@ -2637,12 +2692,46 @@ double amp_compute_polish_loss_and_grad(
     }
 
     if (base_loss < 0.0) return -1.0;
+    if (opts.tail_weight_beta > 0.0) {
+        const double p0 = teacher.probs.empty() ? 0.0 : (double) teacher.probs[0];
+        const double w_t = amp_polish_tail_raw_weight(p0, opts.tail_weight_beta, opts.tail_weight_tau, opts.tail_weight_temp) *
+                           tail_weight_norm_scale;
+        base_loss *= w_t;
+        if (grad_z_out) {
+            const float wf = (float) w_t;
+            for (int32_t v = 0; v < n_vocab; ++v) grad_z_out[v] *= wf;
+        }
+    }
     if (opts.margin_w > 0.0) {
         const double m_loss = add_top1_margin_loss_and_grad(student_logits, n_vocab, teacher, opts.margin_w, grad_z_out);
         if (m_loss < 0.0) return -1.0;
         base_loss += m_loss;
     }
+    if (opts.tail_margin_w > 0.0 && teacher.ids.size() >= 2 && !teacher.probs.empty()) {
+        const int32_t eff_rivals = std::min<int32_t>(
+            opts.tail_margin_top_rivals,
+            std::min<int32_t>((int32_t) teacher.logits_shifted.size() - 1, n_vocab - 1));
+        const double gap_t = amp_polish_teacher_smooth_gap(
+            teacher.logits_shifted.data(), (int32_t) teacher.logits_shifted.size(),
+            eff_rivals, opts.tail_margin_rival_beta);
+        const double tm_loss = amp_polish_tail_margin_p90_loss_and_grad(
+            student_logits, n_vocab, teacher.ids[0], (double) teacher.probs[0], gap_t,
+            opts.tail_margin_w, opts.tail_margin_gate_lo, opts.tail_margin_p90_thresh,
+            opts.tail_margin_sigma0, opts.tail_margin_max_gap,
+            eff_rivals, opts.tail_margin_rival_beta, grad_z_out);
+        if (tm_loss < 0.0) return -1.0;
+        base_loss += tm_loss;
+    }
     return base_loss;
+}
+
+double amp_compute_polish_loss_and_grad(
+        const float * student_logits,
+        int32_t n_vocab,
+        const AmpTeacherPosCache & teacher,
+        const AmpKlPolishOptions & opts,
+        float * grad_z_out) {
+    return amp_compute_polish_loss_and_grad_weighted(student_logits, n_vocab, teacher, opts, grad_z_out, 1.0);
 }
 
 namespace {
@@ -2698,6 +2787,7 @@ struct RowScaleParamState {
     std::vector<float>    grad;
     std::vector<float>    m;
     std::vector<float>    v;
+    std::vector<uint64_t> expert_hits; // Per-expert routed token hit count accumulated during each step
     std::vector<float>    last_pushed_delta;
     std::vector<float>    last_pushed_mul;
     bool                  has_pushed = false;
@@ -3413,9 +3503,16 @@ bool amp_polish_patch_gguf_1d_atomic(
     return patch_gguf_tensors_atomic(gguf_path, patches, empty_scales, err);
 }
 
-AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
+AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts_in) {
     AmpKlPolishSummary sum;
     const auto t0 = std::chrono::steady_clock::now();
+
+    AmpKlPolishOptions opts = opts_in;
+    if (amp_polish_apply_legacy_env_overrides(
+            opts.tail_weight_beta, opts.tail_margin_w, opts.moe_lr_mult,
+            opts.moe_lr_hit_norm, opts.guard_val_flip_p90, opts.early_stop_patience)) {
+        printf("[amp-kl-polish] LLAMA_DEFAULTS=legacy: disabled tail-weight, tail-margin, moe-lr-mult/hit-norm, flip_p90 guard, and early-stop\n");
+    }
 
     if (opts.teacher_model_path.empty() || opts.student_gguf_path.empty()) {
         sum.error_msg = "teacher_model_path and student_gguf_path are required";
@@ -3434,9 +3531,37 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         !std::isfinite(opts.max_scale_delta) || !std::isfinite(opts.l2_anchor) || opts.l2_anchor < 0 ||
         !std::isfinite(opts.guard_max_regress_pct) || opts.guard_max_regress_pct < 0 ||
         !(opts.rev_kl_w >= 0 && opts.rev_kl_w <= 1) ||
-        !(opts.chat_mix_frac >= 0.0 && opts.chat_mix_frac <= 0.50)) {
+        !(opts.chat_mix_frac >= 0.0 && opts.chat_mix_frac <= 0.50) ||
+        !std::isfinite(opts.tail_weight_beta) || opts.tail_weight_beta < 0.0 || opts.tail_weight_beta > 100.0 ||
+        !std::isfinite(opts.tail_weight_tau) || opts.tail_weight_tau < 0.0 || opts.tail_weight_tau > 1.0 ||
+        !std::isfinite(opts.tail_weight_temp) || !(opts.tail_weight_temp >= 1e-4 && opts.tail_weight_temp <= 10.0) ||
+        !std::isfinite(opts.tail_margin_w) || opts.tail_margin_w < 0.0 ||
+        !std::isfinite(opts.tail_margin_gate_lo) || opts.tail_margin_gate_lo < 0.0 || opts.tail_margin_gate_lo > 1.0 ||
+        !std::isfinite(opts.tail_margin_p90_thresh) || opts.tail_margin_p90_thresh < 0.0 || opts.tail_margin_p90_thresh > 1.0 ||
+        !std::isfinite(opts.tail_margin_sigma0) || !(opts.tail_margin_sigma0 > 0.0 && opts.tail_margin_sigma0 <= 20.0) ||
+        !std::isfinite(opts.tail_margin_max_gap) || opts.tail_margin_max_gap < 0.0 ||
+        opts.tail_margin_top_rivals < 1 || opts.tail_margin_top_rivals > 64 ||
+        !std::isfinite(opts.tail_margin_rival_beta) || !(opts.tail_margin_rival_beta > 0.0 && opts.tail_margin_rival_beta <= 100.0) ||
+        !std::isfinite(opts.moe_lr_mult) || !(opts.moe_lr_mult > 0.0 && opts.moe_lr_mult <= 64.0) ||
+        !std::isfinite(opts.moe_lr_max_mult) || !(opts.moe_lr_max_mult >= 1.0 && opts.moe_lr_max_mult <= 64.0) ||
+        !std::isfinite(opts.guard_val_flip_p90_tol) || opts.guard_val_flip_p90_tol < 0.0 || opts.guard_val_flip_p90_tol > 1.0 ||
+        !std::isfinite(opts.guard_coding_kl_tol) || opts.guard_coding_kl_tol < 0.0 ||
+        !std::isfinite(opts.guard_coding_flip_p90_tol) || opts.guard_coding_flip_p90_tol < 0.0 || opts.guard_coding_flip_p90_tol > 1.0 ||
+        opts.guard_coding_tokens <= 0 || opts.early_stop_patience < 0) {
         sum.error_msg = "invalid KL polish optimizer or finite-difference options";
         return sum;
+    }
+    if (!opts.moe_lr_hit_norm && opts.moe_lr_mult > opts.moe_lr_max_mult) {
+        sum.error_msg = "KL polish --moe-lr-mult exceeds --moe-lr-max-mult";
+        return sum;
+    }
+    {
+        const bool has_coding_text = !opts.guard_coding_text_path.empty() || !opts.guard_coding_text.empty();
+        std::string cg_err;
+        if (!amp_polish_validate_coding_guard_opts(has_coding_text, opts.guard_coding_kl, opts.guard_coding_flip_p90, &cg_err)) {
+            sum.error_msg = cg_err;
+            return sum;
+        }
     }
     if (opts.tmask && !opts.calib_chat_path.empty() && opts.chat_mix_frac > 0.0) {
         sum.error_msg = "KL polish --calib-chat cannot be combined with --tmask";
@@ -3593,6 +3718,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
     std::vector<TeacherSeqCache> train_seqs;
     std::vector<TeacherSeqCache> val_seqs;
+    std::vector<TeacherSeqCache> coding_guard_seqs;
     std::vector<GuardSeqCache>   guard_seqs;
     int32_t n_vocab = 0;
     float   tm_train_w = 1.0f; // EXTREV-MTOKLOSS: train positions / train targets (mean weight 1 over positions)
@@ -4256,6 +4382,81 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 }
             }
         }
+        if (!diagnostic && (!opts.guard_coding_text_path.empty() || !opts.guard_coding_text.empty())) {
+            std::string ctext = opts.guard_coding_text;
+            if (!opts.guard_coding_text_path.empty()) {
+                std::ifstream cfs(opts.guard_coding_text_path, std::ios::binary);
+                ctext.assign((std::istreambuf_iterator<char>(cfs)), std::istreambuf_iterator<char>());
+            }
+            if (ctext.size() < 256) {
+                llama_free(tctx);
+                llama_model_free(tmodel);
+                sum.error_msg = "coding guard corpus is unreadable or shorter than 256 bytes";
+                return sum;
+            }
+            std::vector<std::vector<llama_token>> cdummy;
+            std::vector<llama_token> ctoks;
+            amp_tokenize_calib_docs_preserving_controls(
+                vocab, amp_split_calib_text_docs_with_delims(ctext), cdummy, ctoks);
+            const int64_t n_cseq = std::max<int64_t>(1, opts.guard_coding_tokens / seq_len);
+            const size_t c_span = (size_t) std::clamp<int64_t>(seq_len / 4, 8, 32);
+            std::unordered_set<uint64_t> c_train_spans;
+            for (size_t d : train_docs) amp_polish_add_token_spans(docs[d], c_span, c_train_spans);
+            for (size_t d : chat_train_docs) amp_polish_add_token_spans(chat_docs[d], c_span, c_train_spans);
+            size_t c_overlap_skipped = 0;
+            for (int64_t off = 0; off + seq_len <= (int64_t) ctoks.size() && (int64_t) coding_guard_seqs.size() < n_cseq; off += seq_len) {
+                std::vector<llama_token> window(ctoks.begin() + off, ctoks.begin() + off + seq_len);
+                if (amp_polish_token_span_overlap(window, c_span, c_train_spans) > 0.25) {
+                    ++c_overlap_skipped;
+                    continue;
+                }
+                coding_guard_seqs.emplace_back();
+                coding_guard_seqs.back().toks = std::move(window);
+            }
+            if (c_overlap_skipped) {
+                printf("[amp-kl-polish] Coding guard: skipped %zu window(s) overlapping training documents\n", c_overlap_skipped);
+            }
+            if (coding_guard_seqs.empty()) {
+                llama_free(tctx);
+                llama_model_free(tmodel);
+                sum.error_msg = "coding guard corpus produced 0 non-overlapping sequences of length " + std::to_string(seq_len);
+                return sum;
+            }
+            const std::vector<llama_token> empty_pref;
+            const int32_t c_eff_b = effective_ctx_eval_batch(tctx, t_eval_batch, seq_len, 0);
+            std::vector<const float *> c_lptrs((size_t) seq_len, nullptr);
+            for (size_t off = 0; off < coding_guard_seqs.size(); off += (size_t) c_eff_b) {
+                const size_t end = std::min(coding_guard_seqs.size(), off + (size_t) c_eff_b);
+                std::vector<const std::vector<llama_token> *> pref_ptrs(end - off, &empty_pref);
+                std::vector<const std::vector<llama_token> *> tok_ptrs;
+                tok_ptrs.reserve(end - off);
+                for (size_t j = off; j < end; ++j) tok_ptrs.push_back(&coding_guard_seqs[j].toks);
+                if (!decode_eval_batch(tctx, tbatch, pref_ptrs, tok_ptrs, seq_len)) {
+                    llama_free(tctx);
+                    llama_model_free(tmodel);
+                    sum.error_msg = "teacher forward failed on coding guard corpus";
+                    return sum;
+                }
+                for (size_t bi = 0; bi < end - off; ++bi) {
+                    const int32_t base_i = (int32_t) (bi * (size_t) seq_len);
+                    for (int32_t k = 0; k < seq_len; ++k) c_lptrs[(size_t) k] = llama_get_logits_ith(tctx, base_i + k);
+                    if (!extract_teacher_logits_into(c_lptrs, coding_guard_seqs[off + bi])) {
+                        llama_free(tctx);
+                        llama_model_free(tmodel);
+                        sum.error_msg = "teacher top-k extraction failed on coding guard corpus";
+                        return sum;
+                    }
+                }
+            }
+            if ((int64_t) coding_guard_seqs.size() < n_cseq) {
+                fprintf(stderr, "[amp-kl-polish] WARNING: coding guard corpus yielded %zu/%lld requested sequences of length %d\n",
+                        coding_guard_seqs.size(), (long long) n_cseq, seq_len);
+            }
+            printf("[amp-kl-polish] Coding Guard Pass A: cached top-%d teacher logits for %zu coding/agentic seqs (%lld tokens, kl_guard=%d tol=+%.2f%%, flip90_guard=%d tol=+%.4f)\n",
+                   teacher_topk, coding_guard_seqs.size(), (long long) (coding_guard_seqs.size() * (size_t) seq_len),
+                   opts.guard_coding_kl ? 1 : 0, 100.0 * opts.guard_coding_kl_tol,
+                   opts.guard_coding_flip_p90 ? 1 : 0, opts.guard_coding_flip_p90_tol);
+        }
         llama_free(tctx);
         llama_model_free(tmodel);
         if (opts.tmask) {
@@ -4587,12 +4788,59 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     AmpKlPolishOptions kl_eval_opts = opts;
     kl_eval_opts.loss_type = AMP_POLISH_KL;
     kl_eval_opts.margin_w  = 0.0;
+    kl_eval_opts.tail_weight_beta = 0.0;
+    kl_eval_opts.tail_margin_w    = 0.0;
     AmpKlPolishOptions kl_mass_eval_opts = opts;
     kl_mass_eval_opts.loss_type = AMP_POLISH_KL_TOPK_MASS;
     kl_mass_eval_opts.margin_w  = 0.0;
+    kl_mass_eval_opts.tail_weight_beta = 0.0;
+    kl_mass_eval_opts.tail_margin_w    = 0.0;
+
+    // Precompute mean-1.0 normalized high-confidence tail weights for train and val pools.
+    auto build_pool_tail_weights = [&](const std::vector<TeacherSeqCache> & seqs,
+                                       bool apply_tmask,
+                                       bool apply_loss_start,
+                                       std::vector<std::vector<float>> & out_seq_w) -> double {
+        out_seq_w.assign(seqs.size(), {});
+        if (!(opts.tail_weight_beta > 0.0) || seqs.empty()) return 1.0;
+        std::vector<double> p0_flat;
+        std::vector<uint8_t> act_flat;
+        p0_flat.reserve(seqs.size() * (size_t) seq_len);
+        act_flat.reserve(seqs.size() * (size_t) seq_len);
+        for (const auto & sq : seqs) {
+            const int32_t pre_len = (int32_t) sq.prefix_toks.size();
+            for (int32_t t = 0; t < seq_len; ++t) {
+                const bool tm_ok = !apply_tmask || (t < (int32_t) sq.tgt.size() && sq.tgt[(size_t) t]);
+                const bool ls_ok = !apply_loss_start || (loss_start <= 0) || (pre_len + t >= loss_start);
+                const double p0 = (t < (int32_t) sq.pos.size() && !sq.pos[(size_t) t].probs.empty())
+                    ? (double) sq.pos[(size_t) t].probs[0]
+                    : 0.0;
+                p0_flat.push_back(p0);
+                act_flat.push_back((tm_ok && ls_ok) ? 1u : 0u);
+            }
+        }
+        std::vector<float> flat_w;
+        const double inv_mean = amp_polish_normalize_tail_weights(
+            p0_flat, &act_flat, opts.tail_weight_beta, opts.tail_weight_tau, opts.tail_weight_temp, flat_w);
+        size_t off = 0;
+        for (size_t si = 0; si < seqs.size(); ++si) {
+            out_seq_w[si].assign(flat_w.begin() + (ptrdiff_t) off, flat_w.begin() + (ptrdiff_t) (off + (size_t) seq_len));
+            off += (size_t) seq_len;
+        }
+        return inv_mean;
+    };
+    std::vector<std::vector<float>> train_tail_w, val_tail_w;
+    const double train_tail_inv_mean = build_pool_tail_weights(train_seqs, opts.tmask, true, train_tail_w);
+    const double val_tail_inv_mean   = build_pool_tail_weights(val_seqs,   opts.tmask, false, val_tail_w);
+    if (opts.tail_weight_beta > 0.0) {
+        printf("[amp-kl-polish] Tail-weight objective ENGAGED: beta=%.2f tau=%.2f temp=%.3f train_inv_mean=%.4f val_inv_mean=%.4f tail_margin_w=%.3f\n",
+               opts.tail_weight_beta, opts.tail_weight_tau, opts.tail_weight_temp,
+               train_tail_inv_mean, val_tail_inv_mean, opts.tail_margin_w);
+    }
 
     auto build_cuda_targets_for_seq = [&](const TeacherSeqCache & seq_in, int32_t n_tok_in, int32_t n_vocab_in,
-                                          AmpReverseTape::CudaLogitTargets & out) -> bool {
+                                          AmpReverseTape::CudaLogitTargets & out,
+                                          const std::vector<float> * seq_tail_w = nullptr) -> bool {
         // Every loss without a kernel mode below takes the CPU path, never a forward-KL stand-in.
         switch (opts.loss_type) {
             case AMP_POLISH_KL: case AMP_POLISH_SYM_KL: case AMP_POLISH_KL_TOPK_MASS: case AMP_POLISH_KL_P999:
@@ -4602,7 +4850,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             default:
                 return false;
         }
-        if (opts.margin_w > 0.0 || n_tok_in != (int32_t) seq_in.pos.size()) return false;
+        if (opts.margin_w > 0.0 || opts.tail_margin_w > 0.0 || n_tok_in != (int32_t) seq_in.pos.size()) return false;
         out.n_tok        = n_tok_in;
         out.n_vocab      = n_vocab_in;
         out.mode         = (opts.loss_type == AMP_POLISH_SOFT_EAR20) ? 4
@@ -4751,14 +4999,16 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             out.soft_anchor_offsets[(size_t) n_tok_in] = (int32_t) out.soft_anchor_ids.size();
         }
         out.token_w.clear();
-        if (opts.tmask || loss_start > 0) {
+        const bool has_tail_w = (opts.tail_weight_beta > 0.0 && seq_tail_w != nullptr && (int32_t) seq_tail_w->size() == n_tok_in);
+        if (opts.tmask || loss_start > 0 || has_tail_w) {
             if (opts.tmask && seq_in.tgt.size() != (size_t) n_tok_in) return false;
             const int32_t pre_len = (int32_t) seq_in.prefix_toks.size();
             out.token_w.resize((size_t) n_tok_in);
             for (int32_t t = 0; t < n_tok_in; ++t) {
                 const bool tm_ok = !opts.tmask || seq_in.tgt[(size_t) t];
                 const bool ls_ok = (loss_start <= 0) || (pre_len + t >= loss_start);
-                out.token_w[(size_t) t] = (tm_ok && ls_ok) ? tm_train_w : 0.0f;
+                const float tw = has_tail_w ? (*seq_tail_w)[(size_t) t] : 1.0f;
+                out.token_w[(size_t) t] = (tm_ok && ls_ok) ? (float) ((double) tm_train_w * (double) tw) : 0.0f;
             }
         }
         return true;
@@ -4779,55 +5029,77 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         std::vector<int32_t>              t_n50;
         std::vector<kld_topk::sampler_dist> t_sdist;
     };
-    std::vector<ValSeqPrecomp> val_pre(val_seqs.size());
-    for (size_t vi = 0; vi < val_seqs.size(); ++vi) {
-        const auto & vs = val_seqs[vi];
-        auto & vp = val_pre[vi];
-        vp.t_sdist.resize((size_t) seq_len);
-        vp.kl_offsets.assign((size_t) seq_len + 1u, 0);
-        vp.kl_p_tail.resize((size_t) seq_len, 0.0f);
-        vp.t_lshift50.assign((size_t) seq_len * 50u, -1e30f);
-        vp.t_ids50.assign((size_t) seq_len * 50u, 0);
-        vp.t_n50.resize((size_t) seq_len, 0);
-        vp.kl_mass_tg.n_tok = seq_len;
-        vp.kl_mass_tg.n_vocab = n_vocab;
-        vp.kl_mass_tg.mode = 0;
-        vp.kl_mass_tg.rev_kl_w = 0.0;
-        vp.kl_mass_tg.inv_temp = 1.0;
-        vp.kl_mass_tg.offsets.assign((size_t) seq_len + 1u, 0);
-        vp.kl_mass_tg.p_tail.resize((size_t) seq_len, 0.0f);
-        for (int32_t k = 0; k < seq_len; ++k) {
-            const auto & tp = vs.pos[(size_t) k];
-            vp.t_sdist[(size_t) k] = teacher_sampler_dist(tp, val_sp);
-            vp.kl_offsets[(size_t) k] = (int32_t) vp.kl_ids.size();
-            const int32_t Nk = std::min<int32_t>(KL_TOPK, (int32_t) tp.probs.size());
-            double mass = 0.0;
-            for (int32_t i = 0; i < Nk; ++i) {
-                vp.kl_ids.push_back(tp.ids[(size_t) i]);
-                vp.kl_probs.push_back(tp.probs[(size_t) i]);
-                mass += (double) tp.probs[(size_t) i];
+    auto build_val_precomp_vec = [&](const std::vector<TeacherSeqCache> & seqs_in,
+                                     std::vector<ValSeqPrecomp> & out_pre,
+                                     bool pure_kl_slice) {
+        out_pre.assign(seqs_in.size(), ValSeqPrecomp{});
+        for (size_t vi = 0; vi < seqs_in.size(); ++vi) {
+            const auto & vs = seqs_in[vi];
+            auto & vp = out_pre[vi];
+            vp.t_sdist.resize((size_t) seq_len);
+            vp.kl_offsets.assign((size_t) seq_len + 1u, 0);
+            vp.kl_p_tail.resize((size_t) seq_len, 0.0f);
+            vp.t_lshift50.assign((size_t) seq_len * 50u, -1e30f);
+            vp.t_ids50.assign((size_t) seq_len * 50u, 0);
+            vp.t_n50.resize((size_t) seq_len, 0);
+            vp.kl_mass_tg.n_tok = seq_len;
+            vp.kl_mass_tg.n_vocab = n_vocab;
+            vp.kl_mass_tg.mode = 0;
+            vp.kl_mass_tg.rev_kl_w = 0.0;
+            vp.kl_mass_tg.inv_temp = 1.0;
+            vp.kl_mass_tg.offsets.assign((size_t) seq_len + 1u, 0);
+            vp.kl_mass_tg.p_tail.resize((size_t) seq_len, 0.0f);
+            for (int32_t k = 0; k < seq_len; ++k) {
+                const auto & tp = vs.pos[(size_t) k];
+                vp.t_sdist[(size_t) k] = teacher_sampler_dist(tp, val_sp);
+                vp.kl_offsets[(size_t) k] = (int32_t) vp.kl_ids.size();
+                const int32_t Nk = std::min<int32_t>(KL_TOPK, (int32_t) tp.probs.size());
+                double mass = 0.0;
+                for (int32_t i = 0; i < Nk; ++i) {
+                    vp.kl_ids.push_back(tp.ids[(size_t) i]);
+                    vp.kl_probs.push_back(tp.probs[(size_t) i]);
+                    mass += (double) tp.probs[(size_t) i];
+                }
+                vp.kl_p_tail[(size_t) k] = (float) ((Nk == (int32_t) tp.probs.size()) ? tp.tail_prob : std::max(0.0, 1.0 - mass));
+                const int32_t n50 = std::min<int32_t>(50, (int32_t) tp.ids.size());
+                vp.t_n50[(size_t) k] = n50;
+                for (int32_t i = 0; i < n50; ++i) {
+                    vp.t_lshift50[(size_t) k * 50u + (size_t) i] = tp.logits_shifted[(size_t) i];
+                    vp.t_ids50[(size_t) k * 50u + (size_t) i]    = tp.ids[(size_t) i];
+                }
+                vp.kl_mass_tg.offsets[(size_t) k] = (int32_t) vp.kl_mass_tg.ids.size();
+                double pt_m = 0.0;
+                const int32_t mm = select_kl_topk_mass_prefix(tp, opts.kl_topk, opts.kl_mass, pt_m);
+                for (int32_t i = 0; i < mm; ++i) {
+                    vp.kl_mass_tg.ids.push_back(tp.ids[(size_t) i]);
+                    vp.kl_mass_tg.probs.push_back(tp.probs[(size_t) i]);
+                }
+                vp.kl_mass_tg.p_tail[(size_t) k] = (float) pt_m;
             }
-            vp.kl_p_tail[(size_t) k] = (float) ((Nk == (int32_t) tp.probs.size()) ? tp.tail_prob : std::max(0.0, 1.0 - mass));
-            const int32_t n50 = std::min<int32_t>(50, (int32_t) tp.ids.size());
-            vp.t_n50[(size_t) k] = n50;
-            for (int32_t i = 0; i < n50; ++i) {
-                vp.t_lshift50[(size_t) k * 50u + (size_t) i] = tp.logits_shifted[(size_t) i];
-                vp.t_ids50[(size_t) k * 50u + (size_t) i]    = tp.ids[(size_t) i];
+            vp.kl_offsets[(size_t) seq_len] = (int32_t) vp.kl_ids.size();
+            vp.kl_mass_tg.offsets[(size_t) seq_len] = (int32_t) vp.kl_mass_tg.ids.size();
+            vp.kl_mass_gpu_ready = true;
+            if (pure_kl_slice) {
+                vp.loss_tg.n_tok    = seq_len;
+                vp.loss_tg.n_vocab  = n_vocab;
+                vp.loss_tg.mode     = 0;
+                vp.loss_tg.rev_kl_w = 0.0;
+                vp.loss_tg.inv_temp = 1.0;
+                vp.loss_tg.offsets  = vp.kl_offsets;
+                vp.loss_tg.ids      = vp.kl_ids;
+                vp.loss_tg.probs    = vp.kl_probs;
+                vp.loss_tg.p_tail   = vp.kl_p_tail;
+                vp.gpu_ready        = (val_sp.top_k <= 64);
+            } else {
+                vp.gpu_ready = (val_sp.top_k <= 64) && build_cuda_targets_for_seq(vs, seq_len, n_vocab, vp.loss_tg, nullptr);
             }
-            vp.kl_mass_tg.offsets[(size_t) k] = (int32_t) vp.kl_mass_tg.ids.size();
-            double pt_m = 0.0;
-            const int32_t mm = select_kl_topk_mass_prefix(tp, opts.kl_topk, opts.kl_mass, pt_m);
-            for (int32_t i = 0; i < mm; ++i) {
-                vp.kl_mass_tg.ids.push_back(tp.ids[(size_t) i]);
-                vp.kl_mass_tg.probs.push_back(tp.probs[(size_t) i]);
-            }
-            vp.kl_mass_tg.p_tail[(size_t) k] = (float) pt_m;
+            vp.loss_tg.token_w.clear(); // EXTREV-MTOKLOSS: validation masks positions in eval_val_metrics, not by weight
         }
-        vp.kl_offsets[(size_t) seq_len] = (int32_t) vp.kl_ids.size();
-        vp.kl_mass_tg.offsets[(size_t) seq_len] = (int32_t) vp.kl_mass_tg.ids.size();
-        vp.kl_mass_gpu_ready = true;
-        vp.gpu_ready = (val_sp.top_k <= 64) && build_cuda_targets_for_seq(vs, seq_len, n_vocab, vp.loss_tg);
-        vp.loss_tg.token_w.clear(); // EXTREV-MTOKLOSS: validation masks positions in eval_val_metrics, not by weight
+    };
+    std::vector<ValSeqPrecomp> val_pre, coding_guard_pre;
+    build_val_precomp_vec(val_seqs, val_pre, false);
+    if (!coding_guard_seqs.empty()) {
+        build_val_precomp_vec(coding_guard_seqs, coding_guard_pre, true);
     }
 
     // Precompute training GPU loss targets ONCE for fast GPU batch_loss (zero CPU std::exp() softmax).
@@ -4837,7 +5109,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
     std::vector<TrainSeqPrecomp> train_pre(train_seqs.size());
     for (size_t ti = 0; ti < train_seqs.size(); ++ti) {
-        train_pre[ti].gpu_ready = build_cuda_targets_for_seq(train_seqs[ti], seq_len, n_vocab, train_pre[ti].loss_tg);
+        const std::vector<float> * tw_ptr = (opts.tail_weight_beta > 0.0) ? &train_tail_w[ti] : nullptr;
+        train_pre[ti].gpu_ready = build_cuda_targets_for_seq(train_seqs[ti], seq_len, n_vocab, train_pre[ti].loss_tg, tw_ptr);
     }
 
     auto cpu_argmax_id = [](const float * lg, int32_t nv) -> int32_t {
@@ -4854,28 +5127,33 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         return best_id;
     };
 
-    auto eval_val_metrics = [&]() -> ValMetrics {
+    auto eval_val_metrics_for = [&](const std::vector<TeacherSeqCache> & eval_seqs,
+                                    const std::vector<ValSeqPrecomp> & eval_pre,
+                                    const std::vector<std::vector<float>> * eval_tail_w,
+                                    double eval_tail_inv_mean,
+                                    bool apply_tmask) -> ValMetrics {
         tape.detach_copy_free(sctx);
         ValMetrics vm;
+        if (eval_seqs.empty()) return vm;
         double loss_sum = 0.0, kl_sum = 0.0, kl_mass_sum = 0.0, ear50_sum = 0.0, sear_sum = 0.0;
         size_t n_pos = 0;
         uint64_t n_top1_ok = 0;
-        uint64_t n_p90 = 0, flips_p90 = 0;
+        AmpPolishFlipP90Counter flip_ctr;
         std::vector<double> kl_vals;
-        kl_vals.reserve(val_seqs.size() * (size_t) seq_len);
-        vm.seq_losses.assign(val_seqs.size(), 0.0);
-        vm.seq_n_pos.assign(val_seqs.size(), 0u);
+        kl_vals.reserve(eval_seqs.size() * (size_t) seq_len);
+        vm.seq_losses.assign(eval_seqs.size(), 0.0);
+        vm.seq_n_pos.assign(eval_seqs.size(), 0u);
         common_batch vbatch(sctx);
         std::vector<const float *> lptrs((size_t) seq_len, nullptr);
         std::vector<double> stu_vals_d((size_t) std::max<int>(1, val_sp.top_k));
 
-        std::vector<std::pair<int32_t, int32_t>> val_shapes(val_seqs.size());
-        for (size_t vi = 0; vi < val_seqs.size(); ++vi) {
-            val_shapes[vi] = { seq_len, (int32_t) val_seqs[vi].prefix_toks.size() };
+        std::vector<std::pair<int32_t, int32_t>> val_shapes(eval_seqs.size());
+        for (size_t vi = 0; vi < eval_seqs.size(); ++vi) {
+            val_shapes[vi] = { seq_len, (int32_t) eval_seqs[vi].prefix_toks.size() };
         }
         const auto val_buckets = amp_polish_bucket_eval_seqs(val_shapes, s_eval_batch);
         for (const auto & big_chunk : val_buckets) {
-            const int32_t pre = (int32_t) val_seqs[big_chunk[0]].prefix_toks.size();
+            const int32_t pre = (int32_t) eval_seqs[big_chunk[0]].prefix_toks.size();
             const int32_t eff_b = effective_ctx_eval_batch(sctx, s_eval_batch, seq_len, pre);
             for (size_t off = 0; off < big_chunk.size(); off += (size_t) eff_b) {
                 const size_t end = std::min(big_chunk.size(), off + (size_t) eff_b);
@@ -4884,16 +5162,19 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 tok_ptrs.reserve(end - off);
                 for (size_t j = off; j < end; ++j) {
                     const size_t vi = big_chunk[j];
-                    pref_ptrs.push_back(&val_seqs[vi].prefix_toks);
-                    tok_ptrs.push_back(&val_seqs[vi].toks);
+                    pref_ptrs.push_back(&eval_seqs[vi].prefix_toks);
+                    tok_ptrs.push_back(&eval_seqs[vi].toks);
                 }
                 if (!decode_eval_batch(sctx, vbatch, pref_ptrs, tok_ptrs, seq_len)) return vm;
                 for (size_t bi = 0; bi < end - off; ++bi) {
                     const size_t vi = big_chunk[off + bi];
                     double seq_loss_sum = 0.0;
                     size_t seq_n_pos    = 0;
-                    const auto & vs = val_seqs[vi];
-                    const auto & vp = val_pre[vi];
+                    const auto & vs = eval_seqs[vi];
+                    const auto & vp = eval_pre[vi];
+                    const bool use_tw = (eval_tail_w != nullptr && opts.tail_weight_beta > 0.0 && vi < eval_tail_w->size() &&
+                                         (int32_t) (*eval_tail_w)[vi].size() == seq_len);
+                    (void) use_tw;
                     for (int32_t k = 0; k < seq_len; ++k) {
                         lptrs[(size_t) k] = llama_get_logits_ith(sctx, (int32_t) (bi * (size_t) seq_len + (size_t) k));
                         if (!lptrs[(size_t) k]) return vm;
@@ -4908,7 +5189,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                                 vp.kl_offsets, vp.kl_ids, vp.kl_probs, vp.kl_p_tail,
                                 vp.t_lshift50, vp.t_ids50, vp.t_n50, val_sp.top_k, vout)) {
                             std::vector<double> gpu_kmv;
-                            bool have_gpu_kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0);
+                            bool have_gpu_kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0 && opts.tail_margin_w <= 0.0);
                             if (!have_gpu_kmv && vp.kl_mass_gpu_ready) {
                                 have_gpu_kmv = amp_yaqa_cuda_eval_loss_batch(lptrs.data(), vp.kl_mass_tg, gpu_kmv) &&
                                                (int32_t) gpu_kmv.size() == seq_len;
@@ -4916,7 +5197,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                             bool ok_all = true;
                             for (int32_t k = 0; k < seq_len; ++k) {
                                 if (vout.loss[(size_t) k] < 0.0 || vout.kl[(size_t) k] < 0.0) { ok_all = false; break; }
-                                if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
+                                if (apply_tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
                                 kld_topk::sampler_dist dq;
                                 int32_t q_top = -1;
                                 if (vout.stu_overflow[(size_t) k] == 0u) {
@@ -4931,18 +5212,18 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                                 }
                                 const auto & tp = vs.pos[(size_t) k];
                                 if (!tp.ids.empty() && q_top == tp.ids[0]) ++n_top1_ok;
-                                if (!tp.probs.empty() && !tp.ids.empty() && (double) tp.probs[0] >= 0.90) {
-                                    ++n_p90;
-                                    if (q_top != tp.ids[0]) ++flips_p90;
+                                if (!tp.probs.empty() && !tp.ids.empty()) {
+                                    flip_ctr.add_token((double) tp.probs[0], tp.ids[0], q_top, 0.90);
                                 }
-                                const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
+                                const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0 && opts.tail_margin_w <= 0.0)
                                     ? vout.loss[(size_t) k]
                                     : (have_gpu_kmv ? gpu_kmv[(size_t) k]
                                                     : amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, tp, kl_mass_eval_opts, nullptr));
                                 if (kmv < 0.0) { ok_all = false; break; }
                                 const double klv = vout.kl[(size_t) k];
-                                loss_sum     += vout.loss[(size_t) k];
-                                seq_loss_sum += vout.loss[(size_t) k];
+                                const double lv_w = use_tw ? (vout.loss[(size_t) k] * (double) (*eval_tail_w)[vi][(size_t) k]) : vout.loss[(size_t) k];
+                                loss_sum     += lv_w;
+                                seq_loss_sum += lv_w;
                                 ++seq_n_pos;
                                 kl_sum       += klv;
                                 kl_mass_sum  += kmv;
@@ -4957,17 +5238,22 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     }
 #endif
                     if (!gpu_val_ok) {
+                        const AmpKlPolishOptions & eval_obj_opts = (eval_tail_w != nullptr) ? opts : kl_eval_opts;
+                        const bool pure_kl_obj = (eval_obj_opts.loss_type == AMP_POLISH_KL && eval_obj_opts.margin_w <= 0.0 &&
+                                                  eval_obj_opts.tail_margin_w <= 0.0 && eval_obj_opts.tail_weight_beta <= 0.0);
+                        const bool pure_km_obj = (eval_obj_opts.loss_type == AMP_POLISH_KL_TOPK_MASS && eval_obj_opts.margin_w <= 0.0 &&
+                                                  eval_obj_opts.tail_margin_w <= 0.0 && eval_obj_opts.tail_weight_beta <= 0.0);
                         for (int32_t k = 0; k < seq_len; ++k) {
-                            if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
+                            if (apply_tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
                             const float * lg = lptrs[(size_t) k];
                             const auto & tp = vs.pos[(size_t) k];
-                            const double lv = amp_compute_polish_loss_and_grad(lg, n_vocab, tp, opts, nullptr);
+                            const double lv = amp_compute_polish_loss_and_grad_weighted(lg, n_vocab, tp, eval_obj_opts, nullptr, eval_tail_inv_mean);
                             if (lv < 0.0) return vm;
-                            const double kv = (opts.loss_type == AMP_POLISH_KL && opts.margin_w <= 0.0)
+                            const double kv = pure_kl_obj
                                 ? lv
                                 : amp_compute_polish_loss_and_grad(lg, n_vocab, tp, kl_eval_opts, nullptr);
                             if (kv < 0.0) return vm;
-                            const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
+                            const double kmv = pure_km_obj
                                 ? lv
                                 : amp_compute_polish_loss_and_grad(lg, n_vocab, tp, kl_mass_eval_opts, nullptr);
                             if (kmv < 0.0) return vm;
@@ -4983,9 +5269,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                             const double es = kld_topk::sampler_ear(vp.t_sdist[(size_t) k], dq);
                             const int32_t q_top = cpu_argmax_id(lg, n_vocab);
                             if (!tp.ids.empty() && q_top == tp.ids[0]) ++n_top1_ok;
-                            if (!tp.probs.empty() && !tp.ids.empty() && (double) tp.probs[0] >= 0.90) {
-                                ++n_p90;
-                                if (q_top != tp.ids[0]) ++flips_p90;
+                            if (!tp.probs.empty() && !tp.ids.empty()) {
+                                flip_ctr.add_token((double) tp.probs[0], tp.ids[0], q_top, 0.90);
                             }
 
                             loss_sum     += lv;
@@ -5016,11 +5301,19 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         vm.kl_mass       = kl_mass_sum / (double) n_pos;
         vm.top1_agree    = (double) n_top1_ok / (double) n_pos;
         vm.trim1_kl      = trim1_sum   / (double) n_trim;
-        vm.flip_p90_rate = (n_p90 > 0) ? ((double) flips_p90 / (double) n_p90) : 0.0;
-        vm.n_p90         = n_p90;
+        vm.flip_p90_rate = flip_ctr.rate();
+        vm.flips_p90     = flip_ctr.n_flips;
+        vm.n_p90         = flip_ctr.n_p90;
         vm.ear50         = ear50_sum   / (double) n_pos;
         vm.sampler_ear   = sear_sum    / (double) n_pos;
         return vm;
+    };
+    auto eval_val_metrics = [&]() -> ValMetrics {
+        return eval_val_metrics_for(val_seqs, val_pre, &val_tail_w, val_tail_inv_mean, opts.tmask);
+    };
+    auto eval_coding_guard_metrics = [&]() -> ValMetrics {
+        if (coding_guard_seqs.empty()) return ValMetrics{};
+        return eval_val_metrics_for(coding_guard_seqs, coding_guard_pre, nullptr, 1.0, false);
     };
 
     auto fmt_p90 = [](double rate, uint64_t n90, char * buf, size_t cap) -> const char * {
@@ -5102,10 +5395,65 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     sum.val_top1_agree_before  = vm_before.top1_agree;
     sum.val_trim1_kl_before    = vm_before.trim1_kl;
     sum.val_flip_p90_before    = vm_before.flip_p90_rate;
+    sum.val_flips_p90_before   = vm_before.flips_p90;
     sum.n_val_p90              = vm_before.n_p90;
     sum.val_ear50_before       = vm_before.ear50;
     sum.val_sampler_ear_before = vm_before.sampler_ear;
     ValMetrics best_vm = vm_before;
+    const bool coding_guard_active = !coding_guard_seqs.empty();
+    ValMetrics coding_vm_before;
+    ValMetrics best_cvm;
+    if (coding_guard_active) {
+        coding_vm_before = eval_coding_guard_metrics();
+        if (!coding_vm_before.ok) {
+            llama_free(sctx); llama_model_free(smodel);
+            sum.error_msg = "initial student coding guard evaluation failed";
+            return sum;
+        }
+        best_cvm = coding_vm_before;
+        sum.coding_guard_checked       = true;
+        sum.val_coding_kl_before       = coding_vm_before.kl;
+        sum.val_coding_kl_after        = coding_vm_before.kl;
+        sum.val_coding_flip_p90_before = coding_vm_before.flip_p90_rate;
+        sum.val_coding_flip_p90_after  = coding_vm_before.flip_p90_rate;
+        sum.n_val_coding_p90           = coding_vm_before.n_p90;
+        char cp90_buf[32];
+        printf("[amp-kl-polish] Initial coding guard: KL256+tail=%.6f | top1=%.2f%% | flip_p90=%s (%llu/%llu)\n",
+               coding_vm_before.kl, 100.0 * coding_vm_before.top1_agree,
+               fmt_p90(coding_vm_before.flip_p90_rate, coding_vm_before.n_p90, cp90_buf, sizeof(cp90_buf)),
+               (unsigned long long) coding_vm_before.flips_p90, (unsigned long long) coding_vm_before.n_p90);
+        if (opts.guard_coding_flip_p90 && coding_vm_before.n_p90 == 0) {
+            fprintf(stderr, "[amp-kl-polish] WARNING: --guard-coding-flip-p90 enabled but coding guard has 0 tokens with teacher p>=0.90\n");
+        }
+    }
+    if (opts.guard_val_flip_p90 && vm_before.n_p90 == 0) {
+        fprintf(stderr, "[amp-kl-polish] WARNING: --guard-val-flip-p90 enabled but validation has 0 tokens with teacher p>=0.90\n");
+    }
+    const AmpPolishDualGuardConfig dual_guard_cfg = {
+        opts.guard_val_kl,
+        opts.guard_val_kl_tol,
+        opts.guard_val_flip_p90,
+        opts.guard_val_flip_p90_tol,
+        opts.guard_coding_kl,
+        opts.guard_coding_kl_tol,
+        opts.guard_coding_flip_p90,
+        opts.guard_coding_flip_p90_tol,
+    };
+    const AmpPolishDualSliceSnapshot base_dual_snap = {
+        vm_before.kl,
+        vm_before.flip_p90_rate,
+        vm_before.n_p90,
+        coding_guard_active,
+        coding_vm_before.kl,
+        coding_vm_before.flip_p90_rate,
+        coding_vm_before.n_p90,
+    };
+    auto make_dual_snap = [&](const ValMetrics & v, const ValMetrics & cv) -> AmpPolishDualSliceSnapshot {
+        return {
+            v.kl, v.flip_p90_rate, v.n_p90,
+            coding_guard_active, cv.kl, cv.flip_p90_rate, cv.n_p90,
+        };
+    };
     {
         char p90_buf[32];
         printf("[amp-kl-polish] Initial val (%s, norm_mode=%s): loss=%.6f | KL256+tail=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s (n=%llu) | EAR@50=%.2f%% | sampEAR@%d=%.2f%%\n",
@@ -5380,6 +5728,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     if (!opts.cpu_only) {
                         const bool ready = fd_mode ? val_pre[bidx].gpu_ready : train_pre[bidx].gpu_ready;
                         const auto & tg  = fd_mode ? val_pre[bidx].loss_tg   : train_pre[bidx].loss_tg;
+                        const auto & tw_pool = fd_mode ? val_tail_w : train_tail_w;
                         if (ready && amp_yaqa_cuda_eval_loss_batch(lptrs.data(), tg, gpu_losses) &&
                             (int32_t) gpu_losses.size() == seq_len) {
                             const int32_t pre_len = (int32_t) seq.prefix_toks.size();
@@ -5388,7 +5737,17 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                                 const bool tm_ok = !opts.tmask || seq.tgt[k];
                                 const bool ls_ok = (loss_start <= 0) || (pre_len + k >= loss_start);
                                 if (tm_ok && ls_ok) {
-                                    loss = gpu_losses[(size_t) k] * (double) tm_train_w;
+                                    double tw = (double) tm_train_w;
+                                    if (opts.tail_weight_beta > 0.0 && bidx < tw_pool.size()) {
+                                        if (fd_mode) {
+                                            const double p0 = seq.pos[(size_t) k].probs.empty() ? 0.0 : (double) seq.pos[(size_t) k].probs[0];
+                                            tw = amp_polish_tail_raw_weight(p0, opts.tail_weight_beta, opts.tail_weight_tau, opts.tail_weight_temp) *
+                                                 val_tail_inv_mean * (double) tm_train_w;
+                                        } else {
+                                            tw = (double) (float) ((double) tm_train_w * (double) tw_pool[bidx][(size_t) k]);
+                                        }
+                                    }
+                                    loss = gpu_losses[(size_t) k] * tw;
                                     if (!(loss >= 0.0) || !std::isfinite(loss)) return -1;
                                 }
                                 if (per_token) pt_by_seq[si].push_back(loss);
@@ -5400,12 +5759,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 #endif
                     if (!used_gpu) {
                         const int32_t pre_len = (int32_t) seq.prefix_toks.size();
+                        const double inv_mean = fd_mode ? val_tail_inv_mean : train_tail_inv_mean;
                         for (int k = 0; k < seq_len; ++k) {
                             double loss = 0;
                             const bool tm_ok = !opts.tmask || seq.tgt[k];
                             const bool ls_ok = (loss_start <= 0) || (pre_len + k >= loss_start);
                             if (tm_ok && ls_ok) {
-                                loss = amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, seq.pos[k], opts, nullptr) * tm_train_w;
+                                loss = amp_compute_polish_loss_and_grad_weighted(lptrs[(size_t) k], n_vocab, seq.pos[k], opts, nullptr, inv_mean) * tm_train_w;
                                 if (!(loss >= 0) || !std::isfinite(loss)) return -1;
                             }
                             if (per_token) pt_by_seq[si].push_back(loss);
@@ -5674,6 +6034,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         sp.grad.assign((size_t) sp.tot_rows, 0.0f);
         sp.m.assign((size_t) sp.tot_rows, 0.0f);
         sp.v.assign((size_t) sp.tot_rows, 0.0f);
+        sp.expert_hits.assign((size_t) std::max<int64_t>(1, sp.E), 0u);
         if (active_apply_pending) {
             auto pit = pending_scales.find(wn);
             if (pit != pending_scales.end() && pit->second.dtype == (int32_t) wt->type &&
@@ -5848,7 +6209,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     if (opts.polish_row_scales) {
         // Keep row scales on the clipped on_linear/on_moe_linear path by default (rowdot.cu is currently unclipped);
         // opt in via AMP_POLISH_GPU_ROWDOT=1 once per-sequence 8x-median clipping is implemented on GPU.
-        hooks.prefer_row_scale_grad = gpu_rowdot_opt_in;
+        hooks.prefer_row_scale_grad = gpu_rowdot_opt_in && !(opts.moe_hit_norm_alpha > 0.0);
         hooks.is_segmented_scale_fn = [&](const std::string & wn, const ggml_tensor * wt) -> bool {
             if (!wt || !is_row_scale_eligible(wn, wt, wt->ne[1], wt->ne[0])) return true;
             const auto lay = compute_v3_scale_layout(wt->type, wt->ne[1], wt->ne[0], std::max<int64_t>(1, wt->ne[2]));
@@ -5860,6 +6221,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             if (!Y || !G || wt->ne[2] > 1) return;
             RowScaleParamState * sp = get_or_init_scale_param(wn, wt, M, K);
             if (!sp || sp->E != 1) return;
+            if (!sp->expert_hits.empty() && T > 0) sp->expert_hits[0] += (uint64_t) T;
             accumulate_rows_seq_major(wn, Y, G, T, 1, M, sp->grad.data());
         };
         hooks.on_moe_linear = [&](const std::string & wn, const ggml_tensor * wt,
@@ -5875,6 +6237,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
             RowScaleParamState * sp = get_or_init_scale_param(wn, wt, M, K);
             if (!sp || expert_idx < 0 || expert_idx >= sp->E || sp->M != M || sp->K != K) return;
+            if ((size_t) expert_idx < sp->expert_hits.size()) sp->expert_hits[(size_t) expert_idx] += (uint64_t) ns;
             float * g_exp = sp->grad.data() + (size_t) expert_idx * (size_t) M;
             accumulate_rows(wn, Y_ex, G_ex, ns, 1, M, g_exp, expert_idx);
         };
@@ -5905,7 +6268,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     if (opts.polish_input_scales) {
         // Do not force unclipped GPU rowdot for row scales when input scales are also enabled.
         if (!opts.polish_row_scales || gpu_rowdot_opt_in) {
-            hooks.prefer_row_scale_grad = gpu_rowdot_opt_in;
+            hooks.prefer_row_scale_grad = gpu_rowdot_opt_in && !(opts.moe_hit_norm_alpha > 0.0);
         }
         auto get_or_init_input_scale_param = [&](const std::string & wn, const ggml_tensor * wt,
                                                  int64_t M, int64_t K) -> AmpInputScaleState * {
@@ -6011,21 +6374,31 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         }
         any_lazy_restored = false;
-        // Re-evaluate live held-out validation metrics after restoring checkpoint deltas so a stale
-        // checkpoint best_loss can never bypass the revert-if-worse guard.
-        const ValMetrics resumed_vm = eval_val_metrics();
-        if (resumed_vm.ok) {
+        // Re-evaluate live held-out validation metrics (and coding guard if active) after restoring checkpoint
+        // deltas so a stale or failed checkpoint evaluation can never bypass the commit gate.
+        const ValMetrics resumed_vm  = eval_val_metrics();
+        const ValMetrics resumed_cvm = coding_guard_active ? eval_coding_guard_metrics() : ValMetrics{};
+        if (amp_polish_resume_evals_valid(resumed_vm.ok, coding_guard_active, resumed_cvm.ok)) {
             printf("[amp-kl-polish] checkpoint resume live re-eval: val_loss=%.6f (ckpt recorded %.6f, baseline %.6f)\n",
                    resumed_vm.loss, best_vm.loss, vm_before.loss);
             best_vm = resumed_vm;
+            if (coding_guard_active) best_cvm = resumed_cvm;
         } else {
-            fprintf(stderr, "WARNING: checkpoint resume live re-eval failed; resetting best_vm to baseline\n");
-            best_vm = vm_before;
+            tape.clear_weight_cache();
+            llama_free(sctx);
+            llama_model_free(smodel);
+            sum.error_msg = (!resumed_vm.ok)
+                ? "checkpoint resume live validation re-eval failed"
+                : "checkpoint resume live coding guard re-eval failed";
+            return sum;
         }
     }
 
-    int32_t consec_train_rejects = 0;
-    int32_t consec_val_rejects   = 0;
+    sum.steps_completed = std::max<int32_t>(0, start_step - 1);
+
+    int32_t consec_train_rejects  = 0;
+    int32_t consec_val_rejects    = 0;
+    int32_t consec_val_no_improve = 0;
     AmpTrialEvalCache trial_cache(trial_reuse_on);
     uint64_t total_trial_base_hits   = 0;
     uint64_t total_trial_repeat_hits = 0;
@@ -6037,9 +6410,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     std::vector<float> trial_f32_scratch;
 
     for (int32_t step = start_step; step <= steps; ++step) {
+        sum.steps_completed = step;
         for (auto & kv : norm_params)  std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
         for (auto & kv : bias_params)  std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
-        for (auto & kv : scale_params) std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
+        for (auto & kv : scale_params) {
+            std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
+            std::fill(kv.second.expert_hits.begin(), kv.second.expert_hits.end(), 0u);
+        }
         for (auto & kv : input_scale_params) std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
 
         const size_t batch_start = seq_cursor;
@@ -6053,24 +6430,36 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         any_lazy_restored = false;
         for (int32_t si = 0; si < sps; ) {
             // S12: group consecutive equal-n_prefix sequences into a single student batch up to s_student_batch.
-            const auto & seq0 = fd_mode ? val_seqs[si] : train_seqs[seq_cursor % train_seqs.size()];
+            const size_t idx0 = fd_mode ? (size_t) si : (seq_cursor % train_seqs.size());
+            const auto & seq0 = fd_mode ? val_seqs[idx0] : train_seqs[idx0];
             const int32_t npref0 = (int32_t) seq0.prefix_toks.size();
             const bool moe_cpu_only_rs = opts.polish_row_scales && has_moe_row_scales &&
                 (opts.cpu_only || !amp_polish_gpu_tape_enabled() || !hooks.prefer_row_scale_grad);
             const int32_t max_b = (fd_mode || moe_cpu_only_rs) ? 1 : effective_ctx_eval_batch(sctx, s_student_batch, seq_len, npref0);
             std::vector<const TeacherSeqCache *> bseqs;
+            std::vector<size_t> bseq_idxs;
             bseqs.reserve((size_t) max_b);
+            bseq_idxs.reserve((size_t) max_b);
             bseqs.push_back(&seq0);
+            bseq_idxs.push_back(idx0);
             ++seq_cursor;
             if (max_b > 1) {
                 while ((int32_t) bseqs.size() < max_b && si + (int32_t) bseqs.size() < sps) {
-                    const auto & cand = train_seqs[seq_cursor % train_seqs.size()];
+                    const size_t cand_idx = seq_cursor % train_seqs.size();
+                    const auto & cand = train_seqs[cand_idx];
                     if ((int32_t) cand.prefix_toks.size() != npref0) break;
                     bseqs.push_back(&cand);
+                    bseq_idxs.push_back(cand_idx);
                     ++seq_cursor;
                 }
             }
             const int32_t b_len = (int32_t) bseqs.size();
+            const double cur_inv_mean = fd_mode ? val_tail_inv_mean : train_tail_inv_mean;
+            auto cur_tail_w_for = [&](int32_t bidx) -> const std::vector<float> * {
+                if (!(opts.tail_weight_beta > 0.0)) return nullptr;
+                const size_t sidx = bseq_idxs[(size_t) bidx];
+                return fd_mode ? &val_tail_w[sidx] : &train_tail_w[sidx];
+            };
 
             auto run_one_group = [&](int32_t g_start, int32_t g_count, bool & ok_out, double & kl_sum_out, std::string & err_out) {
                 ok_out = false;
@@ -6086,7 +6475,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         if (gz) std::fill(gz, gz + nv, 0.0f);
                         return 0.0;
                     }
-                    const double lt = amp_compute_polish_loss_and_grad(lg, nv, sq.pos[(size_t) t], opts, gz);
+                    const double lt = amp_compute_polish_loss_and_grad_weighted(lg, nv, sq.pos[(size_t) t], opts, gz, cur_inv_mean);
                     if ((opts.tmask || loss_start > 0) && lt >= 0.0) {
                         if (gz) for (int32_t v = 0; v < nv; ++v) gz[v] *= tm_train_w;
                         return lt * (double) tm_train_w;
@@ -6097,7 +6486,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 tape.set_cuda_logit_targets_fn([&](int32_t n_tok_in, int32_t n_vocab_in, AmpReverseTape::CudaLogitTargets & out) -> bool {
                     if (fd_mode || n_tok_in != g_count * seq_len) return false;
                     if (g_count == 1) {
-                        const bool ok = build_cuda_targets_for_seq(*bseqs[(size_t) g_start], seq_len, n_vocab_in, out);
+                        const bool ok = build_cuda_targets_for_seq(*bseqs[(size_t) g_start], seq_len, n_vocab_in, out, cur_tail_w_for(g_start));
                         cuda_targets |= ok;
                         all_cuda_targets &= ok;
                         return ok;
@@ -6112,7 +6501,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     std::vector<std::vector<float>> part_tws((size_t) g_count);
                     for (int32_t bi = 0; bi < g_count; ++bi) {
                         AmpReverseTape::CudaLogitTargets part;
-                        if (!build_cuda_targets_for_seq(*bseqs[(size_t) (g_start + bi)], seq_len, n_vocab_in, part)) {
+                        if (!build_cuda_targets_for_seq(*bseqs[(size_t) (g_start + bi)], seq_len, n_vocab_in, part, cur_tail_w_for(g_start + bi))) {
                             all_cuda_targets = false;
                             return false;
                         }
@@ -6204,13 +6593,17 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 kl_sum_out = ok_out ? (kl * (double) g_count) : 0.0;
             };
 
-            // Snapshot gradients before batched backward so a fallback to student_batch=1 never double-counts.
+            // Snapshot gradients (and MoE hit counts) before batched backward so a fallback to student_batch=1 never double-counts.
             std::unordered_map<std::string, std::vector<float>> snap_norm, snap_bias, snap_scale, snap_in_scale;
+            std::unordered_map<std::string, std::vector<uint64_t>> snap_hits;
             uint64_t snap_clipped = sum.token_rows_clipped;
             if (b_len > 1) {
                 for (const auto & kv : norm_params)        snap_norm.emplace(kv.first, kv.second.grad);
                 for (const auto & kv : bias_params)        snap_bias.emplace(kv.first, kv.second.grad);
-                for (const auto & kv : scale_params)       snap_scale.emplace(kv.first, kv.second.grad);
+                for (const auto & kv : scale_params) {
+                    snap_scale.emplace(kv.first, kv.second.grad);
+                    snap_hits.emplace(kv.first, kv.second.expert_hits);
+                }
                 for (const auto & kv : input_scale_params) snap_in_scale.emplace(kv.first, kv.second.grad);
             }
             bool grp_ok = false;
@@ -6222,7 +6615,12 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         b_len, terr.c_str());
                 for (auto & kv : norm_params)        { auto it = snap_norm.find(kv.first);     kv.second.grad = (it != snap_norm.end())     ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
                 for (auto & kv : bias_params)        { auto it = snap_bias.find(kv.first);     kv.second.grad = (it != snap_bias.end())     ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
-                for (auto & kv : scale_params)       { auto it = snap_scale.find(kv.first);    kv.second.grad = (it != snap_scale.end())    ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
+                for (auto & kv : scale_params) {
+                    auto it = snap_scale.find(kv.first);
+                    kv.second.grad = (it != snap_scale.end()) ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f);
+                    auto hit = snap_hits.find(kv.first);
+                    kv.second.expert_hits = (hit != snap_hits.end()) ? std::move(hit->second) : std::vector<uint64_t>(kv.second.expert_hits.size(), 0u);
+                }
                 for (auto & kv : input_scale_params) { auto it = snap_in_scale.find(kv.first); kv.second.grad = (it != snap_in_scale.end()) ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
                 sum.token_rows_clipped = snap_clipped;
                 s_student_batch = 1;
@@ -6353,7 +6751,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
         // Bound sum |g_i * update_i| per layer in optimizer coordinates. This is a first-order budget, not a bound on the rounded forward.
         std::map<int, double> predicted;
-        auto propose = [&](auto & p, double rate, std::vector<float> & coord, const float * log_norm, const float * anchor) {
+        auto propose = [&](auto & p, double rate, std::vector<float> & coord, const float * log_norm, const float * anchor,
+                           const double * expert_rates = nullptr, size_t rows_per_expert = 0) {
             p.start = coord;
             double change = 0;
             for (size_t i = 0; i < coord.size(); ++i) {
@@ -6368,7 +6767,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 p.m[i] = beta1 * p.m[i] + (1 - beta1) * ga;
                 p.v[i] = beta2 * p.v[i] + (1 - beta2) * ga * ga;
                 const double adam = (p.m[i] / bc1) / (std::sqrt(p.v[i] / bc2) + eps_adam);
-                const double update = -lr * rate * std::clamp(adam, -1.0, 1.0);
+                const double eff_rate = (expert_rates && rows_per_expert > 0) ? expert_rates[i / rows_per_expert] : rate;
+                const double update = -lr * eff_rate * std::clamp(adam, -1.0, 1.0);
                 // Reuse the gradient buffer for the proposal until the next backward.
                 p.grad[i] = (float) update;
                 change += std::abs(g * update);
@@ -6382,12 +6782,28 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
         for (auto & kv : bias_params) propose(kv.second, opts.lr_norms, kv.second.w, nullptr, kv.second.w0.data());
         const double eff_lr_moe = (opts.lr_scales_moe > 0.0) ? opts.lr_scales_moe : opts.lr_scales;
+        const AmpPolishMoeLrConfig moe_lr_cfg = { opts.moe_lr_mult, opts.moe_lr_hit_norm, opts.moe_lr_max_mult };
+        const bool moe_boost_active = moe_lr_cfg.hit_norm || (moe_lr_cfg.mult != 1.0);
+        const uint64_t step_total_toks = (uint64_t) std::max<int64_t>(1, (int64_t) sps * (int64_t) seq_len);
+        std::vector<double> moe_expert_rates;
         for (auto & kv : scale_params) {
-            const double rate = (kv.second.E > 1) ? eff_lr_moe : opts.lr_scales;
             auto & sp = kv.second;
+            const bool is_moe_tensor = moe_boost_active
+                ? ((sp.E > 1) || amp_polish_is_moe_tensor_name(sp.name))
+                : (sp.E > 1);
+            const double rate = is_moe_tensor ? eff_lr_moe : opts.lr_scales;
             const int blk = parse_blk_idx(sp.name);
             const double pred_before = predicted[blk];
-            propose(sp, rate, sp.delta, nullptr, nullptr);
+            if (is_moe_tensor && moe_boost_active && sp.M > 0 && sp.E > 0) {
+                moe_expert_rates.resize((size_t) sp.E);
+                for (int64_t e = 0; e < sp.E; ++e) {
+                    const uint64_t h_e = ((size_t) e < sp.expert_hits.size()) ? sp.expert_hits[(size_t) e] : 0u;
+                    moe_expert_rates[(size_t) e] = rate * amp_polish_moe_expert_lr_mult(h_e, step_total_toks, moe_lr_cfg);
+                }
+                propose(sp, rate, sp.delta, nullptr, nullptr, moe_expert_rates.data(), (size_t) sp.M);
+            } else {
+                propose(sp, rate, sp.delta, nullptr, nullptr);
+            }
             const double t_change = predicted[blk] - pred_before;
 
             // Per-tensor FP16 ULP-aware boost computed at trust=1.0 BEFORE layer-budget scaling.
@@ -6803,22 +7219,28 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         const bool do_val = step == 1 || (step % val_ev == 0) || (step == steps);
         if (do_val) {
             const ValMetrics vm = eval_val_metrics();
-            const bool kl_ok = amp_polish_val_kl_ok(vm.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol);
+            const ValMetrics cvm = coding_guard_active ? eval_coding_guard_metrics() : ValMetrics{};
+            const bool evals_ok = vm.ok && (!coding_guard_active || cvm.ok);
+            const AmpPolishDualGateResult gate = evals_ok
+                ? amp_polish_eval_dual_slice_gate(make_dual_snap(vm, cvm), base_dual_snap, dual_guard_cfg)
+                : AmpPolishDualGateResult{ false, false, false, false, false };
             const AmpPairedValDecision pv = amp_polish_paired_val_compare(
                 vm.seq_losses, best_vm.seq_losses, opts.val_reject_se, vm.seq_n_pos, best_vm.seq_n_pos);
-            const bool val_accept = vm.ok && kl_ok && vm.loss < best_vm.loss;
-            const bool val_reject = !vm.ok || !kl_ok || (!val_accept && (pv.n_pairs >= 2 ? pv.reject : (vm.loss > best_vm.loss)));
-            const char * val_tag = "";
+            const bool val_accept = evals_ok && gate.ok && vm.loss < best_vm.loss;
+            const bool val_reject = !evals_ok || !gate.ok || (!val_accept && (pv.n_pairs >= 2 ? pv.reject : (vm.loss > best_vm.loss)));
+            std::string val_tag_str;
             char val_tag_buf[64];
             if (val_accept) {
                 consec_val_rejects = 0;
+                consec_val_no_improve = 0;
                 const double old_cap = trust.trust_cap;
                 trust.on_validation_accept();
                 if (trust.trust_cap > old_cap) {
                     std::snprintf(val_tag_buf, sizeof(val_tag_buf), " [TRUST-CAP %.4g->%.4g]", old_cap, trust.trust_cap);
-                    val_tag = val_tag_buf;
+                    val_tag_str = val_tag_buf;
                 }
                 best_vm = vm;
+                if (coding_guard_active) best_cvm = cvm;
                 best_step = step;
                 for (auto & kv : norm_params) {
                     kv.second.best_w = kv.second.w;
@@ -6829,6 +7251,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 for (auto & kv : input_scale_params) kv.second.best_delta = kv.second.delta;
                 save_polish_ckpt(step);
             } else if (val_reject) {
+                ++consec_val_no_improve;
                 for (auto & kv : norm_params) {
                     kv.second.w = kv.second.best_w;
                     kv.second.delta = kv.second.best_delta;
@@ -6849,7 +7272,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     const char * e = std::getenv("AMP_POLISH_PLATEAU_STOP");
                     return e && e[0] == '1'; // opt-in so default 3-reject moment reset stays reachable
                 }();
-                if (!vm.ok || consec_val_rejects >= 3) {
+                if (!evals_ok || consec_val_rejects >= 3) {
                     reset_moments();
                     consec_val_rejects = 0;
                 }
@@ -6857,28 +7280,62 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 printf("[amp-kl-polish] restored best validation checkpoint, trust=%.5g trust_cap=%.5g (consec_val_rejects=%d, d=%.6f se=%.6f n=%d)\n",
                        trust.trust, trust.trust_cap, consec_val_rejects, pv.mean_diff, pv.paired_se, pv.n_pairs);
                 save_polish_ckpt(step);
-                if (!kl_ok) val_tag = " [KL-GUARD REJECT]";
-                if (plateau_stop_on && vm.ok && steps >= 16 && consec_val_rejects >= 2) {
+                if (evals_ok && !gate.ok) val_tag_str = gate.reject_tag();
+                if (plateau_stop_on && evals_ok && steps >= 16 && consec_val_rejects >= 2) {
                     printf("[amp-kl-polish] plateau early-stop at step %d after %d consecutive rejected validations\n",
                            step, consec_val_rejects);
                     break;
                 }
             } else if (vm.loss >= best_vm.loss) {
+                ++consec_val_no_improve;
                 trust.consec_val_accepts = 0;
                 const double z_se = (pv.paired_se > 0.0) ? (pv.mean_diff / pv.paired_se) : 0.0;
                 std::snprintf(val_tag_buf, sizeof(val_tag_buf), " [NOISE-BAND +%.2fSE]", z_se);
-                val_tag = val_tag_buf;
+                val_tag_str = val_tag_buf;
             }
             const double red_pct = (vm_before.loss > 1e-12) ? (100.0 * (vm_before.loss - best_vm.loss) / vm_before.loss) : 0.0;
-            char p90_buf[32];
-            printf("[amp-kl-polish] Step %2d/%2d | train_loss=%.6f | val_loss=%.6f (best=%.6f, %.1f%%) | val_KL256+tail=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s | EAR@50=%.2f%% | sampEAR=%.2f%% | scales_flipped=%llu/%llu (%.2f%%)%s\n",
-                   step, steps, step_kl, vm.loss, best_vm.loss, red_pct,
-                   vm.kl, vm.kl_mass, 100.0 * vm.top1_agree, vm.trim1_kl,
-                   fmt_p90(vm.flip_p90_rate, vm.n_p90, p90_buf, sizeof(p90_buf)),
-                   100.0 * vm.ear50, 100.0 * vm.sampler_ear,
-                   (unsigned long long) scales_flipped, (unsigned long long) scales_total, flip_pct,
-                   val_tag);
+            char p90_buf[32], cp90_buf[32];
+            if (coding_guard_active) {
+                printf("[amp-kl-polish] Step %2d/%2d | train_loss=%.6f | val_loss=%.6f (best=%.6f, %.1f%%) | val_KL256+tail=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s (%llu/%llu) | coding_KL=%.6f coding_flip90=%s | EAR@50=%.2f%% | sampEAR=%.2f%% | scales_flipped=%llu/%llu (%.2f%%)%s\n",
+                       step, steps, step_kl, vm.loss, best_vm.loss, red_pct,
+                       vm.kl, vm.kl_mass, 100.0 * vm.top1_agree, vm.trim1_kl,
+                       fmt_p90(vm.flip_p90_rate, vm.n_p90, p90_buf, sizeof(p90_buf)),
+                       (unsigned long long) vm.flips_p90, (unsigned long long) vm.n_p90,
+                       cvm.kl, fmt_p90(cvm.flip_p90_rate, cvm.n_p90, cp90_buf, sizeof(cp90_buf)),
+                       100.0 * vm.ear50, 100.0 * vm.sampler_ear,
+                       (unsigned long long) scales_flipped, (unsigned long long) scales_total, flip_pct,
+                       val_tag_str.c_str());
+            } else {
+                printf("[amp-kl-polish] Step %2d/%2d | train_loss=%.6f | val_loss=%.6f (best=%.6f, %.1f%%) | val_KL256+tail=%.6f | KL_mass=%.6f | top1=%.2f%% | trim1=%.6f | flip_p90=%s | EAR@50=%.2f%% | sampEAR=%.2f%% | scales_flipped=%llu/%llu (%.2f%%)%s\n",
+                       step, steps, step_kl, vm.loss, best_vm.loss, red_pct,
+                       vm.kl, vm.kl_mass, 100.0 * vm.top1_agree, vm.trim1_kl,
+                       fmt_p90(vm.flip_p90_rate, vm.n_p90, p90_buf, sizeof(p90_buf)),
+                       100.0 * vm.ear50, 100.0 * vm.sampler_ear,
+                       (unsigned long long) scales_flipped, (unsigned long long) scales_total, flip_pct,
+                       val_tag_str.c_str());
+            }
             fflush(stdout);
+            if (opts.early_stop_patience > 0 && consec_val_no_improve >= opts.early_stop_patience && step < steps) {
+                if (!val_reject) {
+                    for (auto & kv : norm_params) {
+                        kv.second.w = kv.second.best_w;
+                        kv.second.delta = kv.second.best_delta;
+                    }
+                    for (auto & kv : bias_params) kv.second.w = kv.second.best_w;
+                    for (auto & kv : scale_params) kv.second.delta = kv.second.best_delta;
+                    for (auto & kv : input_scale_params) {
+                        kv.second.delta = kv.second.best_delta;
+                        push_input_scale_live(kv.first, kv.second);
+                    }
+                    push_params_to_live();
+                }
+                sum.early_stopped = true;
+                printf("[amp-kl-polish] Early stop at step %d/%d after %d consecutive non-improving validations (best_step=%d, best_loss=%.6f, best_kl=%.6f, best_flip_p90=%s)\n",
+                       step, steps, consec_val_no_improve, best_step, best_vm.loss, best_vm.kl,
+                       fmt_p90(best_vm.flip_p90_rate, best_vm.n_p90, p90_buf, sizeof(p90_buf)));
+                fflush(stdout);
+                break;
+            }
         }
         if (opts.progress_cb) {
             opts.progress_cb("kl-polish", (double) step / (double) steps,
@@ -6897,7 +7354,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
     double chosen_alpha = 1.0;
     bool guard_passed = true;
-    const bool final_kl_ok = amp_polish_val_kl_ok(best_vm.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol);
+    const bool final_kl_ok = amp_polish_eval_dual_slice_gate(
+        make_dual_snap(best_vm, best_cvm), base_dual_snap, dual_guard_cfg).ok;
     if (!guard_seqs.empty() && best_vm.loss < vm_before.loss - 1e-6 && final_kl_ok) {
         // Post-FP16-rounding TRUE full-vocab general-domain guard with alpha-blend sweep {1.0, 0.75, 0.5}
         auto eval_alpha_after_fp16 = [&](double alpha) -> double {
@@ -6923,11 +7381,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 return std::numeric_limits<double>::quiet_NaN();
             }
             const ValMetrics candidate = eval_val_metrics();
-            if (!candidate.ok || !(candidate.loss < vm_before.loss - 1e-6) ||
-                !amp_polish_val_kl_ok(candidate.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol)) {
+            const ValMetrics c_cand = coding_guard_active ? eval_coding_guard_metrics() : ValMetrics{};
+            if (!candidate.ok || (coding_guard_active && !c_cand.ok) || !(candidate.loss < vm_before.loss - 1e-6) ||
+                !amp_polish_eval_dual_slice_gate(make_dual_snap(candidate, c_cand), base_dual_snap, dual_guard_cfg).ok) {
                 return std::numeric_limits<double>::quiet_NaN();
             }
             best_vm = candidate;
+            if (coding_guard_active) best_cvm = c_cand;
             return eval_guard_full_vocab_kl();
         };
         const AmpGuardSelectResult gsel = amp_polish_select_guarded_alpha(
@@ -6977,6 +7437,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     if (!guard_passed || !final_kl_ok || !(best_vm.loss < vm_before.loss - 1e-6)) {
         best_vm = vm_before;
+        best_cvm = coding_vm_before;
         sum.applied_alpha = 0.0;
     }
     sum.val_loss_after         = best_vm.loss;
@@ -6985,8 +7446,13 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     sum.val_top1_agree_after   = best_vm.top1_agree;
     sum.val_trim1_kl_after     = best_vm.trim1_kl;
     sum.val_flip_p90_after     = best_vm.flip_p90_rate;
+    sum.val_flips_p90_after    = best_vm.flips_p90;
     sum.val_ear50_after        = best_vm.ear50;
     sum.val_sampler_ear_after  = best_vm.sampler_ear;
+    if (coding_guard_active) {
+        sum.val_coding_kl_after       = best_cvm.kl;
+        sum.val_coding_flip_p90_after = best_cvm.flip_p90_rate;
+    }
     sum.kl_reduction_pct       = (vm_before.loss > 1e-12) ? (100.0 * (vm_before.loss - best_vm.loss) / vm_before.loss) : 0.0;
 
     // Strict Revert-If-Worse Guard: only patch GGUF if held-out validation loss strictly improved, KL stayed within guard tolerance, AND general-domain full-vocab guard passed!
