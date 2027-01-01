@@ -34,14 +34,22 @@
 #include <climits>
 #include <cstdlib>
 
-// GGML_CUDA_INK_SJ_D128_I8QK_FROM=<cells>: from this many cells on a prompt batch takes the int8 launch where the joined F16 launch would fit too (default: never)
-static int ink_sj_d128_i8qk_from() {
+// Does a prompt batch over n_kv cells take the int8 launch where the joined F16 launch would fit too? By default between 450,000 and
+// 540,000 cells: 3 to 4 % faster prompts at 450K, 480K and 526K, KL inside the floor at each. Past that the speed is not measured, the joined
+// launch stays. GGML_CUDA_INK_SJ_D128_I8QK_FROM=<cells>: from this many cells on, without an upper end; 0 or LLAMA_DEFAULTS=legacy: never
+static bool ink_sj_d128_i8qk_first(int64_t n_kv) {
     static const int from = [] {
+        if (ggml_defaults_legacy()) {
+            return INT_MAX;
+        }
         const char * e = getenv("GGML_CUDA_INK_SJ_D128_I8QK_FROM");
-        const int n = e != nullptr && !ggml_defaults_legacy() ? atoi(e) : 0;
+        if (e == nullptr) {
+            return -1;
+        }
+        const int n = atoi(e);
         return n > 0 ? n : INT_MAX;
     }();
-    return from;
+    return from < 0 ? n_kv >= 450000 && n_kv <= 540000 : n_kv >= from;
 }
 
 // SJKV128-PF GGML_CUDA_INK_SJ_D128_GQA=1 (opt-in, default off): the D = 128 MMA attention of each head group runs the GQA
@@ -377,13 +385,13 @@ bool ggml_cuda_ink_sj_d128_try(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     // the int8 launch below takes what this function declines when it is called with raw, and the caller then calls it for the attention node alone
     const bool i8qk_takes = basis128 && !mpk && !snk && !lse && ggml_cuda_ink_sj_d128_i8qk_enabled() && T >= ggml_cuda_fattn_i8qk_min_q() &&
         T <= int64_t(65535)*128 && n_head <= 65535 && mask != nullptr &&
-        (mask->type == GGML_TYPE_F16 || (long_pair && (!f16_fits || n_kv >= ink_sj_d128_i8qk_from()))) &&
+        (mask->type == GGML_TYPE_F16 || (long_pair && (!f16_fits || ink_sj_d128_i8qk_first(n_kv)))) &&
         mask->nb[1] % 4 == 0 && (uintptr_t) mask->data % 4 == 0;
     // Long caches: the rows of one packed head (F16: n_kv KiB, int8 keys: three quarters of it) fit neither behind dst nor into the pool beside the queries and
     // results, and the node would be left to the 256-wide kernels. The records need no such rows. Where only the int8 rows fit, that launch is the faster one
     const bool i8 = !strips && i8qk_takes && (avail_r >= fused_kv_head_bytes ||
         qu_bytes + GGML_PAD((size_t) 2*g*T*128*sizeof(float), 128) + GGML_PAD(fused_kv_head_bytes, 128) <= pool_cap);
-    if (one && i8 && n_kv >= ink_sj_d128_i8qk_from()) {
+    if (one && i8 && ink_sj_d128_i8qk_first(n_kv)) {
         return false; // the caller comes again with the attention node alone
     }
     const bool no_room = can_rec && long_pair && !i8 && !f16_fits;
