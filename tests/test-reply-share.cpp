@@ -42,7 +42,10 @@ static sim_result sim(common_reply_share r, int n_prompt, int64_t prompt_us, int
 }
 
 int main() {
-    // switch: off by default, capped at 50
+    // switch: the caller's default without a value, 0 turns it off, capped at 50
+    assert(common_reply_share::make(nullptr, nullptr, 15).pct == 15);
+    assert(!common_reply_share::make("0", nullptr, 15).on());
+    assert(common_reply_share::make("25", nullptr, 15).pct == 25);
     assert(!common_reply_share::make(nullptr, nullptr).on());
     assert(!common_reply_share::make("0", nullptr).on());
     assert(!common_reply_share::make("-5", nullptr).on());

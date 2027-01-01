@@ -5014,9 +5014,9 @@ private:
     server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
     // SWP-CHUNKSTALL (LLAMA_SERVER_CHUNKSTALL=1, default off): cap prompt work per round while writers wait, see header
     server_chunkstall             chunkstall = server_chunkstall::from_env();
-    // LLAMA_SERVER_REPLY_SHARE (default 0 = off): reply-only steps after a long prompt step, see common/reply-share.h
+    // LLAMA_SERVER_REPLY_SHARE (default 15 percent, 0 = off): reply-only steps after a long prompt step, see common/reply-share.h
     common_reply_share            reply_share = common_reply_share::make(
-            getenv("LLAMA_SERVER_REPLY_SHARE"), getenv("LLAMA_SERVER_REPLY_SHARE_MIN_MS"));
+            getenv("LLAMA_SERVER_REPLY_SHARE"), getenv("LLAMA_SERVER_REPLY_SHARE_MIN_MS"), ggml_defaults_legacy() ? 0 : 15);
     bool                          reply_only_round  = false; // this round: the prompts add nothing
     bool                          reply_round_read  = false; // this round read prompt
     // CB-ONECARD-96U (LLAMA_SERVER_CB=1, default off): KV budget admission + FIFO wait queue + draft gate, see server-cb.h
