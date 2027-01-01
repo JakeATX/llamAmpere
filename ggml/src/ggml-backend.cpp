@@ -1640,6 +1640,9 @@ struct ggml_backend_sched {
     void * moe_cache_session;
     ggml_backend_sched_t moe_cache_donor;
     bool moe_cache_device_graph;
+    bool preserve_output_copies;
+    bool preserve_output_hash_valid;
+    uint64_t preserve_output_hash;
     // The provider table selected for this session. Copied at creation so a
     // later registration change cannot alter the session's callbacks.
     struct ggml_moe_cache_api moe_cache_api;
@@ -3362,7 +3365,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 tensor_copy->nb[3] = tensor_copy->nb[2] * src->ne[2];
                             }
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
-                            if (sched->n_copies > 1) {
+                            if (sched->n_copies > 1 || (sched->preserve_output_copies && (src->flags & GGML_TENSOR_FLAG_OUTPUT))) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
                             }
@@ -3713,7 +3716,37 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    bool output_flags_changed = false;
+    uint64_t output_flags_hash = 0;
+    if (sched->preserve_output_copies) {
+        output_flags_hash = 14695981039346656037ULL;
+        const auto mix = [&](uint64_t v) {
+            output_flags_hash ^= v;
+            output_flags_hash *= 1099511628211ULL;
+        };
+        mix((uint64_t) sched->graph.n_nodes);
+        mix((uint64_t) sched->graph.n_leafs);
+        for (int i = 0; i < sched->graph.n_nodes; i++) {
+            const struct ggml_tensor * n = sched->graph.nodes[i];
+            mix((uint64_t) (n && (n->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1 : 0));
+            if (n) {
+                for (int j = 0; j < GGML_MAX_SRC; j++) {
+                    const struct ggml_tensor * s = n->src[j];
+                    mix((uint64_t) (s && (s->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1 : 0));
+                }
+            }
+        }
+        for (int i = 0; i < sched->graph.n_leafs; i++) {
+            const struct ggml_tensor * l = sched->graph.leafs[i];
+            mix((uint64_t) (l && (l->flags & GGML_TENSOR_FLAG_OUTPUT) ? 1 : 0));
+        }
+        if (!sched->preserve_output_hash_valid || output_flags_hash != sched->preserve_output_hash) {
+            output_flags_changed = true;
+        }
+    } else {
+        sched->preserve_output_hash_valid = false;
+    }
+    if (backend_ids_changed || output_flags_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -3776,6 +3809,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
+    }
+    if (sched->preserve_output_copies) {
+        sched->preserve_output_hash = output_flags_hash;
+        sched->preserve_output_hash_valid = true;
     }
 
     return true;
@@ -6069,10 +6106,12 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        sched->preserve_output_hash_valid = false;
         return false;
     }
 
     ggml_backend_sched_reset(sched);
+    sched->preserve_output_hash_valid = false;
 
     return true;
 }
@@ -6169,6 +6208,14 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_preserve_output_copies(ggml_backend_sched_t sched, bool preserve) {
+    GGML_ASSERT(sched);
+    if (sched->preserve_output_copies != preserve) {
+        sched->preserve_output_copies = preserve;
+        sched->preserve_output_hash_valid = false;
+    }
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

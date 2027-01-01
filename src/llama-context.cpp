@@ -11766,6 +11766,19 @@ void llama_context::set_eval_callback(ggml_backend_sched_eval_callback cb_eval, 
     sched_need_reserve        = true;
 }
 
+void llama_context::set_pre_alloc_callback(llama_pre_alloc_callback cb, void * user_data) {
+    if (cb_pre_alloc == cb && cb_pre_alloc_user_data == user_data) {
+        return;
+    }
+    cb_pre_alloc           = cb;
+    cb_pre_alloc_user_data = user_data;
+    if (sched) {
+        ggml_backend_sched_set_preserve_output_copies(sched.get(), cb_pre_alloc != nullptr);
+    }
+    gf_res_prev_active     = nullptr;
+    sched_need_reserve     = true;
+}
+
 // LLAMA_PP_LAYERS=3: host time of the process_ubatch phases outside set_inputs/graph_compute (memory seal, scheduler
 // reset, graph build, graph alloc; "pre" = KV stream adapt, MTP scratch and graph params in between), summed per B1
 // layer and printed after the layer's "[PP] ... end=" line
@@ -12423,6 +12436,11 @@ build_graph:
             compute_peer->sched_sync_pending = false;
             compute_peer->ev_peer_compute_recorded = false;
             compute_peer->ev_peer_h_nextn_only = false;
+        }
+
+        ggml_backend_sched_set_preserve_output_copies(sched.get(), cb_pre_alloc != nullptr);
+        if (cb_pre_alloc) {
+            cb_pre_alloc(gf, cb_pre_alloc_user_data);
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
@@ -26710,6 +26728,14 @@ void llama_set_eval_callback(llama_context * ctx,
                              void * user_data) {
     if (ctx) {
         ctx->set_eval_callback(cb_eval, user_data);
+    }
+}
+
+void llama_set_pre_alloc_callback(llama_context * ctx,
+                                  llama_pre_alloc_callback cb_pre_alloc,
+                                  void * user_data) {
+    if (ctx) {
+        ctx->set_pre_alloc_callback(cb_pre_alloc, user_data);
     }
 }
 

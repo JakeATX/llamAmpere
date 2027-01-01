@@ -82,7 +82,10 @@ static void print_usage(const char * prog) {
            "  --cpu-only            Disable CUDA\n"
            "  --ckpt <path>         Atomically checkpoint best validated state here for resume after interruption\n"
            "  --no-resume           Ignore any existing --ckpt file and start fresh (still overwrites --ckpt)\n"
-           "  -v, --verbose         Verbose per-step logging\n",
+           "  -v, --verbose         Verbose per-step logging\n"
+           "Env vars:\n"
+           "  AMP_POLISH_EVAL_BATCH=<1..8>  Equal-(T,pre) eval batch size for teacher/guard/val/loss (default: 4; 1=off)\n"
+           "  AMP_POLISH_TRIAL_REUSE=<0|1>  FP16 header-hash trial reuse in line search (default: 1; 0=off)\n",
            prog);
 }
 

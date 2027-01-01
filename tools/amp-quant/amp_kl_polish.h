@@ -195,6 +195,123 @@ bool amp_polish_val_kl_ok(
 // Exact FP16-rounded multiplicative scale helper (exposed for unit tests).
 uint16_t amp_polish_scale_fp16_u16(uint16_t h_raw, float mul);
 
+// =================================================================================================
+// S11 Outer-Loop Helpers: Eval Batching, GPU FP32->FP16 Cast, Trial Hash Reuse, Batched Scale Patch
+// =================================================================================================
+
+// Configured via AMP_POLISH_EVAL_BATCH (default 4, clamped [1, 8]; 1 disables batching).
+int32_t amp_polish_eval_batch_size();
+
+// S12: Configured via AMP_POLISH_STUDENT_BATCH (auto-clamped by VRAM; 1 disables student batching).
+// Returns 0 when unset (auto-select from available VRAM), or clamped [1, 8] when explicitly set.
+int32_t amp_polish_student_batch_env();
+
+// Configured via AMP_POLISH_TRIAL_REUSE (default ON; "0" disables trial-hash reuse).
+bool amp_polish_trial_reuse_enabled();
+
+// Group sequence indices by exact equal (T, pre) shape into chunks of at most `max_batch`.
+// Never mixes mismatched T or pre. Deterministic: preserves first-seen shape order and ascending indices.
+std::vector<std::vector<size_t>> amp_polish_bucket_eval_seqs(
+        const std::vector<std::pair<int32_t, int32_t>> & shapes,
+        int32_t max_batch);
+
+// Convert [n_rows, n_cols] FP32 logits to FP16. Uses a ggml GPU backend cast op when `use_gpu` is true
+// and a GPU backend is available; falls back cleanly to multi-threaded CPU conversion otherwise.
+bool amp_polish_f32_to_f16_rows(
+        const float * src,
+        uint16_t * dst,
+        int64_t n_rows,
+        int64_t n_cols,
+        bool use_gpu = true,
+        bool * used_gpu_out = nullptr);
+
+// Deterministic 128-bit hash of trial parameters (tensor IDs + exact header bits + non-scale encoded bytes).
+struct AmpTrialParamHash {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    bool operator==(const AmpTrialParamHash & o) const { return lo == o.lo && hi == o.hi; }
+    bool operator!=(const AmpTrialParamHash & o) const { return !(*this == o); }
+};
+
+class AmpTrialHashBuilder {
+public:
+    AmpTrialHashBuilder();
+    void feed_bytes(const void * data, size_t nbytes);
+    void feed_u64(uint64_t v);
+    void feed_u32(uint32_t v);
+    void feed_u16(uint16_t v);
+    void feed_string_tag(const std::string & tag);
+    void feed_u16_slice(const uint16_t * data, size_t count);
+    void feed_u32_slice(const uint32_t * data, size_t count);
+    void feed_f32_bits_slice(const float * data, size_t count);
+    AmpTrialParamHash finish() const;
+
+private:
+    uint64_t h0_  = 0;
+    uint64_t h1_  = 0;
+    uint64_t len_ = 0;
+};
+
+class AmpTrialEvalCache {
+public:
+    explicit AmpTrialEvalCache(bool enabled = true);
+    void set_enabled(bool enabled) { enabled_ = enabled; }
+    bool enabled() const { return enabled_; }
+    void reset(const AmpTrialParamHash & base_hash, double base_loss);
+    // Returns true on cache hit (out_loss set; out_is_base true iff matched base_hash).
+    bool lookup(const AmpTrialParamHash & h, double & out_loss, bool & out_is_base) const;
+    void store(const AmpTrialParamHash & h, double loss);
+    uint64_t hits() const { return hits_; }
+    uint64_t base_hits() const { return base_hits_; }
+    uint64_t misses() const { return misses_; }
+
+private:
+    bool enabled_  = true;
+    bool has_base_ = false;
+    AmpTrialParamHash base_hash_{};
+    double base_loss_ = 0.0;
+    std::vector<std::pair<AmpTrialParamHash, double>> entries_;
+    mutable uint64_t hits_      = 0;
+    mutable uint64_t base_hits_ = 0;
+    mutable uint64_t misses_    = 0;
+};
+
+// Batched single-upload scale header patching (coalesced spans; preserves high 16 bits for hdr_kind == 2).
+struct AmpScalePatchSpan {
+    size_t offset           = 0;
+    size_t size             = 0;
+    size_t data_pos         = 0;
+    bool   preserve_hi16_u32 = false;
+};
+
+struct AmpScalePatchBatch {
+    std::vector<uint8_t>           bytes;
+    std::vector<AmpScalePatchSpan> spans;
+    void clear() { bytes.clear(); spans.clear(); }
+    bool empty() const { return spans.empty(); }
+    size_t min_offset() const;
+    size_t max_end() const;
+};
+
+bool amp_polish_build_scale_patch_batch(
+        int hdr_kind,
+        int64_t n_slabs,
+        int64_t n_sp,
+        size_t slab_b,
+        size_t blk_b,
+        size_t tail_off,
+        const uint16_t * d0_u16,
+        const uint32_t * d0_f32_bits,
+        const float * row_mul,
+        AmpScalePatchBatch & out,
+        const float * prev_row_mul = nullptr);
+
+bool amp_polish_apply_scale_patch_batch(
+        uint8_t * dst_base,
+        size_t dst_nbytes,
+        const AmpScalePatchBatch & batch,
+        size_t base_offset = 0);
+
 // Relative 1-ulp step size ulp(|v|)/|v| for a finite non-zero FP16 value (0.0 for zero/non-finite).
 double amp_fp16_rel_ulp(uint16_t h_raw);
 

@@ -1042,6 +1042,15 @@ extern "C" {
             ggml_backend_sched_eval_callback cb_eval,
             void * user_data);
 
+    // Optional hook invoked immediately before ggml_backend_sched_alloc_graph(sched, gf).
+    // When unset (nullptr), inference and graph allocation are completely unaffected.
+    typedef void (*llama_pre_alloc_callback)(struct ggml_cgraph * gf, void * user_data);
+
+    LLAMA_API void llama_set_pre_alloc_callback(
+            struct llama_context * ctx,
+            llama_pre_alloc_callback cb_pre_alloc,
+            void * user_data);
+
     //
     // Memory
     //

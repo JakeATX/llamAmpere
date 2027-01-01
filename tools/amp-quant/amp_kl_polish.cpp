@@ -8,6 +8,10 @@
 #include "amp_yaqa.h"
 #include "kld-topk.h"
 
+#ifdef GGML_USE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 #include "ai4_v3_encode.h"
 #include "common.h"
 #include "ggml-ai4-decode.h"
@@ -18,11 +22,13 @@
 #include "ggml-aitvl.h"
 #include "ggml-s4g64-impl.h"
 #include "ggml-backend.h"
+#include "ggml-alloc.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -360,6 +366,618 @@ static inline size_t v3_scale_header_offset(const V3ScaleLayout & lay, int64_t g
     }
     const size_t d_off = (lay.hdr_kind == 1 && ((sp & 1) == 0)) ? 1664u : 0u;
     return (size_t) g * lay.slab_b + (size_t) sp * lay.blk_b + d_off;
+}
+
+// =================================================================================================
+// 1b. S11 Outer-Loop Helpers: Eval Batching, GPU FP32->FP16 Cast, Trial Hash Reuse, Scale Patching
+// =================================================================================================
+
+int32_t amp_polish_eval_batch_size() {
+    const char * env = std::getenv("AMP_POLISH_EVAL_BATCH");
+    if (!env || !env[0]) return 4;
+    char * end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') return 4;
+    return (int32_t) std::clamp<long>(v, 1, 8);
+}
+
+int32_t amp_polish_student_batch_env() {
+    const char * env = std::getenv("AMP_POLISH_STUDENT_BATCH");
+    if (!env || !env[0]) return 0; // auto from VRAM
+    char * end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') return 0;
+    return (int32_t) std::clamp<long>(v, 1, 8);
+}
+
+static int32_t compute_safe_eval_batch(int32_t req_batch, int32_t seq_len, int32_t n_vocab, bool cpu_only);
+
+static int32_t compute_safe_student_batch(
+        int32_t req_env,
+        const llama_model * smodel,
+        int32_t max_ctx,
+        int32_t seq_len,
+        int32_t n_vocab,
+        bool cpu_only,
+        bool fd_mode) {
+    if (fd_mode || cpu_only || !smodel || seq_len <= 0 || n_vocab <= 0) return 1;
+    if (req_env == 1) return 1; // explicit kill switch
+    int32_t want = req_env;
+    size_t free_b = 0, total_b = 0;
+    bool have_vram = false;
+#ifdef GGML_USE_CUDA
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+        have_vram = true;
+    }
+#endif
+    if (want == 0) {
+        if (!have_vram) return 1;
+        // Conservative auto defaults: 4 on 80 GiB A100-class cards when headroom is ample, 2 on 24 GiB cards if activations fit.
+        want = (free_b >= (48ULL << 30)) ? 4 : 2;
+    }
+    want = compute_safe_eval_batch(want, seq_len, n_vocab, cpu_only);
+    if (have_vram && want > 1) {
+        int dev_count = 1;
+#ifdef GGML_USE_CUDA
+        if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 1) {
+            int cur_dev = 0;
+            (void) cudaGetDevice(&cur_dev);
+            size_t min_free = free_b;
+            size_t min_total = total_b;
+            for (int d = 0; d < dev_count; ++d) {
+                if (cudaSetDevice(d) == cudaSuccess) {
+                    size_t df = 0, dt = 0;
+                    if (cudaMemGetInfo(&df, &dt) == cudaSuccess && dt > 0) {
+                        min_free = std::min(min_free, df);
+                        min_total = std::min(min_total, dt);
+                    }
+                }
+            }
+            (void) cudaSetDevice(cur_dev);
+            free_b = min_free;
+            total_b = min_total;
+        }
+#endif
+        const uint64_t n_embd   = (uint64_t) std::max<int32_t>(1, llama_model_n_embd(smodel));
+        const uint64_t n_layer  = (uint64_t) std::max<int32_t>(1, llama_model_n_layer(smodel));
+        const uint64_t n_head   = (uint64_t) std::max<int32_t>(1, llama_model_n_head(smodel));
+        const uint64_t n_kv     = (uint64_t) std::max<int32_t>(1, llama_model_n_head_kv(smodel));
+        const uint64_t head_dim = std::max<uint64_t>(1, n_embd / n_head);
+        const uint64_t kv_width = n_kv * head_dim;
+        // Conservative per-sequence estimate: residual + attention + FFN/MoE proxy (~4x n_embd) + logits + real KV width (F32 K+V).
+        const uint64_t per_seq_act    = (uint64_t) seq_len * (n_embd * 16ULL + kv_width * 8ULL + n_embd * 4ULL * 4ULL) * n_layer;
+        const uint64_t per_seq_logits = (uint64_t) seq_len * (uint64_t) n_vocab * sizeof(float);
+        const uint64_t per_seq_kv     = (uint64_t) std::max<int32_t>(max_ctx, seq_len) * kv_width * 2ULL * sizeof(float) * n_layer;
+        const uint64_t per_seq_total  = per_seq_act + per_seq_logits + per_seq_kv;
+        const uint64_t reserve        = std::min<uint64_t>(3ULL << 30, total_b / 6u);
+        const uint64_t avail          = (free_b > reserve) ? (free_b - reserve) : 0ULL;
+        const int32_t by_vram = (per_seq_total > 0) ? (int32_t) (avail / per_seq_total) : 1;
+        want = std::max<int32_t>(1, std::min<int32_t>(want, by_vram));
+    }
+    return want;
+}
+
+bool amp_polish_trial_reuse_enabled() {
+    const char * env = std::getenv("AMP_POLISH_TRIAL_REUSE");
+    if (!env || !env[0]) return true;
+    return std::strcmp(env, "0") != 0;
+}
+
+std::vector<std::vector<size_t>> amp_polish_bucket_eval_seqs(
+        const std::vector<std::pair<int32_t, int32_t>> & shapes,
+        int32_t max_batch) {
+    std::vector<std::vector<size_t>> buckets;
+    if (shapes.empty()) return buckets;
+    if (max_batch <= 1) {
+        buckets.reserve(shapes.size());
+        for (size_t i = 0; i < shapes.size(); ++i) {
+            buckets.push_back({ i });
+        }
+        return buckets;
+    }
+    // Preserve first-seen shape order and ascending sequence indices within each (T, pre) group.
+    std::vector<std::pair<int32_t, int32_t>> order;
+    std::map<std::pair<int32_t, int32_t>, std::vector<size_t>> grouped;
+    for (size_t i = 0; i < shapes.size(); ++i) {
+        auto it = grouped.find(shapes[i]);
+        if (it == grouped.end()) {
+            order.push_back(shapes[i]);
+            it = grouped.emplace(shapes[i], std::vector<size_t>{}).first;
+        }
+        it->second.push_back(i);
+    }
+    const size_t cap = (size_t) max_batch;
+    for (const auto & key : order) {
+        const auto & idxs = grouped.at(key);
+        for (size_t off = 0; off < idxs.size(); off += cap) {
+            const size_t end = std::min(idxs.size(), off + cap);
+            buckets.emplace_back(idxs.begin() + (ptrdiff_t) off, idxs.begin() + (ptrdiff_t) end);
+        }
+    }
+    return buckets;
+}
+
+static int32_t compute_safe_eval_batch(int32_t req_batch, int32_t seq_len, int32_t n_vocab, bool cpu_only) {
+    if (req_batch <= 1 || seq_len <= 0 || n_vocab <= 0) return 1;
+    // Cap logits buffer (n_batch * n_vocab * 4) at 2 GiB (or 1 GiB on GPU) to avoid huge-vocab OOM.
+    const uint64_t logits_budget = cpu_only ? (2ULL << 30) : (1ULL << 30);
+    const uint64_t per_seq_bytes = (uint64_t) seq_len * (uint64_t) n_vocab * sizeof(float);
+    if (per_seq_bytes == 0) return 1;
+    const int32_t by_logits = (int32_t) std::max<uint64_t>(1u, logits_budget / per_seq_bytes);
+    return std::max<int32_t>(1, std::min<int32_t>(req_batch, by_logits));
+}
+
+static int32_t effective_ctx_eval_batch(llama_context * ctx, int32_t cap, int32_t T, int32_t pre) {
+    if (!ctx || cap <= 1 || T <= 0 || pre < 0) return 1;
+    const int32_t by_ctx = std::max<int32_t>(1, (int32_t) llama_n_ctx(ctx) / std::max<int32_t>(1, pre + T));
+    const int32_t by_ub  = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx) / std::max<int32_t>(1, T));
+    const int32_t by_seq = std::max<int32_t>(1, (int32_t) llama_n_seq_max(ctx));
+    return std::max<int32_t>(1, std::min({ cap, by_ctx, by_ub, by_seq }));
+}
+
+static bool prefill_prefix_batch(
+        llama_context * ctx,
+        common_batch & batch,
+        const std::vector<const std::vector<llama_token> *> & prefixes,
+        int32_t n_ubatch) {
+    if (prefixes.empty()) return true;
+    const int32_t B = (int32_t) prefixes.size();
+    const int32_t n_pre = (int32_t) prefixes[0]->size();
+    if (n_pre <= 0) return true;
+    for (int32_t bi = 1; bi < B; ++bi) {
+        if ((int32_t) prefixes[(size_t) bi]->size() != n_pre) return false;
+    }
+    const int32_t max_chunk = std::max<int32_t>(1, n_ubatch / B);
+    for (int32_t pos = 0; pos < n_pre; pos += max_chunk) {
+        const int32_t cur = std::min<int32_t>(max_chunk, n_pre - pos);
+        batch.clear();
+        for (int32_t bi = 0; bi < B; ++bi) {
+            const auto & p = *prefixes[(size_t) bi];
+            for (int32_t k = 0; k < cur; ++k) {
+                batch.add(p[(size_t) (pos + k)], pos + k, bi, false);
+            }
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) return false;
+    }
+    return true;
+}
+
+static bool decode_eval_batch(
+        llama_context * ctx,
+        common_batch & batch,
+        const std::vector<const std::vector<llama_token> *> & prefixes,
+        const std::vector<const std::vector<llama_token> *> & toks_list,
+        int32_t T) {
+    if (toks_list.empty() || toks_list.size() != prefixes.size() || T <= 0) return false;
+    const int32_t B = (int32_t) toks_list.size();
+    const int32_t n_pre = (int32_t) prefixes[0]->size();
+    const int32_t n_ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx));
+    if (B * T > n_ub) return false;
+    for (int32_t bi = 0; bi < B; ++bi) {
+        if ((int32_t) prefixes[(size_t) bi]->size() != n_pre) return false;
+        if ((int32_t) toks_list[(size_t) bi]->size() != T) return false;
+    }
+    llama_memory_clear(llama_get_memory(ctx), true);
+    if (n_pre > 0 && !prefill_prefix_batch(ctx, batch, prefixes, n_ub)) return false;
+    batch.clear();
+    for (int32_t bi = 0; bi < B; ++bi) {
+        const auto & tk = *toks_list[(size_t) bi];
+        for (int32_t k = 0; k < T; ++k) {
+            batch.add(tk[(size_t) k], n_pre + k, bi, true);
+        }
+    }
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+}
+
+static void f32_to_f16_rows_cpu(const float * src, uint16_t * dst, int64_t n_rows, int64_t n_cols, int32_t n_threads = 0) {
+    const int32_t hw = (n_threads > 0) ? n_threads : std::max<int32_t>(1, (int32_t) std::thread::hardware_concurrency() / 2);
+    const int32_t use_t = (n_rows >= 4 && n_cols >= 4096) ? std::min<int32_t>(hw, (int32_t) n_rows) : 1;
+    auto run_range = [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            ggml_fp32_to_fp16_row(
+                src + (size_t) r * (size_t) n_cols,
+                reinterpret_cast<ggml_fp16_t *>(dst + (size_t) r * (size_t) n_cols),
+                n_cols);
+        }
+    };
+    if (use_t <= 1) {
+        run_range(0, n_rows);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve((size_t) use_t);
+        for (int32_t tid = 0; tid < use_t; ++tid) {
+            const int64_t r0 = (n_rows * tid) / use_t;
+            const int64_t r1 = (n_rows * (tid + 1)) / use_t;
+            workers.emplace_back(run_range, r0, r1);
+        }
+        for (auto & th : workers) th.join();
+    }
+}
+
+class AmpGpuF32ToF16Caster {
+public:
+    AmpGpuF32ToF16Caster() = default;
+    ~AmpGpuF32ToF16Caster() { release(); }
+    AmpGpuF32ToF16Caster(const AmpGpuF32ToF16Caster &) = delete;
+    AmpGpuF32ToF16Caster & operator=(const AmpGpuF32ToF16Caster &) = delete;
+
+    void release() {
+        if (buf_)     { ggml_backend_buffer_free(buf_); buf_ = nullptr; }
+        if (ctx_)     { ggml_free(ctx_); ctx_ = nullptr; }
+        if (backend_) { ggml_backend_free(backend_); backend_ = nullptr; }
+        t_src_ = nullptr;
+        t_dst_ = nullptr;
+        gf_    = nullptr;
+        cur_rows_ = 0;
+        cur_cols_ = 0;
+        gpu_unavailable_ = false;
+    }
+
+    bool convert(const float * src, uint16_t * dst, int64_t n_rows, int64_t n_cols, bool use_gpu, bool * used_gpu_out = nullptr) {
+        if (used_gpu_out) *used_gpu_out = false;
+        if (!src || !dst || n_rows <= 0 || n_cols <= 0) return false;
+#ifdef GGML_USE_CUDA
+        if (use_gpu && !gpu_unavailable_ && ensure_graph(n_rows, n_cols)) {
+            const size_t n_elem = (size_t) n_rows * (size_t) n_cols;
+            ggml_backend_tensor_set(t_src_, src, 0, n_elem * sizeof(float));
+            if (ggml_backend_graph_compute(backend_, gf_) == GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_get(t_dst_, dst, 0, n_elem * sizeof(uint16_t));
+                if (used_gpu_out) *used_gpu_out = true;
+                return true;
+            }
+        }
+#else
+        (void) use_gpu;
+#endif
+        f32_to_f16_rows_cpu(src, dst, n_rows, n_cols);
+        return true;
+    }
+
+private:
+    bool ensure_graph(int64_t n_rows, int64_t n_cols) {
+        if (backend_ && gf_ && t_src_ && t_dst_ && cur_rows_ == n_rows && cur_cols_ == n_cols) {
+            return true;
+        }
+        if (!backend_) {
+            ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            if (!dev) {
+                gpu_unavailable_ = true;
+                return false;
+            }
+            backend_ = ggml_backend_dev_init(dev, nullptr);
+            if (!backend_) {
+                gpu_unavailable_ = true;
+                return false;
+            }
+        }
+        if (buf_) { ggml_backend_buffer_free(buf_); buf_ = nullptr; }
+        if (ctx_) { ggml_free(ctx_); ctx_ = nullptr; }
+        t_src_ = nullptr;
+        t_dst_ = nullptr;
+        gf_    = nullptr;
+        const size_t mem_sz = ggml_tensor_overhead() * 4u + ggml_graph_overhead() + 1024u;
+        ggml_init_params ip = { mem_sz, nullptr, /*no_alloc=*/true };
+        ctx_ = ggml_init(ip);
+        if (!ctx_) {
+            gpu_unavailable_ = true;
+            return false;
+        }
+        t_src_ = ggml_new_tensor_2d(ctx_, GGML_TYPE_F32, n_cols, n_rows);
+        t_dst_ = ggml_cast(ctx_, t_src_, GGML_TYPE_F16);
+        gf_    = ggml_new_graph(ctx_);
+        ggml_build_forward_expand(gf_, t_dst_);
+        buf_ = ggml_backend_alloc_ctx_tensors(ctx_, backend_);
+        if (!buf_) {
+            ggml_free(ctx_);
+            ctx_ = nullptr;
+            t_src_ = nullptr;
+            t_dst_ = nullptr;
+            gf_    = nullptr;
+            gpu_unavailable_ = true;
+            return false;
+        }
+        cur_rows_ = n_rows;
+        cur_cols_ = n_cols;
+        return true;
+    }
+
+    ggml_backend_t        backend_  = nullptr;
+    ggml_backend_buffer_t buf_      = nullptr;
+    ggml_context *        ctx_      = nullptr;
+    ggml_tensor *         t_src_    = nullptr;
+    ggml_tensor *         t_dst_    = nullptr;
+    ggml_cgraph *         gf_       = nullptr;
+    int64_t               cur_rows_ = 0;
+    int64_t               cur_cols_ = 0;
+    bool                  gpu_unavailable_ = false;
+};
+
+bool amp_polish_f32_to_f16_rows(
+        const float * src,
+        uint16_t * dst,
+        int64_t n_rows,
+        int64_t n_cols,
+        bool use_gpu,
+        bool * used_gpu_out) {
+    AmpGpuF32ToF16Caster caster;
+    return caster.convert(src, dst, n_rows, n_cols, use_gpu, used_gpu_out);
+}
+
+static inline uint64_t s11_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+AmpTrialHashBuilder::AmpTrialHashBuilder()
+    : h0_(0x243F6A8885A308D3ULL), h1_(0x13198A2E03707344ULL), len_(0) {}
+
+void AmpTrialHashBuilder::feed_bytes(const void * data, size_t nbytes) {
+    const uint8_t * p = reinterpret_cast<const uint8_t *>(data);
+    size_t i = 0;
+    while (i + 8 <= nbytes) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, 8);
+        h0_ = s11_splitmix64(h0_ ^ w);
+        h1_ = s11_splitmix64(h1_ ^ (w * 0xD6E8FEB86659FD93ULL + 0x9E3779B97F4A7C15ULL));
+        i += 8;
+    }
+    if (i < nbytes) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, nbytes - i);
+        h0_ = s11_splitmix64(h0_ ^ tail ^ ((uint64_t) (nbytes - i) << 56));
+        h1_ = s11_splitmix64(h1_ ^ (tail * 0xA0761D6478BD642FULL) ^ (uint64_t) (nbytes - i));
+    }
+    len_ += (uint64_t) nbytes;
+}
+
+void AmpTrialHashBuilder::feed_u64(uint64_t v) {
+    h0_ = s11_splitmix64(h0_ ^ v);
+    h1_ = s11_splitmix64(h1_ ^ (v * 0xD6E8FEB86659FD93ULL + 0x517CC1B727220A95ULL));
+    len_ += 8u;
+}
+
+void AmpTrialHashBuilder::feed_u32(uint32_t v) {
+    feed_u64((uint64_t) v ^ 0x3232323200000000ULL);
+}
+
+void AmpTrialHashBuilder::feed_u16(uint16_t v) {
+    feed_u64((uint64_t) v ^ 0x1616161600000000ULL);
+}
+
+void AmpTrialHashBuilder::feed_string_tag(const std::string & tag) {
+    feed_u64((uint64_t) tag.size() ^ 0x5441475F53455031ULL);
+    if (!tag.empty()) feed_bytes(tag.data(), tag.size());
+}
+
+void AmpTrialHashBuilder::feed_u16_slice(const uint16_t * data, size_t count) {
+    feed_u64((uint64_t) count ^ 0x5531365F534C4331ULL);
+    if (data && count > 0) feed_bytes(data, count * sizeof(uint16_t));
+}
+
+void AmpTrialHashBuilder::feed_u32_slice(const uint32_t * data, size_t count) {
+    feed_u64((uint64_t) count ^ 0x5533325F534C4331ULL);
+    if (data && count > 0) feed_bytes(data, count * sizeof(uint32_t));
+}
+
+void AmpTrialHashBuilder::feed_f32_bits_slice(const float * data, size_t count) {
+    feed_u64((uint64_t) count ^ 0x4633325F534C4331ULL);
+    if (!data || count == 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        const float v = (data[i] == 0.0f) ? 0.0f : data[i]; // canonicalize -0.0f -> +0.0f
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        h0_ = s11_splitmix64(h0_ ^ (uint64_t) b);
+        h1_ = s11_splitmix64(h1_ ^ ((uint64_t) b * 0xD6E8FEB86659FD93ULL + i));
+    }
+    len_ += (uint64_t) (count * sizeof(float));
+}
+
+AmpTrialParamHash AmpTrialHashBuilder::finish() const {
+    return {
+        s11_splitmix64(h0_ ^ len_ ^ 0x9E3779B97F4A7C15ULL),
+        s11_splitmix64(h1_ ^ (len_ * 0xBF58476D1CE4E5B9ULL) ^ 0x243F6A8885A308D3ULL)
+    };
+}
+
+AmpTrialEvalCache::AmpTrialEvalCache(bool enabled) : enabled_(enabled) {}
+
+void AmpTrialEvalCache::reset(const AmpTrialParamHash & base_hash, double base_loss) {
+    has_base_  = true;
+    base_hash_ = base_hash;
+    base_loss_ = base_loss;
+    entries_.clear();
+}
+
+bool AmpTrialEvalCache::lookup(const AmpTrialParamHash & h, double & out_loss, bool & out_is_base) const {
+    out_is_base = false;
+    if (!enabled_) return false;
+    if (has_base_ && h == base_hash_) {
+        out_loss    = base_loss_;
+        out_is_base = true;
+        ++base_hits_;
+        return true;
+    }
+    for (const auto & e : entries_) {
+        if (e.first == h) {
+            out_loss = e.second;
+            ++hits_;
+            return true;
+        }
+    }
+    ++misses_;
+    return false;
+}
+
+void AmpTrialEvalCache::store(const AmpTrialParamHash & h, double loss) {
+    if (!enabled_) return;
+    if (has_base_ && h == base_hash_) return;
+    for (auto & e : entries_) {
+        if (e.first == h) {
+            e.second = loss;
+            return;
+        }
+    }
+    entries_.emplace_back(h, loss);
+}
+
+size_t AmpScalePatchBatch::min_offset() const {
+    if (spans.empty()) return 0;
+    size_t mn = spans[0].offset;
+    for (size_t i = 1; i < spans.size(); ++i) mn = std::min(mn, spans[i].offset);
+    return mn;
+}
+
+size_t AmpScalePatchBatch::max_end() const {
+    size_t mx = 0;
+    for (const auto & sp : spans) mx = std::max(mx, sp.offset + sp.size);
+    return mx;
+}
+
+static void append_patch_span(
+        AmpScalePatchBatch & out,
+        size_t offset,
+        const void * data,
+        size_t size,
+        bool preserve_hi16_u32) {
+    if (size == 0) return;
+    const uint8_t * raw = reinterpret_cast<const uint8_t *>(data);
+    if (!out.spans.empty()) {
+        auto & last = out.spans.back();
+        if (last.preserve_hi16_u32 == preserve_hi16_u32 && last.offset + last.size == offset) {
+            out.bytes.insert(out.bytes.end(), raw, raw + size);
+            last.size += size;
+            return;
+        }
+    }
+    const size_t pos = out.bytes.size();
+    out.bytes.insert(out.bytes.end(), raw, raw + size);
+    out.spans.push_back({ offset, size, pos, preserve_hi16_u32 });
+}
+
+bool amp_polish_build_scale_patch_batch(
+        int hdr_kind,
+        int64_t n_slabs,
+        int64_t n_sp,
+        size_t slab_b,
+        size_t blk_b,
+        size_t tail_off,
+        const uint16_t * d0_u16,
+        const uint32_t * d0_f32_bits,
+        const float * row_mul,
+        AmpScalePatchBatch & out,
+        const float * prev_row_mul) {
+    out.clear();
+    if (n_slabs <= 0 || n_sp <= 0 || !row_mul || hdr_kind < 0 || hdr_kind > 5) return false;
+    V3ScaleLayout lay;
+    lay.hdr_kind = hdr_kind;
+    lay.n_slabs  = n_slabs;
+    lay.n_sp     = n_sp;
+    lay.slab_b   = slab_b;
+    lay.blk_b    = blk_b;
+    lay.tail_off = tail_off;
+    lay.valid    = true;
+    if (hdr_kind == 4) {
+        if (!d0_u16) return false;
+        const size_t seg_u16 = (size_t) (16 * n_sp);
+        std::vector<uint16_t> buf(seg_u16);
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            const uint16_t * d0 = d0_u16 + (size_t) g * seg_u16;
+            bool any_diff = (prev_row_mul == nullptr);
+            for (int r = 0; r < 16; ++r) {
+                const float rm = row_mul[(size_t) (g * 16 + r)];
+                const float pm = prev_row_mul ? prev_row_mul[(size_t) (g * 16 + r)] : rm;
+                for (int64_t s = 0; s < n_sp; ++s) {
+                    const size_t idx = (size_t) (r * n_sp + s);
+                    const uint16_t nv = scale_fp16_u16(d0[idx], rm);
+                    buf[idx] = nv;
+                    if (!any_diff && nv != scale_fp16_u16(d0[idx], pm)) any_diff = true;
+                }
+            }
+            if (any_diff) {
+                append_patch_span(out, v3_scale_header_offset(lay, g, 0), buf.data(), seg_u16 * sizeof(uint16_t), false);
+            }
+        }
+        return true;
+    }
+    if (hdr_kind == 5) {
+        if (!d0_f32_bits) return false;
+        uint32_t df[16];
+        for (int64_t g = 0; g < n_slabs; ++g) {
+            const uint32_t * d0 = d0_f32_bits + (size_t) g * 16u;
+            bool any_diff = (prev_row_mul == nullptr);
+            for (int r = 0; r < 16; ++r) {
+                const float rm = row_mul[(size_t) (g * 16 + r)];
+                const uint32_t nv = scale_fp32_bits(d0[r], rm);
+                df[r] = nv;
+                if (!any_diff && nv != scale_fp32_bits(d0[r], prev_row_mul[(size_t) (g * 16 + r)])) any_diff = true;
+            }
+            if (any_diff) {
+                append_patch_span(out, v3_scale_header_offset(lay, g, 0), df, sizeof(df), false);
+            }
+        }
+        return true;
+    }
+    if (!d0_u16) return false;
+    uint16_t dh[16];
+    uint32_t ds[16];
+    for (int64_t g = 0; g < n_slabs; ++g) {
+        for (int64_t s = 0; s < n_sp; ++s) {
+            const uint16_t * d0 = d0_u16 + (size_t) ((g * n_sp + s) * 16);
+            bool any_diff = (prev_row_mul == nullptr);
+            if (hdr_kind == 2) {
+                for (int r = 0; r < 16; ++r) {
+                    const float rm = row_mul[(size_t) (g * 16 + r)];
+                    const uint16_t nv = scale_fp16_u16(d0[r], rm);
+                    ds[r] = (uint32_t) nv;
+                    if (!any_diff && nv != scale_fp16_u16(d0[r], prev_row_mul[(size_t) (g * 16 + r)])) any_diff = true;
+                }
+                if (any_diff) {
+                    append_patch_span(out, v3_scale_header_offset(lay, g, s), ds, sizeof(ds), true);
+                }
+            } else {
+                for (int r = 0; r < 16; ++r) {
+                    const float rm = row_mul[(size_t) (g * 16 + r)];
+                    const uint16_t nv = scale_fp16_u16(d0[r], rm);
+                    dh[r] = nv;
+                    if (!any_diff && nv != scale_fp16_u16(d0[r], prev_row_mul[(size_t) (g * 16 + r)])) any_diff = true;
+                }
+                if (any_diff) {
+                    append_patch_span(out, v3_scale_header_offset(lay, g, s), dh, sizeof(dh), false);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool amp_polish_apply_scale_patch_batch(
+        uint8_t * dst_base,
+        size_t dst_nbytes,
+        const AmpScalePatchBatch & batch,
+        size_t base_offset) {
+    if (!dst_base) return batch.spans.empty();
+    for (const auto & sp : batch.spans) {
+        if (sp.offset < base_offset) return false;
+        const size_t rel = sp.offset - base_offset;
+        if (rel > dst_nbytes || sp.size > dst_nbytes - rel) return false;
+        if (sp.data_pos > batch.bytes.size() || sp.size > batch.bytes.size() - sp.data_pos) return false;
+        if (sp.preserve_hi16_u32) {
+            if ((sp.size % 4u) != 0) return false;
+            const size_t n_words = sp.size / 4u;
+            for (size_t i = 0; i < n_words; ++i) {
+                uint32_t old_w = 0, new_lo = 0;
+                std::memcpy(&old_w, dst_base + rel + i * 4u, 4u);
+                std::memcpy(&new_lo, batch.bytes.data() + sp.data_pos + i * 4u, 4u);
+                const uint32_t merged = (old_w & 0xFFFF0000u) | (new_lo & 0x0000FFFFu);
+                std::memcpy(dst_base + rel + i * 4u, &merged, 4u);
+            }
+        } else {
+            std::memcpy(dst_base + rel, batch.bytes.data() + sp.data_pos, sp.size);
+        }
+    }
+    return true;
 }
 bool amp_scale_v3_tensor_rows_inplace(
         ggml_type type,
@@ -2081,6 +2699,7 @@ struct RowScaleParamState {
     std::vector<float>    m;
     std::vector<float>    v;
     std::vector<float>    last_pushed_delta;
+    std::vector<float>    last_pushed_mul;
     bool                  has_pushed = false;
 };
 
@@ -2303,6 +2922,9 @@ static bool pwrite_exact_file(int fd, uint64_t offset, const uint8_t * src, size
         if (w < 0) {
             if (errno == EINTR) continue;
             return false;
+        }
+        if (w == 0) {
+            return false; // avoid infinite loop on zero-byte pwrite
         }
         done += (size_t) w;
     }
@@ -2642,11 +3264,12 @@ static bool patch_gguf_splits_journal_atomic(
         bool ok = true;
         for (size_t k = 0; k < j.entries.size(); ++k) {
             const auto & e = j.entries[k];
+            // Mark entry touched BEFORE writing so a partial/failed pwrite still rolls back this entry and keeps the journal on rollback failure.
+            j.applied_count = k + 1;
             if (!pwrite_exact_file(fd, e.offset, e.new_bytes.data(), e.new_bytes.size())) {
                 ok = false;
                 break;
             }
-            j.applied_count = k + 1;
         }
         if (ok && ::fsync(fd) != 0) ok = false;
         ::close(fd);
@@ -2660,10 +3283,11 @@ static bool patch_gguf_splits_journal_atomic(
         bool ok = true;
         for (size_t k = 0; k < j.entries.size(); ++k) {
             const auto & e = j.entries[k];
+            // Mark entry touched BEFORE writing so a partial/failed write still rolls back this entry and keeps the journal on rollback failure.
+            j.applied_count = k + 1;
             fio.seekp((std::streamoff) e.offset, std::ios::beg);
             fio.write(reinterpret_cast<const char *>(e.new_bytes.data()), (std::streamsize) e.new_bytes.size());
             if (!fio.good()) { ok = false; break; }
-            j.applied_count = k + 1;
         }
         if (ok) { fio.flush(); ok = fio.good(); }
         fio.close();
@@ -2960,17 +3584,6 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     // EXTREV-LONGCAL: teacher/student contexts hold an F32 KV cache up to max_ctx; reserve it in the auto -ngl headroom.
     const double depth_kv_gib_t = (pdepth || max_ctx > 4608) ? amp_depth_kv_cache_gib(opts.teacher_model_path, max_ctx, 4.0) : 0.0;
 
-    auto prefill_prefix = [&](llama_context * ctx, common_batch & batch, const std::vector<llama_token> & prefix) -> bool {
-        const int32_t n_pre = (int32_t) prefix.size();
-        for (int32_t pos = 0; pos < n_pre; pos += seq_len) {
-            const int32_t cur = std::min<int32_t>(seq_len, n_pre - pos);
-            batch.clear();
-            for (int32_t k = 0; k < cur; ++k) batch.add(prefix[(size_t) (pos + k)], pos + k, 0, false);
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) return false;
-        }
-        return true;
-    };
-
     // ---------------------------------------------------------------------------------------------
     // Pass A: Collect Compact Top-256 Teacher Probabilities, then FREE Teacher Completely!
     // ---------------------------------------------------------------------------------------------
@@ -3230,11 +3843,18 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
 
         // Match student cache storage. Flash attention can still cast K/V to F16 in the graph.
+        // S11: drop cb_eval on teacher passes so teacher runs full fused graphs with zero callback overhead,
+        // and batch equal-(T, pre) sequences in a single ubatch via AMP_POLISH_EVAL_BATCH.
+        const int32_t req_eval_batch = amp_polish_eval_batch_size();
+        int32_t t_eval_batch         = compute_safe_eval_batch(req_eval_batch, seq_len, n_vocab, opts.cpu_only);
+        const int32_t t_ctx_cap      = std::max<int32_t>(max_ctx, t_eval_batch * seq_len);
         llama_context_params cp = llama_context_default_params();
-        cp.cb_eval         = AmpReverseTape::unfused_callback;
-        cp.n_ctx           = (uint32_t) max_ctx;
-        cp.n_batch         = (uint32_t) seq_len;
-        cp.n_ubatch        = (uint32_t) seq_len;
+        cp.cb_eval         = nullptr;
+        cp.n_seq_max       = (uint32_t) t_eval_batch;
+        cp.kv_unified      = (t_eval_batch > 1);
+        cp.n_ctx           = (uint32_t) t_ctx_cap;
+        cp.n_batch         = (uint32_t) (t_eval_batch * seq_len);
+        cp.n_ubatch        = (uint32_t) (t_eval_batch * seq_len);
         cp.n_threads       = nt;
         cp.n_threads_batch = nt;
         cp.type_k          = GGML_TYPE_F32;
@@ -3248,11 +3868,29 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
             tctx = llama_init_from_model(tmodel, cp);
         }
+        if (!tctx && t_eval_batch > 1) {
+            fprintf(stderr, "[amp-kl-polish] WARNING: teacher context init failed at eval_batch=%d; retrying with eval_batch=1\n", t_eval_batch);
+            t_eval_batch    = 1;
+            cp.n_seq_max    = 1;
+            cp.kv_unified   = false;
+            cp.n_ctx        = (uint32_t) max_ctx;
+            cp.n_batch      = (uint32_t) seq_len;
+            cp.n_ubatch     = (uint32_t) seq_len;
+            cp.flash_attn_type = opts.fd_no_fa ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            tctx = llama_init_from_model(tmodel, cp);
+            if (!tctx && !opts.fd_no_fa) {
+                cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+                tctx = llama_init_from_model(tmodel, cp);
+            }
+        }
         if (!tctx) {
             llama_model_free(tmodel);
             sum.error_msg = "failed creating teacher context for KL polish";
             return sum;
         }
+        printf("[amp-kl-polish] Pass A: cb_eval=OFF eval_batch=%d (n_ctx=%u n_ubatch=%u n_seq_max=%u)\n",
+               t_eval_batch, llama_n_ctx(tctx), llama_n_ubatch(tctx), llama_n_seq_max(tctx));
+        fflush(stdout);
 
         const int32_t teacher_topk =
             (opts.loss_type == AMP_POLISH_KL_P999 || opts.loss_type == AMP_POLISH_KL_EAR100) ? KL_P999_TOPK :
@@ -3261,22 +3899,18 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 : KL_TOPK;
         common_batch tbatch(tctx);
         const std::vector<uint8_t> empty_mask;
-        auto collect_slice = [&](const std::vector<llama_token> & toks, const std::vector<uint8_t> & mask,
-                                 size_t start, int32_t n_pre, TeacherSeqCache & out) -> bool {
+        auto stage_slice = [&](const std::vector<llama_token> & toks, const std::vector<uint8_t> & mask,
+                               size_t start, int32_t n_pre, TeacherSeqCache & out) -> bool {
             const size_t len = (size_t) n_pre + seq_len;
             if (start > toks.size() || len > toks.size() - start || (opts.tmask && mask.size() != toks.size())) return false;
             out.prefix_toks.assign(toks.begin() + start, toks.begin() + start + n_pre);
             out.toks.assign(toks.begin() + start + n_pre, toks.begin() + start + len);
             if (opts.tmask) out.tgt.assign(mask.begin() + start + n_pre, mask.begin() + start + len);
-            llama_memory_clear(llama_get_memory(tctx), true);
-            if (n_pre > 0 && !prefill_prefix(tctx, tbatch, out.prefix_toks)) return false;
-            tbatch.clear();
-            for (int32_t k = 0; k < seq_len; ++k) tbatch.add(out.toks[(size_t) k], n_pre + k, 0, true);
-            if (llama_process(tctx, LLAMA_PROCESS_TYPE_DECODE, tbatch.get()) != 0) return false;
+            return true;
+        };
+        auto extract_teacher_logits_into = [&](const std::vector<const float *> & lptrs, TeacherSeqCache & out) -> bool {
             out.pos.resize((size_t) seq_len);
-            std::vector<const float *> lptrs((size_t) seq_len, nullptr);
             for (int32_t k = 0; k < seq_len; ++k) {
-                lptrs[(size_t) k] = llama_get_logits_ith(tctx, k);
                 const float * logits = lptrs[(size_t) k];
                 if (!logits || !std::all_of(logits, logits + n_vocab, [](float v) { return std::isfinite(v); })) return false;
             }
@@ -3366,6 +4000,36 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
             return true;
         };
+        auto run_teacher_batches = [&](std::vector<TeacherSeqCache> & seqs) -> bool {
+            std::vector<std::pair<int32_t, int32_t>> shapes(seqs.size());
+            for (size_t i = 0; i < seqs.size(); ++i) {
+                shapes[i] = { seq_len, (int32_t) seqs[i].prefix_toks.size() };
+            }
+            const auto buckets = amp_polish_bucket_eval_seqs(shapes, t_eval_batch);
+            std::vector<const float *> lptrs((size_t) seq_len, nullptr);
+            for (const auto & big_chunk : buckets) {
+                const int32_t pre = (int32_t) seqs[big_chunk[0]].prefix_toks.size();
+                const int32_t eff_b = effective_ctx_eval_batch(tctx, t_eval_batch, seq_len, pre);
+                for (size_t off = 0; off < big_chunk.size(); off += (size_t) eff_b) {
+                    const size_t end = std::min(big_chunk.size(), off + (size_t) eff_b);
+                    std::vector<const std::vector<llama_token> *> pref_ptrs, tok_ptrs;
+                    pref_ptrs.reserve(end - off);
+                    tok_ptrs.reserve(end - off);
+                    for (size_t j = off; j < end; ++j) {
+                        pref_ptrs.push_back(&seqs[big_chunk[j]].prefix_toks);
+                        tok_ptrs.push_back(&seqs[big_chunk[j]].toks);
+                    }
+                    if (!decode_eval_batch(tctx, tbatch, pref_ptrs, tok_ptrs, seq_len)) return false;
+                    for (size_t bi = 0; bi < end - off; ++bi) {
+                        for (int32_t k = 0; k < seq_len; ++k) {
+                            lptrs[(size_t) k] = llama_get_logits_ith(tctx, (int32_t) (bi * (size_t) seq_len + (size_t) k));
+                        }
+                        if (!extract_teacher_logits_into(lptrs, seqs[big_chunk[off + bi]])) return false;
+                    }
+                }
+            }
+            return true;
+        };
 
         // Every prefix, short window and repeated token comes from the same partition as its deep samples.
         auto collect_side = [&](const std::vector<size_t> & ids, const std::vector<size_t> & chat_ids,
@@ -3423,7 +4087,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             for (size_t i = 0; i < seqs.size(); ++i) {
                 if (slots[i] >= 0) {
                     const DepthSlot & w = wins[(size_t) slots[i]];
-                    if (!collect_slice(docs[w.doc], opts.tmask ? doc_masks[w.doc] : empty_mask, 0, w.start, seqs[i])) return false;
+                    if (!stage_slice(docs[w.doc], opts.tmask ? doc_masks[w.doc] : empty_mask, 0, w.start, seqs[i])) return false;
                 } else if (is_chat[i]) {
                     // Align pass 0 of every chat session at position 0 when no deep prefix is required.
                     // In deep-tail mode (pref[i] > 0, e.g. nov preset loss_start=8192), prepend pref[i] tokens
@@ -3467,18 +4131,19 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         }
                         if (cbuf.size() < (size_t) chat_pre) return false;
                         cbuf.insert(cbuf.end(), cwin.begin(), cwin.end());
-                        if (!collect_slice(cbuf, empty_mask, 0, chat_pre, seqs[i])) return false;
+                        if (!stage_slice(cbuf, empty_mask, 0, chat_pre, seqs[i])) return false;
                     } else {
-                        if (!collect_slice(cwin, empty_mask, 0, 0, seqs[i])) return false;
+                        if (!stage_slice(cwin, empty_mask, 0, 0, seqs[i])) return false;
                     }
                     ++chat_ord;
                 } else {
                     const size_t gap = n_short > 1 ? (pool.size() - need) * ord / (n_short - 1) : 0;
-                    if (!collect_slice(pool, mask, cursor + gap, pref[i], seqs[i])) return false;
+                    if (!stage_slice(pool, mask, cursor + gap, pref[i], seqs[i])) return false;
                     cursor += (size_t) pref[i] + seq_len;
                     ++ord;
                 }
             }
+            if (!run_teacher_batches(seqs)) return false;
             if (n_chat > 0) {
                 printf("[amp-kl-polish] chat-mix (%s): %zu/%zu sequences from chat corpus (aligned at pos 0 on pass 0)\n",
                        &seqs == &val_seqs ? "val" : "train", n_chat, seqs.size());
@@ -3538,26 +4203,56 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     printf("[amp-kl-polish] Guard: skipped %zu window(s) that copy training documents\n", guard_overlap_skipped);
                 }
                 if (!guard_seqs.empty()) {
-                    for (auto & gs : guard_seqs) {
-                        llama_memory_clear(llama_get_memory(tctx), true);
-                        tbatch.clear();
-                        for (int32_t k = 0; k < seq_len; ++k) tbatch.add(gs.toks[(size_t) k], k, 0, true);
-                        const int rc_g = llama_process(tctx, LLAMA_PROCESS_TYPE_DECODE, tbatch.get());
-                        if (rc_g == 0) {
-                            gs.teacher_logits_f16.resize((size_t) seq_len * (size_t) n_vocab);
-                            for (int32_t k = 0; k < seq_len; ++k) {
-                                const float * lg = llama_get_logits_ith(tctx, k);
-                                if (!lg) {
-                                    gs.teacher_logits_f16.clear();
-                                    break;
-                                } else {
-                                    ggml_fp32_to_fp16_row(lg, reinterpret_cast<ggml_fp16_t *>(gs.teacher_logits_f16.data() + (size_t) k * (size_t) n_vocab), n_vocab);
+                    AmpGpuF32ToF16Caster f16_caster;
+                    uint64_t f16_gpu_seqs = 0;
+                    const std::vector<llama_token> empty_pref;
+                    const int32_t g_eff_b = effective_ctx_eval_batch(tctx, t_eval_batch, seq_len, 0);
+                    std::vector<float> pack_buf;
+                    for (size_t off = 0; off < guard_seqs.size(); off += (size_t) g_eff_b) {
+                        const size_t end = std::min(guard_seqs.size(), off + (size_t) g_eff_b);
+                        std::vector<const std::vector<llama_token> *> pref_ptrs(end - off, &empty_pref);
+                        std::vector<const std::vector<llama_token> *> tok_ptrs;
+                        tok_ptrs.reserve(end - off);
+                        for (size_t j = off; j < end; ++j) tok_ptrs.push_back(&guard_seqs[j].toks);
+                        if (!decode_eval_batch(tctx, tbatch, pref_ptrs, tok_ptrs, seq_len)) continue;
+                        for (size_t bi = 0; bi < end - off; ++bi) {
+                            auto & gs = guard_seqs[off + bi];
+                            const int32_t base_i = (int32_t) (bi * (size_t) seq_len);
+                            const float * lg0 = llama_get_logits_ith(tctx, base_i);
+                            bool valid = (lg0 != nullptr);
+                            bool contig = valid;
+                            for (int32_t k = 1; valid && k < seq_len; ++k) {
+                                const float * lgk = llama_get_logits_ith(tctx, base_i + k);
+                                if (!lgk) { valid = false; break; }
+                                if (lgk != lg0 + (size_t) k * (size_t) n_vocab) contig = false;
+                            }
+                            if (!valid) {
+                                gs.teacher_logits_f16.clear();
+                                continue;
+                            }
+                            const float * src_ptr = lg0;
+                            if (!contig) {
+                                pack_buf.resize((size_t) seq_len * (size_t) n_vocab);
+                                for (int32_t k = 0; k < seq_len; ++k) {
+                                    std::memcpy(pack_buf.data() + (size_t) k * (size_t) n_vocab,
+                                                llama_get_logits_ith(tctx, base_i + k),
+                                                (size_t) n_vocab * sizeof(float));
                                 }
+                                src_ptr = pack_buf.data();
+                            }
+                            gs.teacher_logits_f16.resize((size_t) seq_len * (size_t) n_vocab);
+                            bool used_gpu = false;
+                            if (!f16_caster.convert(src_ptr, gs.teacher_logits_f16.data(), seq_len, n_vocab, !opts.cpu_only, &used_gpu)) {
+                                gs.teacher_logits_f16.clear();
+                            } else if (used_gpu) {
+                                ++f16_gpu_seqs;
                             }
                         }
                     }
-                    printf("[amp-kl-polish] Guard Pass A: cached FP16 full-vocab teacher logits for %zu general-domain seqs (%lld tokens, max_regress=%.2f%%)\n",
-                           guard_seqs.size(), (long long) (guard_seqs.size() * (size_t) seq_len), opts.guard_max_regress_pct);
+                    f16_caster.release();
+                    printf("[amp-kl-polish] Guard Pass A: cached FP16 full-vocab teacher logits for %zu general-domain seqs (%lld tokens, batch=%d, gpu_f16=%llu/%zu, max_regress=%.2f%%)\n",
+                           guard_seqs.size(), (long long) (guard_seqs.size() * (size_t) seq_len), g_eff_b,
+                           (unsigned long long) f16_gpu_seqs, guard_seqs.size(), opts.guard_max_regress_pct);
                 }
             }
         }
@@ -3804,10 +4499,21 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         return true;
     });
 
+    const bool fd_mode_early = opts.fd_check_seqs > 0;
+    const int32_t req_s_eval_batch = fd_mode_early ? 1 : amp_polish_eval_batch_size();
+    int32_t s_eval_batch = compute_safe_eval_batch(req_s_eval_batch, seq_len, n_vocab, opts.cpu_only);
+    const int32_t req_s_student_batch = amp_polish_student_batch_env();
+    int32_t s_student_batch = compute_safe_student_batch(
+        req_s_student_batch, smodel, max_ctx, seq_len, n_vocab, opts.cpu_only, fd_mode_early);
+    int32_t s_max_batch = std::max<int32_t>(s_eval_batch, s_student_batch);
+    const bool trial_reuse_on = amp_polish_trial_reuse_enabled();
+    const int32_t s_ctx_cap = std::max<int32_t>(max_ctx, s_max_batch * seq_len);
     llama_context_params scp = llama_context_default_params();
-    scp.n_ctx             = (uint32_t) max_ctx;
-    scp.n_batch           = (uint32_t) seq_len;
-    scp.n_ubatch          = (uint32_t) seq_len;
+    scp.n_seq_max         = (uint32_t) s_max_batch;
+    scp.kv_unified        = (s_max_batch > 1);
+    scp.n_ctx             = (uint32_t) s_ctx_cap;
+    scp.n_batch           = (uint32_t) (s_max_batch * seq_len);
+    scp.n_ubatch          = (uint32_t) (s_max_batch * seq_len);
     scp.n_threads         = nt;
     scp.n_threads_batch   = nt;
     scp.type_k            = GGML_TYPE_F32; // Matches Pass A teacher & enables exact KV SET_ROWS/VIEW backprop!
@@ -3825,11 +4531,36 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         scp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         sctx = llama_init_from_model(smodel, scp);
     }
+    if (!sctx && s_max_batch > 1) {
+        fprintf(stderr, "[amp-kl-polish] WARNING: student context init failed at max_batch=%d (eval=%d student=%d); retrying with batch=1\n",
+                s_max_batch, s_eval_batch, s_student_batch);
+        s_eval_batch    = 1;
+        s_student_batch = 1;
+        s_max_batch     = 1;
+        scp.n_seq_max   = 1;
+        scp.kv_unified  = false;
+        scp.n_ctx       = (uint32_t) max_ctx;
+        scp.n_batch     = (uint32_t) seq_len;
+        scp.n_ubatch    = (uint32_t) seq_len;
+        scp.flash_attn_type = opts.fd_no_fa ? LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        sctx = llama_init_from_model(smodel, scp);
+        if (!sctx && !opts.fd_no_fa) {
+            scp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+            sctx = llama_init_from_model(smodel, scp);
+        }
+    }
     if (!sctx) {
         llama_model_free(smodel);
         sum.error_msg = "failed creating student context for KL polish";
         return sum;
     }
+    const bool copy_free_effective = !opts.cpu_only && amp_polish_gpu_tape_enabled() && AmpReverseTape::copy_free_tape_env_enabled();
+    printf("[amp-kl-polish] Pass B: eval_batch=%d student_batch=%d copy_free=%s (n_ctx=%u n_ubatch=%u n_seq_max=%u) trial_reuse=%s\n",
+           s_eval_batch, s_student_batch,
+           copy_free_effective ? "ON" : "OFF",
+           llama_n_ctx(sctx), llama_n_ubatch(sctx), llama_n_seq_max(sctx),
+           trial_reuse_on ? "ON" : "OFF");
+    fflush(stdout);
 
     std::unordered_map<std::string, NormParamState>     norm_params;
     std::unordered_map<std::string, NormParamState>     bias_params;
@@ -4124,6 +4855,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
 
     auto eval_val_metrics = [&]() -> ValMetrics {
+        tape.detach_copy_free(sctx);
         ValMetrics vm;
         double loss_sum = 0.0, kl_sum = 0.0, kl_mass_sum = 0.0, ear50_sum = 0.0, sear_sum = 0.0;
         size_t n_pos = 0;
@@ -4136,124 +4868,141 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         common_batch vbatch(sctx);
         std::vector<const float *> lptrs((size_t) seq_len, nullptr);
         std::vector<double> stu_vals_d((size_t) std::max<int>(1, val_sp.top_k));
+
+        std::vector<std::pair<int32_t, int32_t>> val_shapes(val_seqs.size());
         for (size_t vi = 0; vi < val_seqs.size(); ++vi) {
-            double seq_loss_sum = 0.0;
-            size_t seq_n_pos    = 0;
-            const auto & vs = val_seqs[vi];
-            const auto & vp = val_pre[vi];
-            llama_memory_clear(llama_get_memory(sctx), true);
-            const int32_t n_pre = (int32_t) vs.prefix_toks.size();
-            if (n_pre > 0 && !prefill_prefix(sctx, vbatch, vs.prefix_toks)) return vm;
-            vbatch.clear();
-            for (int32_t k = 0; k < seq_len; ++k) vbatch.add(vs.toks[(size_t) k], n_pre + k, 0, true);
-            if (llama_process(sctx, LLAMA_PROCESS_TYPE_DECODE, vbatch.get()) != 0) return vm;
-            for (int32_t k = 0; k < seq_len; ++k) {
-                lptrs[(size_t) k] = llama_get_logits_ith(sctx, k);
-                if (!lptrs[(size_t) k]) return vm;
-            }
-
-            bool gpu_val_ok = false;
-#ifdef GGML_USE_CUDA
-            if (!opts.cpu_only && vp.gpu_ready) {
-                AmpCudaValBatchOut vout;
-                if (amp_yaqa_cuda_eval_val_batch(
-                        lptrs.data(), vp.loss_tg,
-                        vp.kl_offsets, vp.kl_ids, vp.kl_probs, vp.kl_p_tail,
-                        vp.t_lshift50, vp.t_ids50, vp.t_n50, val_sp.top_k, vout)) {
-                    std::vector<double> gpu_kmv;
-                    bool have_gpu_kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0);
-                    if (!have_gpu_kmv && vp.kl_mass_gpu_ready) {
-                        have_gpu_kmv = amp_yaqa_cuda_eval_loss_batch(lptrs.data(), vp.kl_mass_tg, gpu_kmv) &&
-                                       (int32_t) gpu_kmv.size() == seq_len;
-                    }
-                    bool ok_all = true;
+            val_shapes[vi] = { seq_len, (int32_t) val_seqs[vi].prefix_toks.size() };
+        }
+        const auto val_buckets = amp_polish_bucket_eval_seqs(val_shapes, s_eval_batch);
+        for (const auto & big_chunk : val_buckets) {
+            const int32_t pre = (int32_t) val_seqs[big_chunk[0]].prefix_toks.size();
+            const int32_t eff_b = effective_ctx_eval_batch(sctx, s_eval_batch, seq_len, pre);
+            for (size_t off = 0; off < big_chunk.size(); off += (size_t) eff_b) {
+                const size_t end = std::min(big_chunk.size(), off + (size_t) eff_b);
+                std::vector<const std::vector<llama_token> *> pref_ptrs, tok_ptrs;
+                pref_ptrs.reserve(end - off);
+                tok_ptrs.reserve(end - off);
+                for (size_t j = off; j < end; ++j) {
+                    const size_t vi = big_chunk[j];
+                    pref_ptrs.push_back(&val_seqs[vi].prefix_toks);
+                    tok_ptrs.push_back(&val_seqs[vi].toks);
+                }
+                if (!decode_eval_batch(sctx, vbatch, pref_ptrs, tok_ptrs, seq_len)) return vm;
+                for (size_t bi = 0; bi < end - off; ++bi) {
+                    const size_t vi = big_chunk[off + bi];
+                    double seq_loss_sum = 0.0;
+                    size_t seq_n_pos    = 0;
+                    const auto & vs = val_seqs[vi];
+                    const auto & vp = val_pre[vi];
                     for (int32_t k = 0; k < seq_len; ++k) {
-                        if (vout.loss[(size_t) k] < 0.0 || vout.kl[(size_t) k] < 0.0) { ok_all = false; break; }
-                        if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
-                        kld_topk::sampler_dist dq;
-                        int32_t q_top = -1;
-                        if (vout.stu_overflow[(size_t) k] == 0u) {
-                            const int32_t * sids = vout.stu_top_ids.data() + (size_t) k * (size_t) val_sp.top_k;
-                            const float *   sval = vout.stu_top_vals.data() + (size_t) k * (size_t) val_sp.top_k;
-                            for (int i = 0; i < val_sp.top_k; ++i) stu_vals_d[(size_t) i] = (double) sval[i];
-                            dq = kld_topk::apply_sampler_from_sorted(sids, stu_vals_d.data(), val_sp.top_k, val_sp);
-                            q_top = sids[0];
-                        } else {
-                            dq = kld_topk::apply_sampler(lptrs[(size_t) k], n_vocab, val_sp);
-                            q_top = cpu_argmax_id(lptrs[(size_t) k], n_vocab);
-                        }
-                        const auto & tp = vs.pos[(size_t) k];
-                        if (!tp.ids.empty() && q_top == tp.ids[0]) ++n_top1_ok;
-                        if (!tp.probs.empty() && !tp.ids.empty() && (double) tp.probs[0] >= 0.90) {
-                            ++n_p90;
-                            if (q_top != tp.ids[0]) ++flips_p90;
-                        }
-                        const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
-                            ? vout.loss[(size_t) k]
-                            : (have_gpu_kmv ? gpu_kmv[(size_t) k]
-                                            : amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, tp, kl_mass_eval_opts, nullptr));
-                        if (kmv < 0.0) { ok_all = false; break; }
-                        const double klv = vout.kl[(size_t) k];
-                        loss_sum     += vout.loss[(size_t) k];
-                        seq_loss_sum += vout.loss[(size_t) k];
-                        ++seq_n_pos;
-                        kl_sum       += klv;
-                        kl_mass_sum  += kmv;
-                        kl_vals.push_back(klv);
-                        ear50_sum    += vout.ear50[(size_t) k];
-                        sear_sum     += kld_topk::sampler_ear(vp.t_sdist[(size_t) k], dq);
-                        ++n_pos;
+                        lptrs[(size_t) k] = llama_get_logits_ith(sctx, (int32_t) (bi * (size_t) seq_len + (size_t) k));
+                        if (!lptrs[(size_t) k]) return vm;
                     }
-                    if (!ok_all) return vm;
-                    gpu_val_ok = true;
-                }
-            }
+
+                    bool gpu_val_ok = false;
+#ifdef GGML_USE_CUDA
+                    if (!opts.cpu_only && vp.gpu_ready) {
+                        AmpCudaValBatchOut vout;
+                        if (amp_yaqa_cuda_eval_val_batch(
+                                lptrs.data(), vp.loss_tg,
+                                vp.kl_offsets, vp.kl_ids, vp.kl_probs, vp.kl_p_tail,
+                                vp.t_lshift50, vp.t_ids50, vp.t_n50, val_sp.top_k, vout)) {
+                            std::vector<double> gpu_kmv;
+                            bool have_gpu_kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0);
+                            if (!have_gpu_kmv && vp.kl_mass_gpu_ready) {
+                                have_gpu_kmv = amp_yaqa_cuda_eval_loss_batch(lptrs.data(), vp.kl_mass_tg, gpu_kmv) &&
+                                               (int32_t) gpu_kmv.size() == seq_len;
+                            }
+                            bool ok_all = true;
+                            for (int32_t k = 0; k < seq_len; ++k) {
+                                if (vout.loss[(size_t) k] < 0.0 || vout.kl[(size_t) k] < 0.0) { ok_all = false; break; }
+                                if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
+                                kld_topk::sampler_dist dq;
+                                int32_t q_top = -1;
+                                if (vout.stu_overflow[(size_t) k] == 0u) {
+                                    const int32_t * sids = vout.stu_top_ids.data() + (size_t) k * (size_t) val_sp.top_k;
+                                    const float *   sval = vout.stu_top_vals.data() + (size_t) k * (size_t) val_sp.top_k;
+                                    for (int i = 0; i < val_sp.top_k; ++i) stu_vals_d[(size_t) i] = (double) sval[i];
+                                    dq = kld_topk::apply_sampler_from_sorted(sids, stu_vals_d.data(), val_sp.top_k, val_sp);
+                                    q_top = sids[0];
+                                } else {
+                                    dq = kld_topk::apply_sampler(lptrs[(size_t) k], n_vocab, val_sp);
+                                    q_top = cpu_argmax_id(lptrs[(size_t) k], n_vocab);
+                                }
+                                const auto & tp = vs.pos[(size_t) k];
+                                if (!tp.ids.empty() && q_top == tp.ids[0]) ++n_top1_ok;
+                                if (!tp.probs.empty() && !tp.ids.empty() && (double) tp.probs[0] >= 0.90) {
+                                    ++n_p90;
+                                    if (q_top != tp.ids[0]) ++flips_p90;
+                                }
+                                const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
+                                    ? vout.loss[(size_t) k]
+                                    : (have_gpu_kmv ? gpu_kmv[(size_t) k]
+                                                    : amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, tp, kl_mass_eval_opts, nullptr));
+                                if (kmv < 0.0) { ok_all = false; break; }
+                                const double klv = vout.kl[(size_t) k];
+                                loss_sum     += vout.loss[(size_t) k];
+                                seq_loss_sum += vout.loss[(size_t) k];
+                                ++seq_n_pos;
+                                kl_sum       += klv;
+                                kl_mass_sum  += kmv;
+                                kl_vals.push_back(klv);
+                                ear50_sum    += vout.ear50[(size_t) k];
+                                sear_sum     += kld_topk::sampler_ear(vp.t_sdist[(size_t) k], dq);
+                                ++n_pos;
+                            }
+                            if (!ok_all) return vm;
+                            gpu_val_ok = true;
+                        }
+                    }
 #endif
-            if (!gpu_val_ok) {
-                for (int32_t k = 0; k < seq_len; ++k) {
-                    if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
-                    const float * lg = lptrs[(size_t) k];
-                    const auto & tp = vs.pos[(size_t) k];
-                    const double lv = amp_compute_polish_loss_and_grad(lg, n_vocab, tp, opts, nullptr);
-                    if (lv < 0.0) return vm;
-                    const double kv = (opts.loss_type == AMP_POLISH_KL && opts.margin_w <= 0.0)
-                        ? lv
-                        : amp_compute_polish_loss_and_grad(lg, n_vocab, tp, kl_eval_opts, nullptr);
-                    if (kv < 0.0) return vm;
-                    const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
-                        ? lv
-                        : amp_compute_polish_loss_and_grad(lg, n_vocab, tp, kl_mass_eval_opts, nullptr);
-                    if (kmv < 0.0) return vm;
+                    if (!gpu_val_ok) {
+                        for (int32_t k = 0; k < seq_len; ++k) {
+                            if (opts.tmask && !vs.tgt[(size_t) k]) continue; // EXTREV-MTOKLOSS: context position, not scored
+                            const float * lg = lptrs[(size_t) k];
+                            const auto & tp = vs.pos[(size_t) k];
+                            const double lv = amp_compute_polish_loss_and_grad(lg, n_vocab, tp, opts, nullptr);
+                            if (lv < 0.0) return vm;
+                            const double kv = (opts.loss_type == AMP_POLISH_KL && opts.margin_w <= 0.0)
+                                ? lv
+                                : amp_compute_polish_loss_and_grad(lg, n_vocab, tp, kl_eval_opts, nullptr);
+                            if (kv < 0.0) return vm;
+                            const double kmv = (opts.loss_type == AMP_POLISH_KL_TOPK_MASS && opts.margin_w <= 0.0)
+                                ? lv
+                                : amp_compute_polish_loss_and_grad(lg, n_vocab, tp, kl_mass_eval_opts, nullptr);
+                            if (kmv < 0.0) return vm;
 
-                    const int n50 = std::min<int>(50, (int) tp.ids.size());
-                    float lp50[50], lq50[50];
-                    for (int i = 0; i < n50; ++i) {
-                        lp50[i] = tp.logits_shifted[(size_t) i];
-                        lq50[i] = lg[tp.ids[(size_t) i]];
-                    }
-                    const double e50 = kld_topk::over(lp50, lq50, n50).ear;
-                    const kld_topk::sampler_dist dq = kld_topk::apply_sampler(lg, n_vocab, val_sp);
-                    const double es = kld_topk::sampler_ear(vp.t_sdist[(size_t) k], dq);
-                    const int32_t q_top = cpu_argmax_id(lg, n_vocab);
-                    if (!tp.ids.empty() && q_top == tp.ids[0]) ++n_top1_ok;
-                    if (!tp.probs.empty() && !tp.ids.empty() && (double) tp.probs[0] >= 0.90) {
-                        ++n_p90;
-                        if (q_top != tp.ids[0]) ++flips_p90;
-                    }
+                            const int n50 = std::min<int>(50, (int) tp.ids.size());
+                            float lp50[50], lq50[50];
+                            for (int i = 0; i < n50; ++i) {
+                                lp50[i] = tp.logits_shifted[(size_t) i];
+                                lq50[i] = lg[tp.ids[(size_t) i]];
+                            }
+                            const double e50 = kld_topk::over(lp50, lq50, n50).ear;
+                            const kld_topk::sampler_dist dq = kld_topk::apply_sampler(lg, n_vocab, val_sp);
+                            const double es = kld_topk::sampler_ear(vp.t_sdist[(size_t) k], dq);
+                            const int32_t q_top = cpu_argmax_id(lg, n_vocab);
+                            if (!tp.ids.empty() && q_top == tp.ids[0]) ++n_top1_ok;
+                            if (!tp.probs.empty() && !tp.ids.empty() && (double) tp.probs[0] >= 0.90) {
+                                ++n_p90;
+                                if (q_top != tp.ids[0]) ++flips_p90;
+                            }
 
-                    loss_sum     += lv;
-                    seq_loss_sum += lv;
-                    ++seq_n_pos;
-                    kl_sum       += kv;
-                    kl_mass_sum  += kmv;
-                    kl_vals.push_back(kv);
-                    ear50_sum    += e50;
-                    sear_sum     += es;
-                    ++n_pos;
+                            loss_sum     += lv;
+                            seq_loss_sum += lv;
+                            ++seq_n_pos;
+                            kl_sum       += kv;
+                            kl_mass_sum  += kmv;
+                            kl_vals.push_back(kv);
+                            ear50_sum    += e50;
+                            sear_sum     += es;
+                            ++n_pos;
+                        }
+                    }
+                    vm.seq_n_pos[vi] = seq_n_pos;
+                    if (seq_n_pos > 0) vm.seq_losses[vi] = seq_loss_sum / (double) seq_n_pos;
                 }
             }
-            vm.seq_n_pos[vi] = seq_n_pos;
-            if (seq_n_pos > 0) vm.seq_losses[vi] = seq_loss_sum / (double) seq_n_pos;
         }
         if (!n_pos || !std::isfinite(loss_sum) || !std::isfinite(kl_sum) || !std::isfinite(kl_mass_sum)) return vm;
         std::sort(kl_vals.begin(), kl_vals.end());
@@ -4281,33 +5030,46 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
 
     auto eval_guard_full_vocab_kl = [&]() -> double {
+        tape.detach_copy_free(sctx);
         if (guard_seqs.empty()) return 0.0;
         double kl_sum = 0.0;
         uint64_t n_toks = 0;
         std::vector<float> t_lg((size_t) n_vocab);
         common_batch gb(sctx);
-        for (const auto & gs : guard_seqs) {
-            if (gs.teacher_logits_f16.size() != (size_t) seq_len * (size_t) n_vocab) return std::numeric_limits<double>::quiet_NaN();
-            llama_memory_clear(llama_get_memory(sctx), true);
-            gb.clear();
-            for (int32_t k = 0; k < seq_len; ++k) gb.add(gs.toks[(size_t) k], k, 0, true);
-            const int rc_g = llama_process(sctx, LLAMA_PROCESS_TYPE_DECODE, gb.get());
-            if (rc_g != 0) return std::numeric_limits<double>::quiet_NaN();
-            for (int32_t k = 0; k < seq_len; ++k) {
-                const float * s_lg = llama_get_logits_ith(sctx, k);
-                if (!s_lg) return std::numeric_limits<double>::quiet_NaN();
-                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(gs.teacher_logits_f16.data() + (size_t) k * (size_t) n_vocab), t_lg.data(), n_vocab);
-                const double kl_t = amp_kl_full_vocab(t_lg.data(), s_lg, n_vocab);
-                if (!std::isfinite(kl_t)) return std::numeric_limits<double>::quiet_NaN();
-                kl_sum += kl_t;
-                ++n_toks;
+        const std::vector<llama_token> empty_pref;
+        const int32_t g_eff_b = effective_ctx_eval_batch(sctx, s_eval_batch, seq_len, 0);
+        for (size_t off = 0; off < guard_seqs.size(); off += (size_t) g_eff_b) {
+            const size_t end = std::min(guard_seqs.size(), off + (size_t) g_eff_b);
+            std::vector<const std::vector<llama_token> *> pref_ptrs(end - off, &empty_pref);
+            std::vector<const std::vector<llama_token> *> tok_ptrs;
+            tok_ptrs.reserve(end - off);
+            for (size_t j = off; j < end; ++j) {
+                if (guard_seqs[j].teacher_logits_f16.size() != (size_t) seq_len * (size_t) n_vocab) {
+                    return std::numeric_limits<double>::quiet_NaN();
+                }
+                tok_ptrs.push_back(&guard_seqs[j].toks);
+            }
+            if (!decode_eval_batch(sctx, gb, pref_ptrs, tok_ptrs, seq_len)) return std::numeric_limits<double>::quiet_NaN();
+            for (size_t bi = 0; bi < end - off; ++bi) {
+                const auto & gs = guard_seqs[off + bi];
+                const int32_t base_i = (int32_t) (bi * (size_t) seq_len);
+                for (int32_t k = 0; k < seq_len; ++k) {
+                    const float * s_lg = llama_get_logits_ith(sctx, base_i + k);
+                    if (!s_lg) return std::numeric_limits<double>::quiet_NaN();
+                    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(gs.teacher_logits_f16.data() + (size_t) k * (size_t) n_vocab), t_lg.data(), n_vocab);
+                    const double kl_t = amp_kl_full_vocab(t_lg.data(), s_lg, n_vocab);
+                    if (!std::isfinite(kl_t)) return std::numeric_limits<double>::quiet_NaN();
+                    kl_sum += kl_t;
+                    ++n_toks;
+                }
             }
         }
         return (n_toks > 0) ? (kl_sum / (double) n_toks) : std::numeric_limits<double>::quiet_NaN();
     };
 
     if (opts.fd_check_seqs == 0 && !opts.guard_text_path.empty() && guard_seqs.empty()) {
-        llama_free(sctx); llama_model_free(smodel);
+        tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
         sum.error_msg = "guard text must be readable and supply a complete sequence that does not copy the training documents";
         return sum;
     }
@@ -4315,7 +5077,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     if (!guard_seqs.empty()) {
         guard_kl_before = eval_guard_full_vocab_kl();
         if (!std::isfinite(guard_kl_before)) {
-            llama_free(sctx); llama_model_free(smodel);
+            tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
             sum.error_msg = "full-vocabulary guard evaluation failed";
             return sum;
         }
@@ -4328,7 +5091,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     const ValMetrics vm_before = eval_val_metrics();
     if (!vm_before.ok) {
-        llama_free(sctx); llama_model_free(smodel);
+        tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
         sum.error_msg = "initial student validation evaluation failed";
         return sum;
     }
@@ -4353,7 +5117,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     }
     fflush(stdout);
 
-    auto push_params_to_live = [&](const std::vector<std::string> * subset = nullptr) {
+    auto push_params_to_live = [&](const std::vector<std::string> * subset = nullptr) -> bool {
+        bool all_pushed = true;
         for (auto & kv : norm_params) {
             if (subset && !std::binary_search(subset->begin(), subset->end(), kv.first)) continue;
             auto & np = kv.second;
@@ -4405,89 +5170,48 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
 #endif
             if (!patched_live) {
-                if (sp.live_tensor->buffer && ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
-                    uint8_t * base = reinterpret_cast<uint8_t *>(sp.live_tensor->data);
-                    if (sp.layout.hdr_kind == 4) {
-                        const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
-                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                            const uint16_t * d0 = sp.d0_u16.data() + (size_t) g * seg_u16;
-                            uint16_t * dh = reinterpret_cast<uint16_t *>(base + v3_scale_header_offset(sp.layout, g, 0));
-                            for (int r = 0; r < 16; ++r) {
-                                const float rm = mul[(size_t) (g * 16 + r)];
-                                for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                                    dh[(size_t) (r * sp.layout.n_sp + s)] = scale_fp16_u16(d0[(size_t) (r * sp.layout.n_sp + s)], rm);
-                                }
-                            }
-                        }
-                    } else if (sp.layout.hdr_kind == 5) {
-                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                            const uint32_t * d0 = sp.d0_f32_bits.data() + (size_t) g * 16u;
-                            uint32_t * df = reinterpret_cast<uint32_t *>(base + v3_scale_header_offset(sp.layout, g, 0));
-                            for (int r = 0; r < 16; ++r) df[r] = scale_fp32_bits(d0[r], mul[(size_t) (g * 16 + r)]);
-                        }
-                    } else {
-                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                            for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                                const uint16_t * d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
-                                if (sp.layout.hdr_kind == 2) {
-                                    uint32_t * ds = reinterpret_cast<uint32_t *>(base + v3_scale_header_offset(sp.layout, g, s));
-                                    for (int r = 0; r < 16; ++r) {
-                                        ds[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
-                                    }
-                                } else {
-                                    uint16_t * dh = reinterpret_cast<uint16_t *>(base + v3_scale_header_offset(sp.layout, g, s));
-                                    for (int r = 0; r < 16; ++r) dh[r] = scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
-                                }
-                            }
+                // S11: build coalesced scale patch batch once per tensor and apply in-place (host)
+                // or in a single contiguous upload over [min_off, max_end) (fallback device buffers).
+                const float * prev_mul = (!sp.last_pushed_mul.empty() && sp.last_pushed_mul.size() == mul.size())
+                    ? sp.last_pushed_mul.data()
+                    : nullptr;
+                AmpScalePatchBatch pbatch;
+                const bool built = amp_polish_build_scale_patch_batch(
+                    sp.layout.hdr_kind, sp.layout.n_slabs, sp.layout.n_sp,
+                    sp.layout.slab_b, sp.layout.blk_b, sp.layout.tail_off,
+                    sp.d0_u16.data(), sp.d0_f32_bits.data(), mul.data(), pbatch, prev_mul);
+                if (built && !pbatch.empty()) {
+                    const size_t min_off = pbatch.min_offset();
+                    const size_t max_end = pbatch.max_end();
+                    if (sp.live_tensor->buffer && ggml_backend_buffer_is_host(sp.live_tensor->buffer)) {
+                        uint8_t * base = reinterpret_cast<uint8_t *>(sp.live_tensor->data);
+                        const size_t nbytes = ggml_nbytes(sp.live_tensor);
+                        patched_live = amp_polish_apply_scale_patch_batch(base, nbytes, pbatch, 0);
+                    } else if (max_end > min_off) {
+                        const size_t span_bytes = max_end - min_off;
+                        std::vector<uint8_t> stage(span_bytes);
+                        ggml_backend_tensor_get(sp.live_tensor, stage.data(), min_off, span_bytes);
+                        if (amp_polish_apply_scale_patch_batch(stage.data(), span_bytes, pbatch, min_off)) {
+                            ggml_backend_tensor_set(sp.live_tensor, stage.data(), min_off, span_bytes);
+                            patched_live = true;
                         }
                     }
-                } else {
-                    // Fallback for non-CUDA device buffers (and Vernier tail scales on CUDA): patch only scale headers
-                    if (sp.layout.hdr_kind == 4) {
-                        const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
-                        std::vector<uint16_t> buf(seg_u16);
-                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                            const size_t off = v3_scale_header_offset(sp.layout, g, 0);
-                            const uint16_t * d0 = sp.d0_u16.data() + (size_t) g * seg_u16;
-                            for (int r = 0; r < 16; ++r) {
-                                const float rm = mul[(size_t) (g * 16 + r)];
-                                for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                                    buf[(size_t) (r * sp.layout.n_sp + s)] = scale_fp16_u16(d0[(size_t) (r * sp.layout.n_sp + s)], rm);
-                                }
-                            }
-                            ggml_backend_tensor_set(sp.live_tensor, buf.data(), off, seg_u16 * 2u);
-                        }
-                    } else if (sp.layout.hdr_kind == 5) {
-                        uint32_t df[16];
-                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                            const size_t off = v3_scale_header_offset(sp.layout, g, 0);
-                            const uint32_t * d0 = sp.d0_f32_bits.data() + (size_t) g * 16u;
-                            for (int r = 0; r < 16; ++r) df[r] = scale_fp32_bits(d0[r], mul[(size_t) (g * 16 + r)]);
-                            ggml_backend_tensor_set(sp.live_tensor, df, off, 64);
-                        }
-                    } else {
-                        uint16_t dh[16];
-                        uint32_t ds[16];
-                        for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
-                            for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                                const size_t off = v3_scale_header_offset(sp.layout, g, s);
-                                const uint16_t * d0 = sp.d0_u16.data() + (size_t) ((g * sp.layout.n_sp + s) * 16);
-                                if (sp.layout.hdr_kind == 2) {
-                                    ggml_backend_tensor_get(sp.live_tensor, ds, off, 64);
-                                    for (int r = 0; r < 16; ++r) {
-                                        ds[r] = (ds[r] & 0xFFFF0000u) | (uint32_t) scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
-                                    }
-                                    ggml_backend_tensor_set(sp.live_tensor, ds, off, 64);
-                                } else {
-                                    for (int r = 0; r < 16; ++r) dh[r] = scale_fp16_u16(d0[r], mul[(size_t) (g * 16 + r)]);
-                                    ggml_backend_tensor_set(sp.live_tensor, dh, off, 32);
-                                }
-                            }
-                        }
-                    }
+                } else if (built) {
+                    patched_live = true; // 0 header bits changed vs last_pushed_mul
                 }
             }
+            if (patched_live) {
+                sp.last_pushed_mul = sp.cur_mul;
+            } else {
+                fprintf(stderr, "[amp-kl-polish] ERROR: failed patching live scale headers for '%s' (hdr_kind=%d)\n",
+                        sp.name.c_str(), sp.layout.hdr_kind);
+                sp.has_pushed = false;
+                sp.last_pushed_delta.clear();
+                sp.last_pushed_mul.clear();
+                all_pushed = false;
+            }
         }
+        return all_pushed;
     };
 
 
@@ -4609,59 +5333,94 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     };
 
     auto batch_loss = [&](size_t start, std::vector<double> * per_token = nullptr) -> double {
+        tape.detach_copy_free(sctx);
         common_batch batch(sctx);
-        double total = 0;
         if (per_token) per_token->clear();
-        std::vector<const float *> lptrs((size_t) seq_len, nullptr);
-        std::vector<double> gpu_losses;
+        std::vector<size_t> bidxs((size_t) sps);
+        std::vector<std::pair<int32_t, int32_t>> bshapes((size_t) sps);
         for (int si = 0; si < sps; ++si) {
             const size_t bidx = (start + (size_t) si) % batches.size();
-            const auto & seq = batches[bidx];
-            llama_memory_clear(llama_get_memory(sctx), true);
-            if (!prefill_prefix(sctx, batch, seq.prefix_toks)) return -1;
-            batch.clear();
-            for (int k = 0; k < seq_len; ++k) batch.add(seq.toks[k], (int) seq.prefix_toks.size() + k, 0, true);
-            if (llama_process(sctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) return -1;
-            for (int k = 0; k < seq_len; ++k) {
-                lptrs[(size_t) k] = llama_get_logits_ith(sctx, k);
-                if (!lptrs[(size_t) k]) return -1;
-            }
-            bool used_gpu = false;
-#ifdef GGML_USE_CUDA
-            if (!opts.cpu_only) {
-                const bool ready = fd_mode ? val_pre[bidx].gpu_ready : train_pre[bidx].gpu_ready;
-                const auto & tg  = fd_mode ? val_pre[bidx].loss_tg   : train_pre[bidx].loss_tg;
-                if (ready && amp_yaqa_cuda_eval_loss_batch(lptrs.data(), tg, gpu_losses) &&
-                    (int32_t) gpu_losses.size() == seq_len) {
-                    const int32_t pre_len = (int32_t) seq.prefix_toks.size();
+            bidxs[(size_t) si] = bidx;
+            bshapes[(size_t) si] = { seq_len, (int32_t) batches[bidx].prefix_toks.size() };
+        }
+        std::vector<double> seq_totals((size_t) sps, 0.0);
+        std::vector<std::vector<double>> pt_by_seq;
+        if (per_token) pt_by_seq.resize((size_t) sps);
+
+        const auto buckets = amp_polish_bucket_eval_seqs(bshapes, s_eval_batch);
+        std::vector<const float *> lptrs((size_t) seq_len, nullptr);
+        std::vector<double> gpu_losses;
+        for (const auto & big_chunk : buckets) {
+            const int32_t pre = (int32_t) batches[bidxs[big_chunk[0]]].prefix_toks.size();
+            const int32_t eff_b = effective_ctx_eval_batch(sctx, s_eval_batch, seq_len, pre);
+            for (size_t off = 0; off < big_chunk.size(); off += (size_t) eff_b) {
+                const size_t end = std::min(big_chunk.size(), off + (size_t) eff_b);
+                std::vector<const std::vector<llama_token> *> pref_ptrs, tok_ptrs;
+                pref_ptrs.reserve(end - off);
+                tok_ptrs.reserve(end - off);
+                for (size_t j = off; j < end; ++j) {
+                    const size_t bidx = bidxs[big_chunk[j]];
+                    pref_ptrs.push_back(&batches[bidx].prefix_toks);
+                    tok_ptrs.push_back(&batches[bidx].toks);
+                }
+                if (!decode_eval_batch(sctx, batch, pref_ptrs, tok_ptrs, seq_len)) return -1;
+                for (size_t bi = 0; bi < end - off; ++bi) {
+                    const size_t si = big_chunk[off + bi];
+                    const size_t bidx = bidxs[si];
+                    const auto & seq = batches[bidx];
+                    const int32_t base_i = (int32_t) (bi * (size_t) seq_len);
                     for (int k = 0; k < seq_len; ++k) {
-                        double loss = 0.0;
-                        const bool tm_ok = !opts.tmask || seq.tgt[k];
-                        const bool ls_ok = (loss_start <= 0) || (pre_len + k >= loss_start);
-                        if (tm_ok && ls_ok) {
-                            loss = gpu_losses[(size_t) k] * (double) tm_train_w;
-                            if (!(loss >= 0.0) || !std::isfinite(loss)) return -1;
-                        }
-                        if (per_token) per_token->push_back(loss);
-                        total += loss;
+                        lptrs[(size_t) k] = llama_get_logits_ith(sctx, base_i + k);
+                        if (!lptrs[(size_t) k]) return -1;
                     }
-                    used_gpu = true;
+                    double stot = 0.0;
+                    if (per_token) pt_by_seq[si].reserve((size_t) seq_len);
+                    bool used_gpu = false;
+#ifdef GGML_USE_CUDA
+                    if (!opts.cpu_only) {
+                        const bool ready = fd_mode ? val_pre[bidx].gpu_ready : train_pre[bidx].gpu_ready;
+                        const auto & tg  = fd_mode ? val_pre[bidx].loss_tg   : train_pre[bidx].loss_tg;
+                        if (ready && amp_yaqa_cuda_eval_loss_batch(lptrs.data(), tg, gpu_losses) &&
+                            (int32_t) gpu_losses.size() == seq_len) {
+                            const int32_t pre_len = (int32_t) seq.prefix_toks.size();
+                            for (int k = 0; k < seq_len; ++k) {
+                                double loss = 0.0;
+                                const bool tm_ok = !opts.tmask || seq.tgt[k];
+                                const bool ls_ok = (loss_start <= 0) || (pre_len + k >= loss_start);
+                                if (tm_ok && ls_ok) {
+                                    loss = gpu_losses[(size_t) k] * (double) tm_train_w;
+                                    if (!(loss >= 0.0) || !std::isfinite(loss)) return -1;
+                                }
+                                if (per_token) pt_by_seq[si].push_back(loss);
+                                stot += loss;
+                            }
+                            used_gpu = true;
+                        }
+                    }
+#endif
+                    if (!used_gpu) {
+                        const int32_t pre_len = (int32_t) seq.prefix_toks.size();
+                        for (int k = 0; k < seq_len; ++k) {
+                            double loss = 0;
+                            const bool tm_ok = !opts.tmask || seq.tgt[k];
+                            const bool ls_ok = (loss_start <= 0) || (pre_len + k >= loss_start);
+                            if (tm_ok && ls_ok) {
+                                loss = amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, seq.pos[k], opts, nullptr) * tm_train_w;
+                                if (!(loss >= 0) || !std::isfinite(loss)) return -1;
+                            }
+                            if (per_token) pt_by_seq[si].push_back(loss);
+                            stot += loss;
+                        }
+                    }
+                    seq_totals[si] = stot;
                 }
             }
-#endif
-            if (!used_gpu) {
-                const int32_t pre_len = (int32_t) seq.prefix_toks.size();
-                for (int k = 0; k < seq_len; ++k) {
-                    double loss = 0;
-                    const bool tm_ok = !opts.tmask || seq.tgt[k];
-                    const bool ls_ok = (loss_start <= 0) || (pre_len + k >= loss_start);
-                    if (tm_ok && ls_ok) {
-                        loss = amp_compute_polish_loss_and_grad(lptrs[(size_t) k], n_vocab, seq.pos[k], opts, nullptr) * tm_train_w;
-                        if (!(loss >= 0) || !std::isfinite(loss)) return -1;
-                    }
-                    if (per_token) per_token->push_back(loss);
-                    total += loss;
-                }
+        }
+        double total = 0.0;
+        for (int si = 0; si < sps; ++si) {
+            total += seq_totals[(size_t) si];
+            if (per_token) {
+                per_token->insert(per_token->end(), pt_by_seq[(size_t) si].begin(), pt_by_seq[(size_t) si].end());
             }
         }
         return total / ((double) sps * seq_len);
@@ -4801,8 +5560,15 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     bool    active_finite_grad   = true;
     int32_t active_si            = 0;
+    int32_t active_n_seqs        = 1;
+    bool    active_moe_cpu_batch_unsafe = false;
     bool    active_apply_pending = false;
     bool    any_lazy_restored    = false;
+    const bool has_moe_row_scales = std::any_of(
+        student_tensor_names.begin(), student_tensor_names.end(),
+        [](const std::string & nm) {
+            return nm.find("_exps") != std::string::npos || nm.find("_exp.") != std::string::npos;
+        });
     auto accumulate_rows = [&](const std::string & wn, const float * x, const float * dy,
                                int64_t tokens, int64_t heads, int64_t width, float * grad, int expert = -1) {
         if (!grad) return;
@@ -4814,6 +5580,22 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                    fd_mode ? "FD-GRAD" : "GRAD", active_si, wn.c_str(), expert, (long long) stats.index, stats.peak,
                    stats.median, stats.median > 0 ? stats.peak / stats.median : 0, stats.clipped);
         }
+    };
+    // S12: keep per-sequence 8x-median clipping identical to B=1 by slicing sequence-major batches per sequence.
+    auto accumulate_rows_seq_major = [&](const std::string & wn, const float * x, const float * dy,
+                                         int64_t tokens, int64_t heads, int64_t width, float * grad, int expert = -1) {
+        if (!grad || !x || !dy || tokens <= 0 || heads <= 0 || width <= 0) return;
+        const int32_t B = std::max<int32_t>(1, active_n_seqs);
+        if (B > 1 && tokens % B == 0) {
+            const int64_t sub_tok = tokens / B;
+            const size_t stride = (size_t) sub_tok * (size_t) heads * (size_t) width;
+            for (int32_t b = 0; b < B; ++b) {
+                accumulate_rows(wn, x + (size_t) b * stride, dy + (size_t) b * stride,
+                                sub_tok, heads, width, grad, expert);
+            }
+            return;
+        }
+        accumulate_rows(wn, x, dy, tokens, heads, width, grad, expert);
     };
     auto get_or_init_scale_param = [&](const std::string & wn, const ggml_tensor * wt,
                                        int64_t M, int64_t K) -> RowScaleParamState * {
@@ -4965,9 +5747,15 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                                  const float * dy, int64_t rows, int64_t K) {
             hooks.on_norm_weight(wn, wt, nullptr, K);
             const auto it = norm_params.find(wn);
-            if (it == norm_params.end()) return;
-            const int64_t tokens = rows % seq_len == 0 ? seq_len : rows;
-            if (tokens > 0 && x && dy) accumulate_rows(wn, x, dy, tokens, rows / tokens, K, it->second.grad.data());
+            if (it == norm_params.end() || !x || !dy || rows <= 0) return;
+            const int64_t B = std::max<int32_t>(1, active_n_seqs);
+            const int64_t b_tokens = B * (int64_t) seq_len;
+            if (b_tokens > 0 && rows % b_tokens == 0) {
+                const int64_t heads = rows / b_tokens;
+                accumulate_rows_seq_major(wn, x, dy, b_tokens, heads, K, it->second.grad.data());
+            } else {
+                accumulate_rows_seq_major(wn, x, dy, rows, 1, K, it->second.grad.data());
+            }
         };
         hooks.on_norm_rows_gpu = [&](const std::string & wn, const ggml_tensor * wt, const float * d_x,
                                      const float * d_dy, int64_t tokens, int64_t heads, int64_t K) -> bool {
@@ -4975,19 +5763,39 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             hooks.on_norm_weight(wn, wt, nullptr, K);
             auto it = norm_params.find(wn);
             if (it == norm_params.end()) return true;
+            const int32_t B = std::max<int32_t>(1, active_n_seqs);
+            const int32_t slices = (B > 1 && tokens % B == 0) ? B : 1;
+            const int64_t sub_tok = tokens / slices;
+            const size_t stride = (size_t) sub_tok * (size_t) heads * (size_t) K;
             std::vector<float> h_tmp((size_t) K, 0.0f);
-            AmpGpuNormRowStats st{};
-            if (!amp_polish_gpu_norm_rows_accum(d_x, d_dy, tokens, heads, K, fd_mode ? 0.0 : 8.0, h_tmp.data(), &st)) {
-                return false;
+            std::vector<float> staged_grad((size_t) K, 0.0f);
+            uint64_t staged_clipped = 0;
+            bool staged_finite = true;
+            std::vector<std::string> staged_logs;
+            for (int32_t b = 0; b < slices; ++b) {
+                std::fill(h_tmp.begin(), h_tmp.end(), 0.0f);
+                AmpGpuNormRowStats st{};
+                if (!amp_polish_gpu_norm_rows_accum(
+                        d_x + (size_t) b * stride, d_dy + (size_t) b * stride,
+                        sub_tok, heads, K, fd_mode ? 0.0 : 8.0, h_tmp.data(), &st)) {
+                    return false; // Nothing committed yet so CPU fallback never double-counts partial slices.
+                }
+                staged_finite &= st.valid;
+                staged_clipped += st.clipped;
+                for (int64_t c = 0; c < K; ++c) staged_grad[(size_t) c] += h_tmp[(size_t) c];
+                if ((fd_mode && (active_si == 0 || st.peak > 8 * st.median)) || (opts.verbose && st.clipped)) {
+                    char lbuf[256];
+                    std::snprintf(lbuf, sizeof(lbuf),
+                                  "[amp-kl-polish] %s seq=%d %s expert=-1 row=%lld peak=%.4g median=%.4g ratio=%.2f clipped=%zu (gpu)\n",
+                                  fd_mode ? "FD-GRAD" : "GRAD", active_si + b, wn.c_str(), (long long) st.index, st.peak,
+                                  st.median, st.median > 0 ? st.peak / st.median : 0, st.clipped);
+                    staged_logs.emplace_back(lbuf);
+                }
             }
-            active_finite_grad &= st.valid;
-            sum.token_rows_clipped += st.clipped;
-            for (int64_t c = 0; c < K; ++c) it->second.grad[(size_t) c] += h_tmp[(size_t) c];
-            if ((fd_mode && (active_si == 0 || st.peak > 8 * st.median)) || (opts.verbose && st.clipped)) {
-                printf("[amp-kl-polish] %s seq=%d %s expert=-1 row=%lld peak=%.4g median=%.4g ratio=%.2f clipped=%zu (gpu)\n",
-                       fd_mode ? "FD-GRAD" : "GRAD", active_si, wn.c_str(), (long long) st.index, st.peak,
-                       st.median, st.median > 0 ? st.peak / st.median : 0, st.clipped);
-            }
+            active_finite_grad &= staged_finite;
+            sum.token_rows_clipped += staged_clipped;
+            for (int64_t c = 0; c < K; ++c) it->second.grad[(size_t) c] += staged_grad[(size_t) c];
+            for (const auto & ln : staged_logs) std::fputs(ln.c_str(), stdout);
             return true;
         };
     }
@@ -5033,19 +5841,38 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             for (int64_t c = 0; c < K; ++c) it->second.grad[(size_t) c] += gb[c];
         };
     }
+    const bool gpu_rowdot_opt_in = [] {
+        const char * e = std::getenv("AMP_POLISH_GPU_ROWDOT");
+        return e && e[0] == '1';
+    }();
     if (opts.polish_row_scales) {
+        // Keep row scales on the clipped on_linear/on_moe_linear path by default (rowdot.cu is currently unclipped);
+        // opt in via AMP_POLISH_GPU_ROWDOT=1 once per-sequence 8x-median clipping is implemented on GPU.
+        hooks.prefer_row_scale_grad = gpu_rowdot_opt_in;
+        hooks.is_segmented_scale_fn = [&](const std::string & wn, const ggml_tensor * wt) -> bool {
+            if (!wt || !is_row_scale_eligible(wn, wt, wt->ne[1], wt->ne[0])) return true;
+            const auto lay = compute_v3_scale_layout(wt->type, wt->ne[1], wt->ne[0], std::max<int64_t>(1, wt->ne[2]));
+            return !lay.valid || lay.hdr_kind == 4;
+        };
         hooks.on_linear = [&](const std::string & wn, const ggml_tensor * wt,
                               const float *, const float * Y, const float * G,
                               int64_t T, int64_t M, int64_t K) {
             if (!Y || !G || wt->ne[2] > 1) return;
             RowScaleParamState * sp = get_or_init_scale_param(wn, wt, M, K);
             if (!sp || sp->E != 1) return;
-            accumulate_rows(wn, Y, G, T, 1, M, sp->grad.data());
+            accumulate_rows_seq_major(wn, Y, G, T, 1, M, sp->grad.data());
         };
         hooks.on_moe_linear = [&](const std::string & wn, const ggml_tensor * wt,
                                   int32_t expert_idx, const float *, const float * Y_ex, const float * G_ex,
                                   int64_t ns, int64_t M, int64_t K) {
             if (!Y_ex || !G_ex || ns <= 0 || !wt || wt->ne[2] < 1) return;
+            if (active_n_seqs > 1) {
+                // CPU MoE expert rows are interleaved across sequences with no row-to-seq map;
+                // trigger clean snapshot/restore fallback to B=1 so per-seq clipping remains exact.
+                active_moe_cpu_batch_unsafe = true;
+                active_finite_grad = false;
+                return;
+            }
             RowScaleParamState * sp = get_or_init_scale_param(wn, wt, M, K);
             if (!sp || expert_idx < 0 || expert_idx >= sp->E || sp->M != M || sp->K != K) return;
             float * g_exp = sp->grad.data() + (size_t) expert_idx * (size_t) M;
@@ -5062,13 +5889,27 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 sp->grad[(size_t) r] += g;
             }
         };
+        hooks.on_moe_row_scale_grad = [&](const std::string & wn, const ggml_tensor * wt,
+                                          int32_t expert_idx, const float * g_scale, int64_t M, int64_t K) {
+            if (!g_scale || !wt || M <= 0 || K <= 0 || wt->ne[2] < 1) return;
+            RowScaleParamState * sp = get_or_init_scale_param(wn, wt, M, K);
+            if (!sp || expert_idx < 0 || expert_idx >= sp->E || sp->M != M || sp->K != K) return;
+            float * g_exp = sp->grad.data() + (size_t) expert_idx * (size_t) M;
+            for (int64_t r = 0; r < M; ++r) {
+                const float g = g_scale[(size_t) r];
+                if (!std::isfinite(g)) { active_finite_grad = false; return; }
+                g_exp[(size_t) r] += g;
+            }
+        };
     }
     if (opts.polish_input_scales) {
-        hooks.on_input_scale_grad = [&](const std::string & wn, const ggml_tensor * wt,
-                                        const float * X, const float * G_in,
-                                        int64_t T, int64_t M, int64_t K) {
-            if (!X || !G_in || !wt || T <= 0 || M <= 0 || K <= 0 || is_param_skipped(wn)) return;
-            if (wn == "token_embd.weight") return;
+        // Do not force unclipped GPU rowdot for row scales when input scales are also enabled.
+        if (!opts.polish_row_scales || gpu_rowdot_opt_in) {
+            hooks.prefer_row_scale_grad = gpu_rowdot_opt_in;
+        }
+        auto get_or_init_input_scale_param = [&](const std::string & wn, const ggml_tensor * wt,
+                                                 int64_t M, int64_t K) -> AmpInputScaleState * {
+            if (!wt || M <= 0 || K <= 0 || is_param_skipped(wn) || wn == "token_embd.weight") return nullptr;
             auto it = input_scale_params.find(wn);
             if (it == input_scale_params.end()) {
                 AmpInputScaleState st;
@@ -5094,8 +5935,26 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     input_scale_w0_f32[wn] = std::move(w0);
                 }
             }
-            if (it->second.K != K) return;
-            (void) amp_polish_input_scale_grad(X, G_in, T, K, it->second.grad.data(), 0.0, nt);
+            return (it->second.K == K) ? &it->second : nullptr;
+        };
+        hooks.on_input_scale_grad = [&, get_or_init_input_scale_param](const std::string & wn, const ggml_tensor * wt,
+                                                                       const float * X, const float * G_in,
+                                                                       int64_t T, int64_t M, int64_t K) {
+            if (!X || !G_in || T <= 0) return;
+            AmpInputScaleState * st = get_or_init_input_scale_param(wn, wt, M, K);
+            if (!st) return;
+            (void) amp_polish_input_scale_grad(X, G_in, T, K, st->grad.data(), 0.0, nt);
+        };
+        hooks.on_input_scale_grad_vec = [&, get_or_init_input_scale_param](const std::string & wn, const ggml_tensor * wt,
+                                                                           const float * g_in_scale, int64_t K) {
+            if (!g_in_scale || !wt || K <= 0) return;
+            AmpInputScaleState * st = get_or_init_input_scale_param(wn, wt, wt->ne[1], K);
+            if (!st) return;
+            for (int64_t c = 0; c < K; ++c) {
+                const float g = g_in_scale[(size_t) c];
+                if (!std::isfinite(g)) { active_finite_grad = false; return; }
+                st->grad[(size_t) c] += g;
+            }
         };
     }
 
@@ -5115,11 +5974,16 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         const llama_token * ptoks = dseq.prefix_toks.empty() ? nullptr : dseq.prefix_toks.data();
         const double dkl = tape.run_sequence_backward(sctx, dseq.toks.data(), seq_len, zero_grad, hooks, &derr, ptoks, (int32_t) dseq.prefix_toks.size());
         if (dkl < 0.0) {
-            llama_free(sctx); llama_model_free(smodel);
+            tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
             sum.error_msg = "KL polish checkpoint discovery pass failed: " + derr;
             return sum;
         }
-        push_params_to_live();
+        if (!push_params_to_live()) {
+            tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+            sum.error_msg = "failed restoring live scale headers during checkpoint discovery";
+            return sum;
+        }
         if (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()) {
             // Scan remaining train seqs until pending maps clear (stopping early after 32 idle seqs with no new restores
             // so permanently inactive/dead routed experts cannot stall startup on huge corpora).
@@ -5136,7 +6000,11 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 idle_seqs = (after_rem < before_rem) ? 0u : (idle_seqs + 1u);
                 if (idle_seqs >= 32u) break;
             }
-            push_params_to_live();
+            if (!push_params_to_live()) {
+                tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                sum.error_msg = "failed restoring live scale headers after checkpoint discovery";
+                return sum;
+            }
             if (!pending_norms.empty() || !pending_biases.empty() || !pending_scales.empty()) {
                 printf("[amp-kl-polish] checkpoint discovery restored live tensors (%zu norms, %zu biases, %zu scales still pending lazy restore)\n",
                        pending_norms.size(), pending_biases.size(), pending_scales.size());
@@ -5158,6 +6026,15 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
 
     int32_t consec_train_rejects = 0;
     int32_t consec_val_rejects   = 0;
+    AmpTrialEvalCache trial_cache(trial_reuse_on);
+    uint64_t total_trial_base_hits   = 0;
+    uint64_t total_trial_repeat_hits = 0;
+    uint64_t total_trial_evals       = 0;
+    std::vector<std::string> sorted_scale_names, sorted_norm_names, sorted_bias_names, sorted_in_scale_names;
+    std::vector<uint8_t> trial_hash_scratch;
+    std::vector<uint16_t> trial_u16_scratch;
+    std::vector<uint32_t> trial_u32_scratch;
+    std::vector<float> trial_f32_scratch;
 
     for (int32_t step = start_step; step <= steps; ++step) {
         for (auto & kv : norm_params)  std::fill(kv.second.grad.begin(), kv.second.grad.end(), 0.0f);
@@ -5170,50 +6047,205 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         bool finite_grad = true;
         bool cuda_targets = false;
         bool all_cuda_targets = !fd_mode;
-        bool any_cpu_grad_fallback = false;
+        std::atomic<bool> any_cpu_grad_fallback{false};
+        bool step_used_student_batch = false;
+        bool step_used_copy_free = false;
         any_lazy_restored = false;
-        for (int32_t si = 0; si < sps; ++si) {
-            const auto & seq = fd_mode ? val_seqs[si] : train_seqs[seq_cursor % train_seqs.size()];
+        for (int32_t si = 0; si < sps; ) {
+            // S12: group consecutive equal-n_prefix sequences into a single student batch up to s_student_batch.
+            const auto & seq0 = fd_mode ? val_seqs[si] : train_seqs[seq_cursor % train_seqs.size()];
+            const int32_t npref0 = (int32_t) seq0.prefix_toks.size();
+            const bool moe_cpu_only_rs = opts.polish_row_scales && has_moe_row_scales &&
+                (opts.cpu_only || !amp_polish_gpu_tape_enabled() || !hooks.prefer_row_scale_grad);
+            const int32_t max_b = (fd_mode || moe_cpu_only_rs) ? 1 : effective_ctx_eval_batch(sctx, s_student_batch, seq_len, npref0);
+            std::vector<const TeacherSeqCache *> bseqs;
+            bseqs.reserve((size_t) max_b);
+            bseqs.push_back(&seq0);
             ++seq_cursor;
+            if (max_b > 1) {
+                while ((int32_t) bseqs.size() < max_b && si + (int32_t) bseqs.size() < sps) {
+                    const auto & cand = train_seqs[seq_cursor % train_seqs.size()];
+                    if ((int32_t) cand.prefix_toks.size() != npref0) break;
+                    bseqs.push_back(&cand);
+                    ++seq_cursor;
+                }
+            }
+            const int32_t b_len = (int32_t) bseqs.size();
 
-            AmpLogitGradFn grad_fn = [&](int32_t t, const float * lg, int32_t nv, float * gz) -> double {
-                any_cpu_grad_fallback = true;
-                const bool ls_ok = (loss_start <= 0) || ((int32_t) seq.prefix_toks.size() + t >= loss_start);
-                const bool tm_ok = !opts.tmask || seq.tgt[(size_t) t];
-                if (!ls_ok || !tm_ok) {
-                    if (gz) std::fill(gz, gz + nv, 0.0f);
-                    return 0.0;
+            auto run_one_group = [&](int32_t g_start, int32_t g_count, bool & ok_out, double & kl_sum_out, std::string & err_out) {
+                ok_out = false;
+                kl_sum_out = 0.0;
+                AmpLogitGradFn grad_fn = [&](int32_t t_flat, const float * lg, int32_t nv, float * gz) -> double {
+                    any_cpu_grad_fallback = true;
+                    const int32_t bi = t_flat / seq_len;
+                    const int32_t t  = t_flat % seq_len;
+                    const auto & sq = *bseqs[(size_t) (g_start + bi)];
+                    const bool ls_ok = (loss_start <= 0) || ((int32_t) sq.prefix_toks.size() + t >= loss_start);
+                    const bool tm_ok = !opts.tmask || sq.tgt[(size_t) t];
+                    if (!ls_ok || !tm_ok) {
+                        if (gz) std::fill(gz, gz + nv, 0.0f);
+                        return 0.0;
+                    }
+                    const double lt = amp_compute_polish_loss_and_grad(lg, nv, sq.pos[(size_t) t], opts, gz);
+                    if ((opts.tmask || loss_start > 0) && lt >= 0.0) {
+                        if (gz) for (int32_t v = 0; v < nv; ++v) gz[v] *= tm_train_w;
+                        return lt * (double) tm_train_w;
+                    }
+                    return lt;
+                };
+
+                tape.set_cuda_logit_targets_fn([&](int32_t n_tok_in, int32_t n_vocab_in, AmpReverseTape::CudaLogitTargets & out) -> bool {
+                    if (fd_mode || n_tok_in != g_count * seq_len) return false;
+                    if (g_count == 1) {
+                        const bool ok = build_cuda_targets_for_seq(*bseqs[(size_t) g_start], seq_len, n_vocab_in, out);
+                        cuda_targets |= ok;
+                        all_cuda_targets &= ok;
+                        return ok;
+                    }
+                    // Concatenate per-sequence CudaLogitTargets cleanly for batched student forward/backward.
+                    AmpReverseTape::CudaLogitTargets combined;
+                    combined.n_tok = n_tok_in;
+                    combined.n_vocab = n_vocab_in;
+                    combined.offsets.reserve((size_t) n_tok_in + 1u);
+                    combined.offsets.push_back(0);
+                    bool any_tw = false;
+                    std::vector<std::vector<float>> part_tws((size_t) g_count);
+                    for (int32_t bi = 0; bi < g_count; ++bi) {
+                        AmpReverseTape::CudaLogitTargets part;
+                        if (!build_cuda_targets_for_seq(*bseqs[(size_t) (g_start + bi)], seq_len, n_vocab_in, part)) {
+                            all_cuda_targets = false;
+                            return false;
+                        }
+                        if (bi == 0) {
+                            combined.mode             = part.mode;
+                            combined.rev_kl_w         = part.rev_kl_w;
+                            combined.inv_temp         = part.inv_temp;
+                            combined.smooth_eps       = part.smooth_eps;
+                            combined.hybrid_ear_w     = part.hybrid_ear_w;
+                            combined.hybrid_ear_n     = part.hybrid_ear_n;
+                            combined.soft_k           = part.soft_k;
+                            combined.soft_beta        = part.soft_beta;
+                            combined.cutoff_margin_w  = part.cutoff_margin_w;
+                            combined.anti_collapse_kl = part.anti_collapse_kl;
+                            if (part.mode == 4) combined.soft_anchor_offsets.push_back(0);
+                        } else if (part.mode != combined.mode || part.soft_k != combined.soft_k) {
+                            all_cuda_targets = false;
+                            return false;
+                        }
+                        const int32_t id_base = (int32_t) combined.ids.size();
+                        for (int32_t k = 1; k <= seq_len; ++k) {
+                            combined.offsets.push_back(id_base + part.offsets[(size_t) k]);
+                        }
+                        combined.ids.insert(combined.ids.end(), part.ids.begin(), part.ids.end());
+                        combined.probs.insert(combined.probs.end(), part.probs.begin(), part.probs.end());
+                        combined.p_tail.insert(combined.p_tail.end(), part.p_tail.begin(), part.p_tail.end());
+                        if (combined.mode == 2) {
+                            combined.kl_counts.insert(combined.kl_counts.end(), part.kl_counts.begin(), part.kl_counts.end());
+                        }
+                        if (!part.token_w.empty()) {
+                            any_tw = true;
+                            part_tws[(size_t) bi] = std::move(part.token_w);
+                        }
+                        if (combined.mode == 4) {
+                            combined.soft_theta_t.insert(combined.soft_theta_t.end(), part.soft_theta_t.begin(), part.soft_theta_t.end());
+                            combined.soft_logits_shifted.insert(combined.soft_logits_shifted.end(), part.soft_logits_shifted.begin(), part.soft_logits_shifted.end());
+                            const int32_t abase = (int32_t) combined.soft_anchor_ids.size();
+                            for (int32_t k = 1; k <= seq_len; ++k) {
+                                combined.soft_anchor_offsets.push_back(abase + part.soft_anchor_offsets[(size_t) k]);
+                            }
+                            combined.soft_anchor_ids.insert(combined.soft_anchor_ids.end(), part.soft_anchor_ids.begin(), part.soft_anchor_ids.end());
+                            combined.soft_anchor_probs.insert(combined.soft_anchor_probs.end(), part.soft_anchor_probs.begin(), part.soft_anchor_probs.end());
+                            combined.soft_anchor_p_tail.insert(combined.soft_anchor_p_tail.end(), part.soft_anchor_p_tail.begin(), part.soft_anchor_p_tail.end());
+                        }
+                    }
+                    if (any_tw) {
+                        combined.token_w.assign((size_t) n_tok_in, 1.0f);
+                        for (int32_t bi = 0; bi < g_count; ++bi) {
+                            if (part_tws[(size_t) bi].size() == (size_t) seq_len) {
+                                std::copy(part_tws[(size_t) bi].begin(), part_tws[(size_t) bi].end(),
+                                          combined.token_w.begin() + (size_t) bi * (size_t) seq_len);
+                            }
+                        }
+                    }
+                    out = std::move(combined);
+                    cuda_targets = true;
+                    return true;
+                });
+
+                active_finite_grad   = true;
+                active_si            = si + g_start;
+                active_n_seqs        = g_count;
+                active_moe_cpu_batch_unsafe = false;
+                active_apply_pending = ckpt_loaded;
+                double kl = -1.0;
+                if (g_count == 1) {
+                    const auto & sq = *bseqs[(size_t) g_start];
+                    const llama_token * ptoks = sq.prefix_toks.empty() ? nullptr : sq.prefix_toks.data();
+                    kl = tape.run_sequence_backward(sctx, sq.toks.data(), seq_len, grad_fn, hooks, &err_out, ptoks, npref0);
+                } else {
+                    std::vector<const llama_token *> tptrs((size_t) g_count, nullptr);
+                    std::vector<const llama_token *> pptrs((size_t) g_count, nullptr);
+                    for (int32_t bi = 0; bi < g_count; ++bi) {
+                        const auto & sq = *bseqs[(size_t) (g_start + bi)];
+                        tptrs[(size_t) bi] = sq.toks.data();
+                        pptrs[(size_t) bi] = sq.prefix_toks.empty() ? nullptr : sq.prefix_toks.data();
+                    }
+                    kl = tape.run_batch_backward(
+                        sctx, tptrs.data(), seq_len, g_count, grad_fn, hooks, &err_out,
+                        (npref0 > 0) ? pptrs.data() : nullptr, npref0);
                 }
-                const double lt = amp_compute_polish_loss_and_grad(lg, nv, seq.pos[(size_t) t], opts, gz);
-                if ((opts.tmask || loss_start > 0) && lt >= 0.0) {
-                    if (gz) for (int32_t v = 0; v < nv; ++v) gz[v] *= tm_train_w;
-                    return lt * (double) tm_train_w;
+                active_n_seqs = 1;
+                if (tape.last_seq_used_copy_free()) step_used_copy_free = true;
+                if (g_count > 1 && kl >= 0.0 && active_finite_grad) step_used_student_batch = true;
+                if (active_moe_cpu_batch_unsafe && err_out.empty()) {
+                    err_out = "CPU MoE row-scale clipping hook cannot pool interleaved rows across batch > 1";
                 }
-                return lt;
+                ok_out = (kl >= 0.0 && std::isfinite(kl) && active_finite_grad);
+                kl_sum_out = ok_out ? (kl * (double) g_count) : 0.0;
             };
 
-            tape.set_cuda_logit_targets_fn([&](int32_t n_tok_in, int32_t n_vocab_in, AmpReverseTape::CudaLogitTargets & out) -> bool {
-                const bool ok = !fd_mode && build_cuda_targets_for_seq(seq, n_tok_in, n_vocab_in, out);
-                cuda_targets |= ok;
-                all_cuda_targets &= ok;
-                return ok;
-            });
-
-            active_finite_grad   = true;
-            active_si            = si;
-            active_apply_pending = ckpt_loaded;
-
+            // Snapshot gradients before batched backward so a fallback to student_batch=1 never double-counts.
+            std::unordered_map<std::string, std::vector<float>> snap_norm, snap_bias, snap_scale, snap_in_scale;
+            uint64_t snap_clipped = sum.token_rows_clipped;
+            if (b_len > 1) {
+                for (const auto & kv : norm_params)        snap_norm.emplace(kv.first, kv.second.grad);
+                for (const auto & kv : bias_params)        snap_bias.emplace(kv.first, kv.second.grad);
+                for (const auto & kv : scale_params)       snap_scale.emplace(kv.first, kv.second.grad);
+                for (const auto & kv : input_scale_params) snap_in_scale.emplace(kv.first, kv.second.grad);
+            }
+            bool grp_ok = false;
+            double grp_kl = 0.0;
             std::string terr;
-            const llama_token * ptoks = seq.prefix_toks.empty() ? nullptr : seq.prefix_toks.data();
-            const int32_t npref = (int32_t) seq.prefix_toks.size();
-            const double kl = tape.run_sequence_backward(sctx, seq.toks.data(), seq_len, grad_fn, hooks, &terr, ptoks, npref);
+            run_one_group(0, b_len, grp_ok, grp_kl, terr);
+            if (!grp_ok && b_len > 1) {
+                fprintf(stderr, "[amp-kl-polish] WARNING: student batch=%d failed (%s); restoring grads and falling back to student_batch=1\n",
+                        b_len, terr.c_str());
+                for (auto & kv : norm_params)        { auto it = snap_norm.find(kv.first);     kv.second.grad = (it != snap_norm.end())     ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
+                for (auto & kv : bias_params)        { auto it = snap_bias.find(kv.first);     kv.second.grad = (it != snap_bias.end())     ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
+                for (auto & kv : scale_params)       { auto it = snap_scale.find(kv.first);    kv.second.grad = (it != snap_scale.end())    ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
+                for (auto & kv : input_scale_params) { auto it = snap_in_scale.find(kv.first); kv.second.grad = (it != snap_in_scale.end()) ? std::move(it->second) : std::vector<float>(kv.second.grad.size(), 0.0f); }
+                sum.token_rows_clipped = snap_clipped;
+                s_student_batch = 1;
+                grp_ok = true;
+                grp_kl = 0.0;
+                for (int32_t bi = 0; bi < b_len; ++bi) {
+                    bool sub_ok = false;
+                    double sub_kl = 0.0;
+                    terr.clear();
+                    run_one_group(bi, 1, sub_ok, sub_kl, terr);
+                    if (!sub_ok) { grp_ok = false; break; }
+                    grp_kl += sub_kl;
+                }
+            }
             finite_grad &= active_finite_grad;
-            if (kl < 0.0 || !std::isfinite(kl) || !finite_grad) {
-                llama_free(sctx); llama_model_free(smodel);
+            if (!grp_ok) {
+                tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
                 sum.error_msg = "KL polish backward failed at step " + std::to_string(step) + ": " + terr;
                 return sum;
             }
-            step_kl += kl;
+            step_kl += grp_kl;
+            si += b_len;
         }
         if (step == 1) {
             if (!scales_requested_names.empty()) {
@@ -5231,24 +6263,28 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                                 printf("[amp-kl-polish] NOTE: output.weight was eligible for row scales but received no gradient in step 1 (HiLo head or non-invertible post-chain); keeping output.weight frozen\n");
                                 continue;
                             }
-                            llama_free(sctx); llama_model_free(smodel);
+                            tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
                             sum.error_msg = "KL polish requested row scales for '" + wn + "' but captured 0 gradients";
                             return sum;
                         }
                     }
                     if (sum.n_scales_requested > 0 && scale_params.empty()) {
-                        llama_free(sctx); llama_model_free(smodel);
+                        tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
                         sum.error_msg = "KL polish found eligible AmpInt+ tensors but captured 0 row-scale gradients";
                         return sum;
                     }
                 }
                 if (opts.polish_norms && sum.n_norms_requested > 0 && norm_params.empty()) {
-                    llama_free(sctx); llama_model_free(smodel);
+                    tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
                     sum.error_msg = "KL polish found eligible norm tensors but captured 0 norm gradients";
                     return sum;
                 }
                 if (opts.polish_biases && static_non_router_biases_eligible > 0 && bias_params.empty()) {
-                    llama_free(sctx); llama_model_free(smodel);
+                    tape.detach_copy_free(sctx);
+    llama_free(sctx); llama_model_free(smodel);
                     sum.error_msg = "KL polish found eligible differentiable bias tensors but captured 0 bias gradients";
                     return sum;
                 }
@@ -5260,7 +6296,8 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             sum.ok = run_fd_check(step_kl);
             if (!sum.ok && sum.error_msg.empty()) sum.error_msg = "FD evaluation failed or no matching parameter group";
             tape.clear_weight_cache();
-            llama_free(sctx);
+            tape.detach_copy_free(sctx);
+    llama_free(sctx);
             llama_model_free(smodel);
             sum.n_norms_captured = (uint32_t) norm_params.size();
             sum.n_scales_captured = (uint32_t) scale_params.size();
@@ -5278,21 +6315,29 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
 
         // Reuse the fresh GPU backward step_kl ONLY when every sequence stayed on the GPU fused logit kernel
-        // (zero CPU grad_fn fallbacks), no deferred ckpt param was lazily restored mid-step, and batch_loss uses the same GPU softmax arithmetic.
+        // (zero CPU grad_fn fallbacks), no deferred ckpt param was lazily restored mid-step, eval batching is single-seq
+        // (so base and trial stay strictly paired on the same forward path), and batch_loss uses the same GPU softmax arithmetic.
         if (any_lazy_restored) {
-            push_params_to_live();
+            if (!push_params_to_live()) {
+                tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                sum.error_msg = "failed restoring live scale headers after lazy checkpoint restore";
+                return sum;
+            }
             any_lazy_restored = false;
             step_kl = batch_loss(batch_start);
             if (step_kl < 0) {
-                llama_free(sctx);
+                tape.detach_copy_free(sctx);
+    llama_free(sctx);
                 llama_model_free(smodel);
                 sum.error_msg = "could not evaluate KL polish batch after lazy checkpoint restore";
                 return sum;
             }
-        } else if (cuda_targets && !(!any_cpu_grad_fallback && all_cuda_targets && batch_loss_gpu_ready(batch_start))) {
+        } else if (s_eval_batch > 1 || s_student_batch > 1 || step_used_student_batch || step_used_copy_free || copy_free_effective ||
+                   (cuda_targets && !(!any_cpu_grad_fallback && all_cuda_targets && batch_loss_gpu_ready(batch_start)))) {
             step_kl = batch_loss(batch_start);
             if (step_kl < 0) {
-                llama_free(sctx);
+                tape.detach_copy_free(sctx);
+    llama_free(sctx);
                 llama_model_free(smodel);
                 sum.error_msg = "could not evaluate KL polish batch before update";
                 return sum;
@@ -5430,7 +6475,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             for (auto & kv : predicted) kv.second = fractions[i++];
         }
 
-        auto trial = [&](double alpha) {
+        auto trial_apply_cpu = [&](double alpha) {
             auto apply = [&](auto & p, std::vector<float> & coord, bool bounded) {
                 const double scale = alpha * predicted.at(parse_blk_idx(p.name));
                 for (size_t i = 0; i < coord.size(); ++i) {
@@ -5458,10 +6503,101 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                         const float u = scale == 0.0 ? s0[i] : (float) (s0[i] + scale * sd[i]);
                         st.delta[i] = std::clamp(u, -max_in_delta_clamp, max_in_delta_clamp);
                     }
-                    push_input_scale_live(kv.first, st);
                 }
             }
-            push_params_to_live();
+        };
+        auto trial_push_live = [&]() -> bool {
+            if (opts.polish_input_scales) {
+                for (auto & kv : input_scale_params) {
+                    push_input_scale_live(kv.first, kv.second);
+                }
+            }
+            return push_params_to_live();
+        };
+        auto trial = [&](double alpha) -> bool {
+            trial_apply_cpu(alpha);
+            return trial_push_live();
+        };
+        auto compute_trial_hash = [&]() -> AmpTrialParamHash {
+            AmpTrialHashBuilder hb;
+            for (const auto & sn : sorted_scale_names) {
+                const auto & sp = scale_params.at(sn);
+                if (!sp.layout.valid || (sp.d0_u16.empty() && sp.d0_f32_bits.empty())) continue;
+                hb.feed_string_tag(sn);
+                hb.feed_u32((uint32_t) sp.layout.hdr_kind);
+                hb.feed_u64((uint64_t) sp.layout.n_slabs);
+                hb.feed_u64((uint64_t) sp.layout.n_sp);
+                if (sp.layout.hdr_kind == 5) {
+                    const size_t n = (size_t) (sp.layout.n_slabs * 16);
+                    trial_u32_scratch.resize(n);
+                    for (int64_t r = 0; r < sp.tot_rows; ++r) {
+                        const float dr = (r < (int64_t) sp.delta.size()) ? sp.delta[(size_t) r] : 0.0f;
+                        const float mul = std::exp(std::clamp(dr, -max_delta_clamp, max_delta_clamp));
+                        trial_u32_scratch[(size_t) r] = scale_fp32_bits(sp.d0_f32_bits[(size_t) r], mul);
+                    }
+                    hb.feed_u32_slice(trial_u32_scratch.data(), (size_t) sp.tot_rows);
+                } else if (sp.layout.hdr_kind == 4) {
+                    const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
+                    const size_t total = (size_t) sp.layout.n_slabs * seg_u16;
+                    trial_u16_scratch.resize(total);
+                    for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                        const size_t base = (size_t) g * seg_u16;
+                        for (int r = 0; r < 16; ++r) {
+                            const int64_t row = g * 16 + r;
+                            const float dr = (row < (int64_t) sp.delta.size()) ? sp.delta[(size_t) row] : 0.0f;
+                            const float mul = std::exp(std::clamp(dr, -max_delta_clamp, max_delta_clamp));
+                            for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                                const size_t idx = base + (size_t) (r * sp.layout.n_sp + s);
+                                trial_u16_scratch[idx] = scale_fp16_u16(sp.d0_u16[idx], mul);
+                            }
+                        }
+                    }
+                    hb.feed_u16_slice(trial_u16_scratch.data(), total);
+                } else {
+                    const size_t total = (size_t) (sp.layout.n_slabs * sp.layout.n_sp * 16);
+                    trial_u16_scratch.resize(total);
+                    for (int64_t g = 0; g < sp.layout.n_slabs; ++g) {
+                        for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
+                            const size_t base = (size_t) ((g * sp.layout.n_sp + s) * 16);
+                            for (int r = 0; r < 16; ++r) {
+                                const int64_t row = g * 16 + r;
+                                const float dr = (row < (int64_t) sp.delta.size()) ? sp.delta[(size_t) row] : 0.0f;
+                                const float mul = std::exp(std::clamp(dr, -max_delta_clamp, max_delta_clamp));
+                                trial_u16_scratch[base + (size_t) r] = scale_fp16_u16(sp.d0_u16[base + (size_t) r], mul);
+                            }
+                        }
+                    }
+                    hb.feed_u16_slice(trial_u16_scratch.data(), total);
+                }
+            }
+            for (const auto & nn : sorted_norm_names) {
+                const auto & np = norm_params.at(nn);
+                hb.feed_string_tag(nn);
+                hb.feed_u32((uint32_t) np.dtype);
+                encode_norm_f32_to_type(np.w.data(), np.K, np.dtype, trial_hash_scratch);
+                hb.feed_u64((uint64_t) trial_hash_scratch.size());
+                hb.feed_bytes(trial_hash_scratch.data(), trial_hash_scratch.size());
+            }
+            for (const auto & bn : sorted_bias_names) {
+                const auto & bp = bias_params.at(bn);
+                hb.feed_string_tag(bn);
+                hb.feed_u32((uint32_t) bp.dtype);
+                encode_norm_f32_to_type(bp.w.data(), bp.K, bp.dtype, trial_hash_scratch);
+                hb.feed_u64((uint64_t) trial_hash_scratch.size());
+                hb.feed_bytes(trial_hash_scratch.data(), trial_hash_scratch.size());
+            }
+            if (opts.polish_input_scales) {
+                for (const auto & in : sorted_in_scale_names) {
+                    const auto & st = input_scale_params.at(in);
+                    hb.feed_string_tag(in);
+                    trial_f32_scratch.resize((size_t) st.K);
+                    for (int64_t c = 0; c < st.K; ++c) {
+                        trial_f32_scratch[(size_t) c] = std::clamp(st.delta[(size_t) c], -max_in_delta_clamp, max_in_delta_clamp);
+                    }
+                    hb.feed_f32_bits_slice(trial_f32_scratch.data(), (size_t) st.K);
+                }
+            }
+            return hb.finish();
         };
         auto reset_moments = [&]() {
             moment_step = 0;
@@ -5481,88 +6617,115 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             }
         };
 
-        // Count stored scale/param flips relative to step start (p.start) so 0-flip line-search trials are skipped.
-        auto count_trial_scale_flips_vs_start = [&]() -> uint64_t {
-            uint64_t flips = 0;
-            for (const auto & kv : scale_params) {
-                const auto & sp = kv.second;
-                if (!sp.layout.valid || (sp.d0_u16.empty() && sp.d0_f32_bits.empty())) continue;
-                for (int64_t r = 0; r < sp.tot_rows; ++r) {
-                    const float d_new = (r < (int64_t) sp.delta.size()) ? sp.delta[(size_t) r] : 0.0f;
-                    const float d_old = (r < (int64_t) sp.start.size()) ? sp.start[(size_t) r] : 0.0f;
-                    if (d_new == d_old) continue;
-                    const float mul_new = std::exp(std::clamp(d_new, -max_delta_clamp, max_delta_clamp));
-                    const float mul_old = std::exp(std::clamp(d_old, -max_delta_clamp, max_delta_clamp));
-                    const int64_t g  = r / 16;
-                    const int64_t ri = r & 15;
-                    bool changed = false;
-                    if (sp.layout.hdr_kind == 5) {
-                        changed = (scale_fp32_bits(sp.d0_f32_bits[(size_t) r], mul_new) !=
-                                   scale_fp32_bits(sp.d0_f32_bits[(size_t) r], mul_old));
-                    } else if (sp.layout.hdr_kind == 4) {
-                        const size_t seg_u16 = (size_t) (16 * sp.layout.n_sp);
-                        const uint16_t * d0 = sp.d0_u16.data() + (size_t) g * seg_u16 + (size_t) (ri * sp.layout.n_sp);
-                        for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                            if (scale_fp16_u16(d0[(size_t) s], mul_new) != scale_fp16_u16(d0[(size_t) s], mul_old)) {
-                                changed = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        for (int64_t s = 0; s < sp.layout.n_sp; ++s) {
-                            const size_t idx_s = (size_t) ((g * sp.layout.n_sp + s) * 16 + ri);
-                            if (scale_fp16_u16(sp.d0_u16[idx_s], mul_new) != scale_fp16_u16(sp.d0_u16[idx_s], mul_old)) {
-                                changed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (changed) ++flips;
-                }
-            }
-            return flips;
-        };
-        auto non_scale_params_changed_vs_start = [&]() -> bool {
-            for (const auto & kv : norm_params) {
-                const auto & p = kv.second;
-                const auto & cur = norm_mult_mode ? p.delta : p.w;
-                if (cur != p.start) return true;
-            }
-            for (const auto & kv : bias_params) {
-                if (kv.second.w != kv.second.start) return true;
-            }
-            if (opts.polish_input_scales) {
-                for (const auto & kv : input_scale_params) {
-                    if (kv.second.delta != input_scale_start[kv.first]) return true;
-                }
-            }
-            return false;
-        };
-
-        // Compare the same batch, including masks and prefixes, after actual FP16/BF16 rounding. Strict improvement avoids FP16 no-op accepts.
+        if (sorted_scale_names.size() != scale_params.size()) {
+            sorted_scale_names.clear();
+            sorted_scale_names.reserve(scale_params.size());
+            for (const auto & kv : scale_params) sorted_scale_names.push_back(kv.first);
+            std::sort(sorted_scale_names.begin(), sorted_scale_names.end());
+        }
+        if (sorted_norm_names.size() != norm_params.size()) {
+            sorted_norm_names.clear();
+            sorted_norm_names.reserve(norm_params.size());
+            for (const auto & kv : norm_params) sorted_norm_names.push_back(kv.first);
+            std::sort(sorted_norm_names.begin(), sorted_norm_names.end());
+        }
+        if (sorted_bias_names.size() != bias_params.size()) {
+            sorted_bias_names.clear();
+            sorted_bias_names.reserve(bias_params.size());
+            for (const auto & kv : bias_params) sorted_bias_names.push_back(kv.first);
+            std::sort(sorted_bias_names.begin(), sorted_bias_names.end());
+        }
+        if (sorted_in_scale_names.size() != input_scale_params.size()) {
+            sorted_in_scale_names.clear();
+            sorted_in_scale_names.reserve(input_scale_params.size());
+            for (const auto & kv : input_scale_params) sorted_in_scale_names.push_back(kv.first);
+            std::sort(sorted_in_scale_names.begin(), sorted_in_scale_names.end());
+        }
+        // Always detect encoded-byte no-ops identically in BOTH TRIAL_REUSE=0 and TRIAL_REUSE=1 modes so the
+        // kill switch controls ONLY cached-loss reuse of repeated non-base trials and guarantees identical trajectories.
         double accepted = 0;
         int32_t total_trials = 0;
         int32_t skipped_zero_flip = 0;
+        int32_t reused_repeat = 0;
+        const bool check_encoded_noop = trial_reuse_on || opts.skip_zero_flip_trials;
+        AmpTrialParamHash base_hash{};
+        if (check_encoded_noop && finite_grad) {
+            trial_apply_cpu(0);
+            base_hash = compute_trial_hash();
+            if (trial_reuse_on) {
+                trial_cache.reset(base_hash, step_kl);
+            }
+        }
+        const uint64_t prev_base_hits = trial_cache.base_hits();
+        const uint64_t prev_rep_hits  = trial_cache.hits();
+        const uint64_t prev_misses    = trial_cache.misses();
         for (double alpha = trust.trust; finite_grad && alpha >= trust.trust / 16; alpha *= .5) {
             ++total_trials;
-            trial(alpha);
-            if (opts.skip_zero_flip_trials && !scale_params.empty()) {
-                const uint64_t step_flips = count_trial_scale_flips_vs_start();
-                if (step_flips == 0 && !non_scale_params_changed_vs_start()) {
+            double after = -1.0;
+            trial_apply_cpu(alpha);
+            if (check_encoded_noop) {
+                const AmpTrialParamHash th = compute_trial_hash();
+                if (th == base_hash) {
                     ++skipped_zero_flip;
-                    if (opts.verbose) printf("[amp-kl-polish] step=%d trial=%.5g skipped (0 stored scale flips)\n", step, alpha);
+                    ++total_trial_base_hits;
+                    if (opts.verbose) printf("[amp-kl-polish] step=%d trial=%.5g reused base (0 header/param flips)\n", step, alpha);
                     continue;
                 }
+                if (trial_reuse_on) {
+                    bool is_base = false;
+                    if (trial_cache.lookup(th, after, is_base)) {
+                        ++reused_repeat;
+                        if (opts.verbose) printf("[amp-kl-polish] step=%d trial=%.5g reused cached loss=%.8g\n", step, alpha, after);
+                        if (after >= 0 && after < step_kl) {
+                            if (!trial_push_live()) {
+                                tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                                sum.error_msg = "failed patching live scale headers for cached accepted trial";
+                                return sum;
+                            }
+                            accepted = alpha;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (!trial_push_live()) {
+                        tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                        sum.error_msg = "failed patching live scale headers during KL polish trial";
+                        return sum;
+                    }
+                    after = batch_loss(batch_start);
+                    trial_cache.store(th, after);
+                } else {
+                    if (!trial_push_live()) {
+                        tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                        sum.error_msg = "failed patching live scale headers during KL polish trial";
+                        return sum;
+                    }
+                    after = batch_loss(batch_start);
+                }
+            } else {
+                if (!trial_push_live()) {
+                    tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                    sum.error_msg = "failed patching live scale headers during KL polish trial";
+                    return sum;
+                }
+                after = batch_loss(batch_start);
             }
-            const double after = batch_loss(batch_start);
             if (opts.verbose) printf("[amp-kl-polish] step=%d trial=%.5g loss=%.8g -> %.8g\n", step, alpha, step_kl, after);
             if (after >= 0 && after < step_kl) {
                 accepted = alpha;
                 break;
             }
         }
-        if (skipped_zero_flip > 0 && (step == 1 || opts.verbose)) {
-            printf("[amp-kl-polish] step=%d skipped %d/%d zero-flip line-search trial(s)\n", step, skipped_zero_flip, total_trials);
+        if (trial_reuse_on) {
+            total_trial_base_hits   += (trial_cache.base_hits() - prev_base_hits);
+            total_trial_repeat_hits += (trial_cache.hits() - prev_rep_hits);
+            total_trial_evals       += (trial_cache.misses() - prev_misses);
+        } else {
+            total_trial_evals       += (uint64_t) std::max(0, total_trials - skipped_zero_flip);
+        }
+        if ((skipped_zero_flip > 0 || reused_repeat > 0) && (step == 1 || opts.verbose)) {
+            printf("[amp-kl-polish] step=%d skipped %d zero-flip + reused %d repeat of %d line-search trial(s)\n",
+                   step, skipped_zero_flip, reused_repeat, total_trials);
         }
         const bool all_trials_skipped = (finite_grad && total_trials > 0 && skipped_zero_flip == total_trials);
         if (accepted > 0) {
@@ -5570,11 +6733,19 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
             ++sum.steps_accepted;
         } else if (all_trials_skipped) {
             // No forward evaluation ran; restore p.start without shrinking trust or resetting moments.
-            trial(0);
+            if (!trial(0)) {
+                tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                sum.error_msg = "failed restoring live scale headers after skipped trials";
+                return sum;
+            }
         } else {
             ++sum.steps_rejected;
             ++consec_train_rejects;
-            trial(0);
+            if (!trial(0)) {
+                tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                sum.error_msg = "failed restoring live scale headers after rejected step";
+                return sum;
+            }
             if (!finite_grad || consec_train_rejects >= 3) {
                 reset_moments();
                 consec_train_rejects = 0;
@@ -5668,8 +6839,16 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                     kv.second.delta = kv.second.best_delta;
                     push_input_scale_live(kv.first, kv.second);
                 }
-                push_params_to_live();
+                if (!push_params_to_live()) {
+                    tape.detach_copy_free(sctx); llama_free(sctx); llama_model_free(smodel);
+                    sum.error_msg = "failed restoring live scale headers after validation reject";
+                    return sum;
+                }
                 ++consec_val_rejects;
+                static const bool plateau_stop_on = [] {
+                    const char * e = std::getenv("AMP_POLISH_PLATEAU_STOP");
+                    return e && e[0] == '1'; // opt-in so default 3-reject moment reset stays reachable
+                }();
                 if (!vm.ok || consec_val_rejects >= 3) {
                     reset_moments();
                     consec_val_rejects = 0;
@@ -5679,6 +6858,11 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                        trust.trust, trust.trust_cap, consec_val_rejects, pv.mean_diff, pv.paired_se, pv.n_pairs);
                 save_polish_ckpt(step);
                 if (!kl_ok) val_tag = " [KL-GUARD REJECT]";
+                if (plateau_stop_on && vm.ok && steps >= 16 && consec_val_rejects >= 2) {
+                    printf("[amp-kl-polish] plateau early-stop at step %d after %d consecutive rejected validations\n",
+                           step, consec_val_rejects);
+                    break;
+                }
             } else if (vm.loss >= best_vm.loss) {
                 trust.consec_val_accepts = 0;
                 const double z_se = (pv.paired_se > 0.0) ? (pv.mean_diff / pv.paired_se) : 0.0;
@@ -5703,8 +6887,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
         }
     }
 
-    printf("[amp-kl-polish] accepted=%u rejected=%u clipped_token_rows=%llu\n",
-           sum.steps_accepted, sum.steps_rejected, (unsigned long long) sum.token_rows_clipped);
+    printf("[amp-kl-polish] accepted=%u rejected=%u clipped_token_rows=%llu trial_evals=%llu trial_base_hits=%llu trial_repeat_hits=%llu\n",
+           sum.steps_accepted, sum.steps_rejected, (unsigned long long) sum.token_rows_clipped,
+           (unsigned long long) total_trial_evals, (unsigned long long) total_trial_base_hits, (unsigned long long) total_trial_repeat_hits);
     auto blended_weight = [](const NormParamState & p, size_t i, float alpha) {
         if (alpha == 1) return p.best_w[i];
         if (!p.best_delta.empty()) return p.w0[i] * std::exp(alpha * p.best_delta[i]);
@@ -5734,7 +6919,9 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
                 for (int64_t c = 0; c < st.K; ++c) st.delta[(size_t) c] = af * st.best_delta[(size_t) c];
                 push_input_scale_live(kv.first, st);
             }
-            push_params_to_live();
+            if (!push_params_to_live()) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
             const ValMetrics candidate = eval_val_metrics();
             if (!candidate.ok || !(candidate.loss < vm_before.loss - 1e-6) ||
                 !amp_polish_val_kl_ok(candidate.kl, vm_before.kl, opts.guard_val_kl, opts.guard_val_kl_tol)) {
@@ -5761,6 +6948,7 @@ AmpKlPolishSummary amp_run_kl_polish(const AmpKlPolishOptions & opts) {
     }
 
     tape.clear_weight_cache();
+    tape.detach_copy_free(sctx);
     llama_free(sctx);
     llama_model_free(smodel);
 

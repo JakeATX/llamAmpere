@@ -133,10 +133,25 @@ struct AmpBackwardHooks {
     std::function<bool(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * d_x, const float * d_grad_out, int64_t tokens, int64_t heads, int64_t K)> on_norm_rows_gpu;
 
-    // Optional hook receiving pre-accumulated exact row-scale gradient for lm_head (output.weight):
+    // Optional hook receiving pre-accumulated exact row-scale gradient for dense layers (e.g. lm_head or S3 GPU rowdot):
     // g_scale[r] = sum_t g_y[t, r] * y_raw[t, r]. Zero extra weight copies, zero extra GEMMs.
     std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
                        const float * g_scale, int64_t M, int64_t K)> on_row_scale_grad;
+
+    // Optional hook receiving pre-accumulated exact row-scale gradient for an active MoE expert (S3 GPU rowdot):
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       int32_t expert_idx, const float * g_scale, int64_t M, int64_t K)> on_moe_row_scale_grad;
+
+    // Optional hook receiving pre-accumulated input-side log-scale gradient [K] (S3 GPU rowdot):
+    std::function<void(const std::string & wname, const ggml_tensor * w_tensor,
+                       const float * g_in_scale, int64_t K)> on_input_scale_grad_vec;
+
+    // Optional predicate returning true if a layer uses per-segment scales (keeps segmented layers on legacy path).
+    std::function<bool(const std::string & wname, const ggml_tensor * w_tensor)> is_segmented_scale_fn;
+
+    // When true and on_row_scale_grad (or on_moe_row_scale_grad) is set, prefer the GPU FP64 rowdot hook
+    // directly over materializing [T, M] on host for on_linear / on_moe_linear.
+    bool prefer_row_scale_grad = false;
 
     // Optional hook for input-side log-scale (suh) gradient on dense linear MUL_MAT layers:
     // dL/d(delta_in[c]) = sum_t x[t, c] * g_x[t, c], where g_x = g_out @ W is already computed by backward.
@@ -161,8 +176,11 @@ struct AmpLogitPostOp {
 // Forward: y = c * tanh(s * u / c). Backward: dL/du = s * (1 - (y / c)^2) * dL/dy.
 bool amp_match_logit_softcap_chain(const std::vector<AmpLogitPostOp> & ops, double & s_out, double & c_out);
 
-// g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order), using only the final logits.
-void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n);
+// g[i] *= d logits[i] / d lm_head_out[i] for the forward chain `ops` (applied in order).
+// When `raw_u` is non-null, computes the exact forward derivative from raw pre-post-chain logits `u`
+// (avoiding catastrophic precision loss from atanh(y/c) near tanh saturation).
+void amp_logit_post_chain_backward(const std::vector<AmpLogitPostOp> & ops, const float * logits, float * g, int64_t n,
+                                   const float * raw_u = nullptr);
 
 // Runs one forward + exact native reverse-mode backward pass on `toks` [0..T-1] using `lctx` (created with
 // `amp_tape_attach_context`), seeding final logit gradients via `logit_grad_fn(t, logits, n_vocab, g_z_out)`.
@@ -249,6 +267,13 @@ public:
     static bool unfused_callback(struct ggml_tensor * t, bool ask, void * user_data);
     // Enable fixed graph boundaries, LayerNorm and left padding in the polishing context.
     void set_polish_mode(bool enable);
+    // S12: pre-allocation hook flagging S5-live nodes as outputs so ggml_gallocr preserves their memory (copy-free tape).
+    static void pre_alloc_callback(struct ggml_cgraph * gf, void * user_data);
+    // S12: AMP_POLISH_COPY_FREE_TAPE=0 disables copy-free tape (default ON when GPU tape is active).
+    static bool copy_free_tape_env_enabled();
+    void set_copy_free_tape(bool enable);
+    void detach_copy_free(llama_context * lctx);
+    bool last_seq_used_copy_free() const;
 
     // Run forward pass + exact backward sweep calling `hooks`.
     // Optional `prefix_toks` (length `n_prefix`) are prefilled without recording to populate long-context KV/SSM state
@@ -261,6 +286,21 @@ public:
             const AmpBackwardHooks & hooks,
             std::string * err_out = nullptr,
             const llama_token * prefix_toks = nullptr,
+            int32_t n_prefix = 0);
+
+    // S12: run ONE batched forward + exact backward pass over `n_seqs` equal-(n_tok, n_prefix) sequences.
+    // Token indices passed to `logit_grad_fn(t_flat, logits, n_vocab, gz)` are in [0, n_seqs * n_tok),
+    // ordered sequence-major (`seq_idx = t_flat / n_tok`, `tok_in_seq = t_flat % n_tok`).
+    // Returns mean loss per token across all `n_seqs * n_tok` tokens (or < 0 on error).
+    double run_batch_backward(
+            llama_context * lctx,
+            const llama_token * const * toks_ptrs,
+            int32_t n_tok,
+            int32_t n_seqs,
+            const AmpLogitGradFn & logit_grad_fn,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out = nullptr,
+            const llama_token * const * prefix_ptrs = nullptr,
             int32_t n_prefix = 0);
 
     // Run ONE forward capture followed by `n_draws` independent single-draw backward passes sharing the tape.
@@ -292,6 +332,17 @@ public:
 private:
     struct Impl;
     Impl * impl_ = nullptr;
+    double run_batch_backward_impl(
+            llama_context * lctx,
+            const llama_token * const * toks_ptrs,
+            int32_t n_tok_per_seq,
+            int32_t n_seqs,
+            int32_t n_draws,
+            const AmpMultiLogitGradFn & logit_grad_fn,
+            const AmpBackwardHooks & hooks,
+            std::string * err_out,
+            const llama_token * const * prefix_ptrs,
+            int32_t n_prefix);
 };
 
 // =================================================================================================
@@ -796,6 +847,16 @@ bool amp_yaqa_cuda_direct_mul_mat_bwd(
         int64_t T, int64_t M, int64_t K,
         float * g_in_host);           // [T, K] row-major
 
+// Device-pointer version: d_g_out [T, M] and d_g_in [T, K] stay 100% resident on GPU (zero H2D/D2H bounce).
+// `stream_ptr` is an optional cudaStream_t (nullptr = default stream).
+bool amp_yaqa_cuda_direct_mul_mat_bwd_dev(
+        int ggml_type_id,
+        const void * dev_w_ptr,
+        const float * d_g_out,
+        int64_t T, int64_t M, int64_t K,
+        float * d_g_in,
+        void * stream_ptr = nullptr);
+
 // Direct on-GPU dequant (Q8_0/F16/BF16/F32 and all AmpInt+ v3 formats) + cublasSgemm backward for active
 // 3D MoE experts packed contiguously by expert (supports both VRAM-resident and host-resident expert stacks).
 bool amp_yaqa_cuda_direct_mul_mat_id_bwd(
@@ -809,7 +870,22 @@ bool amp_yaqa_cuda_direct_mul_mat_id_bwd(
         const float * g_ex_all_host,  // [exp_offsets[n_active], M]
         float * gin_ex_all_host);     // [exp_offsets[n_active], K]
 
+// Device-pointer version for MoE experts: d_g_ex_all [total_ns, M] and d_gin_ex_all [total_ns, K] stay on GPU.
+bool amp_yaqa_cuda_direct_mul_mat_id_bwd_dev(
+        int ggml_type_id,
+        const void * dev_w_ptr,
+        int64_t M, int64_t K, int64_t E,
+        size_t expert_byte_stride,
+        const int32_t * active_exps,
+        const int64_t * exp_offsets,
+        int64_t n_active,
+        const float * d_g_ex_all,
+        float * d_gin_ex_all,
+        void * stream_ptr = nullptr);
+
 // Fused on-GPU tail-lumped KL / smooth EAR logit gradient + optional post_chain (logit scale + tanh softcap) + lm_head backward.
+// Optional raw_u_dev_ptr / raw_u_host_ptr supply exact pre-post-chain logits u [T, u_stride] so post_chain backward
+// never loses precision via atanh(y/c) near saturation.
 bool amp_yaqa_cuda_logit_grad_and_lm_head(
         const float * const * logit_ptrs_host,
         const AmpReverseTape::CudaLogitTargets & targets,
@@ -820,7 +896,10 @@ bool amp_yaqa_cuda_logit_grad_and_lm_head(
         double * loss_sum_out,
         float * g_scale_out_host = nullptr, // Optional [V]: accumulates sum_t tw[t] * g_u[t,r] * u[t,r]
         const std::vector<AmpLogitPostOp> * post_chain = nullptr,
-        bool * scale_grad_valid_out = nullptr);
+        bool * scale_grad_valid_out = nullptr,
+        const float * raw_u_dev_ptr = nullptr,
+        const float * raw_u_host_ptr = nullptr,
+        int64_t raw_u_stride = 0);
 
 // Standalone GPU logit post-chain backward (for direct GPU vs CPU parity testing).
 bool amp_yaqa_cuda_logit_post_chain_backward(
@@ -830,7 +909,9 @@ bool amp_yaqa_cuda_logit_post_chain_backward(
         int64_t n_tok,
         int64_t n_vocab,
         float * g_scale_out_host = nullptr,
-        bool * scale_grad_valid_out = nullptr);
+        bool * scale_grad_valid_out = nullptr,
+        const float * raw_u_host = nullptr,
+        int64_t raw_u_stride = 0);
 
 // A supplied mask defines visibility in physical KV order. Without one, use causal visibility through pos_off + qi.
 // Keys and values before pos_off are constant. For wrapped caches pass 0 and gather writable slots via SET_ROWS.

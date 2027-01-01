@@ -300,6 +300,7 @@ struct llama_context {
                   float   scale);
 
     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * user_data);
+    void set_pre_alloc_callback(llama_pre_alloc_callback cb_pre_alloc, void * user_data);
 
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
@@ -1086,6 +1087,8 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    llama_pre_alloc_callback cb_pre_alloc = nullptr;
+    void * cb_pre_alloc_user_data = nullptr;
     // true when sched_release_stream() released compute buffers and stream-reset CUDA graphs (keeps subsequent sched_reserve stream-scoped)
     bool sched_stream_released = false;
     // scoped flag active throughout post-borrow prompt_buffers_resize() so nested helpers stay stream-scoped even after sched_reserve()
