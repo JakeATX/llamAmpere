@@ -6,6 +6,7 @@
 #include "ggml-backend-impl.h"
 #include "mmvq-q8dense.cuh"
 #include "moe-cache.cuh"
+#include "q4k-xor8-tc.cuh"
 #include "small-gemv.cuh"
 #include "win-vram.h"
 
@@ -1108,7 +1109,8 @@ int ggml_backend_cuda_whole_graph_try_compute(
     std::lock_guard<std::mutex> wg_lock(wg->mtx);
     const size_t n_backends = wg->backends.size();
 
-    if (n_subgraphs <= 1 || logical_cgraph->uid == 0 || logical_cgraph->n_nodes <= 0) {
+    if (n_subgraphs <= 1 || logical_cgraph->uid == 0 || logical_cgraph->n_nodes <= 0 ||
+        ggml_cuda_q4k_xor8_any_enabled()) {
         return 0;
     }
 
