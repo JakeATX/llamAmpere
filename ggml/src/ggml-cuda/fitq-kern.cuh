@@ -943,9 +943,9 @@ static bool fitq_use_ring(const fitq_run & a, const fitq_tune & tune, const int 
     return valid && (tune.ring < 0 ? fitq_ring_pays(code, a.nb) : tune.ring != 0);
 }
 
-// automatic: only from 3 splits on
+// automatic: from 2 splits on (512 tokens: 11-13 us of the output step saved on every packed code)
 static bool fitq_use_many(const fitq_run & a, const fitq_tune & tune) {
-    return tune.many < 0 ? a.ks >= 3 : tune.many != 0;
+    return tune.many < 0 ? a.ks >= 2 : tune.many != 0;
 }
 
 template <int CODE>
