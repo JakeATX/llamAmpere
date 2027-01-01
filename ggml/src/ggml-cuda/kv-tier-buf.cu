@@ -3551,7 +3551,7 @@ static void kv_tier_materialize_partial_records(
         const bool dirty_vmm = (r < dev_dirty.size() && dev_dirty[r] != 0u);
         const bool need_pull = !full_overwrite && ((r < e->host_valid.size() && e->host_valid[r] == 0) || dirty_vmm);
         if (need_pull) {
-            if (r < vmm_mapped_rec_cap) {
+            if (r < vmm_mapped_rec_cap && !b->parked) {
                 kv_tier_memcpy_host_chunked_sync(b, e->host_cpu + rec_lo, e->vmm_ptr + rec_lo, stride, cudaMemcpyDeviceToHost);
             } else {
                 std::memset(e->host_cpu + rec_lo, b->clear_val, stride);
@@ -3673,7 +3673,9 @@ static void kv_tier_buf_set_tensor(
             CUDA_CHECK(cudaMemcpy(e->map.evac_dirty + r, &zero, sizeof(uint32_t), cudaMemcpyHostToDevice));
         }
     }
-    if (!e->use_device_map) {
+    if (b->parked) {
+        // the pages are gone: the host copy is the only one
+    } else if (!e->use_device_map) {
         const uint32_t mapped_cap = std::min(e->records, std::max(e->evac_target, b->stage1_mapped_groups));
         const size_t mapped_bytes = size_t(mapped_cap) * stride;
         if (abs_off < mapped_bytes) {
@@ -3752,7 +3754,7 @@ static void kv_tier_buf_get_tensor(
                               (rec < dev_evac.size() && dev_evac[rec] != 0u));
         if (in_host) {
             std::memcpy(static_cast<char *>(data) + pos, e->host_cpu + cur, len);
-        } else if (rec < vmm_mapped_rec_cap) {
+        } else if (rec < vmm_mapped_rec_cap && !b->parked) {
             CUDA_CHECK(cudaMemcpy(static_cast<char *>(data) + pos, e->vmm_ptr + cur, len, cudaMemcpyDeviceToHost));
         } else {
             std::memset(static_cast<char *>(data) + pos, b->clear_val, len);
@@ -3833,7 +3835,9 @@ static void kv_tier_buf_memset_tensor(
             CUDA_CHECK(cudaMemcpy(e->map.evac_dirty + r, &zero, sizeof(uint32_t), cudaMemcpyHostToDevice));
         }
     }
-    if (!e->use_device_map) {
+    if (b->parked) {
+        // the pages are gone: the host copy is the only one
+    } else if (!e->use_device_map) {
         const uint32_t mapped_cap = std::min(e->records, std::max(e->evac_target, b->stage1_mapped_groups));
         const size_t mapped_bytes = size_t(mapped_cap) * stride;
         if (abs_off < mapped_bytes) {
@@ -5696,6 +5700,11 @@ bool ggml_backend_cuda_kv_tier_map_groups(
     return kv_tier_map_groups_impl(buf, n_groups, owning_be, /*enforce_reserve=*/true);
 }
 
+static int kv_tier_test_fail_cutover() {
+    const char * f = getenv("GGML_KV_TIER_TEST_FAIL_CUTOVER");
+    return f ? atoi(f) : 0;
+}
+
 bool ggml_backend_cuda_kv_tier_begin_cutover(
         ggml_backend_buffer_t buf, const ggml_kv_tier_cutover_params * params) {
     if (!buf || !params || !ggml_cuda_kv_tier_is_buft(buf->buft)) {
@@ -5743,7 +5752,7 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
                 for (size_t li = 0; li < b->tensors.size(); ++li) {
                     b->tensors[li]->head_pages = saved_head_pages[li];
                 }
-                back = kv_tier_update_vmm_ranges(b, params->owning_be);
+                back = kv_tier_test_fail_cutover() != 2 && kv_tier_update_vmm_ranges(b, params->owning_be);
             }
             if (!back) {
                 for (auto & e : b->tensors) {
@@ -5795,7 +5804,8 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
         b->released_recs.assign(b->tensors.size(), 0u);
         for (size_t li = 0; li < b->tensors.size(); ++li) {
             auto & e = b->tensors[li];
-            const uint32_t cap = uint32_t(std::min<size_t>(e->records,
+            // not the page-rounded count: nothing above stage1_mapped_groups was written, and the metadata ends there
+            const uint32_t cap = uint32_t(std::min<size_t>(std::min(e->records, b->stage1_mapped_groups),
                     (size_t(saved_head_pages[li]) * b->vmm_page) / spec.record_stride));
             b->released_recs[li] = cap;
             kv_tier_memcpy_host_chunked_sync(b, b->host_cpu + e->host_off, e->vmm_ptr,
@@ -5829,6 +5839,12 @@ bool ggml_backend_cuda_kv_tier_begin_cutover(
     // Per-record metadata for the records written so far (the Stage 1 high-water) and the ones this batch needs, so no
     // kernel can index past it; if it cannot be allocated, the cutover is rolled back and Stage 1 is kept.
     if (!kv_tier_meta_reserve(b, std::max<uint32_t>(1u, std::max(b->stage1_mapped_groups, params->meta_records)))) {
+        return rollback();
+    }
+
+    // TEST-ONLY (off unless set): GGML_KV_TIER_TEST_FAIL_CUTOVER=1 makes the card allocations of a cutover fail for
+    // every codec; 2 also makes the rollback of a release_first cutover find no room to map the pages again (parked).
+    if (kv_tier_test_fail_cutover() != 0) {
         return rollback();
     }
 
@@ -6349,6 +6365,7 @@ bool ggml_backend_cuda_kv_tier_step_cutover(
             }
             e->host_valid.assign(e->records, 1);
             if (spec.meta_head_bytes == GGML_QSA_META_HEAD_BYTES && meta_end > 0) {
+                GGML_ASSERT(meta_end <= e->meta_cap);
                 kv_tier_fill_meta_kernel<<<dim3(meta_end, spec.heads_local), 128, 0, b->copy_stream>>>(
                         e->device_map, 0, int(meta_end));
                 CUDA_CHECK(cudaGetLastError());

@@ -6952,7 +6952,11 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     if (!in_prepare && kv_tier.active()) {
+        // the graph of this ubatch runs whatever this returns, so no emergency move here (it could leave the cache
+        // parked); the next prepare() does it and can refuse its batch
+        kv_tier.set_emergency_allowed(false);
         (void) kv_tier_evaluate_live();
+        kv_tier.set_emergency_allowed(true);
     }
 }
 

@@ -1011,6 +1011,10 @@ bool llama_kv_tier_runtime::ensure_groups(uint32_t groups_needed, ggml_backend *
             e.stage         = st.stage;
             e.mapped_groups = st.mapped_groups;
         }
+        if (st.parked) { // mapped_groups is the old Stage 1 count; no page is there to write
+            set_last_reject(LLAMA_KV_TIER_REJECT_CUTOVER_FAILED);
+            return false;
+        }
         const uint32_t clamped = std::min(groups_needed, e.total_records);
         if (e.stage == LLAMA_KV_TIER_STAGE3_HYBRID) {
             // Stage 3: host_dev backs all total_records; always writable!
@@ -1500,9 +1504,12 @@ bool llama_kv_tier_runtime::evaluate(
         // The planned move does not fit any more (another program took the memory). Move now, sized from the memory free
         // now, and release Stage 1 pages first if the move's own allocations do not fit in what is free.
         bool release_first = false;
+        bool emergency     = false;
         if (!dec.budget_infeasible) {
             e.emergency_streak = 0;
-        } else if (est_fn && dec.action == LLAMA_KV_TIER_ACT_NONE && llama_kv_tier_emergency_should_cutover(
+        } else if (est_fn && emergency_allowed_ && dec.action == LLAMA_KV_TIER_ACT_NONE &&
+                llama_kv_tier_emergency_retry_ok(e.emergency_fail_us, e.emergency_fail_free, ggml_time_us(), int64_t(dfree)) &&
+                llama_kv_tier_emergency_should_cutover(
                     cfg.emergency_cutover, late_cutover_on(e), e.stage, int64_t(dfree), dec.eff_reserve_bytes,
                     clamped_need > e.mapped_groups && next_growth_bytes > headroom, e.emergency_streak)) {
             std::lock_guard<std::mutex> lock(g_host_admit_mutex);
@@ -1536,6 +1543,7 @@ bool llama_kv_tier_runtime::evaluate(
                     }
                 }
                 if (mode != LLAMA_KV_TIER_EMERGENCY_REFUSED) {
+                    emergency                    = true;
                     release_first                = mode == LLAMA_KV_TIER_EMERGENCY_RELEASE_FIRST;
                     dec.action                   = LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
                     dec.next_stage               = LLAMA_KV_TIER_STAGE2_CUTOVER;
@@ -1775,6 +1783,12 @@ bool llama_kv_tier_runtime::evaluate(
                 p.release_first    = release_first;
                 cutover_started = begin_fn(e.buf, &p);
             }
+            // one warning per episode: the later tries of it fail silently
+            const bool first_failure = !emergency || e.emergency_fail_us == 0;
+            if (emergency) {
+                e.emergency_fail_us   = cutover_started ? 0 : ggml_time_us();
+                e.emergency_fail_free = int64_t(dfree);
+            }
             if (reserved_host_bytes > 0) {
                 llama_kv_tier_release_host_ram(reserved_host_bytes);
             }
@@ -1840,7 +1854,9 @@ bool llama_kv_tier_runtime::evaluate(
                 all_ok = false;
             } else {
                 // R2-H1 + GH #233: Cutover failed — allow Stage 1 fallback growth within hard VRAM cap headroom!
-                LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 cutover begin failed; checking capped Stage 1 fallback\n", __func__);
+                if (first_failure) {
+                    LLAMA_LOG_WARN("%s: [KV-TIER] Stage 2 cutover begin failed; checking capped Stage 1 fallback\n", __func__);
+                }
                 if (!try_stage1_grow_capped("cutover begin failed", /*allow_soft_ceiling_override=*/true,
                         LLAMA_KV_TIER_REJECT_CUTOVER_FAILED)) {
                     all_ok = false;
@@ -1986,6 +2002,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
             e.s2_growth_rate         = 0;
             e.stage3_pressure_streak = 0;
             e.emergency_streak = 0;
+            e.emergency_fail_us      = 0;
             e.host_veto_warned       = false;
             e.soft_ceiling_relaxed   = false;
             e.last_probe_us          = 0;
@@ -2015,6 +2032,7 @@ bool llama_kv_tier_runtime::reset(uint32_t initial_groups, ggml_backend * fallba
         e.s2_growth_rate         = 0;
         e.stage3_pressure_streak = 0;
         e.emergency_streak = 0;
+        e.emergency_fail_us      = 0;
         e.stage                  = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
         e.host_veto_warned       = false;
         e.soft_ceiling_relaxed   = false;

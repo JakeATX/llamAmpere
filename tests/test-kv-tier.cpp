@@ -1380,6 +1380,85 @@ static void test_cuda_meta_reserve_failure_rolls_back(const cuda_tier_procs & p)
     meta_test_buf_free(c);
 }
 
+// Emergency (release_first) cutover: every written record must be byte-exact after Stage 3, after a rollback, while
+// parked and after the resume. 512 mapped records of 140,288 bytes take 35 pages, which would hold 523: more than the
+// 512 the per-record metadata covers (an overrun there aborts on the assert in step_cutover).
+static void test_cuda_release_first_cutover(const cuda_tier_procs & p) {
+    printf("[EMERG] release_first cutover: Stage 3, rollback, park + resume; strips and in-place\n");
+    const uint32_t n_records = 1024;
+    const uint32_t used      = 512;
+    const uint32_t heads     = 4;
+    const size_t   stride    = 140288;
+    const llama_kv_tier_spec specs[2] = {
+        llama_kv_tier_spec_lsa_strip(heads, stride), // SJ-KVaRN strips (repacked)
+        llama_kv_tier_spec_lsa_page(heads, stride),  // in-place
+    };
+    const char * scen_name[3] = { "stage3", "rollback", "park+resume" };
+
+    for (int ci = 0; ci < 2; ++ci) {
+        for (int sc = 0; sc < 3; ++sc) {
+            meta_test_buf m;
+            const bool made = meta_test_buf_make(p, specs[ci], n_records, stride, used, 700 + ci * 3 + sc, m);
+            CHECK(made);
+            if (!made) { meta_test_buf_free(m); continue; }
+            llama_kv_tier_stats st{};
+            CHECK(p.get_stats(m.buf, &st));
+            CHECK(st.mapped_groups == used);
+
+            std::vector<uint8_t> chk(m.ref.size());
+            const auto same = [&]() {
+                ggml_backend_tensor_get(m.t0, chk.data(), 0, chk.size());
+                return std::memcmp(chk.data(), m.ref.data(), m.ref.size()) == 0;
+            };
+
+            llama_kv_tier_cutover_params cp{};
+            cp.target_hot_units = 64;
+            cp.stage_units      = 16;
+            cp.sink_units       = 1;
+            cp.protect          = 1;
+            cp.n_sealed_records = used;
+            cp.meta_records     = used;
+            cp.release_first    = true;
+
+            if (sc > 0) {
+                test_setenv("GGML_KV_TIER_TEST_FAIL_CUTOVER", sc == 1 ? "1" : "2");
+                CHECK(!p.begin(m.buf, &cp));
+                test_unsetenv("GGML_KV_TIER_TEST_FAIL_CUTOVER");
+                CHECK(p.get_stats(m.buf, &st));
+                CHECK(st.parked == (sc == 2));
+                CHECK(st.stage == (sc == 1 ? LLAMA_KV_TIER_STAGE1_FULL_VRAM : LLAMA_KV_TIER_STAGE2_CUTOVER));
+                CHECK(same());
+            }
+            if (sc == 2) {
+                // host-only writes while parked: no card page may be touched
+                std::vector<uint8_t> mod(stride, 0x5C);
+                ggml_backend_tensor_set(m.t0, mod.data(), 100 * stride, stride);
+                std::memcpy(m.ref.data() + 100 * stride, mod.data(), stride);
+                ggml_backend_tensor_memset(m.t0, 0xA5, 200 * stride + 7, 1000);
+                std::memset(m.ref.data() + 200 * stride + 7, 0xA5, 1000);
+                CHECK(same());
+            }
+            if (sc != 1) {
+                if (sc == 0) {
+                    CHECK(p.begin(m.buf, &cp));
+                }
+                int steps = 0;
+                bool done = false;
+                while (!done && steps++ < 64) {
+                    done = p.step(m.buf, SIZE_MAX, used, true, nullptr); // resumes a parked buffer
+                }
+                CHECK(done);
+                CHECK(p.get_stats(m.buf, &st));
+                CHECK(!st.parked);
+                CHECK(st.stage == LLAMA_KV_TIER_STAGE3_HYBRID);
+                CHECK(same());
+            }
+            printf("    %s %s checked\n", ci == 0 ? "strips" : "in-place", scen_name[sc]);
+            meta_test_buf_free(m);
+        }
+    }
+}
+
 static void test_cuda_inplace_3stage_lifecycle(const cuda_tier_procs & p) {
     printf("[B1] CUDA VMM 3-stage lifecycle (128-cell LSA low-bit in-place, tail cuMemUnmap, 1 gen bump)\n");
     // 2 layers, 32 records/layer, 4 heads, 64 KiB/head => 256 KiB/record => 8 MiB/layer (4 VMM pages/layer)
@@ -4995,6 +5074,11 @@ static void test_emergency_cutover_decision() {
     CHECK(llama_kv_tier_emergency_units(0, 7000, mapped, lu, nl) == 0);
     // guards llama_kv_tier_emergency_releasable: whole pages of each layer stay
     CHECK(llama_kv_tier_emergency_releasable(mapped, 3001, lu, nl) == mapped - 44 * 188 * MiB);
+    // back-off after a failed move: 256 MiB more free or 30 s
+    CHECK(llama_kv_tier_emergency_retry_ok(0, 0, 5, 0));
+    CHECK(!llama_kv_tier_emergency_retry_ok(100, 100ll << 20, 101, 200ll << 20));
+    CHECK(llama_kv_tier_emergency_retry_ok(100, 100ll << 20, 101, 356ll << 20));
+    CHECK(llama_kv_tier_emergency_retry_ok(100, 100ll << 20, 100 + 30000000, 0));
 }
 
 static void test_late_cutover_policy() {
@@ -5966,6 +6050,16 @@ int main(int argc, char ** argv) {
         printf("boot-whole: %d failure(s)\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "release-first") == 0) { // this card test alone; no card = failure
+        cuda_tier_procs procs{};
+        if (load_cuda_tier_procs(procs) != proc_load_status::OK) {
+            fprintf(stderr, "FAIL: no CUDA VMM device\n");
+            return 1;
+        }
+        test_cuda_release_first_cutover(procs);
+        printf("release-first: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_least_bytes();
     test_meta_plan_matches_reserve();
     test_compact_stage_ladder_and_demand_stats();
@@ -5999,6 +6093,7 @@ int main(int argc, char ** argv) {
         printf("CUDA VMM device detected (%s): running GPU 3-stage tests...\n", ggml_backend_dev_name(procs.dev));
         test_cuda_meta_reserve_failure_rolls_back(procs);
         test_cuda_inplace_3stage_lifecycle(procs);
+        test_cuda_release_first_cutover(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);
         test_cuda_probation(procs);

@@ -1884,6 +1884,15 @@ static inline bool llama_kv_tier_emergency_should_cutover(
     return llama_kv_tier_stage3_should_shrink(free_vram_bytes, eff_reserve_bytes, pressure_streak);
 }
 
+// After a failed emergency move (which may have copied the whole cache out and back), the next one waits until free
+// memory has risen by a clear amount or a cool-down has passed. fail_us = 0: no failure to wait for.
+static inline bool llama_kv_tier_emergency_retry_ok(
+        int64_t fail_us, int64_t fail_free_bytes, int64_t now_us, int64_t free_vram_bytes) {
+    constexpr int64_t rise     = 256ll << 20;
+    constexpr int64_t cooldown = 30ll * 1000 * 1000;
+    return fail_us == 0 || free_vram_bytes >= fail_free_bytes + rise || now_us - fail_us >= cooldown;
+}
+
 // Hot units per layer of an emergency move: the plan for the free memory of now (0 = it holds less than the floor, take
 // the floor), never more than the pages Stage 1 holds, so the move maps nothing new. 0 = not even the floor is mapped.
 static inline uint32_t llama_kv_tier_emergency_units(
@@ -2318,6 +2327,8 @@ public:
         int64_t               s2_growth_rate         = 0;  // R7-H1: smoothed logical growth rate (bytes/step) in Stage 2
         uint32_t              stage3_pressure_streak = 0;  // WDDM jitter debounce counter for Stage 3 adaptive shrink
         uint32_t              emergency_streak     = 0;       // low-memory samples in a row while a Stage 1 move does not fit
+        int64_t               emergency_fail_us    = 0;       // time of the last failed emergency move (0 = none)
+        int64_t               emergency_fail_free  = 0;       // free memory it was planned with
         bool                  host_veto_warned       = false;
         bool                  vmm_available          = false; // cached once in attach() to avoid per-step CUDA driver queries
         int64_t               last_probe_us          = 0;     // steady-state Stage 1 VRAM/host probe throttle timestamp
@@ -2398,6 +2409,8 @@ public:
     // B2: Allocation-time / seal-time backstop: verifies every Stage 1 buffer has at least `groups_needed` mapped
     // (or is in Stage 2/3 with host_dev backing). Returns false if mapping fails!
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
+    // false: evaluate() starts no emergency move and takes no low-memory sample. For a caller that cannot refuse the batch.
+    void set_emergency_allowed(bool allowed) { emergency_allowed_ = allowed; }
 
     // R4-H5 + R5-B1 + R5-H3: Plan restore residency BEFORE reading checkpoint body records:
     // preserves all `live_sealed_recs` across peer streams (zero-evac direct cutover ONLY when pool is empty!),
@@ -2442,6 +2455,7 @@ private:
 
     std::vector<entry>        entries;
     std::function<int64_t(ggml_backend_device *, bool)> draft_room_fn; // late: for layers that move late (late_cutover_on)
+    bool                      emergency_allowed_   = true;
     int64_t                   host_avail_override_ = INT64_MIN;
     int64_t                   free_vram_override_  = INT64_MIN;
     int                       late_cutover_test_   = -1;
