@@ -208,6 +208,7 @@
 #include "ggml-cuda/moeg-q4p.cuh"
 #include "ggml-cuda/mtp-draft-fast.cuh"
 #include "ggml-cuda/dflash2-sel.cuh"
+#include "ggml-cuda/dflash2-bmma-screen.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-rot.cuh"
 #include "ggml-cuda/set-rows-sjkvarn-v1.cuh"
@@ -2129,6 +2130,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_cuda_nvfp4_planar_on_buffer_free(buffer);
     ggml_cuda_moe_sparse_down_on_buffer_free(buffer);
     ggml_cuda_sj_kvarn_seal_keep_on_buffer_free(buffer);
+    ggml_cuda_dflash_bmma_screen_on_buffer_free(buffer);
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     delete ctx;
 }
@@ -2249,6 +2251,7 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_cuda_moe_sparse_down_ensure_rows(tensor);
     ggml_backend_cuda_prepare_write(ctx, tensor, offset, size);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
+    ggml_cuda_dflash_bmma_screen_on_tensor_write(buffer, tensor ? tensor->data : nullptr, offset, size, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -2311,6 +2314,7 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 
     CUDA_CHECK(ggml_cuda_memcpy_h2d_async((char *) tensor->data + offset, data, size, cudaStreamPerThread));
+    ggml_cuda_dflash_bmma_screen_on_tensor_write(buffer, tensor ? tensor->data : nullptr, offset, size, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -2342,6 +2346,10 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_prepare_write(ctx, tensor, offset, size, n_copies, stride_tensor);
     CUDA_CHECK(ggml_cuda_memcpy_h2d_2d_async(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaStreamPerThread));
+    if (n_copies > 0 && size > 0) {
+        const size_t span = (n_copies - 1) * stride_tensor + size;
+        ggml_cuda_dflash_bmma_screen_on_tensor_write(buffer, tensor ? tensor->data : nullptr, offset, span, cudaStreamPerThread);
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -21936,6 +21944,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+    if (node->op == GGML_OP_MUL_MAT) {
+        const int n_bm = ggml_cuda_try_fuse_dflash2_bmma_screen(*cuda_ctx, cgraph, i);
+        if (n_bm > 0) {
+            return n_bm;
+        }
+    }
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FILL) {
         const int n_df2 = ggml_cuda_try_fuse_dflash2_sel(*cuda_ctx, cgraph, i);
         if (n_df2 > 0) {
@@ -28084,6 +28098,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
     if (!disable_fusion) {
+        ggml_cuda_dflash2_bmma_screen_optimize(cgraph, params);
         ggml_cuda_dflash2_sel_optimize(cgraph, params);
     }
 
