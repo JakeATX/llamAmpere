@@ -685,6 +685,22 @@ static void check_v1_header(const std::string & tmp) {
         const std::string e = error(d, name);
         check(e.find(word) != std::string::npos, std::string("v1 refusal: ") + word + " got: " + e);
     };
+    // nesting: the whole header counts, brackets inside a text do not
+    auto nested = [](int n) {
+        json j = 1;
+        for (int i = 0; i < n; i++) {
+            j = json::array({ j });
+        }
+        return j;
+    };
+    {
+        made_v1 d = m;
+        d.meta["note"]   = std::string(100, '[') + "\\\"" + std::string(100, '{');
+        d.meta["nested"] = nested(30); // + the header and meta = 32
+        check(error(d, "p").empty(), "v1 header: 32 levels and brackets in a text load, got: " + error(d, "p"));
+        d.meta["nested"] = nested(31);
+        check(error(d, "p").find("nested too deeply") != std::string::npos, "v1 refusal: 33 levels, got: " + error(d, "p"));
+    }
     refused("requires features",   [](made_v1 & d) { d.meta["required_features"] = { "fp32_scales" }; });
     refused("meta.partial",        [](made_v1 & d) { d.meta["partial"] = { { "ends", true } }; });
     refused("meta.trim",           [](made_v1 & d) { d.meta["trim"] = 1; });

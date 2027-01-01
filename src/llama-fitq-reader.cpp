@@ -72,14 +72,33 @@ size_t dtype_size(const std::string & t) {
     fail("unknown dtype " + t);
 }
 
-// the records are copied and written out again recursively, so deeply nested input must not get in
+// The records are copied and written out again recursively, so deeply nested input must not get in.
+// The depth is counted here and not in a parser callback: with a callback the parser walks all earlier
+// members of an object after each one, which takes seconds for a file with tens of thousands of records.
 template <typename It> json parse_bounded(It first, It last) {
-    return json::parse(first, last, [](int depth, json::parse_event_t, json &) {
-        if (depth > 32) {
-            fail("JSON is nested too deeply");
+    int  depth  = 0;
+    bool quoted = false;
+    for (It it = first; it != last; ++it) {
+        const char c = (char) *it;
+        if (quoted) {
+            if (c == '\\') {
+                if (++it == last) {
+                    break;
+                }
+            } else if (c == '"') {
+                quoted = false;
+            }
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > 32) {
+                fail("JSON is nested too deeply");
+            }
+        } else if (c == '}' || c == ']') {
+            depth--;
         }
-        return true;
-    });
+    }
+    return json::parse(first, last);
 }
 
 bool pow2(int64_t x) {
