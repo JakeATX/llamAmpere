@@ -84,7 +84,7 @@ void ggml_cpu_fitq_get_rows(const struct ggml_compute_params * params, struct gg
 
     const struct ggml_fitq_hdr * h = ggml_fitq_record(src0->data, 0);
     const int64_t n_ids = src1->ne[0];
-    const int64_t n     = ggml_nrows(src1);
+    const int64_t n     = ggml_nelements(src1);
 
     for (int64_t j = params->ith; j < n; j += params->nth) {
         const int64_t i0 = j % n_ids, i1 = (j / n_ids) % src1->ne[1], i2 = j / (n_ids*src1->ne[1]);

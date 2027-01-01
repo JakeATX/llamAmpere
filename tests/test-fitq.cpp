@@ -6,6 +6,7 @@
 #include "llama-fitq-reader.h"
 #include "llama-safetensors.h"
 #include "ggml.h"
+#include "ggml-cpu.h"
 #include "llama-sha256.h"
 #include "ggml-fitq.h"
 
@@ -111,6 +112,38 @@ static void check_select(const std::vector<uint8_t> & blob, const std::string & 
     check(ok, id + " select");
 }
 
+// GET_ROWS on the CPU: every id of a list has to give its own row, for any number of threads
+static void check_lookup(std::vector<uint8_t> & blob, const std::vector<float> & w, const std::string & id) {
+    const ggml_fitq_hdr * h = ggml_fitq_record(blob.data(), 0);
+    const int32_t rows[6] = { 0, (int32_t) h->N - 1, 1, 2, (int32_t) h->N/2, 1 };
+    for (int n_threads : { 1, 4 }) {
+        ggml_context * ctx = ggml_init({ 1u << 20, nullptr, true });
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_FITQ_ROWS, h->K, h->N, 1, (int64_t) blob.size());
+        ggml_tensor * i = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+        ggml_tensor * j = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 6);
+        ggml_tensor * y[2] = { ggml_get_rows(ctx, a, i), ggml_get_rows(ctx, a, j) };
+        std::vector<float> out[2] = { std::vector<float>((size_t) 3*h->K, NAN), std::vector<float>((size_t) 6*h->K, NAN) };
+        a->data = blob.data();
+        i->data = j->data = (void *) rows;
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        for (int k = 0; k < 2; k++) {
+            y[k]->data = out[k].data();
+            ggml_build_forward_expand(gf, y[k]);
+        }
+        ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
+        std::vector<uint8_t> work(plan.work_size + 64);
+        plan.work_data = work.data();
+        bool ok = ggml_graph_compute(gf, &plan) == GGML_STATUS_SUCCESS;
+        for (const auto & o : out) {
+            for (size_t r = 0; ok && r < o.size()/h->K; r++) {
+                ok = memcmp(&o[r*h->K], &w[(size_t) rows[r]*h->K], h->K*sizeof(float)) == 0;
+            }
+        }
+        check(ok, id + " lookup of several rows, threads " + std::to_string(n_threads));
+        ggml_free(ctx);
+    }
+}
+
 static void check_folder(const std::string & dir, const json & want) {
     llama_fitq_reader r;
     r.open(dir);
@@ -154,6 +187,8 @@ static void check_folder(const std::string & dir, const json & want) {
                 }
                 check(sha(w.data(), w.size()*4) == e.at("values_f32_sha256"), id + " values");
                 check(same_first(e.at("first16"), w), id + " first16");
+                auto copy = blob;
+                check_lookup(copy, w, id);
             } else {
                 ggml_fitq_record_to_float(h, w.data(), 1);
                 check(sha(w.data(), w.size()*4) == e.at("rotated_f32_sha256"), id + " rotated");
