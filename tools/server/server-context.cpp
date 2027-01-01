@@ -10,6 +10,7 @@
 #include "server-numerics-probe.h"
 #include "server-prefix-borrow.h"
 #include "server-loop-guard.h"
+#include "server-think-safety.h"
 #include "server-warm-stagger.h"
 #include "server-chunkstall.h"
 #include "server-cb.h"
@@ -8624,7 +8625,8 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
         slot.answer_reserve = -1;
         slot.think_tracker.reset(slot.smpl
-                ? common_reasoning_tracker_init(model_tgt, task.params.sampling, server_think_loop_period() > 0)
+                ? common_reasoning_tracker_init(model_tgt, task.params.sampling,
+                        server_think_loop_period() > 0 || server_think_safety::enabled())
                 : nullptr);
 
         slot.sj_kvarn_accepted_end = -1;
@@ -8914,6 +8916,52 @@ private:
                         // the reply with no answer). Ban the start tag from here so the answer gets written
                         if (server_reserve_no_reopen() && common_sampler_reasoning_block_reopen(slot.smpl.get())) {
                             SLT_INF(slot, "%s", "answer reserve: think block stays closed (no re-open)\n");
+                            if (slot.spec_topk_rearm_eligible && !slot.spec_topk_rearmed_for_rbudget) {
+                                slot.spec_topk_dropped_for_think = true;
+                            }
+                        }
+                    }
+                    slot.think_tracker.reset(tracker);
+                }
+            }
+        }
+
+        // Opt-in universal remaining-budget thinking safety net (LLAMA_SERVER_THINK_SAFETY_NET=1, default OFF,
+        // disabled under LLAMA_DEFAULTS=legacy): closes open think blocks when max_tokens >= 1024 and
+        // remaining <= min(2048, int(0.15 * max_tokens)) (+ n_forced), even if reasoning_answer_reserve == 0.
+        if (last_in_group && slot.has_next_token && slot.smpl && server_think_safety::enabled() &&
+                common_sampler_reasoning_in_think(slot.smpl.get(), slot.think_tracker.get())) {
+            int32_t left = slot.n_remaining();
+            if (!params_base.ctx_shift) {
+                const int32_t ctx_left = slot.n_ctx - slot.prompt.n_tokens() - 1;
+                left = left < 0 ? ctx_left : std::min(left, ctx_left);
+            }
+            if (left > 0) {
+                const int32_t n_forced   = (int32_t) tp.sampling.reasoning_budget_forced.size();
+                int64_t       max_tokens = (int64_t) left + (int64_t) slot.stats.n_gen;
+                // --slot-ctx cap swap: grow the slot cap first if context headroom (not max_tokens) triggered the net
+                if (!params_base.ctx_shift && server_think_safety::should_close(max_tokens, left, n_forced) &&
+                        (slot.n_remaining() < 0 || slot.n_remaining() > left) && slot_ctx_cap_grow(slot, (int64_t) slot.n_ctx + 1)) {
+                    const int32_t ctx_left = slot.n_ctx - slot.prompt.n_tokens() - 1;
+                    left = slot.n_remaining() < 0 ? ctx_left : std::min(slot.n_remaining(), ctx_left);
+                    max_tokens = (int64_t) left + (int64_t) slot.stats.n_gen;
+                }
+                if (server_think_safety::should_close(max_tokens, left, n_forced)) {
+                    llama_sampler * tracker = slot.think_tracker.release();
+                    if (tracker && common_reasoning_budget_get_state(tracker) == REASONING_BUDGET_COUNTING) {
+                        llama_set_sampler(slot.ctx_tgt, slot.id, nullptr);
+                        llama_set_logit_filter(slot.ctx_tgt, slot.id, nullptr);
+                        slot.spec_topk_rearmed_for_rbudget = false;
+                        if (slot.spec_topk_rearm_eligible) {
+                            slot.spec_topk_dropped_for_think = true;
+                        }
+                    }
+                    if (common_sampler_reasoning_close(slot.smpl.get(), &tracker)) {
+                        SLT_INF(slot, "think safety net: closing the think block, n_gen = %d, left = %d, max_tokens = %lld, threshold = %d\n",
+                                (int) slot.stats.n_gen, left, (long long) max_tokens, server_think_safety::threshold(max_tokens));
+                        slot.stats.think_safety_net_closed = true;
+                        if (server_reserve_no_reopen() && common_sampler_reasoning_block_reopen(slot.smpl.get())) {
+                            SLT_INF(slot, "%s", "think safety net: think block stays closed (no re-open)\n");
                             if (slot.spec_topk_rearm_eligible && !slot.spec_topk_rearmed_for_rbudget) {
                                 slot.spec_topk_dropped_for_think = true;
                             }
@@ -12463,6 +12511,9 @@ private:
             }
         }
 
+        const int  n_gen_users    = (int) generating.size();
+        const bool causal_drafter = spec && common_speculative_is_causal(spec.get());
+
         std::vector<int32_t> draft_budget(slots.size(), -1);
         const char * budget_env = std::getenv("LLAMA_MOE_CACHE_DECODE_CHUNKS");
         const int32_t verify_capacity = generating.size() > 1 && (!budget_env || budget_env[0] != '0')
@@ -12487,6 +12538,7 @@ private:
                     if (const int dm = spec_depth_mix::get().pick(); dm > 0) {
                         wish = std::min(wish, dm);
                     }
+                    wish = rtb::causal_mu_depth_cap(wish, n_gen_users, causal_drafter);
                 }
                 // CB-ONECARD-96U draft gate: a fresh slot asks for no draft rows, so the budget sizes a plain step
                 if (!cb_spec_ok && slot->spec_draft.empty() && !slot->spec_smpl_after_verify && slot->spec_replay_prefix.empty()) {
@@ -12543,6 +12595,7 @@ private:
                             wish = std::min(wish, d);
                         }
                     }
+                    wish = rtb::causal_mu_depth_cap(wish, n_gen_users, causal_drafter);
                 }
                 if (!cb_spec_ok && slot->spec_draft.empty() && !slot->spec_smpl_after_verify && slot->spec_replay_prefix.empty()) {
                     wish = 0;
@@ -12698,6 +12751,7 @@ private:
                                 n_draft_req = std::min(n_draft_req, rs_cap);
                             }
                         }
+                        n_draft_req = rtb::causal_mu_depth_cap(n_draft_req, n_gen_users, causal_drafter);
 
                         slot.spec_n_draft_req = n_draft_req;
                         common_speculative_get_draft_params(spec.get(), slot.id) = {

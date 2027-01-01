@@ -278,8 +278,8 @@ static __global__ void flash_attn_ext_sj_kvarn_gqa16h_imma(
             float amax = fmaxf(__low2float(am), __high2float(am));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, WARP_SIZE));
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, WARP_SIZE));
-            const float sq   = amax > 0.0f ? amax * (1.0f / 126.5f) : 0.0f;
-            const float isq  = amax > 0.0f ? 126.5f / amax : 0.0f;
+            const float isq  = amax > 0.0f ? fminf(126.5f / amax, 65504.0f) : 0.0f;
+            const float sq   = isq > 0.0f ? (1.0f / isq) : 0.0f;
             const half2 isq2 = __float2half2_rn(isq);
             const half2 nsq2 = __float2half2_rn(-sq);
             float cr = 0.0f;

@@ -598,6 +598,7 @@ enum llm_kv {
     LLM_KV_DSPARK_MARKOV_RANK,
     LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, // upstream
     LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                // upstream
+    LLM_KV_DFLASH_TAP_MODE,
 
 };
 

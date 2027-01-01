@@ -441,6 +441,7 @@ struct common_speculative_impl {
     virtual void draft_ahead_invalidate(int32_t /*miss_reason*/) {}
     virtual bool can_pipe_process(int32_t /*n_tokens*/) const { return false; }
     virtual bool is_pipe_dflash() const { return false; }
+    virtual bool is_causal_drafter() const { return false; }
     // VERIFY-PRESTAGE: draft rows of seq_id that the last verify decode replaced in place (read once; 0 = none)
     virtual int32_t prestage_take(llama_seq_id /*seq_id*/) { return 0; }
 
@@ -1572,6 +1573,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t         n_layer_tgt        = 0;       // extract id == n_layer_tgt -> pre-final-norm state (nextn or layer_inp[n_layer])
     bool            use_layer_inp_final = false;  // extract id == n_layer_tgt via layer_inp[n_layer] instead of nextn
     bool            is_nemochonk_tgt    = false;  // target model is general.architecture == "nemochonk"
+    bool            is_qwen4exp_tgt     = false;  // target model is general.architecture == "qwen4exp"
 
     // (upstream 2cbca389f injects the target features from the target's device buffer through common_batch
     //  add_embd_row; this tree's DFlash drafter feeds llama_batch host copies, so that path is not ported)
@@ -1632,9 +1634,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
         char tgt_arch_buf[64] = {};
-        is_nemochonk_tgt =
-                llama_model_meta_val_str(model_tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) >= 0 &&
-                std::strcmp(tgt_arch_buf, "nemochonk") == 0;
+        const bool has_tgt_arch =
+                llama_model_meta_val_str(model_tgt, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) >= 0;
+        is_nemochonk_tgt = has_tgt_arch && std::strcmp(tgt_arch_buf, "nemochonk") == 0;
+        is_qwen4exp_tgt  = has_tgt_arch && std::strcmp(tgt_arch_buf, "qwen4exp") == 0;
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
         if (const char * env = getenv("LLAMA_DSPINE_NUCLEUS");
@@ -2028,10 +2031,28 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         //  NemoChonk DFlash2: layer_inp[il] is the pre-attention normed stream read and layer_inp[n_layer] is
         //  the final normed readout, keeping all taps on layer_inp so device-side injection stays active)
         char tap_mode_buf[64] = {};
-        const bool tap_block_readout =
-                llama_model_meta_val_str(model_dft, "dflash.tap_mode", tap_mode_buf, sizeof(tap_mode_buf)) >= 0 &&
-                std::strcmp(tap_mode_buf, "block_readout") == 0;
-        use_layer_inp_final = has_rnn_context || (is_nemochonk_tgt && (is_dflash2 || tap_block_readout));
+        const bool has_tap_mode =
+                llama_model_meta_val_str(model_dft, "dflash.tap_mode", tap_mode_buf, sizeof(tap_mode_buf)) >= 0;
+        const bool tap_block_readout = has_tap_mode && std::strcmp(tap_mode_buf, "block_readout") == 0;
+        bool tap_hc_mean = has_tap_mode && std::strcmp(tap_mode_buf, "hc_mean") == 0;
+        if (const char * env_tap = std::getenv("LLAMA_DFLASH_TAP_MODE"); env_tap != nullptr && env_tap[0] != '\0') {
+            if (std::strcmp(env_tap, "hc_mean") == 0 || std::strcmp(env_tap, "1") == 0) {
+                tap_hc_mean = true;
+            } else if (std::strcmp(env_tap, "default") == 0 || std::strcmp(env_tap, "0") == 0) {
+                tap_hc_mean = false;
+            }
+        }
+        const bool apply_hc_mean = is_qwen4exp_tgt && tap_hc_mean;
+        llama_set_embeddings_layer_inp_hc_mean(ctx_tgt, apply_hc_mean);
+        if (apply_hc_mean) {
+            LOG_INF("%s: DFlash target tap mode = hc_mean\n", __func__);
+        } else if (tap_hc_mean) {
+            LOG_WRN("%s: DFlash tap_mode = hc_mean ignored on non-qwen4exp target architecture '%s'\n",
+                    __func__, has_tgt_arch ? tgt_arch_buf : "unknown");
+        }
+        use_layer_inp_final = has_rnn_context ||
+                apply_hc_mean ||
+                (is_nemochonk_tgt && (is_dflash2 || tap_block_readout));
 
         bool all_layer_inp_ascending = target_layer_ids_n > 0;
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
@@ -2105,6 +2126,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             if (!causal && !is_dflash2 && llama_model_meta_val_str(model_dft, "dflash.decoder_arch", buf, sizeof(buf)) >= 0) {
                 causal = strcmp(buf, "laguna") == 0;
             }
+            causal_attn = causal;
             llama_set_causal_attn(ctx_dft, causal);
             LOG_INF("%s: - block attention causal=%d%s\n", __func__, causal ? 1 : 0,
                     is_dflash2 && causal ? " (causal lattice drafter, e.g. DSpine)" : "");
@@ -2717,6 +2739,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool is_pipe_dflash() const override {
         return is_dflash2 && !is_lilicorr && !has_rnn_context && use_dev_inject;
+    }
+
+    bool is_causal_drafter() const override {
+        return causal_attn;
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -9416,6 +9442,18 @@ int32_t common_speculative_n_max(const common_speculative * spec) {
     }
 
     return n_max;
+}
+
+bool common_speculative_is_causal(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    for (const auto & impl : spec->impls) {
+        if (impl && impl->is_causal_drafter()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::vector<double> common_speculative_synth_rates_resolve(const common_params_speculative * spec, int32_t n_max) {

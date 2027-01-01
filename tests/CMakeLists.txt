@@ -1836,3 +1836,26 @@ if (TARGET ggml-cuda AND NOT GGML_BACKEND_DL AND NOT WIN32) # links ggml-cuda di
     target_include_directories(test-linattn-fuse6-overlap PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     target_compile_features(test-linattn-fuse6-overlap PRIVATE cxx_std_17)
 endif()
+
+# Pure-CPU unit tests for v0.9.7 quick-wins bundle (hc_mean tap, think safety net, causal MU depth cap)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    add_executable(test-v097-quickwins-cpu test-v097-quickwins-cpu.cpp)
+    target_link_libraries(test-v097-quickwins-cpu PRIVATE llama-common llama ggml)
+    target_include_directories(test-v097-quickwins-cpu PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/common
+        ${PROJECT_SOURCE_DIR}/tools/server
+        ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-v097-quickwins-cpu PRIVATE cxx_std_17)
+    llama_test(test-v097-quickwins-cpu)
+    set_tests_properties(test-v097-quickwins-cpu PROPERTIES LABELS "main;cpu")
+endif()
+
+if (GGML_CUDA)
+    add_executable(test-v097-quickwins-cuda test-v097-quickwins-cuda.cu)
+    target_include_directories(test-v097-quickwins-cuda PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+    set_target_properties(test-v097-quickwins-cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES CUDA_ARCHITECTURES 86)
+    llama_test(test-v097-quickwins-cuda LABEL cuda)
+    set_tests_properties(test-v097-quickwins-cuda PROPERTIES SKIP_RETURN_CODE 77)
+endif()

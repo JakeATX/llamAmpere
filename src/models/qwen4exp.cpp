@@ -956,6 +956,34 @@ llama_model_qwen4exp::graph::build_hc_mix(
     return { mixed, inject };
 }
 
+ggml_tensor * llama_model_qwen4exp::graph::build_hc_mean(ggml_context * ctx, ggml_tensor * x) {
+    GGML_ASSERT(x != nullptr && x->ne[1] > 0);
+    const int64_t hc = x->ne[1];
+    ggml_tensor * acc = ggml_view_2d(ctx, x, x->ne[0], x->ne[2], x->nb[2], 0);
+    for (int64_t s = 1; s < hc; ++s) {
+        acc = ggml_add(ctx, acc, ggml_view_2d(ctx, x, x->ne[0], x->ne[2], x->nb[2], s*x->nb[1]));
+    }
+    return ggml_scale(ctx, acc, 1.0f / (float) hc);
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_hc_mean(ggml_tensor * x) const {
+    GGML_ASSERT(x->ne[0] == n_embd);
+    GGML_ASSERT(x->ne[1] == hparams.dsv4_hc_mult);
+    return build_hc_mean(ctx0, x);
+}
+
+bool llama_model_qwen4exp::graph::resolve_tap_hc_mean(bool cparams_hc_mean, const char * env_tap_mode) {
+    if (env_tap_mode != nullptr && env_tap_mode[0] != '\0') {
+        if (std::strcmp(env_tap_mode, "hc_mean") == 0 || std::strcmp(env_tap_mode, "1") == 0) {
+            return true;
+        }
+        if (std::strcmp(env_tap_mode, "default") == 0 || std::strcmp(env_tap_mode, "0") == 0) {
+            return false;
+        }
+    }
+    return cparams_hc_mean;
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
         ggml_tensor * residual,
         ggml_tensor * block_out,
@@ -1534,6 +1562,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         return ggml_mul(ctx0, d, ggml_div(ctx0, rms_stream(ref), rms_stream(d)));
     };
 
+    const bool tap_hc_mean = resolve_tap_hc_mean(cparams.embeddings_layer_inp_hc_mean, std::getenv("LLAMA_DFLASH_TAP_MODE"));
+    const bool tap_n_layer = tap_hc_mean && b1_last && b1_ffn_phase == 0 &&
+            (size_t) n_layer < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[n_layer];
+    bool deferred_crop_before_nextn = false;
+
     bool mtp_ig_cropped_carry = false;
     int hydra_until = -1; // [HYDRA] layers below this were built by a data-parallel block
     for (size_t oi = 0; oi < order.size(); ++oi) {
@@ -1641,6 +1674,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             ggml_build_forward_expand(gf, res_hc);
         }
 
+        // Opt-in hc_mean tap mode (dflash.tap_mode=hc_mean or LLAMA_DFLASH_TAP_MODE=hc_mean):
+        // tap the mean of the completed wide residual stream across HC streams after layer (il - 1)'s FFN write
+        // and before layer il's PLE, instead of the pre-normed folded attention input.
+        if (tap_hc_mean && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            res->t_layer_inp[il] = build_hc_mean(res_hc);
+            cb(res->t_layer_inp[il], "layer_inp", il);
+            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+        }
+
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
@@ -1654,8 +1696,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         ggml_tensor * cur = attn_mix.cur;
 
-        // DFlash drafters read the normalized + HC-mixed attention input [n_embd, T]
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        // Default tap mode: DFlash drafters read the normalized + HC-mixed attention input [n_embd, T]
+        if (!tap_hc_mean && (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = cur;
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -1712,7 +1754,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
-        if (il == il_last && mtp_ig_skip && mtp_ingraph.crop_to_carry_only) {
+        if (il == il_last && mtp_ig_skip && mtp_ingraph.crop_to_carry_only && !tap_n_layer) {
             // fork (Q4ARCH-G4): skipped prompt chunk needs only the final carry row
             const int64_t last = n_tokens - 1;
             cur = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], last * cur->nb[1]);
@@ -1723,13 +1765,18 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_view_3d(ctx0, res_hc, n_embd, hc, 1, res_hc->nb[1], res_hc->nb[2], last * res_hc->nb[2]);
             mtp_ig_cropped_carry = true;
         } else if (il == il_last && crop_before_nextn(inp_out_ids)) {
-            // everything below is per token, so drop the rows that produce no output
-            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-            attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
+            if (tap_n_layer) {
+                // Keep all n_tokens rows through the final layer FFN so layer_inp[n_layer] captures every token.
+                deferred_crop_before_nextn = true;
+            } else {
+                // everything below is per token, so drop the rows that produce no output
+                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+                attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
 
-            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
-            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+                res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            }
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
@@ -1872,6 +1919,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         return;
     }
 
+    if (tap_n_layer) {
+        res->t_layer_inp[n_layer] = build_hc_mean(res_hc);
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+    }
+    if (deferred_crop_before_nextn && !mtp_ig_active && inp_out_ids != nullptr) {
+        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+    }
+
     if (mtp_ig_skip) {
         // fork (Q4ARCH-G4): skipped prompt chunk updates only the persistent 1-row device carry
         GGML_ASSERT(mtp_ingraph.carry != nullptr);
@@ -1883,10 +1941,14 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         if (n_outputs == 0) {
             return;
         }
-        if (!mtp_ig_cropped_carry && inp_out_ids != nullptr) {
-            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
-            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
-            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        if (!mtp_ig_cropped_carry) {
+            if (inp_out_ids != nullptr) {
+                res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+                res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+                res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+            } else if (mtp_ingraph.crop_to_carry_only && res_hc->ne[2] > 1) {
+                res_hc = ggml_view_3d(ctx0, res_hc, n_embd, hc, 1, res_hc->nb[1], res_hc->nb[2], (res_hc->ne[2] - 1)*res_hc->nb[2]);
+            }
         }
     } else if (mtp_ig_keep) {
         // fork (Q4ARCH-G4): kept prompt chunk runs the MTP K/V-only block inside this target graph

@@ -911,6 +911,7 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
+    cparams.embeddings_layer_inp_hc_mean = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
@@ -8518,6 +8519,20 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     cparams.embeddings_layer_inp_dev = value;
 
     layer_inp_dev_alloc();
+}
+
+void llama_context::set_embeddings_layer_inp_hc_mean(bool value) {
+    LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
+
+    if (cparams.embeddings_layer_inp_hc_mean != value) {
+        sched_need_reserve = true;
+    }
+
+    cparams.embeddings_layer_inp_hc_mean = value;
+}
+
+bool llama_context::get_embeddings_layer_inp_hc_mean() const {
+    return cparams.embeddings_layer_inp_hc_mean;
 }
 
 ggml_tensor * llama_context::get_layer_inp_dev_for_dev(ggml_backend_dev_t dev) const {
@@ -26047,6 +26062,16 @@ bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 
 void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
     ctx->set_embeddings_layer_inp_dev(value);
+}
+
+void llama_set_embeddings_layer_inp_hc_mean(llama_context * ctx, bool value) {
+    if (ctx != nullptr) {
+        ctx->set_embeddings_layer_inp_hc_mean(value);
+    }
+}
+
+bool llama_get_embeddings_layer_inp_hc_mean(const llama_context * ctx) {
+    return ctx != nullptr ? ctx->get_embeddings_layer_inp_hc_mean() : false;
 }
 
 bool llama_supports_embd_row(const llama_context * ctx) {

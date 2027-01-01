@@ -1749,6 +1749,12 @@ extern "C" {
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
 
+    // Opt-in tap mode for HyperConn target architectures (e.g. qwen4exp): when enabled,
+    // layer_inp[il] taps the mean of the completed wide residual stream across HC streams
+    // before layer il's PLE instead of the pre-normed folded attention input. Default false.
+    LLAMA_API void llama_set_embeddings_layer_inp_hc_mean(struct llama_context * ctx, bool value);
+    LLAMA_API bool llama_get_embeddings_layer_inp_hc_mean(const struct llama_context * ctx);
+
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
