@@ -3830,6 +3830,17 @@ llama_context::llama_context(const llama_model & model, llama_context_params par
                 if (ink_stream && !ink_stream->ok()) {
                     ink_stream.reset();
                 }
+                // fork: several users: the auto-sized cache lends the two slots. A smaller cache leaves the rest to the free
+                // margin and no room for wider prompt rows, so prompts stay on the usual path (LLAMA_INK_STREAM_MU_LEND=0 = off)
+                if (ink_stream && cparams.n_seq_max > 1 && moe_cache && cparams.moe_cache_auto &&
+                        moe_cache->size() < 2*ink_stream->slot_bytes()) {
+                    const char * lend_env = getenv("LLAMA_INK_STREAM_MU_LEND");
+                    if (!(lend_env && strcmp(lend_env, "0") == 0) && !ggml_defaults_legacy()) {
+                        LLAMA_LOG_WARN("%s: [INKSTREAM] the MoE cache (%.0f MiB) is smaller than the 2 expert slots (%.0f MiB): "
+                                "no prompt expert streamer\n", __func__, moe_cache->size()/1048576.0, 2*ink_stream->slot_bytes()/1048576.0);
+                        ink_stream.reset();
+                    }
+                }
                 if (ink_stream && moe_cache && llama_ink_ploan_on()) {
                     ink_stream->set_cache(moe_cache.get()); // fork (PLOAN): kept bank experts go device to device
                 }
