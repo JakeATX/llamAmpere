@@ -23,6 +23,7 @@
 #include "../../src/llama-hilo.h"
 #include "amp_tui.h"
 #include "amp_yaqa.h"
+#include "amp_dkl_alloc.h"
 #include "amp_dead_neuron.h"
 #include "enc_lanes.h"
 #ifdef GGML_USE_CUDA
@@ -283,6 +284,16 @@ static void print_usage(const char * prog) {
            "  --yaqa-iters <N>           YAQA ALS power-iteration passes (default: 2)\n"
            "  --yaqa-tokens <N>          Calibration tokens per YAQA pass (default: 262144 dense; 1048576 with --cal-tier moe4m|flagship or routed MoE auto-default)\n"
            "  --yaqa-draws <1..4>        Stochastic softmax label draws per token in YAQA Fisher (default: 2)\n"
+           "  --flip-aware-cal / --no-flip-aware-cal  Split draws into Draw 0 = KL + Draw 1 = gated top-K rival margin draw (default: OFF; env AMP_CAL_FLIP_AWARE=1)\n"
+           "  --flip-cal-sigma <float>   Margin noise scale sigma0 in nats for --flip-aware-cal (default: 0.65; env AMP_CAL_FLIP_SIGMA)\n"
+           "  --flip-cal-nu <float>      Student-t tail df nu for --flip-aware-cal (default: 3.5; >=1e5 Gaussian; env AMP_CAL_FLIP_NU)\n"
+           "  --flip-cal-p-lo <float>    Smoothstep lower confidence ramp p_lo (default: 0.80)\n"
+           "  --flip-cal-p-hi <float>    Smoothstep upper confidence ramp p_hi (default: 0.90)\n"
+           "  --flip-cal-topk <1..16>    Number of top rivals in margin draw (default: 8)\n"
+           "  --flip-cal-mcut <float>    Optional hard margin cutoff m > mcut*sigma0 (default: 0 = off)\n"
+           "  --flip-lambda <float>      Linear weight lambda_90 on flip-risk sensitivity in allocator (default: 0.0; env AMP_CAL_FLIP_LAMBDA)\n"
+           "  --flip-qflip-probes <path> Mode-A Q_flip sidecar (.qflip.tsv), journal (.probes), or TSV for Spearman >= 0.6 guard\n"
+           "  --allow-unverified-flip-lambda  Allow --flip-lambda > 0 without Mode-A Q_flip Spearman verification (loud ablation opt-in)\n"
            "  --yaqa-spike-cap <float>   Microbatch gradient-energy spike cap multiple of median (default: 25.0; 0 disables)\n"
            "  --yaqa-sens-out <tsv>      Export fused single-pass sensitivity TSV alongside .ampyaqa\n"
            "  --yaqa-moe-diag / --no-yaqa-moe-diag  Collect [E,M] per-expert diag(H_out) for 3D MoE experts (default: ON)\n"
@@ -2103,6 +2114,30 @@ int main(int argc, char ** argv) {
     int64_t     yaqa_tokens   = 262144;
     bool        has_yaqa_tokens = false;
     int32_t     yaqa_draws    = 2;
+    bool        flip_aware_cal       = false;
+    bool        flip_aware_force_off = false;
+    bool        flip_sigma_cli_set   = false;
+    bool        flip_nu_cli_set      = false;
+    bool        has_flip_cal_param   = false;
+    amp::AmpMarginGate flip_margin_gate;
+    double      flip_lambda_90       = 0.0;
+    std::string flip_qflip_probes_path;
+    bool        allow_unverified_flip_lambda = false;
+    if (const char * ev = std::getenv("AMP_CAL_FLIP_LAMBDA")) {
+        char * endp = nullptr;
+        const double v = std::strtod(ev, &endp);
+        if (endp != ev && std::isfinite(v) && v >= 0.0) flip_lambda_90 = v;
+    }
+    if (const char * ev = std::getenv("AMP_CAL_FLIP_SIGMA")) {
+        char * endp = nullptr;
+        const double v = std::strtod(ev, &endp);
+        if (endp != ev && std::isfinite(v) && v > 1e-6) flip_margin_gate.sigma0 = v;
+    }
+    if (const char * ev = std::getenv("AMP_CAL_FLIP_NU")) {
+        char * endp = nullptr;
+        const double v = std::strtod(ev, &endp);
+        if (endp != ev && std::isfinite(v) && v > 0.5) flip_margin_gate.nu = v;
+    }
     double      yaqa_damp_out = 0.05;
     int32_t     yaqa_row_blk  = 16;
     bool        yaqa_row_blk_set = false;
@@ -2555,6 +2590,57 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             yaqa_draws = (int32_t) v;
+        }
+        else if (a == "--flip-aware-cal" || a == "--flip-aware-cal=1")   { flip_aware_cal = true; flip_aware_force_off = false; }
+        else if (a == "--no-flip-aware-cal" || a == "--flip-aware-cal=0"){ flip_aware_cal = false; flip_aware_force_off = true; }
+        else if (a == "--flip-cal-sigma" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || !(v > 1e-6)) { fprintf(stderr, "ERROR: --flip-cal-sigma must be > 0\n"); return 2; }
+            flip_margin_gate.sigma0 = v;
+            flip_sigma_cli_set = true;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-nu" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || !(v > 0.5)) { fprintf(stderr, "ERROR: --flip-cal-nu must be > 0.5\n"); return 2; }
+            flip_margin_gate.nu = v;
+            flip_nu_cli_set = true;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-p-lo" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --flip-cal-p-lo must be in [0, 1]\n"); return 2; }
+            flip_margin_gate.p_lo = v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-p-hi" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0 || v > 1.0) { fprintf(stderr, "ERROR: --flip-cal-p-hi must be in [0, 1]\n"); return 2; }
+            flip_margin_gate.p_hi = v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-topk" && i + 1 < argc) {
+            const int v = std::atoi(argv[++i]);
+            if (v < 1 || v > amp::AMP_MARGIN_GATE_MAX_K) { fprintf(stderr, "ERROR: --flip-cal-topk must be in [1, %d]\n", amp::AMP_MARGIN_GATE_MAX_K); return 2; }
+            flip_margin_gate.top_k = (int32_t) v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-cal-mcut" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0) { fprintf(stderr, "ERROR: --flip-cal-mcut must be >= 0\n"); return 2; }
+            flip_margin_gate.m_cut_mult = v;
+            has_flip_cal_param = true;
+        }
+        else if (a == "--flip-lambda" && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            if (!std::isfinite(v) || v < 0.0) { fprintf(stderr, "ERROR: --flip-lambda must be finite and >= 0\n"); return 2; }
+            flip_lambda_90 = v;
+        }
+        else if (a == "--flip-qflip-probes" && i + 1 < argc) {
+            flip_qflip_probes_path = argv[++i];
+        }
+        else if (a == "--allow-unverified-flip-lambda") {
+            allow_unverified_flip_lambda = true;
         }
         else if (a == "--yaqa-spike-cap" && i + 1 < argc)            { yaqa_spike_cap = std::atof(argv[++i]); yaqa_spike_cap_set = true; }
         else if (a == "--yaqa-sens-out" && i + 1 < argc)             yaqa_sens_out  = argv[++i];
@@ -3055,6 +3141,29 @@ int main(int argc, char ** argv) {
                enable_yaqa ? "ON" : "OFF", enable_kl_pol ? "ON" : "OFF", kl_deep_frac,
                !kl_guard_text.empty() ? kl_guard_text.c_str() : (preset_full ? "built-in" : "off"));
     }
+    if (flip_lambda_90 > 0.0) {
+        if (!enable_yaqa && yaqa_path.empty()) {
+            fprintf(stderr, "ERROR: --flip-lambda=%.4g requires --yaqa (with --flip-aware-cal) or --yaqa-file <v6.ampyaqa>\n",
+                    flip_lambda_90);
+            return 2;
+        }
+        if (yaqa_path.empty()) {
+            amp::AmpYaqaOptions tmp_yo;
+            tmp_yo.flip_aware_cal       = flip_aware_cal;
+            tmp_yo.flip_aware_force_off = flip_aware_force_off;
+            tmp_yo.flip_sigma_cli_set   = flip_sigma_cli_set;
+            tmp_yo.flip_nu_cli_set      = flip_nu_cli_set;
+            tmp_yo.margin_gate          = flip_margin_gate;
+            bool eff_fl = false;
+            amp::AmpMarginGate eff_fg{};
+            amp::amp_yaqa_effective_flip_cfg(tmp_yo, eff_fl, eff_fg);
+            if (!eff_fl) {
+                fprintf(stderr, "ERROR: --flip-lambda=%.4g requires --flip-aware-cal (or AMP_CAL_FLIP_AWARE=1) when collecting YAQA on the fly, or pass --yaqa-file <v6.ampyaqa>\n",
+                        flip_lambda_90);
+                return 2;
+            }
+        }
+    }
 
     // Optional zero-dependency cross-platform interactive TUI wizard (--tui or 0-arg TTY launch)
     if (use_tui) {
@@ -3386,6 +3495,30 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out (or --dry-run / --yaqa-only) are required\n");
         print_usage(argv[0]);
         return 1;
+    }
+    if (flip_margin_gate.p_lo > flip_margin_gate.p_hi) {
+        fprintf(stderr, "ERROR: --flip-cal-p-lo (%.4f) must be <= --flip-cal-p-hi (%.4f)\n",
+                flip_margin_gate.p_lo, flip_margin_gate.p_hi);
+        return 2;
+    }
+    {
+        amp::AmpYaqaOptions chk_yo;
+        chk_yo.flip_aware_cal       = flip_aware_cal;
+        chk_yo.flip_aware_force_off = flip_aware_force_off;
+        chk_yo.flip_sigma_cli_set   = flip_sigma_cli_set;
+        chk_yo.flip_nu_cli_set      = flip_nu_cli_set;
+        chk_yo.margin_gate          = flip_margin_gate;
+        bool eff_fl = false;
+        amp::AmpMarginGate eff_fg{};
+        amp::amp_yaqa_effective_flip_cfg(chk_yo, eff_fl, eff_fg);
+        if (eff_fl && yaqa_level == amp::AMP_YAQA_SEQ) {
+            fprintf(stderr, "ERROR: --flip-aware-cal requires --yaqa-level token (seq-level trace normalization is incompatible with per-token margin draws)\n");
+            return 2;
+        }
+        if (has_flip_cal_param && (!eff_fl || !yaqa_path.empty())) {
+            fprintf(stderr, "[llama-amp-quantize] WARNING: --flip-cal-* parameters are ignored (%s)\n",
+                    !yaqa_path.empty() ? "reusing precomputed --yaqa-file" : "--flip-aware-cal is OFF");
+        }
     }
     if (n_threads <= 0 && !dry_run) n_threads = amp::amp_default_threads("llama-amp-quantize");   // physical cores in the affinity mask , not a fixed 4 / hw/2
     g_slice_threads = std::max(1, n_threads);
@@ -4025,6 +4158,19 @@ int main(int argc, char ** argv) {
             copts.run_probe               = cal_probe;
             copts.probe_metric            = probe_metric;
             copts.probe_raw_mean          = probe_raw_mean;
+            {
+                amp::AmpYaqaOptions tmp_yo;
+                tmp_yo.flip_aware_cal       = flip_aware_cal;
+                tmp_yo.flip_aware_force_off = flip_aware_force_off;
+                tmp_yo.flip_sigma_cli_set   = flip_sigma_cli_set;
+                tmp_yo.flip_nu_cli_set      = flip_nu_cli_set;
+                tmp_yo.margin_gate          = flip_margin_gate;
+                bool eff_fl = false;
+                amp::AmpMarginGate eff_fg{};
+                amp::amp_yaqa_effective_flip_cfg(tmp_yo, eff_fl, eff_fg);
+                copts.compute_q_flip   = eff_fl;
+                copts.flip_margin_gate = eff_fg;
+            }
             copts.sampler_top_k           = sampler_top_k;
             copts.sampler_temp            = sampler_temp;
             copts.sampler_top_p           = sampler_top_p;
@@ -4055,7 +4201,8 @@ int main(int argc, char ** argv) {
                 const bool eq = (cal_reader.meta().ple_sha256 == ple_sha && cal_reader.meta().ple_file_size == ple_file_size);
                 return !ple_path.empty() ? eq : (cal_reader.version() < amp::AMPCAL_VERSION_V3 || eq);
             };
-            if (!want_cfg_hex.empty() && do_resume && cfg_matches && fs::exists(auto_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
+            const bool qflip_sidecar_ok = !(copts.compute_q_flip && copts.run_probe && copts.probe_tokens > 0) || fs::exists(eff_cal_path + ".qflip.tsv");
+            if (!want_cfg_hex.empty() && do_resume && cfg_matches && qflip_sidecar_ok && fs::exists(auto_cal_path) && cal_reader.open(eff_cal_path, &rerr) &&
                 cal_reader.meta().model_sha256 == model_sha && cal_reader.meta().model_file_size == model_file_size &&
                 cal_ple_ok()) {
                 printf("[llama-amp-quantize] Reusing existing calibration '%s' (%llu tokens, %zu probes)\n",
@@ -4222,9 +4369,14 @@ int main(int argc, char ** argv) {
             yopts.spike_cap_mult  = yaqa_spike_cap;
             if (yaqa_spike_cap_set) yopts.tok_cap_mult = yaqa_spike_cap;
             yopts.sens_out_path   = yaqa_sens_out;
-            yopts.auto_resume     = do_resume;
-            yopts.ckpt_every_min  = yaqa_ckpt_every_min;
-            yopts.verbose         = verbose;
+            yopts.auto_resume          = do_resume;
+            yopts.ckpt_every_min       = yaqa_ckpt_every_min;
+            yopts.flip_aware_cal       = flip_aware_cal;
+            yopts.flip_aware_force_off = flip_aware_force_off;
+            yopts.flip_sigma_cli_set   = flip_sigma_cli_set;
+            yopts.flip_nu_cli_set      = flip_nu_cli_set;
+            yopts.margin_gate          = flip_margin_gate;
+            yopts.verbose              = verbose;
             yopts.progress_cb     = progress_cb;
             const std::string want_ycfg = amp::amp_compute_yaqa_cache_hex(model_sha, cal_reader.meta_toc_sha256(), yopts);
 
@@ -4241,7 +4393,7 @@ int main(int argc, char ** argv) {
             std::string yerr;
             auto yple_ok = [&]() {
                 const bool eq = (yaqa_reader.ple_sha256() == ple_sha && yaqa_reader.ple_file_size() == ple_file_size);
-                return !ple_path.empty() ? eq : (yaqa_reader.version() < amp::AMPYAQ_VERSION || eq);
+                return !ple_path.empty() ? eq : (yaqa_reader.version() < amp::AMPYAQ_VERSION_V5 || eq);
             };
             if (!want_ycfg.empty() && do_resume && ycfg_ok && fs::exists(auto_yaqa_p) && yaqa_reader.open(auto_yaqa_p.string(), &yerr) &&
                 yaqa_reader.model_sha256() == model_sha && yaqa_reader.model_file_size() == model_file_size &&
@@ -4613,6 +4765,106 @@ int main(int argc, char ** argv) {
     aopts.pin_attn_tier        = pin_attn_tier;
     aopts.tensor_type_overrides = cli_tensor_types;
     aopts.protect_early_moe    = protect_early_moe;
+    aopts.flip_lambda_90       = flip_lambda_90;
+    aopts.flip_require_mode_a_rho = !allow_unverified_flip_lambda;
+    {
+        if (flip_lambda_90 > 0.0) {
+            if (!have_yaqa || !yaqa_reader.has_flip_aware()) {
+                fprintf(stderr, "ERROR: --flip-lambda=%.4g requires an AMPYAQ v6 file collected with --flip-aware-cal (none loaded)\n",
+                        flip_lambda_90);
+                cleanup_in();
+                return 2;
+            }
+            // Populate per-layer Mode-A Q_flip vs Mode-B flip-trace Spearman guard when probe Q_flip data is available.
+            std::string qf_src = flip_qflip_probes_path;
+            if (qf_src.empty() && !final_cal_path.empty()) {
+                if (fs::exists(final_cal_path + ".qflip.tsv")) {
+                    qf_src = final_cal_path + ".qflip.tsv";
+                } else if (fs::exists(final_cal_path + ".probes")) {
+                    qf_src = final_cal_path + ".probes";
+                }
+            }
+            if (!qf_src.empty()) {
+                std::unordered_map<std::string, double> qf_map;
+                std::string qerr;
+                const auto * expect_qf_sha = have_cal ? &cal_reader.meta().model_sha256 : &model_sha;
+                if (!amp::amp_cal_read_probe_qflip_file(qf_src, qf_map, &qerr, expect_qf_sha, &yaqa_reader.margin_gate())) {
+                    if (!flip_qflip_probes_path.empty()) {
+                        fprintf(stderr, "ERROR: failed reading --flip-qflip-probes '%s': %s\n", qf_src.c_str(), qerr.c_str());
+                        cleanup_in();
+                        return 2;
+                    }
+                    fprintf(stderr, "[llama-amp-quantize] WARNING: ignoring Q_flip sidecar '%s': %s\n", qf_src.c_str(), qerr.c_str());
+                } else {
+                    std::vector<amp::AmpDklEdge> ma_edges, mb_edges, ma_pp_edges, mb_pp_edges;
+                    for (const auto & info : alloc_inputs) {
+                        auto qit = qf_map.find(info.name);
+                        const double rft = yaqa_reader.tensor_raw_flip_trace(info.name);
+                        const double mw2 = yaqa_reader.tensor_mean_w2(info.name);
+                        if (qit == qf_map.end() || !(rft > 0.0) || !std::isfinite(rft)) continue;
+                        if (!(mw2 > 0.0) || !std::isfinite(mw2)) continue; // skip unitless entries rather than mixing scales
+                        const double n_params = (double) info.ne[0] * (double) std::max<int64_t>(1, info.ne[1]) * (double) std::max<int64_t>(1, info.ne[2]);
+                        const double scale_nw2 = n_params * mw2;
+                        if (!(scale_nw2 > 0.0) || !std::isfinite(scale_nw2)) continue;
+                        amp::AmpDklEdge ea, eb;
+                        ea.unit_id = eb.unit_id = info.name;
+                        ea.format_cur = eb.format_cur = "ait4v_u2_512";
+                        ea.format_next = eb.format_next = "ait3v2";
+                        ea.bytes_cur = eb.bytes_cur = 2;
+                        ea.bytes_next = eb.bytes_next = 1;
+                        ea.layer_idx = eb.layer_idx = info.layer_idx;
+                        ea.delta_kl_by_domain[""] = qit->second;
+                        eb.delta_kl_by_domain[""] = rft * scale_nw2;
+                        ma_edges.push_back(ea);
+                        mb_edges.push_back(eb);
+                        // Also track size-normalized per-parameter diagnostic correlation (Q_flip / (N*mean_w2) vs raw_flip_trace).
+                        ea.delta_kl_by_domain[""] = qit->second / scale_nw2;
+                        eb.delta_kl_by_domain[""] = rft;
+                        ma_pp_edges.push_back(std::move(ea));
+                        mb_pp_edges.push_back(std::move(eb));
+                    }
+                    const auto fguard = amp::amp_dkl_gate_flip_lambda_by_mode_a(ma_edges, mb_edges, flip_lambda_90, 0.6, {}, 8u, 4);
+                    const auto pp_diag = amp::amp_dkl_gate_flip_lambda_by_mode_a(ma_pp_edges, mb_pp_edges, flip_lambda_90, 0.6, {}, 8u, 4);
+                    if (fguard.ok) {
+                        size_t n_pooled = 0, n_pp_pass = 0;
+                        for (const auto & kv : fguard.layer_spearman) {
+                            aopts.flip_layer_rho[kv.first] = kv.second;
+                            auto pit = fguard.layer_band_pooled.find(kv.first);
+                            if (pit != fguard.layer_band_pooled.end() && pit->second) ++n_pooled;
+                        }
+                        if (pp_diag.ok) {
+                            for (const auto & kv : pp_diag.layer_spearman) {
+                                if (std::isfinite(kv.second) && kv.second >= 0.6) ++n_pp_pass;
+                            }
+                        }
+                        printf("[llama-amp-quantize] Flip-aware Mode-A Q_flip Spearman guard (%s): %zu layer(s) checked (%zu band-pooled), %llu zeroed (< 0.6 or < 8 pairs) | size-normalized diag: %zu/%zu >= 0.6\n",
+                               qf_src.c_str(), fguard.layer_spearman.size(), n_pooled, (unsigned long long) fguard.n_layers_zeroed,
+                               n_pp_pass, pp_diag.layer_spearman.size());
+                        for (const auto & w : fguard.warnings) {
+                            fprintf(stderr, "[llama-amp-quantize] WARNING: %s\n", w.c_str());
+                        }
+                    }
+                }
+            }
+            size_t n_passing_layers = 0;
+            for (const auto & kv : aopts.flip_layer_rho) {
+                if (std::isfinite(kv.second) && kv.second >= 0.6) ++n_passing_layers;
+            }
+            if (aopts.flip_require_mode_a_rho && n_passing_layers == 0) {
+                fprintf(stderr, "ERROR: --flip-lambda=%.4g has 0 layers passing Mode-A Q_flip Spearman >= 0.6 verification "
+                                "(checked=%zu, source='%s'); refusing to silently run KL-only. "
+                                "Pass --flip-qflip-probes <cal.qflip.tsv> (produced by --compute-q-flip / --flip-aware-cal) "
+                                "or --allow-unverified-flip-lambda only for controlled ablations\n",
+                        flip_lambda_90, aopts.flip_layer_rho.size(), qf_src.empty() ? "<none>" : qf_src.c_str());
+                cleanup_in();
+                return 2;
+            }
+            if (allow_unverified_flip_lambda && n_passing_layers == 0) {
+                fprintf(stderr, "[llama-amp-quantize] WARNING: --allow-unverified-flip-lambda active: applying flip_lambda=%.4g without passing Mode-A Q_flip Spearman guard (checked=%zu)\n",
+                        flip_lambda_90, aopts.flip_layer_rho.size());
+            }
+        }
+    }
     if (target_bytes > 0 && vram_mib > 0) {
         fprintf(stderr, "ERROR: --target-bytes and --target-vram are mutually exclusive\n");
         cleanup_in();
@@ -4726,6 +4978,39 @@ int main(int argc, char ** argv) {
                         if (std::isfinite(sc[(size_t) e]) && sc[(size_t) e] > 0.0) sum_sc += sc[(size_t) e];
                     }
                     if (sum_sc > 0.0) {
+                        // When AMPYAQ v6 flip traces and --flip-lambda > 0 are active, combine per-expert KL + flip risk
+                        // via amp_dkl_compute_expert_role_costs (honoring the exact fail-closed Mode-A Spearman guard).
+                        if (have_yaqa && yaqa_reader.has_flip_aware() && flip_lambda_90 > 0.0 &&
+                            yaqa_reader.has_tensor(info.name)) {
+                            auto rit = aopts.flip_layer_rho.find(info.layer_idx);
+                            const bool has_finite_rho = (rit != aopts.flip_layer_rho.end() && std::isfinite(rit->second));
+                            const bool allow_layer = has_finite_rho
+                                ? (rit->second >= 0.6)
+                                : !aopts.flip_require_mode_a_rho;
+                            amp::AmpYaqaFactor yfac;
+                            if (allow_layer && yaqa_reader.load_factor(info.name, yfac) &&
+                                (int64_t) yfac.expert_margin_trace_f32.size() == info.ne[2] &&
+                                yfac.raw_trace > 0.0 && yfac.raw_flip_trace > 0.0) {
+                                amp::AmpDklExpertRoleInput er_in;
+                                er_in.layer_idx      = info.layer_idx;
+                                er_in.role           = (info.name.find("ffn_down") != std::string::npos) ? "down" : "up";
+                                er_in.raw_trace      = yfac.raw_trace;
+                                er_in.raw_flip_trace = yfac.raw_flip_trace;
+                                er_in.lambda_90      = flip_lambda_90;
+                                er_in.has_mode_a_flip_spearman = has_finite_rho;
+                                er_in.mode_a_flip_spearman     = has_finite_rho ? rit->second : 1.0;
+                                er_in.hits           = sc;
+                                er_in.tr_h.assign((size_t) info.ne[2], 1.0);
+                                if ((int64_t) yfac.expert_trace_f32.size() == info.ne[2]) {
+                                    er_in.tr_a.assign(yfac.expert_trace_f32.begin(), yfac.expert_trace_f32.end());
+                                }
+                                er_in.tr_flip.assign(yfac.expert_margin_trace_f32.begin(), yfac.expert_margin_trace_f32.end());
+                                const auto er_cost = amp::amp_dkl_compute_expert_role_costs(er_in);
+                                if (er_cost.ok && er_cost.weights.size() == (size_t) info.ne[2]) {
+                                    sc = er_cost.weights;
+                                }
+                            }
+                        }
                         aopts.moe_layer_expert_scores[info.layer_idx] = std::move(sc);
                     }
                 }

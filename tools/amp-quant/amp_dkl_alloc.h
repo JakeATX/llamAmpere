@@ -351,6 +351,13 @@ struct AmpDklExpertRoleInput {
     std::vector<double> tr_a;                 // per-hit average output-gradient trace Tr(A_e) (size E; empty => all 1.0)
     std::vector<double> tr_h;                 // per-hit average input Hessian trace Tr(H_e) (size E)
     std::vector<double> frob_norm_sq;         // ||W_e||_F^2 per expert (size E; empty => flat 1.0)
+    // Optional Draw-1 flip-aware risk term: adds lambda_90 * raw_flip_trace * s_flip[e] linearly to raw_trace * s[e].
+    // Default lambda_90 == 0.0 leaves weights bit-identical to KL-only allocation.
+    double              raw_flip_trace           = 0.0;
+    double              lambda_90                = 0.0;
+    std::vector<double> tr_flip;                 // EB ratio-shrunk per-expert margin trace [E] (includes ||x||^2; empty => all 1.0)
+    bool                has_mode_a_flip_spearman = false;
+    double              mode_a_flip_spearman     = 1.0; // If measured and < 0.6, auto-zeros lambda_90 on this layer
 };
 
 struct AmpDklExpertRoleCost {
@@ -359,14 +366,42 @@ struct AmpDklExpertRoleCost {
     uint64_t            n_zero_hit_floored  = 0;
     uint64_t            n_tr_a_imputed      = 0;
     uint64_t            n_tr_h_imputed      = 0;
+    uint64_t            n_tr_flip_imputed   = 0;
     double              effective_raw_trace = 0.0;
-    std::vector<double> s;                  // normalized within-(l, r) shares (mean == 1.0)
-    std::vector<double> weights;            // w[e] = 0.5 * effective_raw_trace * s[e] * ||W_e||_F^2 (multiply by d[f])
+    double              effective_lambda_90 = 0.0;
+    bool                flip_zeroed_by_rho  = false;
+    std::vector<double> s;                  // normalized within-(l, r) KL shares (mean == 1.0)
+    std::vector<double> s_flip;             // normalized within-(l, r) flip shares (mean == 1.0 when active)
+    std::vector<double> weights;            // w[e] = 0.5 * (eff_rt * s[e] + eff_lam * raw_flip_trace * s_flip[e]) * ||W_e||_F^2
     std::string         warning;
     std::string         error_msg;
 };
 
 AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInput & in);
+
+// Per-layer Mode-A Q_flip vs Mode-B flip-score Spearman rank correlation safety gate:
+// sets effective lambda_90 = 0.0 on any layer where Spearman rho < rho_threshold (default 0.6) or rank is degenerate.
+// When a single layer has fewer than min_pairs matched tensors (e.g. 6-7 trunk matrices/layer), automatically pools
+// matched pairs across its local `band_size`-layer depth band (default 4 layers) so dense & MoE trunk layers verify cleanly.
+struct AmpDklFlipGuardResult {
+    bool                      ok              = false;
+    double                    rho_threshold   = 0.6;
+    std::map<int32_t, double> layer_spearman;    // layer_idx -> Spearman rho (NaN if undefined)
+    std::map<int32_t, double> layer_lambda_eff;  // layer_idx -> base_lambda_90 if rho >= threshold, else 0.0
+    std::map<int32_t, bool>   layer_band_pooled; // layer_idx -> true when pooled across a local depth band
+    uint64_t                  n_layers_zeroed = 0;
+    std::vector<std::string>  warnings;
+    std::string               error_msg;
+};
+
+AmpDklFlipGuardResult amp_dkl_gate_flip_lambda_by_mode_a(
+        const std::vector<AmpDklEdge> & mode_a_qflip_edges,
+        const std::vector<AmpDklEdge> & mode_b_flip_edges,
+        double base_lambda_90,
+        double rho_threshold = 0.6,
+        const std::map<std::string, double> & domain_weights = {},
+        size_t min_pairs = 8,
+        int32_t band_size = 4);
 
 struct AmpDklLayerBandGuard {
     bool        ok              = false;

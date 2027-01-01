@@ -1653,8 +1653,35 @@ static AmpAllocResult amp_allocate_mixed_precision_once(
         }
         return 1.0;
     };
-    auto fallback_sens_with_yaqa = [&](const AmpAllocTensorInfo & ti) -> double {
-        return fallback_role_sensitivity(ti, n_layers_trunk, opts.protect_early_moe) * yaqa_ratio(ti);
+    const bool flip_alloc_on = (yaqa_opt && yaqa_opt->has_flip_aware() &&
+                                std::isfinite(opts.flip_lambda_90) && opts.flip_lambda_90 > 0.0);
+    std::unordered_map<int, double> yaqa_flip_role_median;
+    if (flip_alloc_on) {
+        std::unordered_map<int, std::vector<double>> by_bucket;
+        for (const auto & ti : tensors) {
+            const double rft = yaqa_opt->tensor_raw_flip_trace(ti.name);
+            if (rft > 1e-30 && std::isfinite(rft)) {
+                by_bucket[yaqa_role_bucket(ti)].push_back(rft);
+            }
+        }
+        for (auto & kv : by_bucket) {
+            auto & v = kv.second;
+            if (!v.empty()) {
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                yaqa_flip_role_median[kv.first] = v[v.size() / 2];
+            }
+        }
+    }
+    auto flip_layer_eff_lambda = [&](int32_t layer_idx) -> double {
+        if (!flip_alloc_on) return 0.0;
+        auto rit = opts.flip_layer_rho.find(layer_idx);
+        if (rit == opts.flip_layer_rho.end() || !std::isfinite(rit->second)) {
+            return opts.flip_require_mode_a_rho ? 0.0 : opts.flip_lambda_90;
+        }
+        if (rit->second < 0.6) {
+            return 0.0;
+        }
+        return opts.flip_lambda_90;
     };
 
     const double bpw_ai65nl = amp_format_eff_bpw(GGML_TYPE_AI65NL);
@@ -1662,16 +1689,67 @@ static AmpAllocResult amp_allocate_mixed_precision_once(
     // ref (KLD per weight per unit rel_mse of the reference group) puts all three on one scale.
     const double sens_unit = ref > 0.0 ? ref : 1.0;
     auto tensor_base_sensitivity = [&](const AmpAllocTensorInfo & ti) -> double {
+        double base = 0.0;
+        double base_prior = 0.0;
+        bool is_measured_base = false;
         double ov_s = 0.0;
         if (lookup_sens_override(ti, ov_s)) {
-            return ov_s * sens_unit;
+            base = ov_s * sens_unit;
+            is_measured_base = true;
+        } else {
+            const auto it = slopes.find(ti.name);
+            if (it != slopes.end()) {
+                base = it->second;
+                is_measured_base = true;
+            } else if (ref > 0.0 || !opts.sens_override.empty()) {
+                base_prior = sens_unit * params.at(ti.name) * amp_floor_prior(ti.name, amp_floor_group(ti.name), params);
+                base = base_prior * yaqa_ratio(ti);
+            } else {
+                base_prior = fallback_role_sensitivity(ti, n_layers_trunk, opts.protect_early_moe);
+                base = base_prior * yaqa_ratio(ti);
+            }
         }
-        const auto it = slopes.find(ti.name);
-        if (it != slopes.end()) return it->second;
-        if (ref > 0.0 || !opts.sens_override.empty()) {
-            return sens_unit * params.at(ti.name) * amp_floor_prior(ti.name, amp_floor_group(ti.name), params) * yaqa_ratio(ti);
+        const double eff_lam = flip_layer_eff_lambda(ti.layer_idx);
+        if (eff_lam > 0.0 && base > 0.0) {
+            const double rft = yaqa_opt->tensor_raw_flip_trace(ti.name);
+            if (std::isfinite(rft) && rft > 1e-30) {
+                const int bkt = yaqa_role_bucket(ti);
+                const auto kmit = yaqa_role_median.find(bkt);
+                const auto fmit = yaqa_flip_role_median.find(bkt);
+                const double med_kl   = (kmit != yaqa_role_median.end() && kmit->second > 1e-30) ? kmit->second : 0.0;
+                const double med_flip = (fmit != yaqa_flip_role_median.end() && fmit->second > 1e-30) ? fmit->second : 0.0;
+                const double rt_kl    = yaqa_opt->tensor_raw_trace(ti.name);
+                if (is_measured_base) {
+                    // Measured KL base: add eff_lam * dFlip on same scale with 0.35*med_kl denominator floor and [0, 10] cap.
+                    double flip_mult = 0.0;
+                    const double denom = (med_kl > 1e-30) ? std::max(rt_kl, 0.35 * med_kl) : rt_kl;
+                    if (std::isfinite(denom) && denom > 1e-30) {
+                        const double med_ratio = (med_kl > 1e-30 && med_flip > 1e-30) ? (med_flip / med_kl) : 1.0;
+                        const double cap_mult  = std::max(10.0, 10.0 * med_ratio);
+                        flip_mult = std::clamp(rft / denom, 0.0, cap_mult);
+                    } else if (med_flip > 1e-30) {
+                        flip_mult = std::clamp(rft / med_flip, 0.0, 3.0);
+                    }
+                    if (std::isfinite(flip_mult) && flip_mult > 0.0) {
+                        base += base * eff_lam * flip_mult;
+                    }
+                } else if (base_prior > 0.0) {
+                    // Unprobed prior base: strictly additive on the shared 1/med_kl scale (never divides by tiny clamped rt_kl!).
+                    double flip_rel = 0.0;
+                    if (med_kl > 1e-30) {
+                        const double med_ratio = (med_flip > 1e-30) ? (med_flip / med_kl) : 1.0;
+                        const double cap_rel   = 3.0 * std::max(1.0, med_ratio);
+                        flip_rel = std::clamp(rft / med_kl, 0.0, cap_rel);
+                    } else if (med_flip > 1e-30) {
+                        flip_rel = std::clamp(rft / med_flip, 0.0, 3.0);
+                    }
+                    if (std::isfinite(flip_rel) && flip_rel > 0.0) {
+                        base += base_prior * eff_lam * flip_rel;
+                    }
+                }
+            }
         }
-        return fallback_sens_with_yaqa(ti);
+        return base;
     };
     auto tensor_choice_kld = [&](const AmpAllocTensorInfo & ti, ggml_type resolved) -> double {
         if (resolved == ti.src_type &&

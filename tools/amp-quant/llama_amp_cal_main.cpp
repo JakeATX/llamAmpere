@@ -129,6 +129,13 @@ static void print_usage(const char * prog) {
            "  --probe / --no-probe       Run fast forward-only sensitivity probe (default: ON)\n"
            "  --probe-metric <m>         Probe objective: kld (default), ear50, ear100, sampler-ear, kl-p999\n"
            "  --probe-raw-mean           Use untrimmed raw weighted mean in Pass-2 probe (default: 99th-pct Winsorized)\n"
+           "  --compute-q-flip           Compute smooth quadratic Mode-A Q_flip per probed tensor and write durable <out>.qflip.tsv sidecar\n"
+           "  --flip-cal-sigma <float>   Margin noise scale sigma0 in nats for --compute-q-flip (default: 0.65)\n"
+           "  --flip-cal-nu <float>      Student-t tail df nu for --compute-q-flip (default: 3.5; >=1e5 Gaussian)\n"
+           "  --flip-cal-p-lo <float>    Smoothstep lower confidence ramp p_lo (default: 0.80)\n"
+           "  --flip-cal-p-hi <float>    Smoothstep upper confidence ramp p_hi (default: 0.90)\n"
+           "  --flip-cal-topk <1..16>    Number of top rivals for Q_flip (default: 8)\n"
+           "  --flip-cal-mcut <float>    Optional hard margin cutoff m > mcut*sigma0 (default: 0 = off)\n"
            "  --sampler-top-k <N>        Runtime sampler top-k for sampler-ear probe (default: 20)\n"
            "  --sampler-temp <float>     Runtime sampler temperature (default: 1.0)\n"
            "  --sampler-top-p <float>    Runtime sampler top-p (default: 0.95)\n"
@@ -489,6 +496,38 @@ int main(int argc, char ** argv) {
                 fprintf(stderr, "ERROR: --probe-max expects a non-negative integer (got '%s')\n", argv[i]);
                 return 2;
             }
+        } else if (a == "--compute-q-flip" || a == "--flip-aware-cal") {
+            opts.compute_q_flip = true;
+        } else if (a == "--flip-cal-sigma" && i + 1 < argc) {
+            if (!cal_parse_f64(argv[++i], opts.flip_margin_gate.sigma0) || !(opts.flip_margin_gate.sigma0 > 1e-6)) {
+                fprintf(stderr, "ERROR: --flip-cal-sigma expects a positive finite number\n");
+                return 2;
+            }
+        } else if (a == "--flip-cal-nu" && i + 1 < argc) {
+            if (!cal_parse_f64(argv[++i], opts.flip_margin_gate.nu) || !(opts.flip_margin_gate.nu > 0.5)) {
+                fprintf(stderr, "ERROR: --flip-cal-nu expects a finite number > 0.5\n");
+                return 2;
+            }
+        } else if (a == "--flip-cal-p-lo" && i + 1 < argc) {
+            if (!cal_parse_f64(argv[++i], opts.flip_margin_gate.p_lo) || opts.flip_margin_gate.p_lo < 0.0 || opts.flip_margin_gate.p_lo > 1.0) {
+                fprintf(stderr, "ERROR: --flip-cal-p-lo expects a value in [0, 1]\n");
+                return 2;
+            }
+        } else if (a == "--flip-cal-p-hi" && i + 1 < argc) {
+            if (!cal_parse_f64(argv[++i], opts.flip_margin_gate.p_hi) || opts.flip_margin_gate.p_hi < 0.0 || opts.flip_margin_gate.p_hi > 1.0) {
+                fprintf(stderr, "ERROR: --flip-cal-p-hi expects a value in [0, 1]\n");
+                return 2;
+            }
+        } else if (a == "--flip-cal-topk" && i + 1 < argc) {
+            if (!cal_parse_i32(argv[++i], opts.flip_margin_gate.top_k) || opts.flip_margin_gate.top_k < 1 || opts.flip_margin_gate.top_k > amp::AMP_MARGIN_GATE_MAX_K) {
+                fprintf(stderr, "ERROR: --flip-cal-topk expects an integer in [1, %d]\n", amp::AMP_MARGIN_GATE_MAX_K);
+                return 2;
+            }
+        } else if (a == "--flip-cal-mcut" && i + 1 < argc) {
+            if (!cal_parse_f64(argv[++i], opts.flip_margin_gate.m_cut_mult) || opts.flip_margin_gate.m_cut_mult < 0.0) {
+                fprintf(stderr, "ERROR: --flip-cal-mcut expects a finite number >= 0\n");
+                return 2;
+            }
         } else if (a == "--tmask") {
             opts.tmask = true;
         } else if (a == "--agentic-weight") {
@@ -731,6 +770,16 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "ERROR: -m/--model and -o/--out are required\n");
         print_usage(argv[0]);
         return 1;
+    }
+    if (opts.compute_q_flip) {
+        if (opts.flip_margin_gate.p_lo > opts.flip_margin_gate.p_hi) {
+            fprintf(stderr, "ERROR: --flip-cal-p-lo (%.4g) must be <= --flip-cal-p-hi (%.4g)\n",
+                    opts.flip_margin_gate.p_lo, opts.flip_margin_gate.p_hi);
+            return 2;
+        }
+        if (!opts.run_probe || opts.probe_tokens <= 0) {
+            fprintf(stderr, "[llama-amp-cal] WARNING: --compute-q-flip has no effect when probing is disabled (--no-probe / --probe-tokens 0)\n");
+        }
     }
 
     if (!opts.ckpt_enable) {

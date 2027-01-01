@@ -327,6 +327,14 @@ if (BUILD_TESTING)
     add_test(NAME test-dkl-alloc COMMAND test-dkl-alloc)
 endif()
 
+# Flip-aware calibration & margin-draw allocator CPU self-tests
+add_executable(test-flip-aware-cal test_flip_aware_cal.cpp)
+target_link_libraries(test-flip-aware-cal PRIVATE amp-quant-core)
+target_compile_features(test-flip-aware-cal PRIVATE cxx_std_17)
+if (BUILD_TESTING)
+    add_test(NAME test-flip-aware-cal COMMAND test-flip-aware-cal)
+endif()
+
 # Multi-GPU encode orchestration: GPU selection, LPT sharding, child argv, process runner (CPU only; re-runs itself as mock workers)
 add_executable(test-amp-multigpu test_amp_multigpu.cpp)
 target_link_libraries(test-amp-multigpu PRIVATE amp-quant-core)

@@ -130,6 +130,13 @@ struct AmpAllocOptions {
     AmpPinToggle pin_attn_tier   = AMP_PIN_AUTO; // attn & GDN: AI65NL (10-12 GB) -> AI8H (16-24 GB) -> BF16 (>= 5.5 bpw / 32 GB+)
     // Explicit per-tensor target overrides (--tensor-type <name>=<type>); highest precedence over auto pins & floors.
     std::unordered_map<std::string, ggml_type> tensor_type_overrides;
+    // Flip-aware linear objective weight lambda_90 (dKL + lambda_90 * dFlip_p90) using AMPYAQ v6 raw_flip_trace.
+    // Default 0.0 keeps MCKP allocation bit-identical to KL-only mode.
+    // Fail-closed guard: when flip_require_mode_a_rho is true (default), any layer missing from flip_layer_rho
+    // or with Spearman rho < 0.6 automatically gets lambda_90 = 0.0.
+    double                              flip_lambda_90          = 0.0;
+    bool                                flip_require_mode_a_rho = true;
+    std::unordered_map<int32_t, double> flip_layer_rho; // Per-layer Mode-A Q_flip vs Mode-B Spearman rho (< 0.6 zeros lambda_90)
 };
 
 // [B2] Static 2-bucket fixed-stride hot/cold expert split plan for one MoE layer.

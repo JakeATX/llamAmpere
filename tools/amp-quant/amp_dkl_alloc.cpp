@@ -2511,6 +2511,14 @@ AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInp
         out.error_msg = "frob_norm_sq size must match hits size (or be empty)";
         return out;
     }
+    if (!in.tr_flip.empty() && in.tr_flip.size() != E) {
+        out.error_msg = "tr_flip size must match hits size (or be empty)";
+        return out;
+    }
+    if (!std::isfinite(in.lambda_90) || in.lambda_90 < 0.0) {
+        out.error_msg = "lambda_90 must be finite and >= 0";
+        return out;
+    }
 
     double eff_rt = in.raw_trace;
     if (!std::isfinite(eff_rt) || !(eff_rt > 0.0)) {
@@ -2583,6 +2591,50 @@ AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInp
         return out;
     }
 
+    // Optional linear flip-risk term: dKL + lambda_90 * dFlip_p90 with Mode-A/Mode-B Spearman < 0.6 safety zeroing.
+    double eff_lam = 0.0;
+    const bool want_flip = (in.lambda_90 > 0.0 && std::isfinite(in.raw_flip_trace) && in.raw_flip_trace > 0.0);
+    if (want_flip) {
+        if (in.has_mode_a_flip_spearman && (!std::isfinite(in.mode_a_flip_spearman) || in.mode_a_flip_spearman < 0.6)) {
+            out.flip_zeroed_by_rho = true;
+            eff_lam = 0.0;
+            const std::string wmsg = "WARNING: layer " + std::to_string(in.layer_idx) +
+                                     " Mode-A/Mode-B flip Spearman rho=" + std::to_string(in.mode_a_flip_spearman) +
+                                     " < 0.6; zeroing lambda_90 on this layer";
+            out.warning = out.warning.empty() ? wmsg : (out.warning + "; " + wmsg);
+        } else {
+            eff_lam = in.lambda_90;
+        }
+    }
+    out.effective_lambda_90 = eff_lam;
+
+    if (eff_lam > 0.0) {
+        const double mean_tr_flip = in.tr_flip.empty() ? 1.0 : p5_positive_mean(in.tr_flip, 1.0);
+        std::vector<double> raw_sf(E, 0.0);
+        double raw_sf_sum = 0.0;
+        for (size_t e = 0; e < E; ++e) {
+            double tf = 1.0;
+            if (!in.tr_flip.empty()) {
+                tf = in.tr_flip[e];
+                if (!std::isfinite(tf) || !(tf > 0.0)) {
+                    tf = mean_tr_flip;
+                    ++out.n_tr_flip_imputed;
+                }
+            }
+            // tr_flip already includes per-token ||x_t||^2 (product taken per token), so do not double-count tr_h[e].
+            raw_sf[e] = h_eff[e] * tf;
+            raw_sf_sum += raw_sf[e];
+        }
+        const double mean_sf = raw_sf_sum / (double) E;
+        if (std::isfinite(mean_sf) && mean_sf > 0.0) {
+            out.s_flip.resize(E);
+            for (size_t e = 0; e < E; ++e) out.s_flip[e] = raw_sf[e] / mean_sf;
+        } else {
+            eff_lam = 0.0;
+            out.effective_lambda_90 = 0.0;
+        }
+    }
+
     out.s.resize(E);
     out.weights.resize(E);
     for (size_t e = 0; e < E; ++e) {
@@ -2595,10 +2647,141 @@ AmpDklExpertRoleCost amp_dkl_compute_expert_role_costs(const AmpDklExpertRoleInp
             }
         }
         out.s[e] = raw_s[e] / mean_s;
-        out.weights[e] = 0.5 * eff_rt * out.s[e] * wn2;
+        if (eff_lam > 0.0) {
+            out.weights[e] = 0.5 * (eff_rt * out.s[e] + eff_lam * in.raw_flip_trace * out.s_flip[e]) * wn2;
+        } else {
+            out.weights[e] = 0.5 * eff_rt * out.s[e] * wn2;
+        }
     }
     out.ok = true;
     return out;
+}
+
+AmpDklFlipGuardResult amp_dkl_gate_flip_lambda_by_mode_a(
+        const std::vector<AmpDklEdge> & mode_a_qflip_edges,
+        const std::vector<AmpDklEdge> & mode_b_flip_edges,
+        double base_lambda_90,
+        double rho_threshold,
+        const std::map<std::string, double> & domain_weights,
+        size_t min_pairs,
+        int32_t band_size) {
+    AmpDklFlipGuardResult res;
+    res.rho_threshold = rho_threshold;
+    if (!std::isfinite(base_lambda_90) || base_lambda_90 < 0.0) {
+        res.error_msg = "base_lambda_90 must be finite and >= 0";
+        return res;
+    }
+    if (!std::isfinite(rho_threshold) || rho_threshold < -1.0 || rho_threshold > 1.0) {
+        res.error_msg = "rho_threshold must be finite and in [-1, 1]";
+        return res;
+    }
+    const size_t eff_min_pairs = std::max<size_t>(2u, min_pairs);
+
+    using EdgeKey = std::tuple<std::string, std::string, std::string>;
+    std::map<EdgeKey, size_t> a_map;
+    for (size_t i = 0; i < mode_a_qflip_edges.size(); ++i) {
+        const auto & ea = mode_a_qflip_edges[i];
+        const EdgeKey key(ea.unit_id, amp_dkl_norm_format(ea.format_cur), amp_dkl_norm_format(ea.format_next));
+        a_map[key] = i;
+    }
+
+    struct LAcc {
+        std::vector<double> xs;
+        std::vector<double> ys;
+    };
+    std::map<int32_t, LAcc> by_layer;
+    std::map<int32_t, LAcc> by_band;
+    for (const auto & eb : mode_b_flip_edges) {
+        if (eb.pinned) continue;
+        const EdgeKey key(eb.unit_id, amp_dkl_norm_format(eb.format_cur), amp_dkl_norm_format(eb.format_next));
+        int32_t layer = infer_edge_layer_idx(eb);
+        auto it = a_map.find(key);
+        if (it != a_map.end() && layer < 0) {
+            layer = infer_edge_layer_idx(mode_a_qflip_edges[it->second]);
+        }
+        auto & acc = by_layer[layer];
+        if (it == a_map.end()) continue;
+        const auto & ea = mode_a_qflip_edges[it->second];
+        if (ea.pinned) continue;
+        double qf_a = 0.0, surr_b = 0.0;
+        if (!combine_matched_edge_pair(ea, eb, domain_weights, qf_a, surr_b)) continue;
+        if (std::isfinite(qf_a) && std::isfinite(surr_b)) {
+            acc.xs.push_back(surr_b);
+            acc.ys.push_back(qf_a);
+            if (layer >= 0 && band_size > 1) {
+                auto & bacc = by_band[layer / band_size];
+                bacc.xs.push_back(surr_b);
+                bacc.ys.push_back(qf_a);
+            }
+        }
+    }
+
+    for (const auto & kv : by_layer) {
+        const int32_t layer = kv.first;
+        const auto & acc = kv.second;
+        bool used_band = false;
+        const std::vector<double> * use_xs = &acc.xs;
+        const std::vector<double> * use_ys = &acc.ys;
+        std::vector<double> merged_xs, merged_ys;
+        int32_t band_lo = layer, band_hi = layer;
+
+        if (acc.xs.size() < eff_min_pairs && layer >= 0 && band_size > 1) {
+            const int32_t b = layer / band_size;
+            auto bit = by_band.find(b);
+            if (bit != by_band.end() && bit->second.xs.size() >= eff_min_pairs) {
+                use_xs = &bit->second.xs;
+                use_ys = &bit->second.ys;
+                used_band = true;
+                band_lo = b * band_size;
+                band_hi = b * band_size + band_size - 1;
+            } else if (bit != by_band.end()) {
+                // Handle trailing/leading partial band (e.g. n_layers % band_size == 1) by pooling with immediate neighbor band.
+                const int32_t nb = (b > 0 && by_band.count(b - 1)) ? (b - 1) : ((by_band.count(b + 1)) ? (b + 1) : -1);
+                if (nb >= 0) {
+                    const auto & nacc = by_band.at(nb);
+                    if (bit->second.xs.size() + nacc.xs.size() >= eff_min_pairs) {
+                        merged_xs = bit->second.xs;
+                        merged_ys = bit->second.ys;
+                        merged_xs.insert(merged_xs.end(), nacc.xs.begin(), nacc.xs.end());
+                        merged_ys.insert(merged_ys.end(), nacc.ys.begin(), nacc.ys.end());
+                        use_xs = &merged_xs;
+                        use_ys = &merged_ys;
+                        used_band = true;
+                        band_lo = std::min(b, nb) * band_size;
+                        band_hi = std::max(b, nb) * band_size + band_size - 1;
+                    }
+                }
+            }
+        }
+
+        double rho = std::numeric_limits<double>::quiet_NaN();
+        const bool enough_pairs = (use_xs->size() >= eff_min_pairs);
+        const bool valid = enough_pairs && compute_spearman_rho(*use_xs, *use_ys, rho) && std::isfinite(rho);
+        res.layer_spearman[layer]    = valid ? rho : std::numeric_limits<double>::quiet_NaN();
+        res.layer_band_pooled[layer] = used_band;
+        if (valid && rho >= rho_threshold) {
+            res.layer_lambda_eff[layer] = base_lambda_90;
+        } else {
+            res.layer_lambda_eff[layer] = 0.0;
+            if (base_lambda_90 > 0.0) {
+                ++res.n_layers_zeroed;
+                std::ostringstream ws;
+                ws << std::setprecision(4) << "flip_guard: layer " << layer << " ";
+                if (used_band) ws << "(band L" << band_lo << "..L" << band_hi << ") ";
+                if (!enough_pairs) {
+                    ws << "insufficient Mode-A Q_flip pairs (n=" << use_xs->size() << " < min " << eff_min_pairs << ")";
+                } else if (!valid) {
+                    ws << "degenerate Mode-A Q_flip rank (n=" << use_xs->size() << ")";
+                } else {
+                    ws << "Spearman rho=" << rho << " < " << rho_threshold << " (n=" << use_xs->size() << ")";
+                }
+                ws << "; zeroing lambda_90";
+                res.warnings.push_back(ws.str());
+            }
+        }
+    }
+    res.ok = true;
+    return res;
 }
 
 AmpDklLayerBandGuard amp_dkl_check_layer_band_guard(

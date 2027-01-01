@@ -3257,6 +3257,9 @@ double AmpReverseTape::run_batch_backward_impl(
         }
 
         for (int32_t draw_idx = 0; draw_idx < eff_draws; ++draw_idx) {
+            if (hooks.on_draw_begin) {
+                hooks.on_draw_begin(draw_idx);
+            }
             const auto lm_t0 = std::chrono::steady_clock::now();
             std::vector<float> G_embd((size_t) n_tok * (size_t) K_embd, 0.0f);
             double loss_sum = 0.0;
@@ -6904,6 +6907,13 @@ bool AmpReverseTape::Impl::sweep_backward_impl(
                                     x_ex_ptr = x_ex.data();
                                 }
                                 const float * y_ex_ptr = y_val_ptr ? (y_ex_all.data() + (size_t) s0 * (size_t) M) : nullptr;
+                                if (hooks.on_moe_slot_tokens) {
+                                    std::vector<int32_t> slot_toks((size_t) ns);
+                                    for (int64_t s = 0; s < ns; ++s) {
+                                        slot_toks[(size_t) s] = (int32_t) slots_flat[(size_t) (s0 + s)].first;
+                                    }
+                                    hooks.on_moe_slot_tokens(slot_toks.data(), ns);
+                                }
                                 const auto ht0 = std::chrono::steady_clock::now();
                                 imp.any_hook_fired_this_seq = true;
                                 hooks.on_moe_linear(wn, w, ex, x_ex_ptr, y_ex_ptr, g_ex_all.data() + (size_t) s0 * (size_t) M, ns, M, K);
@@ -8824,6 +8834,312 @@ double amp_yaqa_sample_rademacher_grad_sparse(
     return std::max(0.0, ent);
 }
 
+double amp_yaqa_sample_margin_grad(
+        const float * logits,
+        int32_t n_vocab,
+        const AmpMarginGate & gate,
+        uint64_t rng_seed,
+        float * gz_out,
+        double * out_gate_sum,
+        float * out_p1) {
+    if (out_gate_sum) *out_gate_sum = 0.0;
+    if (out_p1) *out_p1 = 0.0f;
+    if (!logits || !gz_out || n_vocab < 2 || !std::isfinite(gate.sigma0) || !(gate.sigma0 > 1e-12)) return -1.0;
+
+    std::memset(gz_out, 0, (size_t) n_vocab * sizeof(float));
+
+    const int32_t k_rivals = std::clamp<int32_t>(gate.top_k, 1, std::min<int32_t>(AMP_MARGIN_GATE_MAX_K, n_vocab - 1));
+    const int32_t k_total  = k_rivals + 1;
+    int32_t top_id[AMP_MARGIN_GATE_MAX_K + 1];
+    float   top_z[AMP_MARGIN_GATE_MAX_K + 1];
+    int32_t n_keep = 0;
+
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        const float z = logits[v];
+        if (!std::isfinite(z)) return -1.0;
+        if (n_keep < k_total || z > top_z[n_keep - 1]) {
+            int32_t pos = n_keep;
+            if (n_keep < k_total) {
+                ++n_keep;
+            } else {
+                pos = n_keep - 1;
+            }
+            while (pos > 0 && (z > top_z[pos - 1] || (z == top_z[pos - 1] && v < top_id[pos - 1]))) {
+                top_z[pos]  = top_z[pos - 1];
+                top_id[pos] = top_id[pos - 1];
+                --pos;
+            }
+            top_z[pos]  = z;
+            top_id[pos] = v;
+        }
+    }
+    if (n_keep < 2) return 0.0;
+
+    const double z0 = (double) top_z[0];
+    double se = 0.0;
+    for (int32_t v = 0; v < n_vocab; ++v) {
+        se += std::exp((double) logits[v] - z0);
+    }
+    const double p1 = 1.0 / std::max(se, 1.0);
+    if (out_p1) *out_p1 = (float) p1;
+
+    const double c = amp_smoothstep(gate.p_lo, gate.p_hi, p1);
+    if (!(c > 0.0)) return 0.0;
+
+    double a[AMP_MARGIN_GATE_MAX_K]{};
+    double sum_a = 0.0;
+    const int32_t nr = n_keep - 1;
+    for (int32_t j = 0; j < nr; ++j) {
+        const double m = z0 - (double) top_z[j + 1];
+        a[j] = amp_margin_gate_weight(p1, m, gate);
+        sum_a += a[j];
+    }
+    if (!(sum_a > 0.0)) return 0.0;
+
+    // Cap total rival weight at 2 * a_2 to prevent multi-rival union-bound overcounting.
+    const double cap_lim = 2.0 * a[0];
+    const double scale   = (sum_a > cap_lim) ? (cap_lim / sum_a) : 1.0;
+    const double eff_sum = sum_a * scale;
+    if (out_gate_sum) *out_gate_sum = eff_sum;
+
+    PortableRng rng(rng_seed);
+    double s0 = 0.0;
+    uint64_t bits = rng.next_u64();
+    for (int32_t j = 0; j < nr; ++j) {
+        const double wj = a[j] * scale;
+        if (!(wj > 0.0)) continue;
+        const double r = ((bits >> (j & 63)) & 1u) ? 1.0 : -1.0;
+        const double s = std::sqrt(wj) * r;
+        gz_out[top_id[j + 1]] = (float) (-s);
+        s0 += s;
+    }
+    gz_out[top_id[0]] = (float) s0;
+    return eff_sum;
+}
+
+static double weighted_median_pairs(std::vector<std::pair<double, double>> & vw) {
+    if (vw.empty()) return 0.0;
+    std::sort(vw.begin(), vw.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    double w_tot = 0.0;
+    for (const auto & p : vw) w_tot += p.second;
+    if (!(w_tot > 0.0) || !std::isfinite(w_tot)) return 0.0;
+    const double half = 0.5 * w_tot;
+    double cum = 0.0;
+    for (const auto & p : vw) {
+        cum += p.second;
+        if (cum >= half) return p.first;
+    }
+    return vw.back().first;
+}
+
+uint64_t amp_yaqa_winsorize_margin_leverage(
+        AmpMarginLeverageCap & cap,
+        const float * G,
+        int64_t N,
+        int64_t M,
+        const double * two_a,
+        const double * fallback_two_a,
+        float * scale_out,
+        uint64_t * n_capped_out,
+        double * max_ratio_out) {
+    if (n_capped_out) *n_capped_out = 0;
+    if (max_ratio_out) *max_ratio_out = 1.0;
+    if (!G || !scale_out || N <= 0 || M <= 0) return 0;
+
+    std::vector<double> g2((size_t) N, 0.0);
+    for (int64_t t = 0; t < N; ++t) {
+        const float * gt = G + (size_t) t * (size_t) M;
+        double acc = 0.0;
+        for (int64_t r = 0; r < M; ++r) acc += (double) gt[r] * (double) gt[r];
+        g2[(size_t) t] = (std::isfinite(acc) && acc > 0.0) ? acc : 0.0;
+        scale_out[t]   = 1.0f;
+    }
+
+    double med_rho = 0.0;
+    if (cap.cap_mult > 1.0) {
+        std::vector<std::pair<double, double>> pool;
+        pool.reserve(cap.rho_ring.size() + (size_t) N);
+        pool.insert(pool.end(), cap.rho_ring.begin(), cap.rho_ring.end());
+        if (cap.rho_ring.size() < cap.tok_min_hist && two_a) {
+            for (int64_t t = 0; t < N; ++t) {
+                const double ga = two_a[t];
+                if (std::isfinite(ga) && ga > 0.0 && g2[(size_t) t] > 0.0) {
+                    const double fb = (fallback_two_a && std::isfinite(fallback_two_a[t]) && fallback_two_a[t] > 0.0)
+                        ? fallback_two_a[t] : 0.0;
+                    const double eff_ga = std::max(ga, fb);
+                    const double rho = g2[(size_t) t] / eff_ga;
+                    if (std::isfinite(rho) && rho > 0.0) {
+                        pool.emplace_back(rho, ga);
+                    }
+                }
+            }
+        }
+        med_rho = weighted_median_pairs(pool);
+    }
+
+    uint64_t n_capped = 0;
+    double max_ratio = 1.0;
+    const double rho_lim = cap.cap_mult * med_rho;
+    for (int64_t t = 0; t < N; ++t) {
+        const double gt2 = g2[(size_t) t];
+        if (!(gt2 > 0.0)) {
+            scale_out[t] = 0.0f;
+            continue;
+        }
+        cap.raw_trace_sum += gt2;
+        const double ga = (two_a && std::isfinite(two_a[t]) && two_a[t] > 0.0) ? two_a[t] : 0.0;
+        const double fb = (fallback_two_a && std::isfinite(fallback_two_a[t]) && fallback_two_a[t] > 0.0)
+            ? fallback_two_a[t] : 0.0;
+        // Cap against max(own_gate, future_gate) so tokens with a tiny nonzero own gate that carry
+        // upstream causal gradient from future fragile tokens are never falsely clipped.
+        const double eff_ga = std::max(ga, fb);
+        double mult = 1.0;
+        if (eff_ga > 0.0) {
+            double rho_eff = gt2 / eff_ga;
+            if (cap.cap_mult > 1.0 && med_rho > 0.0 && rho_eff > rho_lim) {
+                max_ratio = std::max(max_ratio, rho_eff / med_rho);
+                mult = rho_lim / rho_eff;
+                rho_eff = rho_lim;
+                ++n_capped;
+            }
+            // Only own-gate tokens (ga > 0) enter the gate-weighted median ring.
+            if (ga > 0.0 && cap.tok_window > 0 && std::isfinite(rho_eff) && rho_eff > 0.0) {
+                if (cap.rho_ring.size() < cap.tok_window) {
+                    cap.rho_ring.emplace_back(rho_eff, ga);
+                } else {
+                    cap.rho_ring[cap.ring_pos] = { rho_eff, ga };
+                    cap.ring_pos = (cap.ring_pos + 1) % cap.tok_window;
+                }
+            }
+        }
+        scale_out[t] = (float) mult;
+        const double ht = gt2 * mult;
+        cap.cap_trace_sum += ht;
+        cap.h_sum         += ht;
+        cap.h_sq_sum      += ht * ht;
+        cap.h_max          = std::max(cap.h_max, ht);
+    }
+    cap.n_capped += n_capped;
+    cap.max_ratio = std::max(cap.max_ratio, max_ratio);
+    if (n_capped_out) *n_capped_out = n_capped;
+    if (max_ratio_out) *max_ratio_out = max_ratio;
+    return n_capped;
+}
+
+void amp_yaqa_finalize_moe_flip_traces(
+        int64_t E,
+        const std::vector<double> & expert_flip_gx_acc,
+        const std::vector<double> & expert_kl_gx_acc,
+        const std::vector<uint64_t> & expert_flip_hits,
+        const std::vector<uint64_t> & expert_kl_hits,
+        double prior_weight,
+        int32_t n_kl_draws,
+        std::vector<float> & expert_margin_trace_out) {
+    if (E <= 0) {
+        expert_margin_trace_out.clear();
+        return;
+    }
+    expert_margin_trace_out.assign((size_t) E, 1.0f);
+
+    const double k_prior = std::max(0.0, prior_weight);
+    const double kl_div  = (double) std::max<int32_t>(1, n_kl_draws);
+
+    double total_flip_gx = 0.0;
+    double total_kl_gx   = 0.0;
+    uint64_t total_kl_hits = 0;
+    for (int64_t e = 0; e < E; ++e) {
+        const double fv = ((size_t) e < expert_flip_gx_acc.size() && std::isfinite(expert_flip_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_flip_gx_acc[(size_t) e]) : 0.0;
+        const double kv = ((size_t) e < expert_kl_gx_acc.size() && std::isfinite(expert_kl_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_kl_gx_acc[(size_t) e]) : 0.0;
+        total_flip_gx += fv;
+        total_kl_gx   += kv;
+        if ((size_t) e < expert_kl_hits.size()) total_kl_hits += expert_kl_hits[(size_t) e];
+    }
+    if (!(total_flip_gx > 1e-30) || !std::isfinite(total_flip_gx)) return;
+
+    const double mean_kl_per_hit = (total_kl_hits > 0u && total_kl_gx > 1e-30)
+        ? (total_kl_gx / (double) total_kl_hits)
+        : 1.0;
+    // ratio_layer = (layer flip trace per draw) / (layer KL trace per draw)
+    const double kl_per_draw = total_kl_gx / kl_div;
+    const double ratio_layer = (kl_per_draw > 1e-30 && std::isfinite(kl_per_draw))
+        ? (total_flip_gx / kl_per_draw)
+        : 1.0;
+
+    std::vector<double> shrunk((size_t) E, 0.0);
+    double w_sum = 0.0;
+    double wt_sum = 0.0;
+    for (int64_t e = 0; e < E; ++e) {
+        const uint64_t fh = ((size_t) e < expert_flip_hits.size()) ? expert_flip_hits[(size_t) e] : 0u;
+        const uint64_t kh = ((size_t) e < expert_kl_hits.size())   ? expert_kl_hits[(size_t) e]   : 0u;
+        const double fv = ((size_t) e < expert_flip_gx_acc.size() && std::isfinite(expert_flip_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_flip_gx_acc[(size_t) e]) : 0.0;
+        const double kv = ((size_t) e < expert_kl_gx_acc.size() && std::isfinite(expert_kl_gx_acc[(size_t) e]))
+            ? std::max(0.0, expert_kl_gx_acc[(size_t) e]) : 0.0;
+
+        const double kl_e   = (kh > 0u && kv > 0.0) ? (kv / (double) kh) : mean_kl_per_hit;
+        const double prior_e = ratio_layer * kl_e;
+        const double flip_e = (fh > 0u) ? (fv / (double) fh) : prior_e;
+        const double n_e    = (double) fh;
+        // Empirical-Bayes ratio shrinkage: cold experts shrink to ratio_layer * kl_e (not the layer mean).
+        const double val    = (n_e + k_prior > 0.0)
+            ? ((n_e * flip_e + k_prior * prior_e) / (n_e + k_prior))
+            : prior_e;
+        shrunk[(size_t) e] = (std::isfinite(val) && val > 0.0) ? val : 0.0;
+        const double weight = (fh > 0u) ? (double) fh : ((kh > 0u) ? ((double) kh / kl_div) : 0.0);
+        if (weight > 0.0) {
+            w_sum  += weight;
+            wt_sum += weight * shrunk[(size_t) e];
+        }
+    }
+    double norm_mean = (w_sum > 0.0 && wt_sum > 1e-30) ? (wt_sum / w_sum) : 0.0;
+    if (!(norm_mean > 1e-30)) {
+        double s = 0.0;
+        for (double v : shrunk) s += v;
+        norm_mean = s / (double) E;
+    }
+    if (!(norm_mean > 1e-30) || !std::isfinite(norm_mean)) return;
+    const double inv = 1.0 / norm_mean;
+    for (int64_t e = 0; e < E; ++e) {
+        const double v = shrunk[(size_t) e] * inv;
+        expert_margin_trace_out[(size_t) e] = (std::isfinite(v) && v >= 0.0) ? (float) v : 1.0f;
+    }
+}
+
+void amp_yaqa_effective_flip_cfg(const AmpYaqaOptions & opts, bool & flip_on_out, AmpMarginGate & gate_out) {
+    gate_out = opts.margin_gate;
+    flip_on_out = false;
+    if (!opts.flip_aware_force_off) {
+        flip_on_out = opts.flip_aware_cal;
+        if (!flip_on_out) {
+            if (const char * v = std::getenv("AMP_CAL_FLIP_AWARE")) {
+                if (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T') {
+                    flip_on_out = true;
+                }
+            }
+        }
+    }
+    if (!opts.flip_sigma_cli_set) {
+        if (const char * s = std::getenv("AMP_CAL_FLIP_SIGMA")) {
+            char * endp = nullptr;
+            const double v = std::strtod(s, &endp);
+            if (endp != s && std::isfinite(v) && v > 1e-6) gate_out.sigma0 = v;
+        }
+    }
+    if (!opts.flip_nu_cli_set) {
+        if (const char * s = std::getenv("AMP_CAL_FLIP_NU")) {
+            char * endp = nullptr;
+            const double v = std::strtod(s, &endp);
+            if (endp != s && std::isfinite(v) && v > 0.5) gate_out.nu = v;
+        }
+    }
+    if (gate_out.p_lo > gate_out.p_hi) {
+        std::swap(gate_out.p_lo, gate_out.p_hi);
+    }
+    gate_out.top_k = std::clamp<int32_t>(gate_out.top_k, 1, AMP_MARGIN_GATE_MAX_K);
+}
+
 double AmpGradSpikeCap::compute_scale(double energy_per_tok) {
     if (!std::isfinite(energy_per_tok) || !(energy_per_tok > 0.0)) return 1.0;
     double scale = 1.0;
@@ -9457,6 +9773,8 @@ bool amp_yaqa_finalize_moe_shared_full_a(
 AmpYaqaReader::~AmpYaqaReader() { close(); }
 void AmpYaqaReader::close() {
     version_ = 0;
+    has_flip_aware_ = false;
+    margin_gate_ = AmpMarginGate{};
     path_.clear();
     toc_.clear();
     name_to_idx_.clear();
@@ -9466,6 +9784,187 @@ void AmpYaqaReader::close() {
     model_sha256_.fill(0u);
     ple_sha256_.fill(0u);
     toc_sha256_.fill(0u);
+}
+
+static bool finalize_yaqa_stream_v5_v6(
+        std::ofstream & ofs,
+        uint64_t toc_off,
+        uint64_t model_file_size,
+        const std::array<uint8_t, 32> & model_sha256,
+        uint64_t ple_file_size,
+        const std::array<uint8_t, 32> & ple_sha256,
+        const std::vector<AmpYaqaCkptTocEntry> & out_toc,
+        bool write_v6,
+        const AmpMarginGate * gate_opt) {
+    std::vector<char> toc_bytes;
+    auto push_bytes = [&](const void * src, size_t n) {
+        const size_t o = toc_bytes.size();
+        toc_bytes.resize(o + n);
+        std::memcpy(toc_bytes.data() + o, src, n);
+    };
+    for (const auto & e : out_toc) {
+        const uint32_t slen = (uint32_t) e.name.size();
+        push_bytes(&slen, 4);
+        if (slen > 0) push_bytes(e.name.data(), slen);
+        push_bytes(&e.M, 8);
+        push_bytes(&e.K, 8);
+        push_bytes(&e.E, 8);
+        push_bytes(&e.a_is_diag, 1);
+        push_bytes(&e.raw_trace, 8);
+        if (write_v6) {
+            push_bytes(&e.raw_flip_trace, 8);
+            push_bytes(&e.mean_w2, 8);
+        }
+        push_bytes(&e.off, 8);
+        push_bytes(&e.size, 8);
+        push_bytes(e.sha.data(), 32);
+    }
+    push_bytes(&ple_file_size, 8);
+    push_bytes(ple_sha256.data(), 32);
+    if (write_v6) {
+        const AmpMarginGate g = gate_opt ? *gate_opt : AmpMarginGate{};
+        push_bytes(&g.sigma0, 8);
+        push_bytes(&g.nu, 8);
+        push_bytes(&g.p_lo, 8);
+        push_bytes(&g.p_hi, 8);
+        push_bytes(&g.top_k, 4);
+        push_bytes(&g.m_cut_mult, 8);
+    }
+
+    ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
+
+    YaqaFileHdr hdr{};
+    std::memcpy(hdr.magic, AMPYAQ_MAGIC, 8);
+    hdr.version         = write_v6 ? AMPYAQ_VERSION_V6 : AMPYAQ_VERSION_V5;
+    hdr.endian_magic    = AMPCAL_ENDIAN_LE;
+    hdr.model_file_size = model_file_size;
+    std::memcpy(hdr.model_sha256, model_sha256.data(), 32);
+    hdr.toc_off   = toc_off;
+    hdr.toc_size  = (uint64_t) toc_bytes.size();
+    hdr.toc_count = (uint64_t) out_toc.size();
+    Sha256 tsha;
+    tsha.update(toc_bytes.data(), toc_bytes.size());
+    const auto tdig = tsha.finish();
+    std::memcpy(hdr.toc_sha256, tdig.data(), 32);
+
+    ofs.seekp(0, std::ios::beg);
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    ofs.flush();
+    return ofs.good();
+}
+
+bool amp_yaqa_write_factors_file(
+        const std::string & out_path,
+        uint64_t model_file_size,
+        const std::array<uint8_t, 32> & model_sha256,
+        uint64_t ple_file_size,
+        const std::array<uint8_t, 32> & ple_sha256,
+        const std::vector<AmpYaqaFactor> & factors,
+        bool write_v6,
+        const AmpMarginGate * gate_opt,
+        std::string * err) {
+    if (out_path.empty()) {
+        if (err) *err = "empty output .ampyaqa path";
+        return false;
+    }
+    const fs::path out_p(out_path);
+    const fs::path tmp_p = make_unique_tmp_path(out_p);
+    std::ofstream ofs(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        if (err) *err = "cannot open temp .ampyaqa file: " + tmp_p.string();
+        return false;
+    }
+    YaqaFileHdr hdr{};
+    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    uint64_t cursor = sizeof(hdr);
+
+    std::vector<AmpYaqaCkptTocEntry> out_toc;
+    out_toc.reserve(factors.size());
+    for (const auto & fac : factors) {
+        if (fac.tensor_name.empty() || fac.M <= 0 || fac.K <= 0 || fac.E < 1) {
+            ofs.close();
+            std::error_code ec; fs::remove(tmp_p, ec);
+            if (err) *err = "invalid factor dimensions for '" + fac.tensor_name + "'";
+            return false;
+        }
+        uint8_t mode_flag = 0u;
+        size_t expected_a = 0u;
+        if (fac.a_is_moe_shared_full) {
+            mode_flag = 3u;
+            expected_a = (size_t) fac.M * (size_t) (fac.M + 1) / 2u;
+        } else if (fac.a_is_moe_diag) {
+            mode_flag = 2u;
+            expected_a = (size_t) fac.E * (size_t) fac.M;
+        } else if (fac.a_is_diag) {
+            mode_flag = 1u;
+            expected_a = (size_t) fac.M;
+        } else {
+            mode_flag = 0u;
+            expected_a = (size_t) fac.M * (size_t) (fac.M + 1) / 2u;
+        }
+        if (fac.A_triu_f32.size() != expected_a) {
+            ofs.close();
+            std::error_code ec; fs::remove(tmp_p, ec);
+            if (err) *err = "A_triu_f32 size mismatch for '" + fac.tensor_name + "'";
+            return false;
+        }
+        const bool is_moe_mode = (mode_flag == 2u || mode_flag == 3u);
+        const size_t n_meta = is_moe_mode ? ((write_v6 ? 3u : 2u) * (size_t) fac.E) : 0u;
+        std::vector<float> a_out(expected_a + n_meta);
+        std::memcpy(a_out.data(), fac.A_triu_f32.data(), expected_a * sizeof(float));
+        if (is_moe_mode) {
+            for (size_t e = 0; e < (size_t) fac.E; ++e) {
+                a_out[expected_a + e] = (e < fac.expert_trace_f32.size()) ? fac.expert_trace_f32[e] : 1.0f;
+                a_out[expected_a + (size_t) fac.E + e] = (e < fac.expert_freq_f32.size()) ? fac.expert_freq_f32[e] : (1.0f / (float) fac.E);
+                if (write_v6) {
+                    a_out[expected_a + 2u * (size_t) fac.E + e] =
+                        (e < fac.expert_margin_trace_f32.size()) ? fac.expert_margin_trace_f32[e] : 1.0f;
+                }
+            }
+        }
+        const size_t expected_b = (size_t) fac.K * (size_t) (fac.K + 1) / 2u;
+        if (!fac.B_triu_f32.empty() && fac.B_triu_f32.size() != expected_b) {
+            ofs.close();
+            std::error_code ec; fs::remove(tmp_p, ec);
+            if (err) *err = "B_triu_f32 size mismatch for '" + fac.tensor_name + "'";
+            return false;
+        }
+        Sha256 sha;
+        sha.update(a_out.data(), a_out.size() * sizeof(float));
+        if (!fac.B_triu_f32.empty()) {
+            sha.update(fac.B_triu_f32.data(), fac.B_triu_f32.size() * sizeof(float));
+        }
+
+        AmpYaqaCkptTocEntry te;
+        te.name           = fac.tensor_name;
+        te.M              = fac.M;
+        te.K              = fac.K;
+        te.E              = fac.E;
+        te.a_is_diag      = mode_flag;
+        te.raw_trace      = (std::isfinite(fac.raw_trace) && fac.raw_trace >= 0.0) ? fac.raw_trace : 0.0;
+        te.raw_flip_trace = (std::isfinite(fac.raw_flip_trace) && fac.raw_flip_trace >= 0.0) ? fac.raw_flip_trace : 0.0;
+        te.mean_w2        = (std::isfinite(fac.mean_w2) && fac.mean_w2 >= 0.0) ? fac.mean_w2 : 0.0;
+        te.off            = cursor;
+        te.size           = (uint64_t) (a_out.size() + fac.B_triu_f32.size()) * sizeof(float);
+        te.sha            = sha.finish();
+
+        ofs.write(reinterpret_cast<const char *>(a_out.data()), (std::streamsize) (a_out.size() * sizeof(float)));
+        if (!fac.B_triu_f32.empty()) {
+            ofs.write(reinterpret_cast<const char *>(fac.B_triu_f32.data()), (std::streamsize) (fac.B_triu_f32.size() * sizeof(float)));
+        }
+        cursor += te.size;
+        out_toc.push_back(std::move(te));
+    }
+
+    const bool ok_w = finalize_yaqa_stream_v5_v6(
+        ofs, cursor, model_file_size, model_sha256, ple_file_size, ple_sha256, out_toc, write_v6, gate_opt);
+    ofs.close();
+    if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
+        std::error_code ec; fs::remove(tmp_p, ec);
+        if (err) *err = "failed finalizing .ampyaqa file: " + out_path;
+        return false;
+    }
+    return true;
 }
 
 bool AmpYaqaReader::open(const std::string & path, std::string * err) {
@@ -9537,15 +10036,23 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
         } else {
             e.raw_trace = 0.0;
         }
+        if (hdr.version >= AMPYAQ_VERSION_V6) {
+            if (!rd(&e.raw_flip_trace, 8) || !rd(&e.mean_w2, 8)) return false;
+        } else {
+            e.raw_flip_trace = 0.0;
+            e.mean_w2        = 0.0;
+        }
         if (!rd(&e.file_off, 8) || !rd(&e.byte_size, 8) || !rd(e.sha256.data(), 32)) {
             return false;
         }
         if (e.M <= 0 || e.K <= 0 || e.M > AMPCAL_MAX_K || e.K > AMPCAL_MAX_K ||
             e.E < 1 || e.E > AMPCAL_MAX_EXPS || e.a_is_diag > 3u ||
             (hdr.version == AMPYAQ_VERSION_V1 && e.a_is_diag > 1u) ||
-            (hdr.version < AMPYAQ_VERSION && e.a_is_diag > 2u) ||
+            (hdr.version < AMPYAQ_VERSION_V5 && e.a_is_diag > 2u) ||
             (e.a_is_diag == 0u && e.E != 1) ||
             !std::isfinite(e.raw_trace) || e.raw_trace < 0.0 ||
+            !std::isfinite(e.raw_flip_trace) || e.raw_flip_trace < 0.0 ||
+            !std::isfinite(e.mean_w2) || e.mean_w2 < 0.0 ||
             e.file_off < sizeof(YaqaFileHdr) || e.byte_size > file_size_ ||
             e.file_off > file_size_ - e.byte_size ||
             e.file_off + e.byte_size > hdr.toc_off) {
@@ -9556,7 +10063,10 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
             : ((e.a_is_diag == 2u)
                 ? ((size_t) e.E * (size_t) e.M)
                 : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
-        const size_t n_meta_e = (hdr.version >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
+        const size_t n_meta_e = (e.a_is_diag == 2u || e.a_is_diag == 3u)
+            ? ((hdr.version >= AMPYAQ_VERSION_V6) ? (3u * (size_t) e.E)
+               : ((hdr.version >= AMPYAQ_VERSION_V3) ? (2u * (size_t) e.E) : 0u))
+            : 0u;
         const uint64_t a_bytes_e = (uint64_t) (n_a_e + n_meta_e) * sizeof(float);
         e.has_b = (e.byte_size > a_bytes_e);
         if (!name_to_idx_.emplace(e.name, toc_.size()).second) return false;
@@ -9567,6 +10077,25 @@ bool AmpYaqaReader::open(const std::string & path, std::string * err) {
     } else {
         ple_file_size_ = 0;
         ple_sha256_.fill(0u);
+    }
+    if (hdr.version >= AMPYAQ_VERSION_V6) {
+        AmpMarginGate g{};
+        if (!rd(&g.sigma0, 8) || !rd(&g.nu, 8) || !rd(&g.p_lo, 8) || !rd(&g.p_hi, 8) ||
+            !rd(&g.top_k, 4) || !rd(&g.m_cut_mult, 8)) {
+            return false;
+        }
+        if (!std::isfinite(g.sigma0) || !(g.sigma0 > 0.0) || !std::isfinite(g.nu) || !(g.nu > 0.0) ||
+            !std::isfinite(g.p_lo) || !std::isfinite(g.p_hi) ||
+            g.p_lo < 0.0 || g.p_hi > 1.0 || g.p_lo > g.p_hi ||
+            g.top_k < 1 || g.top_k > AMP_MARGIN_GATE_MAX_K ||
+            !std::isfinite(g.m_cut_mult) || g.m_cut_mult < 0.0) {
+            return false;
+        }
+        margin_gate_    = g;
+        has_flip_aware_ = true;
+    } else {
+        margin_gate_    = AmpMarginGate{};
+        has_flip_aware_ = false;
     }
     if (p != end) return false;
 
@@ -9624,6 +10153,18 @@ double AmpYaqaReader::tensor_raw_trace(const std::string & name) const {
     return toc_[it->second].raw_trace;
 }
 
+double AmpYaqaReader::tensor_raw_flip_trace(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return 0.0;
+    return toc_[it->second].raw_flip_trace;
+}
+
+double AmpYaqaReader::tensor_mean_w2(const std::string & name) const {
+    auto it = name_to_idx_.find(name);
+    if (it == name_to_idx_.end()) return 0.0;
+    return toc_[it->second].mean_w2;
+}
+
 std::vector<std::string> AmpYaqaReader::tensor_names() const {
     std::vector<std::string> out;
     out.reserve(toc_.size());
@@ -9661,7 +10202,10 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         : ((e.a_is_diag == 2u)
             ? ((size_t) e.E * (size_t) e.M)
             : ((e.a_is_diag == 1u) ? (size_t) e.M : ((size_t) e.M * (size_t) (e.M + 1) / 2u)));
-    const size_t n_moe_meta = (version_ >= AMPYAQ_VERSION_V3 && (e.a_is_diag == 2u || e.a_is_diag == 3u)) ? (2u * (size_t) e.E) : 0u;
+    const size_t n_moe_meta = (e.a_is_diag == 2u || e.a_is_diag == 3u)
+        ? ((version_ >= AMPYAQ_VERSION_V6) ? (3u * (size_t) e.E)
+           : ((version_ >= AMPYAQ_VERSION_V3) ? (2u * (size_t) e.E) : 0u))
+        : 0u;
     const size_t n_a_tot = n_a + n_moe_meta;
     const size_t n_b = (size_t) e.K * (size_t) (e.K + 1) / 2u;
     const size_t expect_ab = (n_a_tot + n_b) * sizeof(float);
@@ -9677,7 +10221,9 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
     out.a_is_diag            = (e.a_is_diag == 1u || e.a_is_diag == 2u);
     out.a_is_moe_diag        = (e.a_is_diag == 2u);
     out.a_is_moe_shared_full = (e.a_is_diag == 3u);
-    out.raw_trace     = e.raw_trace;
+    out.raw_trace            = e.raw_trace;
+    out.raw_flip_trace       = e.raw_flip_trace;
+    out.mean_w2              = e.mean_w2;
     out.A_triu_f32.resize(n_a);
     std::memcpy(out.A_triu_f32.data(), raw.data(), n_a * sizeof(float));
     if (n_moe_meta > 0u) {
@@ -9685,9 +10231,22 @@ bool AmpYaqaReader::load_factor(const std::string & name, AmpYaqaFactor & out, s
         out.expert_freq_f32.resize((size_t) e.E);
         std::memcpy(out.expert_trace_f32.data(), raw.data() + n_a * sizeof(float), (size_t) e.E * sizeof(float));
         std::memcpy(out.expert_freq_f32.data(), raw.data() + (n_a + (size_t) e.E) * sizeof(float), (size_t) e.E * sizeof(float));
+        if (version_ >= AMPYAQ_VERSION_V6) {
+            out.expert_margin_trace_f32.resize((size_t) e.E);
+            std::memcpy(out.expert_margin_trace_f32.data(), raw.data() + (n_a + 2u * (size_t) e.E) * sizeof(float), (size_t) e.E * sizeof(float));
+            for (float v : out.expert_margin_trace_f32) {
+                if (!std::isfinite(v) || v < 0.0f) {
+                    if (err) *err = "invalid expert_margin_trace_f32 in YAQA factor " + name;
+                    return false;
+                }
+            }
+        } else {
+            out.expert_margin_trace_f32.clear();
+        }
     } else {
         out.expert_trace_f32.clear();
         out.expert_freq_f32.clear();
+        out.expert_margin_trace_f32.clear();
     }
     if (raw.size() == expect_ab) {
         out.B_triu_f32.resize(n_b);
@@ -9806,6 +10365,21 @@ std::string amp_compute_yaqa_cache_hex(
     }
     if (opts.tmask) {
         ysha.update_str("tmask-v1:"); // EXTREV-MTOKLOSS: only hashed when on, so flag-off keys are unchanged
+    }
+    {
+        bool flip_on = false;
+        AmpMarginGate fg{};
+        amp_yaqa_effective_flip_cfg(opts, flip_on, fg);
+        if (flip_on) {
+            // Hashed ONLY when flip_aware_cal is ON so flag-OFF cache keys stay bit-identical.
+            ysha.update_str("flip-aware-v1:");
+            ysha.update_pod(fg.sigma0);
+            ysha.update_pod(fg.nu);
+            ysha.update_pod(fg.p_lo);
+            ysha.update_pod(fg.p_hi);
+            ysha.update_pod(fg.top_k);
+            ysha.update_pod(fg.m_cut_mult);
+        }
     }
     ysha.update_str(amp_yaqa_collect_tag(amp_yaqa_collect_cfg(opts)));
     return Sha256::to_hex(ysha.finish());
@@ -9932,7 +10506,7 @@ static void weighted_syrk_f64_cpu(
 }
 
 static constexpr char     kYaqaCkptMagic[8] = { 'Y','A','Q','C','K','P','T','1' };
-static constexpr uint32_t kYaqaCkptVersion  = 2u; // 2: the number of finished layers
+static constexpr uint32_t kYaqaCkptVersion  = 3u; // 3: adds raw_flip_trace per TOC entry (v2 still readable)
 
 static void ckpt_push(std::vector<uint8_t> & buf, const void * p, size_t n) {
     const size_t o = buf.size();
@@ -9976,6 +10550,12 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
     if (n_neff > 0) ckpt_push(payload, st.tok_n_eff_all.data(), (size_t) n_neff * sizeof(double));
     const uint64_t n_toc = (uint64_t) st.toc.size();
     ckpt_push(payload, &n_toc, 8);
+    bool has_any_flip_meta = false;
+    for (const auto & e : st.toc) {
+        if (e.raw_flip_trace > 0.0 || e.mean_w2 > 0.0) { has_any_flip_meta = true; break; }
+    }
+    // Emit legacy v2 bytes when no flip metadata is present so flag-OFF checkpoints stay byte-identical and backward compatible.
+    const uint32_t write_ckpt_ver = has_any_flip_meta ? kYaqaCkptVersion : 2u;
     for (const auto & e : st.toc) {
         const uint32_t nl = (uint32_t) e.name.size();
         ckpt_push(payload, &nl, 4);
@@ -9985,6 +10565,10 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
         ckpt_push(payload, &e.E, 8);
         ckpt_push(payload, &e.a_is_diag, 1);
         ckpt_push(payload, &e.raw_trace, 8);
+        if (write_ckpt_ver >= 3u) {
+            ckpt_push(payload, &e.raw_flip_trace, 8);
+            ckpt_push(payload, &e.mean_w2, 8);
+        }
         ckpt_push(payload, &e.off, 8);
         ckpt_push(payload, &e.size, 8);
         ckpt_push(payload, e.sha.data(), 32);
@@ -10003,7 +10587,7 @@ bool amp_yaqa_ckpt_save_atomic(const std::string & ckpt_path, const AmpYaqaCkptS
         return false;
     }
     bool ok = (std::fwrite(kYaqaCkptMagic, 1, 8, f) == 8) &&
-              (std::fwrite(&kYaqaCkptVersion, 4, 1, f) == 1) &&
+              (std::fwrite(&write_ckpt_ver, 4, 1, f) == 1) &&
               (std::fwrite(&pay_sz, 8, 1, f) == 1) &&
               (std::fwrite(dig.data(), 1, 32, f) == 32) &&
               (payload.empty() || std::fwrite(payload.data(), 1, payload.size(), f) == payload.size()) &&
@@ -10044,7 +10628,7 @@ bool amp_yaqa_ckpt_load(
     ifs.read(reinterpret_cast<char *>(&ver), 4);
     ifs.read(reinterpret_cast<char *>(&pay_sz), 8);
     ifs.read(reinterpret_cast<char *>(want_dig.data()), 32);
-    if (!ifs.good() || std::memcmp(magic, kYaqaCkptMagic, 8) != 0 || ver != kYaqaCkptVersion ||
+    if (!ifs.good() || std::memcmp(magic, kYaqaCkptMagic, 8) != 0 || (ver != 2u && ver != kYaqaCkptVersion) ||
         (uint64_t) fsz != 52u + pay_sz || pay_sz > (512ULL << 20)) {
         if (err) *err = "YAQA checkpoint magic/version/size mismatch";
         return false;
@@ -10120,9 +10704,13 @@ bool amp_yaqa_ckpt_load(
             !ckpt_pop(payload.data(), payload.size(), pos, &e.E, 8) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.a_is_diag, 1) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.raw_trace, 8) ||
+            (ver >= 3u && (!ckpt_pop(payload.data(), payload.size(), pos, &e.raw_flip_trace, 8) ||
+                           !ckpt_pop(payload.data(), payload.size(), pos, &e.mean_w2, 8))) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.off, 8) ||
             !ckpt_pop(payload.data(), payload.size(), pos, &e.size, 8) ||
-            !ckpt_pop(payload.data(), payload.size(), pos, e.sha.data(), 32)) {
+            !ckpt_pop(payload.data(), payload.size(), pos, e.sha.data(), 32) ||
+            !std::isfinite(e.raw_flip_trace) || e.raw_flip_trace < 0.0 ||
+            !std::isfinite(e.mean_w2) || e.mean_w2 < 0.0) {
             if (err) *err = "YAQA checkpoint corrupt toc entry";
             return false;
         }
@@ -10152,6 +10740,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     const auto t0 = std::chrono::steady_clock::now();
     const bool trace_only = opts.trace_only;
     const bool write_yaqa_file = !opts.out_path.empty();
+
+    bool eff_flip_aware = false;
+    AmpMarginGate eff_margin_gate{};
+    amp_yaqa_effective_flip_cfg(opts, eff_flip_aware, eff_margin_gate);
+    if (trace_only && !opts.flip_aware_cal) {
+        eff_flip_aware = false;
+    }
+    if (eff_flip_aware && opts.level == AMP_YAQA_SEQ) {
+        sum.error_msg = "--flip-aware-cal requires --yaqa-level token (seq-level trace normalization is incompatible with per-token margin draws)";
+        return sum;
+    }
 
     if (opts.model_path.empty()) {
         sum.error_msg = "model_path is required for YAQA";
@@ -10387,10 +10986,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         }
     }
 
-    const int32_t yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
+    const int32_t base_yaqa_draws = std::clamp<int32_t>(opts.yaqa_draws, 1, 8);
+    const int32_t yaqa_draws      = eff_flip_aware ? std::max<int32_t>(2, base_yaqa_draws) : base_yaqa_draws;
+    const int32_t n_kl_draws      = eff_flip_aware ? (yaqa_draws - 1) : yaqa_draws;
+    const int32_t flip_draw_idx   = eff_flip_aware ? (yaqa_draws - 1) : -1;
     const AmpYaqaCollectCfg ccfg = amp_yaqa_collect_cfg(opts);
     printf("[amp-yaqa] Collector: %s%s\n", amp_yaqa_collect_tag(ccfg).c_str(),
            opts.level == AMP_YAQA_TOKEN ? "" : " (seq level: legacy weights and whole-sequence cap)");
+    if (eff_flip_aware) {
+        printf("[amp-yaqa] Flip-aware calibration ON: kl_draws=%d flip_draw_idx=%d gate(sigma0=%.3f nu=%.2f p=[%.2f,%.2f] top_k=%d m_cut=%.2f)\n",
+               n_kl_draws, flip_draw_idx, eff_margin_gate.sigma0, eff_margin_gate.nu,
+               eff_margin_gate.p_lo, eff_margin_gate.p_hi, eff_margin_gate.top_k, eff_margin_gate.m_cut_mult);
+    }
     printf("[amp-yaqa] Loading '%s' (splits=%zu%s%s, ngl=%d, level=%s, mode=%s, iters=%d, tokens=%lld, seq=%d, draws=%d, moe_diag=%s, gdn_grad=%s, active=%zu tensors)...\n",
            opts.model_path.c_str(),
            model_src.split_paths.size(),
@@ -10734,6 +11341,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
     int32_t start_slice = 0;
     double worst_rel = 0.0;
     std::vector<double> tok_n_eff_all;
+    std::vector<double> flip_n_eff_all;
+    double flip_gate_mass_sum[4] = { 0.0, 0.0, 0.0, 0.0 }; // <0.90, [0.90,0.99), [0.99,0.999), >=0.999
+    bool flip_gate_mass_recorded = false;
 
     if (use_ckpt && !ckpt_cfg_hex.empty() && fs::exists(ckpt_p) && fs::exists(tmp_p)) {
         AmpYaqaCkptState cst;
@@ -10818,6 +11428,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             std::vector<double>   expert_trace_acc; // [E] per-expert scalar sum ws * ||g_s||^2 (v5 shared full A)
             std::vector<float>    expert_trace_f32; // [E]
             std::vector<float>    expert_freq_f32;  // [E]
+            std::vector<double>   expert_kl_gx_acc;        // [E] per-expert KL sum ||g||^2 ||x||^2 (for EB ratio prior)
+            std::vector<double>   expert_flip_trace_acc;   // [E] per-expert flip sum scale*||g_flip||^2 ||x||^2
+            std::vector<uint64_t> expert_flip_hits;        // [E] per-expert Draw-1 slice hits
+            std::vector<float>    expert_margin_trace_f32; // [E] EB ratio-shrunk per-expert margin trace (v6)
             std::vector<float>    A_cur_f32; // Cached FP32 copy refreshed once per pass for GPU GEMM
             std::vector<float>    B_cur_f32;
             std::vector<float>    B_diag_norm_f32; // [K] or [E*K] normalized diag input Hessian from .ampcal (or 1.0 isotropic)
@@ -10830,6 +11444,9 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             double                b_raw_mean           = 1.0;
             double                emp_fisher_trace_sum = 0.0;
             double                raw_trace            = 0.0;
+            double                emp_flip_trace_sum   = 0.0;
+            double                raw_flip_trace       = 0.0;
+            uint64_t              flip_hits            = 0;
             double                rel_a = 0.0, rel_b = 0.0;
             double                grad_norm_sq         = 0.0;
             uint64_t              hits                 = 0;
@@ -10840,6 +11457,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             bool                  b_gpu_acc_disabled   = false;
             AmpGradSpikeCap       spike_cap; // whole-sequence cap (seq level, ALS passes, or per-token cap off)
             AmpGradSpikeCap       tok_cap;   // per-token winsorizer (token level single pass and pass 0)
+            AmpMarginLeverageCap  flip_cap;  // dedicated leverage winsorizer for Draw-1 margin stream (NEVER uses 16x median energy cap)
             std::shared_ptr<const std::vector<float>> Yt_inv; // [K*K] (L^-1)^T of the damped mean-1 input factor
         };
         // Weight mode inv: one inverse factor per .ampcal group (tensors sharing an input share it).
@@ -10975,8 +11593,14 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             ts.expert_w_sum.assign((size_t) ts.E, 0.0);
             ts.expert_w2_sum.assign((size_t) ts.E, 0.0);
             if (ts.a_is_moe_shared_full) ts.expert_trace_acc.assign((size_t) ts.E, 0.0);
+            if (eff_flip_aware && ts.is_moe) {
+                ts.expert_kl_gx_acc.assign((size_t) ts.E, 0.0);
+                ts.expert_flip_trace_acc.assign((size_t) ts.E, 0.0);
+                ts.expert_flip_hits.assign((size_t) ts.E, 0u);
+            }
             ts.spike_cap.cap_mult = opts.spike_cap_mult;
             ts.tok_cap.cap_mult   = ccfg.tok_cap;
+            ts.flip_cap.cap_mult  = (ccfg.tok_cap > 1.0) ? ccfg.tok_cap : 16.0;
 
             if (trace_only) {
                 ts.single_pass_only = true;
@@ -11199,6 +11823,25 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 return true;
             };
 
+            const int32_t pass_draws = (eff_flip_aware && pass > 0) ? n_kl_draws : yaqa_draws;
+            const bool record_gate_mass_this_pass = eff_flip_aware && pass == 0 && !flip_gate_mass_recorded;
+            std::vector<double> seq_gate_2a((size_t) seq_len, 0.0);
+            std::vector<float>  seq_p1((size_t) seq_len, 0.0f);
+            std::vector<double> seq_future_max_2a((size_t) seq_len, 0.0);
+            bool                seq_future_ready = false;
+            int32_t             cur_draw_idx     = 0;
+            std::vector<int32_t> cur_moe_tok_ids;
+
+            auto ensure_seq_future_max = [&]() {
+                if (seq_future_ready) return;
+                double running_max = 0.0;
+                for (int32_t t = seq_len - 1; t >= 0; --t) {
+                    seq_future_max_2a[(size_t) t] = running_max;
+                    if (seq_gate_2a[(size_t) t] > running_max) running_max = seq_gate_2a[(size_t) t];
+                }
+                seq_future_ready = true;
+            };
+
             for (int64_t sq = 0; sq < n_seqs; ++sq) {
                 const DepthWin * dwin = depth_wins.empty() ? nullptr : &depth_wins[(size_t) sq];
                 const size_t avail_n = all_toks.size();
@@ -11236,12 +11879,30 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                                               ((uint64_t) (sq + 1) * 0x9E3779B97F4A7C15ULL) ^
                                               ((uint64_t) (t + 1) * 0xBF58476D1CE4E5B9ULL) ^
                                               ((uint64_t) (draw_idx + 1) * 0x94D049BB133111EBULL);
+                    const bool is_flip_draw = eff_flip_aware && (draw_idx == flip_draw_idx);
                     if (opts.tmask) {
                         const uint8_t is_tgt = dwin ? depth_docs_lmask[dwin->doc][(size_t) dwin->start + (size_t) t]
                                                     : tm_lmask[(base_off + (size_t) t) % avail_n];
                         if (!is_tgt) {
                             std::fill(gz_out, gz_out + n_vocab, 0.0f);
+                            if (is_flip_draw && t >= 0 && t < seq_len) {
+                                seq_gate_2a[(size_t) t] = 0.0;
+                                seq_p1[(size_t) t]      = 0.0f;
+                            }
                             return 0.0;
+                        }
+                        if (is_flip_draw) {
+                            double gsum = 0.0;
+                            float p1_v = 0.0f;
+                            const double lt = amp_yaqa_sample_margin_grad(logits, n_vocab, eff_margin_gate, rng_seed, gz_out, &gsum, &p1_v);
+                            if (lt >= 0.0) {
+                                for (int32_t v = 0; v < n_vocab; ++v) gz_out[v] *= tm_gscale;
+                                if (t >= 0 && t < seq_len) {
+                                    seq_gate_2a[(size_t) t] = 2.0 * gsum * (double) tm_gscale * (double) tm_gscale;
+                                    seq_p1[(size_t) t]      = p1_v;
+                                }
+                            }
+                            return lt;
                         }
                         const double lt = sample_score(logits, n_vocab, rng_seed, gz_out);
                         if (lt >= 0.0) {
@@ -11249,10 +11910,30 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         }
                         return lt;
                     }
+                    if (is_flip_draw) {
+                        double gsum = 0.0;
+                        float p1_v = 0.0f;
+                        const double lt = amp_yaqa_sample_margin_grad(logits, n_vocab, eff_margin_gate, rng_seed, gz_out, &gsum, &p1_v);
+                        if (lt >= 0.0 && t >= 0 && t < seq_len) {
+                            seq_gate_2a[(size_t) t] = 2.0 * gsum;
+                            seq_p1[(size_t) t]      = p1_v;
+                        }
+                        return lt;
+                    }
                     return sample_score(logits, n_vocab, rng_seed, gz_out);
                 };
 
                 AmpBackwardHooks hooks;
+                if (eff_flip_aware) {
+                    hooks.on_draw_begin = [&](int32_t draw_idx) {
+                        cur_draw_idx     = draw_idx;
+                        seq_future_ready = false;
+                        cur_moe_tok_ids.clear();
+                    };
+                    hooks.on_moe_slot_tokens = [&](const int32_t * tok_ids, int64_t ns) {
+                        cur_moe_tok_ids.assign(tok_ids, tok_ids + ns);
+                    };
+                }
                 hooks.on_linear = [&](const std::string & wname, const ggml_tensor * w_tensor,
                                       const float * X, const float *, const float * G_raw,
                                       int64_t T, int64_t M, int64_t K) {
@@ -11261,6 +11942,32 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     auto & ts = it->second;
                     if (ts.is_moe || ts.M != M || ts.K != K || !X || !G_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
+                    if (eff_flip_aware && !ts.have_mean_w2 && w_tensor) {
+                        ts.mean_w2 = compute_tensor_mean_w2(w_tensor);
+                        ts.have_mean_w2 = true;
+                    }
+                    if (eff_flip_aware && cur_draw_idx == flip_draw_idx) {
+                        if (pass != 0) return;
+                        ts.flip_hits += 1u;
+                        ensure_seq_future_max();
+                        const double * two_a_ptr = (T == seq_len) ? seq_gate_2a.data() : nullptr;
+                        const double * fb_ptr    = (T == seq_len) ? seq_future_max_2a.data() : nullptr;
+                        std::vector<float> scale_t((size_t) T, 1.0f);
+                        (void) amp_yaqa_winsorize_margin_leverage(ts.flip_cap, G_raw, T, M, two_a_ptr, fb_ptr, scale_t.data());
+                        double emp_flip = 0.0;
+                        for (int64_t t = 0; t < T; ++t) {
+                            const double sc = (double) scale_t[(size_t) t];
+                            if (!(sc > 0.0)) continue;
+                            const float * gt = G_raw + (size_t) t * (size_t) M;
+                            const float * xt = X + (size_t) t * (size_t) K;
+                            double g2t = 0.0, x2t = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2t += (double) gt[r] * (double) gt[r];
+                            for (int64_t c = 0; c < K; ++c) x2t += (double) xt[c] * (double) xt[c];
+                            emp_flip += sc * g2t * x2t;
+                        }
+                        ts.emp_flip_trace_sum += emp_flip;
+                        return;
+                    }
                     ts.hits += 1u;
                     if (trace_only) {
                         if (!ts.have_mean_w2 && w_tensor) {
@@ -11434,6 +12141,48 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     auto & ts = it->second;
                     if (!ts.is_moe || ts.M != M || ts.K != K || expert_idx < 0 || expert_idx >= ts.E || ns <= 0 || !X_ex || !G_ex_raw) return;
                     if (ts.single_pass_only && pass > 0) return;
+                    if (eff_flip_aware && !ts.have_mean_w2 && w_tensor) {
+                        ts.mean_w2 = compute_tensor_mean_w2(w_tensor);
+                        ts.have_mean_w2 = true;
+                    }
+                    if (eff_flip_aware && cur_draw_idx == flip_draw_idx) {
+                        if (pass != 0) return;
+                        ts.flip_hits += (uint64_t) ns;
+                        ts.expert_flip_hits[(size_t) expert_idx] += (uint64_t) ns;
+                        ensure_seq_future_max();
+                        std::vector<double> slice_2a((size_t) ns, 0.0);
+                        std::vector<double> slice_fb((size_t) ns, 0.0);
+                        const bool have_tok_ids = ((int64_t) cur_moe_tok_ids.size() == ns);
+                        if (have_tok_ids) {
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const int32_t tid = cur_moe_tok_ids[(size_t) s];
+                                if (tid >= 0 && tid < seq_len) {
+                                    slice_2a[(size_t) s] = seq_gate_2a[(size_t) tid];
+                                    slice_fb[(size_t) s] = seq_future_max_2a[(size_t) tid];
+                                }
+                            }
+                        }
+                        std::vector<float> scale_s((size_t) ns, 1.0f);
+                        (void) amp_yaqa_winsorize_margin_leverage(
+                            ts.flip_cap, G_ex_raw, ns, M,
+                            have_tok_ids ? slice_2a.data() : nullptr,
+                            have_tok_ids ? slice_fb.data() : nullptr,
+                            scale_s.data());
+                        double emp_flip_e = 0.0;
+                        for (int64_t s = 0; s < ns; ++s) {
+                            const double sc = (double) scale_s[(size_t) s];
+                            if (!(sc > 0.0)) continue;
+                            const float * gs = G_ex_raw + (size_t) s * (size_t) M;
+                            const float * xs = X_ex + (size_t) s * (size_t) K;
+                            double g2s = 0.0, x2s = 0.0;
+                            for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
+                            for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
+                            emp_flip_e += sc * g2s * x2s;
+                        }
+                        ts.emp_flip_trace_sum += emp_flip_e;
+                        ts.expert_flip_trace_acc[(size_t) expert_idx] += emp_flip_e;
+                        return;
+                    }
                     ts.hits += (uint64_t) ns;
                     ts.expert_hits[(size_t) expert_idx] += (uint64_t) ns;
                     ts.expert_seq_hits[(size_t) expert_idx] += 1u;
@@ -11457,6 +12206,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                             }
                             ts.grad_norm_sq += g2_sum;
                             ts.emp_fisher_trace_sum += emp_tr;
+                            if (eff_flip_aware) ts.expert_kl_gx_acc[(size_t) expert_idx] += emp_tr;
                         }
                         return;
                     }
@@ -11483,7 +12233,13 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> w_f32 = w_raw;
                         // Cap off (<= 1) leaves w unchanged and only records the n_eff / top1 diagnostics.
                         (void) amp_yaqa_winsorize_tok_weights(ts.tok_cap, G_ex, ns, M, w_f32.data());
-                        if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
+                        if (pass == 0) {
+                            const double prev_tr = ts.emp_fisher_trace_sum;
+                            pass0_stats(ts, G_ex, X_ex, ns, M, K, &w_raw, &w_f32);
+                            if (eff_flip_aware) {
+                                ts.expert_kl_gx_acc[(size_t) expert_idx] += std::max(0.0, ts.emp_fisher_trace_sum - prev_tr);
+                            }
+                        }
                         if (ts.a_is_moe_shared_full) {
                             double t_acc = 0.0;
                             for (int64_t s = 0; s < ns; ++s) {
@@ -11513,7 +12269,21 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
 
                     // Seq level (any pass 0 or single pass) keeps the legacy accumulation.
-                    if (pass == 0) pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                    if (pass == 0) {
+                        pass0_stats(ts, G_ex, X_ex, ns, M, K, nullptr, nullptr);
+                        if (eff_flip_aware) {
+                            double gx_s = 0.0;
+                            for (int64_t s = 0; s < ns; ++s) {
+                                const float * gs = G_ex + (size_t) s * (size_t) M;
+                                const float * xs = X_ex + (size_t) s * (size_t) K;
+                                double g2s = 0.0, x2s = 0.0;
+                                for (int64_t r = 0; r < M; ++r) g2s += (double) gs[r] * (double) gs[r];
+                                for (int64_t c = 0; c < K; ++c) x2s += (double) xs[c] * (double) xs[c];
+                                gx_s += g2s * x2s;
+                            }
+                            ts.expert_kl_gx_acc[(size_t) expert_idx] += gx_s;
+                        }
+                    }
                     if (ts.a_is_moe_shared_full) {
                         double t_acc = 0.0;
                         for (int64_t s = 0; s < ns; ++s) {
@@ -11609,7 +12379,18 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     }
                 }
                 const double nll = tape.run_sequence_backward_draws(
-                    lctx, seq_toks.data(), seq_len, yaqa_draws, grad_fn, hooks, &terr, dpre, n_dpre);
+                    lctx, seq_toks.data(), seq_len, pass_draws, grad_fn, hooks, &terr, dpre, n_dpre);
+                if (nll >= 0.0 && record_gate_mass_this_pass) {
+                    for (int32_t t = 0; t < seq_len; ++t) {
+                        const double a2 = seq_gate_2a[(size_t) t];
+                        if (!(a2 > 0.0)) continue;
+                        const float p1_v = seq_p1[(size_t) t];
+                        if (p1_v < 0.90f)       flip_gate_mass_sum[0] += a2;
+                        else if (p1_v < 0.99f)  flip_gate_mass_sum[1] += a2;
+                        else if (p1_v < 0.999f) flip_gate_mass_sum[2] += a2;
+                        else                    flip_gate_mass_sum[3] += a2;
+                    }
+                }
                 if (nll < 0.0 || !gpu_acc_fatal_err.empty()) {
 #ifdef GGML_USE_CUDA
                     if (!opts.cpu_only) amp_yaqa_cuda_acc_clear();
@@ -11681,10 +12462,12 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             }
 #endif
 
+            if (record_gate_mass_this_pass) flip_gate_mass_recorded = true;
             // Finalize factors for this pass! (Use per-tensor ts.hits so looped models don't inflate B by loop count!)
-            const double total_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len * (int64_t) yaqa_draws);
-            const double total_seq_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) yaqa_draws);
+            const double total_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len * (int64_t) n_kl_draws);
+            const double total_seq_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) n_kl_draws);
             const double emp_denom = (opts.level == AMP_YAQA_SEQ) ? total_seq_draws : total_tok_draws;
+            const double flip_tok_draws = (double) std::max<int64_t>(1, n_seqs * (int64_t) seq_len);
             for (const auto & nm : slice_names) {
                 auto & ts = st_map[nm];
                 if (ts.single_pass_only && pass > 0) continue;
@@ -11695,6 +12478,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     ts.raw_trace = (std::isfinite(ts.emp_fisher_trace_sum) && ts.emp_fisher_trace_sum > 0.0)
                         ? (ts.emp_fisher_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * norm_den))
                         : 0.0;
+                    if (eff_flip_aware) {
+                        ts.raw_flip_trace = (std::isfinite(ts.emp_flip_trace_sum) && ts.emp_flip_trace_sum > 0.0)
+                            ? (ts.emp_flip_trace_sum / ((double) ts.E * (double) ts.M * (double) ts.K * flip_tok_draws))
+                            : 0.0;
+                        if (ts.is_moe) {
+                            amp_yaqa_finalize_moe_flip_traces(
+                                ts.E, ts.expert_flip_trace_acc, ts.expert_kl_gx_acc,
+                                ts.expert_flip_hits, ts.expert_hits, 64.0, n_kl_draws,
+                                ts.expert_margin_trace_f32);
+                        }
+                    }
                 }
                 if (trace_only) {
                     ts.a_valid = std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
@@ -11720,7 +12514,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                     if (ts.a_is_moe_shared_full) {
                         const bool ok_sh = amp_yaqa_finalize_moe_shared_full_a(
                             ts.E, ts.M, ts.A_acc, ts.expert_trace_acc, moe_shrink_hits,
-                            64.0, yaqa_draws, &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
+                            64.0, n_kl_draws, &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits);
                         ts.a_valid = ok_sh && std::isfinite(ts.grad_norm_sq) && ts.grad_norm_sq > 0.0;
                         if (!ok_sh) {
                             fprintf(stderr, "[amp-yaqa] WARNING: MoE shared full-A tensor '%s' produced degenerate output Fisher; skipping\n",
@@ -11730,7 +12524,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
-                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, n_kl_draws,
                             &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
@@ -11780,7 +12574,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
-                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, n_kl_draws,
                             &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
@@ -11821,7 +12615,7 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                         std::vector<float> moe_em;
                         amp_yaqa_finalize_moe_diag_rows(
                             ts.E, ts.M, ts.A_acc, moe_shrink_hits, moe_em,
-                            amp_is_moe_aligned_output_name(ts.name), 64.0, yaqa_draws,
+                            amp_is_moe_aligned_output_name(ts.name), 64.0, n_kl_draws,
                             &ts.expert_trace_f32, &ts.expert_freq_f32, moe_freq_hits,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w_sum,
                             opts.level == AMP_YAQA_SEQ ? nullptr : &ts.expert_w2_sum);
@@ -11988,29 +12782,44 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                 sum.max_top1_share = std::max(sum.max_top1_share, ts.tok_cap.tok_top1_share());
                 tok_n_eff_all.push_back(ts.tok_cap.tok_n_eff());
             }
+            if (eff_flip_aware && ts.flip_cap.h_sum > 0.0) {
+                sum.n_flip_capped       += ts.flip_cap.n_capped;
+                sum.flip_removed_frac    = std::max(sum.flip_removed_frac, ts.flip_cap.removed_frac());
+                sum.flip_max_top1_share  = std::max(sum.flip_max_top1_share, ts.flip_cap.top1_share());
+                flip_n_eff_all.push_back(ts.flip_cap.n_eff());
+            }
             if (ts.hits == 0 || !std::isfinite(ts.grad_norm_sq) || !(ts.grad_norm_sq > 0.0)) continue;
             if (ts.single_pass_only && !ts.a_valid) continue;
             std::vector<float> a_out, b_out;
             uint8_t mode_flag = 0u;
+            const size_t moe_meta_mult = eff_flip_aware ? 3u : 2u;
             if (ts.a_is_moe_shared_full) {
                 std::vector<float> a_triu;
                 pack_full_to_triu_f32(ts.A_acc.data(), ts.M, a_triu);
                 const size_t n_triu = a_triu.size();
-                a_out.resize(n_triu + 2u * (size_t) ts.E);
+                a_out.resize(n_triu + moe_meta_mult * (size_t) ts.E);
                 std::memcpy(a_out.data(), a_triu.data(), n_triu * sizeof(float));
                 for (size_t e = 0; e < (size_t) ts.E; ++e) {
                     a_out[n_triu + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
                     a_out[n_triu + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                    if (eff_flip_aware) {
+                        a_out[n_triu + 2u * (size_t) ts.E + e] =
+                            (e < ts.expert_margin_trace_f32.size()) ? ts.expert_margin_trace_f32[e] : 1.0f;
+                    }
                 }
                 mode_flag = 3u;
                 ++sum.n_moe_shared_full_a;
             } else if (ts.is_moe) {
-                a_out.resize((size_t) ts.E * (size_t) ts.M + 2u * (size_t) ts.E);
+                a_out.resize((size_t) ts.E * (size_t) ts.M + moe_meta_mult * (size_t) ts.E);
                 const size_t n_em = (size_t) ts.E * (size_t) ts.M;
                 for (size_t i = 0; i < n_em; ++i) a_out[i] = (float) ts.A_cur[i];
                 for (size_t e = 0; e < (size_t) ts.E; ++e) {
                     a_out[n_em + e] = (e < ts.expert_trace_f32.size()) ? ts.expert_trace_f32[e] : 1.0f;
                     a_out[n_em + (size_t) ts.E + e] = (e < ts.expert_freq_f32.size()) ? ts.expert_freq_f32[e] : (1.0f / (float) ts.E);
+                    if (eff_flip_aware) {
+                        a_out[n_em + 2u * (size_t) ts.E + e] =
+                            (e < ts.expert_margin_trace_f32.size()) ? ts.expert_margin_trace_f32[e] : 1.0f;
+                    }
                 }
                 mode_flag = 2u;
                 ++sum.n_moe_diag_a;
@@ -12034,15 +12843,17 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
             if (!b_out.empty()) sha.update(b_out.data(), b_out.size() * sizeof(float));
 
             OutToc te;
-            te.name      = ts.name;
-            te.M         = ts.M;
-            te.K         = ts.K;
-            te.E         = ts.E;
-            te.a_is_diag = mode_flag;
-            te.raw_trace = (std::isfinite(ts.raw_trace) && ts.raw_trace >= 0.0) ? ts.raw_trace : 0.0;
-            te.off       = cursor;
-            te.size      = (uint64_t) (a_out.size() + b_out.size()) * sizeof(float);
-            te.sha       = sha.finish();
+            te.name           = ts.name;
+            te.M              = ts.M;
+            te.K              = ts.K;
+            te.E              = ts.E;
+            te.a_is_diag      = mode_flag;
+            te.raw_trace      = (std::isfinite(ts.raw_trace) && ts.raw_trace >= 0.0) ? ts.raw_trace : 0.0;
+            te.raw_flip_trace = (eff_flip_aware && std::isfinite(ts.raw_flip_trace) && ts.raw_flip_trace >= 0.0) ? ts.raw_flip_trace : 0.0;
+            te.mean_w2        = (eff_flip_aware && ts.have_mean_w2 && std::isfinite(ts.mean_w2) && ts.mean_w2 >= 0.0) ? ts.mean_w2 : 0.0;
+            te.off            = cursor;
+            te.size           = (uint64_t) (a_out.size() + b_out.size()) * sizeof(float);
+            te.sha            = sha.finish();
 
             ofs.write(reinterpret_cast<const char *>(a_out.data()), (std::streamsize) (a_out.size() * sizeof(float)));
             if (!b_out.empty()) {
@@ -12140,49 +12951,10 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
         return sum;
     }
 
-    // Serialize TOC and backpatch header atomically
-    std::vector<char> toc_bytes;
-    auto push_bytes = [&](const void * src, size_t n) {
-        const size_t o = toc_bytes.size();
-        toc_bytes.resize(o + n);
-        std::memcpy(toc_bytes.data() + o, src, n);
-    };
-    for (const auto & e : out_toc) {
-        const uint32_t slen = (uint32_t) e.name.size();
-        push_bytes(&slen, 4);
-        if (slen > 0) push_bytes(e.name.data(), slen);
-        push_bytes(&e.M, 8);
-        push_bytes(&e.K, 8);
-        push_bytes(&e.E, 8);
-        push_bytes(&e.a_is_diag, 1);
-        push_bytes(&e.raw_trace, 8);
-        push_bytes(&e.off, 8);
-        push_bytes(&e.size, 8);
-        push_bytes(e.sha.data(), 32);
-    }
-    push_bytes(&ple_sz, 8);
-    push_bytes(ple_sha.data(), 32);
-
-    const uint64_t toc_off = cursor;
-    ofs.write(toc_bytes.data(), (std::streamsize) toc_bytes.size());
-
-    std::memcpy(hdr.magic, AMPYAQ_MAGIC, 8);
-    hdr.version         = AMPYAQ_VERSION;
-    hdr.endian_magic    = AMPCAL_ENDIAN_LE;
-    hdr.model_file_size = model_sz;
-    std::memcpy(hdr.model_sha256, model_sha.data(), 32);
-    hdr.toc_off   = toc_off;
-    hdr.toc_size  = (uint64_t) toc_bytes.size();
-    hdr.toc_count = (uint64_t) out_toc.size();
-    Sha256 tsha;
-    tsha.update(toc_bytes.data(), toc_bytes.size());
-    const auto tdig = tsha.finish();
-    std::memcpy(hdr.toc_sha256, tdig.data(), 32);
-
-    ofs.seekp(0, std::ios::beg);
-    ofs.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
-    ofs.flush();
-    const bool ok_w = ofs.good();
+    // Serialize TOC and backpatch header atomically using the shared v5/v6 serializer.
+    const bool ok_w = finalize_yaqa_stream_v5_v6(
+        ofs, cursor, model_sz, model_sha, ple_sz, ple_sha, out_toc, eff_flip_aware,
+        eff_flip_aware ? &eff_margin_gate : nullptr);
     ofs.close();
     if (!ok_w || !atomic_replace_file(tmp_p, out_p)) {
         if (!use_ckpt) { std::error_code ec; fs::remove(tmp_p, ec); }
@@ -12259,6 +13031,34 @@ AmpYaqaSummary amp_run_yaqa_collection(const AmpYaqaOptions & opts) {
                amp_yaqa_collect_tag(ccfg).c_str(), ccfg.tok_cap > 1.0 ? ccfg.tok_cap : 0.0,
                (unsigned long long) sum.n_tok_capped, sum.min_n_eff, sum.median_n_eff, sum.max_top1_share,
                tok_n_eff_all.size());
+    }
+    if (eff_flip_aware) {
+        const double gm_tot = flip_gate_mass_sum[0] + flip_gate_mass_sum[1] + flip_gate_mass_sum[2] + flip_gate_mass_sum[3];
+        if (gm_tot > 0.0) {
+            sum.flip_gate_mass_lt90   = flip_gate_mass_sum[0] / gm_tot;
+            sum.flip_gate_mass_90_99  = flip_gate_mass_sum[1] / gm_tot;
+            sum.flip_gate_mass_99_999 = flip_gate_mass_sum[2] / gm_tot;
+            sum.flip_gate_mass_gt999  = flip_gate_mass_sum[3] / gm_tot;
+        }
+        if (!flip_n_eff_all.empty()) {
+            std::sort(flip_n_eff_all.begin(), flip_n_eff_all.end());
+            sum.flip_min_n_eff = flip_n_eff_all.front();
+        }
+        printf("[amp-yaqa] Flip-margin stream: leverage-capped=%llu max_removed=%.1f%% min_n_eff=%.1f max_top1=%.4f | "
+               "gate_mass(<0.90=%.1f%%, 0.90-0.99=%.1f%%, 0.99-0.999=%.1f%%, >=0.999=%.1f%%)\n",
+               (unsigned long long) sum.n_flip_capped, 100.0 * sum.flip_removed_frac,
+               sum.flip_min_n_eff, sum.flip_max_top1_share,
+               100.0 * sum.flip_gate_mass_lt90, 100.0 * sum.flip_gate_mass_90_99,
+               100.0 * sum.flip_gate_mass_99_999, 100.0 * sum.flip_gate_mass_gt999);
+        if (sum.flip_gate_mass_gt999 > 0.10) {
+            fprintf(stderr, "[amp-yaqa] WARNING: flip-margin gate mass at p>=0.999 is %.1f%% (>10%%); "
+                            "consider --flip-cal-mcut 6.0 or adjusting --flip-cal-sigma/--flip-cal-nu\n",
+                    100.0 * sum.flip_gate_mass_gt999);
+        }
+        if (sum.flip_removed_frac > 0.20) {
+            fprintf(stderr, "[amp-yaqa] WARNING: margin leverage winsorizer removed %.1f%% (>20%%) of raw flip trace on at least one tensor\n",
+                    100.0 * sum.flip_removed_frac);
+        }
     }
     if (sum.n_zero_grad > 0) {
         fprintf(stderr, "[amp-yaqa] WARNING: %u/%zu active tensors received ZERO backward gradient across all slices!\n",

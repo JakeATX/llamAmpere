@@ -59,6 +59,22 @@ enum AmpProbeMetric : uint32_t {
     AMP_PROBE_KL_P999     = 4, // Smooth tail-lumped KL over teacher top tokens covering 99.9% probability mass
 };
 
+// Confidence-gated top-K rival margin weighting for flip-aware calibration and smooth Q_flip probes.
+// For rival v with teacher margin m_v = z_1 - z_v > 0 and noise scale sigma0 > 0:
+//   a_v = c(p1) * (m_v / sigma0^3) * f_nu(m_v / sigma0)
+// where c(p1) = smoothstep(p_lo, p_hi, p1) and f_nu is the Student-t density (Gaussian limit for nu >= 1e5).
+// Stage-0 empirical defaults: sigma0=0.65, nu=3.5.
+struct AmpMarginGate {
+    double   sigma0     = 0.65; // Margin noise scale (nats)
+    double   nu         = 3.5;  // Student-t degrees of freedom (>= 1e5 selects Gaussian)
+    double   p_lo       = 0.80; // Smoothstep lower confidence ramp
+    double   p_hi       = 0.90; // Smoothstep upper confidence ramp
+    int32_t  top_k      = 8;    // Number of top rivals (clamped to [1, 16])
+    double   m_cut_mult = 0.0;  // Optional hard cutoff m > m_cut_mult * sigma0 (0 = disabled)
+};
+
+static constexpr int32_t AMP_MARGIN_GATE_MAX_K = 16;
+
 struct AmpCalOptions {
     std::string model_path;
     std::string ple_path;               // Optional external PLE/shard GGUF loaded via llama_model_load_from_splits
@@ -111,6 +127,8 @@ struct AmpCalOptions {
     double      high_entropy_weight     = 1.0; // >1.0 (e.g. 3.0): boost probe weight on high-entropy branching tokens
     double      high_entropy_nats       = 1.5; // Baseline teacher entropy threshold (nats) for high_entropy_weight
     bool        probe_raw_mean          = false; // Default false: 99th-percentile Winsorized weighted mean in Pass-2 probe; true: untrimmed raw weighted mean
+    bool          compute_q_flip        = false; // Default OFF: compute smooth quadratic Q_flip per probe tensor and save to probe journal
+    AmpMarginGate flip_margin_gate;              // Margin gate used when compute_q_flip == true
     bool        allow_degraded_cal = false; // --allow-degraded-cal: accept repeated corpus text, a missing deep-context slice or short self-gen (loud line)
     bool        cal_all_outputs = false;   // request an output row for every calibration token (default: only for archs whose last FFN is cropped to output rows, e.g. qwen4exp)
     bool        allow_incomplete_routed_cal = false; // --allow-incomplete-routed-cal: write the .ampcal even if routed layers lack groups / route mass / gate mass (loud line)
@@ -357,22 +375,53 @@ double amp_compute_routing_agreement(
         uint64_t * out_tokens_checked = nullptr,
         uint32_t * out_layers_checked = nullptr);
 
+double amp_smoothstep(double lo, double hi, double x);
+double amp_student_t_pdf(double x, double nu);
+double amp_margin_gate_weight(double p1, double margin, const AmpMarginGate & gate);
+
+// Precomputed teacher top-K rival margin gate weights for one scored probe position.
+struct AmpProbeFlipRef {
+    int32_t top1_id  = 0;
+    int32_t n_rivals = 0;
+    int32_t rival_ids[AMP_MARGIN_GATE_MAX_K]{};
+    double  base_margins[AMP_MARGIN_GATE_MAX_K]{};
+    float   a_weights[AMP_MARGIN_GATE_MAX_K]{}; // Rival weights after 2 * a_2 union cap
+    double  gate_sum = 0.0;
+};
+
+void   amp_build_probe_flip_ref(const float * teacher_logits, int32_t n_vocab, const AmpMarginGate & gate, AmpProbeFlipRef & out);
+double amp_eval_probe_q_flip(const float * student_logits, int32_t n_vocab, const AmpProbeFlipRef & ref);
+
+// Read per-tensor Mode-A Q_flip measurements from an AMPPROBES2 journal (10-column records),
+// a durable <cal>.qflip.tsv sidecar (3-column tensor_name/layer/q_flip with optional # model_sha and # gate headers),
+// or a plain 2-column TSV ("<tensor_name>\t<q_flip>"). When expect_model_sha or expect_gate are non-null and the
+// matching header comment is present in the file, mismatches fail closed with an error message.
+bool amp_cal_read_probe_qflip_file(
+        const std::string & path,
+        std::unordered_map<std::string, double> & out_qflip,
+        std::string * err = nullptr,
+        const std::array<uint8_t, 32> * expect_model_sha = nullptr,
+        const AmpMarginGate * expect_gate = nullptr);
+
 struct AmpProbeDiagMetrics {
     double   mean_kld      = 0.0;
     double   median_kld    = 0.0; // 50th-percentile KLD across scored positions
     double   trim1_kld     = 0.0; // Mean of smallest 99% of KLD values (excludes top 1% tail spikes)
     double   flip_p90_rate = 0.0; // Confident argmax flip fraction among positions with base_p_top >= 0.90
+    double   q_flip        = 0.0; // Smooth quadratic flip-risk proxy: mean_t sum_{v in topK} 0.5 * a_{t,v} * (dm_v)^2
     uint64_t n_positions   = 0;
     uint64_t n_trimmed     = 0;
     uint64_t n_p90         = 0;
     uint64_t n_p90_flips   = 0;
 };
 
-// Compute mean KLD, median KLD, 1%-upper-trimmed KLD, and confident (base_p_top >= 0.90) argmax flip rate.
+// Compute mean KLD, median KLD, 1%-upper-trimmed KLD, confident (base_p_top >= 0.90) argmax flip rate,
+// and optional smooth quadratic flip-risk metric Q_flip.
 AmpProbeDiagMetrics amp_compute_kld_diag(
         const std::vector<double> & klds,
         const std::vector<float> & base_p_top,
-        const std::vector<uint8_t> & same_top);
+        const std::vector<uint8_t> & same_top,
+        const std::vector<double> * q_flips = nullptr);
 
 // Compute outlier-capped (Winsorized) weighted mean: values above the weighted cap_quantile (default 0.99)
 // are clamped to that quantile while retaining full weight on all values <= cap_quantile.
