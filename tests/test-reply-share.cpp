@@ -51,7 +51,7 @@ int main() {
     assert(!common_reply_share::make("-5", nullptr).on());
     assert(common_reply_share::make("90", nullptr).pct == 50);
     assert(common_reply_share::make("25", "0").min_us == 0);
-    assert(common_reply_share::make("25", nullptr).min_us == 1000000);
+    assert(common_reply_share::make("25", nullptr).min_us == 250000);
 
     // slow card: 4 s prompt batch, 100 ms reply step, 25 %: a third of the prompt time goes to the replies
     {
@@ -73,8 +73,8 @@ int main() {
     }
     // fast card: short prompt steps, nothing changes
     {
-        const auto res = sim(common_reply_share::make("40", nullptr), 100, 400000, 20000, 1, 1000000);
-        assert(res.reply_only == 0 && res.total_us == 100*400000);
+        const auto res = sim(common_reply_share::make("40", nullptr), 100, 200000, 20000, 1, 1000000);
+        assert(res.reply_only == 0 && res.total_us == 100*200000);
     }
     // the generating slot ends during the reply-only steps: the prompt goes on at once
     {

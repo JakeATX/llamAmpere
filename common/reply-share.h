@@ -3,7 +3,7 @@
 // LLAMA_SERVER_REPLY_SHARE=<percent> (default 15, 0 = off, at most 50; LLAMA_DEFAULTS=legacy: 0): while one slot generates and another reads its
 // prompt, every prompt step is followed by reply-only steps until they took <percent> of the time of the two together.
 // Without it a reply gets one step per prompt batch. The prompt batches stay as they are.
-// LLAMA_SERVER_REPLY_SHARE_MIN_MS=<ms> (default 1000): a prompt step shorter than this already lets the replies step
+// LLAMA_SERVER_REPLY_SHARE_MIN_MS=<ms> (default 250): a prompt step shorter than this already lets the replies step
 // often enough and is followed by none; 0 = the share after every prompt step.
 // Not for a user whose only company are realtime or TTS replies: those do not count as generating slots.
 // Pure decision on measured step times, no clock and no server state here.
@@ -14,7 +14,7 @@
 
 struct common_reply_share {
     int     pct       = 0;
-    int64_t min_us    = 1000000;
+    int64_t min_us    = 250000;
     int64_t prompt_us = 0; // the last prompt step; 0 = nothing is owed
     int64_t reply_us  = 0; // reply-only steps since then, without the first one
     bool    switched  = false; // that first one is done
