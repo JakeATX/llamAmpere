@@ -125,4 +125,17 @@ int aitvl_cuda_encode_twosided(
         const ai4_v3_encode_opts & opts,
         uint8_t * dst_host, size_t dst_nbytes,
         float * elapsed_ms = nullptr);
+
+// Batched multi-expert encoding (full structs & AIT4V/AIT5V B=16 helper in aitvl_encode_batch.h).
+struct AitvlBatchExpert;
+struct AitvlBatchStats;
+
+int aitvl_cuda_encode_batch(
+        AitvlEncCtx * ctx,
+        int B,
+        ggml_type type,
+        int64_t M, int64_t K,
+        AitvlBatchExpert * experts,
+        int n_experts,
+        AitvlBatchStats * stats_out = nullptr);
 #endif
