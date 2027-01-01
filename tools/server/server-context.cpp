@@ -34,6 +34,7 @@
 #include "build-info.h"
 #include "common.h"
 #include "dev-rows.h"
+#include "reply-share.h"
 #include "fit.h"
 #include <functional>
 #include "llama.h"
@@ -5013,6 +5014,11 @@ private:
     server_warm_stagger           warm_stagger = server_warm_stagger::from_env();
     // SWP-CHUNKSTALL (LLAMA_SERVER_CHUNKSTALL=1, default off): cap prompt work per round while writers wait, see header
     server_chunkstall             chunkstall = server_chunkstall::from_env();
+    // LLAMA_SERVER_REPLY_SHARE (default 0 = off): reply-only steps after a long prompt step, see common/reply-share.h
+    common_reply_share            reply_share = common_reply_share::make(
+            getenv("LLAMA_SERVER_REPLY_SHARE"), getenv("LLAMA_SERVER_REPLY_SHARE_MIN_MS"));
+    bool                          reply_only_round  = false; // this round: the prompts add nothing
+    bool                          reply_round_read  = false; // this round read prompt
     // CB-ONECARD-96U (LLAMA_SERVER_CB=1, default off): KV budget admission + FIFO wait queue + draft gate, see server-cb.h
     server_cb                     cb = server_cb::from_env();
     // Multi-user concurrent draft-slot cap & verify-token scheduler (LLAMA_SERVER_MAX_DRAFT_SLOTS; 0 = kill switch)
@@ -13699,6 +13705,25 @@ private:
             idle_save_step(/*busy =*/ true); // a small piece between two rounds; none while a prompt is read
         }
 
+        // [REPLYSHARE] only while there is another slot to share with: one user costs no clock reads
+        bool reply_timed = false;
+        if (reply_share.on() && params_base.cont_batching) {
+            int  n_active = 0;
+            bool reading  = false;
+            for (const auto & slot : slots) {
+                n_active += slot.is_processing() ? 1 : 0;
+                reading   = reading || (slot.is_processing() &&
+                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT));
+            }
+            reply_timed = reading && n_active > 1;
+        }
+        if (!reply_timed) {
+            reply_share.reset();
+        }
+        reply_only_round = reply_share.hold();
+        reply_round_read = false;
+        const int64_t reply_t0 = reply_timed ? ggml_time_us() : 0;
+
         const int64_t chunkstall_t0 = chunkstall.on ? ggml_time_us() : 0;
         chunkstall_round_writer_rows = 0;
         chunkstall_round_prompt_rows = 0;
@@ -13710,6 +13735,7 @@ private:
             pre_decode();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
+            reply_share.reset();
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
 
             // the batch is half-built and not rendered, skip now to avoid UB
@@ -13838,6 +13864,19 @@ private:
         if (chunkstall.on && chunkstall_round_ok && batch.size() > 0) {
             chunkstall.observe(chunkstall_round_writer_rows, chunkstall_round_prompt_rows,
                     (ggml_time_us() - chunkstall_t0 - chunkstall_round_wait_us) / 1000.0);
+        }
+
+        if (reply_timed) {
+            const int64_t us = ggml_time_us() - reply_t0 - chunkstall_round_wait_us; // a heat gate wait is no work
+            if (!chunkstall_round_ok) {
+                reply_share.reset();
+            } else if (reply_only_round) {
+                reply_share.reply_step(us);
+            } else if (reply_round_read) {
+                reply_share.prompt_step(us);
+            } else {
+                reply_share.reset();
+            }
         }
     }
 
@@ -14035,9 +14074,10 @@ private:
         const bool warm_writers = warm_stagger.on() && std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
             return slot.state == SLOT_STATE_GENERATING;
         });
-        const bool warm_hold = warm_stagger.hold(warm_writers);
+        const bool warm_hold = !reply_only_round && warm_stagger.hold(warm_writers);
 
-        const bool has_checkpoint_restored_prompt = std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
+        // [REPLYSHARE] a reply-only round has no prompt rows, so nothing keeps the writers out of it
+        const bool has_checkpoint_restored_prompt = !reply_only_round && std::any_of(slots.begin(), slots.end(), [&](const server_slot & slot) {
             if (warm_hold && slot.task && slot.task->params.warm) {
                 return false; // a held warm slot adds nothing this round, the writers need not sit out for it
             }
@@ -14062,7 +14102,9 @@ private:
         const int64_t nano_mu_b1_min   = nano_mu_b1_on ? llama_nano_b1_mu_min_tokens() : 0;
         const bool    nano_mu_b1_yield = nano_mu_b1_on && llama_nano_b1_mu_yield_writers();
         const bool    nano_mu_b1_writer_turn = nano_mu_b1_yield && nano_mu_b1_last_was_solo;
-        nano_mu_b1_last_was_solo = false;
+        if (!reply_only_round) {
+            nano_mu_b1_last_was_solo = false; // [REPLYSHARE] the writers' turn after a solo pass is still to come
+        }
         const bool nano_mu_b1_has_writers = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
             return s.state == SLOT_STATE_GENERATING && s.task &&
                    s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME;
@@ -14109,7 +14151,7 @@ private:
             }
             return (n_task - cur_pos) >= nano_mu_b1_need;
         };
-        const bool nano_mu_b1_yield_now = nano_mu_b1_yield && !(nano_mu_b1_writer_turn && nano_mu_b1_has_writers);
+        const bool nano_mu_b1_yield_now = !reply_only_round && nano_mu_b1_yield && !(nano_mu_b1_writer_turn && nano_mu_b1_has_writers);
         const bool nano_mu_b1_has_cand  = nano_mu_b1_on && std::any_of(slots.begin(), slots.end(), slot_is_nano_mu_b1_cand);
         int32_t nano_mu_b1_solo_slot = -1;
 
@@ -14140,6 +14182,9 @@ private:
 
             generating.push_back(&slot);
         });
+
+        // [REPLYSHARE] no writer left for a reply-only round: the prompts go on at once
+        reply_only_round = reply_only_round && !generating.empty();
 
         // CB-ONECARD-96U draft gate (LLAMA_SERVER_CB_SPEC_OFF_ABOVE): above N generating users fresh rounds are plain steps
         bool cb_spec_ok = true;
@@ -14797,7 +14842,7 @@ private:
         // The target's buffer for the drafter's features may hold fewer rows than a batch (LLAMA_DSPARK_DEV_INJECT_UBATCH_ROWS). Where prompts run in ubatches of
         // that size anyway, a call of at most these rows keeps the features on the card; where the ladder gets larger ubatches the calls stay whole (common/dev-rows.h)
         bool dev_rows_capped = false;
-        if (const int32_t rows = spec ? llama_layer_inp_dev_rows(ctx_tgt) : 0; common_dev_rows_ctl::usable(n_batch, rows)) {
+        if (const int32_t rows = spec && !reply_only_round ? llama_layer_inp_dev_rows(ctx_tgt) : 0; common_dev_rows_ctl::usable(n_batch, rows)) {
             if (std::any_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.task && s.state == SLOT_STATE_STARTED; })) {
                 dev_rows_ctl.start();
             } else {
@@ -14819,8 +14864,18 @@ private:
         };
 
         // next, batch any pending prompts without exceeding n_batch (short prompts first, LLAMA_SERVER_SHORT_FIRST)
-        if (params_base.cont_batching || batch.size() == 0) {
-            bool add_ok = true; // false means the batch is full, skip remaining slots
+        if ((params_base.cont_batching || batch.size() == 0) && !reply_only_round) {
+            bool add_ok = true;
+            // [REPLYSHARE] did this round read prompt: rows in the batch, or an image evaluated while filling it
+            const int32_t reply_rows0 = batch.size();
+            auto reply_prompt_pos = [&]() {
+                int64_t n = 0;
+                for (const auto & slot : slots) {
+                    n += slot.state == SLOT_STATE_PROCESSING_PROMPT ? (int64_t) slot.prompt.n_tokens() : 0;
+                }
+                return n;
+            };
+            const int64_t reply_pos0 = reply_share.on() ? reply_prompt_pos() : 0; // false means the batch is full, skip remaining slots
 
             iterate_prompts(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch || mix_capped() || nano_mu_b1_solo_slot >= 0) {
@@ -16823,6 +16878,7 @@ private:
                     slot_batched = &slot;
                 }
             });
+            reply_round_read = reply_share.on() && (batch.size() > reply_rows0 || reply_prompt_pos() != reply_pos0);
         }
 
         chunkstall_round_writer_rows = mix_batch0;
@@ -18441,7 +18497,7 @@ private:
 
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
-            if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
+            if ((slot.state == SLOT_STATE_PROCESSING_PROMPT && !reply_only_round) || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {
                     send_partial_response(slot, {}, true);
                 }
@@ -19630,7 +19686,7 @@ private:
         const bool has_prompt_slot = std::any_of(slots.begin(), slots.end(), [](const server_slot & s) {
             return s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED;
         });
-        if (has_prompt_slot) {
+        if (has_prompt_slot && !reply_only_round) {
             spec_cohort_st.skipped++;
             return;
         }

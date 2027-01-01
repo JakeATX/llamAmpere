@@ -1,0 +1,46 @@
+#pragma once
+
+// LLAMA_SERVER_REPLY_SHARE=<percent> (0 = off, default; at most 50): while one slot generates and another reads its
+// prompt, every prompt step is followed by reply-only steps until they took <percent> of the time of the two together.
+// Without it a reply gets one step per prompt batch. The prompt batches stay as they are.
+// LLAMA_SERVER_REPLY_SHARE_MIN_MS=<ms> (default 1000): a prompt step shorter than this already lets the replies step
+// often enough and is followed by none; 0 = the share after every prompt step.
+// Pure decision on measured step times, no clock and no server state here.
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+
+struct common_reply_share {
+    int     pct       = 0;
+    int64_t min_us    = 1000000;
+    int64_t prompt_us = 0; // the last prompt step; 0 = nothing is owed
+    int64_t reply_us  = 0; // reply-only steps since then
+
+    static common_reply_share make(const char * pct_str, const char * min_ms_str) {
+        common_reply_share r;
+        r.pct = pct_str ? std::clamp(atoi(pct_str), 0, 50) : 0;
+        if (min_ms_str && *min_ms_str) {
+            r.min_us = std::max<int64_t>(0, atoll(min_ms_str)) * 1000;
+        }
+        return r;
+    }
+
+    bool on() const { return pct > 0; }
+
+    // is the next step reply-only?
+    bool hold() const { return prompt_us > 0 && reply_us * (100 - pct) < prompt_us * pct; }
+
+    void reset() { prompt_us = 0; reply_us = 0; }
+
+    // a step that read prompt (with or without reply rows) took us
+    void prompt_step(int64_t us) {
+        reset();
+        if (on() && us >= min_us) {
+            prompt_us = us;
+        }
+    }
+
+    // a reply-only step took us; at least 1 so that the hold always ends
+    void reply_step(int64_t us) { reply_us += std::max<int64_t>(1, us); }
+};
