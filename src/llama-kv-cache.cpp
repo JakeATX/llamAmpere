@@ -7082,6 +7082,17 @@ bool llama_kv_cache::kv_tier_prepare_restore(uint32_t n_rec) {
             kv_size_cells, n_kv_cells, sinks_cells, tail_win, kv_tier_be, lsa_win);
 }
 
+bool llama_kv_cache::kv_tier_emergency_move() {
+    if (!kv_tier.active()) {
+        return false;
+    }
+    const size_t before = kv_tier.stage1_count();
+    kv_tier.set_emergency_move(true);
+    (void) kv_tier_evaluate_live(); // a refused or parked move: the next prepare() reports it
+    kv_tier.set_emergency_move(false);
+    return kv_tier.stage1_count() < before;
+}
+
 bool llama_kv_cache::kv_tier_evaluate_live(uint32_t min_groups_needed, bool exact_demand, uint32_t extra_alloc_count) {
     if (!kv_tier.active() || !sj_kvarn.enabled()) {
         return true;

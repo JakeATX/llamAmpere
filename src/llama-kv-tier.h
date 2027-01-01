@@ -1865,12 +1865,12 @@ static inline void llama_kv_tier_finalize_peak_admission(
     }
 }
 
-// LLAMA_KV_TIER_EMERGENCY_CUTOVER (default 1): with the late cutover, another program may take the memory the move was
-// planned with. Stage 1 then still leaves, but only when a growth it needs does not fit: a shortage alone costs this cache
-// nothing, and after a move every reply is slower. Not covered: a compute buffer that cannot grow while the cache needs
-// no new pages.
-static inline bool llama_kv_tier_emergency_should_cutover(bool enabled, bool late_cutover, uint32_t stage, bool growth_fails) {
-    return enabled && late_cutover && stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && growth_fails;
+// LLAMA_KV_TIER_EMERGENCY_CUTOVER (default 1; 0 with LLAMA_DEFAULTS=legacy): another program may take the memory the move
+// was planned with. Stage 1 then still leaves, but only when a growth it needs fails: this path never moves on a shortage
+// alone (the planned move in step() may), because after a move every reply is slower. Same for every cache, early or late
+// cutover. A compute buffer that cannot grow asks for the move itself (llama_kv_tier_runtime::set_emergency_move).
+static inline bool llama_kv_tier_emergency_should_cutover(bool enabled, uint32_t stage, bool growth_fails) {
+    return enabled && stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM && growth_fails;
 }
 
 // After a failed emergency move (which may have copied the whole cache out and back), the next one waits until free
@@ -2399,6 +2399,13 @@ public:
     bool ensure_groups(uint32_t groups_needed, ggml_backend * fallback_be = nullptr);
     // false: evaluate() starts no emergency move. For a caller that cannot refuse the batch.
     void set_emergency_allowed(bool allowed) { emergency_allowed_ = allowed; }
+    // true: a compute buffer cannot grow. evaluate() moves every Stage 1 cache that can give pages back, down to its
+    // floor (the size needed is not known), with no growth of its own pending.
+    void set_emergency_move(bool on) { emergency_move_ = on; }
+    size_t stage1_count() const {
+        return size_t(std::count_if(entries.begin(), entries.end(),
+                [](const entry & e) { return e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM; }));
+    }
 
     // R4-H5 + R5-B1 + R5-H3: Plan restore residency BEFORE reading checkpoint body records:
     // preserves all `live_sealed_recs` across peer streams (zero-evac direct cutover ONLY when pool is empty!),
@@ -2444,6 +2451,7 @@ private:
     std::vector<entry>        entries;
     std::function<int64_t(ggml_backend_device *, bool)> draft_room_fn; // late: for layers that move late (late_cutover_on)
     bool                      emergency_allowed_   = true;
+    bool                      emergency_move_      = false;
     int64_t                   host_avail_override_ = INT64_MIN;
     int64_t                   free_vram_override_  = INT64_MIN;
     int                       late_cutover_test_   = -1;

@@ -324,7 +324,7 @@ const llama_kv_tier_config & llama_kv_tier_cfg() {
         // step and the memory of the move no longer fit above the reserve. 2: also for caches with LSA or QSA layers or a
         // hot ceiling.
         c.late_cutover   = uint8_t(env_i64("LLAMA_KV_TIER_LATE_CUTOVER", ggml_defaults_legacy() ? 0 : 1, 0, 2));
-        c.emergency_cutover = env_i64("LLAMA_KV_TIER_EMERGENCY_CUTOVER", 1, 0, 1) != 0;
+        c.emergency_cutover = env_i64("LLAMA_KV_TIER_EMERGENCY_CUTOVER", ggml_defaults_legacy() ? 0 : 1, 0, 1) != 0;
         c.probation_slots = uint32_t(env_i64("LLAMA_KV_TIER_PROBATION_SLOTS", c.probation_slots, 0, 4096));
         c.admit_win       = llama_kv_tier_parse_admit_win(std::getenv("LLAMA_KV_TIER_ADMIT_WIN"));
         return c;
@@ -1190,7 +1190,7 @@ bool llama_kv_tier_runtime::evaluate(
             }
         }
         const int64_t  now_us       = fast_path ? ggml_time_us() : 0;
-        if (fast_path && host_avail_override_ == INT64_MIN && free_vram_override_ == INT64_MIN &&
+        if (fast_path && !emergency_move_ && host_avail_override_ == INT64_MIN && free_vram_override_ == INT64_MIN &&
                 e.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM &&
                 clamped_need <= e.mapped_groups &&
                 n_sealed_records == e.last_sealed_recs &&
@@ -1505,11 +1505,15 @@ bool llama_kv_tier_runtime::evaluate(
         // now, and release Stage 1 pages first if the move's own allocations do not fit in what is free.
         bool release_first = false;
         bool emergency     = false;
-        if (dec.budget_infeasible && est_fn && emergency_allowed_ && dec.action == LLAMA_KV_TIER_ACT_NONE &&
+        // A ceiling that cannot hold the floor never moves. An explicit ceiling also ends a growth that would fit the card.
+        const bool ceiling_unfit = e.has_hot_ceiling && (e.hot_ceiling_cells <= 0 || !llama_kv_tier_ceiling_fits_floor(
+                probe_min_cells, e.hot_ceiling_cells, e.spec.unit_cells, int64_t(e.total_records) * int64_t(u_per_rec)));
+        const bool growth_fails  = (clamped_need > e.mapped_groups && next_growth_bytes > headroom) || ceiling_ends_prompt;
+        if (est_fn && emergency_allowed_ && !ceiling_unfit && dec.action == LLAMA_KV_TIER_ACT_NONE &&
                 llama_kv_tier_emergency_retry_ok(e.emergency_fail_us, e.emergency_fail_free, ggml_time_us(), int64_t(dfree)) &&
                 llama_kv_tier_emergency_should_cutover(
-                    cfg.emergency_cutover, late_cutover_on(e), e.stage,
-                    clamped_need > e.mapped_groups && next_growth_bytes > headroom)) {
+                    cfg.emergency_cutover, e.stage,
+                    emergency_move_ || (dec.budget_infeasible && growth_fails))) {
             std::lock_guard<std::mutex> lock(g_host_admit_mutex);
             in.host_avail_bytes            = (host_avail_override_ == INT64_MIN)
                     ? llama_kv_tier_host_mem_available()
@@ -1519,7 +1523,8 @@ bool llama_kv_tier_runtime::evaluate(
             em_in.cutover_peak_extra_bytes = 0;
             em_in.late_peak_bytes          = 0;
             llama_kv_tier_step_out em = llama_kv_tier_step(em_in);
-            const bool     planned  = em.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
+            // a compute buffer needs the room: keep the floor only
+            const bool     planned  = !emergency_move_ && em.action == LLAMA_KV_TIER_ACT_BEGIN_CUTOVER;
             const size_t   layer_u  = size_t(e.spec.heads_local) * size_t(e.spec.unit_head_bytes);
             const uint32_t units    = llama_kv_tier_emergency_units(
                     planned ? em.target_hot_units : 0u, floor_u, int64_t(st.vmm_mapped), layer_u, e.n_layers);
@@ -1532,7 +1537,8 @@ bool llama_kv_tier_runtime::evaluate(
                     if (it == 1) {
                         stage_u = 0;
                     }
-                    if (est_fn(e.buf, hot, stage_u, clamped_need, &em_est)) {
+                    if (est_fn(e.buf, hot, stage_u, clamped_need, &em_est) && (!emergency_move_ ||
+                            llama_kv_tier_emergency_releasable(int64_t(st.vmm_mapped), hot, layer_u, e.n_layers) > 0)) {
                         mode = llama_kv_tier_emergency_admit(
                                 int64_t(em_est.cutover_peak_extra_bytes), int64_t(dfree),
                                 llama_kv_tier_emergency_releasable(int64_t(st.vmm_mapped), hot, layer_u, e.n_layers),

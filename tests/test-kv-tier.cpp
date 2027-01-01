@@ -1459,6 +1459,71 @@ static void test_cuda_release_first_cutover(const cuda_tier_procs & p) {
     }
 }
 
+// The emergency move through evaluate(), for the caches that keep the early cutover and for a compute buffer that cannot
+// grow. "src" below is src/llama-kv-tier.cpp; each case names what it fails without.
+static void test_cuda_emergency_move(const cuda_tier_procs & p) {
+    printf("[EMERG] emergency move: LSA, hot ceiling, LATE_CUTOVER=0, compute buffer\n");
+    const uint32_t n_records = 1024;
+    const uint32_t used      = 512;
+    const uint32_t need      = 600; // more than the pages of `used` records hold
+    const uint32_t heads     = 4;
+    const size_t   stride    = 140288;
+    const llama_kv_tier_spec specs[3] = {
+        llama_kv_tier_spec_lsa_strip(heads, stride),
+        llama_kv_tier_spec_lsa_page(heads, stride),
+        llama_kv_tier_spec_qsa(heads, stride),
+    };
+    enum { LSA, CEILING, LATE_OFF, COMPUTE, COMPUTE_UNFIT, N_CASES };
+
+    for (int ci = 0; ci < 3; ++ci) {
+        for (int k = 0; k < N_CASES; ++k) {
+            meta_test_buf m;
+            const bool made = meta_test_buf_make(p, specs[ci], n_records, stride, used, 900 + ci * N_CASES + k, m);
+            CHECK(made);
+            if (!made) { meta_test_buf_free(m); continue; }
+            {
+                llama_kv_tier_runtime rt;
+                CHECK(rt.attach(p.dev, m.buf, specs[ci], /*n_layers=*/1u, n_records, /*initial_groups=*/used,
+                        0, false, 4096, /*lsa_active=*/k == LSA));
+                const int64_t rc = specs[ci].record_cells;
+                // free 0: no planned move fits and no growth either. COMPUTE: the controller sees plenty of memory.
+                const bool    compute = k == COMPUTE || k == COMPUTE_UNFIT;
+                const int64_t ceiling = k == CEILING ? 700 * rc : k == COMPUTE_UNFIT ? 1024 : 0;
+                rt.set_test_overrides(ceiling, 4096, /*host_avail=*/int64_t(48) << 30, /*ceiling_explicit=*/true,
+                        /*free_vram=*/compute ? int64_t(16) << 30 : 0);
+                rt.set_test_late_cutover(k == LATE_OFF ? 0 : 1);
+                const auto eval = [&](uint32_t g) {
+                    return rt.evaluate(int64_t(n_records) * rc, int64_t(g) * rc, used, g, 1, 4096, 0, 0, nullptr);
+                };
+                llama_kv_tier_stats st{};
+                // a shortage alone moves nothing (src: `dec.budget_infeasible && growth_fails`)
+                if (k != COMPUTE_UNFIT) {
+                    CHECK(eval(used));
+                    CHECK(p.get_stats(m.buf, &st));
+                    CHECK(st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM);
+                }
+                if (compute) {
+                    // src: `emergency_move_ ||`; COMPUTE_UNFIT: `!ceiling_unfit`
+                    rt.set_emergency_move(true);
+                    (void) eval(used);
+                    rt.set_emergency_move(false);
+                } else {
+                    // src: llama_kv_tier_emergency_should_cutover called without late_cutover_on(e) (before: error)
+                    CHECK(eval(need));
+                }
+                CHECK(p.get_stats(m.buf, &st));
+                CHECK((st.stage == LLAMA_KV_TIER_STAGE1_FULL_VRAM) == (k == COMPUTE_UNFIT));
+                CHECK(rt.stage1_count() == (k == COMPUTE_UNFIT ? 1u : 0u));
+                std::vector<uint8_t> chk(m.ref.size());
+                ggml_backend_tensor_get(m.t0, chk.data(), 0, chk.size());
+                CHECK(std::memcmp(chk.data(), m.ref.data(), m.ref.size()) == 0);
+                printf("    spec %d case %d checked\n", ci, k);
+            }
+            meta_test_buf_free(m);
+        }
+    }
+}
+
 static void test_cuda_inplace_3stage_lifecycle(const cuda_tier_procs & p) {
     printf("[B1] CUDA VMM 3-stage lifecycle (128-cell LSA low-bit in-place, tail cuMemUnmap, 1 gen bump)\n");
     // 2 layers, 32 records/layer, 4 heads, 64 KiB/head => 256 KiB/record => 8 MiB/layer (4 VMM pages/layer)
@@ -5032,12 +5097,11 @@ static void test_emergency_cutover_decision() {
     const int64_t MiB = 1ll << 20;
     const uint32_t s1 = LLAMA_KV_TIER_STAGE1_FULL_VRAM;
     // a failed growth moves; a shortage alone does not (the cache on the card still serves every cell)
-    CHECK(llama_kv_tier_emergency_should_cutover(true, true, s1, true));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, s1, false));
-    // the switch, LATE_CUTOVER=0 and later stages never move
-    CHECK(!llama_kv_tier_emergency_should_cutover(false, true, s1, true));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, false, s1, true));
-    CHECK(!llama_kv_tier_emergency_should_cutover(true, true, LLAMA_KV_TIER_STAGE3_HYBRID, true));
+    CHECK(llama_kv_tier_emergency_should_cutover(true, s1, true));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, s1, false));
+    // the switch and later stages never move
+    CHECK(!llama_kv_tier_emergency_should_cutover(false, s1, true));
+    CHECK(!llama_kv_tier_emergency_should_cutover(true, LLAMA_KV_TIER_STAGE3_HYBRID, true));
 
     // guards the host test of llama_kv_tier_emergency_admit: refused or unreadable host memory keeps today's error
     CHECK(llama_kv_tier_emergency_admit(200 * MiB, 99 * MiB, 4096 * MiB, 1500 * MiB, 0, 1000 * MiB, 1024 * MiB) ==
@@ -6050,6 +6114,16 @@ int main(int argc, char ** argv) {
         printf("release-first: %d failure(s)\n", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "emergency-move") == 0) { // this card test alone; no card = failure
+        cuda_tier_procs procs{};
+        if (load_cuda_tier_procs(procs) != proc_load_status::OK) {
+            fprintf(stderr, "FAIL: no CUDA VMM device\n");
+            return 1;
+        }
+        test_cuda_emergency_move(procs);
+        printf("emergency-move: %d failure(s)\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     test_least_bytes();
     test_meta_plan_matches_reserve();
     test_compact_stage_ladder_and_demand_stats();
@@ -6084,6 +6158,7 @@ int main(int argc, char ** argv) {
         test_cuda_meta_reserve_failure_rolls_back(procs);
         test_cuda_inplace_3stage_lifecycle(procs);
         test_cuda_release_first_cutover(procs);
+        test_cuda_emergency_move(procs);
         test_cuda_repacked_codecs_and_stage(procs);
         test_cuda_importance_clock_2hit_and_protect(procs);
         test_cuda_probation(procs);

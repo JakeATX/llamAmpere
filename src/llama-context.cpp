@@ -17554,7 +17554,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         moe_cache->pp_direct_backfill_missing(check_tok, (int64_t) model.hparams.n_expert_used_max());
     }
     if (!prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
-        return -2;
+        // the compute buffer cannot grow while the cache may hold the card: one emergency move, then try once more
+        llama_kv_cache * kv = cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT ? llama_sj_kvarn_cache(memory.get()) : nullptr;
+        if (!kv || !kv->kv_tier_emergency_move() || !prompt_buffers_resize(n_tokens_all, &batch_inp, tagged)) {
+            return -2;
+        }
     }
     pp_dec.mark("scratch_resize");
     b1_cache_collect = false;
