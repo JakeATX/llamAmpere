@@ -41,7 +41,7 @@ def narrow_layers(config, manifest):
     """a different feed-forward size in every layer, in the config and in the shapes of its records"""
     tc = config.get('text_config', config)
     full, n = tc['intermediate_size'], tc['num_hidden_layers']
-    sizes = [full - 64 * (i + 1) for i in range(n)]
+    sizes = [full - 128 * (i + 1) for i in range(n)]  # whole rotation blocks
     tc['layer_intermediate_sizes'] = sizes
     for name, r in manifest['tensors'].items():
         i = r.get('layer', -1)
