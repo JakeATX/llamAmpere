@@ -42,7 +42,7 @@ static void test_qwen4exp_hc_mean_math(int64_t n_embd, int64_t hc, int64_t n_tok
         for (int64_t s = 0; s < hc; ++s) {
             for (int64_t e = 0; e < n_embd; ++e) {
                 const int64_t idx = (t * hc + s) * n_embd + e;
-                x_data[idx] = std::sinf((float) (idx + 1) * 0.37f) * (float) (s + 1) - 0.25f * (float) t;
+                x_data[idx] = std::sin((float) (idx + 1) * 0.37f) * (float) (s + 1) - 0.25f * (float) t;
             }
         }
     }
