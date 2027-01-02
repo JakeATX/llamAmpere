@@ -259,7 +259,9 @@ Use these only to compare or to work around a problem, and please report what yo
 
 Additional opt-in and tuning switches (off unless you set them): `LLAMA_QWEN4_DF2_UB_CTX_MAX` (Qwen4-35B-A3B with DFlash 2:
 keep 4,096-token prompt chunks at or below this context; unset = off), `GGML_CUDA_HC_PREFILL_MIN_T` (Qwen4-35B-A3B
-multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_QSA_CLOCK_FAST` (faster sparse-attention cache bookkeeping kernel; default
+multi-user verify kernel threshold; default 16 = unchanged), `GGML_CUDA_HC_PREFILL_BITS` (Q8_0 hyper-connection weights, prompts
+of 16 tokens and more on Ampere: bits the activations are rounded to; default `8`, `15` = finer for both products, `1` = only
+the down input, `2` = only the up input), `GGML_CUDA_QSA_CLOCK_FAST` (faster sparse-attention cache bookkeeping kernel; default
 off). On by default for Qwen4-35B-A3B from v0.8.3: `GGML_CUDA_Q4P_MU_LID_FAST` (faster multi-user indexer kernel; it sums
 in a different order, so outputs can differ at rounding level only; `=0` turns it off), `GGML_CUDA_NVFP4_DQ8` (NVFP4 dequantize with 8 blocks per GPU thread group; default off),
 `LLAMA_CKPT_SJ_END` and `LLAMA_CKPT_SJ_ONE` (models with recurrent state on an SJ-KVaRN cache: one exact checkpoint near the end

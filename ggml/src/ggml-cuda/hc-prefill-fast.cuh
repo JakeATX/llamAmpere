@@ -16,3 +16,10 @@ using ggml_cuda_hc_pf_is_local_fn = bool (*)(const ggml_backend_cuda_context &, 
 
 int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
         ggml_cuda_hc_pf_is_local_fn is_local);
+
+// Fusions launched so far; fine = only those with at least one 15-bit input (GGML_CUDA_HC_PREFILL_BITS != 8).
+int64_t ggml_cuda_hc_prefill_count(bool fine);
+
+// Pool bytes of the fusion that ends at this DSV4_HC_PRE node, in allocation order, for the borrowed scratch plan. Returns the
+// number of sizes: 0 at the default 8 bits (that plan stays as it was) and for other nodes.
+int ggml_cuda_hc_prefill_fine_scratch(const ggml_tensor * hc_pre, size_t (&bytes)[3]);

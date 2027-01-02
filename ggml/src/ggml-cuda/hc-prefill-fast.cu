@@ -9,6 +9,8 @@
 //   Stage 3: k_hc_pf_up_pre_q8_0 / k_hc_pf_up_pre_q6_k — Ampere IMMA (m16n8k32 for Q8_0,
 //            m16n8k16 for Q6_K, magic-float bias, BN=64 @ 2 CTAs/SM within 64 KB SMEM carveout
 //            preserving 64 KB L1 cache, STACK:0) + direct zero-barrier gated DSV4_HC_PRE epilogue.
+//   GGML_CUDA_HC_PREFILL_BITS=15|1|2 runs the kernels of hc-prefill-q15.cu (15-bit activations) for both products, the
+//   down product or the up product; default 8 = the kernels here.
 
 #include "hc-prefill-fast.cuh"
 #include "ggml-impl.h"
@@ -23,30 +25,11 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+#include "hc-prefill-impl.cuh"
+#include "hc-prefill-q15.cuh"
 #include "q8p.cuh"
 
 namespace hcpf {
-
-static constexpr int HC       = 4;
-static constexpr int QK_SB    = 128;   // 4 x 32-element Q8_1 sub-blocks per superblock
-static constexpr int BM_DOWN  = 64;    // 64 rows = half Q8SuperBlock -> 256 CTAs @ T=4096, 2 CTAs/SM
-static constexpr int BN_DOWN  = 64;
-static constexpr int X_ROW_B  = 144;   // 4 x 34 B (block_q8_0) + 8 B pad
-static constexpr int E_TILE   = 32;    // embedding cols per up_pre CTA -> 4 * 32 = 128 rows
-static constexpr int BM_UP    = HC * E_TILE;
-static constexpr int BN_UP    = 64;    // 2 CTAs/SM within 64 KB SMEM -> preserves 64 KB L1!
-static constexpr int GROUP_E  = 8;
-static constexpr int NTHREADS = 256;
-static constexpr int MAGIC_I  = 0x4B400000;
-static constexpr float MAGIC_F = 12582912.0f;
-
-struct __align__(16) Q8SuperBlock {
-    float  d[4];
-    int8_t qs[128];
-};
-static_assert(sizeof(Q8SuperBlock) == 144, "hcpf: Q8SuperBlock must be 144 bytes");
-static_assert(sizeof(block_q8_0) == 34,    "hcpf: unexpected block_q8_0 size");
-static_assert(sizeof(block_q6_K) == 210,   "hcpf: unexpected block_q6_K size");
 
 static bool enabled() {
     static const bool on = [] {
@@ -72,6 +55,42 @@ static int min_tokens() {
     }();
     return v;
 }
+
+// GGML_CUDA_HC_PREFILL_BITS: rounding of the activations per 32 values.
+//   8 (default) = both products read 8 bits; 15 = both read 15 bits; 1 = only the down input fine; 2 = only the up input fine
+static int activation_bits() {
+    static const int v = []() -> int {
+        const char * e = std::getenv("GGML_CUDA_HC_PREFILL_BITS");
+        if (e == nullptr || e[0] == '\0') {
+            return 8;
+        }
+        char * end = nullptr;
+        const long val = std::strtol(e, &end, 10);
+        if (end == e || *end != '\0' || (val != 8 && val != 15 && val != 1 && val != 2)) {
+            GGML_LOG_WARN("[HC-PF-FAST] ignoring invalid GGML_CUDA_HC_PREFILL_BITS='%s' (expected 8, 15, 1 or 2); keeping 8\n", e);
+            return 8;
+        }
+        return (int) val;
+    }();
+    return v;
+}
+
+static bool fine_down() {
+    return activation_bits() == 15 || activation_bits() == 1;
+}
+
+// Q6_K up weights keep the 8-bit kernel: with 16 values per scale they already take two multiplies per 32 values, a second
+// slice would make it four
+static bool fine_up(const ggml_tensor * w_up) {
+    return (activation_bits() == 15 || activation_bits() == 2) && w_up->type == GGML_TYPE_Q8_0;
+}
+
+static size_t act_bytes(bool fine, int64_t T, int64_t n_sb) {
+    return fine ? q15_bytes(T, n_sb) : (size_t) T * (size_t) n_sb * sizeof(Q8SuperBlock);
+}
+
+static std::atomic<int64_t> g_n_fused{0};
+static std::atomic<int64_t> g_n_fine{0};
 
 static int32_t graph_use_count(const ggml_cgraph * cgraph, const ggml_tensor * t) {
     const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
@@ -99,53 +118,6 @@ static bool op_params_zero(const ggml_tensor * t) {
     return true;
 }
 
-static __device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
-}
-
-static __device__ __forceinline__ void cp_async8(void * dst, const void * src, bool valid) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    const uint32_t addr = __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" :: "r"(addr), "l"(src), "r"(valid ? 8 : 0) : "memory");
-#else
-    GGML_UNUSED_VARS(dst, src, valid);
-    NO_DEVICE_CODE;
-#endif
-}
-
-static __device__ __forceinline__ void cp_async16(void * dst, const void * src, bool valid) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    const uint32_t addr = __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" :: "r"(addr), "l"(src), "r"(valid ? 16 : 0) : "memory");
-#else
-    GGML_UNUSED_VARS(dst, src, valid);
-    NO_DEVICE_CODE;
-#endif
-}
-
-static __device__ __forceinline__ void cp_commit() {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    asm volatile("cp.async.commit_group;" ::: "memory");
-#endif
-}
-
-template <int N>
-static __device__ __forceinline__ void cp_wait() {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
-#endif
-}
-
-template <bool aligned>
-static __device__ __forceinline__ int ld_qs_s8(const char * p) {
-    if constexpr (aligned) {
-        return *(const int *) p;
-    } else {
-        const int * w = (const int *) (p - 2);
-        return __byte_perm(w[0], w[1], 0x5432);
-    }
-}
-
 static __device__ __forceinline__ void ldmatrix_b_q8(int (&r)[4], const char * ys, int c0, int sp, int lane) {
 #if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     const char * p = ys + (c0 + (lane & 7)) * int(sizeof(Q8SuperBlock)) + 16 + (sp + (lane >> 4)) * 32 + (((lane >> 3) & 1) << 4);
@@ -154,17 +126,6 @@ static __device__ __forceinline__ void ldmatrix_b_q8(int (&r)[4], const char * y
         : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
 #else
     GGML_UNUSED_VARS(r, ys, c0, sp, lane);
-    NO_DEVICE_CODE;
-#endif
-}
-
-static __device__ __forceinline__ void mma_m16n8k32_s8_magic(int (&d)[4], const int (&a)[4], int b0, int b1) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %10, %10, %10};"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(MAGIC_I));
-#else
-    GGML_UNUSED_VARS(d, a, b0, b1);
     NO_DEVICE_CODE;
 #endif
 }
@@ -606,65 +567,6 @@ static __global__ void __launch_bounds__(NTHREADS, 2) k_hc_pf_down_imma(
 }
 
 // =================================================================================================
-// Shared direct zero-barrier gated DSV4_HC_PRE epilogue for Stage 3A (Q8_0) & Stage 3B (Q6_K)
-//   Rebuilds xn on the fly from x_in, row_scale, and gamma without extra SMEM or sync barriers,
-//   preserving the full 64 KB L1 cache @ 2 CTAs/SM.
-// =================================================================================================
-static __device__ __forceinline__ void up_pre_direct_epilogue(
-        const float (&acc)[HC][BN_UP / 32][4],
-        const float * __restrict__ x_in,
-        const float * __restrict__ row_scale,
-        const float * __restrict__ gamma,
-        float       * __restrict__ mixed,
-        const int e0, const int t0, const int T,
-        const int64_t sx1, const int64_t sx2,
-        const int64_t sg1, const int64_t sd1,
-        const float pre_scale,
-        const int warp, const int lane) {
-    const int wm = warp & 1;
-    const int wn = warp >> 1;
-    const int g  = lane >> 2;
-    const int q  = lane & 3;
-    constexpr int nb = BN_UP / 32; // 2
-
-    const int e_h0 = e0 + wm * 16 + g;
-    const int e_h1 = e_h0 + 8;
-    float gam0[HC], gam1[HC];
-#pragma unroll
-    for (int c = 0; c < HC; ++c) {
-        gam0[c] = gamma[e_h0 + c * sg1];
-        gam1[c] = gamma[e_h1 + c * sg1];
-    }
-
-#pragma unroll
-    for (int j = 0; j < nb; ++j) {
-#pragma unroll
-        for (int cc = 0; cc < 2; ++cc) {
-            const int t = t0 + wn * (BN_UP / 4) + j * 8 + 2 * q + cc;
-            if (t >= T) {
-                continue;
-            }
-            const float * x_t  = x_in + (int64_t) t * sx2;
-            const float * rs_t = row_scale + (int64_t) t * HC;
-            float sum0 = 0.0f;
-            float sum1 = 0.0f;
-#pragma unroll
-            for (int c = 0; c < HC; ++c) {
-                const float rsc = rs_t[c];
-                const float xv0 = (rsc * x_t[e_h0 + c * sx1]) * gam0[c];
-                const float xv1 = (rsc * x_t[e_h1 + c * sx1]) * gam1[c];
-                const float wv0 = 1.0f / (1.0f + expf(-acc[c][j][0 + cc]));
-                const float wv1 = 1.0f / (1.0f + expf(-acc[c][j][2 + cc]));
-                sum0 += xv0 * wv0;
-                sum1 += xv1 * wv1;
-            }
-            mixed[e_h0 + (int64_t) t * sd1] = pre_scale * sum0;
-            mixed[e_h1 + (int64_t) t * sd1] = pre_scale * sum1;
-        }
-    }
-}
-
-// =================================================================================================
 // Stage 3A: Q8_0 hc_up IMMA + direct gated DSV4_HC_PRE epilogue (27.6 KB -> 64 KB L1, STACK:0!)
 // =================================================================================================
 static constexpr int UP_Q8_SMEM_BYTES = BM_UP * X_ROW_B + BN_UP * int(sizeof(Q8SuperBlock)); // 27,648 B
@@ -1049,6 +951,40 @@ static void launch_up_q6(
 
 } // namespace hcpf
 
+int64_t ggml_cuda_hc_prefill_count(bool fine) {
+    return (fine ? hcpf::g_n_fine : hcpf::g_n_fused).load(std::memory_order_relaxed);
+}
+
+int ggml_cuda_hc_prefill_fine_scratch(const ggml_tensor * hc_pre, size_t (&bytes)[3]) {
+    if (!hcpf::enabled() || hcpf::activation_bits() == 8 || hc_pre->op != GGML_OP_DSV4_HC_PRE ||
+            ggml_get_op_params_i32(hc_pre, 1) == 0) {
+        return 0;
+    }
+    const auto skip_views = [](const ggml_tensor * t) {
+        while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
+            t = t->src[0];
+        }
+        return t;
+    };
+    const ggml_tensor * xn = hc_pre->src[0];
+    const ggml_tensor * up = skip_views(hc_pre->src[1]);
+    if (xn == nullptr || xn->ne[1] != hcpf::HC || xn->ne[2] < hcpf::min_tokens() || up == nullptr || up->op != GGML_OP_MUL_MAT ||
+            (up->src[0]->type != GGML_TYPE_Q8_0 && up->src[0]->type != GGML_TYPE_Q6_K)) {
+        return 0;
+    }
+    const ggml_tensor * silu = up->src[1];
+    const ggml_tensor * sc   = silu->op == GGML_OP_UNARY ? skip_views(silu->src[0]) : nullptr;
+    const ggml_tensor * down = sc != nullptr && sc->op == GGML_OP_SCALE ? sc->src[0] : nullptr;
+    if (down == nullptr || down->op != GGML_OP_MUL_MAT || down->src[0]->type != GGML_TYPE_Q8_0) {
+        return 0;
+    }
+    const int64_t T = xn->ne[2];
+    bytes[0] = hcpf::act_bytes(hcpf::fine_down(), T, hcpf::HC * xn->ne[0] / hcpf::QK_SB);
+    bytes[1] = (size_t) T * hcpf::HC * sizeof(float);
+    bytes[2] = hcpf::act_bytes(hcpf::fine_up(up->src[0]), T, up->src[0]->ne[0] / hcpf::QK_SB);
+    return 3;
+}
+
 int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
         ggml_cuda_hc_pf_is_local_fn is_local) {
     if (!hcpf::enabled() || !ctx.stream_context().concurrent_events.empty()) {
@@ -1399,14 +1335,32 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
     const int n_sb_in  = (int) (hc_dim / hcpf::QK_SB);
     const int n_sb_lo  = (int) (R / hcpf::QK_SB);
 
-    ggml_cuda_pool_alloc<hcpf::Q8SuperBlock> xn_q8(ctx.pool(), (size_t) T * (size_t) n_sb_in);
-    ggml_cuda_pool_alloc<float>              row_scale(ctx.pool(), (size_t) T * hcpf::HC);
-    ggml_cuda_pool_alloc<hcpf::Q8SuperBlock> lo_q8(ctx.pool(), (size_t) T * (size_t) n_sb_lo);
+    const bool fine_dn = hcpf::fine_down();
+    const bool fine_up = hcpf::fine_up(w_up);
+
+    // ggml_cuda_hc_prefill_fine_scratch() plans the same three sizes in the same order
+    ggml_cuda_pool_alloc<char>  xn_buf(ctx.pool(), hcpf::act_bytes(fine_dn, T, n_sb_in));
+    ggml_cuda_pool_alloc<float> row_scale(ctx.pool(), (size_t) T * hcpf::HC);
+    ggml_cuda_pool_alloc<char>  lo_buf(ctx.pool(), hcpf::act_bytes(fine_up, T, n_sb_lo));
+    hcpf::Q8SuperBlock * xn_q8 = reinterpret_cast<hcpf::Q8SuperBlock *>(xn_buf.get()); // unless fine_dn
+    hcpf::Q8SuperBlock * lo_q8 = reinterpret_cast<hcpf::Q8SuperBlock *>(lo_buf.get()); // unless fine_up
 
     const int64_t sg1 = (gamma->ne[1] == 1) ? 0 : (int64_t) (gamma->nb[1] / sizeof(float));
 
     // Stage 1: [hc_post +] rms_norm + gamma -> K-major xn_q8 + row_scale
-    {
+    if (fine_dn) {
+        const ggml_tensor * hx  = hpost != nullptr ? hpost->src[0] : nullptr;
+        const ggml_tensor * res = hpost != nullptr ? hpost->src[1] : x_in;
+        const ggml_tensor * pw  = hpost != nullptr ? hpost->src[2] : nullptr;
+        const auto stride = [](const ggml_tensor * t, int d) { return t != nullptr ? (int64_t) (t->nb[d] / sizeof(float)) : 0; };
+        hcpf::launch_post_norm_q15(
+            hx != nullptr ? (const float *) hx->data : nullptr, (const float *) res->data,
+            pw != nullptr ? (const float *) pw->data : nullptr, hpost != nullptr ? (float *) hpost->data : nullptr,
+            (const float *) gamma->data, xn_buf.get(), row_scale.get(), (int) n_embd, (int) T,
+            stride(hx, 1), stride(res, 1), stride(res, 2), stride(pw, 0), stride(pw, 1), stride(hpost, 1), stride(hpost, 2),
+            sg1, eps, stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
         const dim3 grid(hcpf::HC, (unsigned) T, 1);
         if (hpost != nullptr) {
             const ggml_tensor * hx  = hpost->src[0];
@@ -1418,7 +1372,7 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
                 (const float *) pw->data,
                 (float *) hpost->data,
                 (const float *) gamma->data,
-                xn_q8.get(),
+                xn_q8,
                 row_scale.get(),
                 (int) n_embd, (int) T,
                 (int64_t) (hx->nb[1] / sizeof(float)),
@@ -1433,7 +1387,7 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
                 nullptr,
                 nullptr,
                 (const float *) gamma->data,
-                xn_q8.get(),
+                xn_q8,
                 row_scale.get(),
                 (int) n_embd, (int) T,
                 0,
@@ -1448,11 +1402,14 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
     {
         float * sc_ptr = (hc_inj > 0) ? (float *) down_sc->data : nullptr;
         const int64_t stride_sc = (int64_t) (down_sc->nb[1] / sizeof(float));
-        if (hc_inj > 0) {
-            hcpf::launch_down<true>((const char *) w_down->data, xn_q8.get(), lo_q8.get(), sc_ptr,
+        if (fine_dn || fine_up) {
+            hcpf::launch_down_q15((const char *) w_down->data, xn_buf.get(), fine_dn, lo_buf.get(), fine_up, sc_ptr,
+                (int) T, (int) R, n_sb_in, w_down->nb[1], stride_sc, lo_scale, stream);
+        } else if (hc_inj > 0) {
+            hcpf::launch_down<true>((const char *) w_down->data, xn_q8, lo_q8, sc_ptr,
                 (int) T, (int) R, n_sb_in, w_down->nb[1], stride_sc, lo_scale, stream);
         } else {
-            hcpf::launch_down<false>((const char *) w_down->data, xn_q8.get(), lo_q8.get(), nullptr,
+            hcpf::launch_down<false>((const char *) w_down->data, xn_q8, lo_q8, nullptr,
                 (int) T, (int) R, n_sb_in, w_down->nb[1], stride_sc, lo_scale, stream);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1463,16 +1420,31 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
         const int64_t sx1 = (int64_t) (x_in->nb[1] / sizeof(float));
         const int64_t sx2 = (int64_t) (x_in->nb[2] / sizeof(float));
         const int64_t sd1 = (int64_t) (hc_pre->nb[1] / sizeof(float));
-        if (w_up->type == GGML_TYPE_Q8_0) {
-            hcpf::launch_up_q8((const char *) w_up->data, lo_q8.get(), (const float *) x_in->data,
+        if (fine_up) {
+            hcpf::launch_up_q15((const char *) w_up->data, lo_buf.get(), (const float *) x_in->data,
+                row_scale.get(), (const float *) gamma->data, (float *) hc_pre->data,
+                (int) n_embd, (int) T, n_sb_lo, w_up->nb[1], sx1, sx2, sg1, sd1, pre_scale, stream);
+        } else if (w_up->type == GGML_TYPE_Q8_0) {
+            hcpf::launch_up_q8((const char *) w_up->data, lo_q8, (const float *) x_in->data,
                 row_scale.get(), (const float *) gamma->data, (float *) hc_pre->data,
                 (int) n_embd, (int) T, n_sb_lo, w_up->nb[1], sx1, sx2, sg1, sd1, pre_scale, stream);
         } else {
-            hcpf::launch_up_q6((const char *) w_up->data, lo_q8.get(), (const float *) x_in->data,
+            hcpf::launch_up_q6((const char *) w_up->data, lo_q8, (const float *) x_in->data,
                 row_scale.get(), (const float *) gamma->data, (float *) hc_pre->data,
                 (int) n_embd, (int) T, n_sb_lo, w_up->nb[1], sx1, sx2, sg1, sd1, pre_scale, stream);
         }
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    hcpf::g_n_fused.fetch_add(1, std::memory_order_relaxed);
+    if (fine_dn || fine_up) {
+        hcpf::g_n_fine.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> logged_fine{false};
+        if (!logged_fine.exchange(true)) {
+            GGML_LOG_INFO("[HC-PF-FAST] activation bits: down input %d, up input %d (GGML_CUDA_HC_PREFILL_BITS=%d, T=%lld, scratch %.1f MiB)\n",
+                fine_dn ? 15 : 8, fine_up ? 15 : 8, hcpf::activation_bits(), (long long) T,
+                (double) (hcpf::act_bytes(fine_dn, T, n_sb_in) + hcpf::act_bytes(fine_up, T, n_sb_lo)) / 1048576.0);
+        }
     }
 
     static std::atomic<bool> logged{false};
@@ -1491,6 +1463,16 @@ int ggml_cuda_try_fuse_hc_prefill(ggml_backend_cuda_context & ctx, const ggml_cg
         ggml_cuda_hc_pf_is_local_fn is_local) {
     GGML_UNUSED_VARS(ctx, cgraph, i, is_local);
     return -1;
+}
+
+int64_t ggml_cuda_hc_prefill_count(bool fine) {
+    GGML_UNUSED(fine);
+    return 0;
+}
+
+int ggml_cuda_hc_prefill_fine_scratch(const ggml_tensor * hc_pre, size_t (&bytes)[3]) {
+    GGML_UNUSED_VARS(hc_pre, bytes);
+    return 0;
 }
 
 #endif

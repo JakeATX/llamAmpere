@@ -8498,13 +8498,19 @@ static bool ggml_cuda_borrowed_plan(ggml_backend_cuda_context & ctx, const ggml_
             case GGML_OP_REPEAT:
             case GGML_OP_FILL:
             case GGML_OP_UNARY:
-            case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_QSA_POOL_UPDATE:
             case GGML_OP_QWEN4_ATTN_GATE_MUL:
             case GGML_OP_QWEN4_MTP_COMB:
             case GGML_OP_DFLASH2_CONV:
             case GGML_OP_M5_RES:
                 break;
+            case GGML_OP_DSV4_HC_PRE: {
+                // hc-prefill-fast.cu with 15-bit activations: all its buffers live at once, none at the default 8 bits
+                size_t bytes[3];
+                const int n_hc = ggml_cuda_hc_prefill_fine_scratch(node, bytes);
+                allocs.insert(allocs.end(), bytes, bytes + n_hc);
+                break;
+            }
             case GGML_OP_DSV4_HC_UP:
                 // hc-q8-exact.cu: optional Q8_0 epilogue allocates per-stream arrival counters from ctx.pool().
                 if (ggml_cuda_q8_exact_hc_up_supported(node)) {
@@ -33696,6 +33702,12 @@ int64_t ggml_backend_cuda_fusion_count(ggml_backend_t backend, const char * name
     }
     if (strcmp(name, "q4f_mtp_hc_up") == 0) {
         return ggml_cuda_q4f_mtp_hc_up_count();
+    }
+    if (strcmp(name, "hc_prefill_fast") == 0) {
+        return ggml_cuda_hc_prefill_count(false);
+    }
+    if (strcmp(name, "hc_prefill_fine") == 0) {
+        return ggml_cuda_hc_prefill_count(true);
     }
     if (strcmp(name, "q4_hc_q8_exact_down") == 0) {
         return ggml_cuda_q4_hc_q8_exact_down_count();

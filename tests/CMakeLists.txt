@@ -1045,6 +1045,13 @@ if (GGML_CUDA)
     set_tests_properties(test-cuda-buft-names PROPERTIES SKIP_RETURN_CODE 77)
     llama_build_and_test(test-cuda-mmvf-bias-alias.cpp LABEL cuda LINK ggml)
     set_tests_properties(test-cuda-mmvf-bias-alias PROPERTIES SKIP_RETURN_CODE 77)
+    # hyper-connection prompt kernels: each activation rounding against a double-precision reference
+    llama_build(test-hc-prefill-bits.cpp LINK ggml Threads::Threads)
+    foreach(bits 8 15 1 2)
+        add_test(NAME test-hc-prefill-bits-${bits} COMMAND $<TARGET_FILE:test-hc-prefill-bits>)
+        set_tests_properties(test-hc-prefill-bits-${bits} PROPERTIES
+            ENVIRONMENT "GGML_CUDA_HC_PREFILL_BITS=${bits}" SKIP_RETURN_CODE 77 LABELS cuda)
+    endforeach()
     llama_build_and_test(test-kv-stream-cuda-buffer.cpp LABEL cuda)
     target_include_directories(test-kv-stream-cuda-buffer PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     # The test exits 77 when no CUDA device is present (e.g. a CUDA build run
