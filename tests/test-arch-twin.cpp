@@ -45,18 +45,7 @@ static const std::vector<shape> shapes = {
     { "muse-glimmer", {{"attention.sliding_window", 1024}, {"logit_scale", 1}, {"rope.freq_base_swa", 10000}}, {"post_attention_norm"} },
 };
 
-// stands in for llama_draft_list_known(): a header marked `vocab` has a tokenizer with a list, "none" has none, a file is one
-static bool test_draft_list(const gguf_context * meta, const char * vocab_map, bool by_tokenizer) {
-    const std::string v = vocab_map;
-    if (v == "none" || v.empty()) {
-        return false;
-    }
-    return v.rfind("auto", 0) != 0 || (by_tokenizer && gguf_find_key(meta, "test.word_list") >= 0);
-}
-
-// vocab: the header counts as one whose tokenizer the binary has a draft word list for
-static std::string write_header(const std::string & arch, const shape & s, uint32_t n_block = 4, uint32_t n_embd = 64,
-        bool vocab = false) {
+static std::string write_header(const std::string & arch, const shape & s, uint32_t n_block = 4, uint32_t n_embd = 64) {
     gguf_context * g = gguf_init_empty();
     gguf_set_val_str(g, "general.architecture", arch.c_str());
     gguf_set_val_u32(g, (arch + ".block_count").c_str(), n_block);
@@ -66,9 +55,6 @@ static std::string write_header(const std::string & arch, const shape & s, uint3
     gguf_set_val_u32(g, (arch + ".attention.head_count_kv").c_str(), 4);
     for (const auto & kv : s.kv) {
         gguf_set_val_u32(g, (arch + "." + kv.first).c_str(), kv.second);
-    }
-    if (vocab) {
-        gguf_set_val_u32(g, "test.word_list", 1); // read by test_draft_list()
     }
     ggml_context * ctx = ggml_init({ 1u << 20, nullptr, false });
     for (const char * t : s.tensors) {
@@ -130,7 +116,6 @@ static std::map<std::string, std::string> resolve(const std::string & path, int 
 }
 
 int main() {
-    common_arch_test_set_draft_list(test_draft_list);
     // known architectures: nothing moves
     for (const std::string & a : common_arch_table_names()) {
         CHECK(llama_arch_graph_family(a) == a, a);
@@ -197,15 +182,6 @@ int main() {
         std::filesystem::remove(big);
         std::filesystem::remove(known);
         std::filesystem::remove(fresh);
-    }
-    // the library's own lookup: no list for the test tokenizer of the repo; "none" is none; a map file is a list
-    {
-        const auto file = std::filesystem::path(__FILE__).parent_path().parent_path() / "models" / "ggml-vocab-qwen35.gguf";
-        gguf_context * v = llama_model_load_metadata(file.string().c_str());
-        CHECK(v != nullptr, file.string());
-        CHECK(!llama_draft_list_known(v, "auto", true) && !llama_draft_list_known(v, "auto:rm24h", true), "no list");
-        CHECK(!llama_draft_list_known(v, "none", true) && llama_draft_list_known(v, "my.map", false), "none and a file");
-        gguf_free(v);
     }
     // a plain dense model has no twin
     const std::string plain = write_header("day0-plain", { "", {}, {"attn_q"} });
@@ -353,61 +329,23 @@ int main() {
                 q.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE };
                 CHECK(has(set_of(q), draft, true), "drafter part: set for the shape");
                 CHECK(!set_of(q).count("LLAMA_DRAFT_HEAD_Q4") && !set_of(q).count("LLAMA_DRAFT_HOT_AI"), "no shortlist: no head entries");
-                // the same depth for one draft layer without experts, with the values of the dense 27B row
+                // without experts: the word list and the compact head, not the depth part (measured slower at 100K tokens)
                 {
                     const std::set<std::string> depth = { "LLAMA_Q4S_PIPESTOP", "LLAMA_Q4S_PIPESTOP_SURV", "LLAMA_Q4S_PIPESTOP_NMIN",
                             "LLAMA_Q4S_PIPESTOP_NMAX", "LLAMA_Q4S_WIN", "LLAMA_TOPK_PLAIN", "LLAMA_Q4S_DQ" };
-                    common_params x = q;
-                    x.model.path = write_header("day0-mtp-dense", shape{ "", {{"nextn_predict_layers", 1}}, {"attn_q"} }, 4, 64, true);
                     const std::set<std::string> list = { "LLAMA_DRAFT_LIST_TOKENIZER", "LLAMA_DRAFT_HEAD_Q4", "LLAMA_DRAFT_HOT_AI",
                             "GGML_CUDA_MTP_DRAFT_FAST", "LLAMA_MTP_DEVICE_FEEDBACK", "LLAMA_MTP_PIPELINE" };
-                    CHECK(has(set_of(x), list, true), "dense: list and compact head");
-                    CHECK(has(set_of(x), depth, true), "dense drafter part: set");
-                    // without experts exactly the depth switches of this part, with or without a sparse index
-                    const std::string indexed = write_header("day0-mtp-dense-indexed",
-                            shape{ "", {{"attention.indexer.top_k", 512}, {"nextn_predict_layers", 1}}, {"attn_q"} }, 4, 64, true);
-                    for (const std::string & path : { x.model.path, indexed }) {
-                        common_params y = x;
-                        y.model.path = path;
-                        const auto got = set_of(y);
-                        CHECK(has(got, depth, true), "no experts: depth part");
-                        for (const auto & e : draft) { CHECK(depth.count(e) || list.count(e) || !got.count(e), "no experts: " + e); }
+                    common_params x = q;
+                    for (const bool indexed : { false, true }) {
+                        shape sh = { "", {{"nextn_predict_layers", 1}}, {"attn_q"} };
+                        if (indexed) { sh.kv.push_back({"attention.indexer.top_k", 512}); }
+                        x.model.path = write_header(indexed ? "day0-mtp-dense-indexed" : "day0-mtp-dense", sh);
+                        const auto got = set_of(x);
+                        CHECK(has(got, list, true), "no experts: list and compact head");
+                        CHECK(has(got, depth, false), "no experts: no depth part");
+                        for (const auto & e : draft) { CHECK(list.count(e) || !got.count(e), "no experts: " + e); }
+                        std::filesystem::remove(x.model.path);
                     }
-                    std::filesystem::remove(indexed);
-                    std::map<std::string, std::string> val;
-                    for (const auto & d : common_arch_base_decide(x, true, true)) {
-                        if (d.blocked.empty()) { val[d.env] = d.value; }
-                    }
-                    CHECK(val["LLAMA_Q4S_PIPESTOP"] == "0.25" && val["LLAMA_Q4S_PIPESTOP_SURV"] == "0.15" &&
-                          val["LLAMA_Q4S_PIPESTOP_NMIN"] == "4" && val["LLAMA_Q4S_PIPESTOP_NMAX"] == "7", "dense values");
-                    // the depth only with a word list in use
-                    {
-                        common_params y = x;
-                        y.model.path = write_header("day0-mtp-dense-novocab",
-                                shape{ "", {{"nextn_predict_layers", 1}}, {"attn_q"} });
-                        CHECK(has(set_of(y), depth, false), "unknown tokenizer: no depth");
-                        CHECK(has(set_of(y), list, true), "unknown tokenizer: the head entries stay");
-                        std::filesystem::remove(y.model.path);
-                        y = x;
-                        y.speculative.draft.vocab_map = "none";
-                        CHECK(has(set_of(y), depth, false), "--spec-draft-vocab-map none: no depth");
-                        y.speculative.draft.vocab_map = "my.map";
-                        CHECK(has(set_of(y), depth, true), "the user's map file: depth");
-                        setenv("LLAMA_DRAFT_LIST_TOKENIZER", "0", 1);
-                        CHECK(has(set_of(x), depth, false), "no list by tokenizer: no depth");
-                        unsetenv("LLAMA_DRAFT_LIST_TOKENIZER");
-                        // depth off alone: one switch, the list stays
-                        clear();
-                        setenv("LLAMA_Q4S_PIPESTOP", "0", 1);
-                        common_arch_base_apply(x, true, true);
-                        CHECK(!getenv("LLAMA_Q4S_WIN") && !getenv("LLAMA_Q4S_DQ") && !getenv("LLAMA_TOPK_PLAIN") &&
-                              !getenv("LLAMA_Q4S_PIPESTOP_NMAX"), "LLAMA_Q4S_PIPESTOP=0: the whole depth part off");
-                        CHECK(getenv("LLAMA_DRAFT_LIST_TOKENIZER") && getenv("LLAMA_DRAFT_HEAD_Q4"), "the list stays");
-                        clear();
-                    }
-                    x.n_parallel = 4;
-                    CHECK(has(set_of(x), depth, false), "dense, several users: none");
-                    std::filesystem::remove(x.model.path);
                 }
                 for (const auto & d : common_arch_base_decide(q, true, true)) {
                     if (!d.blocked.empty()) { continue; }
@@ -579,9 +517,9 @@ int main() {
                     start(x);
                     CHECK(!getenv("LLAMA_Q4S_PIPESTOP") && !getenv("LLAMA_Q4S_WIN"), "--spec-type none");
                 }
-                // a dense model in the server's order: list and depth, depth 3 without a list, the user's map, base off
-                for (const int arm : { 0, 1, 2, 3 }) {
-                    write_header("step35", { "", {{"nextn_predict_layers", 1}}, {"attn_q", "blk.3.nextn.eh_proj"} }, 4, 64, arm != 1);
+                // a dense model in the server's order: word list at depth 3, no list asked for, base off
+                for (const int arm : { 0, 2, 3 }) {
+                    write_header("step35", { "", {{"nextn_predict_layers", 1}}, {"attn_q", "blk.3.nextn.eh_proj"} });
                     common_params x;
                     x.n_ctx = 114688;
                     if (arm == 2) {
@@ -594,9 +532,9 @@ int main() {
                     const std::string want_map = arm == 2 ? "none" : arm == 3 ? "" : "auto";
                     CHECK(x.speculative.auto_base_default, at + "base drafter");
                     CHECK(x.speculative.draft.vocab_map == want_map, at + x.speculative.draft.vocab_map);
-                    CHECK(x.speculative.draft.n_max == (arm == 0 ? 7 : 3), at + std::to_string(x.speculative.draft.n_max));
-                    CHECK(x.speculative.draft.n_min_adaptive == 2 || arm == 0, at + "n-min-adaptive");
-                    CHECK(common_q4s_pipestop::cfg().on == (arm == 0), at + "confidence stop");
+                    CHECK(x.speculative.draft.n_max == 3, at + std::to_string(x.speculative.draft.n_max));
+                    CHECK(x.speculative.draft.n_min_adaptive == 2, at + "n-min-adaptive");
+                    CHECK(!common_q4s_pipestop::cfg().on, at + "confidence stop");
                     if (arm == 3) { setenv("LLAMA_BASE_FAST", "1", 1); }
                 }
                 // a listed model keeps its row's word list setting with the base on

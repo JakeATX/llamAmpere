@@ -9,7 +9,6 @@
 #include "ggml-defaults.h"
 #include "log.h"
 #include "gguf.h"
-#include "ggml-cpp.h"
 #include "g15-q4u-scan.h"
 #include "spec-pipestop.h"
 #include "speculative.h"
@@ -116,19 +115,12 @@ R"ARCHJSON(
     {"env": "GGML_CUDA_AMP_QPTX", "value": "1", "why": "sm_86 cache hints and quantizer, same results", "sm86_only": true},
 )ARCHJSON",
 R"ARCHJSON(
-    {"env": "LLAMA_DRAFT_LIST_TOKENIZER", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (not measured as base entries)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_DRAFT_HEAD_Q4", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (not measured as base entries)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_DRAFT_HOT_AI", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (not measured as base entries)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "GGML_CUDA_MTP_DRAFT_FAST", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (not measured as base entries)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_MTP_DEVICE_FEEDBACK", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (not measured as base entries)", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_MTP_PIPELINE", "value": "0", "with": "LLAMA_MTP_DEVICE_FEEDBACK", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (not measured as base entries)", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_Q4S_PIPESTOP", "value": "0.25", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true, "no_user_min_depth": true},
-    {"env": "LLAMA_Q4S_PIPESTOP_SURV", "value": "0.15", "with": "LLAMA_Q4S_PIPESTOP", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_Q4S_PIPESTOP_NMIN", "value": "4", "with": "LLAMA_Q4S_PIPESTOP", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_Q4S_PIPESTOP_NMAX", "value": "7", "with": "LLAMA_Q4S_PIPESTOP", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_Q4S_WIN", "value": "1", "with": "LLAMA_Q4S_PIPESTOP", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_TOPK_PLAIN", "value": "0", "with": "LLAMA_Q4S_WIN", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true},
-    {"env": "LLAMA_Q4S_DQ", "value": "1", "with": "LLAMA_Q4S_WIN", "why": "depth 4 to 7 with the confidence stop, for an unrowed model without experts and with one built-in draft layer: the values of the dense 27B row", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "needs_draft_list": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "LLAMA_DRAFT_LIST_TOKENIZER", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (27B run as an unlisted model, one 24 GB card: replies +19 % at 3K, +12 % at 100K)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "LLAMA_DRAFT_HEAD_Q4", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (27B run as an unlisted model, one 24 GB card: replies +19 % at 3K, +12 % at 100K)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "LLAMA_DRAFT_HOT_AI", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (27B run as an unlisted model, one 24 GB card: replies +19 % at 3K, +12 % at 100K)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "GGML_CUDA_MTP_DRAFT_FAST", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (27B run as an unlisted model, one 24 GB card: replies +19 % at 3K, +12 % at 100K)", "needs": ["mtp1"], "not": ["moe"], "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "LLAMA_MTP_DEVICE_FEEDBACK", "value": "1", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (27B run as an unlisted model, one 24 GB card: replies +19 % at 3K, +12 % at 100K)", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
+    {"env": "LLAMA_MTP_PIPELINE", "value": "0", "with": "LLAMA_MTP_DEVICE_FEEDBACK", "why": "the draft word list and the compact draft head, for an unrowed model without experts and with one built-in draft layer (27B run as an unlisted model, one 24 GB card: replies +19 % at 3K, +12 % at 100K)", "needs": ["mtp1"], "not": ["moe"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "LLAMA_Q4S_PIPESTOP", "value": "0.88", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true, "no_user_min_depth": true},
     {"env": "LLAMA_Q4S_PIPESTOP_SURV", "value": "0.70", "with": "LLAMA_Q4S_PIPESTOP", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
     {"env": "LLAMA_Q4S_PIPESTOP_NMIN", "value": "1", "with": "LLAMA_Q4S_PIPESTOP", "why": "the depth and draft-pass part of the Qwen4 row, for an unrowed model of that shape (not measured as base entries)", "needs": ["mtp1", "moe", "sparse_index"], "single_slot": true, "single_card": true, "small_skip": true, "no_tsplit": true, "unrowed_only": true, "builtin_head": true},
@@ -1378,37 +1370,6 @@ static bool header_has_tag(const common_runtime_caps & caps, const std::string &
     GGML_ABORT("arch-defaults: unknown structure tag '%s'", tag.c_str());
 }
 
-// test hook: stands in for the library's lookup (no test header can carry a tokenizer the binary has a list for)
-static bool (*g_test_draft_list)(const gguf_context *, const char *, bool) = llama_draft_list_known;
-void common_arch_test_set_draft_list(bool (*known)(const gguf_context *, const char *, bool)) {
-    g_test_draft_list = known ? known : llama_draft_list_known;
-}
-
-// whether the MTP draft context of this start gets a draft word list. Read from the model file's metadata, once per file.
-static bool draft_list_in_use(const common_params & params) {
-    const std::string & vmap = params.speculative.draft.vocab_map;
-    // unset counts as on: the base sets it in the same pass, under conditions no stricter than the depth's
-    const char * tok = getenv("LLAMA_DRAFT_LIST_TOKENIZER");
-    const bool by_tokenizer = tok == nullptr || tok[0] == '\0' || atoi(tok) == 1;
-    std::error_code ec_size, ec_time;
-    const auto size = std::filesystem::file_size(params.model.path, ec_size);
-    const auto time = std::filesystem::last_write_time(params.model.path, ec_time);
-    const std::string key = std::to_string((uintptr_t) g_test_draft_list) + '\n' + params.model.path + '\n' + vmap + '\n' + (by_tokenizer ? "1" : "0") + '\n' +
-            std::to_string(ec_size ? 0 : (uint64_t) size) + '\n' +
-            std::to_string(ec_time ? 0 : (int64_t) time.time_since_epoch().count());
-    static std::mutex mutex;
-    static std::map<std::string, bool> known;
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto it = known.find(key);
-    if (it != known.end()) {
-        return it->second;
-    }
-    gguf_context_ptr meta(llama_model_load_metadata(params.model.path.c_str()));
-    const bool res = g_test_draft_list(meta.get(), vmap.c_str(), by_tokenizer);
-    known.emplace(key, res);
-    return res;
-}
-
 static bool apply_env_entry_skipped(
         const json & e, const common_params & params, const common_runtime_caps & caps,
         uint32_t effective_ctx, std::string * reason_out = nullptr) {
@@ -1477,10 +1438,6 @@ static bool apply_env_entry_skipped(
     if (e.value("no_user_min_depth", false) &&
             (params.speculative.user_set & COMMON_PARAMS_SPECULATIVE_USER_DRAFT_N_MIN_ADAPTIVE)) {
         return skip("--spec-draft-n-min-adaptive given");
-    }
-    // depth that only pays with the compact draft head: the word list is judged here, before anything depends on the depth
-    if (e.value("needs_draft_list", false) && !draft_list_in_use(params)) {
-        return skip("no draft word list for this tokenizer");
     }
     // the conditions of the by-name rule that lifts the same prompt-batch cut
     if (e.value("plain_start", false)) {

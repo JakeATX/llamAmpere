@@ -1,5 +1,4 @@
 #include "llama-context.h"
-#include "gguf.h"
 #include "llama-dev-rows.h"
 #include "llama-ub-rows.h"
 #include "llama-hydra.h"
@@ -4411,67 +4410,6 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
-}
-
-// the same choice init_draft_vocab() makes below, from the metadata instead of a loaded model
-bool llama_draft_list_known(const gguf_context * meta, const char * vocab_map, bool by_tokenizer) {
-    if (vocab_map == nullptr || vocab_map[0] == '\0' || std::strcmp(vocab_map, "none") == 0) {
-        return false;
-    }
-    if (std::strncmp(vocab_map, "auto", 4) != 0) {
-        return true; // a map file of the user's own
-    }
-    if (meta == nullptr) {
-        return false;
-    }
-    const int64_t tok_id  = gguf_find_key(meta, "tokenizer.ggml.tokens");
-    const int64_t arch_id = gguf_find_key(meta, "general.architecture");
-    if (tok_id < 0 || arch_id < 0 || gguf_get_kv_type(meta, tok_id) != GGUF_TYPE_ARRAY ||
-            gguf_get_arr_type(meta, tok_id) != GGUF_TYPE_STRING || gguf_get_kv_type(meta, arch_id) != GGUF_TYPE_STRING) {
-        return false;
-    }
-    const int64_t n_vocab = (int64_t) gguf_get_arr_n(meta, tok_id);
-    const char *  arch    = gguf_get_val_str(meta, arch_id);
-    llama_fnv1a64 h;
-    for (int64_t i = 0; i < n_vocab; ++i) {
-        const char * text = gguf_get_arr_str(meta, tok_id, i);
-        h.add(text, std::strlen(text));
-        const uint8_t z = 0;
-        h.add(&z, 1);
-    }
-    // then the BPE merges, in the "left right" form llama_vocab::get_bpe_merges() returns
-    const uint8_t sep = 1;
-    h.add(&sep, 1);
-    const int64_t merges_id = gguf_find_key(meta, "tokenizer.ggml.merges");
-    if (merges_id >= 0 && gguf_get_kv_type(meta, merges_id) == GGUF_TYPE_ARRAY && gguf_get_arr_type(meta, merges_id) == GGUF_TYPE_STRING) {
-        for (size_t i = 0; i < gguf_get_arr_n(meta, merges_id); ++i) {
-            const char * word  = gguf_get_arr_str(meta, merges_id, i);
-            const char * space = *word ? std::strchr(word + 1, ' ') : nullptr;
-            h.add_str0(std::string(word, space ? space - word : 0) + " " + (space ? space + 1 : ""));
-        }
-    }
-    const uint64_t fp = h.h;
-
-    int64_t auto_size = 0;
-    int32_t n_hot     = 0;
-    const bool rm24h  = std::strcmp(vocab_map, "auto:rm24h") == 0;
-    const bool ink32k = std::strcmp(vocab_map, "auto:ink32k") == 0;
-    const char * tag  = llama_mtp_vocab_parse_auto_tag(vocab_map);
-    if (!rm24h && !ink32k && tag == nullptr && !llama_mtp_vocab_parse_auto(vocab_map, auto_size)) {
-        return false;
-    }
-    const llama_mtp_vocab_builtin * b = tag    ? llama_mtp_vocab_builtin_find_tagged(fp, n_vocab, arch, tag, n_hot) :
-                                        rm24h  ? llama_mtp_vocab_builtin_find_rm24h(fp, n_vocab, arch, n_hot) :
-                                        ink32k ? llama_mtp_vocab_builtin_find_ink32k(fp, n_vocab, arch, n_hot) :
-                                                 llama_mtp_vocab_builtin_find(fp, n_vocab, arch, auto_size);
-    const char * tagged_auto = getenv("LLAMA_TAGGED_VOCAB_AUTO");
-    if (b == nullptr && tagged_auto != nullptr && atoi(tagged_auto) == 1 && tag == nullptr && !ink32k && auto_size == 0) {
-        b = llama_mtp_vocab_builtin_find_tagged(fp, n_vocab, arch, nullptr, n_hot);
-    }
-    if (b == nullptr && by_tokenizer && tag == nullptr && !ink32k && auto_size == 0) {
-        b = llama_mtp_vocab_builtin_find_tokenizer(fp, n_vocab, n_hot);
-    }
-    return b != nullptr;
 }
 
 // tokenizer identity for the built-in shortlists: every token string and every BPE merge, in order
