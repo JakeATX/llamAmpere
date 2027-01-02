@@ -1721,6 +1721,10 @@ int main(int argc, char ** argv) {
         df_set_env("GGML_CUDA_DFLASH2_SEL_FAST",  fuse);
         df_set_env("LLAMA_DFLASH2_PLAN_SLOTS",    fuse);
         df_set_env("GGML_CUDA_Q8A16",             q8a16);
+        // This case checks the fused head against the generic kernels. The 1-bit screen would take the Q4_0 head first
+        // (test-dflash2-bmma-screen covers it), and amp-mt reads other activations than the fused head, a real difference.
+        df_set_env("LLAMA_DFLASH_BMMA_SCREEN",    "0");
+        df_set_env("GGML_CUDA_AMP_MT",            "0");
         if (std::strcmp(topk_amp, "-") != 0) {
             df_set_env("GGML_CUDA_TOPK_AMPERE", topk_amp);
         }
