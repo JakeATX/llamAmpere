@@ -1576,6 +1576,7 @@ struct common_gguf_info {
     uint32_t             n_swa               = 0;                            // <arch>.attention.sliding_window, 0 without one
     uint32_t             head_v              = 0;                            // <arch>.attention.value_length (defaults to head_k)
     uint32_t             n_head_kv           = 0;                            // <arch>.attention.head_count_kv (scalar or first entry), 0 if unknown
+    bool                 sj_global_pair16    = false;                        // standard window, full layers 128-wide heads, even KV count, 16 heads per KV head
     uint32_t             indexer_top_k       = 0;                            // <arch>.attention.indexer.top_k, 0 if unknown/absent
     uint32_t             indexer_n_head      = 0;                            // <arch>.attention.indexer.head_count, 0 if unknown/absent
     uint32_t             hc_streams          = 0;                            // <arch>.hyper_connection.count, 0 if unknown/absent

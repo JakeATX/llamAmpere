@@ -580,6 +580,37 @@ int main() {
         unsetenv("LLAMA_ARCH_DEFAULTS");
         std::filesystem::remove(path);
     }
+    // the single-pass 4/4 reader of a window model without a row: chosen by shape
+    {
+        auto win = [](const std::string & arch, uint32_t key, uint32_t window, uint32_t n_head, uint32_t experts) {
+            return write_header(arch, { "", {{"attention.sliding_window", window}, {"attention.sliding_window_pattern", 4},
+                    {"attention.head_count", n_head}, {"attention.head_count_kv", 2}, {"attention.key_length", key},
+                    {"attention.value_length", key}, {"expert_count", experts}}, {"attn_q"} }, 8, 6656);
+        };
+        const char * six[] = { "LLAMA_SJKV_GLIM_GLOBAL_ONLY", "LLAMA_SJKV_GLIM_HALF", "LLAMA_SJKV_PAIR_SPLIT",
+                               "GGML_SJKVARN_DIRECT_GQA_SPLIT", "GGML_SJKVARN_GQA16H", "GGML_CUDA_INK_SJ_D128_GQA" };
+        auto count = [&](const std::string & path, int bits) {
+            common_params x;
+            x.model.path = path;
+            x.sj_kvarn_bits_k = bits;
+            x.sj_kvarn_bits_v = bits;
+            int n = 0;
+            for (const auto & d : common_arch_base_decide(x, true, true)) {
+                for (const char * e : six) { n += d.env == e && d.blocked.empty(); }
+            }
+            std::filesystem::remove(path);
+            return n;
+        };
+        setenv("LLAMA_ARCH_DEFAULTS", "1", 1);
+        CHECK(count(win("day0-win", 128, 2048, 32, 0), 4) == 6, "unlisted window model");
+        CHECK(count(win("day0-moe", 128, 2048, 32, 64), 4) == 0, "moe");
+        CHECK(count(win("day0-wide", 256, 2048, 32, 0), 4) == 0, "256-wide heads");
+        CHECK(count(win("day0-nowin", 128, 0, 32, 0), 4) == 0, "no window");
+        CHECK(count(win("day0-gqa6", 128, 2048, 12, 0), 4) == 0, "6 query heads per KV head");
+        CHECK(count(win("day0-kv66", 128, 2048, 32, 0), 6) == 0, "not 4/4");
+        CHECK(count(win("muse-glimmer", 128, 2048, 32, 0), 4) == 0, "the listed model keeps its row");
+        unsetenv("LLAMA_ARCH_DEFAULTS");
+    }
     CHECK(llama_arch_has_mtp_graph("step35") && !llama_arch_has_mtp_graph("llama") && !llama_arch_has_mtp_graph("day0-dense"), "mtp graph");
     const auto * d = common_speculative_family_default_find("step35", 1);
     CHECK(d && d->type == COMMON_SPECULATIVE_TYPE_DRAFT_MTP_ADAPTIVE, "base MTP");

@@ -95,6 +95,12 @@ R"ARCHJSON(
     {"env": "GGML_CUDA_Q4_QSA_TOPK_SPLIT", "value": "1", "why": "split top-k for wide indexer rows, bit-exact against GGML_CUDA_TOPK_AMPERE=1 and inert without it (the base never sets that: it changes tie order)", "needs": ["sparse_index"], "no_tsplit": true},
     {"env": "LLAMA_NK_KV_PAD", "value": "4096", "why": "coarser n_kv padding step, fewer graph rebuilds; padded cells are masked (rounding only)", "single_slot": true, "no_tsplit": true, "not": ["window"]},
     {"env": "LLAMA_NK_KV_PAD_MIN", "value": "0", "with": "LLAMA_NK_KV_PAD", "why": "the step of LLAMA_NK_KV_PAD from the first decode step", "single_slot": true, "no_tsplit": true, "not": ["window"]},
+    {"env": "LLAMA_SJKV_GLIM_GLOBAL_ONLY", "value": "1", "why": "window model without a row, 16 query heads per 128-wide KV head: the SJ-KVaRN 4/4 single-pass reader (measured on Muse Glimmer 1.5 run unlisted, 3090 300 W: ms a round 41.8 -> 30.8 at 100K, 35.7 -> 28.3 at 3K); =0 off", "needs": ["window", "d128", "sj_pair16"], "not": ["moe"], "kv_sj44": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_SJKV_GLIM_HALF", "value": "1", "why": "window model without a row, 16 query heads per 128-wide KV head: the SJ-KVaRN 4/4 single-pass reader (measured on Muse Glimmer 1.5 run unlisted, 3090 300 W: ms a round 41.8 -> 30.8 at 100K, 35.7 -> 28.3 at 3K); =0 off", "needs": ["window", "d128", "sj_pair16"], "not": ["moe"], "kv_sj44": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "LLAMA_SJKV_PAIR_SPLIT", "value": "0", "why": "window model without a row, 16 query heads per 128-wide KV head: the SJ-KVaRN 4/4 single-pass reader (measured on Muse Glimmer 1.5 run unlisted, 3090 300 W: ms a round 41.8 -> 30.8 at 100K, 35.7 -> 28.3 at 3K); =0 off", "needs": ["window", "d128", "sj_pair16"], "not": ["moe"], "kv_sj44": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_SJKVARN_DIRECT_GQA_SPLIT", "value": "1", "why": "window model without a row, 16 query heads per 128-wide KV head: the SJ-KVaRN 4/4 single-pass reader (measured on Muse Glimmer 1.5 run unlisted, 3090 300 W: ms a round 41.8 -> 30.8 at 100K, 35.7 -> 28.3 at 3K); =0 off", "needs": ["window", "d128", "sj_pair16"], "not": ["moe"], "kv_sj44": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_SJKVARN_GQA16H", "value": "1", "why": "window model without a row, 16 query heads per 128-wide KV head: the SJ-KVaRN 4/4 single-pass reader (measured on Muse Glimmer 1.5 run unlisted, 3090 300 W: ms a round 41.8 -> 30.8 at 100K, 35.7 -> 28.3 at 3K); =0 off", "needs": ["window", "d128", "sj_pair16"], "not": ["moe"], "kv_sj44": true, "no_tsplit": true, "unrowed_only": true},
+    {"env": "GGML_CUDA_INK_SJ_D128_GQA", "value": "1", "why": "window model without a row, 16 query heads per 128-wide KV head: the SJ-KVaRN 4/4 single-pass reader (measured on Muse Glimmer 1.5 run unlisted, 3090 300 W: ms a round 41.8 -> 30.8 at 100K, 35.7 -> 28.3 at 3K); =0 off", "needs": ["window", "d128", "sj_pair16"], "not": ["moe"], "kv_sj44": true, "no_tsplit": true, "unrowed_only": true},
     {"env": "GGML_CUDA_CONCAT_TILE", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
     {"env": "GGML_CUDA_NORM_CAST", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
     {"env": "GGML_CUDA_GET_ROWS_NARROW", "value": "1", "why": "listed as exact in the by-name Qwen4 runtime table; chosen here by structure; guard not re-read, same-text / KL not run off qwen4exp", "no_tsplit": true, "unrowed_only": true},
@@ -1182,6 +1188,7 @@ struct common_runtime_caps {
     uint32_t    n_swa               = 0;
     uint32_t    head_k              = 0;
     uint32_t    head_v              = 0;
+    bool        sj_global_pair16    = false;
     bool        is_recurrent        = false; // <arch>.ssm.state_size
     bool        is_latent           = false; // <arch>.moe_latent_size or expert_latent_length
     bool        has_compress_ratios = false;
@@ -1209,6 +1216,7 @@ static common_runtime_caps probe_runtime_caps(const common_params & params) {
         caps.n_swa               = info.n_swa;
         caps.head_k              = info.head_k;
         caps.head_v              = info.head_v;
+        caps.sj_global_pair16    = info.sj_global_pair16;
         caps.is_recurrent        = info.has_ssm_state;
         caps.is_latent           = info.has_latent;
         caps.has_compress_ratios = info.has_compress_ratios;
@@ -1366,6 +1374,7 @@ static bool header_has_tag(const common_runtime_caps & caps, const std::string &
     if (tag == "hc")           return caps.hc_streams > 0;
     if (tag == "sparse_index") return caps.indexer_top_k > 0;
     if (tag == "d128")         return caps.head_k == 128 && caps.head_v == 128;
+    if (tag == "sj_pair16")    return caps.sj_global_pair16;
     if (tag == "d256")         return caps.head_k == 256 && caps.head_v == 256;
     GGML_ABORT("arch-defaults: unknown structure tag '%s'", tag.c_str());
 }

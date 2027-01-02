@@ -1637,6 +1637,42 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
             }
         }
     }
+    // the shape llama_kv_cache_iswa takes for SJ-KVaRN on the full-attention layers only (LLAMA_SJKV_GLIM_GLOBAL_ONLY)
+    if (info.n_swa > 0 && info.family != "dflash" && get_u32("attention.relative_length", 0) == 0 &&
+            get_u32("attention.relative_extent", 0) == 0) {
+        auto per_layer = [&](const char * suffix, uint32_t il, uint32_t def) -> uint32_t {
+            const int64_t idx = gguf_find_key(gguf_ctx.get(), (arch + "." + suffix).c_str());
+            if (idx < 0 || gguf_get_kv_type(gguf_ctx.get(), idx) != GGUF_TYPE_ARRAY) {
+                return get_u32(suffix, def);
+            }
+            const gguf_type at = gguf_get_arr_type(gguf_ctx.get(), idx);
+            if (il >= gguf_get_arr_n(gguf_ctx.get(), idx) || (at != GGUF_TYPE_UINT32 && at != GGUF_TYPE_INT32)) {
+                return 0;
+            }
+            return static_cast<const uint32_t *>(gguf_get_arr_data(gguf_ctx.get(), idx))[il];
+        };
+        // which layers see the whole context: a true/false array, or every N-th layer for a number
+        const int64_t pid = gguf_find_key(gguf_ctx.get(), (arch + ".attention.sliding_window_pattern").c_str());
+        const bool     bools  = pid >= 0 && gguf_get_kv_type(gguf_ctx.get(), pid) == GGUF_TYPE_ARRAY &&
+                                gguf_get_arr_type(gguf_ctx.get(), pid) == GGUF_TYPE_BOOL;
+        const uint32_t period = bools ? 0 : get_u32("attention.sliding_window_pattern", 0);
+        bool any = false, fits = true;
+        for (uint32_t il = 0; il < info.n_layer && fits; ++il) {
+            const bool full = bools ? il < gguf_get_arr_n(gguf_ctx.get(), pid) &&
+                                      !static_cast<const int8_t *>(gguf_get_arr_data(gguf_ctx.get(), pid))[il]
+                                    : period > 0 && (il + 1) % period == 0;
+            if (!full) {
+                continue;
+            }
+            const uint32_t n_head = per_layer("attention.head_count", il, 0);
+            const uint32_t n_kv   = per_layer("attention.head_count_kv", il, n_head);
+            const uint32_t def    = n_head > 0 ? info.n_embd/n_head : 0;
+            fits = n_kv > 0 && n_kv % 2 == 0 && n_head == 16*n_kv &&
+                   per_layer("attention.key_length", il, def) == 128 && per_layer("attention.value_length", il, def) == 128;
+            any = true;
+        }
+        info.sj_global_pair16 = any && fits;
+    }
     info.indexer_top_k = get_u32("attention.indexer.top_k", get_u32("attention.indexer_top_k", 0));
     info.indexer_n_head = get_u32("attention.indexer.head_count", 0);
     info.hc_streams    = get_u32("hyper_connection.count", 0);
@@ -2436,8 +2472,8 @@ static bool common_maybe_balance_dense_layer_split(
     const uint32_t n_streams = cparams.kv_unified ? 1u : n_seq_max;
     const uint32_t n_ub      = std::max<uint32_t>(512u, cparams.n_ubatch);
     const bool sj44          = cparams.sj_kvarn_bits_k == 4 && cparams.sj_kvarn_bits_v == 4;
-    const bool glim_global_only = sj44 && info.arch == "muse-glimmer" &&
-            common_get_env("LLAMA_SJKV_GLIM_GLOBAL_ONLY") != "0";
+    const char * env_global = getenv("LLAMA_SJKV_GLIM_GLOBAL_ONLY"); // as in llama_kv_cache_iswa: unset = off
+    const bool glim_global_only = sj44 && info.sj_global_pair16 && env_global != nullptr && atoi(env_global) != 0;
 
     if (head_k > 0 && head_v > 0 && eff_ctx > 0) {
         for (uint32_t il = 0; il < n_layer; ++il) {
