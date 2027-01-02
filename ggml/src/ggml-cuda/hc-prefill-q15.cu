@@ -496,8 +496,11 @@ static __global__ void __launch_bounds__(NTHREADS, 2) k_hc_pf_down_q15(
 // =================================================================================================
 // Stage 3: Q8_0 hc_up + gated DSV4_HC_PRE epilogue, 4 x 32 rows x 64 tokens per CTA (k_hc_pf_up_pre_q8_0 with two slices)
 // =================================================================================================
-static constexpr int UP_Q15_SMEM_BYTES = BM_UP * X_ROW_B + BN_UP * Q15_SB; // 35,840 B -> 2 CTAs/SM
-static_assert(2 * UP_Q15_SMEM_BYTES <= 102400 - 2 * 1024, "hcpf: 2 CTAs/SM within SM 8.6 shared memory");
+// A token row holds the scales and both slices of half a superblock, so the kernel needs no more SMEM than the 8-bit one:
+// 2 CTAs/SM fit the 64 KB split and the epilogue keeps 64 KB of L1.
+static constexpr int UP_YB = 16 + 2 * 64;
+static constexpr int UP_Q15_SMEM_BYTES = BM_UP * X_ROW_B + BN_UP * UP_YB; // 27,648 B
+static_assert(2 * UP_Q15_SMEM_BYTES <= 65536 - 2 * 1024, "hcpf: 2 CTAs/SM within the 64 KB split");
 
 static __global__ void __launch_bounds__(NTHREADS, 2) k_hc_pf_up_pre_q15(
         const char  * __restrict__ w,
@@ -574,33 +577,37 @@ static __global__ void __launch_bounds__(NTHREADS, 2) k_hc_pf_up_pre_q15(
         }
 
         const int64_t k_at = (int64_t) k * T;
-#pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int col = it * 16 + r16;
-            const int cg  = t0 + col;
-            cp_async16(smem + y_base + col * Q15_SB + 16 + c16 * 16,
-                       lo_q + (k_at + min(cg, T - 1)) * Q15_QB + c16 * 16, cg < T);
-        }
         if (tid < BN_UP) {
             const int cg = t0 + tid;
-            cp_async16(smem + y_base + tid * Q15_SB, lo_d + (k_at + min(cg, T - 1)) * 4, cg < T);
+            cp_async16(smem + y_base + tid * UP_YB, lo_d + (k_at + min(cg, T - 1)) * 4, cg < T);
         }
-
-        cp_commit();
-        cp_wait<0>();
-        __syncthreads();
 
 #pragma unroll
         for (int sp = 0; sp < 4; sp += 2) {
+            if (sp > 0) {
+                __syncthreads(); // every warp has read the first half
+            }
+            const int c8 = tid & 7;
+#pragma unroll
+            for (int it = 0; it < 2; ++it) {
+                const int col = it * 32 + (tid >> 3);
+                const int cg  = t0 + col;
+                cp_async16(smem + y_base + col * UP_YB + 16 + c8 * 16,
+                           lo_q + (k_at + min(cg, T - 1)) * Q15_QB + (c8 >> 2) * 128 + sp * 32 + (c8 & 3) * 16, cg < T);
+            }
+            cp_commit();
+            cp_wait<0>();
+            __syncthreads();
+
             int    bh[nb][4], bl[nb][4];
             float2 d0[nb], d1[nb];
 #pragma unroll
             for (int j = 0; j < nb; ++j) {
                 const int c0 = wn * (BN_UP / 4) + j * 8;
-                d0[j] = *(const float2 *) (ys + (c0 + 2 * q + 0) * Q15_SB + sp * 4);
-                d1[j] = *(const float2 *) (ys + (c0 + 2 * q + 1) * Q15_SB + sp * 4);
-                ldmatrix_b(bh[j], ys + 16,       Q15_SB, c0, sp, lane);
-                ldmatrix_b(bl[j], ys + 16 + 128, Q15_SB, c0, sp, lane);
+                d0[j] = *(const float2 *) (ys + (c0 + 2 * q + 0) * UP_YB + sp * 4);
+                d1[j] = *(const float2 *) (ys + (c0 + 2 * q + 1) * UP_YB + sp * 4);
+                ldmatrix_b(bh[j], ys + 16,      UP_YB, c0, 0, lane);
+                ldmatrix_b(bl[j], ys + 16 + 64, UP_YB, c0, 0, lane);
             }
 
 #pragma unroll
@@ -730,8 +737,6 @@ void launch_up_q15(
         const float * gamma, float * mixed, int n_embd, int T, int ksteps, size_t row_bytes,
         int64_t sx1, int64_t sx2, int64_t sg1, int64_t sd1, float pre_scale, cudaStream_t stream) {
     CUDA_SET_SHARED_MEMORY_LIMIT(k_hc_pf_up_pre_q15, UP_Q15_SMEM_BYTES);
-    static std::atomic<uint32_t> carveout{0};
-    prefer_smem(carveout, reinterpret_cast<const void *>(k_hc_pf_up_pre_q15));
     const dim3 grid((unsigned) ((n_embd / E_TILE) * ((T + BN_UP - 1) / BN_UP)), 1, 1);
     k_hc_pf_up_pre_q15<<<grid, NTHREADS, UP_Q15_SMEM_BYTES, stream>>>(
         w, lo, q15_scales(lo, T, ksteps), x_in, row_scale, gamma, mixed, n_embd, T, ksteps, row_bytes,
